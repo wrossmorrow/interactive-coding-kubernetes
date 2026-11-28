@@ -266,6 +266,45 @@ test("Escape while not streaming does not abort", async () => {
   assert.equal(env.abortCalls().length, 0);
 });
 
+test("Escape with modifier keys does not abort or dismiss", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "agent_start" });
+  env.element("#modal-backdrop").hidden = false;
+  for (const mods of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+    env.document._fire("keydown", { key: "Escape", preventDefault() {}, ...mods });
+  }
+  assert.equal(env.abortCalls().length, 0, "no abort with modifier keys");
+  assert.equal(env.element("#modal-backdrop").hidden, false, "modal stays open with modifier keys");
+});
+
+test("Stop button with an extension dialog open does not abort", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "agent_start" });
+  env.element("#dialog").hidden = false;
+  env.element("#stop-btn").click();
+  assert.equal(env.abortCalls().length, 0);
+});
+
+test("/abort slash command with an extension dialog open does not abort", async () => {
+  const env = await bootApp();
+  env.element("#dialog").hidden = false;
+  const input = env.element("#input");
+  input.value = "/abort";
+  input._fire("keydown", ENTER);
+  assert.equal(env.abortCalls().length, 0);
+});
+
+test("Stop button click still aborts when the dialog is closed again", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "agent_start" });
+  env.element("#dialog").hidden = false;
+  env.element("#stop-btn").click();
+  assert.equal(env.abortCalls().length, 0, "blocked while the dialog is open");
+  env.element("#dialog").hidden = true;
+  env.element("#stop-btn").click();
+  assert.equal(env.abortCalls().length, 1, "aborts once the dialog is closed");
+});
+
 test("/abort slash command sends cmd(\"abort\") and clears the input", async () => {
   const env = await bootApp();
   const input = env.element("#input");

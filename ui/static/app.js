@@ -909,8 +909,15 @@ $("#new-modal").addEventListener("submit", async (e) => {
 
 // ---------------------------------------------------------------- editor, dialogs & footer
 
+function abortActiveRun() {
+  // Leave a pending extension dialog alone — the agent is waiting on the
+  // answer, so aborting behind it isn't meaningful.
+  if (!$("#dialog").hidden) return;
+  cmd("abort");
+}
+
 const stopBtn = $("#stop-btn");
-stopBtn.onclick = () => cmd("abort");
+stopBtn.onclick = () => abortActiveRun();
 
 function setStreaming(v) {
   if (v && !S.streaming) S.runStart = Date.now();
@@ -994,7 +1001,7 @@ function autoGrow() {
 }
 
 const BUILTINS = [
-  { name: "abort", description: "abort current run", run: () => cmd("abort") },
+  { name: "abort", description: "abort current run", run: () => abortActiveRun() },
   { name: "pause", description: "pause session to zero (preserves workspace + offset)", run: () => pauseCurrentSession() },
   { name: "close", description: "close & compact session archive", run: () => closeCurrentSession() },
   { name: "compact", description: "compact context", run: (arg) => cmd("compact", arg ? { customInstructions: arg } : {}) },
@@ -1112,13 +1119,12 @@ document.addEventListener("keydown", (e) => {
 
 // Escape: dismiss overlays, otherwise abort the active stream.
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape") return;
+  if (e.key !== "Escape" || e.ctrlKey || e.metaKey || e.altKey) return;
   const modal = $("#modal-backdrop");
   if (!modal.hidden) { modal.hidden = true; return; }
   const menu = $("#menu");
   if (!menu.hidden) { menu.hidden = true; return; }
-  if (!$("#dialog").hidden) return; // leave extension dialogs alone
-  if (S.streaming && isLiveSession(H.currentMeta)) cmd("abort");
+  if (S.streaming && isLiveSession(H.currentMeta)) abortActiveRun();
 });
 
 // ---------------------------------------------------------------- boot
