@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
@@ -52,10 +53,12 @@ type Server struct {
 	// In-memory index of persisted session metadata, hydrated lazily on
 	// first list so UI loads do not pay one store Get per session. Values
 	// are always returned as copies so callers cannot mutate the cache.
-	indexMu        sync.RWMutex
-	metaCache      map[string]sessions.Metadata
-	indexLoaded    bool
-	indexHydrating bool
+	// hydrating is non-nil (closed when the in-flight hydration finishes)
+	// so concurrent list callers wait for it instead of erroring.
+	indexMu     sync.RWMutex
+	metaCache   map[string]sessions.Metadata
+	indexLoaded bool
+	hydrating   chan struct{}
 
 	subsMu sync.Mutex
 	subs   map[chan []byte]struct{}
@@ -881,9 +884,15 @@ func sessionIDFromMetadataKey(key string) string {
 
 // hydrateMetadataIndex (re)builds the in-memory metadata index by listing
 // sessions/ and fetching every */metadata.json object concurrently with a
-// bounded worker pool. It is invoked lazily on first list (and retried on a
-// later list when the store list failed), so hub startup stays fast.
-func (s *Server) hydrateMetadataIndex(ctx context.Context) {
+// bounded worker pool. It runs on its own bounded context (not the caller's
+// request ctx, so a client disconnect cannot abort the sweep) and merges its
+// results into the existing cache under the lock: entries installed by
+// concurrent write-throughs since the sweep started survive, because they
+// reflect newer hub writes. If any store read fails, the index is left
+// unloaded so the next list re-hydrates and retries the misses.
+func (s *Server) hydrateMetadataIndex() {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	keys, err := s.store.List(ctx, "sessions/")
 	if err != nil {
 		log.Printf("metadata index hydrate list sessions: %v", err)
@@ -899,6 +908,7 @@ func (s *Server) hydrateMetadataIndex(ctx context.Context) {
 	close(jobs)
 	var wg sync.WaitGroup
 	var cacheMu sync.Mutex
+	var failedGets int32
 	for i := 0; i < 16; i++ {
 		wg.Add(1)
 		go func() {
@@ -906,6 +916,12 @@ func (s *Server) hydrateMetadataIndex(ctx context.Context) {
 			for k := range jobs {
 				b, err := s.store.Get(ctx, k)
 				if err != nil {
+					// A key that vanished between List and Get (eventual
+					// consistency, out-of-band deletion) is not a store
+					// failure that should block the index from loading.
+					if !errors.Is(err, fs.ErrNotExist) {
+						atomic.AddInt32(&failedGets, 1)
+					}
 					continue
 				}
 				var m sessions.Metadata
@@ -923,26 +939,47 @@ func (s *Server) hydrateMetadataIndex(ctx context.Context) {
 	}
 	wg.Wait()
 	s.indexMu.Lock()
-	s.metaCache = cache
-	s.indexLoaded = true
+	for id, m := range cache {
+		if _, ok := s.metaCache[id]; !ok {
+			s.metaCache[id] = m
+		}
+	}
+	if failedGets == 0 {
+		s.indexLoaded = true
+	}
 	s.indexMu.Unlock()
 }
 
 // listSessionMetas returns the persisted metadata for every indexed session.
-// The index is hydrated lazily on first use. It returns nil when the store
-// could not be listed, so callers can surface a 5xx instead of an empty UI.
+// The index is hydrated lazily on first use; concurrent callers wait for the
+// in-flight hydration (bounded by its own timeout) rather than erroring.
+// It returns nil when the store could not be read, so callers can surface a
+// 5xx (or skip the sweep) instead of an empty UI, and the next call retries.
 func (s *Server) listSessionMetas(ctx context.Context) []sessions.Metadata {
 	s.indexMu.Lock()
-	needHydrate := !s.indexLoaded && !s.indexHydrating
-	if needHydrate {
-		s.indexHydrating = true
+	var done chan struct{}
+	start := false
+	if !s.indexLoaded {
+		if s.hydrating == nil {
+			s.hydrating = make(chan struct{})
+			start = true
+		}
+		done = s.hydrating
 	}
 	s.indexMu.Unlock()
-	if needHydrate {
-		s.hydrateMetadataIndex(ctx)
+
+	if start {
+		s.hydrateMetadataIndex()
+		close(done)
 		s.indexMu.Lock()
-		s.indexHydrating = false
+		s.hydrating = nil
 		s.indexMu.Unlock()
+	} else if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil
+		}
 	}
 	if ctx.Err() != nil {
 		return nil
@@ -981,7 +1018,14 @@ func (s *Server) loadMetadata(ctx context.Context, id string) (*sessions.Metadat
 	if meta.SessionID == "" {
 		meta.SessionID = id
 	}
+	// A concurrent write-through may have installed a newer value for this
+	// id after our store read; prefer it over the stale copy.
 	s.indexMu.Lock()
+	if cur, ok := s.metaCache[id]; ok {
+		cp := cur
+		s.indexMu.Unlock()
+		return &cp, nil
+	}
 	s.metaCache[id] = meta
 	s.indexMu.Unlock()
 	return &meta, nil

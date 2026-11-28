@@ -10,12 +10,48 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
+
+// flakyStore fails Gets for keys in fail until the test clears them.
+type flakyStore struct {
+	sessions.Store
+	mu   sync.Mutex
+	fail map[string]bool
+}
+
+func (f *flakyStore) Get(ctx context.Context, key string) ([]byte, error) {
+	f.mu.Lock()
+	bad := f.fail[key]
+	f.mu.Unlock()
+	if bad {
+		return nil, errors.New("transient store error")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// slowStore delays metadata Gets so hydration runs while other callers wait.
+type slowStore struct {
+	sessions.Store
+	delay time.Duration
+}
+
+func (s *slowStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if strings.HasSuffix(key, "/metadata.json") {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.Store.Get(ctx, key)
+}
 
 func newCountingStore(t *testing.T) *countingStore {
 	t.Helper()
@@ -358,4 +394,115 @@ func postJSONRaw(t *testing.T, url string, body any) *http.Response {
 		t.Fatalf("POST %s: %v", url, err)
 	}
 	return resp
+}
+
+// TestHydrationMergeKeepsConcurrentWriteThrough verifies that hydration merges
+// into the existing index instead of replacing it, so a session written via
+// saveMetadata while the first list hydrates is not erased from the index.
+func TestHydrationMergeKeepsConcurrentWriteThrough(t *testing.T) {
+	ds, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The store holds an older snapshot of sess-a and a second session.
+	seedMeta(t, ds, sessions.Metadata{SessionID: "sess-a", SessionName: "old", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive})
+	seedMeta(t, ds, sessions.Metadata{SessionID: "sess-b", SessionName: "b", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused})
+
+	srv := NewServer(Config{Store: ds, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
+	// Simulate a write-through that landed after hydration's store sweep
+	// started: the in-memory copy is newer than the store snapshot.
+	srv.indexMu.Lock()
+	srv.metaCache["sess-a"] = sessions.Metadata{SessionID: "sess-a", SessionName: "new", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive}
+	srv.indexMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	metas := srv.listSessionMetas(ctx)
+	if len(metas) != 2 {
+		t.Fatalf("listSessionMetas len = %d, want 2", len(metas))
+	}
+	var a, b sessions.Metadata
+	for _, m := range metas {
+		switch m.SessionID {
+		case "sess-a":
+			a = m
+		case "sess-b":
+			b = m
+		}
+	}
+	if a.SessionName != "new" {
+		t.Fatalf("sess-a session_name = %q, want the newer write-through value kept (hydration must merge, not replace)", a.SessionName)
+	}
+	if b.SessionName != "b" {
+		t.Fatalf("sess-b missing from hydrated index: %+v", b)
+	}
+}
+
+// TestHydrationRetriesAfterPartialFailure verifies that a failed store read
+// keeps the index unloaded (lists return nil / 5xx) and that the next list
+// re-hydrates successfully once the store recovers.
+func TestHydrationRetriesAfterPartialFailure(t *testing.T) {
+	ds, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, ds, sessions.Metadata{SessionID: "sess-a", SessionName: "a", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive})
+	seedMeta(t, ds, sessions.Metadata{SessionID: "sess-b", SessionName: "b", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive})
+
+	store := &flakyStore{Store: ds, fail: map[string]bool{sessions.MetadataKey("sess-b"): true}}
+	srv := NewServer(Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if metas := srv.listSessionMetas(ctx); metas != nil {
+		t.Fatalf("listSessionMetas = %d sessions, want nil while a metadata Get is failing", len(metas))
+	}
+
+	// The failed session is present in the cache (from the failed key's
+	// siblings? no) — verify the index was NOT marked loaded.
+	store.mu.Lock()
+	store.fail = map[string]bool{}
+	store.mu.Unlock()
+
+	metas := srv.listSessionMetas(ctx)
+	if len(metas) != 2 {
+		t.Fatalf("listSessionMetas after recovery = %d, want 2 (index must retry the failed hydration)", len(metas))
+	}
+}
+
+// TestConcurrentListCallersWaitForHydration verifies that list callers that
+// arrive while the first hydration is in flight wait for it (bounded by the
+// hydration's own timeout) instead of returning nil / 500.
+func TestConcurrentListCallersWaitForHydration(t *testing.T) {
+	ds, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		seedMeta(t, ds, sessions.Metadata{
+			SessionID:   "sess-" + string(rune('a'+i)),
+			SessionName: "n", SessionKind: sessions.KindInteractive,
+			Status: sessions.StatusActive,
+		})
+	}
+	store := &slowStore{Store: ds, delay: 200 * time.Millisecond}
+	srv := NewServer(Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
+
+	results := make([][]sessions.Metadata, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			results[i] = srv.listSessionMetas(ctx)
+		}(i)
+	}
+	wg.Wait()
+	for i, metas := range results {
+		if len(metas) != 3 {
+			t.Fatalf("caller %d: listSessionMetas = %d, want 3 (must wait for in-flight hydration, not 500)", i, len(metas))
+		}
+	}
 }
