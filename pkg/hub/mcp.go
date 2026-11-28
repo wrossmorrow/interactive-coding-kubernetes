@@ -725,13 +725,24 @@ func (s *Server) mcpGetSessionTurns(ctx context.Context, tok *MCPToken, rawArgs 
 			break
 		}
 		if len(turns) == 0 && totalBytes+len(itemBytes)+2 > mcpMaxResponseBytes {
-			// Ensure at least one turn fits within the 16 KB cap.
-			budget := mcpMaxResponseBytes - totalBytes - 256
-			if budget < 200 {
-				budget = 200
+			// Shrink Text (and Tools if needed) until the marshaled turn fits within the cap.
+			maxItemBytes := mcpMaxResponseBytes - totalBytes - 2
+			for len(itemBytes) > maxItemBytes && len(item.Text) > 0 {
+				nextLen := len(item.Text) / 2
+				if nextLen < 32 {
+					nextLen = 0
+				}
+				if nextLen == 0 {
+					item.Text = ""
+				} else {
+					item.Text = truncateUTF8(item.Text, nextLen)
+				}
+				itemBytes, _ = json.Marshal(item)
 			}
-			item.Text = truncateUTF8(item.Text, budget)
-			itemBytes, _ = json.Marshal(item)
+			for len(itemBytes) > maxItemBytes && len(item.Tools) > 0 {
+				item.Tools = item.Tools[:len(item.Tools)/2]
+				itemBytes, _ = json.Marshal(item)
+			}
 		}
 		totalBytes += len(itemBytes) + 2
 		turns = append(turns, item)
