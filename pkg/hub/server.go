@@ -52,7 +52,9 @@ type Server struct {
 
 	// In-memory index of persisted session metadata, hydrated lazily on
 	// first list so UI loads do not pay one store Get per session. Values
-	// are always returned as copies so callers cannot mutate the cache.
+	// are returned as (shallow) copies so callers cannot overwrite scalar
+	// fields of a cached entry; nested maps (ModelConfig etc.) are shared
+	// with the cache, which is safe because no caller mutates them.
 	// hydrating is non-nil (closed when the in-flight hydration finishes)
 	// so concurrent list callers wait for it instead of erroring.
 	indexMu     sync.RWMutex
@@ -919,7 +921,9 @@ func (s *Server) hydrateMetadataIndex() {
 					// A key that vanished between List and Get (eventual
 					// consistency, out-of-band deletion) is not a store
 					// failure that should block the index from loading.
-					if !errors.Is(err, fs.ErrNotExist) {
+					// All Store implementations report this as
+					// sessions.ErrNotFound (never fs.ErrNotExist).
+					if !errors.Is(err, sessions.ErrNotFound) {
 						atomic.AddInt32(&failedGets, 1)
 					}
 					continue

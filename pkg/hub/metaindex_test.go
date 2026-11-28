@@ -470,6 +470,52 @@ func TestHydrationRetriesAfterPartialFailure(t *testing.T) {
 	}
 }
 
+// notFoundStore fails Gets for keys in notFound with sessions.ErrNotFound
+// (what every real Store implementation returns for a missing object).
+type notFoundStore struct {
+	sessions.Store
+	notFound map[string]bool
+}
+
+func (n *notFoundStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if n.notFound[key] {
+		return nil, sessions.ErrNotFound
+	}
+	return n.Store.Get(ctx, key)
+}
+
+// TestHydrationVanishedKeyDoesNotBlockLoading verifies that a key present in
+// the store List but gone by Get time (sessions.ErrNotFound, as every store
+// implementation reports it) is not counted as a store failure: the index
+// still loads and serves the surviving sessions.
+func TestHydrationVanishedKeyDoesNotBlockLoading(t *testing.T) {
+	ds, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, ds, sessions.Metadata{SessionID: "sess-a", SessionName: "a", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive})
+	seedMeta(t, ds, sessions.Metadata{SessionID: "sess-b", SessionName: "b", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive})
+
+	// The store lists the key but its Get returns not-found (deleted between
+	// List and Get).
+	store := &notFoundStore{Store: ds, notFound: map[string]bool{sessions.MetadataKey("sess-b"): true}}
+	srv := NewServer(Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	metas := srv.listSessionMetas(ctx)
+	if metas == nil {
+		t.Fatal("listSessionMetas = nil, want the index loaded despite the vanished key (ErrNotFound must not count as a store failure)")
+	}
+	if len(metas) != 1 || metas[0].SessionID != "sess-a" {
+		t.Fatalf("listSessionMetas = %+v, want exactly sess-a (the vanished key dropped, not a permanent unload)", metas)
+	}
+	// The index is loaded: no re-hydration churn, later lists are stable.
+	if got := srv.listSessionMetas(ctx); len(got) != 1 {
+		t.Fatalf("second listSessionMetas = %d sessions, want 1 (index must stay loaded)", len(got))
+	}
+}
+
 // TestConcurrentListCallersWaitForHydration verifies that list callers that
 // arrive while the first hydration is in flight wait for it (bounded by the
 // hydration's own timeout) instead of returning nil / 500.
