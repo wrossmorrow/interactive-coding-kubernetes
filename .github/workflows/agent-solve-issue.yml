@@ -117,7 +117,7 @@ jobs:
             cat <<'REQ_EOF'
           Requirements:
           - Make minimal, clean, well-tested changes scoped to this issue.
-          - Add or update unit tests covering the new behavior.
+          - Add or update Go unit tests when Go code changes; for UI-only JS/HTML/CSS changes, verify with node --check ui/static/app.js and just check
           - Run `just check` (and any other relevant local verification) before finishing.
           - Do not commit, push, or open a PR manually; `agentrunnerd` handles git push and PR creation.
           REQ_EOF
