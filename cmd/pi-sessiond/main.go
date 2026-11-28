@@ -102,8 +102,13 @@ func main() {
 	// session is being rejoined or forked.
 	if store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		var rewrittenLen int64 = -1
 		if raw, err := sessions.ReadRawJSONL(ctx, store, sessionID); err == nil && len(raw) > 0 {
-			if err := os.WriteFile(sessionFile, raw, 0o600); err != nil {
+			rewritten := sessions.RewriteSessionHeaderCWD(raw, workDir)
+			if len(rewritten) != len(raw) {
+				rewrittenLen = int64(len(rewritten))
+			}
+			if err := os.WriteFile(sessionFile, rewritten, 0o600); err != nil {
 				log.Printf("rehydrate session file warning: %v", err)
 			}
 		}
@@ -114,6 +119,8 @@ func main() {
 		}
 		if _, err := uploader.Hydrate(ctx, sessionID, sessionFile); err != nil {
 			log.Printf("hydrate uploader warning: %v", err)
+		} else if rewrittenLen >= 0 {
+			uploader.AdjustOffset(sessionID, rewrittenLen)
 		}
 		cancel()
 	}

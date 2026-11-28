@@ -107,6 +107,47 @@ func ParseMessagesFromJSONL(raw []byte) []map[string]any {
 	return msgs
 }
 
+// RewriteSessionHeaderCWD rewrites the "cwd" field of a leading pi JSONL
+// {"type":"session", ...} header line to newCWD so sessions forked or resumed
+// across environments (e.g. an ARC runner's /home/runner/_work/... forked into
+// a sandbox's /work/repo) open cleanly in `pi --session`.
+func RewriteSessionHeaderCWD(raw []byte, newCWD string) []byte {
+	if len(raw) == 0 || newCWD == "" {
+		return raw
+	}
+	nl := bytes.IndexByte(raw, '\n')
+	var firstLine, rest []byte
+	if nl >= 0 {
+		firstLine = raw[:nl]
+		rest = raw[nl:] // includes leading '\n'
+	} else {
+		firstLine = raw
+	}
+	trimmed := bytes.TrimSpace(firstLine)
+	if len(trimmed) == 0 {
+		return raw
+	}
+	var hdr map[string]any
+	if err := json.Unmarshal(trimmed, &hdr); err != nil {
+		return raw
+	}
+	if t, _ := hdr["type"].(string); t != "session" {
+		return raw
+	}
+	if cur, _ := hdr["cwd"].(string); cur == newCWD {
+		return raw
+	}
+	hdr["cwd"] = newCWD
+	updated, err := json.Marshal(hdr)
+	if err != nil {
+		return raw
+	}
+	out := make([]byte, 0, len(updated)+len(rest))
+	out = append(out, updated...)
+	out = append(out, rest...)
+	return out
+}
+
 func gunzipAll(data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, nil

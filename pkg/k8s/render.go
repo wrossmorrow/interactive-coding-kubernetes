@@ -158,14 +158,30 @@ func TokenSecretName(sessionID string) string {
 	return PodName(sessionID) + "-token"
 }
 
+// NormalizeToolchain maps canonical and ARC versioned toolchain names
+// (e.g. "go-1.26", "python-3.13", "rust-1.99", "java-21") onto the
+// thin sandbox image suffix.
+func NormalizeToolchain(toolchain string) string {
+	tc := strings.ToLower(strings.TrimSpace(toolchain))
+	switch {
+	case tc == "golang" || tc == "go" || strings.HasPrefix(tc, "go-") || strings.HasPrefix(tc, "golang-"):
+		return "golang"
+	case tc == "python" || tc == "py" || strings.HasPrefix(tc, "python-"):
+		return "python"
+	case tc == "rust" || strings.HasPrefix(tc, "rust-"):
+		return "rust"
+	case tc == "java17" || tc == "java-17" || tc == "java:17" || strings.HasPrefix(tc, "java-17."):
+		return "java17"
+	case tc == "java21" || tc == "java-21" || tc == "java:21" || tc == "java" || strings.HasPrefix(tc, "java-21."):
+		return "java21"
+	default:
+		return "agent"
+	}
+}
+
 // SandboxImage returns the thin sandbox image ref for the requested toolchain.
 func (c PodConfig) SandboxImage(toolchain string) string {
-	tc := strings.ToLower(strings.TrimSpace(toolchain))
-	switch tc {
-	case "python", "golang", "rust", "java17", "java21", "agent":
-	default:
-		tc = "agent"
-	}
+	tc := NormalizeToolchain(toolchain)
 	return fmt.Sprintf("%s/%s-%s:%s", strings.TrimRight(c.ImageRepository, "/"), c.ImagePrefix, tc, c.ImageTag)
 }
 
@@ -543,6 +559,14 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 				{Name: "gh-token", MountPath: "/tokens"},
 				{Name: "gh-app-key", MountPath: "/run/secrets/gh-app", ReadOnly: true},
 			},
+			StartupProbe: &corev1.Probe{
+				ProbeHandler: corev1.ProbeHandler{
+					Exec: &corev1.ExecAction{Command: []string{"test", "-s", "/tokens/token"}},
+				},
+				InitialDelaySeconds: 1,
+				PeriodSeconds:       1,
+				FailureThreshold:    30,
+			},
 			ReadinessProbe: &corev1.Probe{
 				ProbeHandler: corev1.ProbeHandler{
 					Exec: &corev1.ExecAction{Command: []string{"test", "-s", "/tokens/token"}},
@@ -614,7 +638,7 @@ func sandboxResources(kind sessions.Kind, toolchain, size string) corev1.Resourc
 		if kind == sessions.KindAnalyst {
 			s = sessions.SizeSmall
 		} else {
-			switch toolchain {
+			switch NormalizeToolchain(toolchain) {
 			case "golang", "rust", "java17", "java21":
 				s = sessions.SizeMedium
 			default:
