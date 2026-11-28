@@ -95,7 +95,16 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 	// sidecar is still shutting down). The agent is already dead in both
 	// cases, so force-delete to release the pod name quickly; waitDeleted is
 	// a best-effort bound below.
-	if existing, err := p.client.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{}); err == nil {
+	existing, perr := p.client.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{})
+	if perr != nil && !apierrors.IsNotFound(perr) {
+		// Transient API error: the name may be held by a pod in any state
+		// (including a healthy running one), so falling through to the token
+		// secret re-create would clobber a live pod's bearer token; fail
+		// clearly and let the caller retry, matching the post-waitDeleted
+		// confirmation below.
+		return "", fmt.Errorf("preflight get sandbox pod %s: %w", podName, perr)
+	}
+	if perr == nil {
 		if podAgentRunning(existing) {
 			ep := fmt.Sprintf("http://%s:%d", existing.Status.PodIP, p.cfg.SessiondPort)
 			p.setEndpoint(spec.SessionID, ep)

@@ -515,6 +515,52 @@ func TestSpawnFailsClearlyWhenDeletionCannotBeConfirmed(t *testing.T) {
 	}
 }
 
+func TestSpawnFailsClearlyOnTransientPreflightError(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	// The first pod Get (Endpoint's live check) succeeds; the preflight Get
+	// fails transiently, so Spawn must fail with a clear error instead of
+	// proceeding to the token-secret re-create against an unknown pod-name
+	// state (which could clobber a live concurrent pod's bearer token).
+	gets := 0
+	cs.PrependReactor("get", "pods", func(action fstesting.Action) (bool, runtime.Object, error) {
+		gets++
+		if gets > 1 {
+			return true, nil, fmt.Errorf("api server unavailable")
+		}
+		return false, nil, nil
+	})
+	for _, verb := range []string{"delete", "create"} {
+		for _, kind := range []string{"secrets", "pods"} {
+			verb, kind := verb, kind
+			cs.PrependReactor(verb, kind, func(action fstesting.Action) (bool, runtime.Object, error) {
+				t.Fatalf("%s %s issued despite transient preflight error", verb, kind)
+				return false, nil, nil
+			})
+		}
+	}
+	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
+	spawner := NewPodSpawner(cs, cfg, nil)
+	spawner.skipHealthCheck = true
+
+	spec := hub.SpawnSpec{
+		SessionID:   "sess-preflight-transient",
+		SessionKind: sessions.KindInteractive,
+		Toolchain:   "golang",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+		HubToken:    "tok-preflight-transient",
+	}
+	_, err := spawner.Spawn(context.Background(), spec)
+	if err == nil {
+		t.Fatal("Spawn succeeded, want a clear error on a transient preflight Get")
+	}
+	if !strings.Contains(err.Error(), "preflight get sandbox pod") {
+		t.Fatalf("error = %q, want a clear preflight message", err)
+	}
+	if spawner.isReplacing(spec.SessionID) {
+		t.Fatal("replacement mark leaked after failed Spawn")
+	}
+}
+
 func TestCompareAndClearEndpointKeepsFreshEntry(t *testing.T) {
 	spawner := NewPodSpawner(fake.NewSimpleClientset(), PodConfig{Namespace: "interactive-sessions"}.WithDefaults(), nil)
 
