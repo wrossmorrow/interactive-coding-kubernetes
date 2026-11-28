@@ -43,6 +43,48 @@ type Spawner interface {
 	CloseAll() error
 }
 
+// RunningSetProvider is an optional Spawner capability that reports every
+// currently running sandbox session in a single call (e.g. one Kubernetes
+// pod List) instead of one pod probe per session on list hot paths.
+type RunningSetProvider interface {
+	RunningSet(ctx context.Context) (map[string]bool, error)
+}
+
+// runningSet returns the subset of metas that currently have a live sandbox.
+// Closed and automated sessions never run interactive sandbox pods, so they
+// are excluded before probing at all. Spawners that do not implement
+// RunningSetProvider fall back to per-session Running.
+func (s *Server) runningSet(ctx context.Context, metas []sessions.Metadata) map[string]bool {
+	out := map[string]bool{}
+	if s.spawner == nil {
+		return out
+	}
+	var candidates []string
+	for i := range metas {
+		m := metas[i]
+		if m.Status == sessions.StatusClosed || m.SessionKind.IsAutomated() {
+			continue
+		}
+		candidates = append(candidates, m.SessionID)
+	}
+	if rs, ok := s.spawner.(RunningSetProvider); ok {
+		if set, err := rs.RunningSet(ctx); err == nil {
+			for _, id := range candidates {
+				if set[id] {
+					out[id] = true
+				}
+			}
+			return out
+		}
+	}
+	for _, id := range candidates {
+		if s.spawner.Running(id) {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 // LocalSpawnerConfig configures LocalSpawner for local dev and E2E tests.
 type LocalSpawnerConfig struct {
 	SessiondBin         string
@@ -220,6 +262,16 @@ func (l *LocalSpawner) Endpoint(sessionID string) (string, bool) {
 func (l *LocalSpawner) Running(sessionID string) bool {
 	_, ok := l.Endpoint(sessionID)
 	return ok
+}
+
+func (l *LocalSpawner) RunningSet(_ context.Context) (map[string]bool, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make(map[string]bool, len(l.procs))
+	for id := range l.procs {
+		out[id] = true
+	}
+	return out, nil
 }
 
 func (l *LocalSpawner) WaitExit(ctx context.Context, sessionID string) {

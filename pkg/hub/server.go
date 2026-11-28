@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -48,6 +49,14 @@ type Server struct {
 
 	metaMu sync.Mutex
 
+	// In-memory index of persisted session metadata, hydrated lazily on
+	// first list so UI loads do not pay one store Get per session. Values
+	// are always returned as copies so callers cannot mutate the cache.
+	indexMu        sync.RWMutex
+	metaCache      map[string]sessions.Metadata
+	indexLoaded    bool
+	indexHydrating bool
+
 	subsMu sync.Mutex
 	subs   map[chan []byte]struct{}
 }
@@ -79,6 +88,7 @@ func NewServer(cfg Config) *Server {
 		archiveSinkToken: strings.TrimSpace(cfg.ArchiveSinkToken),
 		allowedHosts:     hosts,
 		tokens:           tm,
+		metaCache:        map[string]sessions.Metadata{},
 		subs:             map[chan []byte]struct{}{},
 	}
 }
@@ -196,9 +206,9 @@ func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
-	keys, err := s.store.List(r.Context(), "sessions/")
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+	metas := s.listSessionMetas(r.Context())
+	if metas == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "failed to list sessions"})
 		return
 	}
 
@@ -206,20 +216,11 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	kindFilter := strings.TrimSpace(r.URL.Query().Get("kind"))
 	repoFilter := strings.TrimSpace(r.URL.Query().Get("repo"))
 
-	list := make([]sessions.Metadata, 0)
-	for _, k := range keys {
-		if !strings.HasSuffix(k, "/metadata.json") {
-			continue
-		}
-		b, err := s.store.Get(r.Context(), k)
-		if err != nil {
-			continue
-		}
-		var meta sessions.Metadata
-		if err := json.Unmarshal(b, &meta); err != nil {
-			continue
-		}
-		meta.Running = s.spawner != nil && s.spawner.Running(meta.SessionID)
+	running := s.runningSet(r.Context(), metas)
+	list := make([]sessions.Metadata, 0, len(metas))
+	for i := range metas {
+		meta := metas[i]
+		meta.Running = running[meta.SessionID]
 		if meta.Status == sessions.StatusActive && !meta.Running {
 			meta.Status = sessions.StatusPaused
 		}
@@ -872,7 +873,103 @@ func (s *Server) postDaemon(ctx context.Context, sessionID, endpoint string) err
 	return nil
 }
 
+// sessionIDFromMetadataKey derives the session id from a
+// "sessions/<id>/metadata.json" store key.
+func sessionIDFromMetadataKey(key string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(key, "sessions/"), "/metadata.json")
+}
+
+// hydrateMetadataIndex (re)builds the in-memory metadata index by listing
+// sessions/ and fetching every */metadata.json object concurrently with a
+// bounded worker pool. It is invoked lazily on first list (and retried on a
+// later list when the store list failed), so hub startup stays fast.
+func (s *Server) hydrateMetadataIndex(ctx context.Context) {
+	keys, err := s.store.List(ctx, "sessions/")
+	if err != nil {
+		log.Printf("metadata index hydrate list sessions: %v", err)
+		return
+	}
+	cache := make(map[string]sessions.Metadata, len(keys))
+	jobs := make(chan string, len(keys))
+	for _, k := range keys {
+		if strings.HasSuffix(k, "/metadata.json") {
+			jobs <- k
+		}
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	var cacheMu sync.Mutex
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := range jobs {
+				b, err := s.store.Get(ctx, k)
+				if err != nil {
+					continue
+				}
+				var m sessions.Metadata
+				if err := json.Unmarshal(b, &m); err != nil {
+					continue
+				}
+				if m.SessionID == "" {
+					m.SessionID = sessionIDFromMetadataKey(k)
+				}
+				cacheMu.Lock()
+				cache[m.SessionID] = m
+				cacheMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	s.indexMu.Lock()
+	s.metaCache = cache
+	s.indexLoaded = true
+	s.indexMu.Unlock()
+}
+
+// listSessionMetas returns the persisted metadata for every indexed session.
+// The index is hydrated lazily on first use. It returns nil when the store
+// could not be listed, so callers can surface a 5xx instead of an empty UI.
+func (s *Server) listSessionMetas(ctx context.Context) []sessions.Metadata {
+	s.indexMu.Lock()
+	needHydrate := !s.indexLoaded && !s.indexHydrating
+	if needHydrate {
+		s.indexHydrating = true
+	}
+	s.indexMu.Unlock()
+	if needHydrate {
+		s.hydrateMetadataIndex(ctx)
+		s.indexMu.Lock()
+		s.indexHydrating = false
+		s.indexMu.Unlock()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	if !s.indexLoaded {
+		return nil
+	}
+	out := make([]sessions.Metadata, 0, len(s.metaCache))
+	for _, m := range s.metaCache {
+		out = append(out, m)
+	}
+	return out
+}
+
 func (s *Server) loadMetadata(ctx context.Context, id string) (*sessions.Metadata, error) {
+	// Serve from the in-memory index when present; a single session read
+	// never forces a full store hydration.
+	s.indexMu.RLock()
+	if meta, ok := s.metaCache[id]; ok {
+		cp := meta
+		s.indexMu.RUnlock()
+		return &cp, nil
+	}
+	s.indexMu.RUnlock()
+
 	b, err := s.store.Get(ctx, sessions.MetadataKey(id))
 	if err != nil {
 		return nil, err
@@ -884,6 +981,9 @@ func (s *Server) loadMetadata(ctx context.Context, id string) (*sessions.Metadat
 	if meta.SessionID == "" {
 		meta.SessionID = id
 	}
+	s.indexMu.Lock()
+	s.metaCache[id] = meta
+	s.indexMu.Unlock()
 	return &meta, nil
 }
 
@@ -894,7 +994,15 @@ func (s *Server) saveMetadata(ctx context.Context, meta *sessions.Metadata) erro
 	if err != nil {
 		return err
 	}
-	return s.store.Put(ctx, sessions.MetadataKey(meta.SessionID), append(b, '\n'), sessions.JSONContentType)
+	if err := s.store.Put(ctx, sessions.MetadataKey(meta.SessionID), append(b, '\n'), sessions.JSONContentType); err != nil {
+		return err
+	}
+	// Write-through: the index tracks exactly what the store now holds, so
+	// list handlers never re-read what this hub just wrote.
+	s.indexMu.Lock()
+	s.metaCache[meta.SessionID] = cp
+	s.indexMu.Unlock()
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

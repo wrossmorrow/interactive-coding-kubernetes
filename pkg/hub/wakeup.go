@@ -220,25 +220,15 @@ func (w *WakeWatcher) Start(ctx context.Context) func() {
 
 // PollOnce performs one conditional-ETag sweep across all eligible interactive sessions.
 func (w *WakeWatcher) PollOnce(ctx context.Context) {
-	keys, err := w.hub.store.List(ctx, "sessions/")
-	if err != nil {
-		log.Printf("wakeup poll list sessions error: %v", err)
+	metas := w.hub.listSessionMetas(ctx)
+	if metas == nil {
+		log.Printf("wakeup poll: metadata index unavailable, skipping sweep")
 		return
 	}
-	for _, k := range keys {
-		if !strings.HasSuffix(k, "/metadata.json") {
-			continue
-		}
-		b, err := w.hub.store.Get(ctx, k)
-		if err != nil {
-			continue
-		}
-		var meta sessions.Metadata
-		if err := json.Unmarshal(b, &meta); err != nil {
-			continue
-		}
+	for i := range metas {
+		meta := metas[i]
 		sessCtx, sessCancel := context.WithTimeout(ctx, 2*time.Minute)
-		err = w.checkSession(sessCtx, &meta)
+		err := w.checkSession(sessCtx, &meta)
 		sessCancel()
 		if err != nil {
 			log.Printf("wakeup check session %s error: %v", meta.SessionID, err)
