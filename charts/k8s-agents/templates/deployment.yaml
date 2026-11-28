@@ -68,6 +68,10 @@ spec:
                   key: {{ .Values.sessionSink.secretKey | default "token" }}
                   optional: {{ .Values.sessionSink.optional }}
             {{- end }}
+            {{- if .Values.mcp.tokensSecretName }}
+            - name: MCP_TOKENS_FILE
+              value: "/etc/session-hub-mcp/{{ .Values.mcp.tokensSecretKey | default "mcp-tokens.json" }}"
+            {{- end }}
             {{- if .Values.sandbox.gatewaySecretName }}
             - name: K8S_GATEWAY_SECRET
               value: {{ .Values.sandbox.gatewaySecretName | quote }}
@@ -93,6 +97,11 @@ spec:
             {{- if .Values.wakeup.githubAppSecretName }}
             - name: gh-app-key
               mountPath: /run/secrets/gh-app
+              readOnly: true
+            {{- end }}
+            {{- if .Values.mcp.tokensSecretName }}
+            - name: mcp-tokens
+              mountPath: /etc/session-hub-mcp
               readOnly: true
             {{- end }}
           readinessProbe:
@@ -122,6 +131,15 @@ spec:
             items:
               - key: {{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}
                 path: {{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}
+        {{- end }}
+        {{- if .Values.mcp.tokensSecretName }}
+        - name: mcp-tokens
+          secret:
+            secretName: {{ .Values.mcp.tokensSecretName }}
+            optional: {{ .Values.mcp.optional }}
+            items:
+              - key: {{ .Values.mcp.tokensSecretKey | default "mcp-tokens.json" }}
+                path: {{ .Values.mcp.tokensSecretKey | default "mcp-tokens.json" }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

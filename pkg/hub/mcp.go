@@ -1,0 +1,948 @@
+package hub
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+const (
+	mcpProtocolVersion   = "2025-03-26"
+	mcpMaxBodyBytes      = 1 << 20 // 1 MiB
+	mcpMaxResponseBytes  = 16 * 1024
+	mcpMaxSummaryField   = 2048
+	mcpDefaultListLimit  = 10
+	mcpMaxListLimit      = 25
+	mcpDefaultTurnsLimit = 10
+	mcpMaxTurnsLimit     = 20
+	mcpDefaultToolChars  = 1500
+	mcpMaxToolChars      = 8000
+	mcpDefaultSearchHits = 10
+	mcpMaxSearchHits     = 25
+	mcpSnippetRadius     = 150
+)
+
+// MCPToken represents a static read-only bearer token scoped to a set of
+// GitHub repositories ("owner/repo", or "*" for all repos) for POST /mcp.
+type MCPToken struct {
+	ID    string   `json:"id"`
+	Token string   `json:"token"`
+	Repos []string `json:"repos"`
+}
+
+// LoadMCPTokens parses read-only MCP token configs from an optional JSON file
+// path (MCP_TOKENS_FILE) and/or an inline JSON string (SESSION_HUB_MCP_TOKENS).
+// Both sources may be provided and are merged.
+func LoadMCPTokens(filePath, rawJSON string) ([]MCPToken, error) {
+	var all []MCPToken
+	parse := func(src string, data []byte) error {
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed == "" {
+			return nil
+		}
+		var list []MCPToken
+		if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
+			return fmt.Errorf("parse %s: %w", src, err)
+		}
+		for i, t := range list {
+			t.ID = strings.TrimSpace(t.ID)
+			t.Token = strings.TrimSpace(t.Token)
+			if t.Token == "" {
+				return fmt.Errorf("%s[%d]: token must not be empty", src, i)
+			}
+			repos := make([]string, 0, len(t.Repos))
+			for _, r := range t.Repos {
+				if r = strings.ToLower(strings.TrimSpace(r)); r != "" {
+					repos = append(repos, r)
+				}
+			}
+			if len(repos) == 0 {
+				return fmt.Errorf("%s[%d] (%s): repos allowlist must not be empty", src, i, t.ID)
+			}
+			t.Repos = repos
+			all = append(all, t)
+		}
+		return nil
+	}
+
+	if p := strings.TrimSpace(filePath); p != "" {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read mcp tokens file %s: %w", p, err)
+		}
+		if err := parse(p, b); err != nil {
+			return nil, err
+		}
+	}
+	if s := strings.TrimSpace(rawJSON); s != "" {
+		if err := parse("SESSION_HUB_MCP_TOKENS", []byte(s)); err != nil {
+			return nil, err
+		}
+	}
+	return all, nil
+}
+
+func normalizeMCPTokens(in []MCPToken) []MCPToken {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]MCPToken, 0, len(in))
+	for _, t := range in {
+		tok := strings.TrimSpace(t.Token)
+		if tok == "" {
+			continue
+		}
+		repos := make([]string, 0, len(t.Repos))
+		for _, r := range t.Repos {
+			if r = strings.ToLower(strings.TrimSpace(r)); r != "" {
+				repos = append(repos, r)
+			}
+		}
+		if len(repos) == 0 {
+			continue
+		}
+		out = append(out, MCPToken{
+			ID:    strings.TrimSpace(t.ID),
+			Token: tok,
+			Repos: repos,
+		})
+	}
+	return out
+}
+
+func (s *Server) authenticateMCP(r *http.Request) (*MCPToken, bool) {
+	if len(s.mcpTokens) == 0 {
+		return nil, false
+	}
+	auth := r.Header.Get("Authorization")
+	tok, ok := strings.CutPrefix(auth, "Bearer ")
+	if !ok || tok == "" {
+		return nil, false
+	}
+	var matched *MCPToken
+	for i := range s.mcpTokens {
+		if subtle.ConstantTimeCompare([]byte(s.mcpTokens[i].Token), []byte(tok)) == 1 {
+			matched = &s.mcpTokens[i]
+		}
+	}
+	return matched, matched != nil
+}
+
+func mcpTokenAllowsRepo(tok *MCPToken, repo string) bool {
+	if tok == nil {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(repo))
+	for _, allowed := range tok.Repos {
+		if allowed == "*" {
+			return true
+		}
+		if target != "" && allowed == target {
+			return true
+		}
+	}
+	return false
+}
+
+// JSON-RPC 2.0 wire types for Streamable-HTTP MCP.
+type mcpRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type mcpResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *mcpRPCError    `json:"error,omitempty"`
+}
+
+type mcpRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type mcpToolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+}
+
+type mcpToolResult struct {
+	Content []mcpTextContent `json:"content"`
+	IsError bool             `json:"isError,omitempty"`
+}
+
+type mcpTextContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// handleMCP serves the read-only Streamable-HTTP MCP endpoint at /mcp.
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	tok, ok := s.authenticateMCP(r)
+	if !ok {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="session-hub-mcp"`)
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized mcp token"})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		w.Header().Set("Allow", "POST, DELETE")
+		http.Error(w, "method not allowed: stateless MCP endpoint does not support GET SSE stream", http.StatusMethodNotAllowed)
+		return
+	case http.MethodDelete:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case http.MethodPost:
+	default:
+		w.Header().Set("Allow", "POST, DELETE")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, mcpMaxBodyBytes+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, mcpResponse{
+			JSONRPC: "2.0",
+			Error:   &mcpRPCError{Code: -32700, Message: "read body: " + err.Error()},
+		})
+		return
+	}
+	if len(body) > mcpMaxBodyBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, mcpResponse{
+			JSONRPC: "2.0",
+			Error:   &mcpRPCError{Code: -32600, Message: "request body too large"},
+		})
+		return
+	}
+
+	var req mcpRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, mcpResponse{
+			JSONRPC: "2.0",
+			Error:   &mcpRPCError{Code: -32700, Message: "parse error: " + err.Error()},
+		})
+		return
+	}
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		writeJSON(w, http.StatusBadRequest, mcpResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &mcpRPCError{Code: -32600, Message: "invalid JSON-RPC 2.0 request"},
+		})
+		return
+	}
+
+	// JSON-RPC notifications (no id, or notifications/*) return 202 Accepted.
+	if len(req.ID) == 0 || string(req.ID) == "null" || strings.HasPrefix(req.Method, "notifications/") {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	switch req.Method {
+	case "initialize":
+		proto := mcpProtocolVersion
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil && initParams.ProtocolVersion != "" {
+			switch initParams.ProtocolVersion {
+			case "2024-11-05", "2025-03-26", "2025-06-18":
+				proto = initParams.ProtocolVersion
+			}
+		}
+		writeJSON(w, http.StatusOK, mcpResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": proto,
+				"capabilities": map[string]any{
+					"tools": map[string]any{"listChanged": false},
+				},
+				"serverInfo": map[string]any{
+					"name":    "session-hub",
+					"version": "1.0.0",
+				},
+			},
+		})
+	case "ping":
+		writeJSON(w, http.StatusOK, mcpResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{},
+		})
+	case "tools/list":
+		writeJSON(w, http.StatusOK, mcpResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"tools": mcpToolDefinitions(),
+			},
+		})
+	case "tools/call":
+		var params mcpToolCallParams
+		if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
+			writeJSON(w, http.StatusOK, mcpResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &mcpRPCError{Code: -32602, Message: "invalid tools/call params"},
+			})
+			return
+		}
+		res := s.dispatchMCPTool(r.Context(), tok, params.Name, params.Arguments)
+		writeJSON(w, http.StatusOK, mcpResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  res,
+		})
+	default:
+		writeJSON(w, http.StatusOK, mcpResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &mcpRPCError{Code: -32601, Message: "method not found: " + req.Method},
+		})
+	}
+}
+
+func mcpToolDefinitions() []map[string]any {
+	roAnnot := map[string]any{
+		"readOnlyHint":    true,
+		"destructiveHint": false,
+		"idempotentHint":  true,
+		"openWorldHint":   false,
+	}
+	return []map[string]any{
+		{
+			"name":        "list_sessions",
+			"description": "List archived and active agent sessions for a repository, newest first, with optional PR, issue, and session_kind filters.",
+			"annotations": roAnnot,
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"repo"},
+				"properties": map[string]any{
+					"repo":         map[string]any{"type": "string", "description": "GitHub repository (owner/name)"},
+					"pr_number":    map[string]any{"type": "integer", "description": "Optional pull request number filter"},
+					"issue_number": map[string]any{"type": "integer", "description": "Optional issue number filter"},
+					"session_kind": map[string]any{"type": "string", "enum": []string{"review", "write-branch", "suggest", "release-draft", "interactive", "analyst"}, "description": "Optional session kind filter"},
+					"limit":        map[string]any{"type": "integer", "default": mcpDefaultListLimit, "minimum": 1, "maximum": mcpMaxListLimit},
+				},
+			},
+		},
+		{
+			"name":        "get_session_summary",
+			"description": "Return a compact structured digest (~2-4 KB) of a prior session: metadata header, initial task prompt, files read/edited, final assistant message, and tool execution errors.",
+			"annotations": roAnnot,
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"session_id"},
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Session ID from list_sessions"},
+				},
+			},
+		},
+		{
+			"name":        "get_session_turns",
+			"description": "Fetch paginated transcript turns for a session with truncated tool outputs (capped at ~16 KB total per response).",
+			"annotations": roAnnot,
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"session_id"},
+				"properties": map[string]any{
+					"session_id":     map[string]any{"type": "string", "description": "Session ID from list_sessions"},
+					"start_turn":     map[string]any{"type": "integer", "default": 0, "minimum": 0},
+					"limit":          map[string]any{"type": "integer", "default": mcpDefaultTurnsLimit, "minimum": 1, "maximum": mcpMaxTurnsLimit},
+					"max_tool_chars": map[string]any{"type": "integer", "default": mcpDefaultToolChars, "minimum": 100, "maximum": mcpMaxToolChars},
+				},
+			},
+		},
+		{
+			"name":        "search_session_transcript",
+			"description": "Case-insensitive substring search across a session's transcript turns, returning matching turn indices and ~300-char snippets.",
+			"annotations": roAnnot,
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"session_id", "query"},
+				"properties": map[string]any{
+					"session_id":  map[string]any{"type": "string", "description": "Session ID from list_sessions"},
+					"query":       map[string]any{"type": "string", "description": "Case-insensitive search query"},
+					"max_matches": map[string]any{"type": "integer", "default": mcpDefaultSearchHits, "minimum": 1, "maximum": mcpMaxSearchHits},
+				},
+			},
+		},
+	}
+}
+
+func mcpJSONResult(v any) mcpToolResult {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return mcpErrorResult("marshal response: " + err.Error())
+	}
+	if len(b) > mcpMaxResponseBytes {
+		b = []byte(truncateUTF8(string(b), mcpMaxResponseBytes-64) + "... (truncated)")
+	}
+	return mcpToolResult{
+		Content: []mcpTextContent{{Type: "text", Text: string(b)}},
+	}
+}
+
+func mcpErrorResult(msg string) mcpToolResult {
+	return mcpToolResult{
+		Content: []mcpTextContent{{Type: "text", Text: msg}},
+		IsError: true,
+	}
+}
+
+func (s *Server) dispatchMCPTool(ctx context.Context, tok *MCPToken, name string, rawArgs json.RawMessage) mcpToolResult {
+	switch name {
+	case "list_sessions":
+		return s.mcpListSessions(ctx, tok, rawArgs)
+	case "get_session_summary":
+		return s.mcpGetSessionSummary(ctx, tok, rawArgs)
+	case "get_session_turns":
+		return s.mcpGetSessionTurns(ctx, tok, rawArgs)
+	case "search_session_transcript":
+		return s.mcpSearchSessionTranscript(ctx, tok, rawArgs)
+	default:
+		return mcpErrorResult("unknown tool: " + name)
+	}
+}
+
+func (s *Server) loadAuthorizedMCPMeta(ctx context.Context, tok *MCPToken, sessionID string) (*sessions.Metadata, mcpToolResult, bool) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, mcpErrorResult("session_id is required"), false
+	}
+	meta, err := s.loadMetadata(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			return nil, mcpErrorResult("session not found or access denied"), false
+		}
+		return nil, mcpErrorResult("load session metadata: " + err.Error()), false
+	}
+	if !mcpTokenAllowsRepo(tok, meta.Repo) {
+		return nil, mcpErrorResult("session not found or access denied"), false
+	}
+	return meta, mcpToolResult{}, true
+}
+
+func (s *Server) mcpListSessions(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		Repo        string `json:"repo"`
+		PRNumber    int    `json:"pr_number"`
+		IssueNumber int    `json:"issue_number"`
+		SessionKind string `json:"session_kind"`
+		Limit       int    `json:"limit"`
+	}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorResult("invalid arguments: " + err.Error())
+		}
+	}
+	args.Repo = strings.TrimSpace(args.Repo)
+	if args.Repo == "" {
+		return mcpErrorResult("repo is required")
+	}
+	if !mcpTokenAllowsRepo(tok, args.Repo) {
+		return mcpErrorResult("access denied for repo: " + args.Repo)
+	}
+	if args.Limit <= 0 {
+		args.Limit = mcpDefaultListLimit
+	}
+	if args.Limit > mcpMaxListLimit {
+		args.Limit = mcpMaxListLimit
+	}
+	kindFilter := strings.TrimSpace(args.SessionKind)
+
+	metas := s.listSessionMetas(ctx)
+	if metas == nil {
+		return mcpErrorResult("failed to list sessions")
+	}
+
+	type compactSession struct {
+		SessionID   string        `json:"session_id"`
+		SessionKind sessions.Kind `json:"session_kind,omitempty"`
+		Repo        string        `json:"repo,omitempty"`
+		PRNumber    int           `json:"pr_number,omitempty"`
+		IssueNumber int           `json:"issue_number,omitempty"`
+		HeadSHA     string        `json:"head_sha,omitempty"`
+		Status      string        `json:"status,omitempty"`
+		Verdict     string        `json:"verdict,omitempty"`
+		Findings    int           `json:"findings,omitempty"`
+		Turns       int           `json:"turns,omitempty"`
+		EndReason   string        `json:"end_reason,omitempty"`
+		StartedAt   string        `json:"started_at,omitempty"`
+		EndedAt     string        `json:"ended_at,omitempty"`
+	}
+
+	filtered := make([]sessions.Metadata, 0)
+	for i := range metas {
+		m := metas[i]
+		if !strings.EqualFold(m.Repo, args.Repo) {
+			continue
+		}
+		if args.PRNumber > 0 && m.PRNumber != args.PRNumber {
+			continue
+		}
+		if args.IssueNumber > 0 && m.IssueNumber != args.IssueNumber {
+			continue
+		}
+		if kindFilter != "" && string(m.SessionKind) != kindFilter {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		ti := filtered[i].UpdatedAt
+		if ti == "" {
+			ti = filtered[i].StartedAt
+		}
+		tj := filtered[j].UpdatedAt
+		if tj == "" {
+			tj = filtered[j].StartedAt
+		}
+		return ti > tj
+	})
+	if len(filtered) > args.Limit {
+		filtered = filtered[:args.Limit]
+	}
+
+	out := make([]compactSession, 0, len(filtered))
+	for _, m := range filtered {
+		out = append(out, compactSession{
+			SessionID:   m.SessionID,
+			SessionKind: m.SessionKind,
+			Repo:        m.Repo,
+			PRNumber:    m.PRNumber,
+			IssueNumber: m.IssueNumber,
+			HeadSHA:     m.HeadSHA,
+			Status:      string(m.Status),
+			Verdict:     m.Verdict,
+			Findings:    m.Findings,
+			Turns:       m.Turns,
+			EndReason:   m.EndReason,
+			StartedAt:   m.StartedAt,
+			EndedAt:     m.EndedAt,
+		})
+	}
+	return mcpJSONResult(map[string]any{"sessions": out})
+}
+
+func (s *Server) mcpGetSessionSummary(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		SessionID string `json:"session_id"`
+	}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorResult("invalid arguments: " + err.Error())
+		}
+	}
+	meta, errRes, ok := s.loadAuthorizedMCPMeta(ctx, tok, args.SessionID)
+	if !ok {
+		return errRes
+	}
+
+	msgs, err := sessions.ReadTranscript(ctx, s.store, meta.SessionID)
+	if err != nil {
+		return mcpErrorResult("read transcript: " + err.Error())
+	}
+
+	var initialPrompt string
+	var finalAssistant string
+	filesReadSet := map[string]struct{}{}
+	filesEditedSet := map[string]struct{}{}
+	toolErrors := make([]string, 0)
+
+	for idx, msg := range msgs {
+		role, _ := msg["role"].(string)
+		switch role {
+		case "user":
+			if initialPrompt == "" {
+				if txt := strings.TrimSpace(extractMessageText(msg)); txt != "" {
+					initialPrompt = truncateUTF8(txt, mcpMaxSummaryField)
+				}
+			}
+		case "assistant":
+			if txt := strings.TrimSpace(extractMessageText(msg)); txt != "" {
+				finalAssistant = txt
+			}
+			for _, tc := range extractToolCalls(msg) {
+				name := strings.ToLower(tc.name)
+				p := strings.TrimSpace(tc.path)
+				if p == "" {
+					continue
+				}
+				switch name {
+				case "read", "read_file", "view_file":
+					filesReadSet[p] = struct{}{}
+				case "edit", "write", "edit_file", "write_file", "multi_edit", "patch":
+					filesEditedSet[p] = struct{}{}
+				}
+			}
+		case "toolResult":
+			if isErr, _ := msg["isError"].(bool); isErr && len(toolErrors) < 10 {
+				toolName, _ := msg["toolName"].(string)
+				txt := strings.TrimSpace(extractMessageText(msg))
+				if txt != "" {
+					entry := fmt.Sprintf("turn %d (%s): %s", idx, toolName, truncateUTF8(txt, 300))
+					toolErrors = append(toolErrors, entry)
+				}
+			}
+		}
+	}
+
+	filesRead := sortedKeys(filesReadSet, 50)
+	filesEdited := sortedKeys(filesEditedSet, 50)
+	if finalAssistant != "" {
+		finalAssistant = truncateUTF8(finalAssistant, mcpMaxSummaryField)
+	}
+
+	summary := map[string]any{
+		"session_id":      meta.SessionID,
+		"repo":            meta.Repo,
+		"pr_number":       meta.PRNumber,
+		"issue_number":    meta.IssueNumber,
+		"session_kind":    meta.SessionKind,
+		"head_sha":        meta.HeadSHA,
+		"status":          meta.Status,
+		"verdict":         meta.Verdict,
+		"findings":        meta.Findings,
+		"turns":           meta.Turns,
+		"total_messages":  len(msgs),
+		"end_reason":      meta.EndReason,
+		"started_at":      meta.StartedAt,
+		"ended_at":        meta.EndedAt,
+		"initial_prompt":  initialPrompt,
+		"files_read":      filesRead,
+		"files_edited":    filesEdited,
+		"final_assistant": finalAssistant,
+		"tool_errors":     toolErrors,
+	}
+	return mcpJSONResult(summary)
+}
+
+func (s *Server) mcpGetSessionTurns(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		SessionID    string `json:"session_id"`
+		StartTurn    int    `json:"start_turn"`
+		Limit        int    `json:"limit"`
+		MaxToolChars int    `json:"max_tool_chars"`
+	}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorResult("invalid arguments: " + err.Error())
+		}
+	}
+	meta, errRes, ok := s.loadAuthorizedMCPMeta(ctx, tok, args.SessionID)
+	if !ok {
+		return errRes
+	}
+	if args.StartTurn < 0 {
+		args.StartTurn = 0
+	}
+	if args.Limit <= 0 {
+		args.Limit = mcpDefaultTurnsLimit
+	}
+	if args.Limit > mcpMaxTurnsLimit {
+		args.Limit = mcpMaxTurnsLimit
+	}
+	if args.MaxToolChars <= 0 {
+		args.MaxToolChars = mcpDefaultToolChars
+	}
+	if args.MaxToolChars > mcpMaxToolChars {
+		args.MaxToolChars = mcpMaxToolChars
+	}
+
+	msgs, err := sessions.ReadTranscript(ctx, s.store, meta.SessionID)
+	if err != nil {
+		return mcpErrorResult("read transcript: " + err.Error())
+	}
+
+	type turnItem struct {
+		Turn     int      `json:"turn"`
+		Role     string   `json:"role"`
+		ToolName string   `json:"tool_name,omitempty"`
+		IsError  bool     `json:"is_error,omitempty"`
+		Tools    []string `json:"tool_calls,omitempty"`
+		Text     string   `json:"text,omitempty"`
+	}
+
+	turns := make([]turnItem, 0)
+	truncated := false
+	totalBytes := 256 // envelope overhead
+	end := args.StartTurn + args.Limit
+	if end > len(msgs) {
+		end = len(msgs)
+	}
+	nextTurn := end
+
+	for i := args.StartTurn; i < end; i++ {
+		msg := msgs[i]
+		role, _ := msg["role"].(string)
+		toolName, _ := msg["toolName"].(string)
+		isErr, _ := msg["isError"].(bool)
+
+		textLimit := args.MaxToolChars
+		if role == "user" || role == "assistant" {
+			if textLimit < 2000 {
+				textLimit = 2000
+			}
+		}
+		txt := truncateUTF8(strings.TrimSpace(extractMessageText(msg)), textLimit)
+
+		var calls []string
+		for _, tc := range extractToolCalls(msg) {
+			if tc.summary != "" {
+				calls = append(calls, truncateUTF8(tc.summary, 200))
+			}
+		}
+
+		item := turnItem{
+			Turn:     i,
+			Role:     role,
+			ToolName: toolName,
+			IsError:  isErr,
+			Tools:    calls,
+			Text:     txt,
+		}
+		itemBytes, _ := json.Marshal(item)
+		if len(turns) > 0 && totalBytes+len(itemBytes)+2 > mcpMaxResponseBytes {
+			truncated = true
+			nextTurn = i
+			break
+		}
+		if len(turns) == 0 && totalBytes+len(itemBytes)+2 > mcpMaxResponseBytes {
+			// Ensure at least one turn fits within the 16 KB cap.
+			budget := mcpMaxResponseBytes - totalBytes - 256
+			if budget < 200 {
+				budget = 200
+			}
+			item.Text = truncateUTF8(item.Text, budget)
+			itemBytes, _ = json.Marshal(item)
+		}
+		totalBytes += len(itemBytes) + 2
+		turns = append(turns, item)
+	}
+	if !truncated && nextTurn < len(msgs) {
+		truncated = true
+	}
+
+	return mcpJSONResult(map[string]any{
+		"session_id":  meta.SessionID,
+		"total_turns": len(msgs),
+		"start_turn":  args.StartTurn,
+		"next_turn":   nextTurn,
+		"truncated":   truncated,
+		"turns":       turns,
+	})
+}
+
+func (s *Server) mcpSearchSessionTranscript(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		SessionID  string `json:"session_id"`
+		Query      string `json:"query"`
+		MaxMatches int    `json:"max_matches"`
+	}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorResult("invalid arguments: " + err.Error())
+		}
+	}
+	meta, errRes, ok := s.loadAuthorizedMCPMeta(ctx, tok, args.SessionID)
+	if !ok {
+		return errRes
+	}
+	query := strings.TrimSpace(args.Query)
+	if query == "" {
+		return mcpErrorResult("query is required")
+	}
+	if args.MaxMatches <= 0 {
+		args.MaxMatches = mcpDefaultSearchHits
+	}
+	if args.MaxMatches > mcpMaxSearchHits {
+		args.MaxMatches = mcpMaxSearchHits
+	}
+
+	msgs, err := sessions.ReadTranscript(ctx, s.store, meta.SessionID)
+	if err != nil {
+		return mcpErrorResult("read transcript: " + err.Error())
+	}
+
+	lowerQ := strings.ToLower(query)
+	type matchItem struct {
+		Turn     int    `json:"turn"`
+		Role     string `json:"role"`
+		ToolName string `json:"tool_name,omitempty"`
+		Snippet  string `json:"snippet"`
+	}
+	matches := make([]matchItem, 0)
+	totalBytes := 256
+
+	for i, msg := range msgs {
+		if len(matches) >= args.MaxMatches {
+			break
+		}
+		role, _ := msg["role"].(string)
+		toolName, _ := msg["toolName"].(string)
+		rawText := extractSearchableTurnText(msg)
+		if rawText == "" {
+			continue
+		}
+		lowerText := strings.ToLower(rawText)
+		idx := strings.Index(lowerText, lowerQ)
+		if idx < 0 {
+			continue
+		}
+		start := idx - mcpSnippetRadius
+		if start < 0 {
+			start = 0
+		}
+		for start > 0 && !utf8.RuneStart(lowerText[start]) {
+			start--
+		}
+		end := idx + len(lowerQ) + mcpSnippetRadius
+		if end > len(lowerText) {
+			end = len(lowerText)
+		}
+		for end < len(lowerText) && !utf8.RuneStart(lowerText[end]) {
+			end++
+		}
+		item := matchItem{
+			Turn:     i,
+			Role:     role,
+			ToolName: toolName,
+			Snippet:  strings.TrimSpace(lowerText[start:end]),
+		}
+		b, _ := json.Marshal(item)
+		if len(matches) > 0 && totalBytes+len(b)+2 > mcpMaxResponseBytes {
+			break
+		}
+		totalBytes += len(b) + 2
+		matches = append(matches, item)
+	}
+
+	return mcpJSONResult(map[string]any{
+		"session_id": meta.SessionID,
+		"query":      query,
+		"matches":    matches,
+	})
+}
+
+type parsedToolCall struct {
+	name    string
+	path    string
+	summary string
+}
+
+func extractToolCalls(msg map[string]any) []parsedToolCall {
+	content, ok := msg["content"].([]any)
+	if !ok {
+		return nil
+	}
+	var calls []parsedToolCall
+	for _, raw := range content {
+		blk, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, _ := blk["type"].(string); t != "toolCall" {
+			continue
+		}
+		name, _ := blk["name"].(string)
+		var path string
+		var summary string
+		if args, ok := blk["arguments"].(map[string]any); ok {
+			for _, k := range []string{"path", "file_path", "filePath"} {
+				if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
+					path = strings.TrimSpace(v)
+					break
+				}
+			}
+			if cmd, ok := args["command"].(string); ok && strings.TrimSpace(cmd) != "" {
+				summary = name + ": " + strings.TrimSpace(cmd)
+			} else if path != "" {
+				summary = name + ": " + path
+			} else {
+				summary = name
+			}
+		} else {
+			summary = name
+		}
+		calls = append(calls, parsedToolCall{name: name, path: path, summary: summary})
+	}
+	return calls
+}
+
+func extractMessageText(msg map[string]any) string {
+	switch c := msg["content"].(type) {
+	case string:
+		return c
+	case []any:
+		var parts []string
+		for _, raw := range c {
+			blk, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, _ := blk["type"].(string); t == "text" {
+				if txt, ok := blk["text"].(string); ok && txt != "" {
+					parts = append(parts, txt)
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	if sum, ok := msg["summary"].(string); ok {
+		return sum
+	}
+	return ""
+}
+
+func extractSearchableTurnText(msg map[string]any) string {
+	var parts []string
+	if txt := extractMessageText(msg); txt != "" {
+		parts = append(parts, txt)
+	}
+	for _, tc := range extractToolCalls(msg) {
+		if tc.summary != "" {
+			parts = append(parts, tc.summary)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i] + "…"
+}
+
+func sortedKeys(m map[string]struct{}, limit int) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
