@@ -451,6 +451,7 @@ func TestHydrationRetriesAfterPartialFailure(t *testing.T) {
 
 	store := &flakyStore{Store: ds, fail: map[string]bool{sessions.MetadataKey("sess-b"): true}}
 	srv := NewServer(Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
+	srv.hydrationCooldown = 100 * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -458,11 +459,12 @@ func TestHydrationRetriesAfterPartialFailure(t *testing.T) {
 		t.Fatalf("listSessionMetas = %d sessions, want nil while a metadata Get is failing", len(metas))
 	}
 
-	// The failed session is present in the cache (from the failed key's
-	// siblings? no) — verify the index was NOT marked loaded.
+	// The index must not have been marked loaded; after the short
+	// post-failure cooldown it re-hydrates and recovers.
 	store.mu.Lock()
 	store.fail = map[string]bool{}
 	store.mu.Unlock()
+	time.Sleep(150 * time.Millisecond)
 
 	metas := srv.listSessionMetas(ctx)
 	if len(metas) != 2 {
@@ -513,6 +515,56 @@ func TestHydrationVanishedKeyDoesNotBlockLoading(t *testing.T) {
 	// The index is loaded: no re-hydration churn, later lists are stable.
 	if got := srv.listSessionMetas(ctx); len(got) != 1 {
 		t.Fatalf("second listSessionMetas = %d sessions, want 1 (index must stay loaded)", len(got))
+	}
+}
+
+// TestHydrationCooldownAfterFailedSweep verifies that a failed hydration
+// puts the index into a short cooldown: subsequent list requests fail fast
+// without re-sweeping the degraded store, and the index re-hydrates (and
+// recovers) once the cooldown expires.
+func TestHydrationCooldownAfterFailedSweep(t *testing.T) {
+	ds, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, ds, sessions.Metadata{SessionID: "sess-a", SessionName: "a", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive})
+	seedMeta(t, ds, sessions.Metadata{SessionID: "sess-b", SessionName: "b", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive})
+
+	flaky := &flakyStore{Store: ds, fail: map[string]bool{
+		sessions.MetadataKey("sess-a"): true,
+		sessions.MetadataKey("sess-b"): true,
+	}}
+	store := &countingStore{Store: flaky}
+	srv := NewServer(Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
+	srv.hydrationCooldown = 150 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// First list runs the sweep; it fails and starts the cooldown.
+	if metas := srv.listSessionMetas(ctx); metas != nil {
+		t.Fatalf("listSessionMetas = %d sessions, want nil while the store fails", len(metas))
+	}
+	getsAfterFirst := store.metadataGets.Load()
+	if getsAfterFirst != 2 {
+		t.Fatalf("store Gets after first sweep = %d, want 2", getsAfterFirst)
+	}
+
+	// Within the cooldown: fail fast, no new sweep.
+	if metas := srv.listSessionMetas(ctx); metas != nil {
+		t.Fatalf("listSessionMetas = %d sessions, want nil during the cooldown", len(metas))
+	}
+	if got := store.metadataGets.Load(); got != getsAfterFirst {
+		t.Fatalf("store Gets during cooldown = %d, want %d (no re-sweep of a degraded store)", got, getsAfterFirst)
+	}
+
+	// After the cooldown, with the store recovered: re-hydrate fully.
+	flaky.mu.Lock()
+	flaky.fail = nil
+	flaky.mu.Unlock()
+	time.Sleep(200 * time.Millisecond)
+	metas := srv.listSessionMetas(ctx)
+	if len(metas) != 2 {
+		t.Fatalf("listSessionMetas after cooldown + recovery = %d, want 2", len(metas))
 	}
 }
 
