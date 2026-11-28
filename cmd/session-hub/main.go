@@ -149,18 +149,27 @@ func main() {
 	}
 
 	var mcpTokens []hub.MCPToken
-	if *mcpTokensFile != "" || *mcpTokensJSON != "" {
-		loaded, merr := hub.LoadMCPTokens(*mcpTokensFile, *mcpTokensJSON)
+	if *mcpTokensFile != "" {
+		loaded, merr := hub.LoadMCPTokens(*mcpTokensFile, "")
 		if merr != nil {
-			if *mcpTokensFile != "" && errors.Is(merr, os.ErrNotExist) && *mcpTokensJSON == "" {
-				log.Printf("WARNING: MCP tokens file %s not found; /mcp endpoint will reject all requests", *mcpTokensFile)
+			if errors.Is(merr, os.ErrNotExist) {
+				log.Printf("WARNING: MCP tokens file %s not found; skipping file source", *mcpTokensFile)
 			} else {
-				log.Fatalf("load mcp tokens: %v", merr)
+				log.Fatalf("load mcp tokens file: %v", merr)
 			}
 		} else {
-			mcpTokens = loaded
-			log.Printf("read-only MCP endpoint /mcp enabled (%d token(s))", len(mcpTokens))
+			mcpTokens = append(mcpTokens, loaded...)
 		}
+	}
+	if *mcpTokensJSON != "" {
+		loaded, merr := hub.LoadMCPTokens("", *mcpTokensJSON)
+		if merr != nil {
+			log.Fatalf("load inline mcp tokens: %v", merr)
+		}
+		mcpTokens = append(mcpTokens, loaded...)
+	}
+	if len(mcpTokens) > 0 {
+		log.Printf("read-only MCP endpoint /mcp enabled (%d token(s))", len(mcpTokens))
 	}
 
 	srv = hub.NewServer(hub.Config{

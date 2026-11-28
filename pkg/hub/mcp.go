@@ -391,7 +391,7 @@ func mcpJSONResult(v any) mcpToolResult {
 		return mcpErrorResult("marshal response: " + err.Error())
 	}
 	if len(b) > mcpMaxResponseBytes {
-		b = []byte(truncateUTF8(string(b), mcpMaxResponseBytes-64) + "... (truncated)")
+		return mcpErrorResult(fmt.Sprintf("response exceeded %d-byte cap (%d bytes); request a smaller limit or narrower range", mcpMaxResponseBytes, len(b)))
 	}
 	return mcpToolResult{
 		Content: []mcpTextContent{{Type: "text", Text: string(b)}},
@@ -705,7 +705,7 @@ func (s *Server) mcpGetSessionTurns(ctx context.Context, tok *MCPToken, rawArgs 
 
 		var calls []string
 		for _, tc := range extractToolCalls(msg) {
-			if tc.summary != "" {
+			if tc.summary != "" && len(calls) < 20 {
 				calls = append(calls, truncateUTF8(tc.summary, 200))
 			}
 		}
@@ -938,7 +938,7 @@ func truncateUTF8(s string, maxBytes int) string {
 func sortedKeys(m map[string]struct{}, limit int) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
-		out = append(out, k)
+		out = append(out, truncateUTF8(k, 256))
 	}
 	sort.Strings(out)
 	if limit > 0 && len(out) > limit {
