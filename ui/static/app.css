@@ -180,7 +180,7 @@ button, input, select { font: inherit; color: inherit; }
 
 /* ---------- transcript ---------- */
 #scroll { flex: 1; overflow-y: auto; overflow-anchor: none; scrollbar-color: var(--border) transparent; }
-#transcript, #spinner { max-width: var(--col); margin: 0 auto; padding: 0 16px; }
+#transcript, #working { max-width: var(--col); margin: 0 auto; padding: 0 16px; }
 #transcript { padding-top: 12px; }
 .entry { margin: 0 0 14px; }
 
@@ -252,7 +252,17 @@ button, input, select { font: inherit; color: inherit; }
 .notice.warn { color: var(--warning); border-left-color: var(--warning); }
 .notice.error { color: var(--error); border-left-color: var(--error); }
 .notice.summary { background: var(--customMessageBg); }
-#spinner { color: var(--accent); padding-bottom: 14px; }
+#working {
+  display: flex; align-items: center; gap: 10px; padding-bottom: 14px;
+}
+#working[hidden] { display: none; }
+#spinner { color: var(--accent); }
+#stop-btn {
+  background: var(--toolErrorBg); border: 1px solid var(--error); color: var(--error);
+  font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+  padding: 2px 9px; cursor: pointer; border-radius: 3px;
+}
+#stop-btn:hover { background: var(--error); color: var(--bg); }
 .empty { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 45vh; gap: 14px; color: var(--muted); text-align: center; }
 .hints { color: var(--dim); font-size: 12.5px; }
 .kbd { color: var(--muted); }

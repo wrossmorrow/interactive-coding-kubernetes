@@ -1,0 +1,284 @@
+// Unit tests for the Escape keybinding, Stop button, and /abort slash command
+// in ui/static/app.js (issue #12).
+//
+// app.js is a classic script (no exports) that boots immediately, so each test
+// runs it in a fresh node:vm context with a minimal fake DOM + fetch/EventSource
+// stubs. The boot sequence and early paint are driven to completion before real
+// user interactions (Escape keydown, Stop button click, /abort in the input)
+// are simulated through the DOM stubs.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_JS = readFileSync(path.join(__dirname, "static", "app.js"), "utf8");
+
+const baseMeta = {
+  session_id: "sess_1",
+  session_name: "test-session",
+  running: true,
+  status: "active",
+  session_kind: "interactive",
+  repo: "owner/repo",
+  branch: "main",
+  toolchain: "agent",
+  pr_number: null,
+  wake_policy: "evaluate-and-stage",
+  updated_at: "2025-01-01T00:00:00Z",
+};
+
+class ClassList {
+  constructor(el) { this.el = el; }
+  _set() { return new Set((this.el.className || "").split(/\s+/).filter(Boolean)); }
+  contains(c) { return this._set().has(c); }
+  add(c) { const s = this._set(); s.add(c); this.el.className = [...s].join(" "); }
+  remove(c) { const s = this._set(); s.delete(c); this.el.className = [...s].join(" "); }
+  toggle(c, force) {
+    const s = this._set();
+    const on = force === undefined ? !s.has(c) : !!force;
+    if (on) s.add(c); else s.delete(c);
+    this.el.className = [...s].join(" ");
+  }
+}
+
+class FakeElement {
+  constructor(tag = "div") {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.listeners = new Map();
+    this.style = {};
+    this.className = "";
+    this.value = "";
+    this._text = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.type = "";
+    this.title = "";
+    this.id = "";
+    this.scrollHeight = 0;
+    this.scrollTop = 0;
+    this.clientHeight = 0;
+    this.offsetWidth = 0;
+    this.offsetHeight = 0;
+    this.classList = new ClassList(this);
+    this.onclick = null;
+    this.onchange = null;
+    this.onsubmit = null;
+  }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = typeof v === "string" ? v : String(v ?? ""); this.children = []; }
+  get childElementCount() { return this.children.length; }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n == null) continue;
+      this.children.push(n instanceof FakeElement ? n : { text: String(n) });
+    }
+  }
+  remove() {}
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const arr = this.listeners.get(type) || [];
+    this.listeners.set(type, arr.filter((f) => f !== fn));
+  }
+  _fire(type, evt) { for (const fn of [...(this.listeners.get(type) || [])]) fn(evt); }
+  click() {
+    if (typeof this.onclick === "function") this.onclick();
+    this._fire("click", { target: this, currentTarget: this });
+  }
+  focus() {}
+  getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  closest() { return null; }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  set innerHTML(_v) {}
+  get innerHTML() { return ""; }
+}
+
+function makeEnv({ metaOverride = {} } = {}) {
+  const meta = { ...baseMeta, ...metaOverride };
+  const calls = [];
+  const elements = new Map();
+  const eventSources = [];
+
+  const getEl = (sel) => {
+    if (!elements.has(sel)) elements.set(sel, new FakeElement("div"));
+    return elements.get(sel);
+  };
+  // Element ids whose static HTML starts them hidden.
+  for (const sel of [
+    "#working", "#spinner", "#modal-backdrop", "#menu", "#dialog",
+    "#archive-banner", "#busy-banner", "#conn", "#jump", "#editor",
+    "#sb-filter-meta", "#tb-badge", "#popup",
+  ]) getEl(sel).hidden = true;
+
+  const document = {
+    querySelector: (sel) => getEl(sel),
+    createElement: (tag) => new FakeElement(tag),
+    body: new FakeElement("body"),
+    listeners: new Map(),
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = this.listeners.get(type) || [];
+      this.listeners.set(type, arr.filter((f) => f !== fn));
+    },
+    _fire(type, evt) { for (const fn of [...(this.listeners.get(type) || [])]) fn(evt); },
+  };
+
+  const fakeWindow = {
+    marked: undefined,
+    DOMPurify: undefined,
+    innerHeight: 800,
+    innerWidth: 1280,
+    prompt: () => null,
+  };
+
+  const fakeLocation = { hash: "" };
+
+  const ok = (data) => ({ ok: true, statusText: "OK", json: async () => data });
+  const fetchImpl = async (url, opts = {}) => {
+    const method = opts.method || "GET";
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ url, method, body });
+    if (url === "/api/models") return ok({ models: [], defaultModel: "" });
+    if (url === "/api/sessions") return ok({ sessions: [meta] });
+    if (url === `/api/sessions/${meta.session_id}`) return ok(meta);
+    if (url === `/api/sessions/${meta.session_id}/transcript`) return ok({ messages: [] });
+    if (url.endsWith("/api/cmd")) return ok({ success: true, data: { isStreaming: false } });
+    if (url.endsWith("/api/info")) return ok({ cwd: "/home/pi", branch: "main" });
+    return ok({});
+  };
+
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.onopen = null; this.onmessage = null; this.onerror = null;
+      this.readyState = 0;
+      eventSources.push(this);
+    }
+    close() { this.readyState = 2; }
+  }
+
+  const context = vm.createContext({
+    console,
+    document,
+    window: fakeWindow,
+    location: fakeLocation,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    fetch: fetchImpl,
+    EventSource: FakeEventSource,
+    performance: { now: () => Date.now() },
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    setTimeout, clearTimeout, setInterval, clearInterval,
+  });
+
+  return {
+    context, document, eventSources, calls, meta,
+    element(sel) { return getEl(sel); },
+    fireSessionEvent(ev) {
+      const es = eventSources[eventSources.length - 1];
+      assert.ok(es, "expected a session EventSource");
+      es.onmessage({ data: JSON.stringify(ev) });
+    },
+    abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
+  };
+}
+
+async function bootApp(opts) {
+  const env = makeEnv(opts);
+  vm.runInContext(APP_JS, env.context, { filename: "app.js" });
+  for (let i = 0; i < 200; i++) {
+    if (env.element("#tb-title").textContent === baseMeta.session_name) return env;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error("boot did not complete");
+}
+
+const ENTER = { key: "Enter", shiftKey: false, isComposing: false, altKey: false, preventDefault() {} };
+const ESC = { key: "Escape", preventDefault() {} };
+
+test("streaming toggles the Stop button and spinner", async () => {
+  const env = await bootApp();
+  assert.equal(env.element("#working").hidden, true, "working row hidden before streaming");
+  assert.equal(env.element("#spinner").textContent, "");
+  env.fireSessionEvent({ type: "agent_start" });
+  assert.equal(env.element("#working").hidden, false, "working row visible while streaming");
+  assert.equal(env.element("#spinner").textContent, "● working…");
+});
+
+test("Stop button click sends cmd(\"abort\")", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "agent_start" });
+  env.element("#stop-btn").click();
+  const aborts = env.abortCalls();
+  assert.equal(aborts.length, 1);
+  assert.equal(aborts[0].method, "POST");
+  assert.ok(aborts[0].url.endsWith("/s/sess_1/api/cmd"));
+});
+
+test("Escape while streaming sends cmd(\"abort\")", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "agent_start" });
+  env.document._fire("keydown", ESC);
+  assert.equal(env.abortCalls().length, 1);
+});
+
+test("Escape with the modal open dismisses it and does not abort", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "agent_start" });
+  env.element("#modal-backdrop").hidden = false;
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#modal-backdrop").hidden, true, "modal dismissed");
+  assert.equal(env.abortCalls().length, 0);
+});
+
+test("Escape with the popup menu open dismisses it and does not abort", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "agent_start" });
+  env.element("#menu").hidden = false;
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#menu").hidden, true, "menu dismissed");
+  assert.equal(env.abortCalls().length, 0);
+});
+
+test("Escape with an extension dialog open leaves it alone and does not abort", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "agent_start" });
+  env.element("#dialog").hidden = false;
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#dialog").hidden, false, "dialog untouched");
+  assert.equal(env.abortCalls().length, 0);
+});
+
+test("Escape while not streaming does not abort", async () => {
+  const env = await bootApp();
+  env.document._fire("keydown", ESC);
+  assert.equal(env.abortCalls().length, 0);
+});
+
+test("/abort slash command sends cmd(\"abort\") and clears the input", async () => {
+  const env = await bootApp();
+  const input = env.element("#input");
+  input.value = "/abort";
+  input._fire("keydown", ENTER);
+  assert.equal(env.abortCalls().length, 1);
+  assert.equal(input.value, "", "input cleared after /abort");
+});
+
+test("/abort with extra args still sends cmd(\"abort\")", async () => {
+  const env = await bootApp();
+  const input = env.element("#input");
+  input.value = "/abort extra args";
+  input._fire("keydown", ENTER);
+  assert.equal(env.abortCalls().length, 1);
+});
