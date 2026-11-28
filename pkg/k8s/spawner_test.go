@@ -1221,6 +1221,92 @@ func TestBuildSandboxPodResourceSizes(t *testing.T) {
 	}
 }
 
+func TestPodSpawnerRunningSet(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
+	spawner := NewPodSpawner(cs, cfg, nil)
+	ns := cfg.Namespace
+	ctx := context.Background()
+
+	sandbox := func(id string, mutate func(p *corev1.Pod)) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-" + id,
+				Namespace: ns,
+				Labels: map[string]string{
+					LabelComponent: "sandbox",
+					LabelSessionID: id,
+				},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				PodIP: "10.42.0.1",
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "agent", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+				},
+			},
+		}
+		mutate(pod)
+		return pod
+	}
+
+	live := sandbox("sess-run-live", func(p *corev1.Pod) {})
+	terminated := sandbox("sess-run-dead", func(p *corev1.Pod) {
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: "agent", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
+		}
+	})
+	pending := sandbox("sess-run-pending", func(p *corev1.Pod) {
+		p.Status.Phase = corev1.PodPending
+		p.Status.PodIP = ""
+	})
+	deleting := sandbox("sess-run-deleting", func(p *corev1.Pod) {
+		now := metav1.Now()
+		p.DeletionTimestamp = &now
+	})
+	// Unrelated component in the same namespace (the fake clientset's List
+	// ignores label selectors, so the client-side label check must exclude it).
+	foreign := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-foreign",
+			Namespace: ns,
+			Labels: map[string]string{
+				LabelComponent: "session-hub",
+				LabelSessionID: "sess-run-foreign",
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.42.0.7",
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "agent", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			},
+		},
+	}
+	for _, pod := range []*corev1.Pod{live, terminated, pending, deleting, foreign} {
+		if _, err := cs.CoreV1().Pods(ns).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create pod %s: %v", pod.Name, err)
+		}
+	}
+
+	lists := 0
+	cs.PrependReactor("list", "pods", func(action fstesting.Action) (bool, runtime.Object, error) {
+		lists++
+		return false, nil, nil
+	})
+
+	set, err := spawner.RunningSet(ctx)
+	if err != nil {
+		t.Fatalf("RunningSet: %v", err)
+	}
+	if len(set) != 1 || !set["sess-run-live"] {
+		t.Fatalf("RunningSet = %v, want exactly {sess-run-live: true}", set)
+	}
+	if lists != 1 {
+		t.Fatalf("pod Lists = %d, want 1 (single batched lookup)", lists)
+	}
+}
+
 func TestPodSpawnerHandlesTerminatedAgentWithLiveSidecar(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()

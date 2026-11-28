@@ -116,7 +116,7 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 		return "", fmt.Errorf("preflight get sandbox pod %s: %w", podName, perr)
 	}
 	if perr == nil {
-		if podAgentRunning(existing) {
+		if podActivelyRunning(existing) {
 			ep := fmt.Sprintf("http://%s:%d", existing.Status.PodIP, p.cfg.SessiondPort)
 			p.setEndpoint(spec.SessionID, ep)
 			return ep, nil
@@ -295,7 +295,7 @@ func (p *PodSpawner) Endpoint(sessionID string) (string, bool) {
 			p.compareAndClearEndpoint(sessionID, cached)
 		}
 		return "", false
-	case err == nil && !podAgentRunning(pod):
+	case err == nil && !podActivelyRunning(pod):
 		// Agent terminated or pod leaving: drop the stale cached entry
 		// before watchExit's next tick would clear it (same freshness
 		// guard as the NotFound case).
@@ -322,6 +322,31 @@ func (p *PodSpawner) Endpoint(sessionID string) (string, bool) {
 func (p *PodSpawner) Running(sessionID string) bool {
 	_, ok := p.Endpoint(sessionID)
 	return ok
+}
+
+// RunningSet reports which session IDs currently have an actively running
+// sandbox pod, resolved with a single pod List (label
+// app.kubernetes.io/component=sandbox) instead of one Pods.Get per session.
+// The component label is re-checked client-side so the result is correct even
+// on clients whose List ignores label selectors (e.g. the fake clientset).
+func (p *PodSpawner) RunningSet(ctx context.Context) (map[string]bool, error) {
+	list, err := p.client.CoreV1().Pods(p.cfg.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: LabelComponent + "=sandbox",
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool)
+	for i := range list.Items {
+		pod := &list.Items[i]
+		if pod.Labels[LabelComponent] != "sandbox" {
+			continue
+		}
+		if sid := pod.Labels[LabelSessionID]; sid != "" && podActivelyRunning(pod) {
+			out[sid] = true
+		}
+	}
+	return out, nil
 }
 
 func (p *PodSpawner) WaitExit(ctx context.Context, sessionID string) {
@@ -577,9 +602,9 @@ func podAgentTerminated(pod *corev1.Pod) bool {
 	return false
 }
 
-// podAgentRunning reports whether the pod is live and its "agent" container has
+// podActivelyRunning reports whether the pod is live and its "agent" container has
 // not terminated.
-func podAgentRunning(pod *corev1.Pod) bool {
+func podActivelyRunning(pod *corev1.Pod) bool {
 	if pod == nil || pod.DeletionTimestamp != nil {
 		return false
 	}
