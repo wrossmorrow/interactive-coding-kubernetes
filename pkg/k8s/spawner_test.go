@@ -52,6 +52,9 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 	if pod.Spec.InitContainers[0].Name != "egress-proxy" || pod.Spec.InitContainers[1].Name != "github-auth" {
 		t.Fatalf("unexpected sidecars: %s, %s", pod.Spec.InitContainers[0].Name, pod.Spec.InitContainers[1].Name)
 	}
+	if pod.Spec.InitContainers[1].StartupProbe == nil {
+		t.Fatal("github-auth sidecar must configure StartupProbe so agent waits for /tokens/token")
+	}
 	if len(pod.Spec.Containers) != 1 || pod.Spec.Containers[0].Image != "ghcr.io/wrossmorrow/k8s-agents-sandbox-golang:latest" {
 		t.Fatalf("unexpected main container: %+v", pod.Spec.Containers)
 	}
@@ -1193,6 +1196,7 @@ func TestBuildSandboxPodResourceSizes(t *testing.T) {
 		wantDisk  string
 	}{
 		{"golang auto defaults to medium", sessions.KindInteractive, "golang", "", "2", "4Gi", "8Gi"},
+		{"arc versioned go-1.26 normalizes to golang medium", sessions.KindInteractive, "go-1.26", "", "2", "4Gi", "8Gi"},
 		{"rust auto defaults to medium", sessions.KindInteractive, "rust", "", "2", "4Gi", "8Gi"},
 		{"python auto defaults to small", sessions.KindInteractive, "python", "", "1", "2Gi", "4Gi"},
 		{"analyst auto defaults to small even on golang", sessions.KindAnalyst, "golang", "", "1", "2Gi", "4Gi"},

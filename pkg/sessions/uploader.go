@@ -127,6 +127,26 @@ func (u *Uploader) Hydrate(ctx context.Context, sessionKey, localPath string) (*
 	return cloneState(st), nil
 }
 
+// AdjustOffset updates the tracked byte offset for sessionKey after a local
+// rehydration rewrite (e.g. RewriteSessionHeaderCWD) changes the prefix length,
+// and re-seeds the running SHA-256 over the rewritten prefix.
+func (u *Uploader) AdjustOffset(sessionKey string, offset int64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if st, ok := u.sessions[sessionKey]; ok && offset >= 0 {
+		st.LastOffset = offset
+		st.Metadata.LastOffset = offset
+		if st.Path != "" {
+			if data, err := os.ReadFile(st.Path); err == nil && int64(len(data)) >= offset {
+				st.hash = sha256.New()
+				st.hash.Write(data[:offset])
+				st.HashHex = hex.EncodeToString(st.hash.Sum(nil))
+				st.Metadata.Hash = st.HashHex
+			}
+		}
+	}
+}
+
 // Start begins the periodic flush loop and returns a stop function.
 func (u *Uploader) Start(ctx context.Context) func() {
 	ctx, cancel := context.WithCancel(ctx)

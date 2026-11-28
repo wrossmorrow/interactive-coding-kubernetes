@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -146,5 +147,29 @@ func TestUploaderSplitsLargeParts(t *testing.T) {
 	}
 	if st.PartCount != 2 || st.LastOffset != int64(len(content)) {
 		t.Fatalf("got partCount=%d lastOffset=%d, want 2 and %d", st.PartCount, st.LastOffset, len(content))
+	}
+}
+
+func TestRewriteSessionHeaderCWD(t *testing.T) {
+	in := []byte("{\"type\":\"session\",\"version\":3,\"id\":\"abc\",\"cwd\":\"/home/runner/_work/repo/repo\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\"}}\n")
+	out := RewriteSessionHeaderCWD(in, "/work/repo")
+	lines := bytes.Split(bytes.TrimRight(out, "\n"), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got %d", len(lines))
+	}
+	var hdr map[string]any
+	if err := json.Unmarshal(lines[0], &hdr); err != nil {
+		t.Fatalf("unmarshal rewritten header: %v", err)
+	}
+	if hdr["cwd"] != "/work/repo" || hdr["id"] != "abc" {
+		t.Fatalf("unexpected rewritten header: %+v", hdr)
+	}
+	if string(lines[1]) != `{"type":"message","message":{"role":"user"}}` {
+		t.Fatalf("second line mutated: %s", lines[1])
+	}
+	// Non-session first line is returned unchanged.
+	bare := []byte(`{"type":"message","message":{"role":"user"}}` + "\n")
+	if !bytes.Equal(RewriteSessionHeaderCWD(bare, "/work/repo"), bare) {
+		t.Fatal("non-session JSONL should not be modified")
 	}
 }
