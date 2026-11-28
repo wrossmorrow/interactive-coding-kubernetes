@@ -28,24 +28,35 @@ type PodSpawner struct {
 	mu        sync.RWMutex
 	endpoints map[string]string // sessionID -> http://<podIP>:<port>
 	replacing map[string]int    // sessionID -> number of Spawns mid delete->create replacement
+	validated map[string]validatedEndpoint
 
 	// Polling tunables, overridable in unit tests.
-	exitPoll    time.Duration // watchExit poll interval
-	deleteWait  time.Duration // waitDeleted deadline
-	healthyWait time.Duration // waitPodHealthy deadline
+	exitPoll     time.Duration // watchExit poll interval
+	deleteWait   time.Duration // waitDeleted deadline
+	healthyWait  time.Duration // waitPodHealthy deadline
+	liveCheckTTL time.Duration // Endpoint live-validation memo TTL
+}
+
+// validatedEndpoint records when Endpoint last verified an endpoint against
+// Kubernetes, so the proxy hot path does not pay a Pods Get per request.
+type validatedEndpoint struct {
+	endpoint string
+	at       time.Time
 }
 
 // NewPodSpawner constructs a Kubernetes PodSpawner.
 func NewPodSpawner(client kubernetes.Interface, cfg PodConfig, onExit func(sessionID string)) *PodSpawner {
 	return &PodSpawner{
-		client:      client,
-		cfg:         cfg.WithDefaults(),
-		onExit:      onExit,
-		endpoints:   map[string]string{},
-		replacing:   map[string]int{},
-		exitPoll:    3 * time.Second,
-		deleteWait:  45 * time.Second,
-		healthyWait: 60 * time.Second,
+		client:       client,
+		cfg:          cfg.WithDefaults(),
+		onExit:       onExit,
+		endpoints:    map[string]string{},
+		replacing:    map[string]int{},
+		validated:    map[string]validatedEndpoint{},
+		exitPoll:     3 * time.Second,
+		deleteWait:   45 * time.Second,
+		healthyWait:  60 * time.Second,
+		liveCheckTTL: 1 * time.Second,
 	}
 }
 
@@ -254,6 +265,19 @@ func (p *PodSpawner) Endpoint(sessionID string) (string, bool) {
 	if ep, ok := p.endpoints[sessionID]; ok {
 		cached = ep
 	}
+	// Fast path: a live validation within the TTL that still matches the
+	// current cached endpoint (a stale memo for a cleared or replaced
+	// endpoint falls through to the live check). Positive results only -
+	// not-running outcomes are always verified live, because rejoin, pause
+	// and close decisions depend on them. The 1s default bounds staleness
+	// tighter than the pre-PR 3s exitPoll window while keeping the proxy
+	// from issuing a Pods Get per request.
+	if cached != "" {
+		if v, ok := p.validated[sessionID]; ok && v.endpoint == cached && time.Since(v.at) < p.liveCheckTTL {
+			p.mu.RUnlock()
+			return cached, true
+		}
+	}
 	p.mu.RUnlock()
 
 	// Verify against Kubernetes (also the fallback lookup path when no
@@ -282,6 +306,9 @@ func (p *PodSpawner) Endpoint(sessionID string) (string, bool) {
 	case err == nil:
 		ep := fmt.Sprintf("http://%s:%d", pod.Status.PodIP, p.cfg.SessiondPort)
 		p.setEndpoint(sessionID, ep)
+		p.mu.Lock()
+		p.validated[sessionID] = validatedEndpoint{endpoint: ep, at: time.Now()}
+		p.mu.Unlock()
 		return ep, true
 	}
 	// Transient API error: keep returning the recently-validated cached

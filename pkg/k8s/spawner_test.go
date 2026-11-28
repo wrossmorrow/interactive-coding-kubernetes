@@ -515,6 +515,77 @@ func TestSpawnFailsClearlyWhenDeletionCannotBeConfirmed(t *testing.T) {
 	}
 }
 
+func TestEndpointMemoizesLiveValidationWithinTTL(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
+	spawner := NewPodSpawner(cs, cfg, nil)
+
+	running := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: PodName("sess-memo"), Namespace: cfg.Namespace},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.42.0.50",
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "agent", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			},
+		},
+	}
+	if _, err := cs.CoreV1().Pods(cfg.Namespace).Create(context.Background(), running, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create pod: %v", err)
+	}
+
+	gets := 0
+	cs.PrependReactor("get", "pods", func(action fstesting.Action) (bool, runtime.Object, error) {
+		gets++
+		return false, nil, nil
+	})
+
+	// A running pod is verified live once, then served from the memo
+	// within the TTL: the proxy hot path must not pay a Get per request.
+	if ep, ok := spawner.Endpoint("sess-memo"); !ok || ep != "http://10.42.0.50:8787" {
+		t.Fatalf("Endpoint = (%q, %v), want running endpoint", ep, ok)
+	}
+	if _, ok := spawner.Endpoint("sess-memo"); !ok {
+		t.Fatal("memoized Endpoint = not ok, want the validated endpoint")
+	}
+	if gets != 1 {
+		t.Fatalf("pod Gets = %d, want 1 (second call served from the memo)", gets)
+	}
+
+	// After the TTL expires the endpoint is verified live again.
+	spawner.liveCheckTTL = 10 * time.Millisecond
+	time.Sleep(20 * time.Millisecond)
+	if _, ok := spawner.Endpoint("sess-memo"); !ok {
+		t.Fatal("Endpoint after TTL expiry = not ok")
+	}
+	if gets != 2 {
+		t.Fatalf("pod Gets = %d, want 2 after TTL expiry", gets)
+	}
+
+	// Not-running outcomes are never memoized: rejoin/pause/close decisions
+	// depend on them being current.
+	for i := 0; i < 2; i++ {
+		if _, ok := spawner.Endpoint("sess-missing"); ok {
+			t.Fatal("Endpoint for a missing pod = ok, want not ok")
+		}
+	}
+	if gets != 4 {
+		t.Fatalf("pod Gets = %d, want 4 (negative results are not memoized)", gets)
+	}
+
+	// A cleared endpoint invalidates the memo even within the TTL.
+	spawner.liveCheckTTL = time.Hour
+	spawner.setEndpoint("sess-memo", "http://10.42.0.50:8787")
+	spawner.compareAndClearEndpoint("sess-memo", "http://10.42.0.50:8787")
+	before := gets
+	if _, ok := spawner.Endpoint("sess-memo"); !ok {
+		t.Fatal("Endpoint after cache clear = not ok, want live re-validation")
+	}
+	if gets != before+1 {
+		t.Fatalf("pod Gets = %d, want %d (cleared endpoint must force a live check)", gets, before+1)
+	}
+}
+
 func TestSpawnFailsClearlyOnTransientPreflightError(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	// The first pod Get (Endpoint's live check) succeeds; the preflight Get
