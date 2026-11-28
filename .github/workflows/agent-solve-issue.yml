@@ -125,7 +125,7 @@ jobs:
             printf '%s\n' "$delim"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: wrossmorrow/github-agent-runner/action@v0.0.13
+      - uses: wrossmorrow/github-agent-runner/action@v0.0.17
         with:
           instructions: ${{ steps.issue.outputs.instructions }}
           fail-on: none
