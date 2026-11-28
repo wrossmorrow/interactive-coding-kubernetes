@@ -105,11 +105,10 @@ func main() {
 		var rewrittenLen int64 = -1
 		if raw, err := sessions.ReadRawJSONL(ctx, store, sessionID); err == nil && len(raw) > 0 {
 			rewritten := sessions.RewriteSessionHeaderCWD(raw, workDir)
-			if len(rewritten) != len(raw) {
-				rewrittenLen = int64(len(rewritten))
-			}
 			if err := os.WriteFile(sessionFile, rewritten, 0o600); err != nil {
 				log.Printf("rehydrate session file warning: %v", err)
+			} else if len(rewritten) != len(raw) {
+				rewrittenLen = int64(len(rewritten))
 			}
 		}
 		if bundle, err := store.Get(ctx, sessions.WorkspaceBundleKey(sessionID)); err == nil && len(bundle) > 0 {
