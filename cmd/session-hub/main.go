@@ -40,6 +40,8 @@ func main() {
 		analystAgentsMD  = flag.String("analyst-agents-md", envOr("PI_ANALYST_AGENTS_MD", existingFile("agents/analyst.md")), "optional AGENTS.md path for LocalSpawner analyst sessions")
 		modelCatalog     = flag.String("model-catalog", os.Getenv("PI_MODEL_CATALOG"), "optional JSON model catalog path")
 		archiveSinkToken = flag.String("archive-sink-token", os.Getenv("SESSION_SINK_TOKEN"), "bearer token accepted on POST /internal/archive for agentrunner CI archives")
+		mcpTokensFile    = flag.String("mcp-tokens-file", os.Getenv("MCP_TOKENS_FILE"), "optional JSON file path defining repo-scoped read-only bearer tokens for POST /mcp")
+		mcpTokensJSON    = flag.String("mcp-tokens", os.Getenv("SESSION_HUB_MCP_TOKENS"), "optional inline JSON array defining repo-scoped read-only bearer tokens for POST /mcp")
 		allowedHosts     = flag.String("allowed-hosts", os.Getenv("SESSION_HUB_ALLOWED_HOSTS"), "comma-separated extra allowed Host headers")
 		flushIntervalSec = flag.Int("flush-interval", 30, "periodic flush interval (seconds) for spawned daemons")
 		wakeupInterval   = flag.Int("wakeup-interval", 60, "GitHub PR wake-up poll interval in seconds (0 disables polling)")
@@ -146,6 +148,30 @@ func main() {
 		}
 	}
 
+	var mcpTokens []hub.MCPToken
+	if *mcpTokensFile != "" {
+		loaded, merr := hub.LoadMCPTokens(*mcpTokensFile, "")
+		if merr != nil {
+			if errors.Is(merr, os.ErrNotExist) {
+				log.Printf("WARNING: MCP tokens file %s not found; skipping file source", *mcpTokensFile)
+			} else {
+				log.Fatalf("load mcp tokens file: %v", merr)
+			}
+		} else {
+			mcpTokens = append(mcpTokens, loaded...)
+		}
+	}
+	if *mcpTokensJSON != "" {
+		loaded, merr := hub.LoadMCPTokens("", *mcpTokensJSON)
+		if merr != nil {
+			log.Fatalf("load inline mcp tokens: %v", merr)
+		}
+		mcpTokens = append(mcpTokens, loaded...)
+	}
+	if len(mcpTokens) > 0 {
+		log.Printf("read-only MCP endpoint /mcp enabled (%d token(s))", len(mcpTokens))
+	}
+
 	srv = hub.NewServer(hub.Config{
 		Store:              store,
 		Spawner:            spawner,
@@ -153,6 +179,7 @@ func main() {
 		UIFS:               ui.FS(),
 		HubBaseURL:         hubBaseURL,
 		ArchiveSinkToken:   *archiveSinkToken,
+		MCPTokens:          mcpTokens,
 		TokenLookup:        tokenLookup,
 		AnalystTokenLookup: analystTokenLookup,
 		AllowedHosts:       strings.Split(*allowedHosts, ","),

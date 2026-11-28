@@ -37,6 +37,13 @@ sessionSink:
   secretKey: token
   optional: true
 
+# Optional read-only Streamable-HTTP MCP endpoint (POST /mcp) for repo-scoped
+# session history lookup by ephemeral agentrunner pods.
+mcp:
+  tokensSecretName: ""
+  tokensSecretKey: mcp-tokens.json
+  optional: true
+
 # Optional outbound conditional-ETag GitHub PR review wake-up poller.
 # Preferred: sync the interactive GitHub App PEM into the release namespace as
 # `githubAppSecretName` (reuses sandbox.githubApp.appId & installationId).

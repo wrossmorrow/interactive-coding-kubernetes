@@ -30,8 +30,9 @@ type Config struct {
 	Spawner            Spawner
 	Catalog            piconfig.Catalog
 	UIFS               fs.FS
-	HubBaseURL         string // Internal URL passed to spawned pi-sessiond instances
-	ArchiveSinkToken   string // Shared bearer token for agentrunner POST /internal/archive
+	HubBaseURL         string     // Internal URL passed to spawned pi-sessiond instances
+	ArchiveSinkToken   string     // Shared bearer token for agentrunner POST /internal/archive
+	MCPTokens          []MCPToken // Read-only repo-scoped bearer tokens for POST /mcp
 	TokenLookup        func(sessionID string) (string, bool)
 	AnalystTokenLookup func(sessionID string) (string, bool)
 	AllowedHosts       []string
@@ -45,6 +46,7 @@ type Server struct {
 	uiFS             fs.FS
 	hubBaseURL       string
 	archiveSinkToken string
+	mcpTokens        []MCPToken
 	allowedHosts     map[string]bool
 	tokens           *TokenManager
 
@@ -99,6 +101,7 @@ func NewServer(cfg Config) *Server {
 		uiFS:              cfg.UIFS,
 		hubBaseURL:        strings.TrimRight(cfg.HubBaseURL, "/"),
 		archiveSinkToken:  strings.TrimSpace(cfg.ArchiveSinkToken),
+		mcpTokens:         normalizeMCPTokens(cfg.MCPTokens),
 		allowedHosts:      hosts,
 		tokens:            tm,
 		metaCache:         map[string]sessions.Metadata{},
@@ -134,6 +137,9 @@ func (s *Server) Routes() http.Handler {
 
 	// Health probe (exempt from browser Host guard so Kubernetes kubelet PodIP probes succeed).
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+
+	// Read-only Streamable-HTTP MCP server for repo-scoped session history lookup.
+	mux.HandleFunc("/mcp", s.handleMCP)
 
 	// Internal sandbox ingest API + agentrunner multipart archive sink + read-only analyst API.
 	mux.HandleFunc("POST /internal/archive", s.handleInternalArchive)
