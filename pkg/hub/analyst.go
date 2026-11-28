@@ -27,9 +27,9 @@ func (s *Server) handleAnalystListSessions(w http.ResponseWriter, r *http.Reques
 	if !s.authenticateAnalyst(w, r) {
 		return
 	}
-	keys, err := s.store.List(r.Context(), "sessions/")
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+	metas := s.listSessionMetas(r.Context())
+	if metas == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "failed to list sessions"})
 		return
 	}
 
@@ -46,20 +46,11 @@ func (s *Server) handleAnalystListSessions(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	list := make([]sessions.Metadata, 0)
-	for _, k := range keys {
-		if !strings.HasSuffix(k, "/metadata.json") {
-			continue
-		}
-		b, err := s.store.Get(r.Context(), k)
-		if err != nil {
-			continue
-		}
-		var meta sessions.Metadata
-		if err := json.Unmarshal(b, &meta); err != nil {
-			continue
-		}
-		meta.Running = s.spawner != nil && s.spawner.Running(meta.SessionID)
+	running := s.runningSet(r.Context(), metas)
+	list := make([]sessions.Metadata, 0, len(metas))
+	for i := range metas {
+		meta := metas[i]
+		meta.Running = running[meta.SessionID]
 		if meta.Status == sessions.StatusActive && !meta.Running {
 			meta.Status = sessions.StatusPaused
 		}
