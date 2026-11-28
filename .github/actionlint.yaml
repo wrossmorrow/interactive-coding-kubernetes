@@ -2,3 +2,4 @@ self-hosted-runner:
   labels:
     - interactive-coding-kubernetes-review
     - interactive-coding-kubernetes-release
+    - interactive-coding-kubernetes-author
