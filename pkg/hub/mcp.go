@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -792,7 +793,10 @@ func (s *Server) mcpSearchSessionTranscript(ctx context.Context, tok *MCPToken, 
 		return mcpErrorResult("read transcript: " + err.Error())
 	}
 
-	lowerQ := strings.ToLower(query)
+	re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(query))
+	if err != nil {
+		return mcpErrorResult("invalid query: " + err.Error())
+	}
 	type matchItem struct {
 		Turn     int    `json:"turn"`
 		Role     string `json:"role"`
@@ -812,30 +816,29 @@ func (s *Server) mcpSearchSessionTranscript(ctx context.Context, tok *MCPToken, 
 		if rawText == "" {
 			continue
 		}
-		lowerText := strings.ToLower(rawText)
-		idx := strings.Index(lowerText, lowerQ)
-		if idx < 0 {
+		loc := re.FindStringIndex(rawText)
+		if loc == nil {
 			continue
 		}
-		start := idx - mcpSnippetRadius
+		start := loc[0] - mcpSnippetRadius
 		if start < 0 {
 			start = 0
 		}
-		for start > 0 && !utf8.RuneStart(lowerText[start]) {
+		for start > 0 && !utf8.RuneStart(rawText[start]) {
 			start--
 		}
-		end := idx + len(lowerQ) + mcpSnippetRadius
-		if end > len(lowerText) {
-			end = len(lowerText)
+		end := loc[1] + mcpSnippetRadius
+		if end > len(rawText) {
+			end = len(rawText)
 		}
-		for end < len(lowerText) && !utf8.RuneStart(lowerText[end]) {
+		for end < len(rawText) && !utf8.RuneStart(rawText[end]) {
 			end++
 		}
 		item := matchItem{
 			Turn:     i,
 			Role:     role,
 			ToolName: toolName,
-			Snippet:  strings.TrimSpace(lowerText[start:end]),
+			Snippet:  strings.TrimSpace(rawText[start:end]),
 		}
 		b, _ := json.Marshal(item)
 		if len(matches) > 0 && totalBytes+len(b)+2 > mcpMaxResponseBytes {
