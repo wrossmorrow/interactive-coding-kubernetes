@@ -476,17 +476,23 @@ jobs:
           require_opt_in = os.environ.get("REQUIRE_OPT_IN_LABEL", "").strip()
           bot_login = os.environ.get("BOT_LOGIN", "").strip()
 
-          def gh_get(url):
-              req = urllib.request.Request(url, headers={
+          def gh_request(url, data=None):
+              headers = {
                   "Accept": "application/vnd.github+json",
                   "Authorization": f"Bearer {token}",
                   "X-GitHub-Api-Version": "2022-11-28",
-              })
+              }
+              body = None
+              if data is not None:
+                  body = json.dumps(data).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=body, headers=headers)
               with urllib.request.urlopen(req, timeout=20) as resp:
                   return json.loads(resp.read().decode("utf-8"))
 
+          owner, name = repo.split("/", 1)
           api_base = f"https://api.github.com/repos/{repo}"
-          pr = gh_get(f"{api_base}/pulls/{pr_num}")
+          pr = gh_request(f"{api_base}/pulls/{pr_num}")
 
           current_sha = (pr.get("head") or {}).get("sha", "")
           if current_sha != expected_sha:
@@ -516,7 +522,7 @@ jobs:
           reviews = []
           page = 1
           while True:
-              chunk = gh_get(f"{api_base}/pulls/{pr_num}/reviews?per_page=100&page={page}")
+              chunk = gh_request(f"{api_base}/pulls/{pr_num}/reviews?per_page=100&page={page}")
               reviews.extend(chunk)
               if len(chunk) < 100:
                   break
@@ -533,6 +539,63 @@ jobs:
           ]
           if not current_approvals:
               print(f"::error::PR #{pr_num} has no active current-HEAD approval on {expected_sha}; aborting merge.")
+              sys.exit(1)
+
+          bot_approved_head = bool(
+              bot_login and any(((r.get("user") or {}).get("login") or "") == bot_login for r in current_approvals)
+          )
+          bot_slug = bot_login[:-len("[bot]")] if bot_login.endswith("[bot]") else bot_login
+          bot_logins = {x for x in (bot_login, bot_slug) if x}
+          cursor = None
+          unresolved = 0
+          thread_query = """
+          query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
+            repository(owner: $owner, name: $name) {
+              pullRequest(number: $pr) {
+                reviewThreads(first: 100, after: $cursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes {
+                    isResolved
+                    comments(first: 1) {
+                      nodes {
+                        author { login }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          """
+          while True:
+              gql = gh_request(
+                  "https://api.github.com/graphql",
+                  data={
+                      "query": thread_query,
+                      "variables": {"owner": owner, "name": name, "pr": int(pr_num), "cursor": cursor},
+                  },
+              )
+              if gql.get("errors"):
+                  print(f"::error::GraphQL reviewThreads re-check error: {gql['errors'][0].get('message', 'unknown')}")
+                  sys.exit(1)
+              rt = (((gql.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("reviewThreads")
+              if not rt:
+                  print("::error::Failed to re-read PR reviewThreads from GraphQL; aborting merge.")
+                  sys.exit(1)
+              for node in rt.get("nodes") or []:
+                  if node.get("isResolved"):
+                      continue
+                  c_nodes = (node.get("comments") or {}).get("nodes") or []
+                  root_author = ((c_nodes[0].get("author") or {}).get("login") or "") if c_nodes else ""
+                  if bot_approved_head and root_author and root_author in bot_logins:
+                      continue
+                  unresolved += 1
+              page_info = rt.get("pageInfo") or {}
+              if not page_info.get("hasNextPage"):
+                  break
+              cursor = page_info.get("endCursor")
+          if unresolved > 0:
+              print(f"::error::PR #{pr_num} has {unresolved} unresolved blocking review thread(s); aborting merge.")
               sys.exit(1)
           PY_EOF
 

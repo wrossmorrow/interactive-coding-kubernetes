@@ -9,16 +9,16 @@
   "blockedPaths": [
     ".github/**",
     "**/CODEOWNERS",
-    "charts/**/templates/rbac.yaml",
-    "charts/**/templates/serviceaccount.yaml",
-    "charts/**/templates/deployment.yaml",
+    "charts/**",
     "images/**",
     "pkg/k8s/render.go",
+    "pkg/k8s/spawner.go",
     "pkg/piconfig/env.go",
     "pkg/hub/tokens.go",
     "pkg/hub/mcp.go",
     "pkg/hub/archive.go",
     "pkg/hub/github_app.go",
+    "pkg/hub/spawner.go",
     "go.mod",
     "go.sum"
   ]
