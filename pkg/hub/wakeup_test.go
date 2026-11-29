@@ -270,6 +270,7 @@ func TestDaemonMetadataFlushPreservesHubWakeupFields(t *testing.T) {
 		Status:                 sessions.StatusNeedsAttention,
 		Repo:                   "wrossmorrow/k8s-agents",
 		PRNumber:               42,
+		PRExplicitlyUnlinked:   true,
 		WakePolicy:             sessions.WakePolicyEvaluateAndStage,
 		MaxWakeupsPerHumanTurn: 1,
 		WakeupsSinceHumanTurn:  1,
@@ -306,6 +307,9 @@ func TestDaemonMetadataFlushPreservesHubWakeupFields(t *testing.T) {
 	}
 	var got sessions.Metadata
 	_ = json.Unmarshal(gotBytes, &got)
+	if got.PRExplicitlyUnlinked != true {
+		t.Fatalf("PRExplicitlyUnlinked = false, want true preserved across daemon flush")
+	}
 	if got.Status != sessions.StatusNeedsAttention || got.WakeupsSinceHumanTurn != 1 || got.LastProcessedReviewID != 555 || got.LastReviewSessionID != "ar-rev-555" || got.PRNumber != 42 {
 		t.Fatalf("hub wake-up fields were clobbered by daemon flush: %+v", got)
 	}
@@ -1139,4 +1143,298 @@ func TestWakeWatcherAutoLinkDropsLifecycleFlipDuringFetch(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- Review-fix additions: stale-state drops, sticky explicit unlink marker,
+// needs-attention clearing on auto-link transitions ---
+
+func seedAutoLinkedWithNeedsAttention(t *testing.T, store sessions.Store, sessionID string) sessions.Metadata {
+	t.Helper()
+	seed := sessions.Metadata{
+		SessionID:             sessionID,
+		SessionKind:           sessions.KindInteractive,
+		Status:                sessions.StatusNeedsAttention,
+		Repo:                  "wrossmorrow/k8s-agents",
+		Branch:                "feat/attention",
+		PRNumber:              42,
+		PRAutoLinked:          true,
+		WakeupsSinceHumanTurn: 1,
+		LastProcessedReviewID: 12345,
+		LastReviewSessionID:   "review-sess-42",
+		WakeSummary:           "Woken by CHANGES_REQUESTED review from @reviewer on wrossmorrow/k8s-agents#42",
+		LastWakeAt:            "2026-11-29T18:00:00Z",
+		UpdatedAt:             "2024-01-01T00:00:00Z",
+	}
+	b, _ := json.Marshal(seed)
+	if err := store.Put(context.Background(), sessions.MetadataKey(sessionID), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	return seed
+}
+
+func testSettingsURL(id string) string {
+	return "/api/sessions/" + id + "/settings"
+}
+
+func postSettings(t *testing.T, srv *hub.Server, url, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	req.Host = "localhost"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(w, req)
+	return w
+}
+
+func TestWakeWatcherAutoLinkDropsOnConcurrentExplicitUnlink(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+
+	seed := sessions.Metadata{
+		SessionID:    "sess-race-unlink",
+		SessionKind:  sessions.KindInteractive,
+		Status:       sessions.StatusPaused,
+		Repo:         "wrossmorrow/k8s-agents",
+		Branch:       "feat/race-unlink",
+		PRNumber:     42,
+		PRAutoLinked: true,
+	}
+	seedSessionMeta(t, store, seed)
+
+	fetcher := &blockingAutoLinkFetcher{started: make(chan struct{}), release: make(chan struct{})}
+	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watcher.PollOnce(context.Background())
+	}()
+
+	// Wait until the watcher is parked inside FindOpenPR, then run the
+	// settings endpoint with pr_number:0 before releasing the fetch.
+	select {
+	case <-fetcher.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher never called FindOpenPR")
+	}
+	w := postSettings(t, srv, testSettingsURL("sess-race-unlink"), `{"pr_number":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings unlink status = %d: %s", w.Code, w.Body.String())
+	}
+	close(fetcher.release)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("PollOnce did not finish")
+	}
+
+	updated := readStoredMetadata(t, store, "sess-race-unlink")
+	if updated.PRNumber != 0 {
+		t.Fatalf("PRNumber = %d, want 0 (explicit unlink must win)", updated.PRNumber)
+	}
+	if updated.PRAutoLinked {
+		t.Fatalf("PRAutoLinked = true, want false")
+	}
+	if !updated.PRExplicitlyUnlinked {
+		t.Fatalf("PRExplicitlyUnlinked = false, want true")
+	}
+}
+
+func TestWakeWatcherAutoLinkDropsOnBranchChangeDuringFetch(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+
+	seed := sessions.Metadata{
+		SessionID:    "sess-race-branch",
+		SessionKind:  sessions.KindInteractive,
+		Status:       sessions.StatusPaused,
+		Repo:         "wrossmorrow/k8s-agents",
+		Branch:       "feat/old",
+		PRNumber:     42,
+		PRAutoLinked: true,
+	}
+	seedSessionMeta(t, store, seed)
+
+	fetcher := &blockingAutoLinkFetcher{started: make(chan struct{}), release: make(chan struct{})}
+	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watcher.PollOnce(context.Background())
+	}()
+
+	// Wait until the watcher is parked inside FindOpenPR, then move the
+	// branch to a new value before releasing the fetch.
+	select {
+	case <-fetcher.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher never called FindOpenPR")
+	}
+	w := postSettings(t, srv, testSettingsURL("sess-race-branch"), `{"branch":"feat/new"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings branch change status = %d: %s", w.Code, w.Body.String())
+	}
+	close(fetcher.release)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("PollOnce did not finish")
+	}
+
+	updated := readStoredMetadata(t, store, "sess-race-branch")
+	if updated.Branch != "feat/new" {
+		t.Fatalf("Branch = %q, want feat/new", updated.Branch)
+	}
+	// The stale auto-link must never be re-persisted onto the new branch.
+	if updated.PRNumber != 42 || !updated.PRAutoLinked {
+		t.Fatalf("PRNumber/PRAutoLinked = %d/%t, want unchanged 42/true (stale link dropped)", updated.PRNumber, updated.PRAutoLinked)
+	}
+}
+
+func TestSettingsExplicitUnlinkSetsStickyMarkerAndSkipsAutoLink(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+
+	seed := sessions.Metadata{
+		SessionID:   "sess-sticky-unlink",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "wrossmorrow/k8s-agents",
+		Branch:      "feat/sticky",
+	}
+	seedSessionMeta(t, store, seed)
+
+	w := postSettings(t, srv, testSettingsURL("sess-sticky-unlink"), `{"pr_number":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings status = %d: %s", w.Code, w.Body.String())
+	}
+	var got sessions.Metadata
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if !got.PRExplicitlyUnlinked {
+		t.Fatalf("PRExplicitlyUnlinked = false in response, want true")
+	}
+
+	// A subsequent tick must not auto-link the branch's open PR.
+	fetcher := &autoLinkFetcher{openPR: 42}
+	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+	watcher.PollOnce(context.Background())
+
+	if fetcher.findCalls != 0 {
+		t.Fatalf("FindOpenPR calls = %d, want 0 (explicitly unlinked)", fetcher.findCalls)
+	}
+	updated := readStoredMetadata(t, store, "sess-sticky-unlink")
+	if updated.PRNumber != 0 {
+		t.Fatalf("PRNumber = %d, want 0 (sticky explicit unlink)", updated.PRNumber)
+	}
+	if !updated.PRExplicitlyUnlinked {
+		t.Fatalf("PRExplicitlyUnlinked = false, want true")
+	}
+}
+
+func TestSettingsExplicitLinkClearsStickyMarker(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+
+	seed := sessions.Metadata{
+		SessionID:            "sess-clear-marker",
+		SessionKind:          sessions.KindInteractive,
+		Status:               sessions.StatusPaused,
+		Repo:                 "wrossmorrow/k8s-agents",
+		Branch:               "feat/clear-marker",
+		PRExplicitlyUnlinked: true,
+	}
+	seedSessionMeta(t, store, seed)
+
+	w := postSettings(t, srv, testSettingsURL("sess-clear-marker"), `{"pr_number":17}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings status = %d: %s", w.Code, w.Body.String())
+	}
+	var got sessions.Metadata
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if got.PRNumber != 17 {
+		t.Fatalf("PRNumber = %d, want 17", got.PRNumber)
+	}
+	if got.PRAutoLinked {
+		t.Fatalf("PRAutoLinked = true, want false (manual link)")
+	}
+	if got.PRExplicitlyUnlinked {
+		t.Fatalf("PRExplicitlyUnlinked = true, want false (explicit link clears the marker)")
+	}
+	updated := readStoredMetadata(t, store, "sess-clear-marker")
+	if updated.PRExplicitlyUnlinked {
+		t.Fatalf("persisted PRExplicitlyUnlinked = true, want false")
+	}
+}
+
+func TestWakeWatcherAutoLinkRelinkClearsNeedsAttention(t *testing.T) {
+	cases := []struct {
+		name    string
+		spawner hub.Spawner
+		want    sessions.Status
+	}{
+		{"running session -> active", &fakeSpawner{running: map[string]bool{"sess-attention-run": true}}, sessions.StatusActive},
+		{"paused session -> paused", nil, sessions.StatusPaused},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := hub.NewServer(hub.Config{Store: store, Spawner: tc.spawner})
+
+			seedAutoLinkedWithNeedsAttention(t, store, "sess-attention-run")
+
+			fetcher := &autoLinkFetcher{openPR: 43}
+			watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+			watcher.PollOnce(context.Background())
+
+			updated := readStoredMetadata(t, store, "sess-attention-run")
+			if updated.PRNumber != 43 || !updated.PRAutoLinked {
+				t.Fatalf("PRNumber/PRAutoLinked = %d/%t, want 43/true", updated.PRNumber, updated.PRAutoLinked)
+			}
+			if updated.Status != tc.want {
+				t.Fatalf("Status = %q, want %q (needs-attention must be cleared by the auto-relink)", updated.Status, tc.want)
+			}
+			requireBookkeepingReset(t, updated)
+		})
+	}
+}
+
+func TestWakeWatcherAutoLinkUnlinkClearsNeedsAttention(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+
+	seedAutoLinkedWithNeedsAttention(t, store, "sess-attention-unlink")
+
+	fetcher := &autoLinkFetcher{openPR: 0}
+	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+	watcher.PollOnce(context.Background())
+
+	updated := readStoredMetadata(t, store, "sess-attention-unlink")
+	if updated.PRNumber != 0 {
+		t.Fatalf("PRNumber = %d, want 0 (stale auto-link dropped)", updated.PRNumber)
+	}
+	if updated.Status != sessions.StatusPaused {
+		t.Fatalf("Status = %q, want paused (needs-attention must be cleared by the auto-unlink)", updated.Status)
+	}
+	requireBookkeepingReset(t, updated)
 }

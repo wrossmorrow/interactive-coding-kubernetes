@@ -105,6 +105,7 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	// Hub-owned PR linkage and wake-up bookkeeping are authoritative.
 	incoming.PRNumber = existing.PRNumber
 	incoming.PRAutoLinked = existing.PRAutoLinked
+	incoming.PRExplicitlyUnlinked = existing.PRExplicitlyUnlinked
 	if existing.WakePolicy != "" {
 		incoming.WakePolicy = existing.WakePolicy
 	}

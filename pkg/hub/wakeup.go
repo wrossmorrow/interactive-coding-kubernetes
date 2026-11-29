@@ -296,6 +296,8 @@ func skippedAutoLinkBranch(branch string) bool {
 // logged and the session is left as-is so the next tick can retry.
 //
 // Explicitly user-linked PRs are authoritative and are never touched.
+// An explicitly user-unlinked session (PRExplicitlyUnlinked) is likewise
+// never auto-linked until the user explicitly links a PR again.
 // Auto-linked PRs (PRAutoLinked) are re-evaluated on every tick: when the
 // live branch has no open PR they are unlinked, and when it does, the link is
 // moved to the matching PR, so a session is never stuck on a stale branch/PR.
@@ -318,6 +320,10 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 	if meta.PRNumber != 0 && !meta.PRAutoLinked {
 		return
 	}
+	// An explicit user unlink is authoritative too: never re-link it.
+	if meta.PRExplicitlyUnlinked {
+		return
+	}
 	if effectiveWakePolicy(meta) == sessions.WakePolicyOff {
 		return
 	}
@@ -335,6 +341,20 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 	}
 	// A concurrent manual Link PR wins; the auto-link path is dropped.
 	if cur.PRNumber != 0 && !cur.PRAutoLinked {
+		s.metaMu.Unlock()
+		return
+	}
+	// A concurrent explicit unlink is authoritative too: the user just
+	// removed the link while the lookup was in flight; do not re-link it.
+	if cur.PRNumber == 0 && (meta.PRNumber != 0 || cur.PRExplicitlyUnlinked) {
+		*meta = *cur
+		s.metaMu.Unlock()
+		return
+	}
+	// The branch/repo may have changed during the lookup; the result is
+	// stale. Drop this link and let the next tick re-resolve live state.
+	if cur.Branch != meta.Branch || cur.Repo != meta.Repo {
+		*meta = *cur
 		s.metaMu.Unlock()
 		return
 	}
@@ -362,6 +382,15 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 		cur.LastReviewSessionID = ""
 		cur.WakeSummary = ""
 		cur.LastWakeAt = ""
+		// Clear a needs-attention badge the stale PR left behind, mirroring
+		// the explicit settings unlink path.
+		if cur.Status == sessions.StatusNeedsAttention {
+			if s.spawner != nil && s.spawner.Running(cur.SessionID) {
+				cur.Status = sessions.StatusActive
+			} else {
+				cur.Status = sessions.StatusPaused
+			}
+		}
 		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		if err := s.saveMetadata(ctx, cur); err != nil {
 			s.metaMu.Unlock()
@@ -385,6 +414,15 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 	cur.LastReviewSessionID = ""
 	cur.WakeSummary = ""
 	cur.LastWakeAt = ""
+	// Clear a needs-attention badge the stale PR left behind, mirroring the
+	// explicit settings relink path.
+	if cur.Status == sessions.StatusNeedsAttention {
+		if s.spawner != nil && s.spawner.Running(cur.SessionID) {
+			cur.Status = sessions.StatusActive
+		} else {
+			cur.Status = sessions.StatusPaused
+		}
+	}
 	cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := s.saveMetadata(ctx, cur); err != nil {
 		s.metaMu.Unlock()

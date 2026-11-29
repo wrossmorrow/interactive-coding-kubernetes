@@ -578,6 +578,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// An explicit user link (or unlink) is authoritative; clear the
 		// auto-link marker so hub-side guards treat the link as manual.
 		meta.PRAutoLinked = false
+		// An explicit user unlink is sticky: suppress auto-link until the
+		// user explicitly links a PR again.
+		meta.PRExplicitlyUnlinked = *req.PRNumber == 0
 	}
 	if prTargetChanged {
 		meta.LastProcessedReviewID = 0
