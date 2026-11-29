@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -34,6 +35,7 @@ type agentrunnerArchiveMetadata struct {
 	Findings    int            `json:"findings"`
 	Turns       int            `json:"turns"`
 	EndReason   string         `json:"end_reason"`
+	Status      string         `json:"status,omitempty"`
 	StartedAt   time.Time      `json:"started_at"`
 	EndedAt     time.Time      `json:"ended_at"`
 	Stats       map[string]any `json:"stats,omitempty"`
@@ -95,6 +97,8 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		kind = sessions.KindReview
 	}
 
+	isActiveUpdate := strings.EqualFold(strings.TrimSpace(in.Status), "active")
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	startedAt := now
 	if !in.StartedAt.IsZero() {
@@ -143,6 +147,12 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		ToolCalls:     sessions.ToolCallsFromStats(in.Stats),
 		MessageCounts: sessions.MessageCountsFromStats(in.Stats),
 	}
+	if isActiveUpdate {
+		meta.Status = sessions.StatusActive
+		meta.UpdatedAt = now
+		meta.EndedAt = ""
+		meta.EndReason = ""
+	}
 
 	var transcriptBytes []byte
 	if trFile, _, err := r.FormFile("transcript"); err == nil {
@@ -150,6 +160,33 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		transcriptBytes, err = io.ReadAll(io.LimitReader(trFile, 60<<20))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "read transcript: " + err.Error()})
+			return
+		}
+	}
+
+	// Serialize the late-active check, the transcript/metadata/_closed writes
+	// and the broadcast against the rest of the finalize path (closed archive
+	// updates and handleCloseSession) via the same metaMu used everywhere
+	// else in this package. Without it a concurrent finalize can commit
+	// between the check and the save, leaving a session with status=active
+	// and a stale _closed key (or a _closed write silently dropped).
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+
+	// Late out-of-order "active" updates must never regress a finalized
+	// (closed) session back to active. The check runs under metaMu so a
+	// concurrent finalize cannot commit between the check and the writes
+	// below.
+	if isActiveUpdate {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		existing, err := s.loadMetadata(ctx, sessionID)
+		cancel()
+		if err == nil && existing != nil && existing.Status == sessions.StatusClosed {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"success":   false,
+				"error":     "session is already closed; ignoring late active update",
+				"sessionId": sessionID,
+			})
 			return
 		}
 	}
@@ -167,14 +204,16 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rep := sessions.ClosedReport{
-		Status:    "ok",
-		PartCount: meta.PartCount,
-	}
-	cb, _ := json.Marshal(rep)
-	if err := s.store.Put(r.Context(), sessions.ClosedKey(sessionID), cb, sessions.JSONContentType); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-		return
+	if !isActiveUpdate {
+		rep := sessions.ClosedReport{
+			Status:    "ok",
+			PartCount: meta.PartCount,
+		}
+		cb, _ := json.Marshal(rep)
+		if err := s.store.Put(r.Context(), sessions.ClosedKey(sessionID), cb, sessions.JSONContentType); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+			return
+		}
 	}
 
 	s.broadcastSessionUpdate(meta)

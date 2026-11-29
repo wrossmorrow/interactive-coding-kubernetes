@@ -117,6 +117,32 @@ func (s *Server) SetHubBaseURL(u string) {
 	s.hubBaseURL = strings.TrimRight(u, "/")
 }
 
+// automatedStaleAfter is how long an automated (ARC) session may sit in
+// active state without an updated_at before the hub treats it as paused.
+// ARC pods are not managed by session-hub's Spawner, so they can stay in
+// active state (e.g. after a pod crash/eviction before its final closed
+// archive arrives); without this fallback, orphaned runs would never leave
+// the active state.
+const automatedStaleAfter = 20 * time.Minute
+
+// normalizeAutomatedStatus applies the automated-session status rules to a
+// copy of meta: unlike interactive sessions, ARC runs are never flipped
+// active -> paused because the hub does not manage their daemons; instead,
+// an active automated session whose updated_at is older than
+// automatedStaleAfter is normalized to paused.
+func normalizeAutomatedStatus(meta *sessions.Metadata) {
+	if meta == nil || !meta.SessionKind.IsAutomated() || meta.Status != sessions.StatusActive {
+		return
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(meta.UpdatedAt))
+	if err != nil {
+		return
+	}
+	if time.Since(t) > automatedStaleAfter {
+		meta.Status = sessions.StatusPaused
+	}
+}
+
 // NotifyExit should be called by the spawner when a session daemon exits so
 // connected inbox clients see the updated paused/closed state promptly.
 func (s *Server) NotifyExit(sessionID string) {
@@ -242,9 +268,10 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	for i := range metas {
 		meta := metas[i]
 		meta.Running = running[meta.SessionID]
-		if meta.Status == sessions.StatusActive && !meta.Running {
+		if meta.Status == sessions.StatusActive && !meta.Running && !meta.SessionKind.IsAutomated() {
 			meta.Status = sessions.StatusPaused
 		}
+		normalizeAutomatedStatus(&meta)
 		if statusFilter != "" && string(meta.Status) != statusFilter {
 			continue
 		}
@@ -385,9 +412,10 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta.Running = s.spawner != nil && s.spawner.Running(id)
-	if meta.Status == sessions.StatusActive && !meta.Running {
+	if meta.Status == sessions.StatusActive && !meta.Running && !meta.SessionKind.IsAutomated() {
 		meta.Status = sessions.StatusPaused
 	}
+	normalizeAutomatedStatus(meta)
 	writeJSON(w, http.StatusOK, meta)
 }
 
@@ -682,8 +710,13 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	} else {
 		// Session is already paused/stopped: finalize directly in hub without booting a pod.
+		// Hold metaMu across load+mutate+save+_closed write so a late active
+		// archive update racing this finalize cannot commit an active write
+		// over the closed state.
+		s.metaMu.Lock()
 		meta, err := s.loadMetadata(r.Context(), id)
 		if err != nil {
+			s.metaMu.Unlock()
 			if errors.Is(err, sessions.ErrNotFound) {
 				writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
 				return
@@ -697,6 +730,7 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		meta.EndedAt = now
 		meta.EndReason = "closed"
 		if err := s.saveMetadata(r.Context(), meta); err != nil {
+			s.metaMu.Unlock()
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 			return
 		}
@@ -709,6 +743,7 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		cb, _ := json.Marshal(rep)
 		_ = s.store.Put(r.Context(), sessions.ClosedKey(id), cb, sessions.JSONContentType)
 		_ = sessions.ComposeSession(r.Context(), s.store, id)
+		s.metaMu.Unlock()
 	}
 
 	s.tokens.Revoke(id)
@@ -913,9 +948,14 @@ func (s *Server) broadcastSessionUpdate(meta *sessions.Metadata) {
 	if meta == nil {
 		return
 	}
+	// Normalize automated (ARC) sessions the same way the list/detail/analyst
+	// views do, so an already-open UI agrees with a re-fetch of the session.
+	// Marshal a copy so callers keep the persisted (raw) status.
+	evMeta := *meta
+	normalizeAutomatedStatus(&evMeta)
 	b, err := json.Marshal(map[string]any{
 		"type":    "session_updated",
-		"session": meta,
+		"session": &evMeta,
 	})
 	if err != nil {
 		return

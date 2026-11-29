@@ -69,8 +69,17 @@ function sessionAPI(path) {
   return `/s/${encodeURIComponent(H.currentId)}${path}`;
 }
 
+// ARC-managed automated kinds: never interactively driven from the UI.
+// Mirrors the hub's Kind.IsAutomated rule (default-true): anything that is
+// not "", "interactive" or "analyst" is treated as automated, so unknown or
+// case-variant kinds are also classified as automated.
+function isAutomatedSession(meta) {
+  if (!meta || !meta.session_kind) return false;
+  return meta.session_kind !== "interactive" && meta.session_kind !== "analyst";
+}
+
 function isLiveSession(meta) {
-  return !!(meta && meta.running && (meta.status === "active" || meta.status === "needs-attention"));
+  return !!(meta && !isAutomatedSession(meta) && meta.running && (meta.status === "active" || meta.status === "needs-attention"));
 }
 
 async function cmd(type, params = {}) {
@@ -521,7 +530,7 @@ function paintTopbar(meta) {
     const closeBtn = el("button", "btn danger", "Close");
     closeBtn.onclick = () => closeCurrentSession();
     acts.append(pauseBtn, closeBtn);
-  } else if (meta.status === "paused" || meta.status === "needs-attention") {
+  } else if (!isAutomatedSession(meta) && (meta.status === "paused" || meta.status === "needs-attention")) {
     const rejoinBtn = el("button", "btn primary", "Rejoin");
     rejoinBtn.onclick = () => rejoinSession(meta.session_id);
     const closeBtn = el("button", "btn danger", "Close");
@@ -550,8 +559,13 @@ async function updateSessionSettings(id, patch) {
 function showArchiveBanner(meta) {
   const banner = $("#archive-banner");
   banner.hidden = false;
-  if (meta.status === "closed") {
+  const automated = isAutomatedSession(meta);
+  if (automated && meta.status === "active") {
+    $("#archive-msg").textContent = "Live CI session (read-only — updates automatically).";
+  } else if (meta.status === "closed") {
     $("#archive-msg").textContent = "Read-only archived session (0 running daemons). Fork to continue in a new session.";
+  } else if (automated) {
+    $("#archive-msg").textContent = `Automated CI session is ${meta.status} (0 running daemons). Fork to continue in a new session.`;
   } else if (meta.status === "needs-attention") {
     $("#archive-msg").textContent = meta.wake_summary || "PR review wake-up completed — review staged changes before pushing.";
   } else {
@@ -564,7 +578,7 @@ function showArchiveBanner(meta) {
     revBtn.onclick = () => selectSession(meta.last_review_session_id, true);
     acts.append(revBtn);
   }
-  if (meta.status === "closed") {
+  if (meta.status === "closed" || automated) {
     const b = el("button", "btn primary", "Fork Session");
     b.onclick = () => openForkModal(meta);
     acts.append(b);
@@ -575,18 +589,70 @@ function showArchiveBanner(meta) {
   }
 }
 
-async function loadArchivedTranscript(id) {
-  const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
-  if (!r.ok) { notice("error", "Failed to load transcript"); return; }
-  const data = await r.json();
+// renderTranscriptMessages repaints the transcript from `msgs`. History push
+// side effects (S.history) are rolled back so repeated refreshes of a live
+// session do not accumulate duplicate entries.
+function renderTranscriptMessages(msgs) {
   clearTranscript();
-  const msgs = data.messages || [];
+  const prevHistoryLen = S.history.length;
   for (const m of msgs) historyMessage(m);
+  S.history.length = prevHistoryLen;
   if (!msgs.length) {
     T.root.append(el("div", "empty", "No messages recorded in this session yet."));
   }
+}
+
+// Monotonic per-session sequence guards: every transcript fetch for a
+// session is stamped at issue time, and a response is rendered only if no
+// newer fetch for the same session has been issued since. Together with the
+// H.currentId re-check this covers both cross-session switches and
+// out-of-order resolution of back-to-back fetches for the same session.
+const transcriptFetchSeq = new Map();
+function nextTranscriptSeq(id) {
+  const seq = (transcriptFetchSeq.get(id) || 0) + 1;
+  transcriptFetchSeq.set(id, seq);
+  return seq;
+}
+function isLatestTranscriptSeq(id, seq) {
+  return transcriptFetchSeq.get(id) === seq;
+}
+
+async function loadArchivedTranscript(id) {
+  const seq = nextTranscriptSeq(id);
+  const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
+  // The user may have switched sessions while the fetch was in flight;
+  // a stale response must not render into the current session.
+  if (H.currentId !== id) return;
+  if (!isLatestTranscriptSeq(id, seq)) return;
+  if (!r.ok) { notice("error", "Failed to load transcript"); return; }
+  const data = await r.json();
+  if (H.currentId !== id) return;
+  if (!isLatestTranscriptSeq(id, seq)) return;
+  renderTranscriptMessages(data.messages || []);
   stick = true;
   afterContent();
+}
+
+// refreshAutomatedTranscript re-fetches and re-renders the transcript for a
+// live ARC session, preserving scroll position (jump-to-bottom only when the
+// user was already near the bottom).
+async function refreshAutomatedTranscript() {
+  const id = H.currentId;
+  if (!id) return;
+  const seq = nextTranscriptSeq(id);
+  const wasStick = stick;
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
+    if (!r.ok) return;
+    const data = await r.json();
+    // The user may have switched sessions while the fetch was in flight;
+    // a stale response must not render into the current session.
+    if (H.currentId !== id) return;
+    if (!isLatestTranscriptSeq(id, seq)) return;
+    renderTranscriptMessages(data.messages || []);
+    stick = wasStick;
+    afterContent();
+  } catch {}
 }
 
 function connectActiveSession(id) {
@@ -940,15 +1006,22 @@ function connectHubEvents() {
         H.sessions.set(ev.session.session_id, ev.session);
         paintSidebar();
         if (ev.session.session_id === H.currentId) {
-          const wasLive = isLiveSession(H.currentMeta);
+          const prevMeta = H.currentMeta;
           const nowLive = isLiveSession(ev.session);
           H.currentMeta = ev.session;
           paintTopbar(ev.session);
-          if (wasLive && !nowLive) {
-            selectSession(H.currentId, true);
-          } else if (nowLive) {
-            if (ev.session.status === "needs-attention") showArchiveBanner(ev.session);
-            else $("#archive-banner").hidden = true;
+          if (isAutomatedSession(ev.session)) {
+            const wasActive = prevMeta && prevMeta.status === "active";
+            refreshAutomatedTranscript();
+            if (wasActive && ev.session.status !== "active") showArchiveBanner(ev.session);
+          } else {
+            const wasLive = isLiveSession(prevMeta);
+            if (wasLive && !nowLive) {
+              selectSession(H.currentId, true);
+            } else if (nowLive) {
+              if (ev.session.status === "needs-attention") showArchiveBanner(ev.session);
+              else $("#archive-banner").hidden = true;
+            }
           }
         }
       }

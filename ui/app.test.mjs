@@ -101,11 +101,21 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {} } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
+  const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
+  // When set, transcript fetches for the boot session wait on the gate
+  // until releaseTranscripts() resolves it (used to hold an in-flight
+  // refreshAutomatedTranscript response).
+  let transcriptGate = null;
+  // When armed, every transcript fetch waits on its own per-fetch gate
+  // (appended to transcriptFetchGates, in issue order). releaseTranscriptFetch(i)
+  // resolves gate i individually so tests can resolve concurrent fetches out of order.
+  let transcriptFetchGates = null;
   const calls = [];
   const elements = new Map();
   const eventSources = [];
+  const transcriptBodies = transcriptResponses ? [...transcriptResponses] : null;
 
   const getEl = (sel) => {
     if (!elements.has(sel)) elements.set(sel, new FakeElement("div"));
@@ -152,7 +162,24 @@ function makeEnv({ metaOverride = {} } = {}) {
     if (url === "/api/models") return ok({ models: [], defaultModel: "" });
     if (url === "/api/sessions") return ok({ sessions: [meta] });
     if (url === `/api/sessions/${meta.session_id}`) return ok(meta);
-    if (url === `/api/sessions/${meta.session_id}/transcript`) return ok({ messages: [] });
+    if (second && url === `/api/sessions/${second.session_id}`) return ok(second);
+    if (url === `/api/sessions/${meta.session_id}/transcript`) {
+      // Assign the body at issue time (fetch entry) so concurrent fetches are
+      // stamped with distinct bodies even if they resolve out of order.
+      const body = transcriptBodies && transcriptBodies.length > 1
+        ? transcriptBodies.shift()
+        : transcriptBodies && transcriptBodies.length === 1
+          ? transcriptBodies[0]
+          : { messages: [] };
+      if (transcriptGate) await transcriptGate.promise;
+      if (transcriptFetchGates) {
+        let resolve;
+        const p = new Promise((r) => { resolve = r; });
+        transcriptFetchGates.push({ promise: p, resolve });
+        await p;
+      }
+      return ok(body);
+    }
     if (url.endsWith("/api/cmd")) return ok({ success: true, data: { isStreaming: false } });
     if (url.endsWith("/api/info")) return ok({ cwd: "/home/pi", branch: "main" });
     return ok({});
@@ -191,14 +218,39 @@ function makeEnv({ metaOverride = {} } = {}) {
       es.onmessage({ data: JSON.stringify(ev) });
     },
     abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
+    holdTranscripts() {
+      if (transcriptGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      transcriptGate = { promise, resolve };
+    },
+    releaseTranscripts() {
+      if (!transcriptGate) return;
+      const g = transcriptGate;
+      transcriptGate = null;
+      g.resolve();
+    },
+    holdTranscriptFetches() {
+      if (transcriptFetchGates) return;
+      transcriptFetchGates = [];
+    },
+    pendingTranscriptFetches() {
+      return transcriptFetchGates ? transcriptFetchGates.length : 0;
+    },
+    releaseTranscriptFetch(index) {
+      const g = transcriptFetchGates && transcriptFetchGates[index];
+      if (g) g.resolve();
+    },
   };
 }
 
 async function bootApp(opts) {
   const env = makeEnv(opts);
+  if (opts && opts.holdTranscripts) env.holdTranscripts();
   vm.runInContext(APP_JS, env.context, { filename: "app.js" });
+  const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
-    if (env.element("#tb-title").textContent === baseMeta.session_name) return env;
+    if (env.element("#tb-title").textContent === title) return env;
     await new Promise((r) => setTimeout(r, 5));
   }
   throw new Error("boot did not complete");
@@ -320,4 +372,213 @@ test("/abort with extra args still sends cmd(\"abort\")", async () => {
   input.value = "/abort extra args";
   input._fire("keydown", ENTER);
   assert.equal(env.abortCalls().length, 1);
+});
+
+// ── ARC live read-only sessions (issue #26) ──
+
+const automatedMeta = {
+  ...baseMeta,
+  running: false,
+  status: "active",
+  session_kind: "review",
+  session_name: "live-review",
+};
+
+const userMsg = (text) => ({ role: "user", content: [{ type: "text", text }] });
+
+test("automated live session never connects the interactive proxy", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta });
+  // Only the hub events EventSource may be created; the interactive
+  // session EventSource /s/<id>/api/events must never start for ARC runs.
+  assert.equal(env.eventSources.length, 1, "only the hub event stream should be open");
+  assert.equal(env.eventSources[0].url, "/api/hub/events");
+  assert.equal(env.element("#editor").hidden, true, "composer stays hidden for ARC sessions");
+});
+
+test("live automated session shows live read-only banner and offers Fork", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta });
+  assert.equal(env.element("#archive-banner").hidden, false);
+  assert.equal(
+    env.element("#archive-msg").textContent,
+    "Live CI session (read-only — updates automatically)."
+  );
+  const acts = env.element("#archive-actions").children.map((c) => c.textContent);
+  assert.ok(acts.includes("Fork Session"), `expected Fork button, got ${JSON.stringify(acts)}`);
+  assert.ok(!acts.includes("Rejoin Session"), "no Rejoin button for automated sessions");
+});
+
+test("session_updated refreshes the transcript and swaps the banner on active→closed", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [
+      { messages: [userMsg("turn one")] },
+      { messages: [userMsg("turn one"), { role: "assistant", content: [{ type: "text", text: "turn two" }] }] },
+    ],
+  });
+  const transcriptCalls = () => env.calls.filter((c) => c.url.endsWith("/transcript")).length;
+  const before = transcriptCalls();
+
+  // In-progress update: transcript is re-fetched and re-rendered.
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(transcriptCalls() > before, "transcript re-fetched on session_updated");
+  assert.equal(
+    env.element("#archive-msg").textContent,
+    "Live CI session (read-only — updates automatically).",
+    "banner unchanged while the session stays active"
+  );
+
+  // Finalization: banner flips to the archived state.
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, status: "closed", updated_at: "2025-01-01T00:00:10Z", ended_at: "2025-01-01T00:00:10Z", end_reason: "completed" } });
+  assert.equal(
+    env.element("#archive-msg").textContent,
+    "Read-only archived session (0 running daemons). Fork to continue in a new session."
+  );
+  const acts = env.element("#archive-actions").children.map((c) => c.textContent);
+  assert.ok(acts.includes("Fork Session"), `expected Fork button, got ${JSON.stringify(acts)}`);
+});
+
+test("automated sessions with status active after SSE events do not become live", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta });
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, running: true, status: "active" } });
+  await new Promise((r) => setTimeout(r, 50));
+  // ARC sessions are never drivable interactively, even if the hub claims running.
+  assert.equal(env.eventSources.length, 1, "no interactive session EventSource for ARC runs");
+  assert.equal(env.element("#editor").hidden, true, "composer stays hidden");
+});
+
+test("unknown and case-variant kinds classify as automated (mirrors hub Kind.IsAutomated)", async () => {
+  for (const kind of ["Review", "swarm", "future-kind"]) {
+    const env = await bootApp({ metaOverride: { ...automatedMeta, session_kind: kind } });
+    assert.equal(env.eventSources.length, 1, `kind ${kind}: only the hub events EventSource should be open`);
+    assert.equal(env.eventSources[0].url, "/api/hub/events");
+    assert.equal(env.element("#editor").hidden, true, `kind ${kind}: composer must stay hidden`);
+    assert.equal(env.element("#archive-banner").hidden, false, `kind ${kind}: archive banner must be shown`);
+    assert.equal(
+      env.element("#archive-msg").textContent,
+      "Live CI session (read-only — updates automatically).",
+      `kind ${kind}: live read-only banner`
+    );
+    const acts = env.element("#archive-actions").children.map((c) => c.textContent);
+    assert.ok(acts.includes("Fork Session"), `kind ${kind}: expected Fork button, got ${JSON.stringify(acts)}`);
+    assert.ok(!acts.includes("Rejoin Session"), `kind ${kind}: no Rejoin button`);
+  }
+});
+
+test("empty, interactive and analyst kinds stay interactive (mirrors hub Kind.IsAutomated)", async () => {
+  for (const kind of ["", "interactive", "analyst"]) {
+    const env = await bootApp({ metaOverride: { ...automatedMeta, running: false, status: "paused", session_kind: kind } });
+    assert.equal(env.element("#archive-banner").hidden, false, `kind ${kind}: archive banner shown for stopped session`);
+    const acts = env.element("#archive-actions").children.map((c) => c.textContent);
+    assert.ok(acts.includes("Rejoin Session"), `kind ${kind}: expected Rejoin button, got ${JSON.stringify(acts)}`);
+    assert.ok(!acts.includes("Fork Session"), `kind ${kind}: no Fork button for interactive sessions`);
+  }
+});
+
+test("refreshAutomatedTranscript ignores responses after the user switches sessions", async () => {
+  const staleBody = { messages: [userMsg("stale turn")] };
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [{ messages: [userMsg("boot turn")] }, staleBody],
+    secondMeta: { session_id: "sess_2", session_name: "second", running: false, status: "active", session_kind: "review" },
+  });
+  // Let the boot-time transcript load settle.
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_1");
+
+  const textOfTree = (e) => {
+    let t = e._text || "";
+    for (const c of e.children) t += " " + (c instanceof FakeElement ? textOfTree(c) : (c.text || ""));
+    return t;
+  };
+  const sess1TranscriptCalls = () => env.calls.filter((c) => c.url.includes("sess_1/transcript")).length;
+  const before = sess1TranscriptCalls();
+
+  // Hold the refresh's transcript fetch, then switch sessions mid-flight.
+  env.holdTranscripts();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  assert.ok(sess1TranscriptCalls() > before, "refresh issued a transcript fetch");
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "switched to the second session");
+
+  env.releaseTranscripts();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const rootText = textOfTree(env.element("#transcript"));
+  assert.ok(!rootText.includes("stale turn"), `stale response must not render into the current session, got: ${rootText}`);
+  assert.ok(rootText.includes("No messages recorded"), `current session transcript should be intact, got: ${rootText}`);
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "still viewing the second session");
+});
+
+test("loadArchivedTranscript ignores responses after the user switches sessions", async () => {
+  const staleBody = { messages: [userMsg("stale turn")] };
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [staleBody],
+    secondMeta: { session_id: "sess_2", session_name: "second", running: false, status: "active", session_kind: "review" },
+    holdTranscripts: true,
+  });
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_1");
+  const textOfTree = (e) => {
+    let t = e._text || "";
+    for (const c of e.children) t += " " + (c instanceof FakeElement ? textOfTree(c) : (c.text || ""));
+    return t;
+  };
+
+  // Switch sessions while the boot-time transcript fetch is in flight.
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "switched to the second session");
+  assert.ok(textOfTree(env.element("#transcript")).includes("No messages recorded"), "second session transcript should render");
+
+  env.releaseTranscripts();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const rootText = textOfTree(env.element("#transcript"));
+  assert.ok(!rootText.includes("stale turn"), `stale response must not render into the current session, got: ${rootText}`);
+  assert.ok(rootText.includes("No messages recorded"), `current session transcript should be intact, got: ${rootText}`);
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "still viewing the second session");
+});
+
+test("concurrent transcript fetches for the same session render only the latest", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [
+      { messages: [userMsg("boot snapshot")] },
+      { messages: [userMsg("older snapshot")] },
+      { messages: [userMsg("newer snapshot")] },
+    ],
+  });
+  const textOfTree = (e) => {
+    let t = e._text || "";
+    for (const c of e.children) t += " " + (c instanceof FakeElement ? textOfTree(c) : (c.text || ""));
+    return t;
+  };
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_1");
+
+  // Arm per-fetch gates after boot, then fire two session_updated events
+  // back-to-back; each one kicks off a refreshAutomatedTranscript fetch.
+  env.holdTranscriptFetches();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:06Z" } });
+  for (let i = 0; i < 100 && env.pendingTranscriptFetches() < 2; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(env.pendingTranscriptFetches(), 2, "both transcript fetches should be in flight");
+
+  // Resolve the NEWER fetch first; it must render.
+  env.releaseTranscriptFetch(1);
+  await new Promise((r) => setTimeout(r, 50));
+  let rootText = textOfTree(env.element("#transcript"));
+  assert.ok(rootText.includes("newer snapshot"), `expected newer snapshot rendered, got: ${rootText}`);
+
+  // Resolve the OLDER fetch last; it must be dropped and must not regress the render.
+  env.releaseTranscriptFetch(0);
+  await new Promise((r) => setTimeout(r, 50));
+  rootText = textOfTree(env.element("#transcript"));
+  assert.ok(rootText.includes("newer snapshot"), `newer render must survive the stale fetch, got: ${rootText}`);
+  assert.ok(!rootText.includes("older snapshot"), `stale response must not render, got: ${rootText}`);
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_1", "still viewing the same session");
 });
