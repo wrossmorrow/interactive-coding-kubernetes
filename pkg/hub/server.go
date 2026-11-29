@@ -948,9 +948,14 @@ func (s *Server) broadcastSessionUpdate(meta *sessions.Metadata) {
 	if meta == nil {
 		return
 	}
+	// Normalize automated (ARC) sessions the same way the list/detail/analyst
+	// views do, so an already-open UI agrees with a re-fetch of the session.
+	// Marshal a copy so callers keep the persisted (raw) status.
+	evMeta := *meta
+	normalizeAutomatedStatus(&evMeta)
 	b, err := json.Marshal(map[string]any{
 		"type":    "session_updated",
-		"session": meta,
+		"session": &evMeta,
 	})
 	if err != nil {
 		return

@@ -387,6 +387,56 @@ func TestAutomatedStalenessFallback(t *testing.T) {
 	}
 }
 
+func TestSSEBroadcastNormalizesStaleAutomatedSession(t *testing.T) {
+	stale := sessions.Metadata{
+		SessionID:   "ar-sse-1",
+		SessionName: "stale review",
+		SessionKind: sessions.KindReview,
+		Status:      sessions.StatusActive,
+		Repo:        "wrossmorrow/k8s-agents",
+		UpdatedAt:   time.Now().UTC().Add(-25 * time.Minute).Format(time.RFC3339),
+		StartedAt:   time.Now().UTC().Add(-25 * time.Minute).Format(time.RFC3339),
+	}
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedTestMetadata(t, store, stale)
+	srv := hub.NewServer(hub.Config{Store: store})
+
+	evCh := waitForHubEvents(t, srv)
+	srv.NotifyExit("ar-sse-1")
+
+	ev := waitForBroadcast(t, evCh, `"session_id":"ar-sse-1"`)
+	var payload struct {
+		Type    string            `json:"type"`
+		Session sessions.Metadata `json:"session"`
+	}
+	if err := json.Unmarshal([]byte(ev), &payload); err != nil {
+		t.Fatalf("parse broadcast event: %v (%s)", err, ev)
+	}
+	if payload.Type != "session_updated" {
+		t.Fatalf("event type = %s, want session_updated", payload.Type)
+	}
+	if payload.Session.Status != sessions.StatusPaused {
+		t.Fatalf("broadcast status = %s, want paused (stale automated session must be normalized)", payload.Session.Status)
+	}
+
+	// The broadcast normalizes a copy only: the raw persisted metadata must
+	// stay active, exactly as the list/detail views treat the raw status.
+	b, err := store.Get(context.Background(), sessions.MetadataKey("ar-sse-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw sessions.Metadata
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw.Status != sessions.StatusActive {
+		t.Fatalf("raw persisted status = %s, want active", raw.Status)
+	}
+}
+
 func TestLateActiveUpdateSerializesAgainstConcurrentFinalize(t *testing.T) {
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {

@@ -602,14 +602,32 @@ function renderTranscriptMessages(msgs) {
   }
 }
 
+// Monotonic per-session sequence guards: every transcript fetch for a
+// session is stamped at issue time, and a response is rendered only if no
+// newer fetch for the same session has been issued since. Together with the
+// H.currentId re-check this covers both cross-session switches and
+// out-of-order resolution of back-to-back fetches for the same session.
+const transcriptFetchSeq = new Map();
+function nextTranscriptSeq(id) {
+  const seq = (transcriptFetchSeq.get(id) || 0) + 1;
+  transcriptFetchSeq.set(id, seq);
+  return seq;
+}
+function isLatestTranscriptSeq(id, seq) {
+  return transcriptFetchSeq.get(id) === seq;
+}
+
 async function loadArchivedTranscript(id) {
+  const seq = nextTranscriptSeq(id);
   const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
   // The user may have switched sessions while the fetch was in flight;
   // a stale response must not render into the current session.
   if (H.currentId !== id) return;
+  if (!isLatestTranscriptSeq(id, seq)) return;
   if (!r.ok) { notice("error", "Failed to load transcript"); return; }
   const data = await r.json();
   if (H.currentId !== id) return;
+  if (!isLatestTranscriptSeq(id, seq)) return;
   renderTranscriptMessages(data.messages || []);
   stick = true;
   afterContent();
@@ -621,6 +639,7 @@ async function loadArchivedTranscript(id) {
 async function refreshAutomatedTranscript() {
   const id = H.currentId;
   if (!id) return;
+  const seq = nextTranscriptSeq(id);
   const wasStick = stick;
   try {
     const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
@@ -629,6 +648,7 @@ async function refreshAutomatedTranscript() {
     // The user may have switched sessions while the fetch was in flight;
     // a stale response must not render into the current session.
     if (H.currentId !== id) return;
+    if (!isLatestTranscriptSeq(id, seq)) return;
     renderTranscriptMessages(data.messages || []);
     stick = wasStick;
     afterContent();
