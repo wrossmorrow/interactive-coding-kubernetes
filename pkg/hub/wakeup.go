@@ -338,6 +338,16 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 		s.metaMu.Unlock()
 		return
 	}
+	// Re-check lifecycle state inside the lock: the outer guards ran
+	// against the stale index copy before the network call.
+	if cur.Status == sessions.StatusClosed || cur.SessionKind.IsAutomated() || cur.SessionKind == sessions.KindAnalyst {
+		s.metaMu.Unlock()
+		return
+	}
+	if effectiveWakePolicy(cur) == sessions.WakePolicyOff {
+		s.metaMu.Unlock()
+		return
+	}
 	if pr <= 0 {
 		// No open PR for the live branch: unlink a stale auto-linked PR so
 		// the session is not stuck showing the old branch/PR.
@@ -347,6 +357,11 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 		}
 		cur.PRNumber = 0
 		cur.PRAutoLinked = false
+		cur.LastProcessedReviewID = 0
+		cur.WakeupsSinceHumanTurn = 0
+		cur.LastReviewSessionID = ""
+		cur.WakeSummary = ""
+		cur.LastWakeAt = ""
 		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		if err := s.saveMetadata(ctx, cur); err != nil {
 			s.metaMu.Unlock()
@@ -365,6 +380,11 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 	}
 	cur.PRNumber = pr
 	cur.PRAutoLinked = true
+	cur.LastProcessedReviewID = 0
+	cur.WakeupsSinceHumanTurn = 0
+	cur.LastReviewSessionID = ""
+	cur.WakeSummary = ""
+	cur.LastWakeAt = ""
 	cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := s.saveMetadata(ctx, cur); err != nil {
 		s.metaMu.Unlock()
