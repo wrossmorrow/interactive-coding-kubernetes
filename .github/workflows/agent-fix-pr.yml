@@ -65,7 +65,7 @@ jobs:
           )
         )
       }}
-    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-fix-pr.yml@main
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-fix-pr.yml@v0.0.23
     with:
       runner: interactive-coding-kubernetes-author
       pr-number: ${{ format('{0}', inputs.pr_number || github.event.pull_request.number || github.event.issue.number) }}
