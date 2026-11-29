@@ -101,11 +101,12 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {} } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const calls = [];
   const elements = new Map();
   const eventSources = [];
+  const transcriptBodies = transcriptResponses ? [...transcriptResponses] : null;
 
   const getEl = (sel) => {
     if (!elements.has(sel)) elements.set(sel, new FakeElement("div"));
@@ -152,7 +153,11 @@ function makeEnv({ metaOverride = {} } = {}) {
     if (url === "/api/models") return ok({ models: [], defaultModel: "" });
     if (url === "/api/sessions") return ok({ sessions: [meta] });
     if (url === `/api/sessions/${meta.session_id}`) return ok(meta);
-    if (url === `/api/sessions/${meta.session_id}/transcript`) return ok({ messages: [] });
+    if (url === `/api/sessions/${meta.session_id}/transcript`) {
+      if (transcriptBodies && transcriptBodies.length > 1) return ok(transcriptBodies.shift());
+      if (transcriptBodies && transcriptBodies.length === 1) return ok(transcriptBodies[0]);
+      return ok({ messages: [] });
+    }
     if (url.endsWith("/api/cmd")) return ok({ success: true, data: { isStreaming: false } });
     if (url.endsWith("/api/info")) return ok({ cwd: "/home/pi", branch: "main" });
     return ok({});
@@ -197,8 +202,9 @@ function makeEnv({ metaOverride = {} } = {}) {
 async function bootApp(opts) {
   const env = makeEnv(opts);
   vm.runInContext(APP_JS, env.context, { filename: "app.js" });
+  const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
-    if (env.element("#tb-title").textContent === baseMeta.session_name) return env;
+    if (env.element("#tb-title").textContent === title) return env;
     await new Promise((r) => setTimeout(r, 5));
   }
   throw new Error("boot did not complete");
@@ -320,4 +326,77 @@ test("/abort with extra args still sends cmd(\"abort\")", async () => {
   input.value = "/abort extra args";
   input._fire("keydown", ENTER);
   assert.equal(env.abortCalls().length, 1);
+});
+
+// ── ARC live read-only sessions (issue #26) ──
+
+const automatedMeta = {
+  ...baseMeta,
+  running: false,
+  status: "active",
+  session_kind: "review",
+  session_name: "live-review",
+};
+
+const userMsg = (text) => ({ role: "user", content: [{ type: "text", text }] });
+
+test("automated live session never connects the interactive proxy", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta });
+  // Only the hub events EventSource may be created; the interactive
+  // session EventSource /s/<id>/api/events must never start for ARC runs.
+  assert.equal(env.eventSources.length, 1, "only the hub event stream should be open");
+  assert.equal(env.eventSources[0].url, "/api/hub/events");
+  assert.equal(env.element("#editor").hidden, true, "composer stays hidden for ARC sessions");
+});
+
+test("live automated session shows live read-only banner and offers Fork", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta });
+  assert.equal(env.element("#archive-banner").hidden, false);
+  assert.equal(
+    env.element("#archive-msg").textContent,
+    "Live CI session (read-only — updates automatically)."
+  );
+  const acts = env.element("#archive-actions").children.map((c) => c.textContent);
+  assert.ok(acts.includes("Fork Session"), `expected Fork button, got ${JSON.stringify(acts)}`);
+  assert.ok(!acts.includes("Rejoin Session"), "no Rejoin button for automated sessions");
+});
+
+test("session_updated refreshes the transcript and swaps the banner on active→closed", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [
+      { messages: [userMsg("turn one")] },
+      { messages: [userMsg("turn one"), { role: "assistant", content: [{ type: "text", text: "turn two" }] }] },
+    ],
+  });
+  const transcriptCalls = () => env.calls.filter((c) => c.url.endsWith("/transcript")).length;
+  const before = transcriptCalls();
+
+  // In-progress update: transcript is re-fetched and re-rendered.
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(transcriptCalls() > before, "transcript re-fetched on session_updated");
+  assert.equal(
+    env.element("#archive-msg").textContent,
+    "Live CI session (read-only — updates automatically).",
+    "banner unchanged while the session stays active"
+  );
+
+  // Finalization: banner flips to the archived state.
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, status: "closed", updated_at: "2025-01-01T00:00:10Z", ended_at: "2025-01-01T00:00:10Z", end_reason: "completed" } });
+  assert.equal(
+    env.element("#archive-msg").textContent,
+    "Read-only archived session (0 running daemons). Fork to continue in a new session."
+  );
+  const acts = env.element("#archive-actions").children.map((c) => c.textContent);
+  assert.ok(acts.includes("Fork Session"), `expected Fork button, got ${JSON.stringify(acts)}`);
+});
+
+test("automated sessions with status active after SSE events do not become live", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta });
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, running: true, status: "active" } });
+  await new Promise((r) => setTimeout(r, 50));
+  // ARC sessions are never drivable interactively, even if the hub claims running.
+  assert.equal(env.eventSources.length, 1, "no interactive session EventSource for ARC runs");
+  assert.equal(env.element("#editor").hidden, true, "composer stays hidden");
 });

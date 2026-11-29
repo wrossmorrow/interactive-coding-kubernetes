@@ -51,9 +51,10 @@ func (s *Server) handleAnalystListSessions(w http.ResponseWriter, r *http.Reques
 	for i := range metas {
 		meta := metas[i]
 		meta.Running = running[meta.SessionID]
-		if meta.Status == sessions.StatusActive && !meta.Running {
+		if meta.Status == sessions.StatusActive && !meta.Running && !meta.SessionKind.IsAutomated() {
 			meta.Status = sessions.StatusPaused
 		}
+		normalizeAutomatedStatus(&meta)
 		if kindFilter != "" && string(meta.SessionKind) != kindFilter {
 			continue
 		}
