@@ -101,8 +101,13 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
+  const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
+  // When set, transcript fetches for the boot session wait on the gate
+  // until releaseTranscripts() resolves it (used to hold an in-flight
+  // refreshAutomatedTranscript response).
+  let transcriptGate = null;
   const calls = [];
   const elements = new Map();
   const eventSources = [];
@@ -153,7 +158,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null } = {}) {
     if (url === "/api/models") return ok({ models: [], defaultModel: "" });
     if (url === "/api/sessions") return ok({ sessions: [meta] });
     if (url === `/api/sessions/${meta.session_id}`) return ok(meta);
+    if (second && url === `/api/sessions/${second.session_id}`) return ok(second);
     if (url === `/api/sessions/${meta.session_id}/transcript`) {
+      if (transcriptGate) await transcriptGate.promise;
       if (transcriptBodies && transcriptBodies.length > 1) return ok(transcriptBodies.shift());
       if (transcriptBodies && transcriptBodies.length === 1) return ok(transcriptBodies[0]);
       return ok({ messages: [] });
@@ -196,6 +203,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null } = {}) {
       es.onmessage({ data: JSON.stringify(ev) });
     },
     abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
+    holdTranscripts() {
+      if (transcriptGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      transcriptGate = { promise, resolve };
+    },
+    releaseTranscripts() {
+      if (!transcriptGate) return;
+      const g = transcriptGate;
+      transcriptGate = null;
+      g.resolve();
+    },
   };
 }
 
@@ -427,4 +446,40 @@ test("empty, interactive and analyst kinds stay interactive (mirrors hub Kind.Is
     assert.ok(acts.includes("Rejoin Session"), `kind ${kind}: expected Rejoin button, got ${JSON.stringify(acts)}`);
     assert.ok(!acts.includes("Fork Session"), `kind ${kind}: no Fork button for interactive sessions`);
   }
+});
+
+test("refreshAutomatedTranscript ignores responses after the user switches sessions", async () => {
+  const staleBody = { messages: [userMsg("stale turn")] };
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [{ messages: [userMsg("boot turn")] }, staleBody],
+    secondMeta: { session_id: "sess_2", session_name: "second", running: false, status: "active", session_kind: "review" },
+  });
+  // Let the boot-time transcript load settle.
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_1");
+
+  const textOfTree = (e) => {
+    let t = e._text || "";
+    for (const c of e.children) t += " " + (c instanceof FakeElement ? textOfTree(c) : (c.text || ""));
+    return t;
+  };
+  const sess1TranscriptCalls = () => env.calls.filter((c) => c.url.includes("sess_1/transcript")).length;
+  const before = sess1TranscriptCalls();
+
+  // Hold the refresh's transcript fetch, then switch sessions mid-flight.
+  env.holdTranscripts();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  assert.ok(sess1TranscriptCalls() > before, "refresh issued a transcript fetch");
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "switched to the second session");
+
+  env.releaseTranscripts();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const rootText = textOfTree(env.element("#transcript"));
+  assert.ok(!rootText.includes("stale turn"), `stale response must not render into the current session, got: ${rootText}`);
+  assert.ok(rootText.includes("No messages recorded"), `current session transcript should be intact, got: ${rootText}`);
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "still viewing the second session");
 });

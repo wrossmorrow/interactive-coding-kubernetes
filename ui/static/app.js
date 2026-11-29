@@ -622,6 +622,9 @@ async function refreshAutomatedTranscript() {
     const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
     if (!r.ok) return;
     const data = await r.json();
+    // The user may have switched sessions while the fetch was in flight;
+    // a stale response must not render into the current session.
+    if (H.currentId !== id) return;
     renderTranscriptMessages(data.messages || []);
     stick = wasStick;
     afterContent();
