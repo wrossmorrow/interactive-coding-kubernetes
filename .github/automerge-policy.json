@@ -1,0 +1,25 @@
+{
+  "dryRun": true,
+  "requireAgentAudit": true,
+  "allowedBranchPrefixes": ["bot/"],
+  "optInLabel": "automerge",
+  "blockLabels": ["needs-human", "do-not-merge", "skip-automerge"],
+  "maxChangedFiles": 10,
+  "maxChangedLines": 500,
+  "blockedPaths": [
+    ".github/**",
+    "**/CODEOWNERS",
+    "charts/**/templates/rbac.yaml",
+    "charts/**/templates/serviceaccount.yaml",
+    "charts/**/templates/deployment.yaml",
+    "images/**",
+    "pkg/k8s/render.go",
+    "pkg/piconfig/env.go",
+    "pkg/hub/tokens.go",
+    "pkg/hub/mcp.go",
+    "pkg/hub/archive.go",
+    "pkg/hub/github_app.go",
+    "go.mod",
+    "go.sum"
+  ]
+}
