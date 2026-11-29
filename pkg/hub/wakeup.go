@@ -39,6 +39,14 @@ type ReviewFetcher interface {
 	ListReviews(ctx context.Context, repo string, pr int, etag string) (reviews []PullReview, newETag string, notModified bool, err error)
 }
 
+// PRFinder is the optional extension used by WakeWatcher to discover open PRs
+// for a branch. It is intentionally never required for review polling itself.
+type PRFinder interface {
+	// FindOpenPR returns the number of the open pull request whose head branch
+	// matches branch in owner/repo, or 0 (with nil error) when none exists.
+	FindOpenPR(ctx context.Context, repo, branch string) (int, error)
+}
+
 // GitHubReviewFetcher polls GitHub's REST API using conditional ETags.
 type GitHubReviewFetcher struct {
 	BaseURL       string
@@ -47,15 +55,18 @@ type GitHubReviewFetcher struct {
 	HTTPClient    *http.Client
 }
 
-func (g *GitHubReviewFetcher) ListReviews(ctx context.Context, repo string, pr int, etag string) ([]PullReview, string, bool, error) {
+func (g *GitHubReviewFetcher) baseURL() string {
 	base := strings.TrimRight(g.BaseURL, "/")
 	if base == "" {
 		base = "https://api.github.com"
 	}
-	u := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", base, repo, pr)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	return base
+}
+
+func (g *GitHubReviewFetcher) newRequest(ctx context.Context, rawURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, etag, false, err
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "k8s-agents-session-hub")
@@ -63,21 +74,33 @@ func (g *GitHubReviewFetcher) ListReviews(ctx context.Context, repo string, pr i
 	if g.TokenProvider != nil {
 		minted, terr := g.TokenProvider.Token(ctx)
 		if terr != nil {
-			return nil, etag, false, fmt.Errorf("github auth token: %w", terr)
+			return nil, fmt.Errorf("github auth token: %w", terr)
 		}
 		tok = minted
 	}
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
+	return req, nil
+}
+
+func (g *GitHubReviewFetcher) httpClient() *http.Client {
+	if g.HTTPClient != nil {
+		return g.HTTPClient
+	}
+	return &http.Client{Timeout: 15 * time.Second}
+}
+
+func (g *GitHubReviewFetcher) ListReviews(ctx context.Context, repo string, pr int, etag string) ([]PullReview, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", g.baseURL(), repo, pr)
+	req, err := g.newRequest(ctx, u)
+	if err != nil {
+		return nil, etag, false, err
+	}
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
-	client := g.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
-	resp, err := client.Do(req)
+	resp, err := g.httpClient().Do(req)
 	if err != nil {
 		return nil, etag, false, err
 	}
@@ -99,6 +122,41 @@ func (g *GitHubReviewFetcher) ListReviews(ctx context.Context, repo string, pr i
 		nextETag = etag
 	}
 	return reviews, nextETag, false, nil
+}
+
+// FindOpenPR returns the number of the open pull request whose head branch
+// matches branch in owner/repo via gh's pulls endpoint. It returns (0, nil)
+// when no open PR exists. Errors surface transport/HTTP failures to the caller,
+// which decides whether to link.
+func (g *GitHubReviewFetcher) FindOpenPR(ctx context.Context, repo, branch string) (int, error) {
+	parts := strings.Split(strings.TrimSpace(repo), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return 0, fmt.Errorf("invalid repo %q", repo)
+	}
+	u := fmt.Sprintf("%s/repos/%s/pulls?head=%s:%s&state=open&per_page=1", g.baseURL(), repo, parts[0], branch)
+	req, err := g.newRequest(ctx, u)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := g.httpClient().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return 0, fmt.Errorf("github open PR lookup %s [%s]: HTTP %d: %s", repo, branch, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var pulls []struct {
+		Number int `json:"number"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&pulls); err != nil {
+		return 0, err
+	}
+	if len(pulls) == 0 {
+		return 0, nil
+	}
+	return pulls[0].Number, nil
 }
 
 // ParseAgentrunnerSessionID extracts the archived ARC v2 review session UUID
@@ -218,6 +276,72 @@ func (w *WakeWatcher) Start(ctx context.Context) func() {
 	}
 }
 
+// skippedAutoLinkBranch reports whether branch is a default/detached marker
+// whose auto-linked PR is never useful.
+func skippedAutoLinkBranch(branch string) bool {
+	switch branch {
+	case "main", "master", "HEAD":
+		return true
+	}
+	return false
+}
+
+// maybeLinkOpenPR auto-discovers an open PR whose head branch matches
+// meta.Branch and links it to the session. It is best-effort: failures are
+// logged and the session is left unlinked so the next tick can retry.
+func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metadata) {
+	if meta == nil {
+		return
+	}
+	finder, ok := w.fetcher.(PRFinder)
+	if !ok {
+		return
+	}
+	if meta.Status == sessions.StatusClosed || meta.SessionKind.IsAutomated() || meta.SessionKind == sessions.KindAnalyst {
+		return
+	}
+	if meta.Repo == "" || meta.Branch == "" || skippedAutoLinkBranch(meta.Branch) {
+		return
+	}
+	if meta.PRNumber != 0 {
+		return
+	}
+	if effectiveWakePolicy(meta) == sessions.WakePolicyOff {
+		return
+	}
+	pr, err := finder.FindOpenPR(ctx, meta.Repo, meta.Branch)
+	if err != nil {
+		log.Printf("wakeup: find open PR for %s#%s: %v", meta.Repo, meta.Branch, err)
+		return
+	}
+	if pr <= 0 {
+		return
+	}
+	s := w.hub
+	s.metaMu.Lock()
+	cur, lerr := s.loadMetadata(ctx, meta.SessionID)
+	if lerr != nil || cur == nil {
+		s.metaMu.Unlock()
+		return
+	}
+	// A concurrent manual Link PR (or a previous tick) wins.
+	if cur.PRNumber != 0 {
+		s.metaMu.Unlock()
+		return
+	}
+	cur.PRNumber = pr
+	cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := s.saveMetadata(ctx, cur); err != nil {
+		s.metaMu.Unlock()
+		log.Printf("wakeup: persist linked PR %s#%d: %v", meta.Repo, pr, err)
+		return
+	}
+	*meta = *cur
+	s.metaMu.Unlock()
+	cur.Running = s.spawner != nil && s.spawner.Running(cur.SessionID)
+	s.broadcastSessionUpdate(cur)
+}
+
 // PollOnce performs one conditional-ETag sweep across all eligible interactive sessions.
 func (w *WakeWatcher) PollOnce(ctx context.Context) {
 	metas := w.hub.listSessionMetas(ctx)
@@ -227,6 +351,7 @@ func (w *WakeWatcher) PollOnce(ctx context.Context) {
 	}
 	for i := range metas {
 		meta := metas[i]
+		w.maybeLinkOpenPR(ctx, &meta)
 		sessCtx, sessCancel := context.WithTimeout(ctx, 2*time.Minute)
 		err := w.checkSession(sessCtx, &meta)
 		sessCancel()

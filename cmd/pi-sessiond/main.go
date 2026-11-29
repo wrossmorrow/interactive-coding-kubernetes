@@ -84,6 +84,7 @@ func main() {
 	}
 
 	uploader := sessions.NewUploader(store, flushInterval, sessions.DefaultMaxPartBytes, nil)
+	uploader.SetWorkDir(workDir)
 
 	// Clone the target GitHub repo (if configured and not yet present) before
 	// rehydrating workspace.bundle so unpushed commits and dirty edits apply

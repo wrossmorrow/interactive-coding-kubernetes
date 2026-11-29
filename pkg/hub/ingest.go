@@ -91,6 +91,13 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if incoming.ForkedFrom == "" {
 		incoming.ForkedFrom = existing.ForkedFrom
 	}
+	// Accept updated non-empty Branch/HeadSHA from daemon flushes, unless the
+	// hub already has an explicitly linked PR targeting a different branch:
+	// the linked PR's head branch wins over a stale daemon-reported branch.
+	// HeadSHA updates freely.
+	if incoming.Branch == "" || (existing.PRNumber > 0 && existing.Branch != "" && existing.Branch != incoming.Branch) {
+		incoming.Branch = existing.Branch
+	}
 	if incoming.HeadSHA == "" {
 		incoming.HeadSHA = existing.HeadSHA
 	}

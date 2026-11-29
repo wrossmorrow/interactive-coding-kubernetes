@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,5 +173,97 @@ func TestRewriteSessionHeaderCWD(t *testing.T) {
 	bare := []byte(`{"type":"message","message":{"role":"user"}}` + "\n")
 	if !bytes.Equal(RewriteSessionHeaderCWD(bare, "/work/repo"), bare) {
 		t.Fatal("non-session JSONL should not be modified")
+	}
+}
+
+func TestUploaderRefreshesGitStateOnFlush(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	ctx := context.Background()
+
+	run := func(t *testing.T, dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	repoDir := t.TempDir()
+	run(t, repoDir, "init", "-b", "feat/init")
+	run(t, repoDir, "config", "user.name", "Test")
+	run(t, repoDir, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(repoDir, "seed.txt"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, repoDir, "add", ".")
+	run(t, repoDir, "commit", "-m", "init")
+	headSHA := run(t, repoDir, "rev-parse", "HEAD")
+
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed metadata with intentionally stale branch/sha so the flush's live
+	// re-read has something to override.
+	staleMeta := Metadata{SessionID: testSessionID, SessionKind: KindInteractive, Status: StatusActive, Repo: "org/repo", Branch: "feat/stale", HeadSHA: "stale"}
+	staleJSON, _ := json.Marshal(staleMeta)
+	if err := store.Put(ctx, MetadataKey(testSessionID), staleJSON, JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	u := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	u.SetWorkDir(repoDir)
+
+	seedRef := &Ref{SessionID: testSessionID, Path: "", SessionKind: KindInteractive, Git: workspace.GitState{Repo: "org/repo", Branch: "feat/stale", HeadSHA: "stale"}}
+	st, err := u.Flush(ctx, seedRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Metadata == nil {
+		t.Fatal("missing metadata after flush")
+	}
+	// Live re-read must override the stale ref-carried state.
+	if st.Metadata.Branch != "feat/init" {
+		t.Fatalf("branch = %q, want %q", st.Metadata.Branch, "feat/init")
+	}
+	if st.Metadata.HeadSHA != headSHA {
+		t.Fatalf("head sha = %q, want %q", st.Metadata.HeadSHA, headSHA)
+	}
+	if st.Metadata.Repo != "org/repo" {
+		t.Fatalf("repo = %q, want %q", st.Metadata.Repo, "org/repo")
+	}
+
+	// A separate session whose kind is analyst must not refresh from git.
+	an := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	an.SetWorkDir(repoDir)
+	anRef := &Ref{SessionID: "analyst-sess", Path: "", SessionKind: KindAnalyst, Git: workspace.GitState{Repo: "org/repo", Branch: "feat/stale", HeadSHA: "stale"}}
+	ast, err := an.Flush(ctx, anRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ast.Metadata == nil {
+		t.Fatal("missing analyst metadata after flush")
+	}
+	if ast.Metadata.Branch != "feat/stale" || ast.Metadata.HeadSHA != "stale" {
+		t.Fatalf("analyst metadata refreshed from git: %+v", ast.Metadata)
+	}
+
+	// Detached HEAD: branch is ignored (previous branch retained), sha updates.
+	run(t, repoDir, "checkout", "--detach", "HEAD")
+	detachedSHA := run(t, repoDir, "rev-parse", "HEAD")
+	st2, err := u.Flush(ctx, &Ref{SessionID: testSessionID, Path: "", SessionKind: KindInteractive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Metadata.Branch != "feat/init" {
+		t.Fatalf("detached head branch = %q, want retained %q", st2.Metadata.Branch, "feat/init")
+	}
+	if st2.Metadata.HeadSHA != detachedSHA {
+		t.Fatalf("detached head sha = %q, want %q", st2.Metadata.HeadSHA, detachedSHA)
 	}
 }
