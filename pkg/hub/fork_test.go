@@ -1,0 +1,258 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// forkRecordingSpawner records the SpawnSpecs handed to it so tests can
+// assert on what the forked session was provisioned with.
+type forkRecordingSpawner struct {
+	mu    sync.Mutex
+	specs []SpawnSpec
+}
+
+func (f *forkRecordingSpawner) Spawn(_ context.Context, spec SpawnSpec) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.specs = append(f.specs, spec)
+	return "http://127.0.0.1:9", nil
+}
+func (f *forkRecordingSpawner) Endpoint(string) (string, bool)     { return "", false }
+func (f *forkRecordingSpawner) Running(string) bool                { return false }
+func (f *forkRecordingSpawner) WaitExit(context.Context, string)   {}
+func (f *forkRecordingSpawner) Stop(context.Context, string) error { return nil }
+func (f *forkRecordingSpawner) CloseAll() error                    { return nil }
+
+func (f *forkRecordingSpawner) lastSpec(t *testing.T) SpawnSpec {
+	t.Helper()
+	specs := f.lastSpecs(t)
+	if len(specs) == 0 {
+		t.Fatal("spawner recorded no spawns")
+	}
+	return specs[len(specs)-1]
+}
+
+func (f *forkRecordingSpawner) lastSpecs(t *testing.T) []SpawnSpec {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]SpawnSpec(nil), f.specs...)
+}
+
+// TestForkSessionAppliesOverrides verifies that explicit toolchain/size/model/
+// provider/name overrides are applied to the forked metadata and the spawn
+// spec, and that the source session is left untouched.
+func TestForkSessionAppliesOverrides(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-src",
+		SessionName: "src-name",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+		ModelConfig: map[string]any{"provider": "openai", "modelId": "gpt-x"},
+	})
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{Store: store, Spawner: sp})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{
+		"name":      "my-fork",
+		"toolchain": "rust",
+		"size":      "medium",
+		"provider":  "anthropic",
+		"model":     "claude-y",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+	}
+	var forked sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	if forked.SessionID == "" || forked.SessionID == "sess-fork-src" {
+		t.Fatalf("forked session id = %q, want fresh id", forked.SessionID)
+	}
+	if forked.SessionName != "my-fork" {
+		t.Fatalf("name = %q, want %q", forked.SessionName, "my-fork")
+	}
+	if forked.Toolchain != "rust" {
+		t.Fatalf("toolchain = %q, want %q", forked.Toolchain, "rust")
+	}
+	if forked.Size != sessions.SizeMedium {
+		t.Fatalf("size = %q, want %q", forked.Size, sessions.SizeMedium)
+	}
+	if got := forked.ModelConfig["provider"]; got != "anthropic" {
+		t.Fatalf("provider = %v, want %q", got, "anthropic")
+	}
+	if got := forked.ModelConfig["modelId"]; got != "claude-y" {
+		t.Fatalf("modelId = %v, want %q", got, "claude-y")
+	}
+	if forked.ForkedFrom != "sess-fork-src" {
+		t.Fatalf("forked_from = %q, want %q", forked.ForkedFrom, "sess-fork-src")
+	}
+
+	spec := sp.lastSpec(t)
+	if spec.Toolchain != "rust" || spec.Size != sessions.SizeMedium {
+		t.Fatalf("spawn spec toolchain/size = %q/%q, want rust/medium", spec.Toolchain, spec.Size)
+	}
+	if spec.Provider != "anthropic" || spec.Model != "claude-y" {
+		t.Fatalf("spawn spec provider/model = %q/%q, want anthropic/claude-y", spec.Provider, spec.Model)
+	}
+	if spec.SessionName != "my-fork" {
+		t.Fatalf("spawn spec name = %q, want %q", spec.SessionName, "my-fork")
+	}
+
+	// The source session must remain untouched.
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("sess-fork-src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var src sessions.Metadata
+	if err := json.Unmarshal(raw, &src); err != nil {
+		t.Fatal(err)
+	}
+	if src.Toolchain != "golang" || src.Size != sessions.SizeSmall {
+		t.Fatalf("source mutated: toolchain=%q size=%q", src.Toolchain, src.Size)
+	}
+	if src.ModelConfig["provider"] != "openai" || src.ModelConfig["modelId"] != "gpt-x" {
+		t.Fatalf("source model config mutated: %v", src.ModelConfig)
+	}
+}
+
+// TestForkSessionEmptyBodyBackwardsCompat verifies that an empty "{}" request
+// body inherits every value from the source session.
+func TestForkSessionEmptyBodyBackwardsCompat(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-src",
+		SessionName: "src-name",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Toolchain:   "golang",
+		Size:        sessions.SizeMedium,
+		ModelConfig: map[string]any{"provider": "openai", "modelId": "gpt-x"},
+	})
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{Store: store, Spawner: sp})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+	}
+	var forked sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	if forked.SessionName != "src-name (fork)" {
+		t.Fatalf("name = %q, want %q", forked.SessionName, "src-name (fork)")
+	}
+	if forked.Toolchain != "golang" || forked.Size != sessions.SizeMedium {
+		t.Fatalf("toolchain/size = %q/%q, want golang/medium", forked.Toolchain, forked.Size)
+	}
+	if forked.ModelConfig["provider"] != "openai" || forked.ModelConfig["modelId"] != "gpt-x" {
+		t.Fatalf("model config = %v, want provider openai/modelId gpt-x", forked.ModelConfig)
+	}
+
+	spec := sp.lastSpec(t)
+	if spec.Toolchain != "golang" || spec.Size != sessions.SizeMedium {
+		t.Fatalf("spawn spec toolchain/size = %q/%q, want golang/medium", spec.Toolchain, spec.Size)
+	}
+	if spec.Provider != "openai" || spec.Model != "gpt-x" {
+		t.Fatalf("spawn spec provider/model = %q/%q, want openai/gpt-x", spec.Provider, spec.Model)
+	}
+}
+
+// TestForkSessionInvalidSize verifies that a non-preset size is rejected with 400.
+func TestForkSessionInvalidSize(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-src",
+		SessionName: "src-name",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+	})
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{Store: store, Spawner: sp})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{"size": "huge"})
+	if resp.StatusCode != http.StatusBadRequest {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("fork status = %d (want %d): %s", resp.StatusCode, http.StatusBadRequest, string(b))
+	}
+	_ = resp.Body.Close()
+
+	if len(sp.lastSpecs(t)) > 0 {
+		t.Fatal("spawner must not be called when size validation fails")
+	}
+}
+
+// TestForkSessionNameOnlyOverride verifies that a name-only override leaves
+// every other value inherited from the source session.
+func TestForkSessionNameOnlyOverride(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-src",
+		SessionName: "src-name",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Toolchain:   "python",
+		Size:        sessions.SizeLarge,
+	})
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{Store: store, Spawner: sp})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{"name": "renamed"})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+	}
+	var forked sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	if forked.SessionName != "renamed" {
+		t.Fatalf("name = %q, want %q", forked.SessionName, "renamed")
+	}
+	if forked.Toolchain != "python" || forked.Size != sessions.SizeLarge {
+		t.Fatalf("toolchain/size = %q/%q, want python/large", forked.Toolchain, forked.Size)
+	}
+}

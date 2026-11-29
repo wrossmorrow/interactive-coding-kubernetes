@@ -1201,7 +1201,7 @@ func TestBuildSandboxPodResourceSizes(t *testing.T) {
 		{"python auto defaults to small", sessions.KindInteractive, "python", "", "1", "2Gi", "4Gi"},
 		{"analyst auto defaults to small even on golang", sessions.KindAnalyst, "golang", "", "1", "2Gi", "4Gi"},
 		{"explicit small overrides golang", sessions.KindInteractive, "golang", sessions.SizeSmall, "1", "2Gi", "4Gi"},
-		{"explicit large", sessions.KindInteractive, "golang", sessions.SizeLarge, "4", "8Gi", "16Gi"},
+		{"explicit large", sessions.KindInteractive, "golang", sessions.SizeLarge, "4", "8Gi", "8Gi"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

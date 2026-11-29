@@ -109,6 +109,28 @@
 </div>
 
 <div id="modal-backdrop" hidden>
+  <form id="fork-modal" hidden>
+    <div class="modal-title">Fork Session</div>
+    <label>Name <input id="fm-name" type="text" placeholder="forked session name"></label>
+    <label>Toolchain
+      <select id="fm-toolchain">
+        <option value="">same as source (auto)</option>
+      </select>
+    </label>
+    <label>Size
+      <select id="fm-size">
+        <option value="">auto (same as source)</option>
+        <option value="small">small (1 CPU / 2Gi)</option>
+        <option value="medium">medium (2 CPU / 4Gi)</option>
+        <option value="large">large (4 CPU / 8Gi)</option>
+      </select>
+    </label>
+    <label>Model <select id="fm-model"></select></label>
+    <div class="modal-actions">
+      <button type="button" class="btn" id="fm-cancel">Cancel</button>
+      <button type="submit" class="btn primary">Fork Session</button>
+    </div>
+  </form>
   <form id="new-modal">
     <div class="modal-title">New Session</div>
     <label>Mode

@@ -649,7 +649,9 @@ func sandboxResources(kind sessions.Kind, toolchain, size string) corev1.Resourc
 	var cpu, mem, disk string
 	switch s {
 	case sessions.SizeLarge:
-		cpu, mem, disk = "4000m", "8Gi", "16Gi"
+		// 8Gi + 1Gi egress-proxy + 1Gi github-auth = 10Gi, within GKE Autopilot's
+		// 10Gi pod ephemeral-storage maximum.
+		cpu, mem, disk = "4000m", "8Gi", "8Gi"
 	case sessions.SizeMedium:
 		cpu, mem, disk = "2000m", "4Gi", "8Gi"
 	default:
