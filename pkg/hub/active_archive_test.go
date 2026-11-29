@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -383,5 +384,77 @@ func TestAutomatedStalenessFallback(t *testing.T) {
 	}
 	if st, ok := listStatuses(t, listBody2)["ar-fresh-1"]; !ok || st != sessions.StatusActive {
 		t.Fatalf("fresh automated session list status = %s, want active", st)
+	}
+}
+
+func TestLateActiveUpdateSerializesAgainstConcurrentFinalize(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	const sessionID = "ar-race-1"
+	seedTestMetadata(t, store, sessions.Metadata{
+		SessionID:   sessionID,
+		SessionName: "race",
+		SessionKind: sessions.KindReview,
+		Status:      sessions.StatusActive,
+		Repo:        "wrossmorrow/k8s-agents",
+		StartedAt:   time.Now().UTC().Add(-1 * time.Minute).Format(time.RFC3339),
+		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+	})
+
+	// A closed archive update is a concurrent finalize. The late-active
+	// update must never commit an active state over the finalized one.
+	closedReq := buildArchiveMultipart(t, "sink-secret-token", archiveMeta(sessionID, "closed"), "")
+	activeReq := buildArchiveMultipart(t, "sink-secret-token", archiveMeta(sessionID, "active"), "")
+
+	var wg sync.WaitGroup
+	var closedW, activeW *httptest.ResponseRecorder
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, closedReq)
+		closedW = w
+	}()
+	go func() {
+		defer wg.Done()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, activeReq)
+		activeW = w
+	}()
+	wg.Wait()
+
+	if closedW == nil || closedW.Code != http.StatusOK {
+		t.Fatalf("closed archive update status = %d, want 200", closedW.Code)
+	}
+	if activeW == nil || (activeW.Code != http.StatusOK && activeW.Code != http.StatusConflict) {
+		t.Fatalf("late active update status = %d, want 200 or 409", activeW.Code)
+	}
+
+	// Regardless of which request won the race, the final stored state must
+	// be closed with a _closed object present: never status=active with a
+	// stale _closed key, nor a _closed write silently dropped.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b, err := store.Get(ctx, sessions.MetadataKey(sessionID))
+	if err != nil {
+		t.Fatalf("read final metadata: %v", err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(b, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusClosed {
+		t.Fatalf("final status = %s, want closed", meta.Status)
+	}
+	if _, err := store.Get(ctx, sessions.ClosedKey(sessionID)); err != nil {
+		t.Fatalf("_closed must be written after finalize: %v", err)
 	}
 }

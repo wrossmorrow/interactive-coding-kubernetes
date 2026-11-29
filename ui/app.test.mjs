@@ -400,3 +400,31 @@ test("automated sessions with status active after SSE events do not become live"
   assert.equal(env.eventSources.length, 1, "no interactive session EventSource for ARC runs");
   assert.equal(env.element("#editor").hidden, true, "composer stays hidden");
 });
+
+test("unknown and case-variant kinds classify as automated (mirrors hub Kind.IsAutomated)", async () => {
+  for (const kind of ["Review", "swarm", "future-kind"]) {
+    const env = await bootApp({ metaOverride: { ...automatedMeta, session_kind: kind } });
+    assert.equal(env.eventSources.length, 1, `kind ${kind}: only the hub events EventSource should be open`);
+    assert.equal(env.eventSources[0].url, "/api/hub/events");
+    assert.equal(env.element("#editor").hidden, true, `kind ${kind}: composer must stay hidden`);
+    assert.equal(env.element("#archive-banner").hidden, false, `kind ${kind}: archive banner must be shown`);
+    assert.equal(
+      env.element("#archive-msg").textContent,
+      "Live CI session (read-only — updates automatically).",
+      `kind ${kind}: live read-only banner`
+    );
+    const acts = env.element("#archive-actions").children.map((c) => c.textContent);
+    assert.ok(acts.includes("Fork Session"), `kind ${kind}: expected Fork button, got ${JSON.stringify(acts)}`);
+    assert.ok(!acts.includes("Rejoin Session"), `kind ${kind}: no Rejoin button`);
+  }
+});
+
+test("empty, interactive and analyst kinds stay interactive (mirrors hub Kind.IsAutomated)", async () => {
+  for (const kind of ["", "interactive", "analyst"]) {
+    const env = await bootApp({ metaOverride: { ...automatedMeta, running: false, status: "paused", session_kind: kind } });
+    assert.equal(env.element("#archive-banner").hidden, false, `kind ${kind}: archive banner shown for stopped session`);
+    const acts = env.element("#archive-actions").children.map((c) => c.textContent);
+    assert.ok(acts.includes("Rejoin Session"), `kind ${kind}: expected Rejoin button, got ${JSON.stringify(acts)}`);
+    assert.ok(!acts.includes("Fork Session"), `kind ${kind}: no Fork button for interactive sessions`);
+  }
+});

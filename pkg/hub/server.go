@@ -710,8 +710,13 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	} else {
 		// Session is already paused/stopped: finalize directly in hub without booting a pod.
+		// Hold metaMu across load+mutate+save+_closed write so a late active
+		// archive update racing this finalize cannot commit an active write
+		// over the closed state.
+		s.metaMu.Lock()
 		meta, err := s.loadMetadata(r.Context(), id)
 		if err != nil {
+			s.metaMu.Unlock()
 			if errors.Is(err, sessions.ErrNotFound) {
 				writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
 				return
@@ -725,6 +730,7 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		meta.EndedAt = now
 		meta.EndReason = "closed"
 		if err := s.saveMetadata(r.Context(), meta); err != nil {
+			s.metaMu.Unlock()
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 			return
 		}
@@ -737,6 +743,7 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		cb, _ := json.Marshal(rep)
 		_ = s.store.Put(r.Context(), sessions.ClosedKey(id), cb, sessions.JSONContentType)
 		_ = sessions.ComposeSession(r.Context(), s.store, id)
+		s.metaMu.Unlock()
 	}
 
 	s.tokens.Revoke(id)

@@ -70,9 +70,12 @@ function sessionAPI(path) {
 }
 
 // ARC-managed automated kinds: never interactively driven from the UI.
-const AUTOMATED_KINDS = new Set(["review", "suggest", "release-draft", "write-branch"]);
+// Mirrors the hub's Kind.IsAutomated rule (default-true): anything that is
+// not "", "interactive" or "analyst" is treated as automated, so unknown or
+// case-variant kinds are also classified as automated.
 function isAutomatedSession(meta) {
-  return !!(meta && AUTOMATED_KINDS.has(meta.session_kind));
+  if (!meta || !meta.session_kind) return false;
+  return meta.session_kind !== "interactive" && meta.session_kind !== "analyst";
 }
 
 function isLiveSession(meta) {
