@@ -335,13 +335,14 @@ button, input, select { font: inherit; color: inherit; }
   display: flex; align-items: center; justify-content: center; z-index: 30;
 }
 #modal-backdrop[hidden] { display: none; }
-#new-modal {
+#new-modal, #fork-modal {
   background: var(--bgElevated); border: 1px solid var(--borderAccent);
   padding: 16px; width: 380px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px;
 }
+#new-modal[hidden], #fork-modal[hidden] { display: none; }
 .modal-title { font-weight: 700; color: var(--accent); }
-#new-modal label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
-#new-modal input, #new-modal select {
+#new-modal label, #fork-modal label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+#new-modal input, #new-modal select, #fork-modal input, #fork-modal select {
   background: var(--bg); border: 1px solid var(--border); padding: 5px 8px; color: var(--fg);
 }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }

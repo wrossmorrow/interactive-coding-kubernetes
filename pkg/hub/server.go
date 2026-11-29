@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -733,18 +734,71 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
+
+	// Optional overrides. An empty body (or "{}") is fully backwards-compatible
+	// with the pre-override behavior: the fork inherits the source session's
+	// values.
+	var req struct {
+		Name      string `json:"name"`
+		Toolchain string `json:"toolchain"`
+		Size      string `json:"size"`
+		Provider  string `json:"provider"`
+		Model     string `json:"model"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	req.Size = strings.ToLower(strings.TrimSpace(req.Size))
+	if !sessions.ValidSize(req.Size) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid size: want small, medium, or large"})
+		return
+	}
+
 	raw, err := sessions.ReadRawJSONL(r.Context(), s.store, srcID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
 
-	newID := sessions.NewID()
-	now := time.Now().UTC().Format(time.RFC3339)
 	name := srcMeta.SessionName
 	if name != "" {
 		name += " (fork)"
 	}
+	if n := strings.TrimSpace(req.Name); n != "" {
+		name = n
+	}
+	toolchain := strings.TrimSpace(req.Toolchain)
+	if toolchain == "" {
+		toolchain = srcMeta.Toolchain
+	}
+	size := req.Size
+	if size == "" {
+		size = srcMeta.Size
+	}
+	provider, _ := srcMeta.ModelConfig["provider"].(string)
+	modelID, _ := srcMeta.ModelConfig["modelId"].(string)
+	if p := strings.TrimSpace(req.Provider); p != "" {
+		provider = p
+	}
+	if m := strings.TrimSpace(req.Model); m != "" {
+		modelID = m
+	}
+	// Copy the source model config so the fork can be reconfigured without
+	// mutating the source session's cached metadata.
+	modelConfig := make(map[string]any, len(srcMeta.ModelConfig))
+	for k, v := range srcMeta.ModelConfig {
+		modelConfig[k] = v
+	}
+	if provider != "" {
+		modelConfig["provider"] = provider
+	}
+	if modelID != "" {
+		modelConfig["modelId"] = modelID
+	}
+
+	newID := sessions.NewID()
+	now := time.Now().UTC().Format(time.RFC3339)
 
 	var partCount int64
 	if len(raw) > 0 {
@@ -772,12 +826,12 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		Status:      sessions.StatusActive,
 		Repo:        srcMeta.Repo,
 		Branch:      srcMeta.Branch,
-		Toolchain:   srcMeta.Toolchain,
-		Size:        srcMeta.Size,
+		Toolchain:   toolchain,
+		Size:        size,
 		ForkedFrom:  srcID,
 		LastOffset:  int64(len(raw)),
 		PartCount:   partCount,
-		ModelConfig: srcMeta.ModelConfig,
+		ModelConfig: modelConfig,
 		StartedAt:   now,
 		UpdatedAt:   now,
 		Running:     true,
@@ -787,8 +841,6 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	provider, _ := meta.ModelConfig["provider"].(string)
-	modelID, _ := meta.ModelConfig["modelId"].(string)
 	tok := s.tokens.Issue(newID)
 	if _, err := s.spawner.Spawn(r.Context(), SpawnSpec{
 		SessionID:   newID,
@@ -796,8 +848,8 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		SessionKind: sessions.KindInteractive,
 		Repo:        meta.Repo,
 		Branch:      meta.Branch,
-		Toolchain:   meta.Toolchain,
-		Size:        meta.Size,
+		Toolchain:   toolchain,
+		Size:        size,
 		Provider:    provider,
 		Model:       modelID,
 		HubURL:      s.hubBaseURL,
