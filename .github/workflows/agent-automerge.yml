@@ -447,8 +447,17 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      - id: merge_token
+        if: vars.MERGE_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.MERGE_BOT_APP_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.merge_token.outputs.token || github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.policy.outputs.pr_number }}
           EXPECTED_SHA: ${{ needs.policy.outputs.head_sha }}
