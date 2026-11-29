@@ -726,3 +726,227 @@ func TestWakeWatcherAutoLinkConcurrentManualLinkWins(t *testing.T) {
 		t.Fatalf("PRNumber = %d, want manual link 99 to win", updated.PRNumber)
 	}
 }
+
+// --- Review-fix additions: FindOpenPR query escaping + auto-link re-evaluation ---
+
+func TestFindOpenPREscapesBranchQueryParams(t *testing.T) {
+	var gotHead, gotState, gotPerPage string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		gotHead = q.Get("head")
+		gotState = q.Get("state")
+		gotPerPage = q.Get("per_page")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"number": 7}})
+	}))
+	defer srv.Close()
+
+	f := &hub.GitHubReviewFetcher{BaseURL: srv.URL}
+	// git refnames allow '&', '#' and '%'; the query must not truncate the head value.
+	for _, branch := range []string{"feat/a&b", "feat/a#b", "feat/a%b", "feat/a&b#c%d"} {
+		if _, err := f.FindOpenPR(context.Background(), "owner/repo", branch); err != nil {
+			t.Fatalf("FindOpenPR(%q): %v", branch, err)
+		}
+		want := "owner:" + branch
+		if gotHead != want {
+			t.Fatalf("head = %q, want %q", gotHead, want)
+		}
+		if gotState != "open" || gotPerPage != "1" {
+			t.Fatalf("state/per_page = %q/%q, want open/1", gotState, gotPerPage)
+		}
+	}
+}
+
+func TestWakeWatcherAutoLinkRelinksOrClearsStaleAutoLinkedPR(t *testing.T) {
+	cases := []struct {
+		name       string
+		openPR     int
+		wantPR     int
+		wantMarker bool
+	}{
+		{"stale auto-link: new open PR -> re-link", 43, 43, true},
+		{"stale auto-link: no open PR -> unlink", 0, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := hub.NewServer(hub.Config{Store: store})
+
+			seed := sessions.Metadata{
+				SessionID:    "sess-relink-1",
+				SessionKind:  sessions.KindInteractive,
+				Status:       sessions.StatusPaused,
+				Repo:         "wrossmorrow/k8s-agents",
+				Branch:       "feat/new",
+				PRNumber:     42,
+				PRAutoLinked: true,
+				HeadSHA:      "abc123",
+				UpdatedAt:    "2024-01-01T00:00:00Z",
+			}
+			seedSessionMeta(t, store, seed)
+
+			fetcher := &autoLinkFetcher{openPR: tc.openPR}
+			watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+			watcher.PollOnce(context.Background())
+
+			if fetcher.findCalls != 1 {
+				t.Fatalf("FindOpenPR calls = %d, want 1", fetcher.findCalls)
+			}
+			gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var updated sessions.Metadata
+			_ = json.Unmarshal(gotBytes, &updated)
+			if updated.PRNumber != tc.wantPR {
+				t.Fatalf("PRNumber = %d, want %d", updated.PRNumber, tc.wantPR)
+			}
+			if updated.PRAutoLinked != tc.wantMarker {
+				t.Fatalf("PRAutoLinked = %t, want %t", updated.PRAutoLinked, tc.wantMarker)
+			}
+			if updated.Branch != "feat/new" {
+				t.Fatalf("Branch = %q, want feat/new", updated.Branch)
+			}
+		})
+	}
+}
+
+func TestWakeWatcherAutoLinkNoopWhenSamePR(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+
+	seed := sessions.Metadata{
+		SessionID:    "sess-noop-1",
+		SessionKind:  sessions.KindInteractive,
+		Status:       sessions.StatusPaused,
+		Repo:         "wrossmorrow/k8s-agents",
+		Branch:       "feat/open",
+		PRNumber:     42,
+		PRAutoLinked: true,
+		UpdatedAt:    "2024-01-01T00:00:00Z",
+	}
+	seedSessionMeta(t, store, seed)
+
+	fetcher := &autoLinkFetcher{openPR: 42}
+	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+	watcher.PollOnce(context.Background())
+
+	if fetcher.findCalls != 1 {
+		t.Fatalf("FindOpenPR calls = %d, want 1", fetcher.findCalls)
+	}
+	gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updated sessions.Metadata
+	_ = json.Unmarshal(gotBytes, &updated)
+	if updated.PRNumber != 42 || !updated.PRAutoLinked {
+		t.Fatalf("PRNumber/PRAutoLinked = %d/%t, want 42/true", updated.PRNumber, updated.PRAutoLinked)
+	}
+	if updated.UpdatedAt != "2024-01-01T00:00:00Z" {
+		t.Fatalf("UpdatedAt = %q, want unchanged (no pointless write)", updated.UpdatedAt)
+	}
+}
+
+func TestWakeWatcherAutoLinkSkipsManualLinkOnChangedBranch(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+
+	seed := sessions.Metadata{
+		SessionID:   "sess-manual-1",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "wrossmorrow/k8s-agents",
+		Branch:      "feat/new",
+		PRNumber:    42,
+		HeadSHA:     "abc123",
+	}
+	seedSessionMeta(t, store, seed)
+
+	fetcher := &autoLinkFetcher{openPR: 43}
+	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+	watcher.PollOnce(context.Background())
+
+	if fetcher.findCalls != 0 {
+		t.Fatalf("FindOpenPR calls = %d, want 0 (manual link wins)", fetcher.findCalls)
+	}
+	gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updated sessions.Metadata
+	_ = json.Unmarshal(gotBytes, &updated)
+	if updated.PRNumber != 42 || updated.PRAutoLinked {
+		t.Fatalf("PRNumber/PRAutoLinked = %d/%t, want 42/false (manual link untouched)", updated.PRNumber, updated.PRAutoLinked)
+	}
+}
+
+func TestSettingsManualLinkClearsAutoLinkedMarker(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+
+	seed := sessions.Metadata{
+		SessionID:    "sess-clear-1",
+		SessionKind:  sessions.KindInteractive,
+		Status:       sessions.StatusActive,
+		Repo:         "wrossmorrow/k8s-agents",
+		Branch:       "feat/old",
+		PRNumber:     42,
+		PRAutoLinked: true,
+	}
+	seedSessionMeta(t, store, seed)
+
+	postSettings := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-clear-1/settings", strings.NewReader(body))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.Routes().ServeHTTP(w, req)
+		return w
+	}
+
+	// Explicitly re-setting the same PR number clears the auto-link marker.
+	w := postSettings(`{"pr_number":42}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings status = %d: %s", w.Code, w.Body.String())
+	}
+	var got sessions.Metadata
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if got.PRNumber != 42 || got.PRAutoLinked {
+		t.Fatalf("after same-number link: PRNumber/PRAutoLinked = %d/%t, want 42/false", got.PRNumber, got.PRAutoLinked)
+	}
+
+	// Explicit relink clears the marker and re-links.
+	w = postSettings(`{"pr_number":43}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings status = %d: %s", w.Code, w.Body.String())
+	}
+	var relinked sessions.Metadata
+	_ = json.Unmarshal(w.Body.Bytes(), &relinked)
+	if relinked.PRNumber != 43 || relinked.PRAutoLinked {
+		t.Fatalf("after relink: PRNumber/PRAutoLinked = %d/%t, want 43/false", relinked.PRNumber, relinked.PRAutoLinked)
+	}
+
+	// Explicit unlink clears the marker.
+	w = postSettings(`{"pr_number":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings status = %d: %s", w.Code, w.Body.String())
+	}
+	var unlinked sessions.Metadata
+	_ = json.Unmarshal(w.Body.Bytes(), &unlinked)
+	if unlinked.PRNumber != 0 || unlinked.PRAutoLinked {
+		t.Fatalf("after unlink: PRNumber/PRAutoLinked = %d/%t, want 0/false", unlinked.PRNumber, unlinked.PRAutoLinked)
+	}
+}

@@ -36,6 +36,7 @@ func TestDaemonFlushBranchGuard(t *testing.T) {
 		flushBranch string
 		wantBranch  string
 		wantHeadSHA string
+		autoLinked  bool
 	}{
 		{
 			name:        "no PRNumber: branch is accepted",
@@ -58,6 +59,14 @@ func TestDaemonFlushBranchGuard(t *testing.T) {
 			wantBranch:  "feat/linked",
 			wantHeadSHA: "newsha", // HeadSHA updates freely
 		},
+		{
+			name:        "auto-linked PR on different branch: live branch wins",
+			seed:        metaRef("sess-ing-d", 42, "feat/linked"),
+			flushBranch: "feat/changed",
+			wantBranch:  "feat/changed",
+			wantHeadSHA: "newsha",
+			autoLinked:  true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -66,7 +75,9 @@ func TestDaemonFlushBranchGuard(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			seedSessionMeta(t, store, tc.seed)
+			seed := tc.seed
+			seed.PRAutoLinked = tc.autoLinked
+			seedSessionMeta(t, store, seed)
 
 			srv := hub.NewServer(hub.Config{
 				Store: store,
@@ -97,7 +108,7 @@ func TestDaemonFlushBranchGuard(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
+			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("ingest status = %d", resp.StatusCode)
 			}
 
@@ -115,6 +126,9 @@ func TestDaemonFlushBranchGuard(t *testing.T) {
 			}
 			if tc.seed.PRNumber > 0 && got.PRNumber != tc.seed.PRNumber {
 				t.Fatalf("PRNumber = %d, want retained %d", got.PRNumber, tc.seed.PRNumber)
+			}
+			if got.PRAutoLinked != tc.autoLinked {
+				t.Fatalf("PRAutoLinked = %t, want %t", got.PRAutoLinked, tc.autoLinked)
 			}
 		})
 	}

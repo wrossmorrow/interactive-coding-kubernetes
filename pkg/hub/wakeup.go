@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -133,7 +134,11 @@ func (g *GitHubReviewFetcher) FindOpenPR(ctx context.Context, repo, branch strin
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return 0, fmt.Errorf("invalid repo %q", repo)
 	}
-	u := fmt.Sprintf("%s/repos/%s/pulls?head=%s:%s&state=open&per_page=1", g.baseURL(), repo, parts[0], branch)
+	q := url.Values{}
+	q.Set("head", parts[0]+":"+branch)
+	q.Set("state", "open")
+	q.Set("per_page", "1")
+	u := fmt.Sprintf("%s/repos/%s/pulls?%s", g.baseURL(), repo, q.Encode())
 	req, err := g.newRequest(ctx, u)
 	if err != nil {
 		return 0, err
@@ -288,7 +293,12 @@ func skippedAutoLinkBranch(branch string) bool {
 
 // maybeLinkOpenPR auto-discovers an open PR whose head branch matches
 // meta.Branch and links it to the session. It is best-effort: failures are
-// logged and the session is left unlinked so the next tick can retry.
+// logged and the session is left as-is so the next tick can retry.
+//
+// Explicitly user-linked PRs are authoritative and are never touched.
+// Auto-linked PRs (PRAutoLinked) are re-evaluated on every tick: when the
+// live branch has no open PR they are unlinked, and when it does, the link is
+// moved to the matching PR, so a session is never stuck on a stale branch/PR.
 func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metadata) {
 	if meta == nil {
 		return
@@ -303,7 +313,9 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 	if meta.Repo == "" || meta.Branch == "" || skippedAutoLinkBranch(meta.Branch) {
 		return
 	}
-	if meta.PRNumber != 0 {
+	// Auto-link is only allowed for sessions that are unlinked or auto-linked.
+	// A manual link wins.
+	if meta.PRNumber != 0 && !meta.PRAutoLinked {
 		return
 	}
 	if effectiveWakePolicy(meta) == sessions.WakePolicyOff {
@@ -314,9 +326,6 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 		log.Printf("wakeup: find open PR for %s#%s: %v", meta.Repo, meta.Branch, err)
 		return
 	}
-	if pr <= 0 {
-		return
-	}
 	s := w.hub
 	s.metaMu.Lock()
 	cur, lerr := s.loadMetadata(ctx, meta.SessionID)
@@ -324,12 +333,38 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 		s.metaMu.Unlock()
 		return
 	}
-	// A concurrent manual Link PR (or a previous tick) wins.
-	if cur.PRNumber != 0 {
+	// A concurrent manual Link PR wins; the auto-link path is dropped.
+	if cur.PRNumber != 0 && !cur.PRAutoLinked {
 		s.metaMu.Unlock()
 		return
 	}
+	if pr <= 0 {
+		// No open PR for the live branch: unlink a stale auto-linked PR so
+		// the session is not stuck showing the old branch/PR.
+		if cur.PRNumber == 0 {
+			s.metaMu.Unlock()
+			return
+		}
+		cur.PRNumber = 0
+		cur.PRAutoLinked = false
+		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if err := s.saveMetadata(ctx, cur); err != nil {
+			s.metaMu.Unlock()
+			log.Printf("wakeup: persist unlinked PR for %s: %v", meta.Repo, err)
+			return
+		}
+		*meta = *cur
+		s.metaMu.Unlock()
+		cur.Running = s.spawner != nil && s.spawner.Running(cur.SessionID)
+		s.broadcastSessionUpdate(cur)
+		return
+	}
+	if cur.PRNumber == pr && cur.PRAutoLinked {
+		s.metaMu.Unlock()
+		return // already linked to this PR; nothing to do
+	}
 	cur.PRNumber = pr
+	cur.PRAutoLinked = true
 	cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := s.saveMetadata(ctx, cur); err != nil {
 		s.metaMu.Unlock()

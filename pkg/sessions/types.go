@@ -101,6 +101,7 @@ type Metadata struct {
 	BaseRef                string         `json:"base_ref,omitempty"`
 	HeadSHA                string         `json:"head_sha,omitempty"`
 	PRNumber               int            `json:"pr_number,omitempty"`
+	PRAutoLinked           bool           `json:"pr_auto_linked,omitempty"` // PRAutoLinked marks a hub auto-link (WakeWatcher), not an explicit user link
 	IssueNumber            int            `json:"issue_number,omitempty"`
 	RunID                  string         `json:"run_id,omitempty"`
 	Tag                    string         `json:"tag,omitempty"`
