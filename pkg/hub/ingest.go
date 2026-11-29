@@ -91,11 +91,21 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if incoming.ForkedFrom == "" {
 		incoming.ForkedFrom = existing.ForkedFrom
 	}
+	// Accept updated non-empty Branch/HeadSHA from daemon flushes, unless the
+	// hub already has an explicitly (user-)linked PR targeting a different
+	// branch: the linked PR's head branch wins over a stale daemon-reported
+	// branch. Auto-linked PRs are exempt: the live branch wins and the watcher
+	// re-links or clears the link. HeadSHA updates freely.
+	if incoming.Branch == "" || (existing.PRNumber > 0 && !existing.PRAutoLinked && existing.Branch != "" && existing.Branch != incoming.Branch) {
+		incoming.Branch = existing.Branch
+	}
 	if incoming.HeadSHA == "" {
 		incoming.HeadSHA = existing.HeadSHA
 	}
 	// Hub-owned PR linkage and wake-up bookkeeping are authoritative.
 	incoming.PRNumber = existing.PRNumber
+	incoming.PRAutoLinked = existing.PRAutoLinked
+	incoming.PRExplicitlyUnlinked = existing.PRExplicitlyUnlinked
 	if existing.WakePolicy != "" {
 		incoming.WakePolicy = existing.WakePolicy
 	}

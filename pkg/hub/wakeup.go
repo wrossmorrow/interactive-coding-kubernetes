@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -39,6 +40,14 @@ type ReviewFetcher interface {
 	ListReviews(ctx context.Context, repo string, pr int, etag string) (reviews []PullReview, newETag string, notModified bool, err error)
 }
 
+// PRFinder is the optional extension used by WakeWatcher to discover open PRs
+// for a branch. It is intentionally never required for review polling itself.
+type PRFinder interface {
+	// FindOpenPR returns the number of the open pull request whose head branch
+	// matches branch in owner/repo, or 0 (with nil error) when none exists.
+	FindOpenPR(ctx context.Context, repo, branch string) (int, error)
+}
+
 // GitHubReviewFetcher polls GitHub's REST API using conditional ETags.
 type GitHubReviewFetcher struct {
 	BaseURL       string
@@ -47,15 +56,18 @@ type GitHubReviewFetcher struct {
 	HTTPClient    *http.Client
 }
 
-func (g *GitHubReviewFetcher) ListReviews(ctx context.Context, repo string, pr int, etag string) ([]PullReview, string, bool, error) {
+func (g *GitHubReviewFetcher) baseURL() string {
 	base := strings.TrimRight(g.BaseURL, "/")
 	if base == "" {
 		base = "https://api.github.com"
 	}
-	u := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", base, repo, pr)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	return base
+}
+
+func (g *GitHubReviewFetcher) newRequest(ctx context.Context, rawURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, etag, false, err
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "k8s-agents-session-hub")
@@ -63,21 +75,33 @@ func (g *GitHubReviewFetcher) ListReviews(ctx context.Context, repo string, pr i
 	if g.TokenProvider != nil {
 		minted, terr := g.TokenProvider.Token(ctx)
 		if terr != nil {
-			return nil, etag, false, fmt.Errorf("github auth token: %w", terr)
+			return nil, fmt.Errorf("github auth token: %w", terr)
 		}
 		tok = minted
 	}
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
+	return req, nil
+}
+
+func (g *GitHubReviewFetcher) httpClient() *http.Client {
+	if g.HTTPClient != nil {
+		return g.HTTPClient
+	}
+	return &http.Client{Timeout: 15 * time.Second}
+}
+
+func (g *GitHubReviewFetcher) ListReviews(ctx context.Context, repo string, pr int, etag string) ([]PullReview, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", g.baseURL(), repo, pr)
+	req, err := g.newRequest(ctx, u)
+	if err != nil {
+		return nil, etag, false, err
+	}
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
-	client := g.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
-	resp, err := client.Do(req)
+	resp, err := g.httpClient().Do(req)
 	if err != nil {
 		return nil, etag, false, err
 	}
@@ -99,6 +123,45 @@ func (g *GitHubReviewFetcher) ListReviews(ctx context.Context, repo string, pr i
 		nextETag = etag
 	}
 	return reviews, nextETag, false, nil
+}
+
+// FindOpenPR returns the number of the open pull request whose head branch
+// matches branch in owner/repo via gh's pulls endpoint. It returns (0, nil)
+// when no open PR exists. Errors surface transport/HTTP failures to the caller,
+// which decides whether to link.
+func (g *GitHubReviewFetcher) FindOpenPR(ctx context.Context, repo, branch string) (int, error) {
+	parts := strings.Split(strings.TrimSpace(repo), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return 0, fmt.Errorf("invalid repo %q", repo)
+	}
+	q := url.Values{}
+	q.Set("head", parts[0]+":"+branch)
+	q.Set("state", "open")
+	q.Set("per_page", "1")
+	u := fmt.Sprintf("%s/repos/%s/pulls?%s", g.baseURL(), repo, q.Encode())
+	req, err := g.newRequest(ctx, u)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := g.httpClient().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return 0, fmt.Errorf("github open PR lookup %s [%s]: HTTP %d: %s", repo, branch, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var pulls []struct {
+		Number int `json:"number"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&pulls); err != nil {
+		return 0, err
+	}
+	if len(pulls) == 0 {
+		return 0, nil
+	}
+	return pulls[0].Number, nil
 }
 
 // ParseAgentrunnerSessionID extracts the archived ARC v2 review session UUID
@@ -218,6 +281,160 @@ func (w *WakeWatcher) Start(ctx context.Context) func() {
 	}
 }
 
+// skippedAutoLinkBranch reports whether branch is a default/detached marker
+// whose auto-linked PR is never useful.
+func skippedAutoLinkBranch(branch string) bool {
+	switch branch {
+	case "main", "master", "HEAD":
+		return true
+	}
+	return false
+}
+
+// maybeLinkOpenPR auto-discovers an open PR whose head branch matches
+// meta.Branch and links it to the session. It is best-effort: failures are
+// logged and the session is left as-is so the next tick can retry.
+//
+// Explicitly user-linked PRs are authoritative and are never touched.
+// An explicitly user-unlinked session (PRExplicitlyUnlinked) is likewise
+// never auto-linked until the user explicitly links a PR again.
+// Auto-linked PRs (PRAutoLinked) are re-evaluated on every tick: when the
+// live branch has no open PR they are unlinked, and when it does, the link is
+// moved to the matching PR, so a session is never stuck on a stale branch/PR.
+func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metadata) {
+	if meta == nil {
+		return
+	}
+	finder, ok := w.fetcher.(PRFinder)
+	if !ok {
+		return
+	}
+	if meta.Status == sessions.StatusClosed || meta.SessionKind.IsAutomated() || meta.SessionKind == sessions.KindAnalyst {
+		return
+	}
+	if meta.Repo == "" || meta.Branch == "" || skippedAutoLinkBranch(meta.Branch) {
+		return
+	}
+	// Auto-link is only allowed for sessions that are unlinked or auto-linked.
+	// A manual link wins.
+	if meta.PRNumber != 0 && !meta.PRAutoLinked {
+		return
+	}
+	// An explicit user unlink is authoritative too: never re-link it.
+	if meta.PRExplicitlyUnlinked {
+		return
+	}
+	if effectiveWakePolicy(meta) == sessions.WakePolicyOff {
+		return
+	}
+	pr, err := finder.FindOpenPR(ctx, meta.Repo, meta.Branch)
+	if err != nil {
+		log.Printf("wakeup: find open PR for %s#%s: %v", meta.Repo, meta.Branch, err)
+		return
+	}
+	s := w.hub
+	s.metaMu.Lock()
+	cur, lerr := s.loadMetadata(ctx, meta.SessionID)
+	if lerr != nil || cur == nil {
+		s.metaMu.Unlock()
+		return
+	}
+	// A concurrent manual Link PR wins; the auto-link path is dropped.
+	if cur.PRNumber != 0 && !cur.PRAutoLinked {
+		s.metaMu.Unlock()
+		return
+	}
+	// A concurrent explicit unlink is authoritative too: the user just
+	// removed the link while the lookup was in flight; do not re-link it.
+	if cur.PRNumber == 0 && (meta.PRNumber != 0 || cur.PRExplicitlyUnlinked) {
+		*meta = *cur
+		s.metaMu.Unlock()
+		return
+	}
+	// The branch/repo may have changed during the lookup; the result is
+	// stale. Drop this link and let the next tick re-resolve live state.
+	if cur.Branch != meta.Branch || cur.Repo != meta.Repo {
+		*meta = *cur
+		s.metaMu.Unlock()
+		return
+	}
+	// Re-check lifecycle state inside the lock: the outer guards ran
+	// against the stale index copy before the network call.
+	if cur.Status == sessions.StatusClosed || cur.SessionKind.IsAutomated() || cur.SessionKind == sessions.KindAnalyst {
+		s.metaMu.Unlock()
+		return
+	}
+	if effectiveWakePolicy(cur) == sessions.WakePolicyOff {
+		s.metaMu.Unlock()
+		return
+	}
+	if pr <= 0 {
+		// No open PR for the live branch: unlink a stale auto-linked PR so
+		// the session is not stuck showing the old branch/PR.
+		if cur.PRNumber == 0 {
+			s.metaMu.Unlock()
+			return
+		}
+		cur.PRNumber = 0
+		cur.PRAutoLinked = false
+		cur.LastProcessedReviewID = 0
+		cur.WakeupsSinceHumanTurn = 0
+		cur.LastReviewSessionID = ""
+		cur.WakeSummary = ""
+		cur.LastWakeAt = ""
+		// Clear a needs-attention badge the stale PR left behind, mirroring
+		// the explicit settings unlink path.
+		if cur.Status == sessions.StatusNeedsAttention {
+			if s.spawner != nil && s.spawner.Running(cur.SessionID) {
+				cur.Status = sessions.StatusActive
+			} else {
+				cur.Status = sessions.StatusPaused
+			}
+		}
+		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if err := s.saveMetadata(ctx, cur); err != nil {
+			s.metaMu.Unlock()
+			log.Printf("wakeup: persist unlinked PR for %s: %v", meta.Repo, err)
+			return
+		}
+		*meta = *cur
+		s.metaMu.Unlock()
+		cur.Running = s.spawner != nil && s.spawner.Running(cur.SessionID)
+		s.broadcastSessionUpdate(cur)
+		return
+	}
+	if cur.PRNumber == pr && cur.PRAutoLinked {
+		s.metaMu.Unlock()
+		return // already linked to this PR; nothing to do
+	}
+	cur.PRNumber = pr
+	cur.PRAutoLinked = true
+	cur.LastProcessedReviewID = 0
+	cur.WakeupsSinceHumanTurn = 0
+	cur.LastReviewSessionID = ""
+	cur.WakeSummary = ""
+	cur.LastWakeAt = ""
+	// Clear a needs-attention badge the stale PR left behind, mirroring the
+	// explicit settings relink path.
+	if cur.Status == sessions.StatusNeedsAttention {
+		if s.spawner != nil && s.spawner.Running(cur.SessionID) {
+			cur.Status = sessions.StatusActive
+		} else {
+			cur.Status = sessions.StatusPaused
+		}
+	}
+	cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := s.saveMetadata(ctx, cur); err != nil {
+		s.metaMu.Unlock()
+		log.Printf("wakeup: persist linked PR %s#%d: %v", meta.Repo, pr, err)
+		return
+	}
+	*meta = *cur
+	s.metaMu.Unlock()
+	cur.Running = s.spawner != nil && s.spawner.Running(cur.SessionID)
+	s.broadcastSessionUpdate(cur)
+}
+
 // PollOnce performs one conditional-ETag sweep across all eligible interactive sessions.
 func (w *WakeWatcher) PollOnce(ctx context.Context) {
 	metas := w.hub.listSessionMetas(ctx)
@@ -227,6 +444,7 @@ func (w *WakeWatcher) PollOnce(ctx context.Context) {
 	}
 	for i := range metas {
 		meta := metas[i]
+		w.maybeLinkOpenPR(ctx, &meta)
 		sessCtx, sessCancel := context.WithTimeout(ctx, 2*time.Minute)
 		err := w.checkSession(sessCtx, &meta)
 		sessCancel()

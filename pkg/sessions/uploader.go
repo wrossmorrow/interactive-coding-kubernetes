@@ -59,6 +59,7 @@ type Uploader struct {
 	flushInterval time.Duration
 	maxPartBytes  int64
 	source        func(context.Context) (*Ref, error)
+	workDir       string // when set, flushes re-read git state live from this dir
 
 	mu       sync.Mutex
 	sessions map[string]*State
@@ -89,6 +90,16 @@ func (u *Uploader) SetSource(fn func(context.Context) (*Ref, error)) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.source = fn
+}
+
+// SetWorkDir configures the directory the live git state (repo, branch, HEAD
+// SHA) is re-read from on each flush. Callers pass the session's workDir so
+// flushes do not rely solely on Ref-carried git state captured once at flush
+// time. Empty disables the refresh.
+func (u *Uploader) SetWorkDir(dir string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.workDir = dir
 }
 
 // StatusOf reports the current lifecycle status tracked for sessionKey.
@@ -194,7 +205,7 @@ func (u *Uploader) Flush(ctx context.Context, ref *Ref) (*State, error) {
 	if err := u.flushLocked(ctx, st); err != nil {
 		return cloneState(st), err
 	}
-	u.updateMetaFromRef(st, ref)
+	u.updateMetaFromRef(ctx, st, ref)
 	st.Metadata.LastOffset = st.LastOffset
 	st.Metadata.PartCount = st.PartCount
 	st.Metadata.Hash = st.HashHex
@@ -228,7 +239,7 @@ func (u *Uploader) Pause(ctx context.Context, ref *Ref) (*State, error) {
 	}
 	st.Path = ref.Path
 	flushErr := u.flushLocked(ctx, st)
-	u.updateMetaFromRef(st, ref)
+	u.updateMetaFromRef(ctx, st, ref)
 	st.Status = StatusPaused
 	st.Metadata.Status = StatusPaused
 	st.Metadata.LastOffset = st.LastOffset
@@ -257,7 +268,7 @@ func (u *Uploader) CloseSession(ctx context.Context, ref *Ref, endReason string)
 	}
 	st.Path = ref.Path
 	flushErr := u.flushLocked(ctx, st)
-	u.updateMetaFromRef(st, ref)
+	u.updateMetaFromRef(ctx, st, ref)
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	st.Status = StatusClosed
@@ -349,16 +360,45 @@ func (u *Uploader) ensureStateLocked(ctx context.Context, key, path string, ref 
 	}
 
 	if ref != nil {
-		u.updateMetaFromRef(st, ref)
+		u.updateMetaFromRef(ctx, st, ref)
 	}
 	u.sessions[key] = st
 	return st, nil
 }
 
-func (u *Uploader) updateMetaFromRef(st *State, ref *Ref) {
+// refreshGitState re-reads repo/branch/HEAD SHA live from the configured work
+// directory and overwrites the corresponding metadata fields. Analyst sessions
+// are skipped (zero repo access). Detached HEAD is ignored for the branch
+// (the previous branch is retained) while the sha still updates. Returns true
+// when the live state was applied.
+func (u *Uploader) refreshGitState(ctx context.Context, st *State, ref *Ref) bool {
+	if u.workDir == "" || ref == nil || st == nil || st.Metadata == nil {
+		return false
+	}
+	if ref.SessionKind == KindAnalyst {
+		return false
+	}
+	gs := workspace.Inspect(ctx, u.workDir)
+	if gs.Repo == "" && gs.Branch == "" && gs.HeadSHA == "" {
+		return false
+	}
+	if gs.Repo != "" {
+		st.Metadata.Repo = gs.Repo
+	}
+	if gs.Branch != "" {
+		st.Metadata.Branch = gs.Branch
+	}
+	if gs.HeadSHA != "" {
+		st.Metadata.HeadSHA = gs.HeadSHA
+	}
+	return true
+}
+
+func (u *Uploader) updateMetaFromRef(ctx context.Context, st *State, ref *Ref) {
 	if ref == nil || st.Metadata == nil {
 		return
 	}
+	gitRefreshed := u.refreshGitState(ctx, st, ref)
 	m := st.Metadata
 	if ref.SessionKind != "" {
 		m.SessionKind = ref.SessionKind
@@ -366,14 +406,16 @@ func (u *Uploader) updateMetaFromRef(st *State, ref *Ref) {
 	if name := SessionNameFromState(ref.State); name != "" {
 		m.SessionName = name
 	}
-	if ref.Git.Repo != "" {
-		m.Repo = ref.Git.Repo
-	}
-	if ref.Git.Branch != "" {
-		m.Branch = ref.Git.Branch
-	}
-	if ref.Git.HeadSHA != "" {
-		m.HeadSHA = ref.Git.HeadSHA
+	if !gitRefreshed {
+		if ref.Git.Repo != "" {
+			m.Repo = ref.Git.Repo
+		}
+		if ref.Git.Branch != "" {
+			m.Branch = ref.Git.Branch
+		}
+		if ref.Git.HeadSHA != "" {
+			m.HeadSHA = ref.Git.HeadSHA
+		}
 	}
 	if ref.Toolchain != "" {
 		m.Toolchain = ref.Toolchain

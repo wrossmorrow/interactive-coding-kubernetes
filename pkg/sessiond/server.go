@@ -82,6 +82,7 @@ func NewServer(rpc *pirpc.Client, cfg Config) *Server {
 		onShutdown: cfg.OnShutdown,
 	}
 	cfg.Uploader.SetSource(s.SessionRef)
+	cfg.Uploader.SetWorkDir(cfg.WorkDir)
 	return s
 }
 
