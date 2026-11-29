@@ -258,10 +258,11 @@ jobs:
           persist-credentials: false
 
       - if: steps.pr.outputs.skip != 'true'
-        uses: wrossmorrow/github-agent-runner/action@v0.0.17
+        uses: wrossmorrow/github-agent-runner/action@v0.0.19
         with:
           instructions: ${{ steps.pr.outputs.instructions }}
           fail-on: none
           output: branch-commit
           branch: ${{ steps.pr.outputs.head_ref }}
+          pr-number: ${{ inputs.pr_number || github.event.pull_request.number || github.event.issue.number }}
           open-pr: "false"
