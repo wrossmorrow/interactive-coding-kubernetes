@@ -604,8 +604,12 @@ function renderTranscriptMessages(msgs) {
 
 async function loadArchivedTranscript(id) {
   const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
+  // The user may have switched sessions while the fetch was in flight;
+  // a stale response must not render into the current session.
+  if (H.currentId !== id) return;
   if (!r.ok) { notice("error", "Failed to load transcript"); return; }
   const data = await r.json();
+  if (H.currentId !== id) return;
   renderTranscriptMessages(data.messages || []);
   stick = true;
   afterContent();

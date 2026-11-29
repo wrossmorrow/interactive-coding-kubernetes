@@ -220,6 +220,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
 
 async function bootApp(opts) {
   const env = makeEnv(opts);
+  if (opts && opts.holdTranscripts) env.holdTranscripts();
   vm.runInContext(APP_JS, env.context, { filename: "app.js" });
   const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
@@ -474,6 +475,36 @@ test("refreshAutomatedTranscript ignores responses after the user switches sessi
   vm.runInContext("selectSession('sess_2', true)", env.context);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "switched to the second session");
+
+  env.releaseTranscripts();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const rootText = textOfTree(env.element("#transcript"));
+  assert.ok(!rootText.includes("stale turn"), `stale response must not render into the current session, got: ${rootText}`);
+  assert.ok(rootText.includes("No messages recorded"), `current session transcript should be intact, got: ${rootText}`);
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "still viewing the second session");
+});
+
+test("loadArchivedTranscript ignores responses after the user switches sessions", async () => {
+  const staleBody = { messages: [userMsg("stale turn")] };
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [staleBody],
+    secondMeta: { session_id: "sess_2", session_name: "second", running: false, status: "active", session_kind: "review" },
+    holdTranscripts: true,
+  });
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_1");
+  const textOfTree = (e) => {
+    let t = e._text || "";
+    for (const c of e.children) t += " " + (c instanceof FakeElement ? textOfTree(c) : (c.text || ""));
+    return t;
+  };
+
+  // Switch sessions while the boot-time transcript fetch is in flight.
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "switched to the second session");
+  assert.ok(textOfTree(env.element("#transcript")).includes("No messages recorded"), "second session transcript should render");
 
   env.releaseTranscripts();
   await new Promise((r) => setTimeout(r, 50));
