@@ -41,7 +41,7 @@ jobs:
           startsWith(github.event.comment.body, '/solve')
         )
       }}
-    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-solve-issue.yml@main
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-solve-issue.yml@v0.0.23
     with:
       runner: interactive-coding-kubernetes-author
       issue-number: ${{ format('{0}', inputs.issue_number || github.event.issue.number) }}
