@@ -93,6 +93,10 @@ spec:
             - name: SESSION_HUB_ALLOWED_HOSTS
               value: {{ .Values.allowedHosts | quote }}
             {{- end }}
+            {{- if .Values.publicUrl }}
+            - name: SESSION_PUBLIC_URL
+              value: {{ .Values.publicUrl | quote }}
+            {{- end }}
             {{- if .Values.auth.mode }}
             - name: SESSION_AUTH_MODE
               value: {{ .Values.auth.mode | quote }}
