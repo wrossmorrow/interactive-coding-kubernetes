@@ -50,6 +50,7 @@ func main() {
 		githubAppID      = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID for PR wake-up polling (preferred over static token)")
 		githubInstallID  = flag.String("github-app-installation-id", os.Getenv("GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID for PR wake-up polling")
 		githubKeyPath    = flag.String("github-app-private-key-path", os.Getenv("GITHUB_APP_PRIVATE_KEY_PATH"), "path to GitHub App private key PEM for PR wake-up polling")
+		repoCacheTTLFlag = flag.Duration("repo-cache-ttl", envDuration("SESSION_HUB_REPO_CACHE_TTL", 5*time.Minute), "repo list cache TTL (e.g. 5m); 0 disables caching")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace      = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
@@ -174,35 +175,39 @@ func main() {
 		log.Printf("read-only MCP endpoint /mcp enabled (%d token(s))", len(mcpTokens))
 	}
 
+	githubAppTokenProvider := buildGitHubAppTokenProvider(*githubAppID, *githubInstallID, *githubKeyPath)
+
+	// Explicit 0 disables caching; a zero hub value defaults to 5m, so the
+	// disabled state is passed as an explicit negative sentinel.
+	var repoCacheTTL time.Duration
+	if *repoCacheTTLFlag != 0 {
+		repoCacheTTL = *repoCacheTTLFlag
+	} else {
+		repoCacheTTL = -time.Nanosecond
+	}
+
 	srv = hub.NewServer(hub.Config{
-		Store:              store,
-		Spawner:            spawner,
-		Catalog:            cat,
-		UIFS:               ui.FS(),
-		HubBaseURL:         hubBaseURL,
-		ArchiveSinkToken:   *archiveSinkToken,
-		MCPTokens:          mcpTokens,
-		TokenLookup:        tokenLookup,
-		AnalystTokenLookup: analystTokenLookup,
-		AllowedHosts:       strings.Split(*allowedHosts, ","),
+		Store:                  store,
+		Spawner:                spawner,
+		Catalog:                cat,
+		UIFS:                   ui.FS(),
+		HubBaseURL:             hubBaseURL,
+		ArchiveSinkToken:       *archiveSinkToken,
+		MCPTokens:              mcpTokens,
+		TokenLookup:            tokenLookup,
+		AnalystTokenLookup:     analystTokenLookup,
+		AllowedHosts:           strings.Split(*allowedHosts, ","),
+		GitHubAppTokenProvider: githubAppTokenProvider,
+		RepoListCacheTTL:       repoCacheTTL,
 	})
 
 	if *wakeupInterval > 0 {
 		var fetcher *hub.GitHubReviewFetcher
-		appID := strings.TrimSpace(*githubAppID)
-		installID := strings.TrimSpace(*githubInstallID)
-		keyPath := strings.TrimSpace(*githubKeyPath)
 		staticTok := strings.TrimSpace(*githubToken)
 		switch {
-		case appID != "" && installID != "" && keyPath != "":
-			tp, err := hub.NewGitHubAppTokenProviderFromFile(appID, installID, keyPath, "")
-			if err != nil {
-				log.Fatalf("init github app token provider: %v", err)
-			}
-			fetcher = &hub.GitHubReviewFetcher{TokenProvider: tp}
-			log.Printf("PR review wake-up watcher enabled via GitHub App %s (interval=%ds)", appID, *wakeupInterval)
-		case appID != "" || installID != "" || keyPath != "":
-			log.Printf("WARNING: PR review wake-up watcher disabled due to incomplete GitHub App config (appID=%v, installationID=%v, keyPath=%v)", appID != "", installID != "", keyPath != "")
+		case githubAppTokenProvider != nil:
+			fetcher = &hub.GitHubReviewFetcher{TokenProvider: githubAppTokenProvider}
+			log.Printf("PR review wake-up watcher enabled via GitHub App %s (interval=%ds)", strings.TrimSpace(*githubAppID), *wakeupInterval)
 		case staticTok != "":
 			fetcher = &hub.GitHubReviewFetcher{Token: staticTok}
 			log.Printf("PR review wake-up watcher enabled via static token (interval=%ds)", *wakeupInterval)
@@ -236,6 +241,44 @@ func main() {
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server error: %v", err)
 	}
+}
+
+// buildGitHubAppTokenProvider constructs the GitHub App installation token
+// provider used both by GET /api/repos and (when polling is enabled) by the
+// PR wake-up watcher. It returns nil when the GitHub App config is absent
+// (UI works in free-text mode regardless); partial config is reported as a
+// warning and yields no provider.
+func buildGitHubAppTokenProvider(appID, installID, keyPath string) hub.TokenProvider {
+	appID = strings.TrimSpace(appID)
+	installID = strings.TrimSpace(installID)
+	keyPath = strings.TrimSpace(keyPath)
+	if appID == "" && installID == "" && keyPath == "" {
+		return nil
+	}
+	if appID == "" || installID == "" || keyPath == "" {
+		log.Printf("WARNING: incomplete GitHub App config (appID=%v, installationID=%v, keyPath=%v); /api/repos unavailable", appID != "", installID != "", keyPath != "")
+		return nil
+	}
+	tp, err := hub.NewGitHubAppTokenProviderFromFile(appID, installID, keyPath, "")
+	if err != nil {
+		log.Fatalf("init github app token provider: %v", err)
+	}
+	return tp
+}
+
+// envDuration parses an optional duration env var, falling back to def.
+// Logs a warning and falls back to def on an unparseable value.
+func envDuration(key string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		log.Printf("WARNING: invalid %s %q (%v); using default %s", key, v, err, def)
+		return def
+	}
+	return d
 }
 
 func buildKubeClient() (kubernetes.Interface, error) {

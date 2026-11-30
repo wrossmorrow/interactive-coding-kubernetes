@@ -142,7 +142,8 @@
       </select>
     </label>
     <label>Name <input id="nm-name" type="text" placeholder="e.g. fix-auth-retry"></label>
-    <label id="nm-repo-wrap">Repo <input id="nm-repo" type="text" placeholder="owner/repo (optional)"></label>
+    <label id="nm-repo-wrap">Repo <input id="nm-repo" type="text" list="repo-list" placeholder="owner/repo (optional)"></label>
+    <datalist id="repo-list"></datalist>
     <label>Toolchain
       <select id="nm-toolchain">
         <option value="agent">agent (base)</option>

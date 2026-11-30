@@ -101,7 +101,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200 } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -160,6 +160,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     const body = opts.body ? JSON.parse(opts.body) : null;
     calls.push({ url, method, body });
     if (url === "/api/models") return ok({ models: [], defaultModel: "" });
+    if (url === "/api/repos") {
+      if (repoListStatus !== 200) return { ok: false, status: repoListStatus, statusText: "Unavailable", json: async () => ({ configured: false, repos: [], error: "github app not configured" }) };
+      return ok({ configured: true, repos: repoList || [] });
+    }
     if (url === "/api/sessions") return ok({ sessions: [meta] });
     if (url === `/api/sessions/${meta.session_id}`) return ok(meta);
     if (second && url === `/api/sessions/${second.session_id}`) return ok(second);
@@ -581,4 +585,23 @@ test("concurrent transcript fetches for the same session render only the latest"
   assert.ok(rootText.includes("newer snapshot"), `newer render must survive the stale fetch, got: ${rootText}`);
   assert.ok(!rootText.includes("older snapshot"), `stale response must not render, got: ${rootText}`);
   assert.equal(vm.runInContext("H.currentId", env.context), "sess_1", "still viewing the same session");
+});
+
+// ── repo autocomplete (issue #38) ──
+
+test("boot populates the repo-list datalist from /api/repos", async () => {
+  const env = await bootApp({ repoList: ["owner/a", "owner/b"] });
+  const dl = env.element("#repo-list");
+  const values = dl.children.map((c) => (c instanceof FakeElement ? c.value : (c.text || "")));
+  assert.deepEqual(values, ["owner/a", "owner/b"]);
+});
+
+test("boot tolerates /api/repos failure and keeps the repo field usable", async () => {
+  const env = await bootApp({ repoListStatus: 503 });
+  assert.ok(env.calls.some((c) => c.url === "/api/repos"), "expected a /api/repos fetch");
+  const dl = env.element("#repo-list");
+  assert.equal(dl.children.length, 0, "datalist must stay empty when /api/repos fails");
+  const input = env.element("#nm-repo");
+  input.value = "other-owner/other-repo";
+  assert.equal(input.value, "other-owner/other-repo", "repo field remains typeable in free-text mode");
 });
