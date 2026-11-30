@@ -180,13 +180,65 @@ func (s *Server) NotifyExit(sessionID string) {
 	}
 }
 
-// Routes returns the complete HTTP handler for session-hub.
+// Routes returns the complete HTTP handler for session-hub: the single-listener
+// wiring used when no separate internal listener is configured. It mounts the
+// unguarded internal routes (/mcp, /internal/*, /api/health) alongside the
+// guarded browser-facing mux.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 
-	// Health probe (exempt from browser Host guard so Kubernetes kubelet PodIP probes succeed).
+	// Health probe (exempt from browser Host guard so Kubernetes kubelet PodIP
+	// probes succeed).
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 
+	// Read-only Streamable-HTTP MCP server + internal sandbox ingest API +
+	// agentrunner multipart archive sink + read-only analyst API.
+	s.registerInternal(mux)
+
+	mux.Handle("/", s.publicHandler())
+	return mux
+}
+
+// PublicRoutes returns the HTTP handler for the public listener used when a
+// separate internal listener is configured (INTERNAL_LISTEN_ADDR set). It
+// serves the browser-facing UI, /api/* and WebSocket/SSE endpoints. /internal/*
+// and /mcp are not mounted and return 404 here; they are served only by
+// InternalRoutes.
+func (s *Server) PublicRoutes() http.Handler {
+	mux := http.NewServeMux()
+
+	// Health probe (exempt from browser Host guard so Kubernetes kubelet PodIP
+	// probes succeed). Kept for backwards compatibility with the single-port
+	// mode; the Helm chart's probes target the internal listener when configured.
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+
+	// Fail closed: internal routes must 404 on the public listener instead of
+	// falling through to the SPA fallback.
+	mux.HandleFunc("/mcp", notFound)
+	mux.HandleFunc("/mcp/", notFound)
+	mux.HandleFunc("/internal/", notFound)
+	mux.HandleFunc("/internal", notFound)
+
+	mux.Handle("/", s.publicHandler())
+	return mux
+}
+
+// InternalRoutes returns the HTTP handler for the private internal listener
+// used when a separate internal listener is configured (INTERNAL_LISTEN_ADDR
+// set). It serves /internal/*, /mcp, and the /healthz /readyz probes. The
+// browser-facing UI and /api/* endpoints are not mounted.
+func (s *Server) InternalRoutes() http.Handler {
+	mux := http.NewServeMux()
+	s.registerInternal(mux)
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /readyz", s.handleReady)
+	return mux
+}
+
+// registerInternal mounts the cluster-internal routes (unguarded) on mux:
+// the read-only Streamable-HTTP MCP server, the internal sandbox ingest API,
+// the agentrunner multipart archive sink, and the read-only analyst API.
+func (s *Server) registerInternal(mux *http.ServeMux) {
 	// Read-only Streamable-HTTP MCP server for repo-scoped session history lookup.
 	mux.HandleFunc("/mcp", s.handleMCP)
 
@@ -199,8 +251,11 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /internal/sessions/{id}/objects/{path...}", s.handleInternalGetObject)
 	mux.HandleFunc("GET /internal/sessions/{id}/objects", s.handleInternalListObjects)
 	mux.HandleFunc("POST /internal/sessions/{id}/compose", s.handleInternalCompose)
+}
 
-	// Browser-facing control plane + live session proxy + decoupled SPA.
+// publicHandler returns the browser-facing control plane + live session proxy
+// + decoupled SPA, wrapped in the Host/Origin guard.
+func (s *Server) publicHandler() http.Handler {
 	pub := http.NewServeMux()
 	pub.HandleFunc("GET /api/me", s.handleMe)
 	pub.HandleFunc("GET /api/models", s.handleModels)
@@ -232,8 +287,13 @@ func (s *Server) Routes() http.Handler {
 		}))
 	}
 
-	mux.Handle("/", s.authMiddleware(s.guard(pub)))
-	return mux
+	return s.authMiddleware(s.guard(pub))
+}
+
+// notFound is a handler that always replies 404 Not Found; used to fail closed
+// for internal routes on the public listener when a split listener is configured.
+func notFound(w http.ResponseWriter, r *http.Request) {
+	http.NotFound(w, r)
 }
 
 func (s *Server) guard(next http.Handler) http.Handler {
@@ -266,6 +326,13 @@ func (s *Server) guard(next http.Handler) http.Handler {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleReady serves the readiness probe. It intentionally reports process
+// health (same as /healthz): the hub has no separate readiness signal beyond
+// its own liveness, so it always replies 200 once the process is up.
+func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ready": true})
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request) {

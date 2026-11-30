@@ -26,6 +26,15 @@ rbac:
 service:
   type: ClusterIP
   port: 8787
+  # Optional separate internal listener port (e.g. 8788). When set, the Deployment
+  # runs a second listener on 0.0.0.0:<internalPort> serving /internal/*, /mcp,
+  # /healthz and /readyz (via INTERNAL_LISTEN_ADDR), the Service exposes a named
+  # `internal` port, and the probes target it. The Deployment also passes
+  # --hub-url=http://<service>:<internalPort> so sandbox-facing SESSION_HUB_URL
+  # (and SESSION_ANALYST_URL) reaches the internal listener — the public listener
+  # 404s /internal/* — and the sandbox NetworkPolicy allows egress to that port.
+  # Leave null to keep the single-listener behavior (everything served on `port`).
+  internalPort: null
 
 # GCS session archive bucket (accessed by session-hub via Workload Identity).
 gcs:

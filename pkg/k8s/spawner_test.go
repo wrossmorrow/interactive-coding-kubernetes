@@ -11,10 +11,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 	fstesting "k8s.io/client-go/testing"
 
@@ -84,7 +86,7 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 }
 
 func TestBuildSandboxNetworkPolicyBlocksMetadataAndLateralTraffic(t *testing.T) {
-	np := BuildSandboxNetworkPolicy(PodConfig{}.WithDefaults())
+	np := BuildSandboxNetworkPolicy(PodConfig{}.WithDefaults(), 0)
 	if len(np.Spec.Ingress) != 1 {
 		t.Fatalf("expected 1 ingress rule (session-hub only), got %d", len(np.Spec.Ingress))
 	}
@@ -98,6 +100,172 @@ func TestBuildSandboxNetworkPolicyBlocksMetadataAndLateralTraffic(t *testing.T) 
 	}
 	if !blockedMetadata {
 		t.Fatal("NetworkPolicy must explicitly exclude 169.254.169.254/32")
+	}
+}
+
+func TestHubPortFromURL(t *testing.T) {
+	cases := []struct {
+		u        string
+		fallback int32
+		want     int32
+	}{
+		{"http://session-hub.session-system.svc.cluster.local:8788", 8787, 8788},
+		{"https://hub.example.com:9443", 8787, 9443},
+		{"http://hub.example.com", 8787, 80},
+		{"https://hub.example.com", 8787, 443},
+		{"", 8787, 8787},
+		{"not a url", 8787, 8787},
+		{"ftp://hub.example.com", 8787, 8787},
+		{"http://hub.example.com:notaport", 8787, 8787},
+		{"http://hub.example.com:0", 8787, 8787},
+		{"http://hub.example.com:65536", 8787, 8787},
+	}
+	for _, tc := range cases {
+		if got := HubPortFromURL(tc.u, tc.fallback); got != tc.want {
+			t.Errorf("HubPortFromURL(%q, %d) = %d, want %d", tc.u, tc.fallback, got, tc.want)
+		}
+	}
+}
+
+func networkPolicyPortInt(t *testing.T, port *intstr.IntOrString) int32 {
+	t.Helper()
+	if port == nil {
+		t.Fatal("expected a port")
+	}
+	return int32(port.IntValue())
+}
+
+func ingressPort(t *testing.T, np *networkingv1.NetworkPolicy) int32 {
+	t.Helper()
+	if len(np.Spec.Ingress) != 1 || len(np.Spec.Ingress[0].Ports) != 1 {
+		t.Fatalf("expected exactly 1 ingress rule with 1 port, got %+v", np.Spec.Ingress)
+	}
+	return networkPolicyPortInt(t, np.Spec.Ingress[0].Ports[0].Port)
+}
+
+func hubEgressPort(t *testing.T, np *networkingv1.NetworkPolicy) int32 {
+	t.Helper()
+	for _, rule := range np.Spec.Egress {
+		if len(rule.To) != 1 {
+			continue
+		}
+		peer := rule.To[0]
+		if peer.PodSelector == nil || peer.PodSelector.MatchLabels[LabelApp] != "session-hub" {
+			continue
+		}
+		if len(rule.Ports) != 1 {
+			t.Fatalf("expected 1 port on hub egress rule, got %+v", rule.Ports)
+		}
+		return networkPolicyPortInt(t, rule.Ports[0].Port)
+	}
+	t.Fatal("no egress rule targeting the session-hub service found")
+	return 0
+}
+
+func TestBuildSandboxNetworkPolicyHubEgressPort(t *testing.T) {
+	cfg := PodConfig{}.WithDefaults()
+
+	// Single-listener mode: hub URL on the sessiond port; both ingress and
+	// egress rules target 8787 (unchanged from pre-split behavior).
+	single := BuildSandboxNetworkPolicy(cfg, 8787)
+	if got := ingressPort(t, single); got != 8787 {
+		t.Errorf("ingress port = %d, want 8787", got)
+	}
+	if got := hubEgressPort(t, single); got != 8787 {
+		t.Errorf("egress hub port = %d, want 8787", got)
+	}
+
+	// Split-listener mode: hub URL on the internal port; the sandbox pod keeps
+	// serving its own sessiond on 8787 (ingress), while egress to the hub service
+	// moves to the internal port.
+	split := BuildSandboxNetworkPolicy(cfg, 8788)
+	if got := ingressPort(t, split); got != 8787 {
+		t.Errorf("ingress port = %d, want 8787 (pod-side sessiond)", got)
+	}
+	if got := hubEgressPort(t, split); got != 8788 {
+		t.Errorf("egress hub port = %d, want 8788", got)
+	}
+
+	// hubPort <= 0 falls back to the pod SessiondPort (backwards compatible).
+	fallback := BuildSandboxNetworkPolicy(cfg, 0)
+	if got := hubEgressPort(t, fallback); got != 8787 {
+		t.Errorf("egress hub port (fallback) = %d, want 8787", got)
+	}
+}
+
+func TestEnsureNamespacePoliciesUpdatesNetworkPolicyOnHubURLChange(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
+	spawner := NewPodSpawner(cs, cfg, nil)
+	ctx := context.Background()
+
+	// Single-listener hub URL: the egress rule targets the sessiond port.
+	single := "http://session-hub.session-system.svc.cluster.local:8787"
+	if err := spawner.ensureNamespacePolicies(ctx, single); err != nil {
+		t.Fatalf("first ensureNamespacePolicies: %v", err)
+	}
+	ep, err := cs.NetworkingV1().NetworkPolicies(cfg.Namespace).Get(ctx, NetworkPolicyName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get network policy: %v", err)
+	}
+	if got := hubEgressPort(t, ep); got != 8787 {
+		t.Fatalf("initial egress hub port = %d, want 8787", got)
+	}
+
+	// Split-listener hub URL: the existing policy is updated to allow egress
+	// to the internal port instead of the stale fixed port.
+	split := "http://session-hub.session-system.svc.cluster.local:8788"
+	if err := spawner.ensureNamespacePolicies(ctx, split); err != nil {
+		t.Fatalf("second ensureNamespacePolicies: %v", err)
+	}
+	ep, err = cs.NetworkingV1().NetworkPolicies(cfg.Namespace).Get(ctx, NetworkPolicyName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get network policy after update: %v", err)
+	}
+	if got := hubEgressPort(t, ep); got != 8788 {
+		t.Fatalf("updated egress hub port = %d, want 8788", got)
+	}
+
+	// Idempotence: a matching hub URL leaves the policy untouched.
+	if err := spawner.ensureNamespacePolicies(ctx, split); err != nil {
+		t.Fatalf("third ensureNamespacePolicies: %v", err)
+	}
+	ep, err = cs.NetworkingV1().NetworkPolicies(cfg.Namespace).Get(ctx, NetworkPolicyName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get network policy after idempotent call: %v", err)
+	}
+	if got := hubEgressPort(t, ep); got != 8788 {
+		t.Fatalf("idempotent egress hub port = %d, want 8788", got)
+	}
+}
+
+func TestEnsureNamespacePoliciesFailsClosedOnNetworkPolicyGetError(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
+	spawner := NewPodSpawner(cs, cfg, nil)
+	ctx := context.Background()
+
+	// Simulate a transient API failure on the NetworkPolicy Get: the create
+	// and update paths must not run, and the error must surface so Spawn
+	// cannot proceed with a stale policy in place.
+	creates := 0
+	cs.PrependReactor("get", "networkpolicies", func(action fstesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("boom: simulated transient API latency")
+	})
+	cs.PrependReactor("create", "networkpolicies", func(action fstesting.Action) (bool, runtime.Object, error) {
+		creates++
+		return true, nil, nil
+	})
+
+	err := spawner.ensureNamespacePolicies(ctx, "http://session-hub.session-system.svc.cluster.local:8787")
+	if err == nil {
+		t.Fatal("ensureNamespacePolicies = nil, want the wrapped get error")
+	}
+	if !strings.Contains(err.Error(), "get sandbox networkpolicy") {
+		t.Fatalf("error = %v, want a wrapped get error", err)
+	}
+	if creates != 0 {
+		t.Fatalf("create called %d times, want 0 on Get failure", creates)
 	}
 }
 

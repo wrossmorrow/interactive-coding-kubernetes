@@ -1,3 +1,6 @@
+{{- if and .Values.service.internalPort (eq (int .Values.service.internalPort) (int .Values.service.port)) }}
+{{ fail "service.internalPort must be different from service.port" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -31,7 +34,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --addr=0.0.0.0:{{ .Values.service.port }}
-            - --hub-url=http://{{ include "k8s-agents.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+            - --hub-url=http://{{ include "k8s-agents.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.internalPort | default .Values.service.port }}
             - --spawner=k8s
             - --model-catalog=/etc/session-hub/models.json
             - --k8s-namespace={{ .Values.sandboxNamespace }}
@@ -42,6 +45,10 @@ spec:
             - --k8s-idle-pause-seconds={{ .Values.sandbox.idlePauseSeconds }}
             - --wakeup-interval={{ .Values.wakeup.intervalSeconds | default 0 }}
           env:
+            {{- if .Values.service.internalPort }}
+            - name: INTERNAL_LISTEN_ADDR
+              value: "0.0.0.0:{{ .Values.service.internalPort }}"
+            {{- end }}
             {{- if .Values.gcs.bucket }}
             - name: SESSION_GCS_BUCKET
               value: {{ .Values.gcs.bucket | quote }}
@@ -108,6 +115,11 @@ spec:
             - name: http
               containerPort: {{ .Values.service.port }}
               protocol: TCP
+            {{- if .Values.service.internalPort }}
+            - name: internal
+              containerPort: {{ .Values.service.internalPort }}
+              protocol: TCP
+            {{- end }}
           volumeMounts:
             - name: model-catalog
               mountPath: /etc/session-hub
@@ -122,6 +134,20 @@ spec:
               mountPath: /etc/session-hub-mcp
               readOnly: true
             {{- end }}
+          {{- if .Values.service.internalPort }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: internal
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: internal
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- else }}
           readinessProbe:
             httpGet:
               path: /api/health
@@ -134,6 +160,7 @@ spec:
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
+          {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
