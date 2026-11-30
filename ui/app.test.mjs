@@ -101,7 +101,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -128,7 +128,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   for (const sel of [
     "#working", "#spinner", "#modal-backdrop", "#menu", "#dialog",
     "#archive-banner", "#busy-banner", "#conn", "#jump", "#editor",
-    "#sb-filter-meta", "#tb-badge", "#popup",
+    "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -162,6 +162,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     const method = opts.method || "GET";
     const body = opts.body ? JSON.parse(opts.body) : null;
     calls.push({ url, method, body });
+    if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
     if (url === "/api/models") return ok({ models: [], defaultModel: "" });
     if (url === "/api/repos") {
       if (repoGate) await repoGate.promise;
@@ -645,4 +646,28 @@ test("boot tolerates /api/repos failure and keeps the repo field usable", async 
   const input = env.element("#nm-repo");
   input.value = "other-owner/other-repo";
   assert.equal(input.value, "other-owner/other-repo", "repo field remains typeable in free-text mode");
+});
+
+// ── auth identity header (issue #41) ──
+
+test("boot shows the signed-in user and sign-out link", async () => {
+  const env = await bootApp({ meResponse: { user: "alice", email: "alice@example.com", logoutUrl: "/oauth2/sign_out" } });
+  await waitFor(() => env.element("#tb-auth").hidden === false, { what: "auth block to appear" });
+  assert.equal(env.element("#auth-user").textContent, "alice");
+  const link = env.element("#auth-logout");
+  assert.equal(link.hidden, false, "sign-out link visible when logoutUrl is set");
+  assert.equal(link.href, "/oauth2/sign_out");
+});
+
+test("boot hides the auth block when no user is returned", async () => {
+  const env = await bootApp({ meResponse: { authMode: "none" } });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/me"), { what: "auth fetch" });
+  assert.equal(env.element("#tb-auth").hidden, true, "auth block stays hidden in auth-none mode");
+  assert.equal(env.element("#auth-logout").hidden, true, "no sign-out link in auth-none mode");
+});
+
+test("boot hides the sign-out link when no logoutUrl is configured", async () => {
+  const env = await bootApp({ meResponse: { user: "alice", email: "", logoutUrl: "" } });
+  await waitFor(() => env.element("#auth-user").textContent === "alice", { what: "auth user to appear" });
+  assert.equal(env.element("#auth-logout").hidden, true, "no sign-out link without a logoutUrl");
 });

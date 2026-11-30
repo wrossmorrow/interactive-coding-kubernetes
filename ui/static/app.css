@@ -160,6 +160,12 @@ button, input, select { font: inherit; color: inherit; }
 .tb-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .tb-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tb-actions { display: flex; gap: 8px; flex: none; }
+.tb-right { display: flex; align-items: center; gap: 12px; flex: none; min-width: 0; }
+.tb-auth { display: flex; align-items: center; gap: 8px; flex: none; }
+.tb-auth[hidden] { display: none; }
+.tb-auth #auth-user { font-size: 12px; white-space: nowrap; }
+.tb-auth #auth-logout { color: var(--accent); text-decoration: none; font-size: 12px; white-space: nowrap; }
+.tb-auth #auth-logout:hover { text-decoration: underline; }
 
 #busy-banner {
   flex: none; display: flex; align-items: center; gap: 10px;

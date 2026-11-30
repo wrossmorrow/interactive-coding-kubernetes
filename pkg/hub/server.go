@@ -39,6 +39,7 @@ type Config struct {
 	AllowedHosts           []string
 	GitHubAppTokenProvider TokenProvider // GitHub App installation token provider for GET /api/repos (may be nil)
 	RepoListCacheTTL       time.Duration // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
+	Auth                   AuthConfig    // trusted-proxy identity header contract (zero = none)
 }
 
 // Server is the session-hub HTTP control plane.
@@ -52,6 +53,7 @@ type Server struct {
 	mcpTokens        []MCPToken
 	allowedHosts     map[string]bool
 	tokens           *TokenManager
+	auth             AuthConfig
 
 	metaMu sync.Mutex
 
@@ -114,6 +116,7 @@ func NewServer(cfg Config) *Server {
 	}
 	return &Server{
 		store:                  cfg.Store,
+		auth:                   normalizeAuthConfig(cfg.Auth),
 		spawner:                cfg.Spawner,
 		catalog:                cfg.Catalog,
 		uiFS:                   cfg.UIFS,
@@ -254,6 +257,7 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 // + decoupled SPA, wrapped in the Host/Origin guard.
 func (s *Server) publicHandler() http.Handler {
 	pub := http.NewServeMux()
+	pub.HandleFunc("GET /api/me", s.handleMe)
 	pub.HandleFunc("GET /api/models", s.handleModels)
 	pub.HandleFunc("GET /api/repos", s.handleRepos)
 	pub.HandleFunc("GET /api/hub/events", s.handleHubEvents)
@@ -283,7 +287,7 @@ func (s *Server) publicHandler() http.Handler {
 		}))
 	}
 
-	return s.guard(pub)
+	return s.authMiddleware(s.guard(pub))
 }
 
 // notFound is a handler that always replies 404 Not Found; used to fail closed
@@ -450,10 +454,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		WakePolicy:             wakePolicy,
 		MaxWakeupsPerHumanTurn: sessions.DefaultMaxWakeupsPerHumanTurn,
 		ModelConfig:            map[string]any{"provider": req.Provider, "modelId": req.Model},
+		Author:                 ActorFromContext(r.Context()),
 		StartedAt:              now,
 		UpdatedAt:              now,
 		Running:                true,
 	}
+	log.Printf("session created id=%s kind=%s author=%q repo=%s branch=%s", id, req.Kind, meta.Author, meta.Repo, meta.Branch)
 	if err := s.saveMetadata(r.Context(), meta); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -956,6 +962,7 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		LastOffset:  int64(len(raw)),
 		PartCount:   partCount,
 		ModelConfig: modelConfig,
+		Author:      ActorFromContext(r.Context()),
 		StartedAt:   now,
 		UpdatedAt:   now,
 		Running:     true,

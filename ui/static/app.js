@@ -1029,6 +1029,38 @@ function connectHubEvents() {
   };
 }
 
+// ---------------------------------------------------------------- auth identity
+
+async function loadAuthInfo() {
+  // Fail-open: a missing/unreachable /api/me never blocks the UI.
+  try {
+    const r = await fetch("/api/me");
+    if (!r.ok) return;
+    const data = await r.json().catch(() => ({}));
+    const box = $("#tb-auth");
+    const user = data && data.user ? String(data.user) : "";
+    if (!user) {
+      if (box) box.hidden = true;
+      return;
+    }
+    if (box) box.hidden = false;
+    const userEl = $("#auth-user");
+    if (userEl) {
+      userEl.textContent = user;
+      if (data.email) userEl.title = String(data.email);
+    }
+    const logout = $("#auth-logout");
+    if (logout) {
+      if (data.logoutUrl) {
+        logout.href = String(data.logoutUrl);
+        logout.hidden = false;
+      } else {
+        logout.hidden = true;
+      }
+    }
+  } catch {}
+}
+
 // ---------------------------------------------------------------- new session modal
 
 async function loadModels() {
@@ -1344,6 +1376,8 @@ document.addEventListener("keydown", (e) => {
   // Fire-and-forget: a slow cold-cache /api/repos fetch must not block the
   // whole UI render — the autocomplete datalist fills in independently.
   void loadRepos();
+  // Fire-and-forget: the signed-in user/sign-out link fills in independently.
+  void loadAuthInfo();
   connectHubEvents();
   const hashId = location.hash.startsWith("#s/") ? location.hash.slice(3) : "";
   if (hashId && H.sessions.has(hashId)) {
