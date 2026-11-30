@@ -93,7 +93,7 @@ just ui                    # kubectl port-forward svc/session-hub -> http://127.
 just ui --open             # also open the browser (cmd/k8s-agents ui)
 ```
 
-`just ui` runs `go run ./cmd/k8s-agents ui --port 8787`, which `kubectl port-forward`s `svc/session-hub` (namespace `session-system`, default) to `127.0.0.1:8787` with auto-reconnect — no ingress, no LoadBalancer. Flags: `--port`, `--remote-port`, `--namespace`, `--service`, `--context`, `--open`. Pass `--context <ctx>` and extra args through: `just ui --context <ctx>`.
+`just ui` runs `go run ./cmd/k8s-agents ui --port 8787`, which `kubectl port-forward`s `svc/session-hub` (namespace `session-system`, default) to `127.0.0.1:8787` with auto-reconnect — no ingress, no LoadBalancer. A health watchdog polls `http://127.0.0.1:8787/api/health` every 5s (after a ~10s startup grace) and kills the port-forward if it fails 3 times consecutively, so the tunnel self-heals after laptop sleep/wake or a `session-hub` rollout — no manual Ctrl+C/re-run needed. Flags: `--port`, `--remote-port`, `--namespace`, `--service`, `--context`, `--open`. Pass `--context <ctx>` and extra args through: `just ui --context <ctx>`.
 
 ## Local Development & Verification
 

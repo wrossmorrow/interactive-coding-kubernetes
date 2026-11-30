@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -85,7 +86,23 @@ func runUI(args []string) {
 		cmd := exec.CommandContext(ctx, "kubectl", kargs...)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
+
+		// Watchdog: poll the tunnel's health endpoint and kill kubectl if it
+		// keeps failing, so a stale tunnel whose kubectl process never exits
+		// (e.g. after sleep/wake or a session-hub rollout) gets reconnected.
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		httpClient := &http.Client{Timeout: 2 * time.Second}
+		healthURL := fmt.Sprintf("%s/api/health", localURL)
+		go watchHealth(watchCtx, healthURL, 3, 5*time.Second, 10*time.Second, httpClient, func() {
+			log.Printf("health check failed 3x; killing stale port-forward and reconnecting")
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		})
+
 		err := cmd.Run()
+		stopWatch()
+
 		if ctx.Err() != nil {
 			return
 		}
@@ -96,6 +113,58 @@ func runUI(args []string) {
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+// watchHealth polls url every interval and calls onFail after maxFailures
+// consecutive failed checks. Failures within the first grace are ignored so a
+// tunnel that is still binding/initializing isn't killed. Returns when ctx is
+// cancelled or after onFail fires.
+func watchHealth(ctx context.Context, url string, maxFailures int, interval, grace time.Duration, client *http.Client, onFail func()) {
+	start := time.Now()
+	failures := 0
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		timer.Reset(interval)
+
+		if time.Since(start) < grace {
+			continue
+		}
+
+		if err := checkHealth(ctx, client, url); err == nil {
+			failures = 0
+			continue
+		} else {
+			failures++
+			log.Printf("health check failed (%d/%d): %v", failures, maxFailures, err)
+		}
+		if failures >= maxFailures {
+			onFail()
+			return
+		}
+	}
+}
+
+// checkHealth performs a single GET against url, returning nil only on a 200.
+func checkHealth(ctx context.Context, client *http.Client, url string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health check returned %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func openURL(u string) {
