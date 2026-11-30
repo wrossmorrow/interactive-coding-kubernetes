@@ -129,13 +129,16 @@ type Metadata struct {
 	ModelConfig            map[string]any `json:"model_config,omitempty"`
 	AgentIdentity          string         `json:"agent_identity,omitempty"`
 	ClientHost             string         `json:"client_host,omitempty"`
-	StartedAt              string         `json:"started_at,omitempty"`
-	UpdatedAt              string         `json:"updated_at,omitempty"`
-	EndedAt                string         `json:"ended_at,omitempty"`
-	EndReason              string         `json:"end_reason,omitempty"`
-	Tokens                 map[string]any `json:"tokens,omitempty"`
-	ToolCalls              int64          `json:"tool_calls,omitempty"`
-	MessageCounts          map[string]any `json:"message_counts,omitempty"`
+	// Author records the authenticated trusted-proxy user that created the
+	// session (proxy-headers auth mode). Empty for ARC/ingest-written sessions.
+	Author        string         `json:"author,omitempty"`
+	StartedAt     string         `json:"started_at,omitempty"`
+	UpdatedAt     string         `json:"updated_at,omitempty"`
+	EndedAt       string         `json:"ended_at,omitempty"`
+	EndReason     string         `json:"end_reason,omitempty"`
+	Tokens        map[string]any `json:"tokens,omitempty"`
+	ToolCalls     int64          `json:"tool_calls,omitempty"`
+	MessageCounts map[string]any `json:"message_counts,omitempty"`
 	// Running is a transient runtime flag populated by session-hub responses.
 	Running bool `json:"running,omitempty"`
 }
