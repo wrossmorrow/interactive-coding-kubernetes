@@ -85,7 +85,12 @@ func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, hubURL string)
 		if _, cerr := p.client.NetworkingV1().NetworkPolicies(p.cfg.Namespace).Create(ctx, np, metav1.CreateOptions{}); cerr != nil && !apierrors.IsAlreadyExists(cerr) {
 			return fmt.Errorf("create sandbox networkpolicy: %w", cerr)
 		}
-	} else if err == nil {
+	} else if err != nil {
+		// Fail closed: this policy is the sandbox->hub egress boundary, so a
+		// non-NotFound Get failure must not fall through to a silent pass while
+		// a stale policy remains in place.
+		return fmt.Errorf("get sandbox networkpolicy: %w", err)
+	} else {
 		// Keep an existing policy in step with the rendered spec (e.g. after a
 		// single -> split listener port change), mirroring the egress configmap.
 		existingSpec, merr := json.Marshal(existing.Spec)

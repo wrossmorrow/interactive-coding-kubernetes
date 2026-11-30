@@ -239,6 +239,36 @@ func TestEnsureNamespacePoliciesUpdatesNetworkPolicyOnHubURLChange(t *testing.T)
 	}
 }
 
+func TestEnsureNamespacePoliciesFailsClosedOnNetworkPolicyGetError(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
+	spawner := NewPodSpawner(cs, cfg, nil)
+	ctx := context.Background()
+
+	// Simulate a transient API failure on the NetworkPolicy Get: the create
+	// and update paths must not run, and the error must surface so Spawn
+	// cannot proceed with a stale policy in place.
+	creates := 0
+	cs.PrependReactor("get", "networkpolicies", func(action fstesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("boom: simulated transient API latency")
+	})
+	cs.PrependReactor("create", "networkpolicies", func(action fstesting.Action) (bool, runtime.Object, error) {
+		creates++
+		return true, nil, nil
+	})
+
+	err := spawner.ensureNamespacePolicies(ctx, "http://session-hub.session-system.svc.cluster.local:8787")
+	if err == nil {
+		t.Fatal("ensureNamespacePolicies = nil, want the wrapped get error")
+	}
+	if !strings.Contains(err.Error(), "get sandbox networkpolicy") {
+		t.Fatalf("error = %v, want a wrapped get error", err)
+	}
+	if creates != 0 {
+		t.Fatalf("create called %d times, want 0 on Get failure", creates)
+	}
+}
+
 func TestPodSpawnerLifecycleAndRediscovery(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
