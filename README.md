@@ -59,7 +59,7 @@ The repo ships a control-plane server (`session-hub`, `cmd/session-hub`), a per-
 - **Read-Only MCP server (`POST /mcp`)** — stateless Streamable-HTTP JSON-RPC 2.0 server authenticated with repo-scoped bearer tokens (`MCP_TOKENS_FILE` or inline `SESSION_HUB_MCP_TOKENS`, matching `list`-style JSON: `[{ "id": "...", "token": "...", "repos": ["owner/repo" | "owner/*" | "*/repo" | "*"] }]`). Repo allowlists are enforced per tool call. Tools: `list_sessions`, `get_session_summary`, `get_session_turns`, `search_session_transcript`. Exported for ephemeral `agentrunner` pods to inspect prior runs without write access.
 - **Web UI (`ui/`)** — embedded, zero-build SPA (`GET /` serves `ui/static/`): instant cached sidebar (`/api/sessions` + live `/api/hub/events` SSE) with search and kind/status filters (`live` = active + needs-attention), read-only live streaming of in-progress ARC CI sessions (transcript re-fetched on each live update), `Escape` / Stop / `/abort` (and `/pause`, `/close`, `/compact`, `/model`, `/name`, `/reload`) slash commands, `View CI Review` links to the archived review transcript, and the Fork modal (toolchain / size / provider / model overrides).
 - **Reverse-proxy awareness (`publicUrl`)** — set `publicUrl` (e.g. `https://agents.example.com`) when session-hub is served over HTTPS behind an external load balancer and reverse proxy. When set, WebSocket/SSE `Origin` headers are validated against the `publicUrl` origin (scheme + host) and rejected with `403` on mismatch; the `publicUrl` host is added to the `Host`-header allowlist (alongside any `allowedHosts`); absolute URLs are built from `X-Forwarded-Proto` / `X-Forwarded-Host` where they are constructed; and active SSE streams emit `: keepalive` comments every ~25s so the proxy does not drop idle interactive sessions. Default empty `publicUrl` preserves local/dev behavior unchanged.
-- **Trusted-proxy identity headers (`auth.mode: proxy-headers`)** — fail-closed trusted-proxy identity contract for deploying behind cloud-agnostic authorized ingress (e.g. Envoy Gateway + `oauth2-proxy` with GitHub/Google OAuth, Envoy OIDC, or IAP). When enabled, every public UI, API, and WebSocket/SSE route requires the configured `userHeader` (default `X-Forwarded-User`, falling back to the `emailHeader` value): missing/empty → `401`. The optional `allowedUsers` allowlist (matching user or email, case-insensitive) → `403` on mismatch. `/internal/*`, `/mcp`, and health endpoints are never gated (they keep their own bearer tokens / no auth). `GET /api/me` returns `{ "user", "email", "logoutUrl" }` (or `{ "authMode": "none" }` when disabled), the authenticated user is attached to request context, audit logs, and newly created session metadata (`author`), and the UI header shows the signed-in user with a sign-out link when `logoutUrl` is set. Default `auth.mode: none` preserves local/dev behavior unchanged.
+- **Trusted-proxy identity headers (`auth.mode: proxy-headers`)** — fail-closed trusted-proxy identity contract for deploying behind cloud-agnostic authorized ingress (e.g. Envoy Gateway + `oauth2-proxy` with GitHub/Google OAuth, Envoy OIDC, or IAP). When enabled, every public UI, API, and WebSocket/SSE route requires the configured `userHeader` (default `X-Forwarded-User`, falling back to the `emailHeader` value): missing/empty → `401`. The optional `allowedUsers` allowlist (matching user or email, case-insensitive) → `403` on mismatch. `/internal/*`, `/mcp`, and health endpoints are never gated (they keep their own bearer tokens / no auth). `GET /api/me` returns `{ "user", "email", "logoutUrl" }` (or `{ "authMode": "none" }` when disabled), and the UI header shows the signed-in user with a sign-out link when `logoutUrl` is set. An authenticated identity is attached to the request context, logged (auth-rejection and session-create log lines carry the user/`author`), and recorded in newly created session metadata (`author`). Default `auth.mode: none` preserves local/dev behavior unchanged; an unknown `auth.mode` is rejected at startup (`--auth-mode`) and fails closed in-process (normalized to `proxy-headers`). See "Deploying behind OAuth-ready ingress" below for the full operator guide.
 
 ## Deploying on Kubernetes (Helm OCI)
 
@@ -112,6 +112,77 @@ just ui --open             # also open the browser (cmd/k8s-agents ui)
 ```
 
 `just ui` runs `go run ./cmd/k8s-agents ui --port 8787`, which `kubectl port-forward`s `svc/session-hub` (namespace `session-system`, default) to `127.0.0.1:8787` with auto-reconnect — no ingress, no LoadBalancer. A health watchdog polls `http://127.0.0.1:8787/api/health` every 5s (after a ~10s startup grace) and kills the port-forward if it fails 3 times consecutively, so the tunnel self-heals after laptop sleep/wake or a `session-hub` rollout — no manual Ctrl+C/re-run needed. Flags: `--port`, `--remote-port`, `--namespace`, `--service`, `--context`, `--open`. Pass `--context <ctx>` and extra args through: `just ui --context <ctx>`.
+
+## Deploying behind OAuth-ready ingress
+
+Use this guide when session-hub is reachable from browsers only through an authorized ingress / gateway (e.g. Envoy Gateway + `oauth2-proxy` with GitHub/Google OAuth, Envoy OIDC, or IAP). Three pieces must line up:
+
+### 1. The gateway must authenticate and strip client-supplied identity headers
+
+`auth.mode: proxy-headers` is a fail-closed **trust-the-proxy** contract: session-hub reads identity directly from the headers it receives and trusts them without further validation. Before forwarding a request, the gateway must:
+
+- Strip or override any **client-supplied** identity headers — `X-Forwarded-User` / `X-Forwarded-Email` (or the `auth.userHeader` / `auth.emailHeader` names you configure) — and inject the identity from its own OAuth/OIDC auth layer.
+- Never forward a client-supplied value verbatim: if the gateway passes `X-Forwarded-User` straight through from the client, any client that can reach the public listener can forge an identity and bypass both the `401` gate and the `403` allowlist.
+
+This contract applies to every route on the public listener (UI, `/api/*`, WebSocket/SSE), not just browser traffic, and fail-closed means a missing/empty identity is rejected (`401`) — never trusted.
+
+### 2. session-hub gates the public listener on the configured headers
+
+The chart renders `SESSION_AUTH_MODE` / `SESSION_AUTH_USER_HEADER` / `SESSION_AUTH_EMAIL_HEADER` / `SESSION_AUTH_ALLOWED_USERS` / `SESSION_AUTH_LOGOUT_URL` from `auth.*`:
+
+- Missing/empty user header → `401` (the user value falls back to the email header value).
+- Optional `auth.allowedUsers` allowlist (empty = any authenticated principal) → `403` on mismatch; entries match the resolved user **or** email, case-insensitively.
+- `/internal/*`, `/mcp`, and health endpoints are never gated — they keep their own bearer tokens / no auth.
+
+### 3. The gateway and session-hub agree on the public origin
+
+Set `publicUrl` to the public base URL the hub is served at (e.g. `https://agents.example.com`). session-hub then validates WebSocket/SSE `Origin` headers against that origin (scheme + host) and rejects mismatches with `403`, and adds the public host to the `Host`-header allowlist (so no extra `allowedHosts` entry is needed). Keep the gateway's forwarded scheme/host consistent with `publicUrl` — absolute URLs are built from `X-Forwarded-Proto` / `X-Forwarded-Host` where they are constructed.
+
+### values.yaml recipe
+
+Merge the following into your deployment's values (`helm upgrade --install k8s-agents oci://ghcr.io/wrossmorrow/charts/k8s-agents -f <values.yaml>`); everything else (`gcs.bucket`, `sandbox`, `modelCatalog`, …) is unchanged:
+
+```yaml
+auth:
+  mode: proxy-headers
+  userHeader: X-Forwarded-User
+  emailHeader: X-Forwarded-Email
+  allowedUsers:
+    - alice@example.com
+    - bob
+  logoutUrl: /oauth2/sign_out
+publicUrl: https://agents.example.com
+service:
+  internalPort: 8788 # optional; see "Split listener" below
+networkPolicy:
+  enabled: true
+  publicIngressNamespaces:
+    - envoy-gateway-system
+  internalIngressNamespaces:
+    - actions-runners
+```
+
+- `publicIngressNamespaces` lists the namespace the gateway runs in (matched by the `kubernetes.io/metadata.name` label) — it is the only ingress allowed to reach the public port (`service.port`, default `8787`).
+- `internalIngressNamespaces` lists namespaces allowed to reach the internal port (`service.internalPort`, or `service.port` when the listener is not split). The sandbox namespace (`sandboxNamespace`, default `interactive-sessions`) is **always auto-added** to this rule (deduplicated) — session-hub spawns sandbox pods into it, and those pods reach the hub inbound via `SESSION_HUB_URL` / `SESSION_ANALYST_URL`. Do not list it by hand; it would be redundant (the NetworkPolicy template dedupes).
+- `allowedUsers` entries match either the user or the email, case-insensitively — leave the list empty to allow any authenticated principal.
+- `logoutUrl` is surfaced to the UI: the header shows the signed-in user, and a sign-out link when it is set (typically the gateway sign-out path, e.g. `/oauth2/sign_out` — a relative URL works because the UI is same-origin). Without it, the UI shows only the signed-in user.
+- With `networkPolicy.enabled: true` and no public/internal namespaces configured, ingress is denied to everyone except the auto-included sandbox namespace.
+
+### Optional: split listener
+
+Set `service.internalPort` (e.g. `8788`) to run a second listener alongside the public one. The Deployment then runs `INTERNAL_LISTEN_ADDR=0.0.0.0:<internalPort>`, the Service exposes a named `internal` port, and the readiness/liveness probes target `/healthz` on the internal port:
+
+- **Public listener** (`service.port`, default `8787`): UI + `/api/*` + WebSocket/SSE endpoints. `/internal/*` and `/mcp` are not mounted and return 404 — the internal listener is unreachable from browsers by construction, not just by policy.
+- **Internal listener** (`service.internalPort`, e.g. `8788`): `/internal/*`, `/mcp`, `/healthz`, `/readyz`. Spawned sandboxes are pointed at it via `--hub-url=http://<service>:<internalPort>`, so `SESSION_HUB_URL` (and the analyst-mode `SESSION_ANALYST_URL`) name the internal listener; an explicit `--hub-url` whose port does not match the internal listener is rejected at startup.
+
+Leave `service.internalPort` unset (default `null`) to keep the single-listener behavior (everything on port `8787`, `/internal/*` included, probes on `/api/health`).
+
+### Verification
+
+```bash
+helm template charts/k8s-agents --namespace session-system -f <values.yaml> > /dev/null
+just check
+```
 
 ## Local Development & Verification
 
