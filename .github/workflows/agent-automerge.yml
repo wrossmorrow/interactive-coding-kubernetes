@@ -38,7 +38,7 @@ jobs:
           )
         )
       }}
-    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-automerge.yml@v0.0.23
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-automerge.yml@v0.1.1
     with:
       review-runner: interactive-coding-kubernetes-review
       pr-number: ${{ format('{0}', inputs.pr_number || github.event.pull_request.number) }}
