@@ -84,6 +84,8 @@ Key `values.yaml` sections:
 | `sandboxNamespace` (+ `createSandboxNamespace`) | Where sandbox Pods spawn (default `interactive-sessions`); also where the RBAC Role/RoleBinding is created. |
 | `auth` | `{ mode, userHeader, emailHeader, allowedUsers, logoutUrl }` — trusted-proxy identity contract. `mode: none` (default) keeps local/dev behavior; `mode: proxy-headers` gates all public UI/API/SSE routes on the configured user header (401 if missing, 403 if not in `allowedUsers`). Set `userHeader` / `emailHeader` to the ingress-injected header names (defaults `X-Forwarded-User` / `X-Forwarded-Email`). |
 | `publicUrl` | Public base URL the hub is served at behind a reverse proxy (e.g. `https://agents.example.com`). When set, WebSocket/SSE origins are validated against it and its host is added to the Host allowlist. Empty = local/dev. |
+| `extraEnv` | List of container `env` entries appended to the `session-hub` container (each entry rendered as a YAML map, e.g. `{ name: FOO, value: bar }` or a `valueFrom` secretKeyRef). |
+| `networkPolicy` | `{ enabled, publicIngressNamespaces, internalIngressNamespaces }` — opt-in NetworkPolicy restricting ingress to the `session-hub` pods (see below). |
 | `serviceAccount` / `rbac` / `service` / `image` / `resources` / `nodeSelector` / `tolerations` / `affinity` / `allowedHosts` / `podAnnotations` / `replicaCount` | Release-level controls (Service type/port, `service.internalPort`, rollout, host allowlist, etc.). |
 
 ### Optional separate internal listener
@@ -95,6 +97,12 @@ Key `values.yaml` sections:
 `sandbox.githubApp.*` configures what the `github-auth` sidecar uses to mint the authoring GitHub App token (interactive sessions only; the ConfigMap defaults to `interactive-github-app-config` in the sandbox namespace and the PEM Secret is read from `sandbox.githubApp.secretName`).
 
 The Deployment passes `--spawner=k8s`, `--k8s-namespace`, `--k8s-image-repo`, `--k8s-image-tag`, `--k8s-gateway-url`, `--k8s-model-catalog-configmap`, `--k8s-idle-pause-seconds`, and `--wakeup-interval` to session-hub, with `SESSION_GCS_BUCKET`, `SESSION_SINK_TOKEN`, `MCP_TOKENS_FILE`, `K8S_GATEWAY_SECRET`, `K8S_GITHUB_APP_SECRET` / `K8S_GITHUB_APP_CONFIGMAP`, `SESSION_HUB_ALLOWED_HOSTS`, `SESSION_PUBLIC_URL`, `INTERNAL_LISTEN_ADDR` (when `service.internalPort` is set), `SESSION_AUTH_MODE` / `SESSION_AUTH_USER_HEADER` / `SESSION_AUTH_EMAIL_HEADER` / `SESSION_AUTH_ALLOWED_USERS` / `SESSION_AUTH_LOGOUT_URL`, and (for the wake-up watcher) `GITHUB_APP_ID` / `GITHUB_APP_INSTALLATION_ID` / `GITHUB_APP_PRIVATE_KEY_PATH` or `GITHUB_TOKEN` from the values above.
+
+### Optional NetworkPolicy
+
+`networkPolicy.enabled=true` renders a `networking.k8s.io/v1` NetworkPolicy on the `session-hub` pod selector (`app.kubernetes.io/name: session-hub`): traffic to `service.port` is allowed from `networkPolicy.publicIngressNamespaces` only, and traffic to `service.internalPort` (or `service.port` when the listener is not split) is allowed from `networkPolicy.internalIngressNamespaces` only. The sandbox namespace (`sandboxNamespace`, default `interactive-sessions`) is **always auto-added to the internal rule** (deduplicated): session-hub spawns sandbox pods into it, and those pods reach the hub inbound via `SESSION_HUB_URL` (and, in analyst mode, `SESSION_ANALYST_URL`) — without it the policy would admit gateway/runners namespaces only and every spawned sandbox would lose hub connectivity. Namespaces are matched by their `kubernetes.io/metadata.name` label, so any namespace the gateway runs in (e.g. `envoy-gateway-system`) can be listed. The default (`enabled: false`) renders no NetworkPolicy. When enabled with no public/internal namespaces configured, ingress is denied to everyone except the auto-included sandbox namespace.
+
+`extraEnv` appends additional entries to the `session-hub` container `env` list without forking the Deployment template — each entry is a YAML map rendered as-is (`{ name: FOO, value: bar }`, or a `valueFrom` secretKeyRef).
 
 ### Accessing the UI (zero ingress)
 

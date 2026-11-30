@@ -115,6 +115,9 @@ spec:
               value: {{ .Values.auth.logoutUrl | quote }}
             {{- end }}
             {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}

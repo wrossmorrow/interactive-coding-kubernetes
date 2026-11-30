@@ -139,6 +139,30 @@ auth:
   allowedUsers: []            # optional defense-in-depth allowlist (matches user or email)
   logoutUrl: ""              # e.g. /oauth2/sign_out
 
+# Additional container env entries appended to the session-hub container `env` list.
+# Each entry is rendered as a YAML map as-is (e.g. `{name: FOO, value: bar}` or a
+# `valueFrom` secretKeyRef):
+# extraEnv:
+#   - name: FOO
+#     value: bar
+#   - name: EXTRA_TOKEN
+#     valueFrom:
+#       secretKeyRef:
+#         name: custom-secret
+#         key: token
+extraEnv: []
+
+# Optional NetworkPolicy restricting ingress to the session-hub pods.
+# The sandbox namespace (.Values.sandboxNamespace, default "interactive-sessions")
+# is ALWAYS added to the internal ingress rule (deduplicated): session-hub spawns
+# sandbox pods into that namespace and those pods reach the hub inbound via
+# SESSION_HUB_URL / SESSION_ANALYST_URL (internal listener port when split,
+# otherwise the public port). Sandboxes cannot reach the hub without this rule.
+networkPolicy:
+  enabled: false
+  publicIngressNamespaces: []    # e.g. ["envoy-gateway-system"] or gateway namespace
+  internalIngressNamespaces: []  # e.g. ["actions-runners"] (sandbox namespace is auto-included)
+
 podAnnotations: {}
 
 resources:

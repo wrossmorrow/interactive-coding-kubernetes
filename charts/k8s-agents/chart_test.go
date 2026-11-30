@@ -1,0 +1,168 @@
+package k8sagents
+
+import (
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// renderChart renders the chart via `helm template` with the given extra args.
+// It skips when helm is not on PATH (e.g. minimal environments); CI installs
+// helm for the chart lint/template step, and this test reuses the same binary.
+func renderChart(t *testing.T, args ...string) string {
+	t.Helper()
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	cmd := exec.Command(helm, append([]string{
+		"template", "k8s-agents", ".", "--namespace", "session-system",
+	}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template failed: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
+func networkPolicyBlock(t *testing.T, output string) string {
+	t.Helper()
+	for _, doc := range strings.Split(output, "---") {
+		if strings.Contains(doc, "kind: NetworkPolicy") {
+			return doc
+		}
+	}
+	t.Fatalf("expected exactly one NetworkPolicy document, got:\n%s", output)
+	return ""
+}
+
+func TestNetworkPolicyDisabledByDefault(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "kind: NetworkPolicy") {
+		t.Errorf("default render must not contain a NetworkPolicy, got:\n%s", out)
+	}
+}
+
+func TestNetworkPolicyEnabled(t *testing.T) {
+	out := renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "networkPolicy.publicIngressNamespaces={envoy-gateway-system}",
+		"--set", "networkPolicy.internalIngressNamespaces={actions-runners}",
+	)
+	for _, want := range []string{
+		"apiVersion: networking.k8s.io/v1",
+		"kind: NetworkPolicy",
+		"matchLabels:",
+		"app.kubernetes.io/name: session-hub",
+		"kubernetes.io/metadata.name: envoy-gateway-system",
+		"kubernetes.io/metadata.name: actions-runners",
+		"port: 8787",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("enabled render missing %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestNetworkPolicySplitInternalPort(t *testing.T) {
+	out := renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "networkPolicy.publicIngressNamespaces={envoy-gateway-system}",
+		"--set", "networkPolicy.internalIngressNamespaces={actions-runners}",
+		"--set", "service.internalPort=8788",
+	)
+	block := networkPolicyBlock(t, out)
+	// Public ingress allows the public port; internal ingress the internal port.
+	if !strings.Contains(block, "port: 8787") {
+		t.Errorf("expected public port 8787 in NetworkPolicy, got:\n%s", block)
+	}
+	if !strings.Contains(block, "port: 8788") {
+		t.Errorf("expected internal port 8788 in NetworkPolicy, got:\n%s", block)
+	}
+	if strings.Count(block, "port: 8788") != 1 {
+		t.Errorf("internal port 8788 should appear exactly once (its own rule), got:\n%s", block)
+	}
+}
+
+func TestNetworkPolicyAutoIncludesSandboxNamespace(t *testing.T) {
+	out := renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "networkPolicy.publicIngressNamespaces={envoy-gateway-system}",
+		"--set", "networkPolicy.internalIngressNamespaces={actions-runners}",
+		"--set", "service.internalPort=8788",
+	)
+	block := networkPolicyBlock(t, out)
+	for _, want := range []string{
+		"kubernetes.io/metadata.name: envoy-gateway-system",
+		"kubernetes.io/metadata.name: actions-runners",
+		// default sandboxNamespace (interactive-sessions) must be auto-included
+		"kubernetes.io/metadata.name: interactive-sessions",
+		"port: 8787",
+		"port: 8788",
+	} {
+		if !strings.Contains(block, want) {
+			t.Errorf("enabled render missing %q, got:\n%s", want, block)
+		}
+	}
+	// Public rule is emitted first and covers the public port; the sandbox
+	// namespace must belong to the internal rule (after the public rule).
+	publicPort := strings.Index(block, "port: 8787")
+	sandboxNS := strings.Index(block, "kubernetes.io/metadata.name: interactive-sessions")
+	if sandboxNS == -1 || sandboxNS < publicPort {
+		t.Errorf("sandbox namespace should appear in the internal rule (after the public rule), got:\n%s", block)
+	}
+	if strings.Count(block, "port: 8788") != 1 {
+		t.Errorf("expected internal port 8788 exactly once, got:\n%s", block)
+	}
+}
+
+func TestNetworkPolicySandboxNamespaceDeduped(t *testing.T) {
+	out := renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "networkPolicy.internalIngressNamespaces={interactive-sessions}",
+	)
+	block := networkPolicyBlock(t, out)
+	if c := strings.Count(block, "kubernetes.io/metadata.name: interactive-sessions"); c != 1 {
+		t.Errorf("expected interactive-sessions exactly once (auto-include must dedupe), got %d:\n%s", c, block)
+	}
+}
+
+func TestNetworkPolicyCustomSandboxNamespace(t *testing.T) {
+	out := renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "sandboxNamespace=my-sandboxes",
+	)
+	block := networkPolicyBlock(t, out)
+	if !strings.Contains(block, "kubernetes.io/metadata.name: my-sandboxes") {
+		t.Errorf("expected custom sandbox namespace in the internal rule, got:\n%s", block)
+	}
+}
+
+func TestExtraEnvAppendedToContainerEnv(t *testing.T) {
+	out := renderChart(t,
+		"--set", "extraEnv[0].name=EXTRA_FOO",
+		"--set", "extraEnv[0].value=bar",
+		"--set", "extraEnv[1].name=EXTRA_TOKEN",
+		"--set", "extraEnv[1].valueFrom.secretKeyRef.name=custom-secret",
+		"--set", "extraEnv[1].valueFrom.secretKeyRef.key=token",
+	)
+	for _, want := range []string{
+		"name: EXTRA_FOO",
+		"value: bar",
+		"name: EXTRA_TOKEN",
+		"secretKeyRef:",
+		"name: custom-secret",
+		"key: token",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("extraEnv render missing %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestExtraEnvEmptyByDefault(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "EXTRA_FOO") {
+		t.Errorf("default render must not contain extraEnv, got:\n%s", out)
+	}
+}
