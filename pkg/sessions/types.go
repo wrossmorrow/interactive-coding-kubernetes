@@ -61,6 +61,7 @@ type Kind string
 const (
 	KindInteractive  Kind = "interactive"
 	KindAnalyst      Kind = "analyst"
+	KindPlanner      Kind = "planner"
 	KindReview       Kind = "review"
 	KindSuggest      Kind = "suggest"
 	KindReleaseDraft Kind = "release-draft"
@@ -71,7 +72,7 @@ const (
 // never be resumed as an interactive author session.
 func (k Kind) IsAutomated() bool {
 	switch k {
-	case "", KindInteractive, KindAnalyst:
+	case "", KindInteractive, KindAnalyst, KindPlanner:
 		return false
 	default:
 		return true

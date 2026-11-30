@@ -337,7 +337,7 @@ func mcpToolDefinitions() []map[string]any {
 					"repo":         map[string]any{"type": "string", "description": "GitHub repository (owner/name)"},
 					"pr_number":    map[string]any{"type": "integer", "description": "Optional pull request number filter"},
 					"issue_number": map[string]any{"type": "integer", "description": "Optional issue number filter"},
-					"session_kind": map[string]any{"type": "string", "enum": []string{"review", "write-branch", "suggest", "release-draft", "interactive", "analyst"}, "description": "Optional session kind filter"},
+					"session_kind": map[string]any{"type": "string", "enum": []string{"review", "write-branch", "suggest", "release-draft", "interactive", "analyst", "planner"}, "description": "Optional session kind filter"},
 					"limit":        map[string]any{"type": "integer", "default": mcpDefaultListLimit, "minimum": 1, "maximum": mcpMaxListLimit},
 				},
 			},

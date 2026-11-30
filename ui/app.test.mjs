@@ -465,8 +465,8 @@ test("unknown and case-variant kinds classify as automated (mirrors hub Kind.IsA
   }
 });
 
-test("empty, interactive and analyst kinds stay interactive (mirrors hub Kind.IsAutomated)", async () => {
-  for (const kind of ["", "interactive", "analyst"]) {
+test("empty, interactive, analyst and planner kinds stay interactive (mirrors hub Kind.IsAutomated)", async () => {
+  for (const kind of ["", "interactive", "analyst", "planner"]) {
     const env = await bootApp({ metaOverride: { ...automatedMeta, running: false, status: "paused", session_kind: kind } });
     assert.equal(env.element("#archive-banner").hidden, false, `kind ${kind}: archive banner shown for stopped session`);
     const acts = env.element("#archive-actions").children.map((c) => c.textContent);
