@@ -250,19 +250,15 @@ func main() {
 		Handler: httpHandler,
 	}
 
+	// In split mode the internal listener owns /internal/*, /mcp, /healthz
+	// and /readyz. If it dies, the fail-fast must propagate to this main
+	// goroutine so the non-zero exit is owned here — racing os.Exit from
+	// the watcher goroutine against the public server's return and the
+	// deferred clean shutdown below is not deterministic.
+	var internalErrCh chan error
 	if internalSrv != nil {
-		go func() {
-			if err := internalSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				// Fail fast: if the internal listener dies, shut the public
-				// listener down too so the process exits.
-				log.Printf("session-hub internal listener error: %v", err)
-				_ = httpSrv.Close()
-				// Fail non-zero: with the internal listener gone the public
-				// listener would silently 404 /internal/*; the process must
-				// not exit cleanly.
-				os.Exit(1)
-			}
-		}()
+		internalErrCh = make(chan error, 1)
+		startInternalWatcher(internalSrv, httpSrv, internalErrCh)
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -283,8 +279,51 @@ func main() {
 	if internalSrv != nil {
 		log.Printf("session-hub internal listener listening on %s (/internal/*, /mcp, /healthz, /readyz)", internalAddrTrimmed)
 	}
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("http server error: %v", err)
+	serveErr := httpSrv.ListenAndServe()
+
+	// The internal listener's death closes the public listener from the
+	// watcher goroutine; the main goroutine owns the fail-fast exit so the
+	// exit code cannot race the deferred clean shutdown. Bypass the
+	// deferred spawner.CloseAll()/stopWatcher group on this path: the
+	// internal listener is gone, so the process must not exit cleanly.
+	if internalErr := awaitInternalFailure(internalErrCh); internalErr != nil {
+		log.Printf("session-hub internal listener error: %v; exiting non-zero", internalErr)
+		os.Exit(1)
+	}
+
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		log.Fatalf("http server error: %v", serveErr)
+	}
+}
+
+// startInternalWatcher runs the internal listener on its own goroutine. If
+// the internal listener dies with a non-shutdown error, it reports the
+// error on internalErrCh and closes the public server (publicSrv) so the
+// main flow unwinds and owns the non-zero exit. A clean shutdown of the
+// internal listener is not an error: nothing is reported and the public
+// server is left to its own shutdown path.
+func startInternalWatcher(internalSrv, publicSrv *http.Server, internalErrCh chan<- error) {
+	go func() {
+		if err := internalSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			internalErrCh <- err
+			_ = publicSrv.Close()
+		}
+	}()
+}
+
+// awaitInternalFailure non-blockingly reports a pending internal-listener
+// error sent by startInternalWatcher. The send happens-before the public
+// server is closed, so a non-nil return here means the internal listener
+// died, regardless of ordering with the public server's return.
+func awaitInternalFailure(internalErrCh <-chan error) error {
+	if internalErrCh == nil {
+		return nil
+	}
+	select {
+	case err := <-internalErrCh:
+		return err
+	default:
+		return nil
 	}
 }
 
