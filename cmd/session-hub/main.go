@@ -245,9 +245,9 @@ func main() {
 
 // buildGitHubAppTokenProvider constructs the GitHub App installation token
 // provider used both by GET /api/repos and (when polling is enabled) by the
-// PR wake-up watcher. It returns nil when the GitHub App config is absent
-// (UI works in free-text mode regardless); partial config is reported as a
-// warning and yields no provider.
+// PR wake-up watcher. It returns nil when the GitHub App config is absent or
+// unusable (UI works in free-text mode regardless); partial or invalid config
+// is reported as a warning and yields no provider.
 func buildGitHubAppTokenProvider(appID, installID, keyPath string) hub.TokenProvider {
 	appID = strings.TrimSpace(appID)
 	installID = strings.TrimSpace(installID)
@@ -261,7 +261,11 @@ func buildGitHubAppTokenProvider(appID, installID, keyPath string) hub.TokenProv
 	}
 	tp, err := hub.NewGitHubAppTokenProviderFromFile(appID, installID, keyPath, "")
 	if err != nil {
-		log.Fatalf("init github app token provider: %v", err)
+		// Fail-open: a complete-but-unusable App config must not prevent
+		// startup. /api/repos reports "not configured" and the wake-up
+		// watcher falls back to the static token (or disables).
+		log.Printf("WARNING: invalid GitHub App config: %v; /api/repos unavailable", err)
+		return nil
 	}
 	return tp
 }

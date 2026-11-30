@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -53,28 +54,61 @@ func (s *Server) handleRepos(w http.ResponseWriter, r *http.Request) {
 }
 
 // cachedRepos returns the cached repo list when fresh, minting and
-// re-fetching from GitHub otherwise. The cache is mutex-protected (same
-// pattern as GitHubAppTokenProvider.cached) and tracks fetch time; a
-// non-positive TTL disables caching entirely.
+// re-fetching from GitHub otherwise. Cache reads/writes are mutex-protected
+// and cheap; the paginated fetch runs outside that mutex so a slow upstream
+// only stalls its own caller. Single-flight via reposFetchMu: concurrent
+// callers wait for the in-flight fetch and then re-check the cache. On fetch
+// failure a stale cached list (when caching is enabled) is served rather
+// than the error, so a slow or unhealthy GitHub does not turn every
+// concurrent request into a 502. A non-positive TTL disables caching entirely.
 func (s *Server) cachedRepos(ctx context.Context) ([]string, error) {
-	s.reposMu.Lock()
-	defer s.reposMu.Unlock()
-
-	if s.repoListCacheTTL > 0 && s.repoListCache != nil && time.Since(s.repoListCacheAt) < s.repoListCacheTTL {
-		out := make([]string, len(s.repoListCache))
-		copy(out, s.repoListCache)
-		return out, nil
+	if fresh := s.freshRepoCache(); fresh != nil {
+		return fresh, nil
 	}
+
+	s.reposFetchMu.Lock()
+	defer s.reposFetchMu.Unlock()
+
+	// Re-check: another caller may have populated the cache while we waited.
+	if fresh := s.freshRepoCache(); fresh != nil {
+		return fresh, nil
+	}
+
+	s.reposMu.Lock()
+	stale := s.repoListCache
+	hasStale := s.repoListCacheTTL > 0 && stale != nil
+	s.reposMu.Unlock()
 
 	repos, err := s.fetchRepos(ctx)
 	if err != nil {
+		if hasStale {
+			log.Printf("repos: serving stale cache after fetch failure: %v", err)
+			out := make([]string, len(stale))
+			copy(out, stale)
+			return out, nil
+		}
 		return nil, err
 	}
 	if s.repoListCacheTTL > 0 {
+		s.reposMu.Lock()
 		s.repoListCache = repos
 		s.repoListCacheAt = time.Now()
+		s.reposMu.Unlock()
 	}
 	return repos, nil
+}
+
+// freshRepoCache returns a copy of the cached list when it is still within the
+// TTL, or nil otherwise. The mutex is released before returning.
+func (s *Server) freshRepoCache() []string {
+	s.reposMu.Lock()
+	defer s.reposMu.Unlock()
+	if s.repoListCacheTTL > 0 && s.repoListCache != nil && time.Since(s.repoListCacheAt) < s.repoListCacheTTL {
+		out := make([]string, len(s.repoListCache))
+		copy(out, s.repoListCache)
+		return out
+	}
+	return nil
 }
 
 // fetchRepos mints an installation token and follows Link: rel="next"
@@ -107,13 +141,21 @@ func (s *Server) fetchRepos(ctx context.Context) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("list installation repositories: %w", err)
 		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			// Cap the reflected body (and its read) so a broken or hostile
+			// upstream cannot echo megabytes into the browser-facing error.
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+			_ = resp.Body.Close()
+			msg := strings.TrimSpace(string(body))
+			if len(msg) > 512 {
+				msg = msg[:512]
+			}
+			return nil, fmt.Errorf("list installation repositories: HTTP %d: %s", resp.StatusCode, msg)
+		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 		_ = resp.Body.Close()
 		if err != nil {
 			return nil, fmt.Errorf("list installation repositories: %w", err)
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("list installation repositories: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 
 		repos = append(repos, parseRepoListItems(body)...)

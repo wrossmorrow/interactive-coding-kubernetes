@@ -101,13 +101,16 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200 } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
   // until releaseTranscripts() resolves it (used to hold an in-flight
   // refreshAutomatedTranscript response).
   let transcriptGate = null;
+  // When set, the /api/repos fetch waits on the gate until releaseRepos()
+  // resolves it (used to hold a slow cold-cache /api/repos fetch).
+  let repoGate = null;
   // When armed, every transcript fetch waits on its own per-fetch gate
   // (appended to transcriptFetchGates, in issue order). releaseTranscriptFetch(i)
   // resolves gate i individually so tests can resolve concurrent fetches out of order.
@@ -161,6 +164,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     calls.push({ url, method, body });
     if (url === "/api/models") return ok({ models: [], defaultModel: "" });
     if (url === "/api/repos") {
+      if (repoGate) await repoGate.promise;
       if (repoListStatus !== 200) return { ok: false, status: repoListStatus, statusText: "Unavailable", json: async () => ({ configured: false, repos: [], error: "github app not configured" }) };
       return ok({ configured: true, repos: repoList || [] });
     }
@@ -228,6 +232,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       const promise = new Promise((r) => { resolve = r; });
       transcriptGate = { promise, resolve };
     },
+    holdRepos() {
+      if (repoGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      repoGate = { promise, resolve };
+    },
+    releaseRepos() {
+      if (!repoGate) return;
+      const g = repoGate;
+      repoGate = null;
+      g.resolve();
+    },
     releaseTranscripts() {
       if (!transcriptGate) return;
       const g = transcriptGate;
@@ -251,6 +267,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
 async function bootApp(opts) {
   const env = makeEnv(opts);
   if (opts && opts.holdTranscripts) env.holdTranscripts();
+  if (opts && opts.holdRepos) env.holdRepos();
   vm.runInContext(APP_JS, env.context, { filename: "app.js" });
   const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
@@ -589,9 +606,33 @@ test("concurrent transcript fetches for the same session render only the latest"
 
 // ── repo autocomplete (issue #38) ──
 
+async function waitFor(fn, { timeoutMs = 1000, intervalMs = 10, what = "condition" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let ok = false;
+    try { ok = await fn(); } catch { ok = false; }
+    if (ok) return;
+    if (Date.now() >= deadline) throw new Error(`waitFor timed out: ${what}`);
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
 test("boot populates the repo-list datalist from /api/repos", async () => {
   const env = await bootApp({ repoList: ["owner/a", "owner/b"] });
   const dl = env.element("#repo-list");
+  await waitFor(() => dl.children.length === 2, { what: "repo-list datalist to populate" });
+  const values = dl.children.map((c) => (c instanceof FakeElement ? c.value : (c.text || "")));
+  assert.deepEqual(values, ["owner/a", "owner/b"]);
+});
+
+test("boot does not wait for a slow /api/repos fetch", async () => {
+  // Regression: boot must complete even while the cold-cache /api/repos
+  // fetch is still in flight; the datalist fills in afterwards.
+  const env = await bootApp({ holdRepos: true, repoList: ["owner/a", "owner/b"] });
+  const dl = env.element("#repo-list");
+  assert.equal(dl.children.length, 0, "datalist must not block boot");
+  env.releaseRepos();
+  await waitFor(() => dl.children.length === 2, { what: "repo-list datalist to populate after release" });
   const values = dl.children.map((c) => (c instanceof FakeElement ? c.value : (c.text || "")));
   assert.deepEqual(values, ["owner/a", "owner/b"]);
 });

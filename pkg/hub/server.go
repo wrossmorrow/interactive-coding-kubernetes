@@ -84,6 +84,7 @@ type Server struct {
 	reposMu                sync.Mutex
 	repoListCache          []string
 	repoListCacheAt        time.Time
+	reposFetchMu           sync.Mutex
 }
 
 // NewServer creates a session-hub Server.

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,18 +24,20 @@ import (
 type fakeReposGitHub struct {
 	server *httptest.Server
 
-	mu         sync.Mutex
-	mintCalls  int
-	listCalls  int
-	page1Calls int
-	page2Calls int
-	mintFails  bool
-	listFails  bool
+	mu          sync.Mutex
+	mintCalls   int
+	listCalls   int
+	page1Calls  int
+	page2Calls  int
+	mintFails   bool
+	listFails   bool
+	pageDelay   time.Duration
+	listErrBody []byte
 }
 
 func newFakeReposGitHub(t *testing.T) *fakeReposGitHub {
 	t.Helper()
-	f := &fakeReposGitHub{}
+	f := &fakeReposGitHub{listErrBody: []byte(`{"message":"list boom"}`)}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /app/installations/999/access_tokens", func(w http.ResponseWriter, _ *http.Request) {
@@ -64,11 +67,16 @@ func newFakeReposGitHub(t *testing.T) *fakeReposGitHub {
 		} else {
 			f.page2Calls++
 		}
+		delay := f.pageDelay
+		errBody := f.listErrBody
 		f.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 		if fail {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"message":"list boom"}`))
+			_, _ = w.Write(errBody)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -121,6 +129,16 @@ type reposBody struct {
 	Configured bool     `json:"configured"`
 	Repos      []string `json:"repos"`
 	Error      string   `json:"error"`
+}
+
+func doRepos(srv *hub.Server) (int, reposBody) {
+	req := httptest.NewRequest(http.MethodGet, "/api/repos", nil)
+	req.Host = "localhost"
+	w := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(w, req)
+	var body reposBody
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	return w.Code, body
 }
 
 func getRepos(t *testing.T, srv *hub.Server) (int, reposBody) {
@@ -269,6 +287,94 @@ func TestReposEndpointUpstreamFailures(t *testing.T) {
 			t.Fatalf("repos = %v, want []", body.Repos)
 		}
 	})
+}
+
+func TestReposEndpointErrorBodyCapped(t *testing.T) {
+	f := newFakeReposGitHub(t)
+	f.mu.Lock()
+	// A hostile upstream that tries to echo megabytes back.
+	f.listErrBody = append([]byte(strings.Repeat("x", 4096)), []byte("TAILMARKER")...)
+	f.listFails = true
+	f.mu.Unlock()
+	srv := reposTestServer(t, f, 0)
+	code, body := getRepos(t, srv)
+	if code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502; body = %+v", code, body)
+	}
+	// The reflected body must be capped and must not include the tail.
+	if len(body.Error) > 600 {
+		t.Fatalf("error body length = %d, want capped (<= 600); error = %q", len(body.Error), body.Error)
+	}
+	if strings.Contains(body.Error, "TAILMARKER") {
+		t.Fatalf("error body must not contain the untruncated tail: %q", body.Error)
+	}
+}
+
+func TestReposEndpointSingleFlight(t *testing.T) {
+	f := newFakeReposGitHub(t)
+	f.mu.Lock()
+	f.pageDelay = 100 * time.Millisecond
+	f.mu.Unlock()
+	srv := reposTestServer(t, f, 0)
+
+	const n = 4
+	type result struct {
+		code int
+		body reposBody
+	}
+	results := make(chan result, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			code, body := doRepos(srv)
+			results <- result{code, body}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	want := []string{"owner/a", "owner/b", "owner/c"}
+	for r := range results {
+		if r.code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body = %+v", r.code, r.body)
+		}
+		if !equalStrings(r.body.Repos, want) {
+			t.Fatalf("repos = %v, want %v", r.body.Repos, want)
+		}
+	}
+	_, listCalls := f.counts()
+	if listCalls != 2 {
+		t.Fatalf("list calls = %d, want 2 (single-flight)", listCalls)
+	}
+}
+
+func TestReposEndpointServesStaleCacheOnFailure(t *testing.T) {
+	f := newFakeReposGitHub(t)
+	srv := reposTestServer(t, f, 50*time.Millisecond)
+
+	// First request: populates the cache (both pages).
+	code, body := getRepos(t, srv)
+	if code != http.StatusOK || len(body.Repos) != 3 {
+		t.Fatalf("first status = %d, repos = %v", code, body.Repos)
+	}
+
+	// Wait for the entry to go stale, then make the upstream fail.
+	time.Sleep(100 * time.Millisecond)
+	f.mu.Lock()
+	f.listFails = true
+	f.mu.Unlock()
+
+	code, body = getRepos(t, srv)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (stale cache served); body = %+v", code, body)
+	}
+	if len(body.Repos) != 3 {
+		t.Fatalf("stale repos = %v, want 3 entries", body.Repos)
+	}
+	if body.Error != "" {
+		t.Fatalf("error = %q, want empty (stale served)", body.Error)
+	}
 }
 
 func equalStrings(a, b []string) bool {

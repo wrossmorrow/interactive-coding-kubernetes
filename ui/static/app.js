@@ -1340,7 +1340,10 @@ document.addEventListener("keydown", (e) => {
 
 (async function boot() {
   paintFooter();
-  await Promise.all([loadModels(), loadSessions(), loadRepos()]);
+  await Promise.all([loadModels(), loadSessions()]);
+  // Fire-and-forget: a slow cold-cache /api/repos fetch must not block the
+  // whole UI render — the autocomplete datalist fills in independently.
+  void loadRepos();
   connectHubEvents();
   const hashId = location.hash.startsWith("#s/") ? location.hash.slice(3) : "";
   if (hashId && H.sessions.has(hashId)) {
