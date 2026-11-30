@@ -113,6 +113,17 @@ modelCatalog:
 
 allowedHosts: ""
 
+# Trusted-proxy identity header contract for the public UI/API.
+# mode: none (default, local/dev behavior) | proxy-headers (fail-closed; every
+# public UI/API/SSE route requires the configured user header or email fallback).
+# /internal/*, /mcp, and health endpoints are never gated by this config.
+auth:
+  mode: none
+  userHeader: X-Forwarded-User
+  emailHeader: X-Forwarded-Email
+  allowedUsers: []            # optional defense-in-depth allowlist (matches user or email)
+  logoutUrl: ""              # e.g. /oauth2/sign_out
+
 podAnnotations: {}
 
 resources:

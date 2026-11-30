@@ -86,6 +86,24 @@ spec:
             - name: SESSION_HUB_ALLOWED_HOSTS
               value: {{ .Values.allowedHosts | quote }}
             {{- end }}
+            {{- if .Values.auth.mode }}
+            - name: SESSION_AUTH_MODE
+              value: {{ .Values.auth.mode | quote }}
+            {{- end }}
+            {{- if and .Values.auth.mode (eq .Values.auth.mode "proxy-headers") }}
+            - name: SESSION_AUTH_USER_HEADER
+              value: {{ .Values.auth.userHeader | default "X-Forwarded-User" | quote }}
+            - name: SESSION_AUTH_EMAIL_HEADER
+              value: {{ .Values.auth.emailHeader | default "X-Forwarded-Email" | quote }}
+            {{- if .Values.auth.allowedUsers }}
+            - name: SESSION_AUTH_ALLOWED_USERS
+              value: {{ .Values.auth.allowedUsers | join "," | quote }}
+            {{- end }}
+            {{- if .Values.auth.logoutUrl }}
+            - name: SESSION_AUTH_LOGOUT_URL
+              value: {{ .Values.auth.logoutUrl | quote }}
+            {{- end }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
