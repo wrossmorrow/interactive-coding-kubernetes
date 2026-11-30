@@ -1,4 +1,4 @@
-# k8s-agents
+# interactive coding agents in kubernetes
 
 Model-agnostic Kubernetes interactive coding-session workbench for [`pi`](https://pi.dev/) (`pi --mode rpc`).
 
