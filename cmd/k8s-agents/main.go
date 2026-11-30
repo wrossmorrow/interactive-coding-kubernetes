@@ -87,20 +87,30 @@ func runUI(args []string) {
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 
+		// Start the process in the main goroutine first so the watchdog can
+		// capture the *os.Process as a value, instead of reading cmd.Process
+		// cross-goroutine while cmd.Wait writes it.
+		if err := cmd.Start(); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("port-forward disconnected (%v); reconnecting in 2s...", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+			continue
+		}
+
 		// Watchdog: poll the tunnel's health endpoint and kill kubectl if it
 		// keeps failing, so a stale tunnel whose kubectl process never exits
 		// (e.g. after sleep/wake or a session-hub rollout) gets reconnected.
-		watchCtx, stopWatch := context.WithCancel(ctx)
 		httpClient := &http.Client{Timeout: 2 * time.Second}
 		healthURL := fmt.Sprintf("%s/api/health", localURL)
-		go watchHealth(watchCtx, healthURL, 3, 5*time.Second, 10*time.Second, httpClient, func() {
-			log.Printf("health check failed 3x; killing stale port-forward and reconnecting")
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		})
+		stopWatch := startHealthWatchdog(ctx, cmd.Process, healthURL, 3, 5*time.Second, 10*time.Second, httpClient)
 
-		err := cmd.Run()
+		err := cmd.Wait()
 		stopWatch()
 
 		if ctx.Err() != nil {
@@ -113,6 +123,20 @@ func runUI(args []string) {
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+// startHealthWatchdog launches a goroutine polling url every interval and,
+// after maxFailures consecutive failures (outside the grace window), logs and
+// calls process.Kill(). The *os.Process is captured by the caller in the main
+// goroutine (after cmd.Start()), so the watchdog never reads cmd.Process
+// cross-goroutine. It returns a stop function that cancels the watchdog.
+func startHealthWatchdog(ctx context.Context, process *os.Process, url string, maxFailures int, interval, grace time.Duration, client *http.Client) (stop func()) {
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	go watchHealth(watchCtx, url, maxFailures, interval, grace, client, func() {
+		log.Printf("health check failed %dx; killing stale port-forward and reconnecting", maxFailures)
+		_ = process.Kill()
+	})
+	return stopWatch
 }
 
 // watchHealth polls url every interval and calls onFail after maxFailures

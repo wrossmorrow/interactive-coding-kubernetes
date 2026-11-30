@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -97,4 +98,72 @@ func TestWatchHealthStopsOnCancel(t *testing.T) {
 		t.Fatal("onFail fired after cancel")
 	default:
 	}
+}
+
+func TestStartHealthWatchdogKillsProcess(t *testing.T) {
+	if _, err := exec.LookPath("sleep"); err != nil {
+		t.Skip("sleep not available: " + err.Error())
+	}
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Unreachable health URL: every check fails, so the watchdog must kill
+	// the captured process (as the stale-tunnel path does).
+	stop := startHealthWatchdog(ctx, cmd.Process, "http://127.0.0.1:1/api/health", 1, 5*time.Millisecond, 0, &http.Client{Timeout: 200 * time.Millisecond})
+	defer stop()
+
+	waitErr := make(chan error, 1)
+	go func() {
+		waitErr <- cmd.Wait()
+	}()
+
+	select {
+	case <-waitErr:
+		// process killed by the watchdog — expected
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("health watchdog did not kill the child process")
+	}
+}
+
+func TestStartHealthWatchdogDoesNotKillHealthyProcess(t *testing.T) {
+	if _, err := exec.LookPath("sleep"); err != nil {
+		t.Skip("sleep not available: " + err.Error())
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stop := startHealthWatchdog(ctx, cmd.Process, srv.URL, 1, 5*time.Millisecond, 0, &http.Client{Timeout: 200 * time.Millisecond})
+	defer stop()
+
+	waitErr := make(chan error, 1)
+	go func() {
+		waitErr <- cmd.Wait()
+	}()
+
+	// A healthy tunnel must survive: the process must keep running.
+	select {
+	case <-waitErr:
+		t.Fatal("watchdog killed a healthy process")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	stop()
+	_ = cmd.Process.Kill()
+	<-waitErr
 }
