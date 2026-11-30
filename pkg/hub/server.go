@@ -27,16 +27,18 @@ import (
 
 // Config configures a session-hub Server.
 type Config struct {
-	Store              sessions.Store
-	Spawner            Spawner
-	Catalog            piconfig.Catalog
-	UIFS               fs.FS
-	HubBaseURL         string     // Internal URL passed to spawned pi-sessiond instances
-	ArchiveSinkToken   string     // Shared bearer token for agentrunner POST /internal/archive
-	MCPTokens          []MCPToken // Read-only repo-scoped bearer tokens for POST /mcp
-	TokenLookup        func(sessionID string) (string, bool)
-	AnalystTokenLookup func(sessionID string) (string, bool)
-	AllowedHosts       []string
+	Store                  sessions.Store
+	Spawner                Spawner
+	Catalog                piconfig.Catalog
+	UIFS                   fs.FS
+	HubBaseURL             string     // Internal URL passed to spawned pi-sessiond instances
+	ArchiveSinkToken       string     // Shared bearer token for agentrunner POST /internal/archive
+	MCPTokens              []MCPToken // Read-only repo-scoped bearer tokens for POST /mcp
+	TokenLookup            func(sessionID string) (string, bool)
+	AnalystTokenLookup     func(sessionID string) (string, bool)
+	AllowedHosts           []string
+	GitHubAppTokenProvider TokenProvider // GitHub App installation token provider for GET /api/repos (may be nil)
+	RepoListCacheTTL       time.Duration // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
 }
 
 // Server is the session-hub HTTP control plane.
@@ -75,6 +77,14 @@ type Server struct {
 
 	subsMu sync.Mutex
 	subs   map[chan []byte]struct{}
+
+	// GitHub App installation repos cache for GET /api/repos (nil provider = disabled).
+	githubAppTokenProvider TokenProvider
+	repoListCacheTTL       time.Duration
+	reposMu                sync.Mutex
+	repoListCache          []string
+	repoListCacheAt        time.Time
+	reposFetchMu           sync.Mutex
 }
 
 // NewServer creates a session-hub Server.
@@ -88,6 +98,13 @@ func NewServer(cfg Config) *Server {
 	if len(cfg.Catalog.Models) == 0 {
 		cfg.Catalog = piconfig.DefaultCatalog()
 	}
+	repoListCacheTTL := cfg.RepoListCacheTTL
+	switch {
+	case repoListCacheTTL == 0:
+		repoListCacheTTL = defaultRepoListCacheTTL
+	case repoListCacheTTL < 0:
+		repoListCacheTTL = 0 // explicitly disabled
+	}
 	tm := NewTokenManager()
 	if cfg.TokenLookup != nil {
 		tm.SetLookup(cfg.TokenLookup)
@@ -96,18 +113,20 @@ func NewServer(cfg Config) *Server {
 		tm.SetAnalystLookup(cfg.AnalystTokenLookup)
 	}
 	return &Server{
-		store:             cfg.Store,
-		spawner:           cfg.Spawner,
-		catalog:           cfg.Catalog,
-		uiFS:              cfg.UIFS,
-		hubBaseURL:        strings.TrimRight(cfg.HubBaseURL, "/"),
-		archiveSinkToken:  strings.TrimSpace(cfg.ArchiveSinkToken),
-		mcpTokens:         normalizeMCPTokens(cfg.MCPTokens),
-		allowedHosts:      hosts,
-		tokens:            tm,
-		metaCache:         map[string]sessions.Metadata{},
-		hydrationCooldown: 10 * time.Second,
-		subs:              map[chan []byte]struct{}{},
+		store:                  cfg.Store,
+		spawner:                cfg.Spawner,
+		catalog:                cfg.Catalog,
+		uiFS:                   cfg.UIFS,
+		hubBaseURL:             strings.TrimRight(cfg.HubBaseURL, "/"),
+		archiveSinkToken:       strings.TrimSpace(cfg.ArchiveSinkToken),
+		mcpTokens:              normalizeMCPTokens(cfg.MCPTokens),
+		allowedHosts:           hosts,
+		tokens:                 tm,
+		metaCache:              map[string]sessions.Metadata{},
+		hydrationCooldown:      10 * time.Second,
+		subs:                   map[chan []byte]struct{}{},
+		githubAppTokenProvider: cfg.GitHubAppTokenProvider,
+		repoListCacheTTL:       repoListCacheTTL,
 	}
 }
 
@@ -181,6 +200,7 @@ func (s *Server) Routes() http.Handler {
 	// Browser-facing control plane + live session proxy + decoupled SPA.
 	pub := http.NewServeMux()
 	pub.HandleFunc("GET /api/models", s.handleModels)
+	pub.HandleFunc("GET /api/repos", s.handleRepos)
 	pub.HandleFunc("GET /api/hub/events", s.handleHubEvents)
 	pub.HandleFunc("GET /api/sessions", s.handleListSessions)
 	pub.HandleFunc("POST /api/sessions", s.handleCreateSession)

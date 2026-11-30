@@ -1047,6 +1047,24 @@ async function loadModels() {
   }
 }
 
+async function loadRepos() {
+  // Fail-open: the repo field stays usable as free text when /api/repos
+  // is unavailable (e.g. GitHub App not configured).
+  try {
+    const r = await fetch("/api/repos");
+    if (!r.ok) return;
+    const data = await r.json();
+    const dl = $("#repo-list");
+    if (!dl || !data.repos || data.repos.length === 0) return;
+    dl.textContent = "";
+    for (const repo of data.repos) {
+      const opt = el("option", "", repo);
+      opt.value = repo;
+      dl.append(opt);
+    }
+  } catch { /* ignore: free-text input keeps working */ }
+}
+
 $("#btn-new").onclick = () => {
   $("#fork-modal").hidden = true;
   $("#new-modal").hidden = false;
@@ -1323,6 +1341,9 @@ document.addEventListener("keydown", (e) => {
 (async function boot() {
   paintFooter();
   await Promise.all([loadModels(), loadSessions()]);
+  // Fire-and-forget: a slow cold-cache /api/repos fetch must not block the
+  // whole UI render — the autocomplete datalist fills in independently.
+  void loadRepos();
   connectHubEvents();
   const hashId = location.hash.startsWith("#s/") ? location.hash.slice(3) : "";
   if (hashId && H.sessions.has(hashId)) {
