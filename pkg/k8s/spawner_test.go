@@ -1200,6 +1200,7 @@ func TestBuildSandboxPodResourceSizes(t *testing.T) {
 		{"rust auto defaults to medium", sessions.KindInteractive, "rust", "", "2", "4Gi", "8Gi"},
 		{"python auto defaults to small", sessions.KindInteractive, "python", "", "1", "2Gi", "4Gi"},
 		{"analyst auto defaults to small even on golang", sessions.KindAnalyst, "golang", "", "1", "2Gi", "4Gi"},
+		{"planner auto defaults to small even on golang", sessions.KindPlanner, "golang", "", "1", "2Gi", "4Gi"},
 		{"explicit small overrides golang", sessions.KindInteractive, "golang", sessions.SizeSmall, "1", "2Gi", "4Gi"},
 		{"explicit large", sessions.KindInteractive, "golang", sessions.SizeLarge, "4", "8Gi", "8Gi"},
 	}
@@ -1222,6 +1223,59 @@ func TestBuildSandboxPodResourceSizes(t *testing.T) {
 				t.Fatalf("ephemeral-storage = %q, want %q", got, tc.wantDisk)
 			}
 		})
+	}
+}
+
+func TestBuildSandboxPodPlannerKind(t *testing.T) {
+	cfg := PodConfig{
+		GatewaySecretName:      "agent-gateway-token",
+		GitHubAppSecretName:    "interactive-github-app",
+		GitHubAppConfigMapName: "interactive-github-app-config",
+	}.WithDefaults()
+
+	pod := BuildSandboxPod(cfg, hub.SpawnSpec{
+		SessionID:   "sess-planner-1",
+		SessionName: "plan-issue",
+		SessionKind: sessions.KindPlanner,
+		Repo:        "wrossmorrow/k8s-agents",
+		Branch:      "main",
+		Toolchain:   "agent",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+		HubToken:    "tok-planner",
+	})
+
+	// The github-auth sidecar stays enabled for planner sessions (repo clone + gh issue create).
+	if len(pod.Spec.InitContainers) != 2 || pod.Spec.InitContainers[0].Name != "egress-proxy" || pod.Spec.InitContainers[1].Name != "github-auth" {
+		t.Fatalf("planner pod should keep egress-proxy + github-auth sidecars, got %+v", pod.Spec.InitContainers)
+	}
+
+	// Planner pod wires PI_AGENTS_MD=/opt/agents/planner.md and no analyst token.
+	var hasPlannerMD, hasAnalystTok bool
+	for _, ev := range pod.Spec.Containers[0].Env {
+		if ev.Name == "PI_AGENTS_MD" && ev.Value == "/opt/agents/planner.md" {
+			hasPlannerMD = true
+		}
+		if ev.Name == "SESSION_ANALYST_TOKEN" {
+			hasAnalystTok = true
+		}
+	}
+	if !hasPlannerMD {
+		t.Fatal("planner pod missing PI_AGENTS_MD=/opt/agents/planner.md")
+	}
+	if hasAnalystTok {
+		t.Fatal("planner pod must not set SESSION_ANALYST_TOKEN")
+	}
+
+	// Planner sessions default to small (1 CPU / 2Gi / 4Gi).
+	req := pod.Spec.Containers[0].Resources.Requests
+	if got := req.Cpu().String(); got != "1" {
+		t.Fatalf("cpu = %q, want 1", got)
+	}
+	if got := req.Memory().String(); got != "2Gi" {
+		t.Fatalf("memory = %q, want 2Gi", got)
+	}
+	if got := req.StorageEphemeral().String(); got != "4Gi" {
+		t.Fatalf("ephemeral-storage = %q, want 4Gi", got)
 	}
 }
 

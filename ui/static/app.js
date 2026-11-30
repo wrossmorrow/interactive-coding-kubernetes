@@ -71,11 +71,11 @@ function sessionAPI(path) {
 
 // ARC-managed automated kinds: never interactively driven from the UI.
 // Mirrors the hub's Kind.IsAutomated rule (default-true): anything that is
-// not "", "interactive" or "analyst" is treated as automated, so unknown or
-// case-variant kinds are also classified as automated.
+// not "", "interactive", "analyst" or "planner" is treated as automated, so
+// unknown or case-variant kinds are also classified as automated.
 function isAutomatedSession(meta) {
   if (!meta || !meta.session_kind) return false;
-  return meta.session_kind !== "interactive" && meta.session_kind !== "analyst";
+  return meta.session_kind !== "interactive" && meta.session_kind !== "analyst" && meta.session_kind !== "planner";
 }
 
 function isLiveSession(meta) {
@@ -582,7 +582,7 @@ function showArchiveBanner(meta) {
     const b = el("button", "btn primary", "Fork Session");
     b.onclick = () => openForkModal(meta);
     acts.append(b);
-  } else if (!meta.running && (!meta.session_kind || meta.session_kind === "interactive" || meta.session_kind === "analyst")) {
+  } else if (!meta.running && (!meta.session_kind || meta.session_kind === "interactive" || meta.session_kind === "analyst" || meta.session_kind === "planner")) {
     const b = el("button", "btn primary", "Rejoin Session");
     b.onclick = () => rejoinSession(meta.session_id);
     acts.append(b);
@@ -1055,9 +1055,12 @@ $("#btn-new").onclick = () => {
 };
 $("#nm-cancel").onclick = () => { $("#modal-backdrop").hidden = true; };
 $("#nm-kind").addEventListener("change", () => {
-  const isAnalyst = $("#nm-kind").value === "analyst";
+  const kind = $("#nm-kind").value;
+  const isAnalyst = kind === "analyst";
+  const isPlanner = kind === "planner";
   $("#nm-repo-wrap").hidden = isAnalyst;
   if (isAnalyst) $("#nm-toolchain").value = "python";
+  if (isPlanner) $("#nm-toolchain").value = "agent";
 });
 $("#new-modal").addEventListener("submit", async (e) => {
   e.preventDefault();

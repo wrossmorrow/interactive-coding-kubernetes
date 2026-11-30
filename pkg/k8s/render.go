@@ -433,6 +433,14 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		{Name: "PI_IDLE_PAUSE_SECONDS", Value: fmt.Sprintf("%d", cfg.IdlePauseSeconds)},
 		{Name: "PI_FLUSH_INTERVAL_SECONDS", Value: fmt.Sprintf("%d", cfg.FlushIntervalSeconds)},
 	}
+	if kind == sessions.KindPlanner {
+		// Planner sessions run the issue-drafter instructions; they keep the
+		// github-auth sidecar (repo clone + gh issue create) and require no
+		// analyst token.
+		agentEnv = append(agentEnv,
+			corev1.EnvVar{Name: "PI_AGENTS_MD", Value: "/opt/agents/planner.md"},
+		)
+	}
 	if kind == sessions.KindAnalyst {
 		agentEnv = append(agentEnv,
 			corev1.EnvVar{Name: "PI_AGENTS_MD", Value: "/opt/agents/analyst.md"},
@@ -512,8 +520,9 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		},
 	}
 
-	// Include github-auth sidecar for interactive sessions when configured;
-	// analyst sessions have zero repo write access and omit github-auth.
+	// Include github-auth sidecar for interactive sessions (incl. planner,
+	// which needs repo clone + `gh issue create`) when configured; analyst
+	// sessions have zero repo write access and omit github-auth.
 	if kind != sessions.KindAnalyst && cfg.GitHubAppSecretName != "" {
 		volumes = append(volumes, corev1.Volume{
 			Name: "gh-app-key",
@@ -635,7 +644,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 func sandboxResources(kind sessions.Kind, toolchain, size string) corev1.ResourceRequirements {
 	s := strings.ToLower(strings.TrimSpace(size))
 	if s == "" {
-		if kind == sessions.KindAnalyst {
+		if kind == sessions.KindAnalyst || kind == sessions.KindPlanner {
 			s = sessions.SizeSmall
 		} else {
 			switch NormalizeToolchain(toolchain) {

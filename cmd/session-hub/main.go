@@ -38,6 +38,7 @@ func main() {
 		piArgs           = flag.String("pi-args", os.Getenv("PI_ARGS"), "optional override args for pi")
 		agentsMD         = flag.String("agents-md", os.Getenv("PI_AGENTS_MD"), "optional AGENTS.md path for LocalSpawner interactive sessions")
 		analystAgentsMD  = flag.String("analyst-agents-md", envOr("PI_ANALYST_AGENTS_MD", existingFile("agents/analyst.md")), "optional AGENTS.md path for LocalSpawner analyst sessions")
+		plannerAgentsMD  = flag.String("planner-agents-md", envOr("PI_PLANNER_AGENTS_MD", existingFile("agents/planner.md")), "optional AGENTS.md path for LocalSpawner planner sessions")
 		modelCatalog     = flag.String("model-catalog", os.Getenv("PI_MODEL_CATALOG"), "optional JSON model catalog path")
 		archiveSinkToken = flag.String("archive-sink-token", os.Getenv("SESSION_SINK_TOKEN"), "bearer token accepted on POST /internal/archive for agentrunner CI archives")
 		mcpTokensFile    = flag.String("mcp-tokens-file", os.Getenv("MCP_TOKENS_FILE"), "optional JSON file path defining repo-scoped read-only bearer tokens for POST /mcp")
@@ -111,6 +112,7 @@ func main() {
 			PiArgs:              *piArgs,
 			AgentsMDPath:        *agentsMD,
 			AnalystAgentsMDPath: *analystAgentsMD,
+			PlannerAgentsMDPath: *plannerAgentsMD,
 			ModelCatalogPath:    *modelCatalog,
 			FlushIntervalSec:    *flushIntervalSec,
 			OnExit:              onExit,

@@ -93,6 +93,7 @@ type LocalSpawnerConfig struct {
 	PiArgs              string
 	AgentsMDPath        string
 	AnalystAgentsMDPath string
+	PlannerAgentsMDPath string
 	ModelCatalogPath    string
 	GatewayURL          string
 	GatewayToken        string
@@ -182,9 +183,14 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 		env = append(env, "PI_MODEL="+spec.Model)
 	}
 	var agentsMD string
-	if spec.SessionKind == sessions.KindAnalyst {
+	switch spec.SessionKind {
+	case sessions.KindAnalyst:
 		agentsMD = l.cfg.AnalystAgentsMDPath
-	} else {
+	case sessions.KindPlanner:
+		// Planner sessions use the dedicated planner instructions; never fall
+		// back to the interactive AgentsMDPath.
+		agentsMD = l.cfg.PlannerAgentsMDPath
+	default:
 		agentsMD = l.cfg.AgentsMDPath
 	}
 	if agentsMD != "" {

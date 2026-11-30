@@ -333,6 +333,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		if req.Kind == sessions.KindAnalyst {
 			req.Toolchain = "python"
 		} else {
+			// Interactive and planner sessions default to the base (agent) toolchain.
 			req.Toolchain = "agent"
 		}
 	}
@@ -346,7 +347,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	id := sessions.NewID()
 	now := time.Now().UTC().Format(time.RFC3339)
 	wakePolicy := sessions.WakePolicyEvaluateAndStage
-	if req.Kind == sessions.KindAnalyst {
+	if req.Kind == sessions.KindAnalyst || req.Kind == sessions.KindPlanner {
+		// Analyst and planner sessions never wake on GitHub PR reviews.
 		wakePolicy = sessions.WakePolicyOff
 	}
 	meta := &sessions.Metadata{
