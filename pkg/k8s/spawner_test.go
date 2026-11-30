@@ -3,6 +3,8 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -1276,6 +1278,28 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 	}
 	if got := req.StorageEphemeral().String(); got != "4Gi" {
 		t.Fatalf("ephemeral-storage = %q, want 4Gi", got)
+	}
+}
+
+func TestPlannerAgentsMDDocumentsOverScopedToken(t *testing.T) {
+	// agents/planner.md is the effective system prompt for planner pods. The
+	// sandbox retains the author write-branch App token (over-scoped vs the
+	// issue-drafter intent), so the instructions must explicitly document that
+	// enforcement is by-instruction only, not token-level.
+	body, err := os.ReadFile(filepath.Join("..", "..", "agents", "planner.md"))
+	if err != nil {
+		t.Fatalf("read agents/planner.md: %v", err)
+	}
+	text := string(body)
+	for _, want := range []string{
+		"not token-level read-only",
+		"over-scoped",
+		"enforced by these instructions only",
+		"misbehaving or injected planner",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("agents/planner.md missing %q; the planner sandbox is not token-level read-only and enforcement is by-instruction only", want)
+		}
 	}
 }
 
