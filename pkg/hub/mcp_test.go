@@ -350,3 +350,70 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 		t.Fatalf("unexpected search matches: %s", searchTxt)
 	}
 }
+
+func TestMCPListSessionsEnumIncludesPlanner(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: "mcp_ro_token_secret", Repos: []string{"wrossmorrow/k8s-agents"}},
+		},
+	})
+	h := srv.Routes()
+
+	rec := mcpPost(t, h, "mcp_ro_token_secret", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tools/list = %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				InputSchema struct {
+					Properties map[string]struct {
+						Enum []string `json:"enum"`
+					} `json:"properties"`
+				} `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal tools/list: %v; body=%s", err, rec.Body.String())
+	}
+	var enum []string
+	for _, tool := range payload.Result.Tools {
+		if tool.Name != "list_sessions" {
+			continue
+		}
+		props, ok := tool.InputSchema.Properties["session_kind"]
+		if !ok {
+			t.Fatal("list_sessions inputSchema missing session_kind property")
+		}
+		enum = props.Enum
+		break
+	}
+	if enum == nil {
+		t.Fatal("tools/list did not return a list_sessions tool with a session_kind enum")
+	}
+	want := []string{"review", "write-branch", "suggest", "release-draft", "interactive", "analyst", "planner"}
+	if len(enum) != len(want) {
+		t.Fatalf("session_kind enum = %v, want %v", enum, want)
+	}
+	for _, kind := range want {
+		found := false
+		for _, got := range enum {
+			if got == kind {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("session_kind enum missing %q: %v", kind, enum)
+		}
+	}
+}
