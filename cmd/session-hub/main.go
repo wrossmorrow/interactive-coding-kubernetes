@@ -48,6 +48,7 @@ func main() {
 		mcpTokensFile        = flag.String("mcp-tokens-file", os.Getenv("MCP_TOKENS_FILE"), "optional JSON file path defining repo-scoped read-only bearer tokens for POST /mcp")
 		mcpTokensJSON        = flag.String("mcp-tokens", os.Getenv("SESSION_HUB_MCP_TOKENS"), "optional inline JSON array defining repo-scoped read-only bearer tokens for POST /mcp")
 		allowedHosts         = flag.String("allowed-hosts", os.Getenv("SESSION_HUB_ALLOWED_HOSTS"), "comma-separated extra allowed Host headers")
+		publicURL            = flag.String("public-url", os.Getenv("SESSION_PUBLIC_URL"), "public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); when set, WebSocket/SSE Origins are validated against it and its host is added to the Host allowlist")
 		authMode             = flag.String("auth-mode", envOr("SESSION_AUTH_MODE", "none"), "auth mode: none or proxy-headers")
 		authUserHeader       = flag.String("auth-user-header", envOr("SESSION_AUTH_USER_HEADER", "X-Forwarded-User"), "header carrying the authenticated user (proxy-headers mode)")
 		authEmailHeader      = flag.String("auth-email-header", envOr("SESSION_AUTH_EMAIL_HEADER", "X-Forwarded-Email"), "fallback email header (proxy-headers mode)")
@@ -76,6 +77,12 @@ func main() {
 
 	if mode := strings.ToLower(strings.TrimSpace(*authMode)); mode != "" && mode != "none" && mode != "proxy-headers" {
 		log.Fatalf("invalid --auth-mode=%q (want none or proxy-headers)", *authMode)
+	}
+	if p := strings.TrimSpace(*publicURL); p != "" {
+		u, err := url.Parse(p)
+		if err != nil || u.Scheme == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			log.Fatalf("invalid --public-url=%q (want an absolute http(s) URL like https://agents.example.com)", *publicURL)
+		}
 	}
 
 	var (
@@ -225,6 +232,7 @@ func main() {
 		TokenLookup:            tokenLookup,
 		AnalystTokenLookup:     analystTokenLookup,
 		AllowedHosts:           strings.Split(*allowedHosts, ","),
+		PublicURL:              strings.TrimSpace(*publicURL),
 		GitHubAppTokenProvider: githubAppTokenProvider,
 		RepoListCacheTTL:       repoCacheTTL,
 	})
@@ -299,7 +307,7 @@ func main() {
 			log.Printf("auth: proxy-headers mode enabled (user-header=%s, email-header=%s)", *authUserHeader, *authEmailHeader)
 		}
 	}
-	log.Printf("session-hub listening on %s (spawner=%s, hub-url=%s)", *addr, *spawnerMode, hubBaseURL)
+	log.Printf("session-hub listening on %s (spawner=%s, hub-url=%s, public-url=%s)", *addr, *spawnerMode, hubBaseURL, strings.TrimSpace(*publicURL))
 	if internalSrv != nil {
 		log.Printf("session-hub internal listener listening on %s (/internal/*, /mcp, /healthz, /readyz)", internalAddrTrimmed)
 	}

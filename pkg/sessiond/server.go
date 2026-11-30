@@ -20,6 +20,11 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/workspace"
 )
 
+// defaultStreamKeepaliveInterval is how often an active SSE stream emits a
+// keepalive comment so external load balancers and proxies do not drop the
+// connection.
+const defaultStreamKeepaliveInterval = 25 * time.Second
+
 var allowedCommands = setOf(
 	"prompt", "steer", "follow_up", "abort",
 	"get_state", "get_messages", "get_session_stats", "get_commands",
@@ -54,6 +59,9 @@ type Config struct {
 	Store       sessions.Store
 	Uploader    *sessions.Uploader
 	OnShutdown  func()
+	// StreamKeepaliveInterval is the interval for SSE keepalive comments
+	// emitted on active /api/events streams. Zero means the default (25s).
+	StreamKeepaliveInterval time.Duration
 }
 
 // Server serves the headless per-sandbox HTTP/SSE API consumed by session-hub.
@@ -74,6 +82,9 @@ func NewServer(rpc *pirpc.Client, cfg Config) *Server {
 	}
 	if cfg.Uploader == nil {
 		cfg.Uploader = sessions.NewUploader(cfg.Store, time.Hour, sessions.DefaultMaxPartBytes, nil)
+	}
+	if cfg.StreamKeepaliveInterval <= 0 {
+		cfg.StreamKeepaliveInterval = defaultStreamKeepaliveInterval
 	}
 	s := &Server{
 		rpc:        rpc,
@@ -390,7 +401,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ch, unsub := s.rpc.Subscribe()
 	defer unsub()
-	ping := time.NewTicker(20 * time.Second)
+	// SSE keepalive comment on the configured interval: keeps long-lived
+	// streams alive so external load balancers and proxies do not drop
+	// the connection.
+	ping := time.NewTicker(s.cfg.StreamKeepaliveInterval)
 	defer ping.Stop()
 
 	for {
@@ -423,7 +437,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			flusher.Flush()
 		case <-ping.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()
