@@ -22,7 +22,7 @@ on:
 
 permissions:
   contents: read
-  issues: read
+  issues: write
 
 concurrency:
   group: agent-solve-issue-${{ inputs.issue_number || github.event.issue.number }}
