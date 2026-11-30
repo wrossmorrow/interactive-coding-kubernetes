@@ -6,8 +6,11 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -29,7 +32,7 @@ func main() {
 	var (
 		addr             = flag.String("addr", envOr("SESSION_HUB_ADDR", "127.0.0.1:8787"), "HTTP listen address")
 		internalAddr     = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
-		hubURL           = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<addr>)")
+		hubURL           = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<internal-addr> in split mode, else http://<addr>); in split mode this MUST point at the internal listener")
 		spawnerMode      = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
 		storeDir         = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket is empty)")
 		gcsBucket        = flag.String("gcs-bucket", os.Getenv("SESSION_GCS_BUCKET"), "GCS bucket for session storage (uses Workload Identity / ADC)")
@@ -144,11 +147,18 @@ func main() {
 	}
 	defer func() { _ = spawner.CloseAll() }()
 
+	internalAddrTrimmed := strings.TrimSpace(*internalAddr)
+
+	// SESSION_HUB_URL: in split mode the public listener 404s /internal/* and
+	// /mcp, so the sandbox-facing URL must name the internal listener. When
+	// --hub-url is unset it is derived from the internal listener; when set
+	// explicitly, verify it points at the internal listener and fail fast.
 	hubBaseURL := strings.TrimSpace(*hubURL)
 	if hubBaseURL == "" {
-		hubBaseURL = "http://" + *addr
-		if strings.HasPrefix(*addr, ":") {
-			hubBaseURL = "http://127.0.0.1" + *addr
+		hubBaseURL = defaultHubBaseURL(*addr, internalAddrTrimmed)
+	} else if internalAddrTrimmed != "" {
+		if err := validateInternalHubURL(hubBaseURL, internalAddrTrimmed); err != nil {
+			log.Fatalf("%v", err)
 		}
 	}
 
@@ -224,7 +234,6 @@ func main() {
 
 	httpHandler := http.Handler(srv.Routes())
 	var internalSrv *http.Server
-	internalAddrTrimmed := strings.TrimSpace(*internalAddr)
 	if internalAddrTrimmed != "" {
 		// Split listener mode: public listener serves UI/API/WS only and
 		// internal routes (/internal/*, /mcp) move to the private listener,
@@ -248,6 +257,10 @@ func main() {
 				// listener down too so the process exits.
 				log.Printf("session-hub internal listener error: %v", err)
 				_ = httpSrv.Close()
+				// Fail non-zero: with the internal listener gone the public
+				// listener would silently 404 /internal/*; the process must
+				// not exit cleanly.
+				os.Exit(1)
 			}
 		}()
 	}
@@ -273,6 +286,64 @@ func main() {
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server error: %v", err)
 	}
+}
+
+// defaultHubBaseURL derives the sandbox-facing hub base URL when --hub-url is
+// unset: the internal listener in split mode (the only listener that serves
+// /internal/*, /mcp, /healthz and /readyz), otherwise the public --addr.
+func defaultHubBaseURL(publicAddr, internalAddr string) string {
+	listenAddr := publicAddr
+	if trimmed := strings.TrimSpace(internalAddr); trimmed != "" {
+		listenAddr = trimmed
+	}
+	if strings.HasPrefix(listenAddr, ":") {
+		return "http://127.0.0.1" + listenAddr
+	}
+	return "http://" + listenAddr
+}
+
+// validateInternalHubURL checks that an explicit --hub-url points at the
+// internal listener in split mode (split mode + an explicit --hub-url must
+// agree on the port). A hub URL whose effective port differs from the internal
+// listener's port is a misconfiguration and is rejected at startup. Returns
+// an error describing the mismatch; nil when the internal address cannot be
+// parsed or the URL is consistent with the internal listener.
+func validateInternalHubURL(hubBaseURL, internalAddr string) error {
+	internalPort := addrPort(internalAddr)
+	if internalPort == "" {
+		// Cannot parse the internal addr; do not block startup.
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(hubBaseURL))
+	if err != nil {
+		return fmt.Errorf("invalid --hub-url %q: %w", hubBaseURL, err)
+	}
+	if u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("--hub-url (%s) must be an http(s) URL; point at the internal listener", hubBaseURL)
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if port != "" && port != internalPort {
+		return fmt.Errorf("--hub-url (%s) must point at the internal listener in split mode (port %s); got port %s", hubBaseURL, internalPort, port)
+	}
+	return nil
+}
+
+// addrPort extracts the port from a listen address ("host:port", ":port",
+// "[::]:port"). Returns "" when the address has no usable port.
+func addrPort(addr string) string {
+	_, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return ""
+	}
+	return port
 }
 
 // buildGitHubAppTokenProvider constructs the GitHub App installation token

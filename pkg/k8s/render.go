@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -262,19 +263,54 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 	}
 }
 
+// HubPortFromURL derives the TCP port sandbox pods should reach the session-hub
+// service on, from the hub base URL (e.g. "http://session-hub:8788" -> 8788).
+// When the URL carries no explicit port, the scheme default is used (http -> 80,
+// https -> 443); otherwise fallback is returned when the URL cannot be parsed
+// or carries an unknown scheme.
+func HubPortFromURL(rawURL string, fallback int32) int32 {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fallback
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			return 80
+		case "https":
+			return 443
+		}
+		return fallback
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return fallback
+	}
+	return int32(p)
+}
+
 // BuildSandboxNetworkPolicy creates the GKE Dataplane V2 NetworkPolicy for
 // interactive sandbox pods:
-//   - Ingress ONLY from session-hub in session-system on SessiondPort (no lateral traffic).
-//   - Egress ONLY to DNS (53), ai-gateway (8080), session-system (8787), and
-//     external HTTPS (443) explicitly excluding 169.254.169.254/32 and RFC1918 CIDRs.
-func BuildSandboxNetworkPolicy(cfg PodConfig) *networkingv1.NetworkPolicy {
+//   - Ingress ONLY from session-hub in session-system on the pod's own
+//     SessiondPort (no lateral traffic).
+//   - Egress ONLY to DNS (53), ai-gateway (8080), session-system on hubPort
+//     (the session-hub listener sandbox pods are pointed at — derived from the
+//     hub URL, not the pod's own SessiondPort, so split-listener mode works),
+//     and external HTTPS (443) explicitly excluding 169.254.169.254/32 and
+//     RFC1918 CIDRs.
+func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.NetworkPolicy {
 	cfg = cfg.WithDefaults()
+	if hubPort <= 0 {
+		hubPort = cfg.SessiondPort
+	}
 	tcp := corev1.ProtocolTCP
 	udp := corev1.ProtocolUDP
 	port53 := intstr.FromInt32(53)
 	port443 := intstr.FromInt32(443)
 	port8080 := intstr.FromInt32(8080)
-	portHub := intstr.FromInt32(cfg.SessiondPort)
+	portHub := intstr.FromInt32(hubPort)
+	portSessiond := intstr.FromInt32(cfg.SessiondPort)
 
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -312,7 +348,7 @@ func BuildSandboxNetworkPolicy(cfg PodConfig) *networkingv1.NetworkPolicy {
 						},
 					},
 					Ports: []networkingv1.NetworkPolicyPort{
-						{Protocol: &tcp, Port: &portHub},
+						{Protocol: &tcp, Port: &portSessiond},
 					},
 				},
 			},

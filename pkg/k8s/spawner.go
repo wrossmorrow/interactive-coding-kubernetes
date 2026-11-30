@@ -1,7 +1,9 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -73,10 +75,26 @@ func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, hubURL string)
 		}
 	}
 
-	np := BuildSandboxNetworkPolicy(p.cfg)
-	if _, err := p.client.NetworkingV1().NetworkPolicies(p.cfg.Namespace).Get(ctx, np.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+	// Derive the hub egress port from the hub URL the sandboxes are pointed at
+	// so split-listener mode (hub URL on the internal port) is reachable from
+	// sandbox pods. The ingress rule is unchanged: session-hub still dials the
+	// pod's own SessiondPort.
+	hubPort := HubPortFromURL(hubURL, p.cfg.SessiondPort)
+	np := BuildSandboxNetworkPolicy(p.cfg, hubPort)
+	if existing, err := p.client.NetworkingV1().NetworkPolicies(p.cfg.Namespace).Get(ctx, np.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
 		if _, cerr := p.client.NetworkingV1().NetworkPolicies(p.cfg.Namespace).Create(ctx, np, metav1.CreateOptions{}); cerr != nil && !apierrors.IsAlreadyExists(cerr) {
 			return fmt.Errorf("create sandbox networkpolicy: %w", cerr)
+		}
+	} else if err == nil {
+		// Keep an existing policy in step with the rendered spec (e.g. after a
+		// single -> split listener port change), mirroring the egress configmap.
+		existingSpec, merr := json.Marshal(existing.Spec)
+		newSpec, merr2 := json.Marshal(np.Spec)
+		if merr == nil && merr2 == nil && !bytes.Equal(existingSpec, newSpec) {
+			existing.Spec = np.Spec
+			if _, uerr := p.client.NetworkingV1().NetworkPolicies(p.cfg.Namespace).Update(ctx, existing, metav1.UpdateOptions{}); uerr != nil {
+				return fmt.Errorf("update sandbox networkpolicy: %w", uerr)
+			}
 		}
 	}
 	return nil

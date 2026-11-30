@@ -34,7 +34,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --addr=0.0.0.0:{{ .Values.service.port }}
-            - --hub-url=http://{{ include "k8s-agents.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+            - --hub-url=http://{{ include "k8s-agents.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.internalPort | default .Values.service.port }}
             - --spawner=k8s
             - --model-catalog=/etc/session-hub/models.json
             - --k8s-namespace={{ .Values.sandboxNamespace }}
