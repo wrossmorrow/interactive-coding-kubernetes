@@ -120,6 +120,12 @@ modelCatalog:
       contextWindow: 1000000
       maxTokens: 65536
 
+# Public base URL the hub is served at behind a reverse proxy (e.g. Envoy Gateway).
+# When set, WebSocket/SSE Origins are validated against this origin
+# (scheme + host) and the host is added to the Host-header allowlist.
+# Leave empty to preserve local/dev behavior.
+publicUrl: "" # e.g. https://agents.example.com
+
 allowedHosts: ""
 
 # Trusted-proxy identity header contract for the public UI/API.

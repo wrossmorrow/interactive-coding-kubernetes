@@ -27,33 +27,37 @@ import (
 
 // Config configures a session-hub Server.
 type Config struct {
-	Store                  sessions.Store
-	Spawner                Spawner
-	Catalog                piconfig.Catalog
-	UIFS                   fs.FS
-	HubBaseURL             string     // Internal URL passed to spawned pi-sessiond instances
-	ArchiveSinkToken       string     // Shared bearer token for agentrunner POST /internal/archive
-	MCPTokens              []MCPToken // Read-only repo-scoped bearer tokens for POST /mcp
-	TokenLookup            func(sessionID string) (string, bool)
-	AnalystTokenLookup     func(sessionID string) (string, bool)
-	AllowedHosts           []string
-	GitHubAppTokenProvider TokenProvider // GitHub App installation token provider for GET /api/repos (may be nil)
-	RepoListCacheTTL       time.Duration // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
-	Auth                   AuthConfig    // trusted-proxy identity header contract (zero = none)
+	Store                   sessions.Store
+	Spawner                 Spawner
+	Catalog                 piconfig.Catalog
+	UIFS                    fs.FS
+	HubBaseURL              string     // Internal URL passed to spawned pi-sessiond instances
+	ArchiveSinkToken        string     // Shared bearer token for agentrunner POST /internal/archive
+	MCPTokens               []MCPToken // Read-only repo-scoped bearer tokens for POST /mcp
+	TokenLookup             func(sessionID string) (string, bool)
+	AnalystTokenLookup      func(sessionID string) (string, bool)
+	AllowedHosts            []string
+	GitHubAppTokenProvider  TokenProvider // GitHub App installation token provider for GET /api/repos (may be nil)
+	RepoListCacheTTL        time.Duration // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
+	Auth                    AuthConfig    // trusted-proxy identity header contract (zero = none)
+	PublicURL               string        // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
+	StreamKeepaliveInterval time.Duration // interval for SSE keepalive comments on active streams (zero = default 25s)
 }
 
 // Server is the session-hub HTTP control plane.
 type Server struct {
-	store            sessions.Store
-	spawner          Spawner
-	catalog          piconfig.Catalog
-	uiFS             fs.FS
-	hubBaseURL       string
-	archiveSinkToken string
-	mcpTokens        []MCPToken
-	allowedHosts     map[string]bool
-	tokens           *TokenManager
-	auth             AuthConfig
+	store                   sessions.Store
+	spawner                 Spawner
+	catalog                 piconfig.Catalog
+	uiFS                    fs.FS
+	hubBaseURL              string
+	archiveSinkToken        string
+	mcpTokens               []MCPToken
+	allowedHosts            map[string]bool
+	tokens                  *TokenManager
+	auth                    AuthConfig
+	public                  *publicOrigin // parsed publicUrl (nil when unset)
+	streamKeepaliveInterval time.Duration
 
 	metaMu sync.Mutex
 
@@ -97,6 +101,23 @@ func NewServer(cfg Config) *Server {
 			hosts[strings.ToLower(h)] = true
 		}
 	}
+	public, err := parsePublicURL(cfg.PublicURL)
+	if err != nil {
+		// Fail-open: an unusable publicUrl must not prevent startup; the
+		// configuration is reported at startup (main) and the origin check
+		// degrades to the pre-existing local behavior.
+		log.Printf("WARNING: %v; ignoring publicUrl", err)
+		public = nil
+	}
+	if public != nil {
+		// The configured public host must be accepted on the Host header
+		// (requests arrive through the reverse proxy under the public host).
+		hosts[public.hostname] = true
+	}
+	streamKeepaliveInterval := cfg.StreamKeepaliveInterval
+	if streamKeepaliveInterval <= 0 {
+		streamKeepaliveInterval = defaultStreamKeepaliveInterval
+	}
 	if len(cfg.Catalog.Models) == 0 {
 		cfg.Catalog = piconfig.DefaultCatalog()
 	}
@@ -115,21 +136,23 @@ func NewServer(cfg Config) *Server {
 		tm.SetAnalystLookup(cfg.AnalystTokenLookup)
 	}
 	return &Server{
-		store:                  cfg.Store,
-		auth:                   normalizeAuthConfig(cfg.Auth),
-		spawner:                cfg.Spawner,
-		catalog:                cfg.Catalog,
-		uiFS:                   cfg.UIFS,
-		hubBaseURL:             strings.TrimRight(cfg.HubBaseURL, "/"),
-		archiveSinkToken:       strings.TrimSpace(cfg.ArchiveSinkToken),
-		mcpTokens:              normalizeMCPTokens(cfg.MCPTokens),
-		allowedHosts:           hosts,
-		tokens:                 tm,
-		metaCache:              map[string]sessions.Metadata{},
-		hydrationCooldown:      10 * time.Second,
-		subs:                   map[chan []byte]struct{}{},
-		githubAppTokenProvider: cfg.GitHubAppTokenProvider,
-		repoListCacheTTL:       repoListCacheTTL,
+		store:                   cfg.Store,
+		auth:                    normalizeAuthConfig(cfg.Auth),
+		spawner:                 cfg.Spawner,
+		catalog:                 cfg.Catalog,
+		uiFS:                    cfg.UIFS,
+		hubBaseURL:              strings.TrimRight(cfg.HubBaseURL, "/"),
+		archiveSinkToken:        strings.TrimSpace(cfg.ArchiveSinkToken),
+		mcpTokens:               normalizeMCPTokens(cfg.MCPTokens),
+		allowedHosts:            hosts,
+		tokens:                  tm,
+		public:                  public,
+		streamKeepaliveInterval: streamKeepaliveInterval,
+		metaCache:               map[string]sessions.Metadata{},
+		hydrationCooldown:       10 * time.Second,
+		subs:                    map[chan []byte]struct{}{},
+		githubAppTokenProvider:  cfg.GitHubAppTokenProvider,
+		repoListCacheTTL:        repoListCacheTTL,
 	}
 }
 
@@ -304,12 +327,26 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		}
 		host = strings.Trim(strings.ToLower(host), "[]")
 		if !s.allowedHosts[host] {
+			log.Printf("guard: rejected %s %s (external=%s, forbidden host %q)", r.Method, r.URL.Path, externalBaseURL(r), host)
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
 		if origin := r.Header.Get("Origin"); origin != "" {
 			u, err := url.Parse(origin)
-			if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			if err != nil {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+			if s.public != nil {
+				// When publicUrl is configured, an Origin is accepted only if
+				// it matches the configured public origin exactly (scheme +
+				// host): this is the WebSocket/SSE Origin validation contract
+				// behind the reverse proxy.
+				if !s.public.matches(u) {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+			} else if !strings.EqualFold(u.Host, r.Host) {
 				http.Error(w, "forbidden origin", http.StatusForbidden)
 				return
 			}
@@ -1019,7 +1056,7 @@ func (s *Server) handleHubEvents(w http.ResponseWriter, r *http.Request) {
 		s.subsMu.Unlock()
 	}()
 
-	ping := time.NewTicker(20 * time.Second)
+	ping := time.NewTicker(s.streamKeepaliveInterval)
 	defer ping.Stop()
 
 	for {
@@ -1030,7 +1067,9 @@ func (s *Server) handleHubEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			flusher.Flush()
 		case <-ping.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+			// SSE keepalive comment: keeps long-lived streams alive so
+			// external load balancers and proxies do not drop the connection.
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()
