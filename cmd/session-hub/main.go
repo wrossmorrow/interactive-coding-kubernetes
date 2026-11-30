@@ -28,6 +28,7 @@ import (
 func main() {
 	var (
 		addr             = flag.String("addr", envOr("SESSION_HUB_ADDR", "127.0.0.1:8787"), "HTTP listen address")
+		internalAddr     = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
 		hubURL           = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<addr>)")
 		spawnerMode      = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
 		storeDir         = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket is empty)")
@@ -221,9 +222,34 @@ func main() {
 		}
 	}
 
+	httpHandler := http.Handler(srv.Routes())
+	var internalSrv *http.Server
+	internalAddrTrimmed := strings.TrimSpace(*internalAddr)
+	if internalAddrTrimmed != "" {
+		// Split listener mode: public listener serves UI/API/WS only and
+		// internal routes (/internal/*, /mcp) move to the private listener,
+		// which also serves the /healthz and /readyz probes.
+		httpHandler = srv.PublicRoutes()
+		internalSrv = &http.Server{
+			Addr:    internalAddrTrimmed,
+			Handler: srv.InternalRoutes(),
+		}
+	}
+
 	httpSrv := &http.Server{
 		Addr:    *addr,
-		Handler: srv.Routes(),
+		Handler: httpHandler,
+	}
+
+	if internalSrv != nil {
+		go func() {
+			if err := internalSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				// Fail fast: if the internal listener dies, shut the public
+				// listener down too so the process exits.
+				log.Printf("session-hub internal listener error: %v", err)
+				_ = httpSrv.Close()
+			}
+		}()
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -234,10 +260,16 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(ctx)
+		if internalSrv != nil {
+			_ = internalSrv.Shutdown(ctx)
+		}
 		_ = spawner.CloseAll()
 	}()
 
 	log.Printf("session-hub listening on %s (spawner=%s, hub-url=%s)", *addr, *spawnerMode, hubBaseURL)
+	if internalSrv != nil {
+		log.Printf("session-hub internal listener listening on %s (/internal/*, /mcp, /healthz, /readyz)", internalAddrTrimmed)
+	}
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server error: %v", err)
 	}
