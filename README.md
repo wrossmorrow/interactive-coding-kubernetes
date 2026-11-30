@@ -1,31 +1,131 @@
-# k8s-agents
+# interactive coding agents in kubernetes
 
 Model-agnostic Kubernetes interactive coding-session workbench for [`pi`](https://pi.dev/) (`pi --mode rpc`).
 
-## Architecture (Milestone 1)
+The repo ships a control-plane server (`session-hub`, `cmd/session-hub`), a per-sandbox headless daemon (`pi-sessiond`, `cmd/pi-sessiond`), a zero-ingress dev CLI (`cmd/k8s-agents`), a decoupled web UI (`ui/`), and a Helm OCI chart (`charts/k8s-agents`) that deploys session-hub onto GKE Autopilot and spawns ephemeral per-session sandbox Pods into an `interactive-sessions` namespace.
 
-- **`cmd/pi-sessiond`**: Headless per-sandbox daemon supervising `pi --mode rpc`, generating OpenAI-compatible Agent Router `models.json`, scrubbing hub/gateway/cloud secrets from `pi`'s child env, shipping JSONL parts + git `workspace.bundle` archives over HTTP to `session-hub`, and cleanly separating `paused` (resumable, `$0` on Autopilot) from `closed` (`_closed` + `compacted.jsonl.gz`).
-- **`cmd/session-hub`**: Control-plane server managing the session index, `DirStore` / `GCSStore` (with server-side GCS `Compose`), scoped-token internal ingest API (`/internal/sessions/{id}/*`), read-only archive transcript browsing (0 running daemons), live `/s/{id}/*` SSE/RPC reverse proxy, and sandbox spawner (`LocalSpawner` in Milestone 1; K8s Pod spawner in Milestone 2).
-- **`ui/`**: Decoupled multi-session SPA with session inbox/switcher, read-only archive mode (`Rejoin` / `Fork`), and live streaming transcript.
-- **`ext/session-attribution/`**: Thin `pi` extension stamping `x-session-id`, `x-session-name`, `x-session-kind`, `x-github-repo`, and `x-github-pr`.
-- **`images/sandbox/Dockerfile`**: Thin sandbox image layering `FROM ghcr.io/wrossmorrow/agentrunner-{agent,python,golang,rust,java17,java21}`.
+## Architecture
+
+```
+                        ┌──────────────────────── session-system ─────────────────────────────────┐
+                        │                                                                        │
+ operator / browser ───▶│  session-hub (cmd/session-hub)                                          │
+  (just ui, zero        │    - /api/*        browser control plane + embedded SPA (ui/)            │
+   ingress tunnel)      │    - /api/hub/events  SSE stream of session_updated events              │
+                        │    - /mcp           read-only Streamable-HTTP MCP (repo-scoped tokens)  │
+                        │    - /internal/archive  ARC v2 github-agent-runner sink (fail-open)    │
+                        │    - /internal/analyst/*  read-only Analyst-mode API (separate bearer) │
+                        │    - /internal/sessions/{id}/*  sandbox object ingest / compose        │
+                        │    - /s/{id}/*     live SSE/RPC reverse proxy to the sandbox daemon     │
+                        │                                                                        │
+                        │  Sole holder of: GCS Workload Identity (session archive bucket) and     │
+                        │  K8s RBAC (pods / secrets / configmaps / networkpolicies in the         │
+                        │  sandbox namespace). session-hub is the only component with cloud IAM.   │
+                        └───────────────────────────┬──────────────────────────────────────────────┘
+                                                    │ per-session spawn (K8sPodSpawner)
+                                                    ▼
+                        ┌──────────────────────── interactive-sessions ───────────────────────────┐
+                        │  sandbox Pod (one per session) — up to 3 containers, zero GCS/GCP IAM,          │
+                        │  AutomountServiceAccountToken=false, NetworkPolicy/sandbox-isolation    │
+                        │                                                                         │
+                        │   egress-proxy   native sidecar (Squid 5.x allowlist)                    │
+                        │   github-auth    native sidecar (authoring GitHub App; omitted for      │
+                        │                 read-only analyst sessions)                            │
+                        │   agent          pi-sessiond running pi (no cloud credentials)          │
+                        └─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Sandbox isolation (NetworkPolicy `sandbox-isolation`, created by the spawner):** ingress only from session-hub in `session-system` on the daemon port; egress only to DNS (53), the ai-gateway (8080), session-hub (8787), and external HTTPS (443) with the GKE metadata endpoint (169.254.169.254/32) and RFC1918 ranges explicitly excluded.
+
+**Egress proxy:** `egress-proxy` sidecar (`ubuntu/squid:5.2-22.04_beta`) with an allowlist ConfigMap (`sandbox-egress-config`) covering GitHub, package registries, and the Gateway endpoint — sandboxes hold no cloud credentials, so they cannot reach private GCS even though `storage.googleapis.com` is allowed for public reads.
+
+**Identity & RBAC:** only session-hub holds GCS Workload Identity and cluster RBAC (Role/RoleBinding `<fullname>-sandbox-manager` (e.g. `session-hub-sandbox-manager`) on pods/secrets/configmaps/networkpolicies in the sandbox namespace). The sandbox ServiceAccount is never mounted into the agent container (`AutomountServiceAccountToken=false`).
+
+**ARC v2 CI integration (`github-agent-runner`):**
+- `POST /internal/archive` (multipart/form-data: `metadata` JSON part + optional gzipped `transcript` part), authenticated with the shared `SESSION_SINK_TOKEN` bearer secret (chart: `sessionSink.secretName` / `sessionSink.secretKey` / `sessionSink.optional`).
+- Accepts incremental `status: "active"` updates for in-progress runs — the transcript and metadata stream live into the archive while the ARC pod is still running; the final update writes `_closed` and the compacted transcript.
+- Ephemeral `agentrunner` pods can also read session history via the read-only repo-scoped `POST /mcp` endpoint (see below).
+
+## Core Features
+
+- **Lifecycle & Pause-to-Zero** — `active` / `needs-attention` / `paused` (`$0` on Autopilot: sandbox pod deleted, `workspace.bundle` and the JSONL offset preserved, pod re-created on rejoin/resume) / `closed` (writes `sessions/<id>/_closed` and `compacted.jsonl.gz`). `POST /api/sessions/{id}/fork` creates a new session from a paused or archived one with optional toolchain / size / provider / model overrides — including forking archived ARC CI runs.
+- **Sandbox resource presets** (`size` on create/fork, `small`|`medium`|`large`):
+  - `small` — 1 CPU / 2Gi memory / 4Gi ephemeral storage
+  - `medium` — 2 CPU / 4Gi / 8Gi (default for compiled toolchains: `golang`, `rust`, `java17`, `java21`)
+  - `large` — 4 CPU / 8Gi / 8Gi (within GKE Autopilot's 10Gi pod ephemeral-storage cap: 8Gi + 1Gi egress-proxy + 1Gi github-auth)
+  - Analyst sessions default to `small`. Other (unspecified) toolchains default to `small`.
+- **PR review wake-up loop & auto-linking** — interactive sessions linked to a PR poll via conditional ETag (`If-None-Match`) requests against GitHub's REST API (zero inbound webhooks). `wake_policy`: `evaluate-and-stage` (default; marks the session `needs-attention` and links the archived CI review transcript), `auto-push`, or `off`. `max_wakeups_per_human_turn` (default `1`) is a guardrail against author-vs-reviewer ping-pong loops, reset with each human prompt. The daemon re-reads repo/branch/HEAD SHA on every flush, and the watcher auto-discovers the open PR for the live branch (`FindOpenPR`) — auto-linked PRs are re-validated every tick and unlinked when the branch no longer has one; explicitly user-linked PRs are never touched.
+- **Read-Only Analyst Mode** — zero-repo meta-sessions (`kind: analyst`, default toolchain `python`, no `github-auth` sidecar) that query the archive over `/internal/analyst/*` with a separate `an_<sessionID>.<hex>` bearer token (`SESSION_ANALYST_URL` / `SESSION_ANALYST_TOKEN`). Endpoints: `GET /internal/analyst/sessions` (filters: `kind`, `repo`, `pr`, `status`, `model`, `verdict`), `GET /internal/analyst/sessions/{id}/transcript` (`?format=raw` for raw JSONL), `GET /internal/analyst/search?q=...` (bounded substring search across metadata + transcripts).
+- **Read-Only MCP server (`POST /mcp`)** — stateless Streamable-HTTP JSON-RPC 2.0 server authenticated with repo-scoped bearer tokens (`MCP_TOKENS_FILE` or inline `SESSION_HUB_MCP_TOKENS`, matching `list`-style JSON: `[{ "id": "...", "token": "...", "repos": ["owner/repo" | "owner/*" | "*/repo" | "*"] }]`). Repo allowlists are enforced per tool call. Tools: `list_sessions`, `get_session_summary`, `get_session_turns`, `search_session_transcript`. Exported for ephemeral `agentrunner` pods to inspect prior runs without write access.
+- **Web UI (`ui/`)** — embedded, zero-build SPA (`GET /` serves `ui/static/`): instant cached sidebar (`/api/sessions` + live `/api/hub/events` SSE) with search and kind/status filters (`live` = active + needs-attention), read-only live streaming of in-progress ARC CI sessions (transcript re-fetched on each live update), `Escape` / Stop / `/abort` (and `/pause`, `/close`, `/compact`, `/model`, `/name`, `/reload`) slash commands, `View CI Review` links to the archived review transcript, and the Fork modal (toolchain / size / provider / model overrides).
+
+## Deploying on Kubernetes (Helm OCI)
+
+The chart (`charts/k8s-agents`) installs the session-hub Deployment (`session-system` namespace), a ClusterIP Service (`session-hub:8787`), the `interactive-sessions` Role/RoleBinding, the model-catalog ConfigMap, and (optionally) the GitHub App ConfigMap:
+
+```bash
+helm upgrade --install k8s-agents oci://ghcr.io/wrossmorrow/charts/k8s-agents \
+  --namespace session-system --create-namespace \
+  --set gcs.bucket=<your-session-archive-bucket>
+```
+
+Key `values.yaml` sections:
+
+| Section | Purpose |
+| --- | --- |
+| `gcs.bucket` | GCS bucket for session archives (sessions, parts, workspace bundles). Empty = local DirStore fallback (local dev only). |
+| `sessionSink` | `{ secretName, secretKey, optional }` — shared bearer secret for ARC v2 `POST /internal/archive`. Defaults to optional. |
+| `mcp` | `{ tokensSecretName, tokensSecretKey, optional }` — mounts a Secret of repo-scoped MCP tokens and sets `MCP_TOKENS_FILE` (file source only; inline `SESSION_HUB_MCP_TOKENS` is also supported on the CLI). |
+| `wakeup` | `intervalSeconds` (0 disables; chart default 0 / CLI default 60), `githubAppSecretName` + `githubAppKeyFile` (preferred; reuses `sandbox.githubApp.appId` / `installationId`), or `githubTokenSecretName` + `githubTokenSecretKey` (static `GITHUB_TOKEN`). |
+| `sandbox` | `imageRepository` / `imageTag` (thin `k8s-agents-sandbox-<toolchain>` images), `gatewayEndpoint`, `gatewaySecretName`, `idlePauseSeconds`, `modelCatalogConfigMap`, `githubApp.{enabled, secretName, configMapName, createConfigMap, appId, installationId}`. |
+| `modelCatalog` | `gatewayEndpoint`, `defaultProvider`, `defaultModel`, `models[]` (`provider` / `id` / `name` / `reasoning` / `input` / `contextWindow` / `maxTokens`) — rendered as `models.json` into both namespaces. |
+| `sandboxNamespace` (+ `createSandboxNamespace`) | Where sandbox Pods spawn (default `interactive-sessions`); also where the RBAC Role/RoleBinding is created. |
+| `serviceAccount` / `rbac` / `service` / `image` / `resources` / `nodeSelector` / `tolerations` / `affinity` / `allowedHosts` / `podAnnotations` / `replicaCount` | Release-level controls (Service type/port, rollout, host allowlist, etc.). |
+
+`sandbox.githubApp.*` configures what the `github-auth` sidecar uses to mint the authoring GitHub App token (interactive sessions only; the ConfigMap defaults to `interactive-github-app-config` in the sandbox namespace and the PEM Secret is read from `sandbox.githubApp.secretName`).
+
+The Deployment passes `--spawner=k8s`, `--k8s-namespace`, `--k8s-image-repo`, `--k8s-image-tag`, `--k8s-gateway-url`, `--k8s-model-catalog-configmap`, `--k8s-idle-pause-seconds`, and `--wakeup-interval` to session-hub, with `SESSION_GCS_BUCKET`, `SESSION_SINK_TOKEN`, `MCP_TOKENS_FILE`, `K8S_GATEWAY_SECRET`, `K8S_GITHUB_APP_SECRET` / `K8S_GITHUB_APP_CONFIGMAP`, `SESSION_HUB_ALLOWED_HOSTS`, and (for the wake-up watcher) `GITHUB_APP_ID` / `GITHUB_APP_INSTALLATION_ID` / `GITHUB_APP_PRIVATE_KEY_PATH` or `GITHUB_TOKEN` from the values above.
+
+### Accessing the UI (zero ingress)
+
+```bash
+just ui                    # kubectl port-forward svc/session-hub -> http://127.0.0.1:8787
+just ui --open             # also open the browser (cmd/k8s-agents ui)
+```
+
+`just ui` runs `go run ./cmd/k8s-agents ui --port 8787`, which `kubectl port-forward`s `svc/session-hub` (namespace `session-system`, default) to `127.0.0.1:8787` with auto-reconnect — no ingress, no LoadBalancer. Flags: `--port`, `--remote-port`, `--namespace`, `--service`, `--context`, `--open`. Pass `--context <ctx>` and extra args through: `just ui --context <ctx>`.
 
 ## Local Development & Verification
 
 ```bash
-# Run formatting, vet, build, and full unit + E2E test suite (-race -shuffle=on)
-just check
-
-# Start local session-hub + LocalSpawner backed by testdata/fake-pi.mjs and .dev/store
-just dev
-# Open http://127.0.0.1:8787
+just check                          # fmt-check + vet + build + go test -race -shuffle=on ./... + node --test ui/app.test.mjs
+just dev                            # session-hub + LocalSpawner (testdata/fake-pi.mjs), http://127.0.0.1:8787
+node --test ui/app.test.mjs         # UI slash-command / Escape / Stop-button tests (node:test)
+helm lint charts/k8s-agents         # chart lint (also runs in CI)
 ```
 
-## PR Review Wake-Up Loop
+`just dev` builds `.dev/bin/pi-sessiond` and `.dev/bin/session-hub` and starts session-hub with `--store-dir .dev/store`, `--work-dir .dev/work`, and the fake `pi` binary in `testdata/fake-pi.mjs`. Spawner modes are `local` (spawns child processes; used by `just dev`) and `k8s` (GKE Autopilot `K8sPodSpawner`).
 
-Interactive sessions can optionally wake on new GitHub PR reviews (including `agentrunner` ARC v2 reviews) via conditional `If-None-Match` ETag polling (zero inbound webhooks):
+**Security note (local mode):** the `LocalSpawner` scrubs hub/cloud/GitHub credentials from child subprocesses — `SESSION_HUB_TOKEN`, `SESSION_SINK_TOKEN`, `SESSION_ANALYST_TOKEN`, `MCP_TOKENS_FILE`, `SESSION_HUB_MCP_TOKENS`, `AGENT_GATEWAY_TOKEN`, `GITHUB_TOKEN` / `GH_TOKEN`, `GITHUB_APP_*`, `PI_SESSIOND_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, plus `AWS_`, `WEB_AWS_`, `GCP_`, `CLOUDSDK_` and `INFISICAL_` prefixes — so `pi` tool calls never inherit the control plane's credentials (matching the K8s isolation where sandboxes hold no cloud IAM).
 
-- **Enable in Helm (`charts/k8s-agents/values.yaml`):** Set `wakeup.intervalSeconds` (e.g. `60`) and `wakeup.githubAppSecretName` (reusing `sandbox.githubApp.appId` & `installationId`), or `wakeup.githubTokenSecretName` for a static token.
-- **In `session-ui`:** Click **Link PR** on an interactive session and choose a `wake_policy` (`evaluate-and-stage` default, `auto-push`, or `off`).
-- **Guardrails:** `evaluate-and-stage` marks sessions `needs-attention` for human sign-off and links directly to the archived CI review transcript; `max_wakeups_per_human_turn` (default `1`) prevents author-vs-reviewer ping-pong loops until the next human prompt.
+## Repository Layout
 
+| Path | What it is |
+| --- | --- |
+| `cmd/session-hub` | Control-plane server (spawner, ingest, analyst API, MCP, wake-up watcher, SPA) |
+| `cmd/pi-sessiond` | Headless per-sandbox daemon (supervises `pi --mode rpc`, uploads parts/bundles, manages pause/close) |
+| `cmd/k8s-agents` | Developer CLI (`k8s-agents ui` zero-ingress tunnel) |
+| `pkg/hub` | HTTP routes, session index, wake-up watcher, MCP server, ingest, tokens, spawner interface |
+| `pkg/k8s` | GKE Autopilot pod renderer (up-to-3-container sandbox, NetworkPolicy, token secrets) |
+| `pkg/sessions` | Lifecycle state machine, store backends (DirStore / HTTP / GCS), uploader, transcripts |
+| `pkg/piconfig` / `pkg/pirpc` | Model catalog + env scrubbing / RPC client |
+| `ui/` | Zero-build embedded SPA (sessions inbox, live streaming, fork modal) |
+| `charts/k8s-agents` | Helm OCI chart (Deployment, Service, RBAC, ConfigMaps, Namespace) |
+| `images/sandbox/Dockerfile` | Thin sandbox image layered on `agentrunner-<toolchain>` |
+| `ext/session-attribution` | `pi` extension stamping `x-session-id` / `x-session-name` / `x-session-kind` / `x-github-repo` / `x-github-pr` |
+| `agents/base.md`, `agents/analyst.md` | System prompts for interactive and read-only analyst sessions |
+
+## More
+
+- Issues & PRs: issues are tagged `ready-for-agent` and are handled by the auto-fix workflows in `.github/workflows/`.
+- Helm chart is published to `oci://ghcr.io/wrossmorrow/charts/k8s-agents` by `.github/workflows/containers.yml`.
