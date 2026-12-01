@@ -10,9 +10,7 @@ on:
       - 'docs/**'
       - 'testdata/*'
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: agent-review-${{ github.event.pull_request.number }}
@@ -29,7 +27,10 @@ jobs:
         !contains(github.event.pull_request.labels.*.name, 'skip-agent-review') &&
         !contains(github.event.pull_request.title, '[skip review]')
       }}
-    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0.1.3
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0.1.5
     with:
       runner: interactive-coding-kubernetes-review
       instructions: |
@@ -62,5 +63,35 @@ jobs:
 
         For small, locally verified fixes inside a single diff hunk, you may include a
         "suggestion" (and optional "startLine" < "line") on the inline comment.
+
+        Note that `bot/*` PRs cannot modify `.github/workflows/**` or `CODEOWNERS`, so missing
+        workflow wiring on a plumbing PR should use `info` severity (or be omitted), not `warning` or `error`.
       fail-on: error
       output: suggest
+
+  resolve_threads:
+    name: Resolve Addressed Review Threads
+    needs: review
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        (needs.review.result == 'success' || needs.review.result == 'failure') &&
+        vars.AGENT_REVIEW_BOT_LOGIN != '' &&
+        needs.review.outputs.pending-resolved-thread-ids != '' &&
+        needs.review.outputs.pending-resolved-thread-ids != '[]'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.5
+        with:
+          mode: resolve-threads
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          pr-number: ${{ github.event.pull_request.number }}
+          bot-login: ${{ vars.AGENT_REVIEW_BOT_LOGIN }}
+          thread-ids: ${{ needs.review.outputs.pending-resolved-thread-ids }}
