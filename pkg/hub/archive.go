@@ -195,6 +195,10 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(patchBytes) > 0 {
 		meta.WipPatchBaseSHA = strings.TrimSpace(in.WipPatchBaseSHA)
+	} else if existing, err := s.loadMetadata(r.Context(), sessionID); err == nil && existing != nil && existing.HasWipPatch {
+		// Preserve hub/archive-owned patch linkage across updates that omit the patch part.
+		meta.HasWipPatch = true
+		meta.WipPatchBaseSHA = existing.WipPatchBaseSHA
 	}
 	if isActiveUpdate {
 		meta.Status = sessions.StatusActive

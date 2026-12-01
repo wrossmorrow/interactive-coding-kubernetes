@@ -325,8 +325,8 @@ func TestMetadataCacheWriteThrough(t *testing.T) {
 			t.Fatalf("get sess-direct = %d, want 200 via read-through", r.StatusCode)
 		}
 	}
-	if got := store.metadataGets.Load(); got != before+1 {
-		t.Fatalf("metadata Gets = %d, want %d (one read-through Get for the unknown session only)", got, before+1)
+	if got := store.metadataGets.Load(); got != before+2 {
+		t.Fatalf("metadata Gets = %d, want %d (one archive-handler read for wip-patch linkage preservation + one read-through Get for the unknown session)", got, before+2)
 	}
 }
 

@@ -499,3 +499,66 @@ func TestWipPatchTruncatedByMaxChars(t *testing.T) {
 		t.Fatal("truncated output still contains the tail of the patch")
 	}
 }
+
+func TestWipPatchPreservedAcrossUpdatesWithoutPatch(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sessionID = "ar-wb-preserve-1"
+	const patchText = "diff --git a/pkg/hub/archive.go b/pkg/hub/archive.go\n+line\n"
+	const baseSHA = "abcdef1234567890abcdef1234567890abcdef12"
+	patchGz, err := sessions.GzipBytes([]byte(patchText))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: "mcp_token_secret", Repos: []string{"wrossmorrow/k8s-agents"}},
+		},
+	})
+	h := srv.Routes()
+
+	// First update: closed archive carrying the patch part.
+	ingestPatchSession(t, h, "sink-secret-token", sessionID, "write-branch", "wrossmorrow/k8s-agents", baseSHA, patchGz)
+	meta := readStoredMetadata(t, store, sessionID)
+	if !meta.HasWipPatch {
+		t.Fatal("metadata HasWipPatch = false after first update, want true")
+	}
+	if meta.WipPatchBaseSHA != baseSHA {
+		t.Fatalf("WipPatchBaseSHA = %q, want %q", meta.WipPatchBaseSHA, baseSHA)
+	}
+
+	// Later update omits the patch part: the patch linkage must be preserved
+	// (the wip.patch.gz object remains in the store and is still served).
+	ingestPatchSession(t, h, "sink-secret-token", sessionID, "write-branch", "wrossmorrow/k8s-agents", "", nil)
+	meta = readStoredMetadata(t, store, sessionID)
+	if !meta.HasWipPatch {
+		t.Fatal("metadata HasWipPatch = false after update without patch part, want true")
+	}
+	if meta.WipPatchBaseSHA != baseSHA {
+		t.Fatalf("WipPatchBaseSHA = %q, want preserved %q", meta.WipPatchBaseSHA, baseSHA)
+	}
+
+	data, err := store.Get(context.Background(), sessions.WipPatchKey(sessionID))
+	if err != nil {
+		t.Fatalf("wip.patch.gz missing after patch-less update: %v", err)
+	}
+	if !bytes.Equal(data, patchGz) {
+		t.Fatal("stored wip.patch.gz changed across patch-less update")
+	}
+
+	rPatch := httptest.NewRequest(http.MethodGet, "/api/sessions/"+sessionID+"/patch", nil)
+	rPatch.Host = "localhost"
+	wPatch := httptest.NewRecorder()
+	h.ServeHTTP(wPatch, rPatch)
+	if wPatch.Code != http.StatusOK {
+		t.Fatalf("patch status = %d, want 200 (%s)", wPatch.Code, wPatch.Body.String())
+	}
+	if wPatch.Body.String() != patchText {
+		t.Fatalf("patch body = %q, want %q", wPatch.Body.String(), patchText)
+	}
+}
