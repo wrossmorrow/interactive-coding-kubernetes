@@ -31,6 +31,8 @@ const (
 	mcpDefaultSearchHits = 10
 	mcpMaxSearchHits     = 25
 	mcpSnippetRadius     = 150
+	mcpDefaultPatchChars = 12000
+	mcpMaxPatchChars     = 14000
 )
 
 // MCPToken represents a static read-only bearer token scoped to a set of
@@ -370,6 +372,19 @@ func mcpToolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name":        "get_session_patch",
+			"description": "Return the gunzipped rescued WIP git patch for a failed write-branch session (e.g. maxTurns / maxDuration), or an error when no patch exists. Output is capped and truncated with a marker.",
+			"annotations": roAnnot,
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"session_id"},
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Session ID from list_sessions"},
+					"max_chars":  map[string]any{"type": "integer", "default": mcpDefaultPatchChars, "minimum": 100, "maximum": mcpMaxPatchChars, "description": "Maximum patch text size (bytes) to return; the remainder is truncated"},
+				},
+			},
+		},
+		{
 			"name":        "search_session_transcript",
 			"description": "Case-insensitive substring search across a session's transcript turns, returning matching turn indices and ~300-char snippets.",
 			"annotations": roAnnot,
@@ -414,6 +429,8 @@ func (s *Server) dispatchMCPTool(ctx context.Context, tok *MCPToken, name string
 		return s.mcpGetSessionSummary(ctx, tok, rawArgs)
 	case "get_session_turns":
 		return s.mcpGetSessionTurns(ctx, tok, rawArgs)
+	case "get_session_patch":
+		return s.mcpGetSessionPatch(ctx, tok, rawArgs)
 	case "search_session_transcript":
 		return s.mcpSearchSessionTranscript(ctx, tok, rawArgs)
 	default:
@@ -473,19 +490,21 @@ func (s *Server) mcpListSessions(ctx context.Context, tok *MCPToken, rawArgs jso
 	}
 
 	type compactSession struct {
-		SessionID   string        `json:"session_id"`
-		SessionKind sessions.Kind `json:"session_kind,omitempty"`
-		Repo        string        `json:"repo,omitempty"`
-		PRNumber    int           `json:"pr_number,omitempty"`
-		IssueNumber int           `json:"issue_number,omitempty"`
-		HeadSHA     string        `json:"head_sha,omitempty"`
-		Status      string        `json:"status,omitempty"`
-		Verdict     string        `json:"verdict,omitempty"`
-		Findings    int           `json:"findings,omitempty"`
-		Turns       int           `json:"turns,omitempty"`
-		EndReason   string        `json:"end_reason,omitempty"`
-		StartedAt   string        `json:"started_at,omitempty"`
-		EndedAt     string        `json:"ended_at,omitempty"`
+		SessionID       string        `json:"session_id"`
+		SessionKind     sessions.Kind `json:"session_kind,omitempty"`
+		Repo            string        `json:"repo,omitempty"`
+		PRNumber        int           `json:"pr_number,omitempty"`
+		IssueNumber     int           `json:"issue_number,omitempty"`
+		HeadSHA         string        `json:"head_sha,omitempty"`
+		Status          string        `json:"status,omitempty"`
+		Verdict         string        `json:"verdict,omitempty"`
+		Findings        int           `json:"findings,omitempty"`
+		Turns           int           `json:"turns,omitempty"`
+		EndReason       string        `json:"end_reason,omitempty"`
+		StartedAt       string        `json:"started_at,omitempty"`
+		EndedAt         string        `json:"ended_at,omitempty"`
+		HasWipPatch     bool          `json:"has_wip_patch"`
+		WipPatchBaseSHA string        `json:"wip_patch_base_sha,omitempty"`
 	}
 
 	filtered := make([]sessions.Metadata, 0)
@@ -524,19 +543,21 @@ func (s *Server) mcpListSessions(ctx context.Context, tok *MCPToken, rawArgs jso
 	out := make([]compactSession, 0, len(filtered))
 	for _, m := range filtered {
 		out = append(out, compactSession{
-			SessionID:   m.SessionID,
-			SessionKind: m.SessionKind,
-			Repo:        m.Repo,
-			PRNumber:    m.PRNumber,
-			IssueNumber: m.IssueNumber,
-			HeadSHA:     m.HeadSHA,
-			Status:      string(m.Status),
-			Verdict:     m.Verdict,
-			Findings:    m.Findings,
-			Turns:       m.Turns,
-			EndReason:   m.EndReason,
-			StartedAt:   m.StartedAt,
-			EndedAt:     m.EndedAt,
+			SessionID:       m.SessionID,
+			SessionKind:     m.SessionKind,
+			Repo:            m.Repo,
+			PRNumber:        m.PRNumber,
+			IssueNumber:     m.IssueNumber,
+			HeadSHA:         m.HeadSHA,
+			Status:          string(m.Status),
+			Verdict:         m.Verdict,
+			Findings:        m.Findings,
+			Turns:           m.Turns,
+			EndReason:       m.EndReason,
+			StartedAt:       m.StartedAt,
+			EndedAt:         m.EndedAt,
+			HasWipPatch:     m.HasWipPatch,
+			WipPatchBaseSHA: m.WipPatchBaseSHA,
 		})
 	}
 	return mcpJSONResult(map[string]any{"sessions": out})
@@ -626,11 +647,15 @@ func (s *Server) mcpGetSessionSummary(ctx context.Context, tok *MCPToken, rawArg
 		"end_reason":      meta.EndReason,
 		"started_at":      meta.StartedAt,
 		"ended_at":        meta.EndedAt,
+		"has_wip_patch":   meta.HasWipPatch,
 		"initial_prompt":  initialPrompt,
 		"files_read":      filesRead,
 		"files_edited":    filesEdited,
 		"final_assistant": finalAssistant,
 		"tool_errors":     toolErrors,
+	}
+	if meta.WipPatchBaseSHA != "" {
+		summary["wip_patch_base_sha"] = meta.WipPatchBaseSHA
 	}
 	return mcpJSONResult(summary)
 }
@@ -760,6 +785,72 @@ func (s *Server) mcpGetSessionTurns(ctx context.Context, tok *MCPToken, rawArgs 
 		"truncated":   truncated,
 		"turns":       turns,
 	})
+}
+
+func (s *Server) mcpGetSessionPatch(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		SessionID string `json:"session_id"`
+		MaxChars  int    `json:"max_chars"`
+	}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorResult("invalid arguments: " + err.Error())
+		}
+	}
+	meta, errRes, ok := s.loadAuthorizedMCPMeta(ctx, tok, args.SessionID)
+	if !ok {
+		return errRes
+	}
+	if args.MaxChars <= 0 {
+		args.MaxChars = mcpDefaultPatchChars
+	}
+	if args.MaxChars > mcpMaxPatchChars {
+		args.MaxChars = mcpMaxPatchChars
+	}
+
+	data, err := s.store.Get(ctx, sessions.WipPatchKey(meta.SessionID))
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			return mcpErrorResult("no wip patch for session " + meta.SessionID)
+		}
+		return mcpErrorResult("read wip patch: " + err.Error())
+	}
+	raw, err := sessions.GunzipBytes(data, maxWipPatchDecompressed)
+	if err != nil {
+		return mcpErrorResult("read wip patch: " + err.Error())
+	}
+	// mcpGetSessionPatch must live inside the MCP hard envelope cap
+	// (mcpMaxResponseBytes). Patch content may expand under JSON escaping,
+	// so shrink the text budget until the marshaled envelope fits.
+	text := string(raw)
+	budget := args.MaxChars
+	for budget > 0 {
+		out := text
+		truncated := false
+		if len(out) > budget {
+			out = truncateUTF8(out, budget)
+			truncated = true
+		}
+		resp := map[string]any{
+			"session_id":  meta.SessionID,
+			"truncated":   truncated,
+			"patch_bytes": len(raw),
+			"patch":       out,
+		}
+		if meta.WipPatchBaseSHA != "" {
+			resp["base_sha"] = meta.WipPatchBaseSHA
+		}
+		if b, err := json.Marshal(resp); err == nil && len(b) <= mcpMaxResponseBytes {
+			return mcpToolResult{
+				Content: []mcpTextContent{{Type: "text", Text: string(b)}},
+			}
+		}
+		if budget <= 512 {
+			return mcpErrorResult("patch response unexpectedly too large")
+		}
+		budget = budget / 2
+	}
+	return mcpErrorResult("patch response unexpectedly too large")
 }
 
 func (s *Server) mcpSearchSessionTranscript(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {

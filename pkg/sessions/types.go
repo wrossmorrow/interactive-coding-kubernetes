@@ -86,6 +86,7 @@ const (
 	MetadataKeyFormat     = "sessions/%s/metadata.json"
 	CompactedKeyFormat    = "sessions/%s/compacted.jsonl.gz"
 	WorkspaceBundleFormat = "sessions/%s/workspace.bundle"
+	WipPatchKeyFormat     = "sessions/%s/wip.patch.gz"
 	PartContentType       = "application/gzip"
 	JSONContentType       = "application/json"
 	BundleContentType     = "application/gzip"
@@ -139,6 +140,13 @@ type Metadata struct {
 	Tokens        map[string]any `json:"tokens,omitempty"`
 	ToolCalls     int64          `json:"tool_calls,omitempty"`
 	MessageCounts map[string]any `json:"message_counts,omitempty"`
+	// HasWipPatch indicates that a rescued write-branch diff was captured
+	// for this session (sessions/<id>/wip.patch.gz). Set by the archive
+	// ingest path when a wip patch is attached to the multipart upload.
+	HasWipPatch bool `json:"has_wip_patch,omitempty"`
+	// WipPatchBaseSHA is the base SHA recorded by agentrunner for the wip
+	// patch (recorded in metadata.json when the patch is attached).
+	WipPatchBaseSHA string `json:"wip_patch_base_sha,omitempty"`
 	// Running is a transient runtime flag populated by session-hub responses.
 	Running bool `json:"running,omitempty"`
 }
@@ -183,6 +191,10 @@ func CompactedKey(sessionID string) string {
 
 func WorkspaceBundleKey(sessionID string) string {
 	return fmt.Sprintf(WorkspaceBundleFormat, sessionID)
+}
+
+func WipPatchKey(sessionID string) string {
+	return fmt.Sprintf(WipPatchKeyFormat, sessionID)
 }
 
 // SessionIDFromFile derives the stable session id from a pi session file path

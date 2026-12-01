@@ -288,6 +288,7 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("POST /api/sessions", s.handleCreateSession)
 	pub.HandleFunc("GET /api/sessions/{id}", s.handleGetSession)
 	pub.HandleFunc("GET /api/sessions/{id}/transcript", s.handleGetTranscript)
+	pub.HandleFunc("GET /api/sessions/{id}/patch", s.handleGetPatch)
 	pub.HandleFunc("POST /api/sessions/{id}/rejoin", s.handleRejoinSession)
 	pub.HandleFunc("POST /api/sessions/{id}/pause", s.handlePauseSession)
 	pub.HandleFunc("POST /api/sessions/{id}/close", s.handleCloseSession)
@@ -573,6 +574,28 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		"metadata":  meta,
 		"messages":  msgs,
 	})
+}
+
+func (s *Server) handleGetPatch(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	data, err := s.store.Get(r.Context(), sessions.WipPatchKey(id))
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	patch, err := sessions.GunzipBytes(data, maxWipPatchDecompressed)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "read wip patch: " + err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="wip.patch"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(patch)
 }
 
 func (s *Server) handleRejoinSession(w http.ResponseWriter, r *http.Request) {

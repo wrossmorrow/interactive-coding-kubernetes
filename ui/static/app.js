@@ -499,6 +499,16 @@ function paintTopbar(meta) {
 
   const acts = $("#tb-actions");
   acts.textContent = "";
+  // Show the rescued WIP patch as a downloadable link whenever one was recorded.
+  if (meta.has_wip_patch) {
+    const patchLink = el("a", "badge wip-badge", "WIP Patch");
+    patchLink.href = `/api/sessions/${encodeURIComponent(meta.session_id)}/patch`;
+    patchLink.download = "wip.patch";
+    patchLink.title = meta.wip_patch_base_sha
+      ? `WIP patch recorded (base ${meta.wip_patch_base_sha.slice(0, 12)})`
+      : "WIP patch";
+    acts.append(patchLink);
+  }
   const isInteractive = !meta.session_kind || meta.session_kind === "interactive";
   if (isInteractive && meta.status !== "closed") {
     const prBtn = el("button", "btn", meta.pr_number ? `PR #${meta.pr_number}` : "Link PR");
