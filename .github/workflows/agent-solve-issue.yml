@@ -17,12 +17,18 @@ on:
         required: false
         type: string
         default: ""
+      resume_run_id:
+        description: Optional workflow run ID whose WIP patch artifact to restore before solving
+        required: false
+        type: string
+        default: ""
   issue_comment:
     types: [created]
 
 permissions:
   contents: read
   issues: write
+  actions: read
 
 concurrency:
   group: agent-solve-issue-${{ inputs.issue_number || github.event.issue.number }}
@@ -41,7 +47,7 @@ jobs:
           startsWith(github.event.comment.body, '/solve')
         )
       }}
-    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-solve-issue.yml@v0.1.3
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-solve-issue.yml@v0.1.5
     with:
       runner: interactive-coding-kubernetes-author
       issue-number: ${{ format('{0}', inputs.issue_number || github.event.issue.number) }}
@@ -50,3 +56,4 @@ jobs:
       extra-instructions: ${{ inputs.extra_instructions || '' }}
       comment-body: ${{ github.event.comment.body || '' }}
       verify-command: just check
+      resume-run-id: ${{ inputs.resume_run_id || '' }}
