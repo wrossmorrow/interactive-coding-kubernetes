@@ -148,6 +148,28 @@ func RewriteSessionHeaderCWD(raw []byte, newCWD string) []byte {
 	return out
 }
 
+// GunzipBytes decompresses gzip-compressed data with a hard output cap.
+// b must be a valid RFC 1952 gzip stream; the decompressed output is rejected
+// if it exceeds maxOut bytes, so a crafted small archive cannot exhaust memory.
+func GunzipBytes(b []byte, maxOut int64) ([]byte, error) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = gr.Close() }()
+	var out bytes.Buffer
+	if _, err := io.Copy(&out, io.LimitReader(gr, maxOut+1)); err != nil {
+		return nil, err
+	}
+	if int64(out.Len()) > maxOut {
+		return nil, fmt.Errorf("decompressed payload exceeds %d-byte cap", maxOut)
+	}
+	return out.Bytes(), nil
+}
+
 func gunzipAll(data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, nil

@@ -125,6 +125,14 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if existing.Status == sessions.StatusNeedsAttention && incoming.Status != sessions.StatusClosed {
 		incoming.Status = sessions.StatusNeedsAttention
 	}
+	// Hub/archive-owned wip-patch linkage is authoritative: a later daemon
+	// flush must not drop it off the session record.
+	if existing.HasWipPatch {
+		incoming.HasWipPatch = true
+	}
+	if incoming.WipPatchBaseSHA == "" && existing.WipPatchBaseSHA != "" {
+		incoming.WipPatchBaseSHA = existing.WipPatchBaseSHA
+	}
 }
 
 func (s *Server) handleInternalGetObject(w http.ResponseWriter, r *http.Request) {

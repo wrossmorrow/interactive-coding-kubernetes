@@ -209,8 +209,8 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recTools.Body.Bytes(), &tl)
-	if len(tl.Result.Tools) != 4 {
-		t.Fatalf("expected 4 MCP tools, got %d", len(tl.Result.Tools))
+	if len(tl.Result.Tools) != 5 {
+		t.Fatalf("expected 5 MCP tools, got %d", len(tl.Result.Tools))
 	}
 
 	// 4. list_sessions: allowed repo succeeds & sorts newest-first; cross-repo is denied.
