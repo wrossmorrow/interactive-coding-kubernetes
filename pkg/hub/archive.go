@@ -195,10 +195,6 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(patchBytes) > 0 {
 		meta.WipPatchBaseSHA = strings.TrimSpace(in.WipPatchBaseSHA)
-	} else if existing, err := s.loadMetadata(r.Context(), sessionID); err == nil && existing != nil && existing.HasWipPatch {
-		// Preserve hub/archive-owned patch linkage across updates that omit the patch part.
-		meta.HasWipPatch = true
-		meta.WipPatchBaseSHA = existing.WipPatchBaseSHA
 	}
 	if isActiveUpdate {
 		meta.Status = sessions.StatusActive
@@ -215,6 +211,20 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	// and a stale _closed key (or a _closed write silently dropped).
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
+
+	// Load the existing record inside the locked region (the same pattern
+	// mergeHubMetadata uses) so the patch-linkage preservation decision is
+	// atomic with the save below and cannot observe a pre-finalize state that
+	// a concurrent patch-bearing update has already committed.
+	var existingMeta *sessions.Metadata
+	if existing, err := s.loadMetadata(r.Context(), sessionID); err == nil && existing != nil {
+		existingMeta = existing
+	}
+	if len(patchBytes) == 0 && existingMeta != nil && existingMeta.HasWipPatch {
+		// Preserve hub/archive-owned patch linkage across updates that omit the patch part.
+		meta.HasWipPatch = true
+		meta.WipPatchBaseSHA = existingMeta.WipPatchBaseSHA
+	}
 
 	// Late out-of-order "active" updates must never regress a finalized
 	// (closed) session back to active. The check runs under metaMu so a
@@ -248,6 +258,13 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			patchWarning = "wip patch dropped: store error: " + err.Error()
 			meta.HasWipPatch = false
 			meta.WipPatchBaseSHA = ""
+			// The previously stored wip.patch.gz (if any) remains in the store
+			// and is still served by the store-direct GET/MCP paths, so preserve
+			// the existing linkage rather than clearing it.
+			if existingMeta != nil && existingMeta.HasWipPatch {
+				meta.HasWipPatch = true
+				meta.WipPatchBaseSHA = existingMeta.WipPatchBaseSHA
+			}
 		}
 	}
 

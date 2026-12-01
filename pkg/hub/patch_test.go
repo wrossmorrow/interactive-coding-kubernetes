@@ -562,3 +562,273 @@ func TestWipPatchPreservedAcrossUpdatesWithoutPatch(t *testing.T) {
 		t.Fatalf("patch body = %q, want %q", wPatch.Body.String(), patchText)
 	}
 }
+
+// patchPutFailStore wraps a sessions.Store and fails Put calls for wip patch
+// objects once fail is set, simulating a store-write failure on the patch.
+type patchPutFailStore struct {
+	sessions.Store
+	fail bool
+}
+
+func (p *patchPutFailStore) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if p.fail && strings.HasSuffix(key, "/wip.patch.gz") {
+		return fmt.Errorf("injected patch put failure")
+	}
+	return p.Store.Put(ctx, key, data, contentType)
+}
+
+func TestWipPatchPutFailurePreservesPriorLinkage(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := &patchPutFailStore{Store: store}
+	const sessionID = "ar-wb-putfail-1"
+	const patchText = "diff --git a/pkg/hub/archive.go b/pkg/hub/archive.go\n+line\n"
+	const baseSHA = "abcdef1234567890abcdef1234567890abcdef12"
+	patchGz, err := sessions.GzipBytes([]byte(patchText))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := hub.NewServer(hub.Config{
+		Store:            inner,
+		ArchiveSinkToken: "sink-secret-token",
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: "mcp_token_secret", Repos: []string{"wrossmorrow/k8s-agents"}},
+		},
+	})
+	h := srv.Routes()
+
+	w := ingestPatchSession(t, h, "sink-secret-token", sessionID, "write-branch", "wrossmorrow/k8s-agents", baseSHA, patchGz)
+	var ack struct {
+		Success bool   `json:"success"`
+		Warning string `json:"warning"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &ack); err != nil {
+		t.Fatal(err)
+	}
+	if !ack.Success || ack.Warning != "" {
+		t.Fatalf("first ingest: success=%t warning=%q, want success with no warning", ack.Success, ack.Warning)
+	}
+	meta := readStoredMetadata(t, store, sessionID)
+	if !meta.HasWipPatch || meta.WipPatchBaseSHA != baseSHA {
+		t.Fatalf("after first ingest: HasWipPatch=%t baseSHA=%q, want true/%q", meta.HasWipPatch, meta.WipPatchBaseSHA, baseSHA)
+	}
+
+	// Now fail the patch Put and re-ingest a patch-bearing update with entirely
+	// different content and base SHA.
+	inner.fail = true
+	const newPatchText = "diff --git a/pkg/hub/mcp.go b/pkg/hub/mcp.go\n+other line\n"
+	const newBaseSHA = "bbbbb1234567890bbbbb1234567890bbbbb12"
+	newGz, err := sessions.GzipBytes([]byte(newPatchText))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = ingestPatchSession(t, h, "sink-secret-token", sessionID, "write-branch", "wrossmorrow/k8s-agents", newBaseSHA, newGz)
+	if err := json.Unmarshal(w.Body.Bytes(), &ack); err != nil {
+		t.Fatal(err)
+	}
+	if !ack.Success {
+		t.Fatalf("second ingest success = false: %s", w.Body.String())
+	}
+	if !strings.Contains(ack.Warning, "wip patch dropped") {
+		t.Fatalf("expected wip patch drop warning, got %q", ack.Warning)
+	}
+
+	// Linkage must be preserved (not cleared) and the previously stored patch
+	// must remain in the store and continue to be served.
+	meta = readStoredMetadata(t, store, sessionID)
+	if !meta.HasWipPatch {
+		t.Fatal("metadata HasWipPatch = false after failed Put; want preserved true")
+	}
+	if meta.WipPatchBaseSHA != baseSHA {
+		t.Fatalf("WipPatchBaseSHA = %q, want preserved %q", meta.WipPatchBaseSHA, baseSHA)
+	}
+	data, err := store.Get(context.Background(), sessions.WipPatchKey(sessionID))
+	if err != nil {
+		t.Fatalf("wip.patch.gz missing after failed Put: %v", err)
+	}
+	if !bytes.Equal(data, patchGz) {
+		t.Fatal("stored wip.patch.gz was overwritten by the failed Put")
+	}
+
+	rPatch := httptest.NewRequest(http.MethodGet, "/api/sessions/"+sessionID+"/patch", nil)
+	rPatch.Host = "localhost"
+	wPatch := httptest.NewRecorder()
+	h.ServeHTTP(wPatch, rPatch)
+	if wPatch.Code != http.StatusOK {
+		t.Fatalf("patch status = %d, want 200 (%s)", wPatch.Code, wPatch.Body.String())
+	}
+	if wPatch.Body.String() != patchText {
+		t.Fatalf("patch body = %q, want preserved %q", wPatch.Body.String(), patchText)
+	}
+
+	call := mcpPost(t, h, "mcp_token_secret", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "get_session_patch",
+			"arguments": map[string]any{"session_id": sessionID},
+		},
+	})
+	text, isErr := decodeMCPToolText(t, call)
+	if isErr {
+		t.Fatalf("get_session_patch returned error: %s", text)
+	}
+	var patchOut struct {
+		BaseSHA string `json:"base_sha"`
+		Patch   string `json:"patch"`
+	}
+	if err := json.Unmarshal([]byte(text), &patchOut); err != nil {
+		t.Fatal(err)
+	}
+	if patchOut.BaseSHA != baseSHA {
+		t.Fatalf("MCP base_sha = %q, want preserved %q", patchOut.BaseSHA, baseSHA)
+	}
+	if patchOut.Patch != patchText {
+		t.Fatalf("MCP patch = %q, want preserved %q", patchOut.Patch, patchText)
+	}
+}
+
+func TestWipPatchPutFailureWithoutPriorPatch(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := &patchPutFailStore{Store: store, fail: true}
+	const sessionID = "ar-wb-putfail-2"
+	patchGz, err := sessions.GzipBytes([]byte("diff --git a/x b/x\n+line\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := hub.NewServer(hub.Config{
+		Store:            inner,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	w := ingestPatchSession(t, h, "sink-secret-token", sessionID, "write-branch", "wrossmorrow/k8s-agents", "", patchGz)
+	var ack struct {
+		Success bool   `json:"success"`
+		Warning string `json:"warning"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &ack); err != nil {
+		t.Fatal(err)
+	}
+	if !ack.Success {
+		t.Fatalf("archive ack success = false: %s", w.Body.String())
+	}
+	if !strings.Contains(ack.Warning, "wip patch dropped") {
+		t.Fatalf("expected wip patch drop warning, got %q", ack.Warning)
+	}
+
+	// With no previously stored patch, the metadata must report no linkage and
+	// the object must not be served.
+	meta := readStoredMetadata(t, store, sessionID)
+	if meta.HasWipPatch {
+		t.Fatal("metadata HasWipPatch = true, want false after failed first Put")
+	}
+	if meta.WipPatchBaseSHA != "" {
+		t.Fatalf("WipPatchBaseSHA = %q, want empty", meta.WipPatchBaseSHA)
+	}
+	rPatch := httptest.NewRequest(http.MethodGet, "/api/sessions/"+sessionID+"/patch", nil)
+	rPatch.Host = "localhost"
+	wPatch := httptest.NewRecorder()
+	h.ServeHTTP(wPatch, rPatch)
+	if wPatch.Code != http.StatusNotFound {
+		t.Fatalf("patch status = %d, want 404", wPatch.Code)
+	}
+}
+
+// blockingPatchPutStore fails the patch Put only after signalling, blocking
+// until the test unblocks it, so a patch-bearing finalize can be observed
+// mid-commit holding the metadata lock.
+type blockingPatchPutStore struct {
+	sessions.Store
+	signal  chan struct{}
+	proceed chan struct{}
+}
+
+func (b *blockingPatchPutStore) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if strings.HasSuffix(key, "/wip.patch.gz") {
+		b.signal <- struct{}{}
+		<-b.proceed
+	}
+	return b.Store.Put(ctx, key, data, contentType)
+}
+
+// Simulates update A (patch-bearing) committing while update B (patch-less)
+// is in flight and asserts the store-consistent final state: B's preservation
+// read must see A's committed record, so metadata cannot claim no patch while
+// the stored wip.patch.gz remains.
+func TestWipPatchPreservationSerializedWithConcurrentFinalize(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sessionID = "ar-wb-race-1"
+	const repo = "wrossmorrow/k8s-agents"
+	patchText := "diff --git a/pkg/hub/archive.go b/pkg/hub/archive.go\n+patch\n"
+	const baseSHA = "abcdef1234567890abcdef1234567890abcdef12"
+	patchGz, err := sessions.GzipBytes([]byte(patchText))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped := &blockingPatchPutStore{
+		Store:   store,
+		signal:  make(chan struct{}, 1),
+		proceed: make(chan struct{}),
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            wrapped,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	reqA := buildWipArchiveRequest(t, "sink-secret-token", sessionID, "write-branch", repo, baseSHA, patchGz)
+	reqB := buildWipArchiveRequest(t, "sink-secret-token", sessionID, "write-branch", repo, "", nil)
+
+	aCode := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, reqA)
+		aCode <- w.Code
+	}()
+	// Wait until update A is inside the store, blocked mid-commit holding metaMu.
+	<-wrapped.signal
+
+	bCode := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, reqB)
+		bCode <- w.Code
+	}()
+	// Let update B reach the metaMu wait before A releases, so it cannot observe
+	// the pre-A state.
+	time.Sleep(200 * time.Millisecond)
+	close(wrapped.proceed)
+
+	if code := <-aCode; code != http.StatusOK {
+		t.Fatalf("update A status = %d, want 200", code)
+	}
+	if code := <-bCode; code != http.StatusOK {
+		t.Fatalf("update B status = %d, want 200", code)
+	}
+
+	meta := readStoredMetadata(t, store, sessionID)
+	if !meta.HasWipPatch {
+		t.Fatal("final metadata HasWipPatch = false while wip.patch.gz remains in the store (state drift)")
+	}
+	if meta.WipPatchBaseSHA != baseSHA {
+		t.Fatalf("final WipPatchBaseSHA = %q, want preserved %q", meta.WipPatchBaseSHA, baseSHA)
+	}
+	data, err := store.Get(context.Background(), sessions.WipPatchKey(sessionID))
+	if err != nil {
+		t.Fatalf("wip.patch.gz missing after concurrent updates: %v", err)
+	}
+	if !bytes.Equal(data, patchGz) {
+		t.Fatal("stored wip.patch.gz changed across concurrent updates")
+	}
+}
