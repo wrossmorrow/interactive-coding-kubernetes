@@ -1219,3 +1219,92 @@ test("switching to the sessions view with no pending explicit selection still re
   await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "hash restore" });
   assert.equal(env.location.hash, "s/" + baseMeta.session_id);
 });
+
+// ── issue #60: check conclusions, pr fallback, archive-banner restore ──
+
+const boardChecksCard = (checks) => ({
+  repo: "owner/repo",
+  issue_number: 7,
+  issue: null,
+  pr_number: 11,
+  pr: { number: 11, title: "check polish", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-7", body: "", changed_files: 2, additions: 10, deletions: 2, html_url: "https://github.com/owner/repo/pull/11" },
+  checks,
+  main_build: null,
+  policy: null,
+  sessions: [],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+});
+
+test("completed checks with success/skipped/neutral render checks pass; failure renders checks fail", async () => {
+  const env = await bootApp({ boardResponse: {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [
+      boardChecksCard([{ name: "ci", status: "completed", conclusion: "success" }]),
+      boardChecksCard([{ name: "ci", status: "completed", conclusion: "skipped" }]),
+      boardChecksCard([{ name: "ci", status: "completed", conclusion: "neutral" }]),
+      boardChecksCard([{ name: "ci", status: "completed", conclusion: "failure" }]),
+    ],
+  } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 4, { what: "board cards" });
+  const chips = findChildrenByClass(env.element("#board"), "bchip").map((c) => c.textContent);
+  assert.equal(chips.filter((t) => t === "checks pass").length, 3, `expected 3 checks pass chips, got: ${JSON.stringify(chips)}`);
+  assert.equal(chips.filter((t) => t === "checks fail").length, 1, `expected 1 checks fail chip, got: ${JSON.stringify(chips)}`);
+});
+
+test("card with pr: null and pr_number renders PR #<n> instead of no PR yet / authoring", async () => {
+  const env = await bootApp({ boardResponse: {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [{
+      repo: "owner/repo",
+      issue_number: 7,
+      issue: null,
+      pr_number: 52,
+      pr: null,
+      checks: [],
+      main_build: null,
+      policy: null,
+      sessions: [],
+      stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+    }],
+  } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const text = textTree(card);
+  assert.ok(text.includes("PR #52"), `expected fallback PR chip in the card, got: ${text}`);
+  assert.ok(!text.includes("no PR yet"), `expected no "no PR yet" for pr_number fallback, got: ${text}`);
+  assert.ok(!text.includes("authoring"), `expected no "authoring" chip for pr_number fallback, got: ${text}`);
+  const chips = findChildrenByClass(card, "bchip").map((c) => c.textContent);
+  assert.ok(chips.includes("PR #52"), `expected PR #52 chip, got: ${JSON.stringify(chips)}`);
+});
+
+test("switching to factory and back restores the archive banner for paused/archived/needs-attention sessions", async () => {
+  for (const metaOverride of [
+    { running: false, status: "paused", session_name: "paused-sess" },
+    { running: false, status: "closed", session_name: "closed-sess" },
+    { running: true, status: "needs-attention", session_name: "attention-sess" },
+  ]) {
+    const env = await bootApp({ metaOverride, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+    assert.equal(env.element("#archive-banner").hidden, false, `${metaOverride.status}: banner shown at boot`);
+
+    env.element("#view-factory").click();
+    await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+    assert.equal(env.element("#archive-banner").hidden, true, `${metaOverride.status}: banner hidden in factory view`);
+
+    env.element("#view-sessions").click();
+    assert.equal(env.element("#archive-banner").hidden, false, `${metaOverride.status}: banner restored when switching back`);
+    assert.equal(env.element("#tb-title").textContent, metaOverride.session_name);
+  }
+});
+
+test("switching back from the factory view keeps the archive banner hidden for a live active session", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  assert.equal(env.element("#archive-banner").hidden, true, "live active session: banner hidden at boot");
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#archive-banner").hidden, true, "banner stays hidden for live active session");
+});
