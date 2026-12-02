@@ -1757,3 +1757,174 @@ test("cards with only paused sessions are not .live; active/needs-attention card
   assert.ok(pausedCard, "paused card present");
   assert.equal(pausedCard.classList.contains("live"), false, "paused-only card is not .live");
 });
+
+// ── feat: Plan Task + π factory issue submission (issue #69) ──
+
+const plannerCard = {
+  repo: "owner/repo",
+  issue_number: 0,
+  pr_number: 0,
+  issue: null,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_1", session_name: "plan-issue", session_kind: "planner", status: "active", updated_at: "2025-01-02T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const writeMe = { authMode: "proxy-headers", user: "alice", canWriteGitHub: true };
+
+test("+ Plan Task opens the new-session dialog pre-selected to the planner kind", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "+ Plan Task"), { what: "+ Plan Task button" });
+  findButtonByText(env.element("#board"), "+ Plan Task").click();
+  assert.equal(env.element("#new-modal").hidden, false, "new-session dialog opened");
+  assert.equal(env.element("#nm-kind").value, "planner", "kind pre-selected to planner");
+});
+
+test("Submit as Issue appears only when canWriteGitHub and the active session is a planner", async () => {
+  const plannerEnv = await bootApp({
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+    meResponse: writeMe,
+  });
+  await waitFor(() => findButtonByText(plannerEnv.element("#tb-actions"), "Submit as Issue"), { what: "topbar Submit as Issue" });
+
+  // Interactive session: no Submit button.
+  const interactiveEnv = await bootApp({ meResponse: writeMe });
+  await waitFor(() => findButtonByText(interactiveEnv.element("#tb-actions"), "Link PR"), { what: "topbar interactive controls" });
+  assert.equal(findButtonByText(interactiveEnv.element("#tb-actions"), "Submit as Issue"), null, "no Submit as Issue on interactive session");
+
+  // Planner session without write access: no Submit button.
+  const noWriteEnv = await bootApp({ metaOverride: { session_kind: "planner", repo: "owner/repo" } });
+  // /api/me resolves to { authMode: "none" } — give the promise chain a tick.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(findButtonByText(noWriteEnv.element("#tb-actions"), "Submit as Issue"), null, "no Submit as Issue without write access");
+
+  // Planner session that already has an issue: no Submit button.
+  const issuedEnv = await bootApp({
+    metaOverride: { session_kind: "planner", repo: "owner/repo", issue_number: 42 },
+    meResponse: writeMe,
+  });
+  // Wait for auth resolution — the topbar repaints once happens.
+  await waitFor(() => issuedEnv.element("#tb-auth").hidden === false, { what: "auth block resolved" });
+  assert.equal(findButtonByText(issuedEnv.element("#tb-actions"), "Submit as Issue"), null, "no Submit as Issue once an issue is attached");
+});
+
+test("Submit as Issue extracts Title + ## Problem body and submits session_id", async () => {
+  const plannerText = [
+    "Title: Smoke suite stabilizer",
+    "",
+    "## Problem",
+    "Flaky CI test fails intermittently.",
+    "",
+    "## Requested Changes",
+    "- stabilize the test",
+    "",
+    "## Verification",
+    "CI green",
+  ].join("\n");
+  const transcript = { messages: [{ role: "user", content: "draft it" }, { role: "assistant", content: [{ type: "text", text: plannerText }] }] };
+  const env = await bootApp({
+    meResponse: writeMe,
+    transcriptResponses: [transcript],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [plannerCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Submit as Issue"), { what: "card Submit as Issue" });
+  findButtonByText(env.element("#board"), "Submit as Issue").click();
+  await waitFor(() => env.element("#issue-modal").hidden === false && env.element("#im-title").value === "Smoke suite stabilizer", { what: "issue modal filled" });
+  assert.equal(env.element("#im-repo").value, "owner/repo");
+  assert.equal(env.element("#im-title").value, "Smoke suite stabilizer");
+  const body = env.element("#im-body").value;
+  assert.ok(body.startsWith("## Problem"), "body starts at ## Problem");
+  assert.ok(body.includes("Flaky CI test fails intermittently"), "body carries the problem text");
+  assert.equal(env.element("#im-session-id").value, "sess_1");
+
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/issues"), { what: "issues POST" });
+  const call = env.boardActionCalls().find((c) => c.url === "/api/board/issues");
+  assert.equal(call.body.session_id, "sess_1", "session_id attached to the submission");
+  assert.equal(call.body.repo, "owner/repo");
+  assert.equal(call.body.title, "Smoke suite stabilizer");
+});
+
+test("Submit as Issue falls back to full message when the draft is unstructured", async () => {
+  const unstructured = "Just a plain paragraph with no structure at all.";
+  const env = await bootApp({
+    meResponse: writeMe,
+    transcriptResponses: [{ messages: [{ role: "assistant", content: unstructured }] }],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+  });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Submit as Issue"), { what: "topbar Submit as Issue" });
+  findButtonByText(env.element("#tb-actions"), "Submit as Issue").click();
+  await waitFor(() => env.element("#issue-modal").hidden === false && env.element("#im-body").value === unstructured, { what: "issue modal filled" });
+  assert.equal(env.element("#im-title").value, "", "empty title for unstructured drafts");
+  assert.equal(env.element("#im-body").value, unstructured, "full message kept as body");
+});
+
+test("Submit as Issue title falls back to a leading # Heading", async () => {
+  const headingDraft = ["# Fix the flaky login test", "Body paragraph explaining the fix."].join("\n");
+  const env = await bootApp({
+    meResponse: writeMe,
+    transcriptResponses: [{ messages: [{ role: "assistant", content: headingDraft }] }],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+  });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Submit as Issue"), { what: "topbar Submit as Issue" });
+  findButtonByText(env.element("#tb-actions"), "Submit as Issue").click();
+  await waitFor(() => env.element("#issue-modal").hidden === false && env.element("#im-title").value === "Fix the flaky login test", { what: "issue modal filled" });
+  assert.equal(env.element("#im-title").value, "Fix the flaky login test");
+  assert.ok(env.element("#im-body").value.includes("Body paragraph explaining the fix."));
+});
+
+test("Solve/Fix disabled while a write-branch run is in flight", async () => {
+  const solvingCard = {
+    ...boardIssueOnlyCard,
+    issue_number: 21,
+    pr_number: 0,
+    pr: null,
+    sessions: [
+      { session_id: "sess_wb1", session_name: "worker-active", session_kind: "write-branch", status: "active", updated_at: "2025-01-02T00:00:00Z" },
+    ],
+  };
+  const cleanCard = {
+    ...boardIssueOnlyCard,
+    issue_number: 33,
+    sessions: [
+      { session_id: "sess_wb2", session_name: "worker-done", session_kind: "write-branch", status: "closed", updated_at: "2025-01-02T00:00:00Z" },
+    ],
+  };
+  const env = await bootApp({
+    meResponse: writeMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [solvingCard, cleanCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Solving…"), { what: "Solving button" });
+  const solveBtn = findButtonByText(env.element("#board"), "Solving…");
+  assert.equal(solveBtn.disabled, true, "Solving is disabled with an active write-branch run");
+  const solveButtons = walkElements(env.element("#board")).filter((e) => e.tagName === "BUTTON" && (e.textContent === "Solving…" || e.textContent === "Solve"));
+  const cleanSolve = solveButtons.find((b) => b.textContent === "Solve");
+  assert.ok(cleanSolve, "clean card still shows Solve");
+  assert.equal(cleanSolve.disabled, false, "Solve is enabled without an in-flight run");
+  assert.equal(findButtonByText(env.element("#board"), "Fix"), null, "no Fix when PR absent");
+});
+
+test("planner card with an attached issue hides Submit as Issue", async () => {
+  const linkedCard = {
+    ...plannerCard,
+    issue_number: 42,
+    issue: { number: 42, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/42" },
+    sessions: [{ ...plannerCard.sessions[0], issue_number: 42 }],
+  };
+  const env = await bootApp({
+    meResponse: writeMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [linkedCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  assert.equal(findButtonByText(env.element("#board"), "Submit as Issue"), null, "no Submit as Issue on a linked planner card");
+});

@@ -446,7 +446,8 @@ button, input, select { font: inherit; color: inherit; }
 .modal-error[hidden] { display: none; }
 
 /* ───────── π factory board actions (write controls) ───────── */
-.board-head .board-new-issue { margin-left: auto; font-size: 12px; }
+.board-head .board-plan-task { margin-left: auto; font-size: 12px; }
+.board-head .board-new-issue { font-size: 12px; }
 .board-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .board-actions[hidden] { display: none; }
 .bact {
