@@ -442,6 +442,13 @@ function apply(ev, known) {
     case "session_paused":
     case "session_closed":
       disconnectSessionES();
+      // In the read-only π factory view the board owns the topbar/banner:
+      // keep the sessions state fresh (sidebar) but skip the session-side
+      // repaint (selectSession paints topbar/banner and connects an ES).
+      if (currentView() === VIEWS.FACTORY) {
+        void loadSessions();
+        break;
+      }
       loadSessions().then(() => { if (H.currentId) selectSession(H.currentId, true); });
       break;
   }

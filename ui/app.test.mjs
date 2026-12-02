@@ -947,6 +947,41 @@ test("session_updated in factory view still keeps the sessions-view state refres
   assert.equal(env.element("#board").hidden, true);
 });
 
+test("session_paused in factory view does not repaint the topbar or banner or connect an EventSource", async () => {
+  const env = await bootApp();
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+
+  const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
+  env.fireSessionEvent({ type: "session_paused" });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "π factory", "factory title must survive session_paused");
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
+  assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "no session EventSource connected in factory view");
+});
+
+test("session_closed in factory view does not repaint the topbar or banner", async () => {
+  const env = await bootApp();
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+
+  env.fireSessionEvent({ type: "session_closed" });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "π factory", "factory title must survive session_closed");
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
+});
+
+test("session_paused in the sessions view still repaints via selectSession", async () => {
+  const env = await bootApp();
+  assert.equal(env.element("#tb-title").textContent, "test-session");
+
+  const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
+  env.fireSessionEvent({ type: "session_paused" });
+  await waitFor(() => env.eventSources.filter((e) => e.url.endsWith("/api/events")).length > sessionESesBefore, { what: "re-select session" });
+  assert.equal(env.element("#tb-title").textContent, "test-session");
+});
+
 test("Escape while the factory view is open does not abort the active run", async () => {
   const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   env.element("#view-factory").click();
