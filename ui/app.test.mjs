@@ -890,3 +890,61 @@ test("clicking a board session chip switches to the sessions view and selects it
   assert.equal(env.storageView(), "sessions");
   assert.equal(env.element("#board").hidden, true);
 });
+
+test("session_updated in factory view does not repaint the topbar or banner", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.element("#tb-badge").hidden, true);
+  assert.equal(env.element("#tb-actions").children.length, 0);
+  assert.equal(env.element("#archive-banner").hidden, true);
+
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: "2025-01-03T00:00:05Z" } });
+  await waitFor(() => env.boardCalls() >= 2, { timeoutMs: 5000, what: "debounced board refetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory", "factory title must survive session_updated");
+  assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in factory view");
+  assert.equal(env.element("#tb-actions").children.length, 0, "no live action buttons in factory view");
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
+});
+
+test("session_updated in factory view still keeps the sessions-view state refreshed", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: "2025-01-03T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 100));
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#tb-title").textContent, "renamed-session", "sessions view paints the latest session meta on switch back");
+  assert.equal(env.element("#board").hidden, true);
+});
+
+test("Escape while the factory view is open does not abort the active run", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.fireSessionEvent({ type: "agent_start" });
+  env.document._fire("keydown", ESC);
+  assert.equal(env.abortCalls().length, 0, "no abort in factory view");
+});
+
+test("Escape while the factory view is open still dismisses the modal", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.element("#modal-backdrop").hidden = false;
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#modal-backdrop").hidden, true, "modal dismissed in factory view");
+  assert.equal(env.abortCalls().length, 0);
+});
+
+test("Escape aborts again after switching back to the sessions view", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.fireSessionEvent({ type: "agent_start" });
+  env.element("#view-sessions").click();
+  env.document._fire("keydown", ESC);
+  assert.equal(env.abortCalls().length, 1, "sessions view aborts normally");
+});

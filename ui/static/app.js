@@ -1232,22 +1232,30 @@ function connectHubEvents() {
         scheduleBoardRefresh();
         H.sessions.set(ev.session.session_id, ev.session);
         paintSidebar();
+        // In the read-only π factory view the session-side repaint is skipped:
+        // the board owns the topbar/banner state there, so no topbar repaint,
+        // archive-banner swap, or archive-banner/conn state churn.
         if (ev.session.session_id === H.currentId) {
           const prevMeta = H.currentMeta;
           const nowLive = isLiveSession(ev.session);
           H.currentMeta = ev.session;
-          paintTopbar(ev.session);
-          if (isAutomatedSession(ev.session)) {
-            const wasActive = prevMeta && prevMeta.status === "active";
-            refreshAutomatedTranscript();
-            if (wasActive && ev.session.status !== "active") showArchiveBanner(ev.session);
-          } else {
-            const wasLive = isLiveSession(prevMeta);
-            if (wasLive && !nowLive) {
-              selectSession(H.currentId, true);
-            } else if (nowLive) {
-              if (ev.session.status === "needs-attention") showArchiveBanner(ev.session);
-              else $("#archive-banner").hidden = true;
+          // The factory view is read-only: keep the live meta in state, but
+          // skip the session-side repaint (topbar buttons, archive banner,
+          // transcript refresh, banner/conn state) so the board owns the UI.
+          if (currentView() !== VIEWS.FACTORY) {
+            paintTopbar(ev.session);
+            if (isAutomatedSession(ev.session)) {
+              const wasActive = prevMeta && prevMeta.status === "active";
+              refreshAutomatedTranscript();
+              if (wasActive && ev.session.status !== "active") showArchiveBanner(ev.session);
+            } else {
+              const wasLive = isLiveSession(prevMeta);
+              if (wasLive && !nowLive) {
+                selectSession(H.currentId, true);
+              } else if (nowLive) {
+                if (ev.session.status === "needs-attention") showArchiveBanner(ev.session);
+                else $("#archive-banner").hidden = true;
+              }
             }
           }
         }
@@ -1592,6 +1600,8 @@ document.addEventListener("keydown", (e) => {
   if (!modal.hidden) { modal.hidden = true; return; }
   const menu = $("#menu");
   if (!menu.hidden) { menu.hidden = true; return; }
+  // The factory view is read-only: Escape must never abort the active run.
+  if (currentView() === VIEWS.FACTORY) return;
   if (S.streaming && isLiveSession(H.currentMeta)) abortActiveRun();
 });
 
