@@ -3,6 +3,7 @@ package hub_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -512,6 +513,153 @@ func TestBoardRouteWithWatcherMergedCard(t *testing.T) {
 	}
 	if card.Stats.LastReviewSessionID != "sess-x" {
 		t.Fatalf("last_review_session_id = %q", card.Stats.LastReviewSessionID)
+	}
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal(msg)
+}
+
+func TestBoardWatcherStartPollsImmediately(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "open", Base: "main", HeadSHA: "hsha"}
+
+	// A long interval would normally suppress the first poll for a full tick;
+	// Start must poll immediately instead.
+	w := hub.NewTaskWatcher(srv, fetcher, time.Hour)
+	stop := w.Start(context.Background())
+	defer stop()
+	waitForCondition(t, 5*time.Second, func() bool {
+		return fetcher.callsFor("pull:") >= 1
+	}, "Start did not trigger an immediate poll within 5s")
+}
+
+func TestBoardSweepDedupsPolicyAndRunsPerRepo(t *testing.T) {
+	mergedTime := "2026-08-01T10:00:00Z"
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-b", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 53})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: mergedTime, MergeCommitSHA: "msha-1", Base: "main", HeadSHA: "hsha-1"}
+	fetcher.pulls["o/r#53"] = &hub.PullInfo{Number: 53, State: "merged", Merged: true, MergedAt: mergedTime, MergeCommitSHA: "msha-2", Base: "main", HeadSHA: "hsha-2"}
+	fetcher.checks["o/r#msha-1"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	fetcher.checks["o/r#msha-2"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	fetcher.runs["o/r#main"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z"}}
+	fetcher.policies["o/r"] = &hub.AutomergePolicy{MaxChangedFiles: intPtr(10)}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+
+	if got := fetcher.callsFor("policy:"); got != 1 {
+		t.Fatalf("policy calls = %d, want 1 (one repo per sweep)", got)
+	}
+	if got := fetcher.callsFor("runs:"); got != 1 {
+		t.Fatalf("runs calls = %d, want 1 (one repo#base per sweep)", got)
+	}
+	if got := fetcher.callsFor("pull:"); got != 2 {
+		t.Fatalf("pull calls = %d, want 2 (one per PR)", got)
+	}
+}
+
+func TestFetchPullOKWithoutETag(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Intentionally omit the ETag header.
+		w.Write([]byte(`{"number":52,"title":"Add chart","state":"open","merged":false,"base":{"ref":"main"},"head":{"ref":"feature","sha":"hsha"}}`))
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	info, newETag, notModified, err := fetcher.FetchPull(context.Background(), "o/r", 52, "")
+	if err != nil {
+		t.Fatalf("FetchPull err = %v, want nil (missing ETag must not be a hard error)", err)
+	}
+	if notModified {
+		t.Fatal("notModified = true, want false")
+	}
+	if info == nil || info.Number != 52 || info.Base != "main" || info.HeadSHA != "hsha" {
+		t.Fatalf("info = %+v", info)
+	}
+	if newETag != "" {
+		t.Fatalf("newETag = %q, want empty", newETag)
+	}
+}
+
+func TestFetch404DoesNotMapToErrAutomergePolicyAbsent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+
+	_, _, _, errPull := fetcher.FetchPull(context.Background(), "o/r", 52, "")
+	if errPull == nil {
+		t.Fatal("FetchPull err = nil, want HTTP 404 error")
+	}
+	if errors.Is(errPull, hub.ErrAutomergePolicyAbsent) {
+		t.Fatalf("FetchPull err = %v, must not be ErrAutomergePolicyAbsent", errPull)
+	}
+	if !strings.Contains(errPull.Error(), "404") {
+		t.Fatalf("FetchPull err = %v, want descriptive 404", errPull)
+	}
+
+	_, _, _, errIssue := fetcher.FetchIssue(context.Background(), "o/r", 51, "")
+	if errIssue == nil {
+		t.Fatal("FetchIssue err = nil, want HTTP 404 error")
+	}
+	if errors.Is(errIssue, hub.ErrAutomergePolicyAbsent) {
+		t.Fatalf("FetchIssue err = %v, must not be ErrAutomergePolicyAbsent", errIssue)
+	}
+	if !strings.Contains(errIssue.Error(), "404") {
+		t.Fatalf("FetchIssue err = %v, want descriptive 404", errIssue)
+	}
+
+	// The policy endpoint still maps a 404 to ErrAutomergePolicyAbsent.
+	_, _, _, errPolicy := fetcher.FetchAutomergePolicy(context.Background(), "o/r", "")
+	if !errors.Is(errPolicy, hub.ErrAutomergePolicyAbsent) {
+		t.Fatalf("FetchAutomergePolicy err = %v, want ErrAutomergePolicyAbsent", errPolicy)
+	}
+}
+
+func TestBoardStitchLowercaseCloses(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51})
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-review", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Head: "feature", Body: "closes #51", State: "open", Base: "main", HeadSHA: "def456"}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+
+	metas := []sessions.Metadata{
+		{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51},
+		{SessionID: "sess-review", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52},
+	}
+	views := w.BoardCards(metas)
+	if len(views) != 1 {
+		t.Fatalf("cards = %d, want 1", len(views))
+	}
+	if views[0].IssueNumber != 51 || views[0].PRNumber != 52 {
+		t.Fatalf("card ids = issue %d pr %d, want 51/52", views[0].IssueNumber, views[0].PRNumber)
 	}
 }
 
