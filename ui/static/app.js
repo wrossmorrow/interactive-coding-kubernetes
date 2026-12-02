@@ -447,6 +447,217 @@ function apply(ev, known) {
   }
 }
 
+// ---------------------------------------------------------- view switch (pi factory <-> pi sessions)
+const VIEWS = { FACTORY: "factory", SESSIONS: "sessions" };
+
+function currentView() {
+  const v = store.get("view", VIEWS.SESSIONS);
+  return v === VIEWS.FACTORY ? VIEWS.FACTORY : VIEWS.SESSIONS;
+}
+
+function fmtTokens(tokens) {
+  if (!tokens || typeof tokens !== "object") return "";
+  const parts = [];
+  for (const [k, v] of Object.entries(tokens)) {
+    const n = Number(v) || 0;
+    if (n) parts.push(`${k} ${fmtNum(n)}`);
+  }
+  return parts.join(" · ");
+}
+
+function stageChips(card) {
+  const chips = [];
+  const issue = card.issue;
+  if (issue) {
+    chips.push(issue.state === "closed"
+      ? { text: `issue #${issue.number} closed`, cls: "dim" }
+      : { text: `issue #${issue.number} open`, cls: "active" });
+  } else if (card.issue_number) {
+    chips.push({ text: `issue #${card.issue_number}`, cls: "dim" });
+  }
+  const pr = card.pr;
+  if (!pr) chips.push({ text: "authoring", cls: "active" });
+  else if (pr.merged) chips.push({ text: "PR merged", cls: "pass" });
+  else if (pr.state === "closed") chips.push({ text: "PR closed", cls: "dim" });
+  else chips.push({ text: "PR open", cls: "active" });
+  const checks = Array.isArray(card.checks) ? card.checks : [];
+  if (checks.length) {
+    const allDone = checks.every((c) => c.status === "completed");
+    const failed = checks.some((c) => c.status !== "completed" || (c.conclusion && c.conclusion !== "success"));
+    if (allDone && !failed) chips.push({ text: "checks pass", cls: "pass" });
+    else if (allDone) chips.push({ text: "checks fail", cls: "fail" });
+    else chips.push({ text: "checks pending", cls: "warn" });
+  }
+  const mb = card.main_build;
+  if (mb) {
+    if (mb.status !== "completed") chips.push({ text: "main build pending", cls: "warn" });
+    else if (mb.conclusion === "success") chips.push({ text: "main build ✓", cls: "pass" });
+    else chips.push({ text: "main build ✗", cls: "fail" });
+  }
+  return chips;
+}
+
+function policyProblems(p) {
+  const problems = [];
+  if (p && p.max_changed_files && !p.within_files) problems.push(`exceeds maxChangedFiles (${p.max_changed_files})`);
+  if (p && p.max_changed_lines && !p.within_lines) problems.push(`exceeds maxChangedLines (${p.max_changed_lines})`);
+  const hits = p && Array.isArray(p.blocked_path_hits) ? p.blocked_path_hits : [];
+  if (hits.length) problems.push(`blockedPaths: ${hits.join(", ")}`);
+  return problems;
+}
+
+function renderBoardSession(s) {
+  const btn = el("button", "bsess");
+  btn.type = "button";
+  btn.title = s.session_id || "";
+  const kind = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}] ` : "";
+  const name = s.session_name || (s.session_id ? s.session_id.slice(0, 8) : "session");
+  btn.append(el("span", "kind", kind), el("span", "bsess-name", name));
+  if (s.status) btn.append(el("span", "badge " + s.status, s.status));
+  btn.onclick = () => {
+    setView(VIEWS.SESSIONS);
+    selectSession(s.session_id, true);
+  };
+  return btn;
+}
+
+function renderBoardCard(card) {
+  const results = card.sessions || [];
+  const wrap = el("article", "board-card" + (results.some((s) => s.status !== "closed") ? " live" : ""));
+  const head = el("div", "board-card-head");
+  head.append(el("span", "board-repo", card.repo || "(no repo)"));
+  const issue = card.issue;
+  const issueN = issue ? issue.number : card.issue_number;
+  if (issueN) {
+    if (issue && issue.html_url) {
+      const a = el("a", "board-link", `issue #${issueN}`);
+      a.href = issue.html_url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      head.append(a);
+    } else {
+      head.append(el("span", "dim", `issue #${issueN}`));
+    }
+  }
+  const pr = card.pr;
+  if (pr) {
+    const a = el("a", "board-link", `PR #${pr.number}`);
+    if (pr.html_url) { a.href = pr.html_url; a.target = "_blank"; a.rel = "noopener noreferrer"; }
+    head.append(a);
+    if (pr.title) head.append(el("span", "board-pr-title", pr.title));
+  } else {
+    head.append(el("span", "dim", "no PR yet"));
+  }
+  wrap.append(head);
+
+  const chips = el("div", "board-chips");
+  for (const c of stageChips(card)) chips.append(el("span", "bchip " + c.cls, c.text));
+  wrap.append(chips);
+
+  if (pr) {
+    const diff = el("div", "board-line board-diff");
+    const files = pr.changed_files || 0;
+    diff.append(el("span", "", `${files} file${files === 1 ? "" : "s"}, +${fmtNum(pr.additions || 0)} −${fmtNum(pr.deletions || 0)}`));
+    const policy = card.policy;
+    if (policy) {
+      const problems = policyProblems(policy);
+      const cls = problems.length ? "board-policy warn" : "board-policy ok";
+      const text = problems.length ? "⚠ " + problems.join(" · ") : "· within policy";
+      diff.append(el("span", cls, text));
+    }
+    wrap.append(diff);
+  }
+
+  const s = card.stats || {};
+  const statParts = [];
+  const tokenText = fmtTokens(s.tokens);
+  if (tokenText) statParts.push(`tokens ${tokenText}`);
+  statParts.push(`${fmtNum(s.tool_calls || 0)} tools`);
+  statParts.push(`review ×${s.review_sessions || 0}`);
+  statParts.push(`fix ×${s.fix_sessions || 0}`);
+  statParts.push(`wakeups ${s.wakeups || 0}`);
+  wrap.append(el("div", "board-line board-stats", statParts.join(" · ")));
+
+  if (results.length) {
+    const row = el("div", "board-sessions");
+    for (const sess of results) row.append(renderBoardSession(sess));
+    wrap.append(row);
+  }
+  return wrap;
+}
+
+function renderBoardError(e) {
+  const box = $("#board");
+  box.textContent = "";
+  const head = el("div", "board-head");
+  head.append(el("span", "board-title", "π factory"));
+  box.append(head);
+  box.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}. The π sessions view is unaffected.`));
+}
+
+function renderBoard(data) {
+  const box = $("#board");
+  box.textContent = "";
+  const head = el("div", "board-head");
+  const cards = data && Array.isArray(data.cards) ? data.cards : [];
+  head.append(el("span", "board-title", `π factory — ${cards.length} task${cards.length === 1 ? "" : "s"}`));
+  if (!data || !data.github_configured) {
+    head.append(el("span", "board-hint", "GitHub not configured — issue/PR/checks shown from local meta only"));
+  }
+  box.append(head);
+  if (!cards.length) {
+    box.append(el("div", "board-empty dim", "No pipeline tasks yet."));
+    return;
+  }
+  for (const card of cards) box.append(renderBoardCard(card));
+}
+
+async function loadBoard() {
+  if (currentView() !== VIEWS.FACTORY) return;
+  try {
+    const r = await fetch("/api/board");
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    renderBoard(await r.json());
+  } catch (e) {
+    renderBoardError(e);
+  }
+}
+
+let boardRefreshTimer = 0;
+function scheduleBoardRefresh() {
+  if (currentView() !== VIEWS.FACTORY) return;
+  clearTimeout(boardRefreshTimer);
+  boardRefreshTimer = setTimeout(() => loadBoard(), 3000);
+}
+
+function applyView(view) {
+  const factory = view === VIEWS.FACTORY;
+  $("#view-factory").classList.toggle("active", factory);
+  $("#view-sessions").classList.toggle("active", !factory);
+  $("#board").hidden = !factory;
+  $("#scroll").hidden = factory;
+  $("#bottom").hidden = factory;
+  if (factory) $("#jump").hidden = true;
+  if (factory) {
+    $("#tb-title").textContent = "π factory";
+    $("#tb-badge").hidden = true;
+    $("#tb-meta").textContent = "";
+    $("#tb-actions").textContent = "";
+  } else {
+    if (H.currentMeta) paintTopbar(H.currentMeta);
+    else $("#tb-title").textContent = "Select or create a session";
+  }
+}
+
+function setView(view) {
+  const next = view === VIEWS.FACTORY ? VIEWS.FACTORY : VIEWS.SESSIONS;
+  if (next === currentView()) return;
+  store.set("view", next);
+  applyView(next);
+  if (next === VIEWS.FACTORY) loadBoard();
+}
+
+$("#view-factory").onclick = () => setView(VIEWS.FACTORY);
+$("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
+
 // ---------------------------------------------------------------- session switching & archive mode
 
 function disconnectSessionES() {
@@ -1001,7 +1212,10 @@ function paintSidebar() {
     const kindTag = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}]` : "";
     const sub = el("div", "sb-sub", [kindTag, s.repo || (s.session_kind === "analyst" ? "archive" : "local"), s.branch, s.verdict, s.model_config?.modelId].filter(Boolean).join(" · "));
     btn.append(row, sub);
-    btn.onclick = () => selectSession(s.session_id);
+    btn.onclick = () => {
+      if (currentView() !== VIEWS.SESSIONS) setView(VIEWS.SESSIONS);
+      selectSession(s.session_id);
+    };
     list.append(btn);
   }
 }
@@ -1012,7 +1226,10 @@ function connectHubEvents() {
   es.onmessage = (m) => {
     try {
       const ev = JSON.parse(m.data);
-      if (ev.type === "session_updated" && ev.session) {
+      if (ev.type === "board_updated") {
+        loadBoard();
+      } else if (ev.type === "session_updated" && ev.session) {
+        scheduleBoardRefresh();
         H.sessions.set(ev.session.session_id, ev.session);
         paintSidebar();
         if (ev.session.session_id === H.currentId) {
@@ -1389,6 +1606,11 @@ document.addEventListener("keydown", (e) => {
   // Fire-and-forget: the signed-in user/sign-out link fills in independently.
   void loadAuthInfo();
   connectHubEvents();
+  applyView(currentView());
+  if (currentView() === VIEWS.FACTORY) {
+    await loadBoard();
+    return;
+  }
   const hashId = location.hash.startsWith("#s/") ? location.hash.slice(3) : "";
   if (hashId && H.sessions.has(hashId)) {
     await selectSession(hashId, true);
