@@ -846,9 +846,16 @@ function renderBoard(data) {
   box.textContent = "";
   const head = el("div", "board-head");
   const allCards = data && Array.isArray(data.cards) ? data.cards : [];
-  const standaloneCount = allCards.filter((c) => !isPipelineCard(c)).length;
-  const cards = showStandaloneCards ? allCards : allCards.filter(isPipelineCard);
-  head.append(el("span", "board-title", `π factory — ${cards.length} task${cards.length === 1 ? "" : "s"}`));
+  const pipelineCards = allCards.filter(isPipelineCard);
+  const standaloneCount = allCards.length - pipelineCards.length;
+  const cards = showStandaloneCards ? allCards : pipelineCards;
+  // Header count: when standalone cards are revealed, show the filtered
+  // (pipeline) count of the total so the hidden-or-revealed split is visible
+  // ("X of Y tasks"); otherwise show the visible count ("X tasks").
+  const title = showStandaloneCards
+    ? `π factory — ${pipelineCards.length} of ${allCards.length} task${allCards.length === 1 ? "" : "s"}`
+    : `π factory — ${cards.length} task${cards.length === 1 ? "" : "s"}`;
+  head.append(el("span", "board-title", title));
   if (standaloneCount > 0 || showStandaloneCards) {
     const toggle = el("button", "board-toggle", showStandaloneCards ? "Hide standalone" : "Show standalone");
     toggle.type = "button";

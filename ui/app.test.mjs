@@ -1634,6 +1634,53 @@ test("π factory header toggle hides standalone cards again once revealed", asyn
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "standalone card hidden again" });
 });
 
+test("π factory header shows visible count when standalone is hidden and X of Y when revealed", async () => {
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardStandaloneClosedCard, boardPipelineCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "pipeline card only" });
+
+  let text = textTree(env.element("#board"));
+  assert.ok(text.includes("π factory — 1 task"), `default header shows the visible count, got: ${text}`);
+  assert.ok(!text.includes("of 2"), `hidden standalone count must not leak into the default header, got: ${text}`);
+
+  findChildrenByClass(env.element("#board"), "board-toggle")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 2, { what: "standalone card revealed" });
+  text = textTree(env.element("#board"));
+  assert.ok(text.includes("π factory — 1 of 2 tasks"), `revealed header shows filtered of total, got: ${text}`);
+
+  findChildrenByClass(env.element("#board"), "board-toggle")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "standalone card hidden again" });
+  text = textTree(env.element("#board"));
+  assert.ok(text.includes("π factory — 1 task"), `header returns to the visible count, got: ${text}`);
+  assert.ok(!text.includes("of 2"), `hidden standalone count must not leak into the default header, got: ${text}`);
+});
+
+test("π factory header shows X of Y counts with pluralized totals across mixed card sets", async () => {
+  const secondPipelineCard = {
+    ...boardPipelineCard,
+    issue_number: 31,
+    pr_number: 32,
+    issue: { ...boardPipelineCard.issue, number: 31, html_url: "https://github.com/owner/repo/issues/31" },
+    pr: { ...boardPipelineCard.pr, number: 32, title: "work 2", html_url: "https://github.com/owner/repo/pull/32" },
+    sessions: [{ session_id: "sess_p2", session_name: "worker-p2", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z" }],
+  };
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardPipelineCard, secondPipelineCard, boardStandaloneClosedCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 2, { what: "pipeline cards only" });
+
+  let text = textTree(env.element("#board"));
+  assert.ok(text.includes("π factory — 2 tasks"), `default header shows the visible count, got: ${text}`);
+
+  findChildrenByClass(env.element("#board"), "board-toggle")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "standalone card revealed" });
+  text = textTree(env.element("#board"));
+  assert.ok(text.includes("π factory — 2 of 3 tasks"), `revealed header shows filtered of total, got: ${text}`);
+});
+
 test("closed pipeline card shows no authoring chip", async () => {
   const closed = {
     repo: "owner/repo",
