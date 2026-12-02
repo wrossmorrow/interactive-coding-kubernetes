@@ -1,0 +1,1470 @@
+package hub
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// ---------- JSON data shapes for GET /api/board ----------
+
+// BoardIssue is the GitHub-side issue summary shown on a board card.
+type BoardIssue struct {
+	Number   int      `json:"number"`
+	State    string   `json:"state"`
+	ClosedAt string   `json:"closed_at"`
+	Labels   []string `json:"labels"`
+	HTMLURL  string   `json:"html_url"`
+}
+
+// BoardPR is the GitHub-side pull request summary shown on a board card.
+type BoardPR struct {
+	Number         int    `json:"number"`
+	Title          string `json:"title"`
+	State          string `json:"state"`
+	Merged         bool   `json:"merged"`
+	MergedAt       string `json:"merged_at"`
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	Base           string `json:"base"`
+	Head           string `json:"head"`
+	Body           string `json:"body"`
+	ChangedFiles   int    `json:"changed_files"`
+	Additions      int    `json:"additions"`
+	Deletions      int    `json:"deletions"`
+	HTMLURL        string `json:"html_url"`
+}
+
+// BoardCheck is a single check-run on the merge (or head) commit.
+type BoardCheck struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+
+// BoardRun is a single post-merge workflow run shown on a board card.
+type BoardRun struct {
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	HTMLURL    string `json:"html_url"`
+}
+
+// BoardPolicy is the automerge-policy comparison for a card's PR.
+type BoardPolicy struct {
+	Present         bool     `json:"present"`
+	MaxChangedFiles int      `json:"max_changed_files"`
+	MaxChangedLines int      `json:"max_changed_lines"`
+	WithinFiles     bool     `json:"within_files"`
+	WithinLines     bool     `json:"within_lines"`
+	BlockedPathHits []string `json:"blocked_path_hits"`
+}
+
+// BoardStats is the local rollup of sessions in a card.
+type BoardStats struct {
+	Tokens              map[string]float64 `json:"tokens"`
+	ToolCalls           int64              `json:"tool_calls"`
+	ReviewSessions      int                `json:"review_sessions"`
+	FixSessions         int                `json:"fix_sessions"`
+	Wakeups             int                `json:"wakeups"`
+	LastReviewSessionID string             `json:"last_review_session_id,omitempty"`
+}
+
+// BoardCard is one pipeline task: a GitHub issue/PR stitched with the
+// sessions that advanced it.
+type BoardCard struct {
+	Repo        string              `json:"repo"`
+	IssueNumber int                 `json:"issue_number,omitempty"`
+	Issue       *BoardIssue         `json:"issue"`
+	PRNumber    int                 `json:"pr_number,omitempty"`
+	PR          *BoardPR            `json:"pr"`
+	Checks      []BoardCheck        `json:"checks"`
+	MainBuild   *BoardRun           `json:"main_build"`
+	Policy      *BoardPolicy        `json:"policy"`
+	Sessions    []sessions.Metadata `json:"sessions"`
+	Stats       BoardStats          `json:"stats"`
+}
+
+// boardResponse is the body of GET /api/board.
+type boardResponse struct {
+	GeneratedAt      string      `json:"generated_at"`
+	GitHubConfigured bool        `json:"github_configured"`
+	Cards            []BoardCard `json:"cards"`
+}
+
+// ---------- Watcher-internal cache shapes ----------
+
+// PullInfo is the subset of GitHub's pulls response used by the board.
+type PullInfo struct {
+	Number         int    `json:"number"`
+	Title          string `json:"title"`
+	State          string `json:"state"`
+	Merged         bool   `json:"merged"`
+	MergedAt       string `json:"merged_at"`
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	Body           string `json:"body"`
+	HTMLURL        string `json:"html_url"`
+	ChangedFiles   int    `json:"changed_files"`
+	Additions      int    `json:"additions"`
+	Deletions      int    `json:"deletions"`
+	Base           string `json:"base"`
+	Head           string `json:"head"`
+	HeadSHA        string `json:"head_sha"`
+}
+
+// IssueInfo is the subset of GitHub's issues response used by the board.
+type IssueInfo struct {
+	Number   int      `json:"number"`
+	State    string   `json:"state"`
+	ClosedAt string   `json:"closed_at"`
+	Labels   []string `json:"labels"`
+	HTMLURL  string   `json:"html_url"`
+}
+
+// CheckRunInfo is a single check-run on a commit.
+type CheckRunInfo struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+
+// ActionsRunInfo is a single workflow run.
+type ActionsRunInfo struct {
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	HTMLURL    string `json:"html_url"`
+	CreatedAt  string `json:"created_at"`
+}
+
+// AutomergePolicy is the subset of the repo's automerge-policy.json used for
+// board comparison. MaxChangedFiles/MaxChangedLines are nil when absent.
+type AutomergePolicy struct {
+	MaxChangedFiles *int     `json:"maxChangedFiles"`
+	MaxChangedLines *int     `json:"maxChangedLines"`
+	BlockedPaths    []string `json:"blockedPaths"`
+}
+
+// taskCard is the mutable builder state for one board card.
+type taskCard struct {
+	repo        string
+	issueNumber int
+	prNumber    int
+	sessions    []sessions.Metadata
+
+	// Cached GitHub state (merged in by the watcher).
+	pr        *PullInfo
+	prFiles   []string
+	issue     *IssueInfo
+	checks    []CheckRunInfo
+	mainBuild *ActionsRunInfo
+	policy    *AutomergePolicy
+}
+
+// ---------- BoardFetcher interface ----------
+
+// BoardFetcher abstracts the read-only GitHub polling performed by the board.
+// Methods return (value, newETag, notModified, err): a 304 maps to
+// (nil, etag, true, nil), mirroring ReviewFetcher. A missing
+// automerge-policy file is reported via ErrAutomergePolicyAbsent.
+type BoardFetcher interface {
+	FetchPull(ctx context.Context, repo string, pr int, etag string) (*PullInfo, string, bool, error)
+	// FetchPullFiles returns the changed file paths for the PR (per_page=100).
+	FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error)
+	FetchIssue(ctx context.Context, repo string, issue int, etag string) (*IssueInfo, string, bool, error)
+	FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]CheckRunInfo, string, bool, error)
+	FetchActionsRuns(ctx context.Context, repo string, branch string, etag string) ([]ActionsRunInfo, string, bool, error)
+	FetchAutomergePolicy(ctx context.Context, repo string, etag string) (*AutomergePolicy, string, bool, error)
+}
+
+// ErrAutomergePolicyAbsent marks a 404 from the automerge-policy contents endpoint.
+var ErrAutomergePolicyAbsent = fmt.Errorf("automerge-policy.json not found")
+
+// GitHubBoardFetcher polls GitHub's REST API with conditional ETags, mirroring
+// GitHubReviewFetcher.
+type GitHubBoardFetcher struct {
+	BaseURL       string
+	Token         string
+	TokenProvider TokenProvider
+	HTTPClient    *http.Client
+}
+
+func (g *GitHubBoardFetcher) baseURL() string {
+	base := strings.TrimRight(g.BaseURL, "/")
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	return base
+}
+
+func (g *GitHubBoardFetcher) newRequest(ctx context.Context, rawURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "k8s-agents-session-hub")
+	tok := g.Token
+	if g.TokenProvider != nil {
+		minted, terr := g.TokenProvider.Token(ctx)
+		if terr != nil {
+			return nil, fmt.Errorf("github auth token: %w", terr)
+		}
+		tok = minted
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	return req, nil
+}
+
+func (g *GitHubBoardFetcher) httpClient() *http.Client {
+	if g.HTTPClient != nil {
+		return g.HTTPClient
+	}
+	return &http.Client{Timeout: 15 * time.Second}
+}
+
+// boardGet performs a conditional GET and decodes the body into out.
+func (g *GitHubBoardFetcher) boardGet(ctx context.Context, rawURL string, etag string, out any) (fetched bool, newETag string, err error) {
+	req, err := g.newRequest(ctx, rawURL)
+	if err != nil {
+		return false, etag, err
+	}
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	resp, err := g.httpClient().Do(req)
+	if err != nil {
+		return false, etag, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotModified {
+		return false, etag, nil
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return false, etag, ErrAutomergePolicyAbsent
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return false, etag, fmt.Errorf("github board get %s: HTTP %d: %s", rawURL, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return false, etag, err
+	}
+	newETag = resp.Header.Get("ETag")
+	if newETag == "" {
+		newETag = etag
+	}
+	return true, newETag, nil
+}
+
+func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int, etag string) (*PullInfo, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/pulls/%d", g.baseURL(), repo, pr)
+	var raw struct {
+		Number         int    `json:"number"`
+		Title          string `json:"title"`
+		State          string `json:"state"`
+		Merged         bool   `json:"merged"`
+		MergedAt       string `json:"merged_at"`
+		MergeCommitSHA string `json:"merge_commit_sha"`
+		Body           string `json:"body"`
+		HTMLURL        string `json:"html_url"`
+		ChangedFiles   int    `json:"changed_files"`
+		Additions      int    `json:"additions"`
+		Deletions      int    `json:"deletions"`
+		Base           struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
+		Head struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
+	if err != nil {
+		return nil, etag, false, err
+	}
+	if !fetched {
+		return nil, etag, true, nil // HTTP 304
+	}
+	if newETag == "" {
+		return nil, "", false, fmt.Errorf("github pull %s#%d: response did not include an ETag header", repo, pr)
+	}
+	return &PullInfo{
+		Number:         raw.Number,
+		Title:          raw.Title,
+		State:          raw.State,
+		Merged:         raw.Merged,
+		MergedAt:       raw.MergedAt,
+		MergeCommitSHA: raw.MergeCommitSHA,
+		Body:           raw.Body,
+		HTMLURL:        raw.HTMLURL,
+		ChangedFiles:   raw.ChangedFiles,
+		Additions:      raw.Additions,
+		Deletions:      raw.Deletions,
+		Base:           raw.Base.Ref,
+		Head:           raw.Head.Ref,
+		HeadSHA:        raw.Head.SHA,
+	}, newETag, false, nil
+}
+
+func (g *GitHubBoardFetcher) FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/pulls/%d/files?per_page=100", g.baseURL(), repo, pr)
+	var raw []struct {
+		Filename string `json:"filename"`
+	}
+	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
+	if err != nil {
+		return nil, etag, false, err
+	}
+	if !fetched {
+		return nil, etag, true, nil
+	}
+	paths := make([]string, 0, len(raw))
+	for _, f := range raw {
+		if f.Filename != "" {
+			paths = append(paths, f.Filename)
+		}
+	}
+	return paths, newETag, false, nil
+}
+
+func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue int, etag string) (*IssueInfo, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/issues/%d", g.baseURL(), repo, issue)
+	var raw struct {
+		Number   int    `json:"number"`
+		State    string `json:"state"`
+		ClosedAt string `json:"closed_at"`
+		Labels   []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		HTMLURL string `json:"html_url"`
+	}
+	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
+	if err != nil {
+		return nil, etag, false, err
+	}
+	if !fetched {
+		return nil, etag, true, nil
+	}
+	labels := make([]string, 0, len(raw.Labels))
+	for _, l := range raw.Labels {
+		if l.Name != "" {
+			labels = append(labels, l.Name)
+		}
+	}
+	return &IssueInfo{
+		Number:   raw.Number,
+		State:    raw.State,
+		ClosedAt: raw.ClosedAt,
+		Labels:   labels,
+		HTMLURL:  raw.HTMLURL,
+	}, newETag, false, nil
+}
+
+func (g *GitHubBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]CheckRunInfo, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/commits/%s/check-runs", g.baseURL(), repo, urlEscapeSegment(sha))
+	var raw struct {
+		CheckRuns []struct {
+			Name       string `json:"name"`
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+		} `json:"check_runs"`
+	}
+	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
+	if err != nil {
+		return nil, etag, false, err
+	}
+	if !fetched {
+		return nil, etag, true, nil
+	}
+	out := make([]CheckRunInfo, 0, len(raw.CheckRuns))
+	for _, c := range raw.CheckRuns {
+		out = append(out, CheckRunInfo{Name: c.Name, Status: c.Status, Conclusion: c.Conclusion})
+	}
+	return out, newETag, false, nil
+}
+
+func (g *GitHubBoardFetcher) FetchActionsRuns(ctx context.Context, repo string, branch string, etag string) ([]ActionsRunInfo, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/actions/runs?branch=%s&per_page=5", g.baseURL(), repo, urlEscapeQuery(branch))
+	var raw struct {
+		WorkflowRuns []struct {
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+			HTMLURL    string `json:"html_url"`
+			CreatedAt  string `json:"created_at"`
+		} `json:"workflow_runs"`
+	}
+	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
+	if err != nil {
+		return nil, etag, false, err
+	}
+	if !fetched {
+		return nil, etag, true, nil
+	}
+	out := make([]ActionsRunInfo, 0, len(raw.WorkflowRuns))
+	for _, r := range raw.WorkflowRuns {
+		out = append(out, ActionsRunInfo{Status: r.Status, Conclusion: r.Conclusion, HTMLURL: r.HTMLURL, CreatedAt: r.CreatedAt})
+	}
+	return out, newETag, false, nil
+}
+
+func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo string, etag string) (*AutomergePolicy, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/contents/.github/automerge-policy.json", g.baseURL(), repo)
+	var raw struct {
+		Type            string   `json:"type"`
+		Encoding        string   `json:"encoding"`
+		Content         string   `json:"content"`
+		MaxChangedFiles *int     `json:"maxChangedFiles"` // tolerate a raw policy-shaped body
+		MaxChangedLines *int     `json:"maxChangedLines"`
+		BlockedPaths    []string `json:"blockedPaths"`
+	}
+	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
+	if err != nil {
+		if err == ErrAutomergePolicyAbsent {
+			return nil, etag, false, ErrAutomergePolicyAbsent
+		}
+		return nil, etag, false, err
+	}
+	if !fetched {
+		return nil, etag, true, nil
+	}
+	var policy *AutomergePolicy
+	if raw.Type == "file" && raw.Encoding == "base64" && raw.Content != "" {
+		content := strings.NewReplacer("\n", "", "\r", "").Replace(raw.Content)
+		decoded, err := base64.StdEncoding.DecodeString(content)
+		if err != nil {
+			return nil, etag, false, fmt.Errorf("automerge-policy.json: decode base64: %w", err)
+		}
+		policy = &AutomergePolicy{}
+		if err := json.Unmarshal(decoded, policy); err != nil {
+			return nil, etag, false, fmt.Errorf("automerge-policy.json: parse: %w", err)
+		}
+	} else {
+		policy = &AutomergePolicy{
+			MaxChangedFiles: raw.MaxChangedFiles,
+			MaxChangedLines: raw.MaxChangedLines,
+			BlockedPaths:    raw.BlockedPaths,
+		}
+	}
+	if policy.MaxChangedFiles == nil && policy.MaxChangedLines == nil && len(policy.BlockedPaths) == 0 {
+		return nil, etag, false, nil // present but empty -> treated as absent
+	}
+	return policy, newETag, false, nil
+}
+
+// urlEscapeQuery escapes a query component (branch names) ASCII-safely.
+func urlEscapeQuery(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			b.WriteByte(byte(r))
+		case r == '/':
+			b.WriteByte('%')
+			b.WriteByte('2')
+			b.WriteByte('F')
+		default:
+			b.WriteByte('%')
+			b.WriteByte("0123456789ABCDEF"[byte(r)>>4])
+			b.WriteByte("0123456789ABCDEF"[byte(r)&0x0F])
+		}
+	}
+	return b.String()
+}
+
+// urlEscapeSegment escapes a path segment (commit SHA) ASCII-safely.
+func urlEscapeSegment(s string) string {
+	return urlEscapeQuery(s)
+}
+
+// ---------- Automerge-policy glob matching ----------
+
+func matchPathPattern(pattern, path string) bool {
+	pattern = strings.Trim(pattern, "/")
+	path = strings.Trim(path, "/")
+	if pattern == "" {
+		return path == ""
+	}
+	return matchPathSegments(strings.Split(pattern, "/"), strings.Split(path, "/"))
+}
+
+func matchPathSegments(p, s []string) bool {
+	memo := map[[2]int]bool{}
+	var rec func(pi, si int) bool
+	rec = func(pi, si int) bool {
+		if pi == len(p) {
+			return si == len(s)
+		}
+		if si == len(s) {
+			for _, seg := range p[pi:] {
+				if seg != "**" {
+					return false
+				}
+			}
+			return true
+		}
+		key := [2]int{pi, si}
+		if v, ok := memo[key]; ok {
+			return v
+		}
+		seg := p[pi]
+		var ok bool
+		if seg == "**" {
+			for i := 0; i <= len(s)-si; i++ {
+				if rec(pi+1, si+i) {
+					ok = true
+					break
+				}
+			}
+		} else {
+			ok = matchSegmentPattern(seg, s[si]) && rec(pi+1, si+1)
+		}
+		memo[key] = ok
+		return ok
+	}
+	return rec(0, 0)
+}
+
+func matchSegmentPattern(pat, str string) bool {
+	if pat == "" {
+		return str == ""
+	}
+	if pat[0] == '*' {
+		for i := 0; i <= len(str); i++ {
+			if matchSegmentPattern(pat[1:], str[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(str) == 0 {
+		return false
+	}
+	if pat[0] == '?' || pat[0] == str[0] {
+		return matchSegmentPattern(pat[1:], str[1:])
+	}
+	return false
+}
+
+// ---------- Stitching ----------
+
+var (
+	branchIssueRegex = regexp.MustCompile(`^bot/issue-([0-9]+)$`)
+	bodyIssueRegex   = regexp.MustCompile(`(Closes|Fixes|Resolves)\s+#([0-9]+)`)
+)
+
+// stitchIssueNumber extracts the linked issue number from a PR's head branch
+// (bot/issue-<N>) or body (Closes|Fixes|Resolves #<N>).
+func stitchIssueNumber(pr *PullInfo) int {
+	if pr == nil {
+		return 0
+	}
+	if m := branchIssueRegex.FindStringSubmatch(strings.TrimSpace(pr.Head)); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			return n
+		}
+	}
+	if m := bodyIssueRegex.FindStringSubmatch(pr.Body); m != nil {
+		if n, err := strconv.Atoi(m[2]); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func (c *taskCard) key() string {
+	if c.issueNumber > 0 {
+		return fmt.Sprintf("i:%s:%d", c.repo, c.issueNumber)
+	}
+	if c.prNumber > 0 {
+		return fmt.Sprintf("p:%s:%d", c.repo, c.prNumber)
+	}
+	if len(c.sessions) > 0 {
+		return "s:" + c.repo + ":" + c.sessions[0].SessionID
+	}
+	return "s:" + c.repo
+}
+
+func (c *taskCard) newestUpdatedAt() string {
+	best := ""
+	for i := range c.sessions {
+		m := &c.sessions[i]
+		t := strings.TrimSpace(m.UpdatedAt)
+		if t == "" {
+			t = strings.TrimSpace(m.StartedAt)
+		}
+		if t > best {
+			best = t
+		}
+	}
+	return best
+}
+
+func (c *taskCard) liveSessions() bool {
+	for i := range c.sessions {
+		if c.sessions[i].Status != sessions.StatusClosed {
+			return true
+		}
+	}
+	return false
+}
+
+// buildCards groups normalized sessions into task cards, stitching
+// (repo, issue_number) cards with (repo, pr_number) cards when any of:
+//   - any session in the pair carries both non-zero IDs, or
+//   - the PR head branch is bot/issue-<N>, or
+//   - the PR body matches (Closes|Fixes|Resolves) #<N>.
+func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *PullInfo) []*taskCard {
+	cards := []*taskCard{}
+	byIssue := map[string]*taskCard{}
+	byPR := map[string]*taskCard{}
+	byAnchor := map[string]*taskCard{}
+
+	findIssue := func(repo string, issue int) *taskCard {
+		return byIssue[fmt.Sprintf("%s|%d", repo, issue)]
+	}
+	findPR := func(repo string, pr int) *taskCard {
+		return byPR[fmt.Sprintf("%s|%d", repo, pr)]
+	}
+	newCard := func(repo string, issue, pr int) *taskCard {
+		c := &taskCard{repo: repo, issueNumber: issue, prNumber: pr, sessions: []sessions.Metadata{}}
+		cards = append(cards, c)
+		if issue > 0 {
+			byIssue[fmt.Sprintf("%s|%d", repo, issue)] = c
+		}
+		if pr > 0 {
+			byPR[fmt.Sprintf("%s|%d", repo, pr)] = c
+		}
+		return c
+	}
+	newIssueCard := func(repo string, issue int) *taskCard {
+		c := newCard(repo, issue, 0)
+		return c
+	}
+
+	// Phase 1: group sessions.
+	for _, m := range metas {
+		// Sessions carrying both IDs are the strongest signal: one merged
+		// card keyed on the issue, with the PR number recorded.
+		if m.IssueNumber > 0 && m.PRNumber > 0 {
+			c := findIssue(m.Repo, m.IssueNumber)
+			if c == nil {
+				c = newIssueCard(m.Repo, m.IssueNumber)
+			}
+			c.sessions = append(c.sessions, m)
+			if c.prNumber == 0 {
+				c.prNumber = m.PRNumber
+			}
+			byPR[fmt.Sprintf("%s|%d", m.Repo, m.PRNumber)] = c
+			continue
+		}
+		if m.IssueNumber > 0 {
+			c := findIssue(m.Repo, m.IssueNumber)
+			if c == nil {
+				c = newIssueCard(m.Repo, m.IssueNumber)
+			}
+			c.sessions = append(c.sessions, m)
+			continue
+		}
+		if m.PRNumber > 0 {
+			c := findPR(m.Repo, m.PRNumber)
+			if c == nil {
+				c = newCard(m.Repo, 0, m.PRNumber)
+			}
+			c.sessions = append(c.sessions, m)
+			continue
+		}
+		key := fmt.Sprintf("%s|%s", m.Repo, m.SessionID)
+		c := byAnchor[key]
+		if c == nil {
+			c = &taskCard{repo: m.Repo, sessions: []sessions.Metadata{}}
+			cards = append(cards, c)
+			byAnchor[key] = c
+		}
+		c.sessions = append(c.sessions, m)
+	}
+
+	// Phase 2: merge issue-only cards with PR-only cards via the PR's branch/body.
+	type stitchWork struct {
+		source *taskCard
+		target *taskCard
+	}
+	var merges []stitchWork
+	for _, c := range cards {
+		if c == nil || c.prNumber == 0 || c.issueNumber > 0 {
+			continue // only pr-only cards need stitching
+		}
+		// Fast path: a card already recorded this PR number. This is the
+		// "some session in the pair carries both IDs" case and must win over
+		// any ordering of the sessions processed earlier.
+		knownTarget := byPR[fmt.Sprintf("%s|%d", c.repo, c.prNumber)]
+		if knownTarget != nil && knownTarget != c && knownTarget.issueNumber > 0 {
+			merges = append(merges, stitchWork{source: c, target: knownTarget})
+			continue
+		}
+		if prLookup == nil {
+			continue
+		}
+		pr := prLookup(c.repo, c.prNumber)
+		if pr == nil {
+			continue
+		}
+		n := stitchIssueNumber(pr)
+		if n <= 0 {
+			continue
+		}
+		target := findIssue(c.repo, n)
+		if target == nil {
+			target = newIssueCard(c.repo, n)
+		}
+		if target == c {
+			continue
+		}
+		merges = append(merges, stitchWork{source: c, target: target})
+	}
+	if len(merges) > 0 {
+		mergedSources := map[*taskCard]bool{}
+		for _, mrg := range merges {
+			if mergedSources[mrg.source] {
+				continue // source already merged elsewhere
+			}
+			mergedSources[mrg.source] = true
+			target := mrg.target
+			source := mrg.source
+			seen := map[string]bool{}
+			for _, s := range target.sessions {
+				seen[s.SessionID] = true
+			}
+			for _, s := range source.sessions {
+				if !seen[s.SessionID] {
+					target.sessions = append(target.sessions, s)
+					seen[s.SessionID] = true
+				}
+			}
+			if target.prNumber == 0 {
+				target.prNumber = source.prNumber
+			}
+			byPR[fmt.Sprintf("%s|%d", source.repo, source.prNumber)] = target
+			byIssue[fmt.Sprintf("%s|%d", target.repo, target.issueNumber)] = target
+		}
+		result := make([]*taskCard, 0, len(cards))
+		for _, c := range cards {
+			if c == nil || mergedSources[c] {
+				continue
+			}
+			result = append(result, c)
+		}
+		cards = result
+	}
+
+	// Sort sessions within each card (updated desc, like handleListSessions).
+	for _, c := range cards {
+		sort.Slice(c.sessions, func(i, j int) bool {
+			ti, tj := updatedOrStarted(c.sessions[i]), updatedOrStarted(c.sessions[j])
+			return ti > tj
+		})
+	}
+	return cards
+}
+
+func updatedOrStarted(m sessions.Metadata) string {
+	t := strings.TrimSpace(m.UpdatedAt)
+	if t == "" {
+		t = strings.TrimSpace(m.StartedAt)
+	}
+	return t
+}
+
+// ---------- Local rollups ----------
+
+func numberFromAny(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case float32:
+		return float64(n)
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	case json.Number:
+		f, _ := n.Float64()
+		return f
+	case string:
+		f, _ := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return f
+	}
+	return 0
+}
+
+func rollupTokens(metas []sessions.Metadata) map[string]float64 {
+	out := map[string]float64{}
+	for i := range metas {
+		for k, v := range metas[i].Tokens {
+			out[k] += numberFromAny(v)
+		}
+	}
+	return out
+}
+
+func buildStats(metas []sessions.Metadata) BoardStats {
+	st := BoardStats{
+		Tokens: rollupTokens(metas),
+	}
+	for i := range metas {
+		m := &metas[i]
+		st.ToolCalls += m.ToolCalls
+		st.Wakeups += m.WakeupsSinceHumanTurn
+		switch m.SessionKind {
+		case sessions.KindReview, sessions.KindSuggest:
+			st.ReviewSessions++
+		case sessions.KindWriteBranch:
+			st.FixSessions++
+		}
+		if strings.TrimSpace(m.LastReviewSessionID) != "" {
+			st.LastReviewSessionID = m.LastReviewSessionID
+		}
+	}
+	return st
+}
+
+// ---------- Policy comparison / main build / terminal ----------
+
+func withinPolicy(policy *AutomergePolicy, pr *PullInfo, files []string) *BoardPolicy {
+	if policy == nil || pr == nil {
+		return nil
+	}
+	out := &BoardPolicy{
+		Present:         true,
+		MaxChangedFiles: 0,
+		MaxChangedLines: 0,
+		WithinFiles:     true,
+		WithinLines:     true,
+		BlockedPathHits: []string{},
+	}
+	if policy.MaxChangedFiles != nil {
+		out.MaxChangedFiles = *policy.MaxChangedFiles
+		out.WithinFiles = pr.ChangedFiles <= *policy.MaxChangedFiles
+	}
+	if policy.MaxChangedLines != nil {
+		out.MaxChangedLines = *policy.MaxChangedLines
+		out.WithinLines = (pr.Additions + pr.Deletions) <= *policy.MaxChangedLines
+	}
+	seen := map[string]bool{}
+	for _, f := range files {
+		for _, pat := range policy.BlockedPaths {
+			if matchPathPattern(pat, f) && !seen[f] {
+				out.BlockedPathHits = append(out.BlockedPathHits, f)
+				seen[f] = true
+				break
+			}
+		}
+	}
+	return out
+}
+
+// mainBuildRun picks the latest run on the base branch at/after mergedAt.
+func mainBuildRun(runs []ActionsRunInfo, mergedAt string) *ActionsRunInfo {
+	if len(runs) == 0 {
+		return nil
+	}
+	var mergedTime time.Time
+	var mergedValid bool
+	mergedAt = strings.TrimSpace(mergedAt)
+	if mergedAt != "" {
+		if t, err := time.Parse(time.RFC3339, mergedAt); err == nil {
+			mergedTime = t
+			mergedValid = true
+		}
+	}
+	var best *ActionsRunInfo
+	for i := range runs {
+		r := &runs[i]
+		if mergedAt != "" {
+			if mergedValid {
+				rt, err := time.Parse(time.RFC3339, strings.TrimSpace(r.CreatedAt))
+				if err == nil && rt.Before(mergedTime) {
+					continue
+				}
+			} else if strings.TrimSpace(r.CreatedAt) < mergedAt {
+				continue
+			}
+		}
+		if best == nil || r.CreatedAt > best.CreatedAt {
+			best = r
+		}
+	}
+	return best
+}
+
+// checksTerminal reports whether all check-runs on a commit are complete.
+func checksTerminal(checks []CheckRunInfo) bool {
+	for i := range checks {
+		if checks[i].Status != "completed" {
+			return false
+		}
+	}
+	return true
+}
+
+// cardTerminal: PR merged, all check-runs on the merge commit terminal, and
+// the post-merge base-branch run concluded.
+func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo) bool {
+	if pr == nil || !pr.Merged || pr.MergeCommitSHA == "" {
+		return false
+	}
+	if !checksTerminal(checks) {
+		return false
+	}
+	if mainBuild == nil {
+		return false
+	}
+	return mainBuild.Status == "completed"
+}
+
+// ---------- The TaskWatcher ----------
+
+// TaskWatcher polls read-only GitHub data for the board, bounded to live or
+// recent (<= maxAge) cards, and caches ETags in memory per key.
+type TaskWatcher struct {
+	hub      *Server
+	fetcher  BoardFetcher
+	interval time.Duration
+	maxAge   time.Duration
+
+	mu         sync.Mutex
+	etags      map[string]string
+	terminal   map[string]bool
+	prData     map[string]*PullInfo
+	filesData  map[string][]string
+	issueData  map[string]*IssueInfo
+	checksData map[string][]CheckRunInfo
+	runsData   map[string][]ActionsRunInfo
+	policyData map[string]*AutomergePolicy
+}
+
+// NewTaskWatcher creates a board poller. interval<=0 disables Start.
+func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration) *TaskWatcher {
+	return &TaskWatcher{
+		hub:        hub,
+		fetcher:    fetcher,
+		interval:   interval,
+		maxAge:     14 * 24 * time.Hour,
+		etags:      map[string]string{},
+		terminal:   map[string]bool{},
+		prData:     map[string]*PullInfo{},
+		filesData:  map[string][]string{},
+		issueData:  map[string]*IssueInfo{},
+		checksData: map[string][]CheckRunInfo{},
+		runsData:   map[string][]ActionsRunInfo{},
+		policyData: map[string]*AutomergePolicy{},
+	}
+}
+
+// Start launches the periodic board poller loop and returns a stop function.
+func (w *TaskWatcher) Start(ctx context.Context) func() {
+	if w == nil || w.fetcher == nil || w.interval <= 0 {
+		return func() {}
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(w.interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-wctx.Done():
+				return
+			case <-t.C:
+				w.PollOnce(wctx)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// boardViews builds fresh card state from normalized sessions with the
+// watcher-cached GitHub data merged in.
+func (w *TaskWatcher) boardViews(normalized []sessions.Metadata) []*taskCard {
+	w.mu.Lock()
+	prSnapshot := make(map[string]*PullInfo, len(w.prData))
+	for k, v := range w.prData {
+		prSnapshot[k] = v
+	}
+	w.mu.Unlock()
+	cards := buildCards(normalized, func(repo string, pr int) *PullInfo {
+		return prSnapshot[fmt.Sprintf("%s#%d", repo, pr)]
+	})
+	for _, c := range cards {
+		w.applyCache(c)
+	}
+	return cards
+}
+
+// BoardCards builds the JSON board view for a normalized session list,
+// merging in cached GitHub data.
+func (w *TaskWatcher) BoardCards(normalized []sessions.Metadata) []BoardCard {
+	return boardViewFromCards(w.boardViews(normalized))
+}
+
+// applyCache merges the watcher-cached GitHub data into c.
+func (w *TaskWatcher) applyCache(c *taskCard) {
+	w.mu.Lock()
+	pr := w.prData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
+	files := w.filesData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
+	issue := w.issueData[fmt.Sprintf("%s#%d", c.repo, c.issueNumber)]
+	policy := w.policyData[c.repo]
+	w.mu.Unlock()
+	if c.prNumber > 0 && pr != nil {
+		c.pr = pr
+		c.prFiles = files
+		sha := ""
+		if pr.Merged {
+			sha = pr.MergeCommitSHA
+		} else {
+			sha = pr.HeadSHA
+		}
+		w.mu.Lock()
+		if sha != "" {
+			c.checks = w.checksData[fmt.Sprintf("%s#%s", c.repo, sha)]
+		}
+		if pr.Merged && pr.Base != "" {
+			runs := w.runsData[fmt.Sprintf("%s#%s", c.repo, pr.Base)]
+			c.mainBuild = mainBuildRun(runs, pr.MergedAt)
+		}
+		w.mu.Unlock()
+	}
+	if c.issueNumber > 0 && issue != nil {
+		c.issue = issue
+	}
+	if policy != nil {
+		c.policy = policy
+	}
+}
+
+// pollEligible reports whether the card is within the polling window: a live
+// (non-closed) session or a newest session updated within the last 14 days.
+func (c *taskCard) pollEligible() bool {
+	if c.liveSessions() {
+		return true
+	}
+	newest := c.newestUpdatedAt()
+	if newest == "" {
+		return true
+	}
+	t, parseErr := time.Parse(time.RFC3339, newest)
+	if parseErr != nil {
+		return true
+	}
+	return time.Since(t) <= 14*24*time.Hour
+}
+
+// PollOnce performs one conditional-ETag sweep across all eligible cards.
+func (w *TaskWatcher) PollOnce(ctx context.Context) {
+	if w == nil || w.fetcher == nil {
+		return
+	}
+	metas := w.hub.listSessionMetas(ctx)
+	if metas == nil {
+		log.Printf("board poll: metadata index unavailable, skipping sweep")
+		return
+	}
+	normalized := w.hub.normalizeSessions(ctx, metas)
+	cards := w.boardViews(normalized)
+	changed := false
+	for _, c := range cards {
+		if c == nil || len(c.sessions) == 0 {
+			continue
+		}
+		w.mu.Lock()
+		terminal := w.terminal[c.key()]
+		w.mu.Unlock()
+		if terminal {
+			continue
+		}
+		if !c.pollEligible() {
+			continue
+		}
+		if w.pollCard(ctx, c) {
+			changed = true
+		}
+		// Terminal check after refresh.
+		w.mu.Lock()
+		pr := w.prData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
+		mergeSHA := ""
+		if pr != nil && pr.Merged {
+			mergeSHA = pr.MergeCommitSHA
+		}
+		var mainBuild *ActionsRunInfo
+		var checks []CheckRunInfo
+		if pr != nil {
+			mainBuild = mainBuildRun(w.runsData[fmt.Sprintf("%s#%s", c.repo, pr.Base)], pr.MergedAt)
+			if mergeSHA != "" {
+				checks = w.checksData[fmt.Sprintf("%s#%s", c.repo, mergeSHA)]
+			}
+		}
+		if cardTerminal(pr, checks, mainBuild) {
+			w.terminal[c.key()] = true
+		}
+		w.mu.Unlock()
+	}
+	if changed {
+		w.hub.broadcastBoardUpdate()
+	}
+}
+
+// pollCard refreshes all read-only data for a card. changed reports whether
+// any fresh data was seen.
+func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard) bool {
+	changed := false
+	repo := c.repo
+
+	// Automerge policy (per repo, ETag-cached).
+	if w.fetchPolicy(ctx, repo) {
+		changed = true
+	}
+
+	if c.prNumber > 0 {
+		if w.fetchPR(ctx, repo, c.prNumber) {
+			changed = true
+		}
+		w.mu.Lock()
+		pr := w.prData[fmt.Sprintf("%s#%d", repo, c.prNumber)]
+		policy := w.policyData[repo]
+		w.mu.Unlock()
+		if policy != nil {
+			if w.fetchPullFiles(ctx, repo, c.prNumber) {
+				changed = true
+			}
+		}
+		if pr != nil {
+			if pr.Merged && pr.MergeCommitSHA != "" {
+				if w.fetchCheckRuns(ctx, repo, pr.MergeCommitSHA) {
+					changed = true
+				}
+				if pr.Base != "" {
+					if w.fetchActionsRuns(ctx, repo, pr.Base) {
+						changed = true
+					}
+				}
+			} else if pr.HeadSHA != "" {
+				if w.fetchCheckRuns(ctx, repo, pr.HeadSHA) {
+					changed = true
+				}
+			}
+		}
+	}
+	if c.issueNumber > 0 {
+		if w.fetchIssue(ctx, repo, c.issueNumber) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (w *TaskWatcher) fetchPolicy(ctx context.Context, repo string) bool {
+	w.mu.Lock()
+	etag := w.etags["policy:"+repo]
+	w.mu.Unlock()
+	policy, newETag, notModified, err := w.fetcher.FetchAutomergePolicy(ctx, repo, etag)
+	if err != nil {
+		if err == ErrAutomergePolicyAbsent {
+			w.mu.Lock()
+			delete(w.etags, "policy:"+repo)
+			delete(w.policyData, repo)
+			w.mu.Unlock()
+			return false
+		}
+		log.Printf("board poll %s policy: %v", repo, err)
+		return false
+	}
+	if notModified || policy == nil {
+		return false
+	}
+	changed := !jsonDeepEqual(w.getPolicy(repo), policy)
+	w.mu.Lock()
+	if newETag != "" {
+		w.etags["policy:"+repo] = newETag
+	}
+	w.policyData[repo] = policy
+	w.mu.Unlock()
+	return changed
+}
+
+func (w *TaskWatcher) getPolicy(repo string) *AutomergePolicy {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.policyData[repo]
+}
+
+func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
+	key := "pr:" + repo + "#" + strconv.Itoa(pr)
+	w.mu.Lock()
+	etag := w.etags[key]
+	w.mu.Unlock()
+	info, newETag, notModified, err := w.fetcher.FetchPull(ctx, repo, pr, etag)
+	if err != nil {
+		log.Printf("board poll %s#%d pull: %v", repo, pr, err)
+		return false
+	}
+	if notModified || info == nil {
+		return false
+	}
+	changed := !jsonDeepEqual(w.getPull(repo, pr), info)
+	w.mu.Lock()
+	w.prData[fmt.Sprintf("%s#%d", repo, pr)] = info
+	if newETag != "" {
+		w.etags[key] = newETag
+	}
+	w.mu.Unlock()
+	return changed
+}
+
+func (w *TaskWatcher) getPull(repo string, pr int) *PullInfo {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.prData[fmt.Sprintf("%s#%d", repo, pr)]
+}
+
+func (w *TaskWatcher) fetchPullFiles(ctx context.Context, repo string, pr int) bool {
+	key := "files:" + repo + "#" + strconv.Itoa(pr)
+	w.mu.Lock()
+	etag := w.etags[key]
+	w.mu.Unlock()
+	paths, newETag, notModified, err := w.fetcher.FetchPullFiles(ctx, repo, pr, etag)
+	if err != nil {
+		log.Printf("board poll %s#%d files: %v", repo, pr, err)
+		return false
+	}
+	if notModified || paths == nil {
+		return false
+	}
+	changed := !jsonDeepEqual(w.getFiles(repo, pr), paths)
+	w.mu.Lock()
+	w.filesData[fmt.Sprintf("%s#%d", repo, pr)] = paths
+	if newETag != "" {
+		w.etags[key] = newETag
+	}
+	w.mu.Unlock()
+	return changed
+}
+
+func (w *TaskWatcher) getFiles(repo string, pr int) []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.filesData[fmt.Sprintf("%s#%d", repo, pr)]
+}
+
+func (w *TaskWatcher) fetchIssue(ctx context.Context, repo string, issue int) bool {
+	key := "issue:" + repo + "#" + strconv.Itoa(issue)
+	w.mu.Lock()
+	etag := w.etags[key]
+	w.mu.Unlock()
+	info, newETag, notModified, err := w.fetcher.FetchIssue(ctx, repo, issue, etag)
+	if err != nil {
+		log.Printf("board poll %s#issue-%d: %v", repo, issue, err)
+		return false
+	}
+	if notModified || info == nil {
+		return false
+	}
+	changed := !jsonDeepEqual(w.getIssue(repo, issue), info)
+	w.mu.Lock()
+	w.issueData[fmt.Sprintf("%s#%d", repo, issue)] = info
+	if newETag != "" {
+		w.etags[key] = newETag
+	}
+	w.mu.Unlock()
+	return changed
+}
+
+func (w *TaskWatcher) getIssue(repo string, issue int) *IssueInfo {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.issueData[fmt.Sprintf("%s#%d", repo, issue)]
+}
+
+func (w *TaskWatcher) fetchCheckRuns(ctx context.Context, repo string, sha string) bool {
+	key := "checks:" + repo + "#" + sha
+	w.mu.Lock()
+	etag := w.etags[key]
+	w.mu.Unlock()
+	runs, newETag, notModified, err := w.fetcher.FetchCheckRuns(ctx, repo, sha, etag)
+	if err != nil {
+		log.Printf("board poll %s#sha-%s: %v", repo, sha, err)
+		return false
+	}
+	if notModified || runs == nil {
+		return false
+	}
+	changed := !jsonDeepEqual(w.getChecks(repo, sha), runs)
+	w.mu.Lock()
+	w.checksData[fmt.Sprintf("%s#%s", repo, sha)] = runs
+	if newETag != "" {
+		w.etags[key] = newETag
+	}
+	w.mu.Unlock()
+	return changed
+}
+
+func (w *TaskWatcher) getChecks(repo string, sha string) []CheckRunInfo {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.checksData[fmt.Sprintf("%s#%s", repo, sha)]
+}
+
+func (w *TaskWatcher) fetchActionsRuns(ctx context.Context, repo string, branch string) bool {
+	key := "runs:" + repo + "#" + branch
+	w.mu.Lock()
+	etag := w.etags[key]
+	w.mu.Unlock()
+	runs, newETag, notModified, err := w.fetcher.FetchActionsRuns(ctx, repo, branch, etag)
+	if err != nil {
+		log.Printf("board poll %s#runs-%s: %v", repo, branch, err)
+		return false
+	}
+	if notModified || runs == nil {
+		return false
+	}
+	changed := !jsonDeepEqual(w.getRuns(repo, branch), runs)
+	w.mu.Lock()
+	w.runsData[fmt.Sprintf("%s#%s", repo, branch)] = runs
+	if newETag != "" {
+		w.etags[key] = newETag
+	}
+	w.mu.Unlock()
+	return changed
+}
+
+func (w *TaskWatcher) getRuns(repo string, branch string) []ActionsRunInfo {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.runsData[fmt.Sprintf("%s#%s", repo, branch)]
+}
+
+func jsonDeepEqual(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	aj, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	bj, err := json.Marshal(b)
+	if err != nil {
+		return false
+	}
+	return string(aj) == string(bj)
+}
+
+// ---------- Rendering ----------
+
+// boardViewFromCards renders the watcher-built cards into the JSON board response.
+func boardViewFromCards(cards []*taskCard) []BoardCard {
+	out := make([]BoardCard, 0, len(cards))
+	for _, c := range cards {
+		stats := buildStats(c.sessions)
+		card := BoardCard{
+			Repo:        c.repo,
+			IssueNumber: c.issueNumber,
+			PRNumber:    c.prNumber,
+			Sessions:    c.sessions,
+			Checks:      make([]BoardCheck, 0, len(c.checks)),
+			Stats:       stats,
+		}
+		if c.pr != nil {
+			card.PR = &BoardPR{
+				Number:         c.pr.Number,
+				Title:          c.pr.Title,
+				State:          c.pr.State,
+				Merged:         c.pr.Merged,
+				MergedAt:       c.pr.MergedAt,
+				MergeCommitSHA: c.pr.MergeCommitSHA,
+				Base:           c.pr.Base,
+				Head:           c.pr.Head,
+				Body:           c.pr.Body,
+				ChangedFiles:   c.pr.ChangedFiles,
+				Additions:      c.pr.Additions,
+				Deletions:      c.pr.Deletions,
+				HTMLURL:        c.pr.HTMLURL,
+			}
+		}
+		if c.issue != nil {
+			card.Issue = &BoardIssue{
+				Number:   c.issue.Number,
+				State:    c.issue.State,
+				ClosedAt: c.issue.ClosedAt,
+				Labels:   c.issue.Labels,
+				HTMLURL:  c.issue.HTMLURL,
+			}
+		}
+		for _, ch := range c.checks {
+			card.Checks = append(card.Checks, BoardCheck{Name: ch.Name, Status: ch.Status, Conclusion: ch.Conclusion})
+		}
+		if c.mainBuild != nil {
+			card.MainBuild = &BoardRun{Status: c.mainBuild.Status, Conclusion: c.mainBuild.Conclusion, HTMLURL: c.mainBuild.HTMLURL}
+		}
+		if c.policy != nil && c.pr != nil {
+			card.Policy = withinPolicy(c.policy, c.pr, c.prFiles)
+		}
+		out = append(out, card)
+	}
+	sortBoardCards(out)
+	return out
+}
+
+// sortBoardCards orders cards: live cards first (any non-closed session),
+// then newest updated_at descending.
+func sortBoardCards(cards []BoardCard) {
+	sort.Slice(cards, func(i, j int) bool {
+		ki := cardLive(cards[i])
+		kj := cardLive(cards[j])
+		if ki != kj {
+			return ki
+		}
+		return boardCardUpdatedAt(cards[i]) > boardCardUpdatedAt(cards[j])
+	})
+}
+
+func cardLive(c BoardCard) bool {
+	for i := range c.Sessions {
+		if c.Sessions[i].Status != sessions.StatusClosed {
+			return true
+		}
+	}
+	return false
+}
+
+func boardCardUpdatedAt(c BoardCard) string {
+	best := ""
+	for i := range c.Sessions {
+		m := &c.Sessions[i]
+		t := strings.TrimSpace(m.UpdatedAt)
+		if t == "" {
+			t = strings.TrimSpace(m.StartedAt)
+		}
+		if t > best {
+			best = t
+		}
+	}
+	return best
+}

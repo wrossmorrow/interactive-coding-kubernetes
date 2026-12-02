@@ -46,6 +46,7 @@ type Config struct {
 
 // Server is the session-hub HTTP control plane.
 type Server struct {
+	taskWatcher             *TaskWatcher
 	store                   sessions.Store
 	spawner                 Spawner
 	catalog                 piconfig.Catalog
@@ -285,6 +286,7 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("GET /api/repos", s.handleRepos)
 	pub.HandleFunc("GET /api/hub/events", s.handleHubEvents)
 	pub.HandleFunc("GET /api/sessions", s.handleListSessions)
+	pub.HandleFunc("GET /api/board", s.handleBoard)
 	pub.HandleFunc("POST /api/sessions", s.handleCreateSession)
 	pub.HandleFunc("GET /api/sessions/{id}", s.handleGetSession)
 	pub.HandleFunc("GET /api/sessions/{id}/transcript", s.handleGetTranscript)
@@ -425,6 +427,77 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		return ti > tj
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
+}
+
+// normalizeSessions applies the same running-flag / automated-state normalization
+// used by the session list and returns a fresh, updated-desc-sorted slice.
+func (s *Server) normalizeSessions(ctx context.Context, metas []sessions.Metadata) []sessions.Metadata {
+	running := s.runningSet(ctx, metas)
+	list := make([]sessions.Metadata, 0, len(metas))
+	for i := range metas {
+		meta := metas[i]
+		meta.Running = running[meta.SessionID]
+		if meta.Status == sessions.StatusActive && !meta.Running && !meta.SessionKind.IsAutomated() {
+			meta.Status = sessions.StatusPaused
+		}
+		normalizeAutomatedStatus(&meta)
+		list = append(list, meta)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		ti, tj := updatedOrStarted(list[i]), updatedOrStarted(list[j])
+		return ti > tj
+	})
+	return list
+}
+
+// handleBoard serves the read-only pipeline "board" view: local sessions
+// stitched into cards plus GitHub-cached PR/issue/check/policy data.
+// Fail-open with no GitHub token: 200 with github_configured=false and cards
+// built purely from the local meta index.
+func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	metas := s.listSessionMetas(ctx)
+	if metas == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "failed to list sessions"})
+		return
+	}
+	normalized := s.normalizeSessions(ctx, metas)
+	githubConfigured := s.taskWatcher != nil
+	var cards []BoardCard
+	if githubConfigured {
+		cards = s.taskWatcher.BoardCards(normalized)
+	} else {
+		cards = boardViewFromCards(buildCards(normalized, nil))
+	}
+	writeJSON(w, http.StatusOK, boardResponse{
+		GeneratedAt:      time.Now().UTC().Format(time.RFC3339),
+		GitHubConfigured: githubConfigured,
+		Cards:            cards,
+	})
+}
+
+// SetTaskWatcher attaches the board poller. Safe to call with nil.
+func (s *Server) SetTaskWatcher(w *TaskWatcher) {
+	s.taskWatcher = w
+}
+
+// broadcastBoardUpdate notifies SSE subscribers that the board changed.
+func (s *Server) broadcastBoardUpdate() {
+	b, err := json.Marshal(map[string]any{
+		"type": "board_updated",
+		"at":   time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return
+	}
+	s.subsMu.Lock()
+	defer s.subsMu.Unlock()
+	for ch := range s.subs {
+		select {
+		case ch <- b:
+		default:
+		}
+	}
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {

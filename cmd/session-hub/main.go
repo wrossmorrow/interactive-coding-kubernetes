@@ -56,6 +56,7 @@ func main() {
 		authLogoutURL        = flag.String("auth-logout-url", os.Getenv("SESSION_AUTH_LOGOUT_URL"), "sign-out URL surfaced to the UI (e.g. /oauth2/sign_out)")
 		flushIntervalSec     = flag.Int("flush-interval", 30, "periodic flush interval (seconds) for spawned daemons")
 		wakeupInterval       = flag.Int("wakeup-interval", 60, "GitHub PR wake-up poll interval in seconds (0 disables polling)")
+		boardInterval        = flag.Int("board-interval", 120, "PR board poll interval in seconds (0 disables polling)")
 		githubToken          = flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "optional static GitHub token for PR wake-up polling")
 		githubAppID          = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID for PR wake-up polling (preferred over static token)")
 		githubInstallID      = flag.String("github-app-installation-id", os.Getenv("GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID for PR wake-up polling")
@@ -236,6 +237,27 @@ func main() {
 		GitHubAppTokenProvider: githubAppTokenProvider,
 		RepoListCacheTTL:       repoCacheTTL,
 	})
+
+	if *boardInterval > 0 {
+		var fetcher *hub.GitHubBoardFetcher
+		staticTok := strings.TrimSpace(*githubToken)
+		switch {
+		case githubAppTokenProvider != nil:
+			fetcher = &hub.GitHubBoardFetcher{TokenProvider: githubAppTokenProvider}
+			log.Printf("PR board watcher enabled via GitHub App %s (interval=%ds)", strings.TrimSpace(*githubAppID), *boardInterval)
+		case staticTok != "":
+			fetcher = &hub.GitHubBoardFetcher{Token: staticTok}
+			log.Printf("PR board watcher enabled via static token (interval=%ds)", *boardInterval)
+		default:
+			log.Printf("PR board watcher disabled (no GitHub App or GITHUB_TOKEN configured)")
+		}
+		if fetcher != nil {
+			board := hub.NewTaskWatcher(srv, fetcher, time.Duration(*boardInterval)*time.Second)
+			srv.SetTaskWatcher(board)
+			stopBoard := board.Start(context.Background())
+			defer stopBoard()
+		}
+	}
 
 	if *wakeupInterval > 0 {
 		var fetcher *hub.GitHubReviewFetcher
