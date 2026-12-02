@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -234,6 +236,11 @@ func (g *GitHubBoardFetcher) httpClient() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second}
 }
 
+// errHTTPNotFound marks an HTTP 404 from any board endpoint. It is mapped to
+// ErrAutomergePolicyAbsent only by FetchAutomergePolicy; other endpoints
+// surface a descriptive error.
+var errHTTPNotFound = fmt.Errorf("github board: HTTP 404 not found")
+
 // boardGet performs a conditional GET and decodes the body into out.
 func (g *GitHubBoardFetcher) boardGet(ctx context.Context, rawURL string, etag string, out any) (fetched bool, newETag string, err error) {
 	req, err := g.newRequest(ctx, rawURL)
@@ -253,7 +260,7 @@ func (g *GitHubBoardFetcher) boardGet(ctx context.Context, rawURL string, etag s
 		return false, etag, nil
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return false, etag, ErrAutomergePolicyAbsent
+		return false, etag, fmt.Errorf("%w: %s", errHTTPNotFound, rawURL)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
@@ -297,9 +304,6 @@ func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int,
 	}
 	if !fetched {
 		return nil, etag, true, nil // HTTP 304
-	}
-	if newETag == "" {
-		return nil, "", false, fmt.Errorf("github pull %s#%d: response did not include an ETag header", repo, pr)
 	}
 	return &PullInfo{
 		Number:         raw.Number,
@@ -374,7 +378,7 @@ func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue 
 }
 
 func (g *GitHubBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]CheckRunInfo, string, bool, error) {
-	u := fmt.Sprintf("%s/repos/%s/commits/%s/check-runs", g.baseURL(), repo, urlEscapeSegment(sha))
+	u := fmt.Sprintf("%s/repos/%s/commits/%s/check-runs", g.baseURL(), repo, url.PathEscape(sha))
 	var raw struct {
 		CheckRuns []struct {
 			Name       string `json:"name"`
@@ -397,7 +401,7 @@ func (g *GitHubBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sh
 }
 
 func (g *GitHubBoardFetcher) FetchActionsRuns(ctx context.Context, repo string, branch string, etag string) ([]ActionsRunInfo, string, bool, error) {
-	u := fmt.Sprintf("%s/repos/%s/actions/runs?branch=%s&per_page=5", g.baseURL(), repo, urlEscapeQuery(branch))
+	u := fmt.Sprintf("%s/repos/%s/actions/runs?branch=%s&per_page=5", g.baseURL(), repo, url.QueryEscape(branch))
 	var raw struct {
 		WorkflowRuns []struct {
 			Status     string `json:"status"`
@@ -432,7 +436,7 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 	}
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
-		if err == ErrAutomergePolicyAbsent {
+		if errors.Is(err, errHTTPNotFound) {
 			return nil, etag, false, ErrAutomergePolicyAbsent
 		}
 		return nil, etag, false, err
@@ -462,31 +466,6 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 		return nil, etag, false, nil // present but empty -> treated as absent
 	}
 	return policy, newETag, false, nil
-}
-
-// urlEscapeQuery escapes a query component (branch names) ASCII-safely.
-func urlEscapeQuery(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
-			b.WriteByte(byte(r))
-		case r == '/':
-			b.WriteByte('%')
-			b.WriteByte('2')
-			b.WriteByte('F')
-		default:
-			b.WriteByte('%')
-			b.WriteByte("0123456789ABCDEF"[byte(r)>>4])
-			b.WriteByte("0123456789ABCDEF"[byte(r)&0x0F])
-		}
-	}
-	return b.String()
-}
-
-// urlEscapeSegment escapes a path segment (commit SHA) ASCII-safely.
-func urlEscapeSegment(s string) string {
-	return urlEscapeQuery(s)
 }
 
 // ---------- Automerge-policy glob matching ----------
@@ -562,7 +541,7 @@ func matchSegmentPattern(pat, str string) bool {
 
 var (
 	branchIssueRegex = regexp.MustCompile(`^bot/issue-([0-9]+)$`)
-	bodyIssueRegex   = regexp.MustCompile(`(Closes|Fixes|Resolves)\s+#([0-9]+)`)
+	bodyIssueRegex   = regexp.MustCompile(`(?i)\b(Closes|Fixes|Resolves)\s+#([0-9]+)`)
 )
 
 // stitchIssueNumber extracts the linked issue number from a PR's head branch
@@ -982,6 +961,14 @@ func (w *TaskWatcher) Start(ctx context.Context) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// Initial sweep immediately, so the board has GitHub data right away
+		// rather than after a full --board-interval.
+		select {
+		case <-wctx.Done():
+			return
+		default:
+			w.PollOnce(wctx)
+		}
 		t := time.NewTicker(w.interval)
 		defer t.Stop()
 		for {
@@ -1088,6 +1075,10 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	normalized := w.hub.normalizeSessions(ctx, metas)
 	cards := w.boardViews(normalized)
 	changed := false
+	// Per-sweep dedup: each repo's policy and each (repo, base) runs are
+	// fetched at most once per sweep, no matter how many cards hit them.
+	polledPolicy := map[string]bool{}
+	polledRuns := map[string]bool{}
 	for _, c := range cards {
 		if c == nil || len(c.sessions) == 0 {
 			continue
@@ -1101,7 +1092,7 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		if !c.pollEligible() {
 			continue
 		}
-		if w.pollCard(ctx, c) {
+		if w.pollCard(ctx, c, polledPolicy, polledRuns) {
 			changed = true
 		}
 		// Terminal check after refresh.
@@ -1130,14 +1121,18 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 }
 
 // pollCard refreshes all read-only data for a card. changed reports whether
-// any fresh data was seen.
-func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard) bool {
+// any fresh data was seen. polledPolicy is keyed by repo and polledRuns by
+// "repo#base"; both dedupe fetches across cards within one sweep.
+func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, polledPolicy map[string]bool, polledRuns map[string]bool) bool {
 	changed := false
 	repo := c.repo
 
 	// Automerge policy (per repo, ETag-cached).
-	if w.fetchPolicy(ctx, repo) {
-		changed = true
+	if !polledPolicy[repo] {
+		polledPolicy[repo] = true
+		if w.fetchPolicy(ctx, repo) {
+			changed = true
+		}
 	}
 
 	if c.prNumber > 0 {
@@ -1159,8 +1154,12 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard) bool {
 					changed = true
 				}
 				if pr.Base != "" {
-					if w.fetchActionsRuns(ctx, repo, pr.Base) {
-						changed = true
+					runsKey := repo + "#" + pr.Base
+					if !polledRuns[runsKey] {
+						polledRuns[runsKey] = true
+						if w.fetchActionsRuns(ctx, repo, pr.Base) {
+							changed = true
+						}
 					}
 				}
 			} else if pr.HeadSHA != "" {
