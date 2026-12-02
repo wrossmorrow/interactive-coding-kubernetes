@@ -1414,13 +1414,32 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 		HubToken:    "tok-planner",
 	})
 
-	// The github-auth sidecar stays enabled for planner sessions (repo clone + gh issue create).
-	if len(pod.Spec.InitContainers) != 2 || pod.Spec.InitContainers[0].Name != "egress-proxy" || pod.Spec.InitContainers[1].Name != "github-auth" {
-		t.Fatalf("planner pod should keep egress-proxy + github-auth sidecars, got %+v", pod.Spec.InitContainers)
+	// Planner pods omit the github-auth sidecar entirely: no init container,
+	// no gh-app-key volume, no GITHUB_APP_* env wiring, no author-bot secret mounts.
+	if len(pod.Spec.InitContainers) != 1 || pod.Spec.InitContainers[0].Name != "egress-proxy" {
+		t.Fatalf("planner pod should only have the egress-proxy sidecar, got %+v", pod.Spec.InitContainers)
+	}
+	for _, vol := range pod.Spec.Volumes {
+		if vol.Name == "gh-app-key" {
+			t.Fatal("planner pod must not mount the gh-app-key volume")
+		}
+	}
+	for _, ctr := range append(append([]corev1.Container{}, pod.Spec.Containers...), pod.Spec.InitContainers...) {
+		for _, mount := range ctr.VolumeMounts {
+			if mount.Name == "gh-app-key" || mount.Name == "gh-app-token" {
+				t.Fatalf("planner container %s must not mount %s", ctr.Name, mount.Name)
+			}
+		}
+		for _, ev := range ctr.Env {
+			if strings.HasPrefix(ev.Name, "GITHUB_APP_") || ev.Name == "GITHUB_REPO_NAME" {
+				t.Fatalf("planner container %s must not set %s", ctr.Name, ev.Name)
+			}
+		}
 	}
 
-	// Planner pod wires PI_AGENTS_MD=/opt/agents/planner.md and no analyst token.
-	var hasPlannerMD, hasAnalystTok bool
+	// Planner pod wires PI_AGENTS_MD=/opt/agents/planner.md, the requested repo
+	// (read-only clone via egress-proxy), and no analyst token.
+	var hasPlannerMD, hasAnalystTok, hasRepo bool
 	for _, ev := range pod.Spec.Containers[0].Env {
 		if ev.Name == "PI_AGENTS_MD" && ev.Value == "/opt/agents/planner.md" {
 			hasPlannerMD = true
@@ -1428,12 +1447,18 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 		if ev.Name == "SESSION_ANALYST_TOKEN" {
 			hasAnalystTok = true
 		}
+		if ev.Name == "GITHUB_REPO" && ev.Value == "wrossmorrow/k8s-agents" {
+			hasRepo = true
+		}
 	}
 	if !hasPlannerMD {
 		t.Fatal("planner pod missing PI_AGENTS_MD=/opt/agents/planner.md")
 	}
 	if hasAnalystTok {
 		t.Fatal("planner pod must not set SESSION_ANALYST_TOKEN")
+	}
+	if !hasRepo {
+		t.Fatal("planner pod missing GITHUB_REPO=wrossmorrow/k8s-agents")
 	}
 
 	// Planner sessions default to small (1 CPU / 2Gi / 4Gi).
@@ -1449,24 +1474,29 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 	}
 }
 
-func TestPlannerAgentsMDDocumentsOverScopedToken(t *testing.T) {
-	// agents/planner.md is the effective system prompt for planner pods. The
-	// sandbox retains the author write-branch App token (over-scoped vs the
-	// issue-drafter intent), so the instructions must explicitly document that
-	// enforcement is by-instruction only, not token-level.
+func TestPlannerAgentsMDDocumentsReadOnlyHandoff(t *testing.T) {
+	// agents/planner.md is the effective system prompt for planner pods. Planner
+	// pods omit the github-auth sidecar, so the sandbox is token-level read-only
+	// and the instructions must reflect the read-only clone + Hub UI issue-submit handoff.
 	body, err := os.ReadFile(filepath.Join("..", "..", "agents", "planner.md"))
 	if err != nil {
 		t.Fatalf("read agents/planner.md: %v", err)
 	}
 	text := string(body)
 	for _, want := range []string{
-		"not token-level read-only",
-		"over-scoped",
-		"enforced by these instructions only",
-		"misbehaving or injected planner",
+		"token-level read-only",
+		"Submit as Issue",
+		"## Problem",
+		"## Requested Changes",
+		"## Verification",
 	} {
 		if !strings.Contains(text, want) {
-			t.Fatalf("agents/planner.md missing %q; the planner sandbox is not token-level read-only and enforcement is by-instruction only", want)
+			t.Fatalf("agents/planner.md missing %q; planner sandboxes are token-level read-only and issue submission happens via the Hub UI", want)
+		}
+	}
+	for _, unwanted := range []string{"gh issue create", "over-scoped"} {
+		if strings.Contains(text, unwanted) {
+			t.Fatalf("agents/planner.md must not mention %q; planners have no GitHub write token", unwanted)
 		}
 	}
 }
