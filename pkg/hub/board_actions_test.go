@@ -1,0 +1,459 @@
+package hub_test
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// recordedGitHubRequest captures one inbound request to the fake GitHub API.
+type recordedGitHubRequest struct {
+	Method string
+	Path   string
+	Auth   string
+	Body   []byte
+}
+
+// fakeGitHub is an httptest server standing in for the GitHub REST API.
+type fakeGitHub struct {
+	mu       sync.Mutex
+	requests []recordedGitHubRequest
+	// Status is the status returned for POSTs (default 201).
+	Status int
+	// Body is the response body returned for POSTs.
+	Body map[string]any
+}
+
+func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	f.mu.Lock()
+	f.requests = append(f.requests, recordedGitHubRequest{
+		Method: r.Method,
+		Path:   r.URL.Path,
+		Auth:   r.Header.Get("Authorization"),
+		Body:   body,
+	})
+	f.mu.Unlock()
+
+	status := f.Status
+	if status == 0 {
+		status = http.StatusCreated
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if status >= 300 {
+		w.WriteHeader(status)
+		if f.Body != nil {
+			_ = json.NewEncoder(w).Encode(f.Body)
+			return
+		}
+		_, _ = w.Write([]byte(`{"message":"Forbidden"}`))
+		return
+	}
+	if f.Body == nil {
+		f.Body = map[string]any{
+			"number":   42,
+			"html_url": "https://github.com/owner/name/issues/42",
+		}
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(f.Body)
+}
+
+func (f *fakeGitHub) recorded() []recordedGitHubRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]recordedGitHubRequest, len(f.requests))
+	copy(out, f.requests)
+	return out
+}
+
+func newBoardActionsServer(t *testing.T, auth hub.AuthConfig, githubURL string) *hub.Server {
+	t.Helper()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hub.NewServer(hub.Config{
+		Store:            store,
+		Spawner:          &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		Auth:             auth,
+		GitHubAPIBaseURL: githubURL,
+	})
+}
+
+func boardPost(t *testing.T, h http.Handler, target string, body any, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = strings.NewReader(string(b))
+	}
+	req := httptest.NewRequest(http.MethodPost, target, reader)
+	req.Host = "localhost"
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestBoardActionsNoneModeForbidden(t *testing.T) {
+	srv := newBoardActionsServer(t, hub.AuthConfig{}, "https://github.invalid")
+	h := srv.Routes()
+
+	// even with a token-shaped header, none mode must not pick it up
+	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix"} {
+		rec := boardPost(t, h, target, map[string]any{"repo": "owner/name", "title": "t"}, map[string]string{
+			"X-Forwarded-Access-Token": "ghp_should_be_ignored",
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST %s status = %d, want 403 (body=%s)", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// /api/me reports no write capability.
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-Access-Token", "ghp_should_be_ignored")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var me map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me["authMode"] != "none" || me["canWriteGitHub"] != false {
+		t.Fatalf("unexpected /api/me body: %s", rec.Body.String())
+	}
+}
+
+func TestBoardActionsProxyHeadersWithoutTokenForbidden(t *testing.T) {
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, "https://github.invalid")
+	h := srv.Routes()
+
+	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix"} {
+		rec := boardPost(t, h, target, map[string]any{"repo": "owner/name", "title": "t", "issue_number": 1}, map[string]string{
+			"X-Forwarded-User": "alice",
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST %s status = %d, want 403 (body=%s)", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// /api/me reports no write capability without a token.
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-User", "alice")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var me map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me["user"] != "alice" {
+		t.Fatalf("expected user=alice, got %s", rec.Body.String())
+	}
+	if me["canWriteGitHub"] != false {
+		t.Fatalf("expected canWriteGitHub=false, got %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "X-Forwarded-Access-Token") {
+		t.Fatalf("unexpected header leak in /api/me: %s", rec.Body.String())
+	}
+}
+
+func TestMeDoesNotLeakAccessToken(t *testing.T) {
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, "https://github.invalid")
+	h := srv.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-User", "alice")
+	req.Header.Set("X-Forwarded-Access-Token", "ghp_secret_token_value")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/me status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "ghp_secret_token_value") {
+		t.Fatalf("GET /api/me leaked the access token: %s", rec.Body.String())
+	}
+	var me map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me["canWriteGitHub"] != true {
+		t.Fatalf("expected canWriteGitHub=true, got %s", rec.Body.String())
+	}
+}
+
+func TestBoardCreateIssueWithAndWithoutSolve(t *testing.T) {
+	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	// without solve
+	rec := boardPost(t, h, "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "body": "world", "solve": false,
+	}, headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var created map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created["issue_number"] != float64(42) || created["html_url"] != "https://github.com/owner/name/issues/42" {
+		t.Fatalf("unexpected issue response: %s", rec.Body.String())
+	}
+	if _, hasComment := created["solve_comment_url"]; hasComment {
+		t.Fatalf("expected no solve_comment_url, got %s", rec.Body.String())
+	}
+
+	// with solve
+	gh.Status = 201
+	rec = boardPost(t, h, "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "body": "world", "solve": true,
+	}, headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created["solve_comment_url"] != "https://github.com/owner/name/issues/42" {
+		t.Fatalf("expected solve_comment_url, got %s", rec.Body.String())
+	}
+
+	// verify the exact GitHub requests
+	reqs := gh.recorded()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 recorded requests, got %d: %+v", len(reqs), reqs)
+	}
+	// 1: first create issue
+	if reqs[0].Method != http.MethodPost || reqs[0].Path != "/repos/owner/name/issues" {
+		t.Fatalf("request 1: %s %s", reqs[0].Method, reqs[0].Path)
+	}
+	if reqs[0].Auth != "Bearer ghp_test_token" {
+		t.Fatalf("request 1 auth = %q", reqs[0].Auth)
+	}
+	var createBody map[string]any
+	if err := json.Unmarshal(reqs[0].Body, &createBody); err != nil {
+		t.Fatal(err)
+	}
+	if createBody["title"] != "hello" || createBody["body"] != "world" {
+		t.Fatalf("request 1 body = %s", reqs[0].Body)
+	}
+	// 2: second create issue (solve variant)
+	if reqs[1].Path != "/repos/owner/name/issues" {
+		t.Fatalf("request 2: %s", reqs[1].Path)
+	}
+	// 3: comment
+	if reqs[2].Path != "/repos/owner/name/issues/42/comments" {
+		t.Fatalf("request 3: %s", reqs[2].Path)
+	}
+	var commentBody map[string]any
+	if err := json.Unmarshal(reqs[2].Body, &commentBody); err != nil {
+		t.Fatal(err)
+	}
+	if commentBody["body"] != "/solve" {
+		t.Fatalf("request 3 body = %s", reqs[2].Body)
+	}
+}
+
+func TestBoardSolvePlainResumeAndInstructions(t *testing.T) {
+	gh := &fakeGitHub{Body: map[string]any{"html_url": "https://github.com/owner/name/issues/7#issuecomment-1"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	cases := []struct {
+		name string
+		body map[string]any
+		want string
+	}{
+		{"plain", map[string]any{"repo": "owner/name", "issue_number": 7}, "/solve"},
+		{"resume", map[string]any{"repo": "owner/name", "issue_number": 7, "resume_run_id": "123"}, "/solve resume 123"},
+		{"extra", map[string]any{"repo": "owner/name", "issue_number": 7, "extra_instructions": "do the thing"}, "/solve\ndo the thing"},
+		{"resume+extra", map[string]any{"repo": "owner/name", "issue_number": 7, "resume_run_id": "123", "extra_instructions": "do the thing"}, "/solve resume 123\ndo the thing"},
+	}
+	for _, tc := range cases {
+		rec := boardPost(t, h, "/api/board/solve", tc.body, headers)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("%s: status = %d, want 201 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out["comment_url"] != "https://github.com/owner/name/issues/7#issuecomment-1" {
+			t.Fatalf("%s: unexpected response: %s", tc.name, rec.Body.String())
+		}
+	}
+
+	reqs := gh.recorded()
+	if len(reqs) != len(cases) {
+		t.Fatalf("expected %d recorded requests, got %d", len(cases), len(reqs))
+	}
+	for i, tc := range cases {
+		if reqs[i].Method != http.MethodPost || reqs[i].Path != "/repos/owner/name/issues/7/comments" {
+			t.Fatalf("%s: request = %s %s", tc.name, reqs[i].Method, reqs[i].Path)
+		}
+		if reqs[i].Auth != "Bearer ghp_test_token" {
+			t.Fatalf("%s: auth = %q", tc.name, reqs[i].Auth)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[i].Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["body"] != tc.want {
+			t.Fatalf("%s: comment body = %q, want %q", tc.name, body["body"], tc.want)
+		}
+	}
+}
+
+func TestBoardFixPlainResumeAndInstructions(t *testing.T) {
+	gh := &fakeGitHub{Body: map[string]any{"html_url": "https://github.com/owner/name/pull/9#issuecomment-2"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	cases := []struct {
+		name string
+		body map[string]any
+		want string
+	}{
+		{"plain", map[string]any{"repo": "owner/name", "pr_number": 9}, "/fix"},
+		{"resume", map[string]any{"repo": "owner/name", "pr_number": 9, "resume_run_id": "999"}, "/fix resume 999"},
+		{"extra", map[string]any{"repo": "owner/name", "pr_number": 9, "extra_instructions": "fix it"}, "/fix\nfix it"},
+	}
+	for _, tc := range cases {
+		rec := boardPost(t, h, "/api/board/fix", tc.body, headers)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("%s: status = %d, want 201 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out["comment_url"] != "https://github.com/owner/name/pull/9#issuecomment-2" {
+			t.Fatalf("%s: unexpected response: %s", tc.name, rec.Body.String())
+		}
+	}
+	reqs := gh.recorded()
+	if len(reqs) != len(cases) {
+		t.Fatalf("expected %d recorded requests, got %d", len(cases), len(reqs))
+	}
+	for i, tc := range cases {
+		if reqs[i].Path != "/repos/owner/name/issues/9/comments" {
+			t.Fatalf("%s: path = %s", tc.name, reqs[i].Path)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[i].Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["body"] != tc.want {
+			t.Fatalf("%s: comment body = %q, want %q", tc.name, body["body"], tc.want)
+		}
+	}
+}
+
+func TestBoardActionsValidation(t *testing.T) {
+	gh := &fakeGitHub{}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	cases := []struct {
+		name   string
+		target string
+		body   map[string]any
+	}{
+		{"bad repo ../etc", "/api/board/issues", map[string]any{"repo": "../etc", "title": "t"}},
+		{"bad repo path traversal", "/api/board/solve", map[string]any{"repo": "owner/../name", "issue_number": 1}},
+		{"missing title", "/api/board/issues", map[string]any{"repo": "owner/name"}},
+		{"empty title", "/api/board/issues", map[string]any{"repo": "owner/name", "title": "  "}},
+		{"non-numeric resume_run_id (solve)", "/api/board/solve", map[string]any{"repo": "owner/name", "issue_number": 1, "resume_run_id": "abc"}},
+		{"non-numeric resume_run_id (fix)", "/api/board/fix", map[string]any{"repo": "owner/name", "pr_number": 1, "resume_run_id": "1x"}},
+		{"non-positive issue_number", "/api/board/solve", map[string]any{"repo": "owner/name", "issue_number": 0}},
+		{"non-positive pr_number", "/api/board/fix", map[string]any{"repo": "owner/name", "pr_number": -3}},
+	}
+	for _, tc := range cases {
+		rec := boardPost(t, h, tc.target, tc.body, headers)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out["success"] != false {
+			t.Fatalf("%s: expected success=false, got %s", tc.name, rec.Body.String())
+		}
+	}
+	if len(gh.recorded()) != 0 {
+		t.Fatalf("expected no GitHub requests on validation failure, got %+v", gh.recorded())
+	}
+}
+
+func TestBoardActionsUpstreamErrorPropagation(t *testing.T) {
+	// Upstream 403 with a token-containing-ish message: the hub must propagate
+	// the 403 and never echo the access token.
+	gh := &fakeGitHub{Status: http.StatusForbidden, Body: map[string]any{
+		"message": "ghp_secret_token_value must not echo",
+	}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	rec := boardPost(t, h, "/api/board/solve", map[string]any{"repo": "owner/name", "issue_number": 1}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_secret_token_value",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "ghp_secret_token_value") {
+		t.Fatalf("upstream error echoed the access token: %s", rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["success"] != false {
+		t.Fatalf("expected success=false, got %s", rec.Body.String())
+	}
+}

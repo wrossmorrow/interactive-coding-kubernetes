@@ -16,8 +16,9 @@ const (
 // DefaultHeader names are the conventional oauth2-proxy / ingress-gateway
 // header names; they are conservative defaults, not coupling to a specific IdP.
 const (
-	DefaultUserHeader  = "X-Forwarded-User"
-	DefaultEmailHeader = "X-Forwarded-Email"
+	DefaultUserHeader        = "X-Forwarded-User"
+	DefaultEmailHeader       = "X-Forwarded-Email"
+	DefaultAccessTokenHeader = "X-Forwarded-Access-Token"
 )
 
 // AuthConfig configures the trusted-proxy identity header contract.
@@ -30,17 +31,22 @@ const (
 // /internal/*, /mcp, and the health endpoints are deliberately NOT gated by
 // this config: they authenticate with their own bearer tokens / are unauthenticated.
 type AuthConfig struct {
-	Mode         string   // "none" (default) | "proxy-headers"
-	UserHeader   string   // header carrying the authenticated user (default X-Forwarded-User)
-	EmailHeader  string   // fallback email header (default X-Forwarded-Email)
-	AllowedUsers []string // optional allowlist matching resolved user or email
-	LogoutURL    string   // optional sign-out URL surfaced to the UI
+	Mode              string   // "none" (default) | "proxy-headers"
+	UserHeader        string   // header carrying the authenticated user (default X-Forwarded-User)
+	EmailHeader       string   // fallback email header (default X-Forwarded-Email)
+	AccessTokenHeader string   // header carrying the logged-in user's GitHub access token (default X-Forwarded-Access-Token)
+	AllowedUsers      []string // optional allowlist matching resolved user or email
+	LogoutURL         string   // optional sign-out URL surfaced to the UI
 }
 
 // Identity is the authenticated principal resolved from trusted proxy headers.
 type Identity struct {
 	User  string // resolved user: UserHeader value, falling back to EmailHeader value
 	Email string // resolved email: EmailHeader value (may be empty)
+	// AccessToken is the trusted-proxy-injected bearer token for the logged-in
+	// user. It is populated ONLY when auth mode is proxy-headers and is never
+	// logged, persisted, or returned in API responses.
+	AccessToken string `json:"-"`
 }
 
 // identityContextKey is the unexported context key for the Identity resolved by
@@ -88,6 +94,10 @@ func normalizeAuthConfig(cfg AuthConfig) AuthConfig {
 	if cfg.EmailHeader == "" {
 		cfg.EmailHeader = DefaultEmailHeader
 	}
+	cfg.AccessTokenHeader = strings.TrimSpace(cfg.AccessTokenHeader)
+	if cfg.AccessTokenHeader == "" {
+		cfg.AccessTokenHeader = DefaultAccessTokenHeader
+	}
 	cfg.LogoutURL = strings.TrimSpace(cfg.LogoutURL)
 	allowed := make([]string, 0, len(cfg.AllowedUsers))
 	for _, u := range cfg.AllowedUsers {
@@ -101,13 +111,19 @@ func normalizeAuthConfig(cfg AuthConfig) AuthConfig {
 
 // resolveIdentity extracts the authenticated principal from the request headers.
 // The user is the UserHeader value, falling back to the EmailHeader value.
+// The access token is populated only in proxy-headers mode so a stray token
+// header in "none" mode is never picked up.
 func resolveIdentity(r *http.Request, cfg AuthConfig) Identity {
 	user := strings.TrimSpace(r.Header.Get(cfg.UserHeader))
 	email := strings.TrimSpace(r.Header.Get(cfg.EmailHeader))
 	if user == "" {
 		user = email
 	}
-	return Identity{User: user, Email: email}
+	id := Identity{User: user, Email: email}
+	if cfg.Mode == AuthModeProxyHeaders {
+		id.AccessToken = strings.TrimSpace(r.Header.Get(cfg.AccessTokenHeader))
+	}
+	return id
 }
 
 // allowed reports whether the resolved identity matches the allowlist
@@ -151,16 +167,19 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 }
 
 // handleMe serves GET /api/me: the authenticated principal plus the configured
-// logout URL. In "none" mode it returns { "authMode": "none" }.
+// logout URL and whether the caller may perform GitHub write actions. The
+// access token itself is never returned. In "none" mode it returns
+// { "authMode": "none", "canWriteGitHub": false }.
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if s.auth.Mode != AuthModeProxyHeaders {
-		writeJSON(w, http.StatusOK, map[string]any{"authMode": "none"})
+		writeJSON(w, http.StatusOK, map[string]any{"authMode": "none", "canWriteGitHub": false})
 		return
 	}
 	id, _ := IdentityFromContext(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":      id.User,
-		"email":     id.Email,
-		"logoutUrl": s.auth.LogoutURL,
+		"user":           id.User,
+		"email":          id.Email,
+		"logoutUrl":      s.auth.LogoutURL,
+		"canWriteGitHub": id.AccessToken != "",
 	})
 }
