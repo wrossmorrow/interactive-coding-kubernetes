@@ -101,7 +101,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "" } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -156,7 +156,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     prompt: () => null,
   };
 
-  const fakeLocation = { hash: "" };
+  const fakeLocation = { hash };
 
   const ok = (data) => ({ ok: true, statusText: "OK", json: async () => data });
   const fetchImpl = async (url, opts = {}) => {
@@ -232,7 +232,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   });
 
   return {
-    context, document, eventSources, calls, meta,
+    context, document, eventSources, calls, meta, location: fakeLocation,
     storage: context.localStorage._map,
     storageView() { const v = context.localStorage.getItem("piworkbench.view"); return v == null ? null : JSON.parse(v); },
     element(sel) { return getEl(sel); },
@@ -288,10 +288,14 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
 
 async function bootApp(opts) {
   const env = makeEnv(opts);
+  if (opts && opts.storedView) env.storage.set("piworkbench.view", JSON.stringify(opts.storedView));
+  if (opts && opts.hash) env.location.hash = opts.hash;
   if (opts && opts.holdTranscripts) env.holdTranscripts();
   if (opts && opts.holdRepos) env.holdRepos();
   vm.runInContext(APP_JS, env.context, { filename: "app.js" });
-  const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
+  const title = (opts && opts.storedView === "factory")
+    ? "π factory"
+    : (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
     if (env.element("#tb-title").textContent === title) return env;
     await new Promise((r) => setTimeout(r, 5));
@@ -947,4 +951,51 @@ test("Escape aborts again after switching back to the sessions view", async () =
   env.element("#view-sessions").click();
   env.document._fire("keydown", ESC);
   assert.equal(env.abortCalls().length, 1, "sessions view aborts normally");
+});
+
+test("factory-view boot restores the hash session on switch back to the sessions view", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  // Boot in factory view: the hash session is deliberately not restored —
+  // the board owns the UI until the user switches back.
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  assert.equal(env.element("#view-factory").classList.contains("active"), true);
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.storageView(), "factory");
+
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
+  assert.equal(env.element("#view-sessions").classList.contains("active"), true);
+  assert.equal(env.element("#board").hidden, true);
+  assert.equal(env.element("#scroll").hidden, false);
+});
+
+test("factory-view boot falls back to the first session on switch back", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
+  assert.equal(env.element("#board").hidden, true);
+});
+
+test("factory-view boot leaves an empty hash-less URL honored when the sessions view is re-selected", async () => {
+  // A stale hash for an unknown session falls back to the first session the
+  // same way the default boot does.
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/does-not-exist",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
 });

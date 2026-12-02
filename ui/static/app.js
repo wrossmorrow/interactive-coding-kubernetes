@@ -652,7 +652,14 @@ function setView(view) {
   if (next === currentView()) return;
   store.set("view", next);
   applyView(next);
-  if (next === VIEWS.FACTORY) loadBoard();
+  if (next === VIEWS.FACTORY) {
+    loadBoard();
+  } else if (!H.currentId && H.sessions.size > 0) {
+    // Factory boot skips session restore; re-establish it on the way back to
+    // the sessions view so the UI matches the URL. (With zero sessions the
+    // root stays blank — there is nothing to select.)
+    void restoreInitialSession();
+  }
 }
 
 $("#view-factory").onclick = () => setView(VIEWS.FACTORY);
@@ -1605,6 +1612,24 @@ document.addEventListener("keydown", (e) => {
   if (S.streaming && isLiveSession(H.currentMeta)) abortActiveRun();
 });
 
+// restoreInitialSession re-establishes the session the URL names (hash) or
+// the first-available session. Used at boot and, when the factory view was
+// booted, on the first switch back to the sessions view.
+async function restoreInitialSession() {
+  if (H.currentId) return;
+  const hashId = location.hash.startsWith("#s/") ? location.hash.slice(3) : "";
+  if (hashId && H.sessions.has(hashId)) {
+    await selectSession(hashId, true);
+    return;
+  }
+  if (H.sessions.size > 0) {
+    const first = [...H.sessions.values()][0];
+    await selectSession(first.session_id, true);
+    return;
+  }
+  T.root.append(el("div", "empty", "Create a new session from the sidebar to begin."));
+}
+
 // ---------------------------------------------------------------- boot
 
 (async function boot() {
@@ -1621,13 +1646,5 @@ document.addEventListener("keydown", (e) => {
     await loadBoard();
     return;
   }
-  const hashId = location.hash.startsWith("#s/") ? location.hash.slice(3) : "";
-  if (hashId && H.sessions.has(hashId)) {
-    await selectSession(hashId, true);
-  } else if (H.sessions.size > 0) {
-    const first = [...H.sessions.values()][0];
-    await selectSession(first.session_id, true);
-  } else {
-    T.root.append(el("div", "empty", "Create a new session from the sidebar to begin."));
-  }
+  await restoreInitialSession();
 })();
