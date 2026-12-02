@@ -101,7 +101,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -115,6 +115,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // (appended to transcriptFetchGates, in issue order). releaseTranscriptFetch(i)
   // resolves gate i individually so tests can resolve concurrent fetches out of order.
   let transcriptFetchGates = null;
+  // When an id is armed here, the /api/sessions/{id} fetch awaits its gate
+  // (used to resolve the restore / explicit-selection fetches out of order).
+  const sessionGates = new Map();
   const calls = [];
   const elements = new Map();
   const eventSources = [];
@@ -129,6 +132,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#working", "#spinner", "#modal-backdrop", "#menu", "#dialog",
     "#archive-banner", "#busy-banner", "#conn", "#jump", "#editor",
     "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
+    "#board",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -155,7 +159,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     prompt: () => null,
   };
 
-  const fakeLocation = { hash: "" };
+  const fakeLocation = { hash };
 
   const ok = (data) => ({ ok: true, statusText: "OK", json: async () => data });
   const fetchImpl = async (url, opts = {}) => {
@@ -163,15 +167,27 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     const body = opts.body ? JSON.parse(opts.body) : null;
     calls.push({ url, method, body });
     if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
+    if (url === "/api/board") {
+      if (boardStatus !== 200) return { ok: false, status: boardStatus, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
+      return ok(boardResponse !== null ? boardResponse : { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [] });
+    }
     if (url === "/api/models") return ok({ models: [], defaultModel: "" });
     if (url === "/api/repos") {
       if (repoGate) await repoGate.promise;
       if (repoListStatus !== 200) return { ok: false, status: repoListStatus, statusText: "Unavailable", json: async () => ({ configured: false, repos: [], error: "github app not configured" }) };
       return ok({ configured: true, repos: repoList || [] });
     }
-    if (url === "/api/sessions") return ok({ sessions: [meta] });
-    if (url === `/api/sessions/${meta.session_id}`) return ok(meta);
-    if (second && url === `/api/sessions/${second.session_id}`) return ok(second);
+    if (url === "/api/sessions") return ok({ sessions: sessionsList !== null ? sessionsList : [meta] });
+    if (url === `/api/sessions/${meta.session_id}`) {
+      const g = sessionGates.get(meta.session_id);
+      if (g) await g.promise;
+      return ok(meta);
+    }
+    if (second && url === `/api/sessions/${second.session_id}`) {
+      const g = sessionGates.get(second.session_id);
+      if (g) await g.promise;
+      return ok(second);
+    }
     if (url === `/api/sessions/${meta.session_id}/transcript`) {
       // Assign the body at issue time (fetch entry) so concurrent fetches are
       // stamped with distinct bodies even if they resolve out of order.
@@ -209,7 +225,15 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     document,
     window: fakeWindow,
     location: fakeLocation,
-    localStorage: { getItem: () => null, setItem: () => {} },
+    localStorage: (() => {
+      const map = new Map();
+      return {
+        getItem: (k) => (map.has(k) ? map.get(k) : null),
+        setItem: (k, v) => { map.set(k, String(v)); },
+        removeItem: (k) => { map.delete(k); },
+        _map: map,
+      };
+    })(),
     navigator: { clipboard: { writeText: async () => {} } },
     fetch: fetchImpl,
     EventSource: FakeEventSource,
@@ -219,13 +243,21 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   });
 
   return {
-    context, document, eventSources, calls, meta,
+    context, document, eventSources, calls, meta, location: fakeLocation,
+    storage: context.localStorage._map,
+    storageView() { const v = context.localStorage.getItem("piworkbench.view"); return v == null ? null : JSON.parse(v); },
     element(sel) { return getEl(sel); },
     fireSessionEvent(ev) {
       const es = eventSources[eventSources.length - 1];
       assert.ok(es, "expected a session EventSource");
       es.onmessage({ data: JSON.stringify(ev) });
     },
+    fireHubEvent(ev) {
+      const es = eventSources.find((e) => e.url === "/api/hub/events");
+      assert.ok(es, "expected a hub EventSource");
+      es.onmessage({ data: JSON.stringify(ev) });
+    },
+    boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
     abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
     holdTranscripts() {
       if (transcriptGate) return;
@@ -251,6 +283,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       transcriptGate = null;
       g.resolve();
     },
+    holdSessionFetch(id) {
+      if (sessionGates.has(id)) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      sessionGates.set(id, { promise, resolve });
+    },
+    releaseSessionFetch(id) {
+      const g = sessionGates.get(id);
+      if (!g) return;
+      sessionGates.delete(id);
+      g.resolve();
+    },
     holdTranscriptFetches() {
       if (transcriptFetchGates) return;
       transcriptFetchGates = [];
@@ -267,10 +311,14 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
 
 async function bootApp(opts) {
   const env = makeEnv(opts);
+  if (opts && opts.storedView) env.storage.set("piworkbench.view", JSON.stringify(opts.storedView));
+  if (opts && opts.hash) env.location.hash = opts.hash;
   if (opts && opts.holdTranscripts) env.holdTranscripts();
   if (opts && opts.holdRepos) env.holdRepos();
   vm.runInContext(APP_JS, env.context, { filename: "app.js" });
-  const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
+  const title = (opts && opts.storedView === "factory")
+    ? "π factory"
+    : (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
     if (env.element("#tb-title").textContent === title) return env;
     await new Promise((r) => setTimeout(r, 5));
@@ -670,4 +718,504 @@ test("boot hides the sign-out link when no logoutUrl is configured", async () =>
   const env = await bootApp({ meResponse: { user: "alice", email: "", logoutUrl: "" } });
   await waitFor(() => env.element("#auth-user").textContent === "alice", { what: "auth user to appear" });
   assert.equal(env.element("#auth-logout").hidden, true, "no sign-out link without a logoutUrl");
+});
+
+// ── π factory board (issue #55) ──
+
+function textTree(e) {
+  let t = e._text || "";
+  for (const c of e.children || []) t += " " + (c instanceof FakeElement ? textTree(c) : (c.text || ""));
+  return t;
+}
+
+function findChildrenByClass(node, cls) {
+  const out = [];
+  for (const c of node.children || []) {
+    if (c instanceof FakeElement) {
+      if ((c.className || "").split(/\s+/).includes(cls)) out.push(c);
+      out.push(...findChildrenByClass(c, cls));
+    }
+  }
+  return out;
+}
+
+const boardLiveCard = {
+  repo: "owner/repo",
+  issue_number: 7,
+  issue: { number: 7, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/7" },
+  pr_number: 11,
+  pr: { number: 11, title: "fix the thing", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-7", body: "", changed_files: 5, additions: 210, deletions: 44, html_url: "https://github.com/owner/repo/pull/11" },
+  checks: [{ name: "ci", status: "completed", conclusion: "success" }],
+  main_build: null,
+  policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: true, within_lines: true, blocked_path_hits: [] },
+  sessions: [
+    { session_id: "sess_2", session_name: "worker-1", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z" },
+  ],
+  stats: { tokens: { input: 1200, output: 300 }, tool_calls: 42, review_sessions: 1, fix_sessions: 0, wakeups: 2 },
+};
+
+const boardMergedCard = {
+  repo: "owner/repo",
+  issue_number: 9,
+  issue: { number: 9, state: "closed", closed_at: "2025-01-02T00:00:00Z", labels: [], html_url: "https://github.com/owner/repo/issues/9" },
+  pr_number: 14,
+  pr: { number: 14, title: "ship it", state: "closed", merged: true, merged_at: "2025-01-02T00:00:00Z", merge_commit_sha: "abc123", base: "main", head: "bot/issue-9", body: "", changed_files: 8, additions: 200, deletions: 30, html_url: "https://github.com/owner/repo/pull/14" },
+  checks: [{ name: "ci", status: "completed", conclusion: "success" }],
+  main_build: { status: "completed", conclusion: "success", html_url: "https://github.com/owner/repo/actions/runs/1" },
+  policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: true, within_lines: true, blocked_path_hits: [] },
+  sessions: [
+    { session_id: "sess_2", session_name: "review-1", session_kind: "review", status: "closed", updated_at: "2025-01-02T00:00:00Z" },
+  ],
+  stats: { tokens: { input: 100, output: 50 }, tool_calls: 7, review_sessions: 3, fix_sessions: 1, wakeups: 0 },
+};
+
+const boardExceededCard = {
+  repo: "owner/repo",
+  issue_number: 12,
+  issue: { number: 12, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/12" },
+  pr_number: 16,
+  pr: { number: 16, title: "big change", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-12", body: "", changed_files: 12, additions: 900, deletions: 500, html_url: "https://github.com/owner/repo/pull/16" },
+  checks: [{ name: "ci", status: "completed", conclusion: "failure" }],
+  main_build: null,
+  policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: false, within_lines: false, blocked_path_hits: ["charts/values.yaml"] },
+  sessions: [
+    { session_id: "sess_2", session_name: "worker-2", session_kind: "interactive", status: "active", updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 3, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardRichResponse = () => ({
+  generated_at: "2025-01-03T00:00:00Z",
+  github_configured: true,
+  cards: [boardLiveCard, boardMergedCard, boardExceededCard],
+});
+
+test("view switcher toggles the factory/sessions views and persists the selection", async () => {
+  const env = await bootApp();
+  assert.equal(env.element("#view-sessions").classList.contains("active"), true, "sessions is the default view");
+  assert.equal(env.element("#board").hidden, true);
+  assert.equal(env.storageView(), null);
+
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#view-factory").classList.contains("active"), true);
+  assert.equal(env.element("#board").hidden, false);
+  assert.equal(env.element("#scroll").hidden, true);
+  assert.equal(env.element("#bottom").hidden, true);
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.storageView(), "factory");
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#view-sessions").classList.contains("active"), true);
+  assert.equal(env.element("#board").hidden, true);
+  assert.equal(env.element("#scroll").hidden, false);
+  assert.equal(env.element("#bottom").hidden, false);
+  assert.equal(env.element("#tb-title").textContent, baseMeta.session_name, "sessions view restores the session topbar");
+  assert.equal(env.storageView(), "sessions");
+});
+
+test("factory board renders cards, policy problems, and merged/main-build states", async () => {
+  const env = await bootApp({ boardResponse: boardRichResponse() });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });
+
+  const text = textTree(env.element("#board"));
+  assert.ok(text.includes("π factory — 3 tasks"), `expected task count in the header, got: ${text}`);
+  assert.ok(text.includes("owner/repo"));
+  // PR open card:
+  assert.ok(text.includes("issue #7"));
+  assert.ok(text.includes("PR #11"));
+  assert.ok(text.includes("PR open"));
+  assert.ok(text.includes("checks pass"));
+  assert.ok(text.includes("within policy"));
+  assert.ok(text.includes("5 files"));
+  assert.ok(text.includes("+210"));
+  // Merged card with main build:
+  assert.ok(text.includes("PR merged"));
+  assert.ok(text.includes("main build ✓"));
+  assert.ok(text.includes("issue #9 closed"));
+  // Policy-exceeded card:
+  assert.ok(text.includes("exceeds maxChangedFiles"));
+  assert.ok(text.includes("exceeds maxChangedLines"));
+  assert.ok(text.includes("blockedPaths: charts/values.yaml"));
+  assert.ok(text.includes("checks fail"));
+  assert.ok(text.includes("review ×1"));
+  assert.ok(text.includes("review ×3"));
+  assert.ok(text.includes("fix ×1"));
+  assert.ok(text.includes("[review]"));
+  // Links carry hrefs:
+  const linkTexts = findChildrenByClass(env.element("#board"), "board-link").map((a) => a.href);
+  assert.ok(linkTexts.includes("https://github.com/owner/repo/issues/7"));
+  assert.ok(linkTexts.includes("https://github.com/owner/repo/pull/11"));
+});
+
+test("factory board degrades GitHub fields when github_configured is false", async () => {
+  const env = await bootApp({ boardResponse: {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: false,
+    cards: [{ repo: "owner/repo", issue_number: 7, sessions: [{ session_id: "sess_2", session_name: "worker-x", session_kind: "interactive", status: "active", updated_at: "2025-01-03T00:00:00Z" }], stats: { tokens: { input: 120 }, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 } }],
+  } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "degraded card" });
+  const text = textTree(env.element("#board"));
+  assert.ok(text.includes("GitHub not configured"), `expected degradation hint, got: ${text}`);
+  assert.ok(text.includes("no PR yet"));
+  assert.ok(text.includes("issue #7"));
+  assert.ok(!text.includes("checks pass"), "no GitHub checks without a configured GitHub");
+});
+
+test("session_updated refetches the board (debounced) only while the factory view is open", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  const before = env.boardCalls();
+
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:05Z" } });
+  assert.equal(env.boardCalls(), before, "refetch must be debounced (not immediate)");
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 5000, what: "debounced refetch" });
+});
+
+test("session_updated does NOT refetch the board while the sessions view is active", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  assert.equal(env.storageView(), null, "sessions view is the default");
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 3500));
+  assert.equal(env.boardCalls(), 0, "no /api/board fetch while sessions view is active");
+});
+
+test("board_updated hub events refetch the board immediately", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  const before = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "immediate board_updated refetch" });
+});
+
+test("a failed /api/board fetch fails open and leaves the sessions view usable", async () => {
+  const env = await bootApp({ boardStatus: 500 });
+  env.element("#view-factory").click();
+  await waitFor(() => textTree(env.element("#board")).includes("Board unavailable"), { what: "error hint" });
+  assert.equal(env.element("#board").hidden, false, "board stays visible with the error hint");
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#tb-title").textContent, baseMeta.session_name, "sessions view still works after a board failure");
+  assert.equal(env.element("#board").hidden, true);
+});
+
+test("clicking a board session chip switches to the sessions view and selects it", async () => {
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardMergedCard] },
+    secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length === 1, { what: "session chip" });
+  const chip = findChildrenByClass(env.element("#board"), "bsess")[0];
+  chip.click();
+  await waitFor(() => env.element("#tb-title").textContent === "second-sess", { what: "session selected" });
+  assert.equal(env.storageView(), "sessions");
+  assert.equal(env.element("#board").hidden, true);
+});
+
+test("session_updated in factory view does not repaint the topbar or banner", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.element("#tb-badge").hidden, true);
+  assert.equal(env.element("#tb-actions").children.length, 0);
+  assert.equal(env.element("#archive-banner").hidden, true);
+
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: "2025-01-03T00:00:05Z" } });
+  await waitFor(() => env.boardCalls() >= 2, { timeoutMs: 5000, what: "debounced board refetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory", "factory title must survive session_updated");
+  assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in factory view");
+  assert.equal(env.element("#tb-actions").children.length, 0, "no live action buttons in factory view");
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
+});
+
+test("session_updated in factory view still keeps the sessions-view state refreshed", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: "2025-01-03T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 100));
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#tb-title").textContent, "renamed-session", "sessions view paints the latest session meta on switch back");
+  assert.equal(env.element("#board").hidden, true);
+});
+
+test("session_paused in factory view does not repaint the topbar or banner or connect an EventSource", async () => {
+  const env = await bootApp();
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+
+  const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
+  env.fireSessionEvent({ type: "session_paused" });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "π factory", "factory title must survive session_paused");
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
+  assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "no session EventSource connected in factory view");
+});
+
+test("session_closed in factory view does not repaint the topbar or banner", async () => {
+  const env = await bootApp();
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+
+  env.fireSessionEvent({ type: "session_closed" });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "π factory", "factory title must survive session_closed");
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
+});
+
+test("session_paused in the sessions view still repaints via selectSession", async () => {
+  const env = await bootApp();
+  assert.equal(env.element("#tb-title").textContent, "test-session");
+
+  const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
+  env.fireSessionEvent({ type: "session_paused" });
+  await waitFor(() => env.eventSources.filter((e) => e.url.endsWith("/api/events")).length > sessionESesBefore, { what: "re-select session" });
+  assert.equal(env.element("#tb-title").textContent, "test-session");
+});
+
+test("switch to the factory view hides a pre-existing archive banner", async () => {
+  const env = await bootApp({ metaOverride: { running: false, status: "closed" } });
+  await waitFor(() => env.element("#archive-banner").hidden === false, { what: "archive banner" });
+  assert.equal(env.element("#tb-title").textContent, "test-session");
+
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner hidden in factory view");
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+});
+
+test("switch to the factory view hides the reconnecting pill and keeps it hidden on stream errors", async () => {
+  const env = await bootApp();
+  const es = env.eventSources.find((e) => e.url.endsWith("/api/events"));
+  assert.ok(es, "session EventSource");
+  es.onerror();
+  assert.equal(env.element("#conn").hidden, false, "reconnecting pill shown in sessions view");
+
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#conn").hidden, true, "reconnecting pill hidden in factory view");
+
+  es.onerror();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.element("#conn").hidden, true, "reconnecting pill stays hidden in factory view");
+});
+
+test("switch to the factory view hides a pre-existing busy banner and restores it on the way back", async () => {
+  const env = await bootApp();
+  env.context.startBusy("Pausing session and saving workspace…");
+  try {
+    assert.equal(env.element("#busy-banner").hidden, false, "busy banner visible in sessions view");
+
+    env.element("#view-factory").click();
+    await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+    assert.equal(env.element("#busy-banner").hidden, true, "busy banner hidden in factory view");
+
+    env.element("#view-sessions").click();
+    assert.equal(env.element("#busy-banner").hidden, false, "busy banner restored in sessions view");
+  } finally {
+    env.context.stopBusy();
+  }
+});
+
+test("switch to the factory view keeps the busy banner hidden when no busy is in flight", async () => {
+  const env = await bootApp();
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#busy-banner").hidden, true);
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#busy-banner").hidden, true, "busy banner stays hidden without a busy in flight");
+});
+
+test("Escape while the factory view is open does not abort the active run", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.fireSessionEvent({ type: "agent_start" });
+  env.document._fire("keydown", ESC);
+  assert.equal(env.abortCalls().length, 0, "no abort in factory view");
+});
+
+test("Escape while the factory view is open still dismisses the modal", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.element("#modal-backdrop").hidden = false;
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#modal-backdrop").hidden, true, "modal dismissed in factory view");
+  assert.equal(env.abortCalls().length, 0);
+});
+
+test("Escape aborts again after switching back to the sessions view", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.fireSessionEvent({ type: "agent_start" });
+  env.element("#view-sessions").click();
+  env.document._fire("keydown", ESC);
+  assert.equal(env.abortCalls().length, 1, "sessions view aborts normally");
+});
+
+test("factory-view boot restores the hash session on switch back to the sessions view", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  // Boot in factory view: the hash session is deliberately not restored —
+  // the board owns the UI until the user switches back.
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  assert.equal(env.element("#view-factory").classList.contains("active"), true);
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.storageView(), "factory");
+
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
+  assert.equal(env.element("#view-sessions").classList.contains("active"), true);
+  assert.equal(env.element("#board").hidden, true);
+  assert.equal(env.element("#scroll").hidden, false);
+});
+
+test("factory-view boot falls back to the first session on switch back", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
+  assert.equal(env.element("#board").hidden, true);
+});
+
+test("factory-view boot leaves an empty hash-less URL honored when the sessions view is re-selected", async () => {
+  // A stale hash for an unknown session falls back to the first session the
+  // same way the default boot does.
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/does-not-exist",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
+});
+
+
+test("factory-view chip click: explicit selection wins over the in-flight hash restore", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardMergedCard] },
+    secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+
+  // Hold both per-session fetches so the hash-restore (sess_1) resolves LAST,
+  // mimicking the race the review flagged.
+  env.holdSessionFetch(baseMeta.session_id);
+  env.holdSessionFetch("sess_2");
+
+  const chip = findChildrenByClass(env.element("#board"), "bsess")[0];
+  chip.click();
+
+  // Explicit selection (sess_2) resolves first.
+  env.releaseSessionFetch("sess_2");
+  await waitFor(() => env.element("#tb-title").textContent === "second-sess", { what: "explicit session selected" });
+  assert.equal(env.location.hash, "s/sess_2");
+
+  // The hash-restore (sess_1) resolves later and must not overwrite the choice.
+  env.releaseSessionFetch(baseMeta.session_id);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "second-sess", "restore must not overwrite the explicit selection");
+  assert.equal(env.location.hash, "s/sess_2");
+});
+
+test("factory-view sidebar click: explicit selection wins over the in-flight hash restore", async () => {
+  const second = { ...baseMeta, session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" };
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    sessionsList: [baseMeta, second],
+    secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+
+  env.holdSessionFetch(baseMeta.session_id);
+  env.holdSessionFetch("sess_2");
+
+  const items = findChildrenByClass(env.element("#session-list"), "sb-item");
+  const btn = items.find((b) => textTree(b).includes("second-sess"));
+  assert.ok(btn, "sidebar should list the second session");
+  btn.click();
+
+  env.releaseSessionFetch("sess_2");
+  await waitFor(() => env.element("#tb-title").textContent === "second-sess", { what: "explicit session selected" });
+  assert.equal(env.location.hash, "s/sess_2");
+
+  env.releaseSessionFetch(baseMeta.session_id);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "second-sess", "restore must not overwrite the explicit selection");
+  assert.equal(env.location.hash, "s/sess_2");
+});
+
+test("factory-view: two rapid explicit selections — stale older selection resolves last and must not overwrite", async () => {
+  const second = { ...baseMeta, session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" };
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    sessionsList: [baseMeta, second],
+    secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+
+  env.holdSessionFetch(baseMeta.session_id);
+  env.holdSessionFetch("sess_2");
+
+  const items = findChildrenByClass(env.element("#session-list"), "sb-item");
+  const first = items.find((b) => textTree(b).includes("test-session"));
+  const secondBtn = items.find((b) => textTree(b).includes("second-sess"));
+  assert.ok(first && secondBtn, "sidebar should list both sessions");
+  // Rapid explicit selections: sess_1 first, sess_2 second.
+  first.click();
+  secondBtn.click();
+
+  // Newer selection (sess_2) resolves first.
+  env.releaseSessionFetch("sess_2");
+  await waitFor(() => env.element("#tb-title").textContent === "second-sess", { what: "explicit session selected" });
+  assert.equal(env.location.hash, "s/sess_2");
+
+  // The stale older selection (sess_1) resolves last and must not paint the
+  // topbar, connect an EventSource, or touch the hash.
+  const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
+  env.releaseSessionFetch(baseMeta.session_id);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "second-sess", "stale selection must not overwrite the newer topbar");
+  assert.equal(env.location.hash, "s/sess_2");
+  assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "stale selection must not connect an EventSource");
+});
+
+test("switching to the sessions view with no pending explicit selection still restores the hash session", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "hash restore" });
+  assert.equal(env.location.hash, "s/" + baseMeta.session_id);
 });

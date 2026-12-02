@@ -13,8 +13,14 @@
 <div id="shell">
   <aside id="sidebar">
     <div class="sb-head">
-      <span class="sb-brand">π sessions</span>
-      <button id="btn-new" type="button" class="btn primary">+ new</button>
+      <div class="sb-head-row">
+        <span class="sb-brand">π workbench</span>
+        <button id="btn-new" type="button" class="btn primary">+ new</button>
+      </div>
+      <div class="view-switch" role="tablist" aria-label="View">
+        <button id="view-factory" type="button" class="view-btn" role="tab" title="Read-only pipeline board">π factory</button>
+        <button id="view-sessions" type="button" class="view-btn" role="tab" title="Session list and transcript">π sessions</button>
+      </div>
     </div>
     <div class="sb-filters">
       <input id="sb-search" type="search" placeholder="search name, id, repo, branch, model, PR, wake…" autocomplete="off" spellcheck="false">
@@ -76,6 +82,7 @@
         <button id="stop-btn" type="button" title="Abort current run (Esc)">Stop</button>
       </div>
     </main>
+    <div id="board" class="board" hidden></div>
     <button id="jump" type="button" hidden>↓ new output</button>
 
     <section id="bottom">
