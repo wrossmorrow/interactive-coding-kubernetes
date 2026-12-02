@@ -42,6 +42,7 @@ type Config struct {
 	Auth                    AuthConfig    // trusted-proxy identity header contract (zero = none)
 	PublicURL               string        // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
 	StreamKeepaliveInterval time.Duration // interval for SSE keepalive comments on active streams (zero = default 25s)
+	GitHubAPIBaseURL        string        // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
 }
 
 // Server is the session-hub HTTP control plane.
@@ -88,6 +89,7 @@ type Server struct {
 	// GitHub App installation repos cache for GET /api/repos (nil provider = disabled).
 	githubAppTokenProvider TokenProvider
 	repoListCacheTTL       time.Duration
+	githubAPIBaseURL       string
 	reposMu                sync.Mutex
 	repoListCache          []string
 	repoListCacheAt        time.Time
@@ -122,6 +124,10 @@ func NewServer(cfg Config) *Server {
 	if len(cfg.Catalog.Models) == 0 {
 		cfg.Catalog = piconfig.DefaultCatalog()
 	}
+	githubAPIBaseURL := strings.TrimRight(strings.TrimSpace(cfg.GitHubAPIBaseURL), "/")
+	if githubAPIBaseURL == "" {
+		githubAPIBaseURL = "https://api.github.com"
+	}
 	repoListCacheTTL := cfg.RepoListCacheTTL
 	switch {
 	case repoListCacheTTL == 0:
@@ -154,6 +160,7 @@ func NewServer(cfg Config) *Server {
 		subs:                    map[chan []byte]struct{}{},
 		githubAppTokenProvider:  cfg.GitHubAppTokenProvider,
 		repoListCacheTTL:        repoListCacheTTL,
+		githubAPIBaseURL:        githubAPIBaseURL,
 	}
 }
 
@@ -287,6 +294,9 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("GET /api/hub/events", s.handleHubEvents)
 	pub.HandleFunc("GET /api/sessions", s.handleListSessions)
 	pub.HandleFunc("GET /api/board", s.handleBoard)
+	pub.HandleFunc("POST /api/board/issues", s.handleBoardCreateIssue)
+	pub.HandleFunc("POST /api/board/solve", s.handleBoardSolve)
+	pub.HandleFunc("POST /api/board/fix", s.handleBoardFix)
 	pub.HandleFunc("POST /api/sessions", s.handleCreateSession)
 	pub.HandleFunc("GET /api/sessions/{id}", s.handleGetSession)
 	pub.HandleFunc("GET /api/sessions/{id}/transcript", s.handleGetTranscript)

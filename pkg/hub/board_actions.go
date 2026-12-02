@@ -1,0 +1,320 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// maxBoardActionBodyBytes caps request bodies on the /api/board/* endpoints.
+const maxBoardActionBodyBytes = 256 * 1024
+
+// boardRepoPattern matches "owner/name" repo slugs; separate checks reject
+// the "." and ".." segments the char class would otherwise permit.
+var boardRepoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// boardResumeRunIDPattern allows only numeric resume run ids (empty is valid).
+var boardResumeRunIDPattern = regexp.MustCompile(`^[0-9]+$`)
+
+// boardActionError carries an upstream GitHub failure so the handler can map
+// it onto an HTTP response without re-deriving the upstream status.
+type boardActionError struct {
+	status  int
+	message string
+}
+
+func (e *boardActionError) Error() string { return e.message }
+
+// validBoardRepo reports whether repo is an "owner/name" slug (no dot segments).
+func validBoardRepo(repo string) bool {
+	if !boardRepoPattern.MatchString(repo) {
+		return false
+	}
+	for _, part := range strings.Split(repo, "/") {
+		if part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// validResumeRunID reports whether s is empty or all digits.
+func validResumeRunID(s string) bool {
+	return s == "" || boardResumeRunIDPattern.MatchString(s)
+}
+
+// boardIdentity resolves the caller's GitHub access token for a board action
+// and returns ok=false when the request must be rejected with 403. It fails
+// closed: no token (or the wrong auth mode) means no GitHub write API calls.
+func (s *Server) boardIdentity(w http.ResponseWriter, r *http.Request) (Identity, bool) {
+	if s.auth.Mode != AuthModeProxyHeaders {
+		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "forbidden: github actions require proxy-headers auth"})
+		return Identity{}, false
+	}
+	id, ok := IdentityFromContext(r.Context())
+	if !ok || strings.TrimSpace(id.AccessToken) == "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "forbidden: no GitHub access token available"})
+		return Identity{}, false
+	}
+	return id, true
+}
+
+// boardError sends a fail-closed JSON error, never echoing the access token.
+func boardError(w http.ResponseWriter, status int, msg string, token string) {
+	if token != "" {
+		msg = strings.ReplaceAll(msg, token, "[redacted]")
+	}
+	writeJSON(w, status, map[string]any{"success": false, "error": msg})
+}
+
+// boardBodyLimit wires up the 256 KiB body cap before JSON decoding.
+func boardBodyLimit(w http.ResponseWriter, r *http.Request) io.Reader {
+	return http.MaxBytesReader(w, r.Body, maxBoardActionBodyBytes)
+}
+
+// githubPost performs an authenticated POST against the GitHub REST API and
+// decodes the response body into out (when non-nil). It returns a
+// *boardActionError for non-2xx upstream responses (status preserved) and
+// network-style errors otherwise. The error message is always capped to a
+// small body and never includes the access token.
+func (s *Server) githubPost(ctx context.Context, token, rawURL string, payload any, out any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode request body: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "k8s-agents-session-hub")
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("github api call failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		msg := strings.TrimSpace(string(respBody))
+		var errBody struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(respBody, &errBody) == nil && strings.TrimSpace(errBody.Message) != "" {
+			msg = strings.TrimSpace(errBody.Message)
+		}
+		if msg == "" {
+			msg = "upstream returned " + resp.Status
+		}
+		if token != "" {
+			msg = strings.ReplaceAll(msg, token, "[redacted]")
+		}
+		return &boardActionError{status: resp.StatusCode, message: fmt.Sprintf("github api error (%d): %s", resp.StatusCode, msg)}
+	}
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return fmt.Errorf("decode github response: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Server) githubPath(repo string, parts ...string) string {
+	return fmt.Sprintf("%s/repos/%s/%s", s.githubAPIBaseURL, repo, strings.Join(parts, "/"))
+}
+
+// handleBoardCreateIssue serves POST /api/board/issues: creates a GitHub
+// issue on behalf of the logged-in user. When solve is true it follows up
+// with a "/solve" comment on the new issue.
+func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.boardIdentity(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Repo  string `json:"repo"`
+		Title string `json:"title"`
+		Body  string `json:"body"`
+		Solve bool   `json:"solve"`
+	}
+	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
+		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
+		return
+	}
+	req.Repo = strings.TrimSpace(req.Repo)
+	req.Title = strings.TrimSpace(req.Title)
+	if !validBoardRepo(req.Repo) {
+		boardError(w, http.StatusBadRequest, "invalid repo: want owner/name", id.AccessToken)
+		return
+	}
+	if req.Title == "" {
+		boardError(w, http.StatusBadRequest, "title is required", id.AccessToken)
+		return
+	}
+
+	var created struct {
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+	}
+	err := s.githubPost(r.Context(), id.AccessToken, s.githubPath(req.Repo, "issues"), map[string]any{
+		"title": req.Title,
+		"body":  req.Body,
+	}, &created)
+	if err != nil {
+		s.respondBoardGitHubError(w, id.AccessToken, err)
+		return
+	}
+
+	respBody := map[string]any{
+		"issue_number": created.Number,
+		"html_url":     created.HTMLURL,
+	}
+	if req.Solve {
+		var comment struct {
+			HTMLURL string `json:"html_url"`
+		}
+		err := s.githubPost(r.Context(), id.AccessToken, s.githubPath(req.Repo, "issues", strconv.Itoa(created.Number), "comments"), map[string]any{
+			"body": "/solve",
+		}, &comment)
+		if err != nil {
+			s.respondBoardGitHubError(w, id.AccessToken, err)
+			return
+		}
+		respBody["solve_comment_url"] = comment.HTMLURL
+	}
+	writeJSON(w, http.StatusCreated, respBody)
+}
+
+// handleBoardSolve serves POST /api/board/solve: posts a "/solve" (or
+// "/solve resume <id>") comment on an issue on behalf of the logged-in user.
+func (s *Server) handleBoardSolve(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.boardIdentity(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Repo              string `json:"repo"`
+		IssueNumber       int    `json:"issue_number"`
+		ResumeRunID       string `json:"resume_run_id"`
+		ExtraInstructions string `json:"extra_instructions"`
+	}
+	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
+		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
+		return
+	}
+	req.Repo = strings.TrimSpace(req.Repo)
+	req.ResumeRunID = strings.TrimSpace(req.ResumeRunID)
+	req.ExtraInstructions = strings.TrimSpace(req.ExtraInstructions)
+	if !validBoardRepo(req.Repo) {
+		boardError(w, http.StatusBadRequest, "invalid repo: want owner/name", id.AccessToken)
+		return
+	}
+	if req.IssueNumber <= 0 {
+		boardError(w, http.StatusBadRequest, "issue_number must be a positive integer", id.AccessToken)
+		return
+	}
+	if !validResumeRunID(req.ResumeRunID) {
+		boardError(w, http.StatusBadRequest, "resume_run_id must be numeric", id.AccessToken)
+		return
+	}
+	comment := "/solve"
+	if req.ResumeRunID != "" {
+		comment = "/solve resume " + req.ResumeRunID
+	}
+	if req.ExtraInstructions != "" {
+		comment += "\n" + req.ExtraInstructions
+	}
+
+	var commentResp struct {
+		HTMLURL string `json:"html_url"`
+	}
+	err := s.githubPost(r.Context(), id.AccessToken, s.githubPath(req.Repo, "issues", strconv.Itoa(req.IssueNumber), "comments"), map[string]any{
+		"body": comment,
+	}, &commentResp)
+	if err != nil {
+		s.respondBoardGitHubError(w, id.AccessToken, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"comment_url": commentResp.HTMLURL})
+}
+
+// handleBoardFix serves POST /api/board/fix: posts a "/fix" (or
+// "/fix resume <id>") comment on a pull request's issue thread on behalf of
+// the logged-in user.
+func (s *Server) handleBoardFix(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.boardIdentity(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Repo              string `json:"repo"`
+		PRNumber          int    `json:"pr_number"`
+		ResumeRunID       string `json:"resume_run_id"`
+		ExtraInstructions string `json:"extra_instructions"`
+	}
+	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
+		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
+		return
+	}
+	req.Repo = strings.TrimSpace(req.Repo)
+	req.ResumeRunID = strings.TrimSpace(req.ResumeRunID)
+	req.ExtraInstructions = strings.TrimSpace(req.ExtraInstructions)
+	if !validBoardRepo(req.Repo) {
+		boardError(w, http.StatusBadRequest, "invalid repo: want owner/name", id.AccessToken)
+		return
+	}
+	if req.PRNumber <= 0 {
+		boardError(w, http.StatusBadRequest, "pr_number must be a positive integer", id.AccessToken)
+		return
+	}
+	if !validResumeRunID(req.ResumeRunID) {
+		boardError(w, http.StatusBadRequest, "resume_run_id must be numeric", id.AccessToken)
+		return
+	}
+	comment := "/fix"
+	if req.ResumeRunID != "" {
+		comment = "/fix resume " + req.ResumeRunID
+	}
+	if req.ExtraInstructions != "" {
+		comment += "\n" + req.ExtraInstructions
+	}
+
+	var commentResp struct {
+		HTMLURL string `json:"html_url"`
+	}
+	err := s.githubPost(r.Context(), id.AccessToken, s.githubPath(req.Repo, "issues", strconv.Itoa(req.PRNumber), "comments"), map[string]any{
+		"body": comment,
+	}, &commentResp)
+	if err != nil {
+		s.respondBoardGitHubError(w, id.AccessToken, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"comment_url": commentResp.HTMLURL})
+}
+
+// respondBoardGitHubError maps a githubPost error onto a JSON response.
+// 401/403/404/422 propagate their upstream status; everything else becomes
+// 502. The message is always token-redacted and size-capped.
+func (s *Server) respondBoardGitHubError(w http.ResponseWriter, token string, err error) {
+	var actionErr *boardActionError
+	if errors.As(err, &actionErr) {
+		switch actionErr.status {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+			boardError(w, actionErr.status, actionErr.message, token)
+			return
+		}
+		boardError(w, http.StatusBadGateway, actionErr.message, token)
+		return
+	}
+	boardError(w, http.StatusBadGateway, err.Error(), token)
+}

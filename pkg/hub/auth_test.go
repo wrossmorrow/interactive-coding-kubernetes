@@ -181,6 +181,50 @@ func TestAuthProxyHeadersEmailFallbackAndAllowlist403(t *testing.T) {
 	}
 }
 
+func TestAuthProxyHeadersAccessTokenNotLeakedInMe(t *testing.T) {
+	srv := newAuthTestServer(t, hub.AuthConfig{Mode: "proxy-headers"})
+	h := srv.Routes()
+
+	req := authRequest(t, http.MethodGet, "/api/me")
+	req.Header.Set("X-Forwarded-User", "alice")
+	req.Header.Set("X-Forwarded-Access-Token", "ghp_top_secret_value")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/me status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "ghp_top_secret_value") {
+		t.Fatalf("GET /api/me leaked the access token: %s", rec.Body.String())
+	}
+	var me map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me["canWriteGitHub"] != true {
+		t.Fatalf("expected canWriteGitHub=true, got %s", rec.Body.String())
+	}
+}
+
+func TestAuthNoneModeIgnoresAccessTokenHeader(t *testing.T) {
+	srv := newAuthTestServer(t, hub.AuthConfig{})
+	h := srv.Routes()
+
+	req := authRequest(t, http.MethodGet, "/api/me")
+	req.Header.Set("X-Forwarded-Access-Token", "ghp_ignored_value")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var me map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me["authMode"] != "none" || me["canWriteGitHub"] != false {
+		t.Fatalf("expected authMode=none + canWriteGitHub=false, got %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "ghp_ignored_value") {
+		t.Fatalf("GET /api/me leaked the ignored access token: %s", rec.Body.String())
+	}
+}
+
 func TestAuthProxyHeadersInternalAndHealthRoutesUnaffected(t *testing.T) {
 	srv := newAuthTestServer(t, hub.AuthConfig{Mode: "proxy-headers"})
 	h := srv.Routes()
