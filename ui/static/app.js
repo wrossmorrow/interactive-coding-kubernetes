@@ -473,6 +473,14 @@ function fmtTokens(tokens) {
   return parts.join(" · ");
 }
 
+// Completed checks with one of these conclusions are non-failing; any other
+// conclusion (failure, timed_out, cancelled, action_required, stale, …) fails.
+const NON_FAILING_CHECK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+
+function fallbackPrNumber(card) {
+  return card && card.pr_number > 0 ? card.pr_number : null;
+}
+
 function stageChips(card) {
   const chips = [];
   const issue = card.issue;
@@ -484,14 +492,17 @@ function stageChips(card) {
     chips.push({ text: `issue #${card.issue_number}`, cls: "dim" });
   }
   const pr = card.pr;
-  if (!pr) chips.push({ text: "authoring", cls: "active" });
-  else if (pr.merged) chips.push({ text: "PR merged", cls: "pass" });
+  if (!pr) {
+    const prN = fallbackPrNumber(card);
+    if (prN) chips.push({ text: `PR #${prN}`, cls: "dim" });
+    else chips.push({ text: "authoring", cls: "active" });
+  } else if (pr.merged) chips.push({ text: "PR merged", cls: "pass" });
   else if (pr.state === "closed") chips.push({ text: "PR closed", cls: "dim" });
   else chips.push({ text: "PR open", cls: "active" });
   const checks = Array.isArray(card.checks) ? card.checks : [];
   if (checks.length) {
     const allDone = checks.every((c) => c.status === "completed");
-    const failed = checks.some((c) => c.status !== "completed" || (c.conclusion && c.conclusion !== "success"));
+    const failed = checks.some((c) => c.status !== "completed" || (c.conclusion && !NON_FAILING_CHECK_CONCLUSIONS.has(c.conclusion)));
     if (allDone && !failed) chips.push({ text: "checks pass", cls: "pass" });
     else if (allDone) chips.push({ text: "checks fail", cls: "fail" });
     else chips.push({ text: "checks pending", cls: "warn" });
@@ -552,7 +563,10 @@ function renderBoardCard(card) {
     head.append(a);
     if (pr.title) head.append(el("span", "board-pr-title", pr.title));
   } else {
-    head.append(el("span", "dim", "no PR yet"));
+    const prN = fallbackPrNumber(card);
+    head.append(prN
+      ? el("span", "dim", `PR #${prN}`)
+      : el("span", "dim", "no PR yet"));
   }
   wrap.append(head);
 
@@ -656,8 +670,21 @@ function applyView(view) {
     $("#tb-actions").textContent = "";
   } else {
     $("#busy-banner").hidden = !busyTimer;
-    if (H.currentMeta) paintTopbar(H.currentMeta);
-    else $("#tb-title").textContent = "Select or create a session";
+    if (H.currentMeta) {
+      paintTopbar(H.currentMeta);
+      // Restore the archive banner for sessions that require it (paused,
+      // closed, automated non-active, or needs-attention); keep it hidden
+      // otherwise.
+      const meta = H.currentMeta;
+      // Mirror selectSession: the banner is hidden only for a live,
+      // interactive, active session; every other state shows it.
+      const showBanner = !(meta.running && meta.status === "active" && !isAutomatedSession(meta));
+      if (showBanner) showArchiveBanner(meta);
+      else $("#archive-banner").hidden = true;
+    } else {
+      $("#archive-banner").hidden = true;
+      $("#tb-title").textContent = "Select or create a session";
+    }
   }
 }
 
