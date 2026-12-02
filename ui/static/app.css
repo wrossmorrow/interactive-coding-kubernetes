@@ -416,3 +416,43 @@ button, input, select { font: inherit; color: inherit; }
 }
 .bsess:hover { background: var(--selectedBg); border-color: var(--borderAccent); }
 .bsess .kind { color: var(--accent); }
+
+/* ───────── modal (issue) ───────── */
+#issue-modal {
+  background: var(--bgElevated); border: 1px solid var(--borderAccent);
+  padding: 16px; width: 420px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px;
+}
+#issue-modal[hidden] { display: none; }
+#issue-modal label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+#issue-modal input, #issue-modal select, #issue-modal textarea {
+  background: var(--bg); border: 1px solid var(--border); padding: 5px 8px; color: var(--fg);
+  resize: vertical;
+}
+#issue-modal textarea { font-family: inherit; line-height: 1.4; }
+#issue-modal .im-checkbox { flex-direction: row; align-items: center; gap: 6px; color: var(--fg); }
+#issue-modal .im-checkbox input { width: auto; }
+.modal-error { border: 1px solid var(--error); border-radius: 6px; padding: 6px 8px; font-size: 12px; color: var(--error); }
+.modal-error[hidden] { display: none; }
+
+/* ───────── π factory board actions (write controls) ───────── */
+.board-head .board-new-issue { margin-left: auto; font-size: 12px; }
+.board-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.board-actions[hidden] { display: none; }
+.bact {
+  border: 1px solid var(--borderAccent); border-radius: 6px; background: transparent;
+  color: var(--accent); padding: 3px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.bact:hover:not(:disabled) { background: var(--selectedBg); }
+.bact:disabled { opacity: 0.5; cursor: default; }
+.bact.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+.board-guidance { display: flex; flex-direction: column; gap: 6px; }
+.board-guidance[hidden] { display: none; }
+.board-guidance textarea {
+  width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; color: var(--fg); font-family: inherit; font-size: 12px; resize: vertical;
+}
+.board-guidance .guidance-actions { display: flex; gap: 6px; }
+.board-action-feedback { font-size: 12px; min-height: 0; }
+.board-action-feedback[hidden] { display: none; }
+.board-action-feedback.ok { color: var(--success); }
+.board-action-feedback.err { color: var(--error); }

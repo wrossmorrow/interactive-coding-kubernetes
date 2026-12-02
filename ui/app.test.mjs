@@ -101,7 +101,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth" } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -167,6 +167,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     const body = opts.body ? JSON.parse(opts.body) : null;
     calls.push({ url, method, body });
     if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
+    if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix") {
+      if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
+      return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1" });
+    }
     if (url === "/api/board") {
       if (boardStatus !== 200) return { ok: false, status: boardStatus, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
       return ok(boardResponse !== null ? boardResponse : { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [] });
@@ -258,6 +262,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       es.onmessage({ data: JSON.stringify(ev) });
     },
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
+    boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues"); },
     abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
     holdTranscripts() {
       if (transcriptGate) return;
@@ -1307,4 +1312,232 @@ test("switching back from the factory view keeps the archive banner hidden for a
   await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
   env.element("#view-sessions").click();
   assert.equal(env.element("#archive-banner").hidden, true, "banner stays hidden for live active session");
+});
+
+// ── π factory board write controls (issue #62) ──
+
+function walkElements(node) {
+  const out = [];
+  for (const c of node.children || []) {
+    if (c instanceof FakeElement) { out.push(c); out.push(...walkElements(c)); }
+  }
+  return out;
+}
+
+function findElement(node, pred) {
+  return walkElements(node).find(pred) || null;
+}
+
+function findButtonByText(node, text) {
+  return walkElements(node).find((e) => e.tagName === "BUTTON" && e.textContent === text) || null;
+}
+
+const boardIssueOnlyCard = {
+  repo: "owner/repo",
+  issue_number: 21,
+  issue: { number: 21, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/21" },
+  pr_number: 0,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [],
+  stats: { tokens: {}, tool_calls: 3, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardPrOpenCard = {
+  repo: "owner/repo",
+  issue_number: 22,
+  issue: { number: 22, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/22" },
+  pr_number: 31,
+  pr: { number: 31, title: "fix it", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-22", body: "", changed_files: 3, additions: 120, deletions: 10, html_url: "https://github.com/owner/repo/pull/31" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [],
+  stats: { tokens: {}, tool_calls: 3, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardWipCard = {
+  repo: "owner/repo",
+  issue_number: 23,
+  issue: { number: 23, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/23" },
+  pr_number: 32,
+  pr: { number: 32, title: "wip fix", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-23", body: "", changed_files: 2, additions: 50, deletions: 5, html_url: "https://github.com/owner/repo/pull/32" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_wip", session_name: "worker-wip", session_kind: "write-branch", status: "closed", run_id: "12345", has_wip_patch: true, updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardWipIssueOnlyCard = {
+  repo: "owner/repo",
+  issue_number: 24,
+  issue: { number: 24, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/24" },
+  pr_number: 0,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_wip2", session_name: "worker-wip-2", session_kind: "write-branch", status: "closed", run_id: "777", has_wip_patch: true, updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const wipMe = { user: "alice", email: "alice@example.com", logoutUrl: "", canWriteGitHub: true };
+const noWriteMe = { user: "alice", email: "alice@example.com", logoutUrl: "", canWriteGitHub: false };
+
+const writeCardsResponse = () => ({
+  generated_at: "2025-01-03T00:00:00Z",
+  github_configured: true,
+  cards: [boardIssueOnlyCard, boardPrOpenCard, boardWipCard],
+});
+
+test("canWriteGitHub:false renders zero write controls (header and cards)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: noWriteMe, boardResponse: writeCardsResponse() });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });
+
+  assert.equal(findChildrenByClass(env.element("#board"), "board-new-issue").length, 0, "+ New Issue hidden when read-only");
+  assert.equal(findChildrenByClass(env.element("#board"), "bact").length, 0, "no action buttons when read-only");
+  assert.equal(findChildrenByClass(env.element("#board"), "board-guidance").length, 0, "no guidance forms when read-only");
+  assert.equal(findChildrenByClass(env.element("#board"), "board-action-feedback").length, 0, "no feedback when read-only");
+});
+
+test("canWriteGitHub:true renders Solve/Fix/Resume WIP and dispatches the expected payloads", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: writeCardsResponse() });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });
+  await waitFor(() => env.element("#board").children.some((c) => c instanceof FakeElement && (c.className || "") === "board-head" && findChildrenByClass(c, "board-new-issue").length === 1), { what: "+ New Issue button" });
+
+  const cards = findChildrenByClass(env.element("#board"), "board-card");
+  const [issueCard, prCard, wipCard] = cards;
+  assert.ok(findButtonByText(issueCard, "Solve"), "Solve on open issue card");
+  assert.equal(findButtonByText(issueCard, "Fix"), null, "no Fix without a PR");
+  assert.equal(findButtonByText(issueCard, "Resume WIP"), null, "no Resume WIP without a write-branch patch");
+  assert.ok(findButtonByText(prCard, "Fix"), "Fix on open PR card");
+  assert.equal(findButtonByText(prCard, "Solve"), null, "no Solve once a PR exists");
+  assert.ok(findButtonByText(wipCard, "Resume WIP"), "Resume WIP on card with write-branch WIP patch");
+
+  // Solve with guidance → POST /api/board/solve
+  findButtonByText(issueCard, "Solve").click();
+  const guidance = findElement(issueCard, (e) => (e.className || "").includes("board-guidance"));
+  assert.ok(guidance, "guidance form appears");
+  assert.equal(guidance.hidden, false);
+  const ta = walkElements(guidance).find((e) => e.tagName === "TEXTAREA");
+  ta.value = "focus on the retry logic";
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve"), { what: "Solve POST" });
+  const solveCall = env.boardActionCalls().find((c) => c.url === "/api/board/solve");
+  assert.equal(solveCall.method, "POST");
+  assert.deepEqual(solveCall.body, { repo: "owner/repo", issue_number: 21, extra_instructions: "focus on the retry logic" });
+
+  // Fix without guidance → POST /api/board/fix
+  findButtonByText(prCard, "Fix").click();
+  const fixGuidance = findElement(prCard, (e) => (e.className || "").includes("board-guidance"));
+  findButtonByText(fixGuidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/fix" && c.body.pr_number === 31), { what: "Fix POST" });
+  const fixCall = env.boardActionCalls().find((c) => c.url === "/api/board/fix" && c.body.pr_number === 31);
+  assert.equal(fixCall.method, "POST");
+  assert.equal(fixCall.body.extra_instructions, "");
+
+  // Resume WIP → POST /api/board/fix with resume_run_id (PR exists)
+  findButtonByText(wipCard, "Resume WIP").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/fix" && c.body.resume_run_id === "12345"), { what: "Resume WIP POST" });
+  const wipCall = env.boardActionCalls().find((c) => c.url === "/api/board/fix" && c.body.resume_run_id === "12345");
+  assert.deepEqual(wipCall.body, { repo: "owner/repo", pr_number: 32, resume_run_id: "12345" });
+});
+
+test("Resume WIP posts to /api/board/solve when the card has an issue but no PR", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardWipIssueOnlyCard] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.ok(findButtonByText(card, "Resume WIP"), "Resume WIP shown");
+  findButtonByText(card, "Resume WIP").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve" && c.body.resume_run_id === "777"), { what: "Resume WIP POST" });
+  const wipCall = env.boardActionCalls().find((c) => c.url === "/api/board/solve" && c.body.resume_run_id === "777");
+  assert.deepEqual(wipCall.body, { repo: "owner/repo", issue_number: 24, resume_run_id: "777" });
+});
+
+test("Solve guidance is optional: empty instructions dispatch with an empty string", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardIssueOnlyCard] } });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  findButtonByText(card, "Solve").click();
+  const guidance = findElement(card, (e) => (e.className || "").includes("board-guidance"));
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve"), { what: "Solve POST" });
+  const call = env.boardActionCalls().find((c) => c.url === "/api/board/solve");
+  assert.equal(call.body.extra_instructions, "");
+});
+
+test("upstream 403 renders inline feedback on the card and keeps board + sessions view usable", async () => {
+  const env = await bootApp({ meResponse: wipMe, boardActionFail: 403, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardIssueOnlyCard] } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  findButtonByText(card, "Solve").click();
+  const guidance = findElement(card, (e) => (e.className || "").includes("board-guidance"));
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => {
+    const fb = findChildrenByClass(card, "board-action-feedback")[0];
+    return fb && !fb.hidden && /forbidden/.test(fb.textContent);
+  }, { what: "inline error feedback" });
+  const fb = findChildrenByClass(card, "board-action-feedback")[0];
+  assert.equal(fb.className.includes("err"), true, "feedback marked err");
+  assert.ok(fb.textContent.includes("forbidden"), `expected upstream message, got: ${fb.textContent}`);
+  // Board still renders cards and the sessions view still works.
+  assert.ok(findChildrenByClass(env.element("#board"), "board-card").length === 1);
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#tb-title").textContent, baseMeta.session_name, "sessions view still works after a board action failure");
+  assert.equal(env.element("#board").hidden, true);
+});
+
+test("+ New Issue opens the modal, posts /api/board/issues, and refreshes the board on success", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-new-issue").length === 1, { what: "+ New Issue button" });
+  const before = env.boardCalls();
+  findChildrenByClass(env.element("#board"), "board-new-issue")[0].click();
+  assert.equal(env.element("#issue-modal").hidden, false, "issue modal visible");
+  assert.equal(env.element("#modal-backdrop").hidden, false, "backdrop visible");
+
+  env.element("#im-repo").value = "owner/repo";
+  env.element("#im-title").value = "fix the flaky test";
+  env.element("#im-body").value = "keep retrying on CI flakes";
+  env.element("#im-solve").checked = true;
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/issues"), { what: "issues POST" });
+  const call = env.boardActionCalls().find((c) => c.url === "/api/board/issues");
+  assert.deepEqual(call.body, { repo: "owner/repo", title: "fix the flaky test", body: "keep retrying on CI flakes", solve: true });
+  await waitFor(() => env.boardCalls() > before, { what: "board refresh after create" });
+  assert.equal(env.element("#issue-modal").hidden, true, "modal closed after success");
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop closed after success");
+});
+
+test("+ New Issue surfaces an inline error on upstream failure without closing the modal", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardActionFail: 403, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-new-issue").length === 1, { what: "+ New Issue button" });
+  findChildrenByClass(env.element("#board"), "board-new-issue")[0].click();
+  env.element("#im-repo").value = "owner/repo";
+  env.element("#im-title").value = "fix the flaky test";
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => {
+    const box = env.element("#im-error");
+    return box && !box.hidden && box.textContent.includes("forbidden");
+  }, { what: "inline error in modal" });
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open on failure");
+});
+
+test("issue modal cancel hides the modal without dispatching", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-new-issue").length === 1, { what: "+ New Issue button" });
+  findChildrenByClass(env.element("#board"), "board-new-issue")[0].click();
+  env.element("#im-cancel").click();
+  assert.equal(env.element("#issue-modal").hidden, true);
+  assert.equal(env.element("#modal-backdrop").hidden, true);
+  assert.equal(env.boardActionCalls().length, 0, "cancel dispatches nothing");
 });
