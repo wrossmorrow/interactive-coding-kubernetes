@@ -602,6 +602,154 @@ function renderBoardSession(s) {
   return btn;
 }
 
+// ── π factory board write controls (issue #62) ─────────────
+// Written only when the hub authoritatively reports write access; anything
+// else renders a strictly read-only board. Defaults to false (read-only).
+let canWriteGitHub = false;
+
+function boardIssueNumber(card) {
+  const issue = card.issue;
+  return issue ? issue.number : card.issue_number;
+}
+
+function boardPRNumber(card) {
+  const pr = card.pr;
+  if (pr && pr.number) return pr.number;
+  return fallbackPrNumber(card) || 0;
+}
+
+// Issue is open/unknown when it has no recorded state or is explicitly open.
+function boardIssueOpen(card) {
+  const issue = card.issue;
+  return !issue || issue.state !== "closed";
+}
+
+// PR is open/unknown unless recorded merged-or-closed.
+function boardPROpen(card) {
+  const pr = card.pr;
+  if (!pr) return true;
+  if (pr.merged) return false;
+  return pr.state !== "closed";
+}
+
+function boardLatestWriteBranchWip(card) {
+  const wip = (card.sessions || []).filter((s) => s && s.session_kind === "write-branch" && s.has_wip_patch && String(s.run_id || "").trim());
+  return wip.length ? wip[0] : null;
+}
+
+async function postBoardAction(url, payload) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+  return data;
+}
+
+function setCardFeedback(feedback, text, kind) {
+  if (!feedback) return;
+  feedback.hidden = false;
+  feedback.textContent = text;
+  feedback.className = "board-action-feedback " + kind;
+}
+
+function hideCardFeedback(feedback) {
+  if (!feedback) return;
+  feedback.hidden = true;
+  feedback.textContent = "";
+}
+
+function addBoardActions(wrap, card) {
+  const issueN = boardIssueNumber(card);
+  const prNum = boardPRNumber(card);
+  const prMerged = !!(card.pr && card.pr.merged);
+  const noPRYet = !prNum;
+  const wip = boardLatestWriteBranchWip(card);
+
+  const wantSolve = issueN > 0 && boardIssueOpen(card) && noPRYet;
+  const wantFix = prNum > 0 && boardPROpen(card);
+  const wantResume = !!wip && !prMerged && (prNum > 0 || issueN > 0);
+  if (!wantSolve && !wantFix && !wantResume) return;
+
+  const row = el("div", "board-actions");
+  const guidance = el("div", "board-guidance");
+  guidance.hidden = true;
+  const feedback = el("div", "board-action-feedback");
+  feedback.hidden = true;
+  const buttons = [];
+  const setBusy = (busy) => { for (const b of buttons) b.disabled = busy; };
+
+  const showGuidance = (mode, prNumberArg) => {
+    guidance.hidden = false;
+    guidance.textContent = "";
+    const ta = document.createElement("textarea");
+    ta.rows = 2;
+    ta.placeholder = mode === "solve" ? "Optional extra instructions for /solve…" : "Optional extra instructions for /fix…";
+    const acts = el("div", "guidance-actions");
+    const go = el("button", "bact primary", "Dispatch");
+    go.type = "button";
+    const cancel = el("button", "bact", "Cancel");
+    cancel.type = "button";
+    const dispatch = async () => {
+      const instructions = ta.value.trim();
+      guidance.hidden = true;
+      guidance.textContent = "";
+      setBusy(true);
+      hideCardFeedback(feedback);
+      try {
+        if (mode === "solve") {
+          await postBoardAction("/api/board/solve", { repo: card.repo, issue_number: issueN, extra_instructions: instructions });
+        } else {
+          await postBoardAction("/api/board/fix", { repo: card.repo, pr_number: prNumberArg, extra_instructions: instructions });
+        }
+        setCardFeedback(feedback, mode === "solve" ? "✓ /solve dispatched" : "✓ /fix dispatched", "ok");
+        void loadBoard();
+      } catch (e) {
+        setCardFeedback(feedback, e && e.message ? e.message : "action failed", "err");
+      } finally {
+        setBusy(false);
+      }
+    };
+    go.onclick = () => { void dispatch(); };
+    cancel.onclick = () => { guidance.hidden = true; guidance.textContent = ""; };
+    acts.append(go, cancel);
+    guidance.append(ta, acts);
+  };
+
+  const wireButton = (label, onClick) => {
+    const b = el("button", "bact", label);
+    b.type = "button";
+    b.onclick = () => { void onClick(); };
+    buttons.push(b);
+    row.append(b);
+  };
+
+  if (wantSolve) wireButton("Solve", () => showGuidance("solve"));
+  if (wantFix) wireButton("Fix", () => showGuidance("fix", prNum));
+  if (wantResume) wireButton("Resume WIP", async () => {
+    setBusy(true);
+    hideCardFeedback(feedback);
+    try {
+      const runId = String(wip.run_id).trim();
+      if (prNum > 0) {
+        await postBoardAction("/api/board/fix", { repo: card.repo, pr_number: prNum, resume_run_id: runId });
+      } else {
+        await postBoardAction("/api/board/solve", { repo: card.repo, issue_number: issueN, resume_run_id: runId });
+      }
+      setCardFeedback(feedback, "✓ resume dispatched", "ok");
+      void loadBoard();
+    } catch (e) {
+      setCardFeedback(feedback, e && e.message ? e.message : "resume failed", "err");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  wrap.append(row, guidance, feedback);
+}
+
 function renderBoardCard(card) {
   const results = card.sessions || [];
   const wrap = el("article", "board-card" + (isActiveCard(card) ? " live" : ""));
@@ -679,6 +827,7 @@ function renderBoardCard(card) {
     }
     wrap.append(row);
   }
+  if (canWriteGitHub) addBoardActions(wrap, card);
   return wrap;
 }
 
@@ -709,6 +858,12 @@ function renderBoard(data) {
   }
   if (!data || !data.github_configured) {
     head.append(el("span", "board-hint", "GitHub not configured — issue/PR/checks shown from local meta only"));
+  }
+  if (canWriteGitHub) {
+    const newIssue = el("button", "btn primary board-new-issue", "+ New Issue");
+    newIssue.type = "button";
+    newIssue.onclick = () => openIssueModal();
+    head.append(newIssue);
   }
   box.append(head);
   if (!cards.length) {
@@ -1413,33 +1568,41 @@ function connectHubEvents() {
 // ---------------------------------------------------------------- auth identity
 
 async function loadAuthInfo() {
-  // Fail-open: a missing/unreachable /api/me never blocks the UI.
+  // Fail-open: a missing/unreachable /api/me never blocks the UI, and never
+  // grants write controls by default — canWriteGitHub stays false unless the
+  // hub explicitly reports true.
+  canWriteGitHub = false;
   try {
     const r = await fetch("/api/me");
-    if (!r.ok) return;
-    const data = await r.json().catch(() => ({}));
-    const box = $("#tb-auth");
-    const user = data && data.user ? String(data.user) : "";
-    if (!user) {
-      if (box) box.hidden = true;
-      return;
-    }
-    if (box) box.hidden = false;
-    const userEl = $("#auth-user");
-    if (userEl) {
-      userEl.textContent = user;
-      if (data.email) userEl.title = String(data.email);
-    }
-    const logout = $("#auth-logout");
-    if (logout) {
-      if (data.logoutUrl) {
-        logout.href = String(data.logoutUrl);
-        logout.hidden = false;
+    if (r.ok) {
+      const data = await r.json().catch(() => ({}));
+      canWriteGitHub = !!(data && data.canWriteGitHub === true);
+      const box = $("#tb-auth");
+      const user = data && data.user ? String(data.user) : "";
+      if (!user) {
+        if (box) box.hidden = true;
       } else {
-        logout.hidden = true;
+        if (box) box.hidden = false;
+        const userEl = $("#auth-user");
+        if (userEl) {
+          userEl.textContent = user;
+          if (data.email) userEl.title = String(data.email);
+        }
+        const logout = $("#auth-logout");
+        if (logout) {
+          if (data.logoutUrl) {
+            logout.href = String(data.logoutUrl);
+            logout.hidden = false;
+          } else {
+            logout.hidden = true;
+          }
+        }
       }
     }
   } catch {}
+  // Auth resolution can flip write access after the board first rendered —
+  // re-render so the controls appear (or are removed) without a full reload.
+  if (currentView() === VIEWS.FACTORY) void loadBoard();
 }
 
 // ---------------------------------------------------------------- new session modal
@@ -1526,6 +1689,63 @@ $("#new-modal").addEventListener("submit", async (e) => {
     await selectSession(created.session_id, true);
   } finally {
     stopBusy();
+  }
+});
+
+// ────────────────────────────────────────────────---------------- new issue modal (board)
+
+function openIssueModal() {
+  $("#new-modal").hidden = true;
+  $("#fork-modal").hidden = true;
+  const errBox = $("#im-error");
+  if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  $("#issue-modal").hidden = false;
+  $("#modal-backdrop").hidden = false;
+  const title = $("#im-title");
+  if (title) title.focus();
+}
+
+function closeIssueModal(reset) {
+  if (reset) {
+    const repo = $("#im-repo"); if (repo) repo.value = "";
+    const title = $("#im-title"); if (title) title.value = "";
+    const body = $("#im-body"); if (body) body.value = "";
+    const solve = $("#im-solve"); if (solve) solve.checked = false;
+  }
+  const errBox = $("#im-error");
+  if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  $("#issue-modal").hidden = true;
+  $("#modal-backdrop").hidden = true;
+}
+
+$("#im-cancel").onclick = () => closeIssueModal(true);
+$("#issue-modal").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errBox = $("#im-error");
+  const showError = (msg) => {
+    if (!errBox) return;
+    errBox.hidden = false;
+    errBox.textContent = msg;
+  };
+  if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  const repo = ($("#im-repo").value || "").trim();
+  const title = ($("#im-title").value || "").trim();
+  const body = $("#im-body").value || "";
+  const solve = !!$("#im-solve").checked;
+  if (!repo || !title) {
+    showError("Repo and title are required");
+    return;
+  }
+  const submitBtn = $("#im-submit");
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    await postBoardAction("/api/board/issues", { repo, title, body, solve });
+    closeIssueModal(true);
+    if (currentView() === VIEWS.FACTORY) void loadBoard();
+  } catch (err) {
+    showError((err && err.message) || "issue creation failed");
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
   }
 });
 

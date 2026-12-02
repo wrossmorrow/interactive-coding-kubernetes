@@ -181,6 +181,18 @@
       <button type="submit" class="btn primary">Create Session</button>
     </div>
   </form>
+  <form id="issue-modal" hidden>
+    <div class="modal-title">New Issue</div>
+    <label>Repo <input id="im-repo" type="text" list="repo-list" placeholder="owner/repo"></label>
+    <label>Title <input id="im-title" type="text" placeholder="e.g. fix the flaky test"></label>
+    <label>Body <textarea id="im-body" rows="5" placeholder="What should the agent do?"></textarea></label>
+    <label class="im-checkbox"><input id="im-solve" type="checkbox"> Trigger /solve immediately</label>
+    <div id="im-error" class="modal-error" hidden></div>
+    <div class="modal-actions">
+      <button type="button" class="btn" id="im-cancel">Cancel</button>
+      <button type="submit" class="btn primary" id="im-submit">Create Issue</button>
+    </div>
+  </form>
 </div>
 
 <script src="app.js"></script>
