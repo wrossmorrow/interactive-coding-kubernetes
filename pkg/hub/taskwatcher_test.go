@@ -1,0 +1,518 @@
+package hub_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// fakeBoardFetcher is a conditional-ETag fake of the board's read-only GitHub
+// polling. First call per key returns data + a fresh etag; a call whose etag
+// matches the stored one returns notModified.
+type fakeBoardFetcher struct {
+	mu       sync.Mutex
+	pulls    map[string]*hub.PullInfo
+	files    map[string][]string
+	issues   map[string]*hub.IssueInfo
+	checks   map[string][]hub.CheckRunInfo
+	runs     map[string][]hub.ActionsRunInfo
+	policies map[string]*hub.AutomergePolicy
+	tegs     map[string]string
+	calls    map[string]int
+}
+
+func newFakeBoardFetcher() *fakeBoardFetcher {
+	return &fakeBoardFetcher{
+		pulls:    map[string]*hub.PullInfo{},
+		files:    map[string][]string{},
+		issues:   map[string]*hub.IssueInfo{},
+		checks:   map[string][]hub.CheckRunInfo{},
+		runs:     map[string][]hub.ActionsRunInfo{},
+		policies: map[string]*hub.AutomergePolicy{},
+		tegs:     map[string]string{},
+		calls:    map[string]int{},
+	}
+}
+
+func (f *fakeBoardFetcher) notModified(etag, key string) bool {
+	return etag != "" && etag == f.tegs[key]
+}
+
+func (f *fakeBoardFetcher) nextETag(key string) string {
+	f.calls["etag:"+key]++
+	return fmt.Sprintf("etag-%d", f.calls["etag:"+key])
+}
+
+func (f *fakeBoardFetcher) FetchPull(_ context.Context, repo string, pr int, etag string) (*hub.PullInfo, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fmt.Sprintf("%s#%d", repo, pr)
+	f.calls["pull:"+key]++
+	if f.notModified(etag, "pull:"+key) {
+		return nil, etag, true, nil
+	}
+	if f.pulls[key] == nil {
+		return nil, etag, false, nil
+	}
+	e := f.nextETag("pull:" + key)
+	f.tegs["pull:"+key] = e
+	return f.pulls[key], e, false, nil
+}
+
+func (f *fakeBoardFetcher) FetchPullFiles(_ context.Context, repo string, pr int, etag string) ([]string, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fmt.Sprintf("%s#%d", repo, pr)
+	f.calls["files:"+key]++
+	if f.notModified(etag, "files:"+key) {
+		return nil, etag, true, nil
+	}
+	if f.files[key] == nil {
+		return nil, etag, false, nil
+	}
+	e := f.nextETag("files:" + key)
+	f.tegs["files:"+key] = e
+	return f.files[key], e, false, nil
+}
+
+func (f *fakeBoardFetcher) FetchIssue(_ context.Context, repo string, issue int, etag string) (*hub.IssueInfo, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fmt.Sprintf("%s#%d", repo, issue)
+	f.calls["issue:"+key]++
+	if f.notModified(etag, "issue:"+key) {
+		return nil, etag, true, nil
+	}
+	if f.issues[key] == nil {
+		return nil, etag, false, nil
+	}
+	e := f.nextETag("issue:" + key)
+	f.tegs["issue:"+key] = e
+	return f.issues[key], e, false, nil
+}
+
+func (f *fakeBoardFetcher) FetchCheckRuns(_ context.Context, repo string, sha string, etag string) ([]hub.CheckRunInfo, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fmt.Sprintf("%s#%s", repo, sha)
+	f.calls["checks:"+key]++
+	if f.notModified(etag, "checks:"+key) {
+		return nil, etag, true, nil
+	}
+	if f.checks[key] == nil {
+		return nil, etag, false, nil
+	}
+	e := f.nextETag("checks:" + key)
+	f.tegs["checks:"+key] = e
+	return f.checks[key], e, false, nil
+}
+
+func (f *fakeBoardFetcher) FetchActionsRuns(_ context.Context, repo string, branch string, etag string) ([]hub.ActionsRunInfo, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fmt.Sprintf("%s#%s", repo, branch)
+	f.calls["runs:"+key]++
+	if f.notModified(etag, "runs:"+key) {
+		return nil, etag, true, nil
+	}
+	if f.runs[key] == nil {
+		return nil, etag, false, nil
+	}
+	e := f.nextETag("runs:" + key)
+	f.tegs["runs:"+key] = e
+	return f.runs[key], e, false, nil
+}
+
+func (f *fakeBoardFetcher) FetchAutomergePolicy(_ context.Context, repo string, etag string) (*hub.AutomergePolicy, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls["policy:"+repo]++
+	if f.notModified(etag, "policy:"+repo) {
+		return nil, etag, true, nil
+	}
+	if f.policies[repo] == nil {
+		return nil, etag, false, hub.ErrAutomergePolicyAbsent
+	}
+	e := f.nextETag("policy:" + repo)
+	f.tegs["policy:"+repo] = e
+	return f.policies[repo], e, false, nil
+}
+
+func (f *fakeBoardFetcher) callsFor(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for k, v := range f.calls {
+		if strings.HasPrefix(k, prefix) {
+			n += v
+		}
+	}
+	return n
+}
+
+// seedMeta writes one sessions.Metadata entry into the store.
+func seedBoardMeta(t *testing.T, store sessions.Store, m sessions.Metadata) {
+	t.Helper()
+	b, err := json.MarshalIndent(&m, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey(m.SessionID), append(b, '\n'), sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func nowISO() string { return time.Now().UTC().Format(time.RFC3339) }
+
+func newStore(t *testing.T) sessions.Store {
+	t.Helper()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func TestBoardFailOpenRouteNoGitHubToken(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{
+		SessionID:             "sess-1",
+		Repo:                  "o/r",
+		SessionKind:           sessions.KindPlanner,
+		Status:                sessions.StatusActive,
+		UpdatedAt:             "2026-08-02T00:00:00Z",
+		IssueNumber:           7,
+		PRNumber:              9,
+		WakeupsSinceHumanTurn: 1,
+		ToolCalls:             3,
+	})
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		GeneratedAt      string `json:"generated_at"`
+		GitHubConfigured bool   `json:"github_configured"`
+		Cards            []struct {
+			Repo     string `json:"repo"`
+			IssueNum int    `json:"issue_number"`
+			PRNum    int    `json:"pr_number"`
+			Sessions []struct {
+				SessionID string `json:"session_id"`
+			} `json:"sessions"`
+			Stats struct {
+				Wakeups   int   `json:"wakeups"`
+				ToolCalls int64 `json:"tool_calls"`
+			} `json:"stats"`
+			PR *struct {
+				Number int `json:"number"`
+			} `json:"pr"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if resp.GitHubConfigured {
+		t.Fatal("github_configured = true, want false when no watcher attached")
+	}
+	if resp.GeneratedAt == "" {
+		t.Fatal("generated_at is empty")
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	card := resp.Cards[0]
+	if card.IssueNum != 7 || card.PRNum != 9 {
+		t.Fatalf("card ids = issue %d pr %d, want issue 7 pr 9", card.IssueNum, card.PRNum)
+	}
+	if card.PR != nil {
+		t.Fatal("pr should be null without GitHub data")
+	}
+	if card.Stats.Wakeups != 1 || card.Stats.ToolCalls != 3 {
+		t.Fatalf("stats = %+v, want wakeups=1 tool_calls=3", card.Stats)
+	}
+	if len(card.Sessions) != 1 || card.Sessions[0].SessionID != "sess-1" {
+		t.Fatalf("sessions = %+v, want sess-1", card.Sessions)
+	}
+}
+
+func TestBoardStitchByHeadBranchAndBody(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51})
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-review", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	// Branch stitch: PR head is bot/issue-51.
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Head: "bot/issue-51", State: "open", Base: "main", HeadSHA: "abc123"}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+
+	metas := []sessions.Metadata{
+		{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51},
+		{SessionID: "sess-review", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52},
+	}
+	views := w.BoardCards(metas)
+	if len(views) != 1 {
+		t.Fatalf("cards = %d, want 1: %+v", len(views), views)
+	}
+	if views[0].IssueNumber != 51 {
+		t.Fatalf("issue = %d, want 51", views[0].IssueNumber)
+	}
+	if views[0].PRNumber != 52 {
+		t.Fatalf("pr = %d, want 52", views[0].PRNumber)
+	}
+	if len(views[0].Sessions) != 2 {
+		t.Fatalf("sessions = %+v, want 2", views[0].Sessions)
+	}
+
+	// Body stitch: head branch doesn't match; body carries the stitch key.
+	fetcher2 := newFakeBoardFetcher()
+	fetcher2.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Head: "feature", Body: "close: Closes #51", State: "open", Base: "main", HeadSHA: "def456"}
+	w2 := hub.NewTaskWatcher(srv, fetcher2, 0)
+	w2.PollOnce(context.Background())
+	views2 := w2.BoardCards(metas)
+	if len(views2) != 1 {
+		t.Fatalf("cards = %d, want 1", len(views2))
+	}
+	if views2[0].IssueNumber != 51 || views2[0].PRNumber != 52 {
+		t.Fatalf("card ids = issue %d pr %d, want 51/52", views2[0].IssueNumber, views2[0].PRNumber)
+	}
+
+	// No stitch: sessions carry a single ID each and neither branch nor body
+	// link to an issue.
+	metas = []sessions.Metadata{
+		{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51},
+		{SessionID: "sess-review", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52},
+	}
+	fetcher3 := newFakeBoardFetcher()
+	fetcher3.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Head: "feature", Body: "unrelated", State: "open", Base: "main", HeadSHA: "x"}
+	w3 := hub.NewTaskWatcher(srv, fetcher3, 0)
+	w3.PollOnce(context.Background())
+	views3 := w3.BoardCards(metas)
+	if len(views3) != 2 {
+		t.Fatalf("cards = %d, want 2", len(views3))
+	}
+}
+
+func TestBoardTerminalCardStopsPolling(t *testing.T) {
+	mergedTime := "2026-08-01T10:00:00Z"
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: mergedTime, MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha"}
+	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	fetcher.runs["o/r#main"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z"}}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+	prCalls := fetcher.callsFor("pull:")
+	checksCalls := fetcher.callsFor("checks:")
+	runsCalls := fetcher.callsFor("runs:")
+	if prCalls == 0 || checksCalls == 0 || runsCalls == 0 {
+		t.Fatalf("expected poll calls (pull=%d checks=%d runs=%d)", prCalls, checksCalls, runsCalls)
+	}
+
+	// Second sweep: card is terminal and drops out of the polling set.
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != prCalls {
+		t.Fatalf("pull calls grew after terminal: %d -> %d", prCalls, fetcher.callsFor("pull:"))
+	}
+	if fetcher.callsFor("checks:") != checksCalls {
+		t.Fatalf("checks calls grew after terminal: %d -> %d", checksCalls, fetcher.callsFor("checks:"))
+	}
+	if fetcher.callsFor("runs:") != runsCalls {
+		t.Fatalf("runs calls grew after terminal: %d -> %d", runsCalls, fetcher.callsFor("runs:"))
+	}
+}
+
+func TestBoardETagConditionalPolling(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "open", Base: "main", HeadSHA: "hsha"}
+	fetcher.checks["o/r#hsha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+	firstPullCalls := fetcher.callsFor("pull:")
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != firstPullCalls+1 { // conditional hit, but still requested (304)
+		t.Fatalf("pull calls = %d, want %d", fetcher.callsFor("pull:"), firstPullCalls+1)
+	}
+	// First sweep: 1 checks call; second sweep issues the conditional call and
+	// gets a 304 (still one HTTP request), so 2 total.
+	if got := fetcher.callsFor("checks:"); got != 2 {
+		t.Fatalf("checks calls = %d, want 2", got)
+	}
+}
+
+func TestBoardPollSkipsStaleTerminalEligibleCards(t *testing.T) {
+	stale := time.Now().UTC().Add(-15 * 24 * time.Hour).Format(time.RFC3339)
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusClosed, UpdatedAt: stale, PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "open", Base: "main", HeadSHA: "hsha"}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+	if got := fetcher.callsFor("pull:"); got != 0 {
+		t.Fatalf("pull calls = %d, want 0 for stale closed card", got)
+	}
+}
+
+func TestBoardRouteWithWatcherMergedCard(t *testing.T) {
+	mergedTime := "2026-08-01T10:00:00Z"
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52, Tokens: map[string]any{"input": 10, "output": 5, "total": 15}, ToolCalls: 2})
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-review", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52, WakeupsSinceHumanTurn: 1, LastReviewSessionID: "sess-x"})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	policy := &hub.AutomergePolicy{
+		MaxChangedFiles: intPtr(10),
+		MaxChangedLines: intPtr(500),
+		BlockedPaths:    []string{".github/**", "charts/**", "**/CODEOWNERS", "go.mod"},
+	}
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Title: "Add chart", State: "merged", Merged: true, MergedAt: mergedTime, MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha", ChangedFiles: 12, Additions: 300, Deletions: 60}
+	fetcher.files["o/r#52"] = []string{"charts/widget/values.yaml", "pkg/x.go", "CODEOWNERS", "pkg/CODEOWNERS"}
+	fetcher.issues["o/r#51"] = &hub.IssueInfo{Number: 51, State: "open", HTMLURL: "https://example/issue/51"}
+	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "test", Status: "completed", Conclusion: "success"}}
+	fetcher.runs["o/r#main"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z"}}
+	fetcher.policies["o/r"] = policy
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		GitHubConfigured bool `json:"github_configured"`
+		Cards            []struct {
+			Repo     string `json:"repo"`
+			IssueNum int    `json:"issue_number"`
+			PRNum    int    `json:"pr_number"`
+			PR       *struct {
+				Number       int    `json:"number"`
+				Merged       bool   `json:"merged"`
+				ChangedFiles int    `json:"changed_files"`
+				Title        string `json:"title"`
+			} `json:"pr"`
+			Issue *struct {
+				Number int    `json:"number"`
+				State  string `json:"state"`
+			} `json:"issue"`
+			Checks []struct {
+				Name string `json:"name"`
+			} `json:"checks"`
+			MainBuild *struct {
+				Status string `json:"status"`
+			} `json:"main_build"`
+			Policy *struct {
+				Present         bool     `json:"present"`
+				MaxChangedFiles int      `json:"max_changed_files"`
+				WithinFiles     bool     `json:"within_files"`
+				WithinLines     bool     `json:"within_lines"`
+				BlockedPathHits []string `json:"blocked_path_hits"`
+			} `json:"policy"`
+			Stats struct {
+				Tokens              map[string]float64 `json:"tokens"`
+				ToolCalls           int64              `json:"tool_calls"`
+				ReviewSessions      int                `json:"review_sessions"`
+				FixSessions         int                `json:"fix_sessions"`
+				Wakeups             int                `json:"wakeups"`
+				LastReviewSessionID string             `json:"last_review_session_id"`
+			} `json:"stats"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if !resp.GitHubConfigured {
+		t.Fatal("github_configured = false, want true")
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	card := resp.Cards[0]
+	if card.Repo != "o/r" || card.IssueNum != 51 || card.PRNum != 52 {
+		t.Fatalf("card = repo %q issue %d pr %d", card.Repo, card.IssueNum, card.PRNum)
+	}
+	if card.PR == nil || card.PR.Number != 52 || !card.PR.Merged || card.PR.ChangedFiles != 12 || card.PR.Title != "Add chart" {
+		t.Fatalf("pr = %+v", card.PR)
+	}
+	if card.Issue == nil || card.Issue.Number != 51 {
+		t.Fatalf("issue = %+v", card.Issue)
+	}
+	if len(card.Checks) != 1 || card.Checks[0].Name != "test" {
+		t.Fatalf("checks = %+v", card.Checks)
+	}
+	if card.MainBuild == nil || card.MainBuild.Status != "completed" {
+		t.Fatalf("main_build = %+v", card.MainBuild)
+	}
+	if card.Policy == nil || !card.Policy.Present {
+		t.Fatal("policy missing")
+	}
+	if card.Policy.MaxChangedFiles != 10 {
+		t.Fatalf("max_changed_files = %d, want 10", card.Policy.MaxChangedFiles)
+	}
+	if card.Policy.WithinFiles {
+		t.Fatal("within_files = true, want false (12 > 10)")
+	}
+	if !card.Policy.WithinLines {
+		t.Fatal("within_lines = false, want true (360 <= 500)")
+	}
+	wantHits := []string{"charts/widget/values.yaml", "CODEOWNERS", "pkg/CODEOWNERS"}
+	gotHits := card.Policy.BlockedPathHits
+	if len(gotHits) != len(wantHits) {
+		t.Fatalf("blocked_path_hits = %v, want %v", gotHits, wantHits)
+	}
+	for i := range wantHits {
+		if gotHits[i] != wantHits[i] {
+			t.Fatalf("hits = %v, want %v", gotHits, wantHits)
+		}
+	}
+	if card.Stats.Tokens["total"] != 15 || card.Stats.ToolCalls != 2 || card.Stats.Wakeups != 1 {
+		t.Fatalf("stats = %+v", card.Stats)
+	}
+	if card.Stats.ReviewSessions != 1 || card.Stats.FixSessions != 0 {
+		t.Fatalf("review/fix counts = %+v", card.Stats)
+	}
+	if card.Stats.LastReviewSessionID != "sess-x" {
+		t.Fatalf("last_review_session_id = %q", card.Stats.LastReviewSessionID)
+	}
+}
+
+func intPtr(n int) *int { return &n }
