@@ -1082,6 +1082,43 @@ test("factory-view sidebar click: explicit selection wins over the in-flight has
   assert.equal(env.location.hash, "s/sess_2");
 });
 
+test("factory-view: two rapid explicit selections — stale older selection resolves last and must not overwrite", async () => {
+  const second = { ...baseMeta, session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" };
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    sessionsList: [baseMeta, second],
+    secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+
+  env.holdSessionFetch(baseMeta.session_id);
+  env.holdSessionFetch("sess_2");
+
+  const items = findChildrenByClass(env.element("#session-list"), "sb-item");
+  const first = items.find((b) => textTree(b).includes("test-session"));
+  const secondBtn = items.find((b) => textTree(b).includes("second-sess"));
+  assert.ok(first && secondBtn, "sidebar should list both sessions");
+  // Rapid explicit selections: sess_1 first, sess_2 second.
+  first.click();
+  secondBtn.click();
+
+  // Newer selection (sess_2) resolves first.
+  env.releaseSessionFetch("sess_2");
+  await waitFor(() => env.element("#tb-title").textContent === "second-sess", { what: "explicit session selected" });
+  assert.equal(env.location.hash, "s/sess_2");
+
+  // The stale older selection (sess_1) resolves last and must not paint the
+  // topbar, connect an EventSource, or touch the hash.
+  const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
+  env.releaseSessionFetch(baseMeta.session_id);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "second-sess", "stale selection must not overwrite the newer topbar");
+  assert.equal(env.location.hash, "s/sess_2");
+  assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "stale selection must not connect an EventSource");
+});
+
 test("switching to the sessions view with no pending explicit selection still restores the hash session", async () => {
   const env = await bootApp({
     storedView: "factory",

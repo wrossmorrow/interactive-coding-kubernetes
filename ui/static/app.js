@@ -695,6 +695,10 @@ async function selectSession(id, force = false, claim = null) {
   // A pending restore whose claim was superseded must not overwrite the
   // explicit session the user just selected.
   if (claim !== null && claim !== restoreClaim) return;
+  // A stale selection (superseded by a newer, explicit selectSession) must
+  // not paint the topbar/transcript or connect an EventSource for the wrong
+  // session.
+  if (H.currentId !== id) return;
   H.currentMeta = meta;
   H.sessions.set(id, meta);
   paintSidebar();
