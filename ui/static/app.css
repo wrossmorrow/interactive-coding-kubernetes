@@ -416,3 +416,14 @@ button, input, select { font: inherit; color: inherit; }
 }
 .bsess:hover { background: var(--selectedBg); border-color: var(--borderAccent); }
 .bsess .kind { color: var(--accent); }
+
+/* board header toggle + "+N more" pill */
+.board-toggle {
+  margin-left: auto;
+  border: 1px solid var(--borderMuted); border-radius: 6px;
+  background: transparent; color: var(--muted);
+  padding: 2px 8px; font-size: 11px; cursor: pointer;
+}
+.board-toggle:hover { color: var(--fg); border-color: var(--borderAccent); }
+.bsess.more { border-style: dashed; color: var(--accent); }
+.bsess.more:hover { color: var(--fg); }

@@ -1308,3 +1308,142 @@ test("switching back from the factory view keeps the archive banner hidden for a
   env.element("#view-sessions").click();
   assert.equal(env.element("#archive-banner").hidden, true, "banner stays hidden for live active session");
 });
+
+// ── π factory board ergonomics (issue #64) ──
+
+const boardStandaloneClosedCard = {
+  repo: "owner/repo",
+  issue_number: 0,
+  pr_number: 0,
+  sessions: [
+    { session_id: "sess_rd1", session_name: "draft-1", session_kind: "release-draft", status: "closed", updated_at: "2025-01-02T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardPipelineCard = {
+  repo: "owner/repo",
+  issue_number: 21,
+  issue: { number: 21, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/21" },
+  pr_number: 22,
+  pr: { number: 22, title: "work", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-21", body: "", changed_files: 1, additions: 10, deletions: 1, html_url: "https://github.com/owner/repo/pull/22" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_p1", session_name: "worker-p", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+test("π factory defaults to pipeline cards and reveals standalone cards via the toggle", async () => {
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardStandaloneClosedCard, boardPipelineCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "pipeline card only" });
+
+  let text = textTree(env.element("#board"));
+  assert.ok(text.includes("worker-p"), "pipeline card visible");
+  assert.ok(!text.includes("draft-1"), "standalone card hidden by default");
+
+  const toggle = findChildrenByClass(env.element("#board"), "board-toggle");
+  assert.equal(toggle.length, 1, "Show standalone toggle present");
+  assert.equal(toggle[0].textContent, "Show standalone");
+  toggle[0].click();
+
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 2, { what: "standalone card revealed" });
+  text = textTree(env.element("#board"));
+  assert.ok(text.includes("draft-1"), "standalone card visible after toggle");
+  assert.ok(!text.includes("authoring"), "closed standalone card never shows the authoring chip");
+  assert.ok(!text.includes("no PR yet"), "standalone card never shows the misleading 'no PR yet'");
+});
+
+test("π factory header toggle hides standalone cards again once revealed", async () => {
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardStandaloneClosedCard, boardPipelineCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "pipeline card only" });
+  findChildrenByClass(env.element("#board"), "board-toggle")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 2, { what: "standalone card revealed" });
+  findChildrenByClass(env.element("#board"), "board-toggle")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "standalone card hidden again" });
+});
+
+test("closed pipeline card shows no authoring chip", async () => {
+  const closed = {
+    repo: "owner/repo",
+    issue_number: 31,
+    pr_number: 0,
+    sessions: [{ session_id: "sess_c1", session_name: "worker", session_kind: "interactive", status: "closed", updated_at: "2025-01-02T00:00:00Z" }],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 1, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [closed] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "card" });
+  const text = textTree(env.element("#board"));
+  assert.ok(!text.includes("authoring"), "closed pipeline card never shows the authoring chip");
+});
+
+test("cards with more than 4 closed sessions render 4 chips and a +N more pill", async () => {
+  const sessions = Array.from({ length: 6 }, (_, i) => ({
+    session_id: `sess_${i}`,
+    session_name: `closed-${i}`,
+    session_kind: "interactive",
+    status: "closed",
+    updated_at: `2025-01-0${i + 1}T00:00:00Z`,
+  }));
+  const card = {
+    repo: "owner/repo",
+    issue_number: 41,
+    pr_number: 42,
+    pr: { number: 42, title: "multi-round", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-41", body: "", changed_files: 1, additions: 1, deletions: 0, html_url: "" },
+    sessions,
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length >= 5, { what: "collapsed session row" });
+
+  const pills = findChildrenByClass(env.element("#board"), "more");
+  assert.equal(pills.length, 1, "one +N more pill");
+  assert.equal(pills[0].textContent, "+2 more", "6 closed sessions, 4 shown → 2 hidden");
+  const chips = findChildrenByClass(env.element("#board"), "bsess");
+  assert.equal(chips.length, 5, "4 session chips + 1 pill");
+  const text = textTree(env.element("#board"));
+  assert.ok(text.includes("closed-5") && text.includes("closed-2"), "newest closed sessions shown");
+  assert.ok(!text.includes("closed-0") && !text.includes("closed-1"), "oldest closed sessions hidden");
+
+  pills[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length === 7, { what: "all sessions expanded" });
+  const textAfter = textTree(env.element("#board"));
+  for (let i = 0; i < 6; i++) assert.ok(textAfter.includes(`closed-${i}`), `session closed-${i} visible after expand`);
+  const pillsAfter = findChildrenByClass(env.element("#board"), "more");
+  assert.equal(pillsAfter[0].textContent, "show less", "expanded pill collapses back");
+  pillsAfter[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length === 5, { what: "collapsed again" });
+});
+
+test("cards with only paused sessions are not .live; active/needs-attention cards are", async () => {
+  const cardActive = { ...boardPipelineCard, sessions: [{ ...boardPipelineCard.sessions[0], status: "active", session_name: "active-one" }] };
+  const cardAttention = { ...boardPipelineCard, issue_number: 23, pr_number: 24, sessions: [{ ...boardPipelineCard.sessions[0], status: "needs-attention", session_name: "attention-one" }] };
+  const cardPaused = { ...boardPipelineCard, issue_number: 25, pr_number: 26, sessions: [{ session_id: "sess_x1", session_name: "paused-one", session_kind: "interactive", status: "paused", updated_at: "2025-01-02T00:00:00Z" }] };
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [cardActive, cardAttention, cardPaused] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "cards" });
+
+  const liveCards = findChildrenByClass(env.element("#board"), "live");
+  assert.equal(liveCards.length, 2, "active and needs-attention cards are .live");
+  const liveText = liveCards.map((c) => textTree(c)).join(" ");
+  assert.ok(liveText.includes("active-one") && liveText.includes("attention-one"), "live cards are the active/needs-attention ones");
+  const pausedCard = findChildrenByClass(env.element("#board"), "board-card").find((c) => textTree(c).includes("paused-one"));
+  assert.ok(pausedCard, "paused card present");
+  assert.equal(pausedCard.classList.contains("live"), false, "paused-only card is not .live");
+});

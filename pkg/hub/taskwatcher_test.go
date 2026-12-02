@@ -664,3 +664,32 @@ func TestBoardStitchLowercaseCloses(t *testing.T) {
 }
 
 func intPtr(n int) *int { return &n }
+
+func TestBoardSortsActiveAbovePausedAndLiveClass(t *testing.T) {
+	srv := hub.NewServer(hub.Config{})
+	w := hub.NewTaskWatcher(srv, nil, 0)
+	// The paused card is newer than the active card, so if the live tier did
+	// not trump updated_at it would sort first.
+	metas := []sessions.Metadata{
+		{SessionID: "sess-paused", Repo: "o/r", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused, UpdatedAt: "2026-08-02T00:00:00Z", IssueNumber: 51, PRNumber: 52},
+		{SessionID: "sess-active", Repo: "o/r", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive, UpdatedAt: "2026-08-01T00:00:00Z", IssueNumber: 53, PRNumber: 54},
+		{SessionID: "sess-attention", Repo: "o/r", SessionKind: sessions.KindInteractive, Status: sessions.StatusNeedsAttention, UpdatedAt: "2026-08-01T12:00:00Z", IssueNumber: 55, PRNumber: 56},
+		{SessionID: "sess-closed", Repo: "o/r", SessionKind: sessions.KindInteractive, Status: sessions.StatusClosed, UpdatedAt: "2026-08-01T13:00:00Z", IssueNumber: 57, PRNumber: 58},
+	}
+	cards := w.BoardCards(metas)
+	if len(cards) != 4 {
+		t.Fatalf("cards = %d, want 4", len(cards))
+	}
+	// Live tier (active or needs-attention) comes first, regardless of the
+	// paused card's newer updated_at.
+	liveSet := map[int]bool{cards[0].PRNumber: true, cards[1].PRNumber: true}
+	if !liveSet[54] || !liveSet[56] {
+		t.Fatalf("cards[0:2] = (%d, %d), want live cards 54 and 56 first", cards[0].PRNumber, cards[1].PRNumber)
+	}
+	if cards[2].PRNumber != 52 {
+		t.Fatalf("cards[2].PRNumber = %d, want 52 (paused) after live cards", cards[2].PRNumber)
+	}
+	if cards[3].PRNumber != 58 {
+		t.Fatalf("cards[3].PRNumber = %d, want 58 (closed) last", cards[3].PRNumber)
+	}
+}
