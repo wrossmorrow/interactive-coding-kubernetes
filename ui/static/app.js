@@ -152,6 +152,7 @@ scroller.addEventListener("scroll", () => {
   if (stick) $("#jump").hidden = true;
 });
 function afterContent() {
+  if (currentView() === VIEWS.FACTORY) return;
   if (stick) scroller.scrollTop = scroller.scrollHeight;
   else $("#jump").hidden = false;
 }
@@ -642,8 +643,12 @@ function applyView(view) {
   $("#board").hidden = !factory;
   $("#scroll").hidden = factory;
   $("#bottom").hidden = factory;
-  if (factory) $("#jump").hidden = true;
   if (factory) {
+    // The board owns the view: hide any session-side banner/pill that was
+    // already visible in the sessions view so it cannot leak over the board.
+    $("#jump").hidden = true;
+    $("#conn").hidden = true;
+    $("#archive-banner").hidden = true;
     $("#tb-title").textContent = "π factory";
     $("#tb-badge").hidden = true;
     $("#tb-meta").textContent = "";
@@ -906,6 +911,8 @@ function connectActiveSession(id) {
   es.onopen = () => { $("#conn").hidden = true; resyncActive(); };
   es.onmessage = (m) => { try { handleEvent(JSON.parse(m.data)); } catch (e) { console.error(e); } };
   es.onerror = () => {
+    // The factory view is read-only: never surface the reconnecting pill on it.
+    if (currentView() === VIEWS.FACTORY) { $("#conn").hidden = true; return; }
     if (H.currentId === id && isLiveSession(H.currentMeta)) $("#conn").hidden = false;
   };
 }

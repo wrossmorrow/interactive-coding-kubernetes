@@ -982,6 +982,33 @@ test("session_paused in the sessions view still repaints via selectSession", asy
   assert.equal(env.element("#tb-title").textContent, "test-session");
 });
 
+test("switch to the factory view hides a pre-existing archive banner", async () => {
+  const env = await bootApp({ metaOverride: { running: false, status: "closed" } });
+  await waitFor(() => env.element("#archive-banner").hidden === false, { what: "archive banner" });
+  assert.equal(env.element("#tb-title").textContent, "test-session");
+
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner hidden in factory view");
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+});
+
+test("switch to the factory view hides the reconnecting pill and keeps it hidden on stream errors", async () => {
+  const env = await bootApp();
+  const es = env.eventSources.find((e) => e.url.endsWith("/api/events"));
+  assert.ok(es, "session EventSource");
+  es.onerror();
+  assert.equal(env.element("#conn").hidden, false, "reconnecting pill shown in sessions view");
+
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#conn").hidden, true, "reconnecting pill hidden in factory view");
+
+  es.onerror();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.element("#conn").hidden, true, "reconnecting pill stays hidden in factory view");
+});
+
 test("Escape while the factory view is open does not abort the active run", async () => {
   const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   env.element("#view-factory").click();
