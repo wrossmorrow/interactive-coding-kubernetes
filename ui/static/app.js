@@ -649,11 +649,13 @@ function applyView(view) {
     $("#jump").hidden = true;
     $("#conn").hidden = true;
     $("#archive-banner").hidden = true;
+    $("#busy-banner").hidden = true;
     $("#tb-title").textContent = "π factory";
     $("#tb-badge").hidden = true;
     $("#tb-meta").textContent = "";
     $("#tb-actions").textContent = "";
   } else {
+    $("#busy-banner").hidden = !busyTimer;
     if (H.currentMeta) paintTopbar(H.currentMeta);
     else $("#tb-title").textContent = "Select or create a session";
   }

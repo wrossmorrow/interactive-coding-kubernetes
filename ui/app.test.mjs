@@ -1009,6 +1009,33 @@ test("switch to the factory view hides the reconnecting pill and keeps it hidden
   assert.equal(env.element("#conn").hidden, true, "reconnecting pill stays hidden in factory view");
 });
 
+test("switch to the factory view hides a pre-existing busy banner and restores it on the way back", async () => {
+  const env = await bootApp();
+  env.context.startBusy("Pausing session and saving workspace…");
+  try {
+    assert.equal(env.element("#busy-banner").hidden, false, "busy banner visible in sessions view");
+
+    env.element("#view-factory").click();
+    await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+    assert.equal(env.element("#busy-banner").hidden, true, "busy banner hidden in factory view");
+
+    env.element("#view-sessions").click();
+    assert.equal(env.element("#busy-banner").hidden, false, "busy banner restored in sessions view");
+  } finally {
+    env.context.stopBusy();
+  }
+});
+
+test("switch to the factory view keeps the busy banner hidden when no busy is in flight", async () => {
+  const env = await bootApp();
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#busy-banner").hidden, true);
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#busy-banner").hidden, true, "busy banner stays hidden without a busy in flight");
+});
+
 test("Escape while the factory view is open does not abort the active run", async () => {
   const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   env.element("#view-factory").click();
