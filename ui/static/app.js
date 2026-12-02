@@ -481,7 +481,25 @@ function fallbackPrNumber(card) {
   return card && card.pr_number > 0 ? card.pr_number : null;
 }
 
+// A pipeline card is anchored to a tracked task: an issue and/or a PR, or a
+// planner session. Everything else (standalone interactive sessions,
+// release-draft and analyst cards) is "standalone".
+function isPipelineCard(card) {
+  if (!card) return false;
+  const issueN = (card.issue && card.issue.number) || card.issue_number || 0;
+  const prN = (card.pr && card.pr.number) || card.pr_number || 0;
+  if (issueN > 0 || prN > 0) return true;
+  return (card.sessions || []).some((s) => s && s.session_kind === "planner");
+}
+
+// True when every session on the card is closed (or there are no sessions).
+function isClosedCard(card) {
+  return !(card && card.sessions ? card.sessions : []).some((s) => s && s.status !== "closed");
+}
+
 function stageChips(card) {
+  const isPipeline = isPipelineCard(card);
+  const closed = isClosedCard(card);
   const chips = [];
   const issue = card.issue;
   if (issue) {
@@ -495,7 +513,7 @@ function stageChips(card) {
   if (!pr) {
     const prN = fallbackPrNumber(card);
     if (prN) chips.push({ text: `PR #${prN}`, cls: "dim" });
-    else chips.push({ text: "authoring", cls: "active" });
+    else if (isPipeline && !closed) chips.push({ text: "authoring", cls: "active" });
   } else if (pr.merged) chips.push({ text: "PR merged", cls: "pass" });
   else if (pr.state === "closed") chips.push({ text: "PR closed", cls: "dim" });
   else chips.push({ text: "PR open", cls: "active" });
@@ -524,6 +542,50 @@ function policyProblems(p) {
   if (hits.length) problems.push(`blockedPaths: ${hits.join(", ")}`);
   return problems;
 }
+
+// How many closed sessions a card shows by default. All non-closed sessions
+// (active / needs-attention / paused) are always shown; closed sessions are
+// kept up to this cap, newest first, with the remainder behind a "+N more" pill.
+const BOARD_CLOSED_VISIBLE = 4;
+
+// Cards with only non-active sessions (paused) are not "live": only active and
+// needs-attention sessions earn the live accent border and top-tier priority.
+function isActiveCard(card) {
+  return (card && card.sessions ? card.sessions : []).some(
+    (s) => s && (s.status === "active" || s.status === "needs-attention")
+  );
+}
+
+function cardKey(card) {
+  const pr = card ? (card.pr && card.pr.number) || card.pr_number : 0;
+  const issue = card ? (card.issue && card.issue.number) || card.issue_number : 0;
+  const repo = card ? card.repo || "" : "";
+  if (pr) return `${repo}#pr:${pr}`;
+  if (issue) return `${repo}#issue:${issue}`;
+  return `${repo}#standalone:${(card.sessions || []).map((s) => s.session_id).join(",")}`;
+}
+
+function visibleSessionsFor(card) {
+  const results = card ? card.sessions || [] : [];
+  const nonClosed = [];
+  const closed = [];
+  for (const s of results) {
+    if (s && (s.status === "active" || s.status === "needs-attention" || s.status === "paused")) nonClosed.push(s);
+    else closed.push(s);
+  }
+  const newestClosed = [...closed]
+    .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")))
+    .slice(0, BOARD_CLOSED_VISIBLE);
+  const keep = new Set([...nonClosed, ...newestClosed]);
+  return { shown: results.filter((s) => keep.has(s)), hiddenCount: results.length - keep.size };
+}
+
+// Keys of cards whose session list has been expanded via the "+N more" pill.
+const expandedBoardKeys = new Set();
+
+// Standalone toggle state and last board payload (for in-place re-renders).
+let showStandaloneCards = false;
+let lastBoardData = null;
 
 function renderBoardSession(s) {
   const btn = el("button", "bsess");
@@ -690,7 +752,7 @@ function addBoardActions(wrap, card) {
 
 function renderBoardCard(card) {
   const results = card.sessions || [];
-  const wrap = el("article", "board-card" + (results.some((s) => s.status !== "closed") ? " live" : ""));
+  const wrap = el("article", "board-card" + (isActiveCard(card) ? " live" : ""));
   const head = el("div", "board-card-head");
   head.append(el("span", "board-repo", card.repo || "(no repo)"));
   const issue = card.issue;
@@ -712,9 +774,8 @@ function renderBoardCard(card) {
     if (pr.title) head.append(el("span", "board-pr-title", pr.title));
   } else {
     const prN = fallbackPrNumber(card);
-    head.append(prN
-      ? el("span", "dim", `PR #${prN}`)
-      : el("span", "dim", "no PR yet"));
+    if (prN) head.append(el("span", "dim", `PR #${prN}`));
+    else if (isPipelineCard(card)) head.append(el("span", "dim", "no PR yet"));
   }
   wrap.append(head);
 
@@ -748,7 +809,22 @@ function renderBoardCard(card) {
 
   if (results.length) {
     const row = el("div", "board-sessions");
-    for (const sess of results) row.append(renderBoardSession(sess));
+    const key = cardKey(card);
+    const expanded = expandedBoardKeys.has(key);
+    const { shown, hiddenCount } = visibleSessionsFor(card);
+    const toRender = expanded ? results : shown;
+    for (const sess of toRender) row.append(renderBoardSession(sess));
+    if (hiddenCount > 0) {
+      const pill = el("button", "bsess more", expanded ? "show less" : `+${hiddenCount} more`);
+      pill.type = "button";
+      pill.title = expanded ? "Collapse sessions" : `Show ${hiddenCount} more session${hiddenCount === 1 ? "" : "s"}`;
+      pill.onclick = () => {
+        if (expanded) expandedBoardKeys.delete(key);
+        else expandedBoardKeys.add(key);
+        renderBoard(lastBoardData);
+      };
+      row.append(pill);
+    }
     wrap.append(row);
   }
   if (canWriteGitHub) addBoardActions(wrap, card);
@@ -765,11 +841,21 @@ function renderBoardError(e) {
 }
 
 function renderBoard(data) {
+  lastBoardData = data || null;
   const box = $("#board");
   box.textContent = "";
   const head = el("div", "board-head");
-  const cards = data && Array.isArray(data.cards) ? data.cards : [];
+  const allCards = data && Array.isArray(data.cards) ? data.cards : [];
+  const standaloneCount = allCards.filter((c) => !isPipelineCard(c)).length;
+  const cards = showStandaloneCards ? allCards : allCards.filter(isPipelineCard);
   head.append(el("span", "board-title", `π factory — ${cards.length} task${cards.length === 1 ? "" : "s"}`));
+  if (standaloneCount > 0 || showStandaloneCards) {
+    const toggle = el("button", "board-toggle", showStandaloneCards ? "Hide standalone" : "Show standalone");
+    toggle.type = "button";
+    toggle.title = showStandaloneCards ? "Hide standalone interactive / release-draft / analyst cards" : "Show standalone interactive / release-draft / analyst cards";
+    toggle.onclick = () => { showStandaloneCards = !showStandaloneCards; renderBoard(lastBoardData); };
+    head.append(toggle);
+  }
   if (!data || !data.github_configured) {
     head.append(el("span", "board-hint", "GitHub not configured — issue/PR/checks shown from local meta only"));
   }
