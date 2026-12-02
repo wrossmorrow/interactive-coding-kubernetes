@@ -671,7 +671,12 @@ function addBoardActions(wrap, card) {
   const wantSolve = issueN > 0 && boardIssueOpen(card) && noPRYet;
   const wantFix = prNum > 0 && boardPROpen(card);
   const wantResume = !!wip && !prMerged && (prNum > 0 || issueN > 0);
-  if (!wantSolve && !wantFix && !wantResume) return;
+  const plannerSession = (card.sessions || []).find((s) => s && s.session_kind === "planner" && !(Number(s.issue_number) > 0));
+  // A card that already has an issue is not submitted again.
+  const wantPlannerSubmit = !!plannerSession && !issueN;
+  // An in-flight write-branch run on this card must never be double-triggered.
+  const inFlight = (card.sessions || []).some((s) => s && s.session_kind === "write-branch" && (s.status === "active" || s.status === "needs-attention"));
+  if (!wantPlannerSubmit && !wantSolve && !wantFix && !wantResume) return;
 
   const row = el("div", "board-actions");
   const guidance = el("div", "board-guidance");
@@ -679,7 +684,7 @@ function addBoardActions(wrap, card) {
   const feedback = el("div", "board-action-feedback");
   feedback.hidden = true;
   const buttons = [];
-  const setBusy = (busy) => { for (const b of buttons) b.disabled = busy; };
+  const setBusy = (busy) => { for (const entry of buttons) entry.b.disabled = entry.disabledAlways || busy; };
 
   const showGuidance = (mode, prNumberArg) => {
     guidance.hidden = false;
@@ -718,16 +723,19 @@ function addBoardActions(wrap, card) {
     guidance.append(ta, acts);
   };
 
-  const wireButton = (label, onClick) => {
+  const wireButton = (label, onClick, disabledAlways = false) => {
     const b = el("button", "bact", label);
     b.type = "button";
+    if (disabledAlways) b.disabled = true;
     b.onclick = () => { void onClick(); };
-    buttons.push(b);
+    buttons.push({ b, disabledAlways });
     row.append(b);
+    return b;
   };
 
-  if (wantSolve) wireButton("Solve", () => showGuidance("solve"));
-  if (wantFix) wireButton("Fix", () => showGuidance("fix", prNum));
+  if (wantPlannerSubmit) wireButton("Submit as Issue", () => openSubmitIssueModal(plannerSession.session_id, card.repo));
+  if (wantSolve) wireButton(inFlight ? "Solving…" : "Solve", () => showGuidance("solve"), inFlight);
+  if (wantFix) wireButton(inFlight ? "Fixing…" : "Fix", () => showGuidance("fix", prNum), inFlight);
   if (wantResume) wireButton("Resume WIP", async () => {
     setBusy(true);
     hideCardFeedback(feedback);
@@ -840,6 +848,56 @@ function renderBoardError(e) {
   box.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}. The π sessions view is unaffected.`));
 }
 
+// ──────────────────────────────────────────────── planner draft → issue
+
+// extractIssueDraft parses a planner draft's assistant message into
+// { title, body }. The planner writes `Title: <title>` (or a leading `# Heading`)
+// followed by a body that starts at `## Problem` (or the remaining markdown).
+// Unstructured messages fall back to an empty title + the full message text.
+function extractIssueDraft(text) {
+  const raw = String(text ?? "").trim();
+  const titleMatch = /^\s*Title\s*:\s*(.+?)\s*$/mi.exec(raw);
+  const headingMatch = /^#\s+(.+?)\s*$/m.exec(raw);
+  const title = titleMatch ? titleMatch[1].trim() : (headingMatch ? headingMatch[1].trim() : "");
+  const problemMatch = /^##\s+Problem\s*$/m.exec(raw);
+  if (problemMatch) {
+    return { title, body: raw.slice(problemMatch.index).trim() };
+  }
+  let body = raw;
+  if (titleMatch) {
+    body = (raw.slice(0, titleMatch.index) + "\n" + raw.slice(titleMatch.index + titleMatch[0].length)).trim();
+  }
+  return { title, body };
+}
+
+// loadLatestAssistantText fetches the session transcript and returns the text of
+// the latest non-empty assistant message ("" when unavailable).
+async function loadLatestAssistantText(sessionId) {
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/transcript`);
+    if (!r.ok) return "";
+    const data = await r.json();
+    const msgs = (data && Array.isArray(data.messages)) ? data.messages : [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (!m || m.role !== "assistant") continue;
+      const t = textOf(m.content);
+      if (t && t.trim()) return t;
+    }
+  } catch (_) { /* fail open — the modal opens with whatever is available */ }
+  return "";
+}
+
+// openSubmitIssueModal extracts { title, body } from the session's latest
+// assistant message and opens the issue modal pre-filled with the session's
+// repo, extracted title/body, kept solve checkbox, and the session_id attached.
+async function openSubmitIssueModal(sessionId, fallbackRepo) {
+  const repo = (H.sessions.get(sessionId) && H.sessions.get(sessionId).repo) || fallbackRepo || "";
+  const text = sessionId ? await loadLatestAssistantText(sessionId) : "";
+  const draft = extractIssueDraft(text);
+  showIssueModal({ repo, title: draft.title, body: draft.body, sessionId: sessionId || "" });
+}
+
 function renderBoard(data) {
   lastBoardData = data || null;
   const box = $("#board");
@@ -867,10 +925,14 @@ function renderBoard(data) {
     head.append(el("span", "board-hint", "GitHub not configured — issue/PR/checks shown from local meta only"));
   }
   if (canWriteGitHub) {
+    const planTask = el("button", "btn primary board-plan-task", "+ Plan Task");
+    planTask.type = "button";
+    planTask.title = "Open the new-session dialog pre-selected to Plan Task (issue drafter)";
+    planTask.onclick = () => openNewPlannerModal();
     const newIssue = el("button", "btn primary board-new-issue", "+ New Issue");
     newIssue.type = "button";
     newIssue.onclick = () => openIssueModal();
-    head.append(newIssue);
+    head.append(planTask, newIssue);
   }
   box.append(head);
   if (!cards.length) {
@@ -1050,6 +1112,12 @@ function paintTopbar(meta) {
     }
     polSel.onchange = () => updateSessionSettings(meta.session_id, { wake_policy: polSel.value });
     acts.append(prBtn, polSel);
+  }
+  if (canWriteGitHub && String(meta.session_kind || "") === "planner" && !(Number(meta.issue_number) > 0)) {
+    const submitBtn = el("button", "btn primary", "Submit as Issue");
+    submitBtn.title = "Submit this plan as a GitHub issue and stitch it into the π factory card";
+    submitBtn.onclick = () => { void openSubmitIssueModal(meta.session_id, meta.repo); };
+    acts.append(submitBtn);
   }
   if (meta.running && (meta.status === "active" || meta.status === "needs-attention")) {
     const pauseBtn = el("button", "btn", "Pause");
@@ -1607,9 +1675,11 @@ async function loadAuthInfo() {
       }
     }
   } catch {}
-  // Auth resolution can flip write access after the board first rendered —
-  // re-render so the controls appear (or are removed) without a full reload.
+  // Auth resolution can flip write access after the topbar/board first
+  // rendered — re-render so the controls appear (or are removed) without a
+  // full reload.
   if (currentView() === VIEWS.FACTORY) void loadBoard();
+  if (H.currentMeta) paintTopbar(H.currentMeta);
 }
 
 // ---------------------------------------------------------------- new session modal
@@ -1655,14 +1725,27 @@ $("#btn-new").onclick = () => {
   $("#nm-name").focus();
 };
 $("#nm-cancel").onclick = () => { $("#modal-backdrop").hidden = true; };
-$("#nm-kind").addEventListener("change", () => {
+function applyNmKindDefaults() {
   const kind = $("#nm-kind").value;
   const isAnalyst = kind === "analyst";
   const isPlanner = kind === "planner";
   $("#nm-repo-wrap").hidden = isAnalyst;
   if (isAnalyst) $("#nm-toolchain").value = "python";
   if (isPlanner) $("#nm-toolchain").value = "agent";
-});
+}
+$("#nm-kind").addEventListener("change", applyNmKindDefaults);
+
+// openNewPlannerModal opens the new-session dialog pre-selected to a Plan
+// Task (the planner issue-drafter kind).
+function openNewPlannerModal() {
+  $("#fork-modal").hidden = true;
+  $("#new-modal").hidden = false;
+  $("#modal-backdrop").hidden = false;
+  $("#nm-kind").value = "planner";
+  applyNmKindDefaults();
+  const nameEl = $("#nm-name");
+  if (nameEl && nameEl.focus) nameEl.focus();
+}
 $("#new-modal").addEventListener("submit", async (e) => {
   e.preventDefault();
   const [provider, model] = ($("#nm-model").value || "|").split("|");
@@ -1701,15 +1784,26 @@ $("#new-modal").addEventListener("submit", async (e) => {
 
 // ────────────────────────────────────────────────---------------- new issue modal (board)
 
-function openIssueModal() {
+// showIssueModal opens the issue modal, optionally pre-filled with a session's
+// repo, extracted title/body, and the session_id attached to the submission.
+function showIssueModal({ repo = "", title = "", body = "", sessionId = "" } = {}) {
   $("#new-modal").hidden = true;
   $("#fork-modal").hidden = true;
   const errBox = $("#im-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  const repoEl = $("#im-repo"); if (repoEl) repoEl.value = repo || "";
+  const titleEl = $("#im-title"); if (titleEl) titleEl.value = title || "";
+  const bodyEl = $("#im-body"); if (bodyEl) bodyEl.value = body || "";
+  const solveEl = $("#im-solve"); if (solveEl) solveEl.checked = false;
+  const sidEl = $("#im-session-id"); if (sidEl) sidEl.value = sessionId || "";
   $("#issue-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
-  const title = $("#im-title");
-  if (title) title.focus();
+  const focusEl = titleEl || $("#im-repo");
+  if (focusEl && focusEl.focus) focusEl.focus();
+}
+
+function openIssueModal() {
+  showIssueModal();
 }
 
 function closeIssueModal(reset) {
@@ -1718,6 +1812,7 @@ function closeIssueModal(reset) {
     const title = $("#im-title"); if (title) title.value = "";
     const body = $("#im-body"); if (body) body.value = "";
     const solve = $("#im-solve"); if (solve) solve.checked = false;
+    const sid = $("#im-session-id"); if (sid) sid.value = "";
   }
   const errBox = $("#im-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
@@ -1739,6 +1834,7 @@ $("#issue-modal").addEventListener("submit", async (e) => {
   const title = ($("#im-title").value || "").trim();
   const body = $("#im-body").value || "";
   const solve = !!$("#im-solve").checked;
+  const sessionId = String(($("#im-session-id") && $("#im-session-id").value) || "").trim();
   if (!repo || !title) {
     showError("Repo and title are required");
     return;
@@ -1746,7 +1842,9 @@ $("#issue-modal").addEventListener("submit", async (e) => {
   const submitBtn = $("#im-submit");
   if (submitBtn) submitBtn.disabled = true;
   try {
-    await postBoardAction("/api/board/issues", { repo, title, body, solve });
+    const payload = { repo, title, body, solve };
+    if (sessionId) payload.session_id = sessionId;
+    await postBoardAction("/api/board/issues", payload);
     closeIssueModal(true);
     if (currentView() === VIEWS.FACTORY) void loadBoard();
   } catch (err) {

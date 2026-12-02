@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -142,10 +143,11 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Repo  string `json:"repo"`
-		Title string `json:"title"`
-		Body  string `json:"body"`
-		Solve bool   `json:"solve"`
+		Repo      string `json:"repo"`
+		Title     string `json:"title"`
+		Body      string `json:"body"`
+		Solve     bool   `json:"solve"`
+		SessionID string `json:"session_id"`
 	}
 	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
 		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
@@ -153,6 +155,7 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	}
 	req.Repo = strings.TrimSpace(req.Repo)
 	req.Title = strings.TrimSpace(req.Title)
+	req.SessionID = strings.TrimSpace(req.SessionID)
 	if !validBoardRepo(req.Repo) {
 		boardError(w, http.StatusBadRequest, "invalid repo: want owner/name", id.AccessToken)
 		return
@@ -174,6 +177,11 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		s.respondBoardGitHubError(w, id.AccessToken, err)
 		return
 	}
+	// Stitch the planner session into the π factory card: best-effort,
+	// fail-open on metadata link errors (logged, never blocks the 201).
+	if req.SessionID != "" {
+		s.linkIssueToSession(r.Context(), req.SessionID, created.Number)
+	}
 
 	respBody := map[string]any{
 		"issue_number": created.Number,
@@ -193,6 +201,32 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		respBody["solve_comment_url"] = comment.HTMLURL
 	}
 	writeJSON(w, http.StatusCreated, respBody)
+}
+
+// linkIssueToSession records the created GitHub issue number on the
+// referenced session's metadata and broadcasts the update so the π factory
+// card stitches to the issue immediately. It is strictly best-effort: an
+// unknown/missing session or a store failure is logged and swallowed so the
+// issue creation response is unaffected.
+func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issueNumber int) {
+	if sessionID == "" || issueNumber <= 0 {
+		return
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	meta, err := s.loadMetadata(ctx, sessionID)
+	if err != nil || meta == nil {
+		log.Printf("board issues: session %s not found for issue #%d: %v", sessionID, issueNumber, err)
+		return
+	}
+	meta.IssueNumber = issueNumber
+	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := s.saveMetadata(ctx, meta); err != nil {
+		log.Printf("board issues: persist issue #%d metadata for session %s: %v", issueNumber, sessionID, err)
+		return
+	}
+	meta.Running = s.spawner != nil && s.spawner.Running(meta.SessionID)
+	s.broadcastSessionUpdate(meta)
 }
 
 // handleBoardSolve serves POST /api/board/solve: posts a "/solve" (or

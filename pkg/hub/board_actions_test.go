@@ -1,6 +1,8 @@
 package hub_test
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -8,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -76,6 +79,12 @@ func (f *fakeGitHub) recorded() []recordedGitHubRequest {
 
 func newBoardActionsServer(t *testing.T, auth hub.AuthConfig, githubURL string) *hub.Server {
 	t.Helper()
+	srv, _ := newBoardActionsServerWithStore(t, auth, githubURL)
+	return srv
+}
+
+func newBoardActionsServerWithStore(t *testing.T, auth hub.AuthConfig, githubURL string) (*hub.Server, *sessions.DirStore) {
+	t.Helper()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +94,7 @@ func newBoardActionsServer(t *testing.T, auth hub.AuthConfig, githubURL string) 
 		Spawner:          &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
 		Auth:             auth,
 		GitHubAPIBaseURL: githubURL,
-	})
+	}), store
 }
 
 func boardPost(t *testing.T, h http.Handler, target string, body any, headers map[string]string) *httptest.ResponseRecorder {
@@ -455,5 +464,170 @@ func TestBoardActionsUpstreamErrorPropagation(t *testing.T) {
 	}
 	if out["success"] != false {
 		t.Fatalf("expected success=false, got %s", rec.Body.String())
+	}
+}
+
+func seedPlannerSession(t *testing.T, store *sessions.DirStore, id string) {
+	t.Helper()
+	seed := sessions.Metadata{
+		SessionID:   id,
+		SessionName: "plan-issue",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "owner/name",
+		UpdatedAt:   "2025-01-03T00:00:00Z",
+	}
+	raw, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey(id), raw, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBoardCreateIssueWithSessionIDLinksSession(t *testing.T) {
+	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		Spawner:          &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		Auth:             hub.AuthConfig{Mode: "proxy-headers"},
+		GitHubAPIBaseURL: ghServer.URL,
+	})
+	h := srv.Routes()
+	seedPlannerSession(t, store, "planner-sess-1")
+
+	// Subscribe for the broadcast check via a live server.
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	eventsReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/hub/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsReq.Header.Set("X-Forwarded-User", "alice")
+	eventsReq.Header.Set("X-Forwarded-Access-Token", "ghp_test_token")
+	resp, err := http.DefaultClient.Do(eventsReq)
+	if err != nil {
+		t.Fatalf("GET /api/hub/events: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	br := bufio.NewReader(resp.Body)
+	// Wait until the retry directive arrives; registration happens right after it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		line, rerr := br.ReadBytes('\n')
+		if rerr != nil {
+			t.Fatalf("read SSE preamble: %v", rerr)
+		}
+		if strings.Contains(string(line), "retry:") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for SSE preamble")
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	reqBody := map[string]any{"repo": "owner/name", "title": "fix the plan", "body": "world", "session_id": "planner-sess-1"}
+	rawBody, err := json.Marshal(reqBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/board/issues", strings.NewReader(string(rawBody)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	httpResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/board/issues: %v", err)
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+	if httpResp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(httpResp.Body)
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", httpResp.StatusCode, body)
+	}
+	var created map[string]any
+	if err := json.NewDecoder(httpResp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	if created["issue_number"] != float64(42) {
+		t.Fatalf("issue_number = %v, want 42", created["issue_number"])
+	}
+
+	// The session metadata must record the created issue number.
+	rawMeta, err := store.Get(context.Background(), sessions.MetadataKey("planner-sess-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.IssueNumber != 42 {
+		t.Fatalf("issue_number = %d, want 42 (metadata=%s)", meta.IssueNumber, rawMeta)
+	}
+
+	// The broadcast must have reached the hub event stream with the linked issue.
+	deadline = time.Now().Add(5 * time.Second)
+	var buf strings.Builder
+	for !strings.Contains(buf.String(), "issue_number") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no session_updated broadcast with issue_number received (read: %q)", buf.String())
+		}
+		line, rerr := br.ReadBytes('\n')
+		if rerr != nil {
+			t.Fatalf("read SSE stream: %v (read: %q)", rerr, buf.String())
+		}
+		buf.Write(line)
+	}
+	if !strings.Contains(buf.String(), "session_updated") {
+		t.Fatalf("expected a session_updated broadcast, got: %q", buf.String())
+	}
+}
+
+func TestBoardCreateIssueFailsOpenOnUnknownSessionID(t *testing.T) {
+	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv, store := newBoardActionsServerWithStore(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	_ = srv
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	// Unknown session_id: fail open, still 201.
+	rec := boardPost(t, h, "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "session_id": "does-not-exist",
+	}, headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if _, err := store.Get(context.Background(), sessions.MetadataKey("does-not-exist")); err == nil {
+		t.Fatal("expected no metadata to be persisted for an unknown session")
+	}
+	// Missing session_id: still 201 (existing behavior must not regress).
+	rec = boardPost(t, h, "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello",
+	}, headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
