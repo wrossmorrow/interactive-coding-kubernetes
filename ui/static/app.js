@@ -672,8 +672,11 @@ function disconnectSessionES() {
   $("#conn").hidden = true;
 }
 
-async function selectSession(id, force = false) {
+async function selectSession(id, force = false, claim = null) {
   if (!id) return;
+  // Any selection that is not itself a pending restore supersedes it: bump the
+  // claim so the restore's async continuation is discarded when it resolves.
+  if (claim === null) restoreClaim++;
   if (!force && H.currentId === id && H.es) return;
   disconnectSessionES();
   H.currentId = id;
@@ -689,6 +692,9 @@ async function selectSession(id, force = false) {
     return;
   }
   const meta = await r.json();
+  // A pending restore whose claim was superseded must not overwrite the
+  // explicit session the user just selected.
+  if (claim !== null && claim !== restoreClaim) return;
   H.currentMeta = meta;
   H.sessions.set(id, meta);
   paintSidebar();
@@ -1612,19 +1618,25 @@ document.addEventListener("keydown", (e) => {
   if (S.streaming && isLiveSession(H.currentMeta)) abortActiveRun();
 });
 
+// Monotonic token identifying the live restore attempt. An explicit
+// selectSession() call supersedes any pending restore by bumping it, so a
+// slow restore that resolves later cannot overwrite the chosen session.
+let restoreClaim = 0;
+
 // restoreInitialSession re-establishes the session the URL names (hash) or
 // the first-available session. Used at boot and, when the factory view was
 // booted, on the first switch back to the sessions view.
 async function restoreInitialSession() {
   if (H.currentId) return;
+  const claim = ++restoreClaim;
   const hashId = location.hash.startsWith("#s/") ? location.hash.slice(3) : "";
   if (hashId && H.sessions.has(hashId)) {
-    await selectSession(hashId, true);
+    await selectSession(hashId, true, claim);
     return;
   }
   if (H.sessions.size > 0) {
     const first = [...H.sessions.values()][0];
-    await selectSession(first.session_id, true);
+    await selectSession(first.session_id, true, claim);
     return;
   }
   T.root.append(el("div", "empty", "Create a new session from the sidebar to begin."));

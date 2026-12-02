@@ -101,7 +101,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "" } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -115,6 +115,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // (appended to transcriptFetchGates, in issue order). releaseTranscriptFetch(i)
   // resolves gate i individually so tests can resolve concurrent fetches out of order.
   let transcriptFetchGates = null;
+  // When an id is armed here, the /api/sessions/{id} fetch awaits its gate
+  // (used to resolve the restore / explicit-selection fetches out of order).
+  const sessionGates = new Map();
   const calls = [];
   const elements = new Map();
   const eventSources = [];
@@ -174,9 +177,17 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (repoListStatus !== 200) return { ok: false, status: repoListStatus, statusText: "Unavailable", json: async () => ({ configured: false, repos: [], error: "github app not configured" }) };
       return ok({ configured: true, repos: repoList || [] });
     }
-    if (url === "/api/sessions") return ok({ sessions: [meta] });
-    if (url === `/api/sessions/${meta.session_id}`) return ok(meta);
-    if (second && url === `/api/sessions/${second.session_id}`) return ok(second);
+    if (url === "/api/sessions") return ok({ sessions: sessionsList !== null ? sessionsList : [meta] });
+    if (url === `/api/sessions/${meta.session_id}`) {
+      const g = sessionGates.get(meta.session_id);
+      if (g) await g.promise;
+      return ok(meta);
+    }
+    if (second && url === `/api/sessions/${second.session_id}`) {
+      const g = sessionGates.get(second.session_id);
+      if (g) await g.promise;
+      return ok(second);
+    }
     if (url === `/api/sessions/${meta.session_id}/transcript`) {
       // Assign the body at issue time (fetch entry) so concurrent fetches are
       // stamped with distinct bodies even if they resolve out of order.
@@ -270,6 +281,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!transcriptGate) return;
       const g = transcriptGate;
       transcriptGate = null;
+      g.resolve();
+    },
+    holdSessionFetch(id) {
+      if (sessionGates.has(id)) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      sessionGates.set(id, { promise, resolve });
+    },
+    releaseSessionFetch(id) {
+      const g = sessionGates.get(id);
+      if (!g) return;
+      sessionGates.delete(id);
       g.resolve();
     },
     holdTranscriptFetches() {
@@ -998,4 +1021,75 @@ test("factory-view boot leaves an empty hash-less URL honored when the sessions 
 
   env.element("#view-sessions").click();
   await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
+});
+
+
+test("factory-view chip click: explicit selection wins over the in-flight hash restore", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardMergedCard] },
+    secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  assert.equal(env.element("#tb-title").textContent, "π factory");
+
+  // Hold both per-session fetches so the hash-restore (sess_1) resolves LAST,
+  // mimicking the race the review flagged.
+  env.holdSessionFetch(baseMeta.session_id);
+  env.holdSessionFetch("sess_2");
+
+  const chip = findChildrenByClass(env.element("#board"), "bsess")[0];
+  chip.click();
+
+  // Explicit selection (sess_2) resolves first.
+  env.releaseSessionFetch("sess_2");
+  await waitFor(() => env.element("#tb-title").textContent === "second-sess", { what: "explicit session selected" });
+  assert.equal(env.location.hash, "s/sess_2");
+
+  // The hash-restore (sess_1) resolves later and must not overwrite the choice.
+  env.releaseSessionFetch(baseMeta.session_id);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "second-sess", "restore must not overwrite the explicit selection");
+  assert.equal(env.location.hash, "s/sess_2");
+});
+
+test("factory-view sidebar click: explicit selection wins over the in-flight hash restore", async () => {
+  const second = { ...baseMeta, session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" };
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    sessionsList: [baseMeta, second],
+    secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+
+  env.holdSessionFetch(baseMeta.session_id);
+  env.holdSessionFetch("sess_2");
+
+  const items = findChildrenByClass(env.element("#session-list"), "sb-item");
+  const btn = items.find((b) => textTree(b).includes("second-sess"));
+  assert.ok(btn, "sidebar should list the second session");
+  btn.click();
+
+  env.releaseSessionFetch("sess_2");
+  await waitFor(() => env.element("#tb-title").textContent === "second-sess", { what: "explicit session selected" });
+  assert.equal(env.location.hash, "s/sess_2");
+
+  env.releaseSessionFetch(baseMeta.session_id);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.element("#tb-title").textContent, "second-sess", "restore must not overwrite the explicit selection");
+  assert.equal(env.location.hash, "s/sess_2");
+});
+
+test("switching to the sessions view with no pending explicit selection still restores the hash session", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    hash: "#s/" + baseMeta.session_id,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "hash restore" });
+  assert.equal(env.location.hash, "s/" + baseMeta.session_id);
 });
