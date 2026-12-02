@@ -417,10 +417,11 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 
 // BuildSandboxPod constructs the 3-container interactive sandbox Pod:
 //   - Native sidecar `egress-proxy` (Squid allowlist)
-//   - Native sidecar `github-auth` (author write-branch App, omitted for analyst sessions;
-//     planner sessions keep it too — the token is over-scoped relative to planner's
-//     read-only intent; least-privilege token scoping comes from other layers,
-//     see the note at the sidecar inclusion site)
+//   - Native sidecar `github-auth` (author write-branch App; omitted for analyst
+//     and planner sessions — neither needs GitHub write access. Planner clones the
+//     repo read-only over HTTPS via egress-proxy (public repos only; private
+//     repos fail without credentials) and issues are submitted via the
+//     session-hub UI with the user's OAuth token.)
 //   - Main container `agent` running `pi-sessiond` with zero GCS/GCP IAM and AutomountServiceAccountToken=false.
 func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	cfg = cfg.WithDefaults()
@@ -473,16 +474,8 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		{Name: "PI_FLUSH_INTERVAL_SECONDS", Value: fmt.Sprintf("%d", cfg.FlushIntervalSeconds)},
 	}
 	if kind == sessions.KindPlanner {
-		// Planner sessions run the issue-drafter instructions; they keep the
-		// github-auth sidecar (repo clone + gh issue create) and require no
-		// analyst token. Note: the sidecar still mints the author write-branch
-		// App token, so its scope (repo write) is over-scoped for planner,
-		// whose stated intent is read-only except for issue creation (issues-write
-		// + repo read). Do NOT treat the instructions in agents/planner.md as
-		// hard enforcement: an injected or misbehaving planner can still use the
-		// repo-scoped App token. Do not drop the sidecar to work around this —
-		// it is required for `gh issue create`; least-privilege token scoping
-		// for issue comments comes from other layers, not this sidecar.
+		// Planner sessions run the issue-drafter instructions. They omit the
+		// github-auth sidecar (no repo write access) and require no analyst token.
 		agentEnv = append(agentEnv,
 			corev1.EnvVar{Name: "PI_AGENTS_MD", Value: "/opt/agents/planner.md"},
 		)
@@ -566,20 +559,12 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		},
 	}
 
-	// Include github-auth sidecar for interactive sessions (incl. planner,
-	// which needs repo clone + `gh issue create`) when configured; analyst
-	// sessions have zero repo write access and omit github-auth.
-	//
-	// Over-scope caveat: for planner sessions the sidecar still mints the
-	// author write-branch App token (repo write access). That is over-scoped
-	// relative to the planner's stated read-only intent (repo clone +
-	// issues-write for `gh issue create`): the instructions in
-	// agents/planner.md are enforcement-by-instruction only, and a
-	// misbehaving planner can still push branches or comment on PRs. Treat the
-	// planner workspace as "not token-level read-only". Least-privilege
-	// token scoping for issue comments comes from other layers, not by
-	// dropping this sidecar.
-	if kind != sessions.KindAnalyst && cfg.GitHubAppSecretName != "" {
+	// Include github-auth sidecar for interactive sessions when configured;
+	// analyst and planner sessions omit it (zero GitHub write access — planner
+	// clones the repo read-only over HTTPS via egress-proxy, public repos only;
+	// private repos fail without credentials — and issues are submitted via the
+	// session-hub UI).
+	if kind != sessions.KindAnalyst && kind != sessions.KindPlanner && cfg.GitHubAppSecretName != "" {
 		volumes = append(volumes, corev1.Volume{
 			Name: "gh-app-key",
 			VolumeSource: corev1.VolumeSource{

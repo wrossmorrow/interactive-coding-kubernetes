@@ -30,7 +30,7 @@ The repo ships a control-plane server (`session-hub`, `cmd/session-hub`), a per-
                         │                                                                         │
                         │   egress-proxy   native sidecar (Squid 5.x allowlist)                    │
                         │   github-auth    native sidecar (authoring GitHub App; omitted for      │
-                        │                 read-only analyst sessions)                            │
+                        │                 read-only analyst/planner sessions)                    │
                         │   agent          pi-sessiond running pi (no cloud credentials)          │
                         └─────────────────────────────────────────────────────────────────────────┘
 ```
