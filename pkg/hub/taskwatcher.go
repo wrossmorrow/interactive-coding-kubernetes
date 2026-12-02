@@ -1431,8 +1431,9 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 	return out
 }
 
-// sortBoardCards orders cards: live cards first (any non-closed session),
-// then newest updated_at descending.
+// sortBoardCards orders cards: live cards first (any active or
+// needs-attention session), then newest updated_at descending. Cards with only
+// paused sessions are not live: they sort below active cards.
 func sortBoardCards(cards []BoardCard) {
 	sort.Slice(cards, func(i, j int) bool {
 		ki := cardLive(cards[i])
@@ -1444,9 +1445,12 @@ func sortBoardCards(cards []BoardCard) {
 	})
 }
 
+// cardLive reports whether a card has an actively running session (active or
+// needs-attention). Cards with only paused sessions are not live.
 func cardLive(c BoardCard) bool {
 	for i := range c.Sessions {
-		if c.Sessions[i].Status != sessions.StatusClosed {
+		st := c.Sessions[i].Status
+		if st == sessions.StatusActive || st == sessions.StatusNeedsAttention {
 			return true
 		}
 	}
