@@ -419,7 +419,8 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 //   - Native sidecar `egress-proxy` (Squid allowlist)
 //   - Native sidecar `github-auth` (author write-branch App; omitted for analyst
 //     and planner sessions — neither needs GitHub write access. Planner clones the
-//     repo read-only over HTTPS via egress-proxy and issues are submitted via the
+//     repo read-only over HTTPS via egress-proxy (public repos only; private
+//     repos fail without credentials) and issues are submitted via the
 //     session-hub UI with the user's OAuth token.)
 //   - Main container `agent` running `pi-sessiond` with zero GCS/GCP IAM and AutomountServiceAccountToken=false.
 func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
@@ -560,8 +561,9 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 
 	// Include github-auth sidecar for interactive sessions when configured;
 	// analyst and planner sessions omit it (zero GitHub write access — planner
-	// clones the repo read-only over HTTPS via egress-proxy and issues are
-	// submitted via the session-hub UI).
+	// clones the repo read-only over HTTPS via egress-proxy, public repos only;
+	// private repos fail without credentials — and issues are submitted via the
+	// session-hub UI).
 	if kind != sessions.KindAnalyst && kind != sessions.KindPlanner && cfg.GitHubAppSecretName != "" {
 		volumes = append(volumes, corev1.Volume{
 			Name: "gh-app-key",
