@@ -1415,6 +1415,24 @@ const boardWipIssueOnlyCard = {
   stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
 };
 
+// Hub sorts sessions within a card updated-at descending, so the newest
+// write-branch WIP session comes first. Resume WIP must dispatch the newest.
+const boardMultiWipCard = {
+  repo: "owner/repo",
+  issue_number: 25,
+  issue: { number: 25, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/25" },
+  pr_number: 33,
+  pr: { number: 33, title: "wip fix", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-25", body: "", changed_files: 2, additions: 50, deletions: 5, html_url: "https://github.com/owner/repo/pull/33" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_wip_new", session_name: "worker-wip-new", session_kind: "write-branch", status: "closed", run_id: "run-new", has_wip_patch: true, updated_at: "2025-01-04T00:00:00Z" },
+    { session_id: "sess_wip_old", session_name: "worker-wip-old", session_kind: "write-branch", status: "closed", run_id: "run-old", has_wip_patch: true, updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
 const wipMe = { user: "alice", email: "alice@example.com", logoutUrl: "", canWriteGitHub: true };
 const noWriteMe = { user: "alice", email: "alice@example.com", logoutUrl: "", canWriteGitHub: false };
 
@@ -1486,6 +1504,18 @@ test("Resume WIP posts to /api/board/solve when the card has an issue but no PR"
   await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve" && c.body.resume_run_id === "777"), { what: "Resume WIP POST" });
   const wipCall = env.boardActionCalls().find((c) => c.url === "/api/board/solve" && c.body.resume_run_id === "777");
   assert.deepEqual(wipCall.body, { repo: "owner/repo", issue_number: 24, resume_run_id: "777" });
+});
+
+test("Resume WIP resumes the newest write-branch WIP session (first by updated-desc)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-04T00:00:00Z", github_configured: true, cards: [boardMultiWipCard] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.ok(findButtonByText(card, "Resume WIP"), "Resume WIP shown");
+  findButtonByText(card, "Resume WIP").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/fix" && c.body.resume_run_id === "run-new"), { what: "Resume WIP POST" });
+  const wipCall = env.boardActionCalls().find((c) => c.url === "/api/board/fix" && c.body.resume_run_id === "run-new");
+  assert.deepEqual(wipCall.body, { repo: "owner/repo", pr_number: 33, resume_run_id: "run-new" });
+  assert.equal(env.boardActionCalls().some((c) => c.body && c.body.resume_run_id === "run-old"), false, "must not resume the stale WIP run");
 });
 
 test("Solve guidance is optional: empty instructions dispatch with an empty string", async () => {

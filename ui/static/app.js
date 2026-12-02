@@ -634,7 +634,7 @@ function boardPROpen(card) {
 
 function boardLatestWriteBranchWip(card) {
   const wip = (card.sessions || []).filter((s) => s && s.session_kind === "write-branch" && s.has_wip_patch && String(s.run_id || "").trim());
-  return wip.length ? wip[wip.length - 1] : null;
+  return wip.length ? wip[0] : null;
 }
 
 async function postBoardAction(url, payload) {
