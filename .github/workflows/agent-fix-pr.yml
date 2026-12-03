@@ -7,6 +7,16 @@ on:
         description: Pull request number to update in response to review feedback
         required: true
         type: string
+      extra_instructions:
+        description: Optional extra guidance appended to the agent prompt
+        required: false
+        type: string
+        default: ""
+      max_iterations:
+        description: Maximum autonomous fix rounds on this PR (applies to auto-triggered reviews)
+        required: false
+        type: string
+        default: "3"
       resume_run_id:
         description: Optional workflow run ID whose WIP patch artifact to restore before fixing
         required: false

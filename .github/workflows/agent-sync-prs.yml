@@ -10,7 +10,7 @@ on:
         description: Log intended branch updates without mutating PRs
         required: false
         type: boolean
-        default: false
+        default: true
       auto_conflict_fix:
         description: Automatically resolve dirty (conflicted) PRs on the author runner
         required: false
