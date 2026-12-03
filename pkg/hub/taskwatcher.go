@@ -184,7 +184,7 @@ type BoardFetcher interface {
 	FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error)
 	FetchIssue(ctx context.Context, repo string, issue int, etag string) (*IssueInfo, string, bool, error)
 	FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]CheckRunInfo, string, bool, error)
-	FetchActionsRuns(ctx context.Context, repo string, branch string, etag string) ([]ActionsRunInfo, string, bool, error)
+	FetchActionsRuns(ctx context.Context, repo string, sha string, etag string) ([]ActionsRunInfo, string, bool, error)
 	FetchAutomergePolicy(ctx context.Context, repo string, etag string) (*AutomergePolicy, string, bool, error)
 }
 
@@ -400,8 +400,8 @@ func (g *GitHubBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sh
 	return out, newETag, false, nil
 }
 
-func (g *GitHubBoardFetcher) FetchActionsRuns(ctx context.Context, repo string, branch string, etag string) ([]ActionsRunInfo, string, bool, error) {
-	u := fmt.Sprintf("%s/repos/%s/actions/runs?branch=%s&per_page=5", g.baseURL(), repo, url.QueryEscape(branch))
+func (g *GitHubBoardFetcher) FetchActionsRuns(ctx context.Context, repo string, sha string, etag string) ([]ActionsRunInfo, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/actions/runs?head_sha=%s&event=push&per_page=10", g.baseURL(), repo, url.QueryEscape(sha))
 	var raw struct {
 		WorkflowRuns []struct {
 			Status     string `json:"status"`
@@ -854,38 +854,51 @@ func withinPolicy(policy *AutomergePolicy, pr *PullInfo, files []string) *BoardP
 	return out
 }
 
-// mainBuildRun picks the latest run on the base branch at/after mergedAt.
-func mainBuildRun(runs []ActionsRunInfo, mergedAt string) *ActionsRunInfo {
+// failingRunConclusion reports whether a completed run's conclusion counts as a
+// failure. Only success/skipped/neutral are non-failing; any other conclusion
+// (failure, cancelled, timed_out, action_required, stale, …) fails, mirroring
+// the checks-chip logic in ui/static/app.js.
+func failingRunConclusion(conclusion string) bool {
+	return conclusion != "success" && conclusion != "skipped" && conclusion != "neutral"
+}
+
+// aggregatePushRuns folds the push runs on a merge commit into a single run
+// shaped like ActionsRunInfo. It returns nil when the commit has no push runs
+// (a workflow never triggered for that push). html_url points at the newest
+// run, or at the newest failed run when the aggregate is a failure.
+func aggregatePushRuns(runs []ActionsRunInfo) *ActionsRunInfo {
 	if len(runs) == 0 {
 		return nil
 	}
-	var mergedTime time.Time
-	var mergedValid bool
-	mergedAt = strings.TrimSpace(mergedAt)
-	if mergedAt != "" {
-		if t, err := time.Parse(time.RFC3339, mergedAt); err == nil {
-			mergedTime = t
-			mergedValid = true
+	newest := &runs[0]
+	for i := range runs {
+		if runs[i].CreatedAt > newest.CreatedAt {
+			newest = &runs[i]
 		}
 	}
-	var best *ActionsRunInfo
+	notCompleted := false
+	failed := false
+	var newestFailed *ActionsRunInfo
 	for i := range runs {
 		r := &runs[i]
-		if mergedAt != "" {
-			if mergedValid {
-				rt, err := time.Parse(time.RFC3339, strings.TrimSpace(r.CreatedAt))
-				if err == nil && rt.Before(mergedTime) {
-					continue
-				}
-			} else if strings.TrimSpace(r.CreatedAt) < mergedAt {
-				continue
+		if r.Status != "completed" {
+			notCompleted = true
+			continue
+		}
+		if failingRunConclusion(r.Conclusion) {
+			failed = true
+			if newestFailed == nil || r.CreatedAt > newestFailed.CreatedAt {
+				newestFailed = r
 			}
 		}
-		if best == nil || r.CreatedAt > best.CreatedAt {
-			best = r
-		}
 	}
-	return best
+	if notCompleted {
+		return &ActionsRunInfo{Status: "in_progress", HTMLURL: newest.HTMLURL}
+	}
+	if failed {
+		return &ActionsRunInfo{Status: "completed", Conclusion: "failure", HTMLURL: newestFailed.HTMLURL}
+	}
+	return &ActionsRunInfo{Status: "completed", Conclusion: "success", HTMLURL: newest.HTMLURL}
 }
 
 // checksTerminal reports whether all check-runs on a commit are complete.
@@ -898,9 +911,21 @@ func checksTerminal(checks []CheckRunInfo) bool {
 	return true
 }
 
+// emptyRunsTerminalSweeps is the number of consecutive sweeps that must see
+// the same definitively-fetched empty push-run set on a merged card before
+// the vacuous-terminal path is accepted. It guards against Actions
+// registration lag: a merge push's runs may register seconds after the first
+// fetch, and marking the card terminal on the first clean empty fetch would
+// permanently hide them.
+const emptyRunsTerminalSweeps = 3
+
 // cardTerminal: PR merged, all check-runs on the merge commit terminal, and
-// the post-merge base-branch run concluded.
-func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo) bool {
+// all push runs on the merge commit concluded. A commit with no push runs
+// (a workflow never triggered for that push) is vacuously terminal — but
+// only once a fetch of that run set has definitively succeeded (runsKnown);
+// an unseen or never-fetched run set is not terminal, so a run appearing
+// after an asynchronous first fetch is not missed.
+func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo, runsKnown bool) bool {
 	if pr == nil || !pr.Merged || pr.MergeCommitSHA == "" {
 		return false
 	}
@@ -908,7 +933,7 @@ func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo
 		return false
 	}
 	if mainBuild == nil {
-		return false
+		return runsKnown
 	}
 	return mainBuild.Status == "completed"
 }
@@ -923,32 +948,39 @@ type TaskWatcher struct {
 	interval time.Duration
 	maxAge   time.Duration
 
-	mu         sync.Mutex
-	etags      map[string]string
-	terminal   map[string]bool
-	prData     map[string]*PullInfo
-	filesData  map[string][]string
-	issueData  map[string]*IssueInfo
-	checksData map[string][]CheckRunInfo
-	runsData   map[string][]ActionsRunInfo
-	policyData map[string]*AutomergePolicy
+	mu          sync.Mutex
+	etags       map[string]string
+	terminal    map[string]bool
+	prData      map[string]*PullInfo
+	filesData   map[string][]string
+	issueData   map[string]*IssueInfo
+	checksData  map[string][]CheckRunInfo
+	runsData    map[string][]ActionsRunInfo
+	runsFetched map[string]bool
+	// emptyRunsStreak counts consecutive sweeps in which a merged card's
+	// push-run set was definitively fetched but vacuously empty. A vacuous
+	// terminal is only accepted after emptyRunsTerminalSweeps such sweeps.
+	emptyRunsStreak map[string]int
+	policyData      map[string]*AutomergePolicy
 }
 
 // NewTaskWatcher creates a board poller. interval<=0 disables Start.
 func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration) *TaskWatcher {
 	return &TaskWatcher{
-		hub:        hub,
-		fetcher:    fetcher,
-		interval:   interval,
-		maxAge:     14 * 24 * time.Hour,
-		etags:      map[string]string{},
-		terminal:   map[string]bool{},
-		prData:     map[string]*PullInfo{},
-		filesData:  map[string][]string{},
-		issueData:  map[string]*IssueInfo{},
-		checksData: map[string][]CheckRunInfo{},
-		runsData:   map[string][]ActionsRunInfo{},
-		policyData: map[string]*AutomergePolicy{},
+		hub:             hub,
+		fetcher:         fetcher,
+		interval:        interval,
+		maxAge:          14 * 24 * time.Hour,
+		etags:           map[string]string{},
+		terminal:        map[string]bool{},
+		prData:          map[string]*PullInfo{},
+		filesData:       map[string][]string{},
+		issueData:       map[string]*IssueInfo{},
+		checksData:      map[string][]CheckRunInfo{},
+		runsData:        map[string][]ActionsRunInfo{},
+		runsFetched:     map[string]bool{},
+		emptyRunsStreak: map[string]int{},
+		policyData:      map[string]*AutomergePolicy{},
 	}
 }
 
@@ -1031,9 +1063,9 @@ func (w *TaskWatcher) applyCache(c *taskCard) {
 		if sha != "" {
 			c.checks = w.checksData[fmt.Sprintf("%s#%s", c.repo, sha)]
 		}
-		if pr.Merged && pr.Base != "" {
-			runs := w.runsData[fmt.Sprintf("%s#%s", c.repo, pr.Base)]
-			c.mainBuild = mainBuildRun(runs, pr.MergedAt)
+		if pr.Merged && pr.MergeCommitSHA != "" {
+			runs := w.runsData[fmt.Sprintf("%s#%s", c.repo, pr.MergeCommitSHA)]
+			c.mainBuild = aggregatePushRuns(runs)
 		}
 		w.mu.Unlock()
 	}
@@ -1104,14 +1136,28 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		}
 		var mainBuild *ActionsRunInfo
 		var checks []CheckRunInfo
-		if pr != nil {
-			mainBuild = mainBuildRun(w.runsData[fmt.Sprintf("%s#%s", c.repo, pr.Base)], pr.MergedAt)
-			if mergeSHA != "" {
-				checks = w.checksData[fmt.Sprintf("%s#%s", c.repo, mergeSHA)]
-			}
+		runsKnown := false
+		runsKey := ""
+		if pr != nil && mergeSHA != "" {
+			runsKey = fmt.Sprintf("%s#%s", c.repo, mergeSHA)
+			runsKnown = w.runsFetched[runsKey]
+			mainBuild = aggregatePushRuns(w.runsData[runsKey])
+			checks = w.checksData[runsKey]
 		}
-		if cardTerminal(pr, checks, mainBuild) {
+		if cardTerminal(pr, checks, mainBuild, runsKnown) {
+			if mainBuild == nil && runsKey != "" {
+				// Vacuous-terminal path: accept it only after the same empty
+				// set has been seen for emptyRunsTerminalSweeps consecutive
+				// sweeps, so late-registered runs are not missed.
+				w.emptyRunsStreak[runsKey]++
+				if w.emptyRunsStreak[runsKey] < emptyRunsTerminalSweeps {
+					w.mu.Unlock()
+					continue
+				}
+			}
 			w.terminal[c.key()] = true
+		} else if runsKey != "" {
+			delete(w.emptyRunsStreak, runsKey)
 		}
 		w.mu.Unlock()
 	}
@@ -1122,7 +1168,7 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 
 // pollCard refreshes all read-only data for a card. changed reports whether
 // any fresh data was seen. polledPolicy is keyed by repo and polledRuns by
-// "repo#base"; both dedupe fetches across cards within one sweep.
+// "repo#<merge-sha>"; both dedupe fetches across cards within one sweep.
 func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, polledPolicy map[string]bool, polledRuns map[string]bool) bool {
 	changed := false
 	repo := c.repo
@@ -1153,13 +1199,11 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, polledPolicy ma
 				if w.fetchCheckRuns(ctx, repo, pr.MergeCommitSHA) {
 					changed = true
 				}
-				if pr.Base != "" {
-					runsKey := repo + "#" + pr.Base
-					if !polledRuns[runsKey] {
-						polledRuns[runsKey] = true
-						if w.fetchActionsRuns(ctx, repo, pr.Base) {
-							changed = true
-						}
+				runsKey := repo + "#" + pr.MergeCommitSHA
+				if !polledRuns[runsKey] {
+					polledRuns[runsKey] = true
+					if w.fetchActionsRuns(ctx, repo, pr.MergeCommitSHA) {
+						changed = true
 					}
 				}
 			} else if pr.HeadSHA != "" {
@@ -1328,22 +1372,35 @@ func (w *TaskWatcher) getChecks(repo string, sha string) []CheckRunInfo {
 	return w.checksData[fmt.Sprintf("%s#%s", repo, sha)]
 }
 
-func (w *TaskWatcher) fetchActionsRuns(ctx context.Context, repo string, branch string) bool {
-	key := "runs:" + repo + "#" + branch
+func (w *TaskWatcher) fetchActionsRuns(ctx context.Context, repo string, sha string) bool {
+	key := "runs:" + repo + "#" + sha
 	w.mu.Lock()
 	etag := w.etags[key]
 	w.mu.Unlock()
-	runs, newETag, notModified, err := w.fetcher.FetchActionsRuns(ctx, repo, branch, etag)
+	runs, newETag, notModified, err := w.fetcher.FetchActionsRuns(ctx, repo, sha, etag)
 	if err != nil {
-		log.Printf("board poll %s#runs-%s: %v", repo, branch, err)
+		log.Printf("board poll %s#runs-%s: %v", repo, sha, err)
 		return false
 	}
-	if notModified || runs == nil {
+	key2 := fmt.Sprintf("%s#%s", repo, sha)
+	if notModified {
+		// Stored data is unchanged and remains definitive.
+		w.mu.Lock()
+		if _, seen := w.runsData[key2]; seen {
+			w.runsFetched[key2] = true
+		}
+		w.mu.Unlock()
 		return false
 	}
-	changed := !jsonDeepEqual(w.getRuns(repo, branch), runs)
+	if runs == nil {
+		// No runs visible (never fetched / not yet present): not a definitive
+		// answer, so don't mark the set as fetched.
+		return false
+	}
 	w.mu.Lock()
-	w.runsData[fmt.Sprintf("%s#%s", repo, branch)] = runs
+	changed := !jsonDeepEqual(w.runsData[key2], runs)
+	w.runsData[key2] = runs
+	w.runsFetched[key2] = true
 	if newETag != "" {
 		w.etags[key] = newETag
 	}
@@ -1351,10 +1408,10 @@ func (w *TaskWatcher) fetchActionsRuns(ctx context.Context, repo string, branch 
 	return changed
 }
 
-func (w *TaskWatcher) getRuns(repo string, branch string) []ActionsRunInfo {
+func (w *TaskWatcher) getRuns(repo string, sha string) []ActionsRunInfo {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.runsData[fmt.Sprintf("%s#%s", repo, branch)]
+	return w.runsData[fmt.Sprintf("%s#%s", repo, sha)]
 }
 
 func jsonDeepEqual(a, b any) bool {
