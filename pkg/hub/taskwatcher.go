@@ -1110,6 +1110,14 @@ func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo
 
 // ---------- The TaskWatcher ----------
 
+// defaultBoardPollWorkers is the default cap on concurrent per-card fetches
+// within one board sweep.
+const defaultBoardPollWorkers = 8
+
+// defaultNotFoundCacheTTL is the default negative-cache TTL for HTTP 404s on
+// per-repo open-issue fetches.
+const defaultNotFoundCacheTTL = 15 * time.Minute
+
 // TaskWatcher polls read-only GitHub data for the board, bounded to live or
 // recent (<= maxAge) cards, and caches ETags in memory per key.
 type TaskWatcher struct {
@@ -1117,6 +1125,9 @@ type TaskWatcher struct {
 	fetcher  BoardFetcher
 	interval time.Duration
 	maxAge   time.Duration
+
+	boardPollWorkers int
+	notFoundTTL      time.Duration
 
 	mu          sync.Mutex
 	etags       map[string]string
@@ -1133,27 +1144,53 @@ type TaskWatcher struct {
 	emptyRunsStreak map[string]int
 	policyData      map[string]*AutomergePolicy
 	openIssuesData  map[string][]IssueInfo
+	notFoundCache   map[string]time.Time
+}
+
+// TaskWatcherOption configures a TaskWatcher.
+type TaskWatcherOption func(*TaskWatcher)
+
+// WithBoardPollWorkers sets the max number of concurrent per-card fetches in
+// one board sweep. n <= 0 falls back to defaultBoardPollWorkers.
+func WithBoardPollWorkers(n int) TaskWatcherOption {
+	return func(w *TaskWatcher) { w.boardPollWorkers = n }
+}
+
+// WithNotFoundCacheTTL sets the negative-cache TTL for HTTP 404s on per-repo
+// open-issue fetches. d <= 0 disables the cache entirely.
+func WithNotFoundCacheTTL(d time.Duration) TaskWatcherOption {
+	return func(w *TaskWatcher) { w.notFoundTTL = d }
 }
 
 // NewTaskWatcher creates a board poller. interval<=0 disables Start.
-func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration) *TaskWatcher {
-	return &TaskWatcher{
-		hub:             hub,
-		fetcher:         fetcher,
-		interval:        interval,
-		maxAge:          14 * 24 * time.Hour,
-		etags:           map[string]string{},
-		terminal:        map[string]bool{},
-		prData:          map[string]*PullInfo{},
-		filesData:       map[string][]string{},
-		issueData:       map[string]*IssueInfo{},
-		checksData:      map[string][]CheckRunInfo{},
-		runsData:        map[string][]ActionsRunInfo{},
-		runsFetched:     map[string]bool{},
-		emptyRunsStreak: map[string]int{},
-		policyData:      map[string]*AutomergePolicy{},
-		openIssuesData:  map[string][]IssueInfo{},
+func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, opts ...TaskWatcherOption) *TaskWatcher {
+	w := &TaskWatcher{
+		hub:              hub,
+		fetcher:          fetcher,
+		interval:         interval,
+		maxAge:           14 * 24 * time.Hour,
+		boardPollWorkers: defaultBoardPollWorkers,
+		notFoundTTL:      defaultNotFoundCacheTTL,
+		etags:            map[string]string{},
+		terminal:         map[string]bool{},
+		prData:           map[string]*PullInfo{},
+		filesData:        map[string][]string{},
+		issueData:        map[string]*IssueInfo{},
+		checksData:       map[string][]CheckRunInfo{},
+		runsData:         map[string][]ActionsRunInfo{},
+		runsFetched:      map[string]bool{},
+		emptyRunsStreak:  map[string]int{},
+		policyData:       map[string]*AutomergePolicy{},
+		openIssuesData:   map[string][]IssueInfo{},
+		notFoundCache:    map[string]time.Time{},
 	}
+	for _, opt := range opts {
+		opt(w)
+	}
+	if w.boardPollWorkers <= 0 {
+		w.boardPollWorkers = defaultBoardPollWorkers
+	}
+	return w
 }
 
 // Start launches the periodic board poller loop and returns a stop function.
@@ -1321,7 +1358,10 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		return
 	}
 	normalized := w.hub.normalizeSessions(ctx, metas)
-	changed := false
+	sweep := &sweepState{
+		polledPolicy: map[string]bool{},
+		polledRuns:   map[string]bool{},
+	}
 	// Refresh the per-repo open-issue caches: once per unique repo (the
 	// union of repos seen in normalized sessions and, when configured, the
 	// repo list) so zero-session backlog cards can be synthesized below.
@@ -1342,14 +1382,13 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	}
 	for repo := range repoSet {
 		if w.fetchOpenIssues(ctx, repo) {
-			changed = true
+			sweep.markChanged()
 		}
 	}
 	cards := w.boardViews(normalized)
-	// Per-sweep dedup: each repo's policy and each (repo, base) runs are
-	// fetched at most once per sweep, no matter how many cards hit them.
-	polledPolicy := map[string]bool{}
-	polledRuns := map[string]bool{}
+	// Collect eligible cards; per-sweep dedup of policy/runs happens inside
+	// the worker pool (guarded by the sweep mutex).
+	eligible := make([]*taskCard, 0, len(cards))
 	for _, c := range cards {
 		if c == nil || len(c.sessions) == 0 {
 			continue
@@ -1364,58 +1403,126 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		if !c.pollEligible() {
 			continue
 		}
-		if w.pollCard(ctx, c, polledPolicy, polledRuns) {
-			changed = true
-		}
-		// Terminal check after refresh.
-		w.mu.Lock()
-		pr := w.prData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
-		mergeSHA := ""
-		if pr != nil && pr.Merged {
-			mergeSHA = pr.MergeCommitSHA
-		}
-		var mainBuild *ActionsRunInfo
-		var checks []CheckRunInfo
-		runsKnown := false
-		runsKey := ""
-		if pr != nil && mergeSHA != "" {
-			runsKey = fmt.Sprintf("%s#%s", c.repo, mergeSHA)
-			runsKnown = w.runsFetched[runsKey]
-			mainBuild = aggregatePushRuns(w.runsData[runsKey])
-			checks = w.checksData[runsKey]
-		}
-		if cardTerminal(pr, checks, mainBuild, runsKnown) {
-			if mainBuild == nil && runsKey != "" {
-				// Vacuous-terminal path: accept it only after the same empty
-				// set has been seen for emptyRunsTerminalSweeps consecutive
-				// sweeps, so late-registered runs are not missed.
-				w.emptyRunsStreak[runsKey]++
-				if w.emptyRunsStreak[runsKey] < emptyRunsTerminalSweeps {
-					w.mu.Unlock()
-					continue
-				}
-			}
-			w.terminal[terminalKeyFor(c, pr)] = true
-		} else if runsKey != "" {
-			delete(w.emptyRunsStreak, runsKey)
-		}
-		w.mu.Unlock()
+		eligible = append(eligible, c)
 	}
-	if changed {
+	workers := w.boardPollWorkers
+	if workers > len(eligible) {
+		workers = len(eligible)
+	}
+	if workers > 0 {
+		jobs := make(chan *taskCard)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for c := range jobs {
+					if w.pollCard(ctx, c, sweep) {
+						sweep.markChanged()
+					}
+					w.postPollTerminalCheck(c)
+				}
+			}()
+		}
+		for _, c := range eligible {
+			jobs <- c
+		}
+		close(jobs)
+		wg.Wait()
+	}
+	if sweep.changedNow() {
 		w.hub.broadcastBoardUpdate()
 	}
 }
 
+// sweepState holds the per-sweep dedup maps and changed flag, guarded by mu.
+type sweepState struct {
+	mu           sync.Mutex
+	polledPolicy map[string]bool
+	polledRuns   map[string]bool
+	changed      bool
+}
+
+// claimPolicy reports true exactly once per repo per sweep.
+func (s *sweepState) claimPolicy(repo string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.polledPolicy[repo] {
+		return false
+	}
+	s.polledPolicy[repo] = true
+	return true
+}
+
+// claimRuns reports true exactly once per repo#<merge-sha> per sweep.
+func (s *sweepState) claimRuns(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.polledRuns[key] {
+		return false
+	}
+	s.polledRuns[key] = true
+	return true
+}
+
+func (s *sweepState) markChanged() {
+	s.mu.Lock()
+	s.changed = true
+	s.mu.Unlock()
+}
+
+func (s *sweepState) changedNow() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.changed
+}
+
+// postPollTerminalCheck runs the terminal-acceptance check for one card after
+// pollCard, updating the terminal/emptyRunsStreak bookkeeping under w.mu.
+func (w *TaskWatcher) postPollTerminalCheck(c *taskCard) {
+	w.mu.Lock()
+	pr := w.prData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
+	mergeSHA := ""
+	if pr != nil && pr.Merged {
+		mergeSHA = pr.MergeCommitSHA
+	}
+	var mainBuild *ActionsRunInfo
+	var checks []CheckRunInfo
+	runsKnown := false
+	runsKey := ""
+	if pr != nil && mergeSHA != "" {
+		runsKey = fmt.Sprintf("%s#%s", c.repo, mergeSHA)
+		runsKnown = w.runsFetched[runsKey]
+		mainBuild = aggregatePushRuns(w.runsData[runsKey])
+		checks = w.checksData[runsKey]
+	}
+	if cardTerminal(pr, checks, mainBuild, runsKnown) {
+		if mainBuild == nil && runsKey != "" {
+			// Vacuous-terminal path: accept it only after the same empty
+			// set has been seen for emptyRunsTerminalSweeps consecutive
+			// sweeps, so late-registered runs are not missed.
+			w.emptyRunsStreak[runsKey]++
+			if w.emptyRunsStreak[runsKey] < emptyRunsTerminalSweeps {
+				w.mu.Unlock()
+				return
+			}
+		}
+		w.terminal[terminalKeyFor(c, pr)] = true
+	} else if runsKey != "" {
+		delete(w.emptyRunsStreak, runsKey)
+	}
+	w.mu.Unlock()
+}
+
 // pollCard refreshes all read-only data for a card. changed reports whether
-// any fresh data was seen. polledPolicy is keyed by repo and polledRuns by
-// "repo#<merge-sha>"; both dedupe fetches across cards within one sweep.
-func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, polledPolicy map[string]bool, polledRuns map[string]bool) bool {
+// any fresh data was seen. The sweep dedup maps dedupe fetches across cards
+// within one sweep.
+func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, sweep *sweepState) bool {
 	changed := false
 	repo := c.repo
 
 	// Automerge policy (per repo, ETag-cached).
-	if !polledPolicy[repo] {
-		polledPolicy[repo] = true
+	if sweep.claimPolicy(repo) {
 		if w.fetchPolicy(ctx, repo) {
 			changed = true
 		}
@@ -1441,8 +1548,7 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, polledPolicy ma
 					changed = true
 				}
 				runsKey := repo + "#" + pr.MergeCommitSHA
-				if !polledRuns[runsKey] {
-					polledRuns[runsKey] = true
+				if sweep.claimRuns(runsKey) {
 					if w.fetchActionsRuns(ctx, repo, pr.MergeCommitSHA) {
 						changed = true
 					}
@@ -1668,14 +1774,37 @@ func (w *TaskWatcher) getRuns(repo string, sha string) []ActionsRunInfo {
 // whether the cached slice changed (or was first populated).
 func (w *TaskWatcher) fetchOpenIssues(ctx context.Context, repo string) bool {
 	key := "open_issues:" + repo
+	if w.notFoundTTL > 0 {
+		w.mu.Lock()
+		exp, cached := w.notFoundCache[repo]
+		w.mu.Unlock()
+		if cached && time.Now().Before(exp) {
+			return false
+		}
+	}
 	w.mu.Lock()
 	etag := w.etags[key]
 	w.mu.Unlock()
 	issues, newETag, notModified, err := w.fetcher.FetchOpenIssues(ctx, repo, etag)
 	if err != nil {
+		if errors.Is(err, errHTTPNotFound) && w.notFoundTTL > 0 {
+			w.mu.Lock()
+			w.notFoundCache[repo] = time.Now().Add(w.notFoundTTL)
+			w.pruneNotFoundCacheLocked(time.Now())
+			w.mu.Unlock()
+			log.Printf("board poll %s open issues: repo 404; negative-cached for %s", repo, w.notFoundTTL)
+			return false
+		}
+		w.mu.Lock()
+		delete(w.notFoundCache, repo)
+		w.mu.Unlock()
 		log.Printf("board poll %s open issues: %v", repo, err)
 		return false
 	}
+	w.mu.Lock()
+	delete(w.notFoundCache, repo)
+	w.pruneNotFoundCacheLocked(time.Now())
+	w.mu.Unlock()
 	if notModified {
 		return false
 	}
@@ -1690,6 +1819,16 @@ func (w *TaskWatcher) fetchOpenIssues(ctx context.Context, repo string) bool {
 	}
 	w.mu.Unlock()
 	return changed
+}
+
+// pruneNotFoundCacheLocked drops expired negative-cache entries. Caller must
+// hold w.mu.
+func (w *TaskWatcher) pruneNotFoundCacheLocked(now time.Time) {
+	for repo, exp := range w.notFoundCache {
+		if !now.Before(exp) {
+			delete(w.notFoundCache, repo)
+		}
+	}
 }
 
 func jsonDeepEqual(a, b any) bool {

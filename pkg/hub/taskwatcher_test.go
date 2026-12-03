@@ -1,10 +1,12 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1553,5 +1555,294 @@ func TestBoardStitchedTerminalKeySweep1(t *testing.T) {
 	w.PollOnce(context.Background())
 	if fetcher.callsFor("pull:") != pullCalls {
 		t.Fatalf("pull calls grew after sweep-1 terminal: %d -> %d (terminal entry must be keyed on the stitched issue)", pullCalls, fetcher.callsFor("pull:"))
+	}
+}
+
+// countingFetcher wraps a fakeBoardFetcher with a mutex-tracked in-flight
+// counter so tests can assert on observed fetch concurrency.
+type countingFetcher struct {
+	inner *fakeBoardFetcher
+	mu    sync.Mutex
+	in    int
+	max   int
+}
+
+func (c *countingFetcher) track(fn func()) {
+	c.mu.Lock()
+	c.in++
+	if c.in > c.max {
+		c.max = c.in
+	}
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.in--
+		c.mu.Unlock()
+	}()
+	fn()
+}
+
+func (c *countingFetcher) FetchPull(ctx context.Context, repo string, pr int, etag string) (*hub.PullInfo, string, bool, error) {
+	var out *hub.PullInfo
+	var tag string
+	var notModified bool
+	var err error
+	c.track(func() { out, tag, notModified, err = c.inner.FetchPull(ctx, repo, pr, etag) })
+	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error) {
+	var out []string
+	var tag string
+	var notModified bool
+	var err error
+	c.track(func() { out, tag, notModified, err = c.inner.FetchPullFiles(ctx, repo, pr, etag) })
+	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) FetchIssue(ctx context.Context, repo string, issue int, etag string) (*hub.IssueInfo, string, bool, error) {
+	var out *hub.IssueInfo
+	var tag string
+	var notModified bool
+	var err error
+	c.track(func() { out, tag, notModified, err = c.inner.FetchIssue(ctx, repo, issue, etag) })
+	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]hub.CheckRunInfo, string, bool, error) {
+	var out []hub.CheckRunInfo
+	var tag string
+	var notModified bool
+	var err error
+	c.track(func() { out, tag, notModified, err = c.inner.FetchCheckRuns(ctx, repo, sha, etag) })
+	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) FetchActionsRuns(ctx context.Context, repo string, sha string, etag string) ([]hub.ActionsRunInfo, string, bool, error) {
+	var out []hub.ActionsRunInfo
+	var tag string
+	var notModified bool
+	var err error
+	c.track(func() { out, tag, notModified, err = c.inner.FetchActionsRuns(ctx, repo, sha, etag) })
+	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) FetchAutomergePolicy(ctx context.Context, repo string, etag string) (*hub.AutomergePolicy, string, bool, error) {
+	var out *hub.AutomergePolicy
+	var tag string
+	var notModified bool
+	var err error
+	c.track(func() { out, tag, notModified, err = c.inner.FetchAutomergePolicy(ctx, repo, etag) })
+	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) FetchOpenIssues(ctx context.Context, repo string, etag string) ([]hub.IssueInfo, string, bool, error) {
+	var out []hub.IssueInfo
+	var tag string
+	var notModified bool
+	var err error
+	c.track(func() { out, tag, notModified, err = c.inner.FetchOpenIssues(ctx, repo, etag) })
+	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) maxInFlight() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.max
+}
+
+// seedEligibleCards seeds n eligible cards across the given repos.
+func seedEligibleCards(t *testing.T, store sessions.Store, repos []string, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		repo := repos[i%len(repos)]
+		seedBoardMeta(t, store, sessions.Metadata{
+			SessionID:   fmt.Sprintf("sess-%d", i),
+			Repo:        repo,
+			SessionKind: sessions.KindPlanner,
+			Status:      sessions.StatusPaused,
+			UpdatedAt:   nowISO(),
+			PRNumber:    1000 + i,
+		})
+	}
+}
+
+func TestBoardSweepConcurrentPoolBoundedAndRefreshesAll(t *testing.T) {
+	repos := []string{"o/a", "o/b", "o/c", "o/d", "o/e"}
+	store := newStore(t)
+	seedEligibleCards(t, store, repos, 40)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	inner := newFakeBoardFetcher()
+	for i := 0; i < 40; i++ {
+		repo := repos[i%len(repos)]
+		inner.pulls[fmt.Sprintf("%s#%d", repo, 1000+i)] = &hub.PullInfo{Number: 1000 + i, State: "open", Base: "main", HeadSHA: fmt.Sprintf("hsha-%d", i)}
+	}
+	inner.policies["o/a"] = &hub.AutomergePolicy{MaxChangedFiles: intPtr(10)}
+
+	fetcher := &countingFetcher{inner: inner}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+
+	if got := fetcher.maxInFlight(); got > 8 {
+		t.Fatalf("max in-flight = %d, want <= 8", got)
+	}
+	if got := inner.callsFor("pull:"); got != 40 {
+		t.Fatalf("pull calls = %d, want 40 (every card refreshed in one sweep)", got)
+	}
+}
+
+func TestBoardSweepWorkersOneIsSerial(t *testing.T) {
+	repos := []string{"o/a", "o/b"}
+	store := newStore(t)
+	seedEligibleCards(t, store, repos, 20)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	inner := newFakeBoardFetcher()
+	for i := 0; i < 20; i++ {
+		repo := repos[i%len(repos)]
+		inner.pulls[fmt.Sprintf("%s#%d", repo, 1000+i)] = &hub.PullInfo{Number: 1000 + i, State: "open", Base: "main", HeadSHA: fmt.Sprintf("hsha-%d", i)}
+	}
+
+	fetcher := &countingFetcher{inner: inner}
+	w := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithBoardPollWorkers(1))
+	w.PollOnce(context.Background())
+
+	if got := fetcher.maxInFlight(); got != 1 {
+		t.Fatalf("max in-flight = %d, want 1 (serial)", got)
+	}
+	if got := inner.callsFor("pull:"); got != 20 {
+		t.Fatalf("pull calls = %d, want 20", got)
+	}
+}
+
+func TestBoardSweepNotFoundCachePreventsRefetch(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+	status := http.StatusNotFound
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/issues") {
+			mu.Lock()
+			requests++
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			w.Write([]byte(`[]`))
+		} else {
+			w.Write([]byte(`{"message":"Not Found"}`))
+		}
+	}))
+	defer server.Close()
+
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-ghost", Repo: "o/ghost", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 1})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	w := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithNotFoundCacheTTL(50*time.Millisecond))
+
+	var logBuf bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(oldLog)
+
+	w.PollOnce(context.Background())
+	mu.Lock()
+	if requests != 1 {
+		mu.Unlock()
+		t.Fatalf("requests after sweep 1 = %d, want 1", requests)
+	}
+	mu.Unlock()
+	w.PollOnce(context.Background())
+	mu.Lock()
+	if requests != 1 {
+		mu.Unlock()
+		t.Fatalf("requests after sweep 2 = %d, want 1 (404 must be negative-cached)", requests)
+	}
+	mu.Unlock()
+	if n := strings.Count(logBuf.String(), "negative-cached"); n != 1 {
+		t.Fatalf("negative-cache log lines = %d, want 1 (first sweep only): %q", n, logBuf.String())
+	}
+
+	// After the TTL expires the repo is retried; a 200 response is a
+	// non-404 outcome that is not negative-cached (retried next time).
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	status = http.StatusOK
+	mu.Unlock()
+	w.PollOnce(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != 2 {
+		t.Fatalf("requests after recovery sweep = %d, want 2", requests)
+	}
+}
+
+func TestBoardSweepNotFoundCacheDisabledRefetchesEverySweep(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/issues") {
+			mu.Lock()
+			requests++
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"message":"Not Found"}`))
+	}))
+	defer server.Close()
+
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-ghost", Repo: "o/ghost", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 1})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	w := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithNotFoundCacheTTL(0))
+
+	w.PollOnce(context.Background())
+	w.PollOnce(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != 2 {
+		t.Fatalf("requests = %d, want 2 (disabled cache = legacy behavior)", requests)
+	}
+}
+
+func TestBoardSweepNotFoundCacheTransientErrorRetried(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/issues") {
+			mu.Lock()
+			requests++
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte(`{"message":"boom"}`))
+	}))
+	defer server.Close()
+
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-x", Repo: "o/x", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 1})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+
+	w.PollOnce(context.Background())
+	w.PollOnce(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != 2 {
+		t.Fatalf("requests = %d, want 2 (transient errors are retried next sweep)", requests)
 	}
 }
