@@ -1169,6 +1169,9 @@ function applyView(view) {
     $("#tb-badge").hidden = true;
     $("#tb-meta").textContent = "";
     $("#tb-actions").textContent = "";
+    stopMetricsPolling();
+    hideMetricsChip();
+    hideMetricsPopover();
   } else {
     $("#busy-banner").hidden = !busyTimer;
     if (H.currentMeta) {
@@ -1195,12 +1198,21 @@ function setView(view) {
   store.set("view", next);
   applyView(next);
   if (next === VIEWS.FACTORY) {
+    stopMetricsPolling();
+    hideMetricsChip();
+    hideMetricsPopover();
     loadBoard();
   } else if (!H.currentId && H.sessions.size > 0) {
     // Factory boot skips session restore; re-establish it on the way back to
     // the sessions view so the UI matches the URL. (With zero sessions the
     // root stays blank — there is nothing to select.)
     void restoreInitialSession();
+  } else if (H.currentId) {
+    // Resume live metrics polling / the archived summary chip for the
+    // already-selected session.
+    stopMetricsPolling();
+    if (isLiveSession(H.currentMeta)) startMetricsPolling();
+    else paintFooter();
   }
 }
 
@@ -1212,6 +1224,9 @@ $("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
 function disconnectSessionES() {
   if (H.es) { H.es.close(); H.es = null; }
   $("#conn").hidden = true;
+  stopMetricsPolling();
+  hideMetricsChip();
+  hideMetricsPopover();
 }
 
 async function selectSession(id, force = false, claim = null) {
@@ -1256,6 +1271,9 @@ async function selectSession(id, force = false, claim = null) {
     showArchiveBanner(meta);
     await loadArchivedTranscript(id);
   }
+  stopMetricsPolling();
+  if (isLiveSession(meta) && currentView() === VIEWS.SESSIONS) startMetricsPolling();
+  else paintMetricsChip();
   paintFooter();
 }
 
@@ -2214,8 +2232,247 @@ async function openModelMenu(anchor) {
   })), async (it) => { await cmd("set_model", { provider: it.m.provider, modelId: it.m.id }); refreshStats(); loadMeta(); });
 }
 
+
+// ────────────────────────────────────────── resource metrics (#89)
+// Live chips/popover for the /s/{id}/api/metrics ring buffer (interactive /
+// planner / analyst sessions) and the /api/sessions/{id}/metrics archive.
+// Fail-open: any fetch error hides the chip silently; a 404 stops polling.
+
+const metricsFmtBytes = (n) => {
+  n = Number(n) || 0;
+  if (n >= 1 << 30) return (n / (1 << 30)).toFixed(1) + "Gi";
+  if (n >= 1 << 20) return (n / (1 << 20)).toFixed(1) + "Mi";
+  if (n >= 1 << 10) return (n / (1 << 10)).toFixed(1) + "Ki";
+  return n + "B";
+};
+
+const metricsFmtCpu = (sec) => {
+  const s = Number(sec) || 0;
+  if (s >= 3600) return (s / 3600).toFixed(1) + "h";
+  if (s >= 60) return Math.floor(s / 60) + "m" + String(Math.round(s % 60)).padStart(2, "0") + "s";
+  return s.toFixed(1) + "s";
+};
+
+// Fold consecutive cumulative-counter samples into totals/peaks (mirrors the
+// hub's SummarizeResourceSamples logic: CPU/throttle are delta-folded, peaks
+// are maxima).
+function foldMetricsSamples(samples) {
+  const sum = { cpu_sec: 0, throttled_sec: 0, peak_mem_bytes: 0, peak_disk_bytes: 0, peak_pids: 0, peak_threads: 0 };
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i] || {};
+    const prev = i > 0 ? samples[i - 1] : null;
+    const cpuDelta = prev ? (s.cpu_usec >= prev.cpu_usec ? s.cpu_usec - prev.cpu_usec : s.cpu_usec) : (s.cpu_usec || 0);
+    const thrDelta = prev ? (s.throttled_usec >= prev.throttled_usec ? s.throttled_usec - prev.throttled_usec : s.throttled_usec) : (s.throttled_usec || 0);
+    sum.cpu_sec += cpuDelta / 1e6;
+    sum.throttled_sec += thrDelta / 1e6;
+    const mem = Math.max(Number(s.mem_bytes) || 0, Number(s.mem_peak) || 0);
+    if (mem > sum.peak_mem_bytes) sum.peak_mem_bytes = mem;
+    if ((s.disk_used || 0) > sum.peak_disk_bytes) sum.peak_disk_bytes = s.disk_used;
+    if ((s.pids || 0) > sum.peak_pids) sum.peak_pids = s.pids;
+    if ((s.threads || 0) > sum.peak_threads) sum.peak_threads = s.threads;
+  }
+  return sum;
+}
+
+// Live CPU % from the last two records, computed as
+// delta_cpu_usec / (dt_sec * 1e6) * 100 (fraction of one core * 100).
+function liveCpuPercent(records) {
+  if (!records || records.length < 2) return null;
+  const cur = records[records.length - 1];
+  const prev = records[records.length - 2];
+  const dtSec = (Date.parse(cur.ts) - Date.parse(prev.ts)) / 1000;
+  if (!isFinite(dtSec) || dtSec <= 0) return null;
+  return Math.max(0, (cur.cpu_usec - prev.cpu_usec) / (dtSec * 1e6) * 100);
+}
+
+const metricsWarnLevel = (ratio) => ratio >= 0.9 ? "fail" : ratio >= 0.8 ? "warn" : "";
+
+function hideMetricsChip() {
+  const chip = $("#f-metrics");
+  chip.hidden = true;
+  chip.textContent = "";
+  chip.classList.remove("warn");
+  chip.classList.remove("fail");
+}
+
+function showMetricsChip(text, level) {
+  const chip = $("#f-metrics");
+  chip.textContent = text;
+  chip.classList.toggle("warn", level === "warn");
+  chip.classList.toggle("fail", level === "fail");
+  chip.hidden = false;
+}
+
+function hideMetricsPopover() {
+  const pop = $("#metrics-popover");
+  pop.hidden = true;
+  pop.textContent = "";
+}
+
+function metricsRatio(samples) {
+  // worst of current mem / disk vs limit on the latest sample
+  const cur = samples[samples.length - 1] || {};
+  let worst = 0;
+  if (cur.mem_limit > 0) worst = Math.max(worst, (cur.mem_bytes || 0) / cur.mem_limit);
+  if (cur.disk_limit > 0) worst = Math.max(worst, (cur.disk_used || 0) / cur.disk_limit);
+  return worst;
+}
+
+let metricsTimer = 0;
+let lastLiveRecords = null;
+
+function stopMetricsPolling() {
+  if (metricsTimer) { clearInterval(metricsTimer); metricsTimer = 0; }
+}
+
+async function pollMetrics() {
+  const id = H.currentId;
+  if (!id || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) {
+    stopMetricsPolling();
+    return;
+  }
+  let data;
+  try {
+    const r = await fetch(sessionAPI("/api/metrics"));
+    // The user may have switched sessions (or left the sessions view) while
+    // the fetch was in flight; a stale response must not touch the chip or
+    // stop the polling of the session that is current now.
+    if (H.currentId !== id || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) return;
+    if (r.status === 404) { stopMetricsPolling(); hideMetricsChip(); return; }
+    if (!r.ok) { hideMetricsChip(); return; }
+    data = await r.json();
+  } catch (e) {
+    // Only hide the chip if the failing response belongs to the current session.
+    if (H.currentId === id && currentView() === VIEWS.SESSIONS && isLiveSession(H.currentMeta)) hideMetricsChip();
+    return;
+  }
+  // Re-check identity after the whole fetch finished (r.json() is awaited).
+  if (H.currentId !== id || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) return;
+  const records = data && Array.isArray(data.records) ? data.records : [];
+  lastLiveRecords = records;
+  if (!records.length) { hideMetricsChip(); return; }
+  const cur = records[records.length - 1];
+  const parts = [];
+  const cpu = liveCpuPercent(records);
+  if (cpu != null) parts.push(`CPU ${Math.round(cpu)}%`);
+  if (cur.mem_limit > 0 || cur.mem_bytes) parts.push(`MEM ${metricsFmtBytes(cur.mem_bytes)}/${metricsFmtBytes(cur.mem_limit)}`);
+  if (cur.disk_limit > 0 || cur.disk_used) parts.push(`DISK ${metricsFmtBytes(cur.disk_used)}/${metricsFmtBytes(cur.disk_limit)}`);
+  if (cur.pids != null) parts.push(`${cur.pids}p`);
+  if (!parts.length) { hideMetricsChip(); return; }
+  showMetricsChip(parts.join(" · "), metricsWarnLevel(metricsRatio(records)));
+}
+
+function startMetricsPolling() {
+  stopMetricsPolling();
+  lastLiveRecords = null;
+  if (!H.currentMeta || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) {
+    hideMetricsChip();
+    return;
+  }
+  void pollMetrics();
+  metricsTimer = setInterval(() => void pollMetrics(), 5000);
+  // Keep the timer from holding open a test/node process; in the browser it is a no-op.
+  if (metricsTimer && typeof metricsTimer.unref === "function") metricsTimer.unref();
+}
+
+function paintMetricsChip() {
+  if (currentView() !== VIEWS.SESSIONS) { hideMetricsChip(); return; }
+  if (isLiveSession(H.currentMeta)) return; // chip is owned by the poller
+  const rs = H.currentMeta && H.currentMeta.resource_summary;
+  if (!rs) { hideMetricsChip(); return; }
+  const parts = [];
+  if (rs.peak_mem_bytes) parts.push(`peak ${metricsFmtBytes(rs.peak_mem_bytes)}`);
+  if (rs.cpu_sec) parts.push(`${rs.cpu_sec.toFixed(1)}s CPU`);
+  if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
+  if (!parts.length) { hideMetricsChip(); return; }
+  showMetricsChip(parts.join(" · "), "");
+}
+
+function metricsRow(parent, label, value, level) {
+  const row = el("div", "metrics-row");
+  row.append(el("span", "k", label));
+  const v = el("span", "v" + (level ? " " + level : ""), value);
+  row.append(v);
+  parent.append(row);
+}
+
+function renderMetricsPopover({ samples, summary }) {
+  if (!samples.length && !summary) return false;
+  const pop = $("#metrics-popover");
+  pop.textContent = "";
+  const head = el("div", "metrics-pop-head");
+  head.append(el("span", "metrics-pop-title", "Resource metrics"));
+  const close = el("button", "metrics-pop-close", "✕");
+  close.type = "button";
+  close.onclick = () => hideMetricsPopover();
+  head.append(close);
+  pop.append(head);
+
+  const sid = H.currentMeta && H.currentMeta.session_id ? H.currentMeta.session_id.slice(0, 8) : "";
+  if (sid) pop.append(el("div", "dim", sid));
+
+  const s = summary || foldMetricsSamples(samples);
+  metricsRow(pop, "CPU", `${metricsFmtCpu(s.cpu_sec)}${s.throttled_sec ? " · throttled " + metricsFmtCpu(s.throttled_sec) : ""}`);
+  metricsRow(pop, "Memory (peak)", metricsFmtBytes(s.peak_mem_bytes));
+  metricsRow(pop, "Disk (peak)", metricsFmtBytes(s.peak_disk_bytes));
+  metricsRow(pop, "PIDs / threads (peak)", `${s.peak_pids} / ${s.peak_threads}`);
+
+  const cur = samples[samples.length - 1] || {};
+  if (samples.length) {
+    const memRatio = cur.mem_limit > 0 ? (cur.mem_bytes || 0) / cur.mem_limit : 0;
+    const diskRatio = cur.disk_limit > 0 ? (cur.disk_used || 0) / cur.disk_limit : 0;
+    metricsRow(pop, "Memory now", `${metricsFmtBytes(cur.mem_bytes)} / ${metricsFmtBytes(cur.mem_limit)} (${Math.round(memRatio * 100)}%)`, metricsWarnLevel(memRatio));
+    metricsRow(pop, "Disk now", `${metricsFmtBytes(cur.disk_used)} / ${metricsFmtBytes(cur.disk_limit)} (${Math.round(diskRatio * 100)}%)`, metricsWarnLevel(diskRatio));
+    const cpu = liveCpuPercent(samples);
+    if (cpu != null) metricsRow(pop, "CPU now", `${Math.round(cpu)}%`);
+    metricsRow(pop, "PIDs / threads", `${cur.pids || 0} / ${cur.threads || 0}`);
+  }
+
+  const procs = (cur.top_procs || []).slice(0, 5);
+  if (procs.length) {
+    pop.append(el("div", "metrics-procs-head", "Top processes (latest)"));
+    for (const p of procs) {
+      const row = el("div", "metrics-proc");
+      row.append(el("span", "n", p.name), el("span", "m", metricsFmtBytes(p.mem_bytes)), el("span", "c", `${((p.cpu_usec || 0) / 1e6).toFixed(2)}s`));
+      pop.append(row);
+    }
+  }
+  pop.hidden = false;
+  return true;
+}
+
+function metricsChipClick() {
+  const pop = $("#metrics-popover");
+  if (!pop.hidden) { pop.hidden = true; return; }
+  if (isLiveSession(H.currentMeta)) {
+    if (lastLiveRecords && lastLiveRecords.length) renderMetricsPopover({ samples: lastLiveRecords, summary: null });
+    return;
+  }
+  void openArchivedMetricsPopover();
+}
+
+async function openArchivedMetricsPopover() {
+  const id = H.currentId;
+  if (!id) return;
+  let data = null;
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/metrics`);
+    if (!r.ok) return; // fail open on 404 / network error
+    data = await r.json();
+  } catch (e) { return; }
+  // The user may have switched sessions (or left the sessions view) while
+  // the fetch was in flight; a stale response must not render the popover.
+  if (H.currentId !== id || currentView() !== VIEWS.SESSIONS) return;
+  const samples = data && Array.isArray(data.samples) ? data.samples : [];
+  const summary = H.currentMeta && H.currentMeta.resource_summary ? H.currentMeta.resource_summary : null;
+  if (!samples.length && !summary) return;
+  renderMetricsPopover({ samples, summary });
+}
+
+
 function paintFooter() {
   const st = S.state || {}, ss = S.stats || {};
+  paintMetricsChip();
   $("#f-cwd").textContent = [home(S.info.cwd || ""), S.info.branch ? `(${S.info.branch})` : ""].filter(Boolean).join(" ");
   const tk = ss.tokens || {};
   $("#f-tokens").textContent = tk.input != null ? `↑${fmtNum(tk.input)} ↓${fmtNum(tk.output)}` : "";
@@ -2240,6 +2497,8 @@ $("#f-model").onclick = (e) => openModelMenu(e.currentTarget);
 $("#f-view-thinking").onclick = () => toggleView("show-thinking");
 $("#f-view-tools").onclick = () => toggleView("expand-tools");
 $("#f-bell").onclick = () => { S.bell = !S.bell; store.set("bell", S.bell); paintFooter(); };
+$("#f-metrics").onclick = () => metricsChipClick();
+
 $("#f-flush").onclick = async () => {
   if (!H.currentMeta?.running) return;
   const r = await fetch(sessionAPI("/api/flush"), { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
@@ -2262,6 +2521,8 @@ document.addEventListener("keydown", (e) => {
   if (!modal.hidden) { modal.hidden = true; return; }
   const menu = $("#menu");
   if (!menu.hidden) { menu.hidden = true; return; }
+  const metricsPop = $("#metrics-popover");
+  if (!metricsPop.hidden) { metricsPop.hidden = true; return; }
   // The factory view is read-only: Escape must never abort the active run.
   if (currentView() === VIEWS.FACTORY) return;
   if (S.streaming && isLiveSession(H.currentMeta)) abortActiveRun();

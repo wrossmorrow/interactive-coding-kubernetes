@@ -101,7 +101,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth" } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -117,6 +117,21 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   let transcriptFetchGates = null;
   // When an id is armed here, the /api/sessions/{id} fetch awaits its gate
   // (used to resolve the restore / explicit-selection fetches out of order).
+  // When armed, the /s/{id}/api/metrics fetch waits on the gate until
+  // releaseMetrics() resolves it (used to hold an in-flight pollMetrics response).
+  let metricsGate = null;
+  if (holdMetrics) {
+    let resolve;
+    metricsGate = { promise: new Promise((r) => { resolve = r; }), resolve };
+  }
+  // When armed, the /api/sessions/{id}/metrics fetch waits on the gate until
+  // releaseArchivedMetrics() resolves it (used to hold an in-flight archived
+  // popover response).
+  let archivedMetricsGate = null;
+  if (holdArchivedMetrics) {
+    let resolve;
+    archivedMetricsGate = { promise: new Promise((r) => { resolve = r; }), resolve };
+  }
   const sessionGates = new Map();
   const calls = [];
   const elements = new Map();
@@ -166,6 +181,16 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     const method = opts.method || "GET";
     const body = opts.body ? JSON.parse(opts.body) : null;
     calls.push({ url, method, body });
+    if (url === `/s/${meta.session_id}/api/metrics`) {
+      if (metricsGate) await metricsGate.promise;
+      if (metricsStatus !== 200) return { ok: false, status: metricsStatus, statusText: "Not Found", json: async () => ({ success: false, error: "not found" }) };
+      return ok({ records: metricsRecords || [] });
+    }
+    if (url === `/api/sessions/${meta.session_id}/metrics`) {
+      if (archivedMetricsGate) await archivedMetricsGate.promise;
+      if (archivedMetricsStatus !== 200) return { ok: false, status: archivedMetricsStatus, statusText: "Not Found", json: async () => ({ success: false, error: "not found" }) };
+      return ok({ sessionId: meta.session_id, samples: archivedMetricsSamples || [] });
+    }
     if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
     if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix") {
       if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
@@ -264,6 +289,8 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
     boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues"); },
     abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
+    metricsCalls() { return calls.filter((c) => c.url === `/s/${meta.session_id}/api/metrics`); },
+    archivedMetricsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/metrics`); },
     holdTranscripts() {
       if (transcriptGate) return;
       let resolve;
@@ -286,6 +313,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!transcriptGate) return;
       const g = transcriptGate;
       transcriptGate = null;
+      g.resolve();
+    },
+    releaseMetrics() {
+      if (!metricsGate) return;
+      const g = metricsGate;
+      metricsGate = null;
+      g.resolve();
+    },
+    releaseArchivedMetrics() {
+      if (!archivedMetricsGate) return;
+      const g = archivedMetricsGate;
+      archivedMetricsGate = null;
       g.resolve();
     },
     holdSessionFetch(id) {
@@ -2162,4 +2201,153 @@ test("zero-session backlog card renders issue title, labels and Solve button wit
   assert.equal(findButtonByText(card, "Solve") !== null, true, "Solve button rendered for zero-session open-issue card");
   assert.equal(findChildrenByClass(card, "board-sessions").length, 0, "no empty .board-sessions row");
   assert.ok(textTree(card).includes("no PR yet"), "no-PR marker rendered");
+});
+
+// ────────────────────────────────────────── resource metrics (issue #89)
+const GiB = 1 << 30;
+const MiB = 1 << 20;
+
+const liveMetricsRecords = [
+  { v: 1, ts: "2025-01-01T00:00:00Z", cpu_usec: 1000000, throttled_usec: 300000, mem_bytes: Math.round(2.9 * GiB), mem_limit: Math.round(4.0 * GiB), mem_peak: Math.round(2.9 * GiB), disk_used: Math.round(1.6 * GiB), disk_limit: Math.round(8.0 * GiB), pids: 10, threads: 24, top_procs: [{ name: "node", cpu_usec: 900000, mem_bytes: Math.round(1.2 * GiB) }] },
+  { v: 1, ts: "2025-01-01T00:00:05Z", cpu_usec: 3000000, throttled_usec: 800000, mem_bytes: Math.round(3.2 * GiB), mem_limit: Math.round(4.0 * GiB), mem_peak: Math.round(3.2 * GiB), disk_used: Math.round(1.8 * GiB), disk_limit: Math.round(8.0 * GiB), pids: 12, threads: 34, top_procs: [{ name: "node", cpu_usec: 2200000, mem_bytes: Math.round(1.9 * GiB) }] },
+];
+
+test("live session polls /s/{id}/api/metrics and renders a formatted chip with CPU delta and warn highlight", async () => {
+  const env = await bootApp({ metricsRecords: liveMetricsRecords });
+  await waitFor(() => env.metricsCalls().length >= 1 && env.element("#f-metrics").hidden === false, { what: "live metrics chip" });
+  const chip = env.element("#f-metrics");
+  assert.equal(chip.hidden, false);
+  assert.match(chip.textContent, /CPU 40%/, `chip shows CPU delta (40%): ${chip.textContent}`);
+  assert.match(chip.textContent, /MEM 3\.2Gi\/4\.0Gi/);
+  assert.match(chip.textContent, /DISK 1\.8Gi\/8\.0Gi/);
+  assert.match(chip.textContent, /12p$/);
+  assert.equal(chip.classList.contains("warn"), true, "mem/limit 0.8 triggers .warn");
+  assert.equal(chip.classList.contains("fail"), false);
+});
+
+test("live metrics chip reaches the .fail highlight at >=90% of the limit", async () => {
+  const recs = liveMetricsRecords.map((r) => ({ ...r, mem_bytes: Math.round(3.7 * GiB) }));
+  const env = await bootApp({ metricsRecords: recs });
+  await waitFor(() => env.metricsCalls().length >= 1 && env.element("#f-metrics").hidden === false, { what: "live metrics chip" });
+  const chip = env.element("#f-metrics");
+  assert.equal(chip.classList.contains("fail"), true, "mem/limit 0.925 triggers .fail");
+  assert.equal(chip.classList.contains("warn"), false);
+});
+
+test("live metrics polling stops when switching to the π factory view", async () => {
+  const env = await bootApp({ metricsRecords: liveMetricsRecords });
+  await waitFor(() => env.metricsCalls().length >= 1 && env.element("#f-metrics").hidden === false, { what: "live metrics chip" });
+  const callsAtSwitch = env.metricsCalls().length;
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.element("#f-metrics").hidden, true, "chip hidden in the factory view");
+  assert.equal(env.metricsCalls().length, callsAtSwitch, "no poll requests after leaving the sessions view");
+  assert.equal(env.element("#metrics-popover").hidden, true);
+});
+
+test("404 on /s/{id}/api/metrics fails open — chip stays hidden and polling stops", async () => {
+  const env = await bootApp({ metricsStatus: 404 });
+  await waitFor(() => env.metricsCalls().length >= 1, { what: "first metrics poll" });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.element("#f-metrics").hidden, true);
+  assert.equal(env.metricsCalls().length, 1, "polling stops after a 404");
+});
+
+test("archived session renders the resource_summary chip and lazily fetches the popover", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      running: false,
+      status: "closed",
+      resource_summary: { cpu_sec: 42.1, throttled_sec: 2.3, peak_mem_bytes: Math.round(1.4 * GiB), peak_disk_bytes: Math.round(1.8 * GiB), peak_pids: 18, peak_threads: 30 },
+    },
+    archivedMetricsSamples: [
+      { v: 1, ts: "2025-01-01T00:00:00Z", cpu_usec: 1000000, throttled_usec: 200000, mem_bytes: Math.round(1.1 * GiB), mem_limit: Math.round(4.0 * GiB), mem_peak: Math.round(1.4 * GiB), disk_used: Math.round(1.7 * GiB), disk_limit: Math.round(8.0 * GiB), pids: 15, threads: 26, top_procs: [{ name: "agent", cpu_usec: 800000, mem_bytes: Math.round(0.9 * GiB) }] },
+      { v: 1, ts: "2025-01-01T00:00:05Z", cpu_usec: 3000000, throttled_usec: 500000, mem_bytes: Math.round(1.4 * GiB), mem_limit: Math.round(4.0 * GiB), mem_peak: Math.round(1.4 * GiB), disk_used: Math.round(1.8 * GiB), disk_limit: Math.round(8.0 * GiB), pids: 18, threads: 30, top_procs: [{ name: "agent", cpu_usec: 2000000, mem_bytes: Math.round(1.3 * GiB) }] },
+    ],
+  });
+  // boot does not issue archived metrics fetches — only the chip click does.
+  assert.equal(env.archivedMetricsCalls().length, 0);
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "archived summary chip" });
+  const chip = env.element("#f-metrics");
+  assert.equal(chip.classList.contains("warn"), false);
+  assert.equal(chip.classList.contains("fail"), false);
+  assert.match(chip.textContent, /peak 1\.4Gi/);
+  assert.match(chip.textContent, /42\.1s CPU/);
+  assert.match(chip.textContent, /18p$/);
+
+  chip.click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  assert.equal(env.archivedMetricsCalls().length, 1, "lazily fetched archived metrics on chip click");
+
+  env.document._fire("keydown", { key: "Escape", preventDefault() {} });
+  assert.equal(env.element("#metrics-popover").hidden, true, "Escape dismisses the popover");
+  assert.equal(env.abortCalls().length, 0, "Escape does not abort");
+});
+
+test("archived popover fetch failing (404) fails open and leaves the popover hidden", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      running: false,
+      status: "closed",
+      resource_summary: { cpu_sec: 42.1, throttled_sec: 2.3, peak_mem_bytes: Math.round(1.4 * GiB), peak_disk_bytes: Math.round(1.8 * GiB), peak_pids: 18, peak_threads: 30 },
+    },
+    archivedMetricsStatus: 404,
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "archived summary chip" });
+  env.element("#f-metrics").click();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.element("#metrics-popover").hidden, true);
+});
+
+test("pollMetrics ignores a stale response after switching sessions mid-flight", async () => {
+  const env = await bootApp({
+    metricsRecords: liveMetricsRecords,
+    holdMetrics: true,
+    secondMeta: { session_id: "sess_2", session_name: "second", running: false, status: "active", session_kind: "review" },
+  });
+  await waitFor(() => env.metricsCalls().length >= 1, { what: "live metrics fetch in flight" });
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_1");
+
+  // Switch to the archived second session while the live metrics fetch is in flight.
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await waitFor(() => vm.runInContext("H.currentId", env.context) === "sess_2", { what: "second session selected" });
+
+  env.releaseMetrics();
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "still on the second session");
+  assert.equal(env.element("#f-metrics").hidden, true, "chip must not paint session A's live metrics under session B");
+  assert.equal(env.element("#f-metrics").textContent, "", "chip text must not be session A's live metrics");
+  assert.equal(vm.runInContext("lastLiveRecords", env.context), null, "stale response must not overwrite lastLiveRecords");
+});
+
+test("openArchivedMetricsPopover ignores a stale response after switching sessions mid-flight", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      running: false,
+      status: "closed",
+      resource_summary: { cpu_sec: 42.1, throttled_sec: 2.3, peak_mem_bytes: Math.round(1.4 * GiB), peak_disk_bytes: Math.round(1.8 * GiB), peak_pids: 18, peak_threads: 30 },
+    },
+    archivedMetricsSamples: [
+      { v: 1, ts: "2025-01-01T00:00:00Z", cpu_usec: 1000000, throttled_usec: 200000, mem_bytes: Math.round(1.1 * GiB), mem_limit: Math.round(4.0 * GiB), mem_peak: Math.round(1.4 * GiB), disk_used: Math.round(1.7 * GiB), disk_limit: Math.round(8.0 * GiB), pids: 15, threads: 26, top_procs: [{ name: "agent", cpu_usec: 800000, mem_bytes: Math.round(0.9 * GiB) }] },
+    ],
+    holdArchivedMetrics: true,
+    secondMeta: { session_id: "sess_2", session_name: "second", running: false, status: "active", session_kind: "review" },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "archived summary chip" });
+
+  env.element("#f-metrics").click();
+  await waitFor(() => env.archivedMetricsCalls().length >= 1, { what: "archived metrics fetch in flight" });
+
+  // Switch to the second session while the archived metrics fetch is in flight.
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await waitFor(() => vm.runInContext("H.currentId", env.context) === "sess_2", { what: "second session selected" });
+
+  env.releaseArchivedMetrics();
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "still on the second session");
+  assert.equal(env.element("#metrics-popover").hidden, true, "stale response must not render the popover");
+  assert.equal(env.element("#metrics-popover").textContent, "", "popover must not show session A's samples");
 });
