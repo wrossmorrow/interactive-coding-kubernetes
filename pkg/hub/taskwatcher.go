@@ -154,6 +154,12 @@ type ActionsRunInfo struct {
 	Conclusion string `json:"conclusion"`
 	HTMLURL    string `json:"html_url"`
 	CreatedAt  string `json:"created_at"`
+	// Path is the workflow file path (e.g. ".github/workflows/ci.yml"); when
+	// absent, Name is the fallback. Together they identify the workflow so
+	// superseded runs can be grouped and only each workflow's newest run can
+	// decide its verdict.
+	Path string `json:"path,omitempty"`
+	Name string `json:"name,omitempty"`
 }
 
 // AutomergePolicy is the subset of the repo's automerge-policy.json used for
@@ -528,25 +534,41 @@ func (g *GitHubBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sh
 }
 
 func (g *GitHubBoardFetcher) FetchActionsRuns(ctx context.Context, repo string, sha string, etag string) ([]ActionsRunInfo, string, bool, error) {
-	u := fmt.Sprintf("%s/repos/%s/actions/runs?head_sha=%s&event=push&per_page=10", g.baseURL(), repo, url.QueryEscape(sha))
-	var raw struct {
-		WorkflowRuns []struct {
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-			HTMLURL    string `json:"html_url"`
-			CreatedAt  string `json:"created_at"`
-		} `json:"workflow_runs"`
-	}
-	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
-	if err != nil {
-		return nil, etag, false, err
-	}
-	if !fetched {
-		return nil, etag, true, nil
-	}
-	out := make([]ActionsRunInfo, 0, len(raw.WorkflowRuns))
-	for _, r := range raw.WorkflowRuns {
-		out = append(out, ActionsRunInfo{Status: r.Status, Conclusion: r.Conclusion, HTMLURL: r.HTMLURL, CreatedAt: r.CreatedAt})
+	const perPage = 100
+	var out []ActionsRunInfo
+	// Conditional GET only applies to page 1; subsequent pages are plain
+	// GETs (the set is large enough that a single ETag revalidation cannot
+	// serve every page).
+	etagIn := etag
+	var newETag string
+	for page := 1; ; page++ {
+		u := fmt.Sprintf("%s/repos/%s/actions/runs?head_sha=%s&event=push&per_page=%d&page=%d", g.baseURL(), repo, url.QueryEscape(sha), perPage, page)
+		var raw struct {
+			WorkflowRuns []struct {
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+				HTMLURL    string `json:"html_url"`
+				CreatedAt  string `json:"created_at"`
+				Path       string `json:"path"`
+				Name       string `json:"name"`
+			} `json:"workflow_runs"`
+		}
+		fetched, tag, err := g.boardGet(ctx, u, etagIn, &raw)
+		if err != nil {
+			return nil, etag, false, err
+		}
+		if !fetched {
+			// 304 on page 1: the whole set is unchanged.
+			return nil, etag, true, nil
+		}
+		newETag = tag
+		for _, r := range raw.WorkflowRuns {
+			out = append(out, ActionsRunInfo{Status: r.Status, Conclusion: r.Conclusion, HTMLURL: r.HTMLURL, CreatedAt: r.CreatedAt, Path: r.Path, Name: r.Name})
+		}
+		if len(raw.WorkflowRuns) < perPage {
+			break
+		}
+		etagIn = ""
 	}
 	return out, newETag, false, nil
 }
@@ -1030,17 +1052,38 @@ func withinPolicy(policy *AutomergePolicy, pr *PullInfo, files []string) *BoardP
 }
 
 // failingRunConclusion reports whether a completed run's conclusion counts as a
-// failure. Only success/skipped/neutral are non-failing; any other conclusion
-// (failure, cancelled, timed_out, action_required, stale, …) fails, mirroring
-// the checks-chip logic in ui/static/app.js.
+// hard failure. Only failure/timed_out/stale are failing; action_required
+// (fork-approval, a waiting state) and cancelled are non-failing (surfaced
+// distinctly by the UI). Mirrors the checks-chip classification in
+// ui/static/app.js.
 func failingRunConclusion(conclusion string) bool {
-	return conclusion != "success" && conclusion != "skipped" && conclusion != "neutral"
+	return conclusion == "failure" || conclusion == "timed_out" || conclusion == "stale"
+}
+
+// workflowKey identifies the workflow a run belongs to: the workflow-file
+// path when present, falling back to the workflow name.
+func workflowKey(r ActionsRunInfo) string {
+	if r.Path != "" {
+		return r.Path
+	}
+	if r.Name != "" {
+		return r.Name
+	}
+	return "unknown"
 }
 
 // aggregatePushRuns folds the push runs on a merge commit into a single run
 // shaped like ActionsRunInfo. It returns nil when the commit has no push runs
-// (a workflow never triggered for that push). html_url points at the newest
-// run, or at the newest failed run when the aggregate is a failure.
+// (a workflow never triggered for that push).
+//
+// Runs are grouped by workflow; only the newest run (by created_at) of each
+// workflow decides that workflow's verdict. GitHub retains the original failed
+// run record after a re-run — the re-run is a *new* record on the same
+// head_sha — so an older failure must not pin the aggregate red once a
+// superseding run exists. The aggregate is a failure iff any workflow's
+// latest run fails, and in-progress iff any latest run is not completed.
+// html_url points at the newest run, or at the newest failed run when the
+// aggregate is a failure.
 func aggregatePushRuns(runs []ActionsRunInfo) *ActionsRunInfo {
 	if len(runs) == 0 {
 		return nil
@@ -1051,11 +1094,19 @@ func aggregatePushRuns(runs []ActionsRunInfo) *ActionsRunInfo {
 			newest = &runs[i]
 		}
 	}
+	byWorkflow := make(map[string]int, len(runs))
+	for i := range runs {
+		k := workflowKey(runs[i])
+		idx, seen := byWorkflow[k]
+		if !seen || runs[i].CreatedAt > runs[idx].CreatedAt {
+			byWorkflow[k] = i
+		}
+	}
 	notCompleted := false
 	failed := false
 	var newestFailed *ActionsRunInfo
-	for i := range runs {
-		r := &runs[i]
+	for _, idx := range byWorkflow {
+		r := &runs[idx]
 		if r.Status != "completed" {
 			notCompleted = true
 			continue
@@ -1076,7 +1127,10 @@ func aggregatePushRuns(runs []ActionsRunInfo) *ActionsRunInfo {
 	return &ActionsRunInfo{Status: "completed", Conclusion: "success", HTMLURL: newest.HTMLURL}
 }
 
-// checksTerminal reports whether all check-runs on a commit are complete.
+// checksTerminal reports whether all check-runs on a commit are complete and
+// none of them fails. With the Option A board invariant (Checks always reflects
+// the PR head-commit CI), checks are no longer consulted for merge-card
+// terminal acceptance; this remains as a classification helper.
 func checksTerminal(checks []CheckRunInfo) bool {
 	for i := range checks {
 		if checks[i].Status != "completed" {
@@ -1097,17 +1151,18 @@ func checksTerminal(checks []CheckRunInfo) bool {
 // permanently hide them.
 const emptyRunsTerminalSweeps = 3
 
-// cardTerminal: PR merged, all check-runs on the merge commit terminal, and
-// all push runs on the merge commit concluded. A commit with no push runs
-// (a workflow never triggered for that push) is vacuously terminal — but
-// only once a fetch of that run set has definitively succeeded (runsKnown);
-// an unseen or never-fetched run set is not terminal, so a run appearing
-// after an asynchronous first fetch is not missed.
-func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo, runsKnown bool) bool {
+// cardTerminal: PR merged and the merge-commit main build concluded without
+// failure. Terminal acceptance deliberately uses ONLY the merge-commit push
+// runs — never the head-commit checks chip — because the checks chip always
+// reflects the PR head-commit CI (the automerge prerequisite, Option A), which
+// is a different run set and must not gate merge-card acceptance on an
+// unrelated or flaky head-CI state. A commit with no push runs (a workflow
+// never triggered for that push) is vacuously terminal — but only once a
+// fetch of that run set has definitively succeeded (runsKnown); an unseen or
+// never-fetched run set is not terminal, so a run appearing after an
+// asynchronous first fetch is not missed.
+func cardTerminal(pr *PullInfo, mainBuild *ActionsRunInfo, runsKnown bool) bool {
 	if pr == nil || !pr.Merged || pr.MergeCommitSHA == "" {
-		return false
-	}
-	if !checksTerminal(checks) {
 		return false
 	}
 	if mainBuild == nil {
@@ -1314,15 +1369,12 @@ func (w *TaskWatcher) applyCache(c *taskCard) {
 	if c.prNumber > 0 && pr != nil {
 		c.pr = pr
 		c.prFiles = files
-		sha := ""
-		if pr.Merged {
-			sha = pr.MergeCommitSHA
-		} else {
-			sha = pr.HeadSHA
-		}
 		w.mu.Lock()
-		if sha != "" {
-			c.checks = w.checksData[fmt.Sprintf("%s#%s", c.repo, sha)]
+		// Checks always reflect the PR head-commit CI — the automerge
+		// prerequisite — for open AND merged PRs (Option A). The
+		// merge-commit push runs feed only BoardCard.MainBuild.
+		if pr.HeadSHA != "" {
+			c.checks = w.checksData[fmt.Sprintf("%s#%s", c.repo, pr.HeadSHA)]
 		}
 		if pr.Merged && pr.MergeCommitSHA != "" {
 			runs := w.runsData[fmt.Sprintf("%s#%s", c.repo, pr.MergeCommitSHA)]
@@ -1495,16 +1547,14 @@ func (w *TaskWatcher) postPollTerminalCheck(c *taskCard) {
 		mergeSHA = pr.MergeCommitSHA
 	}
 	var mainBuild *ActionsRunInfo
-	var checks []CheckRunInfo
 	runsKnown := false
 	runsKey := ""
 	if pr != nil && mergeSHA != "" {
 		runsKey = fmt.Sprintf("%s#%s", c.repo, mergeSHA)
 		runsKnown = w.runsFetched[runsKey]
 		mainBuild = aggregatePushRuns(w.runsData[runsKey])
-		checks = w.checksData[runsKey]
 	}
-	if cardTerminal(pr, checks, mainBuild, runsKnown) {
+	if cardTerminal(pr, mainBuild, runsKnown) {
 		if mainBuild == nil && runsKey != "" {
 			// Vacuous-terminal path: accept it only after the same empty
 			// set has been seen for emptyRunsTerminalSweeps consecutive
@@ -1552,16 +1602,16 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, sweep *sweepSta
 		}
 		if pr != nil {
 			if pr.Merged && pr.MergeCommitSHA != "" {
-				if w.fetchCheckRuns(ctx, repo, pr.MergeCommitSHA) {
-					changed = true
-				}
 				runsKey := repo + "#" + pr.MergeCommitSHA
 				if sweep.claimRuns(runsKey) {
 					if w.fetchActionsRuns(ctx, repo, pr.MergeCommitSHA) {
 						changed = true
 					}
 				}
-			} else if pr.HeadSHA != "" {
+			}
+			// Checks always track the PR head-commit CI (Option A) — the
+			// automerge prerequisite — for open and merged PRs alike.
+			if pr.HeadSHA != "" {
 				if w.fetchCheckRuns(ctx, repo, pr.HeadSHA) {
 					changed = true
 				}

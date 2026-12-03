@@ -473,9 +473,36 @@ function fmtTokens(tokens) {
   return parts.join(" · ");
 }
 
-// Completed checks with one of these conclusions are non-failing; any other
-// conclusion (failure, timed_out, cancelled, action_required, stale, …) fails.
-const NON_FAILING_CHECK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+// Completed checks whose conclusion is hard-failing. Any other completed
+// conclusion is non-red: cancelled renders as its own non-red chip, and
+// action_required/queued/waiting/in_progress render as pending.
+const FAILING_CHECK_CONCLUSIONS = new Set(["failure", "timed_out", "stale"]);
+const PENDING_CHECK_CONCLUSIONS = new Set(["action_required", "queued", "waiting", "in_progress"]);
+const CANCELLED_CHECK_CONCLUSION = "cancelled";
+const NON_FAILING_CHECK_CONCLUSIONS = new Set(["success", "skipped", "neutral", "cancelled"]);
+
+// Classify one check run: "fail" (red), "pending" (warn), "cancelled" (dim/warn,
+// non-red) or "pass" (green).
+function classifyCheckOutcome(c) {
+  if (c.status !== "completed") return "pending";
+  const conclusion = c.conclusion || "";
+  if (FAILING_CHECK_CONCLUSIONS.has(conclusion)) return "fail";
+  if (PENDING_CHECK_CONCLUSIONS.has(conclusion)) return "pending";
+  if (conclusion === CANCELLED_CHECK_CONCLUSION) return "cancelled";
+  if (NON_FAILING_CHECK_CONCLUSIONS.has(conclusion)) return "pass";
+  return "pending";
+}
+
+// Classify the main-build run the same way: a completed failure/timed_out/stale
+// run is red; pending states warn; cancelled is a distinct non-red chip.
+function classifyMainBuildConclusion(status, conclusion) {
+  if (status !== "completed") return "pending";
+  if (FAILING_CHECK_CONCLUSIONS.has(conclusion)) return "fail";
+  if (PENDING_CHECK_CONCLUSIONS.has(conclusion)) return "pending";
+  if (conclusion === CANCELLED_CHECK_CONCLUSION) return "cancelled";
+  if (NON_FAILING_CHECK_CONCLUSIONS.has(conclusion)) return "pass";
+  return "pending";
+}
 
 function fallbackPrNumber(card) {
   return card && card.pr_number > 0 ? card.pr_number : null;
@@ -519,17 +546,19 @@ function stageChips(card) {
   else chips.push({ text: "PR open", cls: "active" });
   const checks = Array.isArray(card.checks) ? card.checks : [];
   if (checks.length) {
-    const allDone = checks.every((c) => c.status === "completed");
-    const failed = checks.some((c) => c.status !== "completed" || (c.conclusion && !NON_FAILING_CHECK_CONCLUSIONS.has(c.conclusion)));
-    if (allDone && !failed) chips.push({ text: "checks pass", cls: "pass" });
-    else if (allDone) chips.push({ text: "checks fail", cls: "fail" });
-    else chips.push({ text: "checks pending", cls: "warn" });
+    const outcomes = checks.map(classifyCheckOutcome);
+    if (outcomes.some((o) => o === "fail")) chips.push({ text: "checks fail", cls: "fail" });
+    else if (outcomes.some((o) => o === "pending")) chips.push({ text: "checks pending", cls: "warn" });
+    else if (outcomes.some((o) => o === "cancelled")) chips.push({ text: "checks cancelled", cls: "warn" });
+    else chips.push({ text: "checks pass", cls: "pass" });
   }
   const mb = card.main_build;
   if (mb) {
-    if (mb.status !== "completed") chips.push({ text: "main build pending", cls: "warn" });
-    else if (mb.conclusion === "success") chips.push({ text: "main build ✓", cls: "pass" });
-    else chips.push({ text: "main build ✗", cls: "fail" });
+    const verdict = classifyMainBuildConclusion(mb.status, mb.conclusion || "");
+    if (verdict === "fail") chips.push({ text: "main build ✗", cls: "fail" });
+    else if (verdict === "cancelled") chips.push({ text: "main build cancelled", cls: "warn" });
+    else if (verdict === "pending") chips.push({ text: "main build pending", cls: "warn" });
+    else chips.push({ text: "main build ✓", cls: "pass" });
   }
   return chips;
 }

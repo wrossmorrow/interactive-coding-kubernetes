@@ -1357,6 +1357,75 @@ test("completed checks with success/skipped/neutral render checks pass; failure 
   assert.equal(chips.filter((t) => t === "checks fail").length, 1, `expected 1 checks fail chip, got: ${JSON.stringify(chips)}`);
 });
 
+test("action_required check renders pending/warn (not fail)", async () => {
+  const env = await bootApp({ boardResponse: {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [boardChecksCard([{ name: "ci", status: "completed", conclusion: "action_required" }])],
+  } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board cards" });
+  const chips = findChildrenByClass(env.element("#board"), "bchip");
+  const pending = chips.filter((c) => c.textContent === "checks pending");
+  assert.equal(pending.length, 1, `expected 1 checks pending chip, got: ${JSON.stringify(chips.map((c) => c.textContent))}`);
+  assert.ok(pending[0].className.split(/\s+/).includes("warn"), `checks pending chip must be warn class, got: ${pending[0].className}`);
+  assert.ok(!chips.some((c) => c.textContent === "checks fail"), "action_required must not render checks fail");
+});
+
+test("cancelled check renders a distinct non-red chip", async () => {
+  const env = await bootApp({ boardResponse: {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [boardChecksCard([{ name: "ci", status: "completed", conclusion: "cancelled" }])],
+  } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board cards" });
+  const chips = findChildrenByClass(env.element("#board"), "bchip");
+  const cancelled = chips.filter((c) => c.textContent === "checks cancelled");
+  assert.equal(cancelled.length, 1, `expected 1 checks cancelled chip, got: ${JSON.stringify(chips.map((c) => c.textContent))}`);
+  assert.ok(!cancelled[0].className.includes("fail"), `cancel chip must not be fail class, got: ${cancelled[0].className}`);
+  assert.ok(!chips.some((c) => c.textContent === "checks fail"), "cancelled must not render checks fail");
+});
+
+test("cancelled main_build renders a distinct non-red chip", async () => {
+  const card = boardChecksCard([{ name: "ci", status: "completed", conclusion: "success" }]);
+  card.main_build = { status: "completed", conclusion: "cancelled", html_url: "https://example/run/1" };
+  const env = await bootApp({ boardResponse: {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [card],
+  } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board cards" });
+  const chips = findChildrenByClass(env.element("#board"), "bchip");
+  const cancelled = chips.filter((c) => c.textContent === "main build cancelled");
+  assert.equal(cancelled.length, 1, `expected 1 main build cancelled chip, got: ${JSON.stringify(chips.map((c) => c.textContent))}`);
+  assert.ok(!chips.some((c) => c.textContent === "main build ✗"), "cancelled main build must not render ✗");
+});
+
+test("merged card: checks chip shows head-CI labels, main build chip shows merge-commit CI (distinct, never conflated)", async () => {
+  const env = await bootApp({ boardResponse: {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [{
+      ...boardChecksCard([{ name: "ci", status: "completed", conclusion: "success" }]),
+      issue_number: 9,
+      pr_number: 14,
+      pr: { number: 14, title: "ship it", state: "closed", merged: true, merged_at: "2025-01-02T00:00:00Z", merge_commit_sha: "abc123", base: "main", head: "bot/issue-9", body: "", changed_files: 8, additions: 200, deletions: 30, html_url: "https://github.com/owner/repo/pull/14" },
+      checks: [{ name: "ci", status: "completed", conclusion: "success" }],
+      main_build: { status: "completed", conclusion: "failure", html_url: "https://example/run/1" },
+    }],
+  } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const chips = findChildrenByClass(env.element("#board"), "bchip").map((c) => c.textContent);
+  // The checks chip always shows the PR head-commit CI (it now shows success
+  // even though the merge-commit main build failed).
+  assert.ok(chips.includes("checks pass"), `expected checks pass chip, got: ${JSON.stringify(chips)}`);
+  assert.ok(!chips.includes("checks fail"), `head CI green must not be conflated with merge-commit red, got: ${JSON.stringify(chips)}`);
+  assert.ok(chips.includes("main build ✗"), `expected main build failure chip, got: ${JSON.stringify(chips)}`);
+});
+
 test("card with pr: null and pr_number renders PR #<n> instead of no PR yet / authoring", async () => {
   const env = await bootApp({ boardResponse: {
     generated_at: "2025-01-03T00:00:00Z",
