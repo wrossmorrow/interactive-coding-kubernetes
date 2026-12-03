@@ -928,7 +928,6 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSetArchived(archived bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		running := s.spawner != nil && s.spawner.Running(id)
 
 		s.metaMu.Lock()
 		meta, err := s.loadMetadata(r.Context(), id)
@@ -941,6 +940,9 @@ func (s *Server) handleSetArchived(archived bool) http.HandlerFunc {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 			return
 		}
+		// Take the running snapshot under the lock so the 409 guard is atomic
+		// with the load/mutate/save below.
+		running := s.spawner != nil && s.spawner.Running(id)
 		if running {
 			s.metaMu.Unlock()
 			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "cannot archive a running session"})

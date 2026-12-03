@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
@@ -181,5 +182,69 @@ func TestDaemonFlushPreservesArchived(t *testing.T) {
 	}
 	if got.ArchivedAt != "2025-01-02T03:04:05Z" {
 		t.Fatalf("archived_at = %q, want preserved", got.ArchivedAt)
+	}
+}
+
+// recordingStore wraps a sessions.Store and records every Get call, so the
+// archive-guard test can assert the running snapshot happens after metadata
+// is loaded.
+type recordingStore struct {
+	sessions.Store
+	gets atomic.Int64
+}
+
+func (r *recordingStore) Get(ctx context.Context, key string) ([]byte, error) {
+	r.gets.Add(1)
+	return r.Store.Get(ctx, key)
+}
+
+// loadOrderSpawner records whether the recording store has been queried when
+// the archive guard calls Running.
+type loadOrderSpawner struct {
+	endpoint string
+	store    *recordingStore
+	ordered  *atomic.Bool
+}
+
+func (s *loadOrderSpawner) Spawn(context.Context, hub.SpawnSpec) (string, error) {
+	return s.endpoint, nil
+}
+func (s *loadOrderSpawner) Endpoint(id string) (string, bool) { return "", false }
+func (s *loadOrderSpawner) Running(id string) bool {
+	s.ordered.Store(s.store.gets.Load() > 0)
+	return false
+}
+func (s *loadOrderSpawner) WaitExit(context.Context, string)   {}
+func (s *loadOrderSpawner) Stop(context.Context, string) error { return nil }
+func (s *loadOrderSpawner) CloseAll() error                    { return nil }
+
+// TestArchiveGuardSnapshotsRunningAfterLoad verifies the 409 guard snapshots
+// running state under metaMu, after loadMetadata — not before. A session that
+// starts between the snapshot and the save must not be archivable.
+func TestArchiveGuardSnapshotsRunningAfterLoad(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-archive-order",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Repo:        "wrossmorrow/k8s-agents",
+	})
+	rec := &recordingStore{Store: store}
+	ordered := &atomic.Bool{}
+	spawner := &loadOrderSpawner{endpoint: "http://127.0.0.1:9999", store: rec, ordered: ordered}
+	srv := hub.NewServer(hub.Config{Store: rec, Spawner: spawner})
+
+	w := postArchiveEndpoint(t, srv.Routes(), "sess-archive-order", "archive")
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d: %s", w.Code, w.Body.String())
+	}
+	if !ordered.Load() {
+		t.Fatal("running snapshot was taken before metadata was loaded; the guard is not serialized with the load/mutate/save")
+	}
+	if rec.gets.Load() < 1 {
+		t.Fatal("expected metadata load before running snapshot")
 	}
 }
