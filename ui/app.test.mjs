@@ -2203,6 +2203,160 @@ test("zero-session backlog card renders issue title, labels and Solve button wit
   assert.ok(textTree(card).includes("no PR yet"), "no-PR marker rendered");
 });
 
+
+// ── issue #93: unpolled closed cards + PR-level labels ──
+
+const boardClosedNoPrCard = {
+  repo: "beta/repo",
+  issue_number: 0,
+  issue: null,
+  pr_number: 40,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_closed_pr", session_name: "old-pr-task", session_kind: "interactive", status: "closed", updated_at: "2025-01-01T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardClosedNoIssueCard = {
+  repo: "beta/repo",
+  issue_number: 30,
+  issue: null,
+  pr_number: 0,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_closed_issue", session_name: "old-issue-task", session_kind: "interactive", status: "closed", updated_at: "2025-01-01T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+test("closed card with pr:null / issue:null matches Merged / Closed and renders no Solve/Fix", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    meResponse: wipMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardClosedNoPrCard, boardClosedNoIssueCard] },
+  });
+  await waitFor(() => boardCardEls(env).length === 2, { what: "closed cards" });
+
+  const { state } = filterBarSelects(env);
+  const setState = async (v, expected) => {
+    state.value = v;
+    state._fire("change");
+    await waitFor(() => boardCardEls(env).length === expected, { what: `state=${v} count` });
+  };
+
+  await setState("closed", 2);
+  await setState("active", 0);
+  await setState("backlog", 0);
+  await setState("in-review", 0);
+  await setState("all", 2);
+
+  const [prCard, issueCard] = boardCardEls(env);
+  assert.equal(findButtonByText(prCard, "Solve"), null, "no Solve on closed PR-only card");
+  assert.equal(findButtonByText(prCard, "Fix"), null, "no Fix on closed PR-only card");
+  assert.equal(findButtonByText(issueCard, "Solve"), null, "no Solve on closed issue-only card");
+  assert.equal(findButtonByText(issueCard, "Fix"), null, "no Fix on closed issue-only card");
+});
+
+test("zero-session backlog card still matches Open & Active and Backlog with an open issue", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    meResponse: wipMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardFilterBacklogCard] },
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "backlog card" });
+
+  const { state } = filterBarSelects(env);
+  const setState = async (v, expected) => {
+    state.value = v;
+    state._fire("change");
+    await waitFor(() => boardCardEls(env).length === expected, { what: `state=${v} count` });
+  };
+
+  await setState("active", 1);
+  await setState("backlog", 1);
+  await setState("closed", 0);
+
+  await setState("all", 1);
+  const card = boardCardEls(env)[0];
+  assert.ok(findButtonByText(card, "Solve"), "Solve rendered for zero-session open-issue card");
+});
+
+const boardPrLabelCard = {
+  repo: "zeta/repo",
+  issue_number: 41,
+  issue: null,
+  pr_number: 42,
+  pr: {
+    number: 42, title: "labeled PR", state: "open", merged: false, merged_at: "", merge_commit_sha: "",
+    base: "main", head: "bot/labeled", body: "", changed_files: 1, additions: 2, deletions: 1,
+    html_url: "https://github.com/zeta/repo/pull/42", labels: ["needs-human"],
+  },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_label_1", session_name: "worker-1", session_kind: "interactive", status: "active", updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardMergedLabelCard = {
+  repo: "beta/repo",
+  issue_number: 44,
+  issue: { number: 44, title: "merged label card", state: "open", closed_at: "", labels: ["needs-human", "bug"], html_url: "https://github.com/beta/repo/issues/44" },
+  pr_number: 45,
+  pr: {
+    number: 45, title: "merged label PR", state: "open", merged: false, merged_at: "", merge_commit_sha: "",
+    base: "main", head: "bot/merged", body: "", changed_files: 1, additions: 2, deletions: 1,
+    html_url: "https://github.com/beta/repo/pull/45", labels: ["needs-human", "urgent"],
+  },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [],
+  stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+test("card with PR-only labels matches Needs Human and highlights the warn chip", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardPrLabelCard, boardMergedLabelCard] },
+  });
+  await waitFor(() => boardCardEls(env).length === 2, { what: "cards" });
+
+  const { state, search } = filterBarSelects(env);
+  state.value = "needs-human";
+  state._fire("change");
+  await waitFor(() => boardCardEls(env).length === 2, { what: "needs-human filter" });
+
+  const [prLabelCard, mergedLabelCard] = boardCardEls(env);
+  const prChips = findChildrenByClass(prLabelCard, "blab");
+  assert.deepEqual(prChips.map((c) => c.textContent), ["needs-human"], "PR-label chips rendered");
+  const prWarn = prChips.filter((c) => c.className.split(/\s+/).includes("warn"));
+  assert.deepEqual(prWarn.map((w) => w.textContent), ["needs-human"], "needs-human chip highlighted as warn");
+
+  const mergedChips = findChildrenByClass(mergedLabelCard, "blab");
+  assert.deepEqual(mergedChips.map((c) => c.textContent), ["needs-human", "bug", "urgent"], "issue and PR labels merged and deduplicated");
+  const mergedWarn = mergedChips.filter((c) => c.className.split(/\s+/).includes("warn"));
+  assert.deepEqual(mergedWarn.map((w) => w.textContent), ["needs-human"], "deduped needs-human chip highlighted once as warn");
+
+  state.value = "all";
+  state._fire("change");
+  await waitFor(() => boardCardEls(env).length === 2, { what: "all cards restored" });
+
+  search.value = "urgent";
+  search._fire("input");
+  await waitFor(() => boardCardEls(env).length === 1, { what: "search by PR label" });
+  assert.equal(boardCardEls(env)[0].children[0].children[0].textContent, "beta/repo", "PR-label search match");
+});
+
 // ────────────────────────────────────────── resource metrics (issue #89)
 const GiB = 1 << 30;
 const MiB = 1 << 20;
