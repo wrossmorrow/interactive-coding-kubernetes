@@ -147,6 +147,95 @@ func TestAgentrunnerMultipartArchiveIngestAndReadOnlyEnforcement(t *testing.T) {
 	}
 }
 
+// TestAgentrunnerArchiveDuplicateIssuePRDrop verifies that an ingested archive
+// carrying issue_number == pr_number has its issue_number dropped to 0 so the
+// bogus alias never lands in the persisted record.
+func TestAgentrunnerArchiveDuplicateIssuePRDrop(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", map[string]any{"issue_number": 42}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	rTr := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-review-1234/transcript", nil)
+	rTr.Host = "localhost"
+	wTr := httptest.NewRecorder()
+	h.ServeHTTP(wTr, rTr)
+	if wTr.Code != http.StatusOK {
+		t.Fatalf("transcript status = %d: %s", wTr.Code, wTr.Body.String())
+	}
+	var tr struct {
+		Status   sessions.Status   `json:"status"`
+		Metadata sessions.Metadata `json:"metadata"`
+	}
+	if err := json.Unmarshal(wTr.Body.Bytes(), &tr); err != nil {
+		t.Fatal(err)
+	}
+	if tr.Metadata.PRNumber != 42 {
+		t.Fatalf("pr_number = %d, want 42", tr.Metadata.PRNumber)
+	}
+	if tr.Metadata.IssueNumber != 0 {
+		t.Fatalf("issue_number = %d, want 0 (issue_number == pr_number must be dropped)", tr.Metadata.IssueNumber)
+	}
+}
+
+// TestAgentrunnerArchivePreservesExistingIssueNumber verifies that an archive
+// whose bogus issue_number == pr_number is dropped to 0 does not detach a
+// session that was already linked to a real issue: the existing issue linkage
+// is restored before the record is saved (mirroring the ingest path guard).
+func TestAgentrunnerArchivePreservesExistingIssueNumber(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "ar-review-1234",
+		SessionKind: sessions.KindReview,
+		Status:      sessions.StatusClosed,
+		PRNumber:    42,
+		IssueNumber: 126,
+	})
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", map[string]any{"issue_number": 42}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-review-1234", nil)
+	rGet.Host = "localhost"
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, rGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET session status = %d (%s)", wGet.Code, wGet.Body.String())
+	}
+	var sess sessions.Metadata
+	if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if sess.PRNumber != 42 {
+		t.Fatalf("pr_number = %d, want 42", sess.PRNumber)
+	}
+	if sess.IssueNumber != 126 {
+		t.Fatalf("issue_number = %d, want 126 (existing issue linkage must survive the bogus drop)", sess.IssueNumber)
+	}
+}
+
 // TestAgentrunnerArchiveResourceSummary verifies that resource_summary in the
 // archive metadata is persisted (readable via GET /api/sessions/{id}) and that
 // a follow-up archive update omitting resource_summary preserves the earlier

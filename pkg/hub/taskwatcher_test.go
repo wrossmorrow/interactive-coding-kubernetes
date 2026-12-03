@@ -334,6 +334,51 @@ func TestBoardStitchByHeadBranchAndBody(t *testing.T) {
 	}
 }
 
+// TestBoardDuplicateIssuePR verifies that a session whose issue_number equals
+// its pr_number (bogus aliased issue) is not given a separate i:N card; it is
+// dropped to the PR-only path and merged onto the real issue card.
+func TestBoardDuplicateIssuePR(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 126})
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-b", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 127})
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-c", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 127, PRNumber: 127})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#127"] = &hub.PullInfo{Number: 127, Head: "bot/issue-126", State: "open", Base: "main", HeadSHA: "abc123"}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+
+	metas := []sessions.Metadata{
+		{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 126},
+		{SessionID: "sess-b", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 127},
+		{SessionID: "sess-c", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 127, PRNumber: 127},
+	}
+	views := w.BoardCards(metas)
+	if len(views) != 1 {
+		t.Fatalf("cards = %d, want 1: %+v", len(views), views)
+	}
+	if views[0].IssueNumber != 126 {
+		t.Fatalf("issue = %d, want 126", views[0].IssueNumber)
+	}
+	if views[0].PRNumber != 127 {
+		t.Fatalf("pr = %d, want 127", views[0].PRNumber)
+	}
+	if len(views[0].Sessions) != 3 {
+		t.Fatalf("sessions = %+v, want 3", views[0].Sessions)
+	}
+	seen := map[string]bool{}
+	for _, s := range views[0].Sessions {
+		seen[s.SessionID] = true
+	}
+	for _, want := range []string{"sess-a", "sess-b", "sess-c"} {
+		if !seen[want] {
+			t.Fatalf("card missing session %s: %+v", want, views[0].Sessions)
+		}
+	}
+}
+
 func TestFetchCheckRunsLatestFilterAndDedupsByID(t *testing.T) {
 	var gotRequestURI string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
