@@ -36,6 +36,16 @@ type Ref struct {
 	AgentEnvironment map[string]any
 	AgentIdentity    string
 	ClientHost       string
+	// Metrics carries the flat resource samples collected by the caller (the
+	// companion sampler) for this session. The samples are the full, stable
+	// in-order history for the session (not just the delta since the last
+	// flush): the uploader persists a folded-through sample index
+	// (Metadata.MetricSamplesFolded) so the leading samples already folded
+	// into ResourceSummary are skipped on re-fold, which stays idempotent
+	// even across a re-join where the metrics object is thinned to at most
+	// maxMetricSamples samples. Empty slice = no-op; the archive keeps
+	// whatever was already on disk.
+	Metrics []ResourceSample
 }
 
 // State is the per-session upload bookkeeping.
@@ -48,7 +58,16 @@ type State struct {
 	Shipped    bool
 	Status     Status
 	Metadata   *Metadata
-	hash       hash.Hash
+	// MetricSamples is the in-memory resource-sample buffer for this session,
+	// re-seeded from the (thinned) sessions/<id>/metrics.jsonl.gz on hydrate
+	// so pause/rejoin appends instead of replacing. Samples are retained
+	// in full (dedupe is against the whole buffer); the stored object is
+	// thinned separately (see writeMetricsLocked) so Metadata.ResourceSummary
+	// stays cumulative even after the cap is exceeded. The buffer is a
+	// display/dedupe view only; fold correctness across the hydrate boundary
+	// is guaranteed by Metadata.MetricSamplesFolded, not by this buffer.
+	MetricSamples []ResourceSample
+	hash          hash.Hash
 }
 
 // Uploader ships pi session JSONL parts to a Store, tracking per-session byte
@@ -214,6 +233,9 @@ func (u *Uploader) Flush(ctx context.Context, ref *Ref) (*State, error) {
 		st.Status = StatusActive
 		st.Metadata.Status = StatusActive
 	}
+	if err := u.writeMetricsLocked(ctx, st, ref); err != nil {
+		return cloneState(st), err
+	}
 	if err := u.putMetadataLocked(ctx, st); err != nil {
 		return cloneState(st), err
 	}
@@ -246,6 +268,9 @@ func (u *Uploader) Pause(ctx context.Context, ref *Ref) (*State, error) {
 	st.Metadata.PartCount = st.PartCount
 	st.Metadata.Hash = st.HashHex
 	st.Metadata.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := u.writeMetricsLocked(ctx, st, ref); err != nil {
+		return cloneState(st), err
+	}
 	if err := u.putMetadataLocked(ctx, st); err != nil {
 		return cloneState(st), err
 	}
@@ -279,6 +304,9 @@ func (u *Uploader) CloseSession(ctx context.Context, ref *Ref, endReason string)
 	st.Metadata.UpdatedAt = now
 	st.Metadata.EndedAt = now
 	st.Metadata.EndReason = endReason
+	if err := u.writeMetricsLocked(ctx, st, ref); err != nil {
+		return cloneState(st), err
+	}
 	if err := u.putMetadataLocked(ctx, st); err != nil {
 		return cloneState(st), err
 	}
@@ -348,6 +376,21 @@ func (u *Uploader) ensureStateLocked(ctx context.Context, key, path string, ref 
 			st.Status = StatusClosed
 			st.Metadata.Status = StatusClosed
 		}
+	}
+
+	// Re-seed the resource-sample buffer from the archived metrics object so
+	// pause/rejoin and hub re-attach append, never truncate. A corrupt or
+	// unreadable metrics object is non-fatal; the buffer starts empty.
+	if buffered, err := ReadMetrics(ctx, u.store, key); err != nil {
+		log.Printf("session %s: ignoring unreadable metrics object: %v", key, err)
+	} else {
+		st.MetricSamples = buffered
+	}
+	// A hydrate that seeds a display buffer but carries no persisted roll-up
+	// (legacy metadata) backfills the summary from the buffer; a persisted
+	// cumulative roll-up is authoritative and is never overwritten.
+	if st.Metadata != nil && st.Metadata.ResourceSummary == nil && len(st.MetricSamples) > 0 {
+		st.Metadata.ResourceSummary = SummarizeResourceSamples(st.MetricSamples)
 	}
 
 	// Re-seed running sha256 over the already-shipped prefix of localPath if present
@@ -443,6 +486,48 @@ func (u *Uploader) updateMetaFromRef(ctx context.Context, st *State, ref *Ref) {
 			m.MessageCounts = mc
 		}
 	}
+}
+
+// writeMetricsLocked folds ref.Metrics into the session's sample buffer,
+// rewrites sessions/<id>/metrics.jsonl.gz with the thinned display buffer, and
+// accumulates Metadata.ResourceSummary before metadata.json is persisted. The
+// cumulative roll-up is accumulated from the newly folded samples only and is
+// never derived from the thinned object, so it cannot regress when the cap is
+// exceeded.
+//
+// ref.Metrics carries the full in-order sample history for the session, so
+// the leading Metadata.MetricSamplesFolded samples have already been folded
+// and are skipped (identity dedupe against the in-memory buffer remains as a
+// second guard for retained samples). This keeps the cumulative roll-up from
+// double-counting samples that were thinned out of the stored object across a
+// re-join.
+func (u *Uploader) writeMetricsLocked(ctx context.Context, st *State, ref *Ref) error {
+	var newSamples []ResourceSample
+	if ref != nil && len(ref.Metrics) > 0 {
+		start := 0
+		if st.Metadata != nil && st.Metadata.MetricSamplesFolded > 0 && st.Metadata.MetricSamplesFolded <= len(ref.Metrics) {
+			start = st.Metadata.MetricSamplesFolded
+		}
+		for i := start; i < len(ref.Metrics); i++ {
+			sample := ref.Metrics[i]
+			mergeMetricTags(&sample, st.Metadata)
+			if bufferContainsSample(st.MetricSamples, sample) {
+				continue // identical sample already folded (e.g. Flush then CloseSession on the same ref)
+			}
+			st.MetricSamples = append(st.MetricSamples, sample)
+			newSamples = append(newSamples, sample)
+		}
+		if st.Metadata != nil {
+			st.Metadata.MetricSamplesFolded = len(ref.Metrics)
+		}
+	}
+	if st.Metadata != nil {
+		st.Metadata.ResourceSummary = foldResourceSamples(st.Metadata.ResourceSummary, newSamples)
+	}
+	if err := WriteMetrics(ctx, u.store, st.SessionKey, thinMetricSamples(st.MetricSamples, maxMetricSamples)); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (u *Uploader) putMetadataLocked(ctx context.Context, st *State) error {
@@ -582,7 +667,15 @@ func cloneState(st *State) *State {
 	cp := *st
 	if st.Metadata != nil {
 		m := *st.Metadata
+		if st.Metadata.ResourceSummary != nil {
+			rs := *st.Metadata.ResourceSummary
+			m.ResourceSummary = &rs
+		}
 		cp.Metadata = &m
+	}
+	if len(st.MetricSamples) > 0 {
+		cp.MetricSamples = make([]ResourceSample, len(st.MetricSamples))
+		copy(cp.MetricSamples, st.MetricSamples)
 	}
 	return &cp
 }

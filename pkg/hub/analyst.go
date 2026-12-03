@@ -135,6 +135,35 @@ func (s *Server) handleAnalystGetTranscript(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+// handleAnalystGetMetrics returns the decompressed resource samples for a
+// session as a JSON array to an authenticated analyst token.
+func (s *Server) handleAnalystGetMetrics(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAnalyst(w, r) {
+		return
+	}
+	s.writeMetrics(w, r)
+}
+
+// handleGetMetrics is the control-plane variant of the same read; the public
+// mux supplies session-scoped auth (the UI auth middleware).
+func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
+	s.writeMetrics(w, r)
+}
+
+func (s *Server) writeMetrics(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	samples, err := sessions.ReadMetrics(r.Context(), s.store, id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if len(samples) == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "metrics not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessionId": id, "samples": samples})
+}
+
 type analystSearchHit struct {
 	SessionID   string        `json:"session_id"`
 	SessionName string        `json:"session_name,omitempty"`
