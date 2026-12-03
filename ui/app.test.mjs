@@ -192,6 +192,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ sessionId: meta.session_id, samples: archivedMetricsSamples || [] });
     }
     if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
+    if (url === `/api/sessions/${meta.session_id}/settings` && method === "POST") {
+        return ok({ ...meta, ...(body || {}) });
+    }
     if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix") {
       if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
       return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1" });
@@ -288,6 +291,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     },
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
     boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues"); },
+    settingsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/settings` && c.method === "POST"); },
     abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
     metricsCalls() { return calls.filter((c) => c.url === `/s/${meta.session_id}/api/metrics`); },
     archivedMetricsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/metrics`); },
@@ -1951,6 +1955,67 @@ test("Solve/Fix disabled while a write-branch run is in flight", async () => {
   assert.ok(cleanSolve, "clean card still shows Solve");
   assert.equal(cleanSolve.disabled, false, "Solve is enabled without an in-flight run");
   assert.equal(findButtonByText(env.element("#board"), "Fix"), null, "no Fix when PR absent");
+});
+
+test("Link Issue # on an unlinked planner card posts { issue_number } and refreshes the board", async () => {
+  const env = await bootApp({
+    meResponse: writeMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [plannerCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Link Issue #"), { what: "card Link Issue #" });
+
+  const boardCallsBefore = env.boardCalls();
+  findButtonByText(env.element("#board"), "Link Issue #").click();
+  const issueInput = walkElements(env.element("#board")).find((e) => e.tagName === "INPUT" && (e.className || "").includes("board-link-issue-input"));
+  assert.ok(issueInput, "issue number input shown");
+  issueInput.value = "74";
+
+  const linkButton = walkElements(env.element("#board")).find((e) => e.tagName === "BUTTON" && e.textContent === "Link");
+  assert.ok(linkButton, "Link button shown");
+  linkButton.click();
+
+  await waitFor(() => env.settingsCalls().length > 0, { what: "settings POST" });
+  const call = env.settingsCalls()[0];
+  assert.deepEqual(call.body, { issue_number: 74 }, "posts issue_number to the session settings endpoint");
+  await waitFor(() => env.boardCalls() > boardCallsBefore, { what: "board refresh after link" });
+});
+
+test("topbar Issue # input posts { issue_number } for interactive/planner sessions", async () => {
+  for (const kind of ["interactive", "planner"]) {
+    const env = await bootApp({ meResponse: writeMe, metaOverride: { session_kind: kind, repo: "owner/repo" } });
+    await waitFor(() => findButtonByText(env.element("#tb-actions"), "Link Issue"), { what: "topbar Link Issue" });
+    const input = walkElements(env.element("#tb-actions")).find((e) => e.tagName === "INPUT" && (e.className || "").includes("tb-issue-num-input"));
+    assert.ok(input, "topbar issue input shown");
+    input.value = "74";
+    findButtonByText(env.element("#tb-actions"), "Link Issue").click();
+    await waitFor(() => env.settingsCalls().length > 0, { what: "settings POST" });
+    assert.deepEqual(env.settingsCalls()[0].body, { issue_number: 74 });
+  }
+});
+
+test("topbar has no Issue # input for automated sessions", async () => {
+  const env = await bootApp({ meResponse: writeMe, metaOverride: { session_kind: "review", repo: "owner/repo" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(findButtonByText(env.element("#tb-actions"), "Link Issue"), null, "no Link Issue on CI session");
+  assert.equal(
+    walkElements(env.element("#tb-actions")).some((e) => e.tagName === "INPUT" && (e.className || "").includes("tb-issue-num-input")),
+    false,
+    "no issue input on CI session"
+  );
+});
+
+test("Link Issue # is also offered on a closed planner card without an issue", async () => {
+  const closedCard = {
+    ...plannerCard,
+    sessions: [{ ...plannerCard.sessions[0], status: "closed" }],
+  };
+  const env = await bootApp({
+    meResponse: writeMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [closedCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Link Issue #"), { what: "closed card Link Issue #" });
 });
 
 test("planner card with an attached issue hides Submit as Issue", async () => {

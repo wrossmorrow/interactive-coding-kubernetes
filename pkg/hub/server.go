@@ -778,6 +778,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		PRNumber               *int                 `json:"pr_number"`
 		WakePolicy             *sessions.WakePolicy `json:"wake_policy"`
 		MaxWakeupsPerHumanTurn *int                 `json:"max_wakeups_per_human_turn"`
+		IssueNumber            *int                 `json:"issue_number"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
@@ -785,6 +786,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PRNumber != nil && *req.PRNumber < 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "pr_number must be >= 0"})
+		return
+	}
+	if req.IssueNumber != nil && *req.IssueNumber < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "issue_number must be >= 0"})
 		return
 	}
 	if req.WakePolicy != nil {
@@ -800,6 +805,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Issue-only update: no PR/wake-up/target fields in the request. Relaxed
+	// guards below allow linking/unlinking the issue on interactive and
+	// planner sessions, including closed ones.
+	issueOnly := req.IssueNumber != nil && req.PRNumber == nil && req.WakePolicy == nil && req.MaxWakeupsPerHumanTurn == nil &&
+		req.Repo == nil && req.Branch == nil && req.HeadSHA == nil
+
 	running := s.spawner != nil && s.spawner.Running(id)
 
 	s.metaMu.Lock()
@@ -811,6 +822,27 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if issueOnly {
+		// Issue linking is allowed on interactive and planner sessions (including
+		// closed ones); analyst and automated CI sessions stay rejected.
+		if meta.SessionKind != "" && meta.SessionKind != sessions.KindInteractive && meta.SessionKind != sessions.KindPlanner {
+			s.metaMu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "issue linking is only supported on interactive or planner sessions"})
+			return
+		}
+		meta.IssueNumber = *req.IssueNumber
+		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		err = s.saveMetadata(r.Context(), meta)
+		s.metaMu.Unlock()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+			return
+		}
+		meta.Running = running
+		s.broadcastSessionUpdate(meta)
+		writeJSON(w, http.StatusOK, meta)
 		return
 	}
 	if meta.SessionKind != "" && meta.SessionKind != sessions.KindInteractive {
@@ -870,6 +902,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.MaxWakeupsPerHumanTurn != nil {
 		meta.MaxWakeupsPerHumanTurn = *req.MaxWakeupsPerHumanTurn
+	}
+	if req.IssueNumber != nil {
+		meta.IssueNumber = *req.IssueNumber
 	}
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	err = s.saveMetadata(r.Context(), meta)
