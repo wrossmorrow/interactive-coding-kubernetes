@@ -687,8 +687,10 @@ function cardHasArchivedSession(card) {
 function cardMatchesState(card, state) {
   if (state === "archived") return cardHasArchivedSession(card);
   // In every default view, cards composed entirely of archived sessions are
-  // hidden (the server drops them too); archived sessions are also stripped
-  // client-side in cardSessionsForView. Cards with no sessions are unaffected.
+  // hidden client-side (the archived sessions stay in the payload so the
+  // archived filter and Unarchive button can find them); archived sessions
+  // are also stripped client-side in cardSessionsForView. Cards with no
+  // sessions are unaffected.
   const sessions = cardSessionsList(card).some((s) => s);
   if (sessions && !cardHasLiveSession(card)) return false;
   switch (state) {

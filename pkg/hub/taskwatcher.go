@@ -947,26 +947,11 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 		cards = result
 	}
 
-	// Hide archived sessions from the board: drop archived sessions from
-	// each card and drop cards left with no sessions (an all-archived card
-	// has nothing to anchor it). Archived metadata is left in the store and
-	// reachable via the per-session endpoints.
-	kept := make([]*taskCard, 0, len(cards))
-	for _, c := range cards {
-		sessionsKept := make([]sessions.Metadata, 0, len(c.sessions))
-		for _, m := range c.sessions {
-			if m.Archived {
-				continue
-			}
-			sessionsKept = append(sessionsKept, m)
-		}
-		if len(sessionsKept) == 0 {
-			continue
-		}
-		c.sessions = sessionsKept
-		kept = append(kept, c)
-	}
-	cards = kept
+	// Archived sessions stay in the payload: the UI's state filter renders
+	// an archived view and the default view hides them client-side. Dropping
+	// them here would make the archived filter and Unarchive button
+	// unreachable. Archived metadata is still left in the store and reachable
+	// via the per-session endpoints.
 
 	// Sort sessions within each card (updated desc, like handleListSessions).
 	for _, c := range cards {
@@ -1476,6 +1461,18 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		if c == nil || len(c.sessions) == 0 {
 			continue
 		}
+		// Skip cards whose sessions are all archived: archived sessions are
+		// hidden from the default board view and need no GitHub polling.
+		anyLive := false
+		for _, m := range c.sessions {
+			if !m.Archived {
+				anyLive = true
+				break
+			}
+		}
+		if !anyLive {
+			continue
+		}
 		w.mu.Lock()
 		prKey := w.prData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
 		terminal := w.terminal[terminalKeyFor(c, prKey)]
@@ -1936,7 +1933,15 @@ func jsonDeepEqual(a, b any) bool {
 func boardViewFromCards(cards []*taskCard) []BoardCard {
 	out := make([]BoardCard, 0, len(cards))
 	for _, c := range cards {
-		stats := buildStats(c.sessions)
+		// Stats cover only live sessions so the default board view doesn't
+		// inflate token/tool-call rollups with archived sessions.
+		live := make([]sessions.Metadata, 0, len(c.sessions))
+		for _, m := range c.sessions {
+			if !m.Archived {
+				live = append(live, m)
+			}
+		}
+		stats := buildStats(live)
 		card := BoardCard{
 			Repo:        c.repo,
 			IssueNumber: c.issueNumber,

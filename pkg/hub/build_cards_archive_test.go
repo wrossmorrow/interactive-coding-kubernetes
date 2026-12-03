@@ -6,28 +6,71 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
-// buildCards must drop archived sessions from mixed cards and drop cards
-// whose sessions are all archived (an all-archived card has nothing to anchor).
-func TestBuildCardsDropsArchivedSessions(t *testing.T) {
+// buildCards keeps archived sessions in the payload so the UI's archived
+// filter and Unarchive button can find them; the default view hides them
+// client-side. Stats exclude archived sessions so the default board view is
+// unchanged.
+func TestBuildCardsKeepsArchivedSessions(t *testing.T) {
 	metas := []sessions.Metadata{
-		// Mixed card: one archived, one live — keep it with only the live session.
-		{SessionID: "sess-a", Repo: "o/r", IssueNumber: 7, Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2025-01-02T00:00:00Z"},
-		{SessionID: "sess-b", Repo: "o/r", IssueNumber: 7, Status: sessions.StatusActive, UpdatedAt: "2025-01-03T00:00:00Z"},
-		// All-archived card: dropped entirely.
-		{SessionID: "sess-c", Repo: "o/r", IssueNumber: 8, Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2025-01-04T00:00:00Z"},
-		{SessionID: "sess-d", Repo: "o/r", IssueNumber: 8, Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2025-01-05T00:00:00Z"},
-		// Standalone all-archived card: dropped entirely.
-		{SessionID: "sess-e", Repo: "o/r", Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2025-01-06T00:00:00Z"},
+		// Mixed card: one archived, one live — both kept.
+		{SessionID: "sess-a", Repo: "o/r", IssueNumber: 7, Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2025-01-02T00:00:00Z", ToolCalls: 5},
+		{SessionID: "sess-b", Repo: "o/r", IssueNumber: 7, Status: sessions.StatusActive, UpdatedAt: "2025-01-03T00:00:00Z", ToolCalls: 3},
+		// All-archived card: kept — the UI hides it by default.
+		{SessionID: "sess-c", Repo: "o/r", IssueNumber: 8, Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2025-01-04T00:00:00Z", ToolCalls: 2},
+		{SessionID: "sess-d", Repo: "o/r", IssueNumber: 8, Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2025-01-05T00:00:00Z", ToolCalls: 4},
+		// Standalone all-archived card: kept.
+		{SessionID: "sess-e", Repo: "o/r", Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2025-01-06T00:00:00Z", ToolCalls: 9},
 	}
 
 	cards := buildCards(metas, nil)
-	if len(cards) != 1 {
-		t.Fatalf("cards = %d, want 1 (all-archived cards dropped)", len(cards))
+	if len(cards) != 3 {
+		t.Fatalf("cards = %d, want 3 (archived cards kept)", len(cards))
 	}
-	if len(cards[0].sessions) != 1 {
-		t.Fatalf("sessions kept = %d, want 1: %v", len(cards[0].sessions), cards[0].sessions)
+	byID := map[string]*taskCard{}
+	for _, c := range cards {
+		for _, s := range c.sessions {
+			byID[s.SessionID] = c
+		}
 	}
-	if cards[0].sessions[0].SessionID != "sess-b" {
-		t.Fatalf("session = %s, want sess-b", cards[0].sessions[0].SessionID)
+	for _, id := range []string{"sess-a", "sess-b", "sess-c", "sess-d", "sess-e"} {
+		if _, ok := byID[id]; !ok {
+			t.Fatalf("session %s missing from payload", id)
+		}
+	}
+
+	// boardViewFromCards renders the same sessions and computes stats over
+	// live sessions only.
+	board := boardViewFromCards(cards)
+	if len(board) != 3 {
+		t.Fatalf("board cards = %d, want 3", len(board))
+	}
+	for _, bc := range board {
+		var live []sessions.Metadata
+		for _, s := range bc.Sessions {
+			if !s.Archived {
+				live = append(live, s)
+			}
+		}
+		want := buildStats(live)
+		if bc.Stats.ToolCalls != want.ToolCalls || bc.Stats.Wakeups != want.Wakeups || bc.Stats.ReviewSessions != want.ReviewSessions || bc.Stats.FixSessions != want.FixSessions {
+			t.Fatalf("stats %+v do not match live-only rollup %+v", bc.Stats, want)
+		}
+		if len(live) == 0 {
+			if bc.Stats.ToolCalls != 0 {
+				t.Fatalf("all-archived card stats = %+v, want zero tool calls", bc.Stats)
+			}
+		}
+	}
+
+	// Mixed card keeps both sessions and only counts the live one.
+	for _, bc := range board {
+		if bc.IssueNumber == 7 {
+			if len(bc.Sessions) != 2 {
+				t.Fatalf("mixed card sessions = %d, want 2", len(bc.Sessions))
+			}
+			if bc.Stats.ToolCalls != 3 {
+				t.Fatalf("mixed card tool calls = %d, want 3 (live-only)", bc.Stats.ToolCalls)
+			}
+		}
 	}
 }

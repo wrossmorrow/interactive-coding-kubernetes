@@ -921,8 +921,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSetArchived sets or clears the hub-owned archived flag on a session.
-// Archived sessions are hidden from the default board view; the flag never
-// deletes or mutates stored objects and remains retrievable via the
+// Archived sessions are kept in the board payload and hidden from the default
+// board view by the UI (and the archived filter can surface them); the flag
+// never deletes or mutates stored objects and remains retrievable via the
 // per-session endpoints.
 func (s *Server) handleSetArchived(archived bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
