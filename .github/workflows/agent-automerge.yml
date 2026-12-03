@@ -39,15 +39,14 @@ jobs:
           )
         )
       }}
-    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-automerge.yml@v0.1.5
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-automerge.yml@v0.1.7
     with:
       review-runner: interactive-coding-kubernetes-review
-      pr-number: ${{ format('{0}', inputs.pr_number || github.event.pull_request.number) }}
+      pr-number: ${{ inputs.pr_number || github.event.pull_request.number }}
       event-name: ${{ github.event_name }}
       review-bot-login: ${{ vars.AGENT_REVIEW_BOT_LOGIN }}
-      review-login: ${{ github.event.review.user.login || '' }}
-      review-commit-id: ${{ github.event.review.commit_id || '' }}
+      review-login: ${{ github.event.review.user.login }}
+      review-commit-id: ${{ github.event.review.commit_id }}
       merge-bot-app-id: ${{ vars.MERGE_BOT_APP_ID }}
-      policy-path: .github/automerge-policy.json
     secrets:
       MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
