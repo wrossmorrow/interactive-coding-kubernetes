@@ -308,6 +308,8 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("POST /api/sessions/{id}/close", s.handleCloseSession)
 	pub.HandleFunc("POST /api/sessions/{id}/fork", s.handleForkSession)
 	pub.HandleFunc("POST /api/sessions/{id}/settings", s.handleUpdateSettings)
+	pub.HandleFunc("POST /api/sessions/{id}/archive", s.handleSetArchived(true))
+	pub.HandleFunc("POST /api/sessions/{id}/unarchive", s.handleSetArchived(false))
 
 	// Live session proxy to active pi-sessiond.
 	pub.HandleFunc("GET /s/{id}/{rest...}", s.handleSessionProxy)
@@ -916,6 +918,54 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	meta.Running = running
 	s.broadcastSessionUpdate(meta)
 	writeJSON(w, http.StatusOK, meta)
+}
+
+// handleSetArchived sets or clears the hub-owned archived flag on a session.
+// Archived sessions are kept in the board payload and hidden from the default
+// board view by the UI (and the archived filter can surface them); the flag
+// never deletes or mutates stored objects and remains retrievable via the
+// per-session endpoints.
+func (s *Server) handleSetArchived(archived bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+
+		s.metaMu.Lock()
+		meta, err := s.loadMetadata(r.Context(), id)
+		if err != nil {
+			s.metaMu.Unlock()
+			if errors.Is(err, sessions.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+			return
+		}
+		// Take the running snapshot under the lock so the 409 guard is atomic
+		// with the load/mutate/save below.
+		running := s.spawner != nil && s.spawner.Running(id)
+		if running {
+			s.metaMu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "cannot archive a running session"})
+			return
+		}
+		if archived {
+			meta.Archived = true
+			meta.ArchivedAt = time.Now().UTC().Format(time.RFC3339)
+		} else {
+			meta.Archived = false
+			meta.ArchivedAt = ""
+		}
+		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		err = s.saveMetadata(r.Context(), meta)
+		s.metaMu.Unlock()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+			return
+		}
+		meta.Running = running
+		s.broadcastSessionUpdate(meta)
+		writeJSON(w, http.StatusOK, meta)
+	}
 }
 
 // resetHumanTurn resets the anti-ping-pong wake-up counter whenever a human

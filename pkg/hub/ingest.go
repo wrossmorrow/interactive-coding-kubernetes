@@ -169,6 +169,9 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if incoming.WipPatchBaseSHA == "" && existing.WipPatchBaseSHA != "" {
 		incoming.WipPatchBaseSHA = existing.WipPatchBaseSHA
 	}
+	// Hub-owned archive flag is authoritative: daemon flushes never carry it.
+	incoming.Archived = existing.Archived
+	incoming.ArchivedAt = existing.ArchivedAt
 }
 
 func (s *Server) handleInternalGetObject(w http.ResponseWriter, r *http.Request) {

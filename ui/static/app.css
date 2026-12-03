@@ -527,3 +527,7 @@ button, input, select { font: inherit; color: inherit; }
 .metrics-proc { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; padding: 1.5px 0; font-size: 11px; }
 .metrics-proc .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
 .metrics-proc .m, .metrics-proc .c { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* archived board sessions/cards (issue #114) */
+.bsess.archived { opacity: 0.6; border-style: dashed; }
+.bact.archive { border-color: var(--borderMuted); color: var(--muted); }

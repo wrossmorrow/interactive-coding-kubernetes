@@ -160,6 +160,12 @@ type Metadata struct {
 	// WipPatchBaseSHA is the base SHA recorded by agentrunner for the wip
 	// patch (recorded in metadata.json when the patch is attached).
 	WipPatchBaseSHA string `json:"wip_patch_base_sha,omitempty"`
+	// Archived marks a hub-owned flag that hides the session/board card from
+	// the default dashboard view. Purely presentational: it never deletes or
+	// mutates any stored objects. Set/cleared by the hub's archive endpoints;
+	// daemon flushes never carry it.
+	Archived   bool   `json:"archived,omitempty"`
+	ArchivedAt string `json:"archived_at,omitempty"`
 	// Running is a transient runtime flag populated by session-hub responses.
 	Running bool `json:"running,omitempty"`
 }

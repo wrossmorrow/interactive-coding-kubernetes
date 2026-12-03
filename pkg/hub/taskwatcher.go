@@ -947,6 +947,12 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 		cards = result
 	}
 
+	// Archived sessions stay in the payload: the UI's state filter renders
+	// an archived view and the default view hides them client-side. Dropping
+	// them here would make the archived filter and Unarchive button
+	// unreachable. Archived metadata is still left in the store and reachable
+	// via the per-session endpoints.
+
 	// Sort sessions within each card (updated desc, like handleListSessions).
 	for _, c := range cards {
 		sort.Slice(c.sessions, func(i, j int) bool {
@@ -1455,6 +1461,18 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		if c == nil || len(c.sessions) == 0 {
 			continue
 		}
+		// Skip cards whose sessions are all archived: archived sessions are
+		// hidden from the default board view and need no GitHub polling.
+		anyLive := false
+		for _, m := range c.sessions {
+			if !m.Archived {
+				anyLive = true
+				break
+			}
+		}
+		if !anyLive {
+			continue
+		}
 		w.mu.Lock()
 		prKey := w.prData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
 		terminal := w.terminal[terminalKeyFor(c, prKey)]
@@ -1915,7 +1933,15 @@ func jsonDeepEqual(a, b any) bool {
 func boardViewFromCards(cards []*taskCard) []BoardCard {
 	out := make([]BoardCard, 0, len(cards))
 	for _, c := range cards {
-		stats := buildStats(c.sessions)
+		// Stats cover only live sessions so the default board view doesn't
+		// inflate token/tool-call rollups with archived sessions.
+		live := make([]sessions.Metadata, 0, len(c.sessions))
+		for _, m := range c.sessions {
+			if !m.Archived {
+				live = append(live, m)
+			}
+		}
+		stats := buildStats(live)
 		card := BoardCard{
 			Repo:        c.repo,
 			IssueNumber: c.issueNumber,
@@ -1983,10 +2009,15 @@ func sortBoardCards(cards []BoardCard) {
 }
 
 // cardLive reports whether a card has an actively running session (active or
-// needs-attention). Cards with only paused sessions are not live.
+// needs-attention). Cards with only paused sessions are not live. Archived
+// sessions are ignored so an archived live session cannot mark the card live.
 func cardLive(c BoardCard) bool {
 	for i := range c.Sessions {
-		st := c.Sessions[i].Status
+		m := &c.Sessions[i]
+		if m.Archived {
+			continue
+		}
+		st := m.Status
 		if st == sessions.StatusActive || st == sessions.StatusNeedsAttention {
 			return true
 		}
@@ -1998,6 +2029,9 @@ func boardCardUpdatedAt(c BoardCard) string {
 	best := ""
 	for i := range c.Sessions {
 		m := &c.Sessions[i]
+		if m.Archived {
+			continue
+		}
 		t := strings.TrimSpace(m.UpdatedAt)
 		if t == "" {
 			t = strings.TrimSpace(m.StartedAt)
