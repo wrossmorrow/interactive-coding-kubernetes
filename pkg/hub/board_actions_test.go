@@ -469,12 +469,17 @@ func TestBoardActionsUpstreamErrorPropagation(t *testing.T) {
 
 func seedPlannerSession(t *testing.T, store *sessions.DirStore, id string) {
 	t.Helper()
+	seedPlannerSessionWithRepo(t, store, id, "owner/name")
+}
+
+func seedPlannerSessionWithRepo(t *testing.T, store *sessions.DirStore, id, repo string) {
+	t.Helper()
 	seed := sessions.Metadata{
 		SessionID:   id,
 		SessionName: "plan-issue",
 		SessionKind: sessions.KindPlanner,
 		Status:      sessions.StatusActive,
-		Repo:        "owner/name",
+		Repo:        repo,
 		UpdatedAt:   "2025-01-03T00:00:00Z",
 	}
 	raw, err := json.Marshal(seed)
@@ -502,7 +507,7 @@ func TestBoardCreateIssueWithSessionIDLinksSession(t *testing.T) {
 		GitHubAPIBaseURL: ghServer.URL,
 	})
 	h := srv.Routes()
-	seedPlannerSession(t, store, "planner-sess-1")
+	seedPlannerSessionWithRepo(t, store, "planner-sess-1", "owner/name-typo")
 
 	// Subscribe for the broadcast check via a live server.
 	ts := httptest.NewServer(h)
@@ -580,6 +585,9 @@ func TestBoardCreateIssueWithSessionIDLinksSession(t *testing.T) {
 	}
 	if meta.IssueNumber != 42 {
 		t.Fatalf("issue_number = %d, want 42 (metadata=%s)", meta.IssueNumber, rawMeta)
+	}
+	if meta.Repo != "owner/name" {
+		t.Fatalf("repo = %q, want %q (typo'd seed must be re-keyed to the submitted repo)", meta.Repo, "owner/name")
 	}
 
 	// The broadcast must have reached the hub event stream with the linked issue.

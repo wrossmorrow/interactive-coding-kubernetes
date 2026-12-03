@@ -2570,3 +2570,31 @@ test("openArchivedMetricsPopover ignores a stale response after switching sessio
   assert.equal(env.element("#metrics-popover").hidden, true, "stale response must not render the popover");
   assert.equal(env.element("#metrics-popover").textContent, "", "popover must not show session A's samples");
 });
+
+test("loadLatestAssistantText flushes the session before reading the transcript", async () => {
+  const env = await bootApp();
+  env.calls.length = 0;
+  await env.context.loadLatestAssistantText(env.meta.session_id);
+  const flushIdx = env.calls.findIndex((c) => c.url === `/s/${env.meta.session_id}/api/flush` && c.method === "POST");
+  const transcriptIdx = env.calls.findIndex((c) => c.url === `/api/sessions/${env.meta.session_id}/transcript` && c.method === "GET");
+  assert.ok(flushIdx !== -1, "expected a POST /s/{id}/api/flush before reading the transcript");
+  assert.ok(transcriptIdx === flushIdx + 1, `transcript fetch must follow the flush (calls=${JSON.stringify(env.calls)})`);
+});
+
+test("loadLatestAssistantText falls through to the transcript fetch when flush fails", async () => {
+  const env = await bootApp();
+  const originalFetch = env.context.fetch;
+  let flushCalls = 0;
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === `/s/${env.meta.session_id}/api/flush`) {
+      flushCalls++;
+      return { ok: false, status: 503, statusText: "Service Unavailable", json: async () => ({ error: "session store not configured" }) };
+    }
+    return originalFetch(url, opts);
+  };
+  const text = await env.context.loadLatestAssistantText(env.meta.session_id);
+  assert.equal(flushCalls, 1, "expected exactly one flush attempt");
+  const transcript = env.calls.find((c) => c.url === `/api/sessions/${env.meta.session_id}/transcript`);
+  assert.ok(transcript, "transcript fetch must still happen after a failed flush");
+  assert.equal(text, "", "transcript body is empty in the test env, so the text is empty");
+});

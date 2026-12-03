@@ -180,7 +180,7 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	// Stitch the planner session into the π factory card: best-effort,
 	// fail-open on metadata link errors (logged, never blocks the 201).
 	if req.SessionID != "" {
-		s.linkIssueToSession(r.Context(), req.SessionID, created.Number)
+		s.linkIssueToSession(r.Context(), req.SessionID, created.Number, req.Repo)
 	}
 
 	respBody := map[string]any{
@@ -207,8 +207,11 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 // referenced session's metadata and broadcasts the update so the π factory
 // card stitches to the issue immediately. It is strictly best-effort: an
 // unknown/missing session or a store failure is logged and swallowed so the
-// issue creation response is unaffected.
-func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issueNumber int) {
+// issue creation response is unaffected. When repo is non-empty it is also
+// stamped onto the metadata so the board card key ("repo|issue") matches the
+// repo the issue was actually created on, even if the session started with a
+// stale or typo'd repo.
+func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issueNumber int, repo string) {
 	if sessionID == "" || issueNumber <= 0 {
 		return
 	}
@@ -220,6 +223,9 @@ func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issue
 		return
 	}
 	meta.IssueNumber = issueNumber
+	if strings.TrimSpace(repo) != "" {
+		meta.Repo = strings.TrimSpace(repo)
+	}
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := s.saveMetadata(ctx, meta); err != nil {
 		log.Printf("board issues: persist issue #%d metadata for session %s: %v", issueNumber, sessionID, err)
