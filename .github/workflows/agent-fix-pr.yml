@@ -91,9 +91,9 @@ jobs:
       review-user: ${{ github.event.review.user.login }}
       review-body: ${{ github.event.review.body }}
       comment-body: ${{ github.event.comment.body }}
-      resume-run-id: ${{ inputs.resume_run_id }}
+      extra-instructions: ${{ inputs.extra_instructions || '' }}
       max-iterations: ${{ inputs.max_iterations || '3' }}
-      max-iterations: ${{ inputs.max_iterations }}
+      verify-command: just check
+      resume-run-id: ${{ inputs.resume_run_id }}
       fix-mode: ${{ inputs.fix_mode || 'review' }}
       max-conflict-rounds: ${{ inputs.max_conflict_rounds || '2' }}
-      verify-command: just check
