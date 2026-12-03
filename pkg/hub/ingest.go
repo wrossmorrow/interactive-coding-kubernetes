@@ -106,6 +106,12 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	incoming.PRNumber = existing.PRNumber
 	incoming.PRAutoLinked = existing.PRAutoLinked
 	incoming.PRExplicitlyUnlinked = existing.PRExplicitlyUnlinked
+	// Hub-owned issue linkage is authoritative: a daemon flush never carries
+	// issue_number, so an absent (0) incoming value must not detach a
+	// submitted session from its issue card.
+	if incoming.IssueNumber == 0 && existing.IssueNumber > 0 {
+		incoming.IssueNumber = existing.IssueNumber
+	}
 	if existing.WakePolicy != "" {
 		incoming.WakePolicy = existing.WakePolicy
 	}
