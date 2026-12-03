@@ -17,6 +17,7 @@ import (
 
 	"github.com/wrossmorrow/k8s-agents/pkg/pirpc"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+	"github.com/wrossmorrow/k8s-agents/pkg/telemetry"
 	"github.com/wrossmorrow/k8s-agents/pkg/workspace"
 )
 
@@ -59,6 +60,10 @@ type Config struct {
 	Store       sessions.Store
 	Uploader    *sessions.Uploader
 	OnShutdown  func()
+	// Metrics is the optional resource metrics collector. When set,
+	// GET /api/metrics returns the ring-buffer snapshot under the auth
+	// middleware. Nil disables the route entirely.
+	Metrics *telemetry.Collector
 	// StreamKeepaliveInterval is the interval for SSE keepalive comments
 	// emitted on active /api/events streams. Zero means the default (25s).
 	StreamKeepaliveInterval time.Duration
@@ -142,6 +147,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/flush", s.handleFlush)
 	mux.HandleFunc("POST /api/pause", s.handlePause)
 	mux.HandleFunc("POST /api/close", s.handleClose)
+	if s.cfg.Metrics != nil {
+		mux.HandleFunc("GET /api/metrics", s.handleMetrics)
+	}
 	return s.authMiddleware(mux)
 }
 
@@ -158,6 +166,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// handleMetrics returns the live ring buffer of collected resource records.
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"records": s.cfg.Metrics.Snapshot()})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

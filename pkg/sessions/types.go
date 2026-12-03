@@ -86,6 +86,7 @@ const (
 	MetadataKeyFormat     = "sessions/%s/metadata.json"
 	CompactedKeyFormat    = "sessions/%s/compacted.jsonl.gz"
 	WorkspaceBundleFormat = "sessions/%s/workspace.bundle"
+	MetricsKeyFormat      = "sessions/%s/metrics.jsonl.gz"
 	WipPatchKeyFormat     = "sessions/%s/wip.patch.gz"
 	PartContentType       = "application/gzip"
 	JSONContentType       = "application/json"
@@ -195,6 +196,13 @@ func WorkspaceBundleKey(sessionID string) string {
 
 func WipPatchKey(sessionID string) string {
 	return fmt.Sprintf(WipPatchKeyFormat, sessionID)
+}
+
+// MetricsKey is the object-store key for the gzipped metrics.jsonl shipped by
+// pi-sessiond (sessions/<id>/metrics.jsonl.gz). The submission/ingest path is
+// out of scope for the metrics-collection issue.
+func MetricsKey(sessionID string) string {
+	return fmt.Sprintf(MetricsKeyFormat, sessionID)
 }
 
 // SessionIDFromFile derives the stable session id from a pi session file path

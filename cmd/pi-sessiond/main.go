@@ -22,6 +22,7 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/pirpc"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessiond"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+	"github.com/wrossmorrow/k8s-agents/pkg/telemetry"
 	"github.com/wrossmorrow/k8s-agents/pkg/workspace"
 )
 
@@ -38,6 +39,17 @@ func main() {
 	toolchain := os.Getenv("TOOLCHAIN")
 	flushInterval := time.Duration(envIntOr("PI_FLUSH_INTERVAL_SECONDS", 30)) * time.Second
 	idleTimeout := time.Duration(envIntOr("PI_IDLE_PAUSE_SECONDS", 0)) * time.Second
+	// Metrics collection is enabled by default; the kill-switch env can disable
+	// it entirely (no file, no route) for very idle sessions or constrained
+	// images.
+	metricsEnabled := envBoolOr("PI_METRICS_ENABLED", true)
+	metricsInterval := envIntOr("PI_METRICS_INTERVAL_SECONDS", 5)
+	if metricsInterval < 1 {
+		metricsInterval = 1
+	}
+	if metricsInterval > 60 {
+		metricsInterval = 60
+	}
 
 	var store sessions.Store
 	if hubURL != "" {
@@ -170,6 +182,22 @@ func main() {
 		log.Fatalf("start pi rpc: %v", err)
 	}
 
+	var metrics *telemetry.Collector
+	if metricsEnabled {
+		metricsPath := filepath.Join(agentDir, "metrics.jsonl")
+		if c, err := telemetry.NewCollector(telemetry.Options{
+			Path:     metricsPath,
+			Interval: time.Duration(metricsInterval) * time.Second,
+		}); err != nil {
+			log.Printf("metrics disabled: %v", err)
+			metrics = nil
+		} else {
+			metrics = c
+			metrics.Start(context.Background())
+			defer metrics.Stop()
+		}
+	}
+
 	var srv *http.Server
 	var shutdownOnce sync.Once
 	triggerShutdown := func() {
@@ -197,6 +225,7 @@ func main() {
 		Store:       store,
 		Uploader:    uploader,
 		OnShutdown:  triggerShutdown,
+		Metrics:     metrics,
 	})
 
 	if uploader.Enabled() {
@@ -247,6 +276,20 @@ func main() {
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envBoolOr(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if v == "" {
+		return fallback
+	}
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
 	}
 	return fallback
 }
