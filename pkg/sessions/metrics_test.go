@@ -143,12 +143,16 @@ func TestUploaderMetricsFlushAndHydrate(t *testing.T) {
 	}
 
 	// Simulate the daemon rejoining (fresh uploader); metadata + samples append.
+	// Ref.Metrics carries the full in-order history, so the two old samples
+	// are skipped and only the new one is folded.
 	u2 := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
 	ref2 := &Ref{
 		SessionID: testSessionID,
 		Path:      path,
 		Toolchain: "golang",
 		Metrics: []ResourceSample{
+			{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000, MemBytes: 1_000_000_000, MemLimit: 4_000_000_000, DiskUsed: 500_000_000, DiskLimit: 8_000_000_000, Pids: 12, Threads: 34, TopProcs: []string{"go", "compile", "link"}},
+			{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_500_000, ThrottledUsec: 500_000, MemBytes: 2_000_000_000, DiskUsed: 700_000_000, Pids: 18, Threads: 40},
 			{TS: "2026-05-06T12:00:03Z", CPUUsec: 1_000_000, ThrottledUsec: 100_000, MemBytes: 3_000_000_000, DiskUsed: 900_000_000, Pids: 25, Threads: 55},
 		},
 	}
@@ -469,5 +473,112 @@ func TestUploaderMetricsHydrateBackfillsSummaryFromBuffer(t *testing.T) {
 	}
 	if st.Metadata.ResourceSummary.CPUSec != 3.0 || st.Metadata.ResourceSummary.PeakPids != 5 {
 		t.Fatalf("backfilled summary = %+v, want cpu 3.0 / peak pids 5", st.Metadata.ResourceSummary)
+	}
+}
+
+func TestUploaderMetricsHydrateAfterThinningDoesNotDoubleCount(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 200
+	samples := make([]ResourceSample, 0, n)
+	for i := 0; i < n; i++ {
+		samples = append(samples, ResourceSample{TS: "2026-05-06T12:00:00Z", CPUUsec: int64(i+1) * 1_000_000, Size: "medium"})
+	}
+	wantCPU := float64(n*(n+1)) / 2 // 20100.0
+
+	// First instance flushes the full history; the stored object is thinned
+	// to maxMetricSamples while the cumulative roll-up keeps the whole sum.
+	u1 := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	st, err := u1.Flush(ctx, &Ref{SessionID: testSessionID, Metrics: samples})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Metadata == nil || st.Metadata.ResourceSummary == nil || st.Metadata.ResourceSummary.CPUSec != wantCPU {
+		t.Fatalf("cpu_sec = %v, want %v", st.Metadata, wantCPU)
+	}
+	if st.Metadata.MetricSamplesFolded != n {
+		t.Fatalf("folded watermark = %d, want %d", st.Metadata.MetricSamplesFolded, n)
+	}
+
+	// Metadata persisted the watermark and cumulative roll-up.
+	rawMeta, err := store.Get(ctx, MetadataKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted Metadata
+	if err := json.Unmarshal(rawMeta, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if persisted.MetricSamplesFolded != n {
+		t.Fatalf("persisted metric_samples_folded = %d, want %d", persisted.MetricSamplesFolded, n)
+	}
+	if persisted.ResourceSummary == nil || persisted.ResourceSummary.CPUSec != wantCPU {
+		t.Fatalf("persisted cpu_sec = %v, want %v", persisted.ResourceSummary, wantCPU)
+	}
+	// Stored object is thinned to at most maxMetricSamples.
+	stored := decodeMetricsLines(t, store, testSessionID)
+	if len(stored) != maxMetricSamples {
+		t.Fatalf("stored %d samples, want %d (thinned)", len(stored), maxMetricSamples)
+	}
+
+	// Fresh uploader rejoins; the full history is re-sent. The samples thinned
+	// out of the object must not be re-folded.
+	u2 := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	stale, err := u2.Flush(ctx, &Ref{SessionID: testSessionID, Metrics: samples})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stale.Metadata == nil || stale.Metadata.ResourceSummary == nil {
+		t.Fatal("persisted summary was lost on hydrate")
+	}
+	if stale.Metadata.ResourceSummary.CPUSec != wantCPU {
+		t.Fatalf("cpu_sec after hydrate re-fold = %v, want %v (no double count)", stale.Metadata.ResourceSummary.CPUSec, wantCPU)
+	}
+	if stale.Metadata.MetricSamplesFolded != n {
+		t.Fatalf("folded watermark after hydrate re-fold = %d, want %d", stale.Metadata.MetricSamplesFolded, n)
+	}
+	// The stored object stays thinned and unchanged.
+	stored = decodeMetricsLines(t, store, testSessionID)
+	if len(stored) != maxMetricSamples {
+		t.Fatalf("stored %d samples, want %d (unchanged)", len(stored), maxMetricSamples)
+	}
+
+	// A new sample appended to the history is folded exactly once.
+	extended := append(append([]ResourceSample{}, samples...), ResourceSample{TS: "2026-05-06T12:00:01Z", CPUUsec: 10_000_000, Size: "medium"})
+	st2, err := u2.Flush(ctx, &Ref{SessionID: testSessionID, Metrics: extended})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Metadata == nil || st2.Metadata.ResourceSummary == nil || st2.Metadata.ResourceSummary.CPUSec != wantCPU+10.0 {
+		t.Fatalf("cpu_sec after new sample = %v, want %v", st2.Metadata, wantCPU+10.0)
+	}
+	if st2.Metadata.MetricSamplesFolded != n+1 {
+		t.Fatalf("folded watermark after new sample = %d, want %d", st2.Metadata.MetricSamplesFolded, n+1)
+	}
+	stored = decodeMetricsLines(t, store, testSessionID)
+	if len(stored) != maxMetricSamples {
+		t.Fatalf("stored %d samples, want %d", len(stored), maxMetricSamples)
+	}
+	last := stored[len(stored)-1]
+	if last.CPUUsec != 10_000_000 {
+		t.Fatalf("newest sample not retained: %+v", last)
+	}
+	// Persisted metadata carries the same cumulative roll-up.
+	rawMeta, err = store.Get(ctx, MetadataKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted2 Metadata
+	if err := json.Unmarshal(rawMeta, &persisted2); err != nil {
+		t.Fatal(err)
+	}
+	if persisted2.ResourceSummary == nil || persisted2.ResourceSummary.CPUSec != wantCPU+10.0 {
+		t.Fatalf("persisted cpu_sec = %v, want %v", persisted2.ResourceSummary, wantCPU+10.0)
+	}
+	if persisted2.MetricSamplesFolded != n+1 {
+		t.Fatalf("persisted metric_samples_folded = %d, want %d", persisted2.MetricSamplesFolded, n+1)
 	}
 }

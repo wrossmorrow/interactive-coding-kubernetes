@@ -146,6 +146,13 @@ type Metadata struct {
 	// and the persisted metadata, mirrored into metadata.json so list endpoints
 	// expose it without reading the time-series object.
 	ResourceSummary *ResourceSummary `json:"resource_summary,omitempty"`
+	// MetricSamplesFolded is the number of leading samples in the caller's
+	// stable, in-order sample history that have already been folded into
+	// ResourceSummary. Persisted across flushes and hydrate so that a
+	// full-history ref re-fold after the metrics object has been thinned to at
+	// most 128 samples does not re-fold the thinned-out samples into the
+	// cumulative roll-up (double-counting CPU/peaks).
+	MetricSamplesFolded int `json:"metric_samples_folded,omitempty"`
 	// HasWipPatch indicates that a rescued write-branch diff was captured
 	// for this session (sessions/<id>/wip.patch.gz). Set by the archive
 	// ingest path when a wip patch is attached to the multipart upload.
