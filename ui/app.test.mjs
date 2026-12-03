@@ -2808,3 +2808,91 @@ test("all-archived cards are hidden by default and unarchive restores the card",
 });
 
 
+
+test("archived write-branch WIP session does not trigger Resume WIP in the default view", async () => {
+  const card = {
+    ...boardWipCard,
+    sessions: [
+      { session_id: "sess_live_live", session_name: "live-1", session_kind: "interactive", status: "active", updated_at: "2025-01-03T01:00:00Z" },
+      { session_id: "sess_wip_arch", session_name: "worker-wip-arch", session_kind: "write-branch", status: "closed", run_id: "999", has_wip_patch: true, archived: true, archived_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-03T00:00:00Z" },
+    ],
+  };
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const cardEl = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.equal(findButtonByText(cardEl, "Resume WIP"), null, "archived write-branch WIP must not trigger Resume WIP");
+});
+
+test("archived in-flight write-branch session does not disable Solve as Solving…", async () => {
+  const card = {
+    repo: "owner/repo",
+    issue_number: 26,
+    issue: { number: 26, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/26" },
+    pr_number: 0,
+    pr: null,
+    checks: [],
+    main_build: null,
+    policy: null,
+    sessions: [
+      { session_id: "sess_live_inflight", session_name: "live-2", session_kind: "interactive", status: "closed", updated_at: "2025-01-03T01:00:00Z" },
+      { session_id: "sess_wb_arch", session_name: "wb-arch", session_kind: "write-branch", status: "needs-attention", archived: true, archived_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-03T00:00:00Z" },
+    ],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const cardEl = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const solve = findButtonByText(cardEl, "Solve");
+  assert.ok(solve, "Solve button present (issue open)");
+  assert.equal(solve.disabled, false, "Solve must stay enabled with only an archived in-flight write-branch session");
+  assert.equal(findButtonByText(cardEl, "Solving…"), null, "no Solving… button for an archived in-flight session");
+});
+
+test("archived planner session does not offer Submit as Issue or Link Issue", async () => {
+  const card = {
+    repo: "owner/repo",
+    issue_number: 0,
+    issue: null,
+    pr_number: 0,
+    pr: null,
+    checks: [],
+    main_build: null,
+    policy: null,
+    sessions: [
+      { session_id: "sess_live_planner", session_name: "live-3", session_kind: "interactive", status: "closed", updated_at: "2025-01-03T01:00:00Z" },
+      { session_id: "sess_planner_arch", session_name: "planner-arch", session_kind: "planner", status: "closed", issue_number: 0, archived: true, archived_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-03T00:00:00Z" },
+    ],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const cardEl = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.equal(findButtonByText(cardEl, "Submit as Issue"), null, "archived planner session must not trigger Submit as Issue");
+  assert.equal(findButtonByText(cardEl, "Link Issue #"), null, "archived planner session must not trigger Link Issue");
+});
+
+test("archived active session does not mark the card live", async () => {
+  const card = {
+    repo: "owner/repo",
+    issue_number: 27,
+    issue: { number: 27, state: "closed", closed_at: "2025-01-02T00:00:00Z", labels: [], html_url: "https://github.com/owner/repo/issues/27" },
+    pr_number: 0,
+    pr: null,
+    checks: [],
+    main_build: null,
+    policy: null,
+    sessions: [{ session_id: "sess_arch_active", session_name: "arch-active-1", session_kind: "interactive", status: "active", archived: true, archived_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-02T00:00:00Z" }],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({ meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "filter bar" });
+  assert.equal(findChildrenByClass(env.element("#board"), "board-card").length, 0, "all-archived card hidden by default");
+
+  const stateSel = findChildrenByClass(env.element("#board"), "board-filter-state")[0];
+  stateSel.value = "archived";
+  stateSel._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "archived card under filter" });
+  const cardEl = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.equal((cardEl.className || "").includes(" live"), false, "archived active session must not mark the card live");
+});
