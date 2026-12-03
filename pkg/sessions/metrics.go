@@ -55,6 +55,16 @@ type ResourceSummary struct {
 	PeakThreads   int64   `json:"peak_threads,omitempty"`
 }
 
+// IsZero reports whether the summary carries no resource values at all. An
+// all-zero summary is treated as absent (the sender provided no roll-up), so
+// callers preserve an existing roll-up rather than wiping it.
+func (r *ResourceSummary) IsZero() bool {
+	if r == nil {
+		return true
+	}
+	return r.CPUSec == 0 && r.ThrottledSec == 0 && r.PeakMemBytes == 0 && r.PeakDiskBytes == 0 && r.PeakPids == 0 && r.PeakThreads == 0
+}
+
 // cumulativeDelta returns the per-interval delta for a monotonic cumulative
 // counter: cur - prev when the counter increased, or cur itself when it reset
 // (e.g. a new container after pause/rejoin started a fresh monotonic segment).

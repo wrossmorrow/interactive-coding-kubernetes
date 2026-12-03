@@ -161,7 +161,7 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	}
 	// A metadata-only flush carries no resource_summary; the archive's roll-up
 	// is authoritative and must survive the flush.
-	if incoming.ResourceSummary == nil || (incoming.ResourceSummary.CPUSec == 0 && incoming.ResourceSummary.ThrottledSec == 0 && incoming.ResourceSummary.PeakMemBytes == 0 && incoming.ResourceSummary.PeakDiskBytes == 0 && incoming.ResourceSummary.PeakPids == 0 && incoming.ResourceSummary.PeakThreads == 0) {
+	if incoming.ResourceSummary.IsZero() {
 		if existing.ResourceSummary != nil {
 			incoming.ResourceSummary = existing.ResourceSummary
 		}

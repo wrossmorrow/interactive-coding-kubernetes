@@ -223,3 +223,66 @@ func TestAgentrunnerArchiveResourceSummary(t *testing.T) {
 		t.Fatalf("resource_summary not preserved: %+v", sess2.ResourceSummary)
 	}
 }
+
+// TestAgentrunnerArchiveResourceSummaryZeroPreserves verifies that a follow-up
+// archive update carrying an explicit all-zero resource_summary does not wipe a
+// previously persisted non-zero roll-up (mirroring mergeHubMetadata).
+func TestAgentrunnerArchiveResourceSummaryZeroPreserves(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	nonZeroSummary := map[string]any{
+		"cpu_sec":         42.5,
+		"throttled_sec":   1.25,
+		"peak_mem_bytes":  2_500_000_000,
+		"peak_disk_bytes": 4_000_000_000,
+		"peak_pids":       12,
+		"peak_threads":    30,
+	}
+	w1 := httptest.NewRecorder()
+	h.ServeHTTP(w1, buildArchiveRequest(t, "sink-secret-token", map[string]any{"resource_summary": nonZeroSummary}))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("archive with resource_summary status = %d (%s)", w1.Code, w1.Body.String())
+	}
+
+	// Follow-up update carrying an explicit all-zero roll-up.
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, buildArchiveRequest(t, "sink-secret-token", map[string]any{"resource_summary": map[string]any{
+		"cpu_sec":         0,
+		"throttled_sec":   0,
+		"peak_mem_bytes":  0,
+		"peak_disk_bytes": 0,
+		"peak_pids":       0,
+		"peak_threads":    0,
+	}}))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("follow-up archive status = %d (%s)", w2.Code, w2.Body.String())
+	}
+
+	rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-review-1234", nil)
+	rGet.Host = "localhost"
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, rGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET session status = %d", wGet.Code)
+	}
+	var sess sessions.Metadata
+	if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if sess.ResourceSummary == nil {
+		t.Fatal("zero-valued resource_summary wiped the preserved roll-up")
+	}
+	if sess.ResourceSummary.CPUSec != 42.5 || sess.ResourceSummary.ThrottledSec != 1.25 ||
+		sess.ResourceSummary.PeakMemBytes != 2_500_000_000 || sess.ResourceSummary.PeakDiskBytes != 4_000_000_000 ||
+		sess.ResourceSummary.PeakPids != 12 || sess.ResourceSummary.PeakThreads != 30 {
+		t.Fatalf("resource_summary not preserved: %+v", sess.ResourceSummary)
+	}
+}

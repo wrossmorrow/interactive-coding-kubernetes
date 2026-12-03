@@ -227,8 +227,10 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		meta.HasWipPatch = true
 		meta.WipPatchBaseSHA = existingMeta.WipPatchBaseSHA
 	}
-	if meta.ResourceSummary == nil && existingMeta != nil && existingMeta.ResourceSummary != nil {
-		// Preserve the earlier roll-up across updates that omit the summary.
+	if meta.ResourceSummary.IsZero() && existingMeta != nil && existingMeta.ResourceSummary != nil {
+		// Preserve the earlier roll-up across updates that omit the summary or
+		// carry an explicit all-zero one (mirror mergeHubMetadata, which treats
+		// an all-zero roll-up as absent).
 		meta.ResourceSummary = existingMeta.ResourceSummary
 	}
 
