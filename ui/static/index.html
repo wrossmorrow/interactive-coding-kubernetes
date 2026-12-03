@@ -105,6 +105,7 @@
         </div>
         <div class="footer-row">
           <span id="f-tokens" class="dim"></span>
+          <button type="button" class="chip" id="f-metrics" hidden title="Resource metrics"></button>
           <span class="grow"></span>
           <button type="button" class="chip" id="f-view-thinking" title="Show/hide thinking (ctrl+t)"></button>
           <button type="button" class="chip" id="f-view-tools" title="Expand/collapse tool output (ctrl+o)"></button>
@@ -116,6 +117,8 @@
         </div>
       </footer>
     </section>
+
+    <div id="metrics-popover" hidden role="dialog" aria-label="Resource metrics"></div>
 
     <div id="menu" hidden></div>
     <div id="conn" hidden>reconnecting…</div>
