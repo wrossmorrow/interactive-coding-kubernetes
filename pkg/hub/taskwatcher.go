@@ -25,6 +25,7 @@ import (
 // BoardIssue is the GitHub-side issue summary shown on a board card.
 type BoardIssue struct {
 	Number   int      `json:"number"`
+	Title    string   `json:"title,omitempty"`
 	State    string   `json:"state"`
 	ClosedAt string   `json:"closed_at"`
 	Labels   []string `json:"labels"`
@@ -127,6 +128,7 @@ type PullInfo struct {
 // IssueInfo is the subset of GitHub's issues response used by the board.
 type IssueInfo struct {
 	Number   int      `json:"number"`
+	Title    string   `json:"title,omitempty"`
 	State    string   `json:"state"`
 	ClosedAt string   `json:"closed_at"`
 	Labels   []string `json:"labels"`
@@ -348,6 +350,7 @@ func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue 
 	u := fmt.Sprintf("%s/repos/%s/issues/%d", g.baseURL(), repo, issue)
 	var raw struct {
 		Number   int    `json:"number"`
+		Title    string `json:"title"`
 		State    string `json:"state"`
 		ClosedAt string `json:"closed_at"`
 		Labels   []struct {
@@ -370,6 +373,7 @@ func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue 
 	}
 	return &IssueInfo{
 		Number:   raw.Number,
+		Title:    raw.Title,
 		State:    raw.State,
 		ClosedAt: raw.ClosedAt,
 		Labels:   labels,
@@ -1467,6 +1471,7 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 		if c.issue != nil {
 			card.Issue = &BoardIssue{
 				Number:   c.issue.Number,
+				Title:    c.issue.Title,
 				State:    c.issue.State,
 				ClosedAt: c.issue.ClosedAt,
 				Labels:   c.issue.Labels,
