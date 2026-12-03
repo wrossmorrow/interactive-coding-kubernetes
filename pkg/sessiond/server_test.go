@@ -2,13 +2,18 @@ package sessiond
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/pirpc"
+	"github.com/wrossmorrow/k8s-agents/pkg/telemetry"
 )
 
 func TestBearerAuthMiddleware(t *testing.T) {
@@ -94,5 +99,75 @@ func TestEventsKeepaliveCommentAndSubscriberCleanup(t *testing.T) {
 			t.Fatalf("subscriber not cleaned up after disconnect (subscribers=%d)", rpc.SubscriberCount())
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestMetricsEndpointReturnsRingContents(t *testing.T) {
+	dir := t.TempDir()
+	col, err := telemetry.NewCollector(telemetry.Options{
+		Path:     filepath.Join(dir, "metrics.jsonl"),
+		Interval: 5 * time.Millisecond,
+		RingSize: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	col.Start(ctx)
+	defer col.Stop()
+
+	s := NewServer(pirpc.NewClient("", nil, nil, ""), Config{
+		SessionID: "sess-metrics",
+		Metrics:   col,
+	})
+	h := s.Routes()
+
+	var records []map[string]any
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r := httptest.NewRequest("GET", "/api/metrics", nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code == http.StatusOK {
+			var body struct {
+				Records []map[string]any `json:"records"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode /api/metrics: %v", err)
+			}
+			if len(body.Records) >= 1 {
+				records = body.Records
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for metrics ring content")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if records[0]["v"] == nil {
+		t.Errorf("record missing v: %v", records[0])
+	}
+
+	// metrics.jsonl gained ≥1 line.
+	data, err := os.ReadFile(filepath.Join(dir, "metrics.jsonl"))
+	if err != nil {
+		t.Fatalf("read metrics.jsonl: %v", err)
+	}
+	if strings.TrimSpace(string(data)) == "" {
+		t.Fatal("metrics.jsonl is empty")
+	}
+}
+
+func TestMetricsEndpointDisabledByDefault(t *testing.T) {
+	s := NewServer(pirpc.NewClient("", nil, nil, ""), Config{SessionID: "sess-metrics-off"})
+	h := s.Routes()
+
+	r := httptest.NewRequest("GET", "/api/metrics", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/metrics without collector = %d, want 404", w.Code)
 	}
 }

@@ -317,6 +317,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
 async function bootApp(opts) {
   const env = makeEnv(opts);
   if (opts && opts.storedView) env.storage.set("piworkbench.view", JSON.stringify(opts.storedView));
+  if (opts && opts.boardFilters) env.storage.set("piworkbench.boardFilters", JSON.stringify(opts.boardFilters));
   if (opts && opts.hash) env.location.hash = opts.hash;
   if (opts && opts.holdTranscripts) env.holdTranscripts();
   if (opts && opts.holdRepos) env.holdRepos();
@@ -1927,4 +1928,238 @@ test("planner card with an attached issue hides Submit as Issue", async () => {
   env.element("#view-factory").click();
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
   assert.equal(findButtonByText(env.element("#board"), "Submit as Issue"), null, "no Submit as Issue on a linked planner card");
+});
+
+// ── π factory board filters + backlog rendering (issue #81) ──
+
+const boardFilterBacklogCard = {
+  repo: "zeta/repo",
+  issue_number: 1,
+  issue: { number: 1, title: "Verify backlog card", state: "open", closed_at: "", labels: ["needs-human", "bug"], html_url: "https://github.com/zeta/repo/issues/1" },
+  pr_number: 0,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [],
+  stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardFilterActiveCard = {
+  repo: "beta/repo",
+  issue_number: 2,
+  issue: { number: 2, title: "Green PR task", state: "open", closed_at: "", labels: [], html_url: "https://github.com/beta/repo/issues/2" },
+  pr_number: 3,
+  pr: { number: 3, title: "green PR", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-2", body: "", changed_files: 2, additions: 10, deletions: 4, html_url: "https://github.com/beta/repo/pull/3" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_filter_1", session_name: "worker-1", session_kind: "interactive", status: "active", updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardFilterClosedCard = {
+  repo: "beta/repo",
+  issue_number: 3,
+  issue: { number: 3, title: "Merged release task", state: "closed", closed_at: "2025-01-02T00:00:00Z", labels: [], html_url: "https://github.com/beta/repo/issues/3" },
+  pr_number: 4,
+  pr: { number: 4, title: "finish release", state: "closed", merged: true, merged_at: "2025-01-02T00:00:00Z", merge_commit_sha: "abc123", base: "main", head: "bot/issue-3", body: "", changed_files: 5, additions: 100, deletions: 20, html_url: "https://github.com/beta/repo/pull/4" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_filter_2", session_name: "review-1", session_kind: "review", status: "closed", updated_at: "2025-01-02T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 2, review_sessions: 1, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardFilterCardsResponse = () => ({
+  generated_at: "2025-01-03T00:00:00Z",
+  github_configured: true,
+  cards: [boardFilterBacklogCard, boardFilterActiveCard, boardFilterClosedCard],
+});
+
+function filterBarSelects(env) {
+  return {
+    state: findChildrenByClass(env.element("#board"), "board-filter-state")[0] || null,
+    repo: findChildrenByClass(env.element("#board"), "board-filter-repo")[0] || null,
+    search: findChildrenByClass(env.element("#board"), "board-filter-search")[0] || null,
+    clear: findChildrenByClass(env.element("#board"), "board-filter-clear")[0] || null,
+  };
+}
+
+function boardCardEls(env) {
+  return findChildrenByClass(env.element("#board"), "board-card");
+}
+
+function boardTitle(env) {
+  const t = findChildrenByClass(env.element("#board"), "board-title")[0];
+  return t ? t.textContent : "";
+}
+
+function storageBoardFilters(env) {
+  const raw = env.storage.get("piworkbench.boardFilters");
+  return raw == null ? null : JSON.parse(raw);
+}
+
+test("board filter bar renders state and sorted repo options with the base count", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardFilterCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+
+  const { state, repo, search, clear } = filterBarSelects(env);
+  assert.ok(state, "state select rendered");
+  assert.deepEqual(state.children.map((o) => o.value), ["all", "active", "backlog", "in-review", "needs-human", "closed"]);
+  assert.ok(repo, "repo select rendered");
+  assert.deepEqual(repo.children.map((o) => o.value), ["all", "beta/repo", "zeta/repo"]);
+  assert.ok(search, "search input rendered");
+  assert.ok(clear, "Clear button rendered");
+  assert.equal(clear.hidden, true, "Clear hidden while unfiltered");
+  assert.equal(boardTitle(env), "π factory — 3 tasks");
+});
+
+test("state filter narrows cards and persists to localStorage", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardFilterCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+  const { state, clear } = filterBarSelects(env);
+
+  const cases = [
+    ["active", 2],
+    ["backlog", 1],
+    ["in-review", 1],
+    ["needs-human", 1],
+    ["closed", 1],
+    ["all", 3],
+  ];
+  for (const [value, expected] of cases) {
+    state.value = value;
+    state._fire("change");
+    await waitFor(() => boardCardEls(env).length === expected, { what: `state=${value} count` });
+    const expectedTitle = value === "all" ? "π factory — 3 tasks" : `π factory — ${expected} of 3 tasks`;
+    assert.equal(boardTitle(env), expectedTitle, `count for state ${value}`);
+  }
+
+  state.value = "backlog";
+  state._fire("change");
+  await waitFor(() => boardCardEls(env).length === 1, { what: "backlog count" });
+  assert.equal(storageBoardFilters(env).state, "backlog");
+  assert.equal(clear.hidden, false, "Clear visible while filtered");
+  const repos = boardCardEls(env).map((c) => c.children[0].children.find((n) => (n.className || "") === "board-repo").textContent);
+  assert.deepEqual(repos, ["zeta/repo"], "Backlog keeps only the zero-session open-issue card");
+});
+
+test("repo filter narrows cards and persists to localStorage", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardFilterCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+  const { repo, clear } = filterBarSelects(env);
+
+  repo.value = "beta/repo";
+  repo._fire("change");
+  await waitFor(() => boardCardEls(env).length === 2, { what: "beta/repo cards" });
+  assert.equal(boardTitle(env), "π factory — 2 of 3 tasks");
+  assert.equal(storageBoardFilters(env).repo, "beta/repo");
+  assert.equal(clear.hidden, false);
+
+  repo.value = "zeta/repo";
+  repo._fire("change");
+  await waitFor(() => boardCardEls(env).length === 1, { what: "zeta/repo cards" });
+  assert.deepEqual(boardCardEls(env).map((c) => c.children[0].children[0].textContent), ["zeta/repo"]);
+
+  repo.value = "all";
+  repo._fire("change");
+  await waitFor(() => boardCardEls(env).length === 3, { what: "all repo cards" });
+});
+
+test("search input filters across repo, numbers, titles and labels and persists", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardFilterCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+  const { search } = filterBarSelects(env);
+
+  const searchAndWait = async (q, expected) => {
+    search.value = q;
+    search._fire("input");
+    await waitFor(() => boardCardEls(env).length === expected, { what: `search "${q}" count` });
+  };
+
+  await searchAndWait("green", 1);        // PR title of the active card
+  await searchAndWait("#4", 1);            // merged card's PR number
+  await searchAndWait("beta/repo", 2);     // repo
+  await searchAndWait("needs-human", 1);   // issue label
+  await searchAndWait("Verify backlog card", 1); // issue title
+
+  search.value = "no-such-thing";
+  search._fire("input");
+  await waitFor(() => boardCardEls(env).length === 0, { what: "empty count" });
+  assert.ok(textTree(env.element("#board")).includes("No tasks match the active filters."), "empty-state hint shown");
+
+  search.value = "";
+  search._fire("input");
+  await waitFor(() => boardCardEls(env).length === 3, { what: "all cards restored" });
+
+  search.value = "green";
+  search._fire("input");
+  await waitFor(() => storageBoardFilters(env) && storageBoardFilters(env).search === "green", { what: "search persisted" });
+  assert.equal(storageBoardFilters(env).state, "all");
+  assert.equal(storageBoardFilters(env).repo, "all");
+});
+
+test("Clear resets all filters and restores the unfiltered count", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardFilterCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+  const { state, repo, search, clear } = filterBarSelects(env);
+
+  state.value = "closed";
+  state._fire("change");
+  repo.value = "beta/repo";
+  repo._fire("change");
+  search.value = "finish";
+  search._fire("input");
+  await waitFor(() => boardCardEls(env).length === 1, { what: "filtered to closed merged PR" });
+  assert.equal(boardTitle(env), "π factory — 1 of 3 tasks");
+  assert.equal(clear.hidden, false);
+
+  clear.click();
+  await waitFor(() => boardCardEls(env).length === 3, { what: "all cards restored" });
+  assert.equal(boardTitle(env), "π factory — 3 tasks");
+  assert.equal(clear.hidden, true, "Clear hidden after reset");
+  assert.equal(filterBarSelects(env).state.value, "all");
+  assert.equal(filterBarSelects(env).repo.value, "all");
+  assert.equal(filterBarSelects(env).search.value, "");
+  assert.deepEqual(storageBoardFilters(env), { state: "all", repo: "all", search: "" });
+});
+
+test("persisted filters are restored on a fresh board render", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: boardFilterCardsResponse(),
+    boardFilters: { state: "backlog", repo: "all", search: "" },
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "restored backlog card" });
+  const state = filterBarSelects(env).state;
+  assert.equal(state.value, "backlog", "persisted state filter restored");
+  assert.equal(boardTitle(env), "π factory — 1 of 3 tasks");
+
+  // A board re-render (e.g. a board_updated hub event) keeps the filters.
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "re-rendered state select" });
+  assert.equal(findChildrenByClass(env.element("#board"), "board-filter-state")[0].value, "backlog", "persisted state survives re-render");
+  assert.equal(boardCardEls(env).length, 1);
+});
+
+test("zero-session backlog card renders issue title, labels and Solve button without an empty sessions row", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardFilterBacklogCard] } });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "backlog card" });
+  const card = boardCardEls(env)[0];
+
+  assert.equal(findChildrenByClass(card, "board-issue-title").length, 1, "issue title rendered");
+  assert.equal(findChildrenByClass(card, "board-issue-title")[0].textContent, "Verify backlog card");
+  const chips = findChildrenByClass(card, "blab");
+  assert.equal(chips.length, 2, "label chips rendered");
+  assert.deepEqual(chips.map((c) => c.textContent), ["needs-human", "bug"]);
+  const warn = chips.filter((c) => c.className.split(/\s+/).includes("warn"));
+  assert.deepEqual(warn.map((w) => w.textContent), ["needs-human"], "needs-human chip highlighted as warn");
+  assert.equal(findButtonByText(card, "Solve") !== null, true, "Solve button rendered for zero-session open-issue card");
+  assert.equal(findChildrenByClass(card, "board-sessions").length, 0, "no empty .board-sessions row");
+  assert.ok(textTree(card).includes("no PR yet"), "no-PR marker rendered");
 });
