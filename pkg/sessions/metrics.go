@@ -14,24 +14,34 @@ import (
 // stays ~4 KB gzipped (the archive target) without dropping the newest points.
 const maxMetricSamples = 128
 
+// ResourceProcStat is one flat per-process entry mirrored from telemetry.ProcStat.
+type ResourceProcStat struct {
+	Name     string `json:"name"`
+	CPUUsec  int64  `json:"cpu_usec"`
+	MemBytes int64  `json:"mem_bytes"`
+}
+
 // ResourceSample is one flat JSONL record in sessions/<id>/metrics.jsonl.gz.
-// cpu_usec / throttled_usec are cumulative over the whole sample interval;
-// tags are copied from Metadata at write time.
+// cpu_usec / throttled_usec are cumulative monotonic cgroup counters over the
+// whole lifetime — consumers take deltas between samples. V is the schema
+// version stamp (telemetry.SchemaVersion). tags are copied from Metadata at
+// write time.
 type ResourceSample struct {
-	TS            string   `json:"ts,omitempty"`
-	CPUUsec       int64    `json:"cpu_usec,omitempty"`
-	ThrottledUsec int64    `json:"throttled_usec,omitempty"`
-	MemBytes      int64    `json:"mem_bytes,omitempty"`
-	MemLimit      int64    `json:"mem_limit,omitempty"`
-	MemPeak       int64    `json:"mem_peak,omitempty"`
-	DiskUsed      int64    `json:"disk_used,omitempty"`
-	DiskLimit     int64    `json:"disk_limit,omitempty"`
-	Pids          int64    `json:"pids,omitempty"`
-	Threads       int64    `json:"threads,omitempty"`
-	TopProcs      []string `json:"top_procs,omitempty"`
-	SessionID     string   `json:"session_id,omitempty"`
-	Toolchain     string   `json:"toolchain,omitempty"`
-	Size          string   `json:"size,omitempty"`
+	V             int                `json:"v,omitempty"`
+	TS            string             `json:"ts,omitempty"`
+	CPUUsec       int64              `json:"cpu_usec,omitempty"`
+	ThrottledUsec int64              `json:"throttled_usec,omitempty"`
+	MemBytes      int64              `json:"mem_bytes,omitempty"`
+	MemLimit      int64              `json:"mem_limit,omitempty"`
+	MemPeak       int64              `json:"mem_peak,omitempty"`
+	DiskUsed      int64              `json:"disk_used,omitempty"`
+	DiskLimit     int64              `json:"disk_limit,omitempty"`
+	Pids          int64              `json:"pids,omitempty"`
+	Threads       int64              `json:"threads,omitempty"`
+	TopProcs      []ResourceProcStat `json:"top_procs,omitempty"`
+	SessionID     string             `json:"session_id,omitempty"`
+	Toolchain     string             `json:"toolchain,omitempty"`
+	Size          string             `json:"size,omitempty"`
 }
 
 // ResourceSummary is the rolled-up per-session resource profile persisted into
@@ -45,44 +55,75 @@ type ResourceSummary struct {
 	PeakThreads   int64   `json:"peak_threads,omitempty"`
 }
 
+// cumulativeDelta returns the per-interval delta for a monotonic cumulative
+// counter: cur - prev when the counter increased, or cur itself when it reset
+// (e.g. a new container after pause/rejoin started a fresh monotonic segment).
+// A missing prev (the very first sample of a session) is treated as zero.
+func cumulativeDelta(prev, cur int64, hasPrev bool) int64 {
+	if !hasPrev {
+		return cur
+	}
+	if cur >= prev {
+		return cur - prev
+	}
+	return cur
+}
+
+// foldSampleInto accumulates one cumulative-counter sample into sum: cpu and
+// throttled are delta-folded against prev (the cumulative counter of the
+// preceding sample in history, the last folded counter in State, or zero for
+// the session's very first sample); peaks are maxima of mem_bytes/mem_peak,
+// disk_used, pids, and threads. The sample's V/tags are ignored.
+func foldSampleInto(sum *ResourceSummary, s ResourceSample, prevCPU, prevThr int64, prevHas bool) {
+	sum.CPUSec += float64(cumulativeDelta(prevCPU, s.CPUUsec, prevHas)) / 1e6
+	sum.ThrottledSec += float64(cumulativeDelta(prevThr, s.ThrottledUsec, prevHas)) / 1e6
+	mem := s.MemBytes
+	if s.MemPeak > mem {
+		mem = s.MemPeak
+	}
+	if mem > sum.PeakMemBytes {
+		sum.PeakMemBytes = mem
+	}
+	if s.DiskUsed > sum.PeakDiskBytes {
+		sum.PeakDiskBytes = s.DiskUsed
+	}
+	if s.Pids > sum.PeakPids {
+		sum.PeakPids = s.Pids
+	}
+	if s.Threads > sum.PeakThreads {
+		sum.PeakThreads = s.Threads
+	}
+}
+
 // SummarizeResourceSamples rolls samples into a ResourceSummary: cpu_sec and
-// throttled_sec are the µs sums divided by 1e6; peaks are the max of mem_bytes
-// (falling back to mem_peak when present), disk_used, pids, and threads.
-// Returns nil for empty input.
+// throttled_sec are the cumulative counter deltas divided by 1e6 (never the
+// raw cumulative totals, which would overlap between samples); peaks are the
+// max of max(mem_bytes, mem_peak), disk_used, pids, and threads. Returns nil
+// for empty input.
 func SummarizeResourceSamples(samples []ResourceSample) *ResourceSummary {
 	if len(samples) == 0 {
 		return nil
 	}
 	sum := &ResourceSummary{}
-	for _, s := range samples {
-		sum.CPUSec += float64(s.CPUUsec) / 1e6
-		sum.ThrottledSec += float64(s.ThrottledUsec) / 1e6
-		mem := s.MemBytes
-		if mem == 0 && s.MemPeak > 0 {
-			mem = s.MemPeak
+	for i, s := range samples {
+		var prevCPU, prevThr int64
+		prevHas := i > 0
+		if i > 0 {
+			prevCPU, prevThr = samples[i-1].CPUUsec, samples[i-1].ThrottledUsec
 		}
-		if mem > sum.PeakMemBytes {
-			sum.PeakMemBytes = mem
-		}
-		if s.DiskUsed > sum.PeakDiskBytes {
-			sum.PeakDiskBytes = s.DiskUsed
-		}
-		if s.Pids > sum.PeakPids {
-			sum.PeakPids = s.Pids
-		}
-		if s.Threads > sum.PeakThreads {
-			sum.PeakThreads = s.Threads
-		}
+		foldSampleInto(sum, s, prevCPU, prevThr, prevHas)
 	}
 	return sum
 }
 
 // foldResourceSamples accumulates samples into a cumulative resource roll-up.
-// A nil/empty sample set with a nil base returns nil. The base is never
-// mutated: the returned summary is a fresh copy so the persisted
-// Metadata.ResourceSummary can be kept independently of the display buffer.
-// CPU/throttled are sums; peaks are the maxima of the base and the samples.
-func foldResourceSamples(base *ResourceSummary, samples []ResourceSample) *ResourceSummary {
+// The base summary is never mutated: the returned summary is a fresh copy so
+// the persisted Metadata.ResourceSummary can be kept independently of the
+// display buffer. prevCPU/prevThr are the cumulative counters of the sample
+// immediately before samples[0] (hasPrev=false for the session's first
+// sample). CPU/throttled are delta-folded; peaks are the maxima of the base
+// and the samples.
+func foldResourceSamples(base *ResourceSummary, samples []ResourceSample, prevCPU, prevThr int64, hasPrev bool) *ResourceSummary {
 	if base == nil && len(samples) == 0 {
 		return nil
 	}
@@ -90,25 +131,13 @@ func foldResourceSamples(base *ResourceSummary, samples []ResourceSample) *Resou
 	if base != nil {
 		*out = *base
 	}
-	for _, s := range samples {
-		out.CPUSec += float64(s.CPUUsec) / 1e6
-		out.ThrottledSec += float64(s.ThrottledUsec) / 1e6
-		mem := s.MemBytes
-		if mem == 0 && s.MemPeak > 0 {
-			mem = s.MemPeak
+	for i, s := range samples {
+		pCPU, pThr, has := prevCPU, prevThr, hasPrev
+		if i > 0 {
+			pCPU, pThr = samples[i-1].CPUUsec, samples[i-1].ThrottledUsec
+			has = true
 		}
-		if mem > out.PeakMemBytes {
-			out.PeakMemBytes = mem
-		}
-		if s.DiskUsed > out.PeakDiskBytes {
-			out.PeakDiskBytes = s.DiskUsed
-		}
-		if s.Pids > out.PeakPids {
-			out.PeakPids = s.Pids
-		}
-		if s.Threads > out.PeakThreads {
-			out.PeakThreads = s.Threads
-		}
+		foldSampleInto(out, s, pCPU, pThr, has)
 	}
 	return out
 }

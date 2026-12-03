@@ -78,6 +78,17 @@ type Server struct {
 
 	lifecycleMu sync.Mutex
 	finalized   bool
+
+	// metricsMu guards the upload bridge below. The telemetry collector ring
+	// only retains a bounded tail of records, so the server keeps its own
+	// full in-order history across flushes: records are converted to
+	// sessions.ResourceSample on each ref build, and the cursor only
+	// advances (unblessed -> history) once an upload against the ref
+	// carrying them succeeds.
+	metricsMu sync.Mutex
+	history   []sessions.ResourceSample
+	unblessed []sessions.ResourceSample
+	seen      map[string]bool
 }
 
 // NewServer constructs a headless sessiond Server.
@@ -122,7 +133,7 @@ func (s *Server) SessionRef(ctx context.Context) (*sessions.Ref, error) {
 	if id == "" && path != "" {
 		id = sessions.SessionIDFromFile(path)
 	}
-	return &sessions.Ref{
+	ref := &sessions.Ref{
 		SessionID:   id,
 		SessionKind: s.cfg.SessionKind,
 		Path:        path,
@@ -131,7 +142,82 @@ func (s *Server) SessionRef(ctx context.Context) (*sessions.Ref, error) {
 		Git:         workspace.Inspect(ctx, s.cfg.WorkDir),
 		Toolchain:   s.cfg.Toolchain,
 		ClientHost:  clientHost(),
-	}, nil
+	}
+	s.syncMetricsHistory(ref)
+	return ref, nil
+}
+
+// fingerprint identifies one telemetry record for dedup across flushes.
+func fingerprintRecord(rec telemetry.Record) string {
+	return fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d", rec.TS, rec.CPUUsec, rec.ThrottledUsec, rec.MemBytes, rec.MemPeak, rec.Pids, rec.Threads)
+}
+
+// convertTelemetryRecord maps one telemetry.Record onto a sessions.ResourceSample.
+func convertTelemetryRecord(rec telemetry.Record) sessions.ResourceSample {
+	var procs []sessions.ResourceProcStat
+	if len(rec.TopProcs) > 0 {
+		procs = make([]sessions.ResourceProcStat, 0, len(rec.TopProcs))
+		for _, p := range rec.TopProcs {
+			procs = append(procs, sessions.ResourceProcStat{
+				Name:     p.Name,
+				CPUUsec:  p.CPUUsec,
+				MemBytes: p.MemBytes,
+			})
+		}
+	}
+	return sessions.ResourceSample{
+		V:             rec.V,
+		TS:            rec.TS,
+		CPUUsec:       rec.CPUUsec,
+		ThrottledUsec: rec.ThrottledUsec,
+		MemBytes:      rec.MemBytes,
+		MemLimit:      rec.MemLimit,
+		MemPeak:       rec.MemPeak,
+		DiskUsed:      rec.DiskUsed,
+		DiskLimit:     rec.DiskLimit,
+		Pids:          int64(rec.Pids),
+		Threads:       int64(rec.Threads),
+		TopProcs:      procs,
+	}
+}
+
+// syncMetricsHistory converts any records produced by the collector since the
+// last successful upload and attaches the full in-order history (blessed +
+// unblessed) to ref.Metrics. Idempotent — records already converted are not
+// re-added — and safe to call from every ref builder.
+func (s *Server) syncMetricsHistory(ref *sessions.Ref) {
+	if s.cfg.Metrics == nil || ref == nil {
+		return
+	}
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	if s.seen == nil {
+		s.seen = map[string]bool{}
+	}
+	snap := s.cfg.Metrics.Snapshot()
+	for _, rec := range snap {
+		fp := fingerprintRecord(rec)
+		if s.seen[fp] {
+			continue
+		}
+		s.seen[fp] = true
+		s.unblessed = append(s.unblessed, convertTelemetryRecord(rec))
+	}
+	ref.Metrics = make([]sessions.ResourceSample, 0, len(s.history)+len(s.unblessed))
+	ref.Metrics = append(ref.Metrics, s.history...)
+	ref.Metrics = append(ref.Metrics, s.unblessed...)
+}
+
+// blessMetricsHistory advances the upload cursor: pending samples become part
+// of the blessed history once an upload carrying them has succeeded.
+func (s *Server) blessMetricsHistory() {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	if len(s.unblessed) == 0 {
+		return
+	}
+	s.history = append(s.history, s.unblessed...)
+	s.unblessed = nil
 }
 
 // Routes returns the headless daemon HTTP handler (no embedded UI).
@@ -278,6 +364,7 @@ func (s *Server) handleFlush(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
+	s.blessMetricsHistory()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":     true,
 		"sessionId":   st.SessionKey,
@@ -309,6 +396,12 @@ func (s *Server) Pause(ctx context.Context) (*sessions.State, error) {
 			Toolchain:   s.cfg.Toolchain,
 		}
 	}
+	if s.cfg.Metrics != nil {
+		// Fresh/final sample captured before the upload so short sessions
+		// still persist metrics.
+		s.cfg.Metrics.SampleOnce()
+		s.syncMetricsHistory(ref)
+	}
 
 	if s.cfg.Store != nil && s.cfg.WorkDir != "" {
 		bundle, gitSt, berr := workspace.SaveBundle(ctx, s.cfg.WorkDir)
@@ -325,6 +418,9 @@ func (s *Server) Pause(ctx context.Context) (*sessions.State, error) {
 	}
 
 	st, perr := s.cfg.Uploader.Pause(ctx, ref)
+	if perr == nil {
+		s.blessMetricsHistory()
+	}
 	if s.rpc != nil {
 		s.rpc.Broadcast(pirpc.Event{"type": "session_paused", "sessionId": ref.SessionID})
 	}
@@ -352,7 +448,16 @@ func (s *Server) Close(ctx context.Context, endReason string) (*sessions.State, 
 			Toolchain:   s.cfg.Toolchain,
 		}
 	}
+	if s.cfg.Metrics != nil {
+		// Fresh/final sample captured before the upload so short sessions
+		// still persist metrics.
+		s.cfg.Metrics.SampleOnce()
+		s.syncMetricsHistory(ref)
+	}
 	st, cerr := s.cfg.Uploader.CloseSession(ctx, ref, endReason)
+	if cerr == nil {
+		s.blessMetricsHistory()
+	}
 	if s.rpc != nil {
 		s.rpc.Broadcast(pirpc.Event{"type": "session_closed", "sessionId": ref.SessionID, "endReason": endReason})
 	}
