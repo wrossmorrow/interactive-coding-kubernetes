@@ -1039,6 +1039,10 @@ function extractIssueDraft(text) {
 // the latest non-empty assistant message ("" when unavailable).
 async function loadLatestAssistantText(sessionId) {
   try {
+    // Best-effort flush so an active session's latest assistant message is
+    // written to the store before we read the transcript. Fire-and-forget:
+    // any failure (503, not running, network) falls through to the read.
+    await fetch(`/s/${encodeURIComponent(sessionId)}/api/flush`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
     const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/transcript`);
     if (!r.ok) return "";
     const data = await r.json();
