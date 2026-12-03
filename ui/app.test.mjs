@@ -195,6 +195,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     if (url === `/api/sessions/${meta.session_id}/settings` && method === "POST") {
         return ok({ ...meta, ...(body || {}) });
     }
+    if (/^\/api\/sessions\/[^/]+\/(archive|unarchive)$/.test(url) && method === "POST") {
+      const id = url.split("/")[3];
+      const verb = url.endsWith("/archive") ? "archive" : "unarchive";
+      return ok({ session_id: id, archived: verb === "archive", archived_at: verb === "archive" ? "2025-01-02T00:00:00Z" : "" });
+    }
     if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix") {
       if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
       return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1" });
@@ -292,6 +297,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
     boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues"); },
     settingsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/settings` && c.method === "POST"); },
+    archiveCalls() { return calls.filter((c) => /\/api\/sessions\/[^/]+\/(archive|unarchive)$/.test(c.url) && c.method === "POST"); },
     abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
     metricsCalls() { return calls.filter((c) => c.url === `/s/${meta.session_id}/api/metrics`); },
     archivedMetricsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/metrics`); },
@@ -2238,7 +2244,7 @@ test("board filter bar renders state and sorted repo options with the base count
 
   const { state, repo, search, clear } = filterBarSelects(env);
   assert.ok(state, "state select rendered");
-  assert.deepEqual(state.children.map((o) => o.value), ["all", "active", "backlog", "in-review", "needs-human", "closed"]);
+  assert.deepEqual(state.children.map((o) => o.value), ["all", "active", "backlog", "in-review", "needs-human", "closed", "archived"]);
   assert.ok(repo, "repo select rendered");
   assert.deepEqual(repo.children.map((o) => o.value), ["all", "beta/repo", "zeta/repo"]);
   assert.ok(search, "search input rendered");
@@ -2722,3 +2728,83 @@ test("loadLatestAssistantText falls through to the transcript fetch when flush f
   assert.ok(transcript, "transcript fetch must still happen after a failed flush");
   assert.equal(text, "", "transcript body is empty in the test env, so the text is empty");
 });
+
+// ── board archive (issue #114) ──
+
+test("closed card renders an Archive button that posts to the archive endpoint", async () => {
+  const card = {
+    repo: "owner/repo",
+    issue_number: 21,
+    issue: { number: 21, state: "closed", closed_at: "2025-01-02T00:00:00Z", labels: [], html_url: "https://github.com/owner/repo/issues/21" },
+    pr_number: 0, pr: null, checks: [], main_build: null, policy: null,
+    sessions: [{ session_id: "sess_arch1", session_name: "arch-1", session_kind: "interactive", status: "closed", updated_at: "2025-01-02T00:00:00Z" }],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({ meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const archiveBtn = findButtonByText(env.element("#board"), "Archive");
+  assert.ok(archiveBtn, "expected an Archive button on the closed card");
+  archiveBtn.click();
+  await waitFor(() => env.archiveCalls().length >= 1, { what: "archive POST" });
+  assert.equal(env.archiveCalls()[0].url, "/api/sessions/sess_arch1/archive");
+  assert.equal(env.archiveCalls()[0].method, "POST");
+});
+
+test("archived sessions are hidden by default and visible under the archived filter", async () => {
+  const card = {
+    repo: "owner/repo",
+    issue_number: 22,
+    issue: { number: 22, state: "closed", closed_at: "2025-01-02T00:00:00Z", labels: [], html_url: "https://github.com/owner/repo/issues/22" },
+    pr_number: 0, pr: null, checks: [], main_build: null, policy: null,
+    sessions: [
+      { session_id: "sess_live1", session_name: "live-1", session_kind: "interactive", status: "active", updated_at: "2025-01-03T00:00:00Z" },
+      { session_id: "sess_arch2", session_name: "old-1", session_kind: "interactive", status: "closed", archived: true, archived_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-02T00:00:00Z" },
+    ],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({ meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+
+  const defaultText = textTree(env.element("#board"));
+  assert.ok(defaultText.includes("live-1"), "non-archived session stays visible");
+  assert.ok(!defaultText.includes("old-1"), "archived session must be hidden by default");
+
+  const stateSel = findChildrenByClass(env.element("#board"), "board-filter-state")[0];
+  stateSel.value = "archived";
+  stateSel._fire("change");
+  await waitFor(() => textTree(env.element("#board")).includes("old-1"), { what: "archived session under the archived filter" });
+
+  const archivedText = textTree(env.element("#board"));
+  assert.ok(!archivedText.includes("live-1"), "non-archived session hidden in the archived view");
+});
+
+test("all-archived cards are hidden by default and unarchive restores the card", async () => {
+  const card = {
+    repo: "owner/repo",
+    issue_number: 23,
+    issue: { number: 23, state: "closed", closed_at: "2025-01-02T00:00:00Z", labels: [], html_url: "https://github.com/owner/repo/issues/23" },
+    pr_number: 0, pr: null, checks: [], main_build: null, policy: null,
+    sessions: [{ session_id: "sess_arch3", session_name: "gone-1", session_kind: "interactive", status: "closed", archived: true, archived_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-02T00:00:00Z" }],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({ meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "filter bar" });
+  assert.equal(findChildrenByClass(env.element("#board"), "board-card").length, 0, "all-archived card hidden by default");
+
+  const stateSel = findChildrenByClass(env.element("#board"), "board-filter-state")[0];
+  stateSel.value = "archived";
+  stateSel._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "archived card under filter" });
+
+  const unarchiveBtn = findButtonByText(env.element("#board"), "Unarchive");
+  assert.ok(unarchiveBtn, "expected an Unarchive button in the archived view");
+  unarchiveBtn.click();
+  await waitFor(() => env.archiveCalls().length >= 1, { what: "unarchive POST" });
+  assert.equal(env.archiveCalls()[0].url, "/api/sessions/sess_arch3/unarchive");
+  assert.equal(env.archiveCalls()[0].method, "POST");
+});
+
+

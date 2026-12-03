@@ -594,8 +594,13 @@ function cardKey(card) {
   return `${repo}#standalone:${(card.sessions || []).map((s) => s.session_id).join(",")}`;
 }
 
+function cardSessionsForView(card) {
+  const viewArchived = boardFilters.state === "archived";
+  return (card ? card.sessions || [] : []).filter((s) => viewArchived ? !!(s && s.archived) : !(s && s.archived));
+}
+
 function visibleSessionsFor(card) {
-  const results = card ? card.sessions || [] : [];
+  const results = cardSessionsForView(card);
   const nonClosed = [];
   const closed = [];
   for (const s of results) {
@@ -627,6 +632,7 @@ const BOARD_STATE_FILTERS = [
   { id: "in-review", label: "In Review" },
   { id: "needs-human", label: "Needs Human" },
   { id: "closed", label: "Merged / Closed" },
+  { id: "archived", label: "Archived" },
 ];
 const BOARD_STATE_IDS = new Set(BOARD_STATE_FILTERS.map((f) => f.id));
 
@@ -669,7 +675,22 @@ function boardPRN(card) { return boardPRNumber(card) || 0; }
 function cardOpenActive(card) {
   return isActiveCard(card) || (boardIssueN(card) > 0 && boardIssueOpen(card)) || (boardPRN(card) > 0 && boardPROpen(card));
 }
+function cardSessionsList(card) {
+  return card && Array.isArray(card.sessions) ? card.sessions : [];
+}
+function cardHasLiveSession(card) {
+  return cardSessionsList(card).some((s) => s && !s.archived);
+}
+function cardHasArchivedSession(card) {
+  return cardSessionsList(card).some((s) => s && s.archived);
+}
 function cardMatchesState(card, state) {
+  if (state === "archived") return cardHasArchivedSession(card);
+  // In every default view, cards composed entirely of archived sessions are
+  // hidden (the server drops them too); archived sessions are also stripped
+  // client-side in cardSessionsForView. Cards with no sessions are unaffected.
+  const sessions = cardSessionsList(card).some((s) => s);
+  if (sessions && !cardHasLiveSession(card)) return false;
   switch (state) {
     case "all": return true;
     case "active": return cardOpenActive(card);
@@ -713,7 +734,7 @@ function distinctBoardRepos(allCards) {
 }
 
 function renderBoardSession(s) {
-  const btn = el("button", "bsess");
+  const btn = el("button", "bsess" + (s && s.archived ? " archived" : ""));
   btn.type = "button";
   btn.title = s.session_id || "";
   const kind = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}] ` : "";
@@ -789,6 +810,59 @@ function hideCardFeedback(feedback) {
   if (!feedback) return;
   feedback.hidden = true;
   feedback.textContent = "";
+}
+
+// ── board archive controls (issue #114) ─────────────
+// Archive is a hub-local flag; it still renders only when the board write
+// path is available (canWriteGitHub), consistent with addBoardActions.
+function postArchiveVerdict(id, verb) {
+  return fetch(`/api/sessions/${encodeURIComponent(id)}/${verb}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    return data;
+  });
+}
+
+function addArchiveActions(wrap, card) {
+  const viewArchived = boardFilters.state === "archived";
+  const sessions = card && Array.isArray(card.sessions) ? card.sessions : [];
+  // Default view: archive the closed sessions on the card (none archived).
+  // Archived view: unarchive the archived sessions on the card.
+  const targets = viewArchived
+    ? sessions.filter((s) => s && s.archived)
+    : sessions.filter((s) => s && !s.archived && s.status === "closed");
+  if (!targets.length) return;
+  const verb = viewArchived ? "unarchive" : "archive";
+  const row = el("div", "board-actions");
+  const feedback = el("div", "board-action-feedback");
+  feedback.hidden = true;
+  const b = el("button", "bact archive", viewArchived ? "Unarchive" : "Archive");
+  b.type = "button";
+  b.title = viewArchived
+    ? "Unarchive every archived session on this card"
+    : "Archive every closed session on this card";
+  b.onclick = async () => {
+    b.disabled = true;
+    hideCardFeedback(feedback);
+    const failures = [];
+    for (const sess of targets) {
+      try { await postArchiveVerdict(sess.session_id, verb); }
+      catch (e) { failures.push(`${String(sess.session_id || "?").slice(0, 8)}: ${e && e.message ? e.message : "failed"}`); }
+    }
+    if (failures.length) {
+      setCardFeedback(feedback, "partial failure — " + failures.join("; "), "err");
+      b.disabled = false;
+      return;
+    }
+    setCardFeedback(feedback, viewArchived ? "✓ unarchived" : "✓ archived", "ok");
+    void loadBoard();
+  };
+  row.append(b);
+  wrap.append(row, feedback);
 }
 
 function addBoardActions(wrap, card) {
@@ -942,7 +1016,7 @@ function addBoardActions(wrap, card) {
 }
 
 function renderBoardCard(card) {
-  const results = card.sessions || [];
+  const results = cardSessionsForView(card);
   const wrap = el("article", "board-card" + (isActiveCard(card) ? " live" : ""));
   const head = el("div", "board-card-head");
   head.append(el("span", "board-repo", card.repo || "(no repo)"));
@@ -1029,7 +1103,10 @@ function renderBoardCard(card) {
     }
     wrap.append(row);
   }
-  if (canWriteGitHub) addBoardActions(wrap, card);
+  if (canWriteGitHub) {
+    addBoardActions(wrap, card);
+    addArchiveActions(wrap, card);
+  }
   return wrap;
 }
 

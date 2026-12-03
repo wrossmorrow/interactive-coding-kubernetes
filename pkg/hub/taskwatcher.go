@@ -947,6 +947,27 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 		cards = result
 	}
 
+	// Hide archived sessions from the board: drop archived sessions from
+	// each card and drop cards left with no sessions (an all-archived card
+	// has nothing to anchor it). Archived metadata is left in the store and
+	// reachable via the per-session endpoints.
+	kept := make([]*taskCard, 0, len(cards))
+	for _, c := range cards {
+		sessionsKept := make([]sessions.Metadata, 0, len(c.sessions))
+		for _, m := range c.sessions {
+			if m.Archived {
+				continue
+			}
+			sessionsKept = append(sessionsKept, m)
+		}
+		if len(sessionsKept) == 0 {
+			continue
+		}
+		c.sessions = sessionsKept
+		kept = append(kept, c)
+	}
+	cards = kept
+
 	// Sort sessions within each card (updated desc, like handleListSessions).
 	for _, c := range cards {
 		sort.Slice(c.sessions, func(i, j int) bool {
