@@ -16,6 +16,11 @@ import (
 
 func buildAgentrunnerArchiveRequest(t *testing.T, token string) *http.Request {
 	t.Helper()
+	return buildArchiveRequest(t, token, nil)
+}
+
+func buildArchiveRequest(t *testing.T, token string, extra map[string]any) *http.Request {
+	t.Helper()
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 
@@ -48,6 +53,9 @@ func buildAgentrunnerArchiveRequest(t *testing.T, token string) *http.Request {
 			"tokens":    map[string]any{"input": 1000, "output": 250},
 			"toolCalls": 3,
 		},
+	}
+	for k, v := range extra {
+		metaJSON[k] = v
 	}
 	b, _ := json.Marshal(metaJSON)
 	_, _ = mp.Write(b)
@@ -136,5 +144,145 @@ func TestAgentrunnerMultipartArchiveIngestAndReadOnlyEnforcement(t *testing.T) {
 	h.ServeHTTP(wRejoin, rRejoin)
 	if wRejoin.Code != http.StatusConflict {
 		t.Fatalf("rejoin automated session status = %d, want 409", wRejoin.Code)
+	}
+}
+
+// TestAgentrunnerArchiveResourceSummary verifies that resource_summary in the
+// archive metadata is persisted (readable via GET /api/sessions/{id}) and that
+// a follow-up archive update omitting resource_summary preserves the earlier
+// roll-up.
+func TestAgentrunnerArchiveResourceSummary(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	resourceSummary := map[string]any{
+		"cpu_sec":         42.5,
+		"throttled_sec":   1.25,
+		"peak_mem_bytes":  2_500_000_000,
+		"peak_disk_bytes": 4_000_000_000,
+		"peak_pids":       12,
+		"peak_threads":    30,
+	}
+
+	// 1. Archive update with resource_summary -> 200, summary persisted.
+	w1 := httptest.NewRecorder()
+	h.ServeHTTP(w1, buildArchiveRequest(t, "sink-secret-token", map[string]any{"resource_summary": resourceSummary}))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("archive with resource_summary status = %d (%s)", w1.Code, w1.Body.String())
+	}
+
+	rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-review-1234", nil)
+	rGet.Host = "localhost"
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, rGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET session status = %d (%s)", wGet.Code, wGet.Body.String())
+	}
+	var sess sessions.Metadata
+	if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if sess.ResourceSummary == nil {
+		t.Fatal("metadata.resource_summary missing after archive upload")
+	}
+	if sess.ResourceSummary.CPUSec != 42.5 || sess.ResourceSummary.ThrottledSec != 1.25 ||
+		sess.ResourceSummary.PeakMemBytes != 2_500_000_000 || sess.ResourceSummary.PeakDiskBytes != 4_000_000_000 ||
+		sess.ResourceSummary.PeakPids != 12 || sess.ResourceSummary.PeakThreads != 30 {
+		t.Fatalf("unexpected resource_summary: %+v", sess.ResourceSummary)
+	}
+
+	// 2. Follow-up archive update WITHOUT resource_summary -> previous summary preserved.
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, buildArchiveRequest(t, "sink-secret-token", nil))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("follow-up archive status = %d (%s)", w2.Code, w2.Body.String())
+	}
+
+	rGet2 := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-review-1234", nil)
+	rGet2.Host = "localhost"
+	wGet2 := httptest.NewRecorder()
+	h.ServeHTTP(wGet2, rGet2)
+	if wGet2.Code != http.StatusOK {
+		t.Fatalf("GET session after follow-up status = %d", wGet2.Code)
+	}
+	var sess2 sessions.Metadata
+	if err := json.Unmarshal(wGet2.Body.Bytes(), &sess2); err != nil {
+		t.Fatal(err)
+	}
+	if sess2.ResourceSummary == nil {
+		t.Fatal("follow-up update wiped the preserved resource_summary")
+	}
+	if sess2.ResourceSummary.CPUSec != 42.5 || sess2.ResourceSummary.PeakThreads != 30 {
+		t.Fatalf("resource_summary not preserved: %+v", sess2.ResourceSummary)
+	}
+}
+
+// TestAgentrunnerArchiveResourceSummaryZeroPreserves verifies that a follow-up
+// archive update carrying an explicit all-zero resource_summary does not wipe a
+// previously persisted non-zero roll-up (mirroring mergeHubMetadata).
+func TestAgentrunnerArchiveResourceSummaryZeroPreserves(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	nonZeroSummary := map[string]any{
+		"cpu_sec":         42.5,
+		"throttled_sec":   1.25,
+		"peak_mem_bytes":  2_500_000_000,
+		"peak_disk_bytes": 4_000_000_000,
+		"peak_pids":       12,
+		"peak_threads":    30,
+	}
+	w1 := httptest.NewRecorder()
+	h.ServeHTTP(w1, buildArchiveRequest(t, "sink-secret-token", map[string]any{"resource_summary": nonZeroSummary}))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("archive with resource_summary status = %d (%s)", w1.Code, w1.Body.String())
+	}
+
+	// Follow-up update carrying an explicit all-zero roll-up.
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, buildArchiveRequest(t, "sink-secret-token", map[string]any{"resource_summary": map[string]any{
+		"cpu_sec":         0,
+		"throttled_sec":   0,
+		"peak_mem_bytes":  0,
+		"peak_disk_bytes": 0,
+		"peak_pids":       0,
+		"peak_threads":    0,
+	}}))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("follow-up archive status = %d (%s)", w2.Code, w2.Body.String())
+	}
+
+	rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-review-1234", nil)
+	rGet.Host = "localhost"
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, rGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET session status = %d", wGet.Code)
+	}
+	var sess sessions.Metadata
+	if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if sess.ResourceSummary == nil {
+		t.Fatal("zero-valued resource_summary wiped the preserved roll-up")
+	}
+	if sess.ResourceSummary.CPUSec != 42.5 || sess.ResourceSummary.ThrottledSec != 1.25 ||
+		sess.ResourceSummary.PeakMemBytes != 2_500_000_000 || sess.ResourceSummary.PeakDiskBytes != 4_000_000_000 ||
+		sess.ResourceSummary.PeakPids != 12 || sess.ResourceSummary.PeakThreads != 30 {
+		t.Fatalf("resource_summary not preserved: %+v", sess.ResourceSummary)
 	}
 }

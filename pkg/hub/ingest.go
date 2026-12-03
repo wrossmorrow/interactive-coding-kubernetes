@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,9 @@ import (
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
+
+// maxMetricsObjectDecompressed caps the decompressed metrics.jsonl.gz object.
+const maxMetricsObjectDecompressed = 32 << 20
 
 var allowedPartPath = regexp.MustCompile(`^parts/part-\d{12}\.jsonl\.gz$`)
 
@@ -23,18 +27,30 @@ func isAllowedObjectPath(rel string) bool {
 }
 
 func (s *Server) authenticateInternal(w http.ResponseWriter, r *http.Request, sessionID string) bool {
+	return s.authenticateInternalFor(w, r, sessionID, "")
+}
+
+// authenticateInternalFor authenticates the internal object-upload path. Only
+// the metrics.jsonl.gz object may be uploaded with the shared archive sink
+// token (agentrunnerd resource telemetry); every other path stays strictly
+// locked to per-session daemon tokens.
+func (s *Server) authenticateInternalFor(w http.ResponseWriter, r *http.Request, sessionID, rel string) bool {
 	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !s.tokens.Verify(sessionID, tok) {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "unauthorized"})
-		return false
+	if s.tokens.Verify(sessionID, tok) {
+		return true
 	}
-	return true
+	if rel == "metrics.jsonl.gz" && s.archiveSinkToken != "" && safeArchiveSessionID.MatchString(sessionID) &&
+		subtle.ConstantTimeCompare([]byte(tok), []byte(s.archiveSinkToken)) == 1 {
+		return true
+	}
+	writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "unauthorized"})
+	return false
 }
 
 func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rel := strings.TrimPrefix(r.PathValue("path"), "/")
-	if !s.authenticateInternal(w, r, id) {
+	if !s.authenticateInternalFor(w, r, id, rel) {
 		return
 	}
 	if !isAllowedObjectPath(rel) {
@@ -45,6 +61,13 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "error": err.Error()})
 		return
+	}
+	if rel == "metrics.jsonl.gz" {
+		// Bounded decompressed payload; reject invalid gzip with 400.
+		if _, err := sessions.GunzipBytes(body, maxMetricsObjectDecompressed); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid metrics.jsonl.gz: " + err.Error()})
+			return
+		}
 	}
 	key := "sessions/" + id + "/" + rel
 	ct := r.Header.Get("Content-Type")
@@ -138,7 +161,7 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	}
 	// A metadata-only flush carries no resource_summary; the archive's roll-up
 	// is authoritative and must survive the flush.
-	if incoming.ResourceSummary == nil || (incoming.ResourceSummary.CPUSec == 0 && incoming.ResourceSummary.ThrottledSec == 0 && incoming.ResourceSummary.PeakMemBytes == 0 && incoming.ResourceSummary.PeakDiskBytes == 0 && incoming.ResourceSummary.PeakPids == 0 && incoming.ResourceSummary.PeakThreads == 0) {
+	if incoming.ResourceSummary.IsZero() {
 		if existing.ResourceSummary != nil {
 			incoming.ResourceSummary = existing.ResourceSummary
 		}
