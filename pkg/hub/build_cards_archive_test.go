@@ -74,3 +74,64 @@ func TestBuildCardsKeepsArchivedSessions(t *testing.T) {
 		}
 	}
 }
+
+// cardLive and boardCardUpdatedAt must ignore archived sessions so an
+// archived live/needs-attention session cannot mark a card live or inflate
+// its updated timestamp, matching the live-only view.
+func TestBoardSortAndTimestampIgnoreArchived(t *testing.T) {
+	// Card with only an archived active session: not live, and falls back to
+	// the issue timestamp for sorting.
+	archivedOnly := BoardCard{
+		Repo:        "o/r",
+		IssueNumber: 1,
+		Sessions: []sessions.Metadata{
+			{SessionID: "sess-arch", Status: sessions.StatusActive, Archived: true, UpdatedAt: "2026-08-09T00:00:00Z"},
+		},
+		Issue: &BoardIssue{Number: 1, UpdatedAt: "2026-08-01T00:00:00Z"},
+	}
+	if cardLive(archivedOnly) {
+		t.Fatal("archived active-only card must not be live")
+	}
+	if got := boardCardUpdatedAt(archivedOnly); got != "2026-08-01T00:00:00Z" {
+		t.Fatalf("archived-only card updated_at = %q, want issue fallback 2026-08-01T00:00:00Z", got)
+	}
+
+	// Mixed card: archived update must not win the timestamp; live sessions
+	// only.
+	mixed := BoardCard{
+		Repo:        "o/r",
+		IssueNumber: 2,
+		Sessions: []sessions.Metadata{
+			{SessionID: "sess-arch2", Status: sessions.StatusActive, Archived: true, UpdatedAt: "2026-08-10T00:00:00Z"},
+			{SessionID: "sess-live2", Status: sessions.StatusPaused, UpdatedAt: "2026-08-02T00:00:00Z"},
+		},
+		Issue: &BoardIssue{Number: 2, UpdatedAt: "2026-08-01T00:00:00Z"},
+	}
+	if cardLive(mixed) {
+		t.Fatal("mixed card with only paused live session must not be live")
+	}
+	if got := boardCardUpdatedAt(mixed); got != "2026-08-02T00:00:00Z" {
+		t.Fatalf("mixed card updated_at = %q, want live session 2026-08-02T00:00:00Z", got)
+	}
+
+	// sortBoardCards: the mixed (paused, older) card must not sort above a
+	// genuinely live card, and the archived-only card must not sort as live.
+	live := BoardCard{
+		Repo:        "o/r",
+		IssueNumber: 3,
+		Sessions: []sessions.Metadata{
+			{SessionID: "sess-live3", Status: sessions.StatusActive, UpdatedAt: "2026-08-01T00:00:00Z"},
+		},
+	}
+	cards := []BoardCard{archivedOnly, mixed, live}
+	sortBoardCards(cards)
+	if cards[0].IssueNumber != 3 {
+		t.Fatalf("cards[0] = issue %d, want live card issue 3", cards[0].IssueNumber)
+	}
+	if cards[1].IssueNumber != 2 {
+		t.Fatalf("cards[1] = issue %d, want mixed card issue 2", cards[1].IssueNumber)
+	}
+	if cards[2].IssueNumber != 1 {
+		t.Fatalf("cards[2] = issue %d, want archived-only card issue 1", cards[2].IssueNumber)
+	}
+}

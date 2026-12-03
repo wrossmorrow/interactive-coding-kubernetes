@@ -2896,3 +2896,53 @@ test("archived active session does not mark the card live", async () => {
   const cardEl = findChildrenByClass(env.element("#board"), "board-card")[0];
   assert.equal((cardEl.className || "").includes(" live"), false, "archived active session must not mark the card live");
 });
+
+test("archived needs-attention session does not match the Needs Human filter", async () => {
+  const card = {
+    repo: "zeta/repo",
+    issue_number: 30,
+    issue: { number: 30, title: "Filter check", state: "open", closed_at: "", labels: [], html_url: "https://github.com/zeta/repo/issues/30" },
+    pr_number: 0,
+    pr: null,
+    checks: [],
+    main_build: null,
+    policy: null,
+    sessions: [
+      { session_id: "sess_live_closed", session_name: "live-closed-1", session_kind: "interactive", status: "closed", updated_at: "2025-01-03T01:00:00Z" },
+      { session_id: "sess_arch_needs", session_name: "arch-needs-1", session_kind: "interactive", status: "needs-attention", archived: true, archived_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-02T00:00:00Z" },
+    ],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+
+  const stateSel = findChildrenByClass(env.element("#board"), "board-filter-state")[0];
+  stateSel.value = "needs-human";
+  stateSel._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 0, { what: "needs-human filter with only an archived needs-attention session" });
+});
+
+test("archived active session does not keep a closed card out of Merged / Closed", async () => {
+  const card = {
+    repo: "zeta/repo",
+    issue_number: 0,
+    issue: null,
+    pr_number: 42,
+    pr: null,
+    checks: [],
+    main_build: null,
+    policy: null,
+    sessions: [
+      { session_id: "sess_live_closed2", session_name: "live-closed-2", session_kind: "interactive", status: "closed", updated_at: "2025-01-03T01:00:00Z" },
+      { session_id: "sess_arch_active2", session_name: "arch-active-2", session_kind: "interactive", status: "active", archived: true, archived_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-02T00:00:00Z" },
+    ],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+
+  const stateSel = findChildrenByClass(env.element("#board"), "board-filter-state")[0];
+  stateSel.value = "closed";
+  stateSel._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "closed filter with only an archived active session" });
+});

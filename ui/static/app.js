@@ -519,9 +519,11 @@ function isPipelineCard(card) {
   return (card.sessions || []).some((s) => s && s.session_kind === "planner");
 }
 
-// True when every session on the card is closed (or there are no sessions).
+// True when every live (non-archived) session on the card is closed (or
+// there are no live sessions). Archived sessions are hidden in the default
+// view and must not affect the card's closed state.
 function isClosedCard(card) {
-  return !(card && card.sessions ? card.sessions : []).some((s) => s && s.status !== "closed");
+  return !liveCardSessions(card).some((s) => s && s.status !== "closed");
 }
 
 function stageChips(card) {
@@ -674,8 +676,7 @@ function cardLabels(card) {
   return labels;
 }
 function cardNeedsHuman(card) {
-  const sessions = card && Array.isArray(card.sessions) ? card.sessions : [];
-  if (sessions.some((s) => s && s.status === "needs-attention")) return true;
+  if (liveCardSessions(card).some((s) => s && s.status === "needs-attention")) return true;
   return cardLabels(card).some((l) => l.toLowerCase() === "needs-human");
 }
 function boardIssueN(card) { return boardIssueNumber(card) || 0; }

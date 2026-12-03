@@ -2009,10 +2009,15 @@ func sortBoardCards(cards []BoardCard) {
 }
 
 // cardLive reports whether a card has an actively running session (active or
-// needs-attention). Cards with only paused sessions are not live.
+// needs-attention). Cards with only paused sessions are not live. Archived
+// sessions are ignored so an archived live session cannot mark the card live.
 func cardLive(c BoardCard) bool {
 	for i := range c.Sessions {
-		st := c.Sessions[i].Status
+		m := &c.Sessions[i]
+		if m.Archived {
+			continue
+		}
+		st := m.Status
 		if st == sessions.StatusActive || st == sessions.StatusNeedsAttention {
 			return true
 		}
@@ -2024,6 +2029,9 @@ func boardCardUpdatedAt(c BoardCard) string {
 	best := ""
 	for i := range c.Sessions {
 		m := &c.Sessions[i]
+		if m.Archived {
+			continue
+		}
 		t := strings.TrimSpace(m.UpdatedAt)
 		if t == "" {
 			t = strings.TrimSpace(m.StartedAt)
