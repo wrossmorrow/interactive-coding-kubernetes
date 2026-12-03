@@ -535,7 +535,9 @@ func (g *GitHubBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sh
 
 func (g *GitHubBoardFetcher) FetchActionsRuns(ctx context.Context, repo string, sha string, etag string) ([]ActionsRunInfo, string, bool, error) {
 	const perPage = 100
-	var out []ActionsRunInfo
+	// Non-nil start: a commit with zero push runs must return a definitive
+	// (empty but non-nil) set, not nil (which callers read as "never fetched").
+	out := make([]ActionsRunInfo, 0, perPage)
 	// Conditional GET only applies to page 1; subsequent pages are plain
 	// GETs (the set is large enough that a single ETag revalidation cannot
 	// serve every page).

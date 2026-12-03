@@ -2035,3 +2035,77 @@ func TestBoardMergedCardTerminalIgnoresHeadChecks(t *testing.T) {
 		t.Fatalf("pull calls grew after green-terminal sweep: %d -> %d", pullCalls, fetcher.callsFor("pull:"))
 	}
 }
+
+// TestFetchActionsRunsEmptySetReturnsNonNilEmpty: with the real fetcher, a
+// commit with zero push runs must return a definitive non-nil empty slice;
+// nil would be indistinguishable from "never fetched" and the card would never
+// be marked runsFetched.
+func TestFetchActionsRunsEmptySetReturnsNonNilEmpty(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"workflow_runs":[]}`))
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	out, _, notModified, err := fetcher.FetchActionsRuns(context.Background(), "o/r", "sha", "")
+	if err != nil {
+		t.Fatalf("FetchActionsRuns err = %v", err)
+	}
+	if notModified {
+		t.Fatal("notModified = true, want false")
+	}
+	if out == nil {
+		t.Fatal("out = nil; want non-nil empty slice for a definitive zero-run set")
+	}
+	if len(out) != 0 {
+		t.Fatalf("out = %+v, want empty slice", out)
+	}
+}
+
+// TestBoardZeroPushRunsTerminalWithRealFetcher: end-to-end regression for the
+// nil-slice regression — with the real GitHubBoardFetcher (not a fake seeded
+// with a non-nil empty slice), a merged card whose merge push produced zero
+// push runs must become vacuously terminal after the grace window and stop
+// polling.
+func TestBoardZeroPushRunsTerminalWithRealFetcher(t *testing.T) {
+	var pullCount int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/repos/o/r/pulls/52":
+			pullCount++
+			w.Write([]byte(`{"number":52,"state":"merged","merged":true,"merged_at":"2026-08-01T10:00:00Z","merge_commit_sha":"msha","head":{"sha":"hsha","ref":"feat"},"base":{"ref":"main"}}`))
+		case r.URL.Path == "/repos/o/r/commits/hsha/check-runs":
+			w.Write([]byte(`{"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/repos/o/r/actions/runs"):
+			w.Write([]byte(`{"workflow_runs":[]}`))
+		case strings.HasPrefix(r.URL.Path, "/repos/o/r/issues"):
+			w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	w := hub.NewTaskWatcher(srv, &hub.GitHubBoardFetcher{BaseURL: server.URL}, 0)
+
+	for i := 0; i < 3; i++ {
+		w.PollOnce(context.Background())
+	}
+	calls := pullCount
+	if calls == 0 {
+		t.Fatal("no pull fetches observed; card should have polled")
+	}
+
+	// After emptyRunsTerminalSweeps consecutive empty-set sweeps the card is
+	// vacuously terminal: polling must stop (and be pruned from future sweeps).
+	w.PollOnce(context.Background())
+	if pullCount > calls {
+		t.Fatalf("pull fetches grew after vacuous-terminal sweep: %d -> %d", calls, pullCount)
+	}
+}
