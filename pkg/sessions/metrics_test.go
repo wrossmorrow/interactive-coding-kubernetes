@@ -1,0 +1,315 @@
+package sessions
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func decodeMetricsLines(t *testing.T, store Store, sessionID string) []ResourceSample {
+	t.Helper()
+	raw, err := ReadMetrics(context.Background(), store, sessionID)
+	if err != nil {
+		t.Fatalf("ReadMetrics: %v", err)
+	}
+	if len(raw) == 0 {
+		t.Fatalf("expected metrics lines for %s, got none", sessionID)
+	}
+	return raw
+}
+
+func TestSummarizeResourceSamples(t *testing.T) {
+	if got := SummarizeResourceSamples(nil); got != nil {
+		t.Fatalf("nil input: got %+v, want nil", got)
+	}
+	if got := SummarizeResourceSamples([]ResourceSample{}); got != nil {
+		t.Fatalf("empty input: got %+v, want nil", got)
+	}
+	samples := []ResourceSample{
+		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000, ThrottledUsec: 250_000, MemBytes: 100, MemPeak: 200, DiskUsed: 10, Pids: 2, Threads: 3},
+		{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_000_000, ThrottledUsec: 500_000, MemPeak: 900, DiskUsed: 20, Pids: 4, Threads: 5},
+		{TS: "2026-05-06T12:00:03Z", CPUUsec: 3_000_000, ThrottledUsec: 1_000_000, MemBytes: 300, DiskUsed: 900, Pids: 6, Threads: 7},
+	}
+	got := SummarizeResourceSamples(samples)
+	if got == nil {
+		t.Fatal("expected summary, got nil")
+	}
+	if got.CPUSec != 6.0 {
+		t.Fatalf("CPUSec = %v, want 6.0", got.CPUSec)
+	}
+	if got.ThrottledSec != 1.75 {
+		t.Fatalf("ThrottledSec = %v, want 1.75", got.ThrottledSec)
+	}
+	if got.PeakMemBytes != 900 {
+		t.Fatalf("PeakMemBytes = %d, want 900 (mem_peak fallback wins)", got.PeakMemBytes)
+	}
+	if got.PeakDiskBytes != 900 {
+		t.Fatalf("PeakDiskBytes = %d, want 900", got.PeakDiskBytes)
+	}
+	if got.PeakPids != 6 {
+		t.Fatalf("PeakPids = %d, want 6", got.PeakPids)
+	}
+	if got.PeakThreads != 7 {
+		t.Fatalf("PeakThreads = %d, want 7", got.PeakThreads)
+	}
+}
+
+func TestUploaderMetricsFlushAndHydrate(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	line1 := `{"type":"message","message":{"role":"user","content":[{"type":"text","text":"go test -race"}]}}` + "\n"
+	path := filepath.Join(workDir, "session.jsonl")
+	if err := os.WriteFile(path, []byte(line1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Metadata (hub-created) carries size; samples have no tags and are merged
+	// from metadata at write time.
+	metaSeed := Metadata{
+		SessionID:   testSessionID,
+		SessionKind: KindInteractive,
+		Status:      StatusActive,
+		Toolchain:   "golang",
+		Size:        "medium",
+	}
+	seedB, _ := json.Marshal(metaSeed)
+	if err := store.Put(ctx, MetadataKey(testSessionID), seedB, JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := &Ref{
+		SessionID: testSessionID,
+		Path:      path,
+		Toolchain: "golang",
+		Metrics: []ResourceSample{
+			{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000, MemBytes: 1_000_000_000, MemLimit: 4_000_000_000, DiskUsed: 500_000_000, DiskLimit: 8_000_000_000, Pids: 12, Threads: 34, TopProcs: []string{"go", "compile", "link"}},
+			{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_500_000, ThrottledUsec: 500_000, MemBytes: 2_000_000_000, DiskUsed: 700_000_000, Pids: 18, Threads: 40},
+		},
+	}
+
+	u1 := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	st, err := u1.Flush(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Metadata == nil || st.Metadata.ResourceSummary == nil {
+		t.Fatalf("missing resource_summary in state: %+v", st.Metadata)
+	}
+	if st.Metadata.ResourceSummary.CPUSec != 4.0 {
+		t.Fatalf("summary cpu_sec = %v, want 4.0", st.Metadata.ResourceSummary.CPUSec)
+	}
+	if st.Metadata.ResourceSummary.ThrottledSec != 0.75 {
+		t.Fatalf("summary throttled_sec = %v, want 0.75", st.Metadata.ResourceSummary.ThrottledSec)
+	}
+	if st.Metadata.ResourceSummary.PeakMemBytes != 2_000_000_000 {
+		t.Fatalf("summary peak_mem_bytes = %d, want 2e9", st.Metadata.ResourceSummary.PeakMemBytes)
+	}
+
+	// Raw lines are flat JSON tagged session_id/toolchain/size.
+	samples := decodeMetricsLines(t, store, testSessionID)
+	if len(samples) != 2 {
+		t.Fatalf("expected 2 samples, got %d", len(samples))
+	}
+	if samples[0].SessionID != testSessionID || samples[0].Toolchain != "golang" || samples[0].Size != "medium" {
+		t.Fatalf("sample tags = %+v", samples[0])
+	}
+	if samples[0].CPUUsec != 1_500_000 || samples[0].MemBytes != 1_000_000_000 {
+		t.Fatalf("unexpected sample content: %+v", samples[0])
+	}
+
+	// metadata.json persisted the summary.
+	rawMeta, err := store.Get(ctx, MetadataKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta Metadata
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.ResourceSummary == nil || meta.ResourceSummary.CPUSec != 4.0 {
+		t.Fatalf("persisted metadata missing resource_summary: %s", rawMeta)
+	}
+	if meta.Toolchain != "golang" {
+		t.Fatalf("persisted metadata toolchain = %q, want golang", meta.Toolchain)
+	}
+
+	// Simulate the daemon rejoining (fresh uploader); metadata + samples append.
+	u2 := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	ref2 := &Ref{
+		SessionID: testSessionID,
+		Path:      path,
+		Toolchain: "golang",
+		Metrics: []ResourceSample{
+			{TS: "2026-05-06T12:00:03Z", CPUUsec: 1_000_000, ThrottledUsec: 100_000, MemBytes: 3_000_000_000, DiskUsed: 900_000_000, Pids: 25, Threads: 55},
+		},
+	}
+	st2, err := u2.Flush(ctx, ref2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Appended, not truncated: 3 lines, first two intact, no duplicates.
+	samples = decodeMetricsLines(t, store, testSessionID)
+	if len(samples) != 3 {
+		t.Fatalf("expected 3 appended samples, got %d: %+v", len(samples), samples)
+	}
+	if samples[0].CPUUsec != 1_500_000 || samples[1].CPUUsec != 2_500_000 || samples[2].CPUUsec != 1_000_000 {
+		t.Fatalf("unexpected append order: %+v", samples)
+	}
+	if samples[0].SessionID != testSessionID || samples[2].SessionID != testSessionID {
+		t.Fatalf("tags lost across append: %+v", samples)
+	}
+	if st2.Metadata == nil || st2.Metadata.ResourceSummary == nil {
+		t.Fatal("rejoined state missing resource summary")
+	}
+	if st2.Metadata.ResourceSummary.PeakMemBytes != 3_000_000_000 {
+		t.Fatalf("peak mem after append = %d, want 3e9", st2.Metadata.ResourceSummary.PeakMemBytes)
+	}
+	if st2.Metadata.ResourceSummary.CPUSec != 5.0 {
+		t.Fatalf("cpu_sec after append = %v, want 5.0", st2.Metadata.ResourceSummary.CPUSec)
+	}
+
+	// CloseSession finalizes: _closed written, summary still on metadata.
+	cst, err := u2.CloseSession(ctx, ref2, "test-close")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cst.Status != StatusClosed {
+		t.Fatalf("status = %q, want closed", cst.Status)
+	}
+	if _, err := store.Get(ctx, ClosedKey(testSessionID)); err != nil {
+		t.Fatalf("_closed missing: %v", err)
+	}
+	rawMeta, err = store.Get(ctx, MetadataKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metaC Metadata
+	if err := json.Unmarshal(rawMeta, &metaC); err != nil {
+		t.Fatal(err)
+	}
+	if metaC.Status != StatusClosed {
+		t.Fatalf("metadata status = %q, want closed", metaC.Status)
+	}
+	if metaC.ResourceSummary == nil || metaC.ResourceSummary.CPUSec != 5.0 {
+		t.Fatalf("closed metadata missing resource_summary: %s", rawMeta)
+	}
+
+	// No metrics anywhere: metadata carries no summary and no object exists.
+	plainStore, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	u3 := NewUploader(plainStore, time.Hour, DefaultMaxPartBytes, nil)
+	plainPath := filepath.Join(workDir, "plain.jsonl")
+	if err := os.WriteFile(plainPath, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := u3.Flush(ctx, &Ref{SessionID: "no-metrics", Path: plainPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.Metadata == nil || st3.Metadata.ResourceSummary != nil {
+		t.Fatalf("expected nil resource_summary, got %+v", st3.Metadata)
+	}
+	if _, err := plainStore.Get(ctx, MetricsKey("no-metrics")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("metrics object should not exist, got err=%v", err)
+	}
+}
+
+func TestUploaderMetricsBufferCappedAndThinned(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples := make([]ResourceSample, 0, 200)
+	for i := 0; i < 200; i++ {
+		samples = append(samples, ResourceSample{TS: "2026-05-06T12:00:00Z", CPUUsec: int64(i+1) * 1_000_000, Size: "medium"})
+	}
+	u := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	ref := &Ref{SessionID: testSessionID, Metrics: samples}
+	st, err := u.Flush(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Metadata == nil || st.Metadata.ResourceSummary == nil {
+		t.Fatal("expected resource summary after flush")
+	}
+	stored := decodeMetricsLines(t, store, testSessionID)
+	if len(stored) > maxMetricSamples {
+		t.Fatalf("buffer cap exceeded: %d samples", len(stored))
+	}
+	// Oldest samples thinned first; the newest sample (200 us) is retained.
+	last := stored[len(stored)-1]
+	if last.CPUUsec != 200_000_000 {
+		t.Fatalf("newest sample not retained: %+v", last)
+	}
+	if got := len(stored); got != maxMetricSamples {
+		t.Fatalf("expected exactly %d samples, got %d", maxMetricSamples, got)
+	}
+}
+
+func TestWriteMetricsEmptyIsNoop(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteMetrics(ctx, store, "sess-empty", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ctx, MetricsKey("sess-empty")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("object should not exist, got err=%v", err)
+	}
+	// Round trip: ReadMetrics on missing object is (nil, nil).
+	got, err := ReadMetrics(ctx, store, "sess-empty")
+	if err != nil || got != nil {
+		t.Fatalf("ReadMetrics = (%v, %v), want (nil, nil)", got, err)
+	}
+}
+
+func TestWriteMetricsRoundTripPreservesFlatLines(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := []ResourceSample{
+		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000, ThrottledUsec: 250_000, MemBytes: 100, MemLimit: 1000, MemPeak: 250, DiskUsed: 10, DiskLimit: 100, Pids: 2, Threads: 3, TopProcs: []string{"go"}, SessionID: "s1", Toolchain: "golang", Size: "medium"},
+	}
+	if err := WriteMetrics(ctx, store, "s1", lines); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := store.Get(ctx, MetricsKey("s1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Object is gzipped flat JSONL.
+	gunzipped, err := GunzipBytes(raw, 1<<20)
+	if err != nil {
+		t.Fatalf("metrics object not gzip JSONL: %v", err)
+	}
+	want := "sessions/s1/metrics.jsonl.gz"
+	if MetricsKey("s1") != want {
+		t.Fatalf("MetricsKey = %q, want %q", MetricsKey("s1"), want)
+	}
+	got, err := ReadMetrics(ctx, store, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Toolchain != "golang" || got[0].TopProcs[0] != "go" {
+		t.Fatalf("round trip mismatch: %+v", got)
+	}
+	if strings.Contains(string(gunzipped), "metadata") {
+		t.Fatal("metrics object should not contain metadata keys")
+	}
+}

@@ -258,3 +258,162 @@ func TestDaemonFlushPreservesIssueNumber(t *testing.T) {
 		}
 	})
 }
+
+// TestDaemonMetricsObjectUpload verifies that PUT metrics.jsonl.gz succeeds
+// for a session token and that arbitrary paths stay rejected.
+func TestDaemonMetricsObjectUpload(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == "sess-metrics-1" {
+				return "tok-metrics", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	body := []byte("not-really-gzip-just-bytes\n")
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/sess-metrics-1/objects/metrics.jsonl.gz", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer tok-metrics")
+	req.Header.Set("Content-Type", "application/gzip")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics PUT = %d", resp.StatusCode)
+	}
+	got, err := store.Get(context.Background(), "sessions/sess-metrics-1/metrics.jsonl.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(body) {
+		t.Fatalf("stored metrics object = %q", got)
+	}
+
+	// Arbitrary paths are rejected.
+	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/sess-metrics-1/objects/evil.bin", bytes.NewReader([]byte("x")))
+	req.Header.Set("Authorization", "Bearer tok-metrics")
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("evil path = %d, want 400", resp.StatusCode)
+	}
+
+	// No token → 401.
+	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/sess-metrics-1/objects/metrics.jsonl.gz", bytes.NewReader(body))
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated metrics PUT = %d, want 401", resp.StatusCode)
+	}
+}
+
+// TestDaemonFlushPreservesResourceSummary verifies the hub-side merge: a
+// metadata flush without resource_summary must not drop the roll-up archived
+// by the daemon, while an incoming summary (or an explicit zero one) is kept.
+func TestDaemonFlushPreservesResourceSummary(t *testing.T) {
+	flush := func(t *testing.T, seed sessions.Metadata, body map[string]any) sessions.Metadata {
+		t.Helper()
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedSessionMeta(t, store, seed)
+
+		srv := hub.NewServer(hub.Config{
+			Store: store,
+			TokenLookup: func(id string) (string, bool) {
+				if id == seed.SessionID {
+					return "tok-rs", true
+				}
+				return "", false
+			},
+		})
+		ts := httptest.NewServer(srv.Routes())
+		defer ts.Close()
+
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+seed.SessionID+"/objects/metadata.json", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer tok-rs")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ingest status = %d", resp.StatusCode)
+		}
+
+		gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got sessions.Metadata
+		_ = json.Unmarshal(gotBytes, &got)
+		return got
+	}
+
+	t.Run("flush without resource_summary preserves seeded roll-up", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "sess-rs-a",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			ResourceSummary: &sessions.ResourceSummary{
+				CPUSec: 12.5, PeakMemBytes: 3_800_000_000, PeakPids: 42,
+			},
+		}
+		got := flush(t, seed, map[string]any{
+			"session_id":   seed.SessionID,
+			"session_kind": "interactive",
+			"status":       "active",
+		})
+		if got.ResourceSummary == nil {
+			t.Fatal("resource_summary dropped by metadata-only flush")
+		}
+		if got.ResourceSummary.CPUSec != 12.5 || got.ResourceSummary.PeakMemBytes != 3_800_000_000 || got.ResourceSummary.PeakPids != 42 {
+			t.Fatalf("resource_summary = %+v", got.ResourceSummary)
+		}
+	})
+
+	t.Run("flush with an incoming roll-up replaces the seeded one", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "sess-rs-b",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			ResourceSummary: &sessions.ResourceSummary{
+				CPUSec: 99, PeakMemBytes: 1_000_000_000,
+			},
+		}
+		got := flush(t, seed, map[string]any{
+			"session_id":   seed.SessionID,
+			"session_kind": "interactive",
+			"status":       "active",
+			"resource_summary": map[string]any{
+				"cpu_sec":        7.25,
+				"peak_mem_bytes": 2_000_000_000,
+			},
+		})
+		if got.ResourceSummary == nil {
+			t.Fatal("resource_summary dropped")
+		}
+		if got.ResourceSummary.CPUSec != 7.25 || got.ResourceSummary.PeakMemBytes != 2_000_000_000 {
+			t.Fatalf("resource_summary = %+v, want incoming values", got.ResourceSummary)
+		}
+	})
+}

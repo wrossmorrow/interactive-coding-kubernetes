@@ -15,7 +15,7 @@ var allowedPartPath = regexp.MustCompile(`^parts/part-\d{12}\.jsonl\.gz$`)
 
 func isAllowedObjectPath(rel string) bool {
 	switch rel {
-	case "metadata.json", "_closed", "workspace.bundle", "compacted.jsonl.gz":
+	case "metadata.json", "_closed", "workspace.bundle", "compacted.jsonl.gz", "metrics.jsonl.gz":
 		return true
 	default:
 		return allowedPartPath.MatchString(rel)
@@ -135,6 +135,13 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	// flush must not drop it off the session record.
 	if existing.HasWipPatch {
 		incoming.HasWipPatch = true
+	}
+	// A metadata-only flush carries no resource_summary; the archive's roll-up
+	// is authoritative and must survive the flush.
+	if incoming.ResourceSummary == nil || (incoming.ResourceSummary.CPUSec == 0 && incoming.ResourceSummary.ThrottledSec == 0 && incoming.ResourceSummary.PeakMemBytes == 0 && incoming.ResourceSummary.PeakDiskBytes == 0 && incoming.ResourceSummary.PeakPids == 0 && incoming.ResourceSummary.PeakThreads == 0) {
+		if existing.ResourceSummary != nil {
+			incoming.ResourceSummary = existing.ResourceSummary
+		}
 	}
 	if incoming.WipPatchBaseSHA == "" && existing.WipPatchBaseSHA != "" {
 		incoming.WipPatchBaseSHA = existing.WipPatchBaseSHA

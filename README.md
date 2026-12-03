@@ -61,6 +61,55 @@ The repo ships a control-plane server (`session-hub`, `cmd/session-hub`), a per-
 - **Reverse-proxy awareness (`publicUrl`)** — set `publicUrl` (e.g. `https://agents.example.com`) when session-hub is served over HTTPS behind an external load balancer and reverse proxy. When set, WebSocket/SSE `Origin` headers are validated against the `publicUrl` origin (scheme + host) and rejected with `403` on mismatch; the `publicUrl` host is added to the `Host`-header allowlist (alongside any `allowedHosts`); absolute URLs are built from `X-Forwarded-Proto` / `X-Forwarded-Host` where they are constructed; and active SSE streams emit `: keepalive` comments every ~25s so the proxy does not drop idle interactive sessions. Default empty `publicUrl` preserves local/dev behavior unchanged.
 - **Trusted-proxy identity headers (`auth.mode: proxy-headers`)** — fail-closed trusted-proxy identity contract for deploying behind cloud-agnostic authorized ingress (e.g. Envoy Gateway + `oauth2-proxy` with GitHub/Google OAuth, Envoy OIDC, or IAP). When enabled, every public UI, API, and WebSocket/SSE route requires the configured `userHeader` (default `X-Forwarded-User`, falling back to the `emailHeader` value): missing/empty → `401`. The optional `allowedUsers` allowlist (matching user or email, case-insensitive) → `403` on mismatch. `/internal/*`, `/mcp`, and health endpoints are never gated (they keep their own bearer tokens / no auth). `GET /api/me` returns `{ "user", "email", "logoutUrl" }` (or `{ "authMode": "none" }` when disabled), and the UI header shows the signed-in user with a sign-out link when `logoutUrl` is set. An authenticated identity is attached to the request context, logged (auth-rejection and session-create log lines carry the user/`author`), and recorded in newly created session metadata (`author`). Default `auth.mode: none` preserves local/dev behavior unchanged; an unknown `auth.mode` is rejected at startup (`--auth-mode`) and fails closed in-process (normalized to `proxy-headers`). See "Deploying behind OAuth-ready ingress" below for the full operator guide.
 
+## Session resource metrics
+
+Pan-session resource telemetry is archived alongside the transcript so it can be queried with zero Prometheus/TSDB infrastructure.
+
+**Sample schema** — one flat JSON line per sample in `sessions/<id>/metrics.jsonl.gz` (gzip JSONL). All fields are optional; tags are copied from `metadata.json` at write time:
+
+```json
+{"ts":"2026-05-06T12:00:01Z","cpu_usec":1500000,"throttled_usec":250000,"mem_bytes":1000000000,"mem_limit":4000000000,"mem_peak":0,"disk_used":500000000,"disk_limit":8000000000,"pids":12,"threads":34,"top_procs":["go","compile","link"],"session_id":"...","toolchain":"golang","size":"medium"}
+```
+
+- `ts` — RFC3339Nano string. `cpu_usec` / `throttled_usec` are cumulative over the whole sample interval.
+- `mem_bytes` / `mem_limit` / `mem_peak`, `disk_used` / `disk_limit` in bytes; `pids` / `threads` are counts; `top_procs` is at most 3 process names.
+- The buffer is capped at 128 samples; on overflow the oldest samples are thinned evenly (first and newest retained) to stay under the ~4 KB gzipped object target.
+
+**Roll-up** — every flush and close rewrites the object and recomputes `resource_summary` in `sessions/<id>/metadata.json` (`cpu_sec` = Σ `cpu_usec` µs / 1e6, `throttled_sec` = Σ `throttled_usec` / 1e6, peaks = max of `mem_bytes` (falling back to `mem_peak`), `disk_used`, `pids`, `threads`). Because the roll-up is written into the same `metadata.json` that `GET /api/sessions` and `GET /internal/analyst/sessions` serialize, per-session totals are exposed with no extra reads.
+
+**Endpoints:** `GET /api/sessions/{id}/metrics` (control plane, same auth as the rest of the UI) and `GET /internal/analyst/sessions/{id}/metrics` (analyst bearer). Both return `{"sessionId": ..., "samples": [...]}` (404 when no metrics object exists).
+
+**MotherDuck/DuckDB** — since every line is self-contained flat JSON, the archive loads straight into DuckDB next to the transcript's `token_usage` — e.g. a per-session join of samples against `token_usage` to answer "what % of solve wall time is CPU-bound compile vs. LLM wait?":
+
+```sql
+-- One flat row per session, joined against token_usage for the LLM side.
+with metrics as (
+  select session_id, ts, cpu_usec, throttled_usec, mem_bytes, disk_used
+  from read_json_auto('sessions/*/metrics.jsonl.gz')
+),
+rollup as (
+  select session_id,
+         max(ts::timestamp) - min(ts::timestamp) as wall_span,
+         sum(cpu_usec)/1e6          as cpu_sec,
+         sum(throttled_usec)/1e6     as throttled_sec,
+         max(mem_bytes)              as peak_mem_bytes
+  from metrics group by session_id
+)
+select r.session_id,
+       r.wall_span, r.cpu_sec, r.throttled_sec, r.peak_mem_bytes,
+       t.prompt_tokens, t.completion_tokens, t.turn_count
+from rollup r
+left join metadata_token_usage t on t.session_id = r.session_id
+order by r.session_id;
+```
+
+Comparing `wall_span`, `cpu_sec`, and `throttled_sec` against a `token_usage`
+column per turn (LLM wall time) answers "what % of solve wall time is CPU-bound
+compile vs. LLM wait?" — or, per toolchain/size, "is `go test -race` hitting
+3.8 GiB on medium?" by grouping on `toolchain, size`. See the companion
+sampling issue for the `pi-sessiond` sampler that populates
+`sessions.Ref.Metrics`.
+
 ## Deploying on Kubernetes (Helm OCI)
 
 The chart (`charts/k8s-agents`) installs the session-hub Deployment (`session-system` namespace), a ClusterIP Service (`session-hub:8787`), the `interactive-sessions` Role/RoleBinding, the model-catalog ConfigMap, and (optionally) the GitHub App ConfigMap:

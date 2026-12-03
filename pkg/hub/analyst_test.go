@@ -211,3 +211,113 @@ func TestAnalystReadOnlyAPIAndSecurityBoundaries(t *testing.T) {
 		t.Fatalf("revoked analyst token status = %d, want 401", wRevoked.Code)
 	}
 }
+
+// TestAnalystMetricsEndpoint covers the read-only resource-series endpoint:
+// analyst bearer returns the samples array, missing objects 404, and
+// unauthenticated/interactive tokens are rejected.
+func TestAnalystMetricsEndpoint(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var issuedAnalystTok string
+	var issuedInteractiveTok string
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == "sess-m-1" {
+				return issuedInteractiveTok, issuedInteractiveTok != ""
+			}
+			return "", false
+		},
+		AnalystTokenLookup: func(id string) (string, bool) {
+			if id == "sess-m-1" {
+				return issuedAnalystTok, issuedAnalystTok != ""
+			}
+			return "", false
+		},
+	})
+	issuedAnalystTok = "an_sess-m-1.readonlytok"
+	issuedInteractiveTok = "sess-write-tok"
+
+	samples := []sessions.ResourceSample{
+		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000, MemBytes: 1_000_000_000, DiskUsed: 500_000_000, Pids: 12, Threads: 34, TopProcs: []string{"go", "compile", "link"}, SessionID: "sess-m-1", Toolchain: "golang", Size: "medium"},
+		{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_500_000, ThrottledUsec: 500_000, MemBytes: 2_000_000_000, DiskUsed: 700_000_000, Pids: 18, Threads: 40, SessionID: "sess-m-1", Toolchain: "golang", Size: "medium"},
+	}
+	if err := sessions.WriteMetrics(context.Background(), store, "sess-m-1", samples); err != nil {
+		t.Fatal(err)
+	}
+
+	// Public control-plane mux also serves the endpoint (session-scoped auth).
+	h := srv.Routes()
+
+	// 1. Analyst token returns the sample array.
+	r := httptest.NewRequest(http.MethodGet, "/internal/analyst/sessions/sess-m-1/metrics", nil)
+	r.Header.Set("Authorization", "Bearer "+issuedAnalystTok)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("analyst metrics status = %d: %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		SessionID string                    `json:"sessionId"`
+		Samples   []sessions.ResourceSample `json:"samples"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.SessionID != "sess-m-1" || len(body.Samples) != 2 || body.Samples[0].CPUUsec != 1_500_000 || body.Samples[1].MemBytes != 2_000_000_000 {
+		t.Fatalf("unexpected metrics body: %s", w.Body.String())
+	}
+	if body.Samples[0].Toolchain != "golang" || body.Samples[0].Size != "medium" || body.Samples[0].TopProcs[0] != "go" {
+		t.Fatalf("sample tags lost: %+v", body.Samples[0])
+	}
+
+	// 2. No metrics object for that session → 404.
+	r = httptest.NewRequest(http.MethodGet, "/internal/analyst/sessions/sess-none/metrics", nil)
+	r.Header.Set("Authorization", "Bearer "+issuedAnalystTok)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("missing metrics = %d, want 404", w.Code)
+	}
+
+	// Public control-plane route serves the same payload (guarded only by the
+	// mux-level UI middleware, which is disabled outside proxy-headers mode).
+	r = httptest.NewRequest(http.MethodGet, "/api/sessions/sess-m-1/metrics", nil)
+	r.Host = "localhost"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("public metrics route = %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"CPUUsec"`) && !strings.Contains(w.Body.String(), `"cpu_usec"`) {
+		t.Fatalf("public metrics body missing samples: %s", w.Body.String())
+	}
+
+	r = httptest.NewRequest(http.MethodGet, "/api/sessions/sess-none/metrics", nil)
+	r.Host = "localhost"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("public missing metrics = %d, want 404", w.Code)
+	}
+
+	// 3. No token → 401.
+	r = httptest.NewRequest(http.MethodGet, "/internal/analyst/sessions/sess-m-1/metrics", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated = %d, want 401", w.Code)
+	}
+
+	// 4. Interactive session token is rejected.
+	r = httptest.NewRequest(http.MethodGet, "/internal/analyst/sessions/sess-m-1/metrics", nil)
+	r.Header.Set("Authorization", "Bearer "+issuedInteractiveTok)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("interactive token = %d, want 401", w.Code)
+	}
+}

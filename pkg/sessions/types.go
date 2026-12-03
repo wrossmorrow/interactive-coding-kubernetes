@@ -84,6 +84,7 @@ const (
 	PartsPrefixFormat     = "sessions/%s/parts/"
 	ClosedKeyFormat       = "sessions/%s/_closed"
 	MetadataKeyFormat     = "sessions/%s/metadata.json"
+	MetricsKeyFormat      = "sessions/%s/metrics.jsonl.gz"
 	CompactedKeyFormat    = "sessions/%s/compacted.jsonl.gz"
 	WorkspaceBundleFormat = "sessions/%s/workspace.bundle"
 	WipPatchKeyFormat     = "sessions/%s/wip.patch.gz"
@@ -140,6 +141,11 @@ type Metadata struct {
 	Tokens        map[string]any `json:"tokens,omitempty"`
 	ToolCalls     int64          `json:"tool_calls,omitempty"`
 	MessageCounts map[string]any `json:"message_counts,omitempty"`
+	// ResourceSummary is the rolled-up resource profile (CPU/throttle totals
+	// and peak mem/disk/pids/threads) recomputed from the metrics buffer at
+	// every flush/close, mirrored into metadata.json so list endpoints expose
+	// it without reading the time-series object.
+	ResourceSummary *ResourceSummary `json:"resource_summary,omitempty"`
 	// HasWipPatch indicates that a rescued write-branch diff was captured
 	// for this session (sessions/<id>/wip.patch.gz). Set by the archive
 	// ingest path when a wip patch is attached to the multipart upload.
@@ -183,6 +189,10 @@ func ClosedKey(sessionID string) string {
 
 func MetadataKey(sessionID string) string {
 	return fmt.Sprintf(MetadataKeyFormat, sessionID)
+}
+
+func MetricsKey(sessionID string) string {
+	return fmt.Sprintf(MetricsKeyFormat, sessionID)
 }
 
 func CompactedKey(sessionID string) string {
