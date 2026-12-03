@@ -854,6 +854,14 @@ func withinPolicy(policy *AutomergePolicy, pr *PullInfo, files []string) *BoardP
 	return out
 }
 
+// failingRunConclusion reports whether a completed run's conclusion counts as a
+// failure. Only success/skipped/neutral are non-failing; any other conclusion
+// (failure, cancelled, timed_out, action_required, stale, …) fails, mirroring
+// the checks-chip logic in ui/static/app.js.
+func failingRunConclusion(conclusion string) bool {
+	return conclusion != "success" && conclusion != "skipped" && conclusion != "neutral"
+}
+
 // aggregatePushRuns folds the push runs on a merge commit into a single run
 // shaped like ActionsRunInfo. It returns nil when the commit has no push runs
 // (a workflow never triggered for that push). html_url points at the newest
@@ -877,7 +885,7 @@ func aggregatePushRuns(runs []ActionsRunInfo) *ActionsRunInfo {
 			notCompleted = true
 			continue
 		}
-		if r.Conclusion == "failure" || r.Conclusion == "cancelled" {
+		if failingRunConclusion(r.Conclusion) {
 			failed = true
 			if newestFailed == nil || r.CreatedAt > newestFailed.CreatedAt {
 				newestFailed = r
@@ -905,8 +913,11 @@ func checksTerminal(checks []CheckRunInfo) bool {
 
 // cardTerminal: PR merged, all check-runs on the merge commit terminal, and
 // all push runs on the merge commit concluded. A commit with no push runs
-// (a workflow never triggered for that push) is vacuously terminal.
-func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo) bool {
+// (a workflow never triggered for that push) is vacuously terminal — but
+// only once a fetch of that run set has definitively succeeded (runsKnown);
+// an unseen or never-fetched run set is not terminal, so a run appearing
+// after an asynchronous first fetch is not missed.
+func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo, runsKnown bool) bool {
 	if pr == nil || !pr.Merged || pr.MergeCommitSHA == "" {
 		return false
 	}
@@ -914,7 +925,7 @@ func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo
 		return false
 	}
 	if mainBuild == nil {
-		return true
+		return runsKnown
 	}
 	return mainBuild.Status == "completed"
 }
@@ -929,32 +940,34 @@ type TaskWatcher struct {
 	interval time.Duration
 	maxAge   time.Duration
 
-	mu         sync.Mutex
-	etags      map[string]string
-	terminal   map[string]bool
-	prData     map[string]*PullInfo
-	filesData  map[string][]string
-	issueData  map[string]*IssueInfo
-	checksData map[string][]CheckRunInfo
-	runsData   map[string][]ActionsRunInfo
-	policyData map[string]*AutomergePolicy
+	mu          sync.Mutex
+	etags       map[string]string
+	terminal    map[string]bool
+	prData      map[string]*PullInfo
+	filesData   map[string][]string
+	issueData   map[string]*IssueInfo
+	checksData  map[string][]CheckRunInfo
+	runsData    map[string][]ActionsRunInfo
+	runsFetched map[string]bool
+	policyData  map[string]*AutomergePolicy
 }
 
 // NewTaskWatcher creates a board poller. interval<=0 disables Start.
 func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration) *TaskWatcher {
 	return &TaskWatcher{
-		hub:        hub,
-		fetcher:    fetcher,
-		interval:   interval,
-		maxAge:     14 * 24 * time.Hour,
-		etags:      map[string]string{},
-		terminal:   map[string]bool{},
-		prData:     map[string]*PullInfo{},
-		filesData:  map[string][]string{},
-		issueData:  map[string]*IssueInfo{},
-		checksData: map[string][]CheckRunInfo{},
-		runsData:   map[string][]ActionsRunInfo{},
-		policyData: map[string]*AutomergePolicy{},
+		hub:         hub,
+		fetcher:     fetcher,
+		interval:    interval,
+		maxAge:      14 * 24 * time.Hour,
+		etags:       map[string]string{},
+		terminal:    map[string]bool{},
+		prData:      map[string]*PullInfo{},
+		filesData:   map[string][]string{},
+		issueData:   map[string]*IssueInfo{},
+		checksData:  map[string][]CheckRunInfo{},
+		runsData:    map[string][]ActionsRunInfo{},
+		runsFetched: map[string]bool{},
+		policyData:  map[string]*AutomergePolicy{},
 	}
 }
 
@@ -1110,13 +1123,16 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		}
 		var mainBuild *ActionsRunInfo
 		var checks []CheckRunInfo
+		runsKnown := false
 		if pr != nil {
 			if mergeSHA != "" {
-				mainBuild = aggregatePushRuns(w.runsData[fmt.Sprintf("%s#%s", c.repo, mergeSHA)])
-				checks = w.checksData[fmt.Sprintf("%s#%s", c.repo, mergeSHA)]
+				runsKey := fmt.Sprintf("%s#%s", c.repo, mergeSHA)
+				runsKnown = w.runsFetched[runsKey]
+				mainBuild = aggregatePushRuns(w.runsData[runsKey])
+				checks = w.checksData[runsKey]
 			}
 		}
-		if cardTerminal(pr, checks, mainBuild) {
+		if cardTerminal(pr, checks, mainBuild, runsKnown) {
 			w.terminal[c.key()] = true
 		}
 		w.mu.Unlock()
@@ -1342,12 +1358,25 @@ func (w *TaskWatcher) fetchActionsRuns(ctx context.Context, repo string, sha str
 		log.Printf("board poll %s#runs-%s: %v", repo, sha, err)
 		return false
 	}
-	if notModified || runs == nil {
+	key2 := fmt.Sprintf("%s#%s", repo, sha)
+	if notModified {
+		// Stored data is unchanged and remains definitive.
+		w.mu.Lock()
+		if _, seen := w.runsData[key2]; seen {
+			w.runsFetched[key2] = true
+		}
+		w.mu.Unlock()
 		return false
 	}
-	changed := !jsonDeepEqual(w.getRuns(repo, sha), runs)
+	if runs == nil {
+		// No runs visible (never fetched / not yet present): not a definitive
+		// answer, so don't mark the set as fetched.
+		return false
+	}
 	w.mu.Lock()
-	w.runsData[fmt.Sprintf("%s#%s", repo, sha)] = runs
+	changed := !jsonDeepEqual(w.runsData[key2], runs)
+	w.runsData[key2] = runs
+	w.runsFetched[key2] = true
 	if newETag != "" {
 		w.etags[key] = newETag
 	}

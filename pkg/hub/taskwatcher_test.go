@@ -26,6 +26,7 @@ type fakeBoardFetcher struct {
 	issues   map[string]*hub.IssueInfo
 	checks   map[string][]hub.CheckRunInfo
 	runs     map[string][]hub.ActionsRunInfo
+	runsErr  map[string]error
 	policies map[string]*hub.AutomergePolicy
 	tegs     map[string]string
 	calls    map[string]int
@@ -38,6 +39,7 @@ func newFakeBoardFetcher() *fakeBoardFetcher {
 		issues:   map[string]*hub.IssueInfo{},
 		checks:   map[string][]hub.CheckRunInfo{},
 		runs:     map[string][]hub.ActionsRunInfo{},
+		runsErr:  map[string]error{},
 		policies: map[string]*hub.AutomergePolicy{},
 		tegs:     map[string]string{},
 		calls:    map[string]int{},
@@ -122,6 +124,9 @@ func (f *fakeBoardFetcher) FetchActionsRuns(_ context.Context, repo string, sha 
 	defer f.mu.Unlock()
 	key := fmt.Sprintf("%s#%s", repo, sha)
 	f.calls["runs:"+key]++
+	if err := f.runsErr[key]; err != nil {
+		return nil, etag, false, err
+	}
 	if f.notModified(etag, "runs:"+key) {
 		return nil, etag, true, nil
 	}
@@ -664,6 +669,29 @@ func TestBoardMainBuildAggregatesPushRuns(t *testing.T) {
 		t.Fatalf("html_url = %q, want newest failed run URL", mb.HTMLURL)
 	}
 
+	// A non-"failure/cancelled" completed conclusion (timed_out, action_required,
+	// stale) is still a failure: html_url from the newest failed run.
+	mb = boardMainBuildForRuns(t, []hub.ActionsRunInfo{
+		{Status: "completed", Conclusion: "timed_out", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"},
+		{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:06:00Z", HTMLURL: "https://example/run/2"},
+	})
+	if mb == nil || mb.Status != "completed" || mb.Conclusion != "failure" {
+		t.Fatalf("main_build = %+v, want completed/failure for timed_out", mb)
+	}
+	if mb.HTMLURL != "https://example/run/1" {
+		t.Fatalf("html_url = %q, want newest failed run URL", mb.HTMLURL)
+	}
+	mb = boardMainBuildForRuns(t, []hub.ActionsRunInfo{
+		{Status: "completed", Conclusion: "action_required", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"},
+		{Status: "completed", Conclusion: "stale", CreatedAt: "2026-08-01T10:06:00Z", HTMLURL: "https://example/run/2"},
+	})
+	if mb == nil || mb.Status != "completed" || mb.Conclusion != "failure" {
+		t.Fatalf("main_build = %+v, want completed/failure for action_required/stale", mb)
+	}
+	if mb.HTMLURL != "https://example/run/2" {
+		t.Fatalf("html_url = %q, want newest failed run URL", mb.HTMLURL)
+	}
+
 	// success + skipped + neutral ⇒ success
 	mb = boardMainBuildForRuns(t, []hub.ActionsRunInfo{
 		{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"},
@@ -689,6 +717,9 @@ func TestBoardZeroPushRunsTerminal(t *testing.T) {
 	fetcher := newFakeBoardFetcher()
 	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha"}
 	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	// Empty-but-fetched: the merge commit was definitively fetched and has no
+	// push runs (workflow never triggered for that push).
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{}
 
 	w := hub.NewTaskWatcher(srv, fetcher, 0)
 	w.PollOnce(context.Background())
@@ -699,6 +730,63 @@ func TestBoardZeroPushRunsTerminal(t *testing.T) {
 	w.PollOnce(context.Background())
 	if fetcher.callsFor("pull:") != pullCalls {
 		t.Fatalf("pull calls grew after vacuous-terminal sweep: %d -> %d", pullCalls, fetcher.callsFor("pull:"))
+	}
+}
+
+// TestBoardMergedCardKeepsPollingWhenRunsUnseen: a merged card whose push
+// runs were never fetched (unseen, not definitively empty) must not be
+// marked terminal — the runs may arrive asynchronously, so the card keeps
+// polling.
+func TestBoardMergedCardKeepsPollingWhenRunsUnseen(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha"}
+	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	// No runs seeded: the run set is unseen, not definitively empty.
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+	pullCalls := fetcher.callsFor("pull:")
+
+	// Card is still eligible: a second sweep must re-issue pull requests.
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != pullCalls+1 {
+		t.Fatalf("pull calls = %d, want %d (unseen runs must not mark card terminal)", fetcher.callsFor("pull:"), pullCalls+1)
+	}
+}
+
+// TestBoardMergedCardKeepsPollingWhenRunsFetchFails: a transient runs-fetch
+// error must not mark the card terminal; recovery on the next sweep
+// (runs now present and completed) reaches terminal.
+func TestBoardMergedCardKeepsPollingWhenRunsFetchFails(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha"}
+	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	fetcher.runsErr["o/r#msha"] = errors.New("transient runs fetch error")
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+	pullCalls := fetcher.callsFor("pull:")
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != pullCalls+1 {
+		t.Fatalf("pull calls = %d, want %d (error must not mark card terminal)", fetcher.callsFor("pull:"), pullCalls+1)
+	}
+
+	// Recovery: fetch succeeds and returns an all-completed set → terminal.
+	delete(fetcher.runsErr, "o/r#msha")
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"}}
+	w.PollOnce(context.Background())
+	pullCalls = fetcher.callsFor("pull:")
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != pullCalls {
+		t.Fatalf("pull calls grew after recovery-terminal sweep: %d -> %d", pullCalls, fetcher.callsFor("pull:"))
 	}
 }
 
