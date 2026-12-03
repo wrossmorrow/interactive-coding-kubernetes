@@ -1045,6 +1045,67 @@ func TestFetchOpenIssuesFiltersPRsAndCapturesFields(t *testing.T) {
 	}
 }
 
+func TestFetchOpenIssuesPaginatesLinkNext(t *testing.T) {
+	var sawIfNoneMatch bool
+	var pages []string
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages = append(pages, r.URL.RawQuery)
+		if r.Header.Get("If-None-Match") == "etag-full" {
+			sawIfNoneMatch = true
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.RawQuery == "state=open&per_page=100" {
+			w.Header().Set("ETag", "etag-full")
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/o/r/issues?state=open&per_page=100&page=2>; rel="next"`, server.URL))
+			_, _ = w.Write([]byte(`[{"number":20,"title":"Page one","state":"open","updated_at":"2026-08-01T00:00:00Z","html_url":"https://example/issue/20","labels":[]}]`))
+			return
+		}
+		if strings.Contains(r.URL.RawQuery, "page=2") {
+			_, _ = w.Write([]byte(`[{"number":21,"title":"Page two","state":"open","updated_at":"2026-08-01T01:00:00Z","html_url":"https://example/issue/21","labels":[],"pull_request":{"url":"https://example/pull/21"}}]`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	issues, etag, notModified, err := fetcher.FetchOpenIssues(context.Background(), "o/r", "")
+	if err != nil {
+		t.Fatalf("FetchOpenIssues err = %v", err)
+	}
+	if notModified {
+		t.Fatal("notModified = true, want false")
+	}
+	if etag != "etag-full" {
+		t.Fatalf("etag = %q, want etag-full", etag)
+	}
+	if len(pages) != 2 {
+		t.Fatalf("requests = %d, want 2 pages: %v", len(pages), pages)
+	}
+	// Issue 21 is a PR, filtered out; issue 20 survives.
+	if len(issues) != 1 || issues[0].Number != 20 {
+		t.Fatalf("issues = %+v, want single issue 20", issues)
+	}
+
+	// Conditional ETag hit: 304 short-circuits pagination.
+	issues2, _, notModified2, err := fetcher.FetchOpenIssues(context.Background(), "o/r", "etag-full")
+	if err != nil {
+		t.Fatalf("FetchOpenIssues (304) err = %v", err)
+	}
+	if !notModified2 {
+		t.Fatal("notModified = false, want true on If-None-Match match")
+	}
+	if issues2 != nil {
+		t.Fatalf("issues = %+v, want nil on 304", issues2)
+	}
+	if !sawIfNoneMatch {
+		t.Fatal("If-None-Match not sent")
+	}
+}
+
 func TestBoardZeroSessionBacklogCards(t *testing.T) {
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})

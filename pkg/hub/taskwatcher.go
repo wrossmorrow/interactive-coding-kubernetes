@@ -390,7 +390,7 @@ func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue 
 
 func (g *GitHubBoardFetcher) FetchOpenIssues(ctx context.Context, repo string, etag string) ([]IssueInfo, string, bool, error) {
 	u := fmt.Sprintf("%s/repos/%s/issues?state=open&per_page=100", g.baseURL(), repo)
-	var raw []struct {
+	type rawIssue struct {
 		Number    int    `json:"number"`
 		Title     string `json:"title"`
 		State     string `json:"state"`
@@ -402,12 +402,56 @@ func (g *GitHubBoardFetcher) FetchOpenIssues(ctx context.Context, repo string, e
 		HTMLURL     string    `json:"html_url"`
 		PullRequest *struct{} `json:"pull_request"`
 	}
-	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
-	if err != nil {
-		return nil, etag, false, err
-	}
-	if !fetched {
-		return nil, etag, true, nil
+	// Follow Link: rel="next" pagination (capped) so repos with more than
+	// one page of open issues are not silently truncated. The conditional
+	// ETag is only sent on the first page; subsequent pages are plain GETs.
+	var raw []rawIssue
+	newETag := etag
+	next := u
+	for page := 0; next != ""; page++ {
+		if page >= 20 {
+			return nil, etag, false, fmt.Errorf("fetch open issues: too many pages")
+		}
+		req, err := g.newRequest(ctx, next)
+		if err != nil {
+			return nil, etag, false, err
+		}
+		if page == 0 && etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		resp, err := g.httpClient().Do(req)
+		if err != nil {
+			return nil, etag, false, err
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, etag, false, err
+		}
+		if resp.StatusCode == http.StatusNotModified {
+			return nil, etag, true, nil
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, etag, false, fmt.Errorf("%w: %s", errHTTPNotFound, next)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg := strings.TrimSpace(string(body))
+			if len(msg) > 2048 {
+				msg = msg[:2048]
+			}
+			return nil, etag, false, fmt.Errorf("github board get %s: HTTP %d: %s", next, resp.StatusCode, msg)
+		}
+		var pageRaw []rawIssue
+		if err := json.Unmarshal(body, &pageRaw); err != nil {
+			return nil, etag, false, err
+		}
+		raw = append(raw, pageRaw...)
+		if page == 0 {
+			if e := resp.Header.Get("ETag"); e != "" {
+				newETag = e
+			}
+		}
+		next = nextLinkURL(resp.Header.Get("Link"), resp.Request.URL.String())
 	}
 	out := make([]IssueInfo, 0, len(raw))
 	for _, r := range raw {
