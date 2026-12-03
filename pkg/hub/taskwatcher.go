@@ -35,19 +35,20 @@ type BoardIssue struct {
 
 // BoardPR is the GitHub-side pull request summary shown on a board card.
 type BoardPR struct {
-	Number         int    `json:"number"`
-	Title          string `json:"title"`
-	State          string `json:"state"`
-	Merged         bool   `json:"merged"`
-	MergedAt       string `json:"merged_at"`
-	MergeCommitSHA string `json:"merge_commit_sha"`
-	Base           string `json:"base"`
-	Head           string `json:"head"`
-	Body           string `json:"body"`
-	ChangedFiles   int    `json:"changed_files"`
-	Additions      int    `json:"additions"`
-	Deletions      int    `json:"deletions"`
-	HTMLURL        string `json:"html_url"`
+	Number         int      `json:"number"`
+	Title          string   `json:"title"`
+	State          string   `json:"state"`
+	Merged         bool     `json:"merged"`
+	MergedAt       string   `json:"merged_at"`
+	MergeCommitSHA string   `json:"merge_commit_sha"`
+	Base           string   `json:"base"`
+	Head           string   `json:"head"`
+	Body           string   `json:"body"`
+	ChangedFiles   int      `json:"changed_files"`
+	Additions      int      `json:"additions"`
+	Deletions      int      `json:"deletions"`
+	HTMLURL        string   `json:"html_url"`
+	Labels         []string `json:"labels,omitempty"`
 }
 
 // BoardCheck is a single check-run on the merge (or head) commit.
@@ -111,20 +112,21 @@ type boardResponse struct {
 
 // PullInfo is the subset of GitHub's pulls response used by the board.
 type PullInfo struct {
-	Number         int    `json:"number"`
-	Title          string `json:"title"`
-	State          string `json:"state"`
-	Merged         bool   `json:"merged"`
-	MergedAt       string `json:"merged_at"`
-	MergeCommitSHA string `json:"merge_commit_sha"`
-	Body           string `json:"body"`
-	HTMLURL        string `json:"html_url"`
-	ChangedFiles   int    `json:"changed_files"`
-	Additions      int    `json:"additions"`
-	Deletions      int    `json:"deletions"`
-	Base           string `json:"base"`
-	Head           string `json:"head"`
-	HeadSHA        string `json:"head_sha"`
+	Number         int      `json:"number"`
+	Title          string   `json:"title"`
+	State          string   `json:"state"`
+	Merged         bool     `json:"merged"`
+	MergedAt       string   `json:"merged_at"`
+	MergeCommitSHA string   `json:"merge_commit_sha"`
+	Body           string   `json:"body"`
+	HTMLURL        string   `json:"html_url"`
+	ChangedFiles   int      `json:"changed_files"`
+	Additions      int      `json:"additions"`
+	Deletions      int      `json:"deletions"`
+	Base           string   `json:"base"`
+	Head           string   `json:"head"`
+	HeadSHA        string   `json:"head_sha"`
+	Labels         []string `json:"labels,omitempty"`
 }
 
 // IssueInfo is the subset of GitHub's issues response used by the board.
@@ -306,6 +308,9 @@ func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int,
 			Ref string `json:"ref"`
 			SHA string `json:"sha"`
 		} `json:"head"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
 	}
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
@@ -313,6 +318,12 @@ func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int,
 	}
 	if !fetched {
 		return nil, etag, true, nil // HTTP 304
+	}
+	labels := make([]string, 0, len(raw.Labels))
+	for _, l := range raw.Labels {
+		if l.Name != "" {
+			labels = append(labels, l.Name)
+		}
 	}
 	return &PullInfo{
 		Number:         raw.Number,
@@ -329,6 +340,7 @@ func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int,
 		Base:           raw.Base.Ref,
 		Head:           raw.Head.Ref,
 		HeadSHA:        raw.Head.SHA,
+		Labels:         labels,
 	}, newETag, false, nil
 }
 
@@ -659,6 +671,23 @@ var (
 	bodyIssueRegex   = regexp.MustCompile(`(?i)\b(Closes|Fixes|Resolves)\s+#([0-9]+)`)
 )
 
+// preferSourcePR reports whether the stitching (source) PR should win over an
+// existing PR number on the target card when both PRs stitch into the same
+// issue. A merged source PR beats an unmerged (or unknown) target PR; a
+// merged target PR beats an unmerged source PR; otherwise the higher PR
+// number wins.
+func preferSourcePR(targetPR, sourcePR *PullInfo, targetNumber, sourceNumber int) bool {
+	sourceMerged := sourcePR != nil && sourcePR.Merged
+	targetMerged := targetPR != nil && targetPR.Merged
+	if sourceMerged && !targetMerged {
+		return true
+	}
+	if targetMerged && !sourceMerged {
+		return false
+	}
+	return sourceNumber > targetNumber
+}
+
 // stitchIssueNumber extracts the linked issue number from a PR's head branch
 // (bot/issue-<N>) or body (Closes|Fixes|Resolves #<N>).
 func stitchIssueNumber(pr *PullInfo) int {
@@ -689,6 +718,18 @@ func (c *taskCard) key() string {
 		return "s:" + c.repo + ":" + c.sessions[0].SessionID
 	}
 	return "s:" + c.repo
+}
+
+// terminalKeyFor computes the terminal-cache key for a card. When the card's
+// PR stitches to an issue, the issue key is used so a sweep-1 terminal
+// entry is not orphaned under the pre-stitch p:repo:N key.
+func terminalKeyFor(c *taskCard, pr *PullInfo) string {
+	if pr != nil {
+		if n := stitchIssueNumber(pr); n > 0 {
+			return fmt.Sprintf("i:%s:%d", c.repo, n)
+		}
+	}
+	return c.key()
 }
 
 func (c *taskCard) newestUpdatedAt() string {
@@ -847,8 +888,19 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 					seen[s.SessionID] = true
 				}
 			}
-			if target.prNumber == 0 {
-				target.prNumber = source.prNumber
+			if target.prNumber != source.prNumber {
+				if target.prNumber == 0 {
+					target.prNumber = source.prNumber
+				} else if prLookup != nil {
+					// Stitching a second PR into an issue card that already
+					// carries a different PR: keep the merged PR, or the
+					// newer PR number when neither is merged.
+					targetPR := prLookup(target.repo, target.prNumber)
+					sourcePR := prLookup(source.repo, source.prNumber)
+					if preferSourcePR(targetPR, sourcePR, target.prNumber, source.prNumber) {
+						target.prNumber = source.prNumber
+					}
+				}
 			}
 			byPR[fmt.Sprintf("%s|%d", source.repo, source.prNumber)] = target
 			byIssue[fmt.Sprintf("%s|%d", target.repo, target.issueNumber)] = target
@@ -1201,6 +1253,18 @@ func (w *TaskWatcher) applyCache(c *taskCard) {
 	files := w.filesData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
 	issue := w.issueData[fmt.Sprintf("%s#%d", c.repo, c.issueNumber)]
 	policy := w.policyData[c.repo]
+	if issue == nil && c.issueNumber > 0 {
+		// Fall back to the cached open-issue list: a backlog-to-active
+		// transition (e.g. Solve clicked on a zero-session card) must not
+		// blank the issue title/labels/URL until the next PollOnce tick.
+		for i := range w.openIssuesData[c.repo] {
+			if w.openIssuesData[c.repo][i].Number == c.issueNumber {
+				iss := w.openIssuesData[c.repo][i]
+				issue = &iss
+				break
+			}
+		}
+	}
 	w.mu.Unlock()
 	if c.prNumber > 0 && pr != nil {
 		c.pr = pr
@@ -1291,7 +1355,8 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 			continue
 		}
 		w.mu.Lock()
-		terminal := w.terminal[c.key()]
+		prKey := w.prData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
+		terminal := w.terminal[terminalKeyFor(c, prKey)]
 		w.mu.Unlock()
 		if terminal {
 			continue
@@ -1330,7 +1395,7 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 					continue
 				}
 			}
-			w.terminal[c.key()] = true
+			w.terminal[terminalKeyFor(c, pr)] = true
 		} else if runsKey != "" {
 			delete(w.emptyRunsStreak, runsKey)
 		}
@@ -1356,12 +1421,13 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, polledPolicy ma
 		}
 	}
 
+	var pr *PullInfo
 	if c.prNumber > 0 {
 		if w.fetchPR(ctx, repo, c.prNumber) {
 			changed = true
 		}
 		w.mu.Lock()
-		pr := w.prData[fmt.Sprintf("%s#%d", repo, c.prNumber)]
+		pr = w.prData[fmt.Sprintf("%s#%d", repo, c.prNumber)]
 		policy := w.policyData[repo]
 		w.mu.Unlock()
 		if policy != nil {
@@ -1391,6 +1457,15 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, polledPolicy ma
 	if c.issueNumber > 0 {
 		if w.fetchIssue(ctx, repo, c.issueNumber) {
 			changed = true
+		}
+	} else if pr != nil {
+		// PR-only card: the stitched issue is only discovered once the PR
+		// is known, so fetch it immediately on this same sweep rather than
+		// waiting for the next tick.
+		if n := stitchIssueNumber(pr); n > 0 {
+			if w.fetchIssue(ctx, repo, n) {
+				changed = true
+			}
 		}
 	}
 	return changed
@@ -1665,6 +1740,7 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 				Additions:      c.pr.Additions,
 				Deletions:      c.pr.Deletions,
 				HTMLURL:        c.pr.HTMLURL,
+				Labels:         c.pr.Labels,
 			}
 		}
 		if c.issue != nil {

@@ -1346,3 +1346,212 @@ func TestBoardBacklogCardDropsWhenIssueCloses(t *testing.T) {
 		t.Fatalf("after close: backlog card still present in %+v, want removed", views)
 	}
 }
+
+func TestBoardOpenIssuesDataFallbackInApplyCache(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	// Open-issue cache populated (backlog card) but no per-issue fetch yet:
+	// the active transition must reuse the open-issue entry.
+	fetcher.openIssues["o/r"] = []hub.IssueInfo{
+		{Number: 51, Title: "Backlog to active", State: "open", UpdatedAt: "2026-08-01T00:00:00Z", HTMLURL: "https://example/issue/51", Labels: []string{"needs-human"}},
+	}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	views := w.BoardCards(nil)
+	if len(views) != 1 {
+		t.Fatalf("cards = %d, want 1", len(views))
+	}
+	c := views[0]
+	if c.IssueNumber != 51 {
+		t.Fatalf("card issue = %d, want 51", c.IssueNumber)
+	}
+	if c.Issue == nil {
+		t.Fatal("card issue = nil, want open-issue fallback applied")
+	}
+	if c.Issue.Title != "Backlog to active" || c.Issue.HTMLURL != "https://example/issue/51" {
+		t.Fatalf("card issue = %+v, want title/url from open-issues cache", c.Issue)
+	}
+	if len(c.Issue.Labels) != 1 || c.Issue.Labels[0] != "needs-human" {
+		t.Fatalf("card issue labels = %+v, want [needs-human]", c.Issue.Labels)
+	}
+}
+
+func TestBoardSameSweepStitchIssueFetch(t *testing.T) {
+	store := newStore(t)
+	// PR-only session: issue number is only discovered once the PR is known.
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindWriteBranch, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 77})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#77"] = &hub.PullInfo{Number: 77, Head: "bot/issue-51", State: "open", Base: "main", HeadSHA: "hsha"}
+	fetcher.issues["o/r#51"] = &hub.IssueInfo{Number: 51, Title: "Stitched issue", State: "open"}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	if n := fetcher.calls["issue:o/r#51"]; n == 0 {
+		t.Fatal("issue:o/r#51 never fetched on the same sweep as fetchPR; want a same-sweep fetchIssue")
+	}
+}
+
+func TestBoardFetchPullLabelsDecodingAndRendering(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"number":52,"title":"Add chart","state":"open","merged":false,"base":{"ref":"main"},"head":{"ref":"feature","sha":"hsha"},"labels":[{"name":"needs-human"},{"name":"bug"},{"name":""}]}`))
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	info, _, notModified, err := fetcher.FetchPull(context.Background(), "o/r", 52, "")
+	if err != nil {
+		t.Fatalf("FetchPull err = %v", err)
+	}
+	if notModified {
+		t.Fatal("notModified = true, want false")
+	}
+	if len(info.Labels) != 2 || info.Labels[0] != "needs-human" || info.Labels[1] != "bug" {
+		t.Fatalf("info.Labels = %+v, want [needs-human bug]", info.Labels)
+	}
+
+	// Rendering: a PullInfo with labels surfaces on the board card.
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindWriteBranch, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	wFetcher := newFakeBoardFetcher()
+	wFetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Head: "bot/issue-51", State: "open", HeadSHA: "hsha", Labels: []string{"needs-human"}}
+	w := hub.NewTaskWatcher(srv, wFetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	var resp struct {
+		Cards []struct {
+			PR *struct {
+				Number int      `json:"number"`
+				Labels []string `json:"labels"`
+			} `json:"pr"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].PR == nil {
+		t.Fatal("card PR = nil")
+	}
+	if len(resp.Cards[0].PR.Labels) != 1 || resp.Cards[0].PR.Labels[0] != "needs-human" {
+		t.Fatalf("card PR labels = %+v, want [needs-human]", resp.Cards[0].PR.Labels)
+	}
+}
+
+func TestBoardMultiPRStitchPrefersMergedThenNewer(t *testing.T) {
+	cases := []struct {
+		name       string
+		pr10Merged bool
+		pr11Merged bool
+		wantPR     int
+	}{
+		{"neither merged keeps newer PR", false, false, 11},
+		{"merged target keeps target PR", true, false, 10},
+		{"merged source keeps source PR", false, true, 11},
+		{"both merged keeps newer PR", true, true, 11},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStore(t)
+			seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindWriteBranch, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 10})
+			seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-b", Repo: "o/r", SessionKind: sessions.KindWriteBranch, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 11})
+			spawner := &fakeSpawner{running: map[string]bool{}}
+			srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+			fetcher := newFakeBoardFetcher()
+			pr10 := &hub.PullInfo{Number: 10, Head: "bot/issue-51", State: "open", Base: "main", HeadSHA: "hsha10"}
+			if tc.pr10Merged {
+				pr10.State = "closed"
+				pr10.Merged = true
+				pr10.MergedAt = "2026-08-01T00:00:00Z"
+				pr10.MergeCommitSHA = "msha10"
+				pr10.HeadSHA = ""
+			}
+			pr11 := &hub.PullInfo{Number: 11, Head: "bot/issue-51", State: "open", Base: "main", HeadSHA: "hsha11"}
+			if tc.pr11Merged {
+				pr11.State = "closed"
+				pr11.Merged = true
+				pr11.MergedAt = "2026-08-02T00:00:00Z"
+				pr11.MergeCommitSHA = "msha11"
+				pr11.HeadSHA = ""
+			}
+			fetcher.pulls["o/r#10"] = pr10
+			fetcher.pulls["o/r#11"] = pr11
+			w := hub.NewTaskWatcher(srv, fetcher, 0)
+			srv.SetTaskWatcher(w)
+			w.PollOnce(context.Background())
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+			req.Host = "localhost"
+			srv.Routes().ServeHTTP(rec, req)
+			var resp struct {
+				Cards []struct {
+					IssueNum int `json:"issue_number"`
+					PRNum    int `json:"pr_number"`
+					Sessions []struct {
+						SessionID string `json:"session_id"`
+					} `json:"sessions"`
+				} `json:"cards"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode board response: %v", err)
+			}
+			if len(resp.Cards) != 1 {
+				t.Fatalf("cards = %d, want 1: %+v", len(resp.Cards), resp.Cards)
+			}
+			if resp.Cards[0].PRNum != tc.wantPR {
+				t.Fatalf("card PR = %d, want %d", resp.Cards[0].PRNum, tc.wantPR)
+			}
+			if len(resp.Cards[0].Sessions) != 2 {
+				t.Fatalf("card sessions = %d, want 2", len(resp.Cards[0].Sessions))
+			}
+		})
+	}
+}
+
+func TestBoardStitchedTerminalKeySweep1(t *testing.T) {
+	// Sweep 1: prData is empty when buildCards runs, so the card is a
+	// pre-stitch PR-only card; the terminal entry must still be keyed on the
+	// stitched issue so the sweep-2 stitched card is not re-polled.
+	mergedTime := "2026-08-01T10:00:00Z"
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Head: "bot/issue-51", State: "merged", Merged: true, MergedAt: mergedTime, MergeCommitSHA: "msha", Base: "main"}
+	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"}}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+	pullCalls := fetcher.callsFor("pull:")
+	if pullCalls == 0 {
+		t.Fatal("sweep 1 never fetched the PR")
+	}
+
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != pullCalls {
+		t.Fatalf("pull calls grew after sweep-1 terminal: %d -> %d (terminal entry must be keyed on the stitched issue)", pullCalls, fetcher.callsFor("pull:"))
+	}
+}
