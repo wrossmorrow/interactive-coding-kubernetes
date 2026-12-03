@@ -28,8 +28,7 @@ Helm OCI chart. See README.md for full architecture.
   This is what CI and every agent workflow verify with.
 - `just test-ui` — `node --test ui/app.test.mjs`
 - `just dev` — local session-hub + LocalSpawner + pi-sessiond with fake-pi
-- If you touch a workflow: `actionlint`. Chart/YAML changes must stay
-  valid YAML (CI lints `charts/k8s-agents/Chart.yaml` + `values.yaml`).
+- CI bot PRs cannot push `.github/workflows/**` or `CODEOWNERS`
 
 ## Invariants (do not regress)
 
