@@ -586,6 +586,91 @@ const expandedBoardKeys = new Set();
 // Standalone toggle state and last board payload (for in-place re-renders).
 let showStandaloneCards = false;
 let lastBoardData = null;
+let boardTitleEl = null;
+let boardClearBtn = null;
+let boardCardsContainer = null;
+
+// ── π factory board filters (issue #81) ─────────────
+const BOARD_STATE_FILTERS = [
+  { id: "all", label: "All" },
+  { id: "active", label: "Open & Active" },
+  { id: "backlog", label: "Backlog" },
+  { id: "in-review", label: "In Review" },
+  { id: "needs-human", label: "Needs Human" },
+  { id: "closed", label: "Merged / Closed" },
+];
+const BOARD_STATE_IDS = new Set(BOARD_STATE_FILTERS.map((f) => f.id));
+
+function loadBoardFilters() {
+  const raw = store.get("boardFilters", null) || {};
+  return {
+    state: raw && BOARD_STATE_IDS.has(raw.state) ? raw.state : "all",
+    repo: raw && typeof raw.repo === "string" ? raw.repo : "all",
+    search: raw && typeof raw.search === "string" ? raw.search : "",
+  };
+}
+
+let boardFilters = loadBoardFilters();
+function saveBoardFilters() { store.set("boardFilters", boardFilters); }
+function boardFiltersActive() {
+  return boardFilters.state !== "all" || boardFilters.repo !== "all" || boardFilters.search.trim() !== "";
+}
+function cardLabels(card) {
+  const issue = card && card.issue;
+  return issue && Array.isArray(issue.labels) ? issue.labels.filter((l) => l != null).map((l) => String(l).trim()).filter(Boolean) : [];
+}
+function cardNeedsHuman(card) {
+  const sessions = card && Array.isArray(card.sessions) ? card.sessions : [];
+  if (sessions.some((s) => s && s.status === "needs-attention")) return true;
+  return cardLabels(card).some((l) => l.toLowerCase() === "needs-human");
+}
+function boardIssueN(card) { return boardIssueNumber(card) || 0; }
+function boardPRN(card) { return boardPRNumber(card) || 0; }
+function cardOpenActive(card) {
+  return isActiveCard(card) || (boardIssueN(card) > 0 && boardIssueOpen(card)) || (boardPRN(card) > 0 && boardPROpen(card));
+}
+function cardMatchesState(card, state) {
+  switch (state) {
+    case "all": return true;
+    case "active": return cardOpenActive(card);
+    case "backlog": return boardIssueN(card) > 0 && boardIssueOpen(card) && boardPRN(card) <= 0;
+    case "in-review": return boardPRN(card) > 0 && boardPROpen(card);
+    case "needs-human": return cardNeedsHuman(card);
+    case "closed": return !cardOpenActive(card);
+    default: return true;
+  }
+}
+function cardSearchText(card) {
+  const issue = card && card.issue;
+  const pr = card && card.pr;
+  const issueN = boardIssueN(card);
+  const prN = boardPRN(card);
+  const parts = [String((card && card.repo) || "")];
+  if (issueN) parts.push(`#${issueN}`, `issue #${issueN}`, String(issueN));
+  if (prN) parts.push(`#${prN}`, `pr #${prN}`, String(prN));
+  if (issue && issue.title) parts.push(String(issue.title));
+  if (pr && pr.title) parts.push(String(pr.title));
+  for (const l of cardLabels(card)) parts.push(l);
+  return parts.join(" ").toLowerCase();
+}
+function cardMatchesSearch(card, q) {
+  const needle = String(q || "").trim().toLowerCase();
+  if (!needle) return true;
+  return cardSearchText(card).includes(needle);
+}
+function cardMatchesRepo(card, repo) {
+  return repo === "all" || String((card && card.repo) || "") === repo;
+}
+function matchBoardFilters(card) {
+  return cardMatchesState(card, boardFilters.state)
+    && cardMatchesRepo(card, boardFilters.repo)
+    && cardMatchesSearch(card, boardFilters.search);
+}
+function distinctBoardRepos(allCards) {
+  const seen = new Set();
+  for (const c of allCards) { const r = c && c.repo; if (r) seen.add(r); }
+  return [...seen].sort();
+}
 
 function renderBoardSession(s) {
   const btn = el("button", "bsess");
@@ -784,8 +869,19 @@ function renderBoardCard(card) {
     const prN = fallbackPrNumber(card);
     if (prN) head.append(el("span", "dim", `PR #${prN}`));
     else if (isPipelineCard(card)) head.append(el("span", "dim", "no PR yet"));
+    if (issue && issue.title) head.append(el("span", "board-issue-title", issue.title));
   }
   wrap.append(head);
+
+  const labels = cardLabels(card);
+  if (labels.length) {
+    const labelsRow = el("div", "board-labels");
+    for (const label of labels) {
+      const warn = label.toLowerCase() === "needs-human";
+      labelsRow.append(el("span", "blab" + (warn ? " warn" : ""), label));
+    }
+    wrap.append(labelsRow);
+  }
 
   const chips = el("div", "board-chips");
   for (const c of stageChips(card)) chips.append(el("span", "bchip " + c.cls, c.text));
@@ -898,22 +994,59 @@ async function openSubmitIssueModal(sessionId, fallbackRepo) {
   showIssueModal({ repo, title: draft.title, body: draft.body, sessionId: sessionId || "" });
 }
 
+function boardHeaderTitle() {
+  const allCards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+  const pipelineCards = allCards.filter(isPipelineCard);
+  const base = showStandaloneCards ? allCards : pipelineCards;
+  const filtered = base.filter(matchBoardFilters);
+  if (boardFiltersActive()) {
+    return `π factory — ${filtered.length} of ${base.length} task${base.length === 1 ? "" : "s"}`;
+  }
+  // Board header count: standalone-revealed view shows the pipeline split of
+  // the total ("X of Y tasks"); otherwise the visible count ("X tasks").
+  return showStandaloneCards
+    ? `π factory — ${pipelineCards.length} of ${allCards.length} task${allCards.length === 1 ? "" : "s"}`
+    : `π factory — ${base.length} task${base.length === 1 ? "" : "s"}`;
+}
+
+function boardEmptyMessage() {
+  return boardFiltersActive() ? "No tasks match the active filters." : "No pipeline tasks yet.";
+}
+
+function populateBoardCards(container) {
+  const allCards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+  const base = showStandaloneCards ? allCards : allCards.filter(isPipelineCard);
+  const filtered = base.filter(matchBoardFilters);
+  container.textContent = "";
+  if (!filtered.length) {
+    container.append(el("div", "board-empty dim", boardEmptyMessage()));
+    return;
+  }
+  for (const card of filtered) container.append(renderBoardCard(card));
+}
+
+function applyBoardFilters() {
+  if (boardTitleEl) boardTitleEl.textContent = boardHeaderTitle();
+  if (boardClearBtn) boardClearBtn.hidden = !boardFiltersActive();
+  if (boardCardsContainer) populateBoardCards(boardCardsContainer);
+}
+
 function renderBoard(data) {
   lastBoardData = data || null;
   const box = $("#board");
   box.textContent = "";
-  const head = el("div", "board-head");
   const allCards = data && Array.isArray(data.cards) ? data.cards : [];
   const pipelineCards = allCards.filter(isPipelineCard);
   const standaloneCount = allCards.length - pipelineCards.length;
-  const cards = showStandaloneCards ? allCards : pipelineCards;
-  // Header count: when standalone cards are revealed, show the filtered
-  // (pipeline) count of the total so the hidden-or-revealed split is visible
-  // ("X of Y tasks"); otherwise show the visible count ("X tasks").
-  const title = showStandaloneCards
-    ? `π factory — ${pipelineCards.length} of ${allCards.length} task${allCards.length === 1 ? "" : "s"}`
-    : `π factory — ${cards.length} task${cards.length === 1 ? "" : "s"}`;
-  head.append(el("span", "board-title", title));
+  // Drop a persisted repo filter that no longer exists in the payload.
+  const repos = distinctBoardRepos(allCards);
+  if (boardFilters.repo !== "all" && !repos.includes(boardFilters.repo)) {
+    boardFilters.repo = "all";
+    saveBoardFilters();
+  }
+  const head = el("div", "board-head");
+  boardTitleEl = el("span", "board-title", boardHeaderTitle());
+  head.append(boardTitleEl);
   if (standaloneCount > 0 || showStandaloneCards) {
     const toggle = el("button", "board-toggle", showStandaloneCards ? "Hide standalone" : "Show standalone");
     toggle.type = "button";
@@ -935,11 +1068,69 @@ function renderBoard(data) {
     head.append(planTask, newIssue);
   }
   box.append(head);
-  if (!cards.length) {
-    box.append(el("div", "board-empty dim", "No pipeline tasks yet."));
-    return;
+
+  const filterBar = el("div", "board-filters");
+  const stateWrap = el("label", "board-filter-item");
+  stateWrap.append(el("span", "board-filter-label", "State"));
+  const stateSel = el("select", "board-filter-state");
+  for (const f of BOARD_STATE_FILTERS) {
+    const o = el("option", null, f.label);
+    o.value = f.id;
+    stateSel.append(o);
   }
-  for (const card of cards) box.append(renderBoardCard(card));
+  stateSel.value = boardFilters.state;
+  stateSel.addEventListener("change", () => {
+    boardFilters.state = stateSel.value;
+    saveBoardFilters();
+    applyBoardFilters();
+  });
+  stateWrap.append(stateSel);
+  const repoWrap = el("label", "board-filter-item");
+  repoWrap.append(el("span", "board-filter-label", "Repo"));
+  const repoSel = el("select", "board-filter-repo");
+  const allOpt = el("option", null, "All repos");
+  allOpt.value = "all";
+  repoSel.append(allOpt);
+  for (const r of repos) {
+    const o = el("option", null, r);
+    o.value = r;
+    repoSel.append(o);
+  }
+  repoSel.value = boardFilters.repo;
+  repoSel.addEventListener("change", () => {
+    boardFilters.repo = repoSel.value;
+    saveBoardFilters();
+    applyBoardFilters();
+  });
+  repoWrap.append(repoSel);
+  const searchInput = el("input", "board-filter-search");
+  searchInput.type = "search";
+  searchInput.placeholder = "Search repo, issue, PR, title, labels…";
+  searchInput.value = boardFilters.search;
+  searchInput.addEventListener("input", () => {
+    boardFilters.search = searchInput.value;
+    saveBoardFilters();
+    applyBoardFilters();
+  });
+  boardClearBtn = el("button", "board-filter-clear", "Clear");
+  boardClearBtn.type = "button";
+  boardClearBtn.hidden = !boardFiltersActive();
+  boardClearBtn.onclick = () => {
+    boardFilters.state = "all";
+    boardFilters.repo = "all";
+    boardFilters.search = "";
+    saveBoardFilters();
+    stateSel.value = "all";
+    repoSel.value = "all";
+    searchInput.value = "";
+    applyBoardFilters();
+  };
+  filterBar.append(stateWrap, repoWrap, searchInput, boardClearBtn);
+  box.append(filterBar);
+
+  boardCardsContainer = el("div", "board-cards");
+  populateBoardCards(boardCardsContainer);
+  box.append(boardCardsContainer);
 }
 
 async function loadBoard() {
