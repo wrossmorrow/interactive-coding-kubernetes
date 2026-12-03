@@ -30,7 +30,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0.1.7
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0
     with:
       runner: interactive-coding-kubernetes-review
       instructions: |
@@ -87,7 +87,7 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.7
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0
         with:
           mode: resolve-threads
           repo: ${{ github.repository }}

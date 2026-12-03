@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   sync:
-    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-sync-prs.yml@v0.1.7
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-sync-prs.yml@v0
     with:
       author-runner: interactive-coding-kubernetes-author
       merge-bot-app-id: ${{ vars.MERGE_BOT_APP_ID }}
