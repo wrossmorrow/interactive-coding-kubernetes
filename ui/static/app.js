@@ -2334,10 +2334,20 @@ async function pollMetrics() {
   let data;
   try {
     const r = await fetch(sessionAPI("/api/metrics"));
+    // The user may have switched sessions (or left the sessions view) while
+    // the fetch was in flight; a stale response must not touch the chip or
+    // stop the polling of the session that is current now.
+    if (H.currentId !== id || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) return;
     if (r.status === 404) { stopMetricsPolling(); hideMetricsChip(); return; }
     if (!r.ok) { hideMetricsChip(); return; }
     data = await r.json();
-  } catch (e) { hideMetricsChip(); return; }
+  } catch (e) {
+    // Only hide the chip if the failing response belongs to the current session.
+    if (H.currentId === id && currentView() === VIEWS.SESSIONS && isLiveSession(H.currentMeta)) hideMetricsChip();
+    return;
+  }
+  // Re-check identity after the whole fetch finished (r.json() is awaited).
+  if (H.currentId !== id || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) return;
   const records = data && Array.isArray(data.records) ? data.records : [];
   lastLiveRecords = records;
   if (!records.length) { hideMetricsChip(); return; }
@@ -2450,6 +2460,9 @@ async function openArchivedMetricsPopover() {
     if (!r.ok) return; // fail open on 404 / network error
     data = await r.json();
   } catch (e) { return; }
+  // The user may have switched sessions (or left the sessions view) while
+  // the fetch was in flight; a stale response must not render the popover.
+  if (H.currentId !== id || currentView() !== VIEWS.SESSIONS) return;
   const samples = data && Array.isArray(data.samples) ? data.samples : [];
   const summary = H.currentMeta && H.currentMeta.resource_summary ? H.currentMeta.resource_summary : null;
   if (!samples.length && !summary) return;
