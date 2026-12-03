@@ -557,6 +557,61 @@ test("session_updated refreshes the transcript and swaps the banner on active→
   assert.ok(acts.includes("Fork Session"), `expected Fork button, got ${JSON.stringify(acts)}`);
 });
 
+test("session_updated paints the metrics chip for an automated session carrying resource_summary", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta });
+  assert.equal(env.element("#f-metrics").hidden, true, "chip starts hidden (no resource_summary at boot)");
+  env.fireSessionEvent({
+    type: "session_updated",
+    session: {
+      ...automatedMeta,
+      updated_at: "2025-01-01T00:00:05Z",
+      resource_summary: { cpu_sec: 42.1, throttled_sec: 2.3, peak_mem_bytes: Math.round(1.4 * 1024 * 1024 * 1024), peak_disk_bytes: Math.round(1.8 * 1024 * 1024 * 1024), peak_pids: 18, peak_threads: 30 },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  const chip = env.element("#f-metrics");
+  assert.equal(chip.hidden, false, "chip is visible after resource_summary session_updated");
+  assert.match(chip.textContent, /peak 1\.4Gi/);
+  assert.match(chip.textContent, /42\.1s CPU/);
+  assert.match(chip.textContent, /18p$/);
+  assert.equal(env.metricsCalls().length, 0, "no live poller fetch for automated sessions");
+});
+
+test("session_updated with closed status keeps the metrics chip visible/updated", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta });
+  env.fireSessionEvent({
+    type: "session_updated",
+    session: { ...automatedMeta, resource_summary: { cpu_sec: 12.5, peak_mem_bytes: Math.round(1.0 * 1024 * 1024 * 1024), peak_pids: 9 } },
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.element("#f-metrics").hidden, false, "chip visible for the open automated session");
+
+  env.fireSessionEvent({
+    type: "session_updated",
+    session: { ...automatedMeta, status: "closed", updated_at: "2025-01-01T00:00:10Z", ended_at: "2025-01-01T00:00:10Z", end_reason: "completed", resource_summary: { cpu_sec: 42.1, throttled_sec: 2.3, peak_mem_bytes: Math.round(1.4 * 1024 * 1024 * 1024), peak_disk_bytes: Math.round(1.8 * 1024 * 1024 * 1024), peak_pids: 18, peak_threads: 30 } },
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  const chip = env.element("#f-metrics");
+  assert.equal(chip.hidden, false, "chip stays visible after active→closed transition");
+  assert.match(chip.textContent, /peak 1\.4Gi/);
+  assert.match(chip.textContent, /42\.1s CPU/);
+  assert.match(chip.textContent, /18p$/);
+});
+
+test("automated session chip click opens the archived popover with samples", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, resource_summary: { cpu_sec: 42.1, throttled_sec: 2.3, peak_mem_bytes: Math.round(1.4 * 1024 * 1024 * 1024), peak_disk_bytes: Math.round(1.8 * 1024 * 1024 * 1024), peak_pids: 18, peak_threads: 30 } },
+    archivedMetricsSamples: [
+      { v: 1, ts: "2025-01-01T00:00:00Z", cpu_usec: 1000000, throttled_usec: 200000, mem_bytes: Math.round(1.1 * 1024 * 1024 * 1024), mem_limit: Math.round(4.0 * 1024 * 1024 * 1024), mem_peak: Math.round(1.4 * 1024 * 1024 * 1024), disk_used: Math.round(1.7 * 1024 * 1024 * 1024), disk_limit: Math.round(8.0 * 1024 * 1024 * 1024), pids: 15, threads: 26, top_procs: [{ name: "agent", cpu_usec: 800000, mem_bytes: Math.round(0.9 * 1024 * 1024 * 1024) }] },
+    ],
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "summary chip" });
+  assert.equal(env.archivedMetricsCalls().length, 0, "popover is fetched lazily on click");
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  assert.equal(env.archivedMetricsCalls().length, 1, "click fetched the archived metrics");
+});
+
 test("automated sessions with status active after SSE events do not become live", async () => {
   const env = await bootApp({ metaOverride: automatedMeta });
   env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, running: true, status: "active" } });

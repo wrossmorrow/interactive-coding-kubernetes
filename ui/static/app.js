@@ -1931,6 +1931,10 @@ function connectHubEvents() {
             if (isAutomatedSession(ev.session)) {
               const wasActive = prevMeta && prevMeta.status === "active";
               refreshAutomatedTranscript();
+              // Paint the summary-backed metrics chip from the new meta; the
+              // 5s live poller never runs for automated sessions, so SSE-driven
+              // repaint is the only path that refreshes it.
+              paintMetricsChip();
               if (wasActive && ev.session.status !== "active") showArchiveBanner(ev.session);
             } else {
               const wasLive = isLiveSession(prevMeta);
