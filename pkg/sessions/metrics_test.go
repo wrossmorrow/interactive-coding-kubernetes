@@ -256,6 +256,24 @@ func TestUploaderMetricsBufferCappedAndThinned(t *testing.T) {
 	if got := len(stored); got != maxMetricSamples {
 		t.Fatalf("expected exactly %d samples, got %d", maxMetricSamples, got)
 	}
+	// The summary must keep the cumulative total across the whole buffer even
+	// though the stored object is thinned (drops irreversibly).
+	wantCPU := float64(200*201) / 2 // sum(1..200) s = 20100.0
+	if st.Metadata.ResourceSummary.CPUSec != wantCPU {
+		t.Fatalf("cpu_sec = %v, want %v (cumulative, not thinned)", st.Metadata.ResourceSummary.CPUSec, wantCPU)
+	}
+	// The persisted metadata carries the same cumulative roll-up.
+	rawMeta, err := store.Get(ctx, MetadataKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta Metadata
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.ResourceSummary == nil || meta.ResourceSummary.CPUSec != wantCPU {
+		t.Fatalf("persisted cpu_sec = %v, want %v", meta.ResourceSummary, wantCPU)
+	}
 }
 
 func TestWriteMetricsEmptyIsNoop(t *testing.T) {

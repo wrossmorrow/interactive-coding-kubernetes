@@ -486,12 +486,16 @@ func (u *Uploader) writeMetricsLocked(ctx context.Context, st *State, ref *Ref) 
 			st.MetricSamples = append(st.MetricSamples, sample)
 		}
 	}
+	// Summarize from the full buffer before thinning: the cap drops samples
+	// irreversibly, so the persisted resource_summary must keep the cumulative
+	// totals (cpu_sec/throttled_sec sums, peak maxima) while the stored object
+	// stays small.
+	if st.Metadata != nil {
+		st.Metadata.ResourceSummary = SummarizeResourceSamples(st.MetricSamples)
+	}
 	st.MetricSamples = thinMetricSamples(st.MetricSamples, maxMetricSamples)
 	if err := WriteMetrics(ctx, u.store, st.SessionKey, st.MetricSamples); err != nil {
 		return err
-	}
-	if st.Metadata != nil {
-		st.Metadata.ResourceSummary = SummarizeResourceSamples(st.MetricSamples)
 	}
 	return nil
 }
