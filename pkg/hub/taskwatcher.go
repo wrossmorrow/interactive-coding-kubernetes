@@ -51,6 +51,7 @@ type BoardPR struct {
 
 // BoardCheck is a single check-run on the merge (or head) commit.
 type BoardCheck struct {
+	Id         int64  `json:"id,omitempty"`
 	Name       string `json:"name"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
@@ -137,6 +138,7 @@ type IssueInfo struct {
 
 // CheckRunInfo is a single check-run on a commit.
 type CheckRunInfo struct {
+	Id         int64  `json:"id"`
 	Name       string `json:"name"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
@@ -382,9 +384,10 @@ func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue 
 }
 
 func (g *GitHubBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]CheckRunInfo, string, bool, error) {
-	u := fmt.Sprintf("%s/repos/%s/commits/%s/check-runs", g.baseURL(), repo, url.PathEscape(sha))
+	u := fmt.Sprintf("%s/repos/%s/commits/%s/check-runs?filter=latest&per_page=100", g.baseURL(), repo, url.PathEscape(sha))
 	var raw struct {
 		CheckRuns []struct {
+			Id         int64  `json:"id"`
 			Name       string `json:"name"`
 			Status     string `json:"status"`
 			Conclusion string `json:"conclusion"`
@@ -398,8 +401,20 @@ func (g *GitHubBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sh
 		return nil, etag, true, nil
 	}
 	out := make([]CheckRunInfo, 0, len(raw.CheckRuns))
+	// Defense-in-depth: filter=latest should already collapse re-runs to the
+	// latest attempt per check name, but dedup here too in case the API ever
+	// ignores the filter. Highest id wins (latest attempt).
+	keep := make(map[string]int, len(raw.CheckRuns))
 	for _, c := range raw.CheckRuns {
-		out = append(out, CheckRunInfo{Name: c.Name, Status: c.Status, Conclusion: c.Conclusion})
+		idx, seen := keep[c.Name]
+		if !seen || c.Id > out[idx].Id {
+			if seen {
+				out[idx] = CheckRunInfo{Id: c.Id, Name: c.Name, Status: c.Status, Conclusion: c.Conclusion}
+			} else {
+				keep[c.Name] = len(out)
+				out = append(out, CheckRunInfo{Id: c.Id, Name: c.Name, Status: c.Status, Conclusion: c.Conclusion})
+			}
+		}
 	}
 	return out, newETag, false, nil
 }
@@ -911,6 +926,9 @@ func checksTerminal(checks []CheckRunInfo) bool {
 		if checks[i].Status != "completed" {
 			return false
 		}
+		if failingRunConclusion(checks[i].Conclusion) {
+			return false
+		}
 	}
 	return true
 }
@@ -939,7 +957,7 @@ func cardTerminal(pr *PullInfo, checks []CheckRunInfo, mainBuild *ActionsRunInfo
 	if mainBuild == nil {
 		return runsKnown
 	}
-	return mainBuild.Status == "completed"
+	return mainBuild.Status == "completed" && !failingRunConclusion(mainBuild.Conclusion)
 }
 
 // ---------- The TaskWatcher ----------
@@ -1479,7 +1497,7 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 			}
 		}
 		for _, ch := range c.checks {
-			card.Checks = append(card.Checks, BoardCheck{Name: ch.Name, Status: ch.Status, Conclusion: ch.Conclusion})
+			card.Checks = append(card.Checks, BoardCheck{Id: ch.Id, Name: ch.Name, Status: ch.Status, Conclusion: ch.Conclusion})
 		}
 		if c.mainBuild != nil {
 			card.MainBuild = &BoardRun{Status: c.mainBuild.Status, Conclusion: c.mainBuild.Conclusion, HTMLURL: c.mainBuild.HTMLURL}

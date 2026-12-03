@@ -317,6 +317,136 @@ func TestBoardStitchByHeadBranchAndBody(t *testing.T) {
 	}
 }
 
+func TestFetchCheckRunsLatestFilterAndDedupsByID(t *testing.T) {
+	var gotRequestURI string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRequestURI = r.URL.RequestURI()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"check_runs":[
+			{"id":10,"name":"build","status":"completed","conclusion":"failure"},
+			{"id":20,"name":"build","status":"completed","conclusion":"success"}
+		]}`))
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	out, _, notModified, err := fetcher.FetchCheckRuns(context.Background(), "o/r", "sha", "")
+	if err != nil {
+		t.Fatalf("FetchCheckRuns err = %v", err)
+	}
+	if notModified {
+		t.Fatal("notModified = true, want false")
+	}
+	if !strings.Contains(gotRequestURI, "check-runs?") ||
+		!strings.Contains(gotRequestURI, "filter=latest") ||
+		!strings.Contains(gotRequestURI, "per_page=100") {
+		t.Fatalf("requested URL = %q, want filter=latest&per_page=100", gotRequestURI)
+	}
+	if len(out) != 1 {
+		t.Fatalf("checks = %+v, want one deduped entry", out)
+	}
+	if out[0].Id != 20 || out[0].Name != "build" || out[0].Conclusion != "success" {
+		t.Fatalf("deduped check = %+v, want highest-id (id=20) success attempt", out[0])
+	}
+}
+
+// TestBoardMergedCardFailureStaysPollingUntilGreen: a merged card whose
+// check-runs and main build complete with failure must not be marked terminal
+// in the sweep that first sees the failure. Once the re-run reports green the
+// card flips to green and only then becomes terminal.
+func TestBoardMergedCardFailureStaysPollingUntilGreen(t *testing.T) {
+	mergedTime := "2026-08-01T10:00:00Z"
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: mergedTime, MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha"}
+	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "failure"}}
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "failure", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"}}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+	pullCalls := fetcher.callsFor("pull:")
+
+	metas := []sessions.Metadata{{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52}}
+	views := w.BoardCards(metas)
+	if len(views) != 1 {
+		t.Fatalf("cards = %d, want 1", len(views))
+	}
+	if views[0].Checks[0].Conclusion != "failure" {
+		t.Fatalf("check conclusion = %q, want failure", views[0].Checks[0].Conclusion)
+	}
+	if views[0].MainBuild == nil || views[0].MainBuild.Conclusion != "failure" {
+		t.Fatalf("main_build = %+v, want completed/failure", views[0].MainBuild)
+	}
+
+	// A failure must not mark the card terminal: the next sweep re-polls.
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != pullCalls+1 {
+		t.Fatalf("pull calls = %d, want %d (failed card must keep polling)", fetcher.callsFor("pull:"), pullCalls+1)
+	}
+
+	// Re-run goes green: drop cached etags so fresh data is fetched.
+	fetcher.tegs["checks:o/r#msha"] = ""
+	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	fetcher.tegs["runs:o/r#msha"] = ""
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"}}
+	w.PollOnce(context.Background())
+
+	views = w.BoardCards(metas)
+	if len(views) != 1 {
+		t.Fatalf("cards = %d, want 1", len(views))
+	}
+	if views[0].Checks[0].Conclusion != "success" {
+		t.Fatalf("check conclusion = %q, want success", views[0].Checks[0].Conclusion)
+	}
+	if views[0].MainBuild == nil || views[0].MainBuild.Conclusion != "success" {
+		t.Fatalf("main_build = %+v, want completed/success", views[0].MainBuild)
+	}
+
+	// Green sweep made the card terminal: no further polling.
+	greenCalls := fetcher.callsFor("pull:")
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != greenCalls {
+		t.Fatalf("pull calls grew after green-terminal sweep: %d -> %d", greenCalls, fetcher.callsFor("pull:"))
+	}
+}
+
+// TestBoardMergedCardPassingChecksTerminalSameSweep: a merged card whose
+// checks and main build pass becomes terminal on the same sweep that sees the
+// green data (no extra poll needed).
+func TestBoardMergedCardPassingChecksTerminalSameSweep(t *testing.T) {
+	mergedTime := "2026-08-01T10:00:00Z"
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: mergedTime, MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha"}
+	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"}}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+	pullCalls := fetcher.callsFor("pull:")
+
+	views := w.BoardCards([]sessions.Metadata{{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52}})
+	if len(views) != 1 {
+		t.Fatalf("cards = %d, want 1", len(views))
+	}
+	if views[0].Checks[0].Conclusion != "success" || views[0].MainBuild == nil || views[0].MainBuild.Conclusion != "success" {
+		t.Fatalf("views = %+v, want green check and main_build", views[0])
+	}
+
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != pullCalls {
+		t.Fatalf("pull calls grew after same-sweep terminal: %d -> %d", pullCalls, fetcher.callsFor("pull:"))
+	}
+}
+
 func TestBoardTerminalCardStopsPolling(t *testing.T) {
 	mergedTime := "2026-08-01T10:00:00Z"
 	store := newStore(t)
