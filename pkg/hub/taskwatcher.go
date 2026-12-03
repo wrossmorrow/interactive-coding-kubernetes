@@ -911,6 +911,14 @@ func checksTerminal(checks []CheckRunInfo) bool {
 	return true
 }
 
+// emptyRunsTerminalSweeps is the number of consecutive sweeps that must see
+// the same definitively-fetched empty push-run set on a merged card before
+// the vacuous-terminal path is accepted. It guards against Actions
+// registration lag: a merge push's runs may register seconds after the first
+// fetch, and marking the card terminal on the first clean empty fetch would
+// permanently hide them.
+const emptyRunsTerminalSweeps = 3
+
 // cardTerminal: PR merged, all check-runs on the merge commit terminal, and
 // all push runs on the merge commit concluded. A commit with no push runs
 // (a workflow never triggered for that push) is vacuously terminal — but
@@ -949,25 +957,30 @@ type TaskWatcher struct {
 	checksData  map[string][]CheckRunInfo
 	runsData    map[string][]ActionsRunInfo
 	runsFetched map[string]bool
-	policyData  map[string]*AutomergePolicy
+	// emptyRunsStreak counts consecutive sweeps in which a merged card's
+	// push-run set was definitively fetched but vacuously empty. A vacuous
+	// terminal is only accepted after emptyRunsTerminalSweeps such sweeps.
+	emptyRunsStreak map[string]int
+	policyData      map[string]*AutomergePolicy
 }
 
 // NewTaskWatcher creates a board poller. interval<=0 disables Start.
 func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration) *TaskWatcher {
 	return &TaskWatcher{
-		hub:         hub,
-		fetcher:     fetcher,
-		interval:    interval,
-		maxAge:      14 * 24 * time.Hour,
-		etags:       map[string]string{},
-		terminal:    map[string]bool{},
-		prData:      map[string]*PullInfo{},
-		filesData:   map[string][]string{},
-		issueData:   map[string]*IssueInfo{},
-		checksData:  map[string][]CheckRunInfo{},
-		runsData:    map[string][]ActionsRunInfo{},
-		runsFetched: map[string]bool{},
-		policyData:  map[string]*AutomergePolicy{},
+		hub:             hub,
+		fetcher:         fetcher,
+		interval:        interval,
+		maxAge:          14 * 24 * time.Hour,
+		etags:           map[string]string{},
+		terminal:        map[string]bool{},
+		prData:          map[string]*PullInfo{},
+		filesData:       map[string][]string{},
+		issueData:       map[string]*IssueInfo{},
+		checksData:      map[string][]CheckRunInfo{},
+		runsData:        map[string][]ActionsRunInfo{},
+		runsFetched:     map[string]bool{},
+		emptyRunsStreak: map[string]int{},
+		policyData:      map[string]*AutomergePolicy{},
 	}
 }
 
@@ -1124,16 +1137,27 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		var mainBuild *ActionsRunInfo
 		var checks []CheckRunInfo
 		runsKnown := false
-		if pr != nil {
-			if mergeSHA != "" {
-				runsKey := fmt.Sprintf("%s#%s", c.repo, mergeSHA)
-				runsKnown = w.runsFetched[runsKey]
-				mainBuild = aggregatePushRuns(w.runsData[runsKey])
-				checks = w.checksData[runsKey]
-			}
+		runsKey := ""
+		if pr != nil && mergeSHA != "" {
+			runsKey = fmt.Sprintf("%s#%s", c.repo, mergeSHA)
+			runsKnown = w.runsFetched[runsKey]
+			mainBuild = aggregatePushRuns(w.runsData[runsKey])
+			checks = w.checksData[runsKey]
 		}
 		if cardTerminal(pr, checks, mainBuild, runsKnown) {
+			if mainBuild == nil && runsKey != "" {
+				// Vacuous-terminal path: accept it only after the same empty
+				// set has been seen for emptyRunsTerminalSweeps consecutive
+				// sweeps, so late-registered runs are not missed.
+				w.emptyRunsStreak[runsKey]++
+				if w.emptyRunsStreak[runsKey] < emptyRunsTerminalSweeps {
+					w.mu.Unlock()
+					continue
+				}
+			}
 			w.terminal[c.key()] = true
+		} else if runsKey != "" {
+			delete(w.emptyRunsStreak, runsKey)
 		}
 		w.mu.Unlock()
 	}

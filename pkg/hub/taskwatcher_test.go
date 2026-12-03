@@ -723,13 +723,70 @@ func TestBoardZeroPushRunsTerminal(t *testing.T) {
 
 	w := hub.NewTaskWatcher(srv, fetcher, 0)
 	w.PollOnce(context.Background())
-	pullCalls := fetcher.callsFor("pull:")
 
-	// No push runs were triggered for the merge commit: the card is still
-	// terminal and main_build stays null.
+	// No push runs were triggered for the merge commit: during the grace
+	// window the card must keep polling on each sweep.
+	w.PollOnce(context.Background())
+	w.PollOnce(context.Background())
+	pullCalls := fetcher.callsFor("pull:")
+	if pullCalls != 3 {
+		t.Fatalf("pull calls = %d, want 3 (grace window must keep polling)", pullCalls)
+	}
+
+	// After emptyRunsTerminalSweeps (3) consecutive empty-set sweeps the card
+	// is vacuously terminal and stops polling.
 	w.PollOnce(context.Background())
 	if fetcher.callsFor("pull:") != pullCalls {
 		t.Fatalf("pull calls grew after vacuous-terminal sweep: %d -> %d", pullCalls, fetcher.callsFor("pull:"))
+	}
+}
+
+// TestBoardEmptyRunsGraceWindowLateRuns: runs registered after the first
+// (empty) fetch must surface on the card instead of being hidden by a
+// premature vacuous-terminal verdict.
+func TestBoardEmptyRunsGraceWindowLateRuns(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha"}
+	fetcher.checks["o/r#msha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+
+	// A run registers late (Actions registration lag) before the grace window
+	// expires: the fake drops its old etag so the next fetch reports fresh data.
+	fetcher.tegs["runs:o/r#msha"] = ""
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{{Status: "in_progress", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"}}
+	w.PollOnce(context.Background())
+	pullCalls := fetcher.callsFor("pull:")
+
+	// The card is not terminal and main_build renders the late run.
+	views := w.BoardCards([]sessions.Metadata{{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52}})
+	if views == nil || len(views) != 1 {
+		t.Fatalf("views = %v, want 1 card", views)
+	}
+	if views[0].MainBuild == nil || views[0].MainBuild.Status != "in_progress" {
+		t.Fatalf("main_build = %+v, want in_progress late-registered run", views[0].MainBuild)
+	}
+
+	// Card keeps polling while the run is in progress (not vacuously terminal).
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != pullCalls+1 {
+		t.Fatalf("pull calls = %d, want %d (in-progress run must not mark card terminal)", fetcher.callsFor("pull:"), pullCalls+1)
+	}
+
+	// Run completes: terminal on the following sweep.
+	fetcher.tegs["runs:o/r#msha"] = ""
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"}}
+	w.PollOnce(context.Background())
+	pullCalls = fetcher.callsFor("pull:")
+	w.PollOnce(context.Background())
+	if fetcher.callsFor("pull:") != pullCalls {
+		t.Fatalf("pull calls grew after completed-runs terminal sweep: %d -> %d", pullCalls, fetcher.callsFor("pull:"))
 	}
 }
 
