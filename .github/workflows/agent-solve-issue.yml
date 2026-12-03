@@ -7,16 +7,6 @@ on:
         description: GitHub issue number to implement and open a PR for
         required: true
         type: string
-      branch:
-        description: Target branch name (defaults to bot/issue-<issue_number>)
-        required: false
-        type: string
-        default: ""
-      extra_instructions:
-        description: Optional extra guidance appended to the agent prompt
-        required: false
-        type: string
-        default: ""
       resume_run_id:
         description: Optional workflow run ID whose WIP patch artifact to restore before solving
         required: false
@@ -47,13 +37,11 @@ jobs:
           startsWith(github.event.comment.body, '/solve')
         )
       }}
-    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-solve-issue.yml@v0.1.5
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-solve-issue.yml@v0.1.7
     with:
       runner: interactive-coding-kubernetes-author
-      issue-number: ${{ format('{0}', inputs.issue_number || github.event.issue.number) }}
+      issue-number: ${{ inputs.issue_number || github.event.issue.number }}
       event-name: ${{ github.event_name }}
-      target-branch: ${{ inputs.branch || '' }}
-      extra-instructions: ${{ inputs.extra_instructions || '' }}
-      comment-body: ${{ github.event.comment.body || '' }}
+      comment-body: ${{ github.event.comment.body }}
+      resume-run-id: ${{ inputs.resume_run_id }}
       verify-command: just check
-      resume-run-id: ${{ inputs.resume_run_id || '' }}
