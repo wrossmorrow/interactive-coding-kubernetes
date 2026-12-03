@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -57,12 +58,14 @@ func main() {
 		authLogoutURL         = flag.String("auth-logout-url", os.Getenv("SESSION_AUTH_LOGOUT_URL"), "sign-out URL surfaced to the UI (e.g. /oauth2/sign_out)")
 		flushIntervalSec      = flag.Int("flush-interval", 30, "periodic flush interval (seconds) for spawned daemons")
 		wakeupInterval        = flag.Int("wakeup-interval", 60, "GitHub PR wake-up poll interval in seconds (0 disables polling)")
-		boardInterval         = flag.Int("board-interval", 120, "PR board poll interval in seconds (0 disables polling)")
+		boardInterval         = flag.Int("board-interval", 30, "PR board poll interval in seconds (0 disables polling)")
 		githubToken           = flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "optional static GitHub token for PR wake-up polling")
 		githubAppID           = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID for PR wake-up polling (preferred over static token)")
 		githubInstallID       = flag.String("github-app-installation-id", os.Getenv("GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID for PR wake-up polling")
 		githubKeyPath         = flag.String("github-app-private-key-path", os.Getenv("GITHUB_APP_PRIVATE_KEY_PATH"), "path to GitHub App private key PEM for PR wake-up polling")
 		repoCacheTTLFlag      = flag.Duration("repo-cache-ttl", envDuration("SESSION_HUB_REPO_CACHE_TTL", 5*time.Minute), "repo list cache TTL (e.g. 5m); 0 disables caching")
+		boardPollConcurrency  = flag.Int("board-poll-concurrency", envInt("BOARD_POLL_CONCURRENCY", 8), "max concurrent GitHub fetches per board sweep (0/negative falls back to default 8)")
+		board404CacheTTLFlag  = flag.Duration("board-404-cache-ttl", envDuration("BOARD_404_CACHE_TTL", 15*time.Minute), "negative-cache TTL for per-repo open-issue 404s (e.g. 15m); 0 disables the cache")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace      = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
@@ -239,6 +242,15 @@ func main() {
 		RepoListCacheTTL:       repoCacheTTL,
 	})
 
+	// Explicit 0 disables caching; a zero hub value defaults to 15m, so the
+	// disabled state is passed as an explicit negative sentinel.
+	var board404CacheTTL time.Duration
+	if *board404CacheTTLFlag != 0 {
+		board404CacheTTL = *board404CacheTTLFlag
+	} else {
+		board404CacheTTL = -time.Nanosecond
+	}
+
 	if *boardInterval > 0 {
 		var fetcher *hub.GitHubBoardFetcher
 		staticTok := strings.TrimSpace(*githubToken)
@@ -253,7 +265,7 @@ func main() {
 			log.Printf("PR board watcher disabled (no GitHub App or GITHUB_TOKEN configured)")
 		}
 		if fetcher != nil {
-			board := hub.NewTaskWatcher(srv, fetcher, time.Duration(*boardInterval)*time.Second)
+			board := hub.NewTaskWatcher(srv, fetcher, time.Duration(*boardInterval)*time.Second, hub.WithBoardPollWorkers(*boardPollConcurrency), hub.WithNotFoundCacheTTL(board404CacheTTL))
 			srv.SetTaskWatcher(board)
 			stopBoard := board.Start(context.Background())
 			defer stopBoard()
@@ -469,6 +481,19 @@ func buildGitHubAppTokenProvider(appID, installID, keyPath string) hub.TokenProv
 
 // envDuration parses an optional duration env var, falling back to def.
 // Logs a warning and falls back to def on an unparseable value.
+func envInt(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		log.Printf("WARNING: invalid %s %q (%v); using default %d", key, v, err, def)
+		return def
+	}
+	return n
+}
+
 func envDuration(key string, def time.Duration) time.Duration {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
