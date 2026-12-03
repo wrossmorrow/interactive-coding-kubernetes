@@ -278,7 +278,10 @@ func TestDaemonMetricsObjectUpload(t *testing.T) {
 	ts := httptest.NewServer(srv.Routes())
 	defer ts.Close()
 
-	body := []byte("not-really-gzip-just-bytes\n")
+	body, err := sessions.GzipBytes([]byte(`{"v":1,"ts":"2026-01-01T00:00:00Z","cpu_usec":1000000,"mem_bytes":1024}` + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/sess-metrics-1/objects/metrics.jsonl.gz", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer tok-metrics")
 	req.Header.Set("Content-Type", "application/gzip")
@@ -416,4 +419,96 @@ func TestDaemonFlushPreservesResourceSummary(t *testing.T) {
 			t.Fatalf("resource_summary = %+v, want incoming values", got.ResourceSummary)
 		}
 	})
+}
+
+// TestSinkTokenMetricsObjectUpload verifies that metrics.jsonl.gz may be
+// uploaded with the shared archive sink token (agentrunnerd resource
+// telemetry), is readable via GET /api/sessions/{id}/metrics, and that the
+// sink token is rejected on every other object path.
+func TestSinkTokenMetricsObjectUpload(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+		TokenLookup: func(id string) (string, bool) {
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	meta := `{"v":1,"ts":"2026-01-01T00:00:00Z","cpu_usec":2500000,"mem_bytes":2048,"disk_used":4096,"pids":7,"threads":9}` + "\n"
+	body, err := sessions.GzipBytes([]byte(meta))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(sessionID, rel, token string, payload []byte) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+sessionID+"/objects/"+rel, bytes.NewReader(payload))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		req.Header.Set("Content-Type", "application/gzip")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp
+	}
+
+	// 1. Sink token uploads metrics.jsonl.gz -> 200 and the samples are readable.
+	resp := put("ar-ci-1234", "metrics.jsonl.gz", "sink-secret-token", body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics PUT with sink token = %d, want 200", resp.StatusCode)
+	}
+
+	rGet, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/sessions/ar-ci-1234/metrics", nil)
+	respGet, err := http.DefaultClient.Do(rGet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respGet.Body.Close()
+	if respGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET metrics = %d, want 200", respGet.StatusCode)
+	}
+	var metrics struct {
+		SessionID string                    `json:"sessionId"`
+		Samples   []sessions.ResourceSample `json:"samples"`
+	}
+	if err := json.NewDecoder(respGet.Body).Decode(&metrics); err != nil {
+		t.Fatal(err)
+	}
+	if metrics.SessionID != "ar-ci-1234" || len(metrics.Samples) != 1 || metrics.Samples[0].CPUUsec != 2_500_000 {
+		t.Fatalf("metrics samples = %+v", metrics)
+	}
+
+	// 2. Wrong bearer token -> 401.
+	resp = put("ar-ci-1234", "metrics.jsonl.gz", "wrong-token", body)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token metrics PUT = %d, want 401", resp.StatusCode)
+	}
+
+	// 3. Invalid session id (sink token must not bypass the safe-ID check) -> 401.
+	resp = put("bad.id", "metrics.jsonl.gz", "sink-secret-token", body)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("invalid id metrics PUT = %d, want 401", resp.StatusCode)
+	}
+
+	// 4. Sink token is rejected on all other object paths -> 401.
+	for _, rel := range []string{"metadata.json", "workspace.bundle", "compacted.jsonl.gz", "_closed", "parts/part-000000000001.jsonl.gz"} {
+		resp = put("ar-ci-1234", rel, "sink-secret-token", []byte("{}"))
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("sink token on %s = %d, want 401", rel, resp.StatusCode)
+		}
+	}
+
+	// 5. Invalid gzip body -> 400 even with a good sink token.
+	resp = put("ar-ci-1234", "metrics.jsonl.gz", "sink-secret-token", []byte("not-gzip"))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid gzip metrics PUT = %d, want 400", resp.StatusCode)
+	}
 }

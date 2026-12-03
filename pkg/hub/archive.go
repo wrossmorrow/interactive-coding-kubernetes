@@ -19,29 +19,30 @@ var safeArchiveSessionID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 // agentrunnerArchiveMetadata mirrors agentrunner/pkg/review.SessionArchiveMetadata.
 type agentrunnerArchiveMetadata struct {
-	SessionID       string         `json:"session_id"`
-	SessionKind     string         `json:"session_kind"`
-	SessionName     string         `json:"session_name"`
-	Repo            string         `json:"repo,omitempty"`
-	PRNumber        int            `json:"pr_number,omitempty"`
-	IssueNumber     int            `json:"issue_number,omitempty"`
-	RunID           string         `json:"run_id,omitempty"`
-	HeadSHA         string         `json:"head_sha,omitempty"`
-	BaseRef         string         `json:"base_ref,omitempty"`
-	Tag             string         `json:"tag,omitempty"`
-	Provider        string         `json:"provider,omitempty"`
-	Model           string         `json:"model,omitempty"`
-	Mode            string         `json:"mode,omitempty"`
-	Output          string         `json:"output,omitempty"`
-	Verdict         string         `json:"verdict,omitempty"`
-	Findings        int            `json:"findings"`
-	Turns           int            `json:"turns"`
-	EndReason       string         `json:"end_reason"`
-	Status          string         `json:"status,omitempty"`
-	StartedAt       time.Time      `json:"started_at"`
-	EndedAt         time.Time      `json:"ended_at"`
-	Stats           map[string]any `json:"stats,omitempty"`
-	WipPatchBaseSHA string         `json:"wip_patch_base_sha,omitempty"`
+	SessionID       string                    `json:"session_id"`
+	SessionKind     string                    `json:"session_kind"`
+	SessionName     string                    `json:"session_name"`
+	Repo            string                    `json:"repo,omitempty"`
+	PRNumber        int                       `json:"pr_number,omitempty"`
+	IssueNumber     int                       `json:"issue_number,omitempty"`
+	RunID           string                    `json:"run_id,omitempty"`
+	HeadSHA         string                    `json:"head_sha,omitempty"`
+	BaseRef         string                    `json:"base_ref,omitempty"`
+	Tag             string                    `json:"tag,omitempty"`
+	Provider        string                    `json:"provider,omitempty"`
+	Model           string                    `json:"model,omitempty"`
+	Mode            string                    `json:"mode,omitempty"`
+	Output          string                    `json:"output,omitempty"`
+	Verdict         string                    `json:"verdict,omitempty"`
+	Findings        int                       `json:"findings"`
+	Turns           int                       `json:"turns"`
+	EndReason       string                    `json:"end_reason"`
+	Status          string                    `json:"status,omitempty"`
+	StartedAt       time.Time                 `json:"started_at"`
+	EndedAt         time.Time                 `json:"ended_at"`
+	Stats           map[string]any            `json:"stats,omitempty"`
+	WipPatchBaseSHA string                    `json:"wip_patch_base_sha,omitempty"`
+	ResourceSummary *sessions.ResourceSummary `json:"resource_summary,omitempty"`
 }
 
 // WIP patch caps. A rescued write-branch patch is expected to stay small; the
@@ -196,6 +197,7 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	if len(patchBytes) > 0 {
 		meta.WipPatchBaseSHA = strings.TrimSpace(in.WipPatchBaseSHA)
 	}
+	meta.ResourceSummary = in.ResourceSummary
 	if isActiveUpdate {
 		meta.Status = sessions.StatusActive
 		meta.UpdatedAt = now
@@ -224,6 +226,10 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// Preserve hub/archive-owned patch linkage across updates that omit the patch part.
 		meta.HasWipPatch = true
 		meta.WipPatchBaseSHA = existingMeta.WipPatchBaseSHA
+	}
+	if meta.ResourceSummary == nil && existingMeta != nil && existingMeta.ResourceSummary != nil {
+		// Preserve the earlier roll-up across updates that omit the summary.
+		meta.ResourceSummary = existingMeta.ResourceSummary
 	}
 
 	// Late out-of-order "active" updates must never regress a finalized
