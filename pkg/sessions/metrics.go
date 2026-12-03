@@ -9,7 +9,7 @@ import (
 	"fmt"
 )
 
-// maxMetricSamples caps the per-session resource-sample buffer. Over budget
+// maxMetricSamples caps the per-session resource-sample object. Over budget
 // the oldest samples are thinned evenly across the whole buffer so the object
 // stays ~4 KB gzipped (the archive target) without dropping the newest points.
 const maxMetricSamples = 128
@@ -75,6 +75,42 @@ func SummarizeResourceSamples(samples []ResourceSample) *ResourceSummary {
 		}
 	}
 	return sum
+}
+
+// foldResourceSamples accumulates samples into a cumulative resource roll-up.
+// A nil/empty sample set with a nil base returns nil. The base is never
+// mutated: the returned summary is a fresh copy so the persisted
+// Metadata.ResourceSummary can be kept independently of the display buffer.
+// CPU/throttled are sums; peaks are the maxima of the base and the samples.
+func foldResourceSamples(base *ResourceSummary, samples []ResourceSample) *ResourceSummary {
+	if base == nil && len(samples) == 0 {
+		return nil
+	}
+	out := &ResourceSummary{}
+	if base != nil {
+		*out = *base
+	}
+	for _, s := range samples {
+		out.CPUSec += float64(s.CPUUsec) / 1e6
+		out.ThrottledSec += float64(s.ThrottledUsec) / 1e6
+		mem := s.MemBytes
+		if mem == 0 && s.MemPeak > 0 {
+			mem = s.MemPeak
+		}
+		if mem > out.PeakMemBytes {
+			out.PeakMemBytes = mem
+		}
+		if s.DiskUsed > out.PeakDiskBytes {
+			out.PeakDiskBytes = s.DiskUsed
+		}
+		if s.Pids > out.PeakPids {
+			out.PeakPids = s.Pids
+		}
+		if s.Threads > out.PeakThreads {
+			out.PeakThreads = s.Threads
+		}
+	}
+	return out
 }
 
 // thinMetricSamples keeps at most max samples by evenly stride-selecting across

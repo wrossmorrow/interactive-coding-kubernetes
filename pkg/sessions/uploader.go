@@ -54,8 +54,10 @@ type State struct {
 	Metadata   *Metadata
 	// MetricSamples is the in-memory resource-sample buffer for this session,
 	// re-seeded from sessions/<id>/metrics.jsonl.gz on hydrate so pause/rejoin
-	// appends instead of replacing. Capped at maxMetricSamples (oldest samples
-	// thinned evenly) to keep the object under the ~4 KB gzipped target.
+	// appends instead of replacing. Samples are retained in full (dedupe is
+	// against the whole buffer); the stored object is thinned separately (see
+	// writeMetricsLocked) so Metadata.ResourceSummary stays cumulative even
+	// after the cap is exceeded.
 	MetricSamples []ResourceSample
 	hash          hash.Hash
 }
@@ -376,6 +378,12 @@ func (u *Uploader) ensureStateLocked(ctx context.Context, key, path string, ref 
 	} else {
 		st.MetricSamples = buffered
 	}
+	// A hydrate that seeds a display buffer but carries no persisted roll-up
+	// (legacy metadata) backfills the summary from the buffer; a persisted
+	// cumulative roll-up is authoritative and is never overwritten.
+	if st.Metadata != nil && st.Metadata.ResourceSummary == nil && len(st.MetricSamples) > 0 {
+		st.Metadata.ResourceSummary = SummarizeResourceSamples(st.MetricSamples)
+	}
 
 	// Re-seed running sha256 over the already-shipped prefix of localPath if present
 	// so HashHex stays accurate across pause/rejoin cycles.
@@ -473,9 +481,13 @@ func (u *Uploader) updateMetaFromRef(ctx context.Context, st *State, ref *Ref) {
 }
 
 // writeMetricsLocked folds ref.Metrics into the session's sample buffer,
-// rewrites sessions/<id>/metrics.jsonl.gz with the full buffered lines, and
-// refreshes Metadata.ResourceSummary before metadata.json is persisted.
+// rewrites sessions/<id>/metrics.jsonl.gz with the thinned display buffer, and
+// accumulates Metadata.ResourceSummary before metadata.json is persisted. The
+// cumulative roll-up is accumulated from the newly folded samples only and is
+// never derived from the thinned object, so it cannot regress when the cap is
+// exceeded.
 func (u *Uploader) writeMetricsLocked(ctx context.Context, st *State, ref *Ref) error {
+	var newSamples []ResourceSample
 	if ref != nil && len(ref.Metrics) > 0 {
 		for i := range ref.Metrics {
 			sample := ref.Metrics[i]
@@ -484,17 +496,13 @@ func (u *Uploader) writeMetricsLocked(ctx context.Context, st *State, ref *Ref) 
 				continue // identical sample already folded (e.g. Flush then CloseSession on the same ref)
 			}
 			st.MetricSamples = append(st.MetricSamples, sample)
+			newSamples = append(newSamples, sample)
 		}
 	}
-	// Summarize from the full buffer before thinning: the cap drops samples
-	// irreversibly, so the persisted resource_summary must keep the cumulative
-	// totals (cpu_sec/throttled_sec sums, peak maxima) while the stored object
-	// stays small.
 	if st.Metadata != nil {
-		st.Metadata.ResourceSummary = SummarizeResourceSamples(st.MetricSamples)
+		st.Metadata.ResourceSummary = foldResourceSamples(st.Metadata.ResourceSummary, newSamples)
 	}
-	st.MetricSamples = thinMetricSamples(st.MetricSamples, maxMetricSamples)
-	if err := WriteMetrics(ctx, u.store, st.SessionKey, st.MetricSamples); err != nil {
+	if err := WriteMetrics(ctx, u.store, st.SessionKey, thinMetricSamples(st.MetricSamples, maxMetricSamples)); err != nil {
 		return err
 	}
 	return nil
@@ -637,6 +645,10 @@ func cloneState(st *State) *State {
 	cp := *st
 	if st.Metadata != nil {
 		m := *st.Metadata
+		if st.Metadata.ResourceSummary != nil {
+			rs := *st.Metadata.ResourceSummary
+			m.ResourceSummary = &rs
+		}
 		cp.Metadata = &m
 	}
 	if len(st.MetricSamples) > 0 {

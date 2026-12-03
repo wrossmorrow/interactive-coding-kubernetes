@@ -331,3 +331,143 @@ func TestWriteMetricsRoundTripPreservesFlatLines(t *testing.T) {
 		t.Fatal("metrics object should not contain metadata keys")
 	}
 }
+
+func TestUploaderMetricsRollupSurvivesThinningAcrossFlushes(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples := make([]ResourceSample, 0, 200)
+	for i := 0; i < 200; i++ {
+		samples = append(samples, ResourceSample{TS: "2026-05-06T12:00:00Z", CPUUsec: int64(i+1) * 1_000_000, Size: "medium"})
+	}
+	u := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	ref := &Ref{SessionID: testSessionID, Metrics: samples}
+	st, err := u.Flush(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCPU := float64(200*201) / 2 // 20100.0
+	if st.Metadata == nil || st.Metadata.ResourceSummary == nil || st.Metadata.ResourceSummary.CPUSec != wantCPU {
+		t.Fatalf("cpu_sec = %v, want %v", st.Metadata.ResourceSummary, wantCPU)
+	}
+
+	// A subsequent flush with no new samples must keep the cumulative
+	// roll-up, not regress to the thinned display buffer's sum.
+	st2, err := u.Flush(ctx, &Ref{SessionID: testSessionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Metadata == nil || st2.Metadata.ResourceSummary == nil || st2.Metadata.ResourceSummary.CPUSec != wantCPU {
+		t.Fatalf("cpu_sec after empty flush = %v, want %v", st2.Metadata.ResourceSummary, wantCPU)
+	}
+
+	// Re-folding the identical 200-sample ref (Flush then Close-style re-fold)
+	// must not double-count the samples thinned out of the display buffer.
+	st3, err := u.Flush(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.Metadata == nil || st3.Metadata.ResourceSummary == nil || st3.Metadata.ResourceSummary.CPUSec != wantCPU {
+		t.Fatalf("cpu_sec after re-fold = %v, want %v", st3.Metadata.ResourceSummary, wantCPU)
+	}
+	// The stored object stays capped even after all flushes.
+	stored := decodeMetricsLines(t, store, testSessionID)
+	if len(stored) > maxMetricSamples {
+		t.Fatalf("buffer cap exceeded: %d samples", len(stored))
+	}
+	// The persisted metadata carries the cumulative roll-up.
+	rawMeta, err := store.Get(ctx, MetadataKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta Metadata
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.ResourceSummary == nil || meta.ResourceSummary.CPUSec != wantCPU {
+		t.Fatalf("persisted cpu_sec = %v, want %v", meta.ResourceSummary, wantCPU)
+	}
+}
+
+func TestUploaderMetricsHydrateUnreadableKeepsPersistedSummary(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Persist a metadata object carrying a cumulative roll-up.
+	metaSeed := Metadata{
+		SessionID:       testSessionID,
+		SessionKind:     KindInteractive,
+		Status:          StatusActive,
+		Toolchain:       "golang",
+		ResourceSummary: &ResourceSummary{CPUSec: 4.0, ThrottledSec: 0.5, PeakMemBytes: 2_000_000_000, PeakPids: 18, PeakThreads: 40},
+	}
+	seedB, _ := json.Marshal(metaSeed)
+	if err := store.Put(ctx, MetadataKey(testSessionID), seedB, JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt the metrics object so the hydrate re-seed fails.
+	if err := store.Put(ctx, MetricsKey(testSessionID), []byte("not gzip"), PartContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	u := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	st, err := u.Flush(ctx, &Ref{SessionID: testSessionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Metadata == nil || st.Metadata.ResourceSummary == nil {
+		t.Fatal("persisted summary was wiped on hydrate with unreadable metrics object")
+	}
+	if st.Metadata.ResourceSummary.CPUSec != 4.0 || st.Metadata.ResourceSummary.PeakPids != 18 {
+		t.Fatalf("summary = %+v, want persisted 4.0/18", st.Metadata.ResourceSummary)
+	}
+	// Persisted metadata keeps the summary.
+	rawMeta, err := store.Get(ctx, MetadataKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta Metadata
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.ResourceSummary == nil || meta.ResourceSummary.CPUSec != 4.0 || meta.ResourceSummary.PeakPids != 18 {
+		t.Fatalf("persisted metadata lost summary: %s", rawMeta)
+	}
+}
+
+func TestUploaderMetricsHydrateBackfillsSummaryFromBuffer(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Legacy metadata: no persisted roll-up.
+	metaSeed := Metadata{SessionID: testSessionID, SessionKind: KindInteractive, Status: StatusActive}
+	seedB, _ := json.Marshal(metaSeed)
+	if err := store.Put(ctx, MetadataKey(testSessionID), seedB, JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	// Metrics object with a small sample set.
+	if err := WriteMetrics(ctx, store, testSessionID, []ResourceSample{
+		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000, Pids: 3},
+		{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_000_000, Pids: 5},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	u := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	st, err := u.Flush(ctx, &Ref{SessionID: testSessionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Metadata == nil || st.Metadata.ResourceSummary == nil {
+		t.Fatal("expected backfilled summary from display buffer")
+	}
+	if st.Metadata.ResourceSummary.CPUSec != 3.0 || st.Metadata.ResourceSummary.PeakPids != 5 {
+		t.Fatalf("backfilled summary = %+v, want cpu 3.0 / peak pids 5", st.Metadata.ResourceSummary)
+	}
+}
