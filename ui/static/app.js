@@ -1077,9 +1077,15 @@ function renderBoardCard(card) {
     const policy = card.policy;
     if (policy) {
       const problems = policyProblems(policy);
-      const cls = problems.length ? "board-policy warn" : "board-policy ok";
-      const text = problems.length ? "⚠ " + problems.join(" · ") : "· within policy";
-      diff.append(el("span", cls, text));
+      if (problems.length) {
+        const chip = el("button", "bchip warn policy-chip", `⚠ no auto-merge${problems.length > 1 ? ` ·${problems.length}` : ""}`);
+        chip.type = "button";
+        chip.title = "Why is this PR blocked from auto-merge? Click to see details";
+        chip.onclick = () => openPolicyModal(card);
+        diff.append(chip);
+      } else {
+        diff.append(el("span", "bchip pass", "auto-merge ✓"));
+      }
     }
     wrap.append(diff);
   }
@@ -2282,6 +2288,61 @@ $("#issue-modal").addEventListener("submit", async (e) => {
     if (submitBtn) submitBtn.disabled = false;
   }
 });
+
+// ───────── policy modal (board) ─────────
+
+// policyModalRows returns one row per automerge block, with actuals vs. limits.
+function policyModalRows(card) {
+  const policy = card.policy || {};
+  const pr = card.pr || {};
+  const rows = [];
+  if (policy.max_changed_files && !policy.within_files) {
+    rows.push({ kind: "text", text: `Exceeds maxChangedFiles: ${pr.changed_files || 0} files > limit ${policy.max_changed_files}` });
+  }
+  if (policy.max_changed_lines && !policy.within_lines) {
+    const lines = (pr.additions || 0) + (pr.deletions || 0);
+    rows.push({ kind: "text", text: `Exceeds maxChangedLines: ${lines} lines (+${pr.additions || 0}/−${pr.deletions || 0}) > limit ${policy.max_changed_lines}` });
+  }
+  const hits = Array.isArray(policy.blocked_path_hits) ? policy.blocked_path_hits : [];
+  if (hits.length) rows.push({ kind: "list", text: "Blocked paths touched:", items: hits });
+  return rows;
+}
+
+// openPolicyModal shows why a PR would not auto-merge, reusing the shared
+// #modal-backdrop (Escape and the Close button dismiss it, as for the other modals).
+function openPolicyModal(card) {
+  if (!card || !card.policy) return;
+  const pr = card.pr || {};
+  const num = pr.number != null ? `#${pr.number}` : "PR";
+  const titleEl = $("#policy-modal-title");
+  if (titleEl) titleEl.textContent = `PR ${num} — no auto-merge · ${card.repo || "(no repo)"}`;
+  const body = $("#policy-modal-body");
+  if (body) {
+    body.textContent = "";
+    for (const row of policyModalRows(card)) {
+      if (row.kind === "list") {
+        body.append(el("div", "policy-modal-row", row.text));
+        const ul = el("ul", "policy-modal-paths");
+        for (const p of row.items) ul.append(el("li", "", p));
+        body.append(ul);
+      } else {
+        body.append(el("div", "policy-modal-row", row.text));
+      }
+    }
+  }
+  $("#new-modal").hidden = true;
+  $("#fork-modal").hidden = true;
+  $("#issue-modal").hidden = true;
+  $("#policy-modal").hidden = false;
+  $("#modal-backdrop").hidden = false;
+}
+
+function closePolicyModal() {
+  $("#policy-modal").hidden = true;
+  $("#modal-backdrop").hidden = true;
+}
+
+$("#policy-modal-close").onclick = () => closePolicyModal();
 
 // ---------------------------------------------------------------- editor, dialogs & footer
 

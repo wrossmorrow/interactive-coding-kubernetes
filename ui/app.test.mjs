@@ -938,17 +938,17 @@ test("factory board renders cards, policy problems, and merged/main-build states
   assert.ok(text.includes("PR #11"));
   assert.ok(text.includes("PR open"));
   assert.ok(text.includes("checks pass"));
-  assert.ok(text.includes("within policy"));
+  assert.ok(text.includes("auto-merge ✓"));
   assert.ok(text.includes("5 files"));
   assert.ok(text.includes("+210"));
   // Merged card with main build:
   assert.ok(text.includes("PR merged"));
   assert.ok(text.includes("main build ✓"));
   assert.ok(text.includes("issue #9 closed"));
-  // Policy-exceeded card:
-  assert.ok(text.includes("exceeds maxChangedFiles"));
-  assert.ok(text.includes("exceeds maxChangedLines"));
-  assert.ok(text.includes("blockedPaths: charts/values.yaml"));
+  // Policy-exceeded card: compact blocked chip, detail text lives in the modal
+  assert.ok(text.includes("⚠ no auto-merge ·3"));
+  assert.ok(!text.includes("exceeds maxChangedFiles"), "long blocked text must not render on the board");
+  assert.ok(!text.includes("blockedPaths:"), "blocked path list must not render on the board");
   assert.ok(text.includes("checks fail"));
   assert.ok(text.includes("review ×1"));
   assert.ok(text.includes("review ×3"));
@@ -958,6 +958,38 @@ test("factory board renders cards, policy problems, and merged/main-build states
   const linkTexts = findChildrenByClass(env.element("#board"), "board-link").map((a) => a.href);
   assert.ok(linkTexts.includes("https://github.com/owner/repo/issues/7"));
   assert.ok(linkTexts.includes("https://github.com/owner/repo/pull/11"));
+});
+
+test("blocked auto-merge chip opens the policy-modal details and closes via button or Escape", async () => {
+  const env = await bootApp({ boardResponse: boardRichResponse() });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });
+
+  const board = env.element("#board");
+  const exceeded = findChildrenByClass(board, "board-card").find((c) => textTree(c).includes("⚠ no auto-merge"));
+  assert.ok(exceeded, "found the policy-exceeded card");
+  const chip = findChildrenByClass(exceeded, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(chip, "found the blocked chip on the card");
+
+  chip.click();
+  assert.equal(env.element("#modal-backdrop").hidden, false, "backdrop unhidden");
+  assert.equal(env.element("#policy-modal").hidden, false, "policy modal shown");
+  const titleText = env.element("#policy-modal-title").textContent;
+  assert.ok(titleText.includes("PR #16"), "title identifies the PR");
+  assert.ok(titleText.includes("owner/repo"), "title identifies the repo");
+  const modalText = textTree(env.element("#policy-modal-body"));
+  assert.ok(modalText.includes("Exceeds maxChangedFiles: 12 files > limit 10"), `files row with limit, got: ${modalText}`);
+  assert.ok(modalText.includes("Exceeds maxChangedLines: 1400 lines (+900/−500) > limit 500"), `lines row with limit, got: ${modalText}`);
+  assert.ok(modalText.includes("Blocked paths touched:"), "blocked-paths heading");
+  assert.ok(modalText.includes("charts/values.yaml"), "blocked path listed");
+
+  env.element("#policy-modal-close").click();
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop hidden after Close button");
+
+  chip.click();
+  assert.equal(env.element("#modal-backdrop").hidden, false, "backdrop re-opened");
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop hidden after Escape");
 });
 
 test("factory board degrades GitHub fields when github_configured is false", async () => {
