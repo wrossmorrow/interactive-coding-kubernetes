@@ -169,7 +169,8 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 
 	// A pr_number-echoing issue_number is bogus (a PR can never be its own
 	// linked issue); drop it so the bogus number is never persisted. An
-	// absent (0) issue number is backfilled later from any existing record.
+	// absent (0) issue number is restored from any existing record below,
+	// inside the locked section, before the record is saved.
 	issueNumber := in.IssueNumber
 	if issueNumber > 0 && issueNumber == in.PRNumber {
 		issueNumber = 0
@@ -240,6 +241,13 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// carry an explicit all-zero one (mirror mergeHubMetadata, which treats
 		// an all-zero roll-up as absent).
 		meta.ResourceSummary = existingMeta.ResourceSummary
+	}
+	// Hub-owned issue linkage is authoritative: a bogus issue_number==pr_number
+	// was dropped above (or an archive arrived without one), so an absent (0)
+	// issue number must not detach a session from its existing issue linkage
+	// (mirror mergeHubMetadata).
+	if meta.IssueNumber == 0 && existingMeta != nil && existingMeta.IssueNumber > 0 {
+		meta.IssueNumber = existingMeta.IssueNumber
 	}
 
 	// Late out-of-order "active" updates must never regress a finalized
