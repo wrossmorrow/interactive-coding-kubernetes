@@ -24,12 +24,13 @@ import (
 
 // BoardIssue is the GitHub-side issue summary shown on a board card.
 type BoardIssue struct {
-	Number   int      `json:"number"`
-	Title    string   `json:"title,omitempty"`
-	State    string   `json:"state"`
-	ClosedAt string   `json:"closed_at"`
-	Labels   []string `json:"labels"`
-	HTMLURL  string   `json:"html_url"`
+	Number    int      `json:"number"`
+	Title     string   `json:"title,omitempty"`
+	State     string   `json:"state"`
+	ClosedAt  string   `json:"closed_at"`
+	UpdatedAt string   `json:"updated_at,omitempty"`
+	Labels    []string `json:"labels"`
+	HTMLURL   string   `json:"html_url"`
 }
 
 // BoardPR is the GitHub-side pull request summary shown on a board card.
@@ -128,12 +129,13 @@ type PullInfo struct {
 
 // IssueInfo is the subset of GitHub's issues response used by the board.
 type IssueInfo struct {
-	Number   int      `json:"number"`
-	Title    string   `json:"title,omitempty"`
-	State    string   `json:"state"`
-	ClosedAt string   `json:"closed_at"`
-	Labels   []string `json:"labels"`
-	HTMLURL  string   `json:"html_url"`
+	Number    int      `json:"number"`
+	Title     string   `json:"title,omitempty"`
+	State     string   `json:"state"`
+	ClosedAt  string   `json:"closed_at"`
+	UpdatedAt string   `json:"updated_at,omitempty"`
+	Labels    []string `json:"labels"`
+	HTMLURL   string   `json:"html_url"`
 }
 
 // CheckRunInfo is a single check-run on a commit.
@@ -187,6 +189,9 @@ type BoardFetcher interface {
 	// FetchPullFiles returns the changed file paths for the PR (per_page=100).
 	FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error)
 	FetchIssue(ctx context.Context, repo string, issue int, etag string) (*IssueInfo, string, bool, error)
+	// FetchOpenIssues returns the repo's open issues, skipping items that are
+	// pull requests (GitHub's /issues endpoint returns both).
+	FetchOpenIssues(ctx context.Context, repo string, etag string) ([]IssueInfo, string, bool, error)
 	FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]CheckRunInfo, string, bool, error)
 	FetchActionsRuns(ctx context.Context, repo string, sha string, etag string) ([]ActionsRunInfo, string, bool, error)
 	FetchAutomergePolicy(ctx context.Context, repo string, etag string) (*AutomergePolicy, string, bool, error)
@@ -351,11 +356,12 @@ func (g *GitHubBoardFetcher) FetchPullFiles(ctx context.Context, repo string, pr
 func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue int, etag string) (*IssueInfo, string, bool, error) {
 	u := fmt.Sprintf("%s/repos/%s/issues/%d", g.baseURL(), repo, issue)
 	var raw struct {
-		Number   int    `json:"number"`
-		Title    string `json:"title"`
-		State    string `json:"state"`
-		ClosedAt string `json:"closed_at"`
-		Labels   []struct {
+		Number    int    `json:"number"`
+		Title     string `json:"title"`
+		State     string `json:"state"`
+		ClosedAt  string `json:"closed_at"`
+		UpdatedAt string `json:"updated_at"`
+		Labels    []struct {
 			Name string `json:"name"`
 		} `json:"labels"`
 		HTMLURL string `json:"html_url"`
@@ -374,13 +380,103 @@ func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue 
 		}
 	}
 	return &IssueInfo{
-		Number:   raw.Number,
-		Title:    raw.Title,
-		State:    raw.State,
-		ClosedAt: raw.ClosedAt,
-		Labels:   labels,
-		HTMLURL:  raw.HTMLURL,
+		Number:    raw.Number,
+		Title:     raw.Title,
+		State:     raw.State,
+		ClosedAt:  raw.ClosedAt,
+		UpdatedAt: raw.UpdatedAt,
+		Labels:    labels,
+		HTMLURL:   raw.HTMLURL,
 	}, newETag, false, nil
+}
+
+func (g *GitHubBoardFetcher) FetchOpenIssues(ctx context.Context, repo string, etag string) ([]IssueInfo, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/issues?state=open&per_page=100", g.baseURL(), repo)
+	type rawIssue struct {
+		Number    int    `json:"number"`
+		Title     string `json:"title"`
+		State     string `json:"state"`
+		ClosedAt  string `json:"closed_at"`
+		UpdatedAt string `json:"updated_at"`
+		Labels    []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		HTMLURL     string    `json:"html_url"`
+		PullRequest *struct{} `json:"pull_request"`
+	}
+	// Follow Link: rel="next" pagination (capped) so repos with more than
+	// one page of open issues are not silently truncated. The conditional
+	// ETag is only sent on the first page; subsequent pages are plain GETs.
+	var raw []rawIssue
+	newETag := etag
+	next := u
+	for page := 0; next != ""; page++ {
+		if page >= 20 {
+			return nil, etag, false, fmt.Errorf("fetch open issues: too many pages")
+		}
+		req, err := g.newRequest(ctx, next)
+		if err != nil {
+			return nil, etag, false, err
+		}
+		if page == 0 && etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		resp, err := g.httpClient().Do(req)
+		if err != nil {
+			return nil, etag, false, err
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, etag, false, err
+		}
+		if resp.StatusCode == http.StatusNotModified {
+			return nil, etag, true, nil
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, etag, false, fmt.Errorf("%w: %s", errHTTPNotFound, next)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg := strings.TrimSpace(string(body))
+			if len(msg) > 2048 {
+				msg = msg[:2048]
+			}
+			return nil, etag, false, fmt.Errorf("github board get %s: HTTP %d: %s", next, resp.StatusCode, msg)
+		}
+		var pageRaw []rawIssue
+		if err := json.Unmarshal(body, &pageRaw); err != nil {
+			return nil, etag, false, err
+		}
+		raw = append(raw, pageRaw...)
+		if page == 0 {
+			if e := resp.Header.Get("ETag"); e != "" {
+				newETag = e
+			}
+		}
+		next = nextLinkURL(resp.Header.Get("Link"), resp.Request.URL.String())
+	}
+	out := make([]IssueInfo, 0, len(raw))
+	for _, r := range raw {
+		if r.PullRequest != nil {
+			continue // /issues returns pull requests too
+		}
+		labels := make([]string, 0, len(r.Labels))
+		for _, l := range r.Labels {
+			if l.Name != "" {
+				labels = append(labels, l.Name)
+			}
+		}
+		out = append(out, IssueInfo{
+			Number:    r.Number,
+			Title:     r.Title,
+			State:     r.State,
+			ClosedAt:  r.ClosedAt,
+			UpdatedAt: r.UpdatedAt,
+			Labels:    labels,
+			HTMLURL:   r.HTMLURL,
+		})
+	}
+	return out, newETag, false, nil
 }
 
 func (g *GitHubBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]CheckRunInfo, string, bool, error) {
@@ -984,6 +1080,7 @@ type TaskWatcher struct {
 	// terminal is only accepted after emptyRunsTerminalSweeps such sweeps.
 	emptyRunsStreak map[string]int
 	policyData      map[string]*AutomergePolicy
+	openIssuesData  map[string][]IssueInfo
 }
 
 // NewTaskWatcher creates a board poller. interval<=0 disables Start.
@@ -1003,6 +1100,7 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration) *
 		runsFetched:     map[string]bool{},
 		emptyRunsStreak: map[string]int{},
 		policyData:      map[string]*AutomergePolicy{},
+		openIssuesData:  map[string][]IssueInfo{},
 	}
 }
 
@@ -1041,7 +1139,10 @@ func (w *TaskWatcher) Start(ctx context.Context) func() {
 }
 
 // boardViews builds fresh card state from normalized sessions with the
-// watcher-cached GitHub data merged in.
+// watcher-cached GitHub data merged in. After session-backed cards are
+// built & stitched, zero-session backlog cards are synthesized for any cached
+// open issue (repo, number) not already present on a card, so open issues
+// with no session yet still appear on the board.
 func (w *TaskWatcher) boardViews(normalized []sessions.Metadata) []*taskCard {
 	w.mu.Lock()
 	prSnapshot := make(map[string]*PullInfo, len(w.prData))
@@ -1054,6 +1155,35 @@ func (w *TaskWatcher) boardViews(normalized []sessions.Metadata) []*taskCard {
 	})
 	for _, c := range cards {
 		w.applyCache(c)
+	}
+	w.mu.Lock()
+	openSnapshot := make(map[string][]IssueInfo, len(w.openIssuesData))
+	for k, v := range w.openIssuesData {
+		openSnapshot[k] = v
+	}
+	w.mu.Unlock()
+	present := make(map[string]bool, len(cards))
+	for _, c := range cards {
+		if c != nil && c.issueNumber > 0 {
+			present[fmt.Sprintf("%s#%d", c.repo, c.issueNumber)] = true
+		}
+	}
+	for repo, issues := range openSnapshot {
+		for _, iss := range issues {
+			if iss.Number <= 0 {
+				continue
+			}
+			if present[fmt.Sprintf("%s#%d", repo, iss.Number)] {
+				continue
+			}
+			iss := iss
+			cards = append(cards, &taskCard{
+				repo:        repo,
+				issueNumber: iss.Number,
+				sessions:    []sessions.Metadata{},
+				issue:       &iss,
+			})
+		}
 	}
 	return cards
 }
@@ -1127,8 +1257,31 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		return
 	}
 	normalized := w.hub.normalizeSessions(ctx, metas)
-	cards := w.boardViews(normalized)
 	changed := false
+	// Refresh the per-repo open-issue caches: once per unique repo (the
+	// union of repos seen in normalized sessions and, when configured, the
+	// repo list) so zero-session backlog cards can be synthesized below.
+	repoSet := map[string]bool{}
+	for _, m := range normalized {
+		if strings.TrimSpace(m.Repo) != "" {
+			repoSet[m.Repo] = true
+		}
+	}
+	if w.hub != nil && w.hub.githubAppTokenProvider != nil {
+		if repos, err := w.hub.cachedRepos(ctx); err == nil {
+			for _, r := range repos {
+				if strings.TrimSpace(r) != "" {
+					repoSet[r] = true
+				}
+			}
+		}
+	}
+	for repo := range repoSet {
+		if w.fetchOpenIssues(ctx, repo) {
+			changed = true
+		}
+	}
+	cards := w.boardViews(normalized)
 	// Per-sweep dedup: each repo's policy and each (repo, base) runs are
 	// fetched at most once per sweep, no matter how many cards hit them.
 	polledPolicy := map[string]bool{}
@@ -1436,6 +1589,34 @@ func (w *TaskWatcher) getRuns(repo string, sha string) []ActionsRunInfo {
 	return w.runsData[fmt.Sprintf("%s#%s", repo, sha)]
 }
 
+// fetchOpenIssues refreshes the per-repo open-issue cache. changed reports
+// whether the cached slice changed (or was first populated).
+func (w *TaskWatcher) fetchOpenIssues(ctx context.Context, repo string) bool {
+	key := "open_issues:" + repo
+	w.mu.Lock()
+	etag := w.etags[key]
+	w.mu.Unlock()
+	issues, newETag, notModified, err := w.fetcher.FetchOpenIssues(ctx, repo, etag)
+	if err != nil {
+		log.Printf("board poll %s open issues: %v", repo, err)
+		return false
+	}
+	if notModified {
+		return false
+	}
+	if issues == nil {
+		issues = []IssueInfo{}
+	}
+	w.mu.Lock()
+	changed := !jsonDeepEqual(w.openIssuesData[repo], issues)
+	w.openIssuesData[repo] = issues
+	if newETag != "" {
+		w.etags[key] = newETag
+	}
+	w.mu.Unlock()
+	return changed
+}
+
 func jsonDeepEqual(a, b any) bool {
 	if a == nil && b == nil {
 		return true
@@ -1488,12 +1669,13 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 		}
 		if c.issue != nil {
 			card.Issue = &BoardIssue{
-				Number:   c.issue.Number,
-				Title:    c.issue.Title,
-				State:    c.issue.State,
-				ClosedAt: c.issue.ClosedAt,
-				Labels:   c.issue.Labels,
-				HTMLURL:  c.issue.HTMLURL,
+				Number:    c.issue.Number,
+				Title:     c.issue.Title,
+				State:     c.issue.State,
+				ClosedAt:  c.issue.ClosedAt,
+				UpdatedAt: c.issue.UpdatedAt,
+				Labels:    c.issue.Labels,
+				HTMLURL:   c.issue.HTMLURL,
 			}
 		}
 		for _, ch := range c.checks {
@@ -1548,6 +1730,9 @@ func boardCardUpdatedAt(c BoardCard) string {
 		if t > best {
 			best = t
 		}
+	}
+	if best == "" && c.Issue != nil {
+		best = strings.TrimSpace(c.Issue.UpdatedAt)
 	}
 	return best
 }

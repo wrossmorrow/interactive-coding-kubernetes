@@ -20,29 +20,31 @@ import (
 // polling. First call per key returns data + a fresh etag; a call whose etag
 // matches the stored one returns notModified.
 type fakeBoardFetcher struct {
-	mu       sync.Mutex
-	pulls    map[string]*hub.PullInfo
-	files    map[string][]string
-	issues   map[string]*hub.IssueInfo
-	checks   map[string][]hub.CheckRunInfo
-	runs     map[string][]hub.ActionsRunInfo
-	runsErr  map[string]error
-	policies map[string]*hub.AutomergePolicy
-	tegs     map[string]string
-	calls    map[string]int
+	mu         sync.Mutex
+	pulls      map[string]*hub.PullInfo
+	files      map[string][]string
+	issues     map[string]*hub.IssueInfo
+	checks     map[string][]hub.CheckRunInfo
+	runs       map[string][]hub.ActionsRunInfo
+	runsErr    map[string]error
+	policies   map[string]*hub.AutomergePolicy
+	openIssues map[string][]hub.IssueInfo
+	tegs       map[string]string
+	calls      map[string]int
 }
 
 func newFakeBoardFetcher() *fakeBoardFetcher {
 	return &fakeBoardFetcher{
-		pulls:    map[string]*hub.PullInfo{},
-		files:    map[string][]string{},
-		issues:   map[string]*hub.IssueInfo{},
-		checks:   map[string][]hub.CheckRunInfo{},
-		runs:     map[string][]hub.ActionsRunInfo{},
-		runsErr:  map[string]error{},
-		policies: map[string]*hub.AutomergePolicy{},
-		tegs:     map[string]string{},
-		calls:    map[string]int{},
+		pulls:      map[string]*hub.PullInfo{},
+		files:      map[string][]string{},
+		issues:     map[string]*hub.IssueInfo{},
+		checks:     map[string][]hub.CheckRunInfo{},
+		runs:       map[string][]hub.ActionsRunInfo{},
+		runsErr:    map[string]error{},
+		policies:   map[string]*hub.AutomergePolicy{},
+		openIssues: map[string][]hub.IssueInfo{},
+		tegs:       map[string]string{},
+		calls:      map[string]int{},
 	}
 }
 
@@ -151,6 +153,19 @@ func (f *fakeBoardFetcher) FetchAutomergePolicy(_ context.Context, repo string, 
 	e := f.nextETag("policy:" + repo)
 	f.tegs["policy:"+repo] = e
 	return f.policies[repo], e, false, nil
+}
+
+func (f *fakeBoardFetcher) FetchOpenIssues(_ context.Context, repo string, etag string) ([]hub.IssueInfo, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls["open_issues:"+repo]++
+	if f.notModified(etag, "open_issues:"+repo) {
+		return nil, etag, true, nil
+	}
+	issues := f.openIssues[repo]
+	e := f.nextETag("open_issues:" + repo)
+	f.tegs["open_issues:"+repo] = e
+	return issues, e, false, nil
 }
 
 func (f *fakeBoardFetcher) callsFor(prefix string) int {
@@ -1091,5 +1106,243 @@ func TestBoardSortsActiveAbovePausedAndLiveClass(t *testing.T) {
 	}
 	if cards[3].PRNumber != 58 {
 		t.Fatalf("cards[3].PRNumber = %d, want 58 (closed) last", cards[3].PRNumber)
+	}
+}
+
+func TestFetchOpenIssuesFiltersPRsAndCapturesFields(t *testing.T) {
+	var sawIfNoneMatch bool
+	var sawQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawQuery = r.URL.RawQuery
+		sawIfNoneMatch = r.Header.Get("If-None-Match") == "etag-A"
+		if r.Header.Get("If-None-Match") == "etag-A" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", "etag-A")
+		_, _ = w.Write([]byte(`[
+			{"number":10,"title":"Real issue","state":"open","updated_at":"2026-08-01T00:00:00Z","html_url":"https://example/issue/10","labels":[{"name":"bug"},{"name":"docs"}]},
+			{"number":11,"title":"A PR, not an issue","state":"open","updated_at":"2026-08-01T01:00:00Z","html_url":"https://example/pull/11","labels":[],"pull_request":{"url":"https://example/pull/11","html_url":"https://example/pull/11"}},
+			{"number":12,"title":"No labels","state":"open","updated_at":"2026-08-01T02:00:00Z","html_url":"https://example/issue/12"}
+		]`))
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	issues, etag, notModified, err := fetcher.FetchOpenIssues(context.Background(), "o/r", "")
+	if err != nil {
+		t.Fatalf("FetchOpenIssues err = %v", err)
+	}
+	if notModified {
+		t.Fatal("notModified = true, want false")
+	}
+	if etag != "etag-A" {
+		t.Fatalf("etag = %q, want etag-A", etag)
+	}
+	if !strings.Contains(sawQuery, "state=open") || !strings.Contains(sawQuery, "per_page=100") {
+		t.Fatalf("query = %q, want state=open&per_page=100", sawQuery)
+	}
+	if len(issues) != 2 {
+		t.Fatalf("issues = %d, want 2 (PR item filtered): %+v", len(issues), issues)
+	}
+	if issues[0].Number != 10 || issues[0].Title != "Real issue" || issues[0].State != "open" || issues[0].UpdatedAt != "2026-08-01T00:00:00Z" || issues[0].HTMLURL != "https://example/issue/10" {
+		t.Fatalf("issue[0] = %+v", issues[0])
+	}
+	if len(issues[0].Labels) != 2 || issues[0].Labels[0] != "bug" || issues[0].Labels[1] != "docs" {
+		t.Fatalf("issue[0].Labels = %+v", issues[0].Labels)
+	}
+	if issues[1].Number != 12 {
+		t.Fatalf("issue[1].Number = %d, want 12", issues[1].Number)
+	}
+
+	// Conditional ETag hit: 304 short-circuits the body.
+	issues2, etag2, notModified2, err := fetcher.FetchOpenIssues(context.Background(), "o/r", etag)
+	if err != nil {
+		t.Fatalf("FetchOpenIssues (304) err = %v", err)
+	}
+	if !notModified2 {
+		t.Fatal("notModified = false, want true on If-None-Match match")
+	}
+	if issues2 != nil {
+		t.Fatalf("issues = %+v, want nil on 304", issues2)
+	}
+	if etag2 != "etag-A" {
+		t.Fatalf("etag = %q, want etag-A", etag2)
+	}
+	if !sawIfNoneMatch {
+		t.Fatal("If-None-Match not sent on second call")
+	}
+}
+
+func TestFetchOpenIssuesPaginatesLinkNext(t *testing.T) {
+	var sawIfNoneMatch bool
+	var pages []string
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages = append(pages, r.URL.RawQuery)
+		if r.Header.Get("If-None-Match") == "etag-full" {
+			sawIfNoneMatch = true
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.RawQuery == "state=open&per_page=100" {
+			w.Header().Set("ETag", "etag-full")
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/o/r/issues?state=open&per_page=100&page=2>; rel="next"`, server.URL))
+			_, _ = w.Write([]byte(`[{"number":20,"title":"Page one","state":"open","updated_at":"2026-08-01T00:00:00Z","html_url":"https://example/issue/20","labels":[]}]`))
+			return
+		}
+		if strings.Contains(r.URL.RawQuery, "page=2") {
+			_, _ = w.Write([]byte(`[{"number":21,"title":"Page two","state":"open","updated_at":"2026-08-01T01:00:00Z","html_url":"https://example/issue/21","labels":[],"pull_request":{"url":"https://example/pull/21"}}]`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	issues, etag, notModified, err := fetcher.FetchOpenIssues(context.Background(), "o/r", "")
+	if err != nil {
+		t.Fatalf("FetchOpenIssues err = %v", err)
+	}
+	if notModified {
+		t.Fatal("notModified = true, want false")
+	}
+	if etag != "etag-full" {
+		t.Fatalf("etag = %q, want etag-full", etag)
+	}
+	if len(pages) != 2 {
+		t.Fatalf("requests = %d, want 2 pages: %v", len(pages), pages)
+	}
+	// Issue 21 is a PR, filtered out; issue 20 survives.
+	if len(issues) != 1 || issues[0].Number != 20 {
+		t.Fatalf("issues = %+v, want single issue 20", issues)
+	}
+
+	// Conditional ETag hit: 304 short-circuits pagination.
+	issues2, _, notModified2, err := fetcher.FetchOpenIssues(context.Background(), "o/r", "etag-full")
+	if err != nil {
+		t.Fatalf("FetchOpenIssues (304) err = %v", err)
+	}
+	if !notModified2 {
+		t.Fatal("notModified = false, want true on If-None-Match match")
+	}
+	if issues2 != nil {
+		t.Fatalf("issues = %+v, want nil on 304", issues2)
+	}
+	if !sawIfNoneMatch {
+		t.Fatal("If-None-Match not sent")
+	}
+}
+
+func TestBoardZeroSessionBacklogCards(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Head: "bot/issue-51", State: "open", Base: "main", HeadSHA: "hsha"}
+	fetcher.openIssues["o/r"] = []hub.IssueInfo{
+		{Number: 51, Title: "Session-backed issue", State: "open", UpdatedAt: "2026-08-01T00:00:00Z", HTMLURL: "https://example/issue/51"},
+		{Number: 60, Title: "Backlog issue", State: "open", UpdatedAt: "2026-08-02T00:00:00Z", HTMLURL: "https://example/issue/60"},
+	}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		Cards []struct {
+			IssueNum int `json:"issue_number"`
+			PRNum    int `json:"pr_number"`
+			Sessions []struct {
+				SessionID string `json:"session_id"`
+			} `json:"sessions"`
+			Issue *struct {
+				Number int    `json:"number"`
+				Title  string `json:"title"`
+			} `json:"issue"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 2 {
+		t.Fatalf("cards = %d, want 2: %+v", len(resp.Cards), resp.Cards)
+	}
+	// The session-backed card carries the sessions; the backlog card has none.
+	var sessCount, backlogCount int
+	for _, c := range resp.Cards {
+		if c.IssueNum == 51 {
+			sessCount = len(c.Sessions)
+			if len(c.Sessions) != 1 || c.Sessions[0].SessionID != "sess-solve" {
+				t.Fatalf("session card sessions = %+v, want sess-solve", c.Sessions)
+			}
+			if c.PRNum != 52 {
+				t.Fatalf("session card pr = %d, want 52", c.PRNum)
+			}
+		}
+		if c.IssueNum == 60 {
+			backlogCount++
+			if c.Issue == nil || c.Issue.Title != "Backlog issue" {
+				t.Fatalf("backlog card issue = %+v, want title %q", c.Issue, "Backlog issue")
+			}
+			if len(c.Sessions) != 0 {
+				t.Fatalf("backlog card sessions = %+v, want empty", c.Sessions)
+			}
+		}
+	}
+	if sessCount != 1 {
+		t.Fatalf("session-backed card sess-solve count = %d, want 1", sessCount)
+	}
+	if backlogCount != 1 {
+		t.Fatalf("backlog cards = %d, want 1", backlogCount)
+	}
+}
+
+func TestBoardBacklogCardDropsWhenIssueCloses(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 70})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.openIssues["o/r"] = []hub.IssueInfo{
+		{Number: 60, Title: "Backlog issue", State: "open", UpdatedAt: "2026-08-02T00:00:00Z", HTMLURL: "https://example/issue/60"},
+	}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+
+	w.PollOnce(context.Background())
+	views := w.BoardCards(nil)
+	byNumber := map[int]bool{}
+	for _, c := range views {
+		byNumber[c.IssueNumber] = true
+	}
+	if !byNumber[60] {
+		t.Fatalf("after first sweep: cards = %+v, want backlog card (60) present", views)
+	}
+
+	// Issue closes: the upstream list is now empty. Drop the stored ETag so
+	// the fresh body is served (mirrors a real ETag change after edits).
+	delete(fetcher.tegs, "open_issues:o/r")
+	fetcher.openIssues["o/r"] = []hub.IssueInfo{}
+	w.PollOnce(context.Background())
+
+	views = w.BoardCards(nil)
+	byNumber = map[int]bool{}
+	for _, c := range views {
+		byNumber[c.IssueNumber] = true
+	}
+	if byNumber[60] {
+		t.Fatalf("after close: backlog card still present in %+v, want removed", views)
 	}
 }
