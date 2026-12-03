@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,23 +31,25 @@ func TestSummarizeResourceSamples(t *testing.T) {
 	if got := SummarizeResourceSamples([]ResourceSample{}); got != nil {
 		t.Fatalf("empty input: got %+v, want nil", got)
 	}
+	// Cumulative monotonic counters; peaks use max(mem_bytes, mem_peak).
 	samples := []ResourceSample{
 		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000, ThrottledUsec: 250_000, MemBytes: 100, MemPeak: 200, DiskUsed: 10, Pids: 2, Threads: 3},
-		{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_000_000, ThrottledUsec: 500_000, MemPeak: 900, DiskUsed: 20, Pids: 4, Threads: 5},
+		{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_000_000, ThrottledUsec: 500_000, MemBytes: 800, MemPeak: 900, DiskUsed: 20, Pids: 4, Threads: 5},
 		{TS: "2026-05-06T12:00:03Z", CPUUsec: 3_000_000, ThrottledUsec: 1_000_000, MemBytes: 300, DiskUsed: 900, Pids: 6, Threads: 7},
 	}
 	got := SummarizeResourceSamples(samples)
 	if got == nil {
 		t.Fatal("expected summary, got nil")
 	}
-	if got.CPUSec != 6.0 {
-		t.Fatalf("CPUSec = %v, want 6.0", got.CPUSec)
+	if got.CPUSec != 3.0 {
+		t.Fatalf("CPUSec = %v, want 3.0 (delta-folded cumulative)", got.CPUSec)
 	}
-	if got.ThrottledSec != 1.75 {
-		t.Fatalf("ThrottledSec = %v, want 1.75", got.ThrottledSec)
+	if got.ThrottledSec != 1.0 {
+		t.Fatalf("ThrottledSec = %v, want 1.0 (delta-folded cumulative)", got.ThrottledSec)
 	}
+	// mem_peak (900) wins over mem_bytes (800) and over 300.
 	if got.PeakMemBytes != 900 {
-		t.Fatalf("PeakMemBytes = %d, want 900 (mem_peak fallback wins)", got.PeakMemBytes)
+		t.Fatalf("PeakMemBytes = %d, want 900 (mem_peak wins over mem_bytes)", got.PeakMemBytes)
 	}
 	if got.PeakDiskBytes != 900 {
 		t.Fatalf("PeakDiskBytes = %d, want 900", got.PeakDiskBytes)
@@ -56,6 +59,40 @@ func TestSummarizeResourceSamples(t *testing.T) {
 	}
 	if got.PeakThreads != 7 {
 		t.Fatalf("PeakThreads = %d, want 7", got.PeakThreads)
+	}
+}
+
+func TestSummarizeResourceSamplesCumulativeDeltas(t *testing.T) {
+	// Counter reset across a pause/rejoin: sample 2 goes 5e6 -> 2e6 (new
+	// container), and the deltas are taken across segments.
+	samples := []ResourceSample{
+		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000},
+		{TS: "2026-05-06T12:00:02Z", CPUUsec: 5_000_000},
+		{TS: "2026-05-06T12:00:03Z", CPUUsec: 2_000_000},
+		{TS: "2026-05-06T12:00:04Z", CPUUsec: 8_000_000},
+	}
+	got := SummarizeResourceSamples(samples)
+	if got == nil {
+		t.Fatal("expected summary")
+	}
+	// deltas: 1.0, 4.0, 2.0 (reset), 6.0 = 13.0s
+	if got.CPUSec != 13.0 {
+		t.Fatalf("CPUSec = %v, want 13.0 (1+4+2+6)", got.CPUSec)
+	}
+}
+
+func TestSummarizeResourceSamplesMemPeakBeatsMemBytes(t *testing.T) {
+	// MemPeak > MemBytes > 0: the high-water mark must win at every sample.
+	samples := []ResourceSample{
+		{TS: "2026-05-06T12:00:01Z", MemBytes: 1_000_000, MemPeak: 4_000_000},
+		{TS: "2026-05-06T12:00:02Z", MemBytes: 2_000_000, MemPeak: 3_000_000},
+	}
+	got := SummarizeResourceSamples(samples)
+	if got == nil {
+		t.Fatal("expected summary")
+	}
+	if got.PeakMemBytes != 4_000_000 {
+		t.Fatalf("PeakMemBytes = %d, want 4e6 (max of mem_peak across samples)", got.PeakMemBytes)
 	}
 }
 
@@ -91,7 +128,7 @@ func TestUploaderMetricsFlushAndHydrate(t *testing.T) {
 		Path:      path,
 		Toolchain: "golang",
 		Metrics: []ResourceSample{
-			{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000, MemBytes: 1_000_000_000, MemLimit: 4_000_000_000, DiskUsed: 500_000_000, DiskLimit: 8_000_000_000, Pids: 12, Threads: 34, TopProcs: []string{"go", "compile", "link"}},
+			{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000, MemBytes: 1_000_000_000, MemLimit: 4_000_000_000, DiskUsed: 500_000_000, DiskLimit: 8_000_000_000, Pids: 12, Threads: 34, TopProcs: []ResourceProcStat{{Name: "go", CPUUsec: 400_000, MemBytes: 200_000_000}, {Name: "compile", CPUUsec: 200_000, MemBytes: 100_000_000}, {Name: "link", CPUUsec: 100_000, MemBytes: 50_000_000}}},
 			{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_500_000, ThrottledUsec: 500_000, MemBytes: 2_000_000_000, DiskUsed: 700_000_000, Pids: 18, Threads: 40},
 		},
 	}
@@ -104,11 +141,13 @@ func TestUploaderMetricsFlushAndHydrate(t *testing.T) {
 	if st.Metadata == nil || st.Metadata.ResourceSummary == nil {
 		t.Fatalf("missing resource_summary in state: %+v", st.Metadata)
 	}
-	if st.Metadata.ResourceSummary.CPUSec != 4.0 {
-		t.Fatalf("summary cpu_sec = %v, want 4.0", st.Metadata.ResourceSummary.CPUSec)
+	// cumulative deltas: 1.5 + 1.0 = 2.5s (not 4.0)
+	if st.Metadata.ResourceSummary.CPUSec != 2.5 {
+		t.Fatalf("summary cpu_sec = %v, want 2.5", st.Metadata.ResourceSummary.CPUSec)
 	}
-	if st.Metadata.ResourceSummary.ThrottledSec != 0.75 {
-		t.Fatalf("summary throttled_sec = %v, want 0.75", st.Metadata.ResourceSummary.ThrottledSec)
+	// throttled deltas: 0.25 + 0.25 = 0.5s
+	if st.Metadata.ResourceSummary.ThrottledSec != 0.5 {
+		t.Fatalf("summary throttled_sec = %v, want 0.5", st.Metadata.ResourceSummary.ThrottledSec)
 	}
 	if st.Metadata.ResourceSummary.PeakMemBytes != 2_000_000_000 {
 		t.Fatalf("summary peak_mem_bytes = %d, want 2e9", st.Metadata.ResourceSummary.PeakMemBytes)
@@ -125,6 +164,9 @@ func TestUploaderMetricsFlushAndHydrate(t *testing.T) {
 	if samples[0].CPUUsec != 1_500_000 || samples[0].MemBytes != 1_000_000_000 {
 		t.Fatalf("unexpected sample content: %+v", samples[0])
 	}
+	if len(samples[0].TopProcs) != 3 || samples[0].TopProcs[0].Name != "go" || samples[0].TopProcs[0].CPUUsec != 400_000 {
+		t.Fatalf("top_procs round-trip mismatch: %+v", samples[0].TopProcs)
+	}
 
 	// metadata.json persisted the summary.
 	rawMeta, err := store.Get(ctx, MetadataKey(testSessionID))
@@ -135,7 +177,7 @@ func TestUploaderMetricsFlushAndHydrate(t *testing.T) {
 	if err := json.Unmarshal(rawMeta, &meta); err != nil {
 		t.Fatal(err)
 	}
-	if meta.ResourceSummary == nil || meta.ResourceSummary.CPUSec != 4.0 {
+	if meta.ResourceSummary == nil || meta.ResourceSummary.CPUSec != 2.5 {
 		t.Fatalf("persisted metadata missing resource_summary: %s", rawMeta)
 	}
 	if meta.Toolchain != "golang" {
@@ -151,7 +193,7 @@ func TestUploaderMetricsFlushAndHydrate(t *testing.T) {
 		Path:      path,
 		Toolchain: "golang",
 		Metrics: []ResourceSample{
-			{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000, MemBytes: 1_000_000_000, MemLimit: 4_000_000_000, DiskUsed: 500_000_000, DiskLimit: 8_000_000_000, Pids: 12, Threads: 34, TopProcs: []string{"go", "compile", "link"}},
+			{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000, MemBytes: 1_000_000_000, MemLimit: 4_000_000_000, DiskUsed: 500_000_000, DiskLimit: 8_000_000_000, Pids: 12, Threads: 34, TopProcs: []ResourceProcStat{{Name: "go", CPUUsec: 400_000, MemBytes: 200_000_000}, {Name: "compile", CPUUsec: 200_000, MemBytes: 100_000_000}, {Name: "link", CPUUsec: 100_000, MemBytes: 50_000_000}}},
 			{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_500_000, ThrottledUsec: 500_000, MemBytes: 2_000_000_000, DiskUsed: 700_000_000, Pids: 18, Threads: 40},
 			{TS: "2026-05-06T12:00:03Z", CPUUsec: 1_000_000, ThrottledUsec: 100_000, MemBytes: 3_000_000_000, DiskUsed: 900_000_000, Pids: 25, Threads: 55},
 		},
@@ -177,8 +219,9 @@ func TestUploaderMetricsFlushAndHydrate(t *testing.T) {
 	if st2.Metadata.ResourceSummary.PeakMemBytes != 3_000_000_000 {
 		t.Fatalf("peak mem after append = %d, want 3e9", st2.Metadata.ResourceSummary.PeakMemBytes)
 	}
-	if st2.Metadata.ResourceSummary.CPUSec != 5.0 {
-		t.Fatalf("cpu_sec after append = %v, want 5.0", st2.Metadata.ResourceSummary.CPUSec)
+	// CPU: old 2.5s + reset-segment delta 1.0s (counter 2.5M -> 1.0M is a reset)
+	if st2.Metadata.ResourceSummary.CPUSec != 3.5 {
+		t.Fatalf("cpu_sec after append = %v, want 3.5", st2.Metadata.ResourceSummary.CPUSec)
 	}
 
 	// CloseSession finalizes: _closed written, summary still on metadata.
@@ -203,7 +246,7 @@ func TestUploaderMetricsFlushAndHydrate(t *testing.T) {
 	if metaC.Status != StatusClosed {
 		t.Fatalf("metadata status = %q, want closed", metaC.Status)
 	}
-	if metaC.ResourceSummary == nil || metaC.ResourceSummary.CPUSec != 5.0 {
+	if metaC.ResourceSummary == nil || metaC.ResourceSummary.CPUSec != 3.5 {
 		t.Fatalf("closed metadata missing resource_summary: %s", rawMeta)
 	}
 
@@ -260,9 +303,8 @@ func TestUploaderMetricsBufferCappedAndThinned(t *testing.T) {
 	if got := len(stored); got != maxMetricSamples {
 		t.Fatalf("expected exactly %d samples, got %d", maxMetricSamples, got)
 	}
-	// The summary must keep the cumulative total across the whole buffer even
-	// though the stored object is thinned (drops irreversibly).
-	wantCPU := float64(200*201) / 2 // sum(1..200) s = 20100.0
+	// Cumulative deltas: 200 samples x 1s each = 200.0 (never raw sums).
+	wantCPU := 200.0
 	if st.Metadata.ResourceSummary.CPUSec != wantCPU {
 		t.Fatalf("cpu_sec = %v, want %v (cumulative, not thinned)", st.Metadata.ResourceSummary.CPUSec, wantCPU)
 	}
@@ -306,7 +348,7 @@ func TestWriteMetricsRoundTripPreservesFlatLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := []ResourceSample{
-		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000, ThrottledUsec: 250_000, MemBytes: 100, MemLimit: 1000, MemPeak: 250, DiskUsed: 10, DiskLimit: 100, Pids: 2, Threads: 3, TopProcs: []string{"go"}, SessionID: "s1", Toolchain: "golang", Size: "medium"},
+		{V: 1, TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000, ThrottledUsec: 250_000, MemBytes: 100, MemLimit: 1000, MemPeak: 250, DiskUsed: 10, DiskLimit: 100, Pids: 2, Threads: 3, TopProcs: []ResourceProcStat{{Name: "go", CPUUsec: 400_000, MemBytes: 50_000_000}}, SessionID: "s1", Toolchain: "golang", Size: "medium"},
 	}
 	if err := WriteMetrics(ctx, store, "s1", lines); err != nil {
 		t.Fatal(err)
@@ -328,8 +370,11 @@ func TestWriteMetricsRoundTripPreservesFlatLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].Toolchain != "golang" || got[0].TopProcs[0] != "go" {
+	if len(got) != 1 || got[0].Toolchain != "golang" || got[0].TopProcs[0].Name != "go" || got[0].TopProcs[0].CPUUsec != 400_000 {
 		t.Fatalf("round trip mismatch: %+v", got)
+	}
+	if got[0].V != 1 {
+		t.Fatalf("v field lost: %+v", got[0])
 	}
 	if strings.Contains(string(gunzipped), "metadata") {
 		t.Fatal("metrics object should not contain metadata keys")
@@ -352,7 +397,7 @@ func TestUploaderMetricsRollupSurvivesThinningAcrossFlushes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantCPU := float64(200*201) / 2 // 20100.0
+	wantCPU := 200.0
 	if st.Metadata == nil || st.Metadata.ResourceSummary == nil || st.Metadata.ResourceSummary.CPUSec != wantCPU {
 		t.Fatalf("cpu_sec = %v, want %v", st.Metadata.ResourceSummary, wantCPU)
 	}
@@ -457,8 +502,8 @@ func TestUploaderMetricsHydrateBackfillsSummaryFromBuffer(t *testing.T) {
 	}
 	// Metrics object with a small sample set.
 	if err := WriteMetrics(ctx, store, testSessionID, []ResourceSample{
-		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000, Pids: 3},
-		{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_000_000, Pids: 5},
+		{V: 1, TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000, Pids: 3},
+		{V: 1, TS: "2026-05-06T12:00:02Z", CPUUsec: 2_000_000, Pids: 5},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -471,8 +516,9 @@ func TestUploaderMetricsHydrateBackfillsSummaryFromBuffer(t *testing.T) {
 	if st.Metadata == nil || st.Metadata.ResourceSummary == nil {
 		t.Fatal("expected backfilled summary from display buffer")
 	}
-	if st.Metadata.ResourceSummary.CPUSec != 3.0 || st.Metadata.ResourceSummary.PeakPids != 5 {
-		t.Fatalf("backfilled summary = %+v, want cpu 3.0 / peak pids 5", st.Metadata.ResourceSummary)
+	// delta-folded: 1.0 + 1.0 = 2.0
+	if st.Metadata.ResourceSummary.CPUSec != 2.0 || st.Metadata.ResourceSummary.PeakPids != 5 {
+		t.Fatalf("backfilled summary = %+v, want cpu 2.0 / peak pids 5", st.Metadata.ResourceSummary)
 	}
 }
 
@@ -487,7 +533,7 @@ func TestUploaderMetricsHydrateAfterThinningDoesNotDoubleCount(t *testing.T) {
 	for i := 0; i < n; i++ {
 		samples = append(samples, ResourceSample{TS: "2026-05-06T12:00:00Z", CPUUsec: int64(i+1) * 1_000_000, Size: "medium"})
 	}
-	wantCPU := float64(n*(n+1)) / 2 // 20100.0
+	wantCPU := 200.0
 
 	// First instance flushes the full history; the stored object is thinned
 	// to maxMetricSamples while the cumulative roll-up keeps the whole sum.
@@ -546,7 +592,8 @@ func TestUploaderMetricsHydrateAfterThinningDoesNotDoubleCount(t *testing.T) {
 		t.Fatalf("stored %d samples, want %d (unchanged)", len(stored), maxMetricSamples)
 	}
 
-	// A new sample appended to the history is folded exactly once.
+	// A new sample appended to the history is folded exactly once; the 10M
+	// counter is a fresh monotonic segment (counter reset after rejoin).
 	extended := append(append([]ResourceSample{}, samples...), ResourceSample{TS: "2026-05-06T12:00:01Z", CPUUsec: 10_000_000, Size: "medium"})
 	st2, err := u2.Flush(ctx, &Ref{SessionID: testSessionID, Metrics: extended})
 	if err != nil {
@@ -580,5 +627,51 @@ func TestUploaderMetricsHydrateAfterThinningDoesNotDoubleCount(t *testing.T) {
 	}
 	if persisted2.MetricSamplesFolded != n+1 {
 		t.Fatalf("persisted metric_samples_folded = %d, want %d", persisted2.MetricSamplesFolded, n+1)
+	}
+}
+
+func TestUploaderMetricsCounterResetAfterPauseRejoin(t *testing.T) {
+	// Pause/rejoin: the counter resets after the new container restarts. The
+	// new segment folds from the reset baseline (delta = cur), never from the
+	// stale pre-reset cumulative counter.
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre := []ResourceSample{
+		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_000_000, ThrottledUsec: 100_000},
+		{TS: "2026-05-06T12:00:02Z", CPUUsec: 4_000_000, ThrottledUsec: 300_000},
+	}
+	u1 := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	st1, err := u1.Flush(ctx, &Ref{SessionID: testSessionID, Metrics: pre})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cumulative deltas: 1.0 + 3.0 = 4.0s; throttle: 0.1 + 0.2 = 0.3s
+	if st1.Metadata.ResourceSummary.CPUSec != 4.0 || math.Abs(st1.Metadata.ResourceSummary.ThrottledSec-0.3) > 1e-9 {
+		t.Fatalf("summary after first flush = %+v, want cpu 4.0 / throttled 0.3", st1.Metadata.ResourceSummary)
+	}
+
+	// Rejoined uploader (fresh container, counters reset).
+	u2 := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	post := append(append([]ResourceSample{}, pre...),
+		ResourceSample{TS: "2026-05-06T12:00:03Z", CPUUsec: 250_000, ThrottledUsec: 50_000},
+		ResourceSample{TS: "2026-05-06T12:00:04Z", CPUUsec: 450_000, ThrottledUsec: 100_000},
+	)
+	st2, err := u2.Flush(ctx, &Ref{SessionID: testSessionID, Metrics: post})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-rejoin samples skipped by watermark; post-rejoin deltas against the
+	// fresh baseline: 0.25 + 0.20 = 0.45s; throttle 0.05 + 0.05 = 0.10s.
+	if math.Abs(st2.Metadata.ResourceSummary.CPUSec-(4.0+0.45)) > 1e-9 {
+		t.Fatalf("cpu_sec after rejoin = %v, want %v", st2.Metadata.ResourceSummary.CPUSec, 4.45)
+	}
+	if math.Abs(st2.Metadata.ResourceSummary.ThrottledSec-(0.3+0.1)) > 1e-9 {
+		t.Fatalf("throttled_sec after rejoin = %v, want %v", st2.Metadata.ResourceSummary.ThrottledSec, 0.4)
+	}
+	if st2.Metadata.ResourceSummary.PeakMemBytes != 0 {
+		t.Fatalf("unexpected peak men bytes: %d", st2.Metadata.ResourceSummary.PeakMemBytes)
 	}
 }

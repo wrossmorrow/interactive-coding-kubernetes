@@ -162,6 +162,15 @@ func (c *Collector) loop(ctx context.Context, cancel context.CancelFunc) {
 	}
 }
 
+// SampleOnce appends one record immediately (file + ring) and returns it.
+// It is used by consumers that need a deterministic final sample before
+// finalizing (e.g. pi-sessiond before pause/close uploads).
+func (c *Collector) SampleOnce() Record {
+	rec := c.provider.Sample(time.Now().UTC())
+	c.append(rec)
+	return rec
+}
+
 // Stop halts the ticker, writes one final sample, and closes the file. It is
 // safe to call multiple times.
 func (c *Collector) Stop() {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/pirpc"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 	"github.com/wrossmorrow/k8s-agents/pkg/telemetry"
 )
 
@@ -169,5 +170,148 @@ func TestMetricsEndpointDisabledByDefault(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("GET /api/metrics without collector = %d, want 404", w.Code)
+	}
+}
+
+type fixedSampler struct {
+	records []telemetry.Record
+	pos     int
+}
+
+func (f *fixedSampler) Sample(ts time.Time) telemetry.Record {
+	if f.pos >= len(f.records) {
+		return f.records[len(f.records)-1]
+	}
+	r := f.records[f.pos]
+	f.pos++
+	return r
+}
+
+func TestMetricsUploadBridgeFlushAndClose(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "dir")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two cumulative-counter records with top_procs entries.
+	rec1 := telemetry.Record{
+		V: 1, TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000,
+		MemBytes: 1_000_000_000, MemLimit: 4_000_000_000, MemPeak: 1_200_000_000,
+		DiskUsed: 500_000_000, DiskLimit: 8_000_000_000, Pids: 12, Threads: 35,
+		TopProcs: []telemetry.ProcStat{{Name: "go", CPUUsec: 400_000, MemBytes: 200_000_000}},
+	}
+	rec2 := telemetry.Record{
+		V: 1, TS: "2026-05-06T12:00:02Z", CPUUsec: 2_500_000, ThrottledUsec: 500_000,
+		MemBytes: 2_000_000_000, MemLimit: 4_000_000_000, MemPeak: 2_100_000_000,
+		DiskUsed: 700_000_000, DiskLimit: 8_000_000_000, Pids: 18, Threads: 41,
+	}
+	col, err := telemetry.NewCollector(telemetry.Options{
+		Path:     filepath.Join(dir, "metrics.jsonl"),
+		Provider: &fixedSampler{records: []telemetry.Record{rec1, rec2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mirror both records into the ring buffer.
+	col.SampleOnce()
+	col.SampleOnce()
+
+	store, err := sessions.NewDirStore(filepath.Join(parent, "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploader := sessions.NewUploader(store, time.Hour, sessions.DefaultMaxPartBytes, nil)
+
+	s := NewServer(pirpc.NewClient("", nil, nil, ""), Config{
+		SessionID:   "sess-metrics-e2e",
+		SessionKind: "interactive",
+		Metrics:     col,
+		Uploader:    uploader,
+		SessionFile: filepath.Join(parent, "session.jsonl"),
+	})
+
+	// Recorded after the device: both records present on the ref.
+	ref, err := s.SessionRef(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ref.Metrics) != 2 {
+		t.Fatalf("ref.Metrics = %d samples, want 2", len(ref.Metrics))
+	}
+	if ref.Metrics[0].TopProcs[0].Name != "go" {
+		t.Fatalf("ref metrics lost top_procs: %+v", ref.Metrics[0])
+	}
+
+	// Flush via the HTTP handler (also exercises the metrics bridge bless).
+	req := httptest.NewRequest("POST", "/api/flush", nil)
+	w := httptest.NewRecorder()
+	s.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("flush = %d (%s)", w.Code, w.Body.String())
+	}
+
+	// Object is readable by sessions.ReadMetrics with flat JSON lines.
+	lines, err := sessions.ReadMetrics(context.Background(), store, "sess-metrics-e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("read metrics = %d samples, want 2", len(lines))
+	}
+	if lines[0].CPUUsec != 1_500_000 || lines[1].CPUUsec != 2_500_000 {
+		t.Fatalf("metrics content mismatch: %+v", lines)
+	}
+	if lines[0].TopProcs[0].Name != "go" || lines[0].TopProcs[0].CPUUsec != 400_000 {
+		t.Fatalf("top_procs missing after flush: %+v", lines[0].TopProcs)
+	}
+
+	// metadata.json carries the delta-folded roll-up: 1.5 + 1.0 = 2.5s.
+	rawMeta, err := store.Get(context.Background(), sessions.MetadataKey("sess-metrics-e2e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.ResourceSummary == nil {
+		t.Fatal("metadata missing resource summary")
+	}
+	if meta.ResourceSummary.CPUSec != 2.5 {
+		t.Fatalf("resource_summary cpu_sec = %v, want 2.5", meta.ResourceSummary.CPUSec)
+	}
+	if meta.ResourceSummary.PeakMemBytes != 2_100_000_000 {
+		t.Fatalf("resource_summary peak_mem = %d, want 2.1e9", meta.ResourceSummary.PeakMemBytes)
+	}
+
+	// Close via the HTTP handler. No double-count: the same 2 records carry
+	// over unchanged and the summary is preserved.
+	reqClose := httptest.NewRequest("POST", "/api/close", strings.NewReader(`{"reason":"test-close"}`))
+	wClose := httptest.NewRecorder()
+	s.Routes().ServeHTTP(wClose, reqClose)
+	if wClose.Code != http.StatusOK {
+		t.Fatalf("close = %d (%s)", wClose.Code, wClose.Body.String())
+	}
+
+	lines, err = sessions.ReadMetrics(context.Background(), store, "sess-metrics-e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("after close read metrics = %d samples, want 2", len(lines))
+	}
+	rawMeta, err = store.Get(context.Background(), sessions.MetadataKey("sess-metrics-e2e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.ResourceSummary == nil || meta.ResourceSummary.CPUSec != 2.5 {
+		t.Fatalf("after close resource_summary = %+v, want cpu 2.5", meta.ResourceSummary)
+	}
+	if meta.Status != sessions.StatusClosed {
+		t.Fatalf("metadata status = %q, want closed", meta.Status)
 	}
 }

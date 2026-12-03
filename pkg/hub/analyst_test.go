@@ -242,7 +242,7 @@ func TestAnalystMetricsEndpoint(t *testing.T) {
 	issuedInteractiveTok = "sess-write-tok"
 
 	samples := []sessions.ResourceSample{
-		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000, MemBytes: 1_000_000_000, DiskUsed: 500_000_000, Pids: 12, Threads: 34, TopProcs: []string{"go", "compile", "link"}, SessionID: "sess-m-1", Toolchain: "golang", Size: "medium"},
+		{TS: "2026-05-06T12:00:01Z", CPUUsec: 1_500_000, ThrottledUsec: 250_000, MemBytes: 1_000_000_000, DiskUsed: 500_000_000, Pids: 12, Threads: 34, TopProcs: []sessions.ResourceProcStat{{Name: "go", CPUUsec: 150_000, MemBytes: 2_000_000}, {Name: "compile", CPUUsec: 100_000, MemBytes: 1_000_000}, {Name: "link", CPUUsec: 50_000, MemBytes: 512_000}}, SessionID: "sess-m-1", Toolchain: "golang", Size: "medium"},
 		{TS: "2026-05-06T12:00:02Z", CPUUsec: 2_500_000, ThrottledUsec: 500_000, MemBytes: 2_000_000_000, DiskUsed: 700_000_000, Pids: 18, Threads: 40, SessionID: "sess-m-1", Toolchain: "golang", Size: "medium"},
 	}
 	if err := sessions.WriteMetrics(context.Background(), store, "sess-m-1", samples); err != nil {
@@ -270,7 +270,7 @@ func TestAnalystMetricsEndpoint(t *testing.T) {
 	if body.SessionID != "sess-m-1" || len(body.Samples) != 2 || body.Samples[0].CPUUsec != 1_500_000 || body.Samples[1].MemBytes != 2_000_000_000 {
 		t.Fatalf("unexpected metrics body: %s", w.Body.String())
 	}
-	if body.Samples[0].Toolchain != "golang" || body.Samples[0].Size != "medium" || body.Samples[0].TopProcs[0] != "go" {
+	if body.Samples[0].Toolchain != "golang" || body.Samples[0].Size != "medium" || body.Samples[0].TopProcs[0].Name != "go" {
 		t.Fatalf("sample tags lost: %+v", body.Samples[0])
 	}
 

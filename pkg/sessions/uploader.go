@@ -67,7 +67,14 @@ type State struct {
 	// display/dedupe view only; fold correctness across the hydrate boundary
 	// is guaranteed by Metadata.MetricSamplesFolded, not by this buffer.
 	MetricSamples []ResourceSample
-	hash          hash.Hash
+	// LastFoldedCPUUsec / LastFoldedThrottledUsec are the cumulative resource
+	// counters of the last sample folded into Metadata.ResourceSummary. They
+	// are kept in State (not derived from the thinned display buffer) so
+	// repeated flushes never double-count and never lose CPU time.
+	LastFoldedCPUUsec       int64
+	LastFoldedThrottledUsec int64
+	HasFolded               bool
+	hash                    hash.Hash
 }
 
 // Uploader ships pi session JSONL parts to a Store, tracking per-session byte
@@ -501,28 +508,62 @@ func (u *Uploader) updateMetaFromRef(ctx context.Context, st *State, ref *Ref) {
 // second guard for retained samples). This keeps the cumulative roll-up from
 // double-counting samples that were thinned out of the stored object across a
 // re-join.
+//
+// Samples carry monotonic cumulative cpu_usec / throttled_usec counters, so
+// the roll-up delta-folds each sample against the cumulative counter of the
+// sample preceding it (the last folded counter tracked on State for the
+// first sample of a fold batch). A counter reset (e.g. new container after a
+// pause/rejoin) contributes the current sample's full value as a new
+// monotonic segment.
 func (u *Uploader) writeMetricsLocked(ctx context.Context, st *State, ref *Ref) error {
-	var newSamples []ResourceSample
-	if ref != nil && len(ref.Metrics) > 0 {
-		start := 0
-		if st.Metadata != nil && st.Metadata.MetricSamplesFolded > 0 && st.Metadata.MetricSamplesFolded <= len(ref.Metrics) {
-			start = st.Metadata.MetricSamplesFolded
+	if ref == nil || len(ref.Metrics) == 0 {
+		return nil
+	}
+	start := 0
+	if st.Metadata != nil && st.Metadata.MetricSamplesFolded > 0 && st.Metadata.MetricSamplesFolded <= len(ref.Metrics) {
+		start = st.Metadata.MetricSamplesFolded
+	}
+	// Track each newly folded sample alongside the cumulative counter of the
+	// sample immediately preceding it in history so each batch stays correct
+	// across repeated flushes and thinning.
+	type foldTask struct {
+		sample    ResourceSample
+		prevCPU   int64
+		prevThr   int64
+		prevValid bool
+	}
+	var tasks []foldTask
+	for i := start; i < len(ref.Metrics); i++ {
+		sample := ref.Metrics[i]
+		mergeMetricTags(&sample, st.Metadata)
+		if bufferContainsSample(st.MetricSamples, sample) {
+			continue // identical sample already folded (e.g. Flush then CloseSession on the same ref)
 		}
-		for i := start; i < len(ref.Metrics); i++ {
-			sample := ref.Metrics[i]
-			mergeMetricTags(&sample, st.Metadata)
-			if bufferContainsSample(st.MetricSamples, sample) {
-				continue // identical sample already folded (e.g. Flush then CloseSession on the same ref)
-			}
-			st.MetricSamples = append(st.MetricSamples, sample)
-			newSamples = append(newSamples, sample)
+		st.MetricSamples = append(st.MetricSamples, sample)
+		t := foldTask{sample: sample}
+		if i > 0 {
+			t.prevCPU, t.prevThr = ref.Metrics[i-1].CPUUsec, ref.Metrics[i-1].ThrottledUsec
+			t.prevValid = true
+		} else if st.HasFolded {
+			t.prevCPU, t.prevThr = st.LastFoldedCPUUsec, st.LastFoldedThrottledUsec
+			t.prevValid = true
 		}
-		if st.Metadata != nil {
-			st.Metadata.MetricSamplesFolded = len(ref.Metrics)
-		}
+		tasks = append(tasks, t)
 	}
 	if st.Metadata != nil {
-		st.Metadata.ResourceSummary = foldResourceSamples(st.Metadata.ResourceSummary, newSamples)
+		st.Metadata.MetricSamplesFolded = len(ref.Metrics)
+	}
+	if len(tasks) > 0 && st.Metadata != nil {
+		folded := make([]ResourceSample, 0, len(tasks))
+		for _, t := range tasks {
+			folded = append(folded, t.sample)
+		}
+		baseline := tasks[0]
+		st.Metadata.ResourceSummary = foldResourceSamples(st.Metadata.ResourceSummary, folded, baseline.prevCPU, baseline.prevThr, baseline.prevValid)
+		last := tasks[len(tasks)-1].sample
+		st.LastFoldedCPUUsec = last.CPUUsec
+		st.LastFoldedThrottledUsec = last.ThrottledUsec
+		st.HasFolded = true
 	}
 	if err := WriteMetrics(ctx, u.store, st.SessionKey, thinMetricSamples(st.MetricSamples, maxMetricSamples)); err != nil {
 		return err
@@ -677,6 +718,9 @@ func cloneState(st *State) *State {
 		cp.MetricSamples = make([]ResourceSample, len(st.MetricSamples))
 		copy(cp.MetricSamples, st.MetricSamples)
 	}
+	cp.LastFoldedCPUUsec = st.LastFoldedCPUUsec
+	cp.LastFoldedThrottledUsec = st.LastFoldedThrottledUsec
+	cp.HasFolded = st.HasFolded
 	return &cp
 }
 
