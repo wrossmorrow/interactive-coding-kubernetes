@@ -617,7 +617,18 @@ function boardFiltersActive() {
 }
 function cardLabels(card) {
   const issue = card && card.issue;
-  return issue && Array.isArray(issue.labels) ? issue.labels.filter((l) => l != null).map((l) => String(l).trim()).filter(Boolean) : [];
+  const pr = card && card.pr;
+  const labels = [];
+  const seen = new Set();
+  for (const l of [...(issue && Array.isArray(issue.labels) ? issue.labels : []), ...(pr && Array.isArray(pr.labels) ? pr.labels : [])]) {
+    const s = l == null ? "" : String(l).trim();
+    if (!s) continue;
+    const key = s.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    labels.push(s);
+  }
+  return labels;
 }
 function cardNeedsHuman(card) {
   const sessions = card && Array.isArray(card.sessions) ? card.sessions : [];
@@ -704,15 +715,20 @@ function boardPRNumber(card) {
 }
 
 // Issue is open/unknown when it has no recorded state or is explicitly open.
+// When the issue object is missing entirely, only treat the card as open if
+// the card is not closed (at least one non-closed session) — closed cards
+// whose GitHub metadata hasn't loaded must classify as Merged / Closed.
 function boardIssueOpen(card) {
   const issue = card.issue;
-  return !issue || issue.state !== "closed";
+  if (issue) return issue.state !== "closed";
+  return !isClosedCard(card);
 }
 
-// PR is open/unknown unless recorded merged-or-closed.
+// PR is open/unknown unless recorded merged-or-closed. When the PR object is
+// missing entirely, only treat the card as open if the card is not closed.
 function boardPROpen(card) {
   const pr = card.pr;
-  if (!pr) return true;
+  if (!pr) return !isClosedCard(card);
   if (pr.merged) return false;
   return pr.state !== "closed";
 }
