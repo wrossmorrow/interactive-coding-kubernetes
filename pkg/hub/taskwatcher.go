@@ -791,12 +791,20 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 
 	// Phase 1: group sessions.
 	for _, m := range metas {
+		// A session whose issue_number equals its pr_number is always bogus
+		// (a PR can never be its own linked issue); drop the issue id and
+		// route the session down the PR-only path so it merges onto the real
+		// issue card via the normal phase 2 stitching.
+		issue := m.IssueNumber
+		if issue > 0 && issue == m.PRNumber {
+			issue = 0
+		}
 		// Sessions carrying both IDs are the strongest signal: one merged
 		// card keyed on the issue, with the PR number recorded.
-		if m.IssueNumber > 0 && m.PRNumber > 0 {
-			c := findIssue(m.Repo, m.IssueNumber)
+		if issue > 0 && m.PRNumber > 0 {
+			c := findIssue(m.Repo, issue)
 			if c == nil {
-				c = newIssueCard(m.Repo, m.IssueNumber)
+				c = newIssueCard(m.Repo, issue)
 			}
 			c.sessions = append(c.sessions, m)
 			if c.prNumber == 0 {
@@ -805,10 +813,10 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 			byPR[fmt.Sprintf("%s|%d", m.Repo, m.PRNumber)] = c
 			continue
 		}
-		if m.IssueNumber > 0 {
-			c := findIssue(m.Repo, m.IssueNumber)
+		if issue > 0 {
+			c := findIssue(m.Repo, issue)
 			if c == nil {
-				c = newIssueCard(m.Repo, m.IssueNumber)
+				c = newIssueCard(m.Repo, issue)
 			}
 			c.sessions = append(c.sessions, m)
 			continue

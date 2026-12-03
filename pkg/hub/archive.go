@@ -167,6 +167,14 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A pr_number-echoing issue_number is bogus (a PR can never be its own
+	// linked issue); drop it so the bogus number is never persisted. An
+	// absent (0) issue number is backfilled later from any existing record.
+	issueNumber := in.IssueNumber
+	if issueNumber > 0 && issueNumber == in.PRNumber {
+		issueNumber = 0
+	}
+
 	meta := &sessions.Metadata{
 		HasWipPatch:   len(patchBytes) > 0,
 		SessionID:     sessionID,
@@ -177,7 +185,7 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		BaseRef:       in.BaseRef,
 		HeadSHA:       in.HeadSHA,
 		PRNumber:      in.PRNumber,
-		IssueNumber:   in.IssueNumber,
+		IssueNumber:   issueNumber,
 		RunID:         in.RunID,
 		Tag:           in.Tag,
 		Mode:          in.Mode,
