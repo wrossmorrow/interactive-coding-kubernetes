@@ -775,9 +775,11 @@ function addBoardActions(wrap, card) {
   const plannerSession = (card.sessions || []).find((s) => s && s.session_kind === "planner" && !(Number(s.issue_number) > 0));
   // A card that already has an issue is not submitted again.
   const wantPlannerSubmit = !!plannerSession && !issueN;
+  // Unlinked planner session + no card issue: allow linking the issue number.
+  const wantLinkIssue = !!plannerSession && !issueN;
   // An in-flight write-branch run on this card must never be double-triggered.
   const inFlight = (card.sessions || []).some((s) => s && s.session_kind === "write-branch" && (s.status === "active" || s.status === "needs-attention"));
-  if (!wantPlannerSubmit && !wantSolve && !wantFix && !wantResume) return;
+  if (!wantPlannerSubmit && !wantLinkIssue && !wantSolve && !wantFix && !wantResume) return;
 
   const row = el("div", "board-actions");
   const guidance = el("div", "board-guidance");
@@ -786,6 +788,56 @@ function addBoardActions(wrap, card) {
   feedback.hidden = true;
   const buttons = [];
   const setBusy = (busy) => { for (const entry of buttons) entry.b.disabled = entry.disabledAlways || busy; };
+
+  const showLinkIssueGuidance = () => {
+    guidance.hidden = false;
+    guidance.textContent = "";
+    const label = el("span", "board-guidance-label", "Link issue #");
+    const issueInput = el("input", "board-link-issue-input");
+    issueInput.type = "number";
+    issueInput.min = "0";
+    issueInput.step = "1";
+    issueInput.placeholder = "e.g. 74 (0 to unlink)";
+    issueInput.title = "GitHub issue number to link this planner session to";
+    const acts = el("div", "guidance-actions");
+    const go = el("button", "bact primary", "Link");
+    go.type = "button";
+    const cancel = el("button", "bact", "Cancel");
+    cancel.type = "button";
+    const submit = async () => {
+      const raw = String(issueInput.value == null ? "" : issueInput.value).trim();
+      if (!/^\d+$/.test(raw)) {
+        setCardFeedback(feedback, "issue number must be a non-negative integer", "err");
+        return;
+      }
+      const n = parseInt(raw, 10);
+      guidance.hidden = true;
+      guidance.textContent = "";
+      setBusy(true);
+      hideCardFeedback(feedback);
+      try {
+        const r = await fetch(`/api/sessions/${encodeURIComponent(plannerSession.session_id)}/settings`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ issue_number: n }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+        setCardFeedback(feedback, n > 0 ? `✓ linked issue #${n}` : "✓ issue unlinked", "ok");
+        void loadBoard();
+      } catch (e) {
+        setCardFeedback(feedback, e && e.message ? e.message : "link failed", "err");
+      } finally {
+        setBusy(false);
+      }
+    };
+    go.onclick = () => { void submit(); };
+    cancel.onclick = () => { guidance.hidden = true; guidance.textContent = ""; };
+    acts.append(go, cancel);
+    const inputRow = el("div", "guidance-link-row");
+    inputRow.append(label, issueInput);
+    guidance.append(inputRow, acts);
+  };
 
   const showGuidance = (mode, prNumberArg) => {
     guidance.hidden = false;
@@ -835,6 +887,7 @@ function addBoardActions(wrap, card) {
   };
 
   if (wantPlannerSubmit) wireButton("Submit as Issue", () => openSubmitIssueModal(plannerSession.session_id, card.repo));
+  if (wantLinkIssue) wireButton("Link Issue #", () => showLinkIssueGuidance());
   if (wantSolve) wireButton(inFlight ? "Solving…" : "Solve", () => showGuidance("solve"), inFlight);
   if (wantFix) wireButton(inFlight ? "Fixing…" : "Fix", () => showGuidance("fix", prNum), inFlight);
   if (wantResume) wireButton("Resume WIP", async () => {
@@ -1344,6 +1397,31 @@ function paintTopbar(meta) {
     submitBtn.onclick = () => { void openSubmitIssueModal(meta.session_id, meta.repo); };
     acts.append(submitBtn);
   }
+  const isIssueLinkKind = !meta.session_kind || meta.session_kind === "interactive" || meta.session_kind === "planner";
+  if (isIssueLinkKind) {
+    const issueInput = el("input", "tb-issue-num-input");
+    issueInput.type = "number";
+    issueInput.min = "0";
+    issueInput.step = "1";
+    issueInput.placeholder = "Issue #";
+    issueInput.title = "GitHub issue number to link this session to (0 to unlink)";
+    issueInput.value = Number(meta.issue_number) > 0 ? String(meta.issue_number) : "";
+    const linkIssueBtn = el("button", "btn", Number(meta.issue_number) > 0 ? `Issue #${meta.issue_number}` : "Link Issue");
+    linkIssueBtn.title = "Link this session to a GitHub issue (0 to unlink)";
+    const linkIssue = async () => {
+      const trimmed = String(issueInput.value == null ? "" : issueInput.value).trim();
+      if (!/^\d+$/.test(trimmed)) {
+        notice("error", "Issue number must be a non-negative integer (0 to unlink)");
+        return;
+      }
+      await updateSessionSettings(meta.session_id, { issue_number: parseInt(trimmed, 10) });
+    };
+    linkIssueBtn.onclick = () => { void linkIssue(); };
+    issueInput.addEventListener("keydown", (e) => {
+      if (e && e.key === "Enter") { e.preventDefault(); void linkIssue(); }
+    });
+    acts.append(issueInput, linkIssueBtn);
+  }
   if (meta.running && (meta.status === "active" || meta.status === "needs-attention")) {
     const pauseBtn = el("button", "btn", "Pause");
     pauseBtn.onclick = () => pauseCurrentSession();
@@ -1374,6 +1452,7 @@ async function updateSessionSettings(id, patch) {
   H.sessions.set(id, updated);
   if (H.currentId === id) { H.currentMeta = updated; paintTopbar(updated); }
   paintSidebar();
+  if (currentView() === VIEWS.FACTORY) void loadBoard();
 }
 
 function showArchiveBanner(meta) {
