@@ -2163,6 +2163,38 @@ test("Pre-release Audit does not stage the prompt when the kind is switched away
   assert.equal(env.element("#input").value, "", "interactive kind must not inherit the audit prompt");
 });
 
+test("Pre-release Audit pins the Repo field and hints the pin", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  findButtonByText(env.element("#board"), "Pre-release Audit").click();
+  const repoEl = env.element("#nm-repo");
+  assert.equal(repoEl.disabled, true, "repo field disabled for the audit");
+  assert.equal(repoEl.value, "owner/repo", "repo pre-filled from the merged-unreleased card");
+  assert.equal(repoEl.title, "Pinned to owner/repo for this audit", "repo field title hints the pin");
+  assert.equal(repoEl.placeholder, "Pinned to owner/repo for this audit", "repo field placeholder hints the pin");
+});
+
+test("New button leaves the Repo field editable with the default hint", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  env.element("#btn-new").click();
+  const repoEl = env.element("#nm-repo");
+  assert.equal(repoEl.disabled, false, "repo field stays enabled for the regular New flow");
+  assert.equal(repoEl.placeholder, "owner/repo (optional)", "default hint restored");
+});
+
+test("New button after an audit modal re-enables the Repo field", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  findButtonByText(env.element("#board"), "Pre-release Audit").click();
+  assert.equal(env.element("#nm-repo").disabled, true, "repo field disabled for the audit");
+  env.document._fire("keydown", ESC);
+  env.element("#btn-new").click();
+  const repoEl = env.element("#nm-repo");
+  assert.equal(repoEl.disabled, false, "repo field re-enabled by the regular path");
+  assert.equal(repoEl.placeholder, "owner/repo (optional)", "default hint restored");
+});
+
 test("Submit as Issue appears only when canWriteGitHub and the active session is a planner", async () => {
   const plannerEnv = await bootApp({
     metaOverride: { session_kind: "planner", repo: "owner/repo" },
