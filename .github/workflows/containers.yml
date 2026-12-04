@@ -164,7 +164,7 @@ jobs:
             ver="${REF_NAME#v}"
             app_ver="${ver}"
           else
-            ver="0.0.0-${SHA:0:7}"
+            ver="0.0.0-sha-${SHA:0:7}"
             app_ver="latest"
           fi
           helm package charts/k8s-agents --version "${ver}" --app-version "${app_ver}" -d /tmp/charts
