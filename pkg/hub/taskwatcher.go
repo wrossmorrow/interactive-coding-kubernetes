@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/bits"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -1360,7 +1361,8 @@ const defaultNotFoundCacheTTL = 15 * time.Minute
 const (
 	// releaseProbeBudgetCeiling is the absolute cap on the FetchCompare
 	// budget for release resolution per repo per tag-set change. The budget
-	// is normally sized from actual need (unresolved merged PRs × tags);
+	// is normally sized from actual need (unresolved merged PRs × the
+	// log-scaled per-PR probe count, 1 + ceil(log2(tags)) plus slack);
 	// the ceiling only bounds pathological repos so one sweep cannot issue
 	// an unbounded number of compare calls. PRs beyond the budget stay
 	// unresolved until the next sweep tops the budget up (or the next
@@ -1405,8 +1407,9 @@ type TaskWatcher struct {
 	releaseDone     map[string]bool
 	// releaseProbeBudget counts remaining FetchCompare calls for release
 	// resolution on the current tag set, per repo. Missing key = default
-	// budget; sized per tag-set change by resolveReleases based on actual
-	// need (see ensureReleaseProbeBudget).
+	// budget; sized per tag-set change by resolveReleases from actual need
+	// (unresolved merged PRs × log-scaled per-PR probe count; see
+	// ensureReleaseProbeBudget).
 	releaseProbeBudget map[string]int
 }
 
@@ -2341,9 +2344,11 @@ func sortTagsSemverDesc(tags []BoardRelease) []BoardRelease {
 }
 
 // fetchTags refreshes the per-repo tag cache. changed reports whether the
-// tag set changed (or was first populated); when it does, any cached release
-// resolutions for the repo are dropped so cards re-resolve against the new
-// tags on the next sweep.
+// tag set changed (or was first populated); when it does, cached release
+// resolutions for the repo are invalidated per
+// invalidateReleaseCacheForRepoLocked: an additive push (only newer tags
+// added) preserves already-resolved chips, anything else re-resolves cards
+// against the new tags on the next sweep.
 func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	key := "tags:" + repo
 	w.mu.Lock()
@@ -2368,13 +2373,14 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	// stable across ETag 304/refetch cycles.
 	tags = sortTagsSemverDesc(tags)
 	w.mu.Lock()
-	changed := !jsonDeepEqual(w.tagsData[repo], tags)
+	prev := w.tagsData[repo]
+	changed := !jsonDeepEqual(prev, tags)
 	w.tagsData[repo] = tags
 	if newETag != "" {
 		w.etags[key] = newETag
 	}
 	if changed {
-		w.invalidateReleaseCacheForRepoLocked(repo)
+		w.invalidateReleaseCacheForRepoLocked(repo, prev, tags)
 	}
 	w.mu.Unlock()
 	return changed
@@ -2404,13 +2410,20 @@ func (w *TaskWatcher) LatestTags() map[string]string {
 // anything changed (new fetch data or newly resolved releases). PR state is
 // fetched for tracked cards whose PR is not yet cached, so a fresh watcher
 // (post hub-restart) discovers merge commits for cards it would never poll.
-// The per-repo FetchCompare budget for the current tag set is sized from
-// actual need (unresolved merged PRs × tags, capped) so budget-starved
-// resolutions complete within the same tag-set change instead of waiting
-// for the next tag push.
+// Jobs run concurrently on the bounded board-poll worker pool, newest card
+// first, so the top of the board resolves first on a cold start. The
+// per-repo FetchCompare budget for the current tag set is sized from actual
+// need (unresolved merged PRs × the log-scaled per-PR probe count, capped)
+// so budget-starved resolutions complete within the same tag-set change
+// instead of waiting for the next tag push.
 func (w *TaskWatcher) resolveReleases(ctx context.Context, cards []*taskCard, sweep *sweepState) {
+	type releaseJob struct {
+		repo string
+		card *taskCard
+	}
 	byRepo := map[string][]*taskCard{}
 	repos := make([]string, 0, len(cards))
+	jobs := make([]releaseJob, 0, len(cards))
 	for _, c := range cards {
 		if c == nil || c.prNumber <= 0 {
 			continue
@@ -2436,45 +2449,76 @@ func (w *TaskWatcher) resolveReleases(ctx context.Context, cards []*taskCard, sw
 		if !tagsKnown || nTags == 0 {
 			continue
 		}
-		cs := byRepo[repo]
-		sort.Slice(cs, func(i, j int) bool { return cs[i].prNumber < cs[j].prNumber })
-		// Ensure PR state is known for every tracked card, even ones outside
-		// the poll window.
-		merged := make([]*PullInfo, 0, len(cs))
-		for _, c := range cs {
-			if w.getPull(repo, c.prNumber) == nil {
-				if w.fetchPR(ctx, repo, c.prNumber) {
-					sweep.markChanged()
-				}
-			}
-			if pr := w.getPull(repo, c.prNumber); pr != nil && pr.Merged && pr.MergeCommitSHA != "" {
-				merged = append(merged, pr)
-			}
-		}
-		if len(merged) == 0 {
-			continue
-		}
-		w.mu.Lock()
+		// Queue one job per tracked card whose release is not yet resolved
+		// (releaseDone unset); resolveRelease re-checks the cache under the
+		// watcher mutex, so a job can never re-probe an already-resolved PR.
 		pending := 0
-		for _, pr := range merged {
-			if !w.releaseDone[fmt.Sprintf("%s#%d", repo, pr.Number)] {
-				pending++
+		for _, c := range byRepo[repo] {
+			w.mu.Lock()
+			done := w.releaseDone[fmt.Sprintf("%s#%d", repo, c.prNumber)]
+			w.mu.Unlock()
+			if done {
+				continue
 			}
+			jobs = append(jobs, releaseJob{repo: repo, card: c})
+			pending++
 		}
-		w.mu.Unlock()
 		if pending == 0 {
 			continue
 		}
-		// Each unresolved PR needs at most nTags compares (one per tag,
-		// oldest-first). Size the budget from that so all resolutions
+		// Each unresolved PR needs at most 1 + ceil(log2(nTags)) compares
+		// (newest-tag probe + binary search for the oldest containing tag).
+		// Size the budget from that, with per-PR slack, so all resolutions
 		// complete within this tag-set change.
-		w.ensureReleaseProbeBudget(repo, pending*nTags)
-		for _, pr := range merged {
-			if w.resolveRelease(ctx, repo, pr) {
-				sweep.markChanged()
-			}
-		}
+		w.ensureReleaseProbeBudget(repo, pending*(ceilLog2Int(nTags)+2))
 	}
+	if len(jobs) == 0 {
+		return
+	}
+	// Newest cards first so the most recent chips appear first.
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].card.prNumber > jobs[j].card.prNumber })
+	workers := w.boardPollWorkers
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	jobCh := make(chan releaseJob)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobCh {
+				// Ensure PR state is known even for cards outside the poll
+				// window (fresh watcher after a hub restart).
+				if w.getPull(job.repo, job.card.prNumber) == nil {
+					if w.fetchPR(ctx, job.repo, job.card.prNumber) {
+						sweep.markChanged()
+					}
+				}
+				pr := w.getPull(job.repo, job.card.prNumber)
+				if pr == nil || !pr.Merged || pr.MergeCommitSHA == "" {
+					continue
+				}
+				if w.resolveRelease(ctx, job.repo, pr) {
+					sweep.markChanged()
+				}
+			}
+		}()
+	}
+	for _, job := range jobs {
+		jobCh <- job
+	}
+	close(jobCh)
+	wg.Wait()
+}
+
+// ceilLog2Int returns ceil(log2(n)): 0 for n <= 1, 1 for n == 2, 2 for
+// n == 3..4, and so on.
+func ceilLog2Int(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return bits.Len(uint(n - 1))
 }
 
 // tryReleaseProbe reports whether a release-resolution FetchCompare may be
@@ -2513,10 +2557,45 @@ func (w *TaskWatcher) ensureReleaseProbeBudget(repo string, need int) {
 	}
 }
 
-// invalidateReleaseCacheForRepoLocked drops all release resolutions for repo.
-// Caller must hold w.mu.
-func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string) {
+// tagsAreSupersetLocked reports whether every tag in prev is still present
+// in next (next only adds tags; order is irrelevant). An empty prev (the
+// first fetch for the repo) is not a superset: there is nothing cached yet,
+// and it keeps invalidation semantics simple.
+func tagsAreSupersetLocked(prev, next []BoardRelease) bool {
+	if len(prev) == 0 {
+		return false
+	}
+	have := make(map[string]bool, len(next))
+	for _, t := range next {
+		have[t.Tag] = true
+	}
+	for _, t := range prev {
+		if !have[t.Tag] {
+			return false
+		}
+	}
+	return true
+}
+
+// invalidateReleaseCacheForRepoLocked drops release resolutions for repo when
+// its tag set changes. When next is a superset of prev (only newer tags
+// added), already-resolved PRs keep their chips — their tag still exists and
+// still contains the merge commit — and only unreleased entries (releaseDone
+// set, no releaseData) are dropped so a new tag can pick them up. If any
+// previously known tag was removed (or this is the first fetch), both
+// releaseData and releaseDone are dropped for the repo. The probe budget is
+// always re-sized for the new tag count. Caller must hold w.mu.
+func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string, prev, next []BoardRelease) {
 	prefix := repo + "#"
+	if tagsAreSupersetLocked(prev, next) {
+		for k := range w.releaseDone {
+			if strings.HasPrefix(k, prefix) && w.releaseData[k] == nil {
+				delete(w.releaseDone, k)
+			}
+		}
+		delete(w.releaseProbeBudget, repo)
+		return
+	}
 	for k := range w.releaseData {
 		if strings.HasPrefix(k, prefix) {
 			delete(w.releaseData, k)
@@ -2533,7 +2612,15 @@ func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string) {
 // resolveRelease resolves pr's merge commit to the oldest tag whose commit
 // contains it (the commit is contained in the tag iff behind_by == 0). The
 // result is cached per PR; it is recomputed only when the repo's tag set
-// changes. A missing/failed compare leaves Release nil (fail-open).
+// changes.
+//
+// Tags are normalized newest-first and containment is monotonic (a tag
+// contains the commit iff every newer tag does), so the newest tag is
+// probed first — behind_by != 0 proves the commit is unreleased in one
+// compare — and the oldest containing tag is then found by binary search:
+// at most 1 + ceil(log2(len(tags))) probes per PR. Any failed compare (or an
+// exhausted probe budget) leaves the PR unresolved for retry on the next
+// sweep (fail-open).
 func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullInfo) bool {
 	key := fmt.Sprintf("%s#%d", repo, pr.Number)
 	w.mu.Lock()
@@ -2541,35 +2628,60 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 	tagsKnown := w.tagsFetched[repo]
 	tags := w.tagsData[repo]
 	w.mu.Unlock()
-	if done || !tagsKnown {
+	if done || !tagsKnown || len(tags) == 0 {
 		return false // nothing to do yet / cache already resolved
 	}
-	release := (*BoardRelease)(nil)
-	// tags are normalized newest-first (semver-sorted when full semver tags
-	// exist, GitHub order otherwise); probe oldest first so the oldest
-	// containing tag wins.
-	compareFailed := false
-	for i := len(tags) - 1; i >= 0; i-- {
+	// probe reports whether a compare may be issued and, when it succeeds,
+	// the behind_by count for tags[i].
+	probe := func(i int) (int, bool) {
 		if !w.tryReleaseProbe(repo) {
 			// Per-tag-set probe budget exhausted for this repo: leave the PR
 			// unresolved so no chip is shown until the next tag-set change.
-			return false
+			return 0, false
 		}
-		tag := tags[i]
-		behind, err := w.fetcher.FetchCompare(ctx, repo, pr.MergeCommitSHA, tag.Tag)
+		behind, err := w.fetcher.FetchCompare(ctx, repo, pr.MergeCommitSHA, tags[i].Tag)
 		if err != nil {
-			compareFailed = true
-			log.Printf("board poll %s#%d compare %s..%s: %v", repo, pr.Number, pr.MergeCommitSHA, tag.Tag, err)
-			continue
+			log.Printf("board poll %s#%d compare %s..%s: %v", repo, pr.Number, pr.MergeCommitSHA, tags[i].Tag, err)
+			return 0, false
 		}
-		if behind == 0 {
-			r := tag
+		return behind, true
+	}
+	release := (*BoardRelease)(nil)
+	// Probe the newest tag first: behind_by != 0 there proves the commit is
+	// unreleased in a single compare (no binary search needed).
+	behind, ok := probe(0)
+	if ok && behind != 0 {
+		w.mu.Lock()
+		w.releaseDone[key] = true
+		delete(w.releaseData, key)
+		w.mu.Unlock()
+		return false
+	}
+	if ok {
+		// Binary search [0, len(tags)-1] for the largest index (oldest tag)
+		// with behind_by == 0. Invariant: tags[lo] contains the commit.
+		lo, hi := 0, len(tags)-1
+		for lo < hi {
+			mid := lo + (hi-lo+1)/2
+			mb, mok := probe(mid)
+			if !mok {
+				ok = false
+				break
+			}
+			if mb == 0 {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		if ok {
+			r := tags[lo]
 			release = &r
-			break
 		}
 	}
-	// Leave the PR unresolved so a transient failure is retried next sweep.
-	if compareFailed && release == nil {
+	// A transient compare error or an exhausted budget leaves the PR
+	// unresolved so the next sweep retries it.
+	if !ok {
 		return false
 	}
 	w.mu.Lock()
