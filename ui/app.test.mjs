@@ -3684,6 +3684,28 @@ test("Shift+Tab while the composer is focused does not cycle or preventDefault",
   assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level while typing");
 });
 
+test("Shift+Tab while a footer chip (button) is focused does not cycle or preventDefault", async () => {
+  const env = await bootThinkingEnv();
+  const chip = env.element("#f-model");
+  chip.tagName = "BUTTON";
+  let prevented = false;
+  env.document._fire("keydown", { key: "Tab", shiftKey: true, target: chip, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "preventDefault not called on a button chip");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level from a focused chip");
+});
+
+test("Shift+Tab on a focusable element (tabIndex) does not cycle or preventDefault", async () => {
+  const env = await bootThinkingEnv();
+  const focusable = env.element("#some-widget");
+  focusable.tabIndex = 0;
+  let prevented = false;
+  env.document._fire("keydown", { key: "Tab", shiftKey: true, target: focusable, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "preventDefault not called on a focusable element");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level from a focusable element");
+});
+
 test("Shift+Tab in the factory view does not cycle the thinking level", async () => {
   const env = await bootApp({ storedView: "factory" });
   let prevented = false;

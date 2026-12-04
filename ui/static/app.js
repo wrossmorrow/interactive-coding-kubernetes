@@ -3302,12 +3302,15 @@ document.addEventListener("keydown", (e) => {
 
 // Shift+Tab cycles the thinking level — but never while typing in a form
 // control (the composer relies on Shift+Enter, and plain Shift+Tab must keep
-// working in inputs), and not in the read-only factory view.
+// working in inputs), never when focus sits on another interactive element
+// (footer chips are <button>s — the cycle would trap keyboard focus), and not
+// in the read-only factory view.
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Tab" || !e.shiftKey) return;
   const t = e.target;
   const tag = t && t.tagName ? t.tagName.toUpperCase() : "";
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+  const focusable = t && (t.isContentEditable || (typeof t.tabIndex === "number" && t.tabIndex >= 0));
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "A" || focusable) return;
   if (currentView() === VIEWS.FACTORY) return;
   e.preventDefault();
   cmd("cycle_thinking_level").then(() => refreshStats());
