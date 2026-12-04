@@ -2449,15 +2449,28 @@ function pickPreReleaseAuditRepo() {
 // (lastTag may be "" when the repo has no known tag).
 function auditPromptText(repo, lastTag) {
   const scope = repo || "the current repository";
-  const logCmd = lastTag ? `git log --oneline ${lastTag}..HEAD` : "git log --oneline";
-  const diffCmd = lastTag ? `git diff ${lastTag}..HEAD --stat` : "git diff --stat";
+  const scopeSection = !lastTag
+    ? [
+      "- `git log --oneline`",
+      "- `git diff --stat`, then the full diff for suspect areas",
+      "- the repo's AGENTS.md invariants",
+    ]
+    : [
+      `- First check the tag's ancestry: \`git merge-base --is-ancestor ${lastTag} HEAD\``,
+      `- If it IS an ancestor: \`git log --oneline ${lastTag}..HEAD\` and \`git diff ${lastTag}..HEAD --stat\`, then the full diff for suspect areas`,
+      `- If it is NOT an ancestor (detached tag or branch-off release): run \`git merge-base ${lastTag} HEAD\` to find a common ancestor`,
+      "  - With one: use `git log --oneline <merge-base>..HEAD` and `git diff <merge-base>..HEAD --stat` as the unreleased scope, and note in your final verdict that the latest tag is a detached reference, not on the default-branch history",
+      `  - Without one: use \`git diff ${lastTag} --stat\` and full \`git log --oneline\`, and note in your final verdict that the latest tag is a detached reference, not on the default-branch history`,
+      "- the repo's AGENTS.md invariants",
+    ];
+  const introLine = !lastTag
+    ? "Everything merged since the first tag ever is unreleased. Inspect:"
+    : `Everything merged since ${lastTag} is unreleased only when ${lastTag} is an ancestor of HEAD; check ancestry first. Inspect:`;
   return [
     `You are running a pre-release audit of ${scope}. This is read-only: inspect, do not modify files, commit, push, or open PRs.`,
     "",
-    `Everything merged since ${lastTag || "the first tag ever"} is unreleased. Inspect:`,
-    `- \`${logCmd}\``,
-    `- \`${diffCmd}\`, then the full diff for suspect areas`,
-    "- the repo's AGENTS.md invariants",
+    introLine,
+    ...scopeSection,
     "",
     "Focus on:",
     "(a) cross-PR interactions between the merged commits,",
