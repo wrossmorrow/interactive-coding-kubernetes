@@ -1,6 +1,12 @@
 #!/bin/bash
 
+set -euo pipefail
+
 TOK=$(kubectl -n actions-runners get secret session-history-mcp-interactive-coding-kubernetes -o jsonpath='{.data.token}' | base64 -d)
+if [[ -z "$TOK" ]]; then
+    echo "Error: empty token from secret session-history-mcp-interactive-coding-kubernetes" >&2
+    exit 1
+fi
 
 # Should print all 4 read-only tool names
 curl -fsS -X POST http://127.0.0.1:8787/mcp \

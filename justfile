@@ -29,6 +29,10 @@ test:
 test-ui:
     node --test ui/app.test.mjs
 
+# run the operator-script behavioral tests (stubbed gcloud/kubectl/curl)
+test-scripts:
+    bash scripts/test-scripts.sh
+
 # run all tests verbosely
 test-v:
     go test -race -shuffle=on -count=1 -v ./...
@@ -36,7 +40,7 @@ test-v:
 alias validate := check
 
 # run all formatting, static, build, and test validations
-check: fmt-check vet build test test-ui
+check: fmt-check vet build test test-ui test-scripts
 
 # run session-hub locally with dirStore and local pi-sessiond backed by fake-pi.mjs
 dev port="8787":

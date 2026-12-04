@@ -1,13 +1,16 @@
 #!/bin/bash
+set -euo pipefail
 
 SESSION_ID="${1:?Error: Missing required first argument, session_id}"
+TARGET_REPO="${TARGET_REPO:?Error: Please set TARGET_REPO (owner/name) before running}"
 
 BUCKET="gs://agentrunner-515823-agentreview-sessions"
 KEY="sessions/$SESSION_ID/metadata.json"
 
 gcloud storage cp "$BUCKET/$KEY" /tmp/metadata.json
-jq '.repo = "wrossmorrow/github-agent-runner"' /tmp/metadata.json > /tmp/metadata.fixed.json
-diff -u /tmp/metadata.json /tmp/metadata.fixed.json
+jq --arg repo "$TARGET_REPO" '.repo = $repo' /tmp/metadata.json > /tmp/metadata.fixed.json
+# diff exits 1 when the files differ, which is expected here (repo is rewritten).
+diff -u /tmp/metadata.json /tmp/metadata.fixed.json || true
 
 while true; do
     read -r -p "Type 'ok' to continue: " input
