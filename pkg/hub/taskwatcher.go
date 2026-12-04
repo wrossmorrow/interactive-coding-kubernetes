@@ -1302,6 +1302,13 @@ const defaultBoardPollWorkers = 8
 // per-repo open-issue fetches.
 const defaultNotFoundCacheTTL = 15 * time.Minute
 
+// maxReleaseProbesPerRepoPerTagChange caps the FetchCompare calls used for
+// release resolution per repo per tag-set change, across all merged cards.
+// Cards beyond the budget are left unresolved; the resolution is retried on
+// the next tag-set change. This bounds the fan-out when a tag push re-probes
+// every merged+tracked card against the full tag list in one sweep.
+const maxReleaseProbesPerRepoPerTagChange = 200
+
 // TaskWatcher polls read-only GitHub data for the board, bounded to live or
 // recent (<= maxAge) cards, and caches ETags in memory per key.
 type TaskWatcher struct {
@@ -1333,6 +1340,9 @@ type TaskWatcher struct {
 	tagsFetched     map[string]bool
 	releaseData     map[string]*BoardRelease
 	releaseDone     map[string]bool
+	// releaseProbeBudget counts remaining FetchCompare calls for release
+	// resolution on the current tag set, per repo. Missing key = full budget.
+	releaseProbeBudget map[string]int
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -1353,28 +1363,29 @@ func WithNotFoundCacheTTL(d time.Duration) TaskWatcherOption {
 // NewTaskWatcher creates a board poller. interval<=0 disables Start.
 func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, opts ...TaskWatcherOption) *TaskWatcher {
 	w := &TaskWatcher{
-		hub:              hub,
-		fetcher:          fetcher,
-		interval:         interval,
-		maxAge:           14 * 24 * time.Hour,
-		boardPollWorkers: defaultBoardPollWorkers,
-		notFoundTTL:      defaultNotFoundCacheTTL,
-		etags:            map[string]string{},
-		terminal:         map[string]bool{},
-		prData:           map[string]*PullInfo{},
-		filesData:        map[string][]string{},
-		issueData:        map[string]*IssueInfo{},
-		checksData:       map[string][]CheckRunInfo{},
-		runsData:         map[string][]ActionsRunInfo{},
-		runsFetched:      map[string]bool{},
-		emptyRunsStreak:  map[string]int{},
-		policyData:       map[string]*AutomergePolicy{},
-		openIssuesData:   map[string][]IssueInfo{},
-		notFoundCache:    map[string]time.Time{},
-		tagsData:         map[string][]BoardRelease{},
-		tagsFetched:      map[string]bool{},
-		releaseData:      map[string]*BoardRelease{},
-		releaseDone:      map[string]bool{},
+		hub:                hub,
+		fetcher:            fetcher,
+		interval:           interval,
+		maxAge:             14 * 24 * time.Hour,
+		boardPollWorkers:   defaultBoardPollWorkers,
+		notFoundTTL:        defaultNotFoundCacheTTL,
+		etags:              map[string]string{},
+		terminal:           map[string]bool{},
+		prData:             map[string]*PullInfo{},
+		filesData:          map[string][]string{},
+		issueData:          map[string]*IssueInfo{},
+		checksData:         map[string][]CheckRunInfo{},
+		runsData:           map[string][]ActionsRunInfo{},
+		runsFetched:        map[string]bool{},
+		emptyRunsStreak:    map[string]int{},
+		policyData:         map[string]*AutomergePolicy{},
+		openIssuesData:     map[string][]IssueInfo{},
+		notFoundCache:      map[string]time.Time{},
+		tagsData:           map[string][]BoardRelease{},
+		tagsFetched:        map[string]bool{},
+		releaseData:        map[string]*BoardRelease{},
+		releaseDone:        map[string]bool{},
+		releaseProbeBudget: map[string]int{},
 	}
 	for _, opt := range opts {
 		opt(w)
@@ -2072,6 +2083,23 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	return changed
 }
 
+// tryReleaseProbe reports whether a release-resolution FetchCompare may be
+// issued for repo on the current tag set. It is true at most
+// maxReleaseProbesPerRepoPerTagChange times per repo per tag-set change.
+func (w *TaskWatcher) tryReleaseProbe(repo string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, ok := w.releaseProbeBudget[repo]
+	if !ok {
+		n = maxReleaseProbesPerRepoPerTagChange
+	}
+	if n <= 0 {
+		return false
+	}
+	w.releaseProbeBudget[repo] = n - 1
+	return true
+}
+
 // invalidateReleaseCacheForRepoLocked drops all release resolutions for repo.
 // Caller must hold w.mu.
 func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string) {
@@ -2086,6 +2114,7 @@ func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string) {
 			delete(w.releaseDone, k)
 		}
 	}
+	delete(w.releaseProbeBudget, repo)
 }
 
 // resolveRelease resolves pr's merge commit to the oldest tag whose commit
@@ -2105,10 +2134,17 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 	release := (*BoardRelease)(nil)
 	// tags arrive newest-first; probe oldest first so the oldest containing
 	// tag wins.
+	compareFailed := false
 	for i := len(tags) - 1; i >= 0; i-- {
+		if !w.tryReleaseProbe(repo) {
+			// Per-tag-set probe budget exhausted for this repo: leave the PR
+			// unresolved so no chip is shown until the next tag-set change.
+			return false
+		}
 		tag := tags[i]
 		behind, err := w.fetcher.FetchCompare(ctx, repo, pr.MergeCommitSHA, tag.Tag)
 		if err != nil {
+			compareFailed = true
 			log.Printf("board poll %s#%d compare %s..%s: %v", repo, pr.Number, pr.MergeCommitSHA, tag.Tag, err)
 			continue
 		}
@@ -2117,6 +2153,10 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 			release = &r
 			break
 		}
+	}
+	// Leave the PR unresolved so a transient failure is retried next sweep.
+	if compareFailed && release == nil {
+		return false
 	}
 	w.mu.Lock()
 	w.releaseDone[key] = true

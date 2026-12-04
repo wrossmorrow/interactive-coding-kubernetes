@@ -2506,3 +2506,137 @@ func TestBoardZeroPushRunsTerminalWithRealFetcher(t *testing.T) {
 		t.Fatalf("pull fetches grew after vacuous-terminal sweep: %d -> %d", calls, pullCount)
 	}
 }
+
+func TestBoardReleaseRetriesAfterTransientCompareError(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+	fetcher.compareErr["o/r#msha#v1.0.0"] = errors.New("compare 500")
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	// Failing compare leaves the PR unresolved (fail-open, no chip, not cached).
+	if got := fetcher.callsFor("compare:"); got != 1 {
+		t.Fatalf("compare calls = %d, want 1", got)
+	}
+
+	// The tag set is unchanged, so tags are not re-fetched next sweep; the
+	// negative resolution must simply not be cached. Clear the error and
+	// sweep again: the PR re-resolves and the chip appears.
+	delete(fetcher.compareErr, "o/r#msha#v1.0.0")
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+	w.PollOnce(context.Background())
+
+	if got := fetcher.callsFor("compare:"); got != 2 {
+		t.Fatalf("compare calls = %d, want 2 (re-resolution on retry sweep)", got)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].Release == nil || resp.Cards[0].Release.Tag != "v1.0.0" {
+		t.Fatalf("release = %+v, want v1.0.0 after retry sweep", resp.Cards[0].Release)
+	}
+}
+
+func TestBoardReleaseDoneEvenWhenOtherTagCompareErrors(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// Oldest tag contains the commit; the newer one errors. Oldest-first wins.
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v1.2.3", Name: "v1.2.3"},
+		{Tag: "v1.0.0", Name: "v1.0.0"},
+	}
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+	fetcher.compareErr["o/r#msha#v1.2.3"] = errors.New("compare 500")
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	// Containing-tag resolution is done and cached, despite the sibling error.
+	comparesBefore := fetcher.callsFor("compare:")
+	w.PollOnce(context.Background())
+	if got := fetcher.callsFor("compare:"); got != comparesBefore {
+		t.Fatalf("compare calls grew from %d -> %d (expected cache)", comparesBefore, got)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if resp.Cards[0].Release == nil || resp.Cards[0].Release.Tag != "v1.0.0" {
+		t.Fatalf("release = %+v, want v1.0.0", resp.Cards[0].Release)
+	}
+}
+
+func TestBoardReleaseProbeBudgetBoundsFanOut(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// 205 tags (newest first); the only containing tag is the newest
+	// (index 0 = v1.0.204), so oldest-first probing must try 204
+	// non-containing tags before reaching it.
+	var tags []hub.BoardRelease
+	for i := 0; i < 205; i++ {
+		tag := fmt.Sprintf("v1.0.%d", 204-i)
+		tags = append(tags, hub.BoardRelease{Tag: tag, Name: tag})
+		fetcher.compares["o/r#msha#"+tag] = 3
+	}
+	fetcher.compares["o/r#msha#v1.0.204"] = 0
+	fetcher.tags["o/r"] = tags
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	if got := fetcher.callsFor("compare:"); got != 200 {
+		t.Fatalf("compare calls = %d, want 200 (budget cap)", got)
+	}
+
+	// Retrying the sweep must not spend more compares on the same tag set.
+	w.PollOnce(context.Background())
+	if got := fetcher.callsFor("compare:"); got != 200 {
+		t.Fatalf("compare calls = %d, want 200 (cap holds across sweeps)", got)
+	}
+}
