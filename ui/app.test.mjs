@@ -382,7 +382,9 @@ async function bootApp(opts) {
   vm.runInContext(APP_JS, env.context, { filename: "app.js" });
   const title = (opts && opts.storedView === "factory")
     ? "π factory"
-    : (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
+    : (opts && opts.storedView === "metrics")
+      ? "π metrics"
+      : (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
     if (env.element("#tb-title").textContent === title) return env;
     await new Promise((r) => setTimeout(r, 5));
@@ -3874,4 +3876,237 @@ test("Shift+Tab in the factory view does not cycle the thinking level", async ()
   assert.equal(prevented, false, "preventDefault not called in the factory view");
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level in the factory view");
+});
+
+// ── π metrics view (issue #142) ──
+
+function metricsFixtureSessions() {
+  const now = Date.now();
+  const iso = (msAgo) => new Date(now - msAgo).toISOString();
+  return [
+    {
+      session_id: "m1", session_name: "rev-a", session_kind: "review", repo: "owner/repo", status: "closed",
+      updated_at: iso(3600e3),
+      tokens: { input: 100, output: 50, cacheRead: 300, cacheWrite: 20 },
+      model_config: { provider: "anthropic", modelId: "claude-x" },
+      resource_summary: { cpu_sec: 10, throttled_sec: 5, peak_mem_bytes: 1000000000 },
+      end_reason: "timeout",
+    },
+    {
+      session_id: "m2", session_name: "rev-b", session_kind: "review", repo: "other/repo", status: "closed",
+      updated_at: iso(3600e3),
+      tokens: { input: 400, output: 100 },
+      model_config: { provider: "openai", modelId: "gpt-y" },
+      resource_summary: { cpu_sec: 30, throttled_sec: 3, peak_mem_bytes: 2000000000 },
+      end_reason: "completed",
+      has_wip_patch: true,
+    },
+    {
+      session_id: "m3", session_name: "plan-a", session_kind: "planner", repo: "owner/repo", status: "closed",
+      updated_at: iso(3600e3),
+      tokens: { input: 50 },
+      end_reason: "",
+    },
+    {
+      session_id: "m4", session_name: "old-run", session_kind: "interactive", repo: "old/repo", status: "closed",
+      updated_at: iso(40 * 86400e3),
+      resource_summary: { cpu_sec: 500, throttled_sec: 0, peak_mem_bytes: 8000000000 },
+      end_reason: "completed",
+    },
+  ];
+}
+
+const metricsFunnelBoard = {
+  generated_at: "2025-01-04T00:00:00Z",
+  github_configured: true,
+  cards: [
+    { repo: "owner/repo", pr_number: 11, pr: { number: 11, state: "merged", merged: true }, stats: { review_sessions: 2, fix_sessions: 0 } },
+    { repo: "owner/repo", pr_number: 12, pr: { number: 12, state: "merged", merged: true }, stats: { review_sessions: 4, fix_sessions: 2 } },
+    { repo: "owner/repo", pr_number: 13, pr: { number: 13, state: "open", merged: false }, stats: { review_sessions: 1, fix_sessions: 0 } },
+    { repo: "owner/repo", issue_number: 5, stats: { review_sessions: 0, fix_sessions: 0 } },
+  ],
+};
+
+test("π metrics view renders tokens/cache, compute, and funnel panels with correct aggregates", async () => {
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsFunnelBoard,
+  });
+  assert.equal(env.element("#tb-title").textContent, "π metrics");
+  assert.equal(env.element("#metrics").hidden, false);
+  assert.equal(env.element("#board").hidden, true);
+  assert.equal(env.element("#scroll").hidden, true);
+  assert.equal(env.element("#bottom").hidden, true);
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "three metrics panels" });
+
+  const text = textTree(env.element("#metrics"));
+  assert.ok(text.includes("π metrics — 4 of 4 sessions"), `header count, got: ${text}`);
+
+  // Tokens & cache: totals 550 in / 150 out / 300 cacheRead / 20 cacheWrite
+  // → 1.0k total; cache hit 300 / (550 + 300) = 35%.
+  assert.ok(text.includes("1.0k tokens"), `total tokens, got: ${text}`);
+  assert.ok(text.includes("cache hit 35%"), `cache-hit ratio, got: ${text}`);
+  assert.ok(text.includes("anthropic/claude-x"), "model grouping by provider/modelId");
+  assert.ok(text.includes("openai/gpt-y"));
+  assert.ok(text.includes("970"), "review-kind token subtotal");
+  assert.ok(text.includes("520"), "owner/repo token subtotal");
+
+  // Compute & right-sizing: review kind mem median 1.4GiB / p95 1.8GiB,
+  // cpu median 20s / p95 29s, throttle median 30% / p95 48%. m3 (planner)
+  // has no resource summary and is skipped.
+  assert.ok(text.includes("1.4GiB"), `mem median, got: ${text}`);
+  assert.ok(text.includes("1.8GiB"), `mem p95, got: ${text}`);
+  assert.ok(text.includes("20s") && text.includes("29s"), `cpu med/p95, got: ${text}`);
+  assert.ok(text.includes("30%") && text.includes("48%"), `throttle med/p95, got: ${text}`);
+  assert.ok(text.includes("7.5GiB") && text.includes("500s"), "interactive kind profile from m4");
+
+  // Factory funnel: 2 merged of 3 PR cards; medians 2/0; first-pass 1/2;
+  // one WIP rescue; end reasons grouped raw.
+  assert.ok(text.includes("2 merged PRs of 3 cards"), `merged count, got: ${text}`);
+  assert.ok(text.includes("median review/fix sessions per PR card: 2 / 0"), `medians, got: ${text}`);
+  assert.ok(text.includes("first-pass approval: 50%"), `first-pass rate, got: ${text}`);
+  assert.ok(text.includes("WIP-patch rescues: 1"), `wip rescues, got: ${text}`);
+  assert.ok(text.includes("timeout") && text.includes("completed") && text.includes("(none)"), `end reasons, got: ${text}`);
+});
+
+test("π metrics view renders the empty state with zero sessions", async () => {
+  const env = await bootApp({ storedView: "metrics", sessionsList: [], boardResponse: metricsFunnelBoard });
+  await waitFor(() => textTree(env.element("#metrics")).includes("No sessions yet."), { what: "empty state" });
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "no panels with zero sessions");
+  assert.ok(textTree(env.element("#metrics")).includes("π metrics — 0 of 0 sessions"));
+});
+
+test("π metrics view window + repo filters re-aggregate in place and persist", async () => {
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsFunnelBoard,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial panels" });
+
+  // Repo dropdown is built from the distinct session repos.
+  const repoSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0];
+  assert.ok(repoSel, "repo filter select exists");
+  const repoOptions = repoSel.children.filter((c) => c instanceof FakeElement).map((o) => o.value);
+  assert.deepEqual(repoOptions, ["all", "old/repo", "other/repo", "owner/repo"], "distinct sorted repo options");
+
+  // Window 24h drops the 40-day-old session.
+  const winSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0];
+  winSel.value = "24h";
+  winSel._fire("change", { target: winSel });
+  await waitFor(() => textTree(env.element("#metrics")).includes("π metrics — 3 of 4 sessions"), { what: "window re-render" });
+
+  // Repo owner/repo narrows to m1 + m3: 520 tokens, cache hit 67%, and no
+  // compute summaries (both kinds lack roll-ups in this cut).
+  repoSel.value = "owner/repo";
+  repoSel._fire("change", { target: repoSel });
+  await waitFor(() => textTree(env.element("#metrics")).includes("π metrics — 2 of 4 sessions"), { what: "repo re-render" });
+
+  const text = textTree(env.element("#metrics"));
+  assert.ok(text.includes("520 tokens"), `filtered total, got: ${text}`);
+  assert.ok(text.includes("cache hit 67%"), `filtered cache hit, got: ${text}`);
+  const panelsText = findChildrenByClass(env.element("#metrics"), "metrics-panel").map(textTree).join(" ");
+  assert.ok(!panelsText.includes("other/repo") && !panelsText.includes("old/repo"), "other repos excluded from the panels");
+  assert.ok(panelsText.includes("anthropic/claude-x"), "m1 model still listed");
+  assert.ok(panelsText.includes("953.7MiB") && panelsText.includes("10s"), "m1 review profile still listed");
+  assert.ok(!panelsText.includes("7.5GiB"), "m4 profile excluded by the filters");
+  assert.ok(panelsText.includes("WIP-patch rescues: 0"), "wip session filtered out");
+
+  // Filters persist to localStorage and drive the in-context filter state.
+  const stored = JSON.parse(env.storage.get("piworkbench.metricsFilters"));
+  assert.deepEqual(stored, { window: "24h", repo: "owner/repo" });
+  assert.equal(vm.runInContext("metricsFilters.window", env.context), "24h");
+  assert.equal(vm.runInContext("metricsFilters.repo", env.context), "owner/repo");
+});
+
+test("view switcher reaches π metrics from the factory view and back", async () => {
+  const env = await bootApp({ boardResponse: metricsFunnelBoard });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.element("#view-metrics").click();
+  assert.equal(env.element("#metrics").hidden, false);
+  assert.equal(env.element("#board").hidden, true);
+  assert.equal(env.element("#view-metrics").classList.contains("active"), true);
+  assert.equal(env.element("#view-factory").classList.contains("active"), false);
+  assert.equal(env.element("#tb-title").textContent, "π metrics");
+  assert.equal(env.storageView(), "metrics");
+  await waitFor(() => textTree(env.element("#metrics")).includes("2 merged PRs"), { what: "metrics fetch + render" });
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#metrics").hidden, true);
+  assert.equal(env.element("#scroll").hidden, false);
+  assert.equal(env.element("#tb-title").textContent, baseMeta.session_name);
+});
+
+const countSessionsGets = (env) => env.calls.filter((c) => c.url === "/api/sessions" && c.method === "GET").length;
+
+test("hub events refresh the π metrics view (debounced) while it is open", async () => {
+  const env = await bootApp({ storedView: "metrics", sessionsList: metricsFixtureSessions(), boardResponse: metricsFunnelBoard });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial metrics render" });
+  const before = countSessionsGets(env);
+  assert.ok(before >= 2, "boot fetches /api/sessions twice (loadSessions + loadMetrics)");
+
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: new Date().toISOString() } });
+  env.fireHubEvent({ type: "board_updated", at: new Date().toISOString() });
+  assert.equal(countSessionsGets(env), before, "metrics refetch must be debounced (not immediate)");
+  await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 5000, what: "debounced metrics refetch" });
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 3, "panels still rendered after the refresh");
+});
+
+test("hub events do NOT refetch metrics while the sessions view is active", async () => {
+  const env = await bootApp({ boardResponse: metricsFunnelBoard });
+  await new Promise((r) => setTimeout(r, 100)); // let boot settle
+  const before = countSessionsGets(env);
+
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: new Date().toISOString() } });
+  env.fireHubEvent({ type: "board_updated", at: new Date().toISOString() });
+  await new Promise((r) => setTimeout(r, 3500));
+  assert.equal(countSessionsGets(env), before, "no metrics refetch outside the metrics view");
+});
+
+// Repro from the review: select a session, switch to π metrics, then let a
+// session_updated for that session arrive (status transition/close).
+async function bootMetricsWithSelectedSession(envOpts = {}) {
+  const env = await bootApp({ sessionsList: [baseMeta, ...metricsFixtureSessions()], boardResponse: metricsFunnelBoard, ...envOpts });
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "boot selects the session" });
+  env.element("#view-metrics").click();
+  await waitFor(() => textTree(env.element("#metrics")).includes("2 merged PRs"), { what: "metrics render" });
+  return env;
+}
+
+test("session_updated in π metrics view does not repaint the topbar, banner, or transcript", async () => {
+  const env = await bootMetricsWithSelectedSession();
+  assert.equal(env.element("#tb-title").textContent, "π metrics");
+  assert.equal(env.element("#tb-badge").hidden, true);
+  assert.equal(env.element("#tb-actions").children.length, 0);
+  assert.equal(env.element("#archive-banner").hidden, true);
+  const transcriptBefore = env.calls.filter((c) => c.url.endsWith("/transcript")).length;
+  const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
+  const getsBefore = countSessionsGets(env);
+
+  // A live→closed transition for the selected session: the sessions view would
+  // repaint the topbar, show the archive banner, re-fetch the transcript, and
+  // re-select the session (EventSource churn). None of that may happen here.
+  env.fireHubEvent({
+    type: "session_updated",
+    session: { ...baseMeta, session_name: "renamed-session", running: false, status: "closed", updated_at: new Date().toISOString(), ended_at: new Date().toISOString(), end_reason: "completed" },
+  });
+  await waitFor(() => countSessionsGets(env) > getsBefore, { timeoutMs: 5000, what: "debounced metrics refetch" });
+
+  assert.equal(env.element("#tb-title").textContent, "π metrics", "metrics title must survive session_updated");
+  assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in the metrics view");
+  assert.equal(env.element("#tb-actions").children.length, 0, "no live action buttons in the metrics view");
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in the metrics view");
+  assert.equal(env.calls.filter((c) => c.url.endsWith("/transcript")).length, transcriptBefore, "no transcript re-fetch in the metrics view");
+  assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "no session EventSource churn in the metrics view");
+});
+
+test("session_updated in π metrics view keeps the sessions-view state fresh on switch back", async () => {
+  const env = await bootMetricsWithSelectedSession();
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: new Date().toISOString() } });
+  await new Promise((r) => setTimeout(r, 100));
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#tb-title").textContent, "renamed-session", "sessions view paints the latest session meta on switch back");
+  assert.equal(env.element("#metrics").hidden, true);
 });

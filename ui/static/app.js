@@ -456,11 +456,13 @@ function apply(ev, known) {
 }
 
 // ---------------------------------------------------------- view switch (pi factory <-> pi sessions)
-const VIEWS = { FACTORY: "factory", SESSIONS: "sessions" };
+const VIEWS = { FACTORY: "factory", SESSIONS: "sessions", METRICS: "metrics" };
 
 function currentView() {
   const v = store.get("view", VIEWS.SESSIONS);
-  return v === VIEWS.FACTORY ? VIEWS.FACTORY : VIEWS.SESSIONS;
+  if (v === VIEWS.FACTORY) return VIEWS.FACTORY;
+  if (v === VIEWS.METRICS) return VIEWS.METRICS;
+  return VIEWS.SESSIONS;
 }
 
 function fmtTokens(tokens) {
@@ -1621,19 +1623,22 @@ function scheduleBoardRefresh() {
 
 function applyView(view) {
   const factory = view === VIEWS.FACTORY;
+  const metrics = view === VIEWS.METRICS;
   $("#view-factory").classList.toggle("active", factory);
-  $("#view-sessions").classList.toggle("active", !factory);
+  $("#view-metrics").classList.toggle("active", metrics);
+  $("#view-sessions").classList.toggle("active", !factory && !metrics);
   $("#board").hidden = !factory;
-  $("#scroll").hidden = factory;
-  $("#bottom").hidden = factory;
-  if (factory) {
+  $("#metrics").hidden = !metrics;
+  $("#scroll").hidden = factory || metrics;
+  $("#bottom").hidden = factory || metrics;
+  if (factory || metrics) {
     // The board owns the view: hide any session-side banner/pill that was
     // already visible in the sessions view so it cannot leak over the board.
     $("#jump").hidden = true;
     $("#conn").hidden = true;
     $("#archive-banner").hidden = true;
     $("#busy-banner").hidden = true;
-    $("#tb-title").textContent = "π factory";
+    $("#tb-title").textContent = factory ? "π factory" : "π metrics";
     $("#tb-badge").hidden = true;
     $("#tb-meta").textContent = "";
     $("#tb-actions").textContent = "";
@@ -1661,7 +1666,7 @@ function applyView(view) {
 }
 
 function setView(view) {
-  const next = view === VIEWS.FACTORY ? VIEWS.FACTORY : VIEWS.SESSIONS;
+  const next = view === VIEWS.FACTORY ? VIEWS.FACTORY : (view === VIEWS.METRICS ? VIEWS.METRICS : VIEWS.SESSIONS);
   if (next === currentView()) return;
   store.set("view", next);
   applyView(next);
@@ -1670,6 +1675,11 @@ function setView(view) {
     hideMetricsChip();
     hideMetricsPopover();
     loadBoard();
+  } else if (next === VIEWS.METRICS) {
+    stopMetricsPolling();
+    hideMetricsChip();
+    hideMetricsPopover();
+    loadMetrics();
   } else if (!H.currentId && H.sessions.size > 0) {
     // Factory boot skips session restore; re-establish it on the way back to
     // the sessions view so the UI matches the URL. (With zero sessions the
@@ -1686,6 +1696,305 @@ function setView(view) {
 
 $("#view-factory").onclick = () => setView(VIEWS.FACTORY);
 $("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
+$("#view-metrics").onclick = () => setView(VIEWS.METRICS);
+
+// ── π metrics view (issue #142) ─────────────────────────────
+// Pure frontend roll-up over the existing /api/sessions and /api/board
+// payloads: tokens & cache economy, compute right-sizing, and the factory
+// funnel. No backend changes; hand-rolled aggregation only (zero-build).
+
+const METRICS_WINDOWS = [
+  { id: "24h", label: "24h", ms: 86400000 },
+  { id: "7d", label: "7d", ms: 604800000 },
+  { id: "30d", label: "30d", ms: 2592000000 },
+  { id: "all", label: "All", ms: 0 },
+];
+const METRICS_WINDOW_IDS = new Set(METRICS_WINDOWS.map((w) => w.id));
+
+function loadMetricsFilters() {
+  const raw = store.get("metricsFilters", null) || {};
+  return {
+    window: raw && METRICS_WINDOW_IDS.has(raw.window) ? raw.window : "all",
+    repo: raw && typeof raw.repo === "string" ? raw.repo : "all",
+  };
+}
+let metricsFilters = loadMetricsFilters();
+function saveMetricsFilters() { store.set("metricsFilters", metricsFilters); }
+
+// Last payloads backing the view (re-aggregated in place on filter changes).
+let lastMetricsSessions = null;
+let lastMetricsBoard = null;
+
+const fmtBytes = (n) => n == null ? "?" : n < 1024 ? n + "B" : n < 1048576 ? (n / 1024).toFixed(1) + "KiB" : n < 1073741824 ? (n / 1048576).toFixed(1) + "MiB" : (n / 1073741824).toFixed(1) + "GiB";
+const fmtPct = (r) => r == null ? "—" : (r * 100).toFixed(0) + "%";
+const fmtSecs = (n) => n == null ? "?" : String(Math.round(n * 10) / 10) + "s";
+
+function metricsSessionTime(s) { return Date.parse((s && (s.updated_at || s.started_at)) || "") || 0; }
+
+// Window (over updated_at/started_at) + repo filter over the raw session list.
+function metricsFilteredSessions(sessions) {
+  const win = METRICS_WINDOWS.find((w) => w.id === metricsFilters.window);
+  const cutoff = win && win.ms ? Date.now() - win.ms : 0;
+  return sessions.filter((s) => {
+    if (metricsFilters.repo !== "all" && (s.repo || "") !== metricsFilters.repo) return false;
+    if (cutoff && metricsSessionTime(s) < cutoff) return false;
+    return true;
+  });
+}
+
+function metricsDistinctRepos(sessions) {
+  const set = new Set();
+  for (const s of sessions) if (s.repo) set.add(s.repo);
+  return [...set].sort();
+}
+
+// Token roll-up (camelCase token keys: input/output/cacheRead/cacheWrite) and
+// the cache-hit ratio cacheRead / (input + cacheRead).
+function metricsTokenTotals(sessions) {
+  const t = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const s of sessions) {
+    const tok = (s && s.tokens) || {};
+    for (const k of Object.keys(t)) t[k] += Number(tok[k]) || 0;
+  }
+  const denom = t.input + t.cacheRead;
+  return { ...t, total: denom + t.output + t.cacheWrite, cacheHit: denom > 0 ? t.cacheRead / denom : null };
+}
+
+function metricsTokenRows(sessions, keyFn) {
+  const groups = new Map();
+  for (const s of sessions) {
+    const key = keyFn(s) || "(none)";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+  return [...groups.entries()]
+    .map(([key, list]) => ({ key, count: list.length, ...metricsTokenTotals(list) }))
+    .sort((a, b) => b.total - a.total);
+}
+
+function metricsQuantile(sorted, q) {
+  if (!sorted.length) return null;
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+const metricsMedian = (arr) => { const s = [...arr].sort((a, b) => a - b); return metricsQuantile(s, 0.5); };
+const metricsP95 = (arr) => { const s = [...arr].sort((a, b) => a - b); return metricsQuantile(s, 0.95); };
+
+// Per-kind compute profile: median/p95 of peak memory, cpu_sec, and the
+// throttle ratio (throttled_sec / cpu_sec). Sessions without a resource
+// roll-up (absent or all-zero summary) are skipped.
+function metricsComputeRows(sessions) {
+  const byKind = new Map();
+  for (const s of sessions) {
+    const rs = s && s.resource_summary;
+    const cpu = Number(rs && rs.cpu_sec) || 0;
+    const thr = Number(rs && rs.throttled_sec) || 0;
+    const mem = Number(rs && rs.peak_mem_bytes) || 0;
+    if (!cpu && !thr && !mem) continue;
+    const kind = s.session_kind || "interactive";
+    if (!byKind.has(kind)) byKind.set(kind, { mem: [], cpu: [], thr: [] });
+    const g = byKind.get(kind);
+    if (mem > 0) g.mem.push(mem);
+    if (cpu > 0) { g.cpu.push(cpu); g.thr.push(thr / cpu); }
+  }
+  return [...byKind.entries()].map(([kind, g]) => ({
+    kind,
+    n: Math.max(g.mem.length, g.cpu.length),
+    memMed: metricsMedian(g.mem), memP95: metricsP95(g.mem),
+    cpuMed: metricsMedian(g.cpu), cpuP95: metricsP95(g.cpu),
+    thrMed: metricsMedian(g.thr), thrP95: metricsP95(g.thr),
+  })).sort((a, b) => a.kind.localeCompare(b.kind));
+}
+
+// Factory funnel: merged PRs and per-card review/fix medians from /api/board;
+// end-reason grouping and WIP rescues from the (filtered) session list.
+function metricsFunnel(sessions, board) {
+  const cards = board && Array.isArray(board.cards) ? board.cards : [];
+  const prNum = (c) => (c.pr && c.pr.number) || c.pr_number || 0;
+  const prCards = cards.filter((c) => prNum(c) > 0);
+  const merged = prCards.filter((c) => c.pr && c.pr.merged);
+  const stat = (c, k) => Number((c.stats && c.stats[k]) || 0);
+  const firstPass = merged.length
+    ? merged.filter((c) => stat(c, "fix_sessions") === 0).length / merged.length
+    : null;
+  const reasons = new Map();
+  for (const s of sessions) {
+    const r = (s && s.end_reason) || "";
+    reasons.set(r, (reasons.get(r) || 0) + 1);
+  }
+  return {
+    prCards: prCards.length,
+    merged: merged.length,
+    medReview: metricsMedian(prCards.map((c) => stat(c, "review_sessions"))),
+    medFix: metricsMedian(prCards.map((c) => stat(c, "fix_sessions"))),
+    firstPass,
+    reasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]),
+    wip: sessions.filter((s) => s && s.has_wip_patch).length,
+  };
+}
+
+function metricsTable(headers, rows) {
+  const table = el("table", "metrics-table");
+  const hr = el("tr");
+  for (const h of headers) hr.append(el("th", null, h));
+  const thead = el("thead");
+  thead.append(hr);
+  table.append(thead);
+  const tbody = el("tbody");
+  for (const r of rows) {
+    const tr = el("tr");
+    for (const c of r) tr.append(el("td", null, c));
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  return table;
+}
+
+function renderMetricsTokensPanel(sessions) {
+  const panel = el("section", "metrics-panel");
+  const t = metricsTokenTotals(sessions);
+  panel.append(el("h3", "metrics-panel-title", "Tokens & cache"));
+  panel.append(el("div", "metrics-line",
+    `${sessions.length} sessions · ${fmtNum(t.total)} tokens (in ${fmtNum(t.input)} / out ${fmtNum(t.output)} / cache-read ${fmtNum(t.cacheRead)} / cache-write ${fmtNum(t.cacheWrite)}) · cache hit ${fmtPct(t.cacheHit)}`));
+  const modelKey = (s) => {
+    const mc = s && s.model_config;
+    if (!mc || !(mc.provider || mc.modelId)) return "";
+    return `${mc.provider || "?"}/${mc.modelId || "?"}`;
+  };
+  const grid = el("div", "metrics-groups");
+  for (const [label, keyFn] of [
+    ["By kind", (s) => s.session_kind || "interactive"],
+    ["By repo", (s) => s.repo || ""],
+    ["By model", modelKey],
+  ]) {
+    const wrap = el("div", "metrics-group");
+    wrap.append(el("div", "metrics-group-label", label));
+    wrap.append(metricsTable(["group", "n", "tokens", "in", "out", "cache hit"],
+      metricsTokenRows(sessions, keyFn).map((r) => [r.key, r.count, fmtNum(r.total), fmtNum(r.input), fmtNum(r.output), fmtPct(r.cacheHit)])));
+    grid.append(wrap);
+  }
+  panel.append(grid);
+  return panel;
+}
+
+function renderMetricsComputePanel(sessions) {
+  const panel = el("section", "metrics-panel");
+  panel.append(el("h3", "metrics-panel-title", "Compute & right-sizing"));
+  const rows = metricsComputeRows(sessions);
+  if (!rows.length) {
+    panel.append(el("div", "metrics-line dim", "No resource summaries in this window."));
+    return panel;
+  }
+  panel.append(metricsTable(
+    ["kind", "n", "peak mem med", "peak mem p95", "cpu med", "cpu p95", "throttle med", "throttle p95"],
+    rows.map((r) => [r.kind, r.n, fmtBytes(r.memMed), fmtBytes(r.memP95), fmtSecs(r.cpuMed), fmtSecs(r.cpuP95), fmtPct(r.thrMed), fmtPct(r.thrP95)])));
+  return panel;
+}
+
+function renderMetricsFunnelPanel(sessions, board) {
+  const panel = el("section", "metrics-panel");
+  panel.append(el("h3", "metrics-panel-title", "Factory funnel"));
+  const f = metricsFunnel(sessions, board);
+  panel.append(el("div", "metrics-line", `${f.merged} merged PR${f.merged === 1 ? "" : "s"} of ${f.prCards} card${f.prCards === 1 ? "" : "s"} with a PR`));
+  panel.append(el("div", "metrics-line", `median review/fix sessions per PR card: ${f.medReview == null ? "?" : f.medReview} / ${f.medFix == null ? "?" : f.medFix}`));
+  panel.append(el("div", "metrics-line", `first-pass approval: ${fmtPct(f.firstPass)} (merged cards with 0 fix sessions)`));
+  panel.append(el("div", "metrics-line", `WIP-patch rescues: ${f.wip}`));
+  panel.append(el("div", "metrics-group-label", "Sessions by end reason"));
+  panel.append(metricsTable(["end reason", "n"], f.reasons.map(([r, n]) => [r || "(none)", n])));
+  return panel;
+}
+
+function renderMetrics() {
+  const box = $("#metrics");
+  box.textContent = "";
+  const all = lastMetricsSessions || [];
+  const sessions = metricsFilteredSessions(all);
+  const head = el("div", "board-head");
+  head.append(el("span", "board-title", `π metrics — ${sessions.length} of ${all.length} sessions`));
+  box.append(head);
+
+  // Filter bar mirroring the board filter bar: window + repo.
+  const repos = metricsDistinctRepos(all);
+  if (metricsFilters.repo !== "all" && !repos.includes(metricsFilters.repo)) {
+    metricsFilters.repo = "all";
+    saveMetricsFilters();
+  }
+  const bar = el("div", "board-filters");
+  const winWrap = el("label", "board-filter-item");
+  winWrap.append(el("span", "board-filter-label", "Window"));
+  const winSel = el("select", "board-filter-window metrics-filter-window");
+  for (const w of METRICS_WINDOWS) {
+    const o = el("option", null, w.label);
+    o.value = w.id;
+    winSel.append(o);
+  }
+  winSel.value = metricsFilters.window;
+  winSel.addEventListener("change", () => {
+    metricsFilters.window = winSel.value;
+    saveMetricsFilters();
+    renderMetrics();
+  });
+  winWrap.append(winSel);
+  const repoWrap = el("label", "board-filter-item");
+  repoWrap.append(el("span", "board-filter-label", "Repo"));
+  const repoSel = el("select", "board-filter-repo metrics-filter-repo");
+  const allOpt = el("option", null, "All repos");
+  allOpt.value = "all";
+  repoSel.append(allOpt);
+  for (const r of repos) {
+    const o = el("option", null, r);
+    o.value = r;
+    repoSel.append(o);
+  }
+  repoSel.value = metricsFilters.repo;
+  repoSel.addEventListener("change", () => {
+    metricsFilters.repo = repoSel.value;
+    saveMetricsFilters();
+    renderMetrics();
+  });
+  repoWrap.append(repoSel);
+  bar.append(winWrap, repoWrap);
+  box.append(bar);
+
+  if (!sessions.length) {
+    box.append(el("div", "board-empty dim", all.length ? "No sessions in the selected window." : "No sessions yet."));
+    return;
+  }
+  box.append(renderMetricsTokensPanel(sessions));
+  box.append(renderMetricsComputePanel(sessions));
+  box.append(renderMetricsFunnelPanel(sessions, lastMetricsBoard));
+}
+
+async function loadMetrics() {
+  if (currentView() !== VIEWS.METRICS) return;
+  try {
+    const [sr, br] = await Promise.all([
+      fetch("/api/sessions"),
+      fetch("/api/board").catch(() => null),
+    ]);
+    if (!sr.ok) throw new Error(`HTTP ${sr.status}`);
+    lastMetricsSessions = ((await sr.json()).sessions) || [];
+    lastMetricsBoard = br && br.ok ? await br.json() : null;
+    renderMetrics();
+  } catch (e) {
+    const box = $("#metrics");
+    box.textContent = "";
+    box.append(el("div", "board-error", `metrics failed: ${e.message}`));
+  }
+}
+
+// Keep the metrics view live: hub events (board_updated / session_updated)
+// debounce a re-fetch with the same 3s cadence the factory board uses, so
+// token roll-ups, right-sizing medians and the funnel do not go stale while
+// the view is open. No-op outside the metrics view (loadMetrics guards too).
+let metricsRefreshTimer = 0;
+function scheduleMetricsRefresh() {
+  if (currentView() !== VIEWS.METRICS) return;
+  clearTimeout(metricsRefreshTimer);
+  metricsRefreshTimer = setTimeout(() => loadMetrics(), 3000);
+}
 
 // ---------------------------------------------------------------- session switching & archive mode
 
@@ -2314,21 +2623,25 @@ function connectHubEvents() {
       const ev = JSON.parse(m.data);
       if (ev.type === "board_updated") {
         loadBoard();
+        scheduleMetricsRefresh();
       } else if (ev.type === "session_updated" && ev.session) {
         scheduleBoardRefresh();
+        scheduleMetricsRefresh();
         H.sessions.set(ev.session.session_id, ev.session);
         paintSidebar();
-        // In the read-only π factory view the session-side repaint is skipped:
-        // the board owns the topbar/banner state there, so no topbar repaint,
-        // archive-banner swap, or archive-banner/conn state churn.
+        // In the read-only π factory/metrics views the session-side repaint is
+        // skipped: the board or metrics view owns the topbar/banner state
+        // there, so no topbar repaint, archive-banner swap, or transcript /
+        // EventSource churn while those views are open.
         if (ev.session.session_id === H.currentId) {
           const prevMeta = H.currentMeta;
           const nowLive = isLiveSession(ev.session);
           H.currentMeta = ev.session;
-          // The factory view is read-only: keep the live meta in state, but
-          // skip the session-side repaint (topbar buttons, archive banner,
-          // transcript refresh, banner/conn state) so the board owns the UI.
-          if (currentView() !== VIEWS.FACTORY) {
+          // The factory and metrics views are read-only: keep the live meta
+          // in state, but skip the session-side repaint (topbar buttons,
+          // archive banner, transcript refresh, banner/conn state) so the
+          // board/metrics view owns the UI. Only the sessions view repaints.
+          if (currentView() === VIEWS.SESSIONS) {
             paintTopbar(ev.session);
             if (isAutomatedSession(ev.session)) {
               const wasActive = prevMeta && prevMeta.status === "active";
@@ -3517,6 +3830,10 @@ async function restoreInitialSession() {
   applyView(currentView());
   if (currentView() === VIEWS.FACTORY) {
     await loadBoard();
+    return;
+  }
+  if (currentView() === VIEWS.METRICS) {
+    await loadMetrics();
     return;
   }
   await restoreInitialSession();
