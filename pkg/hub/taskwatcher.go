@@ -216,6 +216,8 @@ type BoardFetcher interface {
 	FetchActionsRuns(ctx context.Context, repo string, sha string, etag string) ([]ActionsRunInfo, string, bool, error)
 	FetchAutomergePolicy(ctx context.Context, repo string, etag string) (*AutomergePolicy, string, bool, error)
 	// FetchTags returns the repo's tags (newest first) plus the fresh ETag.
+	// The returned slice is normalized to full semver, newest-first, with
+	// non-semver aliases (e.g. "v0") filtered out.
 	FetchTags(ctx context.Context, repo string, etag string) ([]BoardRelease, string, bool, error)
 	// FetchCompare returns the behind_by count of base relative to head; a
 	// commit is contained in the tag iff behind_by == 0. Errors are fail-open.
@@ -2077,6 +2079,78 @@ func (w *TaskWatcher) fetchOpenIssues(ctx context.Context, repo string) bool {
 	return changed
 }
 
+// semverTagRe matches full "vMAJOR.MINOR.PATCH" tags with an optional
+// pre-release suffix (e.g. v0.1.10, v1.0.0-rc.1). Floating aliases like
+// "v0" or "v0.1" and non-version tags (e.g. "snapshot-1") do not match.
+var semverTagRe = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(-.+)?$`)
+
+// semverParts is a parsed full-semver tag used for numeric ordering.
+type semverParts struct {
+	major, minor, patch int
+	pre                 string // "" when absent, e.g. "-rc.1"
+}
+
+func parseSemverTag(tag string) (semverParts, bool) {
+	m := semverTagRe.FindStringSubmatch(tag)
+	if m == nil {
+		return semverParts{}, false
+	}
+	maj, err1 := strconv.Atoi(m[1])
+	min, err2 := strconv.Atoi(m[2])
+	pat, err3 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return semverParts{}, false
+	}
+	return semverParts{maj, min, pat, m[4]}, true
+}
+
+// sortTagsSemverDesc filters tags to full vMAJOR.MINOR.PATCH names and sorts
+// them newest-first by true numeric semver: major, minor, patch, then
+// pre-release (a tag with a pre-release is older than the same x.y.z), with
+// tag name ascending as a deterministic tie-break. Non-semver aliases are
+// dropped so they can never win or shadow a real release.
+func sortTagsSemverDesc(tags []BoardRelease) []BoardRelease {
+	type tagSemver struct {
+		release BoardRelease
+		parts   semverParts
+	}
+	kept := make([]tagSemver, 0, len(tags))
+	for _, t := range tags {
+		parts, ok := parseSemverTag(t.Tag)
+		if !ok {
+			continue
+		}
+		kept = append(kept, tagSemver{t, parts})
+	}
+	sort.SliceStable(kept, func(i, j int) bool {
+		a, b := kept[i], kept[j]
+		if a.parts.major != b.parts.major {
+			return a.parts.major > b.parts.major
+		}
+		if a.parts.minor != b.parts.minor {
+			return a.parts.minor > b.parts.minor
+		}
+		if a.parts.patch != b.parts.patch {
+			return a.parts.patch > b.parts.patch
+		}
+		if a.parts.pre == b.parts.pre {
+			return a.release.Tag < b.release.Tag
+		}
+		if a.parts.pre == "" {
+			return true // no pre-release is newer than a pre-release
+		}
+		if b.parts.pre == "" {
+			return false
+		}
+		return a.parts.pre > b.parts.pre
+	})
+	out := make([]BoardRelease, 0, len(kept))
+	for _, k := range kept {
+		out = append(out, k.release)
+	}
+	return out
+}
+
 // fetchTags refreshes the per-repo tag cache. changed reports whether the
 // tag set changed (or was first populated); when it does, any cached release
 // resolutions for the repo are dropped so cards re-resolve against the new
@@ -2100,6 +2174,9 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	if tags == nil {
 		tags = []BoardRelease{}
 	}
+	// Normalize to full semver, newest-first, before change detection so the
+	// cache is stable across ETag 304/refetch cycles.
+	tags = sortTagsSemverDesc(tags)
 	w.mu.Lock()
 	changed := !jsonDeepEqual(w.tagsData[repo], tags)
 	w.tagsData[repo] = tags
@@ -2162,8 +2239,8 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 		return false // nothing to do yet / cache already resolved
 	}
 	release := (*BoardRelease)(nil)
-	// tags arrive newest-first; probe oldest first so the oldest containing
-	// tag wins.
+	// tags are normalized to full semver, newest-first; probe oldest first
+	// so the oldest containing tag wins.
 	compareFailed := false
 	for i := len(tags) - 1; i >= 0; i-- {
 		if !w.tryReleaseProbe(repo) {
