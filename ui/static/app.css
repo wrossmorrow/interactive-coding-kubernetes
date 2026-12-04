@@ -409,6 +409,8 @@ button, input, select { font: inherit; color: inherit; }
 .bchip.dim { color: var(--dim); }
 .board-line { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
 button.policy-chip { cursor: pointer; background: transparent; font: inherit; }
+.bchip.release { color: var(--accent); border-color: var(--borderAccent); }
+button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .board-sessions { display: flex; gap: 6px; flex-wrap: wrap; }
 .bsess {
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
@@ -449,6 +451,16 @@ button.policy-chip { cursor: pointer; background: transparent; font: inherit; }
   padding: 16px; width: 420px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px;
 }
 #policy-modal[hidden] { display: none; }
+#release-modal {
+  background: var(--bgElevated); border: 1px solid var(--borderAccent);
+  padding: 16px; width: 460px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px;
+}
+#release-modal[hidden] { display: none; }
+.release-modal-body { display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: var(--muted); max-height: 60vh; overflow-y: auto; }
+.release-modal-group-meta { font-size: 11px; color: var(--dim); letter-spacing: 0.04em; text-transform: uppercase; }
+.release-modal-row { line-height: 1.5; border-top: 1px solid var(--borderMuted); padding-top: 6px; }
+.release-modal-row:first-child { border-top: none; padding-top: 0; }
+.release-modal-row .dim { color: var(--dim); font-size: 11px; }
 .policy-modal-body { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
 .policy-modal-row { line-height: 1.4; }
 .policy-modal-paths { margin: 2px 0 0; padding-left: 20px; color: var(--warning); overflow-wrap: anywhere; }

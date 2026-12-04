@@ -1068,6 +1068,14 @@ function renderBoardCard(card) {
 
   const chips = el("div", "board-chips");
   for (const c of stageChips(card)) chips.append(el("span", "bchip " + c.cls, c.text));
+  if (card.release && card.release.tag) {
+    const chip = el("button", "bchip release", card.release.tag);
+    chip.type = "button";
+    chip.classList.add("release-chip");
+    chip.title = "Show what shipped in this release";
+    chip.onclick = () => openReleaseModal(card);
+    chips.append(chip);
+  }
   wrap.append(chips);
 
   if (pr) {
@@ -1906,6 +1914,7 @@ function openForkModal(meta) {
 
   $("#new-modal").hidden = true;
   $("#policy-modal").hidden = true;
+  $("#release-modal").hidden = true;
   $("#fork-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
   $("#fm-name").focus();
@@ -2161,6 +2170,7 @@ async function loadRepos() {
 $("#btn-new").onclick = () => {
   $("#fork-modal").hidden = true;
   $("#policy-modal").hidden = true;
+  $("#release-modal").hidden = true;
   $("#new-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
   $("#nm-name").focus();
@@ -2181,6 +2191,7 @@ $("#nm-kind").addEventListener("change", applyNmKindDefaults);
 function openNewPlannerModal() {
   $("#fork-modal").hidden = true;
   $("#policy-modal").hidden = true;
+  $("#release-modal").hidden = true;
   $("#new-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
   $("#nm-kind").value = "planner";
@@ -2232,6 +2243,7 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "" } = {
   $("#new-modal").hidden = true;
   $("#fork-modal").hidden = true;
   $("#policy-modal").hidden = true;
+  $("#release-modal").hidden = true;
   const errBox = $("#im-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
   const repoEl = $("#im-repo"); if (repoEl) repoEl.value = repo || "";
@@ -2341,6 +2353,7 @@ function openPolicyModal(card) {
   $("#new-modal").hidden = true;
   $("#fork-modal").hidden = true;
   $("#issue-modal").hidden = true;
+  $("#release-modal").hidden = true;
   $("#policy-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
 }
@@ -2351,6 +2364,106 @@ function closePolicyModal() {
 }
 
 $("#policy-modal-close").onclick = () => closePolicyModal();
+
+// ───────── release modal (board) ─────────
+
+// releaseModalLink returns the best clickable link for a matching card.
+function releaseModalLink(card) {
+  const pr = card.pr;
+  if (pr && pr.html_url) return pr.html_url;
+  const issue = card.issue;
+  if (issue && issue.html_url) return issue.html_url;
+  return "";
+}
+
+// releaseModalID names the issue/PR a card stitches to.
+function releaseModalID(card) {
+  const pr = card.pr;
+  if (pr && pr.number) return `PR #${pr.number}`;
+  const issue = card.issue;
+  if (issue && issue.number) return `issue #${issue.number}`;
+  const n = card.issue_number || card.pr_number;
+  if (n && card.issue_number) return `issue #${card.issue_number}`;
+  if (n) return `PR #${card.pr_number}`;
+  return card.repo || "(no repo)";
+}
+
+// releaseModalRepoState returns the card's merge state label.
+function releaseModalState(card) {
+  const pr = card.pr;
+  if (pr) return pr.merged ? "merged" : "unmerged";
+  const issue = card.issue;
+  if (issue && issue.state === "closed") return "closed";
+  return "open";
+}
+
+// openReleaseModal lists every tracked card whose release tag matches the
+// clicked card's, grouped by issue/PR, reusing the shared #modal-backdrop.
+function openReleaseModal(card) {
+  if (!card || !card.release || !card.release.tag) return;
+  const tag = card.release.tag;
+  const titleEl = $("#release-modal-title");
+  if (titleEl) titleEl.textContent = `${tag} · ${card.repo || "(no repo)"}`;
+  const body = $("#release-modal-body");
+  if (body) {
+    body.textContent = "";
+    const all = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+    const matching = all.filter((c) => c && c.release && c.release.tag === tag && c.repo === card.repo);
+    if (!matching.length) {
+      body.append(el("div", "dim", "No tracked cards reference this release yet."));
+    } else {
+      const groups = [];
+      const byKey = new Map();
+      for (const c of matching) {
+        const pr = c.pr;
+        const issue = c.issue;
+        const key = pr && pr.number ? `p:${pr.number}` : (issue && issue.number ? `i:${issue.number}` : `r:${releaseModalID(c)}`);
+        let entry = byKey.get(key);
+        if (!entry) {
+          entry = { key, prNumber: pr && pr.number ? pr.number : null, issueNumber: issue && issue.number ? issue.number : (c.issue_number || null), cards: [] };
+          byKey.set(key, entry);
+          groups.push(entry);
+        }
+        entry.cards.push(c);
+      }
+      for (const group of groups) {
+        const headerBits = [];
+        if (group.prNumber) headerBits.push(`PR #${group.prNumber}`);
+        if (group.issueNumber) headerBits.push(`issue #${group.issueNumber}`);
+        body.append(el("div", "release-modal-group-meta", headerBits.join(" · ") || "release"));
+        for (const c of group.cards) {
+          const row = el("div", "release-modal-row");
+          const title = (c.pr && c.pr.title) || (c.issue && c.issue.title) || "";
+          const link = releaseModalLink(c);
+          if (title && link) {
+            const a = el("a", "board-link", title);
+            a.href = link; a.target = "_blank"; a.rel = "noopener noreferrer";
+            row.append(a);
+          } else if (title) {
+            row.append(el("span", "", title));
+          }
+          const pr = c.pr;
+          const meta = el("span", "dim", `${releaseModalID(c)} · ${releaseModalState(c)}`);
+          row.append(meta);
+          body.append(row);
+        }
+      }
+    }
+  }
+  $("#new-modal").hidden = true;
+  $("#fork-modal").hidden = true;
+  $("#issue-modal").hidden = true;
+  $("#policy-modal").hidden = true;
+  $("#release-modal").hidden = false;
+  $("#modal-backdrop").hidden = false;
+}
+
+function closeReleaseModal() {
+  $("#release-modal").hidden = true;
+  $("#modal-backdrop").hidden = true;
+}
+
+$("#release-modal-close").onclick = () => closeReleaseModal();
 
 // ---------------------------------------------------------------- editor, dialogs & footer
 
@@ -2814,6 +2927,8 @@ document.addEventListener("keydown", (e) => {
     // over the backdrop.
     const policyModal = $("#policy-modal");
     if (policyModal) policyModal.hidden = true;
+    const releaseModal = $("#release-modal");
+    if (releaseModal) releaseModal.hidden = true;
     return;
   }
   const menu = $("#menu");
