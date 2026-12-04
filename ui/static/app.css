@@ -571,3 +571,21 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 }
 #issue-modal .im-draft-row:hover { border-color: var(--borderAccent); }
 #issue-modal .im-draft-row.active { border-color: var(--borderAccent); background: var(--bgElevated); color: var(--fg); }
+
+/* ───────── π metrics view (issue #142) ───────── */
+.metrics { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
+.metrics[hidden] { display: none; }
+.metrics-panel { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.metrics-panel-title { margin: 0; font-size: 13px; color: var(--accent); }
+.metrics-line { font-size: 12px; color: var(--muted); }
+.metrics-groups { display: flex; gap: 18px; flex-wrap: wrap; }
+.metrics-group { min-width: 240px; display: flex; flex-direction: column; gap: 4px; }
+.metrics-group-label { font-size: 11px; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); }
+.metrics-table { border-collapse: collapse; font-size: 12px; }
+.metrics-table th, .metrics-table td { border: 1px solid var(--border); padding: 3px 8px; text-align: left; }
+.metrics-table th { color: var(--muted); font-weight: 600; }
+.metrics-filter-window {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  color: var(--fg); font-size: 12px; padding: 3px 6px;
+}
+.metrics-filter-window:focus { outline: none; border-color: var(--borderAccent); }
