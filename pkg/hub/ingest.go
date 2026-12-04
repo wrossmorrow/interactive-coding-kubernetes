@@ -135,6 +135,12 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if incoming.IssueNumber == 0 && existing.IssueNumber > 0 {
 		incoming.IssueNumber = existing.IssueNumber
 	}
+	// Same invariant for the multi-draft issue_numbers list: a daemon flush
+	// carries none, so an empty incoming value must not detach the derived
+	// cards a planner session fans out to.
+	if len(incoming.IssueNumbers) == 0 && len(existing.IssueNumbers) > 0 {
+		incoming.IssueNumbers = existing.IssueNumbers
+	}
 	if existing.WakePolicy != "" {
 		incoming.WakePolicy = existing.WakePolicy
 	}

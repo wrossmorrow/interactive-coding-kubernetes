@@ -249,6 +249,11 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	if meta.IssueNumber == 0 && existingMeta != nil && existingMeta.IssueNumber > 0 {
 		meta.IssueNumber = existingMeta.IssueNumber
 	}
+	// Same invariant for the multi-draft issue_numbers list (mirror
+	// mergeHubMetadata).
+	if len(meta.IssueNumbers) == 0 && existingMeta != nil && len(existingMeta.IssueNumbers) > 0 {
+		meta.IssueNumbers = existingMeta.IssueNumbers
+	}
 
 	// Late out-of-order "active" updates must never regress a finalized
 	// (closed) session back to active. The check runs under metaMu so a

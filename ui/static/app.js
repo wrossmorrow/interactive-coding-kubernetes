@@ -886,9 +886,10 @@ function addBoardActions(wrap, card) {
   const wantSolve = issueN > 0 && boardIssueOpen(card) && noPRYet;
   const wantFix = prNum > 0 && boardPROpen(card);
   const wantResume = !!wip && !prMerged && (prNum > 0 || issueN > 0);
-  const plannerSession = liveCardSessions(card).find((s) => s && s.session_kind === "planner" && !(Number(s.issue_number) > 0));
-  // A card that already has an issue is not submitted again.
-  const wantPlannerSubmit = !!plannerSession && !issueN;
+  const plannerSession = liveCardSessions(card).find((s) => s && s.session_kind === "planner");
+  // Remaining drafts must stay submittable even once the session carries an
+  // issue number (and even once the card is linked to an issue).
+  const wantPlannerSubmit = !!plannerSession;
   // Unlinked planner session + no card issue: allow linking the issue number.
   const wantLinkIssue = !!plannerSession && !issueN;
   // An in-flight write-branch run on this card must never be double-triggered.
@@ -1000,7 +1001,10 @@ function addBoardActions(wrap, card) {
     return b;
   };
 
-  if (wantPlannerSubmit) wireButton("Submit as Issue", () => openSubmitIssueModal(plannerSession.session_id, card.repo));
+  if (wantPlannerSubmit) {
+    const label = wireButton("Submit as Issue", () => openSubmitIssueModal(plannerSession.session_id, card.repo));
+    updatePlannerSubmitLabel(label, plannerSession.session_id);
+  }
   if (wantLinkIssue) wireButton("Link Issue #", () => showLinkIssueGuidance());
   if (wantSolve) wireButton(inFlight ? "Solving…" : "Solve", () => showGuidance("solve"), inFlight);
   if (wantFix) wireButton(inFlight ? "Fixing…" : "Fix", () => showGuidance("fix", prNum), inFlight);
@@ -1166,6 +1170,61 @@ function extractIssueDraft(text) {
   return { title, body };
 }
 
+// Marker comments that wrap a planner draft block. They are HTML comments,
+// so DOMPurify.sanitize in renderMarkdown() strips them and they stay
+// invisible in the rendered transcript.
+const ISSUE_DRAFT_BEGIN = "<!-- BEGIN issue-draft -->";
+const ISSUE_DRAFT_END = "<!-- END issue-draft -->";
+
+// stripFencedCodeBlocks removes fenced code blocks (``` or ~~~, any length)
+// so marked drafts written inside them are ignored. Inline code spans are kept.
+function stripFencedCodeBlocks(text) {
+  return String(text ?? "").replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\r?\n[\s\S]*?^[ \t]*(`{3,}|~{3,})[ \t]*$/gm, "");
+}
+
+// extractMarkedDrafts scans one message's text for marked issue-draft blocks.
+// Blocks with no usable content are skipped; an unterminated block is ignored.
+function extractMarkedDrafts(text) {
+  const stripped = stripFencedCodeBlocks(text);
+  const drafts = [];
+  let idx = 0;
+  for (;;) {
+    const begin = stripped.indexOf(ISSUE_DRAFT_BEGIN, idx);
+    if (begin === -1) break;
+    const end = stripped.indexOf(ISSUE_DRAFT_END, begin + ISSUE_DRAFT_BEGIN.length);
+    if (end === -1) break;
+    const block = stripped.slice(begin + ISSUE_DRAFT_BEGIN.length, end).trim();
+    if (block) drafts.push(extractIssueDraft(block));
+    idx = end + ISSUE_DRAFT_END.length;
+  }
+  return drafts;
+}
+
+// extractIssueDrafts takes the transcript's messages and returns an array of
+// { title, body } drafts. It scans assistant messages for marked blocks,
+// taking the LATEST message containing one or more; marked blocks inside
+// fenced code blocks are ignored. When no message carries a marked block, it
+// falls back to the single-draft extractIssueDraft behavior on the latest
+// assistant message (back-compat). Returns [] when there is no assistant text.
+function extractIssueDrafts(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (!m || m.role !== "assistant") continue;
+    const t = textOf(m.content);
+    if (!t || !t.trim()) continue;
+    const drafts = extractMarkedDrafts(t);
+    if (drafts.length) return drafts;
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (!m || m.role !== "assistant") continue;
+    const t = textOf(m.content);
+    if (t && t.trim()) return [extractIssueDraft(t)];
+  }
+  return [];
+}
+
 // loadLatestAssistantText fetches the session transcript and returns the text of
 // the latest non-empty assistant message ("" when unavailable).
 async function loadLatestAssistantText(sessionId) {
@@ -1188,14 +1247,38 @@ async function loadLatestAssistantText(sessionId) {
   return "";
 }
 
-// openSubmitIssueModal extracts { title, body } from the session's latest
-// assistant message and opens the issue modal pre-filled with the session's
-// repo, extracted title/body, kept solve checkbox, and the session_id attached.
+// updatePlannerSubmitLabel refreshes a planner submit button's label once the
+// draft count is known: "Issue drafts (N)" when a session carries N>1 drafts.
+function updatePlannerSubmitLabel(btn, sessionId) {
+  if (!btn || !sessionId) return;
+  loadIssueDrafts(sessionId).then((drafts) => {
+    if (drafts.length > 1) btn.textContent = `Issue drafts (${drafts.length})`;
+  }).catch(() => {});
+}
+
+// loadIssueDrafts flushes the session best-effort, fetches the transcript,
+// and returns extractIssueDrafts() over its messages ([] on any failure).
+async function loadIssueDrafts(sessionId) {
+  try {
+    await fetch(`/s/${encodeURIComponent(sessionId)}/api/flush`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/transcript`);
+    if (!r.ok) return [];
+    const data = await r.json();
+    const msgs = (data && Array.isArray(data.messages)) ? data.messages : [];
+    return extractIssueDrafts(msgs);
+  } catch (_) { return []; }
+}
+
+// openSubmitIssueModal extracts drafts from the session's latest assistant
+// message and opens the issue modal pre-filled with the session's repo, the
+// first extracted draft, kept solve checkbox, and the session_id attached.
+// With N>1 drafts the modal shows a per-draft picker; submission is one issue
+// per user action through the same POST /api/board/issues path.
 async function openSubmitIssueModal(sessionId, fallbackRepo) {
   const repo = (H.sessions.get(sessionId) && H.sessions.get(sessionId).repo) || fallbackRepo || "";
-  const text = sessionId ? await loadLatestAssistantText(sessionId) : "";
-  const draft = extractIssueDraft(text);
-  showIssueModal({ repo, title: draft.title, body: draft.body, sessionId: sessionId || "" });
+  const drafts = sessionId ? await loadIssueDrafts(sessionId) : [];
+  const draft = drafts[0] || { title: "", body: "" };
+  showIssueModal({ repo, title: draft.title, body: draft.body, sessionId: sessionId || "", drafts });
 }
 
 function boardHeaderTitle() {
@@ -1526,11 +1609,12 @@ function paintTopbar(meta) {
     polSel.onchange = () => updateSessionSettings(meta.session_id, { wake_policy: polSel.value });
     acts.append(prBtn, polSel);
   }
-  if (canWriteGitHub && String(meta.session_kind || "") === "planner" && !(Number(meta.issue_number) > 0)) {
+  if (canWriteGitHub && String(meta.session_kind || "") === "planner") {
     const submitBtn = el("button", "btn primary", "Submit as Issue");
     submitBtn.title = "Submit this plan as a GitHub issue and stitch it into the π factory card";
     submitBtn.onclick = () => { void openSubmitIssueModal(meta.session_id, meta.repo); };
     acts.append(submitBtn);
+    updatePlannerSubmitLabel(submitBtn, meta.session_id);
   }
   const isIssueLinkKind = !meta.session_kind || meta.session_kind === "interactive" || meta.session_kind === "planner";
   if (isIssueLinkKind) {
@@ -2239,7 +2323,7 @@ $("#new-modal").addEventListener("submit", async (e) => {
 
 // showIssueModal opens the issue modal, optionally pre-filled with a session's
 // repo, extracted title/body, and the session_id attached to the submission.
-function showIssueModal({ repo = "", title = "", body = "", sessionId = "" } = {}) {
+function showIssueModal({ repo = "", title = "", body = "", sessionId = "", drafts = [] } = {}) {
   $("#new-modal").hidden = true;
   $("#fork-modal").hidden = true;
   $("#policy-modal").hidden = true;
@@ -2251,6 +2335,30 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "" } = {
   const bodyEl = $("#im-body"); if (bodyEl) bodyEl.value = body || "";
   const solveEl = $("#im-solve"); if (solveEl) solveEl.checked = false;
   const sidEl = $("#im-session-id"); if (sidEl) sidEl.value = sessionId || "";
+  // Draft picker: one row per draft title. Clicking a row pre-fills the
+  // title/body fields with that draft (the modal keeps the same session_id).
+  const picker = $("#im-drafts");
+  if (picker) {
+    picker.hidden = true;
+    picker.textContent = "";
+    if (Array.isArray(drafts) && drafts.length > 1) {
+      picker.hidden = false;
+      const rows = [];
+      drafts.forEach((d, i) => {
+        const label = (d && String(d.title || "").trim()) || `Draft ${i + 1}`;
+        const row = el("button", "im-draft-row" + (i === 0 ? " active" : ""), label);
+        row.type = "button";
+        row.title = "Use this draft";
+        row.onclick = () => {
+          if (titleEl) titleEl.value = (d && d.title) || "";
+          if (bodyEl) bodyEl.value = (d && d.body) || "";
+          rows.forEach((r, j) => r.classList.toggle("active", j === i));
+        };
+        rows.push(row);
+        picker.append(row);
+      });
+    }
+  }
   $("#issue-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
   const focusEl = titleEl || $("#im-repo");

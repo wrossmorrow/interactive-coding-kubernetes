@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -210,7 +211,9 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 // issue creation response is unaffected. When repo is non-empty it is also
 // stamped onto the metadata so the board card key ("repo|issue") matches the
 // repo the issue was actually created on, even if the session started with a
-// stale or typo'd repo.
+// stale or typo'd repo. The first submission also sets IssueNumber (as today);
+// every submission appends the issue number to the session's IssueNumbers so
+// the planner session fans out onto every derived card.
 func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issueNumber int, repo string) {
 	if sessionID == "" || issueNumber <= 0 {
 		return
@@ -222,7 +225,12 @@ func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issue
 		log.Printf("board issues: session %s not found for issue #%d: %v", sessionID, issueNumber, err)
 		return
 	}
-	meta.IssueNumber = issueNumber
+	if meta.IssueNumber == 0 {
+		meta.IssueNumber = issueNumber
+	}
+	if !slices.Contains(meta.IssueNumbers, issueNumber) {
+		meta.IssueNumbers = append(meta.IssueNumbers, issueNumber)
+	}
 	if strings.TrimSpace(repo) != "" {
 		meta.Repo = strings.TrimSpace(repo)
 	}

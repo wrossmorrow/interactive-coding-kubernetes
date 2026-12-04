@@ -32,3 +32,30 @@ public repos clone anonymously and need no credentials.
    token; the user reviews your draft and submits it via the Hub UI (`Submit as Issue`) or pastes it into an issue.
    Never issue-create, push, commit, or comment from this session.
 5. **Never** automatically comment `/solve` on a newly created issue unless the user explicitly asks.
+
+## Multiple drafts
+
+If the work splits into several `/solve`-ready issues that share the same investigation
+context (one codebase read, one design discussion), emit **one marked block per draft**,
+each with the full layout (`Title:`, `## Problem`, `## Requested Changes`, `## Verification`):
+
+```
+<!-- BEGIN issue-draft -->
+Title: ...
+## Problem
+...
+## Requested Changes
+...
+## Verification
+...
+<!-- END issue-draft -->
+```
+
+The user submits each draft as a separate issue from the Hub UI (the submit dialog lists
+one row per draft; submission still goes through the same `POST /api/board/issues` path,
+one per draft). The UI takes the **latest** assistant message containing one or more marked
+blocks; a message with no marked blocks is treated as a single draft (the old behavior).
+
+Do not wrap a marked block — or the markers themselves — in fenced code blocks: fenced
+blocks are ignored when extracting drafts. One draft per issue; do not merge unrelated
+concerns into a single draft.
