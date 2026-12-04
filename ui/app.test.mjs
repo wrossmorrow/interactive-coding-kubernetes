@@ -104,7 +104,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25 } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -176,6 +176,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     innerHeight: 800,
     innerWidth: 1280,
     prompt: () => null,
+    // Shrink app.js's board/metrics refresh debounce so the debounce tests
+    // finish in ~25ms instead of the production 3000ms.
+    REFRESH_DEBOUNCE_MS: refreshDebounceMs,
   };
 
   const fakeLocation = { hash };
@@ -1152,14 +1155,25 @@ test("session_updated refetches the board (debounced) only while the factory vie
 
   env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:05Z" } });
   assert.equal(env.boardCalls(), before, "refetch must be debounced (not immediate)");
-  await waitFor(() => env.boardCalls() > before, { timeoutMs: 5000, what: "debounced refetch" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 500, what: "debounced refetch" });
+});
+
+test("window.REFRESH_DEBOUNCE_MS override is honored by the board debounce", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] }, refreshDebounceMs: 300 });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  const before = env.boardCalls();
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(env.boardCalls(), before, "custom 300ms debounce has not elapsed yet");
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 500, what: "custom-debounced refetch" });
 });
 
 test("session_updated does NOT refetch the board while the sessions view is active", async () => {
   const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   assert.equal(env.storageView(), null, "sessions view is the default");
   env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:05Z" } });
-  await new Promise((r) => setTimeout(r, 3500));
+  await new Promise((r) => setTimeout(r, 100)); // well past the test debounce window
   assert.equal(env.boardCalls(), 0, "no /api/board fetch while sessions view is active");
 });
 
@@ -1207,7 +1221,7 @@ test("session_updated in factory view does not repaint the topbar or banner", as
   assert.equal(env.element("#archive-banner").hidden, true);
 
   env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: "2025-01-03T00:00:05Z" } });
-  await waitFor(() => env.boardCalls() >= 2, { timeoutMs: 5000, what: "debounced board refetch" });
+  await waitFor(() => env.boardCalls() >= 2, { timeoutMs: 500, what: "debounced board refetch" });
   assert.equal(env.element("#tb-title").textContent, "factory", "factory title must survive session_updated");
   assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in factory view");
   assert.equal(env.element("#tb-actions").children.length, 0, "no live action buttons in factory view");
@@ -4049,7 +4063,7 @@ test("hub events refresh the metrics view (debounced) while it is open", async (
   env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: new Date().toISOString() } });
   env.fireHubEvent({ type: "board_updated", at: new Date().toISOString() });
   assert.equal(countSessionsGets(env), before, "metrics refetch must be debounced (not immediate)");
-  await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 5000, what: "debounced metrics refetch" });
+  await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 500, what: "debounced metrics refetch" });
   assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 3, "panels still rendered after the refresh");
 });
 
@@ -4060,7 +4074,7 @@ test("hub events do NOT refetch metrics while the sessions view is active", asyn
 
   env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: new Date().toISOString() } });
   env.fireHubEvent({ type: "board_updated", at: new Date().toISOString() });
-  await new Promise((r) => setTimeout(r, 3500));
+  await new Promise((r) => setTimeout(r, 100)); // well past the test debounce window
   assert.equal(countSessionsGets(env), before, "no metrics refetch outside the metrics view");
 });
 
@@ -4091,7 +4105,7 @@ test("session_updated in metrics view does not repaint the topbar, banner, or tr
     type: "session_updated",
     session: { ...baseMeta, session_name: "renamed-session", running: false, status: "closed", updated_at: new Date().toISOString(), ended_at: new Date().toISOString(), end_reason: "completed" },
   });
-  await waitFor(() => countSessionsGets(env) > getsBefore, { timeoutMs: 5000, what: "debounced metrics refetch" });
+  await waitFor(() => countSessionsGets(env) > getsBefore, { timeoutMs: 500, what: "debounced metrics refetch" });
 
   assert.equal(env.element("#tb-title").textContent, "metrics", "metrics title must survive session_updated");
   assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in the metrics view");

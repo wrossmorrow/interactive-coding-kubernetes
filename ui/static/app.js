@@ -1614,11 +1614,18 @@ async function loadBoard() {
   }
 }
 
+// Debounce (ms) for hub-event re-fetches of the board and metrics views.
+// Overridable via window.REFRESH_DEBOUNCE_MS so the UI test suite can run
+// fast; browsers never set it, so production keeps the 3s cadence.
+const REFRESH_DEBOUNCE_MS = (typeof window !== "undefined" && window.REFRESH_DEBOUNCE_MS > 0)
+  ? window.REFRESH_DEBOUNCE_MS
+  : 3000;
+
 let boardRefreshTimer = 0;
 function scheduleBoardRefresh() {
   if (currentView() !== VIEWS.FACTORY) return;
   clearTimeout(boardRefreshTimer);
-  boardRefreshTimer = setTimeout(() => loadBoard(), 3000);
+  boardRefreshTimer = setTimeout(() => loadBoard(), REFRESH_DEBOUNCE_MS);
 }
 
 function applyView(view) {
@@ -1993,7 +2000,7 @@ let metricsRefreshTimer = 0;
 function scheduleMetricsRefresh() {
   if (currentView() !== VIEWS.METRICS) return;
   clearTimeout(metricsRefreshTimer);
-  metricsRefreshTimer = setTimeout(() => loadMetrics(), 3000);
+  metricsRefreshTimer = setTimeout(() => loadMetrics(), REFRESH_DEBOUNCE_MS);
 }
 
 // ---------------------------------------------------------------- session switching & archive mode
