@@ -3977,3 +3977,29 @@ test("view switcher reaches π metrics from the factory view and back", async ()
   assert.equal(env.element("#scroll").hidden, false);
   assert.equal(env.element("#tb-title").textContent, baseMeta.session_name);
 });
+
+const countSessionsGets = (env) => env.calls.filter((c) => c.url === "/api/sessions" && c.method === "GET").length;
+
+test("hub events refresh the π metrics view (debounced) while it is open", async () => {
+  const env = await bootApp({ storedView: "metrics", sessionsList: metricsFixtureSessions(), boardResponse: metricsFunnelBoard });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial metrics render" });
+  const before = countSessionsGets(env);
+  assert.ok(before >= 2, "boot fetches /api/sessions twice (loadSessions + loadMetrics)");
+
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: new Date().toISOString() } });
+  env.fireHubEvent({ type: "board_updated", at: new Date().toISOString() });
+  assert.equal(countSessionsGets(env), before, "metrics refetch must be debounced (not immediate)");
+  await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 5000, what: "debounced metrics refetch" });
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 3, "panels still rendered after the refresh");
+});
+
+test("hub events do NOT refetch metrics while the sessions view is active", async () => {
+  const env = await bootApp({ boardResponse: metricsFunnelBoard });
+  await new Promise((r) => setTimeout(r, 100)); // let boot settle
+  const before = countSessionsGets(env);
+
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: new Date().toISOString() } });
+  env.fireHubEvent({ type: "board_updated", at: new Date().toISOString() });
+  await new Promise((r) => setTimeout(r, 3500));
+  assert.equal(countSessionsGets(env), before, "no metrics refetch outside the metrics view");
+});

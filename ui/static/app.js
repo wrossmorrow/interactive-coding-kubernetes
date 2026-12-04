@@ -1976,6 +1976,17 @@ async function loadMetrics() {
   }
 }
 
+// Keep the metrics view live: hub events (board_updated / session_updated)
+// debounce a re-fetch with the same 3s cadence the factory board uses, so
+// token roll-ups, right-sizing medians and the funnel do not go stale while
+// the view is open. No-op outside the metrics view (loadMetrics guards too).
+let metricsRefreshTimer = 0;
+function scheduleMetricsRefresh() {
+  if (currentView() !== VIEWS.METRICS) return;
+  clearTimeout(metricsRefreshTimer);
+  metricsRefreshTimer = setTimeout(() => loadMetrics(), 3000);
+}
+
 // ---------------------------------------------------------------- session switching & archive mode
 
 function disconnectSessionES() {
@@ -2603,8 +2614,10 @@ function connectHubEvents() {
       const ev = JSON.parse(m.data);
       if (ev.type === "board_updated") {
         loadBoard();
+        scheduleMetricsRefresh();
       } else if (ev.type === "session_updated" && ev.session) {
         scheduleBoardRefresh();
+        scheduleMetricsRefresh();
         H.sessions.set(ev.session.session_id, ev.session);
         paintSidebar();
         // In the read-only π factory view the session-side repaint is skipped:
