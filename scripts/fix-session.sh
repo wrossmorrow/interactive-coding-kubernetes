@@ -1,10 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
-BUCKET="gs://${1:?Error: Missing required first argument, bucket name}"
-BUCKET="gs://${1#gs://}"
+BUCKET_NAME="${1:?Error: Missing required first argument, bucket name}"
+TARGET_REPO="${2:?Error: Please required second argument, repo (owner/name)}"
 SESSION_ID="${3:?Error: Missing required third argument, session_id}"
 
+BUCKET="gs://${BUCKET_NAME#gs://}"
 KEY="sessions/$SESSION_ID/metadata.json"
 
 gcloud storage cp "$BUCKET/$KEY" /tmp/metadata.json
