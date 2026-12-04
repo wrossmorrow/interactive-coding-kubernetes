@@ -256,3 +256,105 @@ func TestForkSessionNameOnlyOverride(t *testing.T) {
 		t.Fatalf("toolchain/size = %q/%q, want python/large", forked.Toolchain, forked.Size)
 	}
 }
+
+// TestForkSessionCopiesWipPatch verifies that a source session with a rescued
+// WIP patch has the patch object copied into the fork's store and the fork's
+// metadata carries HasWipPatch/WipPatchBaseSHA, mirroring the bundle copy.
+func TestForkSessionCopiesWipPatch(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wipObj, err := sessions.GzipBytes([]byte("diff --git a/f.txt b/f.txt\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:       "sess-fork-src",
+		SessionName:     "src-name",
+		SessionKind:     sessions.KindInteractive,
+		Status:          sessions.StatusClosed,
+		Toolchain:       "golang",
+		Size:            sessions.SizeSmall,
+		HasWipPatch:     true,
+		WipPatchBaseSHA: "base-sha-123",
+	})
+	if err := store.Put(context.Background(), sessions.WipPatchKey("sess-fork-src"), wipObj, sessions.PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{Store: store, Spawner: sp})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+	}
+	var forked sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	if forked.ForkedFrom != "sess-fork-src" {
+		t.Fatalf("forked_from = %q, want sess-fork-src", forked.ForkedFrom)
+	}
+	if !forked.HasWipPatch {
+		t.Fatal("fork HasWipPatch = false, want true")
+	}
+	if forked.WipPatchBaseSHA != "base-sha-123" {
+		t.Fatalf("fork WipPatchBaseSHA = %q, want base-sha-123", forked.WipPatchBaseSHA)
+	}
+
+	cp, err := store.Get(context.Background(), sessions.WipPatchKey(forked.SessionID))
+	if err != nil {
+		t.Fatalf("fork wip patch: %v", err)
+	}
+	if string(cp) != string(wipObj) {
+		t.Fatal("fork wip patch bytes differ from source")
+	}
+}
+
+// TestForkSessionNoWipPatchLeavesNoObject verifies that a source session
+// without a rescued WIP patch produces no patch object on the fork.
+func TestForkSessionNoWipPatchLeavesNoObject(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-src",
+		SessionName: "src-name",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+	})
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{Store: store, Spawner: sp})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+	}
+	var forked sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	if forked.HasWipPatch {
+		t.Fatal("fork HasWipPatch = true, want false")
+	}
+	if forked.WipPatchBaseSHA != "" {
+		t.Fatalf("fork WipPatchBaseSHA = %q, want empty", forked.WipPatchBaseSHA)
+	}
+	if _, err := store.Get(context.Background(), sessions.WipPatchKey(forked.SessionID)); err == nil {
+		t.Fatal("fork wip patch object exists, want none")
+	}
+}

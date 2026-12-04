@@ -1894,6 +1894,10 @@ function openForkModal(meta) {
     sel.append(opt);
   }
 
+  // The fork carries the source's rescued WIP patch into the new sandbox;
+  // tell the user when one exists.
+  $("#fm-wip-note").hidden = !meta.has_wip_patch;
+
   $("#new-modal").hidden = true;
   $("#fork-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
