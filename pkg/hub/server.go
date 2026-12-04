@@ -1208,6 +1208,12 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		modelConfig["modelId"] = modelID
 	}
 	thinkingLevel, _ := modelConfig["thinkingLevel"].(string)
+	// The fork may override provider/model; re-validate the inherited
+	// thinking level against the resolved model, same as create.
+	if thinkingLevel != "" && thinkingLevel != "off" && !s.modelSupportsReasoning(provider, modelID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": fmt.Sprintf("model %s/%s does not support reasoning; thinking_level must be off", provider, modelID)})
+		return
+	}
 
 	newID := sessions.NewID()
 	now := time.Now().UTC().Format(time.RFC3339)
