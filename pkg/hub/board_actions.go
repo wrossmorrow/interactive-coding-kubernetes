@@ -178,7 +178,7 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		s.respondBoardGitHubError(w, id.AccessToken, err)
 		return
 	}
-	// Stitch the planner session into the π factory card: best-effort,
+	// Stitch the planner session into the factory card: best-effort,
 	// fail-open on metadata link errors (logged, never blocks the 201).
 	if req.SessionID != "" {
 		s.linkIssueToSession(r.Context(), req.SessionID, created.Number, req.Repo)
@@ -205,7 +205,7 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 }
 
 // linkIssueToSession records the created GitHub issue number on the
-// referenced session's metadata and broadcasts the update so the π factory
+// referenced session's metadata and broadcasts the update so the factory
 // card stitches to the issue immediately. It is strictly best-effort: an
 // unknown/missing session or a store failure is logged and swallowed so the
 // issue creation response is unaffected. When repo is non-empty it is also

@@ -381,9 +381,9 @@ async function bootApp(opts) {
   if (opts && opts.holdRepos) env.holdRepos();
   vm.runInContext(APP_JS, env.context, { filename: "app.js" });
   const title = (opts && opts.storedView === "factory")
-    ? "π factory"
+    ? "factory"
     : (opts && opts.storedView === "metrics")
-      ? "π metrics"
+      ? "metrics"
       : (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
     if (env.element("#tb-title").textContent === title) return env;
@@ -841,7 +841,7 @@ test("boot hides the sign-out link when no logoutUrl is configured", async () =>
   assert.equal(env.element("#auth-logout").hidden, true, "no sign-out link without a logoutUrl");
 });
 
-// ── π factory board (issue #55) ──
+// ── factory board (issue #55) ──
 
 function textTree(e) {
   let t = e._text || "";
@@ -923,7 +923,7 @@ test("view switcher toggles the factory/sessions views and persists the selectio
   assert.equal(env.element("#board").hidden, false);
   assert.equal(env.element("#scroll").hidden, true);
   assert.equal(env.element("#bottom").hidden, true);
-  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.element("#tb-title").textContent, "factory");
   assert.equal(env.storageView(), "factory");
 
   env.element("#view-sessions").click();
@@ -942,7 +942,7 @@ test("factory board renders cards, policy problems, and merged/main-build states
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });
 
   const text = textTree(env.element("#board"));
-  assert.ok(text.includes("π factory — 3 tasks"), `expected task count in the header, got: ${text}`);
+  assert.ok(text.includes("factory — 3 tasks"), `expected task count in the header, got: ${text}`);
   assert.ok(text.includes("owner/repo"));
   // PR open card:
   assert.ok(text.includes("issue #7"));
@@ -1201,14 +1201,14 @@ test("session_updated in factory view does not repaint the topbar or banner", as
   const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   env.element("#view-factory").click();
   await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
-  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.element("#tb-title").textContent, "factory");
   assert.equal(env.element("#tb-badge").hidden, true);
   assert.equal(env.element("#tb-actions").children.length, 0);
   assert.equal(env.element("#archive-banner").hidden, true);
 
   env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: "2025-01-03T00:00:05Z" } });
   await waitFor(() => env.boardCalls() >= 2, { timeoutMs: 5000, what: "debounced board refetch" });
-  assert.equal(env.element("#tb-title").textContent, "π factory", "factory title must survive session_updated");
+  assert.equal(env.element("#tb-title").textContent, "factory", "factory title must survive session_updated");
   assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in factory view");
   assert.equal(env.element("#tb-actions").children.length, 0, "no live action buttons in factory view");
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
@@ -1230,12 +1230,12 @@ test("session_paused in factory view does not repaint the topbar or banner or co
   const env = await bootApp();
   env.element("#view-factory").click();
   await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
-  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.element("#tb-title").textContent, "factory");
 
   const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
   env.fireSessionEvent({ type: "session_paused" });
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(env.element("#tb-title").textContent, "π factory", "factory title must survive session_paused");
+  assert.equal(env.element("#tb-title").textContent, "factory", "factory title must survive session_paused");
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
   assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "no session EventSource connected in factory view");
 });
@@ -1247,7 +1247,7 @@ test("session_closed in factory view does not repaint the topbar or banner", asy
 
   env.fireSessionEvent({ type: "session_closed" });
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(env.element("#tb-title").textContent, "π factory", "factory title must survive session_closed");
+  assert.equal(env.element("#tb-title").textContent, "factory", "factory title must survive session_closed");
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
 });
 
@@ -1269,7 +1269,7 @@ test("switch to the factory view hides a pre-existing archive banner", async () 
   env.element("#view-factory").click();
   await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner hidden in factory view");
-  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.element("#tb-title").textContent, "factory");
 });
 
 test("switch to the factory view hides the reconnecting pill and keeps it hidden on stream errors", async () => {
@@ -1354,7 +1354,7 @@ test("factory-view boot restores the hash session on switch back to the sessions
   // the board owns the UI until the user switches back.
   await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
   assert.equal(env.element("#view-factory").classList.contains("active"), true);
-  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.element("#tb-title").textContent, "factory");
   assert.equal(env.storageView(), "factory");
 
   env.element("#view-sessions").click();
@@ -1370,7 +1370,7 @@ test("factory-view boot falls back to the first session on switch back", async (
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
   });
   await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
-  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.element("#tb-title").textContent, "factory");
 
   env.element("#view-sessions").click();
   await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
@@ -1400,7 +1400,7 @@ test("factory-view chip click: explicit selection wins over the in-flight hash r
     secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
   });
   await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
-  assert.equal(env.element("#tb-title").textContent, "π factory");
+  assert.equal(env.element("#tb-title").textContent, "factory");
 
   // Hold both per-session fetches so the hash-restore (sess_1) resolves LAST,
   // mimicking the race the review flagged.
@@ -1657,7 +1657,7 @@ test("switching back from the factory view keeps the archive banner hidden for a
   assert.equal(env.element("#archive-banner").hidden, true, "banner stays hidden for live active session");
 });
 
-// ── π factory board ergonomics (issue #64) ──
+// ── factory board ergonomics (issue #64) ──
 
 const boardStandaloneClosedCard = {
   repo: "owner/repo",
@@ -1684,7 +1684,7 @@ const boardPipelineCard = {
   stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
 };
 
-// ── π factory board write controls (issue #62) ──
+// ── factory board write controls (issue #62) ──
 
 function walkElements(node) {
   const out = [];
@@ -1942,7 +1942,7 @@ test("issue modal cancel hides the modal without dispatching", async () => {
   assert.equal(env.boardActionCalls().length, 0, "cancel dispatches nothing");
 });
 
-test("π factory defaults to pipeline cards and reveals standalone cards via the toggle", async () => {
+test("factory defaults to pipeline cards and reveals standalone cards via the toggle", async () => {
   const env = await bootApp({
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardStandaloneClosedCard, boardPipelineCard] },
   });
@@ -1965,7 +1965,7 @@ test("π factory defaults to pipeline cards and reveals standalone cards via the
   assert.ok(!text.includes("no PR yet"), "standalone card never shows the misleading 'no PR yet'");
 });
 
-test("π factory header toggle hides standalone cards again once revealed", async () => {
+test("factory header toggle hides standalone cards again once revealed", async () => {
   const env = await bootApp({
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardStandaloneClosedCard, boardPipelineCard] },
   });
@@ -1977,7 +1977,7 @@ test("π factory header toggle hides standalone cards again once revealed", asyn
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "standalone card hidden again" });
 });
 
-test("π factory header shows visible count when standalone is hidden and X of Y when revealed", async () => {
+test("factory header shows visible count when standalone is hidden and X of Y when revealed", async () => {
   const env = await bootApp({
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardStandaloneClosedCard, boardPipelineCard] },
   });
@@ -1985,22 +1985,22 @@ test("π factory header shows visible count when standalone is hidden and X of Y
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "pipeline card only" });
 
   let text = textTree(env.element("#board"));
-  assert.ok(text.includes("π factory — 1 task"), `default header shows the visible count, got: ${text}`);
+  assert.ok(text.includes("factory — 1 task"), `default header shows the visible count, got: ${text}`);
   assert.ok(!text.includes("of 2"), `hidden standalone count must not leak into the default header, got: ${text}`);
 
   findChildrenByClass(env.element("#board"), "board-toggle")[0].click();
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 2, { what: "standalone card revealed" });
   text = textTree(env.element("#board"));
-  assert.ok(text.includes("π factory — 1 of 2 tasks"), `revealed header shows filtered of total, got: ${text}`);
+  assert.ok(text.includes("factory — 1 of 2 tasks"), `revealed header shows filtered of total, got: ${text}`);
 
   findChildrenByClass(env.element("#board"), "board-toggle")[0].click();
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "standalone card hidden again" });
   text = textTree(env.element("#board"));
-  assert.ok(text.includes("π factory — 1 task"), `header returns to the visible count, got: ${text}`);
+  assert.ok(text.includes("factory — 1 task"), `header returns to the visible count, got: ${text}`);
   assert.ok(!text.includes("of 2"), `hidden standalone count must not leak into the default header, got: ${text}`);
 });
 
-test("π factory header shows X of Y counts with pluralized totals across mixed card sets", async () => {
+test("factory header shows X of Y counts with pluralized totals across mixed card sets", async () => {
   const secondPipelineCard = {
     ...boardPipelineCard,
     issue_number: 31,
@@ -2016,12 +2016,12 @@ test("π factory header shows X of Y counts with pluralized totals across mixed 
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 2, { what: "pipeline cards only" });
 
   let text = textTree(env.element("#board"));
-  assert.ok(text.includes("π factory — 2 tasks"), `default header shows the visible count, got: ${text}`);
+  assert.ok(text.includes("factory — 2 tasks"), `default header shows the visible count, got: ${text}`);
 
   findChildrenByClass(env.element("#board"), "board-toggle")[0].click();
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "standalone card revealed" });
   text = textTree(env.element("#board"));
-  assert.ok(text.includes("π factory — 2 of 3 tasks"), `revealed header shows filtered of total, got: ${text}`);
+  assert.ok(text.includes("factory — 2 of 3 tasks"), `revealed header shows filtered of total, got: ${text}`);
 });
 
 test("closed pipeline card shows no authoring chip", async () => {
@@ -2101,7 +2101,7 @@ test("cards with only paused sessions are not .live; active/needs-attention card
   assert.equal(pausedCard.classList.contains("live"), false, "paused-only card is not .live");
 });
 
-// ── feat: Plan Task + π factory issue submission (issue #69) ──
+// ── feat: Plan Task + factory issue submission (issue #69) ──
 
 const plannerCard = {
   repo: "owner/repo",
@@ -2685,7 +2685,7 @@ test("issue modal hides the picker for single-draft sessions", async () => {
   assert.equal(env.element("#im-drafts").hidden, true, "picker hidden for a single draft");
 });
 
-// ── π factory board filters + backlog rendering (issue #81) ──
+// ── factory board filters + backlog rendering (issue #81) ──
 
 const boardFilterBacklogCard = {
   repo: "zeta/repo",
@@ -2772,7 +2772,7 @@ test("board filter bar renders state and sorted repo options with the base count
   assert.ok(search, "search input rendered");
   assert.ok(clear, "Clear button rendered");
   assert.equal(clear.hidden, true, "Clear hidden while unfiltered");
-  assert.equal(boardTitle(env), "π factory — 3 tasks");
+  assert.equal(boardTitle(env), "factory — 3 tasks");
 });
 
 test("state filter narrows cards and persists to localStorage", async () => {
@@ -2792,7 +2792,7 @@ test("state filter narrows cards and persists to localStorage", async () => {
     state.value = value;
     state._fire("change");
     await waitFor(() => boardCardEls(env).length === expected, { what: `state=${value} count` });
-    const expectedTitle = value === "all" ? "π factory — 3 tasks" : `π factory — ${expected} of 3 tasks`;
+    const expectedTitle = value === "all" ? "factory — 3 tasks" : `factory — ${expected} of 3 tasks`;
     assert.equal(boardTitle(env), expectedTitle, `count for state ${value}`);
   }
 
@@ -2813,7 +2813,7 @@ test("repo filter narrows cards and persists to localStorage", async () => {
   repo.value = "beta/repo";
   repo._fire("change");
   await waitFor(() => boardCardEls(env).length === 2, { what: "beta/repo cards" });
-  assert.equal(boardTitle(env), "π factory — 2 of 3 tasks");
+  assert.equal(boardTitle(env), "factory — 2 of 3 tasks");
   assert.equal(storageBoardFilters(env).repo, "beta/repo");
   assert.equal(clear.hidden, false);
 
@@ -2872,12 +2872,12 @@ test("Clear resets all filters and restores the unfiltered count", async () => {
   search.value = "finish";
   search._fire("input");
   await waitFor(() => boardCardEls(env).length === 1, { what: "filtered to closed merged PR" });
-  assert.equal(boardTitle(env), "π factory — 1 of 3 tasks");
+  assert.equal(boardTitle(env), "factory — 1 of 3 tasks");
   assert.equal(clear.hidden, false);
 
   clear.click();
   await waitFor(() => boardCardEls(env).length === 3, { what: "all cards restored" });
-  assert.equal(boardTitle(env), "π factory — 3 tasks");
+  assert.equal(boardTitle(env), "factory — 3 tasks");
   assert.equal(clear.hidden, true, "Clear hidden after reset");
   assert.equal(filterBarSelects(env).state.value, "all");
   assert.equal(filterBarSelects(env).repo.value, "all");
@@ -2894,7 +2894,7 @@ test("persisted filters are restored on a fresh board render", async () => {
   await waitFor(() => boardCardEls(env).length === 1, { what: "restored backlog card" });
   const state = filterBarSelects(env).state;
   assert.equal(state.value, "backlog", "persisted state filter restored");
-  assert.equal(boardTitle(env), "π factory — 1 of 3 tasks");
+  assert.equal(boardTitle(env), "factory — 1 of 3 tasks");
 
   // A board re-render (e.g. a board_updated hub event) keeps the filters.
   env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
@@ -2903,7 +2903,7 @@ test("persisted filters are restored on a fresh board render", async () => {
   assert.equal(boardCardEls(env).length, 1);
 });
 
-// ── π factory board sort (issue #123) ──
+// ── factory board sort (issue #123) ──
 
 const boardSortCardA = {
   repo: "alpha/repo",
@@ -3105,7 +3105,7 @@ test("active sort alone shows the Clear button and the active-filter header/empt
   assert.equal(filterBarSelects(env).clear.hidden, true, "Clear hidden while fully unfiltered");
 
   setSort(env, "issue-desc");
-  await waitFor(() => boardTitle(env) === "π factory — 4 of 4 tasks", { what: "active-filter header with sort" });
+  await waitFor(() => boardTitle(env) === "factory — 4 of 4 tasks", { what: "active-filter header with sort" });
   assert.equal(filterBarSelects(env).clear.hidden, false, "Clear visible with sort active");
   assert.deepEqual(sortedCardIssueLabels(env), ["30", "20", "10", "(no-issue)"], "server order not preserved while sorted");
 
@@ -3119,7 +3119,7 @@ test("active sort alone shows the Clear button and the active-filter header/empt
   // Clear one-click resets the sort and restores the unfiltered header.
   filterBarSelects(env).clear.click();
   await waitFor(() => boardCardEls(env).length === 4, { what: "all cards restored" });
-  assert.equal(boardTitle(env), "π factory — 4 tasks");
+  assert.equal(boardTitle(env), "factory — 4 tasks");
   assert.equal(filterBarSelects(env).clear.hidden, true, "Clear hidden after reset");
   assert.equal(filterBarSelects(env).sort.value, "default");
 });
@@ -3342,7 +3342,7 @@ test("live metrics chip reaches the .fail highlight at >=90% of the limit", asyn
   assert.equal(chip.classList.contains("warn"), false);
 });
 
-test("live metrics polling stops when switching to the π factory view", async () => {
+test("live metrics polling stops when switching to the factory view", async () => {
   const env = await bootApp({ metricsRecords: liveMetricsRecords });
   await waitFor(() => env.metricsCalls().length >= 1 && env.element("#f-metrics").hidden === false, { what: "live metrics chip" });
   const callsAtSwitch = env.metricsCalls().length;
@@ -3878,7 +3878,7 @@ test("Shift+Tab in the factory view does not cycle the thinking level", async ()
   assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level in the factory view");
 });
 
-// ── π metrics view (issue #142) ──
+// ── metrics view (issue #142) ──
 
 function metricsFixtureSessions() {
   const now = Date.now();
@@ -3927,13 +3927,13 @@ const metricsFunnelBoard = {
   ],
 };
 
-test("π metrics view renders tokens/cache, compute, and funnel panels with correct aggregates", async () => {
+test("metrics view renders tokens/cache, compute, and funnel panels with correct aggregates", async () => {
   const env = await bootApp({
     storedView: "metrics",
     sessionsList: metricsFixtureSessions(),
     boardResponse: metricsFunnelBoard,
   });
-  assert.equal(env.element("#tb-title").textContent, "π metrics");
+  assert.equal(env.element("#tb-title").textContent, "metrics");
   assert.equal(env.element("#metrics").hidden, false);
   assert.equal(env.element("#board").hidden, true);
   assert.equal(env.element("#scroll").hidden, true);
@@ -3941,7 +3941,7 @@ test("π metrics view renders tokens/cache, compute, and funnel panels with corr
   await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "three metrics panels" });
 
   const text = textTree(env.element("#metrics"));
-  assert.ok(text.includes("π metrics — 4 of 4 sessions"), `header count, got: ${text}`);
+  assert.ok(text.includes("metrics — 4 of 4 sessions"), `header count, got: ${text}`);
 
   // Tokens & cache: totals 550 in / 150 out / 300 cacheRead / 20 cacheWrite
   // → 1.0k total; cache hit 300 / (550 + 300) = 35%.
@@ -3970,14 +3970,14 @@ test("π metrics view renders tokens/cache, compute, and funnel panels with corr
   assert.ok(text.includes("timeout") && text.includes("completed") && text.includes("(none)"), `end reasons, got: ${text}`);
 });
 
-test("π metrics view renders the empty state with zero sessions", async () => {
+test("metrics view renders the empty state with zero sessions", async () => {
   const env = await bootApp({ storedView: "metrics", sessionsList: [], boardResponse: metricsFunnelBoard });
   await waitFor(() => textTree(env.element("#metrics")).includes("No sessions yet."), { what: "empty state" });
   assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "no panels with zero sessions");
-  assert.ok(textTree(env.element("#metrics")).includes("π metrics — 0 of 0 sessions"));
+  assert.ok(textTree(env.element("#metrics")).includes("metrics — 0 of 0 sessions"));
 });
 
-test("π metrics view window + repo filters re-aggregate in place and persist", async () => {
+test("metrics view window + repo filters re-aggregate in place and persist", async () => {
   const env = await bootApp({
     storedView: "metrics",
     sessionsList: metricsFixtureSessions(),
@@ -3995,13 +3995,13 @@ test("π metrics view window + repo filters re-aggregate in place and persist", 
   const winSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0];
   winSel.value = "24h";
   winSel._fire("change", { target: winSel });
-  await waitFor(() => textTree(env.element("#metrics")).includes("π metrics — 3 of 4 sessions"), { what: "window re-render" });
+  await waitFor(() => textTree(env.element("#metrics")).includes("metrics — 3 of 4 sessions"), { what: "window re-render" });
 
   // Repo owner/repo narrows to m1 + m3: 520 tokens, cache hit 67%, and no
   // compute summaries (both kinds lack roll-ups in this cut).
   repoSel.value = "owner/repo";
   repoSel._fire("change", { target: repoSel });
-  await waitFor(() => textTree(env.element("#metrics")).includes("π metrics — 2 of 4 sessions"), { what: "repo re-render" });
+  await waitFor(() => textTree(env.element("#metrics")).includes("metrics — 2 of 4 sessions"), { what: "repo re-render" });
 
   const text = textTree(env.element("#metrics"));
   assert.ok(text.includes("520 tokens"), `filtered total, got: ${text}`);
@@ -4020,7 +4020,7 @@ test("π metrics view window + repo filters re-aggregate in place and persist", 
   assert.equal(vm.runInContext("metricsFilters.repo", env.context), "owner/repo");
 });
 
-test("view switcher reaches π metrics from the factory view and back", async () => {
+test("view switcher reaches metrics from the factory view and back", async () => {
   const env = await bootApp({ boardResponse: metricsFunnelBoard });
   env.element("#view-factory").click();
   await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
@@ -4029,7 +4029,7 @@ test("view switcher reaches π metrics from the factory view and back", async ()
   assert.equal(env.element("#board").hidden, true);
   assert.equal(env.element("#view-metrics").classList.contains("active"), true);
   assert.equal(env.element("#view-factory").classList.contains("active"), false);
-  assert.equal(env.element("#tb-title").textContent, "π metrics");
+  assert.equal(env.element("#tb-title").textContent, "metrics");
   assert.equal(env.storageView(), "metrics");
   await waitFor(() => textTree(env.element("#metrics")).includes("2 merged PRs"), { what: "metrics fetch + render" });
   env.element("#view-sessions").click();
@@ -4040,7 +4040,7 @@ test("view switcher reaches π metrics from the factory view and back", async ()
 
 const countSessionsGets = (env) => env.calls.filter((c) => c.url === "/api/sessions" && c.method === "GET").length;
 
-test("hub events refresh the π metrics view (debounced) while it is open", async () => {
+test("hub events refresh the metrics view (debounced) while it is open", async () => {
   const env = await bootApp({ storedView: "metrics", sessionsList: metricsFixtureSessions(), boardResponse: metricsFunnelBoard });
   await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial metrics render" });
   const before = countSessionsGets(env);
@@ -4064,7 +4064,7 @@ test("hub events do NOT refetch metrics while the sessions view is active", asyn
   assert.equal(countSessionsGets(env), before, "no metrics refetch outside the metrics view");
 });
 
-// Repro from the review: select a session, switch to π metrics, then let a
+// Repro from the review: select a session, switch to metrics, then let a
 // session_updated for that session arrive (status transition/close).
 async function bootMetricsWithSelectedSession(envOpts = {}) {
   const env = await bootApp({ sessionsList: [baseMeta, ...metricsFixtureSessions()], boardResponse: metricsFunnelBoard, ...envOpts });
@@ -4074,9 +4074,9 @@ async function bootMetricsWithSelectedSession(envOpts = {}) {
   return env;
 }
 
-test("session_updated in π metrics view does not repaint the topbar, banner, or transcript", async () => {
+test("session_updated in metrics view does not repaint the topbar, banner, or transcript", async () => {
   const env = await bootMetricsWithSelectedSession();
-  assert.equal(env.element("#tb-title").textContent, "π metrics");
+  assert.equal(env.element("#tb-title").textContent, "metrics");
   assert.equal(env.element("#tb-badge").hidden, true);
   assert.equal(env.element("#tb-actions").children.length, 0);
   assert.equal(env.element("#archive-banner").hidden, true);
@@ -4093,7 +4093,7 @@ test("session_updated in π metrics view does not repaint the topbar, banner, or
   });
   await waitFor(() => countSessionsGets(env) > getsBefore, { timeoutMs: 5000, what: "debounced metrics refetch" });
 
-  assert.equal(env.element("#tb-title").textContent, "π metrics", "metrics title must survive session_updated");
+  assert.equal(env.element("#tb-title").textContent, "metrics", "metrics title must survive session_updated");
   assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in the metrics view");
   assert.equal(env.element("#tb-actions").children.length, 0, "no live action buttons in the metrics view");
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in the metrics view");
@@ -4101,7 +4101,7 @@ test("session_updated in π metrics view does not repaint the topbar, banner, or
   assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "no session EventSource churn in the metrics view");
 });
 
-test("session_updated in π metrics view keeps the sessions-view state fresh on switch back", async () => {
+test("session_updated in metrics view keeps the sessions-view state fresh on switch back", async () => {
   const env = await bootMetricsWithSelectedSession();
   env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: new Date().toISOString() } });
   await new Promise((r) => setTimeout(r, 100));

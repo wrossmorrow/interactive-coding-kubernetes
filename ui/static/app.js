@@ -443,7 +443,7 @@ function apply(ev, known) {
     case "session_paused":
     case "session_closed":
       disconnectSessionES();
-      // In the read-only π factory view the board owns the topbar/banner:
+      // In the read-only factory view the board owns the topbar/banner:
       // keep the sessions state fresh (sidebar) but skip the session-side
       // repaint (selectSession paints topbar/banner and connects an ES).
       if (currentView() === VIEWS.FACTORY) {
@@ -649,7 +649,7 @@ let boardTitleEl = null;
 let boardClearBtn = null;
 let boardCardsContainer = null;
 
-// ── π factory board filters (issue #81) ─────────────
+// ── factory board filters (issue #81) ─────────────
 const BOARD_STATE_FILTERS = [
   { id: "all", label: "All" },
   { id: "active", label: "Open & Active" },
@@ -661,7 +661,7 @@ const BOARD_STATE_FILTERS = [
 ];
 const BOARD_STATE_IDS = new Set(BOARD_STATE_FILTERS.map((f) => f.id));
 
-// ── π factory board sorting (issue #123) ─────────────
+// ── factory board sorting (issue #123) ─────────────
 const BOARD_SORT_OPTIONS = [
   { id: "default", label: "Default" },
   { id: "created-asc", label: "Created: oldest first" },
@@ -886,7 +886,7 @@ function renderBoardSession(s) {
   return btn;
 }
 
-// ── π factory board write controls (issue #62) ─────────────
+// ── factory board write controls (issue #62) ─────────────
 // Written only when the hub authoritatively reports write access; anything
 // else renders a strictly read-only board. Defaults to false (read-only).
 let canWriteGitHub = false;
@@ -1298,9 +1298,9 @@ function renderBoardError(e) {
   const box = $("#board");
   box.textContent = "";
   const head = el("div", "board-head");
-  head.append(el("span", "board-title", "π factory"));
+  head.append(el("span", "board-title", "factory"));
   box.append(head);
-  box.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}. The π sessions view is unaffected.`));
+  box.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}. The sessions view is unaffected.`));
 }
 
 // ──────────────────────────────────────────────── planner draft → issue
@@ -1448,13 +1448,13 @@ function boardHeaderTitle() {
   const base = showStandaloneCards ? allCards : pipelineCards;
   const filtered = base.filter(matchBoardFilters);
   if (boardFiltersActive()) {
-    return `π factory — ${filtered.length} of ${base.length} task${base.length === 1 ? "" : "s"}`;
+    return `factory — ${filtered.length} of ${base.length} task${base.length === 1 ? "" : "s"}`;
   }
   // Board header count: standalone-revealed view shows the pipeline split of
   // the total ("X of Y tasks"); otherwise the visible count ("X tasks").
   return showStandaloneCards
-    ? `π factory — ${pipelineCards.length} of ${allCards.length} task${allCards.length === 1 ? "" : "s"}`
-    : `π factory — ${base.length} task${base.length === 1 ? "" : "s"}`;
+    ? `factory — ${pipelineCards.length} of ${allCards.length} task${allCards.length === 1 ? "" : "s"}`
+    : `factory — ${base.length} task${base.length === 1 ? "" : "s"}`;
 }
 
 function boardEmptyMessage() {
@@ -1638,7 +1638,7 @@ function applyView(view) {
     $("#conn").hidden = true;
     $("#archive-banner").hidden = true;
     $("#busy-banner").hidden = true;
-    $("#tb-title").textContent = factory ? "π factory" : "π metrics";
+    $("#tb-title").textContent = factory ? "factory" : "metrics";
     $("#tb-badge").hidden = true;
     $("#tb-meta").textContent = "";
     $("#tb-actions").textContent = "";
@@ -1698,7 +1698,7 @@ $("#view-factory").onclick = () => setView(VIEWS.FACTORY);
 $("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
 $("#view-metrics").onclick = () => setView(VIEWS.METRICS);
 
-// ── π metrics view (issue #142) ─────────────────────────────
+// ── metrics view (issue #142) ─────────────────────────────
 // Pure frontend roll-up over the existing /api/sessions and /api/board
 // payloads: tokens & cache economy, compute right-sizing, and the factory
 // funnel. No backend changes; hand-rolled aggregation only (zero-build).
@@ -1912,7 +1912,7 @@ function renderMetrics() {
   const all = lastMetricsSessions || [];
   const sessions = metricsFilteredSessions(all);
   const head = el("div", "board-head");
-  head.append(el("span", "board-title", `π metrics — ${sessions.length} of ${all.length} sessions`));
+  head.append(el("span", "board-title", `metrics — ${sessions.length} of ${all.length} sessions`));
   box.append(head);
 
   // Filter bar mirroring the board filter bar: window + repo.
@@ -2101,7 +2101,7 @@ function paintTopbar(meta) {
   }
   if (canWriteGitHub && String(meta.session_kind || "") === "planner") {
     const submitBtn = el("button", "btn primary", "Submit as Issue");
-    submitBtn.title = "Submit this plan as a GitHub issue and stitch it into the π factory card";
+    submitBtn.title = "Submit this plan as a GitHub issue and stitch it into the factory card";
     submitBtn.onclick = () => { void openSubmitIssueModal(meta.session_id, meta.repo); };
     acts.append(submitBtn);
     updatePlannerSubmitLabel(submitBtn, meta.session_id);
@@ -2629,7 +2629,7 @@ function connectHubEvents() {
         scheduleMetricsRefresh();
         H.sessions.set(ev.session.session_id, ev.session);
         paintSidebar();
-        // In the read-only π factory/metrics views the session-side repaint is
+        // In the read-only factory/metrics views the session-side repaint is
         // skipped: the board or metrics view owns the topbar/banner state
         // there, so no topbar repaint, archive-banner swap, or transcript /
         // EventSource churn while those views are open.

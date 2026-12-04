@@ -361,7 +361,7 @@ button, input, select { font: inherit; color: inherit; }
 .fm-wip-note { margin: 0; font-size: 11px; color: var(--accent); border: 1px dashed var(--borderAccent); border-radius: 6px; padding: 6px 8px; }
 .fm-wip-note[hidden] { display: none; }
 
-/* ───────── view switcher (π factory ⇄ π sessions) ───────── */
+/* ───────── view switcher (factory ⇄ sessions) ───────── */
 .sb-head { flex-direction: column; align-items: stretch; gap: 8px; }
 .sb-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .view-switch { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
@@ -374,7 +374,7 @@ button, input, select { font: inherit; color: inherit; }
 .view-btn:hover { color: var(--fg); }
 .view-btn.active { background: var(--selectedBg); color: var(--accent); }
 
-/* ───────── π factory board (read-only) ───────── */
+/* ───────── factory board (read-only) ───────── */
 .board { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
 .board[hidden] { display: none; }
 #scroll[hidden], #bottom[hidden], #jump[hidden] { display: none; }
@@ -468,7 +468,7 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .modal-error { border: 1px solid var(--error); border-radius: 6px; padding: 6px 8px; font-size: 12px; color: var(--error); }
 .modal-error[hidden] { display: none; }
 
-/* ───────── π factory board actions (write controls) ───────── */
+/* ───────── factory board actions (write controls) ───────── */
 .board-head .board-plan-task { margin-left: auto; font-size: 12px; }
 .board-head .board-new-issue { font-size: 12px; }
 .board-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -500,7 +500,7 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .board-action-feedback.ok { color: var(--success); }
 .board-action-feedback.err { color: var(--error); }
 
-/* ───────── π factory board filters + backlog rendering (issue #81) ───────── */
+/* ───────── factory board filters + backlog rendering (issue #81) ───────── */
 .board-cards { display: contents; }
 .board-filters { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .board-filter-item { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
@@ -572,7 +572,7 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 #issue-modal .im-draft-row:hover { border-color: var(--borderAccent); }
 #issue-modal .im-draft-row.active { border-color: var(--borderAccent); background: var(--bgElevated); color: var(--fg); }
 
-/* ───────── π metrics view (issue #142) ───────── */
+/* ───────── metrics view (issue #142) ───────── */
 .metrics { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
 .metrics[hidden] { display: none; }
 .metrics-panel { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
