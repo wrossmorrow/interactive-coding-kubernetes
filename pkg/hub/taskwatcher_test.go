@@ -2749,3 +2749,109 @@ func TestBoardRouteMergedCardReleaseExcludesNonSemverAliasesAtTail(t *testing.T)
 		}
 	}
 }
+
+func TestBoardRouteLatestTags(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v0.3.0"}, {Tag: "v0.2.0"}}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	body := rec.Body.Bytes()
+	if !strings.Contains(string(body), `"latest_tags":{"o/r":"v0.3.0"}`) {
+		t.Fatalf("body missing latest_tags o/r=v0.3.0: %s", body)
+	}
+	var resp struct {
+		LatestTags map[string]string `json:"latest_tags"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if resp.LatestTags["o/r"] != "v0.3.0" {
+		t.Fatalf("latest_tags[o/r] = %q, want v0.3.0 (first-in-list wins)", resp.LatestTags["o/r"])
+	}
+}
+
+func TestBoardRouteLatestTagsEmptyAndUnset(t *testing.T) {
+	// Repo with an empty tag list: latest_tags must stay omitted.
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	fetcher := newFakeBoardFetcher()
+	fetcher.tags["o/r"] = []hub.BoardRelease{}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "latest_tags") {
+		t.Fatalf("body contains latest_tags for empty tag list: %s", rec.Body.String())
+	}
+
+	// No GitHub watcher: latest_tags must be absent as well.
+	store2 := newStore(t)
+	seedBoardMeta(t, store2, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusActive, UpdatedAt: "2026-08-02T00:00:00Z", IssueNumber: 7, PRNumber: 9})
+	spawner2 := &fakeSpawner{running: map[string]bool{}}
+	srv2 := hub.NewServer(hub.Config{Store: store2, Spawner: spawner2})
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req2.Host = "localhost"
+	srv2.Routes().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /api/board without watcher = %d, want 200", rec2.Code)
+	}
+	if strings.Contains(rec2.Body.String(), "latest_tags") {
+		t.Fatalf("body contains latest_tags without watcher: %s", rec2.Body.String())
+	}
+}
+
+func TestLatestTagsAccessor(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO()})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v0.3.0"}, {Tag: "v0.2.0"}}
+	fetcher.tags["o/other"] = []hub.BoardRelease{}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+
+	got := w.LatestTags()
+	if got["o/r"] != "v0.3.0" {
+		t.Fatalf("LatestTags[o/r] = %q, want v0.3.0", got["o/r"])
+	}
+	if _, ok := got["o/other"]; ok {
+		t.Fatalf("LatestTags[o/other] = %q, want skipped empty list", got["o/other"])
+	}
+
+	// An empty first tag name is filtered out during fetch (sortTagsSemverDesc),
+	// leaving the newest valid tag.
+	fetcher2 := newFakeBoardFetcher()
+	fetcher2.tags["o/r"] = []hub.BoardRelease{{Tag: ""}, {Tag: "v0.1.0"}}
+	w2 := hub.NewTaskWatcher(srv, fetcher2, 0)
+	w2.PollOnce(context.Background())
+	if got := w2.LatestTags(); got["o/r"] != "v0.1.0" {
+		t.Fatalf("LatestTags with empty first tag = %v, want v0.1.0", got)
+	}
+}
