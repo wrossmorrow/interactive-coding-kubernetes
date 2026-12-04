@@ -1147,6 +1147,31 @@ function addBoardActions(wrap, card) {
   wrap.append(row, guidance, feedback);
 }
 
+// Compact per-card resource rollup (issue #141): sum cpu_sec/throttled_sec
+// across the card's sessions and take the max peak_mem_bytes. All-zero
+// summaries are treated as absent (ResourceSummary.IsZero semantics), and the
+// segment is hidden entirely when nothing carries resource data.
+function boardResourceRollup(sessions) {
+  let cpuSec = 0, throttledSec = 0, peakMem = 0, hasData = false;
+  for (const sess of sessions || []) {
+    const rs = sess && sess.resource_summary;
+    if (!rs) continue;
+    if (!rs.cpu_sec && !rs.throttled_sec && !rs.peak_mem_bytes) continue;
+    hasData = true;
+    cpuSec += rs.cpu_sec || 0;
+    throttledSec += rs.throttled_sec || 0;
+    peakMem = Math.max(peakMem, rs.peak_mem_bytes || 0);
+  }
+  if (!hasData) return "";
+  const parts = [];
+  if (cpuSec > 0) {
+    parts.push(`CPU ${cpuSec >= 60 ? (cpuSec / 60).toFixed(1) + "m" : cpuSec.toFixed(1) + "s"}`);
+    if (throttledSec > 0) parts.push(`${Math.round((throttledSec / cpuSec) * 100)}% throttled`);
+  }
+  if (peakMem > 0) parts.push(`peak ${metricsFmtBytes(peakMem)}`);
+  return parts.join(" · ");
+}
+
 function renderBoardCard(card) {
   const results = cardSessionsForView(card);
   const wrap = el("article", "board-card" + (isActiveCard(card) ? " live" : ""));
@@ -1227,6 +1252,8 @@ function renderBoardCard(card) {
   statParts.push(`review ×${s.review_sessions || 0}`);
   statParts.push(`fix ×${s.fix_sessions || 0}`);
   statParts.push(`wakeups ${s.wakeups || 0}`);
+  const resourceRollup = boardResourceRollup(results);
+  if (resourceRollup) statParts.push(resourceRollup);
   wrap.append(el("div", "board-line board-stats", statParts.join(" · ")));
 
   if (results.length) {
