@@ -2705,12 +2705,13 @@ func TestBoardReleaseRetriesAfterTransientCompareError(t *testing.T) {
 	}
 }
 
-// TestBoardReleaseFailedProbeAbortsResolutionUntilRetry (#159): with the
-// monotonic newest-first probe + binary search, a failed compare aborts that
-// PR's resolution for the sweep — the old oldest-first crawl could skip a
-// failed sibling tag and still resolve via another tag. The PR must be left
-// unresolved (no cached result, no chip) and resolve on a later sweep once
-// the error clears; the cache must not be poisoned by the failed sweep.
+// TestBoardReleaseFailedProbeAbortsResolutionUntilRetry (#159): on a
+// GitHub-ordered (non-semver) repo the newest-first probe + binary search
+// applies, and a failed compare aborts that PR's resolution for the sweep —
+// the old oldest-first crawl could skip a failed sibling tag and still
+// resolve via another tag. The PR must be left unresolved (no cached result,
+// no chip) and resolve on a later sweep once the error clears; the cache
+// must not be poisoned by the failed sweep.
 func TestBoardReleaseFailedProbeAbortsResolutionUntilRetry(t *testing.T) {
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -2719,13 +2720,15 @@ func TestBoardReleaseFailedProbeAbortsResolutionUntilRetry(t *testing.T) {
 
 	fetcher := newFakeBoardFetcher()
 	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// Date-based tags only (no full semver): the list stays in GitHub order
+	// and the monotonic newest-first fast path applies.
 	fetcher.tags["o/r"] = []hub.BoardRelease{
-		{Tag: "v1.2.3", Name: "v1.2.3"},
-		{Tag: "v1.0.0", Name: "v1.0.0"},
+		{Tag: "20260601", Name: "20260601"},
+		{Tag: "20260501", Name: "20260501"},
 	}
 	// msha is contained in both tags; the first (newest-tag) probe errors.
-	fetcher.compares["o/r#msha#v1.0.0"] = 0
-	fetcher.compareErr["o/r#msha#v1.2.3"] = errors.New("compare 500")
+	fetcher.compares["o/r#msha#20260501"] = 0
+	fetcher.compareErr["o/r#msha#20260601"] = errors.New("compare 500")
 
 	w := hub.NewTaskWatcher(srv, fetcher, 0)
 	srv.SetTaskWatcher(w)
@@ -2759,11 +2762,11 @@ func TestBoardReleaseFailedProbeAbortsResolutionUntilRetry(t *testing.T) {
 
 	// Clear the error and sweep again: the PR re-resolves via the binary
 	// search and lands on the oldest containing tag.
-	delete(fetcher.compareErr, "o/r#msha#v1.2.3")
+	delete(fetcher.compareErr, "o/r#msha#20260601")
 	w.PollOnce(context.Background())
 
 	if got := fetcher.callsFor("compare:"); got != 3 {
-		t.Fatalf("compare calls = %d, want 3 (1 failed probe + v1.2.3 + v1.0.0)", got)
+		t.Fatalf("compare calls = %d, want 3 (1 failed probe + 20260601 + 20260501)", got)
 	}
 
 	rec = httptest.NewRecorder()
@@ -2773,8 +2776,8 @@ func TestBoardReleaseFailedProbeAbortsResolutionUntilRetry(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode board response: %v", err)
 	}
-	if resp.Cards[0].Release == nil || resp.Cards[0].Release.Tag != "v1.0.0" {
-		t.Fatalf("release = %+v, want v1.0.0 (oldest containing tag) after retry sweep", resp.Cards[0].Release)
+	if resp.Cards[0].Release == nil || resp.Cards[0].Release.Tag != "20260501" {
+		t.Fatalf("release = %+v, want 20260501 (oldest containing tag) after retry sweep", resp.Cards[0].Release)
 	}
 
 	// The cache is not poisoned: a third sweep with an unchanged tag set
@@ -2793,16 +2796,18 @@ func TestBoardReleaseProbeBudgetBoundsFanOut(t *testing.T) {
 
 	fetcher := newFakeBoardFetcher()
 	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
-	// 205 tags (newest first); the only containing tag is the newest
-	// (index 0 = v1.0.204). Newest-first probe + binary search settles it
-	// in 1 + ceil(log2(205)) -bounded probes (8 here), not 205.
+	// 205 date-based tags (newest first; no full semver, so the list stays
+	// in GitHub order and the monotonic fast path applies); the only
+	// containing tag is the newest (index 0 = 20250204). Newest-first probe
+	// + binary search settles it in 1 + ceil(log2(205)) -bounded probes
+	// (8 here), not 205.
 	var tags []hub.BoardRelease
 	for i := 0; i < 205; i++ {
-		tag := fmt.Sprintf("v1.0.%d", 204-i)
+		tag := fmt.Sprintf("2025%04d", 204-i)
 		tags = append(tags, hub.BoardRelease{Tag: tag, Name: tag})
 		fetcher.compares["o/r#msha#"+tag] = 3
 	}
-	fetcher.compares["o/r#msha#v1.0.204"] = 0
+	fetcher.compares["o/r#msha#20250204"] = 0
 	fetcher.tags["o/r"] = tags
 
 	w := hub.NewTaskWatcher(srv, fetcher, 0)
@@ -2920,15 +2925,16 @@ func TestBoardReleaseBudgetCoversAllMergedPRs(t *testing.T) {
 	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
 
 	fetcher := newFakeBoardFetcher()
-	// 25 tags, newest first: v1.0.24 .. v1.0.0. PR j (number 50+j, merge
-	// sha msha-j) is contained in tags v1.0.(14+j) and newer (indices
-	// 0..10-j of the sorted list), so its oldest containing tag is
-	// v1.0.(14+j). Naively this would cost 15+j compares per PR with an
-	// oldest-first crawl (total 205 > the old flat cap of 200); with the
-	// newest-first probe + binary search it is log-scaled.
+	// 25 date-based tags, newest first: 2025024 .. 2025000 (no full semver,
+	// so the list stays in GitHub order and the monotonic fast path
+	// applies). PR j (number 50+j, merge sha msha-j) is contained in tags
+	// 20250(14+j) and newer (indices 0..10-j of the list), so its oldest
+	// containing tag is 20250(14+j). Naively this would cost 15+j compares
+	// per PR with an oldest-first crawl (total 205 > the old flat cap of
+	// 200); with the newest-first probe + binary search it is log-scaled.
 	var tags []hub.BoardRelease
 	for i := 24; i >= 0; i-- {
-		tag := fmt.Sprintf("v1.0.%d", i)
+		tag := fmt.Sprintf("20250%02d", i)
 		tags = append(tags, hub.BoardRelease{Tag: tag, Name: tag})
 	}
 	fetcher.tags["o/r"] = tags
@@ -2936,7 +2942,7 @@ func TestBoardReleaseBudgetCoversAllMergedPRs(t *testing.T) {
 		sha := fmt.Sprintf("msha-%d", j)
 		fetcher.pulls[fmt.Sprintf("o/r#%d", 50+j)] = &hub.PullInfo{Number: 50 + j, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: sha, Base: "main"}
 		for i := 0; i <= 24; i++ {
-			key := fmt.Sprintf("o/r#%s#v1.0.%d", sha, i)
+			key := fmt.Sprintf("o/r#%s#20250%02d", sha, i)
 			if i >= 14+j {
 				fetcher.compares[key] = 0
 			} else {
@@ -2993,7 +2999,7 @@ func TestBoardReleaseBudgetCoversAllMergedPRs(t *testing.T) {
 		byPR[c.PRNumber] = c.Release.Tag
 	}
 	for j := 1; j <= nPRs; j++ {
-		want := fmt.Sprintf("v1.0.%d", 14+j)
+		want := fmt.Sprintf("20250%02d", 14+j)
 		if got := byPR[50+j]; got != want {
 			t.Fatalf("pr %d release = %q, want %q (oldest containing tag)", 50+j, got, want)
 		}
@@ -3069,17 +3075,22 @@ func TestBoardRouteMergedCardReleaseSortsNumericAndFiltersFloatingAlias(t *testi
 	if got := fetcher.calls["compare:o/r#msha#v0"]; got != 0 {
 		t.Fatalf("compare calls for floating alias v0 = %d, want 0", got)
 	}
-	// The newest tag is probed first, then the binary search settles on
-	// v0.1.9: probes are v0.1.10, v0.1.8, v0.1.9 — three calls, not four.
-	if got := fetcher.calls["compare:o/r#msha#v0.1.10"]; got != 1 {
-		t.Fatalf("compare calls for v0.1.10 = %d, want 1 (newest-first probe)", got)
+	// Full-semver tags are version-sorted, not commit-time ordered, so
+	// containment is not trusted to be monotonic: the resolver crawls
+	// oldest-first — v0.1.0 (not contained), v0.1.8 (not contained), v0.1.9
+	// (contained: the oldest containing tag) — and stops there, never
+	// probing v0.1.10 or the floating alias.
+	wantProbes := []string{"v0.1.0", "v0.1.8", "v0.1.9"}
+	if len(fetcher.compareTags) != len(wantProbes) {
+		t.Fatalf("probe order = %v, want %v (oldest-first crawl)", fetcher.compareTags, wantProbes)
 	}
-	if len(fetcher.compareTags) != 3 {
-		t.Fatalf("probe order = %v, want 3 probes (binary search)", fetcher.compareTags)
+	for i, want := range wantProbes {
+		if fetcher.compareTags[i] != want {
+			t.Fatalf("probe order = %v, want %v (mismatch at %d)", fetcher.compareTags, wantProbes, i)
+		}
 	}
-	// First probe must be the highest full-semver tag (v0.1.10).
-	if fetcher.compareTags[0] != "v0.1.10" {
-		t.Fatalf("probe order = %v, want first probe v0.1.10", fetcher.compareTags)
+	if got := fetcher.calls["compare:o/r#msha#v0.1.10"]; got != 0 {
+		t.Fatalf("compare calls for v0.1.10 = %d, want 0 (crawl stopped at v0.1.9)", got)
 	}
 }
 
@@ -3340,10 +3351,11 @@ func TestLatestTagsAccessor(t *testing.T) {
 
 // TestBoardTagsSemverPreReleaseOrdering covers semver §11 pre-release
 // ordering end-to-end. The sorted tag list drives both the release-chip
-// binary search and LatestTags, so a misordered pre-release suffix would
-// surface in the probe sequence, the resolved chip, or both. Each scenario
-// asserts the exact probe sequence of the newest-first probe + binary
-// search over the sorted, newest-first list:
+// resolution and LatestTags, so a misordered pre-release suffix would
+// surface in the probe sequence, the resolved chip, or both. Semver order
+// is not commit-time order, so resolution crawls the sorted list
+// oldest-first (tail to head); each scenario asserts the exact probe
+// sequence over that order:
 //   - v1.0.0-1.2 sorts older than v1.0.0-1.10 (numeric identifiers as ints);
 //   - v1.0.0-1.10 sorts older than v1.0.0-2 (leading identifier 1 < 2);
 //   - v1.0.0-2 (numeric) sorts older than v1.0.0-alpha (numeric < alphanumeric);
@@ -3377,19 +3389,19 @@ func TestBoardTagsSemverPreReleaseOrdering(t *testing.T) {
 		{
 			name:       "only newest contains",
 			containsAt: func(i int) bool { return i == 0 },
-			wantProbes: []string{"v1.1.0", "v1.0.0-beta.2", "v1.1.0-rc.1", "v1.1.0-rc.1.2"},
+			wantProbes: []string{"v1.0.0-1.2", "v1.0.0-1.10", "v1.0.0-2", "v1.0.0-alpha", "v1.0.0-beta.2", "v1.0.0-beta.10", "v1.0.0", "v1.1.0-rc.1", "v1.1.0-rc.1.2", "v1.1.0"},
 			wantChip:   "v1.1.0",
 		},
 		{
 			name:       "boundary below alpha",
 			containsAt: func(i int) bool { return i <= 6 }, // v1.0.0-alpha and newer
-			wantProbes: []string{"v1.1.0", "v1.0.0-beta.2", "v1.0.0-2", "v1.0.0-alpha"},
+			wantProbes: []string{"v1.0.0-1.2", "v1.0.0-1.10", "v1.0.0-2", "v1.0.0-alpha"},
 			wantChip:   "v1.0.0-alpha",
 		},
 		{
 			name:       "all contain",
 			containsAt: func(i int) bool { return true },
-			wantProbes: []string{"v1.1.0", "v1.0.0-beta.2", "v1.0.0-2", "v1.0.0-1.10", "v1.0.0-1.2"},
+			wantProbes: []string{"v1.0.0-1.2"},
 			wantChip:   "v1.0.0-1.2",
 		},
 	}
@@ -3457,8 +3469,8 @@ func TestBoardTagsSemverPreReleaseOrdering(t *testing.T) {
 
 // TestBoardTagsSemverPreReleaseOldestContainingWithPrereleases checks the
 // release-chip resolution when pre-releases bracket the containing tag: the
-// oldest containing tag (v1.0.0) must win, and the binary search must never
-// probe tags older than the boundary it settles on.
+// oldest containing tag (v1.0.0) must win, and the oldest-first crawl must
+// stop as soon as it finds it.
 func TestBoardTagsSemverPreReleaseOldestContainingWithPrereleases(t *testing.T) {
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -3477,7 +3489,11 @@ func TestBoardTagsSemverPreReleaseOldestContainingWithPrereleases(t *testing.T) 
 		{Tag: "v1.0.0-1.2"},
 	}
 	// msha is contained in v1.0.0 and newer, not in any v1.0.0 pre-release.
-	for _, tag := range []string{"v1.0.0-1.2", "v1.0.0-1.10", "v1.0.0-beta.2", "v1.0.0-beta.10"} {
+	for _, tag := range []string{"v1.0.0-1.2", "v1.0.0-1.10", "v1.0.0-beta.2", "v1.0.0-beta.10", "v1.1.0", "v1.1.0-rc.1"} {
+		if tag == "v1.1.0" || tag == "v1.1.0-rc.1" {
+			fetcher.compares["o/r#msha#"+tag] = 0
+			continue
+		}
 		fetcher.compares["o/r#msha#"+tag] = 3
 	}
 
@@ -3492,10 +3508,11 @@ func TestBoardTagsSemverPreReleaseOldestContainingWithPrereleases(t *testing.T) 
 	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
 		t.Fatalf("release = %q, want v1.0.0 (oldest containing tag under semver ordering)", got)
 	}
-	// Newest-first probe + binary search over the 7-tag list: probes are
-	// v1.1.0 (newest), v1.0.0-beta.10 (not contained), v1.1.0-rc.1
-	// (contained), v1.0.0 (found) — never v1.0.0-1.2.
-	wantProbes := []string{"v1.1.0", "v1.0.0-beta.10", "v1.1.0-rc.1", "v1.0.0"}
+	// Oldest-first crawl over the 7-tag list: probes are v1.0.0-1.2, v1.0.0-
+	// 1.10, v1.0.0-beta.2, v1.0.0-beta.10 (none contained), then v1.0.0
+	// (contained — the oldest containing tag); it stops there and never
+	// probes the newer tags.
+	wantProbes := []string{"v1.0.0-1.2", "v1.0.0-1.10", "v1.0.0-beta.2", "v1.0.0-beta.10", "v1.0.0"}
 	if len(fetcher.compareTags) != len(wantProbes) {
 		t.Fatalf("probe order = %v, want %v", fetcher.compareTags, wantProbes)
 	}
@@ -3552,8 +3569,9 @@ func ceilLog2Test(n int) int {
 }
 
 // simulateReleaseProbes mirrors resolveRelease's newest-first probe + binary
-// search over a behind_by table (behind(i) == 0 means tags[i] contains the
-// merge commit) and returns the number of FetchCompare calls it issues.
+// search (the GitHub-ordered, monotonic path) over a behind_by table
+// (behind(i) == 0 means tags[i] contains the merge commit) and returns the
+// number of FetchCompare calls it issues.
 func simulateReleaseProbes(nTags int, behind func(i int) int) int {
 	probes := 1 // newest tag first
 	if behind(0) != 0 {
@@ -3573,10 +3591,12 @@ func simulateReleaseProbes(nTags int, behind func(i int) int) int {
 }
 
 // TestBoardReleaseBinarySearchCallCounts (#159) asserts the log-scaled probe
-// cost of release resolution: an unreleased commit settles in exactly one
+// cost of release resolution on GitHub-ordered (non-semver) repos, where
+// containment is monotonic: an unreleased commit settles in exactly one
 // compare (and the negative result is cached), while released commits cost
 // at most 1 + ceil(log2(nTags)) compares with the chip always being the
-// oldest containing tag.
+// oldest containing tag. (Semver-sorted repos deliberately use the
+// oldest-first crawl instead — see TestBoardReleaseSemverNotAssumedMonotonic.)
 func TestBoardReleaseBinarySearchCallCounts(t *testing.T) {
 	t.Run("UnreleasedSettlesInOneProbe", func(t *testing.T) {
 		store := newStore(t)
@@ -3586,11 +3606,11 @@ func TestBoardReleaseBinarySearchCallCounts(t *testing.T) {
 
 		fetcher := newFakeBoardFetcher()
 		fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
-		// The commit postdates every tag: the newest-tag probe alone proves
-		// it unreleased.
+		// Date-based tags (GitHub order, no full semver): the commit postdates
+		// every tag, so the newest-tag probe alone proves it unreleased.
 		var tags []hub.BoardRelease
 		for i := 4; i >= 0; i-- {
-			tag := fmt.Sprintf("v1.0.%d", i)
+			tag := fmt.Sprintf("2025%04d", i)
 			tags = append(tags, hub.BoardRelease{Tag: tag, Name: tag})
 			fetcher.compares["o/r#msha#"+tag] = 1
 		}
@@ -3626,9 +3646,9 @@ func TestBoardReleaseBinarySearchCallCounts(t *testing.T) {
 		maxCalls   int  // upper bound when wantCalls is 0
 		wantChip   string
 	}{
-		{name: "3TagsOldestContaining", nTags: 3, containAll: true, wantCalls: 3, wantChip: "v1.0.0"},
-		{name: "10TagsOldestContaining", nTags: 10, containAll: true, wantCalls: 5, wantChip: "v1.0.0"},
-		{name: "1000TagsOnlyNewestContaining", nTags: 1000, onlyNewest: true, maxCalls: 1 + ceilLog2Test(1000), wantChip: "v1.0.999"},
+		{name: "3TagsOldestContaining", nTags: 3, containAll: true, wantCalls: 3, wantChip: "20250000"},
+		{name: "10TagsOldestContaining", nTags: 10, containAll: true, wantCalls: 5, wantChip: "20250000"},
+		{name: "1000TagsOnlyNewestContaining", nTags: 1000, onlyNewest: true, maxCalls: 1 + ceilLog2Test(1000), wantChip: "20250999"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3641,7 +3661,7 @@ func TestBoardReleaseBinarySearchCallCounts(t *testing.T) {
 			fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
 			var tags []hub.BoardRelease
 			for i := tc.nTags - 1; i >= 0; i-- {
-				tag := fmt.Sprintf("v1.0.%d", i)
+				tag := fmt.Sprintf("2025%04d", i)
 				tags = append(tags, hub.BoardRelease{Tag: tag, Name: tag})
 				// Contained in a newest-prefix of the sorted list.
 				if tc.containAll || (tc.onlyNewest && i == tc.nTags-1) {
@@ -3713,15 +3733,16 @@ func TestBoardReleaseResolvesNewestCardsFirst(t *testing.T) {
 	srv.SetTaskWatcher(w)
 	w.PollOnce(context.Background())
 
-	// Each PR's binary search over [v1.0.3, v1.0.2, v1.0.1, v1.0.0]:
-	//   PR 54 (contained only in v1.0.3): v1.0.3, v1.0.1, v1.0.2
-	//   PR 53 (contained in v1.0.2+):     v1.0.3, v1.0.1, v1.0.2
-	//   PR 52 (contained in all):         v1.0.3, v1.0.1, v1.0.0
+	// Each PR's oldest-first crawl over [v1.0.3, v1.0.2, v1.0.1, v1.0.0]
+	// (semver order is not commit-time order, so no fast path):
+	//   PR 54 (contained only in v1.0.3): v1.0.0, v1.0.1, v1.0.2, v1.0.3
+	//   PR 53 (contained in v1.0.2+):     v1.0.0, v1.0.1, v1.0.2
+	//   PR 52 (contained in all):         v1.0.0
 	// Newest-first job order means PR 54's probes come first.
 	wantProbes := []string{
-		"v1.0.3", "v1.0.1", "v1.0.2",
-		"v1.0.3", "v1.0.1", "v1.0.2",
-		"v1.0.3", "v1.0.1", "v1.0.0",
+		"v1.0.0", "v1.0.1", "v1.0.2", "v1.0.3",
+		"v1.0.0", "v1.0.1", "v1.0.2",
+		"v1.0.0",
 	}
 	if len(fetcher.compareTags) != len(wantProbes) {
 		t.Fatalf("probe order = %v, want %v", fetcher.compareTags, wantProbes)
@@ -3843,6 +3864,154 @@ func TestBoardReleaseAdditiveTagsPreserveResolvedChips(t *testing.T) {
 	}
 	if chips[53] != "v1.1.0" {
 		t.Fatalf("pr 53 chip = %q, want v1.1.0", chips[53])
+	}
+}
+
+// TestBoardReleaseSemverNotAssumedMonotonic (PR #160 review): semver order
+// is version order, not commit-time order — a v2.0.0 cut from a
+// backport/maintenance branch does not contain commits merged to main after
+// an older release. The resolver must NOT trust the newest-tag probe on
+// semver-sorted lists (a miss there proves nothing): it crawls oldest-first
+// and finds the oldest containing tag even when a newer tag does not contain
+// the commit, and only an exhausted crawl caches "unreleased".
+func TestBoardReleaseSemverNotAssumedMonotonic(t *testing.T) {
+	cases := []struct {
+		name       string
+		tags       []string // GitHub-returned order (arbitrary)
+		behind     map[string]int
+		wantProbes []string
+		wantChip   string
+	}{
+		{
+			// v2.0.0 was cut from a backport branch: it does not contain the
+			// merge, v1.0.0 (on main) does. The oldest-first crawl settles on
+			// v1.0.0 in one probe; a newest-tag fast path would have cached
+			// "unreleased" and shown no chip.
+			name:       "NewerTagFromBackportBranch",
+			tags:       []string{"v1.0.0", "v2.0.0"},
+			behind:     map[string]int{"v1.0.0": 0, "v2.0.0": 3},
+			wantProbes: []string{"v1.0.0"},
+			wantChip:   "v1.0.0",
+		},
+		{
+			// Non-monotonic containment in the middle: v1.5.0 from a backport
+			// branch does not contain the merge, but both v1.0.0 and v2.0.0
+			// do. The oldest containing tag is v1.0.0 (a binary search over
+			// the sorted list would wrongly settle on v2.0.0).
+			name:       "MiddleTagFromBackportBranch",
+			tags:       []string{"v1.5.0", "v2.0.0", "v1.0.0"},
+			behind:     map[string]int{"v1.0.0": 0, "v1.5.0": 3, "v2.0.0": 0},
+			wantProbes: []string{"v1.0.0"},
+			wantChip:   "v1.0.0",
+		},
+		{
+			// No tag contains the commit: only an exhausted crawl may cache
+			// "unreleased".
+			name:       "NoTagContainsCommit",
+			tags:       []string{"v2.0.0", "v1.0.0"},
+			behind:     map[string]int{"v1.0.0": 3, "v2.0.0": 3},
+			wantProbes: []string{"v1.0.0", "v2.0.0"},
+			wantChip:   "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStore(t)
+			seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+			spawner := &fakeSpawner{running: map[string]bool{}}
+			srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+			fetcher := newFakeBoardFetcher()
+			fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+			var tags []hub.BoardRelease
+			for _, tag := range tc.tags {
+				tags = append(tags, hub.BoardRelease{Tag: tag, Name: tag})
+				fetcher.compares["o/r#msha#"+tag] = tc.behind[tag]
+			}
+			fetcher.tags["o/r"] = tags
+
+			w := hub.NewTaskWatcher(srv, fetcher, 0)
+			srv.SetTaskWatcher(w)
+			w.PollOnce(context.Background())
+
+			if len(fetcher.compareTags) != len(tc.wantProbes) {
+				t.Fatalf("probe order = %v, want %v (oldest-first crawl)", fetcher.compareTags, tc.wantProbes)
+			}
+			for i, want := range tc.wantProbes {
+				if fetcher.compareTags[i] != want {
+					t.Fatalf("probe order = %v, want %v (mismatch at %d)", fetcher.compareTags, tc.wantProbes, i)
+				}
+			}
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+			req.Host = "localhost"
+			srv.Routes().ServeHTTP(rec, req)
+			if got := boardReleaseTag(t, srv, rec); got != tc.wantChip {
+				t.Fatalf("release = %q, want %q", got, tc.wantChip)
+			}
+
+			// The result (chip or unreleased) is cached: a repeat sweep with an
+			// unchanged tag set adds no compares.
+			before := fetcher.callsFor("compare:")
+			w.PollOnce(context.Background())
+			if got := fetcher.callsFor("compare:"); got != before {
+				t.Fatalf("compare calls grew from %d -> %d with unchanged tags", before, got)
+			}
+		})
+	}
+}
+
+// TestBoardReleaseOutOfOrderTagPushInvalidatesChips (PR #160 review): the
+// additive-cache preservation must only apply when the ADDED tags are
+// strictly newer (a prefix of the newest-first list). A push that adds a tag
+// out of order — an older commit tagged with a lower version, sorted into
+// the tail — is still a superset by tag name, but the new tag can supersede
+// a cached chip: the cache must be fully invalidated and the PR must
+// re-resolve to the new oldest-containing tag.
+func TestBoardReleaseOutOfOrderTagPushInvalidatesChips(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-52", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// Only v1.0.0 contains the merge commit.
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.1.0", Name: "v1.1.0"}, {Tag: "v1.0.0", Name: "v1.0.0"}}
+	fetcher.compares["o/r#msha#v1.1.0"] = 3
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
+		t.Fatalf("release = %q, want v1.0.0 (initial resolution)", got)
+	}
+
+	// Out-of-order push: v0.9.0 (an older commit, tagged with a lower
+	// version) is added and DOES contain the merge — it sorts into the tail,
+	// prev is still a subset by tag name, but preservation must not apply:
+	// the chip must downgrade to v0.9.0 (oldest containing in the new list).
+	delete(fetcher.tegs, "tags:o/r")
+	fetcher.compares["o/r#msha#v0.9.0"] = 0
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.1.0", Name: "v1.1.0"}, {Tag: "v1.0.0", Name: "v1.0.0"}, {Tag: "v0.9.0", Name: "v0.9.0"}}
+	w.PollOnce(context.Background())
+
+	if got := fetcher.calls["compare:o/r#msha#v0.9.0"]; got != 1 {
+		t.Fatalf("compare calls for v0.9.0 = %d, want 1 (out-of-order push must re-resolve)", got)
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v0.9.0" {
+		t.Fatalf("release = %q, want v0.9.0 (chip downgrades to the out-of-order older tag)", got)
 	}
 }
 
