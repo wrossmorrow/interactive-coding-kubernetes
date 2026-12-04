@@ -2689,12 +2689,39 @@ test("sort composes with state/repo/search filters", async () => {
   assert.deepEqual(sortedCardIssueLabels(env), ["30", "20", "10", "(no-issue)"]);
 });
 
+test("active sort alone shows the Clear button and the active-filter header/empty message", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  assert.equal(filterBarSelects(env).clear.hidden, true, "Clear hidden while fully unfiltered");
+
+  setSort(env, "issue-desc");
+  await waitFor(() => boardTitle(env) === "π factory — 4 of 4 tasks", { what: "active-filter header with sort" });
+  assert.equal(filterBarSelects(env).clear.hidden, false, "Clear visible with sort active");
+  assert.deepEqual(sortedCardIssueLabels(env), ["30", "20", "10", "(no-issue)"], "server order not preserved while sorted");
+
+  // A search that matches nothing together with a sort reports the active-filter empty state.
+  const { search } = filterBarSelects(env);
+  search.value = "no-such-thing";
+  search._fire("input");
+  await waitFor(() => boardCardEls(env).length === 0, { what: "empty count" });
+  assert.ok(textTree(env.element("#board")).includes("No tasks match the active filters."), "empty-state hint with sort active");
+
+  // Clear one-click resets the sort and restores the unfiltered header.
+  filterBarSelects(env).clear.click();
+  await waitFor(() => boardCardEls(env).length === 4, { what: "all cards restored" });
+  assert.equal(boardTitle(env), "π factory — 4 tasks");
+  assert.equal(filterBarSelects(env).clear.hidden, true, "Clear hidden after reset");
+  assert.equal(filterBarSelects(env).sort.value, "default");
+});
+
 test("Clear resets the sort select and storage", async () => {
   const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
   await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
 
   setSort(env, "completed-desc");
   assert.equal(storageBoardFilters(env).sort, "completed-desc");
+  assert.equal(filterBarSelects(env).clear.hidden, false, "Clear visible with sort active");
 
   filterBarSelects(env).clear.click();
   await waitFor(() => boardCardEls(env).length === 4, { what: "all cards restored" });

@@ -675,7 +675,7 @@ function loadBoardFilters() {
 let boardFilters = loadBoardFilters();
 function saveBoardFilters() { store.set("boardFilters", boardFilters); }
 function boardFiltersActive() {
-  return boardFilters.state !== "all" || boardFilters.repo !== "all" || boardFilters.search.trim() !== "";
+  return boardFilters.state !== "all" || boardFilters.repo !== "all" || boardFilters.search.trim() !== "" || boardFilters.sort !== "default";
 }
 function cardLabels(card) {
   const issue = card && card.issue;
