@@ -3059,6 +3059,58 @@ function liveCpuPercent(records) {
 
 const metricsWarnLevel = (ratio) => ratio >= 0.9 ? "fail" : ratio >= 0.8 ? "warn" : "";
 
+// Per-interval series for the popover sparklines (issue #140). CPU % and
+// throttling % reuse the liveCpuPercent delta logic between consecutive
+// samples; counter resets fall back to the current value, mirroring
+// foldMetricsSamples. Samples with an unparseable ts are dropped; returns
+// null when fewer than 2 usable points remain (sparklines skip silently).
+function metricsSeries(samples) {
+  const pts = [];
+  for (const s of samples || []) {
+    const t = Date.parse(s && s.ts);
+    if (!isFinite(t)) continue;
+    pts.push({ t, s });
+  }
+  if (pts.length < 2) return null;
+  const out = [];
+  for (let i = 1; i < pts.length; i++) {
+    const dtSec = (pts[i].t - pts[i - 1].t) / 1000;
+    if (!isFinite(dtSec) || dtSec <= 0) continue;
+    const cur = pts[i].s, prev = pts[i - 1].s;
+    const cpuDelta = cur.cpu_usec >= prev.cpu_usec ? cur.cpu_usec - prev.cpu_usec : (cur.cpu_usec || 0);
+    const thrDelta = cur.throttled_usec >= prev.throttled_usec ? cur.throttled_usec - prev.throttled_usec : (cur.throttled_usec || 0);
+    out.push({
+      cpu: Math.max(0, cpuDelta / (dtSec * 1e6) * 100),
+      thr: Math.max(0, thrDelta / (dtSec * 1e6) * 100),
+      mem: Number(cur.mem_bytes) || 0,
+    });
+  }
+  return out.length >= 2 ? out : null;
+}
+
+// Tiny inline SVG sparkline (~100x24, zero dependencies): a polyline of the
+// values scaled between 0 and max(maxHint, max(values)). Returns null for
+// fewer than 2 values.
+const SVG_NS = "http://www.w3.org/2000/svg";
+function metricsSparkline(values, maxHint) {
+  if (!values || values.length < 2) return null;
+  const W = 100, H = 24, pad = 2;
+  const max = Math.max(maxHint || 0, ...values, 1e-9);
+  const span = max || 1;
+  const pts = values.map((v, i) => {
+    const x = pad + (W - 2 * pad) * (i / (values.length - 1));
+    const y = H - pad - (H - 2 * pad) * Math.min(1, Math.max(0, v / span));
+    return x.toFixed(1) + "," + y.toFixed(1);
+  }).join(" ");
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("class", "metrics-spark");
+  const line = document.createElementNS(SVG_NS, "polyline");
+  line.setAttribute("points", pts);
+  svg.append(line);
+  return svg;
+}
+
 function hideMetricsChip() {
   const chip = $("#f-metrics");
   chip.hidden = true;
@@ -3198,6 +3250,23 @@ function renderMetricsPopover({ samples, summary }) {
     const cpu = liveCpuPercent(samples);
     if (cpu != null) metricsRow(pop, "CPU now", `${Math.round(cpu)}%`);
     metricsRow(pop, "PIDs / threads", `${cur.pids || 0} / ${cur.threads || 0}`);
+  }
+
+  // Sparklines over the sample time-series (issue #140); skipped silently
+  // when fewer than 2 samples have a parseable ts.
+  const series = metricsSeries(samples);
+  if (series) {
+    const block = el("div", "metrics-sparks");
+    const addSpark = (label, values, maxHint) => {
+      const row = el("div", "metrics-spark-row");
+      row.append(el("span", "k", label));
+      row.append(metricsSparkline(values, maxHint));
+      block.append(row);
+    };
+    addSpark("CPU %", series.map((p) => p.cpu));
+    addSpark("Memory", series.map((p) => p.mem), cur.mem_limit || 0);
+    addSpark("Throttling %", series.map((p) => p.thr));
+    pop.append(block);
   }
 
   const procs = (cur.top_procs || []).slice(0, 5);

@@ -51,6 +51,7 @@ class FakeElement {
     this.children = [];
     this.listeners = new Map();
     this.style = {};
+    this.attrs = {};
     this.className = "";
     this.value = "";
     this._text = "";
@@ -79,6 +80,8 @@ class FakeElement {
     }
   }
   remove() {}
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "class") this.className = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(fn);
@@ -153,6 +156,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   const document = {
     querySelector: (sel) => getEl(sel),
     createElement: (tag) => new FakeElement(tag),
+    createElementNS: (_ns, tag) => new FakeElement(tag),
     body: new FakeElement("body"),
     listeners: new Map(),
     addEventListener(type, fn) {
@@ -3294,6 +3298,61 @@ test("archived popover fetch failing (404) fails open and leaves the popover hid
   env.element("#f-metrics").click();
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(env.element("#metrics-popover").hidden, true);
+});
+
+// Sparkline fixtures for the archived-popover time-series (issue #140).
+// Four samples at 5s cadence; sample #3 resets the cpu_usec/throttled_usec
+// counters to exercise the foldMetricsSamples reset handling.
+const sparkSamples = [
+  { v: 1, ts: "2025-01-01T00:00:00Z", cpu_usec: 5000000, throttled_usec: 100000, mem_bytes: Math.round(1.0 * GiB), mem_limit: Math.round(4.0 * GiB), mem_peak: Math.round(1.4 * GiB), disk_used: 0, disk_limit: 0, pids: 10, threads: 15, top_procs: [] },
+  { v: 1, ts: "2025-01-01T00:00:05Z", cpu_usec: 35000000, throttled_usec: 3000000, mem_bytes: Math.round(1.2 * GiB), mem_limit: Math.round(4.0 * GiB), mem_peak: Math.round(1.4 * GiB), disk_used: 0, disk_limit: 0, pids: 12, threads: 18, top_procs: [] },
+  { v: 1, ts: "2025-01-01T00:00:10Z", cpu_usec: 2000000, throttled_usec: 50000, mem_bytes: Math.round(1.3 * GiB), mem_limit: Math.round(4.0 * GiB), mem_peak: Math.round(1.4 * GiB), disk_used: 0, disk_limit: 0, pids: 14, threads: 20, top_procs: [] },
+  { v: 1, ts: "2025-01-01T00:00:15Z", cpu_usec: 27000000, throttled_usec: 2600000, mem_bytes: Math.round(1.4 * GiB), mem_limit: Math.round(4.0 * GiB), mem_peak: Math.round(1.4 * GiB), disk_used: 0, disk_limit: 0, pids: 18, threads: 30, top_procs: [] },
+];
+
+const sparkMeta = {
+  running: false,
+  status: "closed",
+  resource_summary: { cpu_sec: 42.1, throttled_sec: 2.3, peak_mem_bytes: Math.round(1.4 * GiB), peak_disk_bytes: Math.round(1.8 * GiB), peak_pids: 18, peak_threads: 30 },
+};
+
+test("archived popover renders CPU/memory/throttling sparklines for a multi-sample series", async () => {
+  const env = await bootApp({ metaOverride: sparkMeta, archivedMetricsSamples: sparkSamples });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "archived summary chip" });
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+
+  const sparks = findChildrenByClass(env.element("#metrics-popover"), "metrics-spark");
+  assert.equal(sparks.length, 3, "one sparkline each for CPU %, Memory and Throttling %");
+  // 4 samples -> 3 per-interval points per sparkline; a counter reset must
+  // not drop the interval (it folds as the current value).
+  for (const [i, sp] of sparks.entries()) {
+    assert.equal(sp.tagName, "SVG", `sparkline ${i} is an <svg>`);
+    const poly = sp.children.find((c) => c instanceof FakeElement && c.tagName === "POLYLINE");
+    assert.ok(poly, `sparkline ${i} contains a <polyline>`);
+    const pts = String(poly.getAttribute("points") || "").trim().split(/\s+/).filter(Boolean);
+    assert.equal(pts.length, 3, `sparkline ${i} plots one point per interval`);
+  }
+  const rows = findChildrenByClass(env.element("#metrics-popover"), "metrics-spark-row");
+  assert.deepEqual(rows.map((r) => r.children[0].textContent), ["CPU %", "Memory", "Throttling %"]);
+});
+
+test("archived popover renders no sparklines for a single-sample series", async () => {
+  const env = await bootApp({ metaOverride: sparkMeta, archivedMetricsSamples: [sparkSamples[0]] });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "archived summary chip" });
+  env.element("#f-metrics").click();
+  await waitFor(() => findChildrenByClass(env.element("#metrics-popover"), "metrics-row").length > 0, { what: "popover summary rows" });
+  assert.equal(env.element("#metrics-popover").hidden, false, "summary-only rows still render");
+  assert.equal(findChildrenByClass(env.element("#metrics-popover"), "metrics-spark").length, 0, "one sample -> no sparklines");
+});
+
+test("archived popover renders no sparklines when only a summary is available", async () => {
+  const env = await bootApp({ metaOverride: sparkMeta, archivedMetricsSamples: [] });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "archived summary chip" });
+  env.element("#f-metrics").click();
+  await waitFor(() => findChildrenByClass(env.element("#metrics-popover"), "metrics-row").length > 0, { what: "popover summary rows" });
+  assert.equal(env.element("#metrics-popover").hidden, false, "summary rows still render without samples");
+  assert.equal(findChildrenByClass(env.element("#metrics-popover"), "metrics-spark").length, 0, "zero samples -> no sparklines");
 });
 
 test("pollMetrics ignores a stale response after switching sessions mid-flight", async () => {
