@@ -114,6 +114,7 @@ func getTranscriptMessages(t *testing.T, h http.Handler, path string) []map[stri
 }
 
 func TestActiveArchiveUpdateLifecycle(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -282,6 +283,7 @@ func listStatuses(t *testing.T, listBody map[string]any) map[string]sessions.Sta
 }
 
 func TestAutomatedStalenessFallback(t *testing.T) {
+	t.Parallel()
 	old := time.Now().UTC().Add(-25 * time.Minute).Format(time.RFC3339)
 	fresh := time.Now().UTC().Format(time.RFC3339)
 	staleMeta := sessions.Metadata{
@@ -388,6 +390,7 @@ func TestAutomatedStalenessFallback(t *testing.T) {
 }
 
 func TestSSEBroadcastNormalizesStaleAutomatedSession(t *testing.T) {
+	t.Parallel()
 	stale := sessions.Metadata{
 		SessionID:   "ar-sse-1",
 		SessionName: "stale review",
@@ -438,6 +441,7 @@ func TestSSEBroadcastNormalizesStaleAutomatedSession(t *testing.T) {
 }
 
 func TestLateActiveUpdateSerializesAgainstConcurrentFinalize(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

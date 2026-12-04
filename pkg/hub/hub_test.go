@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,15 +32,50 @@ func repoRoot(t *testing.T) string {
 	return filepath.Clean(filepath.Join(wd, "..", ".."))
 }
 
+var (
+	sessiondBuildOnce sync.Once
+	sessiondBinDir    string
+	sessiondBinPath   string
+	sessiondBinErr    error
+)
+
+// TestMain sets FAKE_PI_SPEED process-wide (so the E2E tests can call
+// t.Parallel, which is incompatible with t.Setenv) and cleans up the shared
+// pi-sessiond build after the suite.
+func TestMain(m *testing.M) {
+	if err := os.Setenv("FAKE_PI_SPEED", "0"); err != nil {
+		fmt.Fprintln(os.Stderr, "set FAKE_PI_SPEED:", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	if sessiondBinDir != "" {
+		_ = os.RemoveAll(sessiondBinDir)
+	}
+	os.Exit(code)
+}
+
+// buildSessiondBin builds pi-sessiond once per test binary and shares the
+// binary between the E2E tests instead of building it per test.
 func buildSessiondBin(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "pi-sessiond")
-	cmd := exec.Command("go", "build", "-o", bin, "./cmd/pi-sessiond")
-	cmd.Dir = repoRoot(t)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build pi-sessiond: %v\n%s", err, string(out))
+	sessiondBuildOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "pi-sessiond-bin")
+		if err != nil {
+			sessiondBinErr = err
+			return
+		}
+		sessiondBinDir = dir
+		sessiondBinPath = filepath.Join(dir, "pi-sessiond")
+		cmd := exec.Command("go", "build", "-o", sessiondBinPath, "./cmd/pi-sessiond")
+		cmd.Dir = repoRoot(t)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			sessiondBinErr = fmt.Errorf("build pi-sessiond: %w\n%s", err, out)
+		}
+	})
+	if sessiondBinErr != nil {
+		t.Fatal(sessiondBinErr)
 	}
-	return bin
+	return sessiondBinPath
 }
 
 func postJSON(t *testing.T, url string, body any) *http.Response {
@@ -63,10 +100,10 @@ func postJSON(t *testing.T, url string, body any) *http.Response {
 // Milestone 1 lifecycle locally with session-hub + LocalSpawner + pi-sessiond +
 // fake-pi.mjs + DirStore.
 func TestEndToEndCreateLeavePauseBrowseRejoinCloseFork(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available in PATH")
 	}
-	t.Setenv("FAKE_PI_SPEED", "0")
 
 	sessiondBin := buildSessiondBin(t)
 	store, err := sessions.NewDirStore(t.TempDir())
@@ -293,10 +330,10 @@ func TestEndToEndCreateLeavePauseBrowseRejoinCloseFork(t *testing.T) {
 // fake-pi via pi-sessiond (PI_THINKING_LEVEL -> --thinking), and flush-time
 // reflection of mid-session set_thinking_level changes in metadata.
 func TestThinkingLevelCreateSpawnFlush(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available in PATH")
 	}
-	t.Setenv("FAKE_PI_SPEED", "0")
 
 	sessiondBin := buildSessiondBin(t)
 	store, err := sessions.NewDirStore(t.TempDir())

@@ -18,6 +18,7 @@ import (
 // targeting a different branch (the linked PR's head branch wins). HeadSHA
 // updates freely.
 func TestDaemonFlushBranchGuard(t *testing.T) {
+	t.Parallel()
 	metaRef := func(id string, pr int, branch string) sessions.Metadata {
 		return sessions.Metadata{
 			SessionID:   id,
@@ -138,6 +139,7 @@ func TestDaemonFlushBranchGuard(t *testing.T) {
 // metadata.json flush without issue_number must not detach a session from its
 // issue card. An explicitly flushed non-zero issue_number is still honored.
 func TestDaemonFlushPreservesIssueNumber(t *testing.T) {
+	t.Parallel()
 	flush := func(t *testing.T, seed sessions.Metadata, body map[string]any) sessions.Metadata {
 		t.Helper()
 		store, err := sessions.NewDirStore(t.TempDir())
@@ -262,6 +264,7 @@ func TestDaemonFlushPreservesIssueNumber(t *testing.T) {
 // TestDaemonMetricsObjectUpload verifies that PUT metrics.jsonl.gz succeeds
 // for a session token and that arbitrary paths stay rejected.
 func TestDaemonMetricsObjectUpload(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -330,6 +333,7 @@ func TestDaemonMetricsObjectUpload(t *testing.T) {
 // metadata flush without resource_summary must not drop the roll-up archived
 // by the daemon, while an incoming summary (or an explicit zero one) is kept.
 func TestDaemonFlushPreservesResourceSummary(t *testing.T) {
+	t.Parallel()
 	flush := func(t *testing.T, seed sessions.Metadata, body map[string]any) sessions.Metadata {
 		t.Helper()
 		store, err := sessions.NewDirStore(t.TempDir())
@@ -426,6 +430,7 @@ func TestDaemonFlushPreservesResourceSummary(t *testing.T) {
 // telemetry), is readable via GET /api/sessions/{id}/metrics, and that the
 // sink token is rejected on every other object path.
 func TestSinkTokenMetricsObjectUpload(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -517,6 +522,7 @@ func TestSinkTokenMetricsObjectUpload(t *testing.T) {
 // metadata.json flush that carries no issue_numbers list must not clear the
 // hub-owned list, and an explicitly flushed non-empty list is honored.
 func TestDaemonFlushPreservesIssueNumbers(t *testing.T) {
+	t.Parallel()
 	flush := func(t *testing.T, seed sessions.Metadata, body map[string]any) sessions.Metadata {
 		t.Helper()
 		store, err := sessions.NewDirStore(t.TempDir())

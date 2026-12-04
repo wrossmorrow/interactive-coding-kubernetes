@@ -36,6 +36,7 @@ func authRequest(t *testing.T, method, target string) *http.Request {
 }
 
 func TestAuthNoneModePreservesLocalBehavior(t *testing.T) {
+	t.Parallel()
 	srv := newAuthTestServer(t, hub.AuthConfig{})
 	h := srv.Routes()
 
@@ -69,6 +70,7 @@ func TestAuthNoneModePreservesLocalBehavior(t *testing.T) {
 }
 
 func TestAuthProxyHeadersRejectsMissingHeader401(t *testing.T) {
+	t.Parallel()
 	srv := newAuthTestServer(t, hub.AuthConfig{Mode: "proxy-headers"})
 	h := srv.Routes()
 
@@ -94,6 +96,7 @@ func TestAuthProxyHeadersRejectsMissingHeader401(t *testing.T) {
 }
 
 func TestAuthProxyHeadersAllowsAuthenticatedUser200(t *testing.T) {
+	t.Parallel()
 	srv := newAuthTestServer(t, hub.AuthConfig{
 		Mode:       "proxy-headers",
 		UserHeader: "X-Forwarded-User",
@@ -128,6 +131,7 @@ func TestAuthProxyHeadersAllowsAuthenticatedUser200(t *testing.T) {
 }
 
 func TestAuthProxyHeadersEmailFallbackAndAllowlist403(t *testing.T) {
+	t.Parallel()
 	srv := newAuthTestServer(t, hub.AuthConfig{
 		Mode:         "proxy-headers",
 		UserHeader:   "X-Portal-User", // deliberately non-default to prove the configured header is honored
@@ -182,6 +186,7 @@ func TestAuthProxyHeadersEmailFallbackAndAllowlist403(t *testing.T) {
 }
 
 func TestAuthProxyHeadersAccessTokenNotLeakedInMe(t *testing.T) {
+	t.Parallel()
 	srv := newAuthTestServer(t, hub.AuthConfig{Mode: "proxy-headers"})
 	h := srv.Routes()
 
@@ -206,6 +211,7 @@ func TestAuthProxyHeadersAccessTokenNotLeakedInMe(t *testing.T) {
 }
 
 func TestAuthNoneModeIgnoresAccessTokenHeader(t *testing.T) {
+	t.Parallel()
 	srv := newAuthTestServer(t, hub.AuthConfig{})
 	h := srv.Routes()
 
@@ -226,6 +232,7 @@ func TestAuthNoneModeIgnoresAccessTokenHeader(t *testing.T) {
 }
 
 func TestAuthProxyHeadersInternalAndHealthRoutesUnaffected(t *testing.T) {
+	t.Parallel()
 	srv := newAuthTestServer(t, hub.AuthConfig{Mode: "proxy-headers"})
 	h := srv.Routes()
 
@@ -251,6 +258,7 @@ func TestAuthProxyHeadersInternalAndHealthRoutesUnaffected(t *testing.T) {
 }
 
 func TestAuthProxyHeadersAttachAuthorToCreatedSession(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -299,6 +307,7 @@ func TestAuthProxyHeadersAttachAuthorToCreatedSession(t *testing.T) {
 }
 
 func TestAuthProxyHeadersForkSessionAuthor(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

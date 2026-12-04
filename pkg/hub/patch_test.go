@@ -96,6 +96,7 @@ func ingestPatchSession(t *testing.T, h http.Handler, token, sessionID, kind, re
 }
 
 func TestWipPatchIngestServesViaGETAndMCP(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -248,6 +249,7 @@ func TestWipPatchIngestServesViaGETAndMCP(t *testing.T) {
 }
 
 func TestWipPatchAbsentBackwardsCompatible(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -334,6 +336,7 @@ func TestWipPatchAbsentBackwardsCompatible(t *testing.T) {
 }
 
 func TestWipPatchOversizedDroppedCleanly(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -406,6 +409,7 @@ func TestWipPatchOversizedDroppedCleanly(t *testing.T) {
 }
 
 func TestWipPatchInvalidGzipDropped(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -439,6 +443,7 @@ func TestWipPatchInvalidGzipDropped(t *testing.T) {
 }
 
 func TestWipPatchTruncatedByMaxChars(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -501,6 +506,7 @@ func TestWipPatchTruncatedByMaxChars(t *testing.T) {
 }
 
 func TestWipPatchPreservedAcrossUpdatesWithoutPatch(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -578,6 +584,7 @@ func (p *patchPutFailStore) Put(ctx context.Context, key string, data []byte, co
 }
 
 func TestWipPatchPutFailurePreservesPriorLinkage(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -691,6 +698,7 @@ func TestWipPatchPutFailurePreservesPriorLinkage(t *testing.T) {
 }
 
 func TestWipPatchPutFailureWithoutPriorPatch(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -763,6 +771,7 @@ func (b *blockingPatchPutStore) Put(ctx context.Context, key string, data []byte
 // read must see A's committed record, so metadata cannot claim no patch while
 // the stored wip.patch.gz remains.
 func TestWipPatchPreservationSerializedWithConcurrentFinalize(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

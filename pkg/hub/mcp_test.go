@@ -59,6 +59,7 @@ func decodeMCPToolText(t *testing.T, rec *httptest.ResponseRecorder) (string, bo
 }
 
 func TestLoadMCPTokensFileAndInline(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	f := filepath.Join(dir, "mcp-tokens.json")
 	if err := os.WriteFile(f, []byte(`[{"id":"repo-a","token":"tok-a","repos":["WrossMorrow/Repo-A"]}]`), 0o600); err != nil {
@@ -83,6 +84,7 @@ func TestLoadMCPTokensFileAndInline(t *testing.T) {
 }
 
 func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -352,6 +354,7 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 }
 
 func TestMCPListSessionsEnumIncludesPlanner(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

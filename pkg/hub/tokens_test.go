@@ -3,6 +3,7 @@ package hub
 import "testing"
 
 func TestTokenManagerReconcileSyncsToDurableToken(t *testing.T) {
+	t.Parallel()
 	m := NewTokenManager()
 	m.SetLookup(func(sessionID string) (string, bool) {
 		if sessionID == "s1" {

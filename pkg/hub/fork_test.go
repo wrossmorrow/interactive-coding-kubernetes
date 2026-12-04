@@ -52,6 +52,7 @@ func (f *forkRecordingSpawner) lastSpecs(t *testing.T) []SpawnSpec {
 // provider/name overrides are applied to the forked metadata and the spawn
 // spec, and that the source session is left untouched.
 func TestForkSessionAppliesOverrides(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -140,6 +141,7 @@ func TestForkSessionAppliesOverrides(t *testing.T) {
 // TestForkSessionEmptyBodyBackwardsCompat verifies that an empty "{}" request
 // body inherits every value from the source session.
 func TestForkSessionEmptyBodyBackwardsCompat(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -190,6 +192,7 @@ func TestForkSessionEmptyBodyBackwardsCompat(t *testing.T) {
 
 // TestForkSessionInvalidSize verifies that a non-preset size is rejected with 400.
 func TestForkSessionInvalidSize(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -222,6 +225,7 @@ func TestForkSessionInvalidSize(t *testing.T) {
 // TestForkSessionNameOnlyOverride verifies that a name-only override leaves
 // every other value inherited from the source session.
 func TestForkSessionNameOnlyOverride(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -263,6 +267,7 @@ func TestForkSessionNameOnlyOverride(t *testing.T) {
 // with 400 (mirroring create-time validation), and that a reasoning model
 // override keeps the level.
 func TestForkSessionRejectsThinkingOnNonReasoningModel(t *testing.T) {
+	t.Parallel()
 	newSrv := func(t *testing.T) (*sessions.DirStore, *forkRecordingSpawner, *httptest.Server) {
 		t.Helper()
 		store, err := sessions.NewDirStore(t.TempDir())
@@ -333,6 +338,7 @@ func TestForkSessionRejectsThinkingOnNonReasoningModel(t *testing.T) {
 // WIP patch has the patch object copied into the fork's store and the fork's
 // metadata carries HasWipPatch/WipPatchBaseSHA, mirroring the bundle copy.
 func TestForkSessionCopiesWipPatch(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -392,6 +398,7 @@ func TestForkSessionCopiesWipPatch(t *testing.T) {
 // TestForkSessionNoWipPatchLeavesNoObject verifies that a source session
 // without a rescued WIP patch produces no patch object on the fork.
 func TestForkSessionNoWipPatchLeavesNoObject(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

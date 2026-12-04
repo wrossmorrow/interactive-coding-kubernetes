@@ -31,6 +31,7 @@ func requestWithHost(t *testing.T, method, target, host string) *http.Request {
 }
 
 func TestPublicURLHostAllowlistAndOriginValidation(t *testing.T) {
+	t.Parallel()
 	srv := newPublicTestServer(t, "https://agents.example.com")
 	h := srv.Routes()
 
@@ -77,6 +78,7 @@ func TestPublicURLHostAllowlistAndOriginValidation(t *testing.T) {
 }
 
 func TestPublicURLForwardedHostNeverBypassesAllowlist(t *testing.T) {
+	t.Parallel()
 	srv := newPublicTestServer(t, "https://agents.example.com")
 	h := srv.Routes()
 
@@ -105,6 +107,7 @@ func TestPublicURLForwardedHostNeverBypassesAllowlist(t *testing.T) {
 }
 
 func TestPublicURLPortAwareOriginMatch(t *testing.T) {
+	t.Parallel()
 	srv := newPublicTestServer(t, "https://agents.example.com:8443")
 	h := srv.Routes()
 
@@ -126,6 +129,7 @@ func TestPublicURLPortAwareOriginMatch(t *testing.T) {
 }
 
 func TestPublicURLUnsetPreservesLocalBehavior(t *testing.T) {
+	t.Parallel()
 	srv := newPublicTestServer(t, "")
 	h := srv.Routes()
 
@@ -158,6 +162,7 @@ func TestPublicURLUnsetPreservesLocalBehavior(t *testing.T) {
 }
 
 func TestPublicURLInvalidFailOpen(t *testing.T) {
+	t.Parallel()
 	// An invalid publicUrl must be reported but not prevent startup; the
 	// origin check degrades to the pre-existing local behavior.
 	srv := newPublicTestServer(t, "not-a-url")

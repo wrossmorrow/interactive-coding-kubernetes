@@ -184,6 +184,7 @@ func findSession(list []sessions.Metadata, id string) (sessions.Metadata, bool) 
 // subsequent list serves entirely from the cache, and the batch RunningSet
 // (not per-session Running) feeds the running flags.
 func TestListSessionsServedFromCacheAfterWarmup(t *testing.T) {
+	t.Parallel()
 	store := newCountingStore(t)
 	seedMeta(t, store, sessions.Metadata{SessionID: "sess-live", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive, StartedAt: "2026-01-01T00:00:00Z"})
 	seedMeta(t, store, sessions.Metadata{SessionID: "sess-closed", SessionKind: sessions.KindInteractive, Status: sessions.StatusClosed, StartedAt: "2026-01-02T00:00:00Z"})
@@ -234,6 +235,7 @@ func TestListSessionsServedFromCacheAfterWarmup(t *testing.T) {
 // archive write paths update the in-memory index, so list and single-session
 // reads see them without any extra store reads.
 func TestMetadataCacheWriteThrough(t *testing.T) {
+	t.Parallel()
 	store := newCountingStore(t)
 	seedMeta(t, store, sessions.Metadata{SessionID: "sess-live", SessionName: "orig", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive, StartedAt: "2026-01-01T00:00:00Z"})
 
@@ -334,6 +336,7 @@ func TestMetadataCacheWriteThrough(t *testing.T) {
 // spawners without RunningSetProvider, and that a failing RunningSet also
 // falls back. Closed sessions are never probed in either mode.
 func TestRunningSetFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("spawner without RunningSetProvider", func(t *testing.T) {
 		store := newCountingStore(t)
 		seedMeta(t, store, sessions.Metadata{SessionID: "sess-live", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive})
@@ -400,6 +403,7 @@ func postJSONRaw(t *testing.T, url string, body any) *http.Response {
 // into the existing index instead of replacing it, so a session written via
 // saveMetadata while the first list hydrates is not erased from the index.
 func TestHydrationMergeKeepsConcurrentWriteThrough(t *testing.T) {
+	t.Parallel()
 	ds, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -442,6 +446,7 @@ func TestHydrationMergeKeepsConcurrentWriteThrough(t *testing.T) {
 // keeps the index unloaded (lists return nil / 5xx) and that the next list
 // re-hydrates successfully once the store recovers.
 func TestHydrationRetriesAfterPartialFailure(t *testing.T) {
+	t.Parallel()
 	ds, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -464,11 +469,20 @@ func TestHydrationRetriesAfterPartialFailure(t *testing.T) {
 	store.mu.Lock()
 	store.fail = map[string]bool{}
 	store.mu.Unlock()
-	time.Sleep(150 * time.Millisecond)
 
-	metas := srv.listSessionMetas(ctx)
-	if len(metas) != 2 {
-		t.Fatalf("listSessionMetas after recovery = %d, want 2 (index must retry the failed hydration)", len(metas))
+	// Poll instead of sleeping out the fixed cooldown: lists inside the
+	// cooldown fail fast (return nil) without re-sweeping the store.
+	var metas []sessions.Metadata
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		metas = srv.listSessionMetas(ctx)
+		if len(metas) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("listSessionMetas after recovery = %d, want 2 (index must retry the failed hydration)", len(metas))
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 
@@ -491,6 +505,7 @@ func (n *notFoundStore) Get(ctx context.Context, key string) ([]byte, error) {
 // implementation reports it) is not counted as a store failure: the index
 // still loads and serves the surviving sessions.
 func TestHydrationVanishedKeyDoesNotBlockLoading(t *testing.T) {
+	t.Parallel()
 	ds, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -523,6 +538,7 @@ func TestHydrationVanishedKeyDoesNotBlockLoading(t *testing.T) {
 // without re-sweeping the degraded store, and the index re-hydrates (and
 // recovers) once the cooldown expires.
 func TestHydrationCooldownAfterFailedSweep(t *testing.T) {
+	t.Parallel()
 	ds, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -561,10 +577,19 @@ func TestHydrationCooldownAfterFailedSweep(t *testing.T) {
 	flaky.mu.Lock()
 	flaky.fail = nil
 	flaky.mu.Unlock()
-	time.Sleep(200 * time.Millisecond)
-	metas := srv.listSessionMetas(ctx)
-	if len(metas) != 2 {
-		t.Fatalf("listSessionMetas after cooldown + recovery = %d, want 2", len(metas))
+	// Poll instead of sleeping out the fixed cooldown: lists inside the
+	// cooldown fail fast (return nil) without re-sweeping the store.
+	var metas []sessions.Metadata
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		metas = srv.listSessionMetas(ctx)
+		if len(metas) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("listSessionMetas after cooldown + recovery = %d, want 2", len(metas))
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 
@@ -572,6 +597,7 @@ func TestHydrationCooldownAfterFailedSweep(t *testing.T) {
 // arrive while the first hydration is in flight wait for it (bounded by the
 // hydration's own timeout) instead of returning nil / 500.
 func TestConcurrentListCallersWaitForHydration(t *testing.T) {
+	t.Parallel()
 	ds, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

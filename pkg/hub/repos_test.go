@@ -155,6 +155,7 @@ func getRepos(t *testing.T, srv *hub.Server) (int, reposBody) {
 }
 
 func TestReposEndpointNoProviderConfigured(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -176,6 +177,7 @@ func TestReposEndpointNoProviderConfigured(t *testing.T) {
 }
 
 func TestReposEndpointPaginationAndCache(t *testing.T) {
+	t.Parallel()
 	f := newFakeReposGitHub(t)
 	srv := reposTestServer(t, f, 0)
 
@@ -210,6 +212,7 @@ func TestReposEndpointPaginationAndCache(t *testing.T) {
 }
 
 func TestReposEndpointCacheTTLExpiry(t *testing.T) {
+	t.Parallel()
 	f := newFakeReposGitHub(t)
 	srv := reposTestServer(t, f, 50*time.Millisecond)
 
@@ -233,19 +236,29 @@ func TestReposEndpointCacheTTLExpiry(t *testing.T) {
 		t.Fatalf("second request must be cached: mint %d->%d, list %d->%d", mintBefore, mintNow, listBefore, listNow)
 	}
 
-	// After the TTL expires the next request re-fetches.
-	time.Sleep(100 * time.Millisecond)
-	_, body = getRepos(t, srv)
+	// After the TTL expires the next request re-fetches. Poll instead of
+	// sleeping out the fixed TTL: requests inside the TTL are served from
+	// cache and never hit the fake GitHub.
+	deadline := time.Now().Add(5 * time.Second)
+	var listAfter int
+	for {
+		_, body = getRepos(t, srv)
+		_, listAfter = f.counts()
+		if listAfter > listBefore {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("post-expiry request must re-fetch: list %d->%d", listBefore, listAfter)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	if len(body.Repos) != 3 {
 		t.Fatalf("third repos = %v, want 3 entries", body.Repos)
-	}
-	_, listAfter := f.counts()
-	if listAfter <= listBefore {
-		t.Fatalf("post-expiry request must re-fetch: list %d->%d", listBefore, listAfter)
 	}
 }
 
 func TestReposEndpointUpstreamFailures(t *testing.T) {
+	t.Parallel()
 	t.Run("mint failure", func(t *testing.T) {
 		f := newFakeReposGitHub(t)
 		f.mu.Lock()
@@ -290,6 +303,7 @@ func TestReposEndpointUpstreamFailures(t *testing.T) {
 }
 
 func TestReposEndpointErrorBodyCapped(t *testing.T) {
+	t.Parallel()
 	f := newFakeReposGitHub(t)
 	f.mu.Lock()
 	// A hostile upstream that tries to echo megabytes back.
@@ -311,6 +325,7 @@ func TestReposEndpointErrorBodyCapped(t *testing.T) {
 }
 
 func TestReposEndpointSingleFlight(t *testing.T) {
+	t.Parallel()
 	f := newFakeReposGitHub(t)
 	f.mu.Lock()
 	f.pageDelay = 100 * time.Millisecond
@@ -350,6 +365,7 @@ func TestReposEndpointSingleFlight(t *testing.T) {
 }
 
 func TestReposEndpointServesStaleCacheOnFailure(t *testing.T) {
+	t.Parallel()
 	f := newFakeReposGitHub(t)
 	srv := reposTestServer(t, f, 50*time.Millisecond)
 

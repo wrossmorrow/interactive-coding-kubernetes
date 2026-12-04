@@ -12,6 +12,7 @@ import (
 )
 
 func TestParsePublicURL(t *testing.T) {
+	t.Parallel()
 	t.Run("empty is unset", func(t *testing.T) {
 		p, err := parsePublicURL("  ")
 		if err != nil || p != nil {
@@ -55,6 +56,7 @@ func TestParsePublicURL(t *testing.T) {
 }
 
 func TestExternalBaseURL(t *testing.T) {
+	t.Parallel()
 	t.Run("defaults to request host", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "http://internal-svc:8787/api/me", nil)
 		r.Host = "session-hub.default.svc.cluster.local"
@@ -91,6 +93,7 @@ func TestExternalBaseURL(t *testing.T) {
 }
 
 func TestDefaultStreamKeepaliveInterval(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -105,6 +108,7 @@ func TestDefaultStreamKeepaliveInterval(t *testing.T) {
 }
 
 func TestHandleHubEventsEmitsKeepalivesAndCleansUpOnDisconnect(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -160,6 +164,7 @@ func TestHandleHubEventsEmitsKeepalivesAndCleansUpOnDisconnect(t *testing.T) {
 }
 
 func TestHandleHubEventsBroadcastReachesSubscriber(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
