@@ -2124,11 +2124,30 @@ test("Pre-release Audit stages the audit prompt into the composer after a succes
   assert.ok(staged.includes("owner/repo"), "staged prompt names the repo");
   assert.ok(staged.includes("v1.2.3..HEAD"), "staged prompt scopes the diff to the last tag");
   assert.ok(staged.includes("git log --oneline v1.2.3..HEAD"), "staged prompt contains the log command");
+  assert.ok(staged.includes("git merge-base --is-ancestor v1.2.3 HEAD"), "staged prompt contains the ancestry check");
+  assert.ok(staged.includes("detached reference"), "staged prompt requires a detached-reference note in the verdict");
   const posts = env.calls.filter((c) => c.method === "POST");
   assert.equal(posts.length, 1, "nothing else was posted — the prompt is staged, not sent");
   const create = posts[0];
   assert.equal(create.url, "/api/sessions");
   assert.deepEqual(create.body, { kind: "planner", name: "Pre-release audit (v1.2.3..HEAD)", repo: "owner/repo", toolchain: "agent", size: "", provider: "", model: "" });
+});
+
+test("Pre-release Audit stages the untagged fallback prompt unchanged when the repo has no tag", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardMergedCard] } });
+  await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  findButtonByText(env.element("#board"), "Pre-release Audit").click();
+  env.element("#nm-name").value = "Pre-release audit (HEAD)";
+  env.element("#new-modal")._fire("submit", { preventDefault() {} });
+
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions" && c.method === "POST"), { what: "POST /api/sessions" });
+  await waitFor(() => (env.element("#input").value || "").includes("pre-release audit"), { what: "staged audit prompt" });
+  const staged = env.element("#input").value;
+  assert.ok(staged.includes("Everything merged since the first tag ever is unreleased"), "untagged scope line unchanged");
+  assert.ok(staged.includes("git log --oneline"), "untagged log command");
+  assert.ok(staged.includes("git diff --stat"), "untagged diff command");
+  assert.ok(!staged.includes("merge-base"), "untagged fallback makes no ancestry assumptions");
+  assert.ok(!staged.includes("detached reference"), "untagged fallback adds no detached-tag guidance");
 });
 
 test("Pre-release Audit does not stage the prompt when the kind is switched away from planner", async () => {
