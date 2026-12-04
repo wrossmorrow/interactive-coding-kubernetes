@@ -774,6 +774,12 @@ func ModelConfigFromState(state map[string]any) map[string]any {
 			}
 		}
 	}
+	// get_state (and fake-pi) report the live thinking level at the top level;
+	// carrying it keeps daemon flushes from dropping a hub-written
+	// thinkingLevel and reflects mid-session set_thinking_level changes.
+	if lvl, ok := state["thinkingLevel"].(string); ok && lvl != "" {
+		mc["thinkingLevel"] = lvl
+	}
 	return mc
 }
 

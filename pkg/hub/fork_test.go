@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -255,6 +256,77 @@ func TestForkSessionNameOnlyOverride(t *testing.T) {
 	if forked.Toolchain != "python" || forked.Size != sessions.SizeLarge {
 		t.Fatalf("toolchain/size = %q/%q, want python/large", forked.Toolchain, forked.Size)
 	}
+}
+
+// TestForkSessionRejectsThinkingOnNonReasoningModel verifies that a fork
+// onto a non-reasoning model rejects an inherited non-off thinking level
+// with 400 (mirroring create-time validation), and that a reasoning model
+// override keeps the level.
+func TestForkSessionRejectsThinkingOnNonReasoningModel(t *testing.T) {
+	newSrv := func(t *testing.T) (*sessions.DirStore, *forkRecordingSpawner, *httptest.Server) {
+		t.Helper()
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedMeta(t, store, sessions.Metadata{
+			SessionID:   "sess-fork-src",
+			SessionName: "src-name",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusClosed,
+			Toolchain:   "golang",
+			Size:        sessions.SizeSmall,
+			ModelConfig: map[string]any{"provider": "gateway", "modelId": "model-alpha", "thinkingLevel": "high"},
+		})
+		sp := &forkRecordingSpawner{}
+		srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+		ts := httptest.NewServer(srv.Routes())
+		t.Cleanup(ts.Close)
+		return store, sp, ts
+	}
+
+	t.Run("non-reasoning override rejected", func(t *testing.T) {
+		_, sp, ts := newSrv(t)
+		resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{"model": "model-beta"})
+		if resp.StatusCode != http.StatusBadRequest {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("fork status = %d (want 400): %s", resp.StatusCode, string(b))
+		}
+		_ = resp.Body.Close()
+		if specs := sp.lastSpecs(t); len(specs) > 0 {
+			t.Fatalf("spawner called %d times on rejected fork, want 0", len(specs))
+		}
+	})
+
+	t.Run("reasoning override keeps level", func(t *testing.T) {
+		_, sp, ts := newSrv(t)
+		resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{"model": "model-alpha"})
+		if resp.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+		}
+		var forked sessions.Metadata
+		if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if lvl := forked.ModelConfig["thinkingLevel"]; lvl != "high" {
+			t.Fatalf("thinkingLevel = %v, want high", lvl)
+		}
+		if spec := sp.lastSpec(t); spec.ThinkingLevel != "high" {
+			t.Fatalf("spawn spec ThinkingLevel = %q, want high", spec.ThinkingLevel)
+		}
+	})
+
+	t.Run("inherited level on reasoning source allowed", func(t *testing.T) {
+		_, _, ts := newSrv(t)
+		resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{})
+		if resp.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+		}
+		_ = resp.Body.Close()
+	})
 }
 
 // TestForkSessionCopiesWipPatch verifies that a source session with a rescued

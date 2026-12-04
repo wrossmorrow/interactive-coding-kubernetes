@@ -2389,6 +2389,35 @@ async function loadAuthInfo() {
 
 // ---------------------------------------------------------------- new session modal
 
+// THINKING_LEVELS mirrors the hub/pi --thinking levels. Empty select value =
+// inherit pi's default (no --thinking flag sent at create time).
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+// updateThinkingOptions repopulates the #nm-thinking select from the selected
+// model's reasoning flag in H.models: non-reasoning models only offer
+// "default"/"off". Unknown models (e.g. the catalog is empty) assume
+// reasoning support. A previously selected level that is no longer available
+// resets to "default".
+function updateThinkingOptions() {
+  const sel = $("#nm-thinking");
+  if (!sel) return;
+  const prev = sel.value;
+  const [provider, modelId] = ($("#nm-model").value || "|").split("|");
+  const m = H.models.find((x) => `${x.provider}|${x.id}` === `${provider}|${modelId}`);
+  const reasoning = !m || m.reasoning !== false;
+  sel.textContent = "";
+  const def = el("option", "", "default");
+  def.value = "";
+  sel.append(def);
+  const levels = reasoning ? THINKING_LEVELS : ["off"];
+  for (const lvl of levels) {
+    const opt = el("option", "", lvl);
+    opt.value = lvl;
+    sel.append(opt);
+  }
+  sel.value = prev === "" || levels.includes(prev) ? prev : "";
+}
+
 async function loadModels() {
   const r = await fetch("/api/models");
   if (!r.ok) return;
@@ -2403,7 +2432,9 @@ async function loadModels() {
     if (m.id === H.defaultModel) opt.selected = true;
     sel.append(opt);
   }
+  updateThinkingOptions();
 }
+$("#nm-model").addEventListener("change", updateThinkingOptions);
 
 async function loadRepos() {
   // Fail-open: the repo field stays usable as free text when /api/repos
@@ -2573,6 +2604,9 @@ $("#new-modal").addEventListener("submit", async (e) => {
     provider,
     model,
   };
+  // Empty = inherit pi's default; omit the field so no --thinking flag is sent.
+  const thinking = $("#nm-thinking") ? $("#nm-thinking").value : "";
+  if (thinking) payload.thinking_level = thinking;
   $("#modal-backdrop").hidden = true;
   const label = payload.name ? ` (${payload.name})` : "";
   startBusy(`Provisioning sandbox pod${label}…`);

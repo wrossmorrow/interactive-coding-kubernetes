@@ -18,18 +18,21 @@ import (
 
 // SpawnSpec describes the runtime parameters for launching a pi-sessiond instance.
 type SpawnSpec struct {
-	SessionID    string
-	SessionName  string
-	SessionKind  sessions.Kind
-	Repo         string
-	Branch       string
-	Toolchain    string
-	Size         string
-	Provider     string
-	Model        string
-	HubURL       string
-	HubToken     string
-	AnalystToken string
+	SessionID   string
+	SessionName string
+	SessionKind sessions.Kind
+	Repo        string
+	Branch      string
+	Toolchain   string
+	Size        string
+	Provider    string
+	Model       string
+	// ThinkingLevel is the pi thinking level requested at spawn time (e.g.
+	// "high"). Empty means inherit pi's default (no --thinking flag).
+	ThinkingLevel string
+	HubURL        string
+	HubToken      string
+	AnalystToken  string
 }
 
 // Spawner abstracts sandbox lifecycle management (LocalSpawner in Milestone 1,
@@ -181,6 +184,9 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	}
 	if spec.Model != "" {
 		env = append(env, "PI_MODEL="+spec.Model)
+	}
+	if spec.ThinkingLevel != "" {
+		env = append(env, "PI_THINKING_LEVEL="+spec.ThinkingLevel)
 	}
 	var agentsMD string
 	switch spec.SessionKind {

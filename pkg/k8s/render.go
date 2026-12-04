@@ -501,6 +501,9 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	if spec.Model != "" {
 		agentEnv = append(agentEnv, corev1.EnvVar{Name: "PI_MODEL", Value: spec.Model})
 	}
+	if spec.ThinkingLevel != "" {
+		agentEnv = append(agentEnv, corev1.EnvVar{Name: "PI_THINKING_LEVEL", Value: spec.ThinkingLevel})
+	}
 	if cfg.GatewaySecretName != "" {
 		agentEnv = append(agentEnv, corev1.EnvVar{
 			Name: "AGENT_GATEWAY_TOKEN",

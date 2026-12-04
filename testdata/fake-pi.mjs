@@ -47,12 +47,15 @@ const models = [
 
 const requestedModel = argValue("--model", "model-alpha");
 const initialModel = models.find((m) => m.id === requestedModel) || models[0];
+const requestedThinking = argValue("--thinking", "");
 const sessionIdArg = process.env.SESSION_ID || ("sess_" + Math.random().toString(36).slice(2, 10));
 const sessionFile = argValue("--session", path.join(process.env.TMPDIR || "/tmp", `${sessionIdArg}.jsonl`));
 
 const S = {
   model: initialModel,
-  thinkingLevel: initialModel.reasoning ? "medium" : "off",
+  // Honor the spawn-time --thinking flag like pi does; non-reasoning models
+  // still force "off".
+  thinkingLevel: initialModel.reasoning ? (requestedThinking || "medium") : "off",
   isStreaming: false,
   isCompacting: false,
   sessionName: argValue("--name", process.env.SESSION_NAME || ""),
