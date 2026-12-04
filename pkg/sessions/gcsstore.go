@@ -6,13 +6,26 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"time"
 
 	"cloud.google.com/go/storage"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 )
 
 // gcsMaxComposeSources is the GCS server-side Compose limit per operation.
 const gcsMaxComposeSources = 32
+
+const (
+	// gcsMaxPutRetries is the number of retries GCSStore.Put attempts after a
+	// 429 rateLimitExceeded response. GCS caps mutations of the same object at
+	// 1 write/second, so a retry after ~1.1s clears the limit; the exponential
+	// backoff (1.1s, 2.2s, 4.4s; worst case ~7.7s) covers dual-writer bursts
+	// (hub saveMetadata racing daemon flushes on metadata.json, metrics.jsonl.gz).
+	gcsMaxPutRetries = 3
+	// gcsPutRetryBackoff is the initial retry backoff for rate-limited Puts.
+	gcsPutRetryBackoff = 1100 * time.Millisecond
+)
 
 // GCSStore implements Store over Google Cloud Storage using Application Default
 // Credentials (GKE Workload Identity on session-hub only) and server-side
@@ -39,7 +52,45 @@ func (g *GCSStore) Close() error {
 	return g.client.Close()
 }
 
+// Put writes data to key, retrying up to gcsMaxPutRetries times with
+// context-aware exponential backoff when GCS returns 429 rateLimitExceeded
+// (its strict 1-write/second per-object mutation limit). Any other error is
+// returned immediately.
 func (g *GCSStore) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	backoff := gcsPutRetryBackoff
+	for attempt := 0; ; attempt++ {
+		err := g.putOnce(ctx, key, data, contentType)
+		if err == nil || attempt >= gcsMaxPutRetries || !isGCSTRateLimited(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+}
+
+// isGCSTRateLimited reports whether err is a GCS 429 rateLimitExceeded
+// response.
+func isGCSTRateLimited(err error) bool {
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.Code == 429 {
+		return true
+	}
+	for _, item := range apiErr.Errors {
+		if item.Reason == "rateLimitExceeded" {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *GCSStore) putOnce(ctx context.Context, key string, data []byte, contentType string) error {
 	w := g.client.Bucket(g.bucket).Object(key).NewWriter(ctx)
 	if contentType != "" {
 		w.ContentType = contentType
