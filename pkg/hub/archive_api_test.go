@@ -32,6 +32,7 @@ func postArchiveEndpoint(t *testing.T, h http.Handler, id, verb string) *httptes
 }
 
 func TestArchiveUnarchiveEndpoints(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -93,6 +94,7 @@ func TestArchiveUnarchiveEndpoints(t *testing.T) {
 }
 
 func TestArchiveRejectsRunningSession(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +129,7 @@ func TestArchiveRejectsRunningSession(t *testing.T) {
 // TestDaemonFlushPreservesArchived verifies the hub-owned archived flag
 // survives a daemon metadata flush (daemons never carry the field).
 func TestDaemonFlushPreservesArchived(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -222,6 +225,7 @@ func (s *loadOrderSpawner) CloseAll() error                    { return nil }
 // running state under metaMu, after loadMetadata — not before. A session that
 // starts between the snapshot and the save must not be archivable.
 func TestArchiveGuardSnapshotsRunningAfterLoad(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

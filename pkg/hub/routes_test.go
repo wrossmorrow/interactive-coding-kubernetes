@@ -14,6 +14,7 @@ import (
 // wiring (Routes, used when INTERNAL_LISTEN_ADDR is unset) keeps serving every
 // route: /mcp, /internal/*, /api/health, and the browser-facing UI/API.
 func TestSinglePortRoutingUnchanged(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +60,7 @@ func TestSinglePortRoutingUnchanged(t *testing.T) {
 // mode): UI/API/WS are served, /internal/* and /mcp 404, and /healthz /readyz
 // are not mounted here.
 func TestPublicRoutesInternalRoutesSplit(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -125,6 +127,7 @@ func TestPublicRoutesInternalRoutesSplit(t *testing.T) {
 // TestInternalRoutesSplitMode verifies the internal listener (split-port mode):
 // /internal/*, /mcp and /healthz /readyz are served; public UI/API is not.
 func TestInternalRoutesSplitMode(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

@@ -261,6 +261,7 @@ func newStore(t *testing.T) sessions.Store {
 }
 
 func TestBoardFailOpenRouteNoGitHubToken(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{
 		SessionID:             "sess-1",
@@ -330,6 +331,7 @@ func TestBoardFailOpenRouteNoGitHubToken(t *testing.T) {
 }
 
 func TestBoardStitchByHeadBranchAndBody(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51})
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-review", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -393,6 +395,7 @@ func TestBoardStitchByHeadBranchAndBody(t *testing.T) {
 // its pr_number (bogus aliased issue) is not given a separate i:N card; it is
 // dropped to the PR-only path and merged onto the real issue card.
 func TestBoardDuplicateIssuePR(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 126})
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-b", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 127})
@@ -435,6 +438,7 @@ func TestBoardDuplicateIssuePR(t *testing.T) {
 }
 
 func TestFetchCheckRunsLatestFilterAndDedupsByID(t *testing.T) {
+	t.Parallel()
 	var gotRequestURI string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotRequestURI = r.URL.RequestURI()
@@ -468,6 +472,7 @@ func TestFetchCheckRunsLatestFilterAndDedupsByID(t *testing.T) {
 }
 
 func TestFetchReviewsDecodesAndPassesETag(t *testing.T) {
+	t.Parallel()
 	var gotIfNoneMatch string
 	var gotRequestURI string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -502,6 +507,7 @@ func TestFetchReviewsDecodesAndPassesETag(t *testing.T) {
 // latest review by ID wins, PENDING/DISMISSED are skipped, and merged cards
 // carry no review_state.
 func TestBoardPRReviewStateDerivation(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	spawner := &fakeSpawner{running: map[string]bool{}}
 	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
@@ -588,6 +594,7 @@ func TestBoardPRReviewStateDerivation(t *testing.T) {
 // in the sweep that first sees the failure. Once the re-run reports green the
 // card flips to green and only then becomes terminal.
 func TestBoardMergedCardFailureStaysPollingUntilGreen(t *testing.T) {
+	t.Parallel()
 	mergedTime := "2026-08-01T10:00:00Z"
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -656,6 +663,7 @@ func TestBoardMergedCardFailureStaysPollingUntilGreen(t *testing.T) {
 // checks and main build pass becomes terminal on the same sweep that sees the
 // green data (no extra poll needed).
 func TestBoardMergedCardPassingChecksTerminalSameSweep(t *testing.T) {
+	t.Parallel()
 	mergedTime := "2026-08-01T10:00:00Z"
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -686,6 +694,7 @@ func TestBoardMergedCardPassingChecksTerminalSameSweep(t *testing.T) {
 }
 
 func TestBoardTerminalCardStopsPolling(t *testing.T) {
+	t.Parallel()
 	mergedTime := "2026-08-01T10:00:00Z"
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -720,6 +729,7 @@ func TestBoardTerminalCardStopsPolling(t *testing.T) {
 }
 
 func TestBoardETagConditionalPolling(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -744,6 +754,7 @@ func TestBoardETagConditionalPolling(t *testing.T) {
 }
 
 func TestBoardPollSkipsStaleTerminalEligibleCards(t *testing.T) {
+	t.Parallel()
 	stale := time.Now().UTC().Add(-15 * 24 * time.Hour).Format(time.RFC3339)
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusClosed, UpdatedAt: stale, PRNumber: 52})
@@ -761,6 +772,7 @@ func TestBoardPollSkipsStaleTerminalEligibleCards(t *testing.T) {
 }
 
 func TestBoardRouteWithWatcherMergedCard(t *testing.T) {
+	t.Parallel()
 	mergedTime := "2026-08-01T10:00:00Z"
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52, Tokens: map[string]any{"input": 10, "output": 5, "total": 15}, ToolCalls: 2})
@@ -890,6 +902,7 @@ func TestBoardRouteWithWatcherMergedCard(t *testing.T) {
 }
 
 func TestFetchTagsAndCompare(t *testing.T) {
+	t.Parallel()
 	var sawComparePath string
 	var compareETag string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -950,6 +963,7 @@ func TestFetchTagsAndCompare(t *testing.T) {
 }
 
 func TestBoardRouteMergedCardReleaseOldestContainingTagWins(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1003,6 +1017,7 @@ func TestBoardRouteMergedCardReleaseOldestContainingTagWins(t *testing.T) {
 }
 
 func TestBoardRouteMergedCardPicksNewestContainingWhenOldestMisses(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1044,6 +1059,7 @@ func TestBoardRouteMergedCardPicksNewestContainingWhenOldestMisses(t *testing.T)
 }
 
 func TestBoardReleaseNoReleaseForUnmergedPR(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1084,6 +1100,7 @@ func TestBoardReleaseNoReleaseForUnmergedPR(t *testing.T) {
 }
 
 func TestBoardReleaseNoReleaseWhenCommitPostdatesTags(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1121,6 +1138,7 @@ func TestBoardReleaseNoReleaseWhenCommitPostdatesTags(t *testing.T) {
 }
 
 func TestBoardReleaseNoMergeCommitNoRelease(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1160,6 +1178,7 @@ func TestBoardReleaseNoMergeCommitNoRelease(t *testing.T) {
 }
 
 func TestBoardReleaseTagFetchErrorFailOpen(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1199,6 +1218,7 @@ func TestBoardReleaseTagFetchErrorFailOpen(t *testing.T) {
 }
 
 func TestBoardReleaseCompareErrorFailOpen(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1248,6 +1268,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, msg
 }
 
 func TestBoardWatcherStartPollsImmediately(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1267,6 +1288,7 @@ func TestBoardWatcherStartPollsImmediately(t *testing.T) {
 }
 
 func TestBoardSweepDedupsPolicyAndRunsPerRepo(t *testing.T) {
+	t.Parallel()
 	mergedTime := "2026-08-01T10:00:00Z"
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -1296,6 +1318,7 @@ func TestBoardSweepDedupsPolicyAndRunsPerRepo(t *testing.T) {
 }
 
 func TestBoardMergedCardIgnoresBranchWideNoise(t *testing.T) {
+	t.Parallel()
 	mergedTime := "2026-08-01T10:00:00Z"
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -1358,6 +1381,7 @@ func boardMainBuildForRuns(t *testing.T, runs []hub.ActionsRunInfo) *hub.BoardRu
 }
 
 func TestBoardMainBuildAggregatesPushRuns(t *testing.T) {
+	t.Parallel()
 	// Mixed completed + in_progress => in_progress
 	mb := boardMainBuildForRuns(t, []hub.ActionsRunInfo{
 		{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1"},
@@ -1434,6 +1458,7 @@ func TestBoardMainBuildAggregatesPushRuns(t *testing.T) {
 }
 
 func TestBoardZeroPushRunsTerminal(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1469,6 +1494,7 @@ func TestBoardZeroPushRunsTerminal(t *testing.T) {
 // (empty) fetch must surface on the card instead of being hidden by a
 // premature vacuous-terminal verdict.
 func TestBoardEmptyRunsGraceWindowLateRuns(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1519,6 +1545,7 @@ func TestBoardEmptyRunsGraceWindowLateRuns(t *testing.T) {
 // marked terminal — the runs may arrive asynchronously, so the card keeps
 // polling.
 func TestBoardMergedCardKeepsPollingWhenRunsUnseen(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1543,6 +1570,7 @@ func TestBoardMergedCardKeepsPollingWhenRunsUnseen(t *testing.T) {
 // error must not mark the card terminal; recovery on the next sweep
 // (runs now present and completed) reaches terminal.
 func TestBoardMergedCardKeepsPollingWhenRunsFetchFails(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1572,6 +1600,7 @@ func TestBoardMergedCardKeepsPollingWhenRunsFetchFails(t *testing.T) {
 }
 
 func TestFetchPullOKWithoutETag(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// Intentionally omit the ETag header.
@@ -1596,6 +1625,7 @@ func TestFetchPullOKWithoutETag(t *testing.T) {
 }
 
 func TestFetch404DoesNotMapToErrAutomergePolicyAbsent(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -1633,6 +1663,7 @@ func TestFetch404DoesNotMapToErrAutomergePolicyAbsent(t *testing.T) {
 }
 
 func TestBoardStitchLowercaseCloses(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51})
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-review", Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -1660,6 +1691,7 @@ func TestBoardStitchLowercaseCloses(t *testing.T) {
 func intPtr(n int) *int { return &n }
 
 func TestBoardSortsActiveAbovePausedAndLiveClass(t *testing.T) {
+	t.Parallel()
 	srv := hub.NewServer(hub.Config{})
 	w := hub.NewTaskWatcher(srv, nil, 0)
 	// The paused card is newer than the active card, so if the live tier did
@@ -1689,6 +1721,7 @@ func TestBoardSortsActiveAbovePausedAndLiveClass(t *testing.T) {
 }
 
 func TestFetchOpenIssuesFiltersPRsAndCapturesFields(t *testing.T) {
+	t.Parallel()
 	var sawIfNoneMatch bool
 	var sawQuery string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1755,6 +1788,7 @@ func TestFetchOpenIssuesFiltersPRsAndCapturesFields(t *testing.T) {
 }
 
 func TestFetchOpenIssuesPaginatesLinkNext(t *testing.T) {
+	t.Parallel()
 	var sawIfNoneMatch bool
 	var pages []string
 	var server *httptest.Server
@@ -1816,6 +1850,7 @@ func TestFetchOpenIssuesPaginatesLinkNext(t *testing.T) {
 }
 
 func TestBoardZeroSessionBacklogCards(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1888,6 +1923,7 @@ func TestBoardZeroSessionBacklogCards(t *testing.T) {
 }
 
 func TestBoardBacklogCardDropsWhenIssueCloses(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 70})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1927,6 +1963,7 @@ func TestBoardBacklogCardDropsWhenIssueCloses(t *testing.T) {
 }
 
 func TestBoardOpenIssuesDataFallbackInApplyCache(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -1962,6 +1999,7 @@ func TestBoardOpenIssuesDataFallbackInApplyCache(t *testing.T) {
 }
 
 func TestBoardSameSweepStitchIssueFetch(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	// PR-only session: issue number is only discovered once the PR is known.
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindWriteBranch, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 77})
@@ -1981,6 +2019,7 @@ func TestBoardSameSweepStitchIssueFetch(t *testing.T) {
 }
 
 func TestBoardFetchPullLabelsDecodingAndRendering(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"number":52,"title":"Add chart","state":"open","merged":false,"base":{"ref":"main"},"head":{"ref":"feature","sha":"hsha"},"labels":[{"name":"needs-human"},{"name":"bug"},{"name":""}]}`))
@@ -2037,6 +2076,7 @@ func TestBoardFetchPullLabelsDecodingAndRendering(t *testing.T) {
 }
 
 func TestBoardMultiPRStitchPrefersMergedThenNewer(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		pr10Merged bool
@@ -2108,6 +2148,7 @@ func TestBoardMultiPRStitchPrefersMergedThenNewer(t *testing.T) {
 }
 
 func TestBoardStitchedTerminalKeySweep1(t *testing.T) {
+	t.Parallel()
 	// Sweep 1: prData is empty when buildCards runs, so the card is a
 	// pre-stitch PR-only card; the terminal entry must still be keyed on the
 	// stitched issue so the sweep-2 stitched card is not re-polled.
@@ -2270,6 +2311,7 @@ func seedEligibleCards(t *testing.T, store sessions.Store, repos []string, n int
 }
 
 func TestBoardSweepConcurrentPoolBoundedAndRefreshesAll(t *testing.T) {
+	t.Parallel()
 	repos := []string{"o/a", "o/b", "o/c", "o/d", "o/e"}
 	store := newStore(t)
 	seedEligibleCards(t, store, repos, 40)
@@ -2296,6 +2338,7 @@ func TestBoardSweepConcurrentPoolBoundedAndRefreshesAll(t *testing.T) {
 }
 
 func TestBoardSweepWorkersOneIsSerial(t *testing.T) {
+	t.Parallel()
 	repos := []string{"o/a", "o/b"}
 	store := newStore(t)
 	seedEligibleCards(t, store, repos, 20)
@@ -2321,6 +2364,7 @@ func TestBoardSweepWorkersOneIsSerial(t *testing.T) {
 }
 
 func TestBoardSweepNotFoundCachePreventsRefetch(t *testing.T) {
+	// Not parallel: redirects the process-global stdlib log via log.SetOutput.
 	var mu sync.Mutex
 	requests := 0
 	status := http.StatusNotFound
@@ -2386,6 +2430,7 @@ func TestBoardSweepNotFoundCachePreventsRefetch(t *testing.T) {
 }
 
 func TestBoardSweepNotFoundCacheDisabledRefetchesEverySweep(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2418,6 +2463,7 @@ func TestBoardSweepNotFoundCacheDisabledRefetchesEverySweep(t *testing.T) {
 }
 
 func TestBoardSweepNotFoundCacheTransientErrorRetried(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2453,6 +2499,7 @@ func TestBoardSweepNotFoundCacheTransientErrorRetried(t *testing.T) {
 // capture path/name workflow identity and follow pagination (per_page=100) so
 // commits with >100 push runs are not silently truncated.
 func TestFetchActionsRunsCapturesWorkflowIdentityAndPaginates(t *testing.T) {
+	t.Parallel()
 	var gotRequestURI string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotRequestURI = r.URL.RequestURI()
@@ -2500,6 +2547,7 @@ func TestFetchActionsRunsCapturesWorkflowIdentityAndPaginates(t *testing.T) {
 // merge-commit failure ⇒ checks green, main build red. Head success +
 // merge-commit success ⇒ both green.
 func TestBoardMergedCardOptionAHeadChecksVsMainBuild(t *testing.T) {
+	t.Parallel()
 	mergedTime := "2026-08-01T10:00:00Z"
 	metas := []sessions.Metadata{{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52}}
 	setup := func(t *testing.T, runConclusion string, runCount int) (*fakeBoardFetcher, *hub.TaskWatcher) {
@@ -2555,6 +2603,7 @@ func TestBoardMergedCardOptionAHeadChecksVsMainBuild(t *testing.T) {
 // consult the head-commit checks chip (Option A) — a merged card with green
 // main build but red head checks is terminal on the sweep that sees green.
 func TestBoardMergedCardTerminalIgnoresHeadChecks(t *testing.T) {
+	t.Parallel()
 	mergedTime := "2026-08-01T10:00:00Z"
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -2583,6 +2632,7 @@ func TestBoardMergedCardTerminalIgnoresHeadChecks(t *testing.T) {
 // nil would be indistinguishable from "never fetched" and the card would never
 // be marked runsFetched.
 func TestFetchActionsRunsEmptySetReturnsNonNilEmpty(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"workflow_runs":[]}`))
@@ -2611,6 +2661,7 @@ func TestFetchActionsRunsEmptySetReturnsNonNilEmpty(t *testing.T) {
 // push runs must become vacuously terminal after the grace window and stop
 // polling.
 func TestBoardZeroPushRunsTerminalWithRealFetcher(t *testing.T) {
+	t.Parallel()
 	var pullCount int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -2653,6 +2704,7 @@ func TestBoardZeroPushRunsTerminalWithRealFetcher(t *testing.T) {
 }
 
 func TestBoardReleaseRetriesAfterTransientCompareError(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -2712,6 +2764,7 @@ func TestBoardReleaseRetriesAfterTransientCompareError(t *testing.T) {
 // unresolved (no cached result, no chip) and resolve on a later sweep once
 // the error clears; the cache must not be poisoned by the failed sweep.
 func TestBoardReleaseFailedProbeAbortsResolutionUntilRetry(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -2788,6 +2841,7 @@ func TestBoardReleaseFailedProbeAbortsResolutionUntilRetry(t *testing.T) {
 }
 
 func TestBoardReleaseProbeBudgetBoundsFanOut(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -2835,6 +2889,7 @@ func TestBoardReleaseProbeBudgetBoundsFanOut(t *testing.T) {
 // in-memory PR/release caches) its release chip must still resolve when a
 // tag contains its merge commit.
 func TestBoardReleaseFreshWatcherResolvesOldClosedCard(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	old := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-old", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusClosed, UpdatedAt: old, PRNumber: 52})
@@ -2865,6 +2920,7 @@ func TestBoardReleaseFreshWatcherResolvesOldClosedCard(t *testing.T) {
 // in-memory resolutions, and the out-of-window card must re-resolve via the
 // per-repo resolution pass instead of losing its chip until the next push.
 func TestBoardReleaseFreshWatcherKeepsChipAfterTagSetChange(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	old := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-old", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusClosed, UpdatedAt: old, PRNumber: 52})
@@ -2915,6 +2971,7 @@ func TestBoardReleaseFreshWatcherKeepsChipAfterTagSetChange(t *testing.T) {
 // is sized from actual need — full oldest-first crawl cost per PR — rather
 // than a flat per-PR probe count.)
 func TestBoardReleaseBudgetCoversAllMergedPRs(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	old := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	const nPRs = 10
@@ -3031,6 +3088,7 @@ func boardReleaseTag(t *testing.T, srv *hub.Server, rec *httptest.ResponseRecord
 }
 
 func TestBoardRouteMergedCardReleaseSortsNumericAndFiltersFloatingAlias(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -3088,6 +3146,7 @@ func TestBoardRouteMergedCardReleaseSortsNumericAndFiltersFloatingAlias(t *testi
 }
 
 func TestBoardRouteMergedCardReleaseExcludesNonSemverAliasesAtTail(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -3125,6 +3184,7 @@ func TestBoardRouteMergedCardReleaseExcludesNonSemverAliasesAtTail(t *testing.T)
 }
 
 func TestBoardRouteReleaseKeepsNonSemverTagsWhenNoSemverExists(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -3166,6 +3226,7 @@ func TestBoardRouteReleaseKeepsNonSemverTagsWhenNoSemverExists(t *testing.T) {
 }
 
 func TestBoardRouteReleaseAliasOnlyTags(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -3201,6 +3262,7 @@ func TestBoardRouteReleaseAliasOnlyTags(t *testing.T) {
 }
 
 func TestBoardRouteReleaseSingleSemverTagNeverResolvesToAlias(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -3237,6 +3299,7 @@ func TestBoardRouteReleaseSingleSemverTagNeverResolvesToAlias(t *testing.T) {
 }
 
 func TestBoardRouteLatestTags(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -3272,6 +3335,7 @@ func TestBoardRouteLatestTags(t *testing.T) {
 }
 
 func TestBoardRouteLatestTagsEmptyAndUnset(t *testing.T) {
+	t.Parallel()
 	// Repo with an empty tag list: latest_tags must stay omitted.
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})
@@ -3312,6 +3376,7 @@ func TestBoardRouteLatestTagsEmptyAndUnset(t *testing.T) {
 }
 
 func TestLatestTagsAccessor(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO()})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -3359,6 +3424,7 @@ func TestLatestTagsAccessor(t *testing.T) {
 //
 // LatestTags must report the correct newest tag (v1.1.0) in every scenario.
 func TestBoardTagsSemverPreReleaseOrdering(t *testing.T) {
+	t.Parallel()
 	// The sorted, newest-first list the fake's GitHub-ordered input must
 	// normalize to (semver §11, as asserted by the probe sequences below).
 	sorted := []string{
@@ -3465,6 +3531,7 @@ func TestBoardTagsSemverPreReleaseOrdering(t *testing.T) {
 // oldest containing tag (v1.0.0) must win, and the oldest-first crawl must
 // stop as soon as it finds it.
 func TestBoardTagsSemverPreReleaseOldestContainingWithPrereleases(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -3520,6 +3587,7 @@ func TestBoardTagsSemverPreReleaseOldestContainingWithPrereleases(t *testing.T) 
 // release still outranks its pre-releases when both contain the merge commit:
 // the chip must be v1.0.0, not v1.0.0-rc.1, and LatestTags must report v1.0.0.
 func TestBoardTagsSemverPreReleaseReleaseBeatsPrerelease(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -3562,6 +3630,7 @@ func TestBoardTagsSemverPreReleaseReleaseBeatsPrerelease(t *testing.T) {
 // TestBoardReleaseProbeBudgetBoundsFanOut). (The semver-sorted path is
 // covered by TestBoardReleaseSemverNotAssumedMonotonic.)
 func TestBoardReleaseOldestFirstCrawlCallCounts(t *testing.T) {
+	t.Parallel()
 	t.Run("UnreleasedCrawlsAllTagsThenCaches", func(t *testing.T) {
 		store := newStore(t)
 		seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -3661,6 +3730,7 @@ func TestBoardReleaseOldestFirstCrawlCallCounts(t *testing.T) {
 // must be queued newest-first: the highest prNumber resolves before the
 // lower ones, end to end through PollOnce.
 func TestBoardReleaseResolvesNewestCardsFirst(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	old := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	for _, pr := range []int{52, 53, 54} {
@@ -3749,6 +3819,7 @@ func TestBoardReleaseResolvesNewestCardsFirst(t *testing.T) {
 // contains their merge commit). When a previously known tag is REMOVED, the
 // cache is fully invalidated and resolved PRs re-probe.
 func TestBoardReleaseAdditiveTagsPreserveResolvedChips(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-52", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-53", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 53})
@@ -3837,6 +3908,7 @@ func TestBoardReleaseAdditiveTagsPreserveResolvedChips(t *testing.T) {
 // and finds the oldest containing tag even when a newer tag does not contain
 // the commit, and only an exhausted crawl caches "unreleased".
 func TestBoardReleaseSemverNotAssumedMonotonic(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		tags       []string // GitHub-returned order (arbitrary)
@@ -3933,6 +4005,7 @@ func TestBoardReleaseSemverNotAssumedMonotonic(t *testing.T) {
 // the old crawl resolved even when a newer tag does not contain the commit,
 // and only an exhausted crawl caches "unreleased".
 func TestBoardReleaseNonSemverNotAssumedMonotonic(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		tags       []string // GitHub order (newest-first tag creation date)
@@ -4026,6 +4099,7 @@ func TestBoardReleaseNonSemverNotAssumedMonotonic(t *testing.T) {
 // a cached chip: the cache must be fully invalidated and the PR must
 // re-resolve to the new oldest-containing tag.
 func TestBoardReleaseOutOfOrderTagPushInvalidatesChips(t *testing.T) {
+	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-52", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
 	spawner := &fakeSpawner{running: map[string]bool{}}

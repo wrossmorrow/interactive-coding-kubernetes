@@ -14,6 +14,7 @@ import (
 // client-side. Stats exclude archived sessions so the default board view is
 // unchanged.
 func TestBuildCardsKeepsArchivedSessions(t *testing.T) {
+	t.Parallel()
 	metas := []sessions.Metadata{
 		// Mixed card: one archived, one live — both kept.
 		{SessionID: "sess-a", Repo: "o/r", IssueNumber: 7, Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2025-01-02T00:00:00Z", ToolCalls: 5},
@@ -82,6 +83,7 @@ func TestBuildCardsKeepsArchivedSessions(t *testing.T) {
 // archived live/needs-attention session cannot mark a card live or inflate
 // its updated timestamp, matching the live-only view.
 func TestBoardSortAndTimestampIgnoreArchived(t *testing.T) {
+	t.Parallel()
 	// Card with only an archived active session: not live, and falls back to
 	// the issue timestamp for sorting.
 	archivedOnly := BoardCard{
@@ -142,6 +144,7 @@ func TestBoardSortAndTimestampIgnoreArchived(t *testing.T) {
 // Two cards with identical live-tier and timestamp in the same repo order by
 // issue number; the issue-less card sorts last.
 func TestBoardSortTiebreakerByIssueNumber(t *testing.T) {
+	t.Parallel()
 	mk := func(issue int, ids ...string) BoardCard {
 		c := BoardCard{Repo: "o/r", IssueNumber: issue}
 		for _, id := range ids {
@@ -167,6 +170,7 @@ func TestBoardSortTiebreakerByIssueNumber(t *testing.T) {
 
 // Issue-less cards tiebreak by PR number (PR-less last), then by session IDs.
 func TestBoardSortIssuelessTiebreakByPRThenSessionIDs(t *testing.T) {
+	t.Parallel()
 	mk := func(pr int, ids ...string) BoardCard {
 		c := BoardCard{Repo: "o/r", PRNumber: pr}
 		for _, id := range ids {
@@ -207,6 +211,7 @@ func TestBoardSortIssuelessTiebreakByPRThenSessionIDs(t *testing.T) {
 // Archived sessions count toward the session-ID tiebreaker, but the live
 // session still wins the ordering when it is the smaller ID.
 func TestBoardSortIncludesArchivedSessionsInTiebreak(t *testing.T) {
+	t.Parallel()
 	liveKey := BoardCard{
 		Repo: "o/r", IssueNumber: 1,
 		Sessions: []sessions.Metadata{
@@ -236,6 +241,7 @@ func TestBoardSortIncludesArchivedSessionsInTiebreak(t *testing.T) {
 // earlier key; they are still ordered by the archived session IDs so the
 // total-order invariant holds.
 func TestBoardSortStandaloneArchivedCardsOrderedByArchivedIDs(t *testing.T) {
+	t.Parallel()
 	mk := func(id string) BoardCard {
 		return BoardCard{
 			Repo: "o/r",
@@ -259,6 +265,7 @@ func TestBoardSortStandaloneArchivedCardsOrderedByArchivedIDs(t *testing.T) {
 // further instability (total order). Shuffling the input must never change
 // the output sequence.
 func TestBoardSortDeterministicAcrossShuffles(t *testing.T) {
+	t.Parallel()
 	base := []BoardCard{}
 	for i := 0; i < 12; i++ {
 		repo := "o/r"
@@ -308,6 +315,7 @@ func TestBoardSortDeterministicAcrossShuffles(t *testing.T) {
 // non-archived session has updated_at/started_at, and that fallback still
 // flows through the tiebreakers.
 func TestBoardCardUpdatedAtIssueFallback(t *testing.T) {
+	t.Parallel()
 	// Started_at-only session still wins over the issue fallback.
 	startedOnly := BoardCard{
 		Repo:  "o/r",

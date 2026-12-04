@@ -12,6 +12,7 @@ import (
 // session's stored repo unchanged (issue #97: empty-repo-at-planner-creation
 // must be healed by a *corrected* non-empty repo, not by an empty one).
 func TestLinkIssueToSessionEmptyRepoLeavesRepoUnchanged(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +56,7 @@ func TestLinkIssueToSessionEmptyRepoLeavesRepoUnchanged(t *testing.T) {
 // open issue stitches into exactly one card; a stale/typo'd repo yields a
 // second card for the same issue number.
 func TestBuildCardsSingleCardPerIssueAcrossSessions(t *testing.T) {
+	t.Parallel()
 	same := []sessions.Metadata{
 		{SessionID: "discovered", Repo: "o/r", IssueNumber: 112},
 		{SessionID: "planner", Repo: "o/r", IssueNumber: 112},
@@ -74,6 +76,7 @@ func TestBuildCardsSingleCardPerIssueAcrossSessions(t *testing.T) {
 // linkIssueToSession: first submission sets IssueNumber and appends to
 // IssueNumbers; later submissions append only, never touching IssueNumber.
 func TestLinkIssueToSessionAppendsIssueNumbers(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -118,6 +121,7 @@ func TestLinkIssueToSessionAppendsIssueNumbers(t *testing.T) {
 // buildCards attaches the planner session to every card whose issue is in its
 // IssueNumbers — and only those.
 func TestBuildCardsAttachesPlannerSessionToEveryDerivedCard(t *testing.T) {
+	t.Parallel()
 	planner := sessions.Metadata{
 		SessionID:    "planner-1",
 		SessionKind:  sessions.KindPlanner,

@@ -119,6 +119,7 @@ func boardPost(t *testing.T, h http.Handler, target string, body any, headers ma
 }
 
 func TestBoardActionsNoneModeForbidden(t *testing.T) {
+	t.Parallel()
 	srv := newBoardActionsServer(t, hub.AuthConfig{}, "https://github.invalid")
 	h := srv.Routes()
 
@@ -148,6 +149,7 @@ func TestBoardActionsNoneModeForbidden(t *testing.T) {
 }
 
 func TestBoardActionsProxyHeadersWithoutTokenForbidden(t *testing.T) {
+	t.Parallel()
 	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, "https://github.invalid")
 	h := srv.Routes()
 
@@ -182,6 +184,7 @@ func TestBoardActionsProxyHeadersWithoutTokenForbidden(t *testing.T) {
 }
 
 func TestMeDoesNotLeakAccessToken(t *testing.T) {
+	t.Parallel()
 	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, "https://github.invalid")
 	h := srv.Routes()
 
@@ -207,6 +210,7 @@ func TestMeDoesNotLeakAccessToken(t *testing.T) {
 }
 
 func TestBoardCreateIssueWithAndWithoutSolve(t *testing.T) {
+	t.Parallel()
 	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
 	ghServer := httptest.NewServer(gh)
 	defer ghServer.Close()
@@ -288,6 +292,7 @@ func TestBoardCreateIssueWithAndWithoutSolve(t *testing.T) {
 }
 
 func TestBoardSolvePlainResumeAndInstructions(t *testing.T) {
+	t.Parallel()
 	gh := &fakeGitHub{Body: map[string]any{"html_url": "https://github.com/owner/name/issues/7#issuecomment-1"}}
 	ghServer := httptest.NewServer(gh)
 	defer ghServer.Close()
@@ -344,6 +349,7 @@ func TestBoardSolvePlainResumeAndInstructions(t *testing.T) {
 }
 
 func TestBoardFixPlainResumeAndInstructions(t *testing.T) {
+	t.Parallel()
 	gh := &fakeGitHub{Body: map[string]any{"html_url": "https://github.com/owner/name/pull/9#issuecomment-2"}}
 	ghServer := httptest.NewServer(gh)
 	defer ghServer.Close()
@@ -395,6 +401,7 @@ func TestBoardFixPlainResumeAndInstructions(t *testing.T) {
 }
 
 func TestBoardActionsValidation(t *testing.T) {
+	t.Parallel()
 	gh := &fakeGitHub{}
 	ghServer := httptest.NewServer(gh)
 	defer ghServer.Close()
@@ -438,6 +445,7 @@ func TestBoardActionsValidation(t *testing.T) {
 }
 
 func TestBoardActionsUpstreamErrorPropagation(t *testing.T) {
+	t.Parallel()
 	// Upstream 403 with a token-containing-ish message: the hub must propagate
 	// the 403 and never echo the access token.
 	gh := &fakeGitHub{Status: http.StatusForbidden, Body: map[string]any{
@@ -492,6 +500,7 @@ func seedPlannerSessionWithRepo(t *testing.T, store *sessions.DirStore, id, repo
 }
 
 func TestBoardCreateIssueWithSessionIDLinksSession(t *testing.T) {
+	t.Parallel()
 	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
 	ghServer := httptest.NewServer(gh)
 	defer ghServer.Close()
@@ -609,6 +618,7 @@ func TestBoardCreateIssueWithSessionIDLinksSession(t *testing.T) {
 }
 
 func TestBoardCreateIssueFailsOpenOnUnknownSessionID(t *testing.T) {
+	t.Parallel()
 	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
 	ghServer := httptest.NewServer(gh)
 	defer ghServer.Close()

@@ -13,6 +13,7 @@ import (
 )
 
 func TestAnalystReadOnlyAPIAndSecurityBoundaries(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -216,6 +217,7 @@ func TestAnalystReadOnlyAPIAndSecurityBoundaries(t *testing.T) {
 // analyst bearer returns the samples array, missing objects 404, and
 // unauthenticated/interactive tokens are rejected.
 func TestAnalystMetricsEndpoint(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

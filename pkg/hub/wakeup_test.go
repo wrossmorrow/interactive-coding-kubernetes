@@ -78,6 +78,7 @@ func (f *fakeSpawner) Stop(_ context.Context, id string) error {
 func (f *fakeSpawner) CloseAll() error { return nil }
 
 func TestParseAgentrunnerFooterAndReviewFiltering(t *testing.T) {
+	t.Parallel()
 	body := "Please fix the race condition.\n\n<!-- agentrunner-session: 019dbbc7-aaaa-bbbb-cccc-111122223333 -->"
 	if got := hub.ParseAgentrunnerSessionID(body); got != "019dbbc7-aaaa-bbbb-cccc-111122223333" {
 		t.Fatalf("ParseAgentrunnerSessionID = %q", got)
@@ -101,6 +102,7 @@ func TestParseAgentrunnerFooterAndReviewFiltering(t *testing.T) {
 }
 
 func TestWakeWatcherETagRejoinAndAntiPingPongCap(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -203,6 +205,7 @@ func TestWakeWatcherETagRejoinAndAntiPingPongCap(t *testing.T) {
 }
 
 func TestGitHubAppTokenProviderMintsAndCachesToken(t *testing.T) {
+	t.Parallel()
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -247,6 +250,7 @@ func TestGitHubAppTokenProviderMintsAndCachesToken(t *testing.T) {
 }
 
 func TestDaemonMetadataFlushPreservesHubWakeupFields(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -356,6 +360,7 @@ func TestDaemonMetadataFlushPreservesHubWakeupFields(t *testing.T) {
 // --- Auto-link / FindOpenPR additions for #22 ---
 
 func TestFindOpenPRAgainstHTTPServer(t *testing.T) {
+	t.Parallel()
 	var gotPath, gotHead, gotState, gotPerPage, gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -389,6 +394,7 @@ func TestFindOpenPRAgainstHTTPServer(t *testing.T) {
 }
 
 func TestFindOpenPREmptyListReturnsZero(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`[]`))
@@ -406,6 +412,7 @@ func TestFindOpenPREmptyListReturnsZero(t *testing.T) {
 }
 
 func TestFindOpenPRHTTPError(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"message":"forbidden"}`))
@@ -545,6 +552,7 @@ func waitForBroadcast(t *testing.T, ch <-chan string, substr string) string {
 }
 
 func TestWakeWatcherAutoLinksOpenPRAndBroadcasts(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -598,6 +606,7 @@ func TestWakeWatcherAutoLinksOpenPRAndBroadcasts(t *testing.T) {
 }
 
 func TestWakeWatcherAutoLinkSkips(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		mutate func(*sessions.Metadata)
@@ -672,6 +681,7 @@ func (f *blockingAutoLinkFetcher) FindOpenPR(_ context.Context, _, _ string) (in
 }
 
 func TestWakeWatcherAutoLinkConcurrentManualLinkWins(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -734,6 +744,7 @@ func TestWakeWatcherAutoLinkConcurrentManualLinkWins(t *testing.T) {
 // --- Review-fix additions: FindOpenPR query escaping + auto-link re-evaluation ---
 
 func TestFindOpenPREscapesBranchQueryParams(t *testing.T) {
+	t.Parallel()
 	var gotHead, gotState, gotPerPage string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -762,6 +773,7 @@ func TestFindOpenPREscapesBranchQueryParams(t *testing.T) {
 }
 
 func TestWakeWatcherAutoLinkRelinksOrClearsStaleAutoLinkedPR(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		openPR     int
@@ -819,6 +831,7 @@ func TestWakeWatcherAutoLinkRelinksOrClearsStaleAutoLinkedPR(t *testing.T) {
 }
 
 func TestWakeWatcherAutoLinkNoopWhenSamePR(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -859,6 +872,7 @@ func TestWakeWatcherAutoLinkNoopWhenSamePR(t *testing.T) {
 }
 
 func TestWakeWatcherAutoLinkSkipsManualLinkOnChangedBranch(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -895,6 +909,7 @@ func TestWakeWatcherAutoLinkSkipsManualLinkOnChangedBranch(t *testing.T) {
 }
 
 func TestSettingsManualLinkClearsAutoLinkedMarker(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1012,6 +1027,7 @@ func requireBookkeepingReset(t *testing.T, updated sessions.Metadata) {
 }
 
 func TestWakeWatcherAutoLinkRelinkResetsWakeBookkeeping(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1035,6 +1051,7 @@ func TestWakeWatcherAutoLinkRelinkResetsWakeBookkeeping(t *testing.T) {
 }
 
 func TestWakeWatcherAutoLinkUnlinkResetsWakeBookkeeping(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1058,6 +1075,7 @@ func TestWakeWatcherAutoLinkUnlinkResetsWakeBookkeeping(t *testing.T) {
 }
 
 func TestWakeWatcherAutoLinkDropsLifecycleFlipDuringFetch(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		mutate func(t *testing.T, srv *hub.Server, id string)
@@ -1187,6 +1205,7 @@ func postSettings(t *testing.T, srv *hub.Server, url, body string) *httptest.Res
 }
 
 func TestWakeWatcherAutoLinkDropsOnConcurrentExplicitUnlink(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1245,6 +1264,7 @@ func TestWakeWatcherAutoLinkDropsOnConcurrentExplicitUnlink(t *testing.T) {
 }
 
 func TestWakeWatcherAutoLinkDropsOnBranchChangeDuringFetch(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1301,6 +1321,7 @@ func TestWakeWatcherAutoLinkDropsOnBranchChangeDuringFetch(t *testing.T) {
 }
 
 func TestSettingsExplicitUnlinkSetsStickyMarkerAndSkipsAutoLink(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1344,6 +1365,7 @@ func TestSettingsExplicitUnlinkSetsStickyMarkerAndSkipsAutoLink(t *testing.T) {
 }
 
 func TestSettingsExplicitLinkClearsStickyMarker(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1382,6 +1404,7 @@ func TestSettingsExplicitLinkClearsStickyMarker(t *testing.T) {
 }
 
 func TestWakeWatcherAutoLinkRelinkClearsNeedsAttention(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		spawner hub.Spawner
@@ -1417,6 +1440,7 @@ func TestWakeWatcherAutoLinkRelinkClearsNeedsAttention(t *testing.T) {
 }
 
 func TestWakeWatcherAutoLinkUnlinkClearsNeedsAttention(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

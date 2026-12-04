@@ -86,6 +86,7 @@ func buildArchiveRequest(t *testing.T, token string, extra map[string]any) *http
 }
 
 func TestAgentrunnerMultipartArchiveIngestAndReadOnlyEnforcement(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +152,7 @@ func TestAgentrunnerMultipartArchiveIngestAndReadOnlyEnforcement(t *testing.T) {
 // carrying issue_number == pr_number has its issue_number dropped to 0 so the
 // bogus alias never lands in the persisted record.
 func TestAgentrunnerArchiveDuplicateIssuePRDrop(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -194,6 +196,7 @@ func TestAgentrunnerArchiveDuplicateIssuePRDrop(t *testing.T) {
 // session that was already linked to a real issue: the existing issue linkage
 // is restored before the record is saved (mirroring the ingest path guard).
 func TestAgentrunnerArchivePreservesExistingIssueNumber(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -241,6 +244,7 @@ func TestAgentrunnerArchivePreservesExistingIssueNumber(t *testing.T) {
 // a follow-up archive update omitting resource_summary preserves the earlier
 // roll-up.
 func TestAgentrunnerArchiveResourceSummary(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -317,6 +321,7 @@ func TestAgentrunnerArchiveResourceSummary(t *testing.T) {
 // archive update carrying an explicit all-zero resource_summary does not wipe a
 // previously persisted non-zero roll-up (mirroring mergeHubMetadata).
 func TestAgentrunnerArchiveResourceSummaryZeroPreserves(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

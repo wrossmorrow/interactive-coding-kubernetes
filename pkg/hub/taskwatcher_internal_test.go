@@ -6,6 +6,7 @@ import "testing"
 // retains the original failed record after a re-run, so an older failure
 // must not pin the aggregate red once a superseding success exists.
 func TestAggregatePushRunsSupersededFailureYieldsSuccess(t *testing.T) {
+	t.Parallel()
 	mb := aggregatePushRuns([]ActionsRunInfo{
 		{Status: "completed", Conclusion: "failure", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1", Path: ".github/workflows/ci.yml"},
 		{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:06:00Z", HTMLURL: "https://example/run/2", Path: ".github/workflows/ci.yml"},
@@ -21,6 +22,7 @@ func TestAggregatePushRunsSupersededFailureYieldsSuccess(t *testing.T) {
 // Different workflows: one workflow whose latest run fails ⇒ aggregate
 // failure, regardless of other green workflows.
 func TestAggregatePushRunsDifferentWorkflowsOneFailedLatestFails(t *testing.T) {
+	t.Parallel()
 	mb := aggregatePushRuns([]ActionsRunInfo{
 		{Status: "completed", Conclusion: "failure", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1", Path: ".github/workflows/ci.yml"},
 		{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:06:00Z", HTMLURL: "https://example/run/2", Path: ".github/workflows/other.yml"},
@@ -36,6 +38,7 @@ func TestAggregatePushRunsDifferentWorkflowsOneFailedLatestFails(t *testing.T) {
 // cancelled / action_required latest runs are non-failing; only
 // failure/timed_out/stale count.
 func TestAggregatePushRunsWaitingAndCancelledNotFailure(t *testing.T) {
+	t.Parallel()
 	mb := aggregatePushRuns([]ActionsRunInfo{
 		{Status: "completed", Conclusion: "action_required", CreatedAt: "2026-08-01T10:05:00Z", Path: ".github/workflows/ci.yml"},
 		{Status: "completed", Conclusion: "cancelled", CreatedAt: "2026-08-01T10:06:00Z", Path: ".github/workflows/other.yml"},
@@ -48,6 +51,7 @@ func TestAggregatePushRunsWaitingAndCancelledNotFailure(t *testing.T) {
 // An in-progress latest verdict yields in_progress regardless of other
 // workflows.
 func TestAggregatePushRunsInProgressLatestVerdict(t *testing.T) {
+	t.Parallel()
 	mb := aggregatePushRuns([]ActionsRunInfo{
 		{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z", HTMLURL: "https://example/run/1", Path: ".github/workflows/ci.yml"},
 		{Status: "in_progress", CreatedAt: "2026-08-01T10:06:00Z", HTMLURL: "https://example/run/2", Path: ".github/workflows/other.yml"},
@@ -62,6 +66,7 @@ func TestAggregatePushRunsInProgressLatestVerdict(t *testing.T) {
 
 // Workflow identity falls back to name when path is absent.
 func TestAggregatePushRunsKeysOnNameFallback(t *testing.T) {
+	t.Parallel()
 	mb := aggregatePushRuns([]ActionsRunInfo{
 		{Status: "completed", Conclusion: "failure", CreatedAt: "2026-08-01T10:05:00Z", Name: "CI"},
 		{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:06:00Z", Name: "CI"},
@@ -73,6 +78,7 @@ func TestAggregatePushRunsKeysOnNameFallback(t *testing.T) {
 
 // An empty push-run set yields nil (vacuously complete for cardTerminal).
 func TestAggregatePushRunsEmptyReturnsNil(t *testing.T) {
+	t.Parallel()
 	if got := aggregatePushRuns(nil); got != nil {
 		t.Fatalf("aggregatePushRuns = %+v, want nil", got)
 	}

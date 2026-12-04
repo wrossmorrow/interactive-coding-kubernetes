@@ -13,6 +13,7 @@ import (
 )
 
 func TestKindPlannerIsNotAutomated(t *testing.T) {
+	t.Parallel()
 	if sessions.KindPlanner.IsAutomated() {
 		t.Fatal("KindPlanner.IsAutomated() = true, want false (planner must be created, paused, rejoined, and closed interactively)")
 	}
@@ -22,6 +23,7 @@ func TestKindPlannerIsNotAutomated(t *testing.T) {
 }
 
 func TestPlannerSessionCreationDefaults(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +80,7 @@ func TestPlannerSessionCreationDefaults(t *testing.T) {
 }
 
 func TestPlannerSessionCreationKeepsExplicitToolchain(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +109,7 @@ func TestPlannerSessionCreationKeepsExplicitToolchain(t *testing.T) {
 // ── issue_number settings (issue #94) ──
 
 func TestIssueNumberSettingsOnPlannerAndInteractive(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -216,6 +220,7 @@ func TestIssueNumberSettingsOnPlannerAndInteractive(t *testing.T) {
 }
 
 func TestIssueNumberSettingsRejectsBadInputAndKinds(t *testing.T) {
+	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
