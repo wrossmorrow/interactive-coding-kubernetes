@@ -114,9 +114,10 @@ type BoardCard struct {
 
 // boardResponse is the body of GET /api/board.
 type boardResponse struct {
-	GeneratedAt      string      `json:"generated_at"`
-	GitHubConfigured bool        `json:"github_configured"`
-	Cards            []BoardCard `json:"cards"`
+	GeneratedAt      string            `json:"generated_at"`
+	GitHubConfigured bool              `json:"github_configured"`
+	Cards            []BoardCard       `json:"cards"`
+	LatestTags       map[string]string `json:"latest_tags,omitempty"`
 }
 
 // ---------- Watcher-internal cache shapes ----------
@@ -2188,6 +2189,25 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	}
 	w.mu.Unlock()
 	return changed
+}
+
+// LatestTags returns the newest known tag per repo (the first entry in each
+// repo's list — GitHub list-tags returns newest-first). Repos with an empty
+// list or an empty first tag name are skipped. Returns an empty map when
+// nothing is known so the JSON field is omitted.
+func (w *TaskWatcher) LatestTags() map[string]string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := map[string]string{}
+	for repo, tags := range w.tagsData {
+		if len(tags) == 0 {
+			continue
+		}
+		if tag := strings.TrimSpace(tags[0].Tag); tag != "" {
+			out[repo] = tag
+		}
+	}
+	return out
 }
 
 // tryReleaseProbe reports whether a release-resolution FetchCompare may be

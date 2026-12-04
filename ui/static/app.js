@@ -630,6 +630,10 @@ const expandedBoardKeys = new Set();
 // Standalone toggle state and last board payload (for in-place re-renders).
 let showStandaloneCards = false;
 let lastBoardData = null;
+// Set when the new-session modal is opened via "Pre-release Audit"; the submit
+// handler seeds the composer with the audit prompt after creating the session.
+let preReleaseAuditPending = false;
+let preReleaseAuditPrompt = "";
 let boardTitleEl = null;
 let boardClearBtn = null;
 let boardCardsContainer = null;
@@ -1469,10 +1473,14 @@ function renderBoard(data) {
     planTask.type = "button";
     planTask.title = "Open the new-session dialog pre-selected to Plan Task (issue drafter)";
     planTask.onclick = () => openNewPlannerModal();
+    const preReleaseAudit = el("button", "btn board-pre-release-audit", "Pre-release Audit");
+    preReleaseAudit.type = "button";
+    preReleaseAudit.title = "Open a planner session that audits everything merged since the last tag";
+    preReleaseAudit.onclick = () => openPreReleaseAuditModal();
     const newIssue = el("button", "btn primary board-new-issue", "+ New Issue");
     newIssue.type = "button";
     newIssue.onclick = () => openIssueModal();
-    head.append(planTask, newIssue);
+    head.append(planTask, preReleaseAudit, newIssue);
   }
   box.append(head);
 
@@ -2389,6 +2397,8 @@ async function loadRepos() {
 }
 
 $("#btn-new").onclick = () => {
+  preReleaseAuditPending = false;
+  preReleaseAuditPrompt = "";
   $("#fork-modal").hidden = true;
   $("#policy-modal").hidden = true;
   $("#release-modal").hidden = true;
@@ -2410,6 +2420,8 @@ $("#nm-kind").addEventListener("change", applyNmKindDefaults);
 // openNewPlannerModal opens the new-session dialog pre-selected to a Plan
 // Task (the planner issue-drafter kind).
 function openNewPlannerModal() {
+  preReleaseAuditPending = false;
+  preReleaseAuditPrompt = "";
   $("#fork-modal").hidden = true;
   $("#policy-modal").hidden = true;
   $("#release-modal").hidden = true;
@@ -2417,6 +2429,70 @@ function openNewPlannerModal() {
   $("#modal-backdrop").hidden = false;
   $("#nm-kind").value = "planner";
   applyNmKindDefaults();
+  const nameEl = $("#nm-name");
+  if (nameEl && nameEl.focus) nameEl.focus();
+}
+
+// pickPreReleaseAuditRepo selects the repo for a pre-release audit: the active
+// board repo filter when set, otherwise the first repo with an unreleased
+// merged card, otherwise "" (repo field left empty).
+function pickPreReleaseAuditRepo() {
+  if (boardFilters.repo && boardFilters.repo !== "all") return boardFilters.repo;
+  const cards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+  for (const c of cards) {
+    if (c && c.repo && c.pr && c.pr.merged === true && !c.release) return c.repo;
+  }
+  return "";
+}
+
+// auditPromptText builds the staged audit prompt for repo + last tag
+// (lastTag may be "" when the repo has no known tag).
+function auditPromptText(repo, lastTag) {
+  const scope = repo || "the current repository";
+  const logCmd = lastTag ? `git log --oneline ${lastTag}..HEAD` : "git log --oneline";
+  const diffCmd = lastTag ? `git diff ${lastTag}..HEAD --stat` : "git diff --stat";
+  return [
+    `You are running a pre-release audit of ${scope}. This is read-only: inspect, do not modify files, commit, push, or open PRs.`,
+    "",
+    `Everything merged since ${lastTag || "the first tag ever"} is unreleased. Inspect:`,
+    `- \`${logCmd}\``,
+    `- \`${diffCmd}\`, then the full diff for suspect areas`,
+    "- the repo's AGENTS.md invariants",
+    "",
+    "Focus on:",
+    "(a) cross-PR interactions between the merged commits,",
+    "(b) scale/N+1/perf regressions,",
+    "(c) config/secret/hygiene leaks (tokens, hardcoded credentials, `.github`/chart drift),",
+    "(d) backwards-compatibility breaks (API/chart values/CLI flags).",
+    "",
+    "End your final message with a verdict line: `READY` or `HOLD`.",
+    "For each blocking follow-up, emit a marked issue-draft block:",
+    "<!-- BEGIN issue-draft -->",
+    "Title: <short title>",
+    "## Problem",
+    "<problem + evidence>",
+    "<!-- END issue-draft -->",
+  ].join("\n");
+}
+
+// openPreReleaseAuditModal opens the new-session dialog pre-selected to a
+// planner session for a pre-release audit of the chosen repo.
+function openPreReleaseAuditModal() {
+  preReleaseAuditPending = true;
+  const repo = pickPreReleaseAuditRepo();
+  const tags = lastBoardData && lastBoardData.latest_tags ? lastBoardData.latest_tags : {};
+  const lastTag = repo ? String(tags[repo] || "").trim() : "";
+  preReleaseAuditPrompt = auditPromptText(repo, lastTag);
+  $("#fork-modal").hidden = true;
+  $("#policy-modal").hidden = true;
+  $("#release-modal").hidden = true;
+  $("#new-modal").hidden = false;
+  $("#modal-backdrop").hidden = false;
+  $("#nm-kind").value = "planner";
+  applyNmKindDefaults();
+  $("#nm-name").value = lastTag ? `Pre-release audit (${lastTag}..HEAD)` : "Pre-release audit (HEAD)";
+  const repoEl = $("#nm-repo");
+  if (repoEl) repoEl.value = repo;
   const nameEl = $("#nm-name");
   if (nameEl && nameEl.focus) nameEl.focus();
 }
@@ -2451,7 +2527,17 @@ $("#new-modal").addEventListener("submit", async (e) => {
     $("#nm-name").value = "";
     await loadSessions();
     await selectSession(created.session_id, true);
+    if (preReleaseAuditPending) {
+      // Stage the audit prompt in the composer; the user reviews and sends it.
+      const auditInput = $("#input");
+      if (auditInput) {
+        auditInput.value = preReleaseAuditPrompt;
+        autoGrow();
+      }
+    }
   } finally {
+    preReleaseAuditPending = false;
+    preReleaseAuditPrompt = "";
     stopBusy();
   }
 });
