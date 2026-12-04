@@ -22,21 +22,22 @@ import (
 // polling. First call per key returns data + a fresh etag; a call whose etag
 // matches the stored one returns notModified.
 type fakeBoardFetcher struct {
-	mu         sync.Mutex
-	pulls      map[string]*hub.PullInfo
-	files      map[string][]string
-	issues     map[string]*hub.IssueInfo
-	checks     map[string][]hub.CheckRunInfo
-	runs       map[string][]hub.ActionsRunInfo
-	runsErr    map[string]error
-	policies   map[string]*hub.AutomergePolicy
-	openIssues map[string][]hub.IssueInfo
-	tags       map[string][]hub.BoardRelease
-	compares   map[string]int
-	compareErr map[string]error
-	tagsErr    map[string]error
-	tegs       map[string]string
-	calls      map[string]int
+	mu          sync.Mutex
+	pulls       map[string]*hub.PullInfo
+	files       map[string][]string
+	issues      map[string]*hub.IssueInfo
+	checks      map[string][]hub.CheckRunInfo
+	runs        map[string][]hub.ActionsRunInfo
+	runsErr     map[string]error
+	policies    map[string]*hub.AutomergePolicy
+	openIssues  map[string][]hub.IssueInfo
+	tags        map[string][]hub.BoardRelease
+	compares    map[string]int
+	compareErr  map[string]error
+	tagsErr     map[string]error
+	tegs        map[string]string
+	calls       map[string]int
+	compareTags []string
 }
 
 func newFakeBoardFetcher() *fakeBoardFetcher {
@@ -186,6 +187,7 @@ func (f *fakeBoardFetcher) FetchCompare(_ context.Context, repo string, base str
 	defer f.mu.Unlock()
 	key := fmt.Sprintf("%s#%s#%s", repo, base, head)
 	f.calls["compare:"+key]++
+	f.compareTags = append(f.compareTags, head)
 	if err := f.compareErr[key]; err != nil {
 		return 0, err
 	}
@@ -2638,5 +2640,112 @@ func TestBoardReleaseProbeBudgetBoundsFanOut(t *testing.T) {
 	w.PollOnce(context.Background())
 	if got := fetcher.callsFor("compare:"); got != 200 {
 		t.Fatalf("compare calls = %d, want 200 (cap holds across sweeps)", got)
+	}
+}
+
+func boardReleaseTag(t *testing.T, srv *hub.Server, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].Release == nil {
+		return ""
+	}
+	return resp.Cards[0].Release.Tag
+}
+
+func TestBoardRouteMergedCardReleaseSortsNumericAndFiltersFloatingAlias(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// GitHub's reverse-lexicographical order: v0.1.9 before v0.1.10, v0 near the tail.
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v0.1.9", Name: "v0.1.9"},
+		{Tag: "v0.1.10", Name: "v0.1.10"},
+		{Tag: "v0.1.8", Name: "v0.1.8"},
+		{Tag: "v0.1.0", Name: "v0.1.0"},
+		{Tag: "v0", Name: "v0"},
+	}
+	// msha is contained in v0.1.9 and v0.1.10; not contained in v0.1.8/v0.1.0.
+	fetcher.compares["o/r#msha#v0.1.0"] = 3
+	fetcher.compares["o/r#msha#v0.1.8"] = 3
+	fetcher.compares["o/r#msha#v0.1.9"] = 0
+	fetcher.compares["o/r#msha#v0.1.10"] = 0
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	// Oldest containing numeric tag wins: v0.1.9, not the floating alias v0.
+	if got := boardReleaseTag(t, srv, rec); got != "v0.1.9" {
+		t.Fatalf("release = %q, want v0.1.9", got)
+	}
+
+	if got := fetcher.calls["compare:o/r#msha#v0"]; got != 0 {
+		t.Fatalf("compare calls for floating alias v0 = %d, want 0", got)
+	}
+	if got := fetcher.calls["compare:o/r#msha#v0.1.10"]; got != 0 {
+		t.Fatalf("compare calls for v0.1.10 = %d, want 0 (oldest-first probe must stop at v0.1.9)", got)
+	}
+	// First probe must be the lowest full-semver tag (v0.1.0).
+	if len(fetcher.compareTags) == 0 || fetcher.compareTags[0] != "v0.1.0" {
+		t.Fatalf("probe order = %v, want first probe v0.1.0", fetcher.compareTags)
+	}
+}
+
+func TestBoardRouteMergedCardReleaseExcludesNonSemverAliasesAtTail(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// Non-semver aliases sit at the tail (position resolveRelease treats as oldest).
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v0.1.2", Name: "v0.1.2"},
+		{Tag: "v0.1.1", Name: "v0.1.1"},
+		{Tag: "v0", Name: "v0"},
+		{Tag: "snapshot-1", Name: "snapshot-1"},
+	}
+	fetcher.compares["o/r#msha#v0.1.1"] = 0
+	fetcher.compares["o/r#msha#v0.1.2"] = 3
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v0.1.1" {
+		t.Fatalf("release = %q, want v0.1.1 (oldest full-semver containing tag)", got)
+	}
+	for _, tag := range []string{"v0", "snapshot-1"} {
+		if got := fetcher.calls["compare:o/r#msha#"+tag]; got != 0 {
+			t.Fatalf("compare calls for non-semver tag %s = %d, want 0", tag, got)
+		}
 	}
 }
