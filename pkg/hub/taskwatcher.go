@@ -2209,11 +2209,20 @@ func parseSemverTag(tag string) (semverParts, bool) {
 	return semverParts{maj, min, pat, m[4]}, true
 }
 
-// sortTagsSemverDesc filters tags to full vMAJOR.MINOR.PATCH names and sorts
-// them newest-first by true numeric semver: major, minor, patch, then
-// pre-release (a tag with a pre-release is older than the same x.y.z), with
-// tag name ascending as a deterministic tie-break. Non-semver aliases are
-// dropped so they can never win or shadow a real release.
+// sortTagsSemverDesc normalizes a tag list to newest-first for release
+// resolution and LatestTags.
+//
+// When at least one tag parses as full vMAJOR.MINOR.PATCH, it filters the
+// list to those semver names and sorts them by true numeric semver: major,
+// minor, patch, then pre-release (a tag with a pre-release is older than the
+// same x.y.z), with tag name ascending as a deterministic tie-break.
+// Non-semver aliases are dropped so they can never win or shadow a real
+// release.
+//
+// When no tag parses as full semver (date-based, alias-only, or otherwise
+// non-semver repos), it keeps every tag in the order GitHub returned it
+// (newest-first per the list-tags API) so resolveRelease can still probe
+// oldest-first and chips/latest_tags work for those repos.
 func sortTagsSemverDesc(tags []BoardRelease) []BoardRelease {
 	type tagSemver struct {
 		release BoardRelease
@@ -2226,6 +2235,12 @@ func sortTagsSemverDesc(tags []BoardRelease) []BoardRelease {
 			continue
 		}
 		kept = append(kept, tagSemver{t, parts})
+	}
+	if len(kept) == 0 {
+		// No real semver releases exist for this repo: drop nothing.
+		out := make([]BoardRelease, len(tags))
+		copy(out, tags)
+		return out
 	}
 	sort.SliceStable(kept, func(i, j int) bool {
 		a, b := kept[i], kept[j]
@@ -2279,8 +2294,9 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	if tags == nil {
 		tags = []BoardRelease{}
 	}
-	// Normalize to full semver, newest-first, before change detection so the
-	// cache is stable across ETag 304/refetch cycles.
+	// Normalize newest-first (semver-sorted when full semver tags exist,
+	// GitHub order otherwise) before change detection so the cache is
+	// stable across ETag 304/refetch cycles.
 	tags = sortTagsSemverDesc(tags)
 	w.mu.Lock()
 	changed := !jsonDeepEqual(w.tagsData[repo], tags)
@@ -2460,8 +2476,9 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 		return false // nothing to do yet / cache already resolved
 	}
 	release := (*BoardRelease)(nil)
-	// tags are normalized to full semver, newest-first; probe oldest first
-	// so the oldest containing tag wins.
+	// tags are normalized newest-first (semver-sorted when full semver tags
+	// exist, GitHub order otherwise); probe oldest first so the oldest
+	// containing tag wins.
 	compareFailed := false
 	for i := len(tags) - 1; i >= 0; i-- {
 		if !w.tryReleaseProbe(repo) {
