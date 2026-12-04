@@ -3004,6 +3004,14 @@ async function openModelMenu(anchor) {
   })), async (it) => { await cmd("set_model", { provider: it.m.provider, modelId: it.m.id }); refreshStats(); loadMeta(); });
 }
 
+async function openThinkingMenu(anchor) {
+  const r = await cmd("get_available_thinking_levels");
+  const levels = r.data?.levels || ["off"];
+  const cur = S.state?.thinkingLevel || "off";
+  openMenu(anchor, levels.map((l) => ({ label: l, current: l === cur })),
+    async (it) => { await cmd("set_thinking_level", { level: it.label }); refreshStats(); });
+}
+
 
 // ────────────────────────────────────────── resource metrics (#89)
 // Live chips/popover for the /s/{id}/api/metrics ring buffer (interactive /
@@ -3266,6 +3274,12 @@ function toggleView(cls) {
 for (const cls of ["show-thinking", "expand-tools"]) if (store.get(cls, false)) document.body.classList.add(cls);
 
 $("#f-model").onclick = (e) => openModelMenu(e.currentTarget);
+$("#f-thinking").onclick = (e) => {
+  // Blank chip (no model, or a non-reasoning model): nothing to pick.
+  const m = S.state?.model;
+  if (!m || m.reasoning === false) return;
+  openThinkingMenu(e.currentTarget);
+};
 $("#f-view-thinking").onclick = () => toggleView("show-thinking");
 $("#f-view-tools").onclick = () => toggleView("expand-tools");
 $("#f-bell").onclick = () => { S.bell = !S.bell; store.set("bell", S.bell); paintFooter(); };
@@ -3284,6 +3298,19 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "t") { e.preventDefault(); toggleView("show-thinking"); }
     if (e.key === "o") { e.preventDefault(); toggleView("expand-tools"); }
   }
+});
+
+// Shift+Tab cycles the thinking level — but never while typing in a form
+// control (the composer relies on Shift+Enter, and plain Shift+Tab must keep
+// working in inputs), and not in the read-only factory view.
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab" || !e.shiftKey) return;
+  const t = e.target;
+  const tag = t && t.tagName ? t.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+  if (currentView() === VIEWS.FACTORY) return;
+  e.preventDefault();
+  cmd("cycle_thinking_level").then(() => refreshStats());
 });
 
 // Escape: dismiss overlays, otherwise abort the active stream.
