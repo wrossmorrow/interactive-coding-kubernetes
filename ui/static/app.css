@@ -543,6 +543,12 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .metrics-row .v { color: var(--fg); white-space: nowrap; }
 .metrics-row .v.warn { color: var(--warning); }
 .metrics-row .v.fail { color: var(--error); }
+/* inline SVG sparklines in the metrics popover (issue #140) */
+.metrics-sparks { margin-top: 6px; padding-top: 4px; border-top: 1px solid var(--borderMuted); display: grid; gap: 2px; }
+.metrics-spark-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.metrics-spark-row .k { color: var(--dim); }
+.metrics-spark { width: 100px; height: 24px; flex: none; }
+.metrics-spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; }
 .metrics-procs-head {
   margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--borderMuted);
   font-size: 10px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--dim);
