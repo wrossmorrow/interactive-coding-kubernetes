@@ -214,6 +214,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (repoListStatus !== 200) return { ok: false, status: repoListStatus, statusText: "Unavailable", json: async () => ({ configured: false, repos: [], error: "github app not configured" }) };
       return ok({ configured: true, repos: repoList || [] });
     }
+    if (url === "/api/sessions" && method === "POST") return ok({ session_id: meta.session_id, session_name: body ? body.name : "", repo: body ? body.repo : "", kind: body ? body.kind : "interactive" });
     if (url === "/api/sessions") return ok({ sessions: sessionsList !== null ? sessionsList : [meta] });
     if (url === `/api/sessions/${meta.session_id}`) {
       const g = sessionGates.get(meta.session_id);
@@ -2070,6 +2071,77 @@ test("+ Plan Task opens the new-session dialog pre-selected to the planner kind"
   findButtonByText(env.element("#board"), "+ Plan Task").click();
   assert.equal(env.element("#new-modal").hidden, false, "new-session dialog opened");
   assert.equal(env.element("#nm-kind").value, "planner", "kind pre-selected to planner");
+});
+
+// ── Pre-release Audit (issue #132) ──
+
+const boardAuditResponse = () => ({
+  generated_at: "2025-01-03T00:00:00Z",
+  github_configured: true,
+  latest_tags: { "owner/repo": "v1.2.3" },
+  cards: [boardMergedCard],
+});
+
+test("Pre-release Audit button renders with canWriteGitHub and is hidden without it", async () => {
+  const writeEnv = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(writeEnv.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  assert.ok(findButtonByText(writeEnv.element("#board"), "Pre-release Audit"), "button present with canWriteGitHub");
+
+  const readOnlyEnv = await bootApp({ storedView: "factory", meResponse: noWriteMe, boardResponse: boardAuditResponse() });
+  await waitFor(() => findChildrenByClass(readOnlyEnv.element("#board"), "board-card").length === 1, { what: "board cards" });
+  assert.equal(findButtonByText(readOnlyEnv.element("#board"), "Pre-release Audit"), null, "button hidden with canWriteGitHub:false");
+});
+
+test("Pre-release Audit opens the dialog pre-filled (name, repo, planner kind)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  findButtonByText(env.element("#board"), "Pre-release Audit").click();
+  assert.equal(env.element("#new-modal").hidden, false, "new-session dialog opened");
+  assert.equal(env.element("#modal-backdrop").hidden, false, "backdrop visible");
+  assert.equal(env.element("#nm-kind").value, "planner", "kind pre-selected to planner");
+  assert.equal(env.element("#nm-name").value, "Pre-release audit (v1.2.3..HEAD)", "name pre-filled with the tag scope");
+  assert.equal(env.element("#nm-repo").value, "owner/repo", "repo pre-filled from the merged-unreleased card");
+});
+
+test("Pre-release Audit falls back to HEAD scope when the repo has no tag", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardMergedCard] } });
+  await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  findButtonByText(env.element("#board"), "Pre-release Audit").click();
+  assert.equal(env.element("#nm-name").value, "Pre-release audit (HEAD)", "name pre-filled with HEAD scope");
+  assert.equal(env.element("#nm-repo").value, "owner/repo", "repo pre-filled from the merged-unreleased card");
+});
+
+test("Pre-release Audit stages the audit prompt into the composer after a successful create (not auto-sent)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  findButtonByText(env.element("#board"), "Pre-release Audit").click();
+  env.element("#nm-name").value = "Pre-release audit (v1.2.3..HEAD)";
+  env.element("#new-modal")._fire("submit", { preventDefault() {} });
+
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions" && c.method === "POST"), { what: "POST /api/sessions" });
+  await waitFor(() => (env.element("#input").value || "").includes("pre-release audit"), { what: "staged audit prompt" });
+  const staged = env.element("#input").value;
+  assert.ok(staged.includes("owner/repo"), "staged prompt names the repo");
+  assert.ok(staged.includes("v1.2.3..HEAD"), "staged prompt scopes the diff to the last tag");
+  assert.ok(staged.includes("git log --oneline v1.2.3..HEAD"), "staged prompt contains the log command");
+  const posts = env.calls.filter((c) => c.method === "POST");
+  assert.equal(posts.length, 1, "nothing else was posted — the prompt is staged, not sent");
+  const create = posts[0];
+  assert.equal(create.url, "/api/sessions");
+  assert.deepEqual(create.body, { kind: "planner", name: "Pre-release audit (v1.2.3..HEAD)", repo: "owner/repo", toolchain: "agent", size: "", provider: "", model: "" });
+});
+
+test("Pre-release Audit does not stage the prompt when the kind is switched away from planner", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  findButtonByText(env.element("#board"), "Pre-release Audit").click();
+  env.element("#nm-kind").value = "interactive";
+  env.element("#nm-kind")._fire("change");
+  env.element("#new-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions" && c.method === "POST"), { what: "POST /api/sessions" });
+  // Give the submit handler a beat to (not) stage the prompt.
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.element("#input").value, "", "interactive kind must not inherit the audit prompt");
 });
 
 test("Submit as Issue appears only when canWriteGitHub and the active session is a planner", async () => {

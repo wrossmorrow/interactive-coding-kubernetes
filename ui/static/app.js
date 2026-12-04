@@ -2527,8 +2527,10 @@ $("#new-modal").addEventListener("submit", async (e) => {
     $("#nm-name").value = "";
     await loadSessions();
     await selectSession(created.session_id, true);
-    if (preReleaseAuditPending) {
+    if (preReleaseAuditPending && kind === "planner") {
       // Stage the audit prompt in the composer; the user reviews and sends it.
+      // A planner kind switched away inside the modal is not an audit session,
+      // so the staged prompt is dropped.
       const auditInput = $("#input");
       if (auditInput) {
         auditInput.value = preReleaseAuditPrompt;
