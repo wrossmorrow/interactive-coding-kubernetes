@@ -2396,9 +2396,31 @@ async function loadRepos() {
   } catch { /* ignore: free-text input keeps working */ }
 }
 
+// pinRepoFieldForAudit disables the Repo field and adds a pinned hint so the
+// staged audit prompt (which embeds the repo scope) can't be desynced from the
+// session's repo. Callers pass the pre-selected repo (may be "").
+function pinRepoFieldForAudit(repo) {
+  const repoEl = $("#nm-repo");
+  if (!repoEl) return;
+  repoEl.disabled = true;
+  const hint = repo ? `Pinned to ${repo} for this audit` : "Pinned for this audit";
+  repoEl.title = hint;
+  repoEl.placeholder = hint;
+}
+
+// unpinRepoField re-enables the Repo field and restores its default hint.
+function unpinRepoField() {
+  const repoEl = $("#nm-repo");
+  if (!repoEl) return;
+  repoEl.disabled = false;
+  repoEl.title = "";
+  repoEl.placeholder = "owner/repo (optional)";
+}
+
 $("#btn-new").onclick = () => {
   preReleaseAuditPending = false;
   preReleaseAuditPrompt = "";
+  unpinRepoField();
   $("#fork-modal").hidden = true;
   $("#policy-modal").hidden = true;
   $("#release-modal").hidden = true;
@@ -2422,6 +2444,7 @@ $("#nm-kind").addEventListener("change", applyNmKindDefaults);
 function openNewPlannerModal() {
   preReleaseAuditPending = false;
   preReleaseAuditPrompt = "";
+  unpinRepoField();
   $("#fork-modal").hidden = true;
   $("#policy-modal").hidden = true;
   $("#release-modal").hidden = true;
@@ -2493,6 +2516,7 @@ function openPreReleaseAuditModal() {
   $("#nm-name").value = lastTag ? `Pre-release audit (${lastTag}..HEAD)` : "Pre-release audit (HEAD)";
   const repoEl = $("#nm-repo");
   if (repoEl) repoEl.value = repo;
+  pinRepoFieldForAudit(repo);
   const nameEl = $("#nm-name");
   if (nameEl && nameEl.focus) nameEl.focus();
 }
