@@ -1357,12 +1357,19 @@ const defaultBoardPollWorkers = 8
 // per-repo open-issue fetches.
 const defaultNotFoundCacheTTL = 15 * time.Minute
 
-// maxReleaseProbesPerRepoPerTagChange caps the FetchCompare calls used for
-// release resolution per repo per tag-set change, across all merged cards.
-// Cards beyond the budget are left unresolved; the resolution is retried on
-// the next tag-set change. This bounds the fan-out when a tag push re-probes
-// every merged+tracked card against the full tag list in one sweep.
-const maxReleaseProbesPerRepoPerTagChange = 200
+const (
+	// releaseProbeBudgetCeiling is the absolute cap on the FetchCompare
+	// budget for release resolution per repo per tag-set change. The budget
+	// is normally sized from actual need (unresolved merged PRs × tags);
+	// the ceiling only bounds pathological repos so one sweep cannot issue
+	// an unbounded number of compare calls. PRs beyond the budget stay
+	// unresolved until the next sweep tops the budget up (or the next
+	// tag-set change resets it).
+	releaseProbeBudgetCeiling = 2000
+	// releaseProbeBudgetDefault is the fallback budget when a repo's budget
+	// has not been sized yet for the current tag set (missing map key).
+	releaseProbeBudgetDefault = 200
+)
 
 // TaskWatcher polls read-only GitHub data for the board, bounded to live or
 // recent (<= maxAge) cards, and caches ETags in memory per key.
@@ -1397,7 +1404,9 @@ type TaskWatcher struct {
 	releaseData     map[string]*BoardRelease
 	releaseDone     map[string]bool
 	// releaseProbeBudget counts remaining FetchCompare calls for release
-	// resolution on the current tag set, per repo. Missing key = full budget.
+	// resolution on the current tag set, per repo. Missing key = default
+	// budget; sized per tag-set change by resolveReleases based on actual
+	// need (see ensureReleaseProbeBudget).
 	releaseProbeBudget map[string]int
 }
 
@@ -1710,6 +1719,13 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		close(jobs)
 		wg.Wait()
 	}
+	// Release resolution is driven per repo, independent of card
+	// poll-eligibility: tag fetching above already runs per repo for every
+	// known repo, and resolution must too. Otherwise merged cards that are
+	// never polled (all sessions closed/archived, or newest session older
+	// than the 14-day window — e.g. every card after a hub restart, since
+	// the release cache is in-memory only) would lose their release chips.
+	w.resolveReleases(ctx, cards, sweep)
 	if sweep.changedNow() {
 		w.hub.broadcastBoardUpdate()
 	}
@@ -1843,14 +1859,11 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, sweep *sweepSta
 					changed = true
 				}
 			}
-			// Release association: resolve the merge commit to the oldest tag
-			// that contains it. Cached; re-resolved when new tags appear.
-			if pr.Merged && pr.MergeCommitSHA != "" {
-				if w.resolveRelease(ctx, repo, pr) {
-					changed = true
-				}
-			}
 		}
+		// Release resolution is NOT done here: it is driven per repo by
+		// resolveReleases (after the worker pool) so that merged cards
+		// outside the poll-eligibility window — e.g. after a hub restart —
+		// still resolve their release chip.
 	}
 	if c.issueNumber > 0 {
 		if w.fetchIssue(ctx, repo, c.issueNumber) {
@@ -2301,21 +2314,118 @@ func (w *TaskWatcher) LatestTags() map[string]string {
 	return out
 }
 
+// resolveReleases resolves the release chip for every merged, tracked card
+// of each repo — regardless of card poll-eligibility — and reports whether
+// anything changed (new fetch data or newly resolved releases). PR state is
+// fetched for tracked cards whose PR is not yet cached, so a fresh watcher
+// (post hub-restart) discovers merge commits for cards it would never poll.
+// The per-repo FetchCompare budget for the current tag set is sized from
+// actual need (unresolved merged PRs × tags, capped) so budget-starved
+// resolutions complete within the same tag-set change instead of waiting
+// for the next tag push.
+func (w *TaskWatcher) resolveReleases(ctx context.Context, cards []*taskCard, sweep *sweepState) {
+	byRepo := map[string][]*taskCard{}
+	repos := make([]string, 0, len(cards))
+	for _, c := range cards {
+		if c == nil || c.prNumber <= 0 {
+			continue
+		}
+		repo := strings.TrimSpace(c.repo)
+		if repo == "" {
+			continue
+		}
+		if _, ok := byRepo[repo]; !ok {
+			repos = append(repos, repo)
+		}
+		byRepo[repo] = append(byRepo[repo], c)
+	}
+	sort.Strings(repos)
+	for _, repo := range repos {
+		// Without a known, non-empty tag set there is nothing to resolve
+		// (no chips are possible), so skip the repo entirely — including
+		// its per-card PR fetches.
+		w.mu.Lock()
+		tagsKnown := w.tagsFetched[repo]
+		nTags := len(w.tagsData[repo])
+		w.mu.Unlock()
+		if !tagsKnown || nTags == 0 {
+			continue
+		}
+		cs := byRepo[repo]
+		sort.Slice(cs, func(i, j int) bool { return cs[i].prNumber < cs[j].prNumber })
+		// Ensure PR state is known for every tracked card, even ones outside
+		// the poll window.
+		merged := make([]*PullInfo, 0, len(cs))
+		for _, c := range cs {
+			if w.getPull(repo, c.prNumber) == nil {
+				if w.fetchPR(ctx, repo, c.prNumber) {
+					sweep.markChanged()
+				}
+			}
+			if pr := w.getPull(repo, c.prNumber); pr != nil && pr.Merged && pr.MergeCommitSHA != "" {
+				merged = append(merged, pr)
+			}
+		}
+		if len(merged) == 0 {
+			continue
+		}
+		w.mu.Lock()
+		pending := 0
+		for _, pr := range merged {
+			if !w.releaseDone[fmt.Sprintf("%s#%d", repo, pr.Number)] {
+				pending++
+			}
+		}
+		w.mu.Unlock()
+		if pending == 0 {
+			continue
+		}
+		// Each unresolved PR needs at most nTags compares (one per tag,
+		// oldest-first). Size the budget from that so all resolutions
+		// complete within this tag-set change.
+		w.ensureReleaseProbeBudget(repo, pending*nTags)
+		for _, pr := range merged {
+			if w.resolveRelease(ctx, repo, pr) {
+				sweep.markChanged()
+			}
+		}
+	}
+}
+
 // tryReleaseProbe reports whether a release-resolution FetchCompare may be
-// issued for repo on the current tag set. It is true at most
-// maxReleaseProbesPerRepoPerTagChange times per repo per tag-set change.
+// issued for repo on the current tag set. It is true while budget remains;
+// the budget is sized per tag-set change by resolveReleases (see
+// ensureReleaseProbeBudget), falling back to releaseProbeBudgetDefault when
+// it has not been sized yet.
 func (w *TaskWatcher) tryReleaseProbe(repo string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	n, ok := w.releaseProbeBudget[repo]
 	if !ok {
-		n = maxReleaseProbesPerRepoPerTagChange
+		n = releaseProbeBudgetDefault
 	}
 	if n <= 0 {
 		return false
 	}
 	w.releaseProbeBudget[repo] = n - 1
 	return true
+}
+
+// ensureReleaseProbeBudget raises the per-repo release-probe budget for the
+// current tag set to at least need FetchCompare calls, capped at
+// releaseProbeBudgetCeiling. It never lowers an existing budget.
+func (w *TaskWatcher) ensureReleaseProbeBudget(repo string, need int) {
+	if need <= 0 {
+		return
+	}
+	if need > releaseProbeBudgetCeiling {
+		need = releaseProbeBudgetCeiling
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if cur, ok := w.releaseProbeBudget[repo]; !ok || need > cur {
+		w.releaseProbeBudget[repo] = need
+	}
 }
 
 // invalidateReleaseCacheForRepoLocked drops all release resolutions for repo.
