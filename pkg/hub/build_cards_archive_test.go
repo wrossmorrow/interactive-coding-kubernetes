@@ -204,16 +204,17 @@ func TestBoardSortIssuelessTiebreakByPRThenSessionIDs(t *testing.T) {
 	}
 }
 
-// Archived sessions must not count toward the session-ID tiebreaker.
-func TestBoardSortIgnoresArchivedSessionsInTiebreak(t *testing.T) {
+// Archived sessions count toward the session-ID tiebreaker, but the live
+// session still wins the ordering when it is the smaller ID.
+func TestBoardSortIncludesArchivedSessionsInTiebreak(t *testing.T) {
 	liveKey := BoardCard{
 		Repo: "o/r", IssueNumber: 1,
 		Sessions: []sessions.Metadata{
 			{SessionID: "aaa-live", Status: sessions.StatusPaused, UpdatedAt: "2026-08-01T00:00:00Z"},
 		},
 	}
-	// Same timestamp/issue/repo, but the "live" key card has an archived id
-	// that is lexicographically larger; it must not count.
+	// Same timestamp/issue/repo; the mixed card's key includes the archived
+	// zzz alongside the live bbb, but aaa-live still sorts first.
 	mixedKey := BoardCard{
 		Repo: "o/r", IssueNumber: 1,
 		Sessions: []sessions.Metadata{
@@ -221,10 +222,36 @@ func TestBoardSortIgnoresArchivedSessionsInTiebreak(t *testing.T) {
 			{SessionID: "bbb-live", Status: sessions.StatusPaused, UpdatedAt: "2026-08-01T00:00:00Z"},
 		},
 	}
+	if got := cardSessionIDsKey(mixedKey); got != "bbb-live\x00zzz-archived" {
+		t.Fatalf("mixed card session-IDs key = %q, want bbb-live\x00zzz-archived", got)
+	}
 	cards := []BoardCard{mixedKey, liveKey}
 	sortBoardCards(cards)
 	if got := cards[0].Sessions[len(cards[0].Sessions)-1].SessionID; got != "aaa-live" {
-		t.Fatalf("first card session = %s, want aaa-live (archived zzz excluded)", got)
+		t.Fatalf("first card session = %s, want aaa-live", got)
+	}
+}
+
+// Standalone cards whose sole sessions are all archived would tie on every
+// earlier key; they are still ordered by the archived session IDs so the
+// total-order invariant holds.
+func TestBoardSortStandaloneArchivedCardsOrderedByArchivedIDs(t *testing.T) {
+	mk := func(id string) BoardCard {
+		return BoardCard{
+			Repo: "o/r",
+			Sessions: []sessions.Metadata{
+				{SessionID: id, Status: sessions.StatusClosed, Archived: true, UpdatedAt: "2026-08-01T00:00:00Z"},
+			},
+		}
+	}
+	cards := []BoardCard{mk("sess-b"), mk("sess-c"), mk("sess-a")}
+	sortBoardCards(cards)
+	got := []string{cards[0].Sessions[0].SessionID, cards[1].Sessions[0].SessionID, cards[2].Sessions[0].SessionID}
+	want := []string{"sess-a", "sess-b", "sess-c"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
 	}
 }
 

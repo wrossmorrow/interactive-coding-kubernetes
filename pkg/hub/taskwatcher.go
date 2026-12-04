@@ -2270,10 +2270,10 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 // sortBoardCards orders cards in a total order: live cards first (any active
 // or needs-attention session), then newest updated_at descending, then
 // repo ascending, then issue number ascending (issue-less last), then PR
-// number ascending (PR-less last), then the sorted non-archived session IDs
-// concatenated. Because the comparator never returns "equal" for distinct
-// cards, sort.Slice's instability is moot. Cards with only paused sessions
-// are not live: they sort below active cards.
+// number ascending (PR-less last), then the sorted session IDs (archived
+// sessions included) concatenated. Because the comparator never returns "equal"
+// for distinct cards, sort.Slice's instability is moot. Cards with only paused
+// sessions are not live: they sort below active cards.
 func sortBoardCards(cards []BoardCard) {
 	sort.Slice(cards, func(i, j int) bool {
 		ki := cardLive(cards[i])
@@ -2309,17 +2309,17 @@ func numberBefore(a, b int) bool {
 	return a < b
 }
 
-// cardSessionIDsKey concatenates the card's non-archived session IDs in
-// ascending order, as the final tiebreaker (standalone cards can share repo,
-// timestamp, issue and PR numbers). Archived sessions are ignored, matching
-// the live/timestamp rules.
+// cardSessionIDsKey concatenates the card's session IDs in ascending order,
+// as the final tiebreaker (standalone cards can share repo, timestamp, issue
+// and PR numbers). Archived session IDs are included so standalone cards whose
+// only sessions are archived still get a unique key — distinct standalone
+// cards are anchored on unique session IDs. Issue/PR-keyed cards never reach
+// this key with equal earlier tiebreakers, so including archived IDs cannot
+// reorder them.
 func cardSessionIDsKey(c BoardCard) string {
 	ids := make([]string, 0, len(c.Sessions))
 	for i := range c.Sessions {
 		m := &c.Sessions[i]
-		if m.Archived {
-			continue
-		}
 		if s := strings.TrimSpace(m.SessionID); s != "" {
 			ids = append(ids, s)
 		}
