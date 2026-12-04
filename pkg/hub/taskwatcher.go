@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/bits"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -1362,11 +1361,11 @@ const (
 	// releaseProbeBudgetCeiling is the absolute cap on the FetchCompare
 	// budget for release resolution per repo per tag-set change. The budget
 	// is normally sized from actual need (unresolved merged PRs × the
-	// log-scaled per-PR probe count, 1 + ceil(log2(tags)) plus slack);
-	// the ceiling only bounds pathological repos so one sweep cannot issue
-	// an unbounded number of compare calls. PRs beyond the budget stay
-	// unresolved until the next sweep tops the budget up (or the next
-	// tag-set change resets it).
+	// per-PR probe count, tags + slack, since every resolution crawls the
+	// tag list oldest-first); the ceiling only bounds pathological repos so
+	// one sweep cannot issue an unbounded number of compare calls. PRs
+	// beyond the budget stay unresolved until the next sweep tops the
+	// budget up (or the next tag-set change resets it).
 	releaseProbeBudgetCeiling = 2000
 	// releaseProbeBudgetDefault is the fallback budget when a repo's budget
 	// has not been sized yet for the current tag set (missing map key).
@@ -1403,17 +1402,13 @@ type TaskWatcher struct {
 	notFoundCache   map[string]time.Time
 	tagsData        map[string][]BoardRelease
 	tagsFetched     map[string]bool
-	// tagsSemverSorted records per repo whether tagsData was semver-sorted
-	// (version order, not commit-time order — containment not guaranteed
-	// monotonic) rather than kept in GitHub order.
-	tagsSemverSorted map[string]bool
-	releaseData      map[string]*BoardRelease
-	releaseDone      map[string]bool
+	releaseData     map[string]*BoardRelease
+	releaseDone     map[string]bool
 	// releaseProbeBudget counts remaining FetchCompare calls for release
 	// resolution on the current tag set, per repo. Missing key = default
 	// budget; sized per tag-set change by resolveReleases from actual need
-	// (unresolved merged PRs × per-PR probe count — log-scaled for GitHub-
-	// ordered repos, full-crawl worst case for semver-sorted ones; see
+	// (unresolved merged PRs × per-PR probe count — every resolution crawls
+	// the tag list oldest-first, worst case nTags compares; see
 	// ensureReleaseProbeBudget).
 	releaseProbeBudget map[string]int
 }
@@ -1457,7 +1452,6 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		notFoundCache:      map[string]time.Time{},
 		tagsData:           map[string][]BoardRelease{},
 		tagsFetched:        map[string]bool{},
-		tagsSemverSorted:   map[string]bool{},
 		releaseData:        map[string]*BoardRelease{},
 		releaseDone:        map[string]bool{},
 		releaseProbeBudget: map[string]int{},
@@ -2289,9 +2283,9 @@ func compareSemverPre(a, b string) int {
 
 // sortTagsSemverDesc normalizes a tag list to newest-first for release
 // resolution and LatestTags. It also reports whether the list was semver-
-// sorted (true): that order is version order, not commit-time order, so
-// tag containment is NOT guaranteed to be monotonic along the list and
-// resolveRelease must crawl oldest-first (see resolveRelease).
+// sorted (true); neither order is commit-time ancestry order, so tag
+// containment is never guaranteed monotonic and resolveRelease crawls
+// oldest-first regardless (see resolveRelease).
 //
 // When at least one tag parses as full vMAJOR.MINOR.PATCH, it filters the
 // list to those semver names and sorts them by true numeric semver: major,
@@ -2302,8 +2296,9 @@ func compareSemverPre(a, b string) int {
 //
 // When no tag parses as full semver (date-based, alias-only, or otherwise
 // non-semver repos), it keeps every tag in the order GitHub returned it
-// (newest-first per the list-tags API) and reports false, so resolveRelease
-// may trust the newest-tag fast path and binary search for those repos.
+// (newest-first per the list-tags API) and reports false. Neither order is
+// commit-time ancestry order, so resolveRelease crawls the list oldest-first
+// regardless of which order it came back in.
 func sortTagsSemverDesc(tags []BoardRelease) ([]BoardRelease, bool) {
 	type tagSemver struct {
 		release BoardRelease
@@ -2382,12 +2377,11 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	// Normalize newest-first (semver-sorted when full semver tags exist,
 	// GitHub order otherwise) before change detection so the cache is
 	// stable across ETag 304/refetch cycles.
-	tags, semverSorted := sortTagsSemverDesc(tags)
+	tags, _ = sortTagsSemverDesc(tags)
 	w.mu.Lock()
 	prev := w.tagsData[repo]
 	changed := !jsonDeepEqual(prev, tags)
 	w.tagsData[repo] = tags
-	w.tagsSemverSorted[repo] = semverSorted
 	if newETag != "" {
 		w.etags[key] = newETag
 	}
@@ -2425,7 +2419,7 @@ func (w *TaskWatcher) LatestTags() map[string]string {
 // Jobs run concurrently on the bounded board-poll worker pool, newest card
 // first, so the top of the board resolves first on a cold start. The
 // per-repo FetchCompare budget for the current tag set is sized from actual
-// need (unresolved merged PRs × the log-scaled per-PR probe count, capped)
+// need (unresolved merged PRs × the per-PR probe count, capped)
 // so budget-starved resolutions complete within the same tag-set change
 // instead of waiting for the next tag push.
 func (w *TaskWatcher) resolveReleases(ctx context.Context, cards []*taskCard, sweep *sweepState) {
@@ -2478,18 +2472,14 @@ func (w *TaskWatcher) resolveReleases(ctx context.Context, cards []*taskCard, sw
 		if pending == 0 {
 			continue
 		}
-		// Per-PR probe cost depends on the tag order: a semver-sorted list is
-		// version order, not commit-time order, so containment is not
-		// guaranteed monotonic and resolution needs a worst-case full crawl
-		// (nTags compares); a GitHub-ordered list uses the newest-tag probe
-		// + binary search (1 + ceil(log2(nTags))). Size the budget from that,
-		// with per-PR slack, so all resolutions complete within this tag-set
-		// change.
-		perPR := ceilLog2Int(nTags) + 2
-		if w.tagsSemverSorted[repo] {
-			perPR = nTags + 2
-		}
-		w.ensureReleaseProbeBudget(repo, pending*perPR)
+		// No tag order (semver version order OR GitHub's tag-creation order)
+		// is commit-time ancestry order: a backport/divergent-line tag can be
+		// newer yet not contain the merge commit, so containment is never
+		// trusted to be monotonic and every resolution crawls the list
+		// oldest-first (worst case nTags compares). Size the budget from
+		// that, with per-PR slack, so all resolutions complete within this
+		// tag-set change.
+		w.ensureReleaseProbeBudget(repo, pending*(nTags+2))
 	}
 	if len(jobs) == 0 {
 		return
@@ -2529,15 +2519,6 @@ func (w *TaskWatcher) resolveReleases(ctx context.Context, cards []*taskCard, sw
 	}
 	close(jobCh)
 	wg.Wait()
-}
-
-// ceilLog2Int returns ceil(log2(n)): 0 for n <= 1, 1 for n == 2, 2 for
-// n == 3..4, and so on.
-func ceilLog2Int(n int) int {
-	if n <= 1 {
-		return 0
-	}
-	return bits.Len(uint(n - 1))
 }
 
 // tryReleaseProbe reports whether a release-resolution FetchCompare may be
@@ -2657,21 +2638,14 @@ func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string, prev, nex
 // result is cached per PR; it is recomputed only when the repo's tag set
 // changes.
 //
-// The probe strategy depends on the tag order (w.tagsSemverSorted):
-//
-//   - GitHub-ordered repos (no full-semver tags): the list is kept in
-//     commit-time (newest-first) order and containment is monotonic — a tag
-//     contains the commit iff every newer tag does — so the newest tag is
-//     probed first (behind_by != 0 proves the commit is unreleased in one
-//     compare) and the oldest containing tag is found by binary search: at
-//     most 1 + ceil(log2(len(tags))) probes per PR.
-//   - Semver-sorted repos: the order is version order, not commit-time
-//     order (a newer-semver tag can point at an older/maintenance-branch
-//     commit, e.g. a v2.0.0 cut from a backport branch), so neither the
-//     newest-tag fast path nor the binary search may be trusted. Fall back
-//     to the oldest-first crawl: probe from the oldest tag upward; the
-//     first containing tag is the oldest containing tag, and only an
-//     exhausted crawl proves the commit unreleased.
+// No tag order may be trusted to have monotonic containment: semver-sorted
+// lists are in version order (a newer-semver tag can point at an
+// older/maintenance-branch commit, e.g. a v2.0.0 cut from a backport
+// branch), and GitHub-ordered lists are in tag-creation order (a date-based
+// tag from a divergent line can be newer yet not contain the commit). So
+// every repo crawls the list oldest-first: probe from the oldest tag
+// upward; the first containing tag is the oldest containing tag, and only
+// an exhausted crawl proves the commit unreleased.
 //
 // Any failed compare (or an exhausted probe budget) leaves the PR
 // unresolved for retry on the next sweep (fail-open).
@@ -2681,7 +2655,6 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 	done := w.releaseDone[key]
 	tagsKnown := w.tagsFetched[repo]
 	tags := w.tagsData[repo]
-	semverSorted := w.tagsSemverSorted[repo]
 	w.mu.Unlock()
 	if done || !tagsKnown || len(tags) == 0 {
 		return false // nothing to do yet / cache already resolved
@@ -2701,86 +2674,35 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 		}
 		return behind, true
 	}
+	// Crawl oldest-first: neither version order nor tag-creation order is
+	// commit-time ancestry order, so a newest-tag miss proves nothing and a
+	// binary search may skip a containing tag. The first containing tag from
+	// the tail is the oldest containing tag.
 	release := (*BoardRelease)(nil)
-	if semverSorted {
-		// Version order is not commit-time order: containment is not
-		// guaranteed monotonic along the list, so a newest-tag miss proves
-		// nothing. Crawl oldest-first: the first containing tag from the
-		// tail is the oldest containing tag.
-		found := false
-		for i := len(tags) - 1; i >= 0; i-- {
-			behind, ok := probe(i)
-			if !ok {
-				return false // failed compare / exhausted budget: retry next sweep
-			}
-			if behind == 0 {
-				r := tags[i]
-				release = &r
-				found = true
-				break
-			}
+	found := false
+	for i := len(tags) - 1; i >= 0; i-- {
+		behind, ok := probe(i)
+		if !ok {
+			return false // failed compare / exhausted budget: retry next sweep
 		}
-		if !found {
-			// Every tag probed and none contains the commit: unreleased.
-			w.mu.Lock()
-			w.releaseDone[key] = true
-			delete(w.releaseData, key)
-			w.mu.Unlock()
-			return false
-		}
-		w.mu.Lock()
-		w.releaseDone[key] = true
-		w.releaseData[key] = release
-		w.mu.Unlock()
-		return true
-	}
-	// GitHub-ordered list: containment is monotonic, so probe the newest
-	// tag first: behind_by != 0 there proves the commit is unreleased in a
-	// single compare (no binary search needed).
-	behind, ok := probe(0)
-	if ok && behind != 0 {
-		w.mu.Lock()
-		w.releaseDone[key] = true
-		delete(w.releaseData, key)
-		w.mu.Unlock()
-		return false
-	}
-	if ok {
-		// Binary search [0, len(tags)-1] for the largest index (oldest tag)
-		// with behind_by == 0. Invariant: tags[lo] contains the commit.
-		lo, hi := 0, len(tags)-1
-		for lo < hi {
-			mid := lo + (hi-lo+1)/2
-			mb, mok := probe(mid)
-			if !mok {
-				ok = false
-				break
-			}
-			if mb == 0 {
-				lo = mid
-			} else {
-				hi = mid - 1
-			}
-		}
-		if ok {
-			r := tags[lo]
+		if behind == 0 {
+			r := tags[i]
 			release = &r
+			found = true
+			break
 		}
-	}
-	// A transient compare error or an exhausted budget leaves the PR
-	// unresolved so the next sweep retries it.
-	if !ok {
-		return false
 	}
 	w.mu.Lock()
 	w.releaseDone[key] = true
-	if release == nil {
-		delete(w.releaseData, key)
-	} else {
+	if found {
 		w.releaseData[key] = release
+	} else {
+		// Every tag probed and none contains the commit: unreleased (only an
+		// exhausted crawl may cache this).
+		delete(w.releaseData, key)
 	}
 	w.mu.Unlock()
-	return release != nil
+	return found
 }
 
 // pruneNotFoundCacheLocked drops expired negative-cache entries. Caller must
