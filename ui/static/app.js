@@ -646,12 +646,29 @@ const BOARD_STATE_FILTERS = [
 ];
 const BOARD_STATE_IDS = new Set(BOARD_STATE_FILTERS.map((f) => f.id));
 
+// ── π factory board sorting (issue #123) ─────────────
+const BOARD_SORT_OPTIONS = [
+  { id: "default", label: "Default" },
+  { id: "created-asc", label: "Created: oldest first" },
+  { id: "created-desc", label: "Created: newest first" },
+  { id: "updated-asc", label: "Updated: oldest first" },
+  { id: "updated-desc", label: "Updated: newest first" },
+  { id: "completed-asc", label: "Completed: earliest first" },
+  { id: "completed-desc", label: "Completed: latest first" },
+  { id: "issue-asc", label: "Issue #: low → high" },
+  { id: "issue-desc", label: "Issue #: high → low" },
+  { id: "pr-asc", label: "PR #: low → high" },
+  { id: "pr-desc", label: "PR #: high → low" },
+];
+const BOARD_SORT_IDS = new Set(BOARD_SORT_OPTIONS.map((f) => f.id));
+
 function loadBoardFilters() {
   const raw = store.get("boardFilters", null) || {};
   return {
     state: raw && BOARD_STATE_IDS.has(raw.state) ? raw.state : "all",
     repo: raw && typeof raw.repo === "string" ? raw.repo : "all",
     search: raw && typeof raw.search === "string" ? raw.search : "",
+    sort: raw && BOARD_SORT_IDS.has(raw.sort) ? raw.sort : "default",
   };
 }
 
@@ -679,6 +696,101 @@ function cardNeedsHuman(card) {
   if (liveCardSessions(card).some((s) => s && s.status === "needs-attention")) return true;
   return cardLabels(card).some((l) => l.toLowerCase() === "needs-human");
 }
+function boardCreatedAt(card) {
+  // Card creation = min non-archived session started_at (GitHub-side
+  // created_at is not sent on the board payload).
+  let best = "";
+  for (const s of liveCardSessions(card)) {
+    const t = s ? String(s.started_at || "").trim() : "";
+    if (t && (best === "" || t < best)) best = t;
+  }
+  return best || null;
+}
+
+function boardUpdatedAt(card) {
+  // Mirrors boardCardUpdatedAt in pkg/hub/taskwatcher.go: max non-archived
+  // session updated_at (fallback started_at), then the issue's updated_at.
+  let best = "";
+  for (const s of liveCardSessions(card)) {
+    if (!s) continue;
+    let t = String(s.updated_at || "").trim();
+    if (t === "") t = String(s.started_at || "").trim();
+    if (t && t > best) best = t;
+  }
+  if (best === "" && card && card.issue) {
+    best = String(card.issue.updated_at || "").trim();
+  }
+  return best || null;
+}
+
+function boardCompletedAt(card) {
+  // Completion signal priority: PR merged_at → issue closed_at → max session ended_at.
+  const pr = card && card.pr;
+  if (pr && String(pr.merged_at || "").trim()) return String(pr.merged_at).trim();
+  const issue = card && card.issue;
+  if (issue && String(issue.closed_at || "").trim()) return String(issue.closed_at).trim();
+  let best = "";
+  for (const s of liveCardSessions(card)) {
+    if (!s) continue;
+    const t = String(s.ended_at || "").trim();
+    if (t && t > best) best = t;
+  }
+  return best || null;
+}
+
+function boardSortValue(sortId, card) {
+  switch (sortId) {
+    case "created-asc":
+    case "created-desc":
+      return boardCreatedAt(card);
+    case "updated-asc":
+    case "updated-desc":
+      return boardUpdatedAt(card);
+    case "completed-asc":
+    case "completed-desc":
+      return boardCompletedAt(card);
+    case "issue-asc":
+    case "issue-desc": {
+      const n = boardIssueNumber(card);
+      return n > 0 ? n : null;
+    }
+    case "pr-asc":
+    case "pr-desc": {
+      const n = boardPRNumber(card);
+      return n > 0 ? n : null;
+    }
+    default:
+      return null;
+  }
+}
+
+function boardSortTieBreak(x, y) {
+  const rc = String((x.card && x.card.repo) || "").localeCompare(String((y.card && y.card.repo) || ""));
+  if (rc) return rc;
+  return x.idx - y.idx; // current server order
+}
+
+// Sorts a copy of cards by the active sort; never mutates the input list.
+// Cards with no value for the sort always sort last in both directions.
+function sortBoardCardsList(cards, sortId) {
+  if (!sortId || sortId === "default") return cards.slice();
+  const dir = sortId.endsWith("-desc") ? -1 : 1;
+  return cards
+    .map((card, idx) => ({ card, idx, key: boardSortValue(sortId, card) }))
+    .sort((x, y) => {
+      const xMissing = x.key == null, yMissing = y.key == null;
+      if (xMissing && yMissing) return boardSortTieBreak(x, y);
+      if (xMissing) return 1;
+      if (yMissing) return -1;
+      let c;
+      if (typeof x.key === "number") c = x.key - y.key;
+      else c = String(x.key) < String(y.key) ? -1 : String(x.key) > String(y.key) ? 1 : 0;
+      if (c !== 0) return c * dir;
+      return boardSortTieBreak(x, y);
+    })
+    .map((w) => w.card);
+}
+
 function boardIssueN(card) { return boardIssueNumber(card) || 0; }
 function boardPRN(card) { return boardPRNumber(card) || 0; }
 function cardOpenActive(card) {
@@ -1221,12 +1333,13 @@ function populateBoardCards(container) {
   const allCards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
   const base = showStandaloneCards ? allCards : allCards.filter(isPipelineCard);
   const filtered = base.filter(matchBoardFilters);
+  const sorted = sortBoardCardsList(filtered, boardFilters.sort);
   container.textContent = "";
-  if (!filtered.length) {
+  if (!sorted.length) {
     container.append(el("div", "board-empty dim", boardEmptyMessage()));
     return;
   }
-  for (const card of filtered) container.append(renderBoardCard(card));
+  for (const card of sorted) container.append(renderBoardCard(card));
 }
 
 function applyBoardFilters() {
@@ -1307,6 +1420,21 @@ function renderBoard(data) {
     applyBoardFilters();
   });
   repoWrap.append(repoSel);
+  const sortWrap = el("label", "board-filter-item");
+  sortWrap.append(el("span", "board-filter-label", "Sort"));
+  const sortSel = el("select", "board-filter-sort");
+  for (const f of BOARD_SORT_OPTIONS) {
+    const o = el("option", null, f.label);
+    o.value = f.id;
+    sortSel.append(o);
+  }
+  sortSel.value = boardFilters.sort;
+  sortSel.addEventListener("change", () => {
+    boardFilters.sort = sortSel.value;
+    saveBoardFilters();
+    applyBoardFilters();
+  });
+  sortWrap.append(sortSel);
   const searchInput = el("input", "board-filter-search");
   searchInput.type = "search";
   searchInput.placeholder = "Search repo, issue, PR, title, labels…";
@@ -1323,13 +1451,15 @@ function renderBoard(data) {
     boardFilters.state = "all";
     boardFilters.repo = "all";
     boardFilters.search = "";
+    boardFilters.sort = "default";
     saveBoardFilters();
     stateSel.value = "all";
     repoSel.value = "all";
+    sortSel.value = "default";
     searchInput.value = "";
     applyBoardFilters();
   };
-  filterBar.append(stateWrap, repoWrap, searchInput, boardClearBtn);
+  filterBar.append(stateWrap, repoWrap, sortWrap, searchInput, boardClearBtn);
   box.append(filterBar);
 
   boardCardsContainer = el("div", "board-cards");

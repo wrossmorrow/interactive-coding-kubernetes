@@ -2331,6 +2331,7 @@ function filterBarSelects(env) {
   return {
     state: findChildrenByClass(env.element("#board"), "board-filter-state")[0] || null,
     repo: findChildrenByClass(env.element("#board"), "board-filter-repo")[0] || null,
+    sort: findChildrenByClass(env.element("#board"), "board-filter-sort")[0] || null,
     search: findChildrenByClass(env.element("#board"), "board-filter-search")[0] || null,
     clear: findChildrenByClass(env.element("#board"), "board-filter-clear")[0] || null,
   };
@@ -2472,7 +2473,7 @@ test("Clear resets all filters and restores the unfiltered count", async () => {
   assert.equal(filterBarSelects(env).state.value, "all");
   assert.equal(filterBarSelects(env).repo.value, "all");
   assert.equal(filterBarSelects(env).search.value, "");
-  assert.deepEqual(storageBoardFilters(env), { state: "all", repo: "all", search: "" });
+  assert.deepEqual(storageBoardFilters(env), { state: "all", repo: "all", search: "", sort: "default" });
 });
 
 test("persisted filters are restored on a fresh board render", async () => {
@@ -2491,6 +2492,216 @@ test("persisted filters are restored on a fresh board render", async () => {
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "re-rendered state select" });
   assert.equal(findChildrenByClass(env.element("#board"), "board-filter-state")[0].value, "backlog", "persisted state survives re-render");
   assert.equal(boardCardEls(env).length, 1);
+});
+
+// ── π factory board sort (issue #123) ──
+
+const boardSortCardA = {
+  repo: "alpha/repo",
+  issue_number: 10,
+  issue: { number: 10, title: "Card A", state: "open", closed_at: "", updated_at: "2025-01-09T00:00:00Z", labels: [], html_url: "https://github.com/alpha/repo/issues/10" },
+  pr_number: 0,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_sort_a", session_name: "worker-a", session_kind: "interactive", status: "active", started_at: "2025-01-05T00:00:00Z", updated_at: "2025-01-09T00:00:00Z", ended_at: "" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardSortCardB = {
+  repo: "beta/repo",
+  issue_number: 20,
+  issue: { number: 20, title: "Card B", state: "open", closed_at: "", updated_at: "2025-01-05T00:00:00Z", labels: [], html_url: "https://github.com/beta/repo/issues/20" },
+  pr_number: 30,
+  pr: { number: 30, title: "PR B", state: "closed", merged: true, merged_at: "2025-01-07T00:00:00Z", merge_commit_sha: "abc", base: "main", head: "bot/issue-20", body: "", changed_files: 1, additions: 5, deletions: 2, html_url: "https://github.com/beta/repo/pull/30" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_sort_b", session_name: "worker-b", session_kind: "interactive", status: "closed", started_at: "2025-01-01T00:00:00Z", updated_at: "2025-01-05T00:00:00Z", ended_at: "2025-01-06T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardSortCardC = {
+  repo: "alpha/repo",
+  issue_number: 30,
+  issue: { number: 30, title: "Card C", state: "closed", closed_at: "2025-01-06T00:00:00Z", updated_at: "2025-01-06T00:00:00Z", labels: [], html_url: "https://github.com/alpha/repo/issues/30" },
+  pr_number: 0,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_sort_c", session_name: "worker-c", session_kind: "interactive", status: "closed", started_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-03T00:00:00Z", ended_at: "2025-01-08T00:00:00Z" },
+    // Archived sessions must be excluded from timestamp computations.
+    { session_id: "sess_sort_c_archived", session_name: "worker-c-old", session_kind: "interactive", status: "closed", archived: true, started_at: "2024-12-31T00:00:00Z", updated_at: "2024-12-31T00:00:00Z", ended_at: "2024-12-31T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardSortCardD = {
+  repo: "beta/repo",
+  issue_number: 0,
+  issue: null,
+  pr_number: 0,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_sort_d", session_name: "planner-d", session_kind: "planner", status: "closed", started_at: "2025-01-06T00:00:00Z", updated_at: "2025-01-07T00:00:00Z", ended_at: "2025-01-11T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+const boardSortCardsResponse = () => ({
+  generated_at: "2025-01-03T00:00:00Z",
+  github_configured: true,
+  cards: [boardSortCardA, boardSortCardB, boardSortCardC, boardSortCardD],
+});
+
+function cardIssueLabel(cardEl) {
+  const link = findChildrenByClass(cardEl, "board-link").find((l) => /^issue #/.test(l.textContent));
+  return link ? link.textContent.replace("issue #", "") : "(no-issue)";
+}
+
+function sortedCardIssueLabels(env) {
+  return boardCardEls(env).map(cardIssueLabel);
+}
+
+function setSort(env, value) {
+  const { sort } = filterBarSelects(env);
+  sort.value = value;
+  sort._fire("change");
+}
+
+test("board sort select renders the full option list with default selected", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  const { sort } = filterBarSelects(env);
+  assert.ok(sort, "sort select rendered");
+  assert.deepEqual(sort.children.map((o) => o.value), ["default", "created-asc", "created-desc", "updated-asc", "updated-desc", "completed-asc", "completed-desc", "issue-asc", "issue-desc", "pr-asc", "pr-desc"]);
+  assert.equal(sort.value, "default");
+  assert.deepEqual(sortedCardIssueLabels(env), ["10", "20", "30", "(no-issue)"], "server order preserved by default");
+});
+
+test("created sort orders by min non-archived session started_at", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  setSort(env, "created-asc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "20,30,10,(no-issue)", { what: "created-asc order" });
+  setSort(env, "created-desc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "(no-issue),10,30,20", { what: "created-desc order" });
+});
+
+test("updated sort orders by max non-archived session updated_at (fallback started_at)", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  setSort(env, "updated-asc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "30,20,(no-issue),10", { what: "updated-asc order" });
+  setSort(env, "updated-desc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "10,(no-issue),20,30", { what: "updated-desc order" });
+});
+
+test("completed sort prefers pr.merged_at, then issue.closed_at, then max session ended_at; no signal sorts last", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  setSort(env, "completed-asc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "30,20,(no-issue),10", { what: "completed-asc order" });
+  setSort(env, "completed-desc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "(no-issue),20,30,10", { what: "completed-desc order" });
+});
+
+test("issue sort orders by issue number with no-issue cards last", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  setSort(env, "issue-asc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "10,20,30,(no-issue)", { what: "issue-asc order" });
+  setSort(env, "issue-desc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "30,20,10,(no-issue)", { what: "issue-desc order" });
+});
+
+test("pr sort orders by pr number with no-PR cards last, ties broken by repo then server order", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  setSort(env, "pr-asc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "20,10,30,(no-issue)", { what: "pr-asc order" });
+  setSort(env, "pr-desc");
+  await waitFor(() => sortedCardIssueLabels(env).join(",") === "20,10,30,(no-issue)", { what: "pr-desc order" });
+});
+
+test("sort selection persists to piworkbench.boardFilters and restores on re-render", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  setSort(env, "updated-desc");
+  assert.equal(storageBoardFilters(env).sort, "updated-desc");
+
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => filterBarSelects(env).sort && filterBarSelects(env).sort.value === "updated-desc", { what: "restored updated-desc select" });
+  assert.deepEqual(sortedCardIssueLabels(env), ["10", "(no-issue)", "20", "30"], "persisted sort keeps the order");
+});
+
+test("persisted sort renders on a fresh board and invalid stored sorts fall back to default", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse(), boardFilters: { state: "all", repo: "all", search: "", sort: "completed-asc" } });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+  assert.equal(filterBarSelects(env).sort.value, "completed-asc");
+  assert.deepEqual(sortedCardIssueLabels(env), ["30", "20", "(no-issue)", "10"]);
+
+  const envBad = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse(), boardFilters: { state: "all", repo: "all", search: "", sort: "bogus-value" } });
+  await waitFor(() => boardCardEls(envBad).length === 4, { what: "board cards" });
+  assert.equal(filterBarSelects(envBad).sort.value, "default", "invalid stored sort falls back to default");
+  assert.deepEqual(sortedCardIssueLabels(envBad), ["10", "20", "30", "(no-issue)"], "invalid sort keeps server order");
+});
+
+test("sort composes with state/repo/search filters", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  setSort(env, "issue-desc");
+  const { repo } = filterBarSelects(env);
+  repo.value = "alpha/repo";
+  repo._fire("change");
+  await waitFor(() => boardCardEls(env).length === 2, { what: "alpha subset" });
+  assert.deepEqual(sortedCardIssueLabels(env), ["30", "10"], "subset stays sorted by issue-desc");
+
+  const { search } = filterBarSelects(env);
+  search.value = "Card C";
+  search._fire("input");
+  await waitFor(() => boardCardEls(env).length === 1, { what: "search narrowed" });
+  assert.deepEqual(sortedCardIssueLabels(env), ["30"]);
+
+  search.value = "";
+  search._fire("input");
+  repo.value = "all";
+  repo._fire("change");
+  await waitFor(() => boardCardEls(env).length === 4, { what: "all cards restored" });
+  assert.deepEqual(sortedCardIssueLabels(env), ["30", "20", "10", "(no-issue)"]);
+});
+
+test("Clear resets the sort select and storage", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardSortCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 4, { what: "board cards" });
+
+  setSort(env, "completed-desc");
+  assert.equal(storageBoardFilters(env).sort, "completed-desc");
+
+  filterBarSelects(env).clear.click();
+  await waitFor(() => boardCardEls(env).length === 4, { what: "all cards restored" });
+  assert.equal(filterBarSelects(env).sort.value, "default");
+  assert.equal(storageBoardFilters(env).sort, "default");
+  assert.deepEqual(storageBoardFilters(env), { state: "all", repo: "all", search: "", sort: "default" });
+  assert.deepEqual(sortedCardIssueLabels(env), ["10", "20", "30", "(no-issue)"], "server order restored");
 });
 
 test("zero-session backlog card renders issue title, labels and Solve button without an empty sessions row", async () => {
