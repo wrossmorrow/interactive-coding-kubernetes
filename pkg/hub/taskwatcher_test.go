@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -4170,4 +4171,206 @@ func boardChips(t *testing.T, rec *httptest.ResponseRecorder) map[int]string {
 		}
 	}
 	return out
+}
+
+// boardSweepLogLine returns the single "board sweep:" stats line in buf, or
+// "" when none was logged.
+func boardSweepLogLine(t *testing.T, buf *bytes.Buffer) string {
+	t.Helper()
+	line := ""
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(l, "board sweep:") {
+			if line != "" {
+				t.Fatalf("multiple board sweep lines logged: %q", buf.String())
+			}
+			line = l
+		}
+	}
+	return line
+}
+
+// boardSweepStatField parses one integer counter (e.g. "f=", "304=", "nf=",
+// "cmp=") out of a board sweep stats line.
+func boardSweepStatField(t *testing.T, line, key string) int {
+	t.Helper()
+	i := strings.Index(line, " "+key)
+	if i < 0 {
+		t.Fatalf("stats line %q has no %s field", line, key)
+	}
+	rest := line[i+len(key)+1:]
+	if j := strings.IndexByte(rest, ' '); j >= 0 {
+		rest = rest[:j]
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil {
+		t.Fatalf("stats line %q: %s field %q is not an integer", line, key, rest)
+	}
+	return n
+}
+
+// TestBoardSweepStatsLineColdAndWarm drives two PollOnce sweeps against the
+// fake fetcher: a cold sweep with fresh fetches must log one compact stats
+// line with the reported counters; a warm sweep where everything revalidates
+// with 304 must stay silent.
+func TestBoardSweepStatsLineColdAndWarm(t *testing.T) {
+	// Not parallel: redirects the process-global stdlib log via log.SetOutput.
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-stats", Repo: "o/a", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 7})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/a#7"] = &hub.PullInfo{Number: 7, State: "open", Base: "main", HeadSHA: "hsha-7"}
+	fetcher.reviews["o/a#7"] = []hub.PullReview{{ID: 1, State: "COMMENTED"}}
+	fetcher.checks["o/a#hsha-7"] = []hub.CheckRunInfo{{Name: "ci"}}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+
+	var logBuf bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(oldLog)
+
+	// Cold sweep: open_issues + tags + pull + reviews + checks are all fresh.
+	w.PollOnce(context.Background())
+	line := boardSweepLogLine(t, &logBuf)
+	if line == "" {
+		t.Fatalf("cold sweep did not log a stats line: %q", logBuf.String())
+	}
+	if f := boardSweepStatField(t, line, "f="); f != 5 {
+		t.Fatalf("stats line %q: f = %d, want 5 (open_issues, tags, pull, reviews, checks)", line, f)
+	}
+	if n := boardSweepStatField(t, line, "304="); n != 0 {
+		t.Fatalf("stats line %q: 304 = %d, want 0", line, n)
+	}
+	if n := boardSweepStatField(t, line, "nf="); n != 0 {
+		t.Fatalf("stats line %q: nf = %d, want 0", line, n)
+	}
+	if n := boardSweepStatField(t, line, "cmp="); n != 0 {
+		t.Fatalf("stats line %q: cmp = %d, want 0", line, n)
+	}
+	if !strings.Contains(line, "rt=-") {
+		t.Fatalf("stats line %q: want rt=- when no rate-limit headers are seen", line)
+	}
+	if !strings.Contains(line, "dur=") {
+		t.Fatalf("stats line %q: want a dur= field", line)
+	}
+
+	// Warm sweep: every endpoint revalidates with 304 (the absent
+	// automerge policy is an uncounted error, not a request outcome) and no
+	// board data changed, so nothing may be logged.
+	logBuf.Reset()
+	w.PollOnce(context.Background())
+	if l := boardSweepLogLine(t, &logBuf); l != "" {
+		t.Fatalf("warm 304-only sweep logged a stats line %q; full log: %q", l, logBuf.String())
+	}
+}
+
+// TestBoardSweepStatsRateLimitEdgeTrigger verifies the X-RateLimit-Remaining
+// parsing and the edge-triggered emission rule: a warm sweep logs once when
+// headroom drops low, stays silent while it stays low, and re-arms (logging
+// again) once remaining recovers above the threshold and drops again.
+func TestBoardSweepStatsRateLimitEdgeTrigger(t *testing.T) {
+	// Not parallel: redirects the process-global stdlib log via log.SetOutput.
+	var mu sync.Mutex
+	remaining := "4990"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		rem := remaining
+		mu.Unlock()
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", rem)
+		body := `{}`
+		switch {
+		case strings.Contains(r.URL.Path, "/files"):
+			body = `[]`
+		case strings.Contains(r.URL.Path, "/pulls/"):
+			body = `{"number":1,"state":"open","base":{"ref":"main"},"head":{"ref":"main","sha":"hsha"},"labels":[]}`
+		case strings.Contains(r.URL.Path, "/reviews"):
+			body = `[]`
+		case strings.Contains(r.URL.Path, "/check-runs"):
+			body = `{"check_runs":[]}`
+		case strings.Contains(r.URL.Path, "/issues"):
+			body = `[]`
+		case strings.Contains(r.URL.Path, "/tags"):
+			body = `[]`
+		case strings.Contains(r.URL.Path, "automerge-policy.json"):
+			// {"maxChangedFiles":10}, base64-encoded.
+			body = `{"type":"file","encoding":"base64","content":"eyJtYXhDaGFuZ2VkRmlsZXMiOjEwfQ=="}`
+		}
+		etag := `"e` + r.URL.Path + `"`
+		w.Header().Set("ETag", etag)
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-rl", Repo: "o/a", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 1})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	w := hub.NewTaskWatcher(srv, &hub.GitHubBoardFetcher{BaseURL: server.URL}, 0)
+
+	var logBuf bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(oldLog)
+
+	setRemaining := func(v string) {
+		mu.Lock()
+		remaining = v
+		mu.Unlock()
+	}
+
+	// Sweep 1 (cold, healthy): non-trivial, so the line is emitted with the
+	// parsed rate-limit headroom.
+	w.PollOnce(context.Background())
+	line := boardSweepLogLine(t, &logBuf)
+	if line == "" {
+		t.Fatalf("cold sweep did not log a stats line: %q", logBuf.String())
+	}
+	if !strings.Contains(line, "rt=4990/5000") {
+		t.Fatalf("stats line %q: want rt=4990/5000", line)
+	}
+
+	// Sweep 2: everything revalidates with 304, but remaining dropped to 100
+	// (<= 10% of 5000): the low-headroom crossing logs exactly once.
+	setRemaining("100")
+	logBuf.Reset()
+	w.PollOnce(context.Background())
+	line = boardSweepLogLine(t, &logBuf)
+	if line == "" {
+		t.Fatalf("low-headroom crossing did not log a stats line; full log: %q", logBuf.String())
+	}
+	if !strings.Contains(line, "rt=100/5000") {
+		t.Fatalf("stats line %q: want rt=100/5000", line)
+	}
+
+	// Sweep 3: still low, already logged — the edge trigger must not repeat.
+	logBuf.Reset()
+	w.PollOnce(context.Background())
+	if l := boardSweepLogLine(t, &logBuf); l != "" {
+		t.Fatalf("sustained-low sweep re-logged %q; full log: %q", l, logBuf.String())
+	}
+
+	// Sweep 4: remaining recovers above the threshold — re-arm, silently.
+	setRemaining("4990")
+	logBuf.Reset()
+	w.PollOnce(context.Background())
+	if l := boardSweepLogLine(t, &logBuf); l != "" {
+		t.Fatalf("recovery sweep logged %q; full log: %q", l, logBuf.String())
+	}
+
+	// Sweep 5: drops low again after re-arming — logs once more.
+	setRemaining("100")
+	logBuf.Reset()
+	w.PollOnce(context.Background())
+	if l := boardSweepLogLine(t, &logBuf); l == "" {
+		t.Fatalf("second low-headroom crossing did not log; full log: %q", logBuf.String())
+	}
 }
