@@ -499,9 +499,10 @@ func (g *GitHubBoardFetcher) FetchOpenIssues(ctx context.Context, repo string, e
 		}
 		if s := boardSweepStatsFrom(ctx); s != nil {
 			s.observeHeaders(resp.Header)
-			if page > 0 {
-				// Each extra page is its own rate-limited request; the first
-				// page's outcome is counted by the statsBoardFetcher wrapper.
+			if page > 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				// Each extra 2xx page is its own rate-limited request; the
+				// first page's outcome (and any 304/404) is counted by the
+				// statsBoardFetcher wrapper, so it must not be counted here.
 				s.observeStatus(resp.StatusCode)
 			}
 		}
@@ -714,9 +715,10 @@ func (g *GitHubBoardFetcher) FetchTags(ctx context.Context, repo string, etag st
 		}
 		if s := boardSweepStatsFrom(ctx); s != nil {
 			s.observeHeaders(resp.Header)
-			if page > 0 {
-				// Each extra page is its own rate-limited request; the first
-				// page's outcome is counted by the statsBoardFetcher wrapper.
+			if page > 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				// Each extra 2xx page is its own rate-limited request; the
+				// first page's outcome (and any 304/404) is counted by the
+				// statsBoardFetcher wrapper, so it must not be counted here.
 				s.observeStatus(resp.StatusCode)
 			}
 		}
@@ -1870,8 +1872,9 @@ func (s *sweepStats) recordCall(err error, notModified bool) {
 }
 
 // observeStatus counts one HTTP response whose status is known (used for
-// pagination pages beyond the first of a fetch, and for 404s that get
-// remapped before reaching the caller, e.g. ErrAutomergePolicyAbsent).
+// extra 2xx pagination pages beyond the first of a fetch — 304/404 outcomes
+// are counted solely via recordCall — and for 404s that get remapped before
+// reaching the caller, e.g. ErrAutomergePolicyAbsent).
 func (s *sweepStats) observeStatus(status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
