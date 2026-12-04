@@ -2267,9 +2267,13 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 	return out
 }
 
-// sortBoardCards orders cards: live cards first (any active or
-// needs-attention session), then newest updated_at descending. Cards with only
-// paused sessions are not live: they sort below active cards.
+// sortBoardCards orders cards in a total order: live cards first (any active
+// or needs-attention session), then newest updated_at descending, then
+// repo ascending, then issue number ascending (issue-less last), then PR
+// number ascending (PR-less last), then the sorted non-archived session IDs
+// concatenated. Because the comparator never returns "equal" for distinct
+// cards, sort.Slice's instability is moot. Cards with only paused sessions
+// are not live: they sort below active cards.
 func sortBoardCards(cards []BoardCard) {
 	sort.Slice(cards, func(i, j int) bool {
 		ki := cardLive(cards[i])
@@ -2277,8 +2281,51 @@ func sortBoardCards(cards []BoardCard) {
 		if ki != kj {
 			return ki
 		}
-		return boardCardUpdatedAt(cards[i]) > boardCardUpdatedAt(cards[j])
+		if ti, tj := boardCardUpdatedAt(cards[i]), boardCardUpdatedAt(cards[j]); ti != tj {
+			return ti > tj
+		}
+		if cards[i].Repo != cards[j].Repo {
+			return cards[i].Repo < cards[j].Repo
+		}
+		if cards[i].IssueNumber != cards[j].IssueNumber {
+			return numberBefore(cards[i].IssueNumber, cards[j].IssueNumber)
+		}
+		if cards[i].PRNumber != cards[j].PRNumber {
+			return numberBefore(cards[i].PRNumber, cards[j].PRNumber)
+		}
+		return cardSessionIDsKey(cards[i]) < cardSessionIDsKey(cards[j])
 	})
+}
+
+// numberBefore reports whether a non-zero number sorts before b. Zero means
+// "absent" and sorts after every non-zero number.
+func numberBefore(a, b int) bool {
+	if a == 0 {
+		return false
+	}
+	if b == 0 {
+		return true
+	}
+	return a < b
+}
+
+// cardSessionIDsKey concatenates the card's non-archived session IDs in
+// ascending order, as the final tiebreaker (standalone cards can share repo,
+// timestamp, issue and PR numbers). Archived sessions are ignored, matching
+// the live/timestamp rules.
+func cardSessionIDsKey(c BoardCard) string {
+	ids := make([]string, 0, len(c.Sessions))
+	for i := range c.Sessions {
+		m := &c.Sessions[i]
+		if m.Archived {
+			continue
+		}
+		if s := strings.TrimSpace(m.SessionID); s != "" {
+			ids = append(ids, s)
+		}
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, "\x00")
 }
 
 // cardLive reports whether a card has an actively running session (active or
@@ -2298,6 +2345,11 @@ func cardLive(c BoardCard) bool {
 	return false
 }
 
+// boardCardUpdatedAt returns the newest non-archived session timestamp for
+// the card (updated_at, falling back to started_at). When the card has no
+// non-archived session with either timestamp, it deliberately falls back to
+// the GitHub issue's updated_at so session-less cards still sort by issue
+// activity; this fallback flows through the same sortBoardCards tiebreakers.
 func boardCardUpdatedAt(c BoardCard) string {
 	best := ""
 	for i := range c.Sessions {
