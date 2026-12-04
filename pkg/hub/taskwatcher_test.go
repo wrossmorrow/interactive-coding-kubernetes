@@ -3278,3 +3278,170 @@ func TestLatestTagsAccessor(t *testing.T) {
 		t.Fatalf("LatestTags with empty first tag = %v, want v0.1.0", got)
 	}
 }
+
+// TestBoardTagsSemverPreReleaseOrdering covers semver §11 pre-release
+// ordering end-to-end. The sorted tag list drives both the oldest-first
+// release-chip probe order and LatestTags, so a misordered pre-release suffix
+// would surface in both. With only the newest tag containing the merge commit,
+// the probe order is the full sorted list reversed, asserting that
+//   - v1.0.0-1.2 sorts older than v1.0.0-1.10 (numeric identifiers as ints);
+//   - v1.0.0-1.10 sorts older than v1.0.0-2 (leading identifier 1 < 2);
+//   - v1.0.0-2 (numeric) sorts older than v1.0.0-alpha (numeric < alphanumeric);
+//   - v1.0.0-alpha sorts older than v1.0.0-beta.2 (ASCII lexical);
+//   - v1.0.0-beta.2 sorts older than v1.0.0-beta.10 (numeric identifiers as ints);
+//   - v1.0.0 (no pre-release) sorts newer than any v1.0.0-* pre-release;
+//   - v1.1.0-rc.1 sorts older than v1.1.0-rc.1.2 (prefix rule);
+//   - v1.1.0 sorts newer than its own pre-releases.
+//
+// LatestTags must report the correct newest tag (v1.1.0).
+func TestBoardTagsSemverPreReleaseOrdering(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// GitHub's reverse-lexicographical listing: plain string compare would
+	// place v1.0.0-1.2 after v1.0.0-1.10, beta.2 after beta.10, and misrank
+	// numeric vs alphanumeric suffixes — all wrong per semver §11.
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v1.1.0"},
+		{Tag: "v1.1.0-rc.1.2"},
+		{Tag: "v1.1.0-rc.1"},
+		{Tag: "v1.0.0"},
+		{Tag: "v1.0.0-beta.10"},
+		{Tag: "v1.0.0-beta.2"},
+		{Tag: "v1.0.0-alpha"},
+		{Tag: "v1.0.0-2"},
+		{Tag: "v1.0.0-1.10"},
+		{Tag: "v1.0.0-1.2"},
+	}
+	// Only the newest tag contains msha, so the oldest-first probe walks the
+	// entire sorted tag list before resolving.
+	for _, tag := range []string{
+		"v1.0.0-1.2", "v1.0.0-1.10", "v1.0.0-2", "v1.0.0-alpha",
+		"v1.0.0-beta.2", "v1.0.0-beta.10", "v1.0.0",
+		"v1.1.0-rc.1", "v1.1.0-rc.1.2",
+	} {
+		fetcher.compares["o/r#msha#"+tag] = 3
+	}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	// Probes run oldest-first: the probe order is the reverse of the sorted,
+	// newest-first tag list.
+	wantProbeOrder := []string{
+		"v1.0.0-1.2", // 2 < 10 as integers, not lexicographically
+		"v1.0.0-1.10",
+		"v1.0.0-2",     // leading identifier 1 < 2
+		"v1.0.0-alpha", // numeric identifiers sort below alphanumeric
+		"v1.0.0-beta.2",
+		"v1.0.0-beta.10", // 2 < 10 as integers
+		"v1.0.0",         // no pre-release is newer than any v1.0.0 pre-release
+		"v1.1.0-rc.1",    // shorter prefix list sorts below the longer one
+		"v1.1.0-rc.1.2",
+		"v1.1.0", // highest version is the newest
+	}
+	if len(fetcher.compareTags) != len(wantProbeOrder) {
+		t.Fatalf("probe order = %v, want %v", fetcher.compareTags, wantProbeOrder)
+	}
+	for i, want := range wantProbeOrder {
+		if fetcher.compareTags[i] != want {
+			t.Fatalf("probe order = %v, want %v (mismatch at %d)", fetcher.compareTags, wantProbeOrder, i)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.1.0" {
+		t.Fatalf("release = %q, want v1.1.0 (only containing tag)", got)
+	}
+
+	// LatestTags reports the first (newest) entry of the sorted list.
+	if got := w.LatestTags()["o/r"]; got != "v1.1.0" {
+		t.Fatalf("LatestTags[o/r] = %q, want v1.1.0", got)
+	}
+}
+
+// TestBoardTagsSemverPreReleaseOldestContainingWithPrereleases checks the
+// release-chip resolution when pre-releases bracket the containing tag: the
+// oldest containing tag (v1.0.0) must win, and probes newer than it must not
+// run.
+func TestBoardTagsSemverPreReleaseOldestContainingWithPrereleases(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v1.1.0"},
+		{Tag: "v1.1.0-rc.1"},
+		{Tag: "v1.0.0"},
+		{Tag: "v1.0.0-beta.10"},
+		{Tag: "v1.0.0-beta.2"},
+		{Tag: "v1.0.0-1.10"},
+		{Tag: "v1.0.0-1.2"},
+	}
+	// msha is contained in v1.0.0 and newer, not in any v1.0.0 pre-release.
+	for _, tag := range []string{"v1.0.0-1.2", "v1.0.0-1.10", "v1.0.0-beta.2", "v1.0.0-beta.10"} {
+		fetcher.compares["o/r#msha#"+tag] = 3
+	}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
+		t.Fatalf("release = %q, want v1.0.0 (oldest containing tag under semver ordering)", got)
+	}
+	for _, tag := range []string{"v1.1.0", "v1.1.0-rc.1"} {
+		if got := fetcher.calls["compare:o/r#msha#"+tag]; got != 0 {
+			t.Fatalf("compare calls for %s = %d, want 0 (probe must stop at v1.0.0)", tag, got)
+		}
+	}
+}
+
+// TestBoardTagsSemverPreReleaseReleaseBeatsPrerelease checks that a plain
+// release still outranks its pre-releases when both contain the merge commit:
+// the chip must be v1.0.0, not v1.0.0-rc.1, and LatestTags must report v1.0.0.
+func TestBoardTagsSemverPreReleaseReleaseBeatsPrerelease(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v1.0.0", Name: "v1.0.0"},
+		{Tag: "v1.0.0-rc.1", Name: "v1.0.0-rc.1"},
+	}
+	fetcher.compares["o/r#msha#v1.0.0-rc.1"] = 3
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
+		t.Fatalf("release = %q, want v1.0.0 (release outranks its pre-release)", got)
+	}
+	if got := w.LatestTags()["o/r"]; got != "v1.0.0" {
+		t.Fatalf("LatestTags[o/r] = %q, want v1.0.0", got)
+	}
+}
