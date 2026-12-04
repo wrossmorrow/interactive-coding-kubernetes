@@ -11,6 +11,7 @@ trap 'rm -rf "$WORK"' EXIT
 BIN="$WORK/bin"
 LOG="$WORK/calls.log"
 FAKE_ID="test-session-123"
+FAKE_BUCKET="test-sessions-bucket"
 
 mkdir -p "$BIN"
 : > "$LOG"
@@ -63,11 +64,12 @@ ok()   { pass=$((pass+1)); echo "PASS: $1"; }
 bad()  { fail=$((fail+1)); echo "FAIL: $1"; }
 
 # --- fix-session.sh ------------------------------------------------------
-OUT=$( env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/fix-session.sh" "$FAKE_ID" 2>&1 )
-if [[ "$OUT" == *"TARGET_REPO"* ]]; then
-    grep -q "gcloud" <<< "$(cat "$LOG")" && bad "fix-session: TARGET_REPO unset attempted gcloud call" || ok "fix-session: refuses to run without TARGET_REPO"
+OUT=$( env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/fix-session.sh" "$FAKE_BUCKET" 2>&1 )
+rc=$?
+if [[ $rc -ne 0 ]] && [[ "$OUT" == *"Error:"* ]]; then
+    grep -q "gcloud" "$LOG" && bad "fix-session: missing args attempted gcloud call" || ok "fix-session: refuses to run without required args"
 else
-    bad "fix-session: missing TARGET_REPO guard (got: $OUT)"
+    bad "fix-session: missing arg guard failed (rc=$rc got: $OUT)"
 fi
 : > "$LOG"
 
@@ -78,7 +80,7 @@ echo "gcloud $*" >> "$LOG"
 exit 1
 STUB
 chmod +x "$BIN/gcloud"
-OUT=$( env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" TARGET_REPO=owner/repo bash "$HERE/fix-session.sh" "$FAKE_ID" 2>&1 <<< "ok" )
+OUT=$( env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/fix-session.sh" "$FAKE_BUCKET" "owner/repo" "$FAKE_ID" 2>&1 <<< "ok" )
 rc=$?
 if [[ $rc -ne 0 ]] && ! grep -q -- "--content-type" "$LOG"; then
     ok "fix-session: aborts when download fails (no upload)"
@@ -99,16 +101,27 @@ printf '{"repo":"old/repo","session_id":"test-session-123","state":"closed"}' > 
 STUB
 chmod +x "$BIN/gcloud"
 : > "$LOG"
-OUT=$( env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" TARGET_REPO=owner/repo bash "$HERE/fix-session.sh" "$FAKE_ID" 2>&1 <<< "ok" )
+OUT=$( env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/fix-session.sh" "$FAKE_BUCKET" "owner/repo" "$FAKE_ID" 2>&1 <<< "ok" )
 if [[ -f /tmp/metadata.fixed.json ]] && jq -e '.repo == "owner/repo"' /tmp/metadata.fixed.json > /dev/null \
+   && grep -q -- "gs://$FAKE_BUCKET/sessions/$FAKE_ID/metadata.json" "$LOG" \
    && grep -q -- "--content-type" "$LOG"; then
-    ok "fix-session: uploads repo rewritten to TARGET_REPO"
+    ok "fix-session: uploads repo rewritten to target repo"
 else
     bad "fix-session: happy path incomplete: $OUT"
 fi
 
 # --- rm-session.sh -------------------------------------------------------
-OUT=$( cd "$WORK" && env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/rm-session.sh" "$FAKE_ID" <<< "no" 2>&1 )
+: > "$LOG"
+OUT=$( cd "$WORK" && env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/rm-session.sh" "$FAKE_BUCKET" 2>&1 )
+rc=$?
+if [[ $rc -ne 0 ]] && ! grep -q "gcloud" "$LOG"; then
+    ok "rm-session: refuses to run without required args"
+else
+    bad "rm-session: missing arg guard failed (rc=$rc got: $OUT)"
+fi
+
+: > "$LOG"
+OUT=$( cd "$WORK" && env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/rm-session.sh" "$FAKE_BUCKET" "$FAKE_ID" <<< "no" 2>&1 )
 rc=$?
 if [[ $rc -ne 0 ]] && ! grep -q -- "storage rm" "$LOG"; then
     ok "rm-session: aborts without confirmation (no remote delete)"
@@ -117,12 +130,21 @@ else
 fi
 
 : > "$LOG"
-OUT=$( cd "$WORK" && env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/rm-session.sh" --yes "$FAKE_ID" 2>&1 )
+OUT=$( cd "$WORK" && env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/rm-session.sh" --yes "$FAKE_BUCKET" "$FAKE_ID" 2>&1 )
 rc=$?
-if [[ $rc -eq 0 ]] && grep -q -- "storage rm" "$LOG"; then
+if [[ $rc -eq 0 ]] && grep -q -- "storage rm -r gs://$FAKE_BUCKET/sessions/$FAKE_ID/" "$LOG"; then
     ok "rm-session: --yes skips prompt and deletes"
 else
     bad "rm-session: --yes did not delete (rc=$rc): $OUT"
+fi
+
+: > "$LOG"
+OUT=$( cd "$WORK" && env -i PATH="$PATH" LOG="$LOG" HOME="$HOME" bash "$HERE/rm-session.sh" --yes "gs://$FAKE_BUCKET" "$FAKE_ID" 2>&1 )
+rc=$?
+if [[ $rc -eq 0 ]] && grep -q -- "storage rm -r gs://$FAKE_BUCKET/sessions/$FAKE_ID/" "$LOG" && ! grep -q "gs://gs://" "$LOG"; then
+    ok "rm-session: strips gs:// prefix from bucket argument"
+else
+    bad "rm-session: gs:// prefix handling failed (rc=$rc): $OUT"
 fi
 
 # --- check-mcp.sh --------------------------------------------------------

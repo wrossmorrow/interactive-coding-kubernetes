@@ -3,16 +3,17 @@
 set -euo pipefail
 
 ASSUME_YES=0
-SESSION_ID=""
+ARGS=()
 for arg in "$@"; do
     case "$arg" in
         --yes|-y) ASSUME_YES=1 ;;
-        *) SESSION_ID="$arg" ;;
+        *) ARGS+=("$arg") ;;
     esac
 done
-SESSION_ID="${SESSION_ID:?Error: Missing required first argument, session_id}"
+BUCKET_NAME="${ARGS[0]:?Error: Missing required first argument, bucket name}"
+SESSION_ID="${ARGS[1]:?Error: Missing required second argument, session_id}"
 
-BUCKET="gs://agentrunner-515823-agentreview-sessions"
+BUCKET="gs://${BUCKET_NAME#gs://}"
 KEY="sessions/$SESSION_ID/"
 
 mkdir -p ./backup/sessions/
