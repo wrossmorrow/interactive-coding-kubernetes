@@ -2893,6 +2893,116 @@ func TestBoardRouteMergedCardReleaseExcludesNonSemverAliasesAtTail(t *testing.T)
 	}
 }
 
+func TestBoardRouteReleaseKeepsNonSemverTagsWhenNoSemverExists(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// Date-based tags only (GitHub order: newest-first). No full semver at
+	// all, so nothing may be dropped.
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "20250601", Name: "20250601"},
+		{Tag: "20250501", Name: "20250501"},
+	}
+	// msha is contained in the oldest tag, 20250501.
+	fetcher.compares["o/r#msha#20250501"] = 0
+	fetcher.compares["o/r#msha#20250601"] = 3
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	// Release chip resolves from the oldest containing tag.
+	if got := w.LatestTags()["o/r"]; got != "20250601" {
+		t.Fatalf("LatestTags[o/r] = %q, want 20250601", got)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "20250501" {
+		t.Fatalf("release = %q, want 20250501 (oldest non-semver tag containing the merge)", got)
+	}
+	// Probing must still go oldest-first.
+	if len(fetcher.compareTags) == 0 || fetcher.compareTags[0] != "20250501" {
+		t.Fatalf("probe order = %v, want first probe 20250501", fetcher.compareTags)
+	}
+}
+
+func TestBoardRouteReleaseAliasOnlyTags(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// Alias-only repo: v1.2 and v1 are not full semver (v1 lacks a patch
+	// component). They must survive so chips/latest_tags still work.
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v1.2", Name: "v1.2"},
+		{Tag: "v1", Name: "v1"},
+	}
+	fetcher.compares["o/r#msha#v1"] = 0
+	fetcher.compares["o/r#msha#v1.2"] = 3
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	if got := w.LatestTags()["o/r"]; got != "v1.2" {
+		t.Fatalf("LatestTags[o/r] = %q, want v1.2", got)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1" {
+		t.Fatalf("release = %q, want v1 (oldest alias-only tag containing the merge)", got)
+	}
+}
+
+func TestBoardRouteReleaseSingleSemverTagNeverResolvesToAlias(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// One real semver tag plus an alias that also contains the merge: the
+	// alias must never win or shadow the real release.
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v1.0.0", Name: "v1.0.0"},
+		{Tag: "v1", Name: "v1"},
+	}
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+	fetcher.compares["o/r#msha#v1"] = 0
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
+		t.Fatalf("release = %q, want v1.0.0 (semver beats alias)", got)
+	}
+	if got := fetcher.calls["compare:o/r#msha#v1"]; got != 0 {
+		t.Fatalf("compare calls for alias v1 = %d, want 0", got)
+	}
+	if got := w.LatestTags()["o/r"]; got != "v1.0.0" {
+		t.Fatalf("LatestTags[o/r] = %q, want v1.0.0", got)
+	}
+}
+
 func TestBoardRouteLatestTags(t *testing.T) {
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})
