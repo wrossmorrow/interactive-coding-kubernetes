@@ -901,6 +901,16 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				meta.LastReviewSessionID = ""
 				meta.WakeSummary = ""
 				meta.LastWakeAt = ""
+				// Mirror the full-path flip: a stale needs-attention badge has
+				// no summary/counter left to clear once wake state is reset.
+				// Closed sessions keep their closed-by-design status.
+				if meta.Status == sessions.StatusNeedsAttention {
+					if running {
+						meta.Status = sessions.StatusActive
+					} else {
+						meta.Status = sessions.StatusPaused
+					}
+				}
 			}
 		}
 		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)

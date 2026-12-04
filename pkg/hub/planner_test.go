@@ -318,7 +318,7 @@ func TestRepoSettingsLinkageSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{"sess-repo-active": true}}
 	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
 	h := srv.Routes()
 
@@ -369,6 +369,43 @@ func TestRepoSettingsLinkageSemantics(t *testing.T) {
 	if meta.WakeupsSinceHumanTurn != 0 || meta.LastWakeAt != "" || meta.WakeSummary != "" || meta.LastProcessedReviewID != 0 {
 		t.Fatalf("retarget left stale wake-up state: %+v", meta)
 	}
+	// The stale needs-attention badge flips to paused/active like the full
+	// path (this session is not running per the fake spawner).
+	if meta.Status != sessions.StatusPaused {
+		t.Fatalf("status = %q after retarget, want %q", meta.Status, sessions.StatusPaused)
+	}
+
+	// A running needs-attention session flips to active on repo retarget.
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:             "sess-repo-active",
+		SessionKind:           sessions.KindInteractive,
+		Status:                sessions.StatusNeedsAttention,
+		Repo:                  "wrossmorrow/k8sgents",
+		WakeupsSinceHumanTurn: 2,
+		LastWakeAt:            "2026-01-01T00:00:00Z",
+	})
+	w = postSettings("sess-repo-active", `{"repo":"wrossmorrow/k8s-agents"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("running retarget status = %d: %s", w.Code, w.Body.String())
+	}
+	if meta = getStored("sess-repo-active"); meta.Status != sessions.StatusActive {
+		t.Fatalf("status = %q after retarget of running session, want %q", meta.Status, sessions.StatusActive)
+	}
+
+	// A closed session keeps its closed status; only needs-attention flips.
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-repo-closed",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        "wrossmorrow/k8sgents",
+	})
+	w = postSettings("sess-repo-closed", `{"repo":"wrossmorrow/k8s-agents"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("closed retarget status = %d: %s", w.Code, w.Body.String())
+	}
+	if meta = getStored("sess-repo-closed"); meta.Status != sessions.StatusClosed {
+		t.Fatalf("status = %q after retarget of closed session, want %q", meta.Status, sessions.StatusClosed)
+	}
 
 	seedSessionMeta(t, store, sessions.Metadata{
 		SessionID:             "sess-repo-noop",
@@ -396,6 +433,9 @@ func TestRepoSettingsLinkageSemantics(t *testing.T) {
 	}
 	if meta.IssueNumber != 7 {
 		t.Fatalf("issue_number = %d, want 7 (unrelated linkage must survive a repo-only update)", meta.IssueNumber)
+	}
+	if meta.Status != sessions.StatusNeedsAttention {
+		t.Fatalf("status = %q after no-op repo update, want %q unchanged", meta.Status, sessions.StatusNeedsAttention)
 	}
 }
 
