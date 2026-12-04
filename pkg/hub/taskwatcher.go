@@ -49,6 +49,11 @@ type BoardPR struct {
 	Deletions      int      `json:"deletions"`
 	HTMLURL        string   `json:"html_url"`
 	Labels         []string `json:"labels,omitempty"`
+	// ReviewState is the PR's GitHub review state ("approved",
+	// "changes_requested", "commented", or "unreviewed"), derived from the
+	// newest qualifying review. It is only populated for open, unmerged PRs;
+	// merged/closed cards carry the "PR merged"/"PR closed" chips instead.
+	ReviewState string `json:"review_state,omitempty"`
 }
 
 // BoardCheck is a single check-run on the merge (or head) commit.
@@ -192,6 +197,7 @@ type taskCard struct {
 	// Cached GitHub state (merged in by the watcher).
 	pr        *PullInfo
 	prFiles   []string
+	prReviews []PullReview
 	issue     *IssueInfo
 	checks    []CheckRunInfo
 	mainBuild *ActionsRunInfo
@@ -209,6 +215,9 @@ type BoardFetcher interface {
 	FetchPull(ctx context.Context, repo string, pr int, etag string) (*PullInfo, string, bool, error)
 	// FetchPullFiles returns the changed file paths for the PR (per_page=100).
 	FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error)
+	// FetchReviews returns the PR's reviews (per_page=100), oldest-first as
+	// GitHub returns them.
+	FetchReviews(ctx context.Context, repo string, pr int, etag string) ([]PullReview, string, bool, error)
 	FetchIssue(ctx context.Context, repo string, issue int, etag string) (*IssueInfo, string, bool, error)
 	// FetchOpenIssues returns the repo's open issues, skipping items that are
 	// pull requests (GitHub's /issues endpoint returns both).
@@ -389,6 +398,19 @@ func (g *GitHubBoardFetcher) FetchPullFiles(ctx context.Context, repo string, pr
 		}
 	}
 	return paths, newETag, false, nil
+}
+
+func (g *GitHubBoardFetcher) FetchReviews(ctx context.Context, repo string, pr int, etag string) ([]PullReview, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", g.baseURL(), repo, pr)
+	var raw []PullReview
+	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
+	if err != nil {
+		return nil, etag, false, err
+	}
+	if !fetched {
+		return nil, etag, true, nil
+	}
+	return raw, newETag, false, nil
 }
 
 func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue int, etag string) (*IssueInfo, string, bool, error) {
@@ -1358,6 +1380,7 @@ type TaskWatcher struct {
 	terminal    map[string]bool
 	prData      map[string]*PullInfo
 	filesData   map[string][]string
+	reviewsData map[string][]PullReview
 	issueData   map[string]*IssueInfo
 	checksData  map[string][]CheckRunInfo
 	runsData    map[string][]ActionsRunInfo
@@ -1406,6 +1429,7 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		terminal:           map[string]bool{},
 		prData:             map[string]*PullInfo{},
 		filesData:          map[string][]string{},
+		reviewsData:        map[string][]PullReview{},
 		issueData:          map[string]*IssueInfo{},
 		checksData:         map[string][]CheckRunInfo{},
 		runsData:           map[string][]ActionsRunInfo{},
@@ -1524,6 +1548,7 @@ func (w *TaskWatcher) applyCache(c *taskCard) {
 	w.mu.Lock()
 	pr := w.prData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
 	files := w.filesData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
+	reviews := w.reviewsData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
 	issue := w.issueData[fmt.Sprintf("%s#%d", c.repo, c.issueNumber)]
 	policy := w.policyData[c.repo]
 	if issue == nil && c.issueNumber > 0 {
@@ -1542,6 +1567,7 @@ func (w *TaskWatcher) applyCache(c *taskCard) {
 	if c.prNumber > 0 && pr != nil {
 		c.pr = pr
 		c.prFiles = files
+		c.prReviews = reviews
 		w.mu.Lock()
 		// Checks always reflect the PR head-commit CI — the automerge
 		// prerequisite — for open AND merged PRs (Option A). The
@@ -1794,6 +1820,13 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, sweep *sweepSta
 				changed = true
 			}
 		}
+		if pr != nil && !pr.Merged && pr.State == "open" {
+			// Review state only matters while the PR is still open; merged and
+			// closed cards show "PR merged"/"PR closed" instead.
+			if w.fetchPRReviews(ctx, repo, c.prNumber) {
+				changed = true
+			}
+		}
 		if pr != nil {
 			if pr.Merged && pr.MergeCommitSHA != "" {
 				runsKey := repo + "#" + pr.MergeCommitSHA
@@ -1927,6 +1960,64 @@ func (w *TaskWatcher) getFiles(repo string, pr int) []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.filesData[fmt.Sprintf("%s#%d", repo, pr)]
+}
+
+func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) bool {
+	key := "pr-reviews:" + repo + "#" + strconv.Itoa(pr)
+	w.mu.Lock()
+	etag := w.etags[key]
+	w.mu.Unlock()
+	reviews, newETag, notModified, err := w.fetcher.FetchReviews(ctx, repo, pr, etag)
+	if err != nil {
+		log.Printf("board poll %s#%d reviews: %v", repo, pr, err)
+		return false
+	}
+	if notModified || reviews == nil {
+		return false
+	}
+	changed := !jsonDeepEqual(w.getPRReviews(repo, pr), reviews)
+	w.mu.Lock()
+	w.reviewsData[fmt.Sprintf("%s#%d", repo, pr)] = reviews
+	if newETag != "" {
+		w.etags[key] = newETag
+	}
+	w.mu.Unlock()
+	return changed
+}
+
+func (w *TaskWatcher) getPRReviews(repo string, pr int) []PullReview {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.reviewsData[fmt.Sprintf("%s#%d", repo, pr)]
+}
+
+// deriveReviewState maps the PR's review list to a single board state: the
+// latest review by ID wins, skipping PENDING (not yet submitted) and DISMISSED
+// (no longer counts). No qualifying review maps to "unreviewed".
+func deriveReviewState(reviews []PullReview) string {
+	var latest *PullReview
+	for i := range reviews {
+		r := &reviews[i]
+		if r.State == "PENDING" || r.State == "DISMISSED" {
+			continue
+		}
+		if latest == nil || r.ID > latest.ID {
+			latest = r
+		}
+	}
+	if latest == nil {
+		return "unreviewed"
+	}
+	switch latest.State {
+	case "APPROVED":
+		return "approved"
+	case "CHANGES_REQUESTED":
+		return "changes_requested"
+	case "COMMENTED":
+		return "commented"
+	default:
+		return "unreviewed"
+	}
 }
 
 func (w *TaskWatcher) fetchIssue(ctx context.Context, repo string, issue int) bool {
@@ -2363,6 +2454,9 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 				Deletions:      c.pr.Deletions,
 				HTMLURL:        c.pr.HTMLURL,
 				Labels:         c.pr.Labels,
+			}
+			if !c.pr.Merged && c.pr.State == "open" {
+				card.PR.ReviewState = deriveReviewState(c.prReviews)
 			}
 		}
 		if c.issue != nil {

@@ -546,6 +546,15 @@ function stageChips(card) {
   } else if (pr.merged) chips.push({ text: "PR merged", cls: "pass" });
   else if (pr.state === "closed") chips.push({ text: "PR closed", cls: "dim" });
   else chips.push({ text: "PR open", cls: "active" });
+  // Review-state chip (orthogonal to the auto-merge policy chips below):
+  // only for open, unmerged PRs; an absent review_state renders as unreviewed.
+  if (pr && !pr.merged && pr.state === "open") {
+    const rs = pr.review_state || "unreviewed";
+    if (rs === "approved") chips.push({ text: "approved ✓", cls: "pass" });
+    else if (rs === "changes_requested") chips.push({ text: "changes requested", cls: "fail" });
+    else if (rs === "commented") chips.push({ text: "commented", cls: "warn" });
+    else chips.push({ text: "unreviewed", cls: "dim" });
+  }
   const checks = Array.isArray(card.checks) ? card.checks : [];
   if (checks.length) {
     const outcomes = checks.map(classifyCheckOutcome);

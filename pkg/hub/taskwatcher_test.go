@@ -25,6 +25,7 @@ type fakeBoardFetcher struct {
 	mu          sync.Mutex
 	pulls       map[string]*hub.PullInfo
 	files       map[string][]string
+	reviews     map[string][]hub.PullReview
 	issues      map[string]*hub.IssueInfo
 	checks      map[string][]hub.CheckRunInfo
 	runs        map[string][]hub.ActionsRunInfo
@@ -44,6 +45,7 @@ func newFakeBoardFetcher() *fakeBoardFetcher {
 	return &fakeBoardFetcher{
 		pulls:      map[string]*hub.PullInfo{},
 		files:      map[string][]string{},
+		reviews:    map[string][]hub.PullReview{},
 		issues:     map[string]*hub.IssueInfo{},
 		checks:     map[string][]hub.CheckRunInfo{},
 		runs:       map[string][]hub.ActionsRunInfo{},
@@ -98,6 +100,22 @@ func (f *fakeBoardFetcher) FetchPullFiles(_ context.Context, repo string, pr int
 	e := f.nextETag("files:" + key)
 	f.tegs["files:"+key] = e
 	return f.files[key], e, false, nil
+}
+
+func (f *fakeBoardFetcher) FetchReviews(_ context.Context, repo string, pr int, etag string) ([]hub.PullReview, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fmt.Sprintf("%s#%d", repo, pr)
+	f.calls["reviews:"+key]++
+	if f.notModified(etag, "reviews:"+key) {
+		return nil, etag, true, nil
+	}
+	if f.reviews[key] == nil {
+		return nil, etag, false, nil
+	}
+	e := f.nextETag("reviews:" + key)
+	f.tegs["reviews:"+key] = e
+	return f.reviews[key], e, false, nil
 }
 
 func (f *fakeBoardFetcher) FetchIssue(_ context.Context, repo string, issue int, etag string) (*hub.IssueInfo, string, bool, error) {
@@ -446,6 +464,122 @@ func TestFetchCheckRunsLatestFilterAndDedupsByID(t *testing.T) {
 	}
 	if out[0].Id != 20 || out[0].Name != "build" || out[0].Conclusion != "success" {
 		t.Fatalf("deduped check = %+v, want highest-id (id=20) success attempt", out[0])
+	}
+}
+
+func TestFetchReviewsDecodesAndPassesETag(t *testing.T) {
+	var gotIfNoneMatch string
+	var gotRequestURI string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRequestURI = r.URL.RequestURI()
+		gotIfNoneMatch = r.Header.Get("If-None-Match")
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`[{"id":1,"state":"APPROVED","submitted_at":"2026-08-01T10:00:00Z"}]`))
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	out, _, notModified, err := fetcher.FetchReviews(context.Background(), "o/r", 52, "etag-9")
+	if err != nil {
+		t.Fatalf("FetchReviews err = %v", err)
+	}
+	if notModified {
+		t.Fatal("notModified = true, want false")
+	}
+	if !strings.Contains(gotRequestURI, "/repos/o/r/pulls/52/reviews") ||
+		!strings.Contains(gotRequestURI, "per_page=100") {
+		t.Fatalf("requested URL = %q, want /repos/o/r/pulls/52/reviews?per_page=100", gotRequestURI)
+	}
+	if gotIfNoneMatch != "etag-9" {
+		t.Fatalf("If-None-Match = %q, want etag-9", gotIfNoneMatch)
+	}
+	if len(out) != 1 || out[0].ID != 1 || out[0].State != "APPROVED" {
+		t.Fatalf("reviews = %+v, want one APPROVED review", out)
+	}
+}
+
+// TestBoardPRReviewStateDerivation covers the review-state chip derivation:
+// latest review by ID wins, PENDING/DISMISSED are skipped, and merged cards
+// carry no review_state.
+func TestBoardPRReviewStateDerivation(t *testing.T) {
+	store := newStore(t)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	openPull := func(n int) *hub.PullInfo {
+		return &hub.PullInfo{Number: n, State: "open", Merged: false, Base: "main", Head: fmt.Sprintf("bot/issue-%d", n), HeadSHA: fmt.Sprintf("hsha-%d", n)}
+	}
+	// 52: latest approval wins over an earlier changes-requested + comment.
+	fetcher.pulls["o/r#52"] = openPull(52)
+	fetcher.reviews["o/r#52"] = []hub.PullReview{
+		{ID: 1, State: "CHANGES_REQUESTED"},
+		{ID: 2, State: "COMMENTED"},
+		{ID: 3, State: "APPROVED"},
+	}
+	// 53: later CHANGES_REQUESTED overrides an earlier approval.
+	fetcher.pulls["o/r#53"] = openPull(53)
+	fetcher.reviews["o/r#53"] = []hub.PullReview{
+		{ID: 1, State: "APPROVED"},
+		{ID: 2, State: "CHANGES_REQUESTED"},
+	}
+	// 54: comment-only review.
+	fetcher.pulls["o/r#54"] = openPull(54)
+	fetcher.reviews["o/r#54"] = []hub.PullReview{{ID: 1, State: "COMMENTED"}}
+	// 55: DISMISSED/PENDING reviews are skipped; the approval still stands.
+	fetcher.pulls["o/r#55"] = openPull(55)
+	fetcher.reviews["o/r#55"] = []hub.PullReview{
+		{ID: 1, State: "APPROVED"},
+		{ID: 2, State: "DISMISSED"},
+		{ID: 3, State: "PENDING"},
+	}
+	// 56: no reviews at all → unreviewed.
+	fetcher.pulls["o/r#56"] = openPull(56)
+	// 58: only PENDING/DISMISSED reviews → unreviewed.
+	fetcher.pulls["o/r#58"] = openPull(58)
+	fetcher.reviews["o/r#58"] = []hub.PullReview{
+		{ID: 1, State: "PENDING"},
+		{ID: 2, State: "DISMISSED"},
+	}
+	// 57: merged → no review_state even though reviews exist.
+	fetcher.pulls["o/r#57"] = &hub.PullInfo{Number: 57, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.reviews["o/r#57"] = []hub.PullReview{{ID: 1, State: "APPROVED"}}
+
+	var metas []sessions.Metadata
+	for _, n := range []int{52, 53, 54, 55, 56, 57, 58} {
+		m := sessions.Metadata{SessionID: fmt.Sprintf("sess-%d", n), Repo: "o/r", SessionKind: sessions.KindReview, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: n}
+		seedBoardMeta(t, store, m)
+		metas = append(metas, m)
+	}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+	views := w.BoardCards(metas)
+	if len(views) != 7 {
+		t.Fatalf("cards = %d, want 7", len(views))
+	}
+	want := map[int]string{52: "approved", 53: "changes_requested", 54: "commented", 55: "approved", 56: "unreviewed", 57: "", 58: "unreviewed"}
+	for _, v := range views {
+		if v.PR == nil {
+			t.Fatalf("card pr = nil for PR %d", v.PRNumber)
+		}
+		got, ok := want[v.PR.Number]
+		if !ok {
+			t.Fatalf("unexpected PR %d", v.PR.Number)
+		}
+		if v.PR.ReviewState != got {
+			t.Fatalf("PR %d review_state = %q, want %q", v.PR.Number, v.PR.ReviewState, got)
+		}
+	}
+	// Merged PRs must not even fetch reviews.
+	if n := fetcher.callsFor("reviews:o/r#57"); n != 0 {
+		t.Fatalf("merged PR reviews fetch calls = %d, want 0", n)
+	}
+	// Open PRs fetch reviews exactly once.
+	for _, n := range []int{52, 53, 54, 55, 56, 58} {
+		if fetcher.callsFor(fmt.Sprintf("reviews:o/r#%d", n)) == 0 {
+			t.Fatalf("open PR %d never fetched reviews", n)
+		}
 	}
 }
 
@@ -2040,6 +2174,15 @@ func (c *countingFetcher) FetchPullFiles(ctx context.Context, repo string, pr in
 	var notModified bool
 	var err error
 	c.track(func() { out, tag, notModified, err = c.inner.FetchPullFiles(ctx, repo, pr, etag) })
+	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) FetchReviews(ctx context.Context, repo string, pr int, etag string) ([]hub.PullReview, string, bool, error) {
+	var out []hub.PullReview
+	var tag string
+	var notModified bool
+	var err error
+	c.track(func() { out, tag, notModified, err = c.inner.FetchReviews(ctx, repo, pr, etag) })
 	return out, tag, notModified, err
 }
 

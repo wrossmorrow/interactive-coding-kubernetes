@@ -863,7 +863,7 @@ const boardLiveCard = {
   issue_number: 7,
   issue: { number: 7, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/7" },
   pr_number: 11,
-  pr: { number: 11, title: "fix the thing", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-7", body: "", changed_files: 5, additions: 210, deletions: 44, html_url: "https://github.com/owner/repo/pull/11" },
+  pr: { number: 11, title: "fix the thing", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-7", body: "", changed_files: 5, additions: 210, deletions: 44, html_url: "https://github.com/owner/repo/pull/11", review_state: "approved" },
   checks: [{ name: "ci", status: "completed", conclusion: "success" }],
   main_build: null,
   policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: true, within_lines: true, blocked_path_hits: [] },
@@ -893,7 +893,7 @@ const boardExceededCard = {
   issue_number: 12,
   issue: { number: 12, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/12" },
   pr_number: 16,
-  pr: { number: 16, title: "big change", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-12", body: "", changed_files: 12, additions: 900, deletions: 500, html_url: "https://github.com/owner/repo/pull/16" },
+  pr: { number: 16, title: "big change", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-12", body: "", changed_files: 12, additions: 900, deletions: 500, html_url: "https://github.com/owner/repo/pull/16", review_state: "changes_requested" },
   checks: [{ name: "ci", status: "completed", conclusion: "failure" }],
   main_build: null,
   policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: false, within_lines: false, blocked_path_hits: ["charts/values.yaml"] },
@@ -946,6 +946,7 @@ test("factory board renders cards, policy problems, and merged/main-build states
   assert.ok(text.includes("issue #7"));
   assert.ok(text.includes("PR #11"));
   assert.ok(text.includes("PR open"));
+  assert.ok(text.includes("approved ✓"));
   assert.ok(text.includes("checks pass"));
   assert.ok(text.includes("auto-merge ✓"));
   assert.ok(text.includes("5 files"));
@@ -959,6 +960,9 @@ test("factory board renders cards, policy problems, and merged/main-build states
   assert.ok(!text.includes("exceeds maxChangedFiles"), "long blocked text must not render on the board");
   assert.ok(!text.includes("blockedPaths:"), "blocked path list must not render on the board");
   assert.ok(text.includes("checks fail"));
+  // Review-state chip is orthogonal to the auto-merge chips: this card has
+  // both the ⚠ no auto-merge chip and a "changes requested" review chip.
+  assert.ok(text.includes("changes requested"));
   assert.ok(text.includes("review ×1"));
   assert.ok(text.includes("review ×3"));
   assert.ok(text.includes("fix ×1"));
