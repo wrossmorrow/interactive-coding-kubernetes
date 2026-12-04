@@ -2775,14 +2775,184 @@ func TestBoardReleaseProbeBudgetBoundsFanOut(t *testing.T) {
 	srv.SetTaskWatcher(w)
 	w.PollOnce(context.Background())
 
-	if got := fetcher.callsFor("compare:"); got != 200 {
-		t.Fatalf("compare calls = %d, want 200 (budget cap)", got)
+	// Budget is sized per repo per tag-set change from actual need:
+	// 1 merged PR × 205 tags = 205 compares, so the full oldest-first probe
+	// completes within this tag-set change (no straggler under a flat cap).
+	if got := fetcher.callsFor("compare:"); got != 205 {
+		t.Fatalf("compare calls = %d, want 205 (merged PRs × tags)", got)
 	}
 
 	// Retrying the sweep must not spend more compares on the same tag set.
 	w.PollOnce(context.Background())
-	if got := fetcher.callsFor("compare:"); got != 200 {
-		t.Fatalf("compare calls = %d, want 200 (cap holds across sweeps)", got)
+	if got := fetcher.callsFor("compare:"); got != 205 {
+		t.Fatalf("compare calls = %d, want 205 (cap holds across sweeps)", got)
+	}
+}
+
+// TestBoardReleaseFreshWatcherResolvesOldClosedCard is a restart simulation
+// (#153): a card whose sessions are all closed and older than the 14-day
+// poll window is never poll-eligible, so on a fresh TaskWatcher (empty
+// in-memory PR/release caches) its release chip must still resolve when a
+// tag contains its merge commit.
+func TestBoardReleaseFreshWatcherResolvesOldClosedCard(t *testing.T) {
+	store := newStore(t)
+	old := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-old", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusClosed, UpdatedAt: old, PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Title: "shipped long ago", State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
+		t.Fatalf("release = %q, want v1.0.0 (out-of-window card must resolve on a fresh watcher)", got)
+	}
+}
+
+// TestBoardReleaseFreshWatcherKeepsChipAfterTagSetChange (#153): a merged
+// card with a completed main build (terminal) keeps its release chip across
+// a tag-set change on a fresh watcher — the new tag set invalidates the
+// in-memory resolutions, and the out-of-window card must re-resolve via the
+// per-repo resolution pass instead of losing its chip until the next push.
+func TestBoardReleaseFreshWatcherKeepsChipAfterTagSetChange(t *testing.T) {
+	store := newStore(t)
+	old := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-old", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusClosed, UpdatedAt: old, PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Title: "shipped", State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{{Name: "ci", Status: "completed", Conclusion: "success"}}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
+		t.Fatalf("release = %q, want v1.0.0 (initial resolution)", got)
+	}
+
+	// A new tag is pushed (does not contain the merge commit) and the hub
+	// restarts: fresh watcher, same fetcher.
+	fetcher.compares["o/r#msha#v2.0.0"] = 3
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v2.0.0", Name: "v2.0.0"}, {Tag: "v1.0.0", Name: "v1.0.0"}}
+	w2 := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w2)
+	w2.PollOnce(context.Background())
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
+		t.Fatalf("release = %q, want v1.0.0 (chip must survive the tag-set change on a fresh watcher)", got)
+	}
+}
+
+// TestBoardReleaseBudgetCoversAllMergedPRs (#153): a repo where
+// mergedPRs × tags exceeds the old flat cap of 200 must still resolve every
+// merged PR to its oldest containing tag within the same tag-set change —
+// no chip-less stragglers waiting for the next tag push.
+func TestBoardReleaseBudgetCoversAllMergedPRs(t *testing.T) {
+	store := newStore(t)
+	old := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	const nPRs = 10
+	for j := 1; j <= nPRs; j++ {
+		seedBoardMeta(t, store, sessions.Metadata{SessionID: fmt.Sprintf("sess-%d", j), Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusClosed, UpdatedAt: old, PRNumber: 50 + j})
+	}
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	// 25 tags, newest first: v1.0.24 .. v1.0.0. PR j (number 50+j, merge
+	// sha msha-j) is contained in tags v1.0.(14+j) and newer, so its oldest
+	// containing tag is v1.0.(14+j) and oldest-first probing costs 15+j
+	// compares. Total = 205 > 200 (old flat cap).
+	var tags []hub.BoardRelease
+	for i := 24; i >= 0; i-- {
+		tag := fmt.Sprintf("v1.0.%d", i)
+		tags = append(tags, hub.BoardRelease{Tag: tag, Name: tag})
+	}
+	fetcher.tags["o/r"] = tags
+	for j := 1; j <= nPRs; j++ {
+		sha := fmt.Sprintf("msha-%d", j)
+		fetcher.pulls[fmt.Sprintf("o/r#%d", 50+j)] = &hub.PullInfo{Number: 50 + j, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: sha, Base: "main"}
+		for i := 0; i <= 24; i++ {
+			key := fmt.Sprintf("o/r#%s#v1.0.%d", sha, i)
+			if i >= 14+j {
+				fetcher.compares[key] = 0
+			} else {
+				fetcher.compares[key] = 3
+			}
+		}
+	}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	wantTotal := 0
+	for j := 1; j <= nPRs; j++ {
+		wantTotal += 15 + j // = 205
+	}
+	if got := fetcher.callsFor("compare:"); got != wantTotal {
+		t.Fatalf("compare calls = %d, want %d (all PRs resolve within one tag-set change)", got, wantTotal)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		Cards []struct {
+			PRNumber int `json:"pr_number"`
+			Release  *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	byPR := map[int]string{}
+	for _, c := range resp.Cards {
+		if c.Release == nil {
+			t.Fatalf("card pr %d has no release chip (budget starved it)", c.PRNumber)
+		}
+		byPR[c.PRNumber] = c.Release.Tag
+	}
+	for j := 1; j <= nPRs; j++ {
+		want := fmt.Sprintf("v1.0.%d", 14+j)
+		if got := byPR[50+j]; got != want {
+			t.Fatalf("pr %d release = %q, want %q (oldest containing tag)", 50+j, got, want)
+		}
+	}
+
+	// A repeat sweep with unchanged tags must not re-probe.
+	before := fetcher.callsFor("compare:")
+	w.PollOnce(context.Background())
+	if got := fetcher.callsFor("compare:"); got != before {
+		t.Fatalf("compare calls grew from %d -> %d with unchanged tags", before, got)
 	}
 }
 
