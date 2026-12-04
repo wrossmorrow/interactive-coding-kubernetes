@@ -1000,8 +1000,10 @@ function addBoardActions(wrap, card) {
   const wantResume = !!wip && !prMerged && (prNum > 0 || issueN > 0);
   const plannerSession = liveCardSessions(card).find((s) => s && s.session_kind === "planner");
   // Remaining drafts must stay submittable even once the session carries an
-  // issue number (and even once the card is linked to an issue).
-  const wantPlannerSubmit = !!plannerSession;
+  // issue number (and even once the card is linked to an issue). The only
+  // exception: a closed session that is already linked to an issue — its
+  // drafts were submitted, so re-offering "Submit as Issue" invites duplicates.
+  const wantPlannerSubmit = !!plannerSession && !(plannerSession.status === "closed" && Number(plannerSession.issue_number) > 0);
   // Unlinked planner session + no card issue: allow linking the issue number.
   const wantLinkIssue = !!plannerSession && !issueN;
   // An in-flight write-branch run on this card must never be double-triggered.
@@ -1114,8 +1116,7 @@ function addBoardActions(wrap, card) {
   };
 
   if (wantPlannerSubmit) {
-    const label = wireButton("Submit as Issue", () => openSubmitIssueModal(plannerSession.session_id, card.repo));
-    updatePlannerSubmitLabel(label, plannerSession.session_id);
+    wireButton("Submit as Issue", () => openSubmitIssueModal(plannerSession.session_id, card.repo));
   }
   if (wantLinkIssue) wireButton("Link Issue #", () => showLinkIssueGuidance());
   if (wantSolve) wireButton(inFlight ? "Solving…" : "Solve", () => showGuidance("solve"), inFlight);
@@ -1372,7 +1373,13 @@ function updatePlannerSubmitLabel(btn, sessionId) {
 // and returns extractIssueDrafts() over its messages ([] on any failure).
 async function loadIssueDrafts(sessionId) {
   try {
-    await fetch(`/s/${encodeURIComponent(sessionId)}/api/flush`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+    // Best-effort flush only makes sense for a live session; a closed/paused
+    // session cannot flush, so the probe is a wasted round-trip. The transcript
+    // fetch stays unconditional — closed-session transcripts are valid and are
+    // needed when opening the modal.
+    if (isLiveSession(H.sessions.get(sessionId))) {
+      await fetch(`/s/${encodeURIComponent(sessionId)}/api/flush`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+    }
     const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/transcript`);
     if (!r.ok) return [];
     const data = await r.json();

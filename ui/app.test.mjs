@@ -2354,16 +2354,19 @@ test("extractIssueDrafts falls back to single-draft extractIssueDraft when no ma
   assert.equal(drafts[0].title, "Just one");
 });
 
-test("board planner button refreshes to Issue drafts (N) and the modal picker pre-fills the chosen draft", async () => {
+test("board planner button stays static Submit as Issue; only the topbar refreshes to Issue drafts (N)", async () => {
   const env = await bootApp({
     meResponse: writeMe,
     transcriptResponses: [{ messages: [{ role: "assistant", content: markedDraftMessage }] }],
     metaOverride: { session_kind: "planner", repo: "owner/repo" },
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [plannerCard] },
   });
+  // The topbar is the only element that refreshes to "Issue drafts (N)".
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Issue drafts (2)"), { what: "topbar issue drafts (2) label" });
   env.element("#view-factory").click();
-  await waitFor(() => findButtonByText(env.element("#board"), "Issue drafts (2)"), { what: "issue drafts (2) label" });
-  findButtonByText(env.element("#board"), "Issue drafts (2)").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Submit as Issue"), { what: "card Submit as Issue" });
+  assert.equal(findButtonByText(env.element("#board"), "Issue drafts (2)"), null, "board button stays static");
+  findButtonByText(env.element("#board"), "Submit as Issue").click();
   await waitFor(() => env.element("#issue-modal").hidden === false && env.element("#im-title").value === "First draft", { what: "issue modal filled with first draft" });
   assert.equal(env.element("#im-session-id").value, "sess_1");
   const picker = env.element("#im-drafts");
@@ -2375,6 +2378,63 @@ test("board planner button refreshes to Issue drafts (N) and the modal picker pr
   rows[1].click();
   assert.equal(env.element("#im-title").value, "Second draft", "second draft pre-fills the title");
   assert.ok(env.element("#im-body").value.includes("Second problem."), "second draft pre-fills the body");
+});
+
+test("board render with multiple planner cards issues zero flush/transcript probes for card sessions", async () => {
+  const cardA = {
+    ...plannerCard,
+    repo: "owner/repo",
+    sessions: [{ ...plannerCard.sessions[0], session_id: "sess_a", session_name: "plan-a" }],
+  };
+  const cardB = {
+    ...plannerCard,
+    repo: "owner/repo",
+    sessions: [{ ...plannerCard.sessions[0], session_id: "sess_b", session_name: "plan-b" }],
+  };
+  const env = await bootApp({
+    meResponse: writeMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [cardA, cardB] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Submit as Issue"), { what: "card Submit as Issue" });
+  // Give any async probes a chance to fire before asserting the absence.
+  await new Promise((r) => setTimeout(r, 150));
+  const probes = env.calls.filter((c) =>
+    (/\/api\/flush$/.test(c.url) || /\/transcript$/.test(c.url)) && (c.url.includes("sess_a") || c.url.includes("sess_b"))
+  );
+  assert.deepEqual(probes, [], "board render must not flush or fetch transcripts for card session probes");
+});
+
+test("closed planner card linked to an issue omits Submit as Issue", async () => {
+  const closedLinkedCard = {
+    ...plannerCard,
+    issue_number: 42,
+    issue: { number: 42, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/42" },
+    sessions: [{ ...plannerCard.sessions[0], status: "closed", issue_number: 42 }],
+  };
+  const env = await bootApp({
+    meResponse: writeMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [closedLinkedCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Solve"), { what: "card Solve button" });
+  assert.equal(findButtonByText(env.element("#board"), "Submit as Issue"), null, "closed linked planner card shows no Submit as Issue");
+});
+
+test("closed planner card with no issue keeps Submit as Issue", async () => {
+  const closedUnlinkedCard = {
+    ...plannerCard,
+    issue_number: 0,
+    issue: null,
+    sessions: [{ ...plannerCard.sessions[0], status: "closed" }],
+  };
+  const env = await bootApp({
+    meResponse: writeMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [closedUnlinkedCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Submit as Issue"), { what: "card Submit as Issue" });
+  assert.ok(findButtonByText(env.element("#board"), "Submit as Issue"), "closed unlinked planner card keeps Submit as Issue");
 });
 
 test("issue modal hides the picker for single-draft sessions", async () => {
