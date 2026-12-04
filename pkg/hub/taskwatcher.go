@@ -2209,15 +2209,84 @@ func parseSemverTag(tag string) (semverParts, bool) {
 	return semverParts{maj, min, pat, m[4]}, true
 }
 
+// semverNumericIdent reports whether id is a numeric semver identifier (digits
+// only) and returns it with leading zeros stripped for integer comparison
+// ("0" for all-zero ids). The stripped form lets us compare arbitrarily large
+// numbers by (length, lexicographic) without overflow.
+func semverNumericIdent(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return "", false
+		}
+	}
+	trimmed := strings.TrimLeft(id, "0")
+	if trimmed == "" {
+		trimmed = "0"
+	}
+	return trimmed, true
+}
+
+// compareSemverPre compares two pre-release suffixes per semver §11. Suffixes
+// may include the leading "-". Identifiers are split on "." and compared in
+// order: all-numeric identifiers compare as integers, other identifiers
+// compare as ASCII strings, and a numeric identifier always sorts lower than
+// an alphanumeric one. When one identifier list is a prefix of the other, the
+// shorter list sorts lower. Returns -1, 0, or 1.
+func compareSemverPre(a, b string) int {
+	as := strings.Split(strings.TrimPrefix(a, "-"), ".")
+	bs := strings.Split(strings.TrimPrefix(b, "-"), ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		x, y := as[i], bs[i]
+		xn, xIsNum := semverNumericIdent(x)
+		yn, yIsNum := semverNumericIdent(y)
+		switch {
+		case xIsNum && yIsNum:
+			if len(xn) != len(yn) {
+				if len(xn) < len(yn) {
+					return -1
+				}
+				return 1
+			}
+			if xn != yn {
+				if xn < yn {
+					return -1
+				}
+				return 1
+			}
+		case xIsNum:
+			return -1 // numeric identifiers sort lower than alphanumeric
+		case yIsNum:
+			return 1
+		default:
+			if x != y {
+				if x < y {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
+	switch {
+	case len(as) < len(bs):
+		return -1 // a prefix identifier list is older
+	case len(as) > len(bs):
+		return 1
+	}
+	return 0
+}
+
 // sortTagsSemverDesc normalizes a tag list to newest-first for release
 // resolution and LatestTags.
 //
 // When at least one tag parses as full vMAJOR.MINOR.PATCH, it filters the
 // list to those semver names and sorts them by true numeric semver: major,
-// minor, patch, then pre-release (a tag with a pre-release is older than the
-// same x.y.z), with tag name ascending as a deterministic tie-break.
-// Non-semver aliases are dropped so they can never win or shadow a real
-// release.
+// minor, patch, then pre-release per semver §11 (a tag with a pre-release is
+// older than the same x.y.z; suffixes compared dot-by-dot), with tag name
+// ascending as a deterministic tie-break. Non-semver aliases are dropped so
+// they can never win or shadow a real release.
 //
 // When no tag parses as full semver (date-based, alias-only, or otherwise
 // non-semver repos), it keeps every tag in the order GitHub returned it
@@ -2262,7 +2331,7 @@ func sortTagsSemverDesc(tags []BoardRelease) []BoardRelease {
 		if b.parts.pre == "" {
 			return false
 		}
-		return a.parts.pre > b.parts.pre
+		return compareSemverPre(a.parts.pre, b.parts.pre) > 0
 	})
 	out := make([]BoardRelease, 0, len(kept))
 	for _, k := range kept {
