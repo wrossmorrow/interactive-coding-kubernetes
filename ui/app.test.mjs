@@ -4003,3 +4003,50 @@ test("hub events do NOT refetch metrics while the sessions view is active", asyn
   await new Promise((r) => setTimeout(r, 3500));
   assert.equal(countSessionsGets(env), before, "no metrics refetch outside the metrics view");
 });
+
+// Repro from the review: select a session, switch to π metrics, then let a
+// session_updated for that session arrive (status transition/close).
+async function bootMetricsWithSelectedSession(envOpts = {}) {
+  const env = await bootApp({ sessionsList: [baseMeta, ...metricsFixtureSessions()], boardResponse: metricsFunnelBoard, ...envOpts });
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "boot selects the session" });
+  env.element("#view-metrics").click();
+  await waitFor(() => textTree(env.element("#metrics")).includes("2 merged PRs"), { what: "metrics render" });
+  return env;
+}
+
+test("session_updated in π metrics view does not repaint the topbar, banner, or transcript", async () => {
+  const env = await bootMetricsWithSelectedSession();
+  assert.equal(env.element("#tb-title").textContent, "π metrics");
+  assert.equal(env.element("#tb-badge").hidden, true);
+  assert.equal(env.element("#tb-actions").children.length, 0);
+  assert.equal(env.element("#archive-banner").hidden, true);
+  const transcriptBefore = env.calls.filter((c) => c.url.endsWith("/transcript")).length;
+  const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
+  const getsBefore = countSessionsGets(env);
+
+  // A live→closed transition for the selected session: the sessions view would
+  // repaint the topbar, show the archive banner, re-fetch the transcript, and
+  // re-select the session (EventSource churn). None of that may happen here.
+  env.fireHubEvent({
+    type: "session_updated",
+    session: { ...baseMeta, session_name: "renamed-session", running: false, status: "closed", updated_at: new Date().toISOString(), ended_at: new Date().toISOString(), end_reason: "completed" },
+  });
+  await waitFor(() => countSessionsGets(env) > getsBefore, { timeoutMs: 5000, what: "debounced metrics refetch" });
+
+  assert.equal(env.element("#tb-title").textContent, "π metrics", "metrics title must survive session_updated");
+  assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in the metrics view");
+  assert.equal(env.element("#tb-actions").children.length, 0, "no live action buttons in the metrics view");
+  assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in the metrics view");
+  assert.equal(env.calls.filter((c) => c.url.endsWith("/transcript")).length, transcriptBefore, "no transcript re-fetch in the metrics view");
+  assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "no session EventSource churn in the metrics view");
+});
+
+test("session_updated in π metrics view keeps the sessions-view state fresh on switch back", async () => {
+  const env = await bootMetricsWithSelectedSession();
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: new Date().toISOString() } });
+  await new Promise((r) => setTimeout(r, 100));
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#tb-title").textContent, "renamed-session", "sessions view paints the latest session meta on switch back");
+  assert.equal(env.element("#metrics").hidden, true);
+});

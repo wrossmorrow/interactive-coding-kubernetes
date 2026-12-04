@@ -2620,17 +2620,19 @@ function connectHubEvents() {
         scheduleMetricsRefresh();
         H.sessions.set(ev.session.session_id, ev.session);
         paintSidebar();
-        // In the read-only π factory view the session-side repaint is skipped:
-        // the board owns the topbar/banner state there, so no topbar repaint,
-        // archive-banner swap, or archive-banner/conn state churn.
+        // In the read-only π factory/metrics views the session-side repaint is
+        // skipped: the board or metrics view owns the topbar/banner state
+        // there, so no topbar repaint, archive-banner swap, or transcript /
+        // EventSource churn while those views are open.
         if (ev.session.session_id === H.currentId) {
           const prevMeta = H.currentMeta;
           const nowLive = isLiveSession(ev.session);
           H.currentMeta = ev.session;
-          // The factory view is read-only: keep the live meta in state, but
-          // skip the session-side repaint (topbar buttons, archive banner,
-          // transcript refresh, banner/conn state) so the board owns the UI.
-          if (currentView() !== VIEWS.FACTORY) {
+          // The factory and metrics views are read-only: keep the live meta
+          // in state, but skip the session-side repaint (topbar buttons,
+          // archive banner, transcript refresh, banner/conn state) so the
+          // board/metrics view owns the UI. Only the sessions view repaints.
+          if (currentView() === VIEWS.SESSIONS) {
             paintTopbar(ev.session);
             if (isAutomatedSession(ev.session)) {
               const wasActive = prevMeta && prevMeta.status === "active";
