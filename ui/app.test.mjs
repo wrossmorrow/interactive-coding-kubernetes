@@ -3007,3 +3007,11 @@ test("archived active session does not keep a closed card out of Merged / Closed
   stateSel._fire("change");
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "closed filter with only an archived active session" });
 });
+
+test("fork modal shows rescued WIP patch note only when the source has one", async () => {
+  const env = await bootApp();
+  vm.runInContext("openForkModal({ session_id: 'sess_1', session_name: 's', size: 'small', has_wip_patch: true, model_config: {} })", env.context);
+  assert.equal(env.element("#fm-wip-note").hidden, false, "note visible when has_wip_patch");
+  vm.runInContext("openForkModal({ session_id: 'sess_1', session_name: 's', size: 'small', model_config: {} })", env.context);
+  assert.equal(env.element("#fm-wip-note").hidden, true, "note hidden without has_wip_patch");
+});

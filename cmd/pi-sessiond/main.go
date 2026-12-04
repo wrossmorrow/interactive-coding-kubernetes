@@ -129,6 +129,15 @@ func main() {
 				log.Printf("restore workspace.bundle warning: %v", err)
 			}
 		}
+		// Rehydrate the rescued WIP patch (if any) so terminated sessions can
+		// be continued with their uncommitted work. Best-effort / fail-open.
+		if patchObj, err := store.Get(ctx, sessions.WipPatchKey(sessionID)); err == nil && len(patchObj) > 0 {
+			if patch, err := sessions.GunzipBytes(patchObj, 32<<20); err != nil {
+				log.Printf("wip patch warning: %v", err)
+			} else if err := workspace.ApplyPatch(ctx, workDir, patch); err != nil {
+				log.Printf("apply wip patch warning: %v", err)
+			}
+		}
 		if _, err := uploader.Hydrate(ctx, sessionID, sessionFile); err != nil {
 			log.Printf("hydrate uploader warning: %v", err)
 		} else if rewrittenLen >= 0 {

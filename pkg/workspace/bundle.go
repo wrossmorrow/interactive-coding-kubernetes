@@ -273,6 +273,15 @@ func RestoreBundle(ctx context.Context, dir string, data []byte) error {
 	return nil
 }
 
+// ApplyPatch applies patch to the git repo in dir. It first tries a plain
+// `git apply` and falls back to `git apply --3way` when the clean apply fails.
+func ApplyPatch(ctx context.Context, dir string, patch []byte) error {
+	if err := applyPatch(ctx, dir, patch); err != nil {
+		return applyPatch(ctx, dir, patch, "--3way")
+	}
+	return nil
+}
+
 func applyPatch(ctx context.Context, dir string, patch []byte, extraArgs ...string) error {
 	args := append([]string{"-C", dir, "apply"}, extraArgs...)
 	cmd := exec.CommandContext(ctx, "git", args...)
