@@ -992,6 +992,35 @@ test("blocked auto-merge chip opens the policy-modal details and closes via butt
   assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop hidden after Escape");
 });
 
+test("Escape-dismissing the policy modal leaves it hidden for later modal opens", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: { user: "alice", email: "alice@example.com", logoutUrl: "", canWriteGitHub: true }, boardResponse: boardRichResponse() });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-new-issue").length === 1, { what: "+ New Issue button" });
+
+  const board = env.element("#board");
+  const exceeded = findChildrenByClass(board, "board-card").find((c) => textTree(c).includes("⚠ no auto-merge"));
+  assert.ok(exceeded, "found the policy-exceeded card");
+  const chip = findChildrenByClass(exceeded, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(chip, "found the blocked chip on the card");
+
+  chip.click();
+  assert.equal(env.element("#policy-modal").hidden, false, "policy modal shown");
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop hidden after Escape");
+  assert.equal(env.element("#policy-modal").hidden, true, "policy modal hidden after Escape");
+
+  // A later issue-modal open must not inherit the stale policy modal.
+  findChildrenByClass(board, "board-new-issue")[0].click();
+  assert.equal(env.element("#issue-modal").hidden, false, "issue modal shown");
+  assert.equal(env.element("#policy-modal").hidden, true, "policy modal hidden alongside the issue modal");
+
+  // Same for the + new-session control.
+  env.document._fire("keydown", ESC);
+  env.element("#btn-new").click();
+  assert.equal(env.element("#new-modal").hidden, false, "new modal shown");
+  assert.equal(env.element("#policy-modal").hidden, true, "policy modal hidden alongside the new modal");
+});
+
 test("factory board degrades GitHub fields when github_configured is false", async () => {
   const env = await bootApp({ boardResponse: {
     generated_at: "2025-01-03T00:00:00Z",

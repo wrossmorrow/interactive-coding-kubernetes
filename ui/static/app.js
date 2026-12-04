@@ -1901,6 +1901,7 @@ function openForkModal(meta) {
   }
 
   $("#new-modal").hidden = true;
+  $("#policy-modal").hidden = true;
   $("#fork-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
   $("#fm-name").focus();
@@ -2155,6 +2156,7 @@ async function loadRepos() {
 
 $("#btn-new").onclick = () => {
   $("#fork-modal").hidden = true;
+  $("#policy-modal").hidden = true;
   $("#new-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
   $("#nm-name").focus();
@@ -2174,6 +2176,7 @@ $("#nm-kind").addEventListener("change", applyNmKindDefaults);
 // Task (the planner issue-drafter kind).
 function openNewPlannerModal() {
   $("#fork-modal").hidden = true;
+  $("#policy-modal").hidden = true;
   $("#new-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
   $("#nm-kind").value = "planner";
@@ -2224,6 +2227,7 @@ $("#new-modal").addEventListener("submit", async (e) => {
 function showIssueModal({ repo = "", title = "", body = "", sessionId = "" } = {}) {
   $("#new-modal").hidden = true;
   $("#fork-modal").hidden = true;
+  $("#policy-modal").hidden = true;
   const errBox = $("#im-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
   const repoEl = $("#im-repo"); if (repoEl) repoEl.value = repo || "";
@@ -2799,7 +2803,15 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || e.ctrlKey || e.metaKey || e.altKey) return;
   const modal = $("#modal-backdrop");
-  if (!modal.hidden) { modal.hidden = true; return; }
+  if (!modal.hidden) {
+    modal.hidden = true;
+    // Hide the policy modal as well: it reuses the shared backdrop, and
+    // leaving it visible would stack it on any later modal opened
+    // over the backdrop.
+    const policyModal = $("#policy-modal");
+    if (policyModal) policyModal.hidden = true;
+    return;
+  }
   const menu = $("#menu");
   if (!menu.hidden) { menu.hidden = true; return; }
   const metricsPop = $("#metrics-popover");
