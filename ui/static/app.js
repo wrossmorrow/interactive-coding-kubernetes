@@ -1252,7 +1252,7 @@ function renderBoardCard(card) {
   statParts.push(`review ×${s.review_sessions || 0}`);
   statParts.push(`fix ×${s.fix_sessions || 0}`);
   statParts.push(`wakeups ${s.wakeups || 0}`);
-  const resourceRollup = boardResourceRollup(card.sessions);
+  const resourceRollup = boardResourceRollup(results);
   if (resourceRollup) statParts.push(resourceRollup);
   wrap.append(el("div", "board-line board-stats", statParts.join(" · ")));
 

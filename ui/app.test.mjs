@@ -970,6 +970,8 @@ test("factory board cards roll up session resource summaries", async () => {
       { session_id: "sess_r1", session_name: "worker-r1", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z", resource_summary: { cpu_sec: 600, throttled_sec: 175, peak_mem_bytes: Math.round(2.7 * (1 << 30)) } },
       { session_id: "sess_r2", session_name: "worker-r2", session_kind: "review", status: "closed", updated_at: "2025-01-02T00:00:00Z" },
       { session_id: "sess_r3", session_name: "worker-r3", session_kind: "interactive", status: "closed", updated_at: "2025-01-02T00:00:00Z", resource_summary: {} },
+      // Archived session with a big summary: must not inflate the default-view rollup.
+      { session_id: "sess_r4", session_name: "worker-r4", session_kind: "interactive", status: "closed", archived: true, updated_at: "2025-01-02T00:00:00Z", resource_summary: { cpu_sec: 3600, throttled_sec: 900, peak_mem_bytes: Math.round(9 * (1 << 30)) } },
     ],
   };
   const noResources = {
@@ -990,6 +992,8 @@ test("factory board cards roll up session resource summaries", async () => {
   assert.ok(statsText.includes("CPU 10.0m"), `expected CPU rollup, got: ${statsText}`);
   assert.ok(statsText.includes("29% throttled"), `expected throttled %, got: ${statsText}`);
   assert.ok(statsText.includes("peak 2.7Gi"), `expected peak mem rollup, got: ${statsText}`);
+  assert.ok(!statsText.includes("60.0m"), `archived session must not inflate the CPU rollup, got: ${statsText}`);
+  assert.ok(!statsText.includes("9.0Gi"), `archived session must not inflate the peak-mem rollup, got: ${statsText}`);
 
   const noneCard = cards.find((c) => textTree(c).includes("issue #22"));
   assert.ok(noneCard, "no-resource card rendered");
