@@ -31,6 +31,10 @@ type fakeBoardFetcher struct {
 	runsErr    map[string]error
 	policies   map[string]*hub.AutomergePolicy
 	openIssues map[string][]hub.IssueInfo
+	tags       map[string][]hub.BoardRelease
+	compares   map[string]int
+	compareErr map[string]error
+	tagsErr    map[string]error
 	tegs       map[string]string
 	calls      map[string]int
 }
@@ -45,6 +49,10 @@ func newFakeBoardFetcher() *fakeBoardFetcher {
 		runsErr:    map[string]error{},
 		policies:   map[string]*hub.AutomergePolicy{},
 		openIssues: map[string][]hub.IssueInfo{},
+		tags:       map[string][]hub.BoardRelease{},
+		compares:   map[string]int{},
+		compareErr: map[string]error{},
+		tagsErr:    map[string]error{},
 		tegs:       map[string]string{},
 		calls:      map[string]int{},
 	}
@@ -155,6 +163,33 @@ func (f *fakeBoardFetcher) FetchAutomergePolicy(_ context.Context, repo string, 
 	e := f.nextETag("policy:" + repo)
 	f.tegs["policy:"+repo] = e
 	return f.policies[repo], e, false, nil
+}
+
+func (f *fakeBoardFetcher) FetchTags(_ context.Context, repo string, etag string) ([]hub.BoardRelease, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls["tags:"+repo]++
+	if f.notModified(etag, "tags:"+repo) {
+		return nil, etag, true, nil
+	}
+	if err := f.tagsErr[repo]; err != nil {
+		return nil, etag, false, err
+	}
+	tags := f.tags[repo]
+	e := f.nextETag("tags:" + repo)
+	f.tegs["tags:"+repo] = e
+	return tags, e, false, nil
+}
+
+func (f *fakeBoardFetcher) FetchCompare(_ context.Context, repo string, base string, head string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fmt.Sprintf("%s#%s#%s", repo, base, head)
+	f.calls["compare:"+key]++
+	if err := f.compareErr[key]; err != nil {
+		return 0, err
+	}
+	return f.compares[key], nil
 }
 
 func (f *fakeBoardFetcher) FetchOpenIssues(_ context.Context, repo string, etag string) ([]hub.IssueInfo, string, bool, error) {
@@ -715,6 +750,352 @@ func TestBoardRouteWithWatcherMergedCard(t *testing.T) {
 	}
 	if card.Stats.LastReviewSessionID != "sess-x" {
 		t.Fatalf("last_review_session_id = %q", card.Stats.LastReviewSessionID)
+	}
+}
+
+func TestFetchTagsAndCompare(t *testing.T) {
+	var sawComparePath string
+	var compareETag string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/compare/") {
+			sawComparePath = r.URL.Path
+			w.Write([]byte(`{"status":"identical","behind_by":0,"ahead_by":3}`))
+			return
+		}
+		compareETag = r.Header.Get("If-None-Match")
+		if compareETag == "tags-etag-1" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", "tags-etag-1")
+		w.Write([]byte(`[{"name":"v1.2.3"},{"name":"v1.0.0"}]`))
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	tags, etag, notModified, err := fetcher.FetchTags(context.Background(), "o/r", "")
+	if err != nil {
+		t.Fatalf("FetchTags err = %v", err)
+	}
+	if notModified {
+		t.Fatal("notModified = true on first fetch")
+	}
+	if len(tags) != 2 || tags[0].Tag != "v1.2.3" || tags[1].Tag != "v1.0.0" {
+		t.Fatalf("tags = %+v, want v1.2.3, v1.0.0", tags)
+	}
+	if tags[0].HTMLURL != "https://github.com/o/r/tree/v1.2.3" {
+		t.Fatalf("html_url = %q", tags[0].HTMLURL)
+	}
+	if etag != "tags-etag-1" {
+		t.Fatalf("etag = %q", etag)
+	}
+	_, etag2, notModified, err := fetcher.FetchTags(context.Background(), "o/r", etag)
+	if err != nil {
+		t.Fatalf("FetchTags (304) err = %v", err)
+	}
+	if !notModified {
+		t.Fatal("expected 304 on conditional fetch")
+	}
+	if etag2 != "tags-etag-1" {
+		t.Fatalf("304 etag = %q", etag2)
+	}
+
+	behind, err := fetcher.FetchCompare(context.Background(), "o/r", "msha", "v1.0.0")
+	if err != nil {
+		t.Fatalf("FetchCompare err = %v", err)
+	}
+	if behind != 0 {
+		t.Fatalf("behind_by = %d, want 0", behind)
+	}
+	if !strings.Contains(sawComparePath, "/compare/msha...v1.0.0") {
+		t.Fatalf("compare path = %q", sawComparePath)
+	}
+}
+
+func TestBoardRouteMergedCardReleaseOldestContainingTagWins(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Title: "ship it", State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	// Newest first, as the API returns them. Both commits contain "msha";
+	// the oldest (v1.0.0) must win.
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v1.2.3", Name: "v1.2.3"},
+		{Tag: "v1.0.0", Name: "v1.0.0"},
+	}
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+	fetcher.compares["o/r#msha#v1.2.3"] = 0
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].Release == nil || resp.Cards[0].Release.Tag != "v1.0.0" {
+		t.Fatalf("release = %+v, want v1.0.0 (oldest containing tag)", resp.Cards[0].Release)
+	}
+
+	// A second sweep with unchanged tags must not re-resolve (no more compare calls).
+	comparesBefore := fetcher.callsFor("compare:")
+	w.PollOnce(context.Background())
+	if got := fetcher.callsFor("compare:"); got != comparesBefore {
+		t.Fatalf("compare calls grew from %d -> %d with unchanged tags", comparesBefore, got)
+	}
+}
+
+func TestBoardRouteMergedCardPicksNewestContainingWhenOldestMisses(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Title: "ship it", State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{
+		{Tag: "v1.2.3", Name: "v1.2.3"},
+		{Tag: "v1.0.0", Name: "v1.0.0"},
+	}
+	fetcher.compares["o/r#msha#v1.0.0"] = 3 // v1.0.0 does NOT contain msha
+	fetcher.compares["o/r#msha#v1.2.3"] = 0
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].Release == nil || resp.Cards[0].Release.Tag != "v1.2.3" {
+		t.Fatalf("release = %+v, want v1.2.3 (oldest containing)", resp.Cards[0].Release)
+	}
+}
+
+func TestBoardReleaseNoReleaseForUnmergedPR(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Title: "open work", State: "open", Merged: false, Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].Release != nil {
+		t.Fatalf("release = %+v, want nil (unmerged PR)", resp.Cards[0].Release)
+	}
+	if got := fetcher.callsFor("compare:"); got != 0 {
+		t.Fatalf("compare calls = %d, want 0 (no merge commit)", got)
+	}
+}
+
+func TestBoardReleaseNoReleaseWhenCommitPostdatesTags(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+	fetcher.compares["o/r#msha#v1.0.0"] = 2 // the commit is ahead of the tag
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].Release != nil {
+		t.Fatalf("release = %+v, want nil (commit postdates all tags)", resp.Cards[0].Release)
+	}
+}
+
+func TestBoardReleaseNoMergeCommitNoRelease(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].Release != nil {
+		t.Fatalf("release = %+v, want nil (no merge commit SHA)", resp.Cards[0].Release)
+	}
+	if got := fetcher.callsFor("compare:"); got != 0 {
+		t.Fatalf("compare calls = %d, want 0", got)
+	}
+}
+
+func TestBoardReleaseTagFetchErrorFailOpen(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.tagsErr["o/r"] = errors.New("boom")
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200 (fail-open)", rec.Code)
+	}
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].Release != nil {
+		t.Fatalf("release = %+v, want nil (tags fetch failed)", resp.Cards[0].Release)
+	}
+}
+
+func TestBoardReleaseCompareErrorFailOpen(t *testing.T) {
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+	fetcher.compareErr["o/r#msha#v1.0.0"] = errors.New("compare 500")
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	var resp struct {
+		Cards []struct {
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	if len(resp.Cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(resp.Cards))
+	}
+	if resp.Cards[0].Release != nil {
+		t.Fatalf("release = %+v, want nil (compare failed)", resp.Cards[0].Release)
 	}
 }
 
@@ -1694,6 +2075,22 @@ func (c *countingFetcher) FetchAutomergePolicy(ctx context.Context, repo string,
 	var err error
 	c.track(func() { out, tag, notModified, err = c.inner.FetchAutomergePolicy(ctx, repo, etag) })
 	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) FetchTags(ctx context.Context, repo string, etag string) ([]hub.BoardRelease, string, bool, error) {
+	var out []hub.BoardRelease
+	var tag string
+	var notModified bool
+	var err error
+	c.track(func() { out, tag, notModified, err = c.inner.FetchTags(ctx, repo, etag) })
+	return out, tag, notModified, err
+}
+
+func (c *countingFetcher) FetchCompare(ctx context.Context, repo string, base string, head string) (int, error) {
+	var out int
+	var err error
+	c.track(func() { out, err = c.inner.FetchCompare(ctx, repo, base, head) })
+	return out, err
 }
 
 func (c *countingFetcher) FetchOpenIssues(ctx context.Context, repo string, etag string) ([]hub.IssueInfo, string, bool, error) {

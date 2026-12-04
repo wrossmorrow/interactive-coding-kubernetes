@@ -1021,6 +1021,57 @@ test("Escape-dismissing the policy modal leaves it hidden for later modal opens"
   assert.equal(env.element("#policy-modal").hidden, true, "policy modal hidden alongside the new modal");
 });
 
+test("release chip renders and opens the release modal listing matching cards", async () => {
+  const release = { tag: "v1.2.3", name: "v1.2.3", html_url: "https://github.com/owner/repo/tree/v1.2.3" };
+  const mergedReleased = { ...boardMergedCard, release };
+  const liveReleased = { ...boardLiveCard, release };
+  const env = await bootApp({ boardResponse: {
+    generated_at: "2025-01-04T00:00:00Z",
+    github_configured: true,
+    cards: [mergedReleased, liveReleased, boardExceededCard],
+  } });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });
+
+  const board = env.element("#board");
+  const chips = findChildrenByClass(board, "bchip").filter((c) => (c.className || "").includes("release"));
+  assert.equal(chips.length, 2, "one release chip per card carrying a release");
+  assert.ok(chips.some((c) => c.textContent === "v1.2.3"));
+
+  chips[0].click();
+  assert.equal(env.element("#modal-backdrop").hidden, false, "backdrop unhidden");
+  assert.equal(env.element("#release-modal").hidden, false, "release modal shown");
+  const titleText = env.element("#release-modal-title").textContent;
+  assert.ok(titleText.includes("v1.2.3"), "title identifies the tag");
+  assert.ok(titleText.includes("owner/repo"), "title identifies the repo");
+  const modalText = textTree(env.element("#release-modal-body"));
+  assert.ok(modalText.includes("ship it"), "merged card with the tag listed");
+  assert.ok(modalText.includes("fix the thing"), "live card with the tag listed");
+  assert.ok(modalText.includes("PR #14") && modalText.includes("merged"), `merged card merge state, got: ${modalText}`);
+  assert.ok(modalText.includes("PR #11") && modalText.includes("unmerged"), `live card merge state, got: ${modalText}`);
+  assert.ok(!modalText.includes("big change"), "card without a release excluded");
+
+  env.element("#release-modal-close").click();
+  assert.equal(env.element("#release-modal").hidden, true, "modal hidden after Close button");
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop hidden after Close button");
+
+  // Reopen via the chip and Escape-dismiss:
+  findChildrenByClass(board, "bchip").filter((c) => (c.className || "").includes("release"))[0].click();
+  assert.equal(env.element("#release-modal").hidden, false, "re-opened via chip");
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#release-modal").hidden, true, "release modal hidden after Escape");
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop hidden after Escape");
+});
+
+test("release chip button is hidden when a card has no release", async () => {
+  const env = await bootApp({ boardResponse: boardRichResponse() });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });
+  const board = env.element("#board");
+  const chips = findChildrenByClass(board, "bchip").filter((c) => (c.className || "").includes("release"));
+  assert.equal(chips.length, 0, "no release chip without release data");
+});
+
 test("factory board degrades GitHub fields when github_configured is false", async () => {
   const env = await bootApp({ boardResponse: {
     generated_at: "2025-01-03T00:00:00Z",

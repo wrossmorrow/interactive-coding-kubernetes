@@ -76,6 +76,16 @@ type BoardPolicy struct {
 	BlockedPathHits []string `json:"blocked_path_hits"`
 }
 
+// BoardRelease is a tagged release that contains a card's merged PR.
+// PublishedAt stays empty: GitHub's list-tags response carries no publish
+// date, only the tag name (html_url links to the tag's tree).
+type BoardRelease struct {
+	Tag         string `json:"tag"`
+	Name        string `json:"name,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
+	HTMLURL     string `json:"html_url,omitempty"`
+}
+
 // BoardStats is the local rollup of sessions in a card.
 type BoardStats struct {
 	Tokens              map[string]float64 `json:"tokens"`
@@ -99,6 +109,7 @@ type BoardCard struct {
 	Policy      *BoardPolicy        `json:"policy"`
 	Sessions    []sessions.Metadata `json:"sessions"`
 	Stats       BoardStats          `json:"stats"`
+	Release     *BoardRelease       `json:"release,omitempty"`
 }
 
 // boardResponse is the body of GET /api/board.
@@ -184,6 +195,7 @@ type taskCard struct {
 	checks    []CheckRunInfo
 	mainBuild *ActionsRunInfo
 	policy    *AutomergePolicy
+	release   *BoardRelease
 }
 
 // ---------- BoardFetcher interface ----------
@@ -203,6 +215,11 @@ type BoardFetcher interface {
 	FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]CheckRunInfo, string, bool, error)
 	FetchActionsRuns(ctx context.Context, repo string, sha string, etag string) ([]ActionsRunInfo, string, bool, error)
 	FetchAutomergePolicy(ctx context.Context, repo string, etag string) (*AutomergePolicy, string, bool, error)
+	// FetchTags returns the repo's tags (newest first) plus the fresh ETag.
+	FetchTags(ctx context.Context, repo string, etag string) ([]BoardRelease, string, bool, error)
+	// FetchCompare returns the behind_by count of base relative to head; a
+	// commit is contained in the tag iff behind_by == 0. Errors are fail-open.
+	FetchCompare(ctx context.Context, repo string, base string, head string) (int, error)
 }
 
 // ErrAutomergePolicyAbsent marks a 404 from the automerge-policy contents endpoint.
@@ -617,6 +634,102 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 		return nil, etag, false, nil // present but empty -> treated as absent
 	}
 	return policy, newETag, false, nil
+}
+
+func (g *GitHubBoardFetcher) FetchTags(ctx context.Context, repo string, etag string) ([]BoardRelease, string, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/tags?per_page=100", g.baseURL(), repo)
+	type rawTag struct {
+		Name string `json:"name"`
+	}
+	// Follow Link: rel="next" pagination (capped) so repos with more than
+	// one page of tags are not silently truncated. The conditional ETag is
+	// only sent on the first page; subsequent pages are plain GETs.
+	var raw []rawTag
+	newETag := etag
+	next := u
+	for page := 0; next != ""; page++ {
+		if page >= 10 {
+			return nil, etag, false, fmt.Errorf("fetch tags: too many pages")
+		}
+		req, err := g.newRequest(ctx, next)
+		if err != nil {
+			return nil, etag, false, err
+		}
+		if page == 0 && etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		resp, err := g.httpClient().Do(req)
+		if err != nil {
+			return nil, etag, false, err
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, etag, false, err
+		}
+		if resp.StatusCode == http.StatusNotModified {
+			return nil, etag, true, nil
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, etag, false, fmt.Errorf("%w: %s", errHTTPNotFound, next)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg := strings.TrimSpace(string(body))
+			if len(msg) > 2048 {
+				msg = msg[:2048]
+			}
+			return nil, etag, false, fmt.Errorf("github board get %s: HTTP %d: %s", next, resp.StatusCode, msg)
+		}
+		var pageRaw []rawTag
+		if err := json.Unmarshal(body, &pageRaw); err != nil {
+			return nil, etag, false, err
+		}
+		raw = append(raw, pageRaw...)
+		if page == 0 {
+			if e := resp.Header.Get("ETag"); e != "" {
+				newETag = e
+			}
+		}
+		next = nextLinkURL(resp.Header.Get("Link"), resp.Request.URL.String())
+	}
+	out := make([]BoardRelease, 0, len(raw))
+	for _, r := range raw {
+		if r.Name == "" {
+			continue
+		}
+		out = append(out, BoardRelease{
+			Tag:     r.Name,
+			Name:    r.Name,
+			HTMLURL: fmt.Sprintf("https://github.com/%s/tree/%s", repo, url.PathEscape(r.Name)),
+		})
+	}
+	return out, newETag, false, nil
+}
+
+func (g *GitHubBoardFetcher) FetchCompare(ctx context.Context, repo string, base string, head string) (int, error) {
+	// base is a commit SHA (hex); head may be a tag name with slashes, which
+	// GitHub parses as multi-segment path segments — do not escape it.
+	u := fmt.Sprintf("%s/repos/%s/compare/%s...%s", g.baseURL(), repo, base, head)
+	req, err := g.newRequest(ctx, u)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := g.httpClient().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return 0, fmt.Errorf("github compare %s: HTTP %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var raw struct {
+		BehindBy int `json:"behind_by"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return 0, err
+	}
+	return raw.BehindBy, nil
 }
 
 // ---------- Automerge-policy glob matching ----------
@@ -1216,6 +1329,10 @@ type TaskWatcher struct {
 	policyData      map[string]*AutomergePolicy
 	openIssuesData  map[string][]IssueInfo
 	notFoundCache   map[string]time.Time
+	tagsData        map[string][]BoardRelease
+	tagsFetched     map[string]bool
+	releaseData     map[string]*BoardRelease
+	releaseDone     map[string]bool
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -1254,6 +1371,10 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		policyData:       map[string]*AutomergePolicy{},
 		openIssuesData:   map[string][]IssueInfo{},
 		notFoundCache:    map[string]time.Time{},
+		tagsData:         map[string][]BoardRelease{},
+		tagsFetched:      map[string]bool{},
+		releaseData:      map[string]*BoardRelease{},
+		releaseDone:      map[string]bool{},
 	}
 	for _, opt := range opts {
 		opt(w)
@@ -1396,6 +1517,12 @@ func (w *TaskWatcher) applyCache(c *taskCard) {
 	if policy != nil {
 		c.policy = policy
 	}
+	w.mu.Lock()
+	rel := w.releaseData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
+	w.mu.Unlock()
+	if rel != nil {
+		c.release = rel
+	}
 }
 
 // pollEligible reports whether the card is within the polling window: a live
@@ -1450,6 +1577,9 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	}
 	for repo := range repoSet {
 		if w.fetchOpenIssues(ctx, repo) {
+			sweep.markChanged()
+		}
+		if w.fetchTags(ctx, repo) {
 			sweep.markChanged()
 		}
 	}
@@ -1633,6 +1763,13 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, sweep *sweepSta
 			// automerge prerequisite — for open and merged PRs alike.
 			if pr.HeadSHA != "" {
 				if w.fetchCheckRuns(ctx, repo, pr.HeadSHA) {
+					changed = true
+				}
+			}
+			// Release association: resolve the merge commit to the oldest tag
+			// that contains it. Cached; re-resolved when new tags appear.
+			if pr.Merged && pr.MergeCommitSHA != "" {
+				if w.resolveRelease(ctx, repo, pr) {
 					changed = true
 				}
 			}
@@ -1899,6 +2036,99 @@ func (w *TaskWatcher) fetchOpenIssues(ctx context.Context, repo string) bool {
 	return changed
 }
 
+// fetchTags refreshes the per-repo tag cache. changed reports whether the
+// tag set changed (or was first populated); when it does, any cached release
+// resolutions for the repo are dropped so cards re-resolve against the new
+// tags on the next sweep.
+func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
+	key := "tags:" + repo
+	w.mu.Lock()
+	etag := w.etags[key]
+	w.mu.Unlock()
+	tags, newETag, notModified, err := w.fetcher.FetchTags(ctx, repo, etag)
+	if err != nil {
+		log.Printf("board poll %s tags: %v", repo, err)
+		return false
+	}
+	w.mu.Lock()
+	w.tagsFetched[repo] = true
+	w.mu.Unlock()
+	if notModified {
+		return false
+	}
+	if tags == nil {
+		tags = []BoardRelease{}
+	}
+	w.mu.Lock()
+	changed := !jsonDeepEqual(w.tagsData[repo], tags)
+	w.tagsData[repo] = tags
+	if newETag != "" {
+		w.etags[key] = newETag
+	}
+	if changed {
+		w.invalidateReleaseCacheForRepoLocked(repo)
+	}
+	w.mu.Unlock()
+	return changed
+}
+
+// invalidateReleaseCacheForRepoLocked drops all release resolutions for repo.
+// Caller must hold w.mu.
+func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string) {
+	prefix := repo + "#"
+	for k := range w.releaseData {
+		if strings.HasPrefix(k, prefix) {
+			delete(w.releaseData, k)
+		}
+	}
+	for k := range w.releaseDone {
+		if strings.HasPrefix(k, prefix) {
+			delete(w.releaseDone, k)
+		}
+	}
+}
+
+// resolveRelease resolves pr's merge commit to the oldest tag whose commit
+// contains it (the commit is contained in the tag iff behind_by == 0). The
+// result is cached per PR; it is recomputed only when the repo's tag set
+// changes. A missing/failed compare leaves Release nil (fail-open).
+func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullInfo) bool {
+	key := fmt.Sprintf("%s#%d", repo, pr.Number)
+	w.mu.Lock()
+	done := w.releaseDone[key]
+	tagsKnown := w.tagsFetched[repo]
+	tags := w.tagsData[repo]
+	w.mu.Unlock()
+	if done || !tagsKnown {
+		return false // nothing to do yet / cache already resolved
+	}
+	release := (*BoardRelease)(nil)
+	// tags arrive newest-first; probe oldest first so the oldest containing
+	// tag wins.
+	for i := len(tags) - 1; i >= 0; i-- {
+		tag := tags[i]
+		behind, err := w.fetcher.FetchCompare(ctx, repo, pr.MergeCommitSHA, tag.Tag)
+		if err != nil {
+			log.Printf("board poll %s#%d compare %s..%s: %v", repo, pr.Number, pr.MergeCommitSHA, tag.Tag, err)
+			continue
+		}
+		if behind == 0 {
+			r := tag
+			release = &r
+			break
+		}
+	}
+	w.mu.Lock()
+	w.releaseDone[key] = true
+	if release == nil {
+		delete(w.releaseData, key)
+	} else {
+		w.releaseData[key] = release
+	}
+	w.mu.Unlock()
+	return release != nil
+}
+
 // pruneNotFoundCacheLocked drops expired negative-cache entries. Caller must
 // hold w.mu.
 func (w *TaskWatcher) pruneNotFoundCacheLocked(now time.Time) {
@@ -1987,6 +2217,9 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 		}
 		if c.policy != nil && c.pr != nil {
 			card.Policy = withinPolicy(c.policy, c.pr, c.prFiles)
+		}
+		if c.release != nil {
+			card.Release = c.release
 		}
 		out = append(out, card)
 	}
