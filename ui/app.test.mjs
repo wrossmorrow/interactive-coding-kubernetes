@@ -92,7 +92,7 @@ class FakeElement {
   }
   _fire(type, evt) { for (const fn of [...(this.listeners.get(type) || [])]) fn(evt); }
   click() {
-    if (typeof this.onclick === "function") this.onclick();
+    if (typeof this.onclick === "function") this.onclick({ target: this, currentTarget: this });
     this._fire("click", { target: this, currentTarget: this });
   }
   focus() {}
@@ -104,7 +104,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -247,7 +247,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       }
       return ok(body);
     }
-    if (url.endsWith("/api/cmd")) return ok({ success: true, data: { isStreaming: false } });
+    if (url.endsWith("/api/cmd")) {
+      if (body && body.type === "get_available_thinking_levels" && thinkingLevels) return ok({ success: true, data: { levels: thinkingLevels } });
+      if (body && body.type === "get_state" && cmdState) return ok({ success: true, data: cmdState });
+      return ok({ success: true, data: { isStreaming: false } });
+    }
     if (url.endsWith("/api/info")) return ok({ cwd: "/home/pi", branch: "main" });
     return ok({});
   };
@@ -3701,4 +3705,113 @@ test("fork modal shows rescued WIP patch note only when the source has one", asy
   assert.equal(env.element("#fm-wip-note").hidden, false, "note visible when has_wip_patch");
   vm.runInContext("openForkModal({ session_id: 'sess_1', session_name: 's', size: 'small', model_config: {} })", env.context);
   assert.equal(env.element("#fm-wip-note").hidden, true, "note hidden without has_wip_patch");
+});
+
+// ────────────────────────────────────────── thinking-level chip + Shift+Tab (#143)
+
+const FAKE_PI_LEVELS = ["off", "minimal", "low", "medium", "high"];
+const REASONING_STATE = {
+  isStreaming: false,
+  model: { id: "model-alpha", provider: "fake", name: "model-alpha" },
+  thinkingLevel: "medium",
+};
+
+function bootThinkingEnv(opts = {}) {
+  return bootApp({ cmdState: REASONING_STATE, thinkingLevels: FAKE_PI_LEVELS, ...opts });
+}
+
+const cycleCalls = (env) => env.calls.filter((c) => c.body && c.body.type === "cycle_thinking_level");
+
+test("clicking the thinking chip opens the level menu; picking a level sends set_thinking_level", async () => {
+  const env = await bootThinkingEnv();
+  // The test harness never fires EventSource onopen, so kick the stats
+  // refresh (get_state + paintFooter) with a session event.
+  env.fireSessionEvent({ type: "agent_settled" });
+  await waitFor(() => env.element("#f-thinking").textContent !== "", { what: "thinking chip painted" });
+  assert.equal(env.element("#f-thinking").textContent, "◇ medium");
+
+  env.element("#f-thinking").click();
+  const menu = env.element("#menu");
+  await waitFor(() => menu.hidden === false && menu.children.length === FAKE_PI_LEVELS.length, { what: "thinking level menu" });
+
+  const optFor = (label) => menu.children.find((o) => o.children[0] && o.children[0].textContent === label);
+  assert.ok(optFor("medium").classList.contains("cur"), "current level marked");
+  const high = optFor("high");
+  assert.ok(high, "high option present");
+
+  high.onclick();
+  assert.equal(menu.hidden, true, "menu closes on pick");
+  await waitFor(() => env.calls.some((c) => c.body && c.body.type === "set_thinking_level"), { what: "set_thinking_level call" });
+  const picks = env.calls.filter((c) => c.body && c.body.type === "set_thinking_level");
+  assert.equal(picks.length, 1);
+  assert.ok(picks[0].url.endsWith("/api/cmd"));
+  assert.equal(picks[0].body.level, "high");
+});
+
+test("blank thinking chip (non-reasoning model) does not open the level menu", async () => {
+  const env = await bootThinkingEnv({
+    cmdState: {
+      isStreaming: false,
+      model: { id: "model-beta", provider: "fake", name: "model-beta", reasoning: false },
+      thinkingLevel: "off",
+    },
+  });
+  env.fireSessionEvent({ type: "agent_settled" });
+  await waitFor(() => env.calls.some((c) => c.body && c.body.type === "get_state"), { what: "state fetch" });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(env.element("#f-thinking").textContent, "", "chip blanked for non-reasoning model");
+  env.element("#f-thinking").click();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.element("#menu").hidden, true, "menu stays closed");
+});
+
+test("Shift+Tab outside form controls cycles the thinking level", async () => {
+  const env = await bootThinkingEnv();
+  let prevented = false;
+  env.document._fire("keydown", { key: "Tab", shiftKey: true, target: env.document.body, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, "preventDefault called");
+  await waitFor(() => cycleCalls(env).length >= 1, { what: "cycle_thinking_level call" });
+  assert.ok(cycleCalls(env)[0].url.endsWith("/api/cmd"));
+});
+
+test("Shift+Tab while the composer is focused does not cycle or preventDefault", async () => {
+  const env = await bootThinkingEnv();
+  const input = env.element("#input");
+  input.tagName = "TEXTAREA";
+  let prevented = false;
+  env.document._fire("keydown", { key: "Tab", shiftKey: true, target: input, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "preventDefault not called in the composer");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level while typing");
+});
+
+test("Shift+Tab while a footer chip (button) is focused does not cycle or preventDefault", async () => {
+  const env = await bootThinkingEnv();
+  const chip = env.element("#f-model");
+  chip.tagName = "BUTTON";
+  let prevented = false;
+  env.document._fire("keydown", { key: "Tab", shiftKey: true, target: chip, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "preventDefault not called on a button chip");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level from a focused chip");
+});
+
+test("Shift+Tab on a focusable element (tabIndex) does not cycle or preventDefault", async () => {
+  const env = await bootThinkingEnv();
+  const focusable = env.element("#some-widget");
+  focusable.tabIndex = 0;
+  let prevented = false;
+  env.document._fire("keydown", { key: "Tab", shiftKey: true, target: focusable, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "preventDefault not called on a focusable element");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level from a focusable element");
+});
+
+test("Shift+Tab in the factory view does not cycle the thinking level", async () => {
+  const env = await bootApp({ storedView: "factory" });
+  let prevented = false;
+  env.document._fire("keydown", { key: "Tab", shiftKey: true, target: env.document.body, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "preventDefault not called in the factory view");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level in the factory view");
 });
