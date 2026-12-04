@@ -302,6 +302,13 @@ func (g *GitHubBoardFetcher) boardGet(ctx context.Context, rawURL string, etag s
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// Track rate-limit headroom for the board sweep stats line. Request
+	// outcomes are counted by the statsBoardFetcher wrapper from the call
+	// result, so only headers are observed here.
+	if s := boardSweepStatsFrom(ctx); s != nil {
+		s.observeHeaders(resp.Header)
+	}
+
 	if resp.StatusCode == http.StatusNotModified {
 		return false, etag, nil
 	}
@@ -490,6 +497,14 @@ func (g *GitHubBoardFetcher) FetchOpenIssues(ctx context.Context, repo string, e
 		if err != nil {
 			return nil, etag, false, err
 		}
+		if s := boardSweepStatsFrom(ctx); s != nil {
+			s.observeHeaders(resp.Header)
+			if page > 0 {
+				// Each extra page is its own rate-limited request; the first
+				// page's outcome is counted by the statsBoardFetcher wrapper.
+				s.observeStatus(resp.StatusCode)
+			}
+		}
 		if resp.StatusCode == http.StatusNotModified {
 			return nil, etag, true, nil
 		}
@@ -630,6 +645,11 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
 		if errors.Is(err, errHTTPNotFound) {
+			// The 404 is remapped to ErrAutomergePolicyAbsent, which the
+			// stats wrapper does not treat as a 404; count it here.
+			if s := boardSweepStatsFrom(ctx); s != nil {
+				s.observeStatus(http.StatusNotFound)
+			}
 			return nil, etag, false, ErrAutomergePolicyAbsent
 		}
 		return nil, etag, false, err
@@ -692,6 +712,14 @@ func (g *GitHubBoardFetcher) FetchTags(ctx context.Context, repo string, etag st
 		if err != nil {
 			return nil, etag, false, err
 		}
+		if s := boardSweepStatsFrom(ctx); s != nil {
+			s.observeHeaders(resp.Header)
+			if page > 0 {
+				// Each extra page is its own rate-limited request; the first
+				// page's outcome is counted by the statsBoardFetcher wrapper.
+				s.observeStatus(resp.StatusCode)
+			}
+		}
 		if resp.StatusCode == http.StatusNotModified {
 			return nil, etag, true, nil
 		}
@@ -744,6 +772,11 @@ func (g *GitHubBoardFetcher) FetchCompare(ctx context.Context, repo string, base
 		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// Compare invocations are counted by the statsBoardFetcher wrapper; the
+	// HTTP layer only tracks rate-limit headroom here.
+	if s := boardSweepStatsFrom(ctx); s != nil {
+		s.observeHeaders(resp.Header)
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return 0, fmt.Errorf("github compare %s: HTTP %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
@@ -1411,6 +1444,10 @@ type TaskWatcher struct {
 	// the tag list oldest-first, worst case nTags compares; see
 	// ensureReleaseProbeBudget).
 	releaseProbeBudget map[string]int
+	// sweepRateLowLogged edge-triggers the low-rate-limit board sweep stats
+	// line: true once X-RateLimit-Remaining has been logged as low and the
+	// trigger has not yet re-armed (remaining recovered above the threshold).
+	sweepRateLowLogged bool
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -1430,9 +1467,15 @@ func WithNotFoundCacheTTL(d time.Duration) TaskWatcherOption {
 
 // NewTaskWatcher creates a board poller. interval<=0 disables Start.
 func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, opts ...TaskWatcherOption) *TaskWatcher {
+	// Wrap the fetcher so per-call outcomes feed the per-sweep stats collector
+	// (see statsBoardFetcher) without changing the BoardFetcher interface.
+	var wrapped BoardFetcher
+	if fetcher != nil {
+		wrapped = &statsBoardFetcher{inner: fetcher}
+	}
 	w := &TaskWatcher{
 		hub:                hub,
-		fetcher:            fetcher,
+		fetcher:            wrapped,
 		interval:           interval,
 		maxAge:             14 * 24 * time.Hour,
 		boardPollWorkers:   defaultBoardPollWorkers,
@@ -1635,6 +1678,9 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		return
 	}
 	normalized := w.hub.normalizeSessions(ctx, metas)
+	start := time.Now()
+	stats := &sweepStats{minRemaining: -1, limit: -1}
+	ctx = withBoardSweepStats(ctx, stats)
 	sweep := &sweepState{
 		polledPolicy: map[string]bool{},
 		polledRuns:   map[string]bool{},
@@ -1729,9 +1775,11 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	// than the 14-day window — e.g. every card after a hub restart, since
 	// the release cache is in-memory only) would lose their release chips.
 	w.resolveReleases(ctx, cards, sweep)
-	if sweep.changedNow() {
+	changed := sweep.changedNow()
+	if changed {
 		w.hub.broadcastBoardUpdate()
 	}
+	w.maybeLogSweepStats(stats, changed, time.Since(start))
 }
 
 // sweepState holds the per-sweep dedup maps and changed flag, guarded by mu.
@@ -1774,6 +1822,237 @@ func (s *sweepState) changedNow() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.changed
+}
+
+// ---------- per-sweep GitHub API stats ----------
+
+// boardSweepLogRateLowFraction edge-triggers the low-rate-limit stats line
+// when X-RateLimit-Remaining drops to or below this fraction of
+// X-RateLimit-Limit.
+const boardSweepLogRateLowFraction = 10
+
+// boardSweepLogRateLowFallback is the absolute X-RateLimit-Remaining
+// threshold used when X-RateLimit-Limit is not reported.
+const boardSweepLogRateLowFallback = 100
+
+// sweepStats collects per-sweep GitHub API statistics for the board sweep:
+// fresh (HTTP 2xx with body) fetches, 304 ETag revalidations, 404s (real
+// responses plus notFoundCache short-circuit hits), FetchCompare calls, and
+// the lowest X-RateLimit-Remaining observed. Guarded by mu: the sweep fans
+// out on the board-poll worker pool, and the HTTP layer reports into the
+// same instance through the context.
+type sweepStats struct {
+	mu             sync.Mutex
+	fresh          int // HTTP 2xx responses with a body; each extra pagination page counts separately
+	notModified    int // 304 ETag revalidations (zero rate-limit cost)
+	notFound       int // real HTTP 404 responses
+	notFoundCached int // notFoundCache short-circuit hits (no network cost)
+	compares       int // FetchCompare calls issued during the sweep
+	minRemaining   int // lowest X-RateLimit-Remaining seen (-1 = none observed)
+	limit          int // X-RateLimit-Limit (-1 = not reported)
+}
+
+// recordCall counts one BoardFetcher call outcome derived from the
+// (value, newETag, notModified, err) contract: a notModified result is a 304
+// revalidation, an errHTTPNotFound result is a real 404, and any other
+// successful call is a fresh fetch.
+func (s *sweepStats) recordCall(err error, notModified bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case notModified:
+		s.notModified++
+	case errors.Is(err, errHTTPNotFound):
+		s.notFound++
+	case err == nil:
+		s.fresh++
+	}
+}
+
+// observeStatus counts one HTTP response whose status is known (used for
+// pagination pages beyond the first of a fetch, and for 404s that get
+// remapped before reaching the caller, e.g. ErrAutomergePolicyAbsent).
+func (s *sweepStats) observeStatus(status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case status == http.StatusNotModified:
+		s.notModified++
+	case status == http.StatusNotFound:
+		s.notFound++
+	case status >= 200 && status < 300:
+		s.fresh++
+	}
+}
+
+// observeHeaders tracks X-RateLimit-Remaining (lowest seen) and
+// X-RateLimit-Limit. Missing or unparseable values are tolerated.
+func (s *sweepStats) observeHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	rem, remErr := strconv.Atoi(strings.TrimSpace(h.Get("X-RateLimit-Remaining")))
+	lim, limErr := strconv.Atoi(strings.TrimSpace(h.Get("X-RateLimit-Limit")))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if remErr == nil && rem >= 0 && (s.minRemaining < 0 || rem < s.minRemaining) {
+		s.minRemaining = rem
+	}
+	if limErr == nil && lim > 0 && s.limit < 0 {
+		s.limit = lim
+	}
+}
+
+func (s *sweepStats) addNotFoundCached() {
+	s.mu.Lock()
+	s.notFoundCached++
+	s.mu.Unlock()
+}
+
+func (s *sweepStats) addCompare() {
+	s.mu.Lock()
+	s.compares++
+	s.mu.Unlock()
+}
+
+func (s *sweepStats) snapshot() (fresh, notModified, notFound, notFoundCached, compares, minRemaining, limit int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fresh, s.notModified, s.notFound, s.notFoundCached, s.compares, s.minRemaining, s.limit
+}
+
+// boardSweepStatsKey carries the per-sweep stats collector through the
+// context so both the fetcher call sites and GitHubBoardFetcher's HTTP layer
+// can report into it without changing the BoardFetcher interface.
+type boardSweepStatsKey struct{}
+
+func withBoardSweepStats(ctx context.Context, s *sweepStats) context.Context {
+	if s == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, boardSweepStatsKey{}, s)
+}
+
+func boardSweepStatsFrom(ctx context.Context) *sweepStats {
+	s, _ := ctx.Value(boardSweepStatsKey{}).(*sweepStats)
+	return s
+}
+
+// statsBoardFetcher wraps a BoardFetcher and records per-call outcomes into
+// the per-sweep stats collector carried on the context (see
+// withBoardSweepStats), keeping the BoardFetcher interface unchanged. The
+// HTTP-level fetcher (GitHubBoardFetcher) additionally reports rate-limit
+// headers and extra pagination pages through the same collector.
+type statsBoardFetcher struct{ inner BoardFetcher }
+
+func recordCallResult(ctx context.Context, err error, notModified bool) {
+	if s := boardSweepStatsFrom(ctx); s != nil {
+		s.recordCall(err, notModified)
+	}
+}
+
+func (f *statsBoardFetcher) FetchPull(ctx context.Context, repo string, pr int, etag string) (*PullInfo, string, bool, error) {
+	v, e, nm, err := f.inner.FetchPull(ctx, repo, pr, etag)
+	recordCallResult(ctx, err, nm)
+	return v, e, nm, err
+}
+
+func (f *statsBoardFetcher) FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error) {
+	v, e, nm, err := f.inner.FetchPullFiles(ctx, repo, pr, etag)
+	recordCallResult(ctx, err, nm)
+	return v, e, nm, err
+}
+
+func (f *statsBoardFetcher) FetchReviews(ctx context.Context, repo string, pr int, etag string) ([]PullReview, string, bool, error) {
+	v, e, nm, err := f.inner.FetchReviews(ctx, repo, pr, etag)
+	recordCallResult(ctx, err, nm)
+	return v, e, nm, err
+}
+
+func (f *statsBoardFetcher) FetchIssue(ctx context.Context, repo string, issue int, etag string) (*IssueInfo, string, bool, error) {
+	v, e, nm, err := f.inner.FetchIssue(ctx, repo, issue, etag)
+	recordCallResult(ctx, err, nm)
+	return v, e, nm, err
+}
+
+func (f *statsBoardFetcher) FetchOpenIssues(ctx context.Context, repo string, etag string) ([]IssueInfo, string, bool, error) {
+	v, e, nm, err := f.inner.FetchOpenIssues(ctx, repo, etag)
+	recordCallResult(ctx, err, nm)
+	return v, e, nm, err
+}
+
+func (f *statsBoardFetcher) FetchCheckRuns(ctx context.Context, repo string, sha string, etag string) ([]CheckRunInfo, string, bool, error) {
+	v, e, nm, err := f.inner.FetchCheckRuns(ctx, repo, sha, etag)
+	recordCallResult(ctx, err, nm)
+	return v, e, nm, err
+}
+
+func (f *statsBoardFetcher) FetchActionsRuns(ctx context.Context, repo string, sha string, etag string) ([]ActionsRunInfo, string, bool, error) {
+	v, e, nm, err := f.inner.FetchActionsRuns(ctx, repo, sha, etag)
+	recordCallResult(ctx, err, nm)
+	return v, e, nm, err
+}
+
+func (f *statsBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo string, etag string) (*AutomergePolicy, string, bool, error) {
+	v, e, nm, err := f.inner.FetchAutomergePolicy(ctx, repo, etag)
+	recordCallResult(ctx, err, nm)
+	return v, e, nm, err
+}
+
+func (f *statsBoardFetcher) FetchTags(ctx context.Context, repo string, etag string) ([]BoardRelease, string, bool, error) {
+	v, e, nm, err := f.inner.FetchTags(ctx, repo, etag)
+	recordCallResult(ctx, err, nm)
+	return v, e, nm, err
+}
+
+func (f *statsBoardFetcher) FetchCompare(ctx context.Context, repo string, base string, head string) (int, error) {
+	v, err := f.inner.FetchCompare(ctx, repo, base, head)
+	if s := boardSweepStatsFrom(ctx); s != nil {
+		s.addCompare()
+	}
+	return v, err
+}
+
+// maybeLogSweepStats logs one compact per-sweep GitHub API stats line. It is
+// emitted when the sweep ran non-trivially (fresh fetches, compare calls,
+// real 404s, or board data changed), or when rate-limit headroom crossed
+// below the low threshold — edge-triggered and re-armed once remaining
+// recovers above it, so a sustained-low state does not log every interval.
+func (w *TaskWatcher) maybeLogSweepStats(s *sweepStats, changed bool, dur time.Duration) {
+	if s == nil {
+		return
+	}
+	fresh, notMod, nf, nfCached, cmp, minRem, lim := s.snapshot()
+	trivial := fresh > 0 || cmp > 0 || nf > 0 || changed
+	w.mu.Lock()
+	edge := false
+	if minRem >= 0 {
+		threshold := boardSweepLogRateLowFallback
+		if lim > 0 {
+			threshold = lim / boardSweepLogRateLowFraction
+		}
+		if minRem <= threshold {
+			if !w.sweepRateLowLogged {
+				w.sweepRateLowLogged = true
+				edge = true
+			}
+		} else {
+			w.sweepRateLowLogged = false
+		}
+	}
+	w.mu.Unlock()
+	if !trivial && !edge {
+		return
+	}
+	rt := "-"
+	if minRem >= 0 {
+		rt = strconv.Itoa(minRem)
+		if lim > 0 {
+			rt = fmt.Sprintf("%d/%d", minRem, lim)
+		}
+	}
+	log.Printf("board sweep: f=%d 304=%d nf=%d cmp=%d rt=%s dur=%s",
+		fresh, notMod, nf+nfCached, cmp, rt, dur.Round(10*time.Millisecond))
 }
 
 // postPollTerminalCheck runs the terminal-acceptance check for one card after
@@ -2145,6 +2424,11 @@ func (w *TaskWatcher) fetchOpenIssues(ctx context.Context, repo string) bool {
 		exp, cached := w.notFoundCache[repo]
 		w.mu.Unlock()
 		if cached && time.Now().Before(exp) {
+			// Short-circuit hit: counts toward the sweep stats nf counter
+			// (no network cost, so not a real 404).
+			if s := boardSweepStatsFrom(ctx); s != nil {
+				s.addNotFoundCached()
+			}
 			return false
 		}
 	}
