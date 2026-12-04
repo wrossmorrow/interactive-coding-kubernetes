@@ -512,3 +512,98 @@ func TestSinkTokenMetricsObjectUpload(t *testing.T) {
 		t.Fatalf("invalid gzip metrics PUT = %d, want 400", resp.StatusCode)
 	}
 }
+
+// TestDaemonFlushPreservesIssueNumbers verifies the hub-side merge: a daemon
+// metadata.json flush that carries no issue_numbers list must not clear the
+// hub-owned list, and an explicitly flushed non-empty list is honored.
+func TestDaemonFlushPreservesIssueNumbers(t *testing.T) {
+	flush := func(t *testing.T, seed sessions.Metadata, body map[string]any) sessions.Metadata {
+		t.Helper()
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedSessionMeta(t, store, seed)
+
+		srv := hub.NewServer(hub.Config{
+			Store: store,
+			TokenLookup: func(id string) (string, bool) {
+				if id == seed.SessionID {
+					return "tok-issue-numbers", true
+				}
+				return "", false
+			},
+		})
+		ts := httptest.NewServer(srv.Routes())
+		defer ts.Close()
+
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+seed.SessionID+"/objects/metadata.json", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer tok-issue-numbers")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ingest status = %d", resp.StatusCode)
+		}
+
+		gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got sessions.Metadata
+		_ = json.Unmarshal(gotBytes, &got)
+		return got
+	}
+
+	t.Run("flush without issue_numbers preserves seeded list", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:    "sess-issue-nums-a",
+			SessionKind:  sessions.KindPlanner,
+			Status:       sessions.StatusActive,
+			Repo:         "owner/name",
+			HeadSHA:      "oldsha",
+			IssueNumber:  51,
+			IssueNumbers: []int{51, 52, 53},
+		}
+		got := flush(t, seed, map[string]any{
+			"session_id":   seed.SessionID,
+			"session_kind": "planner",
+			"status":       "active",
+			"repo":         "owner/name",
+			"head_sha":     "newsha",
+		})
+		if len(got.IssueNumbers) != 3 || got.IssueNumbers[0] != 51 || got.IssueNumbers[1] != 52 || got.IssueNumbers[2] != 53 {
+			t.Fatalf("IssueNumbers = %v, want [51 52 53]", got.IssueNumbers)
+		}
+		if got.IssueNumber != 51 {
+			t.Fatalf("IssueNumber = %d, want 51", got.IssueNumber)
+		}
+	})
+
+	t.Run("explicitly flushed non-empty issue_numbers is honored", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:    "sess-issue-nums-b",
+			SessionKind:  sessions.KindPlanner,
+			Status:       sessions.StatusActive,
+			Repo:         "owner/name",
+			HeadSHA:      "oldsha",
+			IssueNumber:  51,
+			IssueNumbers: []int{51, 52},
+		}
+		got := flush(t, seed, map[string]any{
+			"session_id":    seed.SessionID,
+			"session_kind":  "planner",
+			"status":        "active",
+			"repo":          "owner/name",
+			"head_sha":      "newsha",
+			"issue_numbers": []int{51, 52, 77},
+		})
+		if len(got.IssueNumbers) != 3 || got.IssueNumbers[0] != 51 || got.IssueNumbers[1] != 52 || got.IssueNumbers[2] != 77 {
+			t.Fatalf("IssueNumbers = %v, want [51 52 77]", got.IssueNumbers)
+		}
+	})
+}

@@ -554,3 +554,14 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 /* archived board sessions/cards (issue #114) */
 .bsess.archived { opacity: 0.6; border-style: dashed; }
 .bact.archive { border-color: var(--borderMuted); color: var(--muted); }
+
+/* ───────── issue modal draft picker (multi-draft planners) ───────── */
+#issue-modal .im-drafts { display: flex; flex-direction: column; gap: 4px; }
+#issue-modal .im-drafts[hidden] { display: none; }
+#issue-modal .im-draft-row {
+  text-align: left; font-size: 12px; color: var(--fg);
+  background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
+  padding: 6px 8px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#issue-modal .im-draft-row:hover { border-color: var(--borderAccent); }
+#issue-modal .im-draft-row.active { border-color: var(--borderAccent); background: var(--bgElevated); color: var(--fg); }

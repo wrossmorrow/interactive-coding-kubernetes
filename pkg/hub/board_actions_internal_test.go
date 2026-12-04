@@ -70,3 +70,133 @@ func TestBuildCardsSingleCardPerIssueAcrossSessions(t *testing.T) {
 		t.Fatalf("typo'd repo metas: got %d cards, want 2", len(cards))
 	}
 }
+
+// linkIssueToSession: first submission sets IssueNumber and appends to
+// IssueNumbers; later submissions append only, never touching IssueNumber.
+func TestLinkIssueToSessionAppendsIssueNumbers(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := sessions.Metadata{
+		SessionID:   "sess-fanout",
+		SessionName: "plan-issue",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "owner/name",
+		UpdatedAt:   "2025-01-03T00:00:00Z",
+	}
+	raw, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey(seed.SessionID), raw, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Config{Store: store})
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 51, "owner/name")
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 52, "owner/name")
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 53, "owner/name")
+
+	gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(gotBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.IssueNumber != 51 {
+		t.Fatalf("IssueNumber = %d, want 51 (first submission wins)", meta.IssueNumber)
+	}
+	if len(meta.IssueNumbers) != 3 || meta.IssueNumbers[0] != 51 || meta.IssueNumbers[1] != 52 || meta.IssueNumbers[2] != 53 {
+		t.Fatalf("IssueNumbers = %v, want [51 52 53]", meta.IssueNumbers)
+	}
+}
+
+// buildCards attaches the planner session to every card whose issue is in its
+// IssueNumbers — and only those.
+func TestBuildCardsAttachesPlannerSessionToEveryDerivedCard(t *testing.T) {
+	planner := sessions.Metadata{
+		SessionID:    "planner-1",
+		SessionKind:  sessions.KindPlanner,
+		Status:       sessions.StatusActive,
+		Repo:         "o/r",
+		IssueNumber:  51,
+		IssueNumbers: []int{51, 52, 53},
+		UpdatedAt:    "2025-01-03T00:00:00Z",
+	}
+	worker := sessions.Metadata{
+		SessionID:   "worker-51",
+		Repo:        "o/r",
+		IssueNumber: 51,
+		Status:      sessions.StatusActive,
+		UpdatedAt:   "2025-01-03T00:00:00Z",
+	}
+	other := sessions.Metadata{
+		SessionID:   "other-54",
+		Repo:        "o/r",
+		IssueNumber: 54,
+		Status:      sessions.StatusActive,
+		UpdatedAt:   "2025-01-03T00:00:00Z",
+	}
+	cards := buildCards([]sessions.Metadata{planner, worker, other}, nil)
+	if len(cards) != 4 {
+		t.Fatalf("cards = %d, want 4 (issues 51,52,53,54): %+v", len(cards), cards)
+	}
+	byIssue := map[int]*taskCard{}
+	for _, c := range cards {
+		if c.issueNumber > 0 {
+			byIssue[c.issueNumber] = c
+		}
+	}
+	for _, nn := range []int{51, 52, 53} {
+		c := byIssue[nn]
+		if c == nil {
+			t.Fatalf("card for issue %d missing (cards=%d)", nn, len(cards))
+		}
+		has := false
+		for _, s := range c.sessions {
+			if s.SessionID == "planner-1" {
+				has = true
+				break
+			}
+		}
+		if !has {
+			t.Fatalf("card issue %d sessions = %v, want planner-1 attached", nn, sessionIDs(c))
+		}
+	}
+	if !hasSession(byIssue[51], "worker-51") {
+		t.Fatalf("card issue 51 missing real worker session: %v", sessionIDs(byIssue[51]))
+	}
+	if hasSession(byIssue[52], "worker-51") {
+		t.Fatal("worker-51 leaked into card issue 52")
+	}
+	if hasSession(byIssue[53], "other-54") {
+		t.Fatal("other-54 leaked into card issue 53")
+	}
+	if !hasSession(byIssue[51], "worker-51") {
+		t.Fatal("card issue 51 missing worker-51")
+	}
+	if hasSession(byIssue[54], "planner-1") {
+		t.Fatal("planner-1 attached to unrelated card issue 54")
+	}
+}
+
+func hasSession(c *taskCard, id string) bool {
+	for _, s := range c.sessions {
+		if s.SessionID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func sessionIDs(c *taskCard) []string {
+	out := []string{}
+	for _, s := range c.sessions {
+		out = append(out, s.SessionID)
+	}
+	return out
+}

@@ -1066,6 +1066,36 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 	// unreachable. Archived metadata is still left in the store and reachable
 	// via the per-session endpoints.
 
+	// Planner sessions fan out: a submitted planner session is attached to
+	// every derived card — one per issue in its issue_numbers list, created on
+	// demand for issues no other session references — so the derived issues
+	// each operate like any issue card (own /solve, own PR stitching, own
+	// policy) with the planning context visible on each.
+	for _, m := range metas {
+		if m.SessionKind != sessions.KindPlanner || len(m.IssueNumbers) == 0 {
+			continue
+		}
+		for _, issueN := range m.IssueNumbers {
+			if issueN <= 0 {
+				continue
+			}
+			c := findIssue(m.Repo, issueN)
+			if c == nil {
+				c = newIssueCard(m.Repo, issueN)
+			}
+			found := false
+			for _, s := range c.sessions {
+				if s.SessionID == m.SessionID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				c.sessions = append(c.sessions, m)
+			}
+		}
+	}
+
 	// Sort sessions within each card (updated desc, like handleListSessions).
 	for _, c := range cards {
 		sort.Slice(c.sessions, func(i, j int) bool {

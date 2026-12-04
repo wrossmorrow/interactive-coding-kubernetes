@@ -107,6 +107,7 @@ type Metadata struct {
 	PRAutoLinked           bool           `json:"pr_auto_linked,omitempty"`         // PRAutoLinked marks a hub auto-link (WakeWatcher), not an explicit user link
 	PRExplicitlyUnlinked   bool           `json:"pr_explicitly_unlinked,omitempty"` // PRExplicitlyUnlinked records an explicit user unlink (Settings pr_number:0); sticky until the user explicitly links a PR again
 	IssueNumber            int            `json:"issue_number,omitempty"`
+	IssueNumbers           []int          `json:"issue_numbers,omitempty"`
 	RunID                  string         `json:"run_id,omitempty"`
 	Tag                    string         `json:"tag,omitempty"`
 	Mode                   string         `json:"mode,omitempty"`

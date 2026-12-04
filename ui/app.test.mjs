@@ -2090,14 +2090,15 @@ test("Submit as Issue appears only when canWriteGitHub and the active session is
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(findButtonByText(noWriteEnv.element("#tb-actions"), "Submit as Issue"), null, "no Submit as Issue without write access");
 
-  // Planner session that already has an issue: no Submit button.
+  // Planner session that already has an issue: Submit as Issue stays visible
+  // (remaining drafts must stay submittable).
   const issuedEnv = await bootApp({
     metaOverride: { session_kind: "planner", repo: "owner/repo", issue_number: 42 },
     meResponse: writeMe,
   });
   // Wait for auth resolution — the topbar repaints once happens.
   await waitFor(() => issuedEnv.element("#tb-auth").hidden === false, { what: "auth block resolved" });
-  assert.equal(findButtonByText(issuedEnv.element("#tb-actions"), "Submit as Issue"), null, "no Submit as Issue once an issue is attached");
+  assert.ok(findButtonByText(issuedEnv.element("#tb-actions"), "Submit as Issue"), "Submit as Issue stays visible once an issue is attached");
 });
 
 test("Submit as Issue extracts Title + ## Problem body and submits session_id", async () => {
@@ -2260,7 +2261,7 @@ test("Link Issue # is also offered on a closed planner card without an issue", a
   await waitFor(() => findButtonByText(env.element("#board"), "Link Issue #"), { what: "closed card Link Issue #" });
 });
 
-test("planner card with an attached issue hides Submit as Issue", async () => {
+test("planner card with an attached issue keeps Submit as Issue (remaining drafts stay submittable)", async () => {
   const linkedCard = {
     ...plannerCard,
     issue_number: 42,
@@ -2272,8 +2273,121 @@ test("planner card with an attached issue hides Submit as Issue", async () => {
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [linkedCard] },
   });
   env.element("#view-factory").click();
-  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
-  assert.equal(findButtonByText(env.element("#board"), "Submit as Issue"), null, "no Submit as Issue on a linked planner card");
+  await waitFor(() => findButtonByText(env.element("#board"), "Submit as Issue"), { what: "card Submit as Issue" });
+  assert.ok(findButtonByText(env.element("#board"), "Submit as Issue"), "Submit as Issue kept on a linked planner card");
+});
+
+// ── multi-draft planner sessions (issue #125) ──
+
+const markedDraftMessage = [
+  "Title: Second draft",
+  "",
+  "<!-- BEGIN issue-draft -->",
+  "Title: First draft",
+  "## Problem",
+  "First problem.",
+  "## Verification",
+  "CI green",
+  "<!-- END issue-draft -->",
+  "",
+  "<!-- BEGIN issue-draft -->",
+  "Title: Second draft",
+  "## Problem",
+  "Second problem.",
+  "## Verification",
+  "CI green",
+  "<!-- END issue-draft -->",
+].join("\n");
+
+test("extractIssueDrafts parses 2+ marked blocks from one assistant message", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const msgs = [{ role: "assistant", content: markedDraftMessage }];
+  const drafts = env.context.extractIssueDrafts(msgs);
+  assert.equal(drafts.length, 2, "two marked blocks parsed");
+  assert.equal(drafts[0].title, "First draft");
+  assert.ok(drafts[0].body.startsWith("## Problem"));
+  assert.ok(drafts[0].body.includes("First problem."));
+  assert.equal(drafts[1].title, "Second draft");
+  assert.ok(drafts[1].body.includes("Second problem."));
+});
+
+test("extractIssueDrafts prefers the latest message containing marked blocks", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const old = "Title: Earlier single draft\n\n## Problem\nold";
+  const msgs = [
+    { role: "assistant", content: old },
+    { role: "user", content: "split it" },
+    { role: "assistant", content: markedDraftMessage },
+    { role: "user", content: "another user line" },
+  ];
+  const drafts = env.context.extractIssueDrafts(msgs);
+  assert.equal(drafts.length, 2, "latest message with blocks wins");
+  assert.equal(drafts[0].title, "First draft");
+});
+
+test("extractIssueDrafts ignores marked blocks inside fenced code blocks", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const text = [
+    "```",
+    "<!-- BEGIN issue-draft -->",
+    "Title: Fake draft",
+    "<!-- END issue-draft -->",
+    "```",
+    "",
+    "<!-- BEGIN issue-draft -->",
+    "Title: Real draft",
+    "## Problem",
+    "Real problem.",
+    "<!-- END issue-draft -->",
+  ].join("\n");
+  const drafts = env.context.extractIssueDrafts([{ role: "assistant", content: text }]);
+  assert.equal(drafts.length, 1, "only the unfenced block parses");
+  assert.equal(drafts[0].title, "Real draft");
+});
+
+test("extractIssueDrafts falls back to single-draft extractIssueDraft when no marked blocks", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const single = "Title: Just one\n\n## Problem\nA single draft.";
+  const drafts = env.context.extractIssueDrafts([{ role: "assistant", content: single }]);
+  assert.equal(drafts.length, 1);
+  assert.deepEqual(drafts[0], env.context.extractIssueDraft(single), "identical to the single-draft fallback");
+  assert.equal(drafts[0].title, "Just one");
+});
+
+test("board planner button refreshes to Issue drafts (N) and the modal picker pre-fills the chosen draft", async () => {
+  const env = await bootApp({
+    meResponse: writeMe,
+    transcriptResponses: [{ messages: [{ role: "assistant", content: markedDraftMessage }] }],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [plannerCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Issue drafts (2)"), { what: "issue drafts (2) label" });
+  findButtonByText(env.element("#board"), "Issue drafts (2)").click();
+  await waitFor(() => env.element("#issue-modal").hidden === false && env.element("#im-title").value === "First draft", { what: "issue modal filled with first draft" });
+  assert.equal(env.element("#im-session-id").value, "sess_1");
+  const picker = env.element("#im-drafts");
+  assert.equal(picker.hidden, false, "picker visible with 2 drafts");
+  const rows = findChildrenByClass(picker, "im-draft-row");
+  assert.equal(rows.length, 2, "one row per draft");
+  assert.equal(rows[0].textContent, "First draft");
+  assert.equal(rows[1].textContent, "Second draft");
+  rows[1].click();
+  assert.equal(env.element("#im-title").value, "Second draft", "second draft pre-fills the title");
+  assert.ok(env.element("#im-body").value.includes("Second problem."), "second draft pre-fills the body");
+});
+
+test("issue modal hides the picker for single-draft sessions", async () => {
+  const single = "Title: Just one\n\n## Problem\nA single draft.";
+  const env = await bootApp({
+    meResponse: writeMe,
+    transcriptResponses: [{ messages: [{ role: "assistant", content: single }] }],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+  });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Submit as Issue"), { what: "topbar Submit as Issue" });
+  findButtonByText(env.element("#tb-actions"), "Submit as Issue").click();
+  await waitFor(() => env.element("#issue-modal").hidden === false && env.element("#im-title").value === "Just one", { what: "modal filled" });
+  assert.equal(env.element("#im-drafts").hidden, true, "picker hidden for a single draft");
 });
 
 // ── π factory board filters + backlog rendering (issue #81) ──
