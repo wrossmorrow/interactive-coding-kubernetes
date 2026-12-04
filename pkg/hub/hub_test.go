@@ -287,3 +287,156 @@ func TestEndToEndCreateLeavePauseBrowseRejoinCloseFork(t *testing.T) {
 		t.Fatalf("unexpected forked metadata: %+v", forked)
 	}
 }
+
+// TestThinkingLevelCreateSpawnFlush covers the spawn-time --thinking flow:
+// create-time validation, hub metadata recording, spawn-time propagation to
+// fake-pi via pi-sessiond (PI_THINKING_LEVEL -> --thinking), and flush-time
+// reflection of mid-session set_thinking_level changes in metadata.
+func TestThinkingLevelCreateSpawnFlush(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available in PATH")
+	}
+	t.Setenv("FAKE_PI_SPEED", "0")
+
+	sessiondBin := buildSessiondBin(t)
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakePi := filepath.Join(repoRoot(t), "testdata", "fake-pi.mjs")
+
+	var hubSrv *hub.Server
+	spawner := hub.NewLocalSpawner(hub.LocalSpawnerConfig{
+		SessiondBin:      sessiondBin,
+		WorkRoot:         t.TempDir(),
+		PiBin:            "node",
+		PiArgs:           fakePi,
+		FlushIntervalSec: 60,
+		OnExit: func(id string) {
+			if hubSrv != nil {
+				hubSrv.NotifyExit(id)
+			}
+		},
+	})
+	defer func() { _ = spawner.CloseAll() }()
+
+	hubSrv = hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		Catalog: piconfig.DefaultCatalog(),
+		UIFS:    ui.FS(),
+	})
+	ts := httptest.NewServer(hubSrv.Routes())
+	defer ts.Close()
+	hubSrv.SetHubBaseURL(ts.URL)
+
+	// 1. CREATE with a reasoning model (model-alpha) + thinking_level high.
+	resp := postJSON(t, ts.URL+"/api/sessions", map[string]any{
+		"name":           "think-high",
+		"model":          "model-alpha",
+		"thinking_level": "high",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create status = %d: %s", resp.StatusCode, string(b))
+	}
+	var created sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	id := created.SessionID
+	if lvl, _ := created.ModelConfig["thinkingLevel"].(string); lvl != "high" {
+		t.Fatalf("created metadata thinkingLevel = %v, want high", created.ModelConfig["thinkingLevel"])
+	}
+
+	// GET metadata carries the recorded level.
+	getResp, err := http.Get(ts.URL + "/api/sessions/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fetched sessions.Metadata
+	if err := json.NewDecoder(getResp.Body).Decode(&fetched); err != nil {
+		t.Fatal(err)
+	}
+	_ = getResp.Body.Close()
+	if lvl, _ := fetched.ModelConfig["thinkingLevel"].(string); lvl != "high" {
+		t.Fatalf("fetched metadata thinkingLevel = %v, want high", fetched.ModelConfig["thinkingLevel"])
+	}
+
+	// 2. The spawned session actually runs at the requested level: fake-pi
+	// honors --thinking high, so get_state reports thinkingLevel=high.
+	stateResp := postJSON(t, ts.URL+"/s/"+id+"/api/cmd", map[string]any{"type": "get_state"})
+	if stateResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(stateResp.Body)
+		t.Fatalf("get_state status = %d: %s", stateResp.StatusCode, string(b))
+	}
+	var stateOut struct {
+		Data struct {
+			ThinkingLevel string `json:"thinkingLevel"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(stateResp.Body).Decode(&stateOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = stateResp.Body.Close()
+	if stateOut.Data.ThinkingLevel != "high" {
+		t.Fatalf("spawned get_state thinkingLevel = %q, want high", stateOut.Data.ThinkingLevel)
+	}
+
+	// 3. Mid-session set_thinking_level -> the next flush's metadata reflects
+	// the new level (ModelConfigFromState carries state.thinkingLevel).
+	setResp := postJSON(t, ts.URL+"/s/"+id+"/api/cmd", map[string]any{"type": "set_thinking_level", "level": "low"})
+	if setResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(setResp.Body)
+		t.Fatalf("set_thinking_level status = %d: %s", setResp.StatusCode, string(b))
+	}
+	_ = setResp.Body.Close()
+
+	pauseResp := postJSON(t, ts.URL+"/api/sessions/"+id+"/pause", map[string]any{})
+	if pauseResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(pauseResp.Body)
+		t.Fatalf("pause status = %d: %s", pauseResp.StatusCode, string(b))
+	}
+	var paused sessions.Metadata
+	if err := json.NewDecoder(pauseResp.Body).Decode(&paused); err != nil {
+		t.Fatal(err)
+	}
+	_ = pauseResp.Body.Close()
+	if lvl, _ := paused.ModelConfig["thinkingLevel"].(string); lvl != "low" {
+		t.Fatalf("flushed metadata thinkingLevel = %v, want low", paused.ModelConfig["thinkingLevel"])
+	}
+
+	// 4. Non-reasoning model (model-beta) rejects a non-off level.
+	badModel := postJSON(t, ts.URL+"/api/sessions", map[string]any{
+		"name":           "think-bad-model",
+		"model":          "model-beta",
+		"thinking_level": "high",
+	})
+	_ = badModel.Body.Close()
+	if badModel.StatusCode != http.StatusBadRequest {
+		t.Fatalf("non-reasoning model create status = %d, want 400", badModel.StatusCode)
+	}
+
+	// 5. Invalid level is rejected.
+	badLevel := postJSON(t, ts.URL+"/api/sessions", map[string]any{
+		"name":           "think-bad-level",
+		"thinking_level": "ultra",
+	})
+	_ = badLevel.Body.Close()
+	if badLevel.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid level create status = %d, want 400", badLevel.StatusCode)
+	}
+
+	// 6. "off" is allowed on a non-reasoning model.
+	okOff := postJSON(t, ts.URL+"/api/sessions", map[string]any{
+		"name":           "think-off",
+		"model":          "model-beta",
+		"thinking_level": "off",
+	})
+	if okOff.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(okOff.Body)
+		t.Fatalf("off level create status = %d: %s", okOff.StatusCode, string(b))
+	}
+	_ = okOff.Body.Close()
+}

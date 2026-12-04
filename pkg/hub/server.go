@@ -519,16 +519,47 @@ func (s *Server) broadcastBoardUpdate() {
 	}
 }
 
+// validThinkingLevels mirrors the pi CLI's --thinking levels. Invalid values
+// produce a pi diagnostic rather than a hard failure, so the hub rejects them
+// up front instead.
+var validThinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+func validThinkingLevel(level string) bool {
+	for _, v := range validThinkingLevels {
+		if level == v {
+			return true
+		}
+	}
+	return false
+}
+
+// modelSupportsReasoning reports whether the catalog entry for
+// provider/modelID has Reasoning enabled. Unknown models are assumed to
+// support reasoning (pi validates at the model level anyway).
+func (s *Server) modelSupportsReasoning(provider, modelID string) bool {
+	for _, m := range s.catalog.Models {
+		if m.ID != modelID {
+			continue
+		}
+		if provider != "" && m.Provider != "" && m.Provider != provider {
+			continue
+		}
+		return m.Reasoning
+	}
+	return true
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name      string        `json:"name"`
-		Repo      string        `json:"repo"`
-		Branch    string        `json:"branch"`
-		Toolchain string        `json:"toolchain"`
-		Size      string        `json:"size"`
-		Provider  string        `json:"provider"`
-		Model     string        `json:"model"`
-		Kind      sessions.Kind `json:"kind"`
+		Name          string        `json:"name"`
+		Repo          string        `json:"repo"`
+		Branch        string        `json:"branch"`
+		Toolchain     string        `json:"toolchain"`
+		Size          string        `json:"size"`
+		Provider      string        `json:"provider"`
+		Model         string        `json:"model"`
+		ThinkingLevel string        `json:"thinking_level"`
+		Kind          sessions.Kind `json:"kind"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
@@ -564,6 +595,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.Model == "" {
 		req.Model = s.catalog.DefaultModel
 	}
+	req.ThinkingLevel = strings.TrimSpace(req.ThinkingLevel)
+	if req.ThinkingLevel != "" && !validThinkingLevel(req.ThinkingLevel) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid thinking_level: want " + strings.Join(validThinkingLevels, ", ")})
+		return
+	}
+	if req.ThinkingLevel != "" && req.ThinkingLevel != "off" && !s.modelSupportsReasoning(req.Provider, req.Model) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": fmt.Sprintf("model %s/%s does not support reasoning; thinking_level must be off", req.Provider, req.Model)})
+		return
+	}
 
 	id := sessions.NewID()
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -589,6 +629,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:              now,
 		Running:                true,
 	}
+	if req.ThinkingLevel != "" {
+		meta.ModelConfig["thinkingLevel"] = req.ThinkingLevel
+	}
 	log.Printf("session created id=%s kind=%s author=%q repo=%s branch=%s", id, req.Kind, meta.Author, meta.Repo, meta.Branch)
 	if err := s.saveMetadata(r.Context(), meta); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
@@ -601,18 +644,19 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		analystTok = s.tokens.IssueAnalyst(id)
 	}
 	if _, err := s.spawner.Spawn(r.Context(), SpawnSpec{
-		SessionID:    id,
-		SessionName:  req.Name,
-		SessionKind:  req.Kind,
-		Repo:         req.Repo,
-		Branch:       req.Branch,
-		Toolchain:    req.Toolchain,
-		Size:         req.Size,
-		Provider:     req.Provider,
-		Model:        req.Model,
-		HubURL:       s.hubBaseURL,
-		HubToken:     tok,
-		AnalystToken: analystTok,
+		SessionID:     id,
+		SessionName:   req.Name,
+		SessionKind:   req.Kind,
+		Repo:          req.Repo,
+		Branch:        req.Branch,
+		Toolchain:     req.Toolchain,
+		Size:          req.Size,
+		Provider:      req.Provider,
+		Model:         req.Model,
+		HubURL:        s.hubBaseURL,
+		HubToken:      tok,
+		AnalystToken:  analystTok,
+		ThinkingLevel: req.ThinkingLevel,
 	}); err != nil {
 		meta.Status = sessions.StatusPaused
 		meta.Running = false
@@ -733,6 +777,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	}
 	provider, _ := meta.ModelConfig["provider"].(string)
 	modelID, _ := meta.ModelConfig["modelId"].(string)
+	thinkingLevel, _ := meta.ModelConfig["thinkingLevel"].(string)
 	if provider == "" {
 		provider = s.catalog.DefaultProvider
 	}
@@ -746,18 +791,19 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 		analystTok = s.tokens.IssueAnalyst(id)
 	}
 	if _, err := s.spawner.Spawn(ctx, SpawnSpec{
-		SessionID:    id,
-		SessionName:  meta.SessionName,
-		SessionKind:  meta.SessionKind,
-		Repo:         meta.Repo,
-		Branch:       meta.Branch,
-		Toolchain:    meta.Toolchain,
-		Size:         meta.Size,
-		Provider:     provider,
-		Model:        modelID,
-		HubURL:       s.hubBaseURL,
-		HubToken:     tok,
-		AnalystToken: analystTok,
+		SessionID:     id,
+		SessionName:   meta.SessionName,
+		SessionKind:   meta.SessionKind,
+		Repo:          meta.Repo,
+		Branch:        meta.Branch,
+		Toolchain:     meta.Toolchain,
+		Size:          meta.Size,
+		Provider:      provider,
+		Model:         modelID,
+		HubURL:        s.hubBaseURL,
+		HubToken:      tok,
+		AnalystToken:  analystTok,
+		ThinkingLevel: thinkingLevel,
 	}); err != nil {
 		return nil, err
 	}
@@ -1161,6 +1207,7 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	if modelID != "" {
 		modelConfig["modelId"] = modelID
 	}
+	thinkingLevel, _ := modelConfig["thinkingLevel"].(string)
 
 	newID := sessions.NewID()
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -1225,17 +1272,18 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 
 	tok := s.tokens.Issue(newID)
 	if _, err := s.spawner.Spawn(r.Context(), SpawnSpec{
-		SessionID:   newID,
-		SessionName: meta.SessionName,
-		SessionKind: sessions.KindInteractive,
-		Repo:        meta.Repo,
-		Branch:      meta.Branch,
-		Toolchain:   toolchain,
-		Size:        size,
-		Provider:    provider,
-		Model:       modelID,
-		HubURL:      s.hubBaseURL,
-		HubToken:    tok,
+		SessionID:     newID,
+		SessionName:   meta.SessionName,
+		SessionKind:   sessions.KindInteractive,
+		Repo:          meta.Repo,
+		Branch:        meta.Branch,
+		Toolchain:     toolchain,
+		Size:          size,
+		Provider:      provider,
+		Model:         modelID,
+		HubURL:        s.hubBaseURL,
+		HubToken:      tok,
+		ThinkingLevel: thinkingLevel,
 	}); err != nil {
 		meta.Status = sessions.StatusPaused
 		meta.Running = false

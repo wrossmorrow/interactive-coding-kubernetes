@@ -166,6 +166,12 @@ func main() {
 	if sessionName != "" {
 		piArgs = append(piArgs, "--name", sessionName)
 	}
+	// Thinking level applies on both the default-args path and the PI_ARGS
+	// path (e.g. `just dev` / E2E with fake-pi), so it goes after the
+	// PI_ARGS branch alongside --session/--name.
+	if thinking := strings.TrimSpace(os.Getenv("PI_THINKING_LEVEL")); thinking != "" {
+		piArgs = append(piArgs, "--thinking", thinking)
+	}
 
 	// Scrub hub/gateway/cloud tokens before exec'ing pi so bash tool calls
 	// inside the sandbox cannot read them. Analyst sessions receive ONLY their

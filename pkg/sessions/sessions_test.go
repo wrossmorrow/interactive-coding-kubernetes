@@ -267,3 +267,28 @@ func TestUploaderRefreshesGitStateOnFlush(t *testing.T) {
 		t.Fatalf("detached head sha = %q, want %q", st2.Metadata.HeadSHA, detachedSHA)
 	}
 }
+
+func TestModelConfigFromStateThinkingLevel(t *testing.T) {
+	mc := ModelConfigFromState(map[string]any{
+		"model":         map[string]any{"provider": "gateway", "modelId": "model-alpha"},
+		"thinkingLevel": "high",
+	})
+	if got := mc["thinkingLevel"]; got != "high" {
+		t.Fatalf("thinkingLevel = %v, want high", got)
+	}
+	if mc["modelId"] != "model-alpha" {
+		t.Fatalf("modelId = %v, want model-alpha", mc["modelId"])
+	}
+
+	// Missing/empty/non-string levels are omitted so a flush never clobbers
+	// a hub-written thinkingLevel with a zero value.
+	for _, state := range []map[string]any{
+		nil,
+		{"thinkingLevel": ""},
+		{"thinkingLevel": 3},
+	} {
+		if mc := ModelConfigFromState(state); mc["thinkingLevel"] != nil {
+			t.Fatalf("state %v produced thinkingLevel %v, want absent", state, mc["thinkingLevel"])
+		}
+	}
+}

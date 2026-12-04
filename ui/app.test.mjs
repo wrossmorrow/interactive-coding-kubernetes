@@ -104,7 +104,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -212,7 +212,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (boardStatus !== 200) return { ok: false, status: boardStatus, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
       return ok(boardResponse !== null ? boardResponse : { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [] });
     }
-    if (url === "/api/models") return ok({ models: [], defaultModel: "" });
+    if (url === "/api/models") return ok(modelsResponse || { models: [], defaultModel: "" });
     if (url === "/api/repos") {
       if (repoGate) await repoGate.promise;
       if (repoListStatus !== 200) return { ok: false, status: repoListStatus, statusText: "Unavailable", json: async () => ({ configured: false, repos: [], error: "github app not configured" }) };
@@ -2243,6 +2243,62 @@ test("New button after an audit modal re-enables the Repo field", async () => {
   const repoEl = env.element("#nm-repo");
   assert.equal(repoEl.disabled, false, "repo field re-enabled by the regular path");
   assert.equal(repoEl.placeholder, "owner/repo (optional)", "default hint restored");
+});
+
+const thinkingModelsResponse = {
+  defaultModel: "model-alpha",
+  models: [
+    { provider: "gateway", id: "model-alpha", name: "Alpha 27B", reasoning: true },
+    { provider: "gateway", id: "model-beta", name: "Beta Mini", reasoning: false },
+  ],
+};
+
+test("new-session thinking selector offers all levels for a reasoning model", async () => {
+  const env = await bootApp({ modelsResponse: thinkingModelsResponse });
+  await waitFor(() => env.element("#nm-model").children.length === 2, { what: "model options" });
+  env.element("#nm-model").value = "gateway|model-alpha";
+  env.element("#nm-model")._fire("change");
+  const thinking = env.element("#nm-thinking");
+  assert.deepEqual(
+    thinking.children.map((o) => o.value),
+    ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
+    "reasoning model offers default + all seven levels",
+  );
+});
+
+test("new-session thinking selector limits a non-reasoning model to default/off", async () => {
+  const env = await bootApp({ modelsResponse: thinkingModelsResponse });
+  await waitFor(() => env.element("#nm-model").children.length === 2, { what: "model options" });
+  env.element("#nm-model").value = "gateway|model-beta";
+  env.element("#nm-model")._fire("change");
+  const thinking = env.element("#nm-thinking");
+  assert.deepEqual(thinking.children.map((o) => o.value), ["", "off"], "non-reasoning model offers only default/off");
+  // Switching back to a reasoning model resets an unavailable selection to default.
+  env.element("#nm-thinking").value = "off";
+  env.element("#nm-model").value = "gateway|model-alpha";
+  env.element("#nm-model")._fire("change");
+  assert.equal(thinking.children.map((o) => o.value).includes("high"), true, "all levels return for the reasoning model");
+  assert.equal(thinking.value, "off", "previously selected level is preserved when still available");
+});
+
+test("new-session create payload carries thinking_level only when selected", async () => {
+  const env = await bootApp({ modelsResponse: thinkingModelsResponse });
+  await waitFor(() => env.element("#nm-model").children.length === 2, { what: "model options" });
+  env.element("#nm-model").value = "gateway|model-alpha";
+  env.element("#nm-model")._fire("change");
+  env.element("#nm-thinking").value = "high";
+  env.element("#new-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions" && c.method === "POST"), { what: "POST /api/sessions" });
+  const create = env.calls.find((c) => c.url === "/api/sessions" && c.method === "POST");
+  assert.equal(create.body.thinking_level, "high", "selected level is sent");
+
+  // Blank (default) omits the field entirely: pi inherits its own default.
+  const env2 = await bootApp({ modelsResponse: thinkingModelsResponse });
+  await waitFor(() => env2.element("#nm-model").children.length === 2, { what: "model options" });
+  env2.element("#new-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env2.calls.some((c) => c.url === "/api/sessions" && c.method === "POST"), { what: "POST /api/sessions" });
+  const create2 = env2.calls.find((c) => c.url === "/api/sessions" && c.method === "POST");
+  assert.equal("thinking_level" in create2.body, false, "default omits thinking_level");
 });
 
 test("Submit as Issue appears only when canWriteGitHub and the active session is a planner", async () => {
