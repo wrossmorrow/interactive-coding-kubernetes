@@ -858,11 +858,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Issue-only update: no PR/wake-up/target fields in the request. Relaxed
-	// guards below allow linking/unlinking the issue on interactive and
-	// planner sessions, including closed ones.
-	issueOnly := req.IssueNumber != nil && req.PRNumber == nil && req.WakePolicy == nil && req.MaxWakeupsPerHumanTurn == nil &&
-		req.Repo == nil && req.Branch == nil && req.HeadSHA == nil
+	// Linkage-only update: issue_number and/or repo, with no PR/wake-up/branch
+	// fields in the request. Relaxed guards below allow linking/unlinking the
+	// issue and fixing a typo'd repo on interactive and planner sessions,
+	// including closed ones.
+	linkageOnly := (req.IssueNumber != nil || req.Repo != nil) &&
+		req.PRNumber == nil && req.WakePolicy == nil && req.MaxWakeupsPerHumanTurn == nil &&
+		req.Branch == nil && req.HeadSHA == nil
 
 	running := s.spawner != nil && s.spawner.Running(id)
 
@@ -877,15 +879,30 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
-	if issueOnly {
-		// Issue linking is allowed on interactive and planner sessions (including
-		// closed ones); analyst and automated CI sessions stay rejected.
+	if linkageOnly {
+		// Issue/repo linking is allowed on interactive and planner sessions
+		// (including closed ones); analyst and automated CI sessions stay
+		// rejected.
 		if meta.SessionKind != "" && meta.SessionKind != sessions.KindInteractive && meta.SessionKind != sessions.KindPlanner {
 			s.metaMu.Unlock()
-			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "issue linking is only supported on interactive or planner sessions"})
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "issue/repo linking is only supported on interactive or planner sessions"})
 			return
 		}
-		meta.IssueNumber = *req.IssueNumber
+		if req.IssueNumber != nil {
+			meta.IssueNumber = *req.IssueNumber
+		}
+		if req.Repo != nil {
+			if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
+				meta.Repo = trimmed
+				// A retarget mirrors the PR-target change semantics of the full
+				// path below: stale review/wake-up state must not carry over.
+				meta.LastProcessedReviewID = 0
+				meta.WakeupsSinceHumanTurn = 0
+				meta.LastReviewSessionID = ""
+				meta.WakeSummary = ""
+				meta.LastWakeAt = ""
+			}
+		}
 		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		err = s.saveMetadata(r.Context(), meta)
 		s.metaMu.Unlock()

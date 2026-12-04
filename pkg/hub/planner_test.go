@@ -219,6 +219,232 @@ func TestIssueNumberSettingsOnPlannerAndInteractive(t *testing.T) {
 	}
 }
 
+// ── repo linkage settings (issue #165) ──
+
+func TestRepoSettingsOnClosedAndPlannerSessions(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	h := srv.Routes()
+
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-repo-planner-closed",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        "wrossmorrow/k8sgents",
+	})
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-repo-interactive-closed",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Repo:        "wrossmorrow/k8sgents",
+	})
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-repo-interactive-paused",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "wrossmorrow/k8sgents",
+	})
+
+	postSettings := func(id, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+id+"/settings", strings.NewReader(body))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	getStored := func(id string) sessions.Metadata {
+		t.Helper()
+		b, err := store.Get(context.Background(), sessions.MetadataKey(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta sessions.Metadata
+		if err := json.Unmarshal(b, &meta); err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+
+	// A typo'd repo can be fixed on a closed planner session; closed status wins.
+	for _, id := range []string{
+		"sess-repo-planner-closed",
+		"sess-repo-interactive-closed",
+		"sess-repo-interactive-paused",
+	} {
+		w := postSettings(id, `{"repo":"wrossmorrow/k8s-agents"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("repo-only update on %s status = %d: %s", id, w.Code, w.Body.String())
+		}
+		var got sessions.Metadata
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Repo != "wrossmorrow/k8s-agents" {
+			t.Fatalf("repo = %q, want wrossmorrow/k8s-agents (session %s)", got.Repo, id)
+		}
+		persisted := getStored(id)
+		if persisted.Repo != "wrossmorrow/k8s-agents" {
+			t.Fatalf("persisted repo = %q, want wrossmorrow/k8s-agents (session %s)", persisted.Repo, id)
+		}
+		if persisted.Status == sessions.StatusActive {
+			t.Fatalf("status = %q after repo-only update; closed/paused status must be left alone (session %s)", persisted.Status, id)
+		}
+	}
+
+	// Combined issue_number + repo in one linkage-only update applies both.
+	w := postSettings("sess-repo-planner-closed", `{"issue_number":42,"repo":"wrossmorrow/k8s-agents"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("combined issue+repo status = %d: %s", w.Code, w.Body.String())
+	}
+	combined := getStored("sess-repo-planner-closed")
+	if combined.IssueNumber != 42 || combined.Repo != "wrossmorrow/k8s-agents" {
+		t.Fatalf("combined update = issue %d / repo %q, want 42 / wrossmorrow/k8s-agents", combined.IssueNumber, combined.Repo)
+	}
+	if combined.Status != sessions.StatusClosed {
+		t.Fatalf("closed status after combined linkage = %q, want closed", combined.Status)
+	}
+}
+
+func TestRepoSettingsLinkageSemantics(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	h := srv.Routes()
+
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:              "sess-repo-reset",
+		SessionKind:            sessions.KindInteractive,
+		Status:                 sessions.StatusNeedsAttention,
+		Repo:                   "wrossmorrow/k8sgents",
+		WakeupsSinceHumanTurn:  3,
+		LastWakeAt:             "2026-01-01T00:00:00Z",
+		WakeSummary:            "stale",
+		LastProcessedReviewID:  99,
+		MaxWakeupsPerHumanTurn: 5,
+	})
+
+	postSettings := func(id, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+id+"/settings", strings.NewReader(body))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	getStored := func(id string) sessions.Metadata {
+		t.Helper()
+		b, err := store.Get(context.Background(), sessions.MetadataKey(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta sessions.Metadata
+		if err := json.Unmarshal(b, &meta); err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+
+	// Changing the repo clears stale review/wake-up state, mirroring the
+	// full-path retarget semantics.
+	w := postSettings("sess-repo-reset", `{"repo":"wrossmorrow/k8s-agents"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("repo retarget status = %d: %s", w.Code, w.Body.String())
+	}
+	meta := getStored("sess-repo-reset")
+	if meta.Repo != "wrossmorrow/k8s-agents" {
+		t.Fatalf("repo = %q, want wrossmorrow/k8s-agents", meta.Repo)
+	}
+	if meta.WakeupsSinceHumanTurn != 0 || meta.LastWakeAt != "" || meta.WakeSummary != "" || meta.LastProcessedReviewID != 0 {
+		t.Fatalf("retarget left stale wake-up state: %+v", meta)
+	}
+
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:             "sess-repo-noop",
+		SessionKind:           sessions.KindInteractive,
+		Status:                sessions.StatusNeedsAttention,
+		Repo:                  "wrossmorrow/k8s-agents",
+		IssueNumber:           7,
+		WakeupsSinceHumanTurn: 3,
+		LastWakeAt:            "2026-01-01T00:00:00Z",
+		WakeSummary:           "stale",
+	})
+
+	// Re-posting the same repo (or an equivalent trimmed one) is a no-op:
+	// wake-up state and unrelated linkage survive.
+	w = postSettings("sess-repo-noop", `{"repo":"  wrossmorrow/k8s-agents  "}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("trimmed same-repo update status = %d: %s", w.Code, w.Body.String())
+	}
+	meta = getStored("sess-repo-noop")
+	if meta.Repo != "wrossmorrow/k8s-agents" {
+		t.Fatalf("repo = %q, want trimmed wrossmorrow/k8s-agents", meta.Repo)
+	}
+	if meta.WakeupsSinceHumanTurn != 3 || meta.LastWakeAt != "2026-01-01T00:00:00Z" || meta.WakeSummary != "stale" {
+		t.Fatalf("no-op repo update cleared wake-up state: %+v", meta)
+	}
+	if meta.IssueNumber != 7 {
+		t.Fatalf("issue_number = %d, want 7 (unrelated linkage must survive a repo-only update)", meta.IssueNumber)
+	}
+}
+
+func TestRepoSettingsRejectsBadInputAndKinds(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	h := srv.Routes()
+
+	for _, meta := range []sessions.Metadata{
+		{SessionID: "sess-repo-analyst", SessionKind: sessions.KindAnalyst, Status: sessions.StatusPaused},
+		{SessionID: "sess-repo-ci", SessionKind: sessions.KindReview, Status: sessions.StatusPaused},
+		{SessionID: "sess-repo-planner-mixed", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused},
+	} {
+		seedSessionMeta(t, store, meta)
+	}
+
+	postSettings := func(id, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+id+"/settings", strings.NewReader(body))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Analyst and automated CI sessions stay rejected for repo-only updates.
+	if w := postSettings("sess-repo-analyst", `{"repo":"owner/name"}`); w.Code != http.StatusConflict {
+		t.Fatalf("analyst repo-only status = %d, want 409", w.Code)
+	}
+	if w := postSettings("sess-repo-ci", `{"repo":"owner/name"}`); w.Code != http.StatusConflict {
+		t.Fatalf("CI repo-only status = %d, want 409", w.Code)
+	}
+	// Mixed repo + pr_number is not linkage-only: the PR/wake-up guards still
+	// apply, so planner sessions stay rejected.
+	if w := postSettings("sess-repo-planner-mixed", `{"repo":"owner/name","pr_number":5}`); w.Code != http.StatusConflict {
+		t.Fatalf("mixed repo+pr_number on planner status = %d, want 409", w.Code)
+	}
+	// Mixed repo + wake_policy on a planner session: full path, rejected.
+	if w := postSettings("sess-repo-planner-mixed", `{"repo":"owner/name","wake_policy":"off"}`); w.Code != http.StatusConflict {
+		t.Fatalf("mixed repo+wake_policy on planner status = %d, want 409", w.Code)
+	}
+}
+
 func TestIssueNumberSettingsRejectsBadInputAndKinds(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
