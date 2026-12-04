@@ -961,6 +961,44 @@ test("factory board renders cards, policy problems, and merged/main-build states
   assert.ok(linkTexts.includes("https://github.com/owner/repo/pull/11"));
 });
 
+test("factory board cards roll up session resource summaries", async () => {
+  const withResources = {
+    ...boardLiveCard,
+    issue_number: 21,
+    issue: { ...boardLiveCard.issue, number: 21 },
+    sessions: [
+      { session_id: "sess_r1", session_name: "worker-r1", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z", resource_summary: { cpu_sec: 600, throttled_sec: 175, peak_mem_bytes: Math.round(2.7 * (1 << 30)) } },
+      { session_id: "sess_r2", session_name: "worker-r2", session_kind: "review", status: "closed", updated_at: "2025-01-02T00:00:00Z" },
+      { session_id: "sess_r3", session_name: "worker-r3", session_kind: "interactive", status: "closed", updated_at: "2025-01-02T00:00:00Z", resource_summary: {} },
+    ],
+  };
+  const noResources = {
+    ...boardExceededCard,
+    issue_number: 22,
+    issue: { ...boardExceededCard.issue, number: 22 },
+  };
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [withResources, noResources] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 2, { what: "board cards" });
+
+  const cards = findChildrenByClass(env.element("#board"), "board-card");
+  const resCard = cards.find((c) => textTree(c).includes("issue #21"));
+  assert.ok(resCard, "resource card rendered");
+  const statsText = textTree(findChildrenByClass(resCard, "board-stats")[0]);
+  assert.ok(statsText.includes("CPU 10.0m"), `expected CPU rollup, got: ${statsText}`);
+  assert.ok(statsText.includes("29% throttled"), `expected throttled %, got: ${statsText}`);
+  assert.ok(statsText.includes("peak 2.7Gi"), `expected peak mem rollup, got: ${statsText}`);
+
+  const noneCard = cards.find((c) => textTree(c).includes("issue #22"));
+  assert.ok(noneCard, "no-resource card rendered");
+  const noneStats = textTree(findChildrenByClass(noneCard, "board-stats")[0]);
+  assert.ok(!noneStats.includes("CPU"), `no resource segment expected, got: ${noneStats}`);
+  assert.ok(!noneStats.includes("throttled"), `no resource segment expected, got: ${noneStats}`);
+  assert.ok(!noneStats.includes("peak"), `no resource segment expected, got: ${noneStats}`);
+});
+
 test("blocked auto-merge chip opens the policy-modal details and closes via button or Escape", async () => {
   const env = await bootApp({ boardResponse: boardRichResponse() });
   env.element("#view-factory").click();
