@@ -208,7 +208,19 @@ type fakeTx struct {
 	commitErr error
 	commits   int
 	rollbacks int
-	execs     int
+	stmts     []string // SQL of every Exec, in order
+}
+
+// upserts reports how many Exec calls were the upsert (as opposed to the
+// advisory lock acquisition).
+func (f *fakeTx) upserts() int {
+	n := 0
+	for _, s := range f.stmts {
+		if strings.HasPrefix(s, "INSERT INTO sessions") {
+			n++
+		}
+	}
+	return n
 }
 
 func (f *fakeTx) Commit(context.Context) error {
@@ -221,9 +233,9 @@ func (f *fakeTx) Rollback(context.Context) error {
 	return nil
 }
 
-func (f *fakeTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
-	f.execs++
-	return pgconn.NewCommandTag("INSERT 0 1"), nil
+func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	f.stmts = append(f.stmts, sql)
+	return pgconn.NewCommandTag("SELECT 1"), nil
 }
 
 func (f *fakeTx) QueryRow(context.Context, string, ...any) pgx.Row { return f.row }
@@ -264,8 +276,8 @@ func TestUpdateSessionTxCommitsExistingRow(t *testing.T) {
 	if out == nil || out.Turns != 4 {
 		t.Fatalf("expected Turns 4, got %+v", out)
 	}
-	if tx.execs != 1 || tx.commits != 1 {
-		t.Errorf("expected 1 upsert + 1 commit, got execs=%d commits=%d", tx.execs, tx.commits)
+	if tx.upserts() != 1 || tx.commits != 1 {
+		t.Errorf("expected 1 upsert + 1 commit, got upserts=%d commits=%d", tx.upserts(), tx.commits)
 	}
 }
 
@@ -280,9 +292,67 @@ func TestUpdateSessionTxCommitsAbsentRow(t *testing.T) {
 	if out == nil || out.SessionID != "s-new" {
 		t.Fatalf("expected created row, got %+v", out)
 	}
-	if tx.execs != 1 || tx.commits != 1 {
-		t.Errorf("expected 1 upsert + 1 commit, got execs=%d commits=%d", tx.execs, tx.commits)
+	if tx.upserts() != 1 || tx.commits != 1 {
+		t.Errorf("expected 1 upsert + 1 commit, got upserts=%d commits=%d", tx.upserts(), tx.commits)
 	}
+}
+
+// The advisory lock is what serializes the absent-row create path (FOR UPDATE
+// locks zero rows there), so every Update must take it before touching the row.
+func TestUpdateSessionTxAcquiresAdvisoryLock(t *testing.T) {
+	cases := []struct {
+		name string
+		row  pgx.Row
+	}{
+		{"present", &fakeRow{doc: []byte(`{"session_id":"s-lock","turns":1}`)}},
+		{"absent", &fakeRow{err: pgx.ErrNoRows}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &fakeTx{row: tc.row}
+			_, err := updateSessionTx(context.Background(), tx, "s-lock", func(e *sessions.Metadata) (*sessions.Metadata, error) {
+				if e == nil {
+					e = &sessions.Metadata{SessionID: "s-lock"}
+				}
+				e.Turns++
+				return e, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tx.stmts) == 0 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
+				t.Fatalf("first statement must be the advisory lock, got %v", tx.stmts)
+			}
+		})
+	}
+}
+
+func TestUpdateSessionTxAdvisoryLockError(t *testing.T) {
+	// A lock failure must abort before any read/write/commit: fn must not run.
+	tx := &lockErrTx{err: errors.New("lock boom")}
+	_, err := updateSessionTx(context.Background(), tx, "s-lockerr", func(*sessions.Metadata) (*sessions.Metadata, error) {
+		t.Error("fn must not run when the advisory lock fails")
+		return &sessions.Metadata{SessionID: "s-lockerr"}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "advisory lock") {
+		t.Fatalf("expected advisory-lock error wrapping 'advisory lock', got %v", err)
+	}
+	if tx.commits != 0 {
+		t.Errorf("expected no commit after lock failure, got %d", tx.commits)
+	}
+}
+
+// lockErrTx is a fakeTx whose very first Exec (the advisory lock) fails.
+type lockErrTx struct {
+	fakeTx
+	err error
+}
+
+func (l *lockErrTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.HasPrefix(sql, "SELECT pg_advisory_xact_lock") {
+		return pgconn.CommandTag{}, l.err
+	}
+	return l.fakeTx.Exec(ctx, sql, args...)
 }
 
 func TestUpdateSessionTxCommitError(t *testing.T) {
@@ -315,8 +385,8 @@ func TestUpdateSessionTxNoWritePathsDoNotCommit(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("expected fn error, got %v", err)
 	}
-	if tx.execs != 0 || tx.commits != 0 {
-		t.Errorf("expected no upsert/commit, got execs=%d commits=%d", tx.execs, tx.commits)
+	if tx.upserts() != 0 || tx.commits != 0 {
+		t.Errorf("expected no upsert/commit, got upserts=%d commits=%d", tx.upserts(), tx.commits)
 	}
 }
 
@@ -506,6 +576,43 @@ func TestPostgresStateStoreConcurrentUpdates(t *testing.T) {
 	}
 	if got.Turns != 200 {
 		t.Fatalf("Turns = %d, want exactly 200 (lost updates)", got.Turns)
+	}
+}
+
+// Concurrent creates via Update on the same absent id must not lose updates:
+// the advisory lock serializes the create path so no two callers run fn(nil)
+// on the same id (FOR UPDATE alone locks zero rows for an absent row).
+func TestPostgresStateStoreConcurrentCreateAbsentRow(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	id := itestID()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				_, err := s.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+					if existing == nil {
+						existing = &sessions.Metadata{SessionID: id}
+					}
+					existing.Turns++
+					return existing, nil
+				})
+				if err != nil {
+					t.Errorf("concurrent create Update: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	got, err := s.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Turns != 200 {
+		t.Fatalf("Turns = %d, want exactly 200 (create-path lost updates)", got.Turns)
 	}
 }
 

@@ -96,9 +96,12 @@ func (s *PostgresStateStore) Save(ctx context.Context, meta *sessions.Metadata) 
 }
 
 // Update implements SessionStateStore: atomic read-modify-write in one
-// transaction. The existing row is selected FOR UPDATE (fn receives nil when
-// absent), fn's non-nil result is upserted under the row lock, a nil result
-// is a no-op returning (nil, nil), and an fn error aborts with no write.
+// transaction. A transaction-scoped advisory lock keyed on id serializes
+// concurrent Updates of the same session (including the absent-row create
+// path, which FOR UPDATE alone cannot lock); the existing row is then
+// selected FOR UPDATE (fn receives nil when absent), fn's non-nil result is
+// upserted under the row lock, a nil result is a no-op returning (nil, nil),
+// and an fn error aborts with no write.
 func (s *PostgresStateStore) Update(ctx context.Context, id string, fn func(existing *sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -108,12 +111,23 @@ func (s *PostgresStateStore) Update(ctx context.Context, id string, fn func(exis
 	return updateSessionTx(ctx, tx, id, fn)
 }
 
-// updateSessionTx performs the Update read-modify-write on tx: it selects the
+// updateSessionTx performs the Update read-modify-write on tx: it first
+// takes a transaction-scoped advisory lock keyed on id, then selects the
 // existing row FOR UPDATE (fn receives nil when absent), upserts fn's
 // non-nil result under the row lock, and commits the transaction before
-// returning. A nil fn result is a no-op (rollback discards the lock, no
+// returning. A nil fn result is a no-op (rollback releases the locks, no
 // write); an fn error aborts with no write.
 func updateSessionTx(ctx context.Context, tx pgx.Tx, id string, fn func(existing *sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	// The advisory lock is held until commit/rollback and serializes every
+	// Update of the same id across transactions. FOR UPDATE alone locks zero
+	// rows for an absent session, so two concurrent create-Updates on the
+	// same id would both run fn(nil) and last-writer-wins via the upsert;
+	// with the advisory lock, the second transaction's SELECT (read
+	// committed) sees the row the first committed. Hash collisions only cause
+	// extra serialization across different ids (never incorrectness).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, id); err != nil {
+		return nil, fmt.Errorf("state: advisory lock session %s: %w", id, err)
+	}
 	var doc []byte
 	err := tx.QueryRow(ctx, `SELECT metadata FROM sessions WHERE session_id = $1 FOR UPDATE`, id).Scan(&doc)
 	switch {
