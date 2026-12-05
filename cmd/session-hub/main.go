@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
@@ -130,6 +131,9 @@ func main() {
 	// process (sandboxes hold none).
 	var stateStore state.SessionStateStore
 	var pgStore *state.PostgresStateStore
+	// eventLog stays nil unless --database-url is set: hub.NewServer then
+	// defaults to the in-memory ring buffer (single-replica behavior).
+	var eventLog events.EventLog
 	if dbURL := strings.TrimSpace(*databaseURL); dbURL != "" {
 		var perr error
 		pgStore, perr = state.NewPostgresStateStore(context.Background(), dbURL)
@@ -153,6 +157,16 @@ func main() {
 		}
 		stateStore = state.NewMirroringStateStore(pgStore, store, log.Printf)
 		log.Printf("postgres session-state backing enabled (empty-table backfill=%t, forced-backfill=%t)", empty, *backfillFromStore)
+		// Durable cross-replica event log on top of the same database. The
+		// state store above already ran runMigrations, so the hub_events
+		// partitioned table exists before the event log connects.
+		evLog, eerr := events.NewPostgresEventLog(context.Background(), dbURL)
+		if eerr != nil {
+			log.Fatalf("init postgres event log: %v", eerr)
+		}
+		defer evLog.Close() //nolint:errcheck // shutdown path
+		eventLog = evLog
+		log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out)")
 	}
 
 	cat := piconfig.DefaultCatalog()
@@ -276,7 +290,12 @@ func main() {
 		Store: store,
 		// StateStore is nil unless --database-url is set, so NewServer keeps
 		// defaulting to the blob-backed state layer (today's behavior).
-		StateStore:             stateStore,
+		StateStore: stateStore,
+		// EventLog is nil unless --database-url is set; NewServer then keeps
+		// defaulting to the in-memory ring buffer (today's single-replica
+		// behavior). With Postgres, every replica shares the hub_events log
+		// and sees every other replica's SSE events.
+		EventLog:               eventLog,
 		Auth:                   hub.AuthConfig{Mode: *authMode, UserHeader: *authUserHeader, EmailHeader: *authEmailHeader, AccessTokenHeader: *authAccessTokenHeader, AllowedUsers: authAllowedUsers, LogoutURL: *authLogoutURL},
 		Spawner:                spawner,
 		Catalog:                cat,
