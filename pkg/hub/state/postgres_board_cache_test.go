@@ -27,8 +27,8 @@ func TestBoardCacheMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 3 {
-		t.Fatalf("embedded migration count = %d, want 3 (001 + 002 + 003)", len(migrations))
+	if len(migrations) != 4 {
+		t.Fatalf("embedded migration count = %d, want 4 (001 + 002 + 003 + 004)", len(migrations))
 	}
 	m := migrations[1]
 	if m.version != 2 || m.name != "002_board_cache.sql" {
@@ -71,6 +71,31 @@ func TestBoardCacheMigrationIntegrity(t *testing.T) {
 		if !strings.Contains(m3.sql, want) {
 			t.Errorf("003_board_claim_scoping.sql missing %q", want)
 		}
+	}
+
+	// Migration 004: the partitioned hub_events log (pkg/hub/events
+	// PostgresEventLog). Monthly partitions are created in Go, not here.
+	m4 := migrations[3]
+	if m4.version != 4 || m4.name != "004_hub_events.sql" {
+		t.Fatalf("fourth migration = %d/%q, want 4/004_hub_events.sql", m4.version, m4.name)
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS hub_events",
+		"id         BIGSERIAL",
+		"payload    JSONB NOT NULL DEFAULT '{}'::jsonb",
+		"PRIMARY KEY (created_at, id)",
+		"PARTITION BY RANGE (created_at)",
+		"CREATE INDEX IF NOT EXISTS idx_hub_events_repo_created ON hub_events (repo, created_at DESC)",
+		"CREATE INDEX IF NOT EXISTS idx_hub_events_session_created ON hub_events (session_id, created_at DESC)",
+	} {
+		if !strings.Contains(m4.sql, want) {
+			t.Errorf("004_hub_events.sql missing %q", want)
+		}
+	}
+	// Static SQL must not create date-named partitions: those are dynamic
+	// and owned by events.PostgresEventLog.ensurePartitions.
+	if strings.Contains(m4.sql, "PARTITION OF") {
+		t.Error("004_hub_events.sql must not create PARTITION OF children (dynamic, created in Go)")
 	}
 }
 
