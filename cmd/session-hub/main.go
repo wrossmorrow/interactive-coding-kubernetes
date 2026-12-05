@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -37,6 +38,8 @@ func main() {
 		spawnerMode           = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
 		storeDir              = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket is empty)")
 		gcsBucket             = flag.String("gcs-bucket", os.Getenv("SESSION_GCS_BUCKET"), "GCS bucket for session storage (uses Workload Identity / ADC)")
+		databaseURL           = flag.String("database-url", envOr("DATABASE_URL", ""), "optional Postgres connection URL for session-metadata state (e.g. postgres://user:pass@host/db); empty = object-store-backed state (default, fully backwards-compatible). The object store (--gcs-bucket/--store-dir) remains required because non-metadata objects still live there.")
+		backfillFromStore     = flag.Bool("backfill-from-store", envBool("BACKFILL_FROM_STORE", false), "one-time import of existing store metadata.json objects into the Postgres sessions table (requires --database-url; also runs automatically when the table is empty; existing rows are never overwritten)")
 		workDir               = flag.String("work-dir", envOr("SESSION_WORK_DIR", ".dev/work"), "local work directory for LocalSpawner")
 		sessiondBin           = flag.String("sessiond-bin", envOr("PI_SESSIOND_BIN", "pi-sessiond"), "path to pi-sessiond binary for LocalSpawner")
 		piBin                 = flag.String("pi-bin", envOr("PI_BIN", "pi"), "pi binary passed to LocalSpawner")
@@ -106,6 +109,37 @@ func main() {
 		if err != nil {
 			log.Fatalf("init dir store: %v", err)
 		}
+	}
+
+	// Optional Postgres session-state backing (--database-url / DATABASE_URL).
+	// Empty (the default) keeps today's blob-backed state path untouched.
+	// When set, Postgres owns session metadata; the object store keeps every
+	// non-metadata object and receives a fail-open cold-archive mirror of
+	// terminal metadata.json writes. Postgres credentials live only in this
+	// process (sandboxes hold none).
+	var stateStore state.SessionStateStore
+	if dbURL := strings.TrimSpace(*databaseURL); dbURL != "" {
+		pgStore, perr := state.NewPostgresStateStore(context.Background(), dbURL)
+		if perr != nil {
+			log.Fatalf("init postgres state store: %v", perr)
+		}
+		defer pgStore.Close()
+		empty, cerr := pgStore.IsEmpty(context.Background())
+		if cerr != nil {
+			log.Fatalf("check postgres sessions table: %v", cerr)
+		}
+		if empty || *backfillFromStore {
+			// Idempotent one-time import: ON CONFLICT DO NOTHING, so re-running
+			// (including the forced --backfill-from-store path) is a no-op for
+			// already-imported ids and never overwrites existing rows.
+			n, berr := pgStore.BackfillFromStore(context.Background(), store)
+			if berr != nil {
+				log.Fatalf("postgres backfill: %v", berr)
+			}
+			log.Printf("postgres backfill: imported %d session(s) from store", n)
+		}
+		stateStore = state.NewMirroringStateStore(pgStore, store, log.Printf)
+		log.Printf("postgres session-state backing enabled (empty-table backfill=%t, forced-backfill=%t)", empty, *backfillFromStore)
 	}
 
 	cat := piconfig.DefaultCatalog()
@@ -226,7 +260,10 @@ func main() {
 	}
 
 	srv = hub.NewServer(hub.Config{
-		Store:                  store,
+		Store: store,
+		// StateStore is nil unless --database-url is set, so NewServer keeps
+		// defaulting to the blob-backed state layer (today's behavior).
+		StateStore:             stateStore,
 		Auth:                   hub.AuthConfig{Mode: *authMode, UserHeader: *authUserHeader, EmailHeader: *authEmailHeader, AccessTokenHeader: *authAccessTokenHeader, AllowedUsers: authAllowedUsers, LogoutURL: *authLogoutURL},
 		Spawner:                spawner,
 		Catalog:                cat,
@@ -492,6 +529,21 @@ func envInt(key string, def int) int {
 		return def
 	}
 	return n
+}
+
+// envBool parses an optional bool env var, falling back to def. Logs a
+// warning and falls back to def on an unparseable value.
+func envBool(key string, def bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		log.Printf("WARNING: invalid %s %q (%v); using default %t", key, v, err, def)
+		return def
+	}
+	return b
 }
 
 func envDuration(key string, def time.Duration) time.Duration {
