@@ -1527,8 +1527,11 @@ type TaskWatcher struct {
 	// boardWatermark is the high-water mark for the per-sweep incremental
 	// cross-replica refresh (LoadBoardCacheSince): records changed at or
 	// before it are already in memory or were applied to this watcher's
-	// current sweep. Zero = nothing loaded yet, so the next refresh falls
-	// back to a full load. Guarded by mu.
+	// current sweep. The mark is app-clock; queries subtract
+	// boardCacheClockOverlap so the mark and changed_at (DB clock) are
+	// compared with a cross-clock safety margin (see that constant). Zero =
+	// nothing loaded yet, so the next refresh falls back to a full load.
+	// Guarded by mu.
 	boardWatermark time.Time
 }
 
@@ -1762,6 +1765,18 @@ func (c *taskCard) pollEligible() bool {
 // on read means the same thing (pre-label records).
 const boardCacheForge = "github"
 
+// boardCacheClockOverlap is the safety margin subtracted from the
+// high-water mark before it is passed to LoadBoardCacheSince. The mark is
+// the hub pod's clock; every store upsert stamps changed_at with the DB
+// clock (now()). If the app clock leads the DB clock by more than the load
+// query's latency, a peer's upsert committing after a load's snapshot but
+// numerically before the captured mark would be invisible to that load and
+// fail changed_at > mark for every later load — stranded stale until the
+// row changes again. Re-reading the overlap window is cheap and idempotent:
+// applyBoardSnapshotLocked dedupes via jsonDeepEqual and only real payload
+// diffs count as changes.
+const boardCacheClockOverlap = 2 * time.Second
+
 // prCacheEnvelope is the hub-owned opaque JSON shape of PRCacheRecord.Data:
 // the PR's whole watcher cache bundle in one record (unknown fields tolerated
 // on decode; the shape is hub-internal).
@@ -1817,10 +1832,13 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 	}
 	// Capture the high-water mark BEFORE the query (same as
 	// refreshUnclaimedRepos): a row written concurrently with the load is
-	// guaranteed changed_at > mark, so the first incremental refresh
-	// re-reads it even though the hydration snapshot was already taken
-	// without it. A failed load leaves the mark zero, so every later
-	// refresh falls back to a full load until one succeeds.
+	// guaranteed changed_at > mark (within the app/DB clock skew), so the
+	// first incremental refresh re-reads it even though the hydration
+	// snapshot was already taken without it — its LoadBoardCacheSince call
+	// subtracts boardCacheClockOverlap so writes near the mark (or stamped
+	// slightly before it by a lagging DB clock) are re-read too. A failed
+	// load leaves the mark zero, so every later refresh falls back to a
+	// full load until one succeeds.
 	mark := time.Now()
 	snap, err := store.LoadBoardCache(ctx)
 	if err != nil {
@@ -1859,9 +1877,14 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 	}
 	// Capture the mark BEFORE the query: rows changed after it are picked
 	// up by the next refresh, rows changed before it were covered by this
-	// one (changed_at > previous watermark). No gap between sweeps.
+	// one (changed_at > previous watermark). No gap between sweeps within
+	// one clock domain. The query subtracts boardCacheClockOverlap: the
+	// mark is app-clock while changed_at is the DB clock, so without the
+	// margin a peer upsert whose changed_at lands numerically before the
+	// mark (DB clock behind app clock) would be skipped by every future
+	// load. The re-read overlap window is idempotent.
 	mark := time.Now()
-	snap, err := store.LoadBoardCacheSince(ctx, watermark)
+	snap, err := store.LoadBoardCacheSince(ctx, watermark.Add(-boardCacheClockOverlap))
 	if err != nil {
 		log.Printf("board poll: refresh board cache failed: %v", err)
 		return false
