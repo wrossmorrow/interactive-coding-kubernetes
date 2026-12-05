@@ -1,0 +1,416 @@
+package state
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+//go:embed migrations/*.sql
+var migrationFS embed.FS
+
+// PostgresStateStore is a SessionStateStore backed by a standard Postgres
+// database (no extensions, no vendor-specific features): session metadata is
+// the JSONB source of truth in sessions.metadata, with indexed projection
+// columns (session_kind, status, repo, issue_number, pr_number, archived,
+// started_at, updated_at, ended_at) derived from the metadata on every write
+// so board-style queries can run over the indexes. updated_at (column) is set
+// to now() by the store on every successful upsert, independent of the JSONB
+// updated_at string, so (archived, updated_at DESC) is a reliable recency
+// index. Schema is created/updated by the embedded migrations in
+// migrations/*.sql applied at construction.
+type PostgresStateStore struct {
+	pool *pgxpool.Pool
+}
+
+// compile-time proof that PostgresStateStore implements SessionStateStore.
+var _ SessionStateStore = (*PostgresStateStore)(nil)
+
+// NewPostgresStateStore opens a pgx connection pool for connString (a
+// standard postgres:// URL or pgconn key=value string), pings to fail fast,
+// and applies any unapplied embedded migrations. Safe to call repeatedly
+// against the same database: migrations are idempotent and tracked in
+// schema_migrations.
+func NewPostgresStateStore(ctx context.Context, connString string) (*PostgresStateStore, error) {
+	pool, err := pgxpool.New(ctx, connString)
+	if err != nil {
+		return nil, fmt.Errorf("state: parse postgres config: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("state: connect postgres: %w", err)
+	}
+	if err := runMigrations(ctx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return &PostgresStateStore{pool: pool}, nil
+}
+
+// Close closes the underlying connection pool.
+func (s *PostgresStateStore) Close() error {
+	s.pool.Close()
+	return nil
+}
+
+// Get implements SessionStateStore: returns sessions.ErrNotFound when the
+// session row does not exist.
+func (s *PostgresStateStore) Get(ctx context.Context, id string) (*sessions.Metadata, error) {
+	var doc []byte
+	err := s.pool.QueryRow(ctx, `SELECT metadata FROM sessions WHERE session_id = $1`, id).Scan(&doc)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, sessions.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	meta, err := decodeMetadata(doc)
+	if err != nil {
+		return nil, err
+	}
+	if meta.SessionID == "" {
+		meta.SessionID = id
+	}
+	return meta, nil
+}
+
+// Save implements SessionStateStore: a plain upsert of meta (no
+// read-modify-write). The transient Running flag is forced off (never
+// persisted) and the caller's pointer is not mutated. meta.SessionID must be
+// set (see mergeHubMetadata for the caller-side derivation precedent).
+func (s *PostgresStateStore) Save(ctx context.Context, meta *sessions.Metadata) error {
+	if meta == nil {
+		return errors.New("state: Save requires non-nil metadata")
+	}
+	return upsertMetadata(ctx, s.pool, meta)
+}
+
+// Update implements SessionStateStore: atomic read-modify-write in one
+// transaction. The existing row is selected FOR UPDATE (fn receives nil when
+// absent), fn's non-nil result is upserted under the row lock, a nil result
+// is a no-op returning (nil, nil), and an fn error aborts with no write.
+func (s *PostgresStateStore) Update(ctx context.Context, id string, fn func(existing *sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	var doc []byte
+	err = tx.QueryRow(ctx, `SELECT metadata FROM sessions WHERE session_id = $1 FOR UPDATE`, id).Scan(&doc)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// Absent row: fn decides whether to create it.
+	case err != nil:
+		return nil, err
+	default:
+		var existing sessions.Metadata
+		if err := json.Unmarshal(doc, &existing); err != nil {
+			return nil, fmt.Errorf("state: decode session %s: %w", id, err)
+		}
+		if existing.SessionID == "" {
+			existing.SessionID = id
+		}
+		out, err := fn(&existing)
+		if err != nil {
+			return nil, err
+		}
+		if out == nil {
+			return nil, nil
+		}
+		if err := enforceSessionID(out, id); err != nil {
+			return nil, err
+		}
+		if err := upsertMetadataTx(ctx, tx, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	out, err := fn(nil)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, nil
+	}
+	if err := enforceSessionID(out, id); err != nil {
+		return nil, err
+	}
+	if err := upsertMetadataTx(ctx, tx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// List implements SessionStateStore: returns the metadata of every session,
+// ordered updated_at DESC (matching the recency index). The landed interface
+// has no filter parameters, so no WHERE clause is built; the indexed
+// projection columns are populated for the filter/sort queries wired in the
+// hub layer.
+func (s *PostgresStateStore) List(ctx context.Context) ([]sessions.Metadata, error) {
+	rows, err := s.pool.Query(ctx, `SELECT metadata FROM sessions ORDER BY updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []sessions.Metadata{}
+	for rows.Next() {
+		var doc []byte
+		if err := rows.Scan(&doc); err != nil {
+			return nil, err
+		}
+		meta, err := decodeMetadata(doc)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *meta)
+	}
+	return out, rows.Err()
+}
+
+// sessionColumns is the indexed projection of a sessions.Metadata row. The
+// JSONB document remains the source of truth; columns are query projections
+// derived on every write.
+type sessionColumns struct {
+	sessionID   string
+	sessionKind *string
+	status      *string
+	repo        *string
+	issueNumber *int
+	prNumber    *int
+	archived    bool
+	startedAt   *time.Time
+	endedAt     *time.Time
+	metadata    []byte
+}
+
+// deriveColumns projects meta onto the indexed columns. Empty strings become
+// NULL, zero issue/pr numbers become NULL (Metadata uses 0/"" for unset), and
+// StartedAt/EndedAt (RFC3339 strings written by the hub, e.g.
+// time.Now().UTC().Format(time.RFC3339)) parse to timestamptz with empty →
+// NULL. updated_at is deliberately absent: the store always writes now().
+func deriveColumns(meta *sessions.Metadata) (*sessionColumns, error) {
+	if meta == nil {
+		return nil, errors.New("state: nil metadata")
+	}
+	if meta.SessionID == "" {
+		return nil, errors.New("state: metadata has empty session_id")
+	}
+	// The transient Running flag is never persisted (SessionStateStore.Save
+	// contract): force it off on a copy so the caller's pointer is untouched.
+	doc := *meta
+	doc.Running = false
+	data, err := json.Marshal(&doc)
+	if err != nil {
+		return nil, fmt.Errorf("state: marshal metadata: %w", err)
+	}
+	c := &sessionColumns{
+		sessionID: doc.SessionID,
+		archived:  doc.Archived,
+		metadata:  data,
+	}
+	if doc.SessionKind != "" {
+		c.sessionKind = &[]string{string(doc.SessionKind)}[0]
+	}
+	if doc.Status != "" {
+		c.status = &[]string{string(doc.Status)}[0]
+	}
+	if doc.Repo != "" {
+		c.repo = &doc.Repo
+	}
+	if doc.IssueNumber != 0 {
+		c.issueNumber = &doc.IssueNumber
+	}
+	if doc.PRNumber != 0 {
+		c.prNumber = &doc.PRNumber
+	}
+	if doc.StartedAt != "" {
+		t, err := time.Parse(time.RFC3339, doc.StartedAt)
+		if err != nil {
+			return nil, fmt.Errorf("state: parse started_at %q: %w", doc.StartedAt, err)
+		}
+		c.startedAt = &t
+	}
+	if doc.EndedAt != "" {
+		t, err := time.Parse(time.RFC3339, doc.EndedAt)
+		if err != nil {
+			return nil, fmt.Errorf("state: parse ended_at %q: %w", doc.EndedAt, err)
+		}
+		c.endedAt = &t
+	}
+	return c, nil
+}
+
+// upsertSQL writes every projection column plus the JSONB document; the
+// updated_at column is always now() on insert and on conflict, independent of
+// the JSONB string.
+const upsertSQL = `INSERT INTO sessions (
+	session_id, session_kind, status, repo, issue_number, pr_number,
+	archived, started_at, updated_at, ended_at, metadata
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10)
+ON CONFLICT (session_id) DO UPDATE SET
+	session_kind = EXCLUDED.session_kind,
+	status       = EXCLUDED.status,
+	repo         = EXCLUDED.repo,
+	issue_number = EXCLUDED.issue_number,
+	pr_number    = EXCLUDED.pr_number,
+	archived     = EXCLUDED.archived,
+	started_at   = EXCLUDED.started_at,
+	updated_at   = now(),
+	ended_at     = EXCLUDED.ended_at,
+	metadata     = EXCLUDED.metadata`
+
+func upsertArgs(c *sessionColumns) []any {
+	return []any{
+		c.sessionID, c.sessionKind, c.status, c.repo, c.issueNumber, c.prNumber,
+		c.archived, c.startedAt, c.endedAt, c.metadata,
+	}
+}
+
+func upsertMetadata(ctx context.Context, pool *pgxpool.Pool, meta *sessions.Metadata) error {
+	c, err := deriveColumns(meta)
+	if err != nil {
+		return err
+	}
+	_, err = pool.Exec(ctx, upsertSQL, upsertArgs(c)...)
+	return err
+}
+
+func upsertMetadataTx(ctx context.Context, tx pgx.Tx, meta *sessions.Metadata) error {
+	c, err := deriveColumns(meta)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, upsertSQL, upsertArgs(c)...)
+	return err
+}
+
+func decodeMetadata(doc []byte) (*sessions.Metadata, error) {
+	var meta sessions.Metadata
+	if err := json.Unmarshal(doc, &meta); err != nil {
+		return nil, fmt.Errorf("state: decode metadata JSONB: %w", err)
+	}
+	return &meta, nil
+}
+
+// enforceSessionID applies the same SessionID discipline as the ingest path
+// (see mergeHubMetadata): set when empty, error on mismatch, so an Update
+// callback cannot redirect the write to a different row.
+func enforceSessionID(meta *sessions.Metadata, id string) error {
+	if meta == nil {
+		return errors.New("state: Update returned nil metadata alongside a write intent")
+	}
+	switch {
+	case meta.SessionID == "":
+		meta.SessionID = id
+	case meta.SessionID != id:
+		return fmt.Errorf("state: Update result session_id %q does not match %q", meta.SessionID, id)
+	}
+	return nil
+}
+
+// migration is one embedded migration file, versioned by the leading integer
+// of its file name.
+type migration struct {
+	version int
+	name    string
+	sql     string
+}
+
+// parseMigrations lists the embedded migration files in version order.
+func parseMigrations(fsys embed.FS) ([]migration, error) {
+	names, err := fsys.ReadDir("migrations")
+	if err != nil {
+		return nil, fmt.Errorf("state: read embedded migrations: %w", err)
+	}
+	var out []migration
+	for _, n := range names {
+		if n.IsDir() || !strings.HasSuffix(n.Name(), ".sql") {
+			continue
+		}
+		dot := strings.IndexByte(n.Name(), '_')
+		if dot <= 0 {
+			return nil, fmt.Errorf("state: migration %q: file name must start with an integer version", n.Name())
+		}
+		version, err := strconv.Atoi(n.Name()[:dot])
+		if err != nil {
+			return nil, fmt.Errorf("state: migration %q: bad version %q: %w", n.Name(), n.Name()[:dot], err)
+		}
+		body, err := fsys.ReadFile("migrations/" + n.Name())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, migration{version: version, name: n.Name(), sql: string(body)})
+	}
+	for i := 1; i < len(out); i++ {
+		if out[i-1].version >= out[i].version {
+			return nil, fmt.Errorf("state: duplicate or out-of-order migration versions at %q", out[i].name)
+		}
+	}
+	return out, nil
+}
+
+// runMigrations applies every unapplied embedded migration in version order,
+// each inside its own transaction and recorded in schema_migrations. DDL in
+// the migration files is additionally IF NOT EXISTS so a migration is
+// idempotent on its own.
+func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		return err
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+	version    INT PRIMARY KEY,
+	applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)`); err != nil {
+		return fmt.Errorf("state: create schema_migrations: %w", err)
+	}
+	applied := map[int]bool{}
+	rows, err := pool.Query(ctx, `SELECT version FROM schema_migrations`)
+	if err != nil {
+		return fmt.Errorf("state: read schema_migrations: %w", err)
+	}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			rows.Close()
+			return err
+		}
+		applied[v] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, m := range migrations {
+		if applied[m.version] {
+			continue
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, m.sql); err != nil {
+			tx.Rollback(ctx) //nolint:errcheck // cleanup
+			return fmt.Errorf("state: apply migration %s: %w", m.name, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, m.version); err != nil {
+			tx.Rollback(ctx) //nolint:errcheck // cleanup
+			return fmt.Errorf("state: record migration %s: %w", m.name, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("state: commit migration %s: %w", m.name, err)
+		}
+	}
+	return nil
+}

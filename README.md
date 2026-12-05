@@ -256,6 +256,7 @@ helm lint charts/k8s-agents         # chart lint (also runs in CI)
 | `pkg/hub` | HTTP routes, session index, wake-up watcher, MCP server, ingest, tokens, spawner interface |
 | `pkg/k8s` | GKE Autopilot pod renderer (up-to-3-container sandbox, NetworkPolicy, token secrets) |
 | `pkg/sessions` | Lifecycle state machine, store backends (DirStore / HTTP / GCS), uploader, transcripts |
+| `pkg/hub/state` | Session-metadata state layer (`SessionStateStore`): blob-backed `BlobStateStore` + Postgres `PostgresStateStore` (pgx/v5, embedded migrations) |
 | `pkg/piconfig` / `pkg/pirpc` | Model catalog + env scrubbing / RPC client |
 | `ui/` | Zero-build embedded SPA (sessions inbox, live streaming, fork modal) |
 | `charts/k8s-agents` | Helm OCI chart (Deployment, Service, RBAC, ConfigMaps, Namespace) |

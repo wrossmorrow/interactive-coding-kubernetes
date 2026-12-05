@@ -1,0 +1,479 @@
+package state
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+func TestMetadataJSONRoundTrip(t *testing.T) {
+	in := &sessions.Metadata{
+		SessionID:        "s-1",
+		SessionName:      "demo",
+		SessionKind:      sessions.KindWriteBranch,
+		Status:           sessions.StatusNeedsAttention,
+		Repo:             "wrossmorrow/interactive-coding-kubernetes",
+		Branch:           "bot/x",
+		BaseRef:          "main",
+		HeadSHA:          "deadbeef",
+		PRNumber:         42,
+		PRAutoLinked:     true,
+		IssueNumber:      7,
+		IssueNumbers:     []int{7, 8, 9},
+		RunID:            "run-1",
+		Turns:            3,
+		ToolCalls:        11,
+		LastOffset:       99,
+		PartCount:        2,
+		Size:             sessions.SizeMedium,
+		WakePolicy:       sessions.WakePolicyAutoPush,
+		AgentEnvironment: map[string]any{"os": "linux", "cores": float64(4)},
+		ModelConfig:      map[string]any{"model": "gpt-x", "temp": 0.2},
+		// JSON round-trips map[string]any values as float64; use float64 so the
+		// guard also pins the JSONB payload shape.
+		Tokens:              map[string]any{"input": float64(100), "output": float64(50)},
+		MessageCounts:       map[string]any{"user": float64(3), "assistant": float64(5)},
+		ResourceSummary:     &sessions.ResourceSummary{CPUSec: 1.5, PeakMemBytes: 1 << 30, PeakPids: 42},
+		MetricSamplesFolded: 4,
+		HasWipPatch:         true,
+		WipPatchBaseSHA:     "cafe",
+		Archived:            true,
+		ArchivedAt:          "2026-01-02T03:04:05Z",
+		Author:              "alice",
+		StartedAt:           "2026-01-01T00:00:00Z",
+		UpdatedAt:           "2026-01-01T01:00:00Z",
+		EndedAt:             "2026-01-01T02:00:00Z",
+		EndReason:           "closed",
+	}
+	// Zero/empty fields intentionally left at Go zero values (ints 0,
+	// strings "", nil maps/slices) to guard the omitempty round-trip.
+	data, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out sessions.Metadata
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(in, &out) {
+		t.Fatalf("round-trip mismatch:\n in = %+v\nout = %+v", in, &out)
+	}
+}
+
+func TestDeriveColumns(t *testing.T) {
+	started := "2026-01-01T00:00:00Z"
+	meta := &sessions.Metadata{
+		SessionID:   "s-cols",
+		SessionKind: sessions.KindReview,
+		Status:      sessions.StatusActive,
+		Repo:        "org/repo",
+		IssueNumber: 12,
+		PRNumber:    0, // zero → NULL column
+		StartedAt:   started,
+		EndedAt:     "", // empty → NULL column
+		Archived:    true,
+		Running:     true, // transient: must not be persisted in the JSONB doc
+	}
+	c, err := deriveColumns(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.sessionID != "s-cols" || !c.archived {
+		t.Errorf("sessionID/archived = %q/%v", c.sessionID, c.archived)
+	}
+	if c.sessionKind == nil || *c.sessionKind != "review" || c.status == nil || *c.status != "active" || c.repo == nil || *c.repo != "org/repo" {
+		t.Errorf("kind/status/repo projection wrong: %+v", c)
+	}
+	if c.issueNumber == nil || *c.issueNumber != 12 {
+		t.Errorf("issue_number projection wrong: %v", c.issueNumber)
+	}
+	if c.prNumber != nil {
+		t.Errorf("pr_number should be NULL for 0, got %v", *c.prNumber)
+	}
+	if c.startedAt == nil || !c.startedAt.Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("started_at parse/format wrong: %v", c.startedAt)
+	}
+	if c.endedAt != nil {
+		t.Errorf("ended_at should be NULL for empty string, got %v", c.endedAt)
+	}
+	// The JSONB doc is the source of truth: Running forced off, caller's
+	// pointer not mutated.
+	var doc sessions.Metadata
+	if err := json.Unmarshal(c.metadata, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Running {
+		t.Error("Running must be forced off in the persisted JSONB doc")
+	}
+	if !meta.Running {
+		t.Error("Save/derive must not mutate the caller's pointer")
+	}
+
+	// Empty repo/status/kind → NULL columns.
+	bare, err := deriveColumns(&sessions.Metadata{SessionID: "s-bare"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bare.sessionKind != nil || bare.status != nil || bare.repo != nil || bare.issueNumber != nil || bare.prNumber != nil || bare.startedAt != nil || bare.endedAt != nil {
+		t.Errorf("unset fields must project to NULL: %+v", bare)
+	}
+
+	// Empty session id is rejected (Save enforces SessionID discipline).
+	if _, err := deriveColumns(&sessions.Metadata{}); err == nil {
+		t.Error("expected error for empty session_id")
+	}
+	if _, err := deriveColumns(nil); err == nil {
+		t.Error("expected error for nil metadata")
+	}
+	// Malformed RFC3339 timestamps are rejected.
+	if _, err := deriveColumns(&sessions.Metadata{SessionID: "s-bad", StartedAt: "yesterday"}); err == nil {
+		t.Error("expected error for malformed started_at")
+	}
+}
+
+func TestMigrationIntegrity(t *testing.T) {
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) == 0 {
+		t.Fatal("embedded migration set is empty")
+	}
+	m := migrations[0]
+	if m.version != 1 || m.name != "001_sessions.sql" {
+		t.Fatalf("first migration = %d/%q, want 1/001_sessions.sql", m.version, m.name)
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS schema_migrations",
+		"CREATE TABLE IF NOT EXISTS sessions",
+		"metadata     JSONB NOT NULL",
+		"CREATE INDEX IF NOT EXISTS idx_sessions_repo_issue",
+		"CREATE INDEX IF NOT EXISTS idx_sessions_repo_pr",
+		"CREATE INDEX IF NOT EXISTS idx_sessions_archived_updated",
+	} {
+		if !strings.Contains(m.sql, want) {
+			t.Errorf("001_sessions.sql missing %q", want)
+		}
+	}
+}
+
+func TestNewPostgresStateStoreRejectsBadDSN(t *testing.T) {
+	ctx := context.Background()
+	if s, err := NewPostgresStateStore(ctx, ""); err == nil {
+		s.Close()
+		t.Error("expected error for empty DSN")
+	}
+	// Invalid sslmode fails config parsing without ever dialing.
+	if s, err := NewPostgresStateStore(ctx, "sslmode=bogus host=127.0.0.1 port=1"); err == nil {
+		s.Close()
+		t.Error("expected error for invalid sslmode DSN")
+	}
+}
+
+// --- Integration tests (gated on TEST_DATABASE_URL; skipped by just check) ---
+
+func testStore(t *testing.T) *PostgresStateStore {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL unset; skipping Postgres integration test")
+	}
+	ctx := context.Background()
+	s, err := NewPostgresStateStore(ctx, url)
+	if err != nil {
+		t.Fatalf("connect TEST_DATABASE_URL: %v", err)
+	}
+	t.Cleanup(func() {
+		// The interface has no Delete: clean up this run's rows directly.
+		if _, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE session_id LIKE 'itest-%'`); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+		s.Close()
+	})
+	return s
+}
+
+func itestID() string { return "itest-" + uuid.NewString() }
+
+func TestPostgresStateStoreSaveGet(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	id := itestID()
+	meta := &sessions.Metadata{
+		SessionID: id, Status: sessions.StatusActive, Repo: "org/repo",
+		IssueNumber: 3, StartedAt: "2026-01-01T00:00:00Z", Running: true,
+	}
+	if err := s.Save(ctx, meta); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionID != id || got.Status != sessions.StatusActive || got.IssueNumber != 3 || got.StartedAt != "2026-01-01T00:00:00Z" {
+		t.Errorf("round-trip mismatch: %+v", got)
+	}
+	if got.Running {
+		t.Error("transient Running flag must not be persisted")
+	}
+	if !meta.Running {
+		t.Error("Save must not mutate the caller's pointer")
+	}
+	// Upsert overwrites.
+	meta.Status = sessions.StatusClosed
+	if err := s.Save(ctx, meta); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != sessions.StatusClosed {
+		t.Errorf("upsert did not overwrite: %+v", got)
+	}
+}
+
+func TestPostgresStateStoreGetMissing(t *testing.T) {
+	s := testStore(t)
+	if _, err := s.Get(context.Background(), itestID()); err == nil {
+		t.Fatal("expected ErrNotFound")
+	} else if !errors.Is(err, sessions.ErrNotFound) {
+		t.Fatalf("expected sessions.ErrNotFound, got %v", err)
+	}
+}
+
+func TestPostgresStateStoreUpdate(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	id := itestID()
+
+	// fn returning nil on an absent row is a no-op: (nil, nil), no insert.
+	out, err := s.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing != nil {
+			t.Error("expected nil existing for absent row")
+		}
+		return nil, nil
+	})
+	if err != nil || out != nil {
+		t.Fatalf("nil-fn Update = (%v, %v), want (nil, nil)", out, err)
+	}
+	if _, err := s.Get(ctx, id); err == nil {
+		t.Fatal("nil-fn Update must not insert a row")
+	}
+
+	// fn error aborts with no write.
+	wantErr := errTestUpdate
+	if _, err := s.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		return nil, wantErr
+	}); err != wantErr {
+		t.Fatalf("fn error = %v, want %v", err, wantErr)
+	}
+	if _, err := s.Get(ctx, id); err == nil {
+		t.Fatal("failed Update must not write a row")
+	}
+
+	// Create (existing == nil), then modify under the row lock.
+	out, err = s.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing != nil {
+			return nil, errTestUpdate // first call only
+		}
+		return &sessions.Metadata{Status: sessions.StatusActive, Turns: 1}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out == nil || out.SessionID != id {
+		t.Fatalf("create Update returned %+v, want SessionID %q", out, id)
+	}
+	out, err = s.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil || existing.SessionID != id {
+			t.Errorf("existing = %+v, want the created row", existing)
+			return nil, errTestUpdate
+		}
+		existing.Turns += 41
+		return existing, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Turns != 42 {
+		t.Errorf("Turns = %d, want 42", got.Turns)
+	}
+
+	// SessionID mismatch is rejected.
+	if _, err := s.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		return &sessions.Metadata{SessionID: itestID()}, nil
+	}); err == nil {
+		t.Error("expected session_id mismatch error")
+	}
+}
+
+var errTestUpdate = &testUpdateError{}
+
+type testUpdateError struct{}
+
+func (*testUpdateError) Error() string { return "test update failure" }
+
+func TestPostgresStateStoreConcurrentUpdates(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	id := itestID()
+	// Seed the row so every concurrent Update is a locked read-modify-write.
+	if err := s.Save(ctx, &sessions.Metadata{SessionID: id, Status: sessions.StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				_, err := s.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+					existing.Turns++
+					return existing, nil
+				})
+				if err != nil {
+					t.Errorf("concurrent Update: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	got, err := s.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Turns != 200 {
+		t.Fatalf("Turns = %d, want exactly 200 (lost updates)", got.Turns)
+	}
+}
+
+func TestPostgresStateStoreList(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	idA, idB := itestID(), itestID()
+
+	// idA: old, open, with derived columns; idB: newer, archived, no issue.
+	if err := s.Save(ctx, &sessions.Metadata{
+		SessionID: idA, Status: sessions.StatusActive, Repo: "org/a",
+		IssueNumber: 5, StartedAt: "2026-01-01T00:00:00Z", EndedAt: "2026-01-01T01:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // distinct now() ordering
+	if err := s.Save(ctx, &sessions.Metadata{
+		SessionID: idB, Status: sessions.StatusClosed, Repo: "org/b", Archived: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := s.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]*sessions.Metadata{}
+	for i := range all {
+		byID[all[i].SessionID] = &all[i]
+	}
+	a, ok := byID[idA]
+	if !ok {
+		t.Fatal("List missing idA")
+	}
+	if a.Repo != "org/a" || a.IssueNumber != 5 || a.StartedAt != "2026-01-01T00:00:00Z" || a.EndedAt != "2026-01-01T01:00:00Z" {
+		t.Errorf("List decoded idA wrong: %+v", a)
+	}
+	if _, ok := byID[idB]; !ok {
+		t.Fatal("List missing idB")
+	}
+	// updated_at DESC ordering: rows written earlier (idA) sort last.
+	ia, ib := indexOf(all, idA), indexOf(all, idB)
+	if ia < ib {
+		t.Errorf("List not ordered updated_at DESC: idA at %d, idB at %d", ia, ib)
+	}
+
+	// The indexed projection columns were derived from the JSONB docs.
+	var (
+		idAKind, idAStatus, idARepo  *string
+		idAIssue, idAPR              *int
+		idAStart, idAEnd, idAUpdated pgtype.Timestamptz
+	)
+	err = s.pool.QueryRow(ctx, `SELECT session_kind, status, repo, issue_number, pr_number,
+		started_at, ended_at, updated_at FROM sessions WHERE session_id = $1`, idA).Scan(
+		&idAKind, &idAStatus, &idARepo, &idAIssue, &idAPR,
+		&idAStart, &idAEnd, &idAUpdated,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idAStatus == nil || *idAStatus != "active" || idARepo == nil || *idARepo != "org/a" {
+		t.Errorf("columns for idA wrong: kind=%v status=%v repo=%v", idAKind, idAStatus, idARepo)
+	}
+	if idAKind != nil {
+		t.Errorf("unset session_kind should be NULL, got %q", *idAKind)
+	}
+	if idAIssue == nil || *idAIssue != 5 {
+		t.Errorf("issue_number = %v, want 5", idAIssue)
+	}
+	if idAPR != nil {
+		t.Errorf("zero pr_number should be NULL, got %d", *idAPR)
+	}
+	if !idAUpdated.Valid || idAUpdated.Time.IsZero() {
+		t.Error("updated_at must be set to now() by the store")
+	}
+	if !idAStart.Valid || idAStart.Time.UTC().Format(time.RFC3339) != "2026-01-01T00:00:00Z" {
+		t.Errorf("started_at round-trip wrong: %v (valid=%v)", idAStart.Time, idAStart.Valid)
+	}
+	if !idAEnd.Valid || idAEnd.Time.UTC().Format(time.RFC3339) != "2026-01-01T01:00:00Z" {
+		t.Errorf("ended_at round-trip wrong: %v (valid=%v)", idAEnd.Time, idAEnd.Valid)
+	}
+	var archived bool
+	if err := s.pool.QueryRow(ctx, `SELECT archived FROM sessions WHERE session_id = $1`, idB).Scan(&archived); err != nil {
+		t.Fatal(err)
+	}
+	if !archived {
+		t.Error("archived column not derived for idB")
+	}
+}
+
+func TestPostgresStateStoreMigrationIdempotent(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL unset; skipping Postgres integration test")
+	}
+	ctx := context.Background()
+	first, err := NewPostgresStateStore(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	second, err := NewPostgresStateStore(ctx, url)
+	if err != nil {
+		t.Fatalf("re-running migrations against the same database: %v", err)
+	}
+	second.Close()
+}
+
+func indexOf(list []sessions.Metadata, id string) int {
+	for i := range list {
+		if list[i].SessionID == id {
+			return i
+		}
+	}
+	return -1
+}
