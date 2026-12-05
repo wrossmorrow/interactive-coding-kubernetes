@@ -294,6 +294,7 @@ func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue 
 			Name string `json:"name"`
 		} `json:"labels"`
 		HTMLURL string `json:"html_url"`
+		Body    string `json:"body"`
 	}
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
@@ -316,6 +317,7 @@ func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue 
 		UpdatedAt: raw.UpdatedAt,
 		Labels:    labels,
 		HTMLURL:   raw.HTMLURL,
+		DependsOn: parseIssueDependencies(raw.Body),
 	}, newETag, false, nil
 }
 
@@ -331,6 +333,7 @@ func (g *GitHubBoardFetcher) FetchOpenIssues(ctx context.Context, repo string, e
 			Name string `json:"name"`
 		} `json:"labels"`
 		HTMLURL     string    `json:"html_url"`
+		Body        string    `json:"body"`
 		PullRequest *struct{} `json:"pull_request"`
 	}
 	// Follow Link: rel="next" pagination (capped) so repos with more than
@@ -415,6 +418,7 @@ func (g *GitHubBoardFetcher) FetchOpenIssues(ctx context.Context, repo string, e
 			UpdatedAt: r.UpdatedAt,
 			Labels:    labels,
 			HTMLURL:   r.HTMLURL,
+			DependsOn: parseIssueDependencies(r.Body),
 		})
 	}
 	return out, newETag, false, nil

@@ -99,6 +99,10 @@ type BoardCard struct {
 	Sessions    []sessions.Metadata `json:"sessions"`
 	Stats       BoardStats          `json:"stats"`
 	Release     *BoardRelease       `json:"release,omitempty"`
+	// BlockedBy lists the still-open same-repo dependencies (from the issue
+	// body's "Depends on"/"Blocked by" lines) that hold this card back. Empty
+	// when the issue has no dependencies or none are still open.
+	BlockedBy []int `json:"blocked_by,omitempty"`
 }
 
 // boardResponse is the body of GET /api/board.
@@ -139,6 +143,10 @@ type IssueInfo struct {
 	UpdatedAt string   `json:"updated_at,omitempty"`
 	Labels    []string `json:"labels"`
 	HTMLURL   string   `json:"html_url"`
+	// DependsOn holds the same-repo issue numbers the issue body declares as
+	// dependencies ("Depends on #N" / "Blocked by #N"), parsed from the
+	// already-fetched body. See parseIssueDependencies.
+	DependsOn []int `json:"depends_on,omitempty"`
 }
 
 // CheckRunInfo is a single check-run on a commit.
