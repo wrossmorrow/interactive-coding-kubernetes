@@ -59,3 +59,19 @@ blocks; a message with no marked blocks is treated as a single draft (the old be
 Do not wrap a marked block — or the markers themselves — in fenced code blocks: fenced
 blocks are ignored when extracting drafts. One draft per issue; do not merge unrelated
 concerns into a single draft.
+
+### Draft dependencies (`Depends on:`)
+
+GitHub assigns issue numbers only when an issue is created, so a later draft in the same
+batch cannot hardcode `Depends on #N` for an earlier one. Declare dependencies by title:
+
+- **Intra-batch dependency:** when a later draft depends on an earlier draft from the same
+  message, include a line `Depends on: <exact title of the earlier draft>` in the later
+  draft's body (the line becomes part of the created issue body). The submit dialog
+  rewrites it to `Depends on #<n>` with the real issue number once the earlier draft has
+  been submitted.
+- **Pre-existing issue:** when a draft depends on an issue that already exists, use
+  `Depends on #N` directly — the exact text the board parser reads.
+
+Keep dependency lines to one draft per line; do not merge unrelated concerns into a single
+draft to fit a dependency.

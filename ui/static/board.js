@@ -988,6 +988,37 @@ async function loadLatestAssistantText(sessionId) {
   return "";
 }
 
+// resolvedDraftIssues maps <session_id> → Map(lowercased draft title →
+// issue number) for planner submissions. Each successful POST
+// /api/board/issues populates an entry so a later draft in the same batch
+// can resolve a "Depends on: <earlier draft title>" line into "Depends on #N".
+const resolvedDraftIssues = new Map();
+
+// resolveDraftDependencies rewrites "Depends on: <title>" lines in a draft
+// body to "Depends on #<n>" using resolvedByTitle (a Map of lowercased
+// title → issue number; matching is case-insensitive and exact). Lines that
+// already carry a #N reference, lines whose title is not in the map (e.g. a
+// draft not yet submitted — the user can edit before submitting that one),
+// and lines inside fenced code blocks are left untouched. Pure; applying it
+// twice is a no-op the second time.
+function resolveDraftDependencies(body, resolvedByTitle) {
+  const text = String(body ?? "");
+  if (!text || !resolvedByTitle) return text;
+  const depLine = /^([ \t]*(?:[-*][ \t]+)?(?:Depends[ \t]+on|Blocked[ \t]+by)[ \t]*:?[ \t]*)(.*)$/i;
+  let inFence = false;
+  return text.split("\n").map((line) => {
+    if (/^[ \t]*(`{3,}|~{3,})/.test(line)) { inFence = !inFence; return line; }
+    if (inFence) return line;
+    const m = depLine.exec(line);
+    if (!m) return line;
+    const rest = m[2].trim();
+    if (!rest || rest.includes("#")) return line;
+    const n = resolvedByTitle.get(rest.toLowerCase());
+    if (n == null) return line;
+    return m[1].trimEnd().replace(/:$/, "") + " #" + n;
+  }).join("\n");
+}
+
 const plannerDraftCountCache = new Map();
 
 // updatePlannerSubmitLabel refreshes a planner submit button's label once the
@@ -1334,9 +1365,18 @@ $("#issue-modal").addEventListener("submit", async (e) => {
   const submitBtn = $("#im-submit");
   if (submitBtn) submitBtn.disabled = true;
   try {
-    const payload = { repo, title, body, solve };
+    // Resolve intra-batch planner dependencies: rewrite "Depends on: <title>"
+    // lines to "Depends on #N" for drafts already submitted from this session.
+    const resolved = sessionId ? resolvedDraftIssues.get(sessionId) : null;
+    const submitBody = (resolved && resolved.size) ? resolveDraftDependencies(body, resolved) : body;
+    const payload = { repo, title, body: submitBody, solve };
     if (sessionId) payload.session_id = sessionId;
-    await postBoardAction("/api/board/issues", payload);
+    const data = await postBoardAction("/api/board/issues", payload);
+    if (sessionId && data && data.issue_number != null) {
+      let byTitle = resolvedDraftIssues.get(sessionId);
+      if (!byTitle) { byTitle = new Map(); resolvedDraftIssues.set(sessionId, byTitle); }
+      byTitle.set(title.toLowerCase(), data.issue_number);
+    }
     closeIssueModal(true);
     if (currentView() === VIEWS.FACTORY) void loadBoard();
   } catch (err) {
