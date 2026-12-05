@@ -2084,12 +2084,19 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 			}
 		}
 	}
-	// Fetch the automerge policy per repo here, before any card worker
-	// starts: every card's repo is a member of repoSet, so policyData is
-	// fresh for all in-pool fetchPullFiles gating, and fetchPolicy never
+	// Horizontal peer claiming: register the discovered repos in the shared
+	// board cache store and atomically claim the due ones, so each repo is
+	// polled by exactly one replica per interval (Postgres: FOR UPDATE SKIP
+	// LOCKED; memory store: the identical in-process selection). Only claimed
+	// repos do per-repo GitHub work this tick; non-claimed repos keep serving
+	// their last cached data through applyCache/boardViews.
+	claimed := w.claimDueRepos(ctx, repoSet)
+	// Fetch the automerge policy per claimed repo here, before any card worker
+	// starts: every claimed card's repo is a member of claimed, so policyData
+	// is fresh for all in-pool fetchPullFiles gating, and fetchPolicy never
 	// runs concurrently with other fetchers (no stale repo-row
 	// write-through, no in-sweep policy/files race).
-	for repo := range repoSet {
+	for repo := range claimed {
 		if w.fetchOpenIssues(ctx, repo) {
 			sweep.markChanged()
 		}
@@ -2118,6 +2125,11 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 			}
 		}
 		if !anyLive {
+			continue
+		}
+		// Only claimed repos are polled this tick (see claimDueRepos); an
+		// unclaimed card keeps its last cached data.
+		if !claimed[c.repo] {
 			continue
 		}
 		w.mu.Lock()
@@ -2158,12 +2170,19 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		wg.Wait()
 	}
 	// Release resolution is driven per repo, independent of card
-	// poll-eligibility: tag fetching above already runs per repo for every
-	// known repo, and resolution must too. Otherwise merged cards that are
-	// never polled (all sessions closed/archived, or newest session older
+	// poll-eligibility: tag fetching above already runs per claimed repo for
+	// every known repo, and resolution must too. Otherwise merged cards that
+	// are never polled (all sessions closed/archived, or newest session older
 	// than the 14-day window — e.g. every card after a hub restart, since
 	// the release cache is in-memory only) would lose their release chips.
-	w.resolveReleases(ctx, cards, sweep)
+	// Unclaimed repos are skipped: their replica owns the sweep this tick.
+	claimedCards := make([]*taskCard, 0, len(claimed))
+	for _, c := range cards {
+		if c != nil && claimed[c.repo] {
+			claimedCards = append(claimedCards, c)
+		}
+	}
+	w.resolveReleases(ctx, claimedCards, sweep)
 	// Evict cache entries orphaned by head-SHA rotation, winning-PR swaps,
 	// or vanished cards. Runs after the worker pool has joined and
 	// resolveReleases completed, so no fetch is in flight. Must not mark
@@ -2177,6 +2196,60 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		w.hub.broadcastBoardUpdate()
 	}
 	w.maybeLogSweepStats(stats, changed, time.Since(start))
+}
+
+// claimDueRepos registers the discovered repos with the shared board cache
+// store and atomically claims the due ones for this sweep. With a single
+// watcher every discovered repo is due on the first tick (sweep coverage is
+// identical to pre-claim behavior); with N replicas each repo is claimed by
+// exactly one replica per poll interval, so the total GitHub API load stays
+// roughly constant as replicas scale. A claim error fails open: every
+// discovered repo is claimed, so a broken store degrades to duplicated
+// sweeps rather than a stalled board.
+func (w *TaskWatcher) claimDueRepos(ctx context.Context, repoSet map[string]bool) map[string]bool {
+	claimed := make(map[string]bool, len(repoSet))
+	store := w.boardCache
+	if store == nil {
+		for r := range repoSet {
+			claimed[r] = true
+		}
+		return claimed
+	}
+	repos := make([]string, 0, len(repoSet))
+	for r := range repoSet {
+		repos = append(repos, r)
+	}
+	sort.Strings(repos)
+	if err := store.RegisterRepos(ctx, repos); err != nil {
+		log.Printf("board poll: register repos: %v", err)
+	}
+	now := time.Now()
+	claimFailed := false
+	for {
+		repo, ok, err := store.ClaimDueRepo(ctx, now, w.interval)
+		if err != nil {
+			log.Printf("board poll: claim due repo: %v", err)
+			claimFailed = true
+			break
+		}
+		if !ok {
+			break
+		}
+		if claimed[repo] {
+			// pollInterval <= 0 leaves the row due again immediately; claim
+			// each repo at most once per sweep so the loop still terminates.
+			break
+		}
+		claimed[repo] = true
+	}
+	if claimFailed {
+		// Fail open on a claim error (partial or empty claim set): sweep every
+		// discovered repo rather than stall the board.
+		for r := range repoSet {
+			claimed[r] = true
+		}
+	}
+	return claimed
 }
 
 // sweepState holds the per-sweep dedup maps and changed flag, guarded by mu.

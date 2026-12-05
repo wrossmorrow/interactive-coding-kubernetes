@@ -4686,6 +4686,10 @@ type failingBoardCacheStore struct {
 	upsertErr error
 	loads     int
 	upserts   int
+	// claims backs the work-claiming half of the interface with a real
+	// memory store: only Load/Upsert fail in these tests, so the sweep must
+	// still register + claim repos and poll them.
+	claims *state.MemoryBoardCacheStore
 }
 
 func (f *failingBoardCacheStore) LoadBoardCache(_ context.Context) (*state.BoardCacheSnapshot, error) {
@@ -4720,6 +4724,23 @@ func (f *failingBoardCacheStore) UpsertPR(_ context.Context, _ state.PRCacheReco
 }
 
 func (f *failingBoardCacheStore) Close() error { return nil }
+
+func (f *failingBoardCacheStore) claimsStore() *state.MemoryBoardCacheStore {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.claims == nil {
+		f.claims = state.NewMemoryBoardCacheStore()
+	}
+	return f.claims
+}
+
+func (f *failingBoardCacheStore) RegisterRepos(ctx context.Context, repos []string) error {
+	return f.claimsStore().RegisterRepos(ctx, repos)
+}
+
+func (f *failingBoardCacheStore) ClaimDueRepo(ctx context.Context, now time.Time, pollInterval time.Duration) (string, bool, error) {
+	return f.claimsStore().ClaimDueRepo(ctx, now, pollInterval)
+}
 
 func boardCacheMeta() sessions.Metadata {
 	return sessions.Metadata{
@@ -4995,5 +5016,80 @@ func TestBoardCacheInvalidateWritesThroughClearedRelease(t *testing.T) {
 	if snap.PRs[0].ReleaseTag != "" || snap.PRs[0].ReleaseResolved {
 		t.Fatalf("store row after invalidation = tag %q resolved %v, want cleared (\"\"/false), not the stale chip",
 			snap.PRs[0].ReleaseTag, snap.PRs[0].ReleaseResolved)
+	}
+}
+
+// ---------- Horizontal peer work claiming ----------
+
+// TestBoardPollTwoWatchersClaimSplit is the concurrency test for the shared
+// BoardCacheStore claim path: two TaskWatcher replicas sharing one memory
+// store race their PollOnce sweeps over the same due repos. Every repo must
+// be polled exactly once across the two replicas (split, not duplicated),
+// and an immediately-following tick must poll nothing (no double-poll within
+// one interval). Must stay green under -race -shuffle=on.
+func TestBoardPollTwoWatchersClaimSplit(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	repos := []string{"o/a", "o/b", "o/c", "o/d", "o/e", "o/f"}
+	for i, repo := range repos {
+		seedBoardMeta(t, store, sessions.Metadata{
+			SessionID:   fmt.Sprintf("sess-claim-%d", i),
+			Repo:        repo,
+			SessionKind: sessions.KindPlanner,
+			Status:      sessions.StatusActive,
+			UpdatedAt:   nowISO(),
+			IssueNumber: 100 + i,
+		})
+	}
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	// One shared board cache store = the two replicas' shared claim queue.
+	shared := state.NewMemoryBoardCacheStore()
+	fa, fb := newFakeBoardFetcher(), newFakeBoardFetcher()
+	wa := hub.NewTaskWatcher(srv, fa, time.Minute, hub.WithBoardCache(shared))
+	wb := hub.NewTaskWatcher(srv, fb, time.Minute, hub.WithBoardCache(shared))
+
+	countPerRepo := func(repo string) int {
+		return fa.calls["open_issues:"+repo] + fb.calls["open_issues:"+repo]
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); wa.PollOnce(context.Background()) }()
+	go func() { defer wg.Done(); wb.PollOnce(context.Background()) }()
+	wg.Wait()
+
+	// Every repo was polled exactly once across the two replicas: the
+	// per-repo sweep work (open issues / tags / policy) is split, not
+	// duplicated.
+	for _, repo := range repos {
+		if n := countPerRepo(repo); n != 1 {
+			t.Errorf("repo %s polled %d times across two watchers, want exactly 1 (open_issues counts: fa=%d fb=%d)",
+				repo, n, fa.calls["open_issues:"+repo], fb.calls["open_issues:"+repo])
+		}
+		for _, kind := range []string{"tags:", "policy:"} {
+			if n := fa.calls[kind+repo] + fb.calls[kind+repo]; n != 1 {
+				t.Errorf("repo %s %s fetched %d times, want exactly 1", repo, kind, n)
+			}
+		}
+	}
+
+	// An immediately-following tick polls nothing: the claim schedule
+	// advanced every repo by the full interval.
+	snapshot := func() int {
+		n := 0
+		for _, repo := range repos {
+			for _, kind := range []string{"open_issues:", "tags:", "policy:"} {
+				n += fa.calls[kind+repo] + fb.calls[kind+repo]
+			}
+		}
+		return n
+	}
+	before := snapshot()
+	wa.PollOnce(context.Background())
+	wb.PollOnce(context.Background())
+	if after := snapshot(); after != before {
+		t.Fatalf("second tick issued %d more per-repo fetches, want 0 (no double-poll within one interval)", after-before)
 	}
 }

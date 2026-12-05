@@ -3,24 +3,38 @@ package state
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 // BoardCacheStore is the forge-agnostic persistence seam for the board poll
 // cache (TaskWatcher): a snapshot load for warm hydration on hub restart plus
-// per-record last-write-wins upserts for write-through. Records carry no
-// forge-specific names and no pkg/hub types; opaque JSON payloads are decoded
-// by the hub. Implementations must be safe for concurrent use. There is no
-// delete method: stale store rows are harmless (worst case a re-fetch or a
-// 304). Close releases any resources the store owns itself; the Postgres
-// implementation's Close is a no-op because its pool is shared with the
-// PostgresStateStore.
+// per-record last-write-wins upserts for write-through, and the horizontal
+// peer work-claiming pair (RegisterRepos/ClaimDueRepo) that splits board
+// sweeps across replicas. Records carry no forge-specific names and no
+// pkg/hub types; opaque JSON payloads are decoded by the hub. Implementations
+// must be safe for concurrent use. There is no delete method: stale store rows
+// are harmless (worst case a re-fetch or a 304). Close releases any resources
+// the store owns itself; the Postgres implementation's Close is a no-op
+// because its pool is shared with the PostgresStateStore.
 type BoardCacheStore interface {
 	LoadBoardCache(ctx context.Context) (*BoardCacheSnapshot, error)
 	UpsertRepo(ctx context.Context, rec RepoCacheRecord) error
 	UpsertIssue(ctx context.Context, rec IssueCacheRecord) error
 	UpsertPR(ctx context.Context, rec PRCacheRecord) error
+	// RegisterRepos idempotently registers discovered repos for work
+	// claiming. Newly inserted rows are immediately claimable (their
+	// next-poll deadline defaults to now); existing rows keep their current
+	// schedule (the upsert never touches the claim columns).
+	RegisterRepos(ctx context.Context, repos []string) error
+	// ClaimDueRepo atomically selects one due repo — nextPollAt <= now and no
+	// active rate limit — and advances its schedule: lastPolledAt = now,
+	// nextPollAt = now + pollInterval. ok is false (nil error) when no repo
+	// is due. Each repo is therefore claimed by exactly one concurrent caller
+	// per interval (Postgres: SELECT ... FOR UPDATE SKIP LOCKED; memory: the
+	// identical in-process selection under the store mutex).
+	ClaimDueRepo(ctx context.Context, now time.Time, pollInterval time.Duration) (repo string, ok bool, err error)
 	Close() error
 }
 
@@ -151,15 +165,79 @@ func (r PRCacheRecord) clone() PRCacheRecord {
 	return r
 }
 
-// UpsertRepo implements BoardCacheStore (last-write-wins).
+// UpsertRepo implements BoardCacheStore (last-write-wins). The claim
+// schedule columns (NextPollAt/LastPolledAt) are owned by
+// RegisterRepos/ClaimDueRepo: an existing row keeps its schedule regardless
+// of the incoming record, mirroring the Postgres upsert which only writes
+// them on insert. A new row takes the incoming schedule (zero = due now).
 func (m *MemoryBoardCacheStore) UpsertRepo(_ context.Context, rec RepoCacheRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.repos == nil {
 		m.repos = map[string]RepoCacheRecord{}
 	}
-	m.repos[repoKey(rec.Repo)] = rec.clone()
+	key := repoKey(rec.Repo)
+	if old, ok := m.repos[key]; ok {
+		rec.NextPollAt = old.NextPollAt
+		rec.LastPolledAt = old.LastPolledAt
+	}
+	m.repos[key] = rec.clone()
 	return nil
+}
+
+// RegisterRepos implements BoardCacheStore: idempotent registration (an
+// already-known repo keeps its existing row and schedule). New rows are
+// immediately due (NextPollAt = now).
+func (m *MemoryBoardCacheStore) RegisterRepos(_ context.Context, repos []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.repos == nil {
+		m.repos = map[string]RepoCacheRecord{}
+	}
+	now := time.Now()
+	for _, r := range repos {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		key := repoKey(r)
+		if _, ok := m.repos[key]; ok {
+			continue
+		}
+		m.repos[key] = RepoCacheRecord{Repo: r, NextPollAt: now}
+	}
+	return nil
+}
+
+// ClaimDueRepo implements BoardCacheStore: among rows with nextPollAt <= now
+// (zero = due) and no active rate limit, pick the earliest nextPollAt
+// (deterministic tie-break on repo name), advance nextPollAt = now +
+// pollInterval, stamp lastPolledAt = now, and return the repo. ok is false
+// when nothing is due.
+func (m *MemoryBoardCacheStore) ClaimDueRepo(_ context.Context, now time.Time, pollInterval time.Duration) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var best string
+	var bestAt time.Time
+	for name, rec := range m.repos {
+		if !rec.NextPollAt.IsZero() && rec.NextPollAt.After(now) {
+			continue
+		}
+		if !rec.RateLimitedUntil.IsZero() && rec.RateLimitedUntil.After(now) {
+			continue
+		}
+		if best == "" || rec.NextPollAt.Before(bestAt) || (rec.NextPollAt.Equal(bestAt) && name < best) {
+			best, bestAt = name, rec.NextPollAt
+		}
+	}
+	if best == "" {
+		return "", false, nil
+	}
+	rec := m.repos[best]
+	rec.LastPolledAt = now
+	rec.NextPollAt = now.Add(pollInterval)
+	m.repos[best] = rec
+	return best, true, nil
 }
 
 // UpsertIssue implements BoardCacheStore (last-write-wins).
