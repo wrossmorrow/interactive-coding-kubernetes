@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -665,5 +666,179 @@ func TestPostgresBoardCacheRoundTrip(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("PR rows after overwrite = %d, want 1", n)
+	}
+}
+
+// --- Work-claiming SQL shape (zero-infra: fake tx / starter) ---
+
+type fakeBoardRow struct {
+	repo    string
+	scanErr error
+}
+
+func (r *fakeBoardRow) Scan(dest ...any) error {
+	if r.scanErr != nil {
+		return r.scanErr
+	}
+	*(dest[0].(*string)) = r.repo
+	return nil
+}
+
+// fakeBoardTx implements the slice of pgx.Tx that claimDueRepoTx uses; the
+// embedded nil interface stands in for the rest (never called).
+type fakeBoardTx struct {
+	pgx.Tx
+	row       *fakeBoardRow
+	sqls      []string
+	args      [][]any
+	execErr   error
+	commits   int
+	rollbacks int
+}
+
+func (f *fakeBoardTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	f.sqls = append(f.sqls, sql)
+	f.args = append(f.args, args)
+	return f.row
+}
+
+func (f *fakeBoardTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	f.sqls = append(f.sqls, sql)
+	f.args = append(f.args, args)
+	return pgconn.NewCommandTag("UPDATE 1"), f.execErr
+}
+
+func (f *fakeBoardTx) Commit(context.Context) error   { f.commits++; return nil }
+func (f *fakeBoardTx) Rollback(context.Context) error { f.rollbacks++; return nil }
+
+type fakeBoardTxStarter struct {
+	tx       *fakeBoardTx
+	beginErr error
+}
+
+func (f *fakeBoardTxStarter) Begin(context.Context) (pgx.Tx, error) {
+	if f.beginErr != nil {
+		return nil, f.beginErr
+	}
+	return f.tx, nil
+}
+
+func TestClaimDueRepoSQLShape(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	interval := 15 * time.Minute
+
+	// No due row: pgx.ErrNoRows maps to (false, nil) and the transaction is
+	// rolled back without an UPDATE.
+	tx := &fakeBoardTx{row: &fakeBoardRow{scanErr: pgx.ErrNoRows}}
+	repo, ok, err := claimDueRepo(ctx, &fakeBoardTxStarter{tx: tx}, now, interval)
+	if ok || err != nil || repo != "" {
+		t.Fatalf("empty claim = (%q, %v, %v), want (\"\", false, nil)", repo, ok, err)
+	}
+	if tx.commits != 0 || tx.rollbacks != 1 {
+		t.Errorf("tx outcomes = commits %d rollbacks %d, want 0/1", tx.commits, tx.rollbacks)
+	}
+	if len(tx.sqls) != 1 {
+		t.Fatalf("tx statements = %v, want just the SELECT", tx.sqls)
+	}
+	for _, want := range []string{"SELECT repo FROM repos", "next_poll_at <= $1", "rate_limited_until", "ORDER BY next_poll_at ASC", "FOR UPDATE SKIP LOCKED"} {
+		if !strings.Contains(tx.sqls[0], want) {
+			t.Errorf("claim SELECT missing %q: %s", want, tx.sqls[0])
+		}
+	}
+	if len(tx.args[0]) != 1 || !tx.args[0][0].(time.Time).Equal(now) {
+		t.Errorf("claim SELECT args = %v, want [%v]", tx.args[0], now)
+	}
+
+	// One due row: the schedule UPDATE runs with (now, now+interval, repo)
+	// and the transaction commits.
+	tx2 := &fakeBoardTx{row: &fakeBoardRow{repo: "o/r"}}
+	repo, ok, err = claimDueRepo(ctx, &fakeBoardTxStarter{tx: tx2}, now, interval)
+	if !ok || err != nil || repo != "o/r" {
+		t.Fatalf("due claim = (%q, %v, %v), want (o/r, true, nil)", repo, ok, err)
+	}
+	if tx2.commits != 1 || tx2.rollbacks != 0 {
+		t.Errorf("tx outcomes = commits %d rollbacks %d, want 1/0", tx2.commits, tx2.rollbacks)
+	}
+	if len(tx2.sqls) != 2 {
+		t.Fatalf("tx statements = %v, want SELECT + UPDATE", tx2.sqls)
+	}
+	if !strings.Contains(tx2.sqls[1], "UPDATE repos SET next_poll_at = $2, last_polled_at = $1 WHERE repo = $3") {
+		t.Errorf("schedule UPDATE = %q", tx2.sqls[1])
+	}
+	upArgs := tx2.args[1]
+	if len(upArgs) != 3 || !upArgs[0].(time.Time).Equal(now) ||
+		!upArgs[1].(time.Time).Equal(now.Add(interval)) || upArgs[2] != "o/r" {
+		t.Errorf("UPDATE args = %v, want [%v %v o/r]", upArgs, now, now.Add(interval))
+	}
+
+	// An Exec failure rolls back and surfaces the error.
+	tx3 := &fakeBoardTx{row: &fakeBoardRow{repo: "o/r"}, execErr: errors.New("boom")}
+	if _, _, err := claimDueRepo(ctx, &fakeBoardTxStarter{tx: tx3}, now, interval); err == nil {
+		t.Error("expected error from failed UPDATE")
+	}
+	if tx3.rollbacks != 1 || tx3.commits != 0 {
+		t.Errorf("tx outcomes = commits %d rollbacks %d, want 0/1", tx3.commits, tx3.rollbacks)
+	}
+}
+
+func TestRegisterReposSQLShape(t *testing.T) {
+	ctx := context.Background()
+	ex := &fakeBoardExecer{}
+	if err := registerBoardRepos(ctx, ex, []string{"o/a", "o/b", " o/a ", "", "  "}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ex.sqls) != 1 {
+		t.Fatalf("statements = %d, want 1", len(ex.sqls))
+	}
+	if !strings.Contains(ex.sqls[0], "INSERT INTO repos (repo) VALUES ($1, $2) ON CONFLICT (repo) DO NOTHING") {
+		t.Errorf("register SQL = %q", ex.sqls[0])
+	}
+	if len(ex.args[0]) != 2 || ex.args[0][0] != "o/a" || ex.args[0][1] != "o/b" {
+		t.Errorf("register args = %v, want [o/a o/b] (blanks + dups dropped)", ex.args[0])
+	}
+
+	// Empty input is a no-op; batching keeps statements <= boardRegisterReposBatch.
+	ex2 := &fakeBoardExecer{}
+	if err := registerBoardRepos(ctx, ex2, nil); err != nil || len(ex2.sqls) != 0 {
+		t.Fatalf("empty register = (%d statements, %v), want (0, nil)", len(ex2.sqls), err)
+	}
+	ex3 := &fakeBoardExecer{}
+	repos := make([]string, boardRegisterReposBatch+5)
+	for i := range repos {
+		repos[i] = fmt.Sprintf("o/r%03d", i)
+	}
+	if err := registerBoardRepos(ctx, ex3, repos); err != nil {
+		t.Fatal(err)
+	}
+	if len(ex3.sqls) != 2 || len(ex3.args[0]) != boardRegisterReposBatch || len(ex3.args[1]) != 5 {
+		t.Fatalf("batched register = %d statements (%d/%d args), want 2 (%d/5)",
+			len(ex3.sqls), len(ex3.args[0]), len(ex3.args[1]), boardRegisterReposBatch)
+	}
+
+	if err := registerBoardRepos(ctx, &fakeBoardExecer{err: errors.New("boom")}, []string{"o/a"}); err == nil {
+		t.Error("expected error from failed register")
+	}
+}
+
+// TestUpsertRepoCacheSQLShapeKeepsClaimSchedule pins that the cache
+// write-through never clobbers the claim schedule on conflict: the UPDATE
+// branch omits next_poll_at / last_polled_at (they are written on insert
+// only), so a write-through cannot rewind an in-flight ClaimDueRepo claim.
+func TestUpsertRepoCacheSQLShapeKeepsClaimSchedule(t *testing.T) {
+	ex := &fakeBoardExecer{}
+	if err := upsertRepoCache(context.Background(), ex, RepoCacheRecord{Repo: "o/r", NextPollAt: time.Now(), LastPolledAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	setClause := boardUpsertRepoSQL
+	if i := strings.Index(setClause, "DO UPDATE SET"); i >= 0 {
+		setClause = setClause[i:]
+	} else {
+		t.Fatal("upsert SQL missing ON CONFLICT branch")
+	}
+	for _, col := range []string{"next_poll_at", "last_polled_at"} {
+		if strings.Contains(setClause, col) {
+			t.Errorf("conflict branch writes %s; it must be insert-only (claim-owned)", col)
+		}
 	}
 }

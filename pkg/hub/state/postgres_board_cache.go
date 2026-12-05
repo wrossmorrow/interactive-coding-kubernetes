@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -24,8 +26,10 @@ import (
 //   - The interface has no Delete: pruneUnreferencedLocked evicts in memory
 //     only, and upsert-only DB rows are harmless (a stale row re-hydrated
 //     after restart is revalidated via its ETag on the next poll).
-//   - next_poll_at / last_polled_at are written but not yet used to schedule
-//     the sweep.
+//   - next_poll_at / last_polled_at drive horizontal peer work claiming
+//     (RegisterRepos/ClaimDueRepo, FOR UPDATE SKIP LOCKED): the cache
+//     upserts only write them on insert, so a write-through never clobbers
+//     an in-flight claim schedule.
 //   - Payload columns (repos.tags / repos.automerge_policy / issues.data /
 //     pull_requests.data) are opaque JSONB owned by the hub; the state
 //     package must not import pkg/hub and never inspects their contents.
@@ -64,6 +68,9 @@ type boardCacheQuerier interface {
 // empty (matches the repos.forge column default and hub.boardCacheForge).
 const defaultBoardForge = "github"
 
+// The claim schedule columns (next_poll_at / last_polled_at) are written on
+// insert only: the conflict branch deliberately omits them so a cache
+// write-through never clobbers the schedule owned by ClaimDueRepo.
 const boardUpsertRepoSQL = `INSERT INTO repos (
 	repo, forge, etags, tags, automerge_policy,
 	not_found_until, rate_limited_until, next_poll_at, last_polled_at
@@ -74,9 +81,7 @@ ON CONFLICT (repo) DO UPDATE SET
 	tags              = EXCLUDED.tags,
 	automerge_policy  = EXCLUDED.automerge_policy,
 	not_found_until   = EXCLUDED.not_found_until,
-	rate_limited_until = EXCLUDED.rate_limited_until,
-	next_poll_at      = EXCLUDED.next_poll_at,
-	last_polled_at    = EXCLUDED.last_polled_at`
+	rate_limited_until = EXCLUDED.rate_limited_until`
 
 const boardUpsertIssueSQL = `INSERT INTO issues (
 	repo, number, state, title, etag, data, updated_at, closed_at, fetched_at
@@ -162,6 +167,105 @@ func (s *PostgresBoardCacheStore) UpsertIssue(ctx context.Context, rec IssueCach
 // (repo, number), including the release_tag / release_resolved projections.
 func (s *PostgresBoardCacheStore) UpsertPR(ctx context.Context, rec PRCacheRecord) error {
 	return upsertPRCache(ctx, s.pool, rec)
+}
+
+// boardRegisterReposBatch bounds the placeholders per RegisterRepos statement
+// (the repo list is a small union of session + configured repos, but batching
+// keeps the statement well-formed regardless).
+const boardRegisterReposBatch = 200
+
+// RegisterRepos implements BoardCacheStore: idempotent batched upsert
+// (INSERT ... ON CONFLICT (repo) DO NOTHING). New rows default to
+// next_poll_at = now() (column default), i.e. immediately claimable.
+func (s *PostgresBoardCacheStore) RegisterRepos(ctx context.Context, repos []string) error {
+	return registerBoardRepos(ctx, s.pool, repos)
+}
+
+func registerBoardRepos(ctx context.Context, ex boardCacheExecer, repos []string) error {
+	seen := make(map[string]bool, len(repos))
+	clean := make([]string, 0, len(repos))
+	for _, r := range repos {
+		r = strings.TrimSpace(r)
+		if r == "" || seen[r] {
+			continue
+		}
+		seen[r] = true
+		clean = append(clean, r)
+	}
+	for i := 0; i < len(clean); i += boardRegisterReposBatch {
+		end := min(i+boardRegisterReposBatch, len(clean))
+		chunk := clean[i:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for j, r := range chunk {
+			placeholders[j] = "$" + strconv.Itoa(j+1)
+			args[j] = r
+		}
+		sql := "INSERT INTO repos (repo) VALUES (" + strings.Join(placeholders, ", ") + ") ON CONFLICT (repo) DO NOTHING"
+		if _, err := ex.Exec(ctx, sql, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// boardClaimDueRepoSQL selects one due repo under FOR UPDATE SKIP LOCKED so
+// concurrent replicas each claim distinct rows; the deterministic tie-break
+// (next_poll_at, then repo name) matches MemoryBoardCacheStore.ClaimDueRepo.
+const boardClaimDueRepoSQL = `SELECT repo FROM repos
+WHERE next_poll_at <= $1 AND (rate_limited_until IS NULL OR rate_limited_until <= $1)
+ORDER BY next_poll_at ASC, repo ASC
+LIMIT 1 FOR UPDATE SKIP LOCKED`
+
+const boardClaimRepoUpdateSQL = `UPDATE repos SET next_poll_at = $2, last_polled_at = $1 WHERE repo = $3`
+
+// boardCacheTxStarter is the narrow SQL surface ClaimDueRepo needs; both
+// *pgxpool.Pool and test fakes satisfy it.
+type boardCacheTxStarter interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+// ClaimDueRepo implements BoardCacheStore: one short transaction — SELECT
+// ... FOR UPDATE SKIP LOCKED, then UPDATE the schedule — so each due repo is
+// claimed by exactly one replica per interval. pgx.ErrNoRows maps to
+// ("", false, nil).
+func (s *PostgresBoardCacheStore) ClaimDueRepo(ctx context.Context, now time.Time, pollInterval time.Duration) (string, bool, error) {
+	return claimDueRepo(ctx, s.pool, now, pollInterval)
+}
+
+func claimDueRepo(ctx context.Context, st boardCacheTxStarter, now time.Time, pollInterval time.Duration) (string, bool, error) {
+	tx, err := st.Begin(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	repo, ok, err := claimDueRepoTx(ctx, tx, now, pollInterval)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return "", false, err
+	}
+	if !ok {
+		_ = tx.Rollback(ctx)
+		return "", false, nil
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", false, err
+	}
+	return repo, true, nil
+}
+
+func claimDueRepoTx(ctx context.Context, tx pgx.Tx, now time.Time, pollInterval time.Duration) (string, bool, error) {
+	var repo string
+	err := tx.QueryRow(ctx, boardClaimDueRepoSQL, now).Scan(&repo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if _, err := tx.Exec(ctx, boardClaimRepoUpdateSQL, now, now.Add(pollInterval), repo); err != nil {
+		return "", false, err
+	}
+	return repo, true, nil
 }
 
 func upsertRepoCache(ctx context.Context, ex boardCacheExecer, rec RepoCacheRecord) error {

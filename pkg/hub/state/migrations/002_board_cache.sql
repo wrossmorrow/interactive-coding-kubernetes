@@ -7,8 +7,10 @@
 
 -- Per-repo watcher cache: per-kind ETags ("tags", "policy", "open_issues"),
 -- the tag list, the automerge policy (nullable: absent = no policy), and the
--- negative-cache / rate-limit / poll deadlines. next_poll_at is written but
--- not yet used to schedule the sweep.
+-- negative-cache / rate-limit / poll deadlines. next_poll_at / last_polled_at
+-- drive horizontal peer work claiming (RegisterRepos/ClaimDueRepo with FOR
+-- UPDATE SKIP LOCKED); the cache upserts only write them on insert so a
+-- write-through never clobbers an in-flight claim schedule.
 CREATE TABLE IF NOT EXISTS repos (
     repo              TEXT PRIMARY KEY,
     forge             TEXT NOT NULL DEFAULT 'github',

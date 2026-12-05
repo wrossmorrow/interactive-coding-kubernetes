@@ -141,3 +141,157 @@ func TestMemoryBoardCacheStoreZeroValue(t *testing.T) {
 		t.Fatalf("concurrent upserts lost: issues %d prs %d, want 8/8", len(snap.Issues), len(snap.PRs))
 	}
 }
+
+// ---------- Work claiming (RegisterRepos / ClaimDueRepo) ----------
+
+func TestMemoryBoardCacheRegisterReposIdempotent(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+	if err := store.RegisterRepos(ctx, []string{"o/a", "o/b", " o/c ", ""}); err != nil {
+		t.Fatal(err)
+	}
+	// Second registration must be a no-op: existing rows keep their schedule
+	// (the Postgres ON CONFLICT DO NOTHING equivalent).
+	if err := store.RegisterRepos(ctx, []string{"o/a", "o/b", "o/c"}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]RepoCacheRecord{}
+	for _, rec := range snap.Repos {
+		got[rec.Repo] = rec
+	}
+	if len(got) != 3 {
+		t.Fatalf("registered repos = %d (%v), want 3 (blank skipped, deduped)", len(got), got)
+	}
+	for repo, rec := range got {
+		if rec.NextPollAt.IsZero() {
+			t.Errorf("repo %s: NextPollAt = zero, want now (immediately claimable)", repo)
+		}
+		if !rec.LastPolledAt.IsZero() {
+			t.Errorf("repo %s: LastPolledAt = %v, want zero", repo, rec.LastPolledAt)
+		}
+	}
+}
+
+func TestMemoryBoardCacheClaimOrder(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	// Seed rows with explicit, distinct schedules via UpsertRepo (a new row
+	// takes the incoming schedule). "z" and "a" tie on NextPollAt to pin the
+	// deterministic name tie-break.
+	for _, rec := range []RepoCacheRecord{
+		{Repo: "o/b", NextPollAt: base.Add(2 * time.Hour)},
+		{Repo: "o/z", NextPollAt: base.Add(time.Hour)},
+		{Repo: "o/a", NextPollAt: base.Add(time.Hour)},
+		{Repo: "o/late", NextPollAt: base.Add(3 * time.Hour)},
+	} {
+		if err := store.UpsertRepo(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// "o/late" is not due yet at base+90m; "o/z"/"o/a" tie at base+1h, so
+	// the name tie-break must pick "o/a" first. Advance "now" across the
+	// seeded schedules as claims consume them.
+	type wantClaim struct {
+		now  time.Time
+		repo string
+	}
+	for i, w := range []wantClaim{
+		{base.Add(90 * time.Minute), "o/a"}, // tie at base+1h broken by name
+		{base.Add(2 * time.Hour), "o/z"},    // earliest remaining due row
+		{base.Add(2 * time.Hour), "o/b"},    // due exactly at base+2h
+	} {
+		repo, ok, err := store.ClaimDueRepo(ctx, w.now, 2*time.Hour)
+		if err != nil || !ok {
+			t.Fatalf("claim #%d = (%q, %v, %v), want (%q, true, nil)", i+1, repo, ok, err, w.repo)
+		}
+		if repo != w.repo {
+			t.Fatalf("claim #%d = %q, want %q", i+1, repo, w.repo)
+		}
+	}
+	// After the three claims (2h interval) the scheduled rows sit at
+	// base+3h30m / base+4h, so nothing is due at base+3h-1m; o/late
+	// (base+3h) is the earliest due row at base+3h.
+	if _, ok, err := store.ClaimDueRepo(ctx, base.Add(3*time.Hour-time.Minute), 2*time.Hour); ok || err != nil {
+		t.Fatalf("claim = (%v, %v), want (false, nil): nothing due", ok, err)
+	}
+	if repo, ok, err := store.ClaimDueRepo(ctx, base.Add(3*time.Hour), 2*time.Hour); !ok || err != nil || repo != "o/late" {
+		t.Fatalf("claim at base+3h = (%q, %v, %v), want (o/late, true, nil)", repo, ok, err)
+	}
+}
+
+func TestMemoryBoardCacheClaimSkipsRateLimited(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	if err := store.UpsertRepo(ctx, RepoCacheRecord{
+		Repo: "o/limited", NextPollAt: base, RateLimitedUntil: base.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo(ctx, RepoCacheRecord{Repo: "o/ok", NextPollAt: base}); err != nil {
+		t.Fatal(err)
+	}
+	// While rate-limited, only the un-limited repo is claimable.
+	if repo, ok, err := store.ClaimDueRepo(ctx, base, time.Minute); !ok || err != nil || repo != "o/ok" {
+		t.Fatalf("claim = (%q, %v, %v), want (o/ok, true, nil)", repo, ok, err)
+	}
+	if _, ok, err := store.ClaimDueRepo(ctx, base, time.Minute); ok || err != nil {
+		t.Fatalf("claim while o/limited is rate-limited = (%v, %v), want (false, nil)", ok, err)
+	}
+	// Once the deadline passes the repo becomes claimable again.
+	if repo, ok, err := store.ClaimDueRepo(ctx, base.Add(time.Hour), time.Minute); !ok || err != nil || repo != "o/limited" {
+		t.Fatalf("claim after rate-limit expiry = (%q, %v, %v), want (o/limited, true, nil)", repo, ok, err)
+	}
+}
+
+func TestMemoryBoardCacheClaimEmptyAndAdvance(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+	// Empty store: nothing due, nil error.
+	if repo, ok, err := store.ClaimDueRepo(ctx, time.Now(), time.Minute); ok || err != nil || repo != "" {
+		t.Fatalf("empty-store claim = (%q, %v, %v), want (\"\", false, nil)", repo, ok, err)
+	}
+	base := time.Now()
+	if err := store.RegisterRepos(ctx, []string{"o/r"}); err != nil {
+		t.Fatal(err)
+	}
+	// Registered a moment ago: not due relative to a past "now".
+	if _, ok, err := store.ClaimDueRepo(ctx, base.Add(-time.Hour), time.Minute); ok || err != nil {
+		t.Fatalf("pre-registration-time claim = (%v, %v), want (false, nil)", ok, err)
+	}
+	// Claim advances next_poll_at by the interval and stamps last_polled_at
+	// ("now" is after registration, so the row is due).
+	now := time.Now().Add(time.Second)
+	repo, ok, err := store.ClaimDueRepo(ctx, now, 15*time.Minute)
+	if !ok || err != nil || repo != "o/r" {
+		t.Fatalf("claim = (%q, %v, %v), want (o/r, true, nil)", repo, ok, err)
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := snap.Repos[0]
+	if !rec.NextPollAt.Equal(now.Add(15 * time.Minute)) {
+		t.Errorf("NextPollAt = %v, want %v", rec.NextPollAt, now.Add(15*time.Minute))
+	}
+	if !rec.LastPolledAt.Equal(now) {
+		t.Errorf("LastPolledAt = %v, want %v", rec.LastPolledAt, now)
+	}
+	// A cache write-through with no schedule must not clobber the claim.
+	if err := store.UpsertRepo(ctx, RepoCacheRecord{Repo: "o/r", ETags: map[string]string{"tags": "e"}}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = store.LoadBoardCache(ctx)
+	if !snap.Repos[0].NextPollAt.Equal(now.Add(15*time.Minute)) || !snap.Repos[0].LastPolledAt.Equal(now) {
+		t.Errorf("write-through clobbered the claim schedule: %+v", snap.Repos[0])
+	}
+	// Still not due within the interval.
+	if _, ok, err := store.ClaimDueRepo(ctx, now.Add(14*time.Minute), time.Minute); ok || err != nil {
+		t.Fatalf("claim within interval = (%v, %v), want (false, nil)", ok, err)
+	}
+}
