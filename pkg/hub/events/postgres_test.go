@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,6 +39,23 @@ func TestPartitionSpecsYearBoundary(t *testing.T) {
 	specs = partitionSpecs(time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC))
 	if specs[0].name != "hub_events_2027_01" || specs[1].name != "hub_events_2027_02" {
 		t.Errorf("January specs = %q/%q, want hub_events_2027_01/hub_events_2027_02", specs[0].name, specs[1].name)
+	}
+}
+
+func TestPartitionSpecsUseUTCMonth(t *testing.T) {
+	// 2027-01-01 00:30 at UTC+05:00 is still 2026-12-31 19:30 UTC. created_at
+	// is stamped by the DB server's now() (UTC), so the partition must cover
+	// the UTC month, not the container's local wall-clock.
+	tz := time.FixedZone("UTC+5", 5*60*60)
+	specs := partitionSpecs(time.Date(2027, time.January, 1, 0, 30, 0, 0, tz))
+	if specs[0].name != "hub_events_2026_12" || specs[1].name != "hub_events_2027_01" {
+		t.Errorf("specs = %q/%q, want hub_events_2026_12/hub_events_2027_01 (UTC month)", specs[0].name, specs[1].name)
+	}
+	// Symmetrically: 2026-12-31 23:00 at UTC-08:00 is 2027-01-01 07:00 UTC.
+	neg := time.FixedZone("UTC-8", -8*60*60)
+	specs = partitionSpecs(time.Date(2026, time.December, 31, 23, 0, 0, 0, neg))
+	if specs[0].name != "hub_events_2027_01" || specs[1].name != "hub_events_2027_02" {
+		t.Errorf("specs = %q/%q, want hub_events_2027_01/hub_events_2027_02 (UTC month)", specs[0].name, specs[1].name)
 	}
 }
 
@@ -122,6 +140,83 @@ func TestSubscriberOfferDedup(t *testing.T) {
 	}
 	if len(got) != 2 || got[0] != 3 || got[1] != 4 {
 		t.Fatalf("delivered = %v, want [3 4]", got)
+	}
+}
+
+// TestSubscriberOfferConcurrentOrdering hammers offer from many goroutines
+// (simulating the concurrent NOTIFY-fetch and fallback-poll fetch paths) and
+// proves deliveries reach the channel strictly in id order: dedup and send
+// happen under one lock, so an older row can never be sent after a newer one.
+func TestSubscriberOfferConcurrentOrdering(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const n = 256
+	s := &subscriber{ctx: ctx, ch: make(chan Event, 4)}
+	var wg sync.WaitGroup
+	for i := int64(1); i <= n; i++ {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			s.offer(id, Event{ID: formatCursor(uint64(id))})
+		}(i)
+	}
+	go func() { wg.Wait(); close(s.ch) }()
+	var last int64
+	for ev := range s.ch {
+		id, err := parseCursor(ev.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id <= last {
+			t.Fatalf("out-of-order delivery: id %d after %d", id, last)
+		}
+		last = id
+	}
+	if last != n {
+		t.Fatalf("last delivered id = %d, want %d", last, n)
+	}
+}
+
+// TestInitialFetchEmptyCursorIsLiveOnly pins the EventLog contract: a
+// Subscribe without a cursor must not replay the backlog — no query may be
+// issued at all — while a cursor-bearing Subscribe drains it in batches.
+func TestInitialFetchEmptyCursorIsLiveOnly(t *testing.T) {
+	ctx := context.Background()
+	q := &fakeQuerier{}
+	s := &subscriber{ctx: ctx, ch: make(chan Event, 8)}
+	s.initialFetch(ctx, q, "")
+	if len(q.sqls) != 0 {
+		t.Fatalf("live-only Subscribe issued %d queries: %v", len(q.sqls), q.sqls)
+	}
+	if s.cursor() != 0 {
+		t.Fatalf("lastSeen = %d, want 0", s.cursor())
+	}
+}
+
+func TestInitialFetchReplaysBacklogInBatches(t *testing.T) {
+	ctx := context.Background()
+	// First batch exactly hits fetchBatchLimit (keep draining), second is
+	// short (done).
+	full := make([][]any, 0, fetchBatchLimit)
+	for i := int64(1); i <= fetchBatchLimit; i++ {
+		full = append(full, eventRow(i, "session_updated", nil, ""))
+	}
+	q := &fakeQuerier{batches: []*fakeRows{
+		{rows: full},
+		{rows: [][]any{eventRow(fetchBatchLimit+1, "session_updated", nil, "")}},
+	}}
+	s := &subscriber{ctx: ctx, ch: make(chan Event, 4*fetchBatchLimit)}
+	s.initialFetch(ctx, q, formatCursor(0))
+	if len(q.sqls) != 2 {
+		t.Fatalf("replay issued %d queries, want 2 (full batch then short batch)", len(q.sqls))
+	}
+	if s.cursor() != fetchBatchLimit+1 {
+		t.Fatalf("lastSeen = %d, want %d", s.cursor(), fetchBatchLimit+1)
+	}
+	// The backlog is bounded by the query, not the loop: a third (empty)
+	// batch would only run if a full one came back.
+	if n := s.fetch(ctx, q, 0); n != 0 {
+		t.Fatalf("drained fetch read %d rows, want 0", n)
 	}
 }
 

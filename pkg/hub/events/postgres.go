@@ -46,7 +46,8 @@ var _ EventLog = (*PostgresEventLog)(nil)
 // PostgresEventLog is a durable EventLog backed by the partitioned hub_events
 // table (migration 004_hub_events.sql, applied by state.runMigrations): every
 // Publish is one transaction (INSERT RETURNING id, created_at + NOTIFY on
-// commit), and every subscriber receives replay-then-live delivery fed by
+// commit), and every subscriber receives replay-then-live delivery (live-only
+// when no cursor is supplied, matching the EventLog contract) fed by
 // LISTEN/NOTIFY plus a fallback poll, deduplicated structurally against a
 // monotonically advancing last-seen cursor. Cursors are the row id rendered
 // in the same zero-padded format as MemoryEventLog, so a cursor stays opaque,
@@ -168,18 +169,21 @@ type subscriber struct {
 	lastSeen int64
 }
 
-// offer delivers ev if its id advances the cursor; a full channel blocks the
-// caller until space frees or ctx is done (the channel itself is closed by the
-// stream goroutine only after all delivery loops have exited, so sends here
-// can never race a close).
+// offer delivers ev if its id advances the cursor. The dedup check and the
+// channel send happen under the same lock, so concurrent fetch paths (the
+// NOTIFY-triggered fetch and the fallback poll) can never interleave offers:
+// an older row that reaches offer after a newer one is dropped, and deliveries
+// reach the subscriber strictly in id order (matching MemoryEventLog). A full
+// channel blocks the caller until space frees or ctx is done (the channel
+// itself is closed by the stream goroutine only after all delivery loops have
+// exited, so sends here can never race a close).
 func (s *subscriber) offer(id int64, ev Event) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if id <= s.lastSeen {
-		s.mu.Unlock()
 		return
 	}
 	s.lastSeen = id
-	s.mu.Unlock()
 	select {
 	case s.ch <- ev:
 	case <-s.ctx.Done():
@@ -262,12 +266,28 @@ func (s *subscriber) fetch(ctx context.Context, q eventQuerier, upTo int64) int 
 	return n
 }
 
-// Subscribe implements EventLog: replay everything with id > afterCursor (in
-// batches, bounded by what still exists in Postgres — pruned history is not
-// replayed), then stream live via LISTEN/NOTIFY plus the fallback poll. The
-// returned channel is closed when ctx is done. An unparseable afterCursor
-// returns ErrBadCursor for the caller to handle (the SSE handler falls back to
-// live-only).
+// initialFetch performs the startup read of a Subscribe: a full backlog
+// replay in batches when an afterCursor was supplied (events published during
+// replay are picked up by the first LISTEN/poll fetch; nothing is skipped
+// because every source reads against lastSeen), and nothing at all when the
+// cursor is empty — live-only, matching the EventLog contract and
+// MemoryEventLog. Replaying the backlog for a cursor-less Subscribe would
+// stream the entire hub_events history to every fresh SSE connection.
+func (s *subscriber) initialFetch(ctx context.Context, q eventQuerier, afterCursor string) {
+	if afterCursor == "" {
+		return
+	}
+	for ctx.Err() == nil && s.fetch(ctx, q, 0) == fetchBatchLimit {
+	}
+}
+
+// Subscribe implements EventLog: when afterCursor is supplied, replay
+// everything with id > afterCursor (in batches, bounded by what still exists
+// in Postgres — pruned history is not replayed); when it is empty, start
+// live-only. Either way, live delivery is fed by LISTEN/NOTIFY plus the
+// fallback poll. The returned channel is closed when ctx is done. An
+// unparseable afterCursor returns ErrBadCursor for the caller to handle (the
+// SSE handler falls back to live-only).
 func (l *PostgresEventLog) Subscribe(ctx context.Context, afterCursor string) (<-chan Event, error) {
 	var lastSeen int64
 	if afterCursor != "" {
@@ -281,12 +301,7 @@ func (l *PostgresEventLog) Subscribe(ctx context.Context, afterCursor string) (<
 	s := &subscriber{ctx: ctx, ch: ch, lastSeen: lastSeen}
 	go func() {
 		defer close(ch)
-		// Initial replay: drain the backlog in batches before any live
-		// source can race it (events published during replay are picked up by
-		// the first LISTEN/poll fetch; nothing is skipped because every source
-		// reads against lastSeen).
-		for ctx.Err() == nil && s.fetch(ctx, l.pool, 0) == fetchBatchLimit {
-		}
+		s.initialFetch(ctx, l.pool, afterCursor)
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
@@ -468,9 +483,13 @@ func partitionDDL(p partitionSpec) string {
 
 // partitionSpecs returns the current and next month's partition specs: the
 // next month is created ahead of time so a write at a month boundary always
-// has a home partition.
+// has a home partition. The month is taken from now's UTC wall-clock, not its
+// local wall-clock: created_at is stamped by the DB server's now() (UTC in
+// GCP), so a non-UTC container TZ would otherwise derive bounds that miss the
+// current UTC month and fail every insert near a boundary.
 func partitionSpecs(now time.Time) []partitionSpec {
-	cur := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	utc := now.UTC()
+	cur := time.Date(utc.Year(), utc.Month(), 1, 0, 0, 0, 0, time.UTC)
 	next := cur.AddDate(0, 1, 0)
 	return []partitionSpec{
 		{name: "hub_events_" + cur.Format("2006_01"), from: cur.Format("2006-01-02"), to: next.Format("2006-01-02")},
