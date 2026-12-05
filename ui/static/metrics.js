@@ -602,3 +602,8 @@ async function openArchivedMetricsPopover() {
   if (!samples.length && !summary) return;
   renderMetricsPopover({ samples, summary });
 }
+
+// Invoking boot() at the end of the final classic <script> guarantees that
+// app.js, board.js, and metrics.js have all downloaded and evaluated before
+// boot runs, regardless of browser network latency.
+void boot();
