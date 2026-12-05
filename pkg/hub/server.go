@@ -212,14 +212,16 @@ func (s *Server) NotifyExit(sessionID string) {
 
 // Routes returns the complete HTTP handler for session-hub: the single-listener
 // wiring used when no separate internal listener is configured. It mounts the
-// unguarded internal routes (/mcp, /internal/*, /api/health) alongside the
-// guarded browser-facing mux.
+// unguarded internal routes (/mcp, /internal/*, /api/health, /healthz)
+// alongside the guarded browser-facing mux.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 
 	// Health probe (exempt from browser Host guard so Kubernetes kubelet PodIP
-	// probes succeed).
+	// probes succeed). /healthz is mounted here too so the chart's startupProbe
+	// works in both single-listener and split-listener modes.
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /healthz", s.handleHealth)
 
 	// Read-only Streamable-HTTP MCP server + internal sandbox ingest API +
 	// agentrunner multipart archive sink + read-only analyst API.

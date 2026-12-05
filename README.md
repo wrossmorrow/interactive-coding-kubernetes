@@ -135,11 +135,12 @@ Key `values.yaml` sections:
 | `publicUrl` | Public base URL the hub is served at behind a reverse proxy (e.g. `https://agents.example.com`). When set, WebSocket/SSE origins are validated against it and its host is added to the Host allowlist. Empty = local/dev. |
 | `extraEnv` | List of container `env` entries appended to the `session-hub` container (each entry rendered as a YAML map, e.g. `{ name: FOO, value: bar }` or a `valueFrom` secretKeyRef). |
 | `networkPolicy` | `{ enabled, publicIngressNamespaces, internalIngressNamespaces }` — opt-in NetworkPolicy restricting ingress to the `session-hub` pods (see below). |
-| `serviceAccount` / `rbac` / `service` / `image` / `resources` / `nodeSelector` / `tolerations` / `affinity` / `allowedHosts` / `podAnnotations` / `replicaCount` | Release-level controls (Service type/port, `service.internalPort`, rollout, host allowlist, etc.). |
+| `hub` | `replicas` (default 1; multi-replica hub controls live here), `tokenSigningKey.{existingSecret,secretKey}` — injects `SESSION_TOKEN_SIGNING_KEY` from an existing Secret (inert until the hub consumes it for cross-replica token verification), `startupProbe.{enabled,failureThreshold,periodSeconds}` — gates liveness/readiness until cold-start migrations/backfill finish (`/healthz`). |
+| `serviceAccount` / `rbac` / `service` / `image` / `resources` / `nodeSelector` / `tolerations` / `affinity` / `allowedHosts` / `podAnnotations` / `replicaCount` (deprecated: use `hub.replicas`) | Release-level controls (Service type/port, `service.internalPort`, rollout, host allowlist, etc.). |
 
 ### Optional separate internal listener
 
-`session-hub` normally serves the UI/API and the internal/cluster-only endpoints (`/internal/*`, `/mcp`, `/api/health`) on one port (`8787`, `service.port`). To avoid exposing internal routes on a public listener, set `service.internalPort` (e.g. `8788`): the Deployment then runs a second listener on `0.0.0.0:<internalPort>` (via `INTERNAL_LISTEN_ADDR`), the Service exposes a named `internal` port, and the probes target `/healthz` on the internal port. The public listener serves only the UI, `/api/*` and WebSocket/SSE endpoints (`/internal/*` and `/mcp` return 404); the internal listener serves `/internal/*`, `/mcp`, `/healthz` and `/readyz`.
+`session-hub` normally serves the UI/API and the internal/cluster-only endpoints (`/internal/*`, `/mcp`, `/api/health`) on one port (`8787`, `service.port`). To avoid exposing internal routes on a public listener, set `service.internalPort` (e.g. `8788`): the Deployment then runs a second listener on `0.0.0.0:<internalPort>` (via `INTERNAL_LISTEN_ADDR`), the Service exposes a named `internal` port, and the readiness/liveness/startup probes target `/healthz` on the internal port. The public listener serves only the UI, `/api/*` and WebSocket/SSE endpoints (`/internal/*` and `/mcp` return 404); the internal listener serves `/internal/*`, `/mcp`, `/healthz` and `/readyz`.
 
 **Sandboxes must point at the internal listener.** Because the public listener 404s `/internal/*`, the Deployment passes `--hub-url=http://<service>:<internalPort>` when `service.internalPort` is set, so `SESSION_HUB_URL` (and the analyst-mode `SESSION_ANALYST_URL`) in spawned sandboxes name the internal listener. For the same reason, the sandbox NetworkPolicy built by `pkg/k8s` allows egress to the session-hub namespace on the configured hub port (derived from the hub URL) rather than the fixed `SessiondPort`. Without the chart, the same default is derived from `--internal-addr` / `INTERNAL_LISTEN_ADDR` when `--hub-url` is not set; an explicit `--hub-url` whose port does not match the internal listener is rejected at startup. Leave `service.internalPort` unset (default `null`) to keep the single-listener behavior unchanged.
 
@@ -219,12 +220,12 @@ networkPolicy:
 
 ### Optional: split listener
 
-Set `service.internalPort` (e.g. `8788`) to run a second listener alongside the public one. The Deployment then runs `INTERNAL_LISTEN_ADDR=0.0.0.0:<internalPort>`, the Service exposes a named `internal` port, and the readiness/liveness probes target `/healthz` on the internal port:
+Set `service.internalPort` (e.g. `8788`) to run a second listener alongside the public one. The Deployment then runs `INTERNAL_LISTEN_ADDR=0.0.0.0:<internalPort>`, the Service exposes a named `internal` port, and the readiness/liveness/startup probes target `/healthz` on the internal port:
 
 - **Public listener** (`service.port`, default `8787`): UI + `/api/*` + WebSocket/SSE endpoints. `/internal/*` and `/mcp` are not mounted and return 404 — the internal listener is unreachable from browsers by construction, not just by policy.
 - **Internal listener** (`service.internalPort`, e.g. `8788`): `/internal/*`, `/mcp`, `/healthz`, `/readyz`. Spawned sandboxes are pointed at it via `--hub-url=http://<service>:<internalPort>`, so `SESSION_HUB_URL` (and the analyst-mode `SESSION_ANALYST_URL`) name the internal listener; an explicit `--hub-url` whose port does not match the internal listener is rejected at startup.
 
-Leave `service.internalPort` unset (default `null`) to keep the single-listener behavior (everything on port `8787`, `/internal/*` included, probes on `/api/health`).
+Leave `service.internalPort` unset (default `null`) to keep the single-listener behavior (everything on port `8787`, `/internal/*` included, readiness/liveness on `/api/health`; the `startupProbe` uses `/healthz`, which is served on the single listener too).
 
 ### Verification
 

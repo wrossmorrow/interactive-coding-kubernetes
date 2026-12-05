@@ -1,6 +1,9 @@
 {{- if and .Values.service.internalPort (eq (int .Values.service.internalPort) (int .Values.service.port)) }}
 {{ fail "service.internalPort must be different from service.port" }}
 {{- end }}
+{{- if and .Values.replicaCount (ne (int .Values.replicaCount) 1) }}
+{{ fail "top-level replicaCount is deprecated; set hub.replicas instead" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,7 +12,7 @@ metadata:
   labels:
     {{- include "k8s-agents.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicaCount }}
+  replicas: {{ .Values.hub.replicas | default 1 }}
   selector:
     matchLabels:
       {{- include "k8s-agents.selectorLabels" . | nindent 6 }}
@@ -66,6 +69,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.wakeup.githubTokenSecretName }}
                   key: {{ .Values.wakeup.githubTokenSecretKey | default "token" }}
+            {{- end }}
+            {{- if .Values.hub.tokenSigningKey.existingSecret }}
+            - name: SESSION_TOKEN_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hub.tokenSigningKey.existingSecret }}
+                  key: {{ .Values.hub.tokenSigningKey.secretKey | default "signing-key" }}
             {{- end }}
             {{- if .Values.sessionSink.secretName }}
             - name: SESSION_SINK_TOKEN
@@ -155,6 +165,18 @@ spec:
               mountPath: /etc/session-hub-mcp
               readOnly: true
             {{- end }}
+          {{- if .Values.hub.startupProbe.enabled }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              {{- if .Values.service.internalPort }}
+              port: internal
+              {{- else }}
+              port: http
+              {{- end }}
+            failureThreshold: {{ .Values.hub.startupProbe.failureThreshold | default 30 }}
+            periodSeconds: {{ .Values.hub.startupProbe.periodSeconds | default 5 }}
+          {{- end }}
           {{- if .Values.service.internalPort }}
           readinessProbe:
             httpGet:

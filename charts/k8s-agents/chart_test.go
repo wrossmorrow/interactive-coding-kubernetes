@@ -235,3 +235,82 @@ func TestPostgresEnabledRequiresSecretOrURL(t *testing.T) {
 		t.Errorf("expected fail guard message in error output, got:\n%s", out)
 	}
 }
+
+func TestHubReplicasDefaultAndOverride(t *testing.T) {
+	out := renderChart(t)
+	if !strings.Contains(out, "replicas: 1") {
+		t.Errorf("default render missing `replicas: 1`, got:\n%s", out)
+	}
+	out = renderChart(t, "--set", "hub.replicas=3")
+	if !strings.Contains(out, "replicas: 3") {
+		t.Errorf("hub.replicas=3 render missing `replicas: 3`, got:\n%s", out)
+	}
+}
+
+func TestReplicaCountDeprecated(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	cmd := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "replicaCount=2")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected helm template to fail with replicaCount != 1, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "top-level replicaCount is deprecated; set hub.replicas instead") {
+		t.Errorf("expected deprecation fail guard message in error output, got:\n%s", out)
+	}
+}
+
+func TestHubStartupProbeDefault(t *testing.T) {
+	out := renderChart(t)
+	for _, want := range []string{
+		"startupProbe:",
+		"failureThreshold: 30",
+		"periodSeconds: 5",
+		"path: /healthz",
+		"port: http",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("default render missing %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestHubStartupProbeDisabled(t *testing.T) {
+	out := renderChart(t, "--set", "hub.startupProbe.enabled=false")
+	if strings.Contains(out, "startupProbe:") {
+		t.Errorf("startupProbe.enabled=false render must not contain startupProbe, got:\n%s", out)
+	}
+}
+
+func TestHubStartupProbeSplitListener(t *testing.T) {
+	out := renderChart(t, "--set", "service.internalPort=8788")
+	idx := strings.Index(out, "startupProbe:")
+	if idx == -1 {
+		t.Fatalf("expected startupProbe in split-listener render, got:\n%s", out)
+	}
+	block := out[idx : idx+400]
+	if !strings.Contains(block, "port: internal") {
+		t.Errorf("split-listener startupProbe should target port internal, got:\n%s", block)
+	}
+}
+
+func TestHubTokenSigningKeySecret(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "SESSION_TOKEN_SIGNING_KEY") {
+		t.Errorf("default render must not contain SESSION_TOKEN_SIGNING_KEY, got:\n%s", out)
+	}
+	out = renderChart(t, "--set", "hub.tokenSigningKey.existingSecret=hub-signing")
+	for _, want := range []string{
+		"name: SESSION_TOKEN_SIGNING_KEY",
+		"secretKeyRef:",
+		"name: hub-signing",
+		"key: signing-key",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("tokenSigningKey render missing %q, got:\n%s", want, out)
+		}
+	}
+}

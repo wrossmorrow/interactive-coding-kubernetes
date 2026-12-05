@@ -32,6 +32,13 @@ func TestSinglePortRoutingUnchanged(t *testing.T) {
 		t.Fatalf("GET /api/health = %d, want 200", rec.Code)
 	}
 
+	// /healthz is also served on the single listener (chart startupProbe).
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz = %d, want 200", rec.Code)
+	}
+
 	// MCP endpoint is served and rejects an unauthenticated token.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)))
