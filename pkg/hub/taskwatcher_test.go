@@ -4930,8 +4930,10 @@ func TestBoardCacheLoadFailOpen(t *testing.T) {
 	if views[0].Release == nil || views[0].Release.Tag != "v1.0.0" {
 		t.Fatalf("release chip = %+v, want v1.0.0 (normal cold-start crawl)", views[0].Release)
 	}
-	if st.loads != 1 {
-		t.Fatalf("LoadBoardCache calls = %d, want 1", st.loads)
+	// Two load attempts per sweep: the one-shot cold-start hydration plus
+	// the per-sweep cross-replica refresh; both must fail open.
+	if st.loads != 2 {
+		t.Fatalf("LoadBoardCache calls = %d, want 2 (hydration + cross-replica refresh)", st.loads)
 	}
 }
 
@@ -5091,5 +5093,103 @@ func TestBoardPollTwoWatchersClaimSplit(t *testing.T) {
 	wb.PollOnce(context.Background())
 	if after := snapshot(); after != before {
 		t.Fatalf("second tick issued %d more per-repo fetches, want 0 (no double-poll within one interval)", after-before)
+	}
+}
+
+// TestBoardPollNonClaimedReplicaRefreshesFromStore covers the cross-replica
+// serving path: when a replica claims nothing this tick (every repo owned by
+// a peer), it must still re-read the shared board cache store so its board
+// view does not freeze at the one-shot hydration snapshot. The peer's
+// write-through must surface via BoardCards without any GitHub fetch.
+func TestBoardPollNonClaimedReplicaRefreshesFromStore(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	meta := sessions.Metadata{
+		SessionID: "sess-refresh", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusActive, UpdatedAt: nowISO(), IssueNumber: 42,
+	}
+	seedBoardMeta(t, store, meta)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	shared := state.NewMemoryBoardCacheStore()
+	fa := newFakeBoardFetcher()
+	fa.issues["o/r#42"] = &hub.IssueInfo{Number: 42, Title: "v1", State: "open"}
+	wa := hub.NewTaskWatcher(srv, fa, time.Minute, hub.WithBoardCache(shared))
+	// First sweep: the single watcher claims o/r and fetches issue 42 (v1),
+	// which the watcher writes through to the shared store.
+	wa.PollOnce(context.Background())
+	if got := wa.BoardCards([]sessions.Metadata{meta}); len(got) != 1 || got[0].Issue == nil || got[0].Issue.Title != "v1" {
+		t.Fatalf("first sweep board = %+v, want issue title v1", got)
+	}
+
+	// A peer replica fetches an updated issue and writes it through to the
+	// shared store (simulated directly here).
+	rec := state.IssueCacheRecord{Repo: "o/r", Number: 42, FetchedAt: time.Now()}
+	rec.Data, _ = json.Marshal(&hub.IssueInfo{Number: 42, Title: "v2", State: "open"})
+	if err := shared.UpsertIssue(context.Background(), rec); err != nil {
+		t.Fatalf("UpsertIssue: %v", err)
+	}
+
+	// Second sweep: o/r is not due (the interval has not elapsed), so this
+	// replica claims nothing and must issue no GitHub fetch — but the
+	// cross-replica refresh must apply the peer's write to its board view.
+	fa.mu.Lock()
+	before := fa.calls["issue:o/r#42"] + fa.calls["open_issues:o/r"] + fa.calls["tags:o/r"] + fa.calls["policy:o/r"]
+	fa.mu.Unlock()
+	wa.PollOnce(context.Background())
+	fa.mu.Lock()
+	after := fa.calls["issue:o/r#42"] + fa.calls["open_issues:o/r"] + fa.calls["tags:o/r"] + fa.calls["policy:o/r"]
+	fa.mu.Unlock()
+	if after != before {
+		t.Fatalf("non-claiming sweep issued %d fetches, want 0", after-before)
+	}
+	got := wa.BoardCards([]sessions.Metadata{meta})
+	if len(got) != 1 || got[0].Issue == nil || got[0].Issue.Title != "v2" {
+		t.Fatalf("board after cross-replica refresh = %+v, want issue title v2 (refresh must re-read the shared store)", got)
+	}
+}
+
+// registerFailingBoardStore fails RegisterRepos while delegating the rest of
+// the interface to a real memory store: the schedule rows are never
+// inserted, so ClaimDueRepo finds nothing due — exactly the silent-stall
+// failure mode a RegisterRepos error must fail open against.
+type registerFailingBoardStore struct {
+	*state.MemoryBoardCacheStore
+}
+
+func (s *registerFailingBoardStore) RegisterRepos(context.Context, []string) error {
+	return errors.New("register boom")
+}
+
+// TestClaimDueReposRegisterErrorFailsOpen verifies that a RegisterRepos
+// failure degrades to duplicated sweeps (every discovered repo polled)
+// instead of an empty claim set that skips every repo.
+func TestClaimDueReposRegisterErrorFailsOpen(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	repos := []string{"o/a", "o/b"}
+	for i, repo := range repos {
+		seedBoardMeta(t, store, sessions.Metadata{
+			SessionID:   fmt.Sprintf("sess-regfail-%d", i),
+			Repo:        repo,
+			SessionKind: sessions.KindPlanner,
+			Status:      sessions.StatusActive,
+			UpdatedAt:   nowISO(),
+			IssueNumber: 200 + i,
+		})
+	}
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fa := newFakeBoardFetcher()
+	w := hub.NewTaskWatcher(srv, fa, time.Minute,
+		hub.WithBoardCache(&registerFailingBoardStore{MemoryBoardCacheStore: state.NewMemoryBoardCacheStore()}))
+	w.PollOnce(context.Background())
+
+	for _, repo := range repos {
+		if n := fa.calls["open_issues:"+repo]; n != 1 {
+			t.Errorf("repo %s open_issues fetched %d times after a RegisterRepos error, want 1 (claim must fail open)", repo, n)
+		}
 	}
 }

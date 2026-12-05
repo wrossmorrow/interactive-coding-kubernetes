@@ -1785,7 +1785,9 @@ func parseCacheTime(s string) time.Time {
 func forgeIsGitHub(forge string) bool { return forge == "" || forge == boardCacheForge }
 
 // hydrateBoardCache seeds the in-memory board cache from boardCache exactly
-// once, at the top of the first PollOnce. Fail-open: a LoadBoardCache error
+// once, at the top of the first PollOnce (the per-sweep cross-replica
+// re-read of unclaimed repos lives in refreshUnclaimedRepos). Fail-open: a
+// LoadBoardCache error
 // is logged and the sweep proceeds with today's empty-cache behavior.
 // Hydration never marks the sweep changed — the same sweep's fetches
 // (revalidating against the stored ETags) drive change detection.
@@ -1806,11 +1808,49 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 		log.Printf("board poll: load board cache failed (cold start): %v", err)
 		return
 	}
-	now := time.Now()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.applyBoardSnapshotLocked(snap, nil)
+}
+
+// refreshUnclaimedRepos re-reads the shared board cache store and applies
+// its records for every repo NOT in skip (the repos this replica claims and
+// fetches this tick). This is the cross-replica refresh path: a replica
+// never fetches a non-claimed repo itself, so the only way its in-memory
+// board view for that repo stays fresh is to re-read the store the claiming
+// replica writes through. Fail-open: a load error is logged and the sweep
+// proceeds on the current in-memory data. Returns whether any applied
+// payload record differed from the in-memory state (ETag-only changes do
+// not count), so the caller can mark the sweep changed and broadcast.
+func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string]bool) bool {
+	w.mu.Lock()
+	store := w.boardCache
+	w.mu.Unlock()
+	if store == nil {
+		return false
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		log.Printf("board poll: refresh board cache failed: %v", err)
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.applyBoardSnapshotLocked(snap, skip)
+}
+
+// applyBoardSnapshotLocked applies a loaded snapshot to the in-memory board
+// cache, skipping records whose repo is in skip (nil skips nothing). The
+// caller must hold w.mu. Returns whether any applied payload record
+// (tags, policy, issue info, PR pull/files/reviews/checks/runs, release
+// chip) differed from the current in-memory state; ETag-only changes do not
+// count. On one-shot hydration the result is deliberately ignored: the same
+// sweep's fetches drive change detection.
+func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
+	changed := false
+	now := time.Now()
 	for _, rec := range snap.Repos {
-		if !forgeIsGitHub(rec.Forge) {
+		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
 			continue
 		}
 		for kind, v := range rec.ETags {
@@ -1827,6 +1867,9 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 		if len(rec.Tags) > 0 {
 			var tags []BoardRelease
 			if json.Unmarshal(rec.Tags, &tags) == nil {
+				if !jsonDeepEqual(w.tagsData[rec.Repo], tags) {
+					changed = true
+				}
 				w.tagsData[rec.Repo] = tags
 				w.tagsFetched[rec.Repo] = true
 			}
@@ -1834,6 +1877,9 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 		if len(rec.AutomergePolicy) > 0 {
 			var pol AutomergePolicy
 			if json.Unmarshal(rec.AutomergePolicy, &pol) == nil {
+				if !jsonDeepEqual(w.policyData[rec.Repo], &pol) {
+					changed = true
+				}
 				w.policyData[rec.Repo] = &pol
 			}
 		}
@@ -1845,20 +1891,24 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 		}
 	}
 	for _, rec := range snap.Issues {
-		if !forgeIsGitHub(rec.Forge) || len(rec.Data) == 0 {
+		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) || len(rec.Data) == 0 {
 			continue
 		}
 		var info IssueInfo
 		if json.Unmarshal(rec.Data, &info) != nil {
 			continue
 		}
-		w.issueData[fmt.Sprintf("%s#%d", rec.Repo, rec.Number)] = &info
+		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
+		if !jsonDeepEqual(w.issueData[key], &info) {
+			changed = true
+		}
+		w.issueData[key] = &info
 		if rec.ETag != "" {
-			w.etags["issue:"+rec.Repo+"#"+strconv.Itoa(rec.Number)] = rec.ETag
+			w.etags["issue:"+key] = rec.ETag
 		}
 	}
 	for _, rec := range snap.PRs {
-		if !forgeIsGitHub(rec.Forge) {
+		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
 			continue
 		}
 		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
@@ -1880,31 +1930,52 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 			var env prCacheEnvelope
 			if json.Unmarshal(rec.Data, &env) == nil {
 				if env.Pull != nil {
+					if !jsonDeepEqual(w.prData[key], env.Pull) {
+						changed = true
+					}
 					w.prData[key] = env.Pull
 				}
 				if len(env.Files) > 0 {
+					if !jsonDeepEqual(w.filesData[key], env.Files) {
+						changed = true
+					}
 					w.filesData[key] = env.Files
 				}
 				if len(env.Reviews) > 0 {
+					if !jsonDeepEqual(w.reviewsData[key], env.Reviews) {
+						changed = true
+					}
 					w.reviewsData[key] = env.Reviews
 				}
 				if env.Pull != nil && env.Pull.HeadSHA != "" && len(env.Checks) > 0 {
-					w.checksData[rec.Repo+"#"+env.Pull.HeadSHA] = env.Checks
+					ck := rec.Repo + "#" + env.Pull.HeadSHA
+					if !jsonDeepEqual(w.checksData[ck], env.Checks) {
+						changed = true
+					}
+					w.checksData[ck] = env.Checks
 				}
 				if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && len(env.Runs) > 0 {
 					rk := rec.Repo + "#" + env.Pull.MergeCommitSHA
+					if !jsonDeepEqual(w.runsData[rk], env.Runs) {
+						changed = true
+					}
 					w.runsData[rk] = env.Runs
 					w.runsFetched[rk] = true
 				}
 			}
 		}
 		if rec.ReleaseTag != "" {
+			if existing := w.releaseData[key]; existing == nil ||
+				existing.Tag != rec.ReleaseTag || existing.Name != rec.ReleaseTag {
+				changed = true
+			}
 			w.releaseData[key] = &BoardRelease{Tag: rec.ReleaseTag, Name: rec.ReleaseTag}
 		}
 		if rec.ReleaseResolved {
 			w.releaseDone[key] = true
 		}
 	}
+	return changed
 }
 
 // upsertRepoCache writes through the repo's current watcher cache row: the
@@ -2091,6 +2162,14 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	// repos do per-repo GitHub work this tick; non-claimed repos keep serving
 	// their last cached data through applyCache/boardViews.
 	claimed := w.claimDueRepos(ctx, repoSet)
+	// Cross-replica refresh: this replica never fetches a non-claimed repo
+	// this tick, so re-read the shared board cache store for the unclaimed
+	// repos (the claiming replica is their writer) and mark the sweep
+	// changed when their data moved. Without this, a non-claiming replica
+	// would serve whatever was hydrated at startup forever.
+	if w.refreshUnclaimedRepos(ctx, claimed) {
+		sweep.markChanged()
+	}
 	// Fetch the automerge policy per claimed repo here, before any card worker
 	// starts: every claimed card's repo is a member of claimed, so policyData
 	// is fresh for all in-pool fetchPullFiles gating, and fetchPolicy never
@@ -2203,8 +2282,8 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 // watcher every discovered repo is due on the first tick (sweep coverage is
 // identical to pre-claim behavior); with N replicas each repo is claimed by
 // exactly one replica per poll interval, so the total GitHub API load stays
-// roughly constant as replicas scale. A claim error fails open: every
-// discovered repo is claimed, so a broken store degrades to duplicated
+// roughly constant as replicas scale. A register or claim error fails open:
+// every discovered repo is claimed, so a broken store degrades to duplicated
 // sweeps rather than a stalled board.
 func (w *TaskWatcher) claimDueRepos(ctx context.Context, repoSet map[string]bool) map[string]bool {
 	claimed := make(map[string]bool, len(repoSet))
@@ -2220,11 +2299,19 @@ func (w *TaskWatcher) claimDueRepos(ctx context.Context, repoSet map[string]bool
 		repos = append(repos, r)
 	}
 	sort.Strings(repos)
+	claimFailed := false
 	if err := store.RegisterRepos(ctx, repos); err != nil {
 		log.Printf("board poll: register repos: %v", err)
+		// Fail open on a registration failure too: if the schedule rows were
+		// never inserted, the claim loop below may find nothing due and every
+		// repo would be skipped — a silently stalled sweep. Duplicated sweeps
+		// are the safe degradation.
+		claimFailed = true
 	}
+	// The claim deadline must be taken AFTER registration: a freshly
+	// registered row's next-poll deadline defaults to the registration
+	// time, and an earlier claim "now" would find nothing due.
 	now := time.Now()
-	claimFailed := false
 	for {
 		repo, ok, err := store.ClaimDueRepo(ctx, now, w.interval)
 		if err != nil {
@@ -2243,8 +2330,8 @@ func (w *TaskWatcher) claimDueRepos(ctx context.Context, repoSet map[string]bool
 		claimed[repo] = true
 	}
 	if claimFailed {
-		// Fail open on a claim error (partial or empty claim set): sweep every
-		// discovered repo rather than stall the board.
+		// Fail open on a register/claim error (partial or empty claim set):
+		// sweep every discovered repo rather than stall the board.
 		for r := range repoSet {
 			claimed[r] = true
 		}
