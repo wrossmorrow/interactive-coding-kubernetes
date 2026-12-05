@@ -1814,6 +1814,14 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 			continue
 		}
 		for kind, v := range rec.ETags {
+			// The open-issues ETag is deliberately not hydrated: the repos row
+			// does not persist the open-issue list payload, so restoring the
+			// ETag would make the first sweep a 304 and leave openIssuesData
+			// empty — zero-session backlog cards would silently vanish until a
+			// real issue change busts the ETag. Force a full re-fetch instead.
+			if kind == "open_issues" {
+				continue
+			}
 			w.etags[kind+":"+rec.Repo] = v
 		}
 		if len(rec.Tags) > 0 {
@@ -1912,7 +1920,12 @@ func (w *TaskWatcher) upsertRepoCache(ctx context.Context, repo string) {
 	}
 	now := time.Now()
 	rec := state.RepoCacheRecord{Repo: repo, Forge: boardCacheForge, ETags: map[string]string{}}
-	for _, kind := range []string{"tags", "policy", "open_issues"} {
+	// The open-issues ETag is deliberately not persisted: the repos row stores
+	// no payload column for the open-issue list, so a hydrated ETag without
+	// its payload would 304 the first post-restart sweep and leave
+	// openIssuesData empty (backlog cards vanish). Persisting no ETag means
+	// every startup re-fetches the open-issue list in full.
+	for _, kind := range []string{"tags", "policy"} {
 		if v, ok := w.etags[kind+":"+repo]; ok {
 			rec.ETags[kind] = v
 		}

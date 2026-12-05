@@ -13,12 +13,15 @@ import (
 // forge-specific names and no pkg/hub types; opaque JSON payloads are decoded
 // by the hub. Implementations must be safe for concurrent use. There is no
 // delete method: stale store rows are harmless (worst case a re-fetch or a
-// 304).
+// 304). Close releases any resources the store owns itself; the Postgres
+// implementation's Close is a no-op because its pool is shared with the
+// PostgresStateStore.
 type BoardCacheStore interface {
 	LoadBoardCache(ctx context.Context) (*BoardCacheSnapshot, error)
 	UpsertRepo(ctx context.Context, rec RepoCacheRecord) error
 	UpsertIssue(ctx context.Context, rec IssueCacheRecord) error
 	UpsertPR(ctx context.Context, rec PRCacheRecord) error
+	Close() error
 }
 
 // BoardCacheSnapshot is the full board cache returned by LoadBoardCache: one
@@ -30,7 +33,10 @@ type BoardCacheSnapshot struct {
 }
 
 // RepoCacheRecord is the persisted per-repo watcher cache: per-kind ETags
-// (the watcher's "tags", "policy", "open_issues" keys), the JSON tag list,
+// (the watcher's "tags" and "policy" keys; the watcher deliberately does not
+// persist an "open_issues" ETag because the record carries no payload column
+// for the open-issue list and a payload-less ETag would 304 the first
+// post-restart fetch), the JSON tag list,
 // the JSON automerge policy (nil/empty = absent), and the
 // negative-cache/rate-limit/poll deadlines. Zero time = unset. Empty Forge
 // means "github".
@@ -98,6 +104,10 @@ type MemoryBoardCacheStore struct {
 
 // NewMemoryBoardCacheStore creates an empty in-memory board cache store.
 func NewMemoryBoardCacheStore() *MemoryBoardCacheStore { return &MemoryBoardCacheStore{} }
+
+// Close implements BoardCacheStore: no-op (an in-memory store owns nothing
+// that needs releasing).
+func (m *MemoryBoardCacheStore) Close() error { return nil }
 
 func repoKey(repo string) string         { return repo }
 func issueKey(repo string, n int) string { return repo + "#" + strconv.Itoa(n) }

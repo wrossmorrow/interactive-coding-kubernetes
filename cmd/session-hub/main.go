@@ -118,8 +118,10 @@ func main() {
 	// terminal metadata.json writes. Postgres credentials live only in this
 	// process (sandboxes hold none).
 	var stateStore state.SessionStateStore
+	var pgStore *state.PostgresStateStore
 	if dbURL := strings.TrimSpace(*databaseURL); dbURL != "" {
-		pgStore, perr := state.NewPostgresStateStore(context.Background(), dbURL)
+		var perr error
+		pgStore, perr = state.NewPostgresStateStore(context.Background(), dbURL)
 		if perr != nil {
 			log.Fatalf("init postgres state store: %v", perr)
 		}
@@ -302,7 +304,18 @@ func main() {
 			log.Printf("PR board watcher disabled (no GitHub App or GITHUB_TOKEN configured)")
 		}
 		if fetcher != nil {
-			board := hub.NewTaskWatcher(srv, fetcher, time.Duration(*boardInterval)*time.Second, hub.WithBoardPollWorkers(*boardPollConcurrency), hub.WithNotFoundCacheTTL(board404CacheTTL))
+			boardOpts := []hub.TaskWatcherOption{
+				hub.WithBoardPollWorkers(*boardPollConcurrency),
+				hub.WithNotFoundCacheTTL(board404CacheTTL),
+			}
+			if pgStore != nil {
+				// Persistent board cache on the same Postgres pool: the watcher
+				// warm-hydrates on Start and writes through on every fetch
+				// (fail-open; persistence errors are logged, never fatal).
+				boardOpts = append(boardOpts, hub.WithBoardCache(state.NewPostgresBoardCacheStore(pgStore)))
+				log.Printf("PR board cache persisted to Postgres (shared --database-url pool)")
+			}
+			board := hub.NewTaskWatcher(srv, fetcher, time.Duration(*boardInterval)*time.Second, boardOpts...)
 			srv.SetTaskWatcher(board)
 			stopBoard := board.Start(context.Background())
 			defer stopBoard()
