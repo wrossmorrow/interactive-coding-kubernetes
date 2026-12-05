@@ -1,0 +1,197 @@
+package state
+
+import (
+	"context"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// BoardCacheStore is the forge-agnostic persistence seam for the board poll
+// cache (TaskWatcher): a snapshot load for warm hydration on hub restart plus
+// per-record last-write-wins upserts for write-through. Records carry no
+// forge-specific names and no pkg/hub types; opaque JSON payloads are decoded
+// by the hub. Implementations must be safe for concurrent use. There is no
+// delete method: stale store rows are harmless (worst case a re-fetch or a
+// 304).
+type BoardCacheStore interface {
+	LoadBoardCache(ctx context.Context) (*BoardCacheSnapshot, error)
+	UpsertRepo(ctx context.Context, rec RepoCacheRecord) error
+	UpsertIssue(ctx context.Context, rec IssueCacheRecord) error
+	UpsertPR(ctx context.Context, rec PRCacheRecord) error
+}
+
+// BoardCacheSnapshot is the full board cache returned by LoadBoardCache: one
+// slice per record kind.
+type BoardCacheSnapshot struct {
+	Repos  []RepoCacheRecord
+	Issues []IssueCacheRecord
+	PRs    []PRCacheRecord
+}
+
+// RepoCacheRecord is the persisted per-repo watcher cache: per-kind ETags
+// (the watcher's "tags", "policy", "open_issues" keys), the JSON tag list,
+// the JSON automerge policy (nil/empty = absent), and the
+// negative-cache/rate-limit/poll deadlines. Zero time = unset. Empty Forge
+// means "github".
+type RepoCacheRecord struct {
+	Repo             string            `json:"repo"`
+	Forge            string            `json:"forge,omitempty"`
+	ETags            map[string]string `json:"etags,omitempty"`
+	Tags             []byte            `json:"tags,omitempty"`
+	AutomergePolicy  []byte            `json:"automerge_policy,omitempty"`
+	NotFoundUntil    time.Time         `json:"not_found_until,omitempty"`
+	RateLimitedUntil time.Time         `json:"rate_limited_until,omitempty"`
+	NextPollAt       time.Time         `json:"next_poll_at,omitempty"`
+	LastPolledAt     time.Time         `json:"last_polled_at,omitempty"`
+}
+
+// IssueCacheRecord is the persisted per-issue watcher cache. Data is the
+// cached issue's JSON (decode target hub.IssueInfo); the remaining fields
+// are forge-agnostic projections.
+type IssueCacheRecord struct {
+	Repo      string    `json:"repo"`
+	Forge     string    `json:"forge,omitempty"`
+	Number    int       `json:"number"`
+	State     string    `json:"state,omitempty"`
+	Title     string    `json:"title,omitempty"`
+	ETag      string    `json:"etag,omitempty"`
+	Data      []byte    `json:"data,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	ClosedAt  time.Time `json:"closed_at,omitempty"`
+	FetchedAt time.Time `json:"fetched_at,omitempty"`
+}
+
+// PRCacheRecord is the persisted per-PR watcher cache. Data is a hub-owned
+// opaque JSON envelope for the PR's watcher cache bundle (the PullInfo plus
+// files, reviews, checks by head SHA, and runs by merge SHA) so one record
+// round-trips the whole PR cache; the flat fields are forge-agnostic
+// projections. ReleaseResolved marks a completed (possibly negative) release
+// crawl.
+type PRCacheRecord struct {
+	Repo            string            `json:"repo"`
+	Forge           string            `json:"forge,omitempty"`
+	Number          int               `json:"number"`
+	State           string            `json:"state,omitempty"`
+	Merged          bool              `json:"merged,omitempty"`
+	HeadSHA         string            `json:"head_sha,omitempty"`
+	MergeCommitSHA  string            `json:"merge_commit_sha,omitempty"`
+	ReleaseTag      string            `json:"release_tag,omitempty"`
+	ReleaseResolved bool              `json:"release_resolved,omitempty"`
+	ETags           map[string]string `json:"etags,omitempty"`
+	Data            []byte            `json:"data,omitempty"`
+	FetchedAt       time.Time         `json:"fetched_at,omitempty"`
+}
+
+// compile-time proof that MemoryBoardCacheStore implements the interface.
+var _ BoardCacheStore = (*MemoryBoardCacheStore)(nil)
+
+// MemoryBoardCacheStore is the in-memory BoardCacheStore: mutex-guarded
+// maps keyed per repo / (repo, number), last-write-wins upserts, and
+// copy-on-return reads. The zero value is ready to use.
+type MemoryBoardCacheStore struct {
+	mu     sync.Mutex
+	repos  map[string]RepoCacheRecord
+	issues map[string]IssueCacheRecord
+	prs    map[string]PRCacheRecord
+}
+
+// NewMemoryBoardCacheStore creates an empty in-memory board cache store.
+func NewMemoryBoardCacheStore() *MemoryBoardCacheStore { return &MemoryBoardCacheStore{} }
+
+func repoKey(repo string) string         { return repo }
+func issueKey(repo string, n int) string { return repo + "#" + strconv.Itoa(n) }
+func prKey(repo string, n int) string    { return repo + "#" + strconv.Itoa(n) }
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneBytes(b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
+}
+
+func (r RepoCacheRecord) clone() RepoCacheRecord {
+	r.ETags = cloneStringMap(r.ETags)
+	r.Tags = cloneBytes(r.Tags)
+	r.AutomergePolicy = cloneBytes(r.AutomergePolicy)
+	return r
+}
+
+func (r IssueCacheRecord) clone() IssueCacheRecord {
+	r.Data = cloneBytes(r.Data)
+	return r
+}
+
+func (r PRCacheRecord) clone() PRCacheRecord {
+	r.ETags = cloneStringMap(r.ETags)
+	r.Data = cloneBytes(r.Data)
+	return r
+}
+
+// UpsertRepo implements BoardCacheStore (last-write-wins).
+func (m *MemoryBoardCacheStore) UpsertRepo(_ context.Context, rec RepoCacheRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.repos == nil {
+		m.repos = map[string]RepoCacheRecord{}
+	}
+	m.repos[repoKey(rec.Repo)] = rec.clone()
+	return nil
+}
+
+// UpsertIssue implements BoardCacheStore (last-write-wins).
+func (m *MemoryBoardCacheStore) UpsertIssue(_ context.Context, rec IssueCacheRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.issues == nil {
+		m.issues = map[string]IssueCacheRecord{}
+	}
+	m.issues[issueKey(rec.Repo, rec.Number)] = rec.clone()
+	return nil
+}
+
+// UpsertPR implements BoardCacheStore (last-write-wins).
+func (m *MemoryBoardCacheStore) UpsertPR(_ context.Context, rec PRCacheRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.prs == nil {
+		m.prs = map[string]PRCacheRecord{}
+	}
+	m.prs[prKey(rec.Repo, rec.Number)] = rec.clone()
+	return nil
+}
+
+// LoadBoardCache implements BoardCacheStore, returning a deep copy of the
+// stored snapshot so callers may freely mutate it.
+func (m *MemoryBoardCacheStore) LoadBoardCache(_ context.Context) (*BoardCacheSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	snap := &BoardCacheSnapshot{
+		Repos:  make([]RepoCacheRecord, 0, len(m.repos)),
+		Issues: make([]IssueCacheRecord, 0, len(m.issues)),
+		PRs:    make([]PRCacheRecord, 0, len(m.prs)),
+	}
+	for _, rec := range m.repos {
+		snap.Repos = append(snap.Repos, rec.clone())
+	}
+	for _, rec := range m.issues {
+		snap.Issues = append(snap.Issues, rec.clone())
+	}
+	for _, rec := range m.prs {
+		snap.PRs = append(snap.PRs, rec.clone())
+	}
+	return snap, nil
+}

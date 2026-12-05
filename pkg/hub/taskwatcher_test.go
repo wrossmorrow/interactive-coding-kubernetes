@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -40,6 +41,10 @@ type fakeBoardFetcher struct {
 	tegs        map[string]string
 	calls       map[string]int
 	compareTags []string
+	// seenEtag records the most recent etag argument received per fetch key
+	// (used by the board-cache hydration tests to verify stored ETags are
+	// sent on a warm start).
+	seenEtag map[string]string
 }
 
 func newFakeBoardFetcher() *fakeBoardFetcher {
@@ -59,10 +64,12 @@ func newFakeBoardFetcher() *fakeBoardFetcher {
 		tagsErr:    map[string]error{},
 		tegs:       map[string]string{},
 		calls:      map[string]int{},
+		seenEtag:   map[string]string{},
 	}
 }
 
 func (f *fakeBoardFetcher) notModified(etag, key string) bool {
+	f.seenEtag[key] = etag
 	return etag != "" && etag == f.tegs[key]
 }
 
@@ -4592,5 +4599,263 @@ func TestRateLimitDeadlineFallback(t *testing.T) {
 				t.Fatalf("second PollOnce within fallback window issued %d more HTTP requests", got-afterFirst)
 			}
 		})
+	}
+}
+
+// ---------- BoardCacheStore warm hydration + fail-open write-through ----------
+
+// failingBoardCacheStore is a BoardCacheStore stub for the fail-open tests:
+// it can fail LoadBoardCache and/or every Upsert* with a fixed error while
+// counting invocations.
+type failingBoardCacheStore struct {
+	mu        sync.Mutex
+	loadErr   error
+	upsertErr error
+	loads     int
+	upserts   int
+}
+
+func (f *failingBoardCacheStore) LoadBoardCache(_ context.Context) (*state.BoardCacheSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loads++
+	if f.loadErr != nil {
+		return nil, f.loadErr
+	}
+	return &state.BoardCacheSnapshot{}, nil
+}
+
+func (f *failingBoardCacheStore) UpsertRepo(_ context.Context, _ state.RepoCacheRecord) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upserts++
+	return f.upsertErr
+}
+
+func (f *failingBoardCacheStore) UpsertIssue(_ context.Context, _ state.IssueCacheRecord) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upserts++
+	return f.upsertErr
+}
+
+func (f *failingBoardCacheStore) UpsertPR(_ context.Context, _ state.PRCacheRecord) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upserts++
+	return f.upsertErr
+}
+
+func boardCacheMeta() sessions.Metadata {
+	return sessions.Metadata{
+		SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusActive, UpdatedAt: nowISO(), IssueNumber: 10, PRNumber: 9,
+	}
+}
+
+func seedBoardCacheFetcher(f *fakeBoardFetcher) {
+	f.pulls["o/r#9"] = &hub.PullInfo{Number: 9, Title: "merged PR", State: "closed", Merged: true, MergeCommitSHA: "m1", HeadSHA: "h1"}
+	f.issues["o/r#10"] = &hub.IssueInfo{Number: 10, Title: "an issue", State: "open"}
+	f.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
+	// Oldest-first crawl: v0.9.0 misses by 5 commits, v1.0.0 contains m1.
+	f.compares["o/r#m1#v0.9.0"] = 5
+	f.compares["o/r#m1#v1.0.0"] = 0
+}
+
+// TestBoardCacheHydrateWarmStart verifies the board-cache persistence seam
+// end to end: watcher w1 writes through to the store (repo/issue/PR rows with
+// the resolved release chip), then a fresh watcher w2 over a fresh fetcher
+// warm-hydrates from the same store — serving the cached release chip and
+// issue/PR data, sending every stored ETag, and issuing zero cold-start
+// FetchCompare probes.
+func TestBoardCacheHydrateWarmStart(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	m := boardCacheMeta()
+	seedBoardMeta(t, store, m)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	metas := []sessions.Metadata{m}
+
+	cache := state.NewMemoryBoardCacheStore()
+	f1 := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f1)
+	w1 := hub.NewTaskWatcher(srv, f1, 0, hub.WithBoardCache(cache))
+	w1.PollOnce(context.Background())
+
+	snap, err := cache.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Repos) != 1 || len(snap.Issues) != 1 || len(snap.PRs) != 1 {
+		t.Fatalf("write-through rows = repos %d issues %d prs %d, want 1/1/1", len(snap.Repos), len(snap.Issues), len(snap.PRs))
+	}
+	rr, ir, pr := snap.Repos[0], snap.Issues[0], snap.PRs[0]
+	if rr.Forge != "github" || rr.ETags["tags"] == "" || rr.ETags["open_issues"] == "" || len(rr.Tags) == 0 {
+		t.Fatalf("repo record = %+v", rr)
+	}
+	if ir.Forge != "github" || ir.ETag == "" || ir.Title != "an issue" || ir.State != "open" || len(ir.Data) == 0 {
+		t.Fatalf("issue record = %+v", ir)
+	}
+	if !pr.Merged || pr.MergeCommitSHA != "m1" || pr.HeadSHA != "h1" || pr.ETags["pr"] == "" || len(pr.Data) == 0 {
+		t.Fatalf("PR record = %+v", pr)
+	}
+	if pr.ReleaseTag != "v1.0.0" || !pr.ReleaseResolved {
+		t.Fatalf("PR release projections = tag %q resolved %v, want v1.0.0/true", pr.ReleaseTag, pr.ReleaseResolved)
+	}
+	if n := f1.callsFor("compare:"); n == 0 {
+		t.Fatal("w1 issued no compare probes; test seed is broken")
+	}
+
+	// Warm start: fresh fetcher (empty ETag table) + fresh watcher over the
+	// same store.
+	f2 := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f2)
+	w2 := hub.NewTaskWatcher(srv, f2, 0, hub.WithBoardCache(cache))
+	w2.PollOnce(context.Background())
+
+	views := w2.BoardCards(metas)
+	if len(views) != 1 {
+		t.Fatalf("cards = %d, want 1", len(views))
+	}
+	if views[0].Release == nil || views[0].Release.Tag != "v1.0.0" {
+		t.Fatalf("release chip = %+v, want v1.0.0 (hydration lost it)", views[0].Release)
+	}
+	if views[0].PR == nil || views[0].PR.Title != "merged PR" {
+		t.Fatalf("PR not served from cache: %+v", views[0].PR)
+	}
+	if views[0].Issue == nil || views[0].Issue.Title != "an issue" {
+		t.Fatalf("issue not served from cache: %+v", views[0].Issue)
+	}
+	if n := f2.callsFor("compare:"); n != 0 {
+		t.Fatalf("warm start issued %d FetchCompare probes, want 0", n)
+	}
+	f2.mu.Lock()
+	seen := make(map[string]string, len(f2.seenEtag))
+	for k, v := range f2.seenEtag {
+		seen[k] = v
+	}
+	f2.mu.Unlock()
+	for key, want := range map[string]string{
+		"tags:o/r":        rr.ETags["tags"],
+		"open_issues:o/r": rr.ETags["open_issues"],
+		"issue:o/r#10":    ir.ETag,
+		"pull:o/r#9":      pr.ETags["pr"],
+	} {
+		if got := seen[key]; got != want {
+			t.Fatalf("etag sent for %s = %q, want stored %q", key, got, want)
+		}
+	}
+}
+
+// TestBoardCacheLoadFailOpen verifies a LoadBoardCache error degrades to
+// today's cold-start behavior: the sweep fetches, resolves, and renders.
+func TestBoardCacheLoadFailOpen(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	m := boardCacheMeta()
+	seedBoardMeta(t, store, m)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	st := &failingBoardCacheStore{loadErr: errors.New("boom")}
+	f := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f)
+	w := hub.NewTaskWatcher(srv, f, 0, hub.WithBoardCache(st))
+	w.PollOnce(context.Background())
+
+	views := w.BoardCards([]sessions.Metadata{m})
+	if len(views) != 1 || views[0].PR == nil || views[0].PR.Title != "merged PR" {
+		t.Fatalf("cold-start board after load failure = %+v", views)
+	}
+	if views[0].Release == nil || views[0].Release.Tag != "v1.0.0" {
+		t.Fatalf("release chip = %+v, want v1.0.0 (normal cold-start crawl)", views[0].Release)
+	}
+	if st.loads != 1 {
+		t.Fatalf("LoadBoardCache calls = %d, want 1", st.loads)
+	}
+}
+
+// TestBoardCacheUpsertFailOpen verifies Upsert* errors never fail or stall
+// the sweep: the board still renders and the store was still invoked.
+func TestBoardCacheUpsertFailOpen(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	m := boardCacheMeta()
+	seedBoardMeta(t, store, m)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	st := &failingBoardCacheStore{upsertErr: errors.New("write rejected")}
+	f := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f)
+	w := hub.NewTaskWatcher(srv, f, 0, hub.WithBoardCache(st))
+	w.PollOnce(context.Background())
+
+	views := w.BoardCards([]sessions.Metadata{m})
+	if len(views) != 1 || views[0].PR == nil {
+		t.Fatalf("board after upsert failures = %+v", views)
+	}
+	if views[0].Release == nil || views[0].Release.Tag != "v1.0.0" {
+		t.Fatalf("release chip = %+v, want v1.0.0", views[0].Release)
+	}
+	st.mu.Lock()
+	upserts := st.upserts
+	st.mu.Unlock()
+	if upserts == 0 {
+		t.Fatal("sweep performed no write-through upserts")
+	}
+}
+
+// TestBoardCacheInvalidateWritesThroughClearedRelease verifies that a tag-set
+// change which invalidates release resolutions is persisted to the board
+// cache store: the cleared (no ReleaseTag, unresolved) row overwrites the
+// stale resolved row, so warm hydration on the next startup cannot resurrect
+// a stale chip and permanently skip re-resolution against the new tag set.
+func TestBoardCacheInvalidateWritesThroughClearedRelease(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	m := boardCacheMeta()
+	seedBoardMeta(t, store, m)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	cache := state.NewMemoryBoardCacheStore()
+	f := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f)
+	w := hub.NewTaskWatcher(srv, f, 0, hub.WithBoardCache(cache))
+	w.PollOnce(context.Background())
+
+	snap, err := cache.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.PRs) != 1 || snap.PRs[0].ReleaseTag != "v1.0.0" || !snap.PRs[0].ReleaseResolved {
+		t.Fatalf("initial store rows = %+v, want one PR resolved to v1.0.0", snap.PRs)
+	}
+
+	// A tag added out of order (an older tag after known tags): the whole
+	// repo's release cache is invalidated. Force the subsequent
+	// re-resolution to fail (the new oldest tag's probe errors) so the sweep
+	// cannot immediately re-resolve a fresh chip — the store row must end
+	// the sweep cleared, not stale-resolved.
+	f.mu.Lock()
+	f.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}, {Tag: "v0.8.0"}}
+	f.tegs["tags:o/r"] = "etag-changed" // defeat the 304 so the new tag set is fetched
+	f.compareErr["o/r#m1#v0.8.0"] = errors.New("compare boom")
+	f.mu.Unlock()
+
+	w.PollOnce(context.Background())
+
+	snap, err = cache.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.PRs) != 1 {
+		t.Fatalf("store rows = %+v, want one PR", snap.PRs)
+	}
+	if snap.PRs[0].ReleaseTag != "" || snap.PRs[0].ReleaseResolved {
+		t.Fatalf("store row after invalidation = tag %q resolved %v, want cleared (\"\"/false), not the stale chip",
+			snap.PRs[0].ReleaseTag, snap.PRs[0].ReleaseResolved)
 	}
 }
