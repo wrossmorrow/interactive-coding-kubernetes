@@ -291,6 +291,14 @@ func skippedAutoLinkBranch(branch string) bool {
 	return false
 }
 
+// maybeLinkOpenPR auto-link outcomes (see the method below).
+const (
+	linkActionNone = iota
+	linkActionRefresh
+	linkActionUnlinked
+	linkActionLinked
+)
+
 // maybeLinkOpenPR auto-discovers an open PR whose head branch matches
 // meta.Branch and links it to the session. It is best-effort: failures are
 // logged and the session is left as-is so the next tick can retry.
@@ -333,57 +341,80 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 		return
 	}
 	s := w.hub
-	s.metaMu.Lock()
-	cur, lerr := s.loadMetadata(ctx, meta.SessionID)
-	if lerr != nil || cur == nil {
-		s.metaMu.Unlock()
-		return
-	}
-	// A concurrent manual Link PR wins; the auto-link path is dropped.
-	if cur.PRNumber != 0 && !cur.PRAutoLinked {
-		s.metaMu.Unlock()
-		return
-	}
-	// A concurrent explicit unlink is authoritative too: the user just
-	// removed the link while the lookup was in flight; do not re-link it.
-	if cur.PRNumber == 0 && (meta.PRNumber != 0 || cur.PRExplicitlyUnlinked) {
-		*meta = *cur
-		s.metaMu.Unlock()
-		return
-	}
-	// The branch/repo may have changed during the lookup; the result is
-	// stale. Drop this link and let the next tick re-resolve live state.
-	if cur.Branch != meta.Branch || cur.Repo != meta.Repo {
-		*meta = *cur
-		s.metaMu.Unlock()
-		return
-	}
-	// Re-check lifecycle state inside the lock: the outer guards ran
-	// against the stale index copy before the network call.
-	if cur.Status == sessions.StatusClosed || cur.SessionKind.IsAutomated() || cur.SessionKind == sessions.KindAnalyst {
-		s.metaMu.Unlock()
-		return
-	}
-	if effectiveWakePolicy(cur) == sessions.WakePolicyOff {
-		s.metaMu.Unlock()
-		return
-	}
-	if pr <= 0 {
-		// No open PR for the live branch: unlink a stale auto-linked PR so
-		// the session is not stuck showing the old branch/PR.
-		if cur.PRNumber == 0 {
-			s.metaMu.Unlock()
-			return
+	// Auto-link outcomes: none = the lookup result is dropped, refresh = the
+	// session moved under the lookup and meta was refreshed from the fresh
+	// record without a save, unlinked/linked = the record was mutated and
+	// saved (the caller refreshes meta, sets Running, and broadcasts).
+	var action int
+	updated, err := s.state.Update(ctx, meta.SessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, nil // session deleted out from under the lookup
 		}
-		cur.PRNumber = 0
-		cur.PRAutoLinked = false
+		cur := *existing
+		// A concurrent manual Link PR wins; the auto-link path is dropped.
+		if cur.PRNumber != 0 && !cur.PRAutoLinked {
+			return nil, nil
+		}
+		// A concurrent explicit unlink is authoritative too: the user just
+		// removed the link while the lookup was in flight; do not re-link it.
+		if cur.PRNumber == 0 && (meta.PRNumber != 0 || cur.PRExplicitlyUnlinked) {
+			*meta = cur
+			action = linkActionRefresh
+			return nil, nil
+		}
+		// The branch/repo may have changed during the lookup; the result is
+		// stale. Drop this link and let the next tick re-resolve live state.
+		if cur.Branch != meta.Branch || cur.Repo != meta.Repo {
+			*meta = cur
+			action = linkActionRefresh
+			return nil, nil
+		}
+		// Re-check lifecycle state inside the lock: the outer guards ran
+		// against the stale index copy before the network call.
+		if cur.Status == sessions.StatusClosed || cur.SessionKind.IsAutomated() || cur.SessionKind == sessions.KindAnalyst {
+			return nil, nil
+		}
+		if effectiveWakePolicy(&cur) == sessions.WakePolicyOff {
+			return nil, nil
+		}
+		if pr <= 0 {
+			// No open PR for the live branch: unlink a stale auto-linked PR so
+			// the session is not stuck showing the old branch/PR.
+			if cur.PRNumber == 0 {
+				return nil, nil
+			}
+			cur.PRNumber = 0
+			cur.PRAutoLinked = false
+			cur.LastProcessedReviewID = 0
+			cur.WakeupsSinceHumanTurn = 0
+			cur.LastReviewSessionID = ""
+			cur.WakeSummary = ""
+			cur.LastWakeAt = ""
+			// Clear a needs-attention badge the stale PR left behind, mirroring
+			// the explicit settings unlink path.
+			if cur.Status == sessions.StatusNeedsAttention {
+				if s.spawner != nil && s.spawner.Running(cur.SessionID) {
+					cur.Status = sessions.StatusActive
+				} else {
+					cur.Status = sessions.StatusPaused
+				}
+			}
+			cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			action = linkActionUnlinked
+			return &cur, nil
+		}
+		if cur.PRNumber == pr && cur.PRAutoLinked {
+			return nil, nil // already linked to this PR; nothing to do
+		}
+		cur.PRNumber = pr
+		cur.PRAutoLinked = true
 		cur.LastProcessedReviewID = 0
 		cur.WakeupsSinceHumanTurn = 0
 		cur.LastReviewSessionID = ""
 		cur.WakeSummary = ""
 		cur.LastWakeAt = ""
-		// Clear a needs-attention badge the stale PR left behind, mirroring
-		// the explicit settings unlink path.
+		// Clear a needs-attention badge the stale PR left behind, mirroring the
+		// explicit settings relink path.
 		if cur.Status == sessions.StatusNeedsAttention {
 			if s.spawner != nil && s.spawner.Running(cur.SessionID) {
 				cur.Status = sessions.StatusActive
@@ -392,47 +423,24 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 			}
 		}
 		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		if err := s.saveMetadata(ctx, cur); err != nil {
-			s.metaMu.Unlock()
+		action = linkActionLinked
+		return &cur, nil
+	})
+	if err != nil {
+		switch action {
+		case linkActionUnlinked:
 			log.Printf("wakeup: persist unlinked PR for %s: %v", meta.Repo, err)
-			return
+		case linkActionLinked:
+			log.Printf("wakeup: persist linked PR %s#%d: %v", meta.Repo, pr, err)
 		}
-		*meta = *cur
-		s.metaMu.Unlock()
-		cur.Running = s.spawner != nil && s.spawner.Running(cur.SessionID)
-		s.broadcastSessionUpdate(cur)
+		// Load/refresh paths leave the session as-is so the next tick retries.
 		return
 	}
-	if cur.PRNumber == pr && cur.PRAutoLinked {
-		s.metaMu.Unlock()
-		return // already linked to this PR; nothing to do
+	if action == linkActionUnlinked || action == linkActionLinked {
+		*meta = *updated
+		meta.Running = s.spawner != nil && s.spawner.Running(meta.SessionID)
+		s.broadcastSessionUpdate(meta)
 	}
-	cur.PRNumber = pr
-	cur.PRAutoLinked = true
-	cur.LastProcessedReviewID = 0
-	cur.WakeupsSinceHumanTurn = 0
-	cur.LastReviewSessionID = ""
-	cur.WakeSummary = ""
-	cur.LastWakeAt = ""
-	// Clear a needs-attention badge the stale PR left behind, mirroring the
-	// explicit settings relink path.
-	if cur.Status == sessions.StatusNeedsAttention {
-		if s.spawner != nil && s.spawner.Running(cur.SessionID) {
-			cur.Status = sessions.StatusActive
-		} else {
-			cur.Status = sessions.StatusPaused
-		}
-	}
-	cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := s.saveMetadata(ctx, cur); err != nil {
-		s.metaMu.Unlock()
-		log.Printf("wakeup: persist linked PR %s#%d: %v", meta.Repo, pr, err)
-		return
-	}
-	*meta = *cur
-	s.metaMu.Unlock()
-	cur.Running = s.spawner != nil && s.spawner.Running(cur.SessionID)
-	s.broadcastSessionUpdate(cur)
 }
 
 // PollOnce performs one conditional-ETag sweep across all eligible interactive sessions.
@@ -543,42 +551,46 @@ func (s *Server) TriggerWakeup(ctx context.Context, meta *sessions.Metadata, rev
 
 	// Commit wake-up bookkeeping before injecting the prompt so a store error
 	// never causes duplicate prompt injection on the next poll tick.
-	s.metaMu.Lock()
-	if latestMeta, lerr := s.loadMetadata(ctx, meta.SessionID); lerr == nil && latestMeta != nil {
-		meta = latestMeta
-	}
-	if meta.Status == sessions.StatusClosed || meta.SessionKind.IsAutomated() || effectiveWakePolicy(meta) == sessions.WakePolicyOff {
-		s.metaMu.Unlock()
-		return fmt.Errorf("session %s no longer eligible for wake-up (status=%s policy=%s)", meta.SessionID, meta.Status, effectiveWakePolicy(meta))
-	}
-	if meta.WakeupsSinceHumanTurn >= effectiveMaxWakeups(meta) {
-		s.metaMu.Unlock()
-		return fmt.Errorf("wakeup cap reached (%d/%d) for session %s", meta.WakeupsSinceHumanTurn, effectiveMaxWakeups(meta), meta.SessionID)
-	}
-	prevWakeups := meta.WakeupsSinceHumanTurn
-	prevReviewID := meta.LastProcessedReviewID
-	prevStatus := meta.Status
-	prevSummary := meta.WakeSummary
-	prevRevSess := meta.LastReviewSessionID
-	prevWakeAt := meta.LastWakeAt
+	var prevWakeups int
+	var prevReviewID int64
+	var prevStatus sessions.Status
+	var prevSummary string
+	var prevRevSess string
+	var prevWakeAt string
+	_, uerr := s.state.Update(ctx, meta.SessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing != nil {
+			meta = existing
+		}
+		if meta.Status == sessions.StatusClosed || meta.SessionKind.IsAutomated() || effectiveWakePolicy(meta) == sessions.WakePolicyOff {
+			return nil, fmt.Errorf("session %s no longer eligible for wake-up (status=%s policy=%s)", meta.SessionID, meta.Status, effectiveWakePolicy(meta))
+		}
+		if meta.WakeupsSinceHumanTurn >= effectiveMaxWakeups(meta) {
+			return nil, fmt.Errorf("wakeup cap reached (%d/%d) for session %s", meta.WakeupsSinceHumanTurn, effectiveMaxWakeups(meta), meta.SessionID)
+		}
+		prevWakeups = meta.WakeupsSinceHumanTurn
+		prevReviewID = meta.LastProcessedReviewID
+		prevStatus = meta.Status
+		prevSummary = meta.WakeSummary
+		prevRevSess = meta.LastReviewSessionID
+		prevWakeAt = meta.LastWakeAt
 
-	meta.WakeupsSinceHumanTurn++
-	meta.LastProcessedReviewID = rev.ID
-	if reviewSessID := ParseAgentrunnerSessionID(rev.Body); reviewSessID != "" {
-		meta.LastReviewSessionID = reviewSessID
-	}
-	meta.LastWakeAt = now
-	meta.WakeSummary = fmt.Sprintf("Woken by %s review from @%s on %s#%d", rev.State, rev.User.Login, meta.Repo, meta.PRNumber)
-	if effectiveWakePolicy(meta) == sessions.WakePolicyEvaluateAndStage {
-		meta.Status = sessions.StatusNeedsAttention
-	} else {
-		meta.Status = sessions.StatusActive
-	}
-	meta.UpdatedAt = now
-	saveErr := s.saveMetadata(ctx, meta)
-	s.metaMu.Unlock()
-	if saveErr != nil {
-		return saveErr
+		meta.WakeupsSinceHumanTurn++
+		meta.LastProcessedReviewID = rev.ID
+		if reviewSessID := ParseAgentrunnerSessionID(rev.Body); reviewSessID != "" {
+			meta.LastReviewSessionID = reviewSessID
+		}
+		meta.LastWakeAt = now
+		meta.WakeSummary = fmt.Sprintf("Woken by %s review from @%s on %s#%d", rev.State, rev.User.Login, meta.Repo, meta.PRNumber)
+		if effectiveWakePolicy(meta) == sessions.WakePolicyEvaluateAndStage {
+			meta.Status = sessions.StatusNeedsAttention
+		} else {
+			meta.Status = sessions.StatusActive
+		}
+		meta.UpdatedAt = now
+		return meta, nil
+	})
+	if uerr != nil {
+		return uerr
 	}
 
 	cmdPayload := map[string]any{
@@ -588,17 +600,18 @@ func (s *Server) TriggerWakeup(ctx context.Context, meta *sessions.Metadata, rev
 	}
 	if err := s.postDaemonJSON(ctx, meta.SessionID, endpoint+"/api/cmd", cmdPayload); err != nil {
 		// Roll back wake-up bookkeeping so the next poll tick can retry cleanly.
-		s.metaMu.Lock()
-		if cur, lerr := s.loadMetadata(ctx, meta.SessionID); lerr == nil && cur != nil {
-			cur.WakeupsSinceHumanTurn = prevWakeups
-			cur.LastProcessedReviewID = prevReviewID
-			cur.Status = prevStatus
-			cur.WakeSummary = prevSummary
-			cur.LastReviewSessionID = prevRevSess
-			cur.LastWakeAt = prevWakeAt
-			_ = s.saveMetadata(ctx, cur)
-		}
-		s.metaMu.Unlock()
+		_, _ = s.state.Update(ctx, meta.SessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil {
+				return nil, nil
+			}
+			existing.WakeupsSinceHumanTurn = prevWakeups
+			existing.LastProcessedReviewID = prevReviewID
+			existing.Status = prevStatus
+			existing.WakeSummary = prevSummary
+			existing.LastReviewSessionID = prevRevSess
+			existing.LastWakeAt = prevWakeAt
+			return existing, nil
+		})
 		return fmt.Errorf("inject wakeup prompt: %w", err)
 	}
 

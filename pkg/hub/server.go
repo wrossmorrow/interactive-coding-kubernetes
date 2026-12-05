@@ -18,9 +18,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -37,12 +37,13 @@ type Config struct {
 	TokenLookup             func(sessionID string) (string, bool)
 	AnalystTokenLookup      func(sessionID string) (string, bool)
 	AllowedHosts            []string
-	GitHubAppTokenProvider  TokenProvider // GitHub App installation token provider for GET /api/repos (may be nil)
-	RepoListCacheTTL        time.Duration // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
-	Auth                    AuthConfig    // trusted-proxy identity header contract (zero = none)
-	PublicURL               string        // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
-	StreamKeepaliveInterval time.Duration // interval for SSE keepalive comments on active streams (zero = default 25s)
-	GitHubAPIBaseURL        string        // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
+	GitHubAppTokenProvider  TokenProvider           // GitHub App installation token provider for GET /api/repos (may be nil)
+	RepoListCacheTTL        time.Duration           // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
+	Auth                    AuthConfig              // trusted-proxy identity header contract (zero = none)
+	PublicURL               string                  // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
+	StreamKeepaliveInterval time.Duration           // interval for SSE keepalive comments on active streams (zero = default 25s)
+	GitHubAPIBaseURL        string                  // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
+	StateStore              state.SessionStateStore // optional override for the session-metadata state layer (tests); nil = state.NewBlobStateStore(Store)
 }
 
 // Server is the session-hub HTTP control plane.
@@ -61,27 +62,11 @@ type Server struct {
 	public                  *publicOrigin // parsed publicUrl (nil when unset)
 	streamKeepaliveInterval time.Duration
 
-	metaMu sync.Mutex
-
-	// In-memory index of persisted session metadata, hydrated lazily on
-	// first list so UI loads do not pay one store Get per session. Values
-	// are returned as (shallow) copies so callers cannot overwrite scalar
-	// fields of a cached entry; nested maps (ModelConfig etc.) are shared
-	// with the cache, which is safe because no caller mutates them.
-	// hydrating is non-nil (closed when the in-flight hydration finishes)
-	// so concurrent list callers wait for it instead of erroring.
-	// The index is written by hydration and saveMetadata write-through
-	// only: store changes made outside this hub process are not visible
-	// until restart (acceptable for the single-replica deployment).
-	// indexRetryAfter suppresses a new hydration sweep for a short window
-	// after a failed one, so a degraded store fails fast (5xx / skipped
-	// sweep) instead of re-sweeping on every list request.
-	indexMu           sync.RWMutex
-	metaCache         map[string]sessions.Metadata
-	indexLoaded       bool
-	hydrating         chan struct{}
-	indexRetryAfter   time.Time
-	hydrationCooldown time.Duration
+	// state is the session-metadata state layer: indexed, copy-returning
+	// persistence over cfg.Store with the load→mutate→save serialization
+	// lock (pkg/hub/state). All metadata mutations go through
+	// Get/Save/Update; the atomicity contract lives in that package.
+	state state.SessionStateStore
 
 	subsMu sync.Mutex
 	subs   map[chan []byte]struct{}
@@ -142,6 +127,10 @@ func NewServer(cfg Config) *Server {
 	if cfg.AnalystTokenLookup != nil {
 		tm.SetAnalystLookup(cfg.AnalystTokenLookup)
 	}
+	stateStore := cfg.StateStore
+	if stateStore == nil {
+		stateStore = state.NewBlobStateStore(cfg.Store)
+	}
 	return &Server{
 		store:                   cfg.Store,
 		auth:                    normalizeAuthConfig(cfg.Auth),
@@ -155,8 +144,7 @@ func NewServer(cfg Config) *Server {
 		tokens:                  tm,
 		public:                  public,
 		streamKeepaliveInterval: streamKeepaliveInterval,
-		metaCache:               map[string]sessions.Metadata{},
-		hydrationCooldown:       10 * time.Second,
+		state:                   stateStore,
 		subs:                    map[chan []byte]struct{}{},
 		githubAppTokenProvider:  cfg.GitHubAppTokenProvider,
 		repoListCacheTTL:        repoListCacheTTL,
@@ -868,134 +856,115 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	running := s.spawner != nil && s.spawner.Running(id)
 
-	s.metaMu.Lock()
-	meta, err := s.loadMetadata(r.Context(), id)
-	if err != nil {
-		s.metaMu.Unlock()
-		if errors.Is(err, sessions.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
-			return
+	// The state layer serializes load→fn→save under one lock; the guards
+	// below run inside fn so they are atomic with the save.
+	updated, err := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, &metaUpdateError{status: http.StatusNotFound, msg: "session not found"}
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-		return
-	}
-	if linkageOnly {
-		// Issue/repo linking is allowed on interactive and planner sessions
-		// (including closed ones); analyst and automated CI sessions stay
-		// rejected.
-		if meta.SessionKind != "" && meta.SessionKind != sessions.KindInteractive && meta.SessionKind != sessions.KindPlanner {
-			s.metaMu.Unlock()
-			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "issue/repo linking is only supported on interactive or planner sessions"})
-			return
+		meta := existing
+		if linkageOnly {
+			// Issue/repo linking is allowed on interactive and planner sessions
+			// (including closed ones); analyst and automated CI sessions stay
+			// rejected.
+			if meta.SessionKind != "" && meta.SessionKind != sessions.KindInteractive && meta.SessionKind != sessions.KindPlanner {
+				return nil, &metaUpdateError{status: http.StatusConflict, msg: "issue/repo linking is only supported on interactive or planner sessions"}
+			}
+			if req.IssueNumber != nil {
+				meta.IssueNumber = *req.IssueNumber
+			}
+			if req.Repo != nil {
+				if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
+					meta.Repo = trimmed
+					// A retarget mirrors the PR-target change semantics of the full
+					// path below: stale review/wake-up state must not carry over.
+					meta.LastProcessedReviewID = 0
+					meta.WakeupsSinceHumanTurn = 0
+					meta.LastReviewSessionID = ""
+					meta.WakeSummary = ""
+					meta.LastWakeAt = ""
+					// Mirror the full-path flip: a stale needs-attention badge has
+					// no summary/counter left to clear once wake state is reset.
+					// Closed sessions keep their closed-by-design status.
+					if meta.Status == sessions.StatusNeedsAttention {
+						if running {
+							meta.Status = sessions.StatusActive
+						} else {
+							meta.Status = sessions.StatusPaused
+						}
+					}
+				}
+			}
+			meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			return meta, nil
+		}
+		if meta.SessionKind != "" && meta.SessionKind != sessions.KindInteractive {
+			return nil, &metaUpdateError{status: http.StatusConflict, msg: "PR wake-up settings are only supported on interactive sessions"}
+		}
+		if meta.Status == sessions.StatusClosed {
+			return nil, &metaUpdateError{status: http.StatusConflict, msg: "cannot modify closed session settings"}
+		}
+		prTargetChanged := false
+		if req.Repo != nil {
+			if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
+				meta.Repo = trimmed
+				prTargetChanged = true
+			}
+		}
+		if req.Branch != nil {
+			meta.Branch = strings.TrimSpace(*req.Branch)
+		}
+		if req.HeadSHA != nil {
+			if trimmed := strings.TrimSpace(*req.HeadSHA); trimmed != meta.HeadSHA {
+				meta.HeadSHA = trimmed
+				prTargetChanged = true
+			}
+		}
+		if req.PRNumber != nil {
+			if *req.PRNumber != meta.PRNumber {
+				meta.PRNumber = *req.PRNumber
+				prTargetChanged = true
+			}
+			// An explicit user link (or unlink) is authoritative; clear the
+			// auto-link marker so hub-side guards treat the link as manual.
+			meta.PRAutoLinked = false
+			// An explicit user unlink is sticky: suppress auto-link until the
+			// user explicitly links a PR again.
+			meta.PRExplicitlyUnlinked = *req.PRNumber == 0
+		}
+		if prTargetChanged {
+			meta.LastProcessedReviewID = 0
+			meta.WakeupsSinceHumanTurn = 0
+			meta.LastReviewSessionID = ""
+			meta.WakeSummary = ""
+			meta.LastWakeAt = ""
+			if meta.Status == sessions.StatusNeedsAttention {
+				if running {
+					meta.Status = sessions.StatusActive
+				} else {
+					meta.Status = sessions.StatusPaused
+				}
+			}
+		}
+		if req.WakePolicy != nil {
+			meta.WakePolicy = *req.WakePolicy
+		}
+		if req.MaxWakeupsPerHumanTurn != nil {
+			meta.MaxWakeupsPerHumanTurn = *req.MaxWakeupsPerHumanTurn
 		}
 		if req.IssueNumber != nil {
 			meta.IssueNumber = *req.IssueNumber
 		}
-		if req.Repo != nil {
-			if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
-				meta.Repo = trimmed
-				// A retarget mirrors the PR-target change semantics of the full
-				// path below: stale review/wake-up state must not carry over.
-				meta.LastProcessedReviewID = 0
-				meta.WakeupsSinceHumanTurn = 0
-				meta.LastReviewSessionID = ""
-				meta.WakeSummary = ""
-				meta.LastWakeAt = ""
-				// Mirror the full-path flip: a stale needs-attention badge has
-				// no summary/counter left to clear once wake state is reset.
-				// Closed sessions keep their closed-by-design status.
-				if meta.Status == sessions.StatusNeedsAttention {
-					if running {
-						meta.Status = sessions.StatusActive
-					} else {
-						meta.Status = sessions.StatusPaused
-					}
-				}
-			}
-		}
 		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		err = s.saveMetadata(r.Context(), meta)
-		s.metaMu.Unlock()
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-			return
-		}
-		meta.Running = running
-		s.broadcastSessionUpdate(meta)
-		writeJSON(w, http.StatusOK, meta)
-		return
-	}
-	if meta.SessionKind != "" && meta.SessionKind != sessions.KindInteractive {
-		s.metaMu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "PR wake-up settings are only supported on interactive sessions"})
-		return
-	}
-	if meta.Status == sessions.StatusClosed {
-		s.metaMu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "cannot modify closed session settings"})
-		return
-	}
-	prTargetChanged := false
-	if req.Repo != nil {
-		if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
-			meta.Repo = trimmed
-			prTargetChanged = true
-		}
-	}
-	if req.Branch != nil {
-		meta.Branch = strings.TrimSpace(*req.Branch)
-	}
-	if req.HeadSHA != nil {
-		if trimmed := strings.TrimSpace(*req.HeadSHA); trimmed != meta.HeadSHA {
-			meta.HeadSHA = trimmed
-			prTargetChanged = true
-		}
-	}
-	if req.PRNumber != nil {
-		if *req.PRNumber != meta.PRNumber {
-			meta.PRNumber = *req.PRNumber
-			prTargetChanged = true
-		}
-		// An explicit user link (or unlink) is authoritative; clear the
-		// auto-link marker so hub-side guards treat the link as manual.
-		meta.PRAutoLinked = false
-		// An explicit user unlink is sticky: suppress auto-link until the
-		// user explicitly links a PR again.
-		meta.PRExplicitlyUnlinked = *req.PRNumber == 0
-	}
-	if prTargetChanged {
-		meta.LastProcessedReviewID = 0
-		meta.WakeupsSinceHumanTurn = 0
-		meta.LastReviewSessionID = ""
-		meta.WakeSummary = ""
-		meta.LastWakeAt = ""
-		if meta.Status == sessions.StatusNeedsAttention {
-			if running {
-				meta.Status = sessions.StatusActive
-			} else {
-				meta.Status = sessions.StatusPaused
-			}
-		}
-	}
-	if req.WakePolicy != nil {
-		meta.WakePolicy = *req.WakePolicy
-	}
-	if req.MaxWakeupsPerHumanTurn != nil {
-		meta.MaxWakeupsPerHumanTurn = *req.MaxWakeupsPerHumanTurn
-	}
-	if req.IssueNumber != nil {
-		meta.IssueNumber = *req.IssueNumber
-	}
-	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	err = s.saveMetadata(r.Context(), meta)
-	s.metaMu.Unlock()
+		return meta, nil
+	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		respondMetaUpdate(w, err)
 		return
 	}
-	meta.Running = running
-	s.broadcastSessionUpdate(meta)
-	writeJSON(w, http.StatusOK, meta)
+	updated.Running = running
+	s.broadcastSessionUpdate(updated)
+	writeJSON(w, http.StatusOK, updated)
 }
 
 // handleSetArchived sets or clears the hub-owned archived flag on a session.
@@ -1007,42 +976,37 @@ func (s *Server) handleSetArchived(archived bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 
-		s.metaMu.Lock()
-		meta, err := s.loadMetadata(r.Context(), id)
-		if err != nil {
-			s.metaMu.Unlock()
-			if errors.Is(err, sessions.ErrNotFound) {
-				writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
-				return
+		// The running snapshot moves inside fn so the 409 guard is atomic
+		// with the load/mutate/save below (the state layer holds its
+		// serialization lock across all three).
+		var running bool
+		updated, err := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil {
+				return nil, &metaUpdateError{status: http.StatusNotFound, msg: "session not found"}
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-			return
-		}
-		// Take the running snapshot under the lock so the 409 guard is atomic
-		// with the load/mutate/save below.
-		running := s.spawner != nil && s.spawner.Running(id)
-		if running {
-			s.metaMu.Unlock()
-			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "cannot archive a running session"})
-			return
-		}
-		if archived {
-			meta.Archived = true
-			meta.ArchivedAt = time.Now().UTC().Format(time.RFC3339)
-		} else {
-			meta.Archived = false
-			meta.ArchivedAt = ""
-		}
-		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		err = s.saveMetadata(r.Context(), meta)
-		s.metaMu.Unlock()
+			// Take the running snapshot under the state lock so the 409 guard
+			// is atomic with the load/mutate/save below.
+			running = s.spawner != nil && s.spawner.Running(id)
+			if running {
+				return nil, &metaUpdateError{status: http.StatusConflict, msg: "cannot archive a running session"}
+			}
+			if archived {
+				existing.Archived = true
+				existing.ArchivedAt = time.Now().UTC().Format(time.RFC3339)
+			} else {
+				existing.Archived = false
+				existing.ArchivedAt = ""
+			}
+			existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			return existing, nil
+		})
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+			respondMetaUpdate(w, err)
 			return
 		}
-		meta.Running = running
-		s.broadcastSessionUpdate(meta)
-		writeJSON(w, http.StatusOK, meta)
+		updated.Running = running
+		s.broadcastSessionUpdate(updated)
+		writeJSON(w, http.StatusOK, updated)
 	}
 }
 
@@ -1051,33 +1015,31 @@ func (s *Server) handleSetArchived(archived bool) http.HandlerFunc {
 func (s *Server) resetHumanTurn(sessionID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s.metaMu.Lock()
-	meta, err := s.loadMetadata(ctx, sessionID)
+	meta, err := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, nil // absent session: nothing to reset, no save
+		}
+		changed := false
+		if existing.WakeupsSinceHumanTurn != 0 {
+			existing.WakeupsSinceHumanTurn = 0
+			changed = true
+		}
+		if existing.Status == sessions.StatusNeedsAttention {
+			existing.Status = sessions.StatusActive
+			existing.WakeSummary = ""
+			changed = true
+		}
+		if !changed {
+			return nil, nil
+		}
+		existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		return existing, nil
+	})
 	if err != nil || meta == nil {
-		s.metaMu.Unlock()
 		return
 	}
-	changed := false
-	if meta.WakeupsSinceHumanTurn != 0 {
-		meta.WakeupsSinceHumanTurn = 0
-		changed = true
-	}
-	if meta.Status == sessions.StatusNeedsAttention {
-		meta.Status = sessions.StatusActive
-		meta.WakeSummary = ""
-		changed = true
-	}
-	if !changed {
-		s.metaMu.Unlock()
-		return
-	}
-	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	saveErr := s.saveMetadata(ctx, meta)
-	s.metaMu.Unlock()
-	if saveErr == nil {
-		meta.Running = s.spawner != nil && s.spawner.Running(sessionID)
-		s.broadcastSessionUpdate(meta)
-	}
+	meta.Running = s.spawner != nil && s.spawner.Running(sessionID)
+	s.broadcastSessionUpdate(meta)
 }
 
 func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
@@ -1113,28 +1075,24 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	} else {
 		// Session is already paused/stopped: finalize directly in hub without booting a pod.
-		// Hold metaMu across load+mutate+save+_closed write so a late active
-		// archive update racing this finalize cannot commit an active write
-		// over the closed state.
-		s.metaMu.Lock()
-		meta, err := s.loadMetadata(r.Context(), id)
-		if err != nil {
-			s.metaMu.Unlock()
-			if errors.Is(err, sessions.ErrNotFound) {
-				writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
-				return
+		// The state layer serializes load+mutate+save inside Update, so a late
+		// active archive update racing this finalize cannot commit an active
+		// write over the closed state: every competing write goes through the
+		// same Update lock. The _closed write and compose stay after the
+		// metadata commit, preserving the historical save-then-_closed ordering.
+		meta, err := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil {
+				return nil, &metaUpdateError{status: http.StatusNotFound, msg: "session not found"}
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-			return
-		}
-		now := time.Now().UTC().Format(time.RFC3339)
-		meta.Status = sessions.StatusClosed
-		meta.UpdatedAt = now
-		meta.EndedAt = now
-		meta.EndReason = "closed"
-		if err := s.saveMetadata(r.Context(), meta); err != nil {
-			s.metaMu.Unlock()
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+			now := time.Now().UTC().Format(time.RFC3339)
+			existing.Status = sessions.StatusClosed
+			existing.UpdatedAt = now
+			existing.EndedAt = now
+			existing.EndReason = "closed"
+			return existing, nil
+		})
+		if err != nil {
+			respondMetaUpdate(w, err)
 			return
 		}
 		rep := sessions.ClosedReport{
@@ -1146,7 +1104,6 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		cb, _ := json.Marshal(rep)
 		_ = s.store.Put(r.Context(), sessions.ClosedKey(id), cb, sessions.JSONContentType)
 		_ = sessions.ComposeSession(r.Context(), s.store, id)
-		s.metaMu.Unlock()
 	}
 
 	s.tokens.Revoke(id)
@@ -1421,195 +1378,52 @@ func (s *Server) postDaemon(ctx context.Context, sessionID, endpoint string) err
 	return nil
 }
 
-// sessionIDFromMetadataKey derives the session id from a
-// "sessions/<id>/metadata.json" store key.
-func sessionIDFromMetadataKey(key string) string {
-	return strings.TrimSuffix(strings.TrimPrefix(key, "sessions/"), "/metadata.json")
+// loadMetadata reads one session's metadata through the state layer
+// (index-first, store read-through, copy returned).
+func (s *Server) loadMetadata(ctx context.Context, id string) (*sessions.Metadata, error) {
+	return s.state.Get(ctx, id)
 }
 
-// hydrateMetadataIndex (re)builds the in-memory metadata index by listing
-// sessions/ and fetching every */metadata.json object concurrently with a
-// bounded worker pool. It runs on its own bounded context (not the caller's
-// request ctx, so a client disconnect cannot abort the sweep) and merges its
-// results into the existing cache under the lock: entries installed by
-// concurrent write-throughs since the sweep started survive, because they
-// reflect newer hub writes. If any store read fails, the index is left
-// unloaded so the next list re-hydrates and retries the misses.
-func (s *Server) hydrateMetadataIndex() {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	keys, listErr := s.store.List(ctx, "sessions/")
-	if listErr != nil {
-		log.Printf("metadata index hydrate list sessions: %v", listErr)
-	}
-	var failedGets int32
-	cache := make(map[string]sessions.Metadata)
-	if listErr == nil {
-		cache = make(map[string]sessions.Metadata, len(keys))
-		jobs := make(chan string, len(keys))
-		for _, k := range keys {
-			if strings.HasSuffix(k, "/metadata.json") {
-				jobs <- k
-			}
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		var cacheMu sync.Mutex
-		for i := 0; i < 16; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for k := range jobs {
-					b, err := s.store.Get(ctx, k)
-					if err != nil {
-						// A key that vanished between List and Get (eventual
-						// consistency, out-of-band deletion) is not a store
-						// failure that should block the index from loading.
-						// All Store implementations report this as
-						// sessions.ErrNotFound (never fs.ErrNotExist).
-						if !errors.Is(err, sessions.ErrNotFound) {
-							atomic.AddInt32(&failedGets, 1)
-						}
-						continue
-					}
-					var m sessions.Metadata
-					if err := json.Unmarshal(b, &m); err != nil {
-						continue
-					}
-					if m.SessionID == "" {
-						m.SessionID = sessionIDFromMetadataKey(k)
-					}
-					cacheMu.Lock()
-					cache[m.SessionID] = m
-					cacheMu.Unlock()
-				}
-			}()
-		}
-		wg.Wait()
-	}
-	s.indexMu.Lock()
-	if listErr == nil {
-		for id, m := range cache {
-			if _, ok := s.metaCache[id]; !ok {
-				s.metaCache[id] = m
-			}
-		}
-	}
-	if listErr == nil && failedGets == 0 {
-		s.indexLoaded = true
-	} else {
-		// A failed sweep must not become a retry storm: callers fail
-		// fast (5xx / skipped sweep) until the cooldown expires.
-		s.indexRetryAfter = time.Now().Add(s.hydrationCooldown)
-	}
-	s.indexMu.Unlock()
+// saveMetadata persists session metadata through the state layer (copy,
+// transient Running flag forced off, write-through to the index). The
+// caller's pointer is not mutated.
+func (s *Server) saveMetadata(ctx context.Context, meta *sessions.Metadata) error {
+	return s.state.Save(ctx, meta)
 }
 
 // listSessionMetas returns the persisted metadata for every indexed session.
-// The index is hydrated lazily on first use; concurrent callers wait for the
-// in-flight hydration (bounded by its own timeout) rather than erroring.
-// It returns nil when the store could not be read, so callers can surface a
-// 5xx (or skip the sweep) instead of an empty UI, and the next call retries.
+// The state layer hydrates its index lazily on first use; concurrent callers
+// wait for the in-flight hydration (bounded by its own timeout) rather than
+// erroring. It returns nil when the index could not be read, so callers can
+// surface a 5xx (or skip their sweep) instead of an empty UI, and the next
+// call retries.
 func (s *Server) listSessionMetas(ctx context.Context) []sessions.Metadata {
-	s.indexMu.Lock()
-	var done chan struct{}
-	start := false
-	if !s.indexLoaded {
-		switch {
-		case s.hydrating != nil:
-			// A hydration is in flight: wait for it below.
-			done = s.hydrating
-		case time.Now().After(s.indexRetryAfter):
-			s.hydrating = make(chan struct{})
-			done = s.hydrating
-			start = true
-		default:
-			// Within the cooldown after a failed hydration: fail fast
-			// (5xx / skipped sweep) instead of re-sweeping a degraded
-			// store on every request.
-		}
-	}
-	s.indexMu.Unlock()
-
-	if start {
-		s.hydrateMetadataIndex()
-		close(done)
-		s.indexMu.Lock()
-		s.hydrating = nil
-		s.indexMu.Unlock()
-	} else if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return nil
-		}
-	}
-	if ctx.Err() != nil {
+	metas, err := s.state.List(ctx)
+	if err != nil {
 		return nil
 	}
-	s.indexMu.Lock()
-	defer s.indexMu.Unlock()
-	if !s.indexLoaded {
-		return nil
-	}
-	out := make([]sessions.Metadata, 0, len(s.metaCache))
-	for _, m := range s.metaCache {
-		out = append(out, m)
-	}
-	return out
+	return metas
 }
 
-func (s *Server) loadMetadata(ctx context.Context, id string) (*sessions.Metadata, error) {
-	// Serve from the in-memory index when present; a single session read
-	// never forces a full store hydration.
-	s.indexMu.RLock()
-	if meta, ok := s.metaCache[id]; ok {
-		cp := meta
-		s.indexMu.RUnlock()
-		return &cp, nil
-	}
-	s.indexMu.RUnlock()
-
-	b, err := s.store.Get(ctx, sessions.MetadataKey(id))
-	if err != nil {
-		return nil, err
-	}
-	var meta sessions.Metadata
-	if err := json.Unmarshal(b, &meta); err != nil {
-		return nil, err
-	}
-	if meta.SessionID == "" {
-		meta.SessionID = id
-	}
-	// A concurrent write-through may have installed a newer value for this
-	// id after our store read; prefer it over the stale copy.
-	s.indexMu.Lock()
-	if cur, ok := s.metaCache[id]; ok {
-		cp := cur
-		s.indexMu.Unlock()
-		return &cp, nil
-	}
-	s.metaCache[id] = meta
-	s.indexMu.Unlock()
-	return &meta, nil
+// metaUpdateError aborts a state-layer Update without saving and carries the
+// HTTP status/message the handler should surface for the failed guard.
+type metaUpdateError struct {
+	status int
+	msg    string
 }
 
-func (s *Server) saveMetadata(ctx context.Context, meta *sessions.Metadata) error {
-	cp := *meta
-	cp.Running = false // transient runtime flag is never persisted
-	b, err := json.MarshalIndent(cp, "", "  ")
-	if err != nil {
-		return err
+func (e *metaUpdateError) Error() string { return e.msg }
+
+// respondMetaUpdate writes the handler response for a failed state-layer
+// Update: a metaUpdateError's own status, or 500 for store/serialization
+// failures.
+func respondMetaUpdate(w http.ResponseWriter, err error) {
+	var mu *metaUpdateError
+	if errors.As(err, &mu) {
+		writeJSON(w, mu.status, map[string]any{"success": false, "error": mu.msg})
+		return
 	}
-	if err := s.store.Put(ctx, sessions.MetadataKey(meta.SessionID), append(b, '\n'), sessions.JSONContentType); err != nil {
-		return err
-	}
-	// Write-through: the index tracks exactly what the store now holds, so
-	// list handlers never re-read what this hub just wrote.
-	s.indexMu.Lock()
-	s.metaCache[meta.SessionID] = cp
-	s.indexMu.Unlock()
-	return nil
+	writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

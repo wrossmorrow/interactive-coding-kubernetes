@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -266,6 +267,19 @@ func newPruneTestServer(t *testing.T) (*Server, sessions.Store) {
 	return NewServer(Config{Store: store}), store
 }
 
+// dropIndexEntry simulates an out-of-band store deletion for the hub's
+// metadata index: the entry disappears from the index exactly as a session
+// deleted outside the hub process would (the test deletes the store object
+// itself).
+func dropIndexEntry(t *testing.T, srv *Server, id string) {
+	t.Helper()
+	dropper, ok := srv.state.(state.IndexDropper)
+	if !ok {
+		t.Fatalf("state store %T does not support index drops", srv.state)
+	}
+	dropper.DropFromIndex(id)
+}
+
 func seedPruneMeta(t *testing.T, store sessions.Store, m sessions.Metadata) {
 	t.Helper()
 	b, err := json.MarshalIndent(&m, "", "  ")
@@ -362,9 +376,7 @@ func TestPollOncePrunesVanishedCardEntries(t *testing.T) {
 	if err := store.Delete(context.Background(), sessions.MetadataKey("sess-a")); err != nil {
 		t.Fatal(err)
 	}
-	srv.indexMu.Lock()
-	delete(srv.metaCache, "sess-a")
-	srv.indexMu.Unlock()
+	dropIndexEntry(t, srv, "sess-a")
 	w.PollOnce(context.Background())
 
 	for _, key := range []string{"pr:o/r#52", "files:o/r#52", "pr-reviews:o/r#52", "checks:o/r#h1", "issue:o/r#200"} {
@@ -488,9 +500,7 @@ func TestPollOncePruneEvictsVanishedCardReleaseCache(t *testing.T) {
 	if err := store.Delete(ctx, sessions.MetadataKey("sess-a")); err != nil {
 		t.Fatal(err)
 	}
-	srv.indexMu.Lock()
-	delete(srv.metaCache, "sess-a")
-	srv.indexMu.Unlock()
+	dropIndexEntry(t, srv, "sess-a")
 	w.PollOnce(ctx)
 
 	if _, ok := w.releaseData["o/r#52"]; ok {
@@ -560,9 +570,7 @@ func TestPollOncePruneKeepsSurvivingCardOutputIdentical(t *testing.T) {
 	if err := store.Delete(ctx, sessions.MetadataKey("sess-a")); err != nil {
 		t.Fatal(err)
 	}
-	srv.indexMu.Lock()
-	delete(srv.metaCache, "sess-a")
-	srv.indexMu.Unlock()
+	dropIndexEntry(t, srv, "sess-a")
 
 	// Second sweep: the vanished card's entries are orphaned and pruned;
 	// the surviving card must render identically.

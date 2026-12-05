@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // maxBoardActionBodyBytes caps request bodies on the /api/board/* endpoints.
@@ -218,25 +220,30 @@ func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issue
 	if sessionID == "" || issueNumber <= 0 {
 		return
 	}
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	meta, err := s.loadMetadata(ctx, sessionID)
-	if err != nil || meta == nil {
-		log.Printf("board issues: session %s not found for issue #%d: %v", sessionID, issueNumber, err)
-		return
-	}
-	if meta.IssueNumber == 0 {
-		meta.IssueNumber = issueNumber
-	}
-	if !slices.Contains(meta.IssueNumbers, issueNumber) {
-		meta.IssueNumbers = append(meta.IssueNumbers, issueNumber)
-	}
-	if strings.TrimSpace(repo) != "" {
-		meta.Repo = strings.TrimSpace(repo)
-	}
-	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := s.saveMetadata(ctx, meta); err != nil {
-		log.Printf("board issues: persist issue #%d metadata for session %s: %v", issueNumber, sessionID, err)
+	var notFound bool
+	meta, err := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			notFound = true
+			return nil, sessions.ErrNotFound
+		}
+		if existing.IssueNumber == 0 {
+			existing.IssueNumber = issueNumber
+		}
+		if !slices.Contains(existing.IssueNumbers, issueNumber) {
+			existing.IssueNumbers = append(existing.IssueNumbers, issueNumber)
+		}
+		if strings.TrimSpace(repo) != "" {
+			existing.Repo = strings.TrimSpace(repo)
+		}
+		existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		return existing, nil
+	})
+	if err != nil {
+		if notFound {
+			log.Printf("board issues: session %s not found for issue #%d: %v", sessionID, issueNumber, err)
+		} else {
+			log.Printf("board issues: persist issue #%d metadata for session %s: %v", issueNumber, sessionID, err)
+		}
 		return
 	}
 	meta.Running = s.spawner != nil && s.spawner.Running(meta.SessionID)
