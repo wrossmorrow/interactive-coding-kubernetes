@@ -150,8 +150,9 @@ func TestMemoryBoardCacheRegisterReposIdempotent(t *testing.T) {
 	if err := store.RegisterRepos(ctx, []string{"o/a", "o/b", " o/c ", ""}); err != nil {
 		t.Fatal(err)
 	}
-	// Second registration must be a no-op: existing rows keep their schedule
-	// (the Postgres ON CONFLICT DO NOTHING equivalent).
+	// Second registration refreshes the liveness signal but must not clobber
+	// the claim schedule: existing rows keep their schedule and payloads (the
+	// Postgres ON CONFLICT DO UPDATE SET registered_at = now() equivalent).
 	if err := store.RegisterRepos(ctx, []string{"o/a", "o/b", "o/c"}); err != nil {
 		t.Fatal(err)
 	}
@@ -349,5 +350,95 @@ func TestMemoryBoardCacheClaimEmptyAndAdvance(t *testing.T) {
 	// Still not due within the interval.
 	if _, ok, err := store.ClaimDueRepo(ctx, now.Add(14*time.Minute), time.Minute); ok || err != nil {
 		t.Fatalf("claim within interval = (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+// TestMemoryBoardCacheClaimSkipsStaleRegistrations pins the orphan-repo fix:
+// a repo row whose registration has gone stale (not re-registered within the
+// last 2 poll intervals — it dropped out of every replica's repo set) is due
+// but never claimed again, while a still-registered repo keeps being claimed
+// and a re-registration makes a stale row claimable once more.
+func TestMemoryBoardCacheClaimSkipsStaleRegistrations(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+	interval := 15 * time.Millisecond
+	if err := store.RegisterRepos(ctx, []string{"o/kept", "o/gone"}); err != nil {
+		t.Fatal(err)
+	}
+	// Wait well past 2 intervals: both rows are due, both registrations are
+	// stale — then re-register only the repo a watcher still knows.
+	time.Sleep(150 * time.Millisecond)
+	if err := store.RegisterRepos(ctx, []string{"o/kept"}); err != nil {
+		t.Fatal(err)
+	}
+	repo, ok, err := store.ClaimDueRepo(ctx, time.Now(), interval)
+	if !ok || err != nil || repo != "o/kept" {
+		t.Fatalf("claim = (%q, %v, %v), want (o/kept, true, nil)", repo, ok, err)
+	}
+	// o/gone is due but its registration is stale: it must never be claimed
+	// again while unregistered.
+	if _, ok, err := store.ClaimDueRepo(ctx, time.Now(), interval); ok || err != nil {
+		t.Fatalf("stale-registration claim = (%v, %v), want (false, nil)", ok, err)
+	}
+	// A returning watcher re-registers it: claimable again (the refreshed
+	// registration passes the freshness window).
+	if err := store.RegisterRepos(ctx, []string{"o/gone"}); err != nil {
+		t.Fatal(err)
+	}
+	if repo, ok, err := store.ClaimDueRepo(ctx, time.Now(), interval); !ok || err != nil || repo != "o/gone" {
+		t.Fatalf("re-registered claim = (%q, %v, %v), want (o/gone, true, nil)", repo, ok, err)
+	}
+}
+
+// TestMemoryBoardCacheLoadBoardCacheSince pins the incremental refresh
+// contract: only records changed after the high-water mark are returned,
+// while LoadBoardCache (and a zero since) still return everything.
+func TestMemoryBoardCacheLoadBoardCacheSince(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+	if err := store.UpsertIssue(ctx, IssueCacheRecord{Repo: "o/r", Number: 1, Title: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPR(ctx, PRCacheRecord{Repo: "o/r", Number: 2}); err != nil {
+		t.Fatal(err)
+	}
+	// High-water mark after the seed writes; only later changes are returned.
+	time.Sleep(time.Millisecond)
+	hwm := time.Now()
+	if err := store.UpsertIssue(ctx, IssueCacheRecord{Repo: "o/r", Number: 1, Title: "v2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo(ctx, RepoCacheRecord{Repo: "o/r", Tags: []byte(`["v1.0.0"]`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := store.LoadBoardCacheSince(ctx, hwm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Issues) != 1 || snap.Issues[0].Title != "v2" {
+		t.Errorf("issues since mark = %+v, want only the changed issue (v2)", snap.Issues)
+	}
+	if len(snap.Repos) != 1 || snap.Repos[0].Repo != "o/r" {
+		t.Errorf("repos since mark = %+v, want the changed repo row", snap.Repos)
+	}
+	if len(snap.PRs) != 0 {
+		t.Errorf("PRs since mark = %+v, want none (unchanged since the mark)", snap.PRs)
+	}
+
+	// The full load still returns everything, and a zero since matches it.
+	full, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.Repos) != 1 || len(full.Issues) != 1 || len(full.PRs) != 1 {
+		t.Fatalf("full load = %d/%d/%d, want 1/1/1", len(full.Repos), len(full.Issues), len(full.PRs))
+	}
+	zero, err := store.LoadBoardCacheSince(ctx, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zero.Repos) != 1 || len(zero.Issues) != 1 || len(zero.PRs) != 1 {
+		t.Fatalf("zero-since load = %d/%d/%d, want 1/1/1", len(zero.Repos), len(zero.Issues), len(zero.PRs))
 	}
 }

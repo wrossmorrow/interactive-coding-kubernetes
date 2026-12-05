@@ -15,18 +15,29 @@ import (
 // sweeps across replicas. Records carry no forge-specific names and no
 // pkg/hub types; opaque JSON payloads are decoded by the hub. Implementations
 // must be safe for concurrent use. There is no delete method: stale store rows
-// are harmless (worst case a re-fetch or a 304). Close releases any resources
-// the store owns itself; the Postgres implementation's Close is a no-op
-// because its pool is shared with the PostgresStateStore.
+// are harmless (worst case a re-fetch or a 304), and a repo row that stops
+// being re-registered falls out of ClaimDueRepo's freshness window instead.
+// Close releases any resources the store owns itself; the Postgres
+// implementation's Close is a no-op because its pool is shared with the
+// PostgresStateStore.
 type BoardCacheStore interface {
 	LoadBoardCache(ctx context.Context) (*BoardCacheSnapshot, error)
+	// LoadBoardCacheSince is the incremental variant of LoadBoardCache: it
+	// returns only records whose payload changed after since (a zero since
+	// returns everything, matching LoadBoardCache). The per-sweep
+	// cross-replica refresh uses a high-water mark so steady-state cost is
+	// O(changed rows), not O(total history).
+	LoadBoardCacheSince(ctx context.Context, since time.Time) (*BoardCacheSnapshot, error)
 	UpsertRepo(ctx context.Context, rec RepoCacheRecord) error
 	UpsertIssue(ctx context.Context, rec IssueCacheRecord) error
 	UpsertPR(ctx context.Context, rec PRCacheRecord) error
 	// RegisterRepos idempotently registers discovered repos for work
-	// claiming. Newly inserted rows are immediately claimable (their
-	// next-poll deadline defaults to now); existing rows keep their current
-	// schedule (the upsert never touches the claim columns).
+	// claiming, refreshing each repo's registration timestamp (the
+	// ClaimDueRepo freshness window). Newly inserted rows are immediately
+	// claimable (their next-poll deadline defaults to now); existing rows
+	// keep their current schedule (the refresh never touches the claim
+	// columns or payloads). A repo that stops being registered falls out of
+	// the claim window after 2 poll intervals and is never polled again.
 	RegisterRepos(ctx context.Context, repos []string) error
 	// ClaimDueRepo atomically selects one due repo — nextPollAt <= now and no
 	// active rate limit — and advances its schedule: lastPolledAt = now,
@@ -75,6 +86,12 @@ type RepoCacheRecord struct {
 	RateLimitedUntil time.Time         `json:"rate_limited_until,omitempty"`
 	NextPollAt       time.Time         `json:"next_poll_at,omitempty"`
 	LastPolledAt     time.Time         `json:"last_polled_at,omitempty"`
+	// RegisteredAt is when the repo was last registered via RegisterRepos.
+	// ClaimDueRepo only claims rows registered within the last 2 poll
+	// intervals; a zero RegisteredAt (a row that never went through
+	// RegisterRepos, e.g. seeded directly) is exempt from the freshness
+	// window and stays claimable.
+	RegisteredAt time.Time `json:"registered_at,omitempty"`
 }
 
 // IssueCacheRecord is the persisted per-issue watcher cache. Data is the
@@ -117,6 +134,26 @@ type PRCacheRecord struct {
 // compile-time proof that MemoryBoardCacheStore implements the interface.
 var _ BoardCacheStore = (*MemoryBoardCacheStore)(nil)
 
+// boardClaimStaleWindow is the registration-freshness fallback for callers
+// that pass a non-positive poll interval to ClaimDueRepo (degenerate config:
+// the 2-interval window would be zero, expiring every registration the
+// instant it is written). A day keeps the freshness guarantee meaningful
+// without stalling any real sweep.
+const boardClaimStaleWindow = 24 * time.Hour
+
+// boardClaimCutoff returns the registration-freshness cutoff shared by both
+// BoardCacheStore implementations: a registered row is claimable only when
+// its RegisteredAt is after this cutoff (now minus 2 poll intervals, or
+// boardClaimStaleWindow for a non-positive interval). Rows with a zero
+// RegisteredAt are exempt (never registered through RegisterRepos).
+func boardClaimCutoff(now time.Time, pollInterval time.Duration) time.Time {
+	window := 2 * pollInterval
+	if window <= 0 {
+		window = boardClaimStaleWindow
+	}
+	return now.Add(-window)
+}
+
 // MemoryBoardCacheStore is the in-memory BoardCacheStore: mutex-guarded
 // maps keyed per repo / (repo, number), last-write-wins upserts, and
 // copy-on-return reads. The zero value is ready to use.
@@ -125,6 +162,12 @@ type MemoryBoardCacheStore struct {
 	repos  map[string]RepoCacheRecord
 	issues map[string]IssueCacheRecord
 	prs    map[string]PRCacheRecord
+	// changedAt tracks the last payload-change timestamp per key, powering
+	// LoadBoardCacheSince's high-water filter (the in-process analogue of the
+	// Postgres changed_at columns).
+	repoChangedAt map[string]time.Time
+	issueChanged  map[string]time.Time
+	prChanged     map[string]time.Time
 }
 
 // NewMemoryBoardCacheStore creates an empty in-memory board cache store.
@@ -195,8 +238,13 @@ func (m *MemoryBoardCacheStore) UpsertRepo(_ context.Context, rec RepoCacheRecor
 		rec.NextPollAt = old.NextPollAt
 		rec.LastPolledAt = old.LastPolledAt
 		rec.RateLimitedUntil = old.RateLimitedUntil
+		rec.RegisteredAt = old.RegisteredAt
 	}
 	m.repos[key] = rec.clone()
+	if m.repoChangedAt == nil {
+		m.repoChangedAt = map[string]time.Time{}
+	}
+	m.repoChangedAt[key] = time.Now()
 	return nil
 }
 
@@ -227,9 +275,12 @@ func (m *MemoryBoardCacheStore) ExtendRepoRateLimit(_ context.Context, repo stri
 	return nil
 }
 
-// RegisterRepos implements BoardCacheStore: idempotent registration (an
-// already-known repo keeps its existing row and schedule). New rows are
-// immediately due (NextPollAt = now).
+// RegisterRepos implements BoardCacheStore: idempotent registration that
+// refreshes the registration timestamp of every repo (an already-known repo
+// keeps its row, payloads, and claim schedule). New rows are immediately due
+// (NextPollAt = now). Refreshing RegisteredAt on every sweep is what keeps a
+// configured repo claimable while letting a repo that dropped out of every
+// replica's repo set expire from ClaimDueRepo after 2 intervals.
 func (m *MemoryBoardCacheStore) RegisterRepos(_ context.Context, repos []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -243,22 +294,27 @@ func (m *MemoryBoardCacheStore) RegisterRepos(_ context.Context, repos []string)
 			continue
 		}
 		key := repoKey(r)
-		if _, ok := m.repos[key]; ok {
+		if old, ok := m.repos[key]; ok {
+			old.RegisteredAt = now
+			m.repos[key] = old
 			continue
 		}
-		m.repos[key] = RepoCacheRecord{Repo: r, NextPollAt: now}
+		m.repos[key] = RepoCacheRecord{Repo: r, NextPollAt: now, RegisteredAt: now}
 	}
 	return nil
 }
 
 // ClaimDueRepo implements BoardCacheStore: among rows with nextPollAt <= now
-// (zero = due) and no active rate limit, pick the earliest nextPollAt
-// (deterministic tie-break on repo name), advance nextPollAt = now +
-// pollInterval, stamp lastPolledAt = now, and return the repo. ok is false
-// when nothing is due.
+// (zero = due), no active rate limit, and a registration inside the freshness
+// window (see boardClaimCutoff), pick the earliest nextPollAt (deterministic
+// tie-break on repo name), advance nextPollAt = now + pollInterval, stamp
+// lastPolledAt = now, and return the repo. ok is false when nothing is due.
+// Rows that dropped out of every replica's registered repo set fail the
+// freshness check and are never claimed again.
 func (m *MemoryBoardCacheStore) ClaimDueRepo(_ context.Context, now time.Time, pollInterval time.Duration) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	cutoff := boardClaimCutoff(now, pollInterval)
 	var best string
 	var bestAt time.Time
 	for name, rec := range m.repos {
@@ -266,6 +322,9 @@ func (m *MemoryBoardCacheStore) ClaimDueRepo(_ context.Context, now time.Time, p
 			continue
 		}
 		if !rec.RateLimitedUntil.IsZero() && rec.RateLimitedUntil.After(now) {
+			continue
+		}
+		if !rec.RegisteredAt.IsZero() && rec.RegisteredAt.Before(cutoff) {
 			continue
 		}
 		if best == "" || rec.NextPollAt.Before(bestAt) || (rec.NextPollAt.Equal(bestAt) && name < best) {
@@ -289,7 +348,12 @@ func (m *MemoryBoardCacheStore) UpsertIssue(_ context.Context, rec IssueCacheRec
 	if m.issues == nil {
 		m.issues = map[string]IssueCacheRecord{}
 	}
-	m.issues[issueKey(rec.Repo, rec.Number)] = rec.clone()
+	key := issueKey(rec.Repo, rec.Number)
+	m.issues[key] = rec.clone()
+	if m.issueChanged == nil {
+		m.issueChanged = map[string]time.Time{}
+	}
+	m.issueChanged[key] = time.Now()
 	return nil
 }
 
@@ -300,13 +364,29 @@ func (m *MemoryBoardCacheStore) UpsertPR(_ context.Context, rec PRCacheRecord) e
 	if m.prs == nil {
 		m.prs = map[string]PRCacheRecord{}
 	}
-	m.prs[prKey(rec.Repo, rec.Number)] = rec.clone()
+	key := prKey(rec.Repo, rec.Number)
+	m.prs[key] = rec.clone()
+	if m.prChanged == nil {
+		m.prChanged = map[string]time.Time{}
+	}
+	m.prChanged[key] = time.Now()
 	return nil
 }
 
 // LoadBoardCache implements BoardCacheStore, returning a deep copy of the
 // stored snapshot so callers may freely mutate it.
 func (m *MemoryBoardCacheStore) LoadBoardCache(_ context.Context) (*BoardCacheSnapshot, error) {
+	return m.loadBoardCacheSince(time.Time{})
+}
+
+// LoadBoardCacheSince implements BoardCacheStore: like LoadBoardCache but
+// limited to records whose payload changed after since (zero since =
+// everything).
+func (m *MemoryBoardCacheStore) LoadBoardCacheSince(_ context.Context, since time.Time) (*BoardCacheSnapshot, error) {
+	return m.loadBoardCacheSince(since)
+}
+
+func (m *MemoryBoardCacheStore) loadBoardCacheSince(since time.Time) (*BoardCacheSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	snap := &BoardCacheSnapshot{
@@ -314,14 +394,20 @@ func (m *MemoryBoardCacheStore) LoadBoardCache(_ context.Context) (*BoardCacheSn
 		Issues: make([]IssueCacheRecord, 0, len(m.issues)),
 		PRs:    make([]PRCacheRecord, 0, len(m.prs)),
 	}
-	for _, rec := range m.repos {
-		snap.Repos = append(snap.Repos, rec.clone())
+	for key, rec := range m.repos {
+		if since.IsZero() || m.repoChangedAt[key].After(since) {
+			snap.Repos = append(snap.Repos, rec.clone())
+		}
 	}
-	for _, rec := range m.issues {
-		snap.Issues = append(snap.Issues, rec.clone())
+	for key, rec := range m.issues {
+		if m.issueChanged[key].After(since) {
+			snap.Issues = append(snap.Issues, rec.clone())
+		}
 	}
-	for _, rec := range m.prs {
-		snap.PRs = append(snap.PRs, rec.clone())
+	for key, rec := range m.prs {
+		if m.prChanged[key].After(since) {
+			snap.PRs = append(snap.PRs, rec.clone())
+		}
 	}
 	return snap, nil
 }
