@@ -1523,7 +1523,8 @@ type TaskWatcher struct {
 	// appears, so the concurrent 429s of one storm sweep share a single
 	// batched statement instead of each re-running the persistence loop. Repos
 	// removed from the set when their batched persist fails, so a later 429 in
-	// the same storm retries the persistence.
+	// the same storm (or a rate-limit-skipped tick, see
+	// retryRateLimitDeadlinePersist) retries the persistence.
 	// Guarded by mu.
 	rateLimitDeadlineRepos map[string]bool
 	// boardCache is the forge-agnostic board-cache persistence seam: warm
@@ -2174,6 +2175,12 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		// GitHub rate limit not yet reset: skip the whole sweep (fetches,
 		// release resolution, broadcast). The deadline was already logged
 		// edge-triggered when set; do not log again on skipped ticks.
+		// Re-drive deadline persistence dropped by a transient
+		// ExtendRepoRateLimits failure: the storm may never emit another 429
+		// before the deadline lapses, so the skipped ticks retry the
+		// write-through themselves (cheap no-op once every known repo is
+		// marked persisted).
+		w.retryRateLimitDeadlinePersist(ctx)
 		return
 	}
 	metas := w.hub.listSessionMetas(ctx)
@@ -2696,6 +2703,59 @@ func (w *TaskWatcher) logFetchError(ctx context.Context, format string, args ...
 		}
 	}
 	log.Printf(format, args...)
+}
+
+// retryRateLimitDeadlinePersist retries the batched deadline persistence for
+// repos dropped from rateLimitDeadlineRepos after a transient
+// ExtendRepoRateLimits failure. Called from the rate-limit skip path of
+// PollOnce: if the storm emits no further 429 before the deadline lapses, the
+// skipped ticks themselves re-drive the write-through so the deadline still
+// lands in the store for restart hydration, instead of retrying only on a
+// later 429 event. No-op when no store is configured or every known repo is
+// already marked persisted; on a further failure the repos stay un-marked so
+// the next skipped tick retries again.
+func (w *TaskWatcher) retryRateLimitDeadlinePersist(ctx context.Context) {
+	store := w.boardCache
+	if store == nil {
+		return
+	}
+	w.mu.Lock()
+	deadline := w.rateLimitedUntil
+	if !deadline.After(time.Now()) {
+		w.mu.Unlock()
+		return
+	}
+	seen := map[string]bool{}
+	repoKeysLocked(w.tagsData, seen)
+	repoKeysLocked(w.openIssuesData, seen)
+	repoKeysLocked(w.policyData, seen)
+	repos := make([]string, 0, len(seen))
+	pending := false
+	for r := range seen {
+		repos = append(repos, r)
+		if !w.rateLimitDeadlineRepos[r] {
+			pending = true
+		}
+	}
+	if !pending || len(repos) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	w.mu.Unlock()
+	if err := store.ExtendRepoRateLimits(ctx, repos, deadline); err != nil {
+		log.Printf("board poll: retry persist rate-limit deadline for %d repos: %v", len(repos), err)
+		return
+	}
+	w.mu.Lock()
+	if w.rateLimitDeadlineRepos == nil {
+		// The deadline may have been hydrated from a store record without any
+		// 429 event having assigned the set yet.
+		w.rateLimitDeadlineRepos = map[string]bool{}
+	}
+	for _, r := range repos {
+		w.rateLimitDeadlineRepos[r] = true
+	}
+	w.mu.Unlock()
 }
 
 // repoKeysLocked adds every repo key of m to out. Caller must hold w.mu.
