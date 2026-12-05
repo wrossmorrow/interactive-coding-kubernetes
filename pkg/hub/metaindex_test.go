@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -414,10 +415,12 @@ func TestHydrationMergeKeepsConcurrentWriteThrough(t *testing.T) {
 
 	srv := NewServer(Config{Store: ds, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
 	// Simulate a write-through that landed after hydration's store sweep
-	// started: the in-memory copy is newer than the store snapshot.
-	srv.indexMu.Lock()
-	srv.metaCache["sess-a"] = sessions.Metadata{SessionID: "sess-a", SessionName: "new", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive}
-	srv.indexMu.Unlock()
+	// started: the in-memory copy is newer than the store snapshot. Saving
+	// through the state layer installs the write-through in the index.
+	newer := sessions.Metadata{SessionID: "sess-a", SessionName: "new", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive}
+	if err := srv.state.Save(context.Background(), &newer); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -455,8 +458,8 @@ func TestHydrationRetriesAfterPartialFailure(t *testing.T) {
 	seedMeta(t, ds, sessions.Metadata{SessionID: "sess-b", SessionName: "b", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive})
 
 	store := &flakyStore{Store: ds, fail: map[string]bool{sessions.MetadataKey("sess-b"): true}}
-	srv := NewServer(Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
-	srv.hydrationCooldown = 100 * time.Millisecond
+	st := state.NewBlobStateStore(store, state.WithHydrationCooldown(100*time.Millisecond))
+	srv := NewServer(Config{Store: store, StateStore: st, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -551,8 +554,8 @@ func TestHydrationCooldownAfterFailedSweep(t *testing.T) {
 		sessions.MetadataKey("sess-b"): true,
 	}}
 	store := &countingStore{Store: flaky}
-	srv := NewServer(Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
-	srv.hydrationCooldown = 150 * time.Millisecond
+	st := state.NewBlobStateStore(store, state.WithHydrationCooldown(150*time.Millisecond))
+	srv := NewServer(Config{Store: store, StateStore: st, Spawner: &fakeSpawner{running: map[string]bool{}}, Catalog: piconfig.DefaultCatalog()})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

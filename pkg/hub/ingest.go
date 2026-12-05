@@ -82,12 +82,14 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			incoming.SessionID = id
-			s.metaMu.Lock()
-			if existing, lerr := s.loadMetadata(r.Context(), id); lerr == nil && existing != nil {
-				mergeHubMetadata(&incoming, existing)
-			}
-			err = s.saveMetadata(r.Context(), &incoming)
-			s.metaMu.Unlock()
+			// The state layer serializes the load and the save under one lock,
+			// so the merge below cannot race a concurrent hub write.
+			_, err = s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+				if existing != nil {
+					mergeHubMetadata(&incoming, existing)
+				}
+				return &incoming, nil
+			})
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 				return

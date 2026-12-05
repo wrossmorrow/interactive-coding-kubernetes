@@ -1,9 +1,9 @@
 package hub
 
 import (
-	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +16,11 @@ import (
 )
 
 var safeArchiveSessionID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// errLateActiveClosed aborts an Update fn when a late out-of-order "active"
+// archive update arrives for an already-finalized (closed) session: no save
+// and no object writes happen, and the handler responds 409.
+var errLateActiveClosed = errors.New("session is already closed; ignoring late active update")
 
 // agentrunnerArchiveMetadata mirrors agentrunner/pkg/review.SessionArchiveMetadata.
 type agentrunnerArchiveMetadata struct {
@@ -214,56 +219,78 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		meta.EndReason = ""
 	}
 
-	// Serialize the late-active check, the transcript/metadata/_closed writes
-	// and the broadcast against the rest of the finalize path (closed archive
-	// updates and handleCloseSession) via the same metaMu used everywhere
-	// else in this package. Without it a concurrent finalize can commit
-	// between the check and the save, leaving a session with status=active
-	// and a stale _closed key (or a _closed write silently dropped).
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
+	// Serialize the late-active check, the preservation reads, and the
+	// transcript/patch writes against the rest of the finalize path (closed
+	// archive updates and handleCloseSession) through the state layer's
+	// Update lock: fn below runs under it, so a concurrent finalize cannot
+	// commit between the check and the writes and leave a session with
+	// status=active and a stale _closed key (or a _closed write silently
+	// dropped). fn loads the existing record for itself, so the patch-
+	// linkage preservation decision is atomic with the save and cannot
+	// observe a pre-finalize state that a concurrent patch-bearing update
+	// has already committed.
+	var lateActive bool
+	_, uerr := s.state.Update(r.Context(), sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if len(patchBytes) == 0 && existing != nil && existing.HasWipPatch {
+			// Preserve hub/archive-owned patch linkage across updates that omit the patch part.
+			meta.HasWipPatch = true
+			meta.WipPatchBaseSHA = existing.WipPatchBaseSHA
+		}
+		if meta.ResourceSummary.IsZero() && existing != nil && existing.ResourceSummary != nil {
+			// Preserve the earlier roll-up across updates that omit the summary or
+			// carry an explicit all-zero one (mirror mergeHubMetadata, which treats
+			// an all-zero roll-up as absent).
+			meta.ResourceSummary = existing.ResourceSummary
+		}
+		// Hub-owned issue linkage is authoritative: a bogus issue_number==pr_number
+		// was dropped above (or an archive arrived without one), so an absent (0)
+		// issue number must not detach a session from its existing issue linkage
+		// (mirror mergeHubMetadata).
+		if meta.IssueNumber == 0 && existing != nil && existing.IssueNumber > 0 {
+			meta.IssueNumber = existing.IssueNumber
+		}
+		// Same invariant for the multi-draft issue_numbers list (mirror
+		// mergeHubMetadata).
+		if len(meta.IssueNumbers) == 0 && existing != nil && len(existing.IssueNumbers) > 0 {
+			meta.IssueNumbers = existing.IssueNumbers
+		}
 
-	// Load the existing record inside the locked region (the same pattern
-	// mergeHubMetadata uses) so the patch-linkage preservation decision is
-	// atomic with the save below and cannot observe a pre-finalize state that
-	// a concurrent patch-bearing update has already committed.
-	var existingMeta *sessions.Metadata
-	if existing, err := s.loadMetadata(r.Context(), sessionID); err == nil && existing != nil {
-		existingMeta = existing
-	}
-	if len(patchBytes) == 0 && existingMeta != nil && existingMeta.HasWipPatch {
-		// Preserve hub/archive-owned patch linkage across updates that omit the patch part.
-		meta.HasWipPatch = true
-		meta.WipPatchBaseSHA = existingMeta.WipPatchBaseSHA
-	}
-	if meta.ResourceSummary.IsZero() && existingMeta != nil && existingMeta.ResourceSummary != nil {
-		// Preserve the earlier roll-up across updates that omit the summary or
-		// carry an explicit all-zero one (mirror mergeHubMetadata, which treats
-		// an all-zero roll-up as absent).
-		meta.ResourceSummary = existingMeta.ResourceSummary
-	}
-	// Hub-owned issue linkage is authoritative: a bogus issue_number==pr_number
-	// was dropped above (or an archive arrived without one), so an absent (0)
-	// issue number must not detach a session from its existing issue linkage
-	// (mirror mergeHubMetadata).
-	if meta.IssueNumber == 0 && existingMeta != nil && existingMeta.IssueNumber > 0 {
-		meta.IssueNumber = existingMeta.IssueNumber
-	}
-	// Same invariant for the multi-draft issue_numbers list (mirror
-	// mergeHubMetadata).
-	if len(meta.IssueNumbers) == 0 && existingMeta != nil && len(existingMeta.IssueNumbers) > 0 {
-		meta.IssueNumbers = existingMeta.IssueNumbers
-	}
+		// Late out-of-order "active" updates must never regress a finalized
+		// (closed) session back to active. The check runs under the Update
+		// lock so a concurrent finalize cannot commit between the check and
+		// the writes below; the fn error aborts the update with no save and
+		// no writes.
+		if isActiveUpdate && existing != nil && existing.Status == sessions.StatusClosed {
+			lateActive = true
+			return nil, errLateActiveClosed
+		}
 
-	// Late out-of-order "active" updates must never regress a finalized
-	// (closed) session back to active. The check runs under metaMu so a
-	// concurrent finalize cannot commit between the check and the writes
-	// below.
-	if isActiveUpdate {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		existing, err := s.loadMetadata(ctx, sessionID)
-		cancel()
-		if err == nil && existing != nil && existing.Status == sessions.StatusClosed {
+		if len(transcriptBytes) > 0 {
+			if err := s.store.Put(r.Context(), sessions.CompactedKey(sessionID), transcriptBytes, sessions.PartContentType); err != nil {
+				return nil, err
+			}
+			meta.PartCount = 1
+		}
+
+		if len(patchBytes) > 0 {
+			if err := s.store.Put(r.Context(), sessions.WipPatchKey(sessionID), patchBytes, sessions.PartContentType); err != nil {
+				log.Printf("archive %s: failed to store wip patch: %v", sessionID, err)
+				patchWarning = "wip patch dropped: store error: " + err.Error()
+				meta.HasWipPatch = false
+				meta.WipPatchBaseSHA = ""
+				// The previously stored wip.patch.gz (if any) remains in the store
+				// and is still served by the store-direct GET/MCP paths, so preserve
+				// the existing linkage rather than clearing it.
+				if existing != nil && existing.HasWipPatch {
+					meta.HasWipPatch = true
+					meta.WipPatchBaseSHA = existing.WipPatchBaseSHA
+				}
+			}
+		}
+		return meta, nil
+	})
+	if uerr != nil {
+		if lateActive {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"success":   false,
 				"error":     "session is already closed; ignoring late active update",
@@ -271,34 +298,7 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-	}
-
-	if len(transcriptBytes) > 0 {
-		if err := s.store.Put(r.Context(), sessions.CompactedKey(sessionID), transcriptBytes, sessions.PartContentType); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-			return
-		}
-		meta.PartCount = 1
-	}
-
-	if len(patchBytes) > 0 {
-		if err := s.store.Put(r.Context(), sessions.WipPatchKey(sessionID), patchBytes, sessions.PartContentType); err != nil {
-			log.Printf("archive %s: failed to store wip patch: %v", sessionID, err)
-			patchWarning = "wip patch dropped: store error: " + err.Error()
-			meta.HasWipPatch = false
-			meta.WipPatchBaseSHA = ""
-			// The previously stored wip.patch.gz (if any) remains in the store
-			// and is still served by the store-direct GET/MCP paths, so preserve
-			// the existing linkage rather than clearing it.
-			if existingMeta != nil && existingMeta.HasWipPatch {
-				meta.HasWipPatch = true
-				meta.WipPatchBaseSHA = existingMeta.WipPatchBaseSHA
-			}
-		}
-	}
-
-	if err := s.saveMetadata(r.Context(), meta); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": uerr.Error()})
 		return
 	}
 

@@ -222,8 +222,9 @@ func (s *loadOrderSpawner) Stop(context.Context, string) error { return nil }
 func (s *loadOrderSpawner) CloseAll() error                    { return nil }
 
 // TestArchiveGuardSnapshotsRunningAfterLoad verifies the 409 guard snapshots
-// running state under metaMu, after loadMetadata — not before. A session that
-// starts between the snapshot and the save must not be archivable.
+// running state under the state-layer update lock, after the metadata load —
+// not before. A session that starts between the snapshot and the save must
+// not be archivable.
 func TestArchiveGuardSnapshotsRunningAfterLoad(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())

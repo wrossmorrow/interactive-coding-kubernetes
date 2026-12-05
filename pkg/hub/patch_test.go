@@ -805,7 +805,8 @@ func TestWipPatchPreservationSerializedWithConcurrentFinalize(t *testing.T) {
 		h.ServeHTTP(w, reqA)
 		aCode <- w.Code
 	}()
-	// Wait until update A is inside the store, blocked mid-commit holding metaMu.
+	// Wait until update A is inside the store, blocked mid-commit holding the
+	// state-layer update lock.
 	<-wrapped.signal
 
 	bCode := make(chan int, 1)
@@ -814,8 +815,8 @@ func TestWipPatchPreservationSerializedWithConcurrentFinalize(t *testing.T) {
 		h.ServeHTTP(w, reqB)
 		bCode <- w.Code
 	}()
-	// Let update B reach the metaMu wait before A releases, so it cannot observe
-	// the pre-A state.
+	// Let update B reach the state-layer update lock wait before A releases,
+	// so it cannot observe the pre-A state.
 	time.Sleep(200 * time.Millisecond)
 	close(wrapped.proceed)
 
