@@ -171,24 +171,46 @@ func (s *PostgresBoardCacheStore) UpsertRepo(ctx context.Context, rec RepoCacheR
 	return upsertRepoCache(ctx, s.pool, rec)
 }
 
-// ExtendRepoRateLimit implements BoardCacheStore: monotonically raise the
-// repo's rate-limit deadline (GREATEST keeps the later value, so a stale or
-// zero incoming value cannot lower an existing deadline). A zero until is a
-// no-op; an empty repo key is rejected. A repo row that does not exist yet
-// is created with only the deadline set — the same guarded-row fallback as
-// MemoryBoardCacheStore — so the deadline can never be silently dropped.
+// ExtendRepoRateLimit implements BoardCacheStore: the single-repo form of
+// ExtendRepoRateLimits (same batched guarded upsert, one repo). Monotonically
+// raises the repo's rate-limit deadline (GREATEST keeps the later value, so a
+// stale or zero incoming value cannot lower an existing deadline). A zero
+// until is a no-op; an empty repo key is rejected. A repo row that does not
+// exist yet is created with only the deadline set — the same guarded-row
+// fallback as MemoryBoardCacheStore — so the deadline can never be silently
+// dropped.
 func (s *PostgresBoardCacheStore) ExtendRepoRateLimit(ctx context.Context, repo string, until time.Time) error {
-	return extendRepoRateLimit(ctx, s.pool, repo, until)
+	return extendRepoRateLimits(ctx, s.pool, []string{repo}, until)
 }
 
-func extendRepoRateLimit(ctx context.Context, ex boardCacheExecer, repo string, until time.Time) error {
-	if repo == "" {
-		return errors.New("state: ExtendRepoRateLimit requires a repo key")
-	}
+// ExtendRepoRateLimits implements BoardCacheStore: the batched form of
+// ExtendRepoRateLimit — one statement for the whole repo set instead of one
+// per repo.
+func (s *PostgresBoardCacheStore) ExtendRepoRateLimits(ctx context.Context, repos []string, until time.Time) error {
+	return extendRepoRateLimits(ctx, s.pool, repos, until)
+}
+
+func extendRepoRateLimits(ctx context.Context, ex boardCacheExecer, repos []string, until time.Time) error {
 	if until.IsZero() {
 		return nil
 	}
-	_, err := ex.Exec(ctx, boardExtendRateLimitSQL, repo, until)
+	seen := make(map[string]bool, len(repos))
+	clean := make([]string, 0, len(repos))
+	for _, r := range repos {
+		r = strings.TrimSpace(r)
+		if r == "" || seen[r] {
+			continue
+		}
+		seen[r] = true
+		clean = append(clean, r)
+	}
+	if len(clean) == 0 {
+		if len(repos) > 0 {
+			return errors.New("state: ExtendRepoRateLimits requires at least one repo key")
+		}
+		return nil
+	}
+	_, err := ex.Exec(ctx, boardExtendRateLimitsSQL, clean, until)
 	return err
 }
 
@@ -263,25 +285,32 @@ LIMIT 1 FOR UPDATE SKIP LOCKED`
 
 const boardClaimRepoUpdateSQL = `UPDATE repos SET next_poll_at = $2, last_polled_at = $1 WHERE repo = $3`
 
-// boardExtendRateLimitSQL raises the rate-limit deadline monotonically:
-// GREATEST(COALESCE(rate_limited_until, $2), $2) keeps the later of the
+// boardExtendRateLimitsSQL raises the rate-limit deadline monotonically:
+// GREATEST(COALESCE(repos.rate_limited_until, $2), $2) keeps the later of the
 // stored deadline and the incoming one (a NULL column collapses to the
 // incoming value), so a stale or zero incoming deadline can never lower —
 // let alone clear — a peer replica's active backoff. The deadline still
 // expires naturally: every reader compares it against now.
 //
-// It is an upsert, not a bare UPDATE: when the repo row does not exist (e.g.
-// the preceding write-through upsert in logFetchError failed and was only
-// logged) the INSERT branch creates a row with the deadline set, mirroring
+// It is an upsert, not a bare UPDATE: when a repo row does not exist the
+// INSERT branch creates a row with the deadline set, mirroring
 // MemoryBoardCacheStore.ExtendRepoRateLimit, which creates a guarded row for
 // the same call. A plain UPDATE would match 0 rows and silently drop the
 // cross-replica backoff. The inserted row defaults next_poll_at to now()
 // (immediately claimable) but is guarded by rate_limited_until, exactly like
 // the memory row with its zero (due-now) schedule.
-const boardExtendRateLimitSQL = `INSERT INTO repos (repo, rate_limited_until)
-VALUES ($1, $2)
+//
+// It is batched over $1 (a text[] repo set) via unnest so the 429 path costs
+// ONE statement for every known repo, not one per repo: a rate-limit storm
+// (a 429 from each concurrent fetch path, each fanning out to the full repo
+// set) would otherwise amplify into 2N sequential Postgres writes per event.
+// In the conflict branch the unqualified rate_limited_until refers to the
+// existing row, so GREATEST keeps the later of stored and incoming deadline
+// per repo; EXCLUDED is never read.
+const boardExtendRateLimitsSQL = `INSERT INTO repos (repo, rate_limited_until)
+SELECT r, $2 FROM unnest($1::text[]) AS r
 ON CONFLICT (repo) DO UPDATE SET
-	rate_limited_until = GREATEST(COALESCE(rate_limited_until, $2), $2)`
+	rate_limited_until = GREATEST(COALESCE(repos.rate_limited_until, $2), $2)`
 
 // boardCacheTxStarter is the narrow SQL surface ClaimDueRepo needs; both
 // *pgxpool.Pool and test fakes satisfy it.

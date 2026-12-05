@@ -57,6 +57,15 @@ type BoardCacheStore interface {
 	// with only the deadline set (a guarded, rate-limit-blocked row), so the
 	// deadline is never silently dropped.
 	ExtendRepoRateLimit(ctx context.Context, repo string, until time.Time) error
+	// ExtendRepoRateLimits is the batched form of ExtendRepoRateLimit: one
+	// statement per call for the whole repo set (Postgres: a single
+	// unnest-based guarded upsert) instead of one round-trip per repo. It
+	// matters on the 429 path, where every rate-limit event fans out to all
+	// known repos: N repos cost 1 statement, not N, so a rate-limit storm
+	// does not amplify into sequential Postgres writes. Empty keys are
+	// skipped; the same monotonic and create-guarded-row semantics as
+	// ExtendRepoRateLimit apply to each repo.
+	ExtendRepoRateLimits(ctx context.Context, repos []string, until time.Time) error
 	Close() error
 }
 
@@ -254,6 +263,20 @@ func (m *MemoryBoardCacheStore) UpsertRepo(_ context.Context, rec RepoCacheRecor
 // A repo row that does not exist yet is created with only the deadline set
 // (zero NextPollAt = due now, still guarded by the deadline).
 func (m *MemoryBoardCacheStore) ExtendRepoRateLimit(_ context.Context, repo string, until time.Time) error {
+	if repo == "" {
+		return nil
+	}
+	return m.extendRepoRateLimitsLocked([]string{repo}, until)
+}
+
+// ExtendRepoRateLimits implements BoardCacheStore: the batched form of
+// ExtendRepoRateLimit — every repo gets the same monotonic, guarded-row
+// deadline extension under one lock acquisition. Empty keys are skipped.
+func (m *MemoryBoardCacheStore) ExtendRepoRateLimits(_ context.Context, repos []string, until time.Time) error {
+	return m.extendRepoRateLimitsLocked(repos, until)
+}
+
+func (m *MemoryBoardCacheStore) extendRepoRateLimitsLocked(repos []string, until time.Time) error {
 	if until.IsZero() {
 		return nil
 	}
@@ -262,16 +285,21 @@ func (m *MemoryBoardCacheStore) ExtendRepoRateLimit(_ context.Context, repo stri
 	if m.repos == nil {
 		m.repos = map[string]RepoCacheRecord{}
 	}
-	key := repoKey(repo)
-	rec, ok := m.repos[key]
-	if ok && !until.After(rec.RateLimitedUntil) {
-		return nil
+	for _, repo := range repos {
+		if repo == "" {
+			continue
+		}
+		key := repoKey(repo)
+		rec, ok := m.repos[key]
+		if ok && !until.After(rec.RateLimitedUntil) {
+			continue
+		}
+		if !ok {
+			rec = RepoCacheRecord{Repo: repo}
+		}
+		rec.RateLimitedUntil = until
+		m.repos[key] = rec.clone()
 	}
-	if !ok {
-		rec = RepoCacheRecord{Repo: repo}
-	}
-	rec.RateLimitedUntil = until
-	m.repos[key] = rec.clone()
 	return nil
 }
 
