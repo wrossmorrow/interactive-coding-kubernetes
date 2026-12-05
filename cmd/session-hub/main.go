@@ -38,6 +38,7 @@ func main() {
 		spawnerMode           = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
 		storeDir              = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket is empty)")
 		gcsBucket             = flag.String("gcs-bucket", os.Getenv("SESSION_GCS_BUCKET"), "GCS bucket for session storage (uses Workload Identity / ADC)")
+		tokenSigningKey       = flag.String("token-signing-key", envOr("SESSION_TOKEN_SIGNING_KEY", ""), "optional shared per-session token signing key (raw bytes, >=32 chars; no decoding); when non-empty, tokens are derived via HMAC-SHA256 so any hub replica verifies any sandbox pod's uploads (multi-replica mode)")
 		databaseURL           = flag.String("database-url", envOr("DATABASE_URL", ""), "optional Postgres connection URL for session-metadata state (e.g. postgres://user:pass@host/db); empty = object-store-backed state (default, fully backwards-compatible). The object store (--gcs-bucket/--store-dir) remains required because non-metadata objects still live there.")
 		backfillFromStore     = flag.Bool("backfill-from-store", envBool("BACKFILL_FROM_STORE", false), "one-time import of existing store metadata.json objects into the Postgres sessions table (requires --database-url; also runs automatically when the table is empty; existing rows are never overwritten)")
 		workDir               = flag.String("work-dir", envOr("SESSION_WORK_DIR", ".dev/work"), "local work directory for LocalSpawner")
@@ -91,6 +92,12 @@ func main() {
 		if err != nil || u.Scheme == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			log.Fatalf("invalid --public-url=%q (want an absolute http(s) URL like https://agents.example.com)", *publicURL)
 		}
+	}
+	// Startup validation for the optional stateless token signing key: the
+	// raw bytes are used as-is (no decoding); non-empty but too short is a
+	// misconfiguration that must not silently degrade to per-process tokens.
+	if strings.TrimSpace(*tokenSigningKey) != "" && len(*tokenSigningKey) < 32 {
+		log.Fatalf("invalid --token-signing-key: must be at least 32 bytes (raw bytes, no decoding) or empty")
 	}
 
 	var (
@@ -273,6 +280,7 @@ func main() {
 		HubBaseURL:             hubBaseURL,
 		ArchiveSinkToken:       *archiveSinkToken,
 		MCPTokens:              mcpTokens,
+		TokenSigningKey:        []byte(*tokenSigningKey),
 		TokenLookup:            tokenLookup,
 		AnalystTokenLookup:     analystTokenLookup,
 		AllowedHosts:           strings.Split(*allowedHosts, ","),
