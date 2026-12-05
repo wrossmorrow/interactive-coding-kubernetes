@@ -1,0 +1,172 @@
+package hub
+
+import (
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// ---------- JSON data shapes for GET /api/board ----------
+
+// BoardIssue is the GitHub-side issue summary shown on a board card.
+type BoardIssue struct {
+	Number    int      `json:"number"`
+	Title     string   `json:"title,omitempty"`
+	State     string   `json:"state"`
+	ClosedAt  string   `json:"closed_at"`
+	UpdatedAt string   `json:"updated_at,omitempty"`
+	Labels    []string `json:"labels"`
+	HTMLURL   string   `json:"html_url"`
+}
+
+// BoardPR is the GitHub-side pull request summary shown on a board card.
+type BoardPR struct {
+	Number         int      `json:"number"`
+	Title          string   `json:"title"`
+	State          string   `json:"state"`
+	Merged         bool     `json:"merged"`
+	MergedAt       string   `json:"merged_at"`
+	MergeCommitSHA string   `json:"merge_commit_sha"`
+	Base           string   `json:"base"`
+	Head           string   `json:"head"`
+	Body           string   `json:"body"`
+	ChangedFiles   int      `json:"changed_files"`
+	Additions      int      `json:"additions"`
+	Deletions      int      `json:"deletions"`
+	HTMLURL        string   `json:"html_url"`
+	Labels         []string `json:"labels,omitempty"`
+	// ReviewState is the PR's GitHub review state ("approved",
+	// "changes_requested", "commented", or "unreviewed"), derived from the
+	// newest qualifying review. It is only populated for open, unmerged PRs;
+	// merged/closed cards carry the "PR merged"/"PR closed" chips instead.
+	ReviewState string `json:"review_state,omitempty"`
+}
+
+// BoardCheck is a single check-run on the merge (or head) commit.
+type BoardCheck struct {
+	Id         int64  `json:"id,omitempty"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+
+// BoardRun is a single post-merge workflow run shown on a board card.
+type BoardRun struct {
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	HTMLURL    string `json:"html_url"`
+}
+
+// BoardPolicy is the automerge-policy comparison for a card's PR.
+type BoardPolicy struct {
+	Present         bool     `json:"present"`
+	MaxChangedFiles int      `json:"max_changed_files"`
+	MaxChangedLines int      `json:"max_changed_lines"`
+	WithinFiles     bool     `json:"within_files"`
+	WithinLines     bool     `json:"within_lines"`
+	BlockedPathHits []string `json:"blocked_path_hits"`
+}
+
+// BoardRelease is a tagged release that contains a card's merged PR.
+// PublishedAt stays empty: GitHub's list-tags response carries no publish
+// date, only the tag name (html_url links to the tag's tree).
+type BoardRelease struct {
+	Tag         string `json:"tag"`
+	Name        string `json:"name,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
+	HTMLURL     string `json:"html_url,omitempty"`
+}
+
+// BoardStats is the local rollup of sessions in a card.
+type BoardStats struct {
+	Tokens              map[string]float64 `json:"tokens"`
+	ToolCalls           int64              `json:"tool_calls"`
+	ReviewSessions      int                `json:"review_sessions"`
+	FixSessions         int                `json:"fix_sessions"`
+	Wakeups             int                `json:"wakeups"`
+	LastReviewSessionID string             `json:"last_review_session_id,omitempty"`
+}
+
+// BoardCard is one pipeline task: a GitHub issue/PR stitched with the
+// sessions that advanced it.
+type BoardCard struct {
+	Repo        string              `json:"repo"`
+	IssueNumber int                 `json:"issue_number,omitempty"`
+	Issue       *BoardIssue         `json:"issue"`
+	PRNumber    int                 `json:"pr_number,omitempty"`
+	PR          *BoardPR            `json:"pr"`
+	Checks      []BoardCheck        `json:"checks"`
+	MainBuild   *BoardRun           `json:"main_build"`
+	Policy      *BoardPolicy        `json:"policy"`
+	Sessions    []sessions.Metadata `json:"sessions"`
+	Stats       BoardStats          `json:"stats"`
+	Release     *BoardRelease       `json:"release,omitempty"`
+}
+
+// boardResponse is the body of GET /api/board.
+type boardResponse struct {
+	GeneratedAt      string            `json:"generated_at"`
+	GitHubConfigured bool              `json:"github_configured"`
+	Cards            []BoardCard       `json:"cards"`
+	LatestTags       map[string]string `json:"latest_tags,omitempty"`
+}
+
+// ---------- Watcher-internal cache shapes ----------
+
+// PullInfo is the subset of GitHub's pulls response used by the board.
+type PullInfo struct {
+	Number         int      `json:"number"`
+	Title          string   `json:"title"`
+	State          string   `json:"state"`
+	Merged         bool     `json:"merged"`
+	MergedAt       string   `json:"merged_at"`
+	MergeCommitSHA string   `json:"merge_commit_sha"`
+	Body           string   `json:"body"`
+	HTMLURL        string   `json:"html_url"`
+	ChangedFiles   int      `json:"changed_files"`
+	Additions      int      `json:"additions"`
+	Deletions      int      `json:"deletions"`
+	Base           string   `json:"base"`
+	Head           string   `json:"head"`
+	HeadSHA        string   `json:"head_sha"`
+	Labels         []string `json:"labels,omitempty"`
+}
+
+// IssueInfo is the subset of GitHub's issues response used by the board.
+type IssueInfo struct {
+	Number    int      `json:"number"`
+	Title     string   `json:"title,omitempty"`
+	State     string   `json:"state"`
+	ClosedAt  string   `json:"closed_at"`
+	UpdatedAt string   `json:"updated_at,omitempty"`
+	Labels    []string `json:"labels"`
+	HTMLURL   string   `json:"html_url"`
+}
+
+// CheckRunInfo is a single check-run on a commit.
+type CheckRunInfo struct {
+	Id         int64  `json:"id"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+
+// ActionsRunInfo is a single workflow run.
+type ActionsRunInfo struct {
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	HTMLURL    string `json:"html_url"`
+	CreatedAt  string `json:"created_at"`
+	// Path is the workflow file path (e.g. ".github/workflows/ci.yml"); when
+	// absent, Name is the fallback. Together they identify the workflow so
+	// superseded runs can be grouped and only each workflow's newest run can
+	// decide its verdict.
+	Path string `json:"path,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+// AutomergePolicy is the subset of the repo's automerge-policy.json used for
+// board comparison. MaxChangedFiles/MaxChangedLines are nil when absent.
+type AutomergePolicy struct {
+	MaxChangedFiles *int     `json:"maxChangedFiles"`
+	MaxChangedLines *int     `json:"maxChangedLines"`
+	BlockedPaths    []string `json:"blockedPaths"`
+}

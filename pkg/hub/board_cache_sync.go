@@ -1,0 +1,640 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+)
+
+// boardCacheForge is the forge label the GitHub-only watcher writes; empty
+// on read means the same thing (pre-label records).
+const boardCacheForge = "github"
+
+// boardCacheClockOverlap is the safety margin subtracted from the
+// high-water mark before it is passed to LoadBoardCacheSince. The mark is
+// the hub pod's clock; every store upsert stamps changed_at with the DB
+// clock (now()). If the app clock leads the DB clock by more than the load
+// query's latency, a peer's upsert committing after a load's snapshot but
+// numerically before the captured mark would be invisible to that load and
+// fail changed_at > mark for every later load — stranded stale until the
+// row changes again. Re-reading the overlap window is cheap and idempotent:
+// applyBoardSnapshotLocked dedupes via jsonDeepEqual and only real payload
+// diffs count as changes.
+const boardCacheClockOverlap = 2 * time.Second
+
+// prCacheEnvelope is the hub-owned opaque JSON shape of PRCacheRecord.Data:
+// the PR's whole watcher cache bundle in one record (unknown fields tolerated
+// on decode; the shape is hub-internal).
+type prCacheEnvelope struct {
+	Pull    *PullInfo        `json:"pull,omitempty"`
+	Files   []string         `json:"files,omitempty"`
+	Reviews []PullReview     `json:"reviews,omitempty"`
+	Checks  []CheckRunInfo   `json:"checks,omitempty"`
+	Runs    []ActionsRunInfo `json:"runs,omitempty"`
+	// RunsKnown records that the push-run set was definitively fetched,
+	// including a definitively empty set. JSON omitempty drops an empty
+	// (even non-nil) Runs slice, so without this flag a receiving replica
+	// hydrating a merged PR's row cannot tell "definitively zero runs"
+	// apart from "never fetched".
+	RunsKnown bool `json:"runs_known,omitempty"`
+}
+
+// parseCacheTime parses an ISO-8601 timestamp for a cache-record projection;
+// an empty or unparseable value maps to the zero time (= unset).
+func parseCacheTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// forgeIsGitHub reports whether a record's forge label selects it for
+// hydration by the (GitHub-only) watcher: "github" or empty (unset).
+func forgeIsGitHub(forge string) bool { return forge == "" || forge == boardCacheForge }
+
+// hydrateBoardCache seeds the in-memory board cache from boardCache exactly
+// once, at the top of the first PollOnce (the per-sweep cross-replica
+// re-read of unclaimed repos lives in refreshUnclaimedRepos). Fail-open: a
+// LoadBoardCache error
+// is logged and the sweep proceeds with today's empty-cache behavior.
+// Hydration never marks the sweep changed — the same sweep's fetches
+// (revalidating against the stored ETags) drive change detection.
+func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
+	w.mu.Lock()
+	if w.hydrated {
+		w.mu.Unlock()
+		return
+	}
+	w.hydrated = true
+	store := w.boardCache
+	w.mu.Unlock()
+	if store == nil {
+		return
+	}
+	// Capture the high-water mark BEFORE the query (same as
+	// refreshUnclaimedRepos): a row written concurrently with the load is
+	// guaranteed changed_at > mark (within the app/DB clock skew), so the
+	// first incremental refresh re-reads it even though the hydration
+	// snapshot was already taken without it — its LoadBoardCacheSince call
+	// subtracts boardCacheClockOverlap so writes near the mark (or stamped
+	// slightly before it by a lagging DB clock) are re-read too. A failed
+	// load leaves the mark zero, so every later refresh falls back to a
+	// full load until one succeeds.
+	mark := time.Now()
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		log.Printf("board poll: load board cache failed (cold start): %v", err)
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.boardWatermark.IsZero() {
+		w.boardWatermark = mark
+	}
+	w.applyBoardSnapshotLocked(snap, nil)
+}
+
+// refreshUnclaimedRepos re-reads the shared board cache store and applies
+// its records for every repo NOT in skip (the repos this replica claims and
+// fetches this tick). This is the cross-replica refresh path: a replica
+// never fetches a non-claimed repo itself, so the only way its in-memory
+// board view for that repo stays fresh is to re-read the store the claiming
+// replica writes through. The read is incremental (LoadBoardCacheSince with
+// the boardWatermark high-water mark): only rows changed since the previous
+// refresh are decoded and compared, so steady-state cost is O(delta) instead
+// of a full-table reload per sweep. Fail-open: a load error is logged and
+// the sweep proceeds on the current in-memory data without advancing the
+// mark (the next refresh re-reads the same window). Returns whether any
+// applied payload record differed from the in-memory state (ETag-only
+// changes do not count), so the caller can mark the sweep changed and
+// broadcast.
+func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string]bool) bool {
+	w.mu.Lock()
+	store := w.boardCache
+	watermark := w.boardWatermark
+	w.mu.Unlock()
+	if store == nil {
+		return false
+	}
+	// Capture the mark BEFORE the query: rows changed after it are picked
+	// up by the next refresh, rows changed before it were covered by this
+	// one (changed_at > previous watermark). No gap between sweeps within
+	// one clock domain. The query subtracts boardCacheClockOverlap: the
+	// mark is app-clock while changed_at is the DB clock, so without the
+	// margin a peer upsert whose changed_at lands numerically before the
+	// mark (DB clock behind app clock) would be skipped by every future
+	// load. The re-read overlap window is idempotent.
+	mark := time.Now()
+	snap, err := store.LoadBoardCacheSince(ctx, watermark.Add(-boardCacheClockOverlap))
+	if err != nil {
+		log.Printf("board poll: refresh board cache failed: %v", err)
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.boardWatermark = mark
+	return w.applyBoardSnapshotLocked(snap, skip)
+}
+
+// applyBoardSnapshotLocked applies a loaded snapshot to the in-memory board
+// cache, skipping records whose repo is in skip (nil skips nothing). The
+// caller must hold w.mu. Returns whether any applied payload record
+// (tags, policy, issue info, PR pull/files/reviews/checks/runs, release
+// chip) differed from the current in-memory state; ETag-only changes do not
+// count. On one-shot hydration the result is deliberately ignored: the same
+// sweep's fetches drive change detection.
+func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
+	changed := false
+	now := time.Now()
+	for _, rec := range snap.Repos {
+		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
+			continue
+		}
+		for kind, v := range rec.ETags {
+			// The open-issues ETag is deliberately not hydrated: the repos row
+			// does not persist the open-issue list payload, so restoring the
+			// ETag would make the first sweep a 304 and leave openIssuesData
+			// empty — zero-session backlog cards would silently vanish until a
+			// real issue change busts the ETag. Force a full re-fetch instead.
+			if kind == "open_issues" {
+				continue
+			}
+			w.etags[kind+":"+rec.Repo] = v
+		}
+		if len(rec.Tags) > 0 {
+			var tags []BoardRelease
+			if json.Unmarshal(rec.Tags, &tags) == nil {
+				if !jsonDeepEqual(w.tagsData[rec.Repo], tags) {
+					changed = true
+				}
+				w.tagsData[rec.Repo] = tags
+				w.tagsFetched[rec.Repo] = true
+			}
+		}
+		if len(rec.AutomergePolicy) > 0 {
+			var pol AutomergePolicy
+			if json.Unmarshal(rec.AutomergePolicy, &pol) == nil {
+				if !jsonDeepEqual(w.policyData[rec.Repo], &pol) {
+					changed = true
+				}
+				w.policyData[rec.Repo] = &pol
+			}
+		}
+		if rec.NotFoundUntil.After(now) {
+			w.notFoundCache[rec.Repo] = rec.NotFoundUntil
+		}
+		if rec.RateLimitedUntil.After(now) && rec.RateLimitedUntil.After(w.rateLimitedUntil) {
+			w.rateLimitedUntil = rec.RateLimitedUntil
+		}
+	}
+	for _, rec := range snap.Issues {
+		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) || len(rec.Data) == 0 {
+			continue
+		}
+		var info IssueInfo
+		if json.Unmarshal(rec.Data, &info) != nil {
+			continue
+		}
+		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
+		if !jsonDeepEqual(w.issueData[key], &info) {
+			changed = true
+		}
+		w.issueData[key] = &info
+		if rec.ETag != "" {
+			w.etags["issue:"+key] = rec.ETag
+		}
+	}
+	for _, rec := range snap.PRs {
+		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
+			continue
+		}
+		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
+		for kind, v := range rec.ETags {
+			switch kind {
+			case "pr", "files", "pr-reviews":
+				w.etags[kind+":"+key] = v
+			case "checks":
+				if rec.HeadSHA != "" {
+					w.etags["checks:"+rec.Repo+"#"+rec.HeadSHA] = v
+				}
+			case "runs":
+				if rec.MergeCommitSHA != "" {
+					w.etags["runs:"+rec.Repo+"#"+rec.MergeCommitSHA] = v
+				}
+			}
+		}
+		if len(rec.Data) > 0 {
+			var env prCacheEnvelope
+			if json.Unmarshal(rec.Data, &env) == nil {
+				if env.Pull != nil {
+					if !jsonDeepEqual(w.prData[key], env.Pull) {
+						changed = true
+					}
+					w.prData[key] = env.Pull
+				}
+				if len(env.Files) > 0 {
+					if !jsonDeepEqual(w.filesData[key], env.Files) {
+						changed = true
+					}
+					w.filesData[key] = env.Files
+				}
+				if len(env.Reviews) > 0 {
+					if !jsonDeepEqual(w.reviewsData[key], env.Reviews) {
+						changed = true
+					}
+					w.reviewsData[key] = env.Reviews
+				}
+				if env.Pull != nil && env.Pull.HeadSHA != "" && len(env.Checks) > 0 {
+					ck := rec.Repo + "#" + env.Pull.HeadSHA
+					if !jsonDeepEqual(w.checksData[ck], env.Checks) {
+						changed = true
+					}
+					w.checksData[ck] = env.Checks
+				}
+				if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && (len(env.Runs) > 0 || env.RunsKnown) {
+					// Hydrate the run set's definitiveness regardless of whether
+					// the payload is empty: a definitively empty set (RunsKnown)
+					// must restore runsFetched, or the vacuous-terminal streak on
+					// this replica could never advance on 304-only sweeps.
+					rk := rec.Repo + "#" + env.Pull.MergeCommitSHA
+					if !jsonDeepEqual(w.runsData[rk], env.Runs) {
+						changed = true
+					}
+					w.runsData[rk] = env.Runs
+					w.runsFetched[rk] = true
+				}
+			}
+		}
+		if rec.ReleaseTag != "" {
+			if existing := w.releaseData[key]; existing == nil ||
+				existing.Tag != rec.ReleaseTag || existing.Name != rec.ReleaseTag {
+				changed = true
+			}
+			w.releaseData[key] = &BoardRelease{Tag: rec.ReleaseTag, Name: rec.ReleaseTag}
+		}
+		if rec.ReleaseResolved {
+			w.releaseDone[key] = true
+		}
+	}
+	return changed
+}
+
+// upsertRepoCache writes through the repo's current watcher cache row: the
+// record is built under w.mu, the store is invoked outside the lock, and
+// errors are logged and swallowed (fail-open — persist failures never fail
+// or block the sweep).
+func (w *TaskWatcher) upsertRepoCache(ctx context.Context, repo string) {
+	w.mu.Lock()
+	store := w.boardCache
+	if store == nil {
+		w.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	rec := state.RepoCacheRecord{Repo: repo, Forge: boardCacheForge, ETags: map[string]string{}}
+	// The open-issues ETag is deliberately not persisted: the repos row stores
+	// no payload column for the open-issue list, so a hydrated ETag without
+	// its payload would 304 the first post-restart sweep and leave
+	// openIssuesData empty (backlog cards vanish). Persisting no ETag means
+	// every startup re-fetches the open-issue list in full.
+	for _, kind := range []string{"tags", "policy"} {
+		if v, ok := w.etags[kind+":"+repo]; ok {
+			rec.ETags[kind] = v
+		}
+	}
+	if exp, ok := w.notFoundCache[repo]; ok {
+		rec.NotFoundUntil = exp
+	}
+	if w.rateLimitedUntil.After(now) {
+		rec.RateLimitedUntil = w.rateLimitedUntil
+	}
+	if len(w.tagsData[repo]) > 0 {
+		if b, err := json.Marshal(w.tagsData[repo]); err == nil {
+			rec.Tags = b
+		}
+		rec.LastPolledAt = now
+		if w.interval > 0 {
+			rec.NextPollAt = now.Add(w.interval)
+		}
+	}
+	if p := w.policyData[repo]; p != nil {
+		if b, err := json.Marshal(p); err == nil {
+			rec.AutomergePolicy = b
+		}
+	}
+	w.mu.Unlock()
+	if err := store.UpsertRepo(ctx, rec); err != nil {
+		log.Printf("board poll: persist repo cache %s: %v", repo, err)
+	}
+}
+
+// upsertIssueCache writes through the issue's current watcher cache row
+// (fail-open, like upsertRepoCache).
+func (w *TaskWatcher) upsertIssueCache(ctx context.Context, repo string, issue int) {
+	w.mu.Lock()
+	store := w.boardCache
+	if store == nil {
+		w.mu.Unlock()
+		return
+	}
+	rec := state.IssueCacheRecord{Repo: repo, Forge: boardCacheForge, Number: issue, FetchedAt: time.Now()}
+	if info := w.issueData[fmt.Sprintf("%s#%d", repo, issue)]; info != nil {
+		if b, err := json.Marshal(info); err == nil {
+			rec.Data = b
+		}
+		rec.State = info.State
+		rec.Title = info.Title
+		rec.UpdatedAt = parseCacheTime(info.UpdatedAt)
+		rec.ClosedAt = parseCacheTime(info.ClosedAt)
+	}
+	if v, ok := w.etags["issue:"+repo+"#"+strconv.Itoa(issue)]; ok {
+		rec.ETag = v
+	}
+	w.mu.Unlock()
+	if err := store.UpsertIssue(ctx, rec); err != nil {
+		log.Printf("board poll: persist issue cache %s#%d: %v", repo, issue, err)
+	}
+}
+
+// upsertPRCache writes through the PR's current watcher cache row: the whole
+// bundle envelope, the per-kind ETags, and the release projections
+// (fail-open).
+func (w *TaskWatcher) upsertPRCache(ctx context.Context, repo string, pr int) {
+	w.mu.Lock()
+	store := w.boardCache
+	if store == nil {
+		w.mu.Unlock()
+		return
+	}
+	key := fmt.Sprintf("%s#%d", repo, pr)
+	rec := state.PRCacheRecord{Repo: repo, Forge: boardCacheForge, Number: pr, FetchedAt: time.Now(), ETags: map[string]string{}}
+	var env prCacheEnvelope
+	if info := w.prData[key]; info != nil {
+		env.Pull = info
+		rec.State = info.State
+		rec.Merged = info.Merged
+		rec.HeadSHA = info.HeadSHA
+		rec.MergeCommitSHA = info.MergeCommitSHA
+	}
+	env.Files = w.filesData[key]
+	env.Reviews = w.reviewsData[key]
+	if env.Pull != nil && env.Pull.HeadSHA != "" {
+		if v, ok := w.etags["checks:"+repo+"#"+env.Pull.HeadSHA]; ok {
+			rec.ETags["checks"] = v
+		}
+		env.Checks = w.checksData[repo+"#"+env.Pull.HeadSHA]
+	}
+	if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" {
+		rk := repo + "#" + env.Pull.MergeCommitSHA
+		if v, ok := w.etags["runs:"+rk]; ok {
+			rec.ETags["runs"] = v
+		}
+		env.Runs = w.runsData[rk]
+		// Persist the definitiveness signal (including for a definitively
+		// empty set, whose JSON serialization omitempty drops) so warm
+		// hydration can restore runsFetched on a fresh replica.
+		env.RunsKnown = w.runsFetched[rk]
+	}
+	for _, kind := range []string{"pr", "files", "pr-reviews"} {
+		if v, ok := w.etags[kind+":"+key]; ok {
+			rec.ETags[kind] = v
+		}
+	}
+	if rel := w.releaseData[key]; rel != nil {
+		rec.ReleaseTag = rel.Tag
+	}
+	rec.ReleaseResolved = w.releaseDone[key]
+	if b, err := json.Marshal(env); err == nil {
+		rec.Data = b
+	}
+	w.mu.Unlock()
+	if err := store.UpsertPR(ctx, rec); err != nil {
+		log.Printf("board poll: persist PR cache %s#%d: %v", repo, pr, err)
+	}
+}
+
+// claimDueRepos registers the discovered repos with the shared board cache
+// store and atomically claims the due ones for this sweep. With a single
+// watcher every discovered repo is due on the first tick (sweep coverage is
+// identical to pre-claim behavior); with N replicas each repo is claimed by
+// exactly one replica per poll interval, so the total GitHub API load stays
+// roughly constant as replicas scale. A register or claim error fails open:
+// every discovered repo is claimed, so a broken store degrades to duplicated
+// sweeps rather than a stalled board.
+func (w *TaskWatcher) claimDueRepos(ctx context.Context, repoSet map[string]bool) map[string]bool {
+	claimed := make(map[string]bool, len(repoSet))
+	store := w.boardCache
+	if store == nil {
+		for r := range repoSet {
+			claimed[r] = true
+		}
+		return claimed
+	}
+	repos := make([]string, 0, len(repoSet))
+	for r := range repoSet {
+		repos = append(repos, r)
+	}
+	sort.Strings(repos)
+	claimFailed := false
+	if err := store.RegisterRepos(ctx, repos); err != nil {
+		log.Printf("board poll: register repos: %v", err)
+		// Fail open on a registration failure too: if the schedule rows were
+		// never inserted, the claim loop below may find nothing due and every
+		// repo would be skipped — a silently stalled sweep. Duplicated sweeps
+		// are the safe degradation.
+		claimFailed = true
+	}
+	// The claim deadline must be taken AFTER registration: a freshly
+	// registered row's next-poll deadline defaults to the registration
+	// time, and an earlier claim "now" would find nothing due.
+	now := time.Now()
+	for {
+		repo, ok, err := store.ClaimDueRepo(ctx, now, w.interval)
+		if err != nil {
+			log.Printf("board poll: claim due repo: %v", err)
+			claimFailed = true
+			break
+		}
+		if !ok {
+			break
+		}
+		if claimed[repo] {
+			// pollInterval <= 0 leaves the row due again immediately; claim
+			// each repo at most once per sweep so the loop still terminates.
+			break
+		}
+		claimed[repo] = true
+	}
+	if claimFailed {
+		// Fail open on a register/claim error (partial or empty claim set):
+		// sweep every discovered repo rather than stall the board.
+		for r := range repoSet {
+			claimed[r] = true
+		}
+	}
+	return claimed
+}
+
+// pruneUnreferencedLocked evicts cache entries no longer referenced by any
+// card in this sweep's board (cards includes synthesized zero-session
+// backlog cards): per-item etags, files/reviews/checks/runs data, the
+// companion run flags, and the prData/issueData/releaseData/releaseDone
+// caches themselves. Cards don't carry SHAs, so head/merge SHAs are
+// resolved through prData before it is pruned. Caller must hold w.mu.
+//
+// Terminal (merged) cards stop being polled but remain in cards, so their
+// pr/checks/runs entries stay live and merged-card chips keep rendering.
+// All evicted maps are pure re-fetchable cache data, so eviction is
+// correctness-safe: the worst observable effect is a fresh fetch instead of
+// a 304, and a re-referenced SHA/PR repopulates on the next poll of an
+// eligible card. Per-repo etags (policy:, open_issues:, tags:) have no
+// per-item referent and are left untouched.
+func (w *TaskWatcher) pruneUnreferencedLocked(cards []*taskCard) {
+	livePRs := make(map[string]bool, len(cards))
+	liveIssues := make(map[string]bool)
+	liveHeadSHAs := make(map[string]bool)
+	liveMergeSHAs := make(map[string]bool)
+	for _, c := range cards {
+		if c == nil {
+			continue
+		}
+		if c.prNumber > 0 {
+			prKey := fmt.Sprintf("%s#%d", c.repo, c.prNumber)
+			livePRs[prKey] = true
+			if pr := w.prData[prKey]; pr != nil {
+				if pr.HeadSHA != "" {
+					liveHeadSHAs[fmt.Sprintf("%s#%s", c.repo, pr.HeadSHA)] = true
+				}
+				if pr.Merged && pr.MergeCommitSHA != "" {
+					liveMergeSHAs[fmt.Sprintf("%s#%s", c.repo, pr.MergeCommitSHA)] = true
+				}
+			}
+		}
+		if c.issueNumber > 0 {
+			liveIssues[fmt.Sprintf("%s#%d", c.repo, c.issueNumber)] = true
+		}
+	}
+	for key := range w.filesData {
+		if !livePRs[key] {
+			delete(w.filesData, key)
+		}
+	}
+	for key := range w.reviewsData {
+		if !livePRs[key] {
+			delete(w.reviewsData, key)
+		}
+	}
+	for key := range w.checksData {
+		if !liveHeadSHAs[key] {
+			delete(w.checksData, key)
+		}
+	}
+	for key := range w.runsData {
+		if !liveMergeSHAs[key] {
+			delete(w.runsData, key)
+		}
+	}
+	// Companion run flags go in the same sweep: a later re-referenced merge
+	// SHA must not inherit a stale "definitively fetched" flag whose data no
+	// longer exists (postPollTerminalCheck reads runsFetched alongside
+	// runsData).
+	for key := range w.runsFetched {
+		if !liveMergeSHAs[key] {
+			delete(w.runsFetched, key)
+		}
+	}
+	for key := range w.emptyRunsStreak {
+		if !liveMergeSHAs[key] {
+			delete(w.emptyRunsStreak, key)
+		}
+	}
+	// The per-PR/per-issue caches themselves: prData/issueData feed
+	// applyCache/resolveReleases for on-board cards only, and the release
+	// maps are keyed by the same repo#PR keys, so entries whose card
+	// vanished are stale weight. prData is pruned here only after
+	// liveHeadSHAs/liveMergeSHAs were derived from it in the loop above.
+	for key := range w.prData {
+		if !livePRs[key] {
+			delete(w.prData, key)
+		}
+	}
+	for key := range w.issueData {
+		if !liveIssues[key] {
+			delete(w.issueData, key)
+		}
+	}
+	for key := range w.releaseData {
+		if !livePRs[key] {
+			delete(w.releaseData, key)
+		}
+	}
+	for key := range w.releaseDone {
+		if !livePRs[key] {
+			delete(w.releaseDone, key)
+		}
+	}
+	for key := range w.etags {
+		i := strings.IndexByte(key, ':')
+		if i < 0 {
+			continue
+		}
+		prefix, ref := key[:i+1], key[i+1:]
+		var live bool
+		switch prefix {
+		case "pr:", "files:", "pr-reviews:":
+			live = livePRs[ref]
+		case "checks:":
+			live = liveHeadSHAs[ref]
+		case "runs:":
+			live = liveMergeSHAs[ref]
+		case "issue:":
+			live = liveIssues[ref]
+		default:
+			// Per-repo prefixes (policy:, open_issues:, tags:) are
+			// not per-item caches; leave them untouched.
+			continue
+		}
+		if !live {
+			delete(w.etags, key)
+		}
+	}
+}
+
+// pruneNotFoundCacheLocked drops expired negative-cache entries. Caller must
+// hold w.mu.
+func (w *TaskWatcher) pruneNotFoundCacheLocked(now time.Time) {
+	for repo, exp := range w.notFoundCache {
+		if !now.Before(exp) {
+			delete(w.notFoundCache, repo)
+		}
+	}
+}
+
+func jsonDeepEqual(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	aj, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	bj, err := json.Marshal(b)
+	if err != nil {
+		return false
+	}
+	return string(aj) == string(bj)
+}
