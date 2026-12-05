@@ -4693,8 +4693,11 @@ func TestBoardCacheHydrateWarmStart(t *testing.T) {
 		t.Fatalf("write-through rows = repos %d issues %d prs %d, want 1/1/1", len(snap.Repos), len(snap.Issues), len(snap.PRs))
 	}
 	rr, ir, pr := snap.Repos[0], snap.Issues[0], snap.PRs[0]
-	if rr.Forge != "github" || rr.ETags["tags"] == "" || rr.ETags["open_issues"] == "" || len(rr.Tags) == 0 {
+	if rr.Forge != "github" || rr.ETags["tags"] == "" || len(rr.Tags) == 0 {
 		t.Fatalf("repo record = %+v", rr)
+	}
+	if _, ok := rr.ETags["open_issues"]; ok {
+		t.Fatalf("repo record persisted an open_issues etag (%q), want none: the row stores no open-issue payload, so a hydrated etag would 304 the first post-restart sweep and drop backlog cards", rr.ETags["open_issues"])
 	}
 	if ir.Forge != "github" || ir.ETag == "" || ir.Title != "an issue" || ir.State != "open" || len(ir.Data) == 0 {
 		t.Fatalf("issue record = %+v", ir)
@@ -4739,14 +4742,74 @@ func TestBoardCacheHydrateWarmStart(t *testing.T) {
 	}
 	f2.mu.Unlock()
 	for key, want := range map[string]string{
-		"tags:o/r":        rr.ETags["tags"],
-		"open_issues:o/r": rr.ETags["open_issues"],
-		"issue:o/r#10":    ir.ETag,
-		"pull:o/r#9":      pr.ETags["pr"],
+		"tags:o/r":     rr.ETags["tags"],
+		"issue:o/r#10": ir.ETag,
+		"pull:o/r#9":   pr.ETags["pr"],
 	} {
 		if got := seen[key]; got != want {
 			t.Fatalf("etag sent for %s = %q, want stored %q", key, got, want)
 		}
+	}
+	// The open-issues ETag is never persisted, so the warm start must re-fetch
+	// the open-issue list with no etag (not 304 against a stale one).
+	if got := seen["open_issues:o/r"]; got != "" {
+		t.Fatalf("etag sent for open_issues:o/r = %q, want empty (open_issues etags are not persisted)", got)
+	}
+}
+
+// TestBoardCacheHydrateSkipsLegacyOpenIssuesETag is the regression for the
+// warm-hydration gap: a legacy repos row persisted an "open_issues" ETag but
+// not the open-issue list payload. Hydrating that ETag would 304 the first
+// post-restart sweep (the fake fetcher below 304s on exactly that ETag) and
+// leave openIssuesData empty — silently dropping zero-session backlog cards.
+// Hydration must drop the stored etag and re-fetch the list in full.
+func TestBoardCacheHydrateSkipsLegacyOpenIssuesETag(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, boardCacheMeta())
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	cache := state.NewMemoryBoardCacheStore()
+	legacy := state.RepoCacheRecord{
+		Repo: "o/r", Forge: "github",
+		ETags: map[string]string{"open_issues": `W/"stale"`},
+	}
+	if err := cache.UpsertRepo(context.Background(), legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f)
+	f.openIssues["o/r"] = []hub.IssueInfo{
+		{Number: 60, Title: "Backlog issue", State: "open", UpdatedAt: "2026-08-02T00:00:00Z", HTMLURL: "https://example/issue/60"},
+	}
+	// The stale etag would 304 if it were ever hydrated and sent.
+	f.tegs["open_issues:o/r"] = `W/"stale"`
+
+	w := hub.NewTaskWatcher(srv, f, 0, hub.WithBoardCache(cache))
+	w.PollOnce(context.Background())
+
+	f.mu.Lock()
+	sent := f.seenEtag["open_issues:o/r"]
+	calls := f.calls["open_issues:o/r"]
+	f.mu.Unlock()
+	if calls == 0 {
+		t.Fatal("no open-issues fetch after warm start")
+	}
+	if sent != "" {
+		t.Fatalf("open-issues fetch sent stored etag %q, want none (legacy open_issues etags must not hydrate)", sent)
+	}
+
+	views := w.BoardCards([]sessions.Metadata{boardCacheMeta()})
+	var backlog bool
+	for _, c := range views {
+		if c.IssueNumber == 60 {
+			backlog = c.Issue != nil && c.Issue.Title == "Backlog issue" && len(c.Sessions) == 0
+		}
+	}
+	if !backlog {
+		t.Fatalf("backlog card 60 missing after warm start: %+v", views)
 	}
 }
 

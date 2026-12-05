@@ -33,7 +33,10 @@ type BoardCacheSnapshot struct {
 }
 
 // RepoCacheRecord is the persisted per-repo watcher cache: per-kind ETags
-// (the watcher's "tags", "policy", "open_issues" keys), the JSON tag list,
+// (the watcher's "tags" and "policy" keys; the watcher deliberately does not
+// persist an "open_issues" ETag because the record carries no payload column
+// for the open-issue list and a payload-less ETag would 304 the first
+// post-restart fetch), the JSON tag list,
 // the JSON automerge policy (nil/empty = absent), and the
 // negative-cache/rate-limit/poll deadlines. Zero time = unset. Empty Forge
 // means "github".
