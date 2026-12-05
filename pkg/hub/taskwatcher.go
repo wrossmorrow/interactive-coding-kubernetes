@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -1516,6 +1517,13 @@ type TaskWatcher struct {
 	// rate-limit reset deadline observed from a 403/429 response (max of all
 	// observed deadlines; zero = not rate limited).
 	rateLimitedUntil time.Time
+	// boardCache is the forge-agnostic board-cache persistence seam: warm
+	// hydration on the first sweep and fail-open write-through on cache
+	// changes (see hydrateBoardCache / upsertRepoCache / upsertIssueCache /
+	// upsertPRCache).
+	boardCache state.BoardCacheStore
+	// hydrated guards the one-shot board-cache hydration.
+	hydrated bool
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -1531,6 +1539,12 @@ func WithBoardPollWorkers(n int) TaskWatcherOption {
 // open-issue fetches. d <= 0 disables the cache entirely.
 func WithNotFoundCacheTTL(d time.Duration) TaskWatcherOption {
 	return func(w *TaskWatcher) { w.notFoundTTL = d }
+}
+
+// WithBoardCache sets the board-cache persistence seam used for warm
+// hydration and write-through. nil restores the default in-memory store.
+func WithBoardCache(store state.BoardCacheStore) TaskWatcherOption {
+	return func(w *TaskWatcher) { w.boardCache = store }
 }
 
 // NewTaskWatcher creates a board poller. interval<=0 disables Start.
@@ -1569,6 +1583,9 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 	}
 	for _, opt := range opts {
 		opt(w)
+	}
+	if w.boardCache == nil {
+		w.boardCache = state.NewMemoryBoardCacheStore()
 	}
 	if w.boardPollWorkers <= 0 {
 		w.boardPollWorkers = defaultBoardPollWorkers
@@ -1735,9 +1752,284 @@ func (c *taskCard) pollEligible() bool {
 	return time.Since(t) <= 14*24*time.Hour
 }
 
+// boardCacheForge is the forge label the GitHub-only watcher writes; empty
+// on read means the same thing (pre-label records).
+const boardCacheForge = "github"
+
+// prCacheEnvelope is the hub-owned opaque JSON shape of PRCacheRecord.Data:
+// the PR's whole watcher cache bundle in one record (unknown fields tolerated
+// on decode; the shape is hub-internal).
+type prCacheEnvelope struct {
+	Pull    *PullInfo        `json:"pull,omitempty"`
+	Files   []string         `json:"files,omitempty"`
+	Reviews []PullReview     `json:"reviews,omitempty"`
+	Checks  []CheckRunInfo   `json:"checks,omitempty"`
+	Runs    []ActionsRunInfo `json:"runs,omitempty"`
+}
+
+// parseCacheTime parses an ISO-8601 timestamp for a cache-record projection;
+// an empty or unparseable value maps to the zero time (= unset).
+func parseCacheTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// forgeIsGitHub reports whether a record's forge label selects it for
+// hydration by the (GitHub-only) watcher: "github" or empty (unset).
+func forgeIsGitHub(forge string) bool { return forge == "" || forge == boardCacheForge }
+
+// hydrateBoardCache seeds the in-memory board cache from boardCache exactly
+// once, at the top of the first PollOnce. Fail-open: a LoadBoardCache error
+// is logged and the sweep proceeds with today's empty-cache behavior.
+// Hydration never marks the sweep changed — the same sweep's fetches
+// (revalidating against the stored ETags) drive change detection.
+func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
+	w.mu.Lock()
+	if w.hydrated {
+		w.mu.Unlock()
+		return
+	}
+	w.hydrated = true
+	store := w.boardCache
+	w.mu.Unlock()
+	if store == nil {
+		return
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		log.Printf("board poll: load board cache failed (cold start): %v", err)
+		return
+	}
+	now := time.Now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, rec := range snap.Repos {
+		if !forgeIsGitHub(rec.Forge) {
+			continue
+		}
+		for kind, v := range rec.ETags {
+			w.etags[kind+":"+rec.Repo] = v
+		}
+		if len(rec.Tags) > 0 {
+			var tags []BoardRelease
+			if json.Unmarshal(rec.Tags, &tags) == nil {
+				w.tagsData[rec.Repo] = tags
+				w.tagsFetched[rec.Repo] = true
+			}
+		}
+		if len(rec.AutomergePolicy) > 0 {
+			var pol AutomergePolicy
+			if json.Unmarshal(rec.AutomergePolicy, &pol) == nil {
+				w.policyData[rec.Repo] = &pol
+			}
+		}
+		if rec.NotFoundUntil.After(now) {
+			w.notFoundCache[rec.Repo] = rec.NotFoundUntil
+		}
+		if rec.RateLimitedUntil.After(now) && rec.RateLimitedUntil.After(w.rateLimitedUntil) {
+			w.rateLimitedUntil = rec.RateLimitedUntil
+		}
+	}
+	for _, rec := range snap.Issues {
+		if !forgeIsGitHub(rec.Forge) || len(rec.Data) == 0 {
+			continue
+		}
+		var info IssueInfo
+		if json.Unmarshal(rec.Data, &info) != nil {
+			continue
+		}
+		w.issueData[fmt.Sprintf("%s#%d", rec.Repo, rec.Number)] = &info
+		if rec.ETag != "" {
+			w.etags["issue:"+rec.Repo+"#"+strconv.Itoa(rec.Number)] = rec.ETag
+		}
+	}
+	for _, rec := range snap.PRs {
+		if !forgeIsGitHub(rec.Forge) {
+			continue
+		}
+		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
+		for kind, v := range rec.ETags {
+			switch kind {
+			case "pr", "files", "pr-reviews":
+				w.etags[kind+":"+key] = v
+			case "checks":
+				if rec.HeadSHA != "" {
+					w.etags["checks:"+rec.Repo+"#"+rec.HeadSHA] = v
+				}
+			case "runs":
+				if rec.MergeCommitSHA != "" {
+					w.etags["runs:"+rec.Repo+"#"+rec.MergeCommitSHA] = v
+				}
+			}
+		}
+		if len(rec.Data) > 0 {
+			var env prCacheEnvelope
+			if json.Unmarshal(rec.Data, &env) == nil {
+				if env.Pull != nil {
+					w.prData[key] = env.Pull
+				}
+				if len(env.Files) > 0 {
+					w.filesData[key] = env.Files
+				}
+				if len(env.Reviews) > 0 {
+					w.reviewsData[key] = env.Reviews
+				}
+				if env.Pull != nil && env.Pull.HeadSHA != "" && len(env.Checks) > 0 {
+					w.checksData[rec.Repo+"#"+env.Pull.HeadSHA] = env.Checks
+				}
+				if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && len(env.Runs) > 0 {
+					rk := rec.Repo + "#" + env.Pull.MergeCommitSHA
+					w.runsData[rk] = env.Runs
+					w.runsFetched[rk] = true
+				}
+			}
+		}
+		if rec.ReleaseTag != "" {
+			w.releaseData[key] = &BoardRelease{Tag: rec.ReleaseTag, Name: rec.ReleaseTag}
+		}
+		if rec.ReleaseResolved {
+			w.releaseDone[key] = true
+		}
+	}
+}
+
+// upsertRepoCache writes through the repo's current watcher cache row: the
+// record is built under w.mu, the store is invoked outside the lock, and
+// errors are logged and swallowed (fail-open — persist failures never fail
+// or block the sweep).
+func (w *TaskWatcher) upsertRepoCache(ctx context.Context, repo string) {
+	w.mu.Lock()
+	store := w.boardCache
+	if store == nil {
+		w.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	rec := state.RepoCacheRecord{Repo: repo, Forge: boardCacheForge, ETags: map[string]string{}}
+	for _, kind := range []string{"tags", "policy", "open_issues"} {
+		if v, ok := w.etags[kind+":"+repo]; ok {
+			rec.ETags[kind] = v
+		}
+	}
+	if exp, ok := w.notFoundCache[repo]; ok {
+		rec.NotFoundUntil = exp
+	}
+	if w.rateLimitedUntil.After(now) {
+		rec.RateLimitedUntil = w.rateLimitedUntil
+	}
+	if len(w.tagsData[repo]) > 0 {
+		if b, err := json.Marshal(w.tagsData[repo]); err == nil {
+			rec.Tags = b
+		}
+		rec.LastPolledAt = now
+		if w.interval > 0 {
+			rec.NextPollAt = now.Add(w.interval)
+		}
+	}
+	if p := w.policyData[repo]; p != nil {
+		if b, err := json.Marshal(p); err == nil {
+			rec.AutomergePolicy = b
+		}
+	}
+	w.mu.Unlock()
+	if err := store.UpsertRepo(ctx, rec); err != nil {
+		log.Printf("board poll: persist repo cache %s: %v", repo, err)
+	}
+}
+
+// upsertIssueCache writes through the issue's current watcher cache row
+// (fail-open, like upsertRepoCache).
+func (w *TaskWatcher) upsertIssueCache(ctx context.Context, repo string, issue int) {
+	w.mu.Lock()
+	store := w.boardCache
+	if store == nil {
+		w.mu.Unlock()
+		return
+	}
+	rec := state.IssueCacheRecord{Repo: repo, Forge: boardCacheForge, Number: issue, FetchedAt: time.Now()}
+	if info := w.issueData[fmt.Sprintf("%s#%d", repo, issue)]; info != nil {
+		if b, err := json.Marshal(info); err == nil {
+			rec.Data = b
+		}
+		rec.State = info.State
+		rec.Title = info.Title
+		rec.UpdatedAt = parseCacheTime(info.UpdatedAt)
+		rec.ClosedAt = parseCacheTime(info.ClosedAt)
+	}
+	if v, ok := w.etags["issue:"+repo+"#"+strconv.Itoa(issue)]; ok {
+		rec.ETag = v
+	}
+	w.mu.Unlock()
+	if err := store.UpsertIssue(ctx, rec); err != nil {
+		log.Printf("board poll: persist issue cache %s#%d: %v", repo, issue, err)
+	}
+}
+
+// upsertPRCache writes through the PR's current watcher cache row: the whole
+// bundle envelope, the per-kind ETags, and the release projections
+// (fail-open).
+func (w *TaskWatcher) upsertPRCache(ctx context.Context, repo string, pr int) {
+	w.mu.Lock()
+	store := w.boardCache
+	if store == nil {
+		w.mu.Unlock()
+		return
+	}
+	key := fmt.Sprintf("%s#%d", repo, pr)
+	rec := state.PRCacheRecord{Repo: repo, Forge: boardCacheForge, Number: pr, FetchedAt: time.Now(), ETags: map[string]string{}}
+	var env prCacheEnvelope
+	if info := w.prData[key]; info != nil {
+		env.Pull = info
+		rec.State = info.State
+		rec.Merged = info.Merged
+		rec.HeadSHA = info.HeadSHA
+		rec.MergeCommitSHA = info.MergeCommitSHA
+	}
+	env.Files = w.filesData[key]
+	env.Reviews = w.reviewsData[key]
+	if env.Pull != nil && env.Pull.HeadSHA != "" {
+		if v, ok := w.etags["checks:"+repo+"#"+env.Pull.HeadSHA]; ok {
+			rec.ETags["checks"] = v
+		}
+		env.Checks = w.checksData[repo+"#"+env.Pull.HeadSHA]
+	}
+	if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" {
+		if v, ok := w.etags["runs:"+repo+"#"+env.Pull.MergeCommitSHA]; ok {
+			rec.ETags["runs"] = v
+		}
+		env.Runs = w.runsData[repo+"#"+env.Pull.MergeCommitSHA]
+	}
+	for _, kind := range []string{"pr", "files", "pr-reviews"} {
+		if v, ok := w.etags[kind+":"+key]; ok {
+			rec.ETags[kind] = v
+		}
+	}
+	if rel := w.releaseData[key]; rel != nil {
+		rec.ReleaseTag = rel.Tag
+	}
+	rec.ReleaseResolved = w.releaseDone[key]
+	if b, err := json.Marshal(env); err == nil {
+		rec.Data = b
+	}
+	w.mu.Unlock()
+	if err := store.UpsertPR(ctx, rec); err != nil {
+		log.Printf("board poll: persist PR cache %s#%d: %v", repo, pr, err)
+	}
+}
+
 // PollOnce performs one conditional-ETag sweep across all eligible cards.
 func (w *TaskWatcher) PollOnce(ctx context.Context) {
-	if w == nil || w.fetcher == nil {
+	if w == nil {
+		return
+	}
+	w.hydrateBoardCache(ctx)
+	if w.fetcher == nil {
 		return
 	}
 	w.mu.Lock()
@@ -2110,7 +2402,7 @@ const boardRateLimitLogSlack = 30 * time.Second
 // logging per call. The deadline is logged edge-triggered (when first set,
 // and when extended by more than boardRateLimitLogSlack), matching the
 // maybeLogSweepStats style — never on each skipped tick.
-func (w *TaskWatcher) logFetchError(format string, args ...any) {
+func (w *TaskWatcher) logFetchError(ctx context.Context, format string, args ...any) {
 	if len(args) > 0 {
 		var rl *errGitHubRateLimited
 		if err, ok := args[len(args)-1].(error); ok && errors.As(err, &rl) {
@@ -2119,7 +2411,23 @@ func (w *TaskWatcher) logFetchError(format string, args ...any) {
 			if rl.Reset.After(w.rateLimitedUntil) {
 				w.rateLimitedUntil = rl.Reset
 			}
+			deadline := w.rateLimitedUntil
+			// Persist the extended deadline onto every repo row we know of,
+			// so a warm-hydrated hub can skip sweeps across a restart.
+			seen := map[string]bool{}
+			repoKeysLocked(w.tagsData, seen)
+			repoKeysLocked(w.openIssuesData, seen)
+			repoKeysLocked(w.policyData, seen)
+			repos := make([]string, 0, len(seen))
+			for r := range seen {
+				repos = append(repos, r)
+			}
 			w.mu.Unlock()
+			if deadline.After(time.Now()) {
+				for _, r := range repos {
+					w.upsertRepoCache(ctx, r)
+				}
+			}
 			if extended {
 				log.Printf("board poll: GitHub rate limited, skipping sweeps until %s", rl.Reset.Format(time.RFC3339))
 			}
@@ -2127,6 +2435,13 @@ func (w *TaskWatcher) logFetchError(format string, args ...any) {
 		}
 	}
 	log.Printf(format, args...)
+}
+
+// repoKeysLocked adds every repo key of m to out. Caller must hold w.mu.
+func repoKeysLocked[V any](m map[string]V, out map[string]bool) {
+	for r := range m {
+		out[r] = true
+	}
 }
 
 // maybeLogSweepStats logs one compact per-sweep GitHub API stats line. It is
@@ -2247,6 +2562,7 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, sweep *sweepSta
 				if sweep.claimRuns(runsKey) {
 					if w.fetchActionsRuns(ctx, repo, pr.MergeCommitSHA) {
 						changed = true
+						w.upsertPRCache(ctx, repo, c.prNumber)
 					}
 				}
 			}
@@ -2255,6 +2571,7 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, sweep *sweepSta
 			if pr.HeadSHA != "" {
 				if w.fetchCheckRuns(ctx, repo, pr.HeadSHA) {
 					changed = true
+					w.upsertPRCache(ctx, repo, c.prNumber)
 				}
 			}
 		}
@@ -2288,12 +2605,17 @@ func (w *TaskWatcher) fetchPolicy(ctx context.Context, repo string) bool {
 	if err != nil {
 		if err == ErrAutomergePolicyAbsent {
 			w.mu.Lock()
+			hadEtag := w.etags["policy:"+repo] != ""
 			delete(w.etags, "policy:"+repo)
 			delete(w.policyData, repo)
 			w.mu.Unlock()
+			if hadEtag {
+				// A previously cached policy went absent: clear the row.
+				w.upsertRepoCache(ctx, repo)
+			}
 			return false
 		}
-		w.logFetchError("board poll %s policy: %v", repo, err)
+		w.logFetchError(ctx, "board poll %s policy: %v", repo, err)
 		return false
 	}
 	if notModified || policy == nil {
@@ -2306,6 +2628,9 @@ func (w *TaskWatcher) fetchPolicy(ctx context.Context, repo string) bool {
 	}
 	w.policyData[repo] = policy
 	w.mu.Unlock()
+	if changed || newETag != "" {
+		w.upsertRepoCache(ctx, repo)
+	}
 	return changed
 }
 
@@ -2322,7 +2647,7 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	w.mu.Unlock()
 	info, newETag, notModified, err := w.fetcher.FetchPull(ctx, repo, pr, etag)
 	if err != nil {
-		w.logFetchError("board poll %s#%d pull: %v", repo, pr, err)
+		w.logFetchError(ctx, "board poll %s#%d pull: %v", repo, pr, err)
 		return false
 	}
 	if notModified || info == nil {
@@ -2335,6 +2660,9 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 		w.etags[key] = newETag
 	}
 	w.mu.Unlock()
+	if changed || newETag != "" {
+		w.upsertPRCache(ctx, repo, pr)
+	}
 	return changed
 }
 
@@ -2351,7 +2679,7 @@ func (w *TaskWatcher) fetchPullFiles(ctx context.Context, repo string, pr int) b
 	w.mu.Unlock()
 	paths, newETag, notModified, err := w.fetcher.FetchPullFiles(ctx, repo, pr, etag)
 	if err != nil {
-		w.logFetchError("board poll %s#%d files: %v", repo, pr, err)
+		w.logFetchError(ctx, "board poll %s#%d files: %v", repo, pr, err)
 		return false
 	}
 	if notModified || paths == nil {
@@ -2364,6 +2692,9 @@ func (w *TaskWatcher) fetchPullFiles(ctx context.Context, repo string, pr int) b
 		w.etags[key] = newETag
 	}
 	w.mu.Unlock()
+	if changed || newETag != "" {
+		w.upsertPRCache(ctx, repo, pr)
+	}
 	return changed
 }
 
@@ -2380,7 +2711,7 @@ func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) b
 	w.mu.Unlock()
 	reviews, newETag, notModified, err := w.fetcher.FetchReviews(ctx, repo, pr, etag)
 	if err != nil {
-		w.logFetchError("board poll %s#%d reviews: %v", repo, pr, err)
+		w.logFetchError(ctx, "board poll %s#%d reviews: %v", repo, pr, err)
 		return false
 	}
 	if notModified || reviews == nil {
@@ -2393,6 +2724,9 @@ func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) b
 		w.etags[key] = newETag
 	}
 	w.mu.Unlock()
+	if changed || newETag != "" {
+		w.upsertPRCache(ctx, repo, pr)
+	}
 	return changed
 }
 
@@ -2438,7 +2772,7 @@ func (w *TaskWatcher) fetchIssue(ctx context.Context, repo string, issue int) bo
 	w.mu.Unlock()
 	info, newETag, notModified, err := w.fetcher.FetchIssue(ctx, repo, issue, etag)
 	if err != nil {
-		w.logFetchError("board poll %s#issue-%d: %v", repo, issue, err)
+		w.logFetchError(ctx, "board poll %s#issue-%d: %v", repo, issue, err)
 		return false
 	}
 	if notModified || info == nil {
@@ -2451,6 +2785,9 @@ func (w *TaskWatcher) fetchIssue(ctx context.Context, repo string, issue int) bo
 		w.etags[key] = newETag
 	}
 	w.mu.Unlock()
+	if changed || newETag != "" {
+		w.upsertIssueCache(ctx, repo, issue)
+	}
 	return changed
 }
 
@@ -2467,7 +2804,7 @@ func (w *TaskWatcher) fetchCheckRuns(ctx context.Context, repo string, sha strin
 	w.mu.Unlock()
 	runs, newETag, notModified, err := w.fetcher.FetchCheckRuns(ctx, repo, sha, etag)
 	if err != nil {
-		w.logFetchError("board poll %s#sha-%s: %v", repo, sha, err)
+		w.logFetchError(ctx, "board poll %s#sha-%s: %v", repo, sha, err)
 		return false
 	}
 	if notModified || runs == nil {
@@ -2496,7 +2833,7 @@ func (w *TaskWatcher) fetchActionsRuns(ctx context.Context, repo string, sha str
 	w.mu.Unlock()
 	runs, newETag, notModified, err := w.fetcher.FetchActionsRuns(ctx, repo, sha, etag)
 	if err != nil {
-		w.logFetchError("board poll %s#runs-%s: %v", repo, sha, err)
+		w.logFetchError(ctx, "board poll %s#runs-%s: %v", repo, sha, err)
 		return false
 	}
 	key2 := fmt.Sprintf("%s#%s", repo, sha)
@@ -2558,13 +2895,14 @@ func (w *TaskWatcher) fetchOpenIssues(ctx context.Context, repo string) bool {
 			w.notFoundCache[repo] = time.Now().Add(w.notFoundTTL)
 			w.pruneNotFoundCacheLocked(time.Now())
 			w.mu.Unlock()
+			w.upsertRepoCache(ctx, repo)
 			log.Printf("board poll %s open issues: repo 404; negative-cached for %s", repo, w.notFoundTTL)
 			return false
 		}
 		w.mu.Lock()
 		delete(w.notFoundCache, repo)
 		w.mu.Unlock()
-		w.logFetchError("board poll %s open issues: %v", repo, err)
+		w.logFetchError(ctx, "board poll %s open issues: %v", repo, err)
 		return false
 	}
 	w.mu.Lock()
@@ -2584,6 +2922,9 @@ func (w *TaskWatcher) fetchOpenIssues(ctx context.Context, repo string) bool {
 		w.etags[key] = newETag
 	}
 	w.mu.Unlock()
+	if changed || newETag != "" {
+		w.upsertRepoCache(ctx, repo)
+	}
 	return changed
 }
 
@@ -2762,7 +3103,7 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	w.mu.Unlock()
 	tags, newETag, notModified, err := w.fetcher.FetchTags(ctx, repo, etag)
 	if err != nil {
-		w.logFetchError("board poll %s tags: %v", repo, err)
+		w.logFetchError(ctx, "board poll %s tags: %v", repo, err)
 		return false
 	}
 	w.mu.Lock()
@@ -2789,6 +3130,9 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 		w.invalidateReleaseCacheForRepoLocked(repo, prev, tags)
 	}
 	w.mu.Unlock()
+	if changed || newETag != "" {
+		w.upsertRepoCache(ctx, repo)
+	}
 	return changed
 }
 
@@ -2908,8 +3252,14 @@ func (w *TaskWatcher) resolveReleases(ctx context.Context, cards []*taskCard, sw
 				if pr == nil || !pr.Merged || pr.MergeCommitSHA == "" {
 					continue
 				}
-				if w.resolveRelease(ctx, job.repo, pr) {
+				res, found := w.resolveRelease(ctx, job.repo, pr)
+				if found {
 					sweep.markChanged()
+				}
+				if res {
+					// Persist the resolution outcome (found chip or exhausted
+					// crawl) so a warm start needs no FetchCompare probes.
+					w.upsertPRCache(ctx, job.repo, job.card.prNumber)
 				}
 			}
 		}()
@@ -3049,7 +3399,11 @@ func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string, prev, nex
 //
 // Any failed compare (or an exhausted probe budget) leaves the PR
 // unresolved for retry on the next sweep (fail-open).
-func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullInfo) bool {
+//
+// resolveRelease reports (resolved, found): resolved reports whether the
+// crawl completed and the outcome was cached (chip found or exhausted-crawl
+// unreleased), found reports whether a containing tag was located.
+func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullInfo) (bool, bool) {
 	key := fmt.Sprintf("%s#%d", repo, pr.Number)
 	w.mu.Lock()
 	done := w.releaseDone[key]
@@ -3057,7 +3411,7 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 	tags := w.tagsData[repo]
 	w.mu.Unlock()
 	if done || !tagsKnown || len(tags) == 0 {
-		return false // nothing to do yet / cache already resolved
+		return false, false // nothing to do yet / cache already resolved
 	}
 	// probe reports whether a compare may be issued and, when it succeeds,
 	// the behind_by count for tags[i].
@@ -3069,7 +3423,7 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 		}
 		behind, err := w.fetcher.FetchCompare(ctx, repo, pr.MergeCommitSHA, tags[i].Tag)
 		if err != nil {
-			w.logFetchError("board poll %s#%d compare %s..%s: %v", repo, pr.Number, pr.MergeCommitSHA, tags[i].Tag, err)
+			w.logFetchError(ctx, "board poll %s#%d compare %s..%s: %v", repo, pr.Number, pr.MergeCommitSHA, tags[i].Tag, err)
 			return 0, false
 		}
 		return behind, true
@@ -3083,7 +3437,7 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 	for i := len(tags) - 1; i >= 0; i-- {
 		behind, ok := probe(i)
 		if !ok {
-			return false // failed compare / exhausted budget: retry next sweep
+			return false, false // failed compare / exhausted budget: retry next sweep
 		}
 		if behind == 0 {
 			r := tags[i]
@@ -3102,7 +3456,7 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 		delete(w.releaseData, key)
 	}
 	w.mu.Unlock()
-	return found
+	return true, found
 }
 
 // pruneUnreferencedLocked evicts cache entries no longer referenced by any
