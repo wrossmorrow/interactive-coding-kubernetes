@@ -426,24 +426,25 @@ test("streaming toggles the Stop button and spinner", async () => {
   assert.equal(env.element("#spinner").textContent, "● working…");
 });
 
-// Regression (PR #218 review): boot must defer its first paint with a
-// macrotask, not a microtask. Microtasks drain between classic <script>
-// evaluations, so a microtask deferral in app.js would run before
-// board.js/metrics.js evaluate; paintFooter would throw a ReferenceError on
-// metrics.js symbols and the whole boot IIFE would reject, leaving a dead UI.
-test("boot completes with a microtask checkpoint between each script (browser ordering)", async () => {
+// Regression: boot is invoked at the end of the final script (metrics.js) so
+// real network latency (macrotasks) between downloading app.js, board.js, and
+// metrics.js in a browser cannot race ahead of metrics.js/board.js evaluation
+// and throw ReferenceError on paintMetricsChip or loadBoard.
+test("boot completes even with network delays (macrotasks) between script loads", async () => {
   const env = makeEnv();
   vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
-  // Drain the microtask queue — the checkpoint that runs between scripts in a browser.
+  // Simulate browser macrotask/network gaps while subsequent <script> tags fetch.
   await drainMicrotasks();
+  await new Promise((r) => setTimeout(r, 15));
   vm.runInContext(readUI("board.js"), env.context, { filename: "board.js" });
   await drainMicrotasks();
+  await new Promise((r) => setTimeout(r, 15));
   vm.runInContext(readUI("metrics.js"), env.context, { filename: "metrics.js" });
   for (let i = 0; i < 200 && env.element("#tb-title").textContent !== baseMeta.session_name; i++) {
     await new Promise((r) => setTimeout(r, 5));
   }
   assert.equal(env.element("#tb-title").textContent, baseMeta.session_name,
-    "boot completed: title painted despite the between-script checkpoint");
+    "boot completed: title painted after all scripts evaluated");
   assert.equal(env.element("#f-bell").textContent, "\ud83d\udd15",
     "paintFooter ran after all three scripts evaluated (metrics.js symbols resolved)");
 });
