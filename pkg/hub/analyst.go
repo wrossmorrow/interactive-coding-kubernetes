@@ -175,7 +175,11 @@ type analystSearchHit struct {
 }
 
 // handleAnalystSearch performs a bounded case-insensitive substring search
-// across archived session metadata and transcripts.
+// across session metadata and transcripts. Metadata comes from the state
+// layer (the authority in both blob and Postgres modes: under
+// --database-url only cold-archive transitions mirror metadata.json to the
+// blob store, so scanning blobs directly would hide active sessions).
+// Transcripts remain object-store reads.
 func (s *Server) handleAnalystSearch(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticateAnalyst(w, r) {
 		return
@@ -193,20 +197,31 @@ func (s *Server) handleAnalystSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	keys, err := s.store.List(r.Context(), "sessions/")
+	metas, err := s.state.List(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
+	// Newest-first order keeps the bounded scan deterministic (the state
+	// layer's List ordering is unspecified).
+	sort.Slice(metas, func(i, j int) bool {
+		ti := metas[i].UpdatedAt
+		if ti == "" {
+			ti = metas[i].StartedAt
+		}
+		tj := metas[j].UpdatedAt
+		if tj == "" {
+			tj = metas[j].StartedAt
+		}
+		return ti > tj
+	})
 
 	const maxScannedSessions = 500
 	scanned := 0
 	truncated := false
 	hits := make([]analystSearchHit, 0)
-	for _, k := range keys {
-		if !strings.HasSuffix(k, "/metadata.json") {
-			continue
-		}
+	for i := range metas {
+		meta := metas[i]
 		if len(hits) >= limit {
 			break
 		}
@@ -215,12 +230,8 @@ func (s *Server) handleAnalystSearch(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		scanned++
-		b, err := s.store.Get(r.Context(), k)
+		b, err := json.Marshal(&meta)
 		if err != nil {
-			continue
-		}
-		var meta sessions.Metadata
-		if err := json.Unmarshal(b, &meta); err != nil {
 			continue
 		}
 		var snippets []string

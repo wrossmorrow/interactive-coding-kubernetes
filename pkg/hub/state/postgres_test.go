@@ -144,6 +144,50 @@ func TestDeriveColumns(t *testing.T) {
 	}
 }
 
+// --- IsEmpty (empty-table backfill trigger) tests (zero-infra: fake pgx.Row) ---
+//
+// The EXISTS probe returns true when rows EXIST; IsEmpty must invert it so a
+// fresh database reports empty (backfill fires once) and a populated table
+// reports non-empty. A prior revision returned the raw EXISTS and inverted
+// the trigger; these tests pin the direction.
+
+type fakeExistsRow struct {
+	exists bool
+	err    error
+}
+
+func (r *fakeExistsRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	*(dest[0].(*bool)) = r.exists
+	return nil
+}
+
+type fakeRower struct {
+	row pgx.Row
+}
+
+func (f *fakeRower) QueryRow(context.Context, string, ...any) pgx.Row { return f.row }
+
+func TestTableEmptyInvertsExists(t *testing.T) {
+	ctx := context.Background()
+
+	// Populated table (EXISTS=true) must report NOT empty: no backfill.
+	if empty, err := tableEmpty(ctx, &fakeRower{row: &fakeExistsRow{exists: true}}); err != nil || empty {
+		t.Errorf("populated table: empty=%v err=%v, want false/nil", empty, err)
+	}
+	// Fresh database (EXISTS=false) must report empty: backfill fires.
+	if empty, err := tableEmpty(ctx, &fakeRower{row: &fakeExistsRow{exists: false}}); err != nil || !empty {
+		t.Errorf("empty table: empty=%v err=%v, want true/nil", empty, err)
+	}
+	// Probe failures propagate.
+	boom := errors.New("probe failed")
+	if _, err := tableEmpty(ctx, &fakeRower{row: &fakeExistsRow{err: boom}}); !errors.Is(err, boom) {
+		t.Errorf("expected probe error, got %v", err)
+	}
+}
+
 func TestMigrationIntegrity(t *testing.T) {
 	migrations, err := parseMigrations(migrationFS)
 	if err != nil {

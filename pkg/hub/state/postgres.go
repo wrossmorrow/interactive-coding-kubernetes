@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -321,6 +323,100 @@ func upsertMetadataTx(ctx context.Context, tx pgx.Tx, meta *sessions.Metadata) e
 	}
 	_, err = tx.Exec(ctx, upsertSQL, upsertArgs(c)...)
 	return err
+}
+
+// rowRower is the narrow QueryRow surface IsEmpty needs; *pgxpool.Pool
+// satisfies it, and tests exercise the EXISTS inversion without a live
+// database.
+type rowRower interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// tableEmpty evaluates the EXISTS(SELECT 1 FROM sessions) probe and inverts
+// it: SQL says "a row exists", Go reports "the table is empty". Keeping the
+// inversion here (rather than inlined in IsEmpty) lets unit tests pin the
+// direction of the negation.
+func tableEmpty(ctx context.Context, p rowRower) (bool, error) {
+	var exists bool
+	if err := p.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions)`).Scan(&exists); err != nil {
+		return false, err
+	}
+	return !exists, nil
+}
+
+// IsEmpty reports whether the sessions table holds no rows: the "empty
+// table" trigger for the one-time backfill at startup.
+func (s *PostgresStateStore) IsEmpty(ctx context.Context) (bool, error) {
+	return tableEmpty(ctx, s.pool)
+}
+
+// backfillInsertSQL imports a session row without ever touching an existing
+// one: re-running the backfill is a no-op for already-imported ids
+// (ON CONFLICT DO NOTHING; the upsert's DO UPDATE is deliberately not used
+// here so a stale table row is never overwritten by the object store).
+const backfillInsertSQL = `INSERT INTO sessions (
+	session_id, session_kind, status, repo, issue_number, pr_number,
+	archived, started_at, updated_at, ended_at, metadata
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10)
+ON CONFLICT (session_id) DO NOTHING`
+
+// backfillExecutor is the narrow SQL surface the backfill insert needs;
+// *pgxpool.Pool satisfies it, and tests exercise the scan/insert discipline
+// against an in-memory fake without a live database.
+type backfillExecutor interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// BackfillFromStore performs the one-time idempotent import of existing
+// sessions/*/metadata.json objects from store into the sessions table: each
+// parsed object is inserted with ON CONFLICT (session_id) DO NOTHING, so
+// existing rows are never overwritten and re-running the routine is a no-op
+// for already-imported ids. Unparseable or id-less objects are skipped (one
+// bad object must not wedge the import). Returns the number of rows actually
+// imported.
+func (s *PostgresStateStore) BackfillFromStore(ctx context.Context, store sessions.Store) (int, error) {
+	return backfillFromStore(ctx, s.pool, store)
+}
+
+func backfillFromStore(ctx context.Context, ex backfillExecutor, store sessions.Store) (int, error) {
+	keys, err := store.List(ctx, "sessions/")
+	if err != nil {
+		return 0, fmt.Errorf("state: backfill list sessions/: %w", err)
+	}
+	imported := 0
+	for _, key := range keys {
+		if !strings.HasSuffix(key, "/metadata.json") {
+			continue
+		}
+		data, err := store.Get(ctx, key)
+		if err != nil {
+			if errors.Is(err, sessions.ErrNotFound) {
+				continue // vanished between List and Get
+			}
+			return imported, fmt.Errorf("state: backfill get %s: %w", key, err)
+		}
+		var meta sessions.Metadata
+		if err := json.Unmarshal(data, &meta); err != nil {
+			log.Printf("state: backfill skip %s: bad metadata json: %v", key, err)
+			continue
+		}
+		if meta.SessionID == "" {
+			meta.SessionID = sessionIDFromMetadataKey(key)
+		}
+		c, err := deriveColumns(&meta)
+		if err != nil {
+			log.Printf("state: backfill skip %s: %v", key, err)
+			continue
+		}
+		tag, err := ex.Exec(ctx, backfillInsertSQL, upsertArgs(c)...)
+		if err != nil {
+			return imported, fmt.Errorf("state: backfill insert %s: %w", meta.SessionID, err)
+		}
+		if tag.RowsAffected() == 1 {
+			imported++
+		}
+	}
+	return imported, nil
 }
 
 func decodeMetadata(doc []byte) (*sessions.Metadata, error) {
