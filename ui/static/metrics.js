@@ -405,6 +405,7 @@ function metricsSparkline(values, maxHint) {
 }
 
 function hideMetricsChip() {
+  stopUptimeTicker();
   const chip = $("#f-metrics");
   chip.hidden = true;
   chip.textContent = "";
@@ -492,10 +493,102 @@ function startMetricsPolling() {
   if (metricsTimer && typeof metricsTimer.unref === "function") metricsTimer.unref();
 }
 
-function paintMetricsChip() {
+// ────────────────────────────────────────── session uptime (issue #228)
+// Wall-clock run time for ARC CI (automated kinds) sessions, computed fully
+// client-side from session metadata (no backend change). Live sessions count
+// up from started_at (falling back to updated_at, since ARC ingest may stamp
+// the first-observed update when the runner sends none); closed sessions show
+// the static ended_at − started_at total. If metadata ever carries a
+// deadline_at (RFC3339; nothing emits it today) it is paired as
+// "uptime of budget" with warn/fail level as it approaches/passes the
+// deadline. Interactive sessions are untouched: their chip is owned by the
+// 5s poller.
+
+const fmtUptime = (ms) => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60), h = Math.floor(m / 60);
+  if (h > 0) return h + "h" + String(m % 60).padStart(2, "0") + "m";
+  return m + "m" + String(s % 60).padStart(2, "0") + "s";
+};
+
+function automatedUptimeParts(meta) {
+  if (!meta || !isAutomatedSession(meta)) return null;
+  const live = meta.status === "active";
+  const start = Date.parse(meta.started_at || "");
+  const updated = Date.parse(meta.updated_at || "");
+  const end = Date.parse(meta.ended_at || "");
+  const deadline = Date.parse(meta.deadline_at || "");
+  let elapsed = null;
+  if (live) {
+    const s = isFinite(start) ? start : updated;
+    if (isFinite(s)) elapsed = Math.max(0, Date.now() - s);
+  } else if (isFinite(start) && isFinite(end)) {
+    elapsed = Math.max(0, end - start);
+  }
+  if (elapsed == null) return null;
+  let text = fmtUptime(elapsed);
+  let level = "";
+  if (isFinite(deadline) && deadline > start) {
+    const total = deadline - start;
+    text += ` of ${fmtUptime(total)}`;
+    level = metricsWarnLevel(elapsed / total);
+  }
+  return { text, level, live };
+}
+
+let uptimeTimer = 0;
+
+function stopUptimeTicker() {
+  if (uptimeTimer) { clearInterval(uptimeTimer); uptimeTimer = 0; }
+}
+
+// True only for a live automated session in the sessions view whose uptime
+// is computable (a parseable started_at/updated_at); everything else stops
+// the ticker.
+function uptimeTicking(meta) {
+  if (currentView() !== VIEWS.SESSIONS) return false;
+  if (!meta || !isAutomatedSession(meta) || meta.status !== "active") return false;
+  return automatedUptimeParts(meta) != null;
+}
+
+function tickUptime() {
+  if (!H.currentId || !uptimeTicking(H.currentMeta)) { stopUptimeTicker(); return; }
+  paintMetricsChipInner();
+}
+
+function startUptimeTicker() {
+  stopUptimeTicker();
+  if (!H.currentId || !uptimeTicking(H.currentMeta)) return;
+  uptimeTimer = setInterval(tickUptime, 1000);
+  // Keep the timer from holding open a test/node process; in the browser it is a no-op.
+  if (uptimeTimer && typeof uptimeTimer.unref === "function") uptimeTimer.unref();
+}
+
+function paintMetricsChipInner() {
   if (currentView() !== VIEWS.SESSIONS) { hideMetricsChip(); return; }
   if (isLiveSession(H.currentMeta)) return; // chip is owned by the poller
-  const rs = H.currentMeta && H.currentMeta.resource_summary;
+  const meta = H.currentMeta;
+  if (isAutomatedSession(meta)) {
+    // Automated (CI) sessions: running-time indicator first (issue #228),
+    // then the resource-summary roll-up when one is present. The uptime
+    // segment renders even without a resource_summary.
+    const parts = [];
+    let level = "";
+    const up = automatedUptimeParts(meta);
+    if (up) { parts.push("⏱ " + up.text); level = up.level; }
+    const rs = meta.resource_summary;
+    if (rs) {
+      if (rs.peak_mem_bytes) parts.push(`peak ${metricsFmtBytes(rs.peak_mem_bytes)}`);
+      if (rs.cpu_sec) parts.push(`${rs.cpu_sec.toFixed(1)}s CPU`);
+      if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
+    }
+    if (!parts.length) hideMetricsChip();
+    else showMetricsChip(parts.join(" · "), level);
+    return;
+  }
+  // Interactive / planner / analyst sessions: unchanged summary chip.
+  const rs = meta && meta.resource_summary;
   if (!rs) { hideMetricsChip(); return; }
   const parts = [];
   if (rs.peak_mem_bytes) parts.push(`peak ${metricsFmtBytes(rs.peak_mem_bytes)}`);
@@ -503,6 +596,14 @@ function paintMetricsChip() {
   if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
   if (!parts.length) { hideMetricsChip(); return; }
   showMetricsChip(parts.join(" · "), "");
+}
+
+function paintMetricsChip() {
+  paintMetricsChipInner();
+  // Self-gating: starts the 1s ticker for a live automated session in the
+  // sessions view, otherwise stops any ticker left over from a previous
+  // session/view.
+  startUptimeTicker();
 }
 
 function metricsRow(parent, label, value, level) {
@@ -514,7 +615,8 @@ function metricsRow(parent, label, value, level) {
 }
 
 function renderMetricsPopover({ samples, summary }) {
-  if (!samples.length && !summary) return false;
+  const up = automatedUptimeParts(H.currentMeta);
+  if (!samples.length && !summary && !up) return false;
   const pop = $("#metrics-popover");
   pop.textContent = "";
   const head = el("div", "metrics-pop-head");
@@ -528,47 +630,55 @@ function renderMetricsPopover({ samples, summary }) {
   const sid = H.currentMeta && H.currentMeta.session_id ? H.currentMeta.session_id.slice(0, 8) : "";
   if (sid) pop.append(el("div", "dim", sid));
 
-  const s = summary || foldMetricsSamples(samples);
-  metricsRow(pop, "CPU", `${metricsFmtCpu(s.cpu_sec)}${s.throttled_sec ? " · throttled " + metricsFmtCpu(s.throttled_sec) : ""}`);
-  metricsRow(pop, "Memory (peak)", metricsFmtBytes(s.peak_mem_bytes));
-  metricsRow(pop, "Disk (peak)", metricsFmtBytes(s.peak_disk_bytes));
-  metricsRow(pop, "PIDs / threads (peak)", `${s.peak_pids} / ${s.peak_threads}`);
+  // Running time for automated (CI) sessions (issue #228): live uptime or
+  // static total, paired with the deadline budget when deadline_at exists.
+  if (up) metricsRow(pop, "Running time", up.text, up.level);
 
-  const cur = samples[samples.length - 1] || {};
-  if (samples.length) {
-    const memRatio = cur.mem_limit > 0 ? (cur.mem_bytes || 0) / cur.mem_limit : 0;
-    const diskRatio = cur.disk_limit > 0 ? (cur.disk_used || 0) / cur.disk_limit : 0;
-    metricsRow(pop, "Memory now", `${metricsFmtBytes(cur.mem_bytes)} / ${metricsFmtBytes(cur.mem_limit)} (${Math.round(memRatio * 100)}%)`, metricsWarnLevel(memRatio));
-    metricsRow(pop, "Disk now", `${metricsFmtBytes(cur.disk_used)} / ${metricsFmtBytes(cur.disk_limit)} (${Math.round(diskRatio * 100)}%)`, metricsWarnLevel(diskRatio));
-    const cpu = liveCpuPercent(samples);
-    if (cpu != null) metricsRow(pop, "CPU now", `${Math.round(cpu)}%`);
-    metricsRow(pop, "PIDs / threads", `${cur.pids || 0} / ${cur.threads || 0}`);
-  }
+  // Resource rows only when there is actual resource data to summarize; an
+  // uptime-only automated session renders just the Running time row.
+  if (samples.length || summary) {
+    const s = summary || foldMetricsSamples(samples);
+    metricsRow(pop, "CPU", `${metricsFmtCpu(s.cpu_sec)}${s.throttled_sec ? " · throttled " + metricsFmtCpu(s.throttled_sec) : ""}`);
+    metricsRow(pop, "Memory (peak)", metricsFmtBytes(s.peak_mem_bytes));
+    metricsRow(pop, "Disk (peak)", metricsFmtBytes(s.peak_disk_bytes));
+    metricsRow(pop, "PIDs / threads (peak)", `${s.peak_pids} / ${s.peak_threads}`);
 
-  // Sparklines over the sample time-series (issue #140); skipped silently
-  // when fewer than 2 samples have a parseable ts.
-  const series = metricsSeries(samples);
-  if (series) {
-    const block = el("div", "metrics-sparks");
-    const addSpark = (label, values, maxHint) => {
-      const row = el("div", "metrics-spark-row");
-      row.append(el("span", "k", label));
-      row.append(metricsSparkline(values, maxHint));
-      block.append(row);
-    };
-    addSpark("CPU %", series.map((p) => p.cpu));
-    addSpark("Memory", series.map((p) => p.mem), cur.mem_limit || 0);
-    addSpark("Throttling %", series.map((p) => p.thr));
-    pop.append(block);
-  }
+    const cur = samples[samples.length - 1] || {};
+    if (samples.length) {
+      const memRatio = cur.mem_limit > 0 ? (cur.mem_bytes || 0) / cur.mem_limit : 0;
+      const diskRatio = cur.disk_limit > 0 ? (cur.disk_used || 0) / cur.disk_limit : 0;
+      metricsRow(pop, "Memory now", `${metricsFmtBytes(cur.mem_bytes)} / ${metricsFmtBytes(cur.mem_limit)} (${Math.round(memRatio * 100)}%)`, metricsWarnLevel(memRatio));
+      metricsRow(pop, "Disk now", `${metricsFmtBytes(cur.disk_used)} / ${metricsFmtBytes(cur.disk_limit)} (${Math.round(diskRatio * 100)}%)`, metricsWarnLevel(diskRatio));
+      const cpu = liveCpuPercent(samples);
+      if (cpu != null) metricsRow(pop, "CPU now", `${Math.round(cpu)}%`);
+      metricsRow(pop, "PIDs / threads", `${cur.pids || 0} / ${cur.threads || 0}`);
+    }
 
-  const procs = (cur.top_procs || []).slice(0, 5);
-  if (procs.length) {
-    pop.append(el("div", "metrics-procs-head", "Top processes (latest)"));
-    for (const p of procs) {
-      const row = el("div", "metrics-proc");
-      row.append(el("span", "n", p.name), el("span", "m", metricsFmtBytes(p.mem_bytes)), el("span", "c", `${((p.cpu_usec || 0) / 1e6).toFixed(2)}s`));
-      pop.append(row);
+    // Sparklines over the sample time-series (issue #140); skipped silently
+    // when fewer than 2 samples have a parseable ts.
+    const series = metricsSeries(samples);
+    if (series) {
+      const block = el("div", "metrics-sparks");
+      const addSpark = (label, values, maxHint) => {
+        const row = el("div", "metrics-spark-row");
+        row.append(el("span", "k", label));
+        row.append(metricsSparkline(values, maxHint));
+        block.append(row);
+      };
+      addSpark("CPU %", series.map((p) => p.cpu));
+      addSpark("Memory", series.map((p) => p.mem), cur.mem_limit || 0);
+      addSpark("Throttling %", series.map((p) => p.thr));
+      pop.append(block);
+    }
+
+    const procs = (cur.top_procs || []).slice(0, 5);
+    if (procs.length) {
+      pop.append(el("div", "metrics-procs-head", "Top processes (latest)"));
+      for (const p of procs) {
+        const row = el("div", "metrics-proc");
+        row.append(el("span", "n", p.name), el("span", "m", metricsFmtBytes(p.mem_bytes)), el("span", "c", `${((p.cpu_usec || 0) / 1e6).toFixed(2)}s`));
+        pop.append(row);
+      }
     }
   }
   pop.hidden = false;
@@ -599,7 +709,8 @@ async function openArchivedMetricsPopover() {
   if (H.currentId !== id || currentView() !== VIEWS.SESSIONS) return;
   const samples = data && Array.isArray(data.samples) ? data.samples : [];
   const summary = H.currentMeta && H.currentMeta.resource_summary ? H.currentMeta.resource_summary : null;
-  if (!samples.length && !summary) return;
+  const up = automatedUptimeParts(H.currentMeta);
+  if (!samples.length && !summary && !up) return;
   renderMetricsPopover({ samples, summary });
 }
 
