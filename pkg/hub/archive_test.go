@@ -239,6 +239,50 @@ func TestAgentrunnerArchivePreservesExistingIssueNumber(t *testing.T) {
 	}
 }
 
+// TestAgentrunnerArchivePreservesForkedFrom verifies that fork lineage
+// survives an archive update that omits forked_from (the agentrunner metadata
+// shape carries no forked_from). Without this, a resumed fork's lineage is
+// wiped by its own archive update and the board can no longer tell that the
+// source session's WIP patch was consumed by the fork (issue #227).
+func TestAgentrunnerArchivePreservesForkedFrom(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:  "ar-fork-1234",
+		Status:     sessions.StatusClosed,
+		ForkedFrom: "ar-src-1234",
+	})
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", map[string]any{"session_id": "ar-fork-1234", "session_kind": "interactive"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-fork-1234", nil)
+	rGet.Host = "localhost"
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, rGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET session status = %d (%s)", wGet.Code, wGet.Body.String())
+	}
+	var sess sessions.Metadata
+	if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if sess.ForkedFrom != "ar-src-1234" {
+		t.Fatalf("forked_from = %q, want ar-src-1234 (fork lineage must survive archive updates)", sess.ForkedFrom)
+	}
+}
+
 // TestAgentrunnerArchiveResourceSummary verifies that resource_summary in the
 // archive metadata is persisted (readable via GET /api/sessions/{id}) and that
 // a follow-up archive update omitting resource_summary preserves the earlier

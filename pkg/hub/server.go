@@ -1235,38 +1235,36 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Copy the rescued WIP patch (if any) so the fork rehydrates the source's
-	// uncommitted work alongside its transcript. Only flag the fork when the
-	// object actually landed in the store.
-	hasWipPatch := false
-	wipPatchBaseSHA := ""
+	// uncommitted work alongside its transcript (pi-sessiond rehydrates by
+	// object key at startup, independent of the metadata flag). Do NOT stamp
+	// HasWipPatch on the fork: the patch was captured for the source's run and
+	// is consumed at fork startup. If the forked run later fails resumably,
+	// /internal/archive re-sets the flag with the new base SHA.
 	if srcMeta.HasWipPatch {
 		if patch, err := s.store.Get(r.Context(), sessions.WipPatchKey(srcID)); err == nil && len(patch) > 0 {
-			if err := s.store.Put(r.Context(), sessions.WipPatchKey(newID), patch, sessions.PartContentType); err == nil {
-				hasWipPatch = true
-				wipPatchBaseSHA = srcMeta.WipPatchBaseSHA
+			if err := s.store.Put(r.Context(), sessions.WipPatchKey(newID), patch, sessions.PartContentType); err != nil {
+				log.Printf("fork %s: failed to copy wip patch from %s: %v", newID, srcID, err)
 			}
 		}
 	}
 
 	meta := &sessions.Metadata{
-		SessionID:       newID,
-		HasWipPatch:     hasWipPatch,
-		WipPatchBaseSHA: wipPatchBaseSHA,
-		SessionName:     name,
-		SessionKind:     sessions.KindInteractive,
-		Status:          sessions.StatusActive,
-		Repo:            srcMeta.Repo,
-		Branch:          srcMeta.Branch,
-		Toolchain:       toolchain,
-		Size:            size,
-		ForkedFrom:      srcID,
-		LastOffset:      int64(len(raw)),
-		PartCount:       partCount,
-		ModelConfig:     modelConfig,
-		Author:          ActorFromContext(r.Context()),
-		StartedAt:       now,
-		UpdatedAt:       now,
-		Running:         true,
+		SessionID:   newID,
+		SessionName: name,
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		Repo:        srcMeta.Repo,
+		Branch:      srcMeta.Branch,
+		Toolchain:   toolchain,
+		Size:        size,
+		ForkedFrom:  srcID,
+		LastOffset:  int64(len(raw)),
+		PartCount:   partCount,
+		ModelConfig: modelConfig,
+		Author:      ActorFromContext(r.Context()),
+		StartedAt:   now,
+		UpdatedAt:   now,
+		Running:     true,
 	}
 	if err := s.saveMetadata(r.Context(), meta); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})

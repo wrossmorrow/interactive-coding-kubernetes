@@ -254,6 +254,15 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		if len(meta.IssueNumbers) == 0 && existing != nil && len(existing.IssueNumbers) > 0 {
 			meta.IssueNumbers = existing.IssueNumbers
 		}
+		// Fork lineage is hub-owned and must survive archive updates that omit
+		// it (the agentrunner metadata shape carries no forked_from; mirror
+		// mergeHubMetadata and the IssueNumber preservation above). Without this
+		// a fork's lineage is wiped by its own archive update and the board
+		// can no longer tell that a source session's WIP patch was consumed by
+		// the fork (issue #227).
+		if meta.ForkedFrom == "" && existing != nil && existing.ForkedFrom != "" {
+			meta.ForkedFrom = existing.ForkedFrom
+		}
 
 		// Late out-of-order "active" updates must never regress a finalized
 		// (closed) session back to active. The check runs under the Update
