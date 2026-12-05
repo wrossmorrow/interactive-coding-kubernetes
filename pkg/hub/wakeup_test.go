@@ -502,10 +502,14 @@ func waitForHubEvents(t *testing.T, srv *hub.Server) <-chan string {
 					}
 					ev := pending[:idx]
 					pending = pending[idx+2:]
-					if strings.HasPrefix(ev, "data: ") {
-						select {
-						case ch <- strings.TrimPrefix(ev, "data: "):
-						default:
+					// Frames may carry an "id:" line before "data:"; extract
+					// the data line from whichever frame lines arrived.
+					for _, l := range strings.Split(ev, "\n") {
+						if strings.HasPrefix(l, "data: ") {
+							select {
+							case ch <- strings.TrimPrefix(l, "data: "):
+							default:
+							}
 						}
 					}
 				}
