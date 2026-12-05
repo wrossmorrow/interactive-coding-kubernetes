@@ -1517,6 +1517,13 @@ type TaskWatcher struct {
 	// rate-limit reset deadline observed from a 403/429 response (max of all
 	// observed deadlines; zero = not rate limited).
 	rateLimitedUntil time.Time
+	// rateLimitDeadlineRepos is the repo set whose rows already carry the
+	// persisted rate-limit deadline (last ExtendRepoRateLimits batch). The 429
+	// path persists only when the deadline moved or a repo not yet in this set
+	// appears, so the concurrent 429s of one storm sweep share a single
+	// batched statement instead of each re-running the persistence loop.
+	// Guarded by mu.
+	rateLimitDeadlineRepos map[string]bool
 	// boardCache is the forge-agnostic board-cache persistence seam: warm
 	// hydration on the first sweep and fail-open write-through on cache
 	// changes (see hydrateBoardCache / upsertRepoCache / upsertIssueCache /
@@ -2618,13 +2625,23 @@ func (w *TaskWatcher) logFetchError(ctx context.Context, format string, args ...
 		if err, ok := args[len(args)-1].(error); ok && errors.As(err, &rl) {
 			w.mu.Lock()
 			extended := w.rateLimitedUntil.IsZero() || rl.Reset.After(w.rateLimitedUntil.Add(boardRateLimitLogSlack))
+			// moved: this event actually advanced the in-memory deadline. The
+			// concurrent 429s of one sweep (pre-pool loop + card workers) share
+			// the deadline, so only the first event (and any later extension)
+			// persists; repeats are no-ops the monotonic store would swallow.
+			moved := w.rateLimitedUntil.IsZero() || rl.Reset.After(w.rateLimitedUntil)
 			if rl.Reset.After(w.rateLimitedUntil) {
 				w.rateLimitedUntil = rl.Reset
 			}
 			deadline := w.rateLimitedUntil
 			store := w.boardCache
-			// Persist the extended deadline onto every repo row we know of,
-			// so a warm-hydrated hub can skip sweeps across a restart.
+			// Persist the extended deadline onto every repo row we know of, so
+			// a warm-hydrated hub can skip sweeps across a restart. One batched
+			// statement for the whole repo set — never a per-repo upsert: the
+			// routine payload upsert contributes nothing to the deadline (its
+			// conflict branch deliberately omits rate_limited_until, insert-only)
+			// and its stale in-memory payload/ETag values could last-write-win
+			// over a peer's fresher store writes mid-storm.
 			seen := map[string]bool{}
 			repoKeysLocked(w.tagsData, seen)
 			repoKeysLocked(w.openIssuesData, seen)
@@ -2633,20 +2650,32 @@ func (w *TaskWatcher) logFetchError(ctx context.Context, format string, args ...
 			for r := range seen {
 				repos = append(repos, r)
 			}
-			w.mu.Unlock()
-			if deadline.After(time.Now()) {
-				for _, r := range repos {
-					w.upsertRepoCache(ctx, r)
-					// Raise the deadline monotonically (GREATEST) instead of
-					// relying on the write-through upsert: routine upserts from
-					// non-rate-limited replicas must never clear a peer's active
-					// deadline, and this replica's own upserts carry a zero
-					// value once the in-memory backoff lapses.
-					if store != nil {
-						if err := store.ExtendRepoRateLimit(ctx, r, deadline); err != nil {
-							log.Printf("board poll: persist rate-limit deadline %s: %v", r, err)
-						}
+			// Persist only when this event advanced the deadline, or a repo not
+			// yet covered by the last persisted batch has appeared (a concurrent
+			// fetch may have discovered new repos after the first 429 of the
+			// sweep). The concurrent 429s of one storm otherwise share a single
+			// batched statement instead of each re-running the persistence loop.
+			persist := moved
+			if !persist {
+				for r := range seen {
+					if !w.rateLimitDeadlineRepos[r] {
+						persist = true
+						break
 					}
+				}
+			}
+			if persist {
+				w.rateLimitDeadlineRepos = seen
+			}
+			w.mu.Unlock()
+			if persist && len(repos) > 0 && deadline.After(time.Now()) && store != nil {
+				// Raise the deadline monotonically (GREATEST) instead of relying
+				// on the write-through upsert: routine upserts from non-rate-limited
+				// replicas must never clear a peer's active deadline, and this
+				// replica's own upserts carry a zero value once the in-memory
+				// backoff lapses.
+				if err := store.ExtendRepoRateLimits(ctx, repos, deadline); err != nil {
+					log.Printf("board poll: persist rate-limit deadline for %d repos: %v", len(repos), err)
 				}
 			}
 			if extended {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -851,7 +852,7 @@ func TestRegisterReposSQLShape(t *testing.T) {
 // ClaimDueRepo claim, omits rate_limited_until, so a non-rate-limited
 // replica's routine write-through (zero value) cannot clear a peer replica's
 // active rate-limit deadline (the deadline is raised only via the dedicated
-// GREATEST update in extendRepoRateLimit), and omits registered_at (owned by
+// GREATEST upsert in extendRepoRateLimits), and omits registered_at (owned by
 // RegisterRepos registration refreshes).
 func TestUpsertRepoCacheSQLShapeKeepsClaimSchedule(t *testing.T) {
 	ex := &fakeBoardExecer{}
@@ -915,45 +916,87 @@ func TestLoadBoardCacheSinceSQLShape(t *testing.T) {
 	}
 }
 
-// TestExtendRepoRateLimitSQLShape pins the dedicated deadline upsert: it uses
-// GREATEST(COALESCE(rate_limited_until, $2), $2) so a stale or zero incoming
-// value can never lower an existing deadline, keyed on the repo alone, and it
-// is an upsert (not a bare UPDATE) so a missing repo row is created with the
-// guarded deadline instead of the deadline being silently dropped.
-func TestExtendRepoRateLimitSQLShape(t *testing.T) {
+// TestExtendRepoRateLimitsSQLShape pins the batched deadline upsert: one
+// statement for the whole repo set (unnest over a text[] parameter, so a 429
+// storm costs 1 round-trip instead of 2N), using
+// GREATEST(COALESCE(repos.rate_limited_until, $2), $2) so a stale or zero
+// incoming value can never lower an existing deadline, and it is an upsert
+// (not a bare UPDATE) so a missing repo row is created with the guarded
+// deadline instead of the deadline being silently dropped.
+func TestExtendRepoRateLimitsSQLShape(t *testing.T) {
 	ctx := context.Background()
 	until := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	repos := []string{"o/a", "o/b", "o/c"}
 	ex := &fakeBoardExecer{}
-	if err := extendRepoRateLimit(ctx, ex, "o/r", until); err != nil {
+	if err := extendRepoRateLimits(ctx, ex, repos, until); err != nil {
 		t.Fatal(err)
 	}
 	if len(ex.sqls) != 1 {
-		t.Fatalf("statements = %d, want 1", len(ex.sqls))
+		t.Fatalf("statements = %d, want 1 (batched over the whole repo set)", len(ex.sqls))
 	}
 	sql := ex.sqls[0]
-	if !strings.Contains(sql, "INSERT INTO repos (repo, rate_limited_until)") || !strings.Contains(sql, "ON CONFLICT (repo) DO UPDATE SET") {
-		t.Fatalf("deadline SQL not a repo-keyed guarded upsert (a missing row would silently drop the deadline): %q", sql)
+	if !strings.Contains(sql, "INSERT INTO repos (repo, rate_limited_until)") || !strings.Contains(sql, "unnest($1::text[])") || !strings.Contains(sql, "ON CONFLICT (repo) DO UPDATE SET") {
+		t.Fatalf("deadline SQL not a batched repo-keyed guarded upsert (a missing row would silently drop the deadline): %q", sql)
 	}
-	if !strings.Contains(sql, "GREATEST(COALESCE(rate_limited_until, $2), $2)") {
+	if !strings.Contains(sql, "GREATEST(COALESCE(repos.rate_limited_until, $2), $2)") {
 		t.Errorf("deadline SQL lacks monotonic GREATEST semantics (a stale value could lower the deadline): %q", sql)
 	}
 	if strings.Contains(strings.ToLower(sql), "excluded") {
 		t.Errorf("deadline SQL must not read the upsert row: %q", sql)
 	}
-	if len(ex.args[0]) != 2 || ex.args[0][0] != "o/r" || !ex.args[0][1].(time.Time).Equal(until) {
-		t.Errorf("args = %v, want [o/r %v]", ex.args[0], until)
+	if len(ex.args[0]) != 2 {
+		t.Fatalf("args = %v, want [repos[] until]", ex.args[0])
+	}
+	if got, ok := ex.args[0][0].([]string); !ok || !slices.Equal(got, repos) {
+		t.Errorf("repo arg = %v, want %v", ex.args[0][0], repos)
+	}
+	if got, ok := ex.args[0][1].(time.Time); !ok || !got.Equal(until) {
+		t.Errorf("deadline arg = %v, want %v", ex.args[0][1], until)
 	}
 
-	// A zero deadline is a no-op (cannot extend, never issued); a missing
-	// repo key is rejected.
+	// Duplicate/blank repo keys are cleaned before binding: one deduplicated
+	// array, still a single statement.
 	ex2 := &fakeBoardExecer{}
-	if err := extendRepoRateLimit(ctx, ex2, "o/r", time.Time{}); err != nil || len(ex2.sqls) != 0 {
-		t.Errorf("zero deadline = (%d statements, %v), want (0, nil)", len(ex2.sqls), err)
+	if err := extendRepoRateLimits(ctx, ex2, []string{"o/a", "o/a", "", " o/a "}, until); err != nil {
+		t.Fatal(err)
 	}
-	if err := extendRepoRateLimit(ctx, &fakeBoardExecer{}, "", until); err == nil {
-		t.Error("expected error for empty repo key")
+	if len(ex2.sqls) != 1 || len(ex2.args[0]) != 2 {
+		t.Fatalf("dedup statements/args = %d/%v, want 1 statement", len(ex2.sqls), ex2.args[0])
 	}
-	if err := extendRepoRateLimit(ctx, &fakeBoardExecer{err: errors.New("boom")}, "o/r", until); err == nil {
-		t.Error("expected error from failed deadline UPDATE")
+	if got, ok := ex2.args[0][0].([]string); !ok || !slices.Equal(got, []string{"o/a"}) {
+		t.Errorf("deduped repo arg = %v, want [o/a]", ex2.args[0][0])
+	}
+
+	// A zero deadline is a no-op (cannot extend, never issued); an empty repo
+	// list is a no-op too (never issued).
+	ex3 := &fakeBoardExecer{}
+	if err := extendRepoRateLimits(ctx, ex3, repos, time.Time{}); err != nil || len(ex3.sqls) != 0 {
+		t.Errorf("zero deadline = (%d statements, %v), want (0, nil)", len(ex3.sqls), err)
+	}
+	if err := extendRepoRateLimits(ctx, ex3, nil, until); err != nil || len(ex3.sqls) != 0 {
+		t.Errorf("empty repo list = (%d statements, %v), want (0, nil)", len(ex3.sqls), err)
+	}
+	if len(ex3.sqls) != 0 {
+		t.Errorf("degenerate repo lists issued %d statements, want 0", len(ex3.sqls))
+	}
+	// A non-empty repo list with no usable key (blank/whitespace-only) is
+	// rejected: the caller asked to persist a deadline but provided nothing.
+	if err := extendRepoRateLimits(ctx, &fakeBoardExecer{}, []string{""}, until); err == nil {
+		t.Error("expected error for all-blank repo list")
+	}
+	if err := extendRepoRateLimits(ctx, &fakeBoardExecer{}, []string{"", " "}, until); err == nil {
+		t.Error("expected error for all-blank repo list")
+	}
+	if err := extendRepoRateLimits(ctx, &fakeBoardExecer{err: errors.New("boom")}, repos, until); err == nil {
+		t.Error("expected error from failed deadline upsert")
+	}
+
+	// The single-repo method rides the same batched statement.
+	ex4 := &fakeBoardExecer{}
+	if err := extendRepoRateLimits(ctx, ex4, []string{"o/r"}, until); err != nil || len(ex4.sqls) != 1 {
+		t.Fatalf("single-repo = (%d statements, %v), want 1", len(ex4.sqls), err)
+	}
+	if ex4.sqls[0] != sql {
+		t.Errorf("single-repo SQL differs from batched SQL: %q", ex4.sqls[0])
 	}
 }

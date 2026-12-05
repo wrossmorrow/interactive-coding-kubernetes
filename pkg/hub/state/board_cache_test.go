@@ -306,6 +306,71 @@ func TestMemoryBoardCacheExtendRepoRateLimitMonotonic(t *testing.T) {
 	}
 }
 
+// TestMemoryBoardCacheExtendRepoRateLimitsBatched verifies the batched form
+// carries the same semantics as the single-repo one for every repo: monotonic
+// (a stale deadline cannot lower a stored one), blank keys skipped, duplicates
+// harmless, and unknown repos created as guarded rows (claim skips them).
+func TestMemoryBoardCacheExtendRepoRateLimitsBatched(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	deadline := base.Add(time.Hour)
+	if err := store.ExtendRepoRateLimits(ctx, []string{"o/a", "", "o/b", "o/a"}, deadline); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Repos) != 2 {
+		t.Fatalf("repos = %+v, want exactly o/a and o/b (blank/duplicate keys skipped)", snap.Repos)
+	}
+	for _, rec := range snap.Repos {
+		if !rec.RateLimitedUntil.Equal(deadline) {
+			t.Fatalf("%s deadline = %v, want %v", rec.Repo, rec.RateLimitedUntil, deadline)
+		}
+	}
+	// Every extended repo is guarded: claim skips all of them.
+	if _, ok, err := store.ClaimDueRepo(ctx, base, time.Minute); ok || err != nil {
+		t.Fatalf("claim with only rate-limited rows = (%v, %v), want (false, nil)", ok, err)
+	}
+	// A stale (older) or zero deadline cannot lower the stored values.
+	if err := store.ExtendRepoRateLimits(ctx, []string{"o/a", "o/b"}, base.Add(30*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ExtendRepoRateLimits(ctx, []string{"o/a", "o/b"}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	// A later deadline still extends every repo in the batch.
+	later := base.Add(2 * time.Hour)
+	if err := store.ExtendRepoRateLimits(ctx, []string{"o/a", "o/b"}, later); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range snap.Repos {
+		if !rec.RateLimitedUntil.Equal(later) {
+			t.Fatalf("%s deadline = %v, want %v (batched extension)", rec.Repo, rec.RateLimitedUntil, later)
+		}
+	}
+	// Empty and all-blank batches are no-ops.
+	if err := store.ExtendRepoRateLimits(ctx, nil, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ExtendRepoRateLimits(ctx, []string{""}, later); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Repos) != 2 {
+		t.Fatalf("repos = %+v, want the degenerate batches to change nothing", snap.Repos)
+	}
+}
+
 func TestMemoryBoardCacheClaimEmptyAndAdvance(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryBoardCacheStore()
