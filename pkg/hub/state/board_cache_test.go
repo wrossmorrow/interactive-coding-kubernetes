@@ -249,6 +249,62 @@ func TestMemoryBoardCacheClaimSkipsRateLimited(t *testing.T) {
 	}
 }
 
+// TestMemoryBoardCacheExtendRepoRateLimitMonotonic verifies the memory
+// store's deadline semantics: ExtendRepoRateLimit only ever raises the
+// deadline (a stale/zero value cannot lower it), and a routine write-through
+// upsert never clears an existing deadline (a non-rate-limited replica sends
+// a zero RateLimitedUntil and must not clobber a peer's active backoff).
+func TestMemoryBoardCacheExtendRepoRateLimitMonotonic(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	if err := store.RegisterRepos(ctx, []string{"o/r"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := base.Add(time.Hour)
+	if err := store.ExtendRepoRateLimit(ctx, "o/r", deadline); err != nil {
+		t.Fatal(err)
+	}
+	// A stale (older) or zero deadline cannot lower the stored value.
+	if err := store.ExtendRepoRateLimit(ctx, "o/r", base.Add(30*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ExtendRepoRateLimit(ctx, "o/r", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	// A routine write-through upsert (zero RateLimitedUntil, as sent by a
+	// non-rate-limited replica) keeps the existing deadline.
+	if err := store.UpsertRepo(ctx, RepoCacheRecord{Repo: "o/r", ETags: map[string]string{"tags": "e1"}}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Repos) != 1 || !snap.Repos[0].RateLimitedUntil.Equal(deadline) {
+		t.Fatalf("deadline = %+v, want %v (monotonic, never cleared by upsert)", snap.Repos, deadline)
+	}
+	// A later deadline still extends.
+	later := base.Add(2 * time.Hour)
+	if err := store.ExtendRepoRateLimit(ctx, "o/r", later); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Repos) != 1 || !snap.Repos[0].RateLimitedUntil.Equal(later) {
+		t.Fatalf("deadline = %+v, want %v (extended)", snap.Repos, later)
+	}
+	// Extending an unknown repo creates a guarded row (claim skips it).
+	if err := store.ExtendRepoRateLimit(ctx, "o/new", deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimDueRepo(ctx, base, time.Minute); ok || err != nil {
+		t.Fatalf("claim with only a rate-limited row = (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
 func TestMemoryBoardCacheClaimEmptyAndAdvance(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryBoardCacheStore()

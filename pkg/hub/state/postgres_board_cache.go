@@ -68,20 +68,22 @@ type boardCacheQuerier interface {
 // empty (matches the repos.forge column default and hub.boardCacheForge).
 const defaultBoardForge = "github"
 
-// The claim schedule columns (next_poll_at / last_polled_at) are written on
-// insert only: the conflict branch deliberately omits them so a cache
-// write-through never clobbers the schedule owned by ClaimDueRepo.
+// The claim schedule columns (next_poll_at / last_polled_at) and the
+// rate-limit deadline are written on insert only: the conflict branch
+// deliberately omits them so a routine cache write-through never clobbers
+// the schedule owned by ClaimDueRepo, and never clears a peer replica's
+// active rate-limit backoff (a non-rate-limited replica sends a zero value;
+// the deadline is raised monotonically via ExtendRepoRateLimit only).
 const boardUpsertRepoSQL = `INSERT INTO repos (
 	repo, forge, etags, tags, automerge_policy,
 	not_found_until, rate_limited_until, next_poll_at, last_polled_at
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, now()), $9)
 ON CONFLICT (repo) DO UPDATE SET
-	forge             = EXCLUDED.forge,
-	etags             = EXCLUDED.etags,
-	tags              = EXCLUDED.tags,
-	automerge_policy  = EXCLUDED.automerge_policy,
-	not_found_until   = EXCLUDED.not_found_until,
-	rate_limited_until = EXCLUDED.rate_limited_until`
+	forge            = EXCLUDED.forge,
+	etags            = EXCLUDED.etags,
+	tags             = EXCLUDED.tags,
+	automerge_policy = EXCLUDED.automerge_policy,
+	not_found_until  = EXCLUDED.not_found_until`
 
 const boardUpsertIssueSQL = `INSERT INTO issues (
 	repo, number, state, title, etag, data, updated_at, closed_at, fetched_at
@@ -157,6 +159,25 @@ func (s *PostgresBoardCacheStore) UpsertRepo(ctx context.Context, rec RepoCacheR
 	return upsertRepoCache(ctx, s.pool, rec)
 }
 
+// ExtendRepoRateLimit implements BoardCacheStore: monotonically raise the
+// repo's rate-limit deadline (GREATEST keeps the later value, so a stale or
+// zero incoming value cannot lower an existing deadline). A zero until is a
+// no-op; an empty repo key is rejected.
+func (s *PostgresBoardCacheStore) ExtendRepoRateLimit(ctx context.Context, repo string, until time.Time) error {
+	return extendRepoRateLimit(ctx, s.pool, repo, until)
+}
+
+func extendRepoRateLimit(ctx context.Context, ex boardCacheExecer, repo string, until time.Time) error {
+	if repo == "" {
+		return errors.New("state: ExtendRepoRateLimit requires a repo key")
+	}
+	if until.IsZero() {
+		return nil
+	}
+	_, err := ex.Exec(ctx, boardExtendRateLimitSQL, repo, until)
+	return err
+}
+
 // UpsertIssue implements BoardCacheStore: last-write-wins upsert keyed on
 // (repo, number).
 func (s *PostgresBoardCacheStore) UpsertIssue(ctx context.Context, rec IssueCacheRecord) error {
@@ -218,6 +239,16 @@ ORDER BY next_poll_at ASC, repo ASC
 LIMIT 1 FOR UPDATE SKIP LOCKED`
 
 const boardClaimRepoUpdateSQL = `UPDATE repos SET next_poll_at = $2, last_polled_at = $1 WHERE repo = $3`
+
+// boardExtendRateLimitSQL raises the rate-limit deadline monotonically:
+// GREATEST(COALESCE(rate_limited_until, $2), $2) keeps the later of the
+// stored deadline and the incoming one (a NULL column collapses to the
+// incoming value), so a stale or zero incoming deadline can never lower —
+// let alone clear — a peer replica's active backoff. The deadline still
+// expires naturally: every reader compares it against now.
+const boardExtendRateLimitSQL = `UPDATE repos
+SET rate_limited_until = GREATEST(COALESCE(rate_limited_until, $2), $2)
+WHERE repo = $1`
 
 // boardCacheTxStarter is the narrow SQL surface ClaimDueRepo needs; both
 // *pgxpool.Pool and test fakes satisfy it.
