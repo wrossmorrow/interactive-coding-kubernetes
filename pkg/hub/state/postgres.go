@@ -325,12 +325,29 @@ func upsertMetadataTx(ctx context.Context, tx pgx.Tx, meta *sessions.Metadata) e
 	return err
 }
 
+// rowRower is the narrow QueryRow surface IsEmpty needs; *pgxpool.Pool
+// satisfies it, and tests exercise the EXISTS inversion without a live
+// database.
+type rowRower interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// tableEmpty evaluates the EXISTS(SELECT 1 FROM sessions) probe and inverts
+// it: SQL says "a row exists", Go reports "the table is empty". Keeping the
+// inversion here (rather than inlined in IsEmpty) lets unit tests pin the
+// direction of the negation.
+func tableEmpty(ctx context.Context, p rowRower) (bool, error) {
+	var exists bool
+	if err := p.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions)`).Scan(&exists); err != nil {
+		return false, err
+	}
+	return !exists, nil
+}
+
 // IsEmpty reports whether the sessions table holds no rows: the "empty
 // table" trigger for the one-time backfill at startup.
 func (s *PostgresStateStore) IsEmpty(ctx context.Context) (bool, error) {
-	var exists bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions)`).Scan(&exists)
-	return exists, err
+	return tableEmpty(ctx, s.pool)
 }
 
 // backfillInsertSQL imports a session row without ever touching an existing
