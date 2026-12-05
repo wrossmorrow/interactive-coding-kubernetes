@@ -2048,6 +2048,66 @@ test("Resume WIP resumes the newest write-branch WIP session (first by updated-d
   assert.equal(env.boardActionCalls().some((c) => c.body && c.body.resume_run_id === "run-old"), false, "must not resume the stale WIP run");
 });
 
+// A resumed fork consumes the source's WIP patch (issue #227): once the fork
+// exists on the card, the source's stale has_wip_patch flag must not keep
+// offering "Resume WIP" — regardless of whether the (legacy) fork itself
+// carries the flag with the inherited base SHA or not.
+const boardConsumedWipCard = (forkHasWipPatch) => ({
+  repo: "owner/repo",
+  issue_number: 26,
+  issue: { number: 26, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/26" },
+  pr_number: 34,
+  pr: { number: 34, title: "wip fix", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-26", body: "", changed_files: 2, additions: 50, deletions: 5, html_url: "https://github.com/owner/repo/pull/34" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_resumed", session_name: "worker-wip-resumed", session_kind: "write-branch", status: "closed", run_id: "run-resumed", forked_from: "sess_wip_src", has_wip_patch: forkHasWipPatch, wip_patch_base_sha: "sha-src", updated_at: "2025-01-05T00:00:00Z" },
+    { session_id: "sess_wip_src", session_name: "worker-wip-src", session_kind: "write-branch", status: "closed", run_id: "run-src", has_wip_patch: true, wip_patch_base_sha: "sha-src", updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+});
+
+test("Resume WIP hides once the WIP patch is consumed by a fork (fork flag true and false)", async () => {
+  for (const forkHasWipPatch of [true, false]) {
+    const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-05T00:00:00Z", github_configured: true, cards: [boardConsumedWipCard(forkHasWipPatch)] } });
+    await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "card" });
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    assert.equal(findButtonByText(card, "Resume WIP"), null, `no Resume WIP when the patch is consumed by a fork (fork has_wip_patch=${forkHasWipPatch})`);
+  }
+});
+
+// A resumed run that fails resumably again captures its own fresh patch (new
+// base SHA): it must keep offering "Resume WIP" and dispatch that session's
+// fresh run_id, not the consumed source run.
+const boardRefailedWipCard = {
+  repo: "owner/repo",
+  issue_number: 27,
+  issue: { number: 27, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/27" },
+  pr_number: 35,
+  pr: { number: 35, title: "wip fix", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-27", body: "", changed_files: 2, additions: 50, deletions: 5, html_url: "https://github.com/owner/repo/pull/35" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_refail", session_name: "worker-wip-refail", session_kind: "write-branch", status: "closed", run_id: "run-refail", forked_from: "sess_wip_src", has_wip_patch: true, wip_patch_base_sha: "sha-new", updated_at: "2025-01-05T00:00:00Z" },
+    { session_id: "sess_wip_src", session_name: "worker-wip-src", session_kind: "write-branch", status: "closed", run_id: "run-src", has_wip_patch: true, wip_patch_base_sha: "sha-src", updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+test("Resume WIP reappears for a re-failed resumed session with its own fresh patch", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-05T00:00:00Z", github_configured: true, cards: [boardRefailedWipCard] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.ok(findButtonByText(card, "Resume WIP"), "Resume WIP shown for the fresh patch");
+  findButtonByText(card, "Resume WIP").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/fix" && c.body.resume_run_id === "run-refail"), { what: "Resume WIP POST" });
+  const wipCall = env.boardActionCalls().find((c) => c.url === "/api/board/fix" && c.body.resume_run_id === "run-refail");
+  assert.deepEqual(wipCall.body, { repo: "owner/repo", pr_number: 35, resume_run_id: "run-refail" });
+  assert.equal(env.boardActionCalls().some((c) => c.body && c.body.resume_run_id === "run-src"), false, "must not resume the consumed source run");
+});
+
 test("Solve guidance is optional: empty instructions dispatch with an empty string", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardIssueOnlyCard] } });
   await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });

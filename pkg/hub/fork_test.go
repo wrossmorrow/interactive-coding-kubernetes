@@ -335,8 +335,10 @@ func TestForkSessionRejectsThinkingOnNonReasoningModel(t *testing.T) {
 }
 
 // TestForkSessionCopiesWipPatch verifies that a source session with a rescued
-// WIP patch has the patch object copied into the fork's store and the fork's
-// metadata carries HasWipPatch/WipPatchBaseSHA, mirroring the bundle copy.
+// WIP patch has the patch object copied into the fork's store (rehydration
+// depends on the object key), but the fork's metadata does NOT carry
+// HasWipPatch/WipPatchBaseSHA: the patch was captured for the source's run
+// and is consumed at fork startup (issue #227).
 func TestForkSessionCopiesWipPatch(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
@@ -379,11 +381,11 @@ func TestForkSessionCopiesWipPatch(t *testing.T) {
 	if forked.ForkedFrom != "sess-fork-src" {
 		t.Fatalf("forked_from = %q, want sess-fork-src", forked.ForkedFrom)
 	}
-	if !forked.HasWipPatch {
-		t.Fatal("fork HasWipPatch = false, want true")
+	if forked.HasWipPatch {
+		t.Fatal("fork HasWipPatch = true, want false (patch is consumed at fork startup)")
 	}
-	if forked.WipPatchBaseSHA != "base-sha-123" {
-		t.Fatalf("fork WipPatchBaseSHA = %q, want base-sha-123", forked.WipPatchBaseSHA)
+	if forked.WipPatchBaseSHA != "" {
+		t.Fatalf("fork WipPatchBaseSHA = %q, want empty", forked.WipPatchBaseSHA)
 	}
 
 	cp, err := store.Get(context.Background(), sessions.WipPatchKey(forked.SessionID))
