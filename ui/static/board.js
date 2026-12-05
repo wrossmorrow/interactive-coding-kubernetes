@@ -1324,6 +1324,10 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "", draf
   $("#modal-backdrop").hidden = false;
   const focusEl = titleEl || $("#im-repo");
   if (focusEl && focusEl.focus) focusEl.focus();
+  // A prior queued-solve warning keeps submit disabled while the modal is
+  // open; make sure it is fresh for this open.
+  const submitBtn = $("#im-submit");
+  if (submitBtn) submitBtn.disabled = false;
 }
 
 function openIssueModal() {
@@ -1380,6 +1384,10 @@ $("#issue-modal").addEventListener("submit", async (e) => {
   }
   const submitBtn = $("#im-submit");
   if (submitBtn) submitBtn.disabled = true;
+  // Set when the issue was created but the queued-solve label failed: the
+  // modal stays open with submit disabled so a resubmit cannot duplicate the
+  // issue, and the warning is surfaced inline instead of silently closing.
+  let queuedWarning = false;
   try {
     // Resolve intra-batch planner dependencies: rewrite "Depends on: <title>"
     // lines to "Depends on #N" for drafts already submitted from this session.
@@ -1393,12 +1401,22 @@ $("#issue-modal").addEventListener("submit", async (e) => {
       if (!byTitle) { byTitle = new Map(); resolvedDraftIssues.set(sessionId, byTitle); }
       byTitle.set(title.toLowerCase(), data.issue_number);
     }
+    if (queueSolve && data && data.queued_solve_warning) {
+      // The issue exists but the queued-solve label POST failed (e.g. 422
+      // label-does-not-exist): the issue was NOT queued. Surface the warning
+      // and keep the modal open with submit disabled rather than closing as
+      // if the issue were queued.
+      queuedWarning = true;
+      console.warn("issue created without queued-solve label:", data.queued_solve_warning);
+      showError(`Issue #${data.issue_number} was created, but the queued-solve label failed — the issue was NOT queued. Add the "queued-solve" label (or solve it now) manually; resubmitting would duplicate the issue. (${data.queued_solve_warning})`);
+      return;
+    }
     closeIssueModal(true);
     if (currentView() === VIEWS.FACTORY) void loadBoard();
   } catch (err) {
     showError((err && err.message) || "issue creation failed");
   } finally {
-    if (submitBtn) submitBtn.disabled = false;
+    if (submitBtn && !queuedWarning) submitBtn.disabled = false;
   }
 });
 

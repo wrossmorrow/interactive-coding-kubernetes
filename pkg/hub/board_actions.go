@@ -142,7 +142,8 @@ func (s *Server) githubPath(repo string, parts ...string) string {
 // with a "/solve" comment on the new issue. When queue_solve is true it
 // best-effort applies the "queued-solve" label instead of failing: the
 // label failure (notably a 422 for a missing label) is logged and surfaced
-// as queued_solve_warning in the 201 response.
+// as queued_solve_warning in the 201 response. solve and queue_solve are
+// mutually exclusive: sending both is a 400 (double-dispatches /solve).
 func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.boardIdentity(w, r)
 	if !ok {
@@ -169,6 +170,15 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.Title == "" {
 		boardError(w, http.StatusBadRequest, "title is required", id.AccessToken)
+		return
+	}
+	// solve and queue_solve are mutually exclusive (the UI enforces this via
+	// change listeners on the two checkboxes). Accepting both would double-
+	// dispatch /solve: a /solve comment plus a queued-solve label, so the
+	// workflow fires it again once dependencies close. Reject the combination
+	// before creating the issue.
+	if req.Solve && req.QueueSolve {
+		boardError(w, http.StatusBadRequest, "solve and queue_solve are mutually exclusive; set at most one", id.AccessToken)
 		return
 	}
 

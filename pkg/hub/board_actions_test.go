@@ -425,6 +425,36 @@ func TestBoardCreateIssueQueueSolveLabelFailureIsWarning(t *testing.T) {
 	}
 }
 
+func TestBoardCreateIssueRejectsSolveAndQueueSolveTogether(t *testing.T) {
+	t.Parallel()
+	// solve and queue_solve are mutually exclusive (the UI enforces this):
+	// accepting both would apply a /solve comment AND the queued-solve label,
+	// double-dispatching /solve. The handler must reject the combination with
+	// 400 before touching GitHub.
+	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	rec := boardPost(t, h, "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "solve": true, "queue_solve": true,
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/board/issues status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "mutually exclusive") {
+		t.Fatalf("expected mutual-exclusivity error, got %s", rec.Body.String())
+	}
+	if len(gh.recorded()) != 0 {
+		t.Fatalf("expected no GitHub requests on a rejected combination, got %+v", gh.recorded())
+	}
+}
+
 func TestBoardSolvePlainResumeAndInstructions(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{Body: map[string]any{"html_url": "https://github.com/owner/name/issues/7#issuecomment-1"}}
