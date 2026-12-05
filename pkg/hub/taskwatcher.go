@@ -1777,6 +1777,14 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	// than the 14-day window — e.g. every card after a hub restart, since
 	// the release cache is in-memory only) would lose their release chips.
 	w.resolveReleases(ctx, cards, sweep)
+	// Evict cache entries orphaned by head-SHA rotation, winning-PR swaps,
+	// or vanished cards. Runs after the worker pool has joined and
+	// resolveReleases completed, so no fetch is in flight. Must not mark
+	// the sweep changed or broadcast: the rendered board for every current
+	// card is byte-identical before and after the eviction.
+	w.mu.Lock()
+	w.pruneUnreferencedLocked(cards)
+	w.mu.Unlock()
 	changed := sweep.changedNow()
 	if changed {
 		w.hub.broadcastBoardUpdate()
@@ -2990,6 +2998,104 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 	}
 	w.mu.Unlock()
 	return found
+}
+
+// pruneUnreferencedLocked evicts cache entries no longer referenced by any
+// card in this sweep's board (cards includes synthesized zero-session
+// backlog cards). Cards don't carry SHAs, so head/merge SHAs are resolved
+// through prData. Caller must hold w.mu.
+//
+// Terminal (merged) cards stop being polled but remain in cards, so their
+// pr/checks/runs entries stay live and merged-card chips keep rendering.
+// All evicted maps are pure re-fetchable cache data, so eviction is
+// correctness-safe: the worst observable effect is a fresh fetch instead of
+// a 304, and a re-referenced SHA/PR repopulates on the next poll of an
+// eligible card. Per-repo etags (policy:, open_issues:, tags:) have no
+// per-item referent and are left untouched.
+func (w *TaskWatcher) pruneUnreferencedLocked(cards []*taskCard) {
+	livePRs := make(map[string]bool, len(cards))
+	liveIssues := make(map[string]bool)
+	liveHeadSHAs := make(map[string]bool)
+	liveMergeSHAs := make(map[string]bool)
+	for _, c := range cards {
+		if c == nil {
+			continue
+		}
+		if c.prNumber > 0 {
+			prKey := fmt.Sprintf("%s#%d", c.repo, c.prNumber)
+			livePRs[prKey] = true
+			if pr := w.prData[prKey]; pr != nil {
+				if pr.HeadSHA != "" {
+					liveHeadSHAs[fmt.Sprintf("%s#%s", c.repo, pr.HeadSHA)] = true
+				}
+				if pr.Merged && pr.MergeCommitSHA != "" {
+					liveMergeSHAs[fmt.Sprintf("%s#%s", c.repo, pr.MergeCommitSHA)] = true
+				}
+			}
+		}
+		if c.issueNumber > 0 {
+			liveIssues[fmt.Sprintf("%s#%d", c.repo, c.issueNumber)] = true
+		}
+	}
+	for key := range w.filesData {
+		if !livePRs[key] {
+			delete(w.filesData, key)
+		}
+	}
+	for key := range w.reviewsData {
+		if !livePRs[key] {
+			delete(w.reviewsData, key)
+		}
+	}
+	for key := range w.checksData {
+		if !liveHeadSHAs[key] {
+			delete(w.checksData, key)
+		}
+	}
+	for key := range w.runsData {
+		if !liveMergeSHAs[key] {
+			delete(w.runsData, key)
+		}
+	}
+	// Companion run flags go in the same sweep: a later re-referenced merge
+	// SHA must not inherit a stale "definitively fetched" flag whose data no
+	// longer exists (postPollTerminalCheck reads runsFetched alongside
+	// runsData).
+	for key := range w.runsFetched {
+		if !liveMergeSHAs[key] {
+			delete(w.runsFetched, key)
+		}
+	}
+	for key := range w.emptyRunsStreak {
+		if !liveMergeSHAs[key] {
+			delete(w.emptyRunsStreak, key)
+		}
+	}
+	for key := range w.etags {
+		i := strings.IndexByte(key, ':')
+		if i < 0 {
+			continue
+		}
+		prefix, ref := key[:i+1], key[i+1:]
+		var live bool
+		switch prefix {
+		case "pr:", "files:", "pr-reviews:":
+			live = livePRs[ref]
+		case "checks:":
+			live = liveHeadSHAs[ref]
+		case "runs:":
+			live = liveMergeSHAs[ref]
+		case "issue:":
+			live = liveIssues[ref]
+		default:
+			// Per-repo prefixes (policy:, open_issues:, tags:) are
+			// not per-item caches; leave them untouched.
+			continue
+		}
+		if !live {
+			delete(w.etags, key)
+		}
+	}
 }
 
 // pruneNotFoundCacheLocked drops expired negative-cache entries. Caller must
