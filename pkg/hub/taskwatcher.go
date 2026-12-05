@@ -1524,6 +1524,12 @@ type TaskWatcher struct {
 	boardCache state.BoardCacheStore
 	// hydrated guards the one-shot board-cache hydration.
 	hydrated bool
+	// boardWatermark is the high-water mark for the per-sweep incremental
+	// cross-replica refresh (LoadBoardCacheSince): records changed at or
+	// before it are already in memory or were applied to this watcher's
+	// current sweep. Zero = nothing loaded yet, so the next refresh falls
+	// back to a full load. Guarded by mu.
+	boardWatermark time.Time
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -1814,8 +1820,16 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 		log.Printf("board poll: load board cache failed (cold start): %v", err)
 		return
 	}
+	// Full load done: arm the high-water mark (captured before the load
+	// completes) so the per-sweep refresh only reads rows newer than this
+	// point. A failed load leaves the mark zero, so every later refresh
+	// falls back to a full load until one succeeds.
+	mark := time.Now()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.boardWatermark.IsZero() {
+		w.boardWatermark = mark
+	}
 	w.applyBoardSnapshotLocked(snap, nil)
 }
 
@@ -1824,24 +1838,35 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 // fetches this tick). This is the cross-replica refresh path: a replica
 // never fetches a non-claimed repo itself, so the only way its in-memory
 // board view for that repo stays fresh is to re-read the store the claiming
-// replica writes through. Fail-open: a load error is logged and the sweep
-// proceeds on the current in-memory data. Returns whether any applied
-// payload record differed from the in-memory state (ETag-only changes do
-// not count), so the caller can mark the sweep changed and broadcast.
+// replica writes through. The read is incremental (LoadBoardCacheSince with
+// the boardWatermark high-water mark): only rows changed since the previous
+// refresh are decoded and compared, so steady-state cost is O(delta) instead
+// of a full-table reload per sweep. Fail-open: a load error is logged and
+// the sweep proceeds on the current in-memory data without advancing the
+// mark (the next refresh re-reads the same window). Returns whether any
+// applied payload record differed from the in-memory state (ETag-only
+// changes do not count), so the caller can mark the sweep changed and
+// broadcast.
 func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string]bool) bool {
 	w.mu.Lock()
 	store := w.boardCache
+	watermark := w.boardWatermark
 	w.mu.Unlock()
 	if store == nil {
 		return false
 	}
-	snap, err := store.LoadBoardCache(ctx)
+	// Capture the mark BEFORE the query: rows changed after it are picked
+	// up by the next refresh, rows changed before it were covered by this
+	// one (changed_at > previous watermark). No gap between sweeps.
+	mark := time.Now()
+	snap, err := store.LoadBoardCacheSince(ctx, watermark)
 	if err != nil {
 		log.Printf("board poll: refresh board cache failed: %v", err)
 		return false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.boardWatermark = mark
 	return w.applyBoardSnapshotLocked(snap, skip)
 }
 

@@ -24,12 +24,18 @@ import (
 //
 // Known limits (intentional):
 //   - The interface has no Delete: pruneUnreferencedLocked evicts in memory
-//     only, and upsert-only DB rows are harmless (a stale row re-hydrated
-//     after restart is revalidated via its ETag on the next poll).
+//     only. Unbounded table growth is bounded the other way: a repo row that
+//     stops being re-registered falls out of ClaimDueRepo's registered_at
+//     freshness window (migration 003) and is never polled again.
 //   - next_poll_at / last_polled_at drive horizontal peer work claiming
 //     (RegisterRepos/ClaimDueRepo, FOR UPDATE SKIP LOCKED): the cache
 //     upserts only write them on insert, so a write-through never clobbers
-//     an in-flight claim schedule.
+//     an in-flight claim schedule. registered_at is the exception —
+//     RegisterRepos refreshes it on conflict every sweep (it is the
+//     liveness signal, not a schedule).
+//   - changed_at (migration 003) is bumped by every upsert and powers
+//     LoadBoardCacheSince's high-water incremental refresh; the claim
+//     schedule UPDATE deliberately does not touch it (not a payload change).
 //   - Payload columns (repos.tags / repos.automerge_policy / issues.data /
 //     pull_requests.data) are opaque JSONB owned by the hub; the state
 //     package must not import pkg/hub and never inspects their contents.
@@ -68,22 +74,26 @@ type boardCacheQuerier interface {
 // empty (matches the repos.forge column default and hub.boardCacheForge).
 const defaultBoardForge = "github"
 
-// The claim schedule columns (next_poll_at / last_polled_at) and the
-// rate-limit deadline are written on insert only: the conflict branch
-// deliberately omits them so a routine cache write-through never clobbers
-// the schedule owned by ClaimDueRepo, and never clears a peer replica's
-// active rate-limit backoff (a non-rate-limited replica sends a zero value;
-// the deadline is raised monotonically via ExtendRepoRateLimit only).
+// The claim schedule columns (next_poll_at / last_polled_at), the
+// rate-limit deadline, and registered_at are written on insert only: the
+// conflict branch deliberately omits them so a routine cache write-through
+// never clobbers the schedule owned by ClaimDueRepo, never clears a peer
+// replica's active rate-limit backoff (a non-rate-limited replica sends a
+// zero value; the deadline is raised monotonically via ExtendRepoRateLimit
+// only), and never rewinds the registration timestamp owned by RegisterRepos.
+// changed_at is a payload-change signal (LoadBoardCacheSince high-water) and
+// is bumped on both insert (column default) and conflict.
 const boardUpsertRepoSQL = `INSERT INTO repos (
 	repo, forge, etags, tags, automerge_policy,
 	not_found_until, rate_limited_until, next_poll_at, last_polled_at
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, now()), $9)
 ON CONFLICT (repo) DO UPDATE SET
-	forge            = EXCLUDED.forge,
-	etags            = EXCLUDED.etags,
-	tags             = EXCLUDED.tags,
-	automerge_policy = EXCLUDED.automerge_policy,
-	not_found_until  = EXCLUDED.not_found_until`
+	forge             = EXCLUDED.forge,
+	etags             = EXCLUDED.etags,
+	tags              = EXCLUDED.tags,
+	automerge_policy  = EXCLUDED.automerge_policy,
+	not_found_until   = EXCLUDED.not_found_until,
+	changed_at        = now()`
 
 const boardUpsertIssueSQL = `INSERT INTO issues (
 	repo, number, state, title, etag, data, updated_at, closed_at, fetched_at
@@ -95,7 +105,8 @@ ON CONFLICT (repo, number) DO UPDATE SET
 	data       = EXCLUDED.data,
 	updated_at = EXCLUDED.updated_at,
 	closed_at  = EXCLUDED.closed_at,
-	fetched_at = EXCLUDED.fetched_at`
+	fetched_at = EXCLUDED.fetched_at,
+	changed_at = now()`
 
 const boardUpsertPRSQL = `INSERT INTO pull_requests (
 	repo, number, state, merged, head_sha, merge_commit_sha,
@@ -110,7 +121,8 @@ ON CONFLICT (repo, number) DO UPDATE SET
 	release_resolved = EXCLUDED.release_resolved,
 	etags            = EXCLUDED.etags,
 	data             = EXCLUDED.data,
-	fetched_at       = EXCLUDED.fetched_at`
+	fetched_at       = EXCLUDED.fetched_at,
+	changed_at       = now()`
 
 // boardETagsJSON marshals a per-kind ETag map for a NOT NULL JSONB column;
 // an empty map persists as '{}' (the column default). json.Marshal of a
@@ -197,9 +209,13 @@ func (s *PostgresBoardCacheStore) UpsertPR(ctx context.Context, rec PRCacheRecor
 // keeps the statement well-formed regardless).
 const boardRegisterReposBatch = 200
 
-// RegisterRepos implements BoardCacheStore: idempotent batched upsert
-// (INSERT ... ON CONFLICT (repo) DO NOTHING). New rows default to
-// next_poll_at = now() (column default), i.e. immediately claimable.
+// RegisterRepos implements BoardCacheStore: idempotent batched upsert that
+// refreshes registered_at for every repo (INSERT ... ON CONFLICT (repo) DO
+// UPDATE SET registered_at = now()). New rows default to next_poll_at = now()
+// (column default), i.e. immediately claimable; the refresh never touches the
+// claim schedule or payloads, and deliberately leaves changed_at alone (a
+// registration is not a payload change, so an incremental LoadBoardCacheSince
+// stays empty in steady state).
 func (s *PostgresBoardCacheStore) RegisterRepos(ctx context.Context, repos []string) error {
 	return registerBoardRepos(ctx, s.pool, repos)
 }
@@ -218,13 +234,13 @@ func registerBoardRepos(ctx context.Context, ex boardCacheExecer, repos []string
 	for i := 0; i < len(clean); i += boardRegisterReposBatch {
 		end := min(i+boardRegisterReposBatch, len(clean))
 		chunk := clean[i:end]
-		placeholders := make([]string, len(chunk))
+		tuples := make([]string, len(chunk))
 		args := make([]any, len(chunk))
 		for j, r := range chunk {
-			placeholders[j] = "$" + strconv.Itoa(j+1)
+			tuples[j] = "($" + strconv.Itoa(j+1) + ", now())"
 			args[j] = r
 		}
-		sql := "INSERT INTO repos (repo) VALUES (" + strings.Join(placeholders, ", ") + ") ON CONFLICT (repo) DO NOTHING"
+		sql := "INSERT INTO repos (repo, registered_at) VALUES " + strings.Join(tuples, ", ") + " ON CONFLICT (repo) DO UPDATE SET registered_at = now()"
 		if _, err := ex.Exec(ctx, sql, args...); err != nil {
 			return err
 		}
@@ -235,8 +251,13 @@ func registerBoardRepos(ctx context.Context, ex boardCacheExecer, repos []string
 // boardClaimDueRepoSQL selects one due repo under FOR UPDATE SKIP LOCKED so
 // concurrent replicas each claim distinct rows; the deterministic tie-break
 // (next_poll_at, then repo name) matches MemoryBoardCacheStore.ClaimDueRepo.
+// The registered_at freshness window ($2 = now - 2*interval, see
+// boardClaimCutoff) drops rows no replica has re-registered recently: those
+// repos left every repoSet and must not be GitHub-polled forever. NULL
+// registered_at (a row that never went through RegisterRepos) stays exempt.
 const boardClaimDueRepoSQL = `SELECT repo FROM repos
 WHERE next_poll_at <= $1 AND (rate_limited_until IS NULL OR rate_limited_until <= $1)
+	AND (registered_at IS NULL OR registered_at > $2)
 ORDER BY next_poll_at ASC, repo ASC
 LIMIT 1 FOR UPDATE SKIP LOCKED`
 
@@ -298,7 +319,7 @@ func claimDueRepo(ctx context.Context, st boardCacheTxStarter, now time.Time, po
 
 func claimDueRepoTx(ctx context.Context, tx pgx.Tx, now time.Time, pollInterval time.Duration) (string, bool, error) {
 	var repo string
-	err := tx.QueryRow(ctx, boardClaimDueRepoSQL, now).Scan(&repo)
+	err := tx.QueryRow(ctx, boardClaimDueRepoSQL, now, boardClaimCutoff(now, pollInterval)).Scan(&repo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
 	}
@@ -351,39 +372,65 @@ func upsertPRCache(ctx context.Context, ex boardCacheExecer, rec PRCacheRecord) 
 }
 
 // LoadBoardCache implements BoardCacheStore: selects every row from the
-// three board-cache tables into one snapshot.
+// three board-cache tables into one snapshot (the one-shot warm-hydration
+// load).
 func (s *PostgresBoardCacheStore) LoadBoardCache(ctx context.Context) (*BoardCacheSnapshot, error) {
-	return loadBoardCache(ctx, s.pool)
+	return loadBoardCacheSince(ctx, s.pool, time.Time{})
+}
+
+// LoadBoardCacheSince implements BoardCacheStore: like LoadBoardCache but
+// limited to rows whose changed_at is newer than since (a zero since returns
+// everything). The per-sweep cross-replica refresh passes its high-water
+// mark, so steady-state cost is O(changed rows), not O(total history).
+func (s *PostgresBoardCacheStore) LoadBoardCacheSince(ctx context.Context, since time.Time) (*BoardCacheSnapshot, error) {
+	return loadBoardCacheSince(ctx, s.pool, since)
 }
 
 func loadBoardCache(ctx context.Context, q boardCacheQuerier) (*BoardCacheSnapshot, error) {
+	return loadBoardCacheSince(ctx, q, time.Time{})
+}
+
+func loadBoardCacheSince(ctx context.Context, q boardCacheQuerier, since time.Time) (*BoardCacheSnapshot, error) {
 	snap := &BoardCacheSnapshot{}
-	if err := loadRepoCacheRows(ctx, q, &snap.Repos); err != nil {
+	if err := loadRepoCacheRows(ctx, q, since, &snap.Repos); err != nil {
 		return nil, fmt.Errorf("state: board cache load repos: %w", err)
 	}
-	if err := loadIssueCacheRows(ctx, q, &snap.Issues); err != nil {
+	if err := loadIssueCacheRows(ctx, q, since, &snap.Issues); err != nil {
 		return nil, fmt.Errorf("state: board cache load issues: %w", err)
 	}
-	if err := loadPRCacheRows(ctx, q, &snap.PRs); err != nil {
+	if err := loadPRCacheRows(ctx, q, since, &snap.PRs); err != nil {
 		return nil, fmt.Errorf("state: board cache load pull_requests: %w", err)
 	}
 	return snap, nil
 }
 
-const boardLoadReposSQL = `SELECT repo, forge, etags, tags, automerge_policy,
+// boardSinceClause renders the high-water WHERE clause for the load queries:
+// no clause (and no args) for a zero since (full load), otherwise
+// "WHERE changed_at > $1".
+func boardSinceClause(since time.Time) (string, []any) {
+	if since.IsZero() {
+		return "", nil
+	}
+	return " WHERE changed_at > $1", []any{since}
+}
+
+const (
+	boardLoadReposSQL = `SELECT repo, forge, etags, tags, automerge_policy,
 	not_found_until, rate_limited_until, next_poll_at, last_polled_at
-FROM repos ORDER BY repo`
+FROM repos`
 
-const boardLoadIssuesSQL = `SELECT repo, number, state, title, etag, data,
+	boardLoadIssuesSQL = `SELECT repo, number, state, title, etag, data,
 	updated_at, closed_at, fetched_at
-FROM issues ORDER BY repo, number`
+FROM issues`
 
-const boardLoadPRsSQL = `SELECT repo, number, state, merged, head_sha, merge_commit_sha,
+	boardLoadPRsSQL = `SELECT repo, number, state, merged, head_sha, merge_commit_sha,
 	release_tag, release_resolved, etags, data, fetched_at
-FROM pull_requests ORDER BY repo, number`
+FROM pull_requests`
+)
 
-func loadRepoCacheRows(ctx context.Context, q boardCacheQuerier, out *[]RepoCacheRecord) error {
-	rows, err := q.Query(ctx, boardLoadReposSQL)
+func loadRepoCacheRows(ctx context.Context, q boardCacheQuerier, since time.Time, out *[]RepoCacheRecord) error {
+	clause, args := boardSinceClause(since)
+	rows, err := q.Query(ctx, boardLoadReposSQL+clause+" ORDER BY repo", args...)
 	if err != nil {
 		return err
 	}
@@ -420,8 +467,9 @@ func loadRepoCacheRows(ctx context.Context, q boardCacheQuerier, out *[]RepoCach
 	return rows.Err()
 }
 
-func loadIssueCacheRows(ctx context.Context, q boardCacheQuerier, out *[]IssueCacheRecord) error {
-	rows, err := q.Query(ctx, boardLoadIssuesSQL)
+func loadIssueCacheRows(ctx context.Context, q boardCacheQuerier, since time.Time, out *[]IssueCacheRecord) error {
+	clause, args := boardSinceClause(since)
+	rows, err := q.Query(ctx, boardLoadIssuesSQL+clause+" ORDER BY repo, number", args...)
 	if err != nil {
 		return err
 	}
@@ -447,8 +495,9 @@ func loadIssueCacheRows(ctx context.Context, q boardCacheQuerier, out *[]IssueCa
 	return rows.Err()
 }
 
-func loadPRCacheRows(ctx context.Context, q boardCacheQuerier, out *[]PRCacheRecord) error {
-	rows, err := q.Query(ctx, boardLoadPRsSQL)
+func loadPRCacheRows(ctx context.Context, q boardCacheQuerier, since time.Time, out *[]PRCacheRecord) error {
+	clause, args := boardSinceClause(since)
+	rows, err := q.Query(ctx, boardLoadPRsSQL+clause+" ORDER BY repo, number", args...)
 	if err != nil {
 		return err
 	}

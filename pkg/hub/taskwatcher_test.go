@@ -4901,6 +4901,12 @@ func (f *failingBoardCacheStore) LoadBoardCache(_ context.Context) (*state.Board
 	return &state.BoardCacheSnapshot{}, nil
 }
 
+func (f *failingBoardCacheStore) LoadBoardCacheSince(_ context.Context, _ time.Time) (*state.BoardCacheSnapshot, error) {
+	// The per-sweep cross-replica refresh counts as a load too: fail-open
+	// tests assert the total load count across hydration + refresh.
+	return f.LoadBoardCache(context.Background())
+}
+
 func (f *failingBoardCacheStore) UpsertRepo(_ context.Context, _ state.RepoCacheRecord) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -5296,6 +5302,105 @@ func TestBoardPollTwoWatchersClaimSplit(t *testing.T) {
 	wb.PollOnce(context.Background())
 	if after := snapshot(); after != before {
 		t.Fatalf("second tick issued %d more per-repo fetches, want 0 (no double-poll within one interval)", after-before)
+	}
+}
+
+// TestBoardPollOrphanRepoStopsBeingClaimed is the orphan-repo case for claim
+// scoping (the #202 regression): a repo row that exists in the shared store
+// but in no replica's repo set (registered here directly, as a row left over
+// from a config that no longer exists would be) must stop being claimed and
+// GitHub-polled once its registration goes stale (> 2 poll intervals),
+// instead of being polled forever. A repo that is still in a repo set keeps
+// being re-registered and polled every interval.
+func TestBoardPollOrphanRepoStopsBeingClaimed(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{
+		SessionID: "sess-keep", Repo: "o/keep", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusActive, UpdatedAt: nowISO(), IssueNumber: 8,
+	})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	shared := state.NewMemoryBoardCacheStore()
+	// An orphan row from a config that no longer exists: no watcher's repo
+	// set contains o/orphan, so nothing will ever re-register it.
+	if err := shared.RegisterRepos(context.Background(), []string{"o/orphan"}); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeBoardFetcher()
+	interval := 15 * time.Millisecond
+	w := hub.NewTaskWatcher(srv, f, interval, hub.WithBoardCache(shared))
+
+	// First sweep: o/keep is claimed from the repo set; o/orphan's fresh
+	// registration is also due, so it is claimed and polled exactly once
+	// (pre-fix behavior — after this point it must never be polled again).
+	w.PollOnce(context.Background())
+	if n := f.calls["open_issues:o/orphan"] + f.calls["open_issues:o/keep"]; n != 2 {
+		t.Fatalf("first sweep polled %d repos, want 2 (one per due repo)", n)
+	}
+
+	// Outwait the registration freshness window (2 intervals) with margin,
+	// so the orphan row is due but its registration is stale.
+	time.Sleep(150 * time.Millisecond)
+
+	w.PollOnce(context.Background())
+
+	if n := f.calls["open_issues:o/orphan"]; n != 1 {
+		t.Fatalf("orphan repo polled %d times total, want 1 (must stop being claimed once its registration goes stale)", n)
+	}
+	if n := f.calls["open_issues:o/keep"]; n != 2 {
+		t.Fatalf("still-registered repo polled %d times total, want 2 (re-registered + claimed every interval)", n)
+	}
+}
+
+// recordingBoardCacheStore wraps the memory store to record the high-water
+// marks passed to LoadBoardCacheSince.
+type recordingBoardCacheStore struct {
+	*state.MemoryBoardCacheStore
+	mu    sync.Mutex
+	since []time.Time
+}
+
+func (r *recordingBoardCacheStore) LoadBoardCacheSince(ctx context.Context, since time.Time) (*state.BoardCacheSnapshot, error) {
+	r.mu.Lock()
+	r.since = append(r.since, since)
+	r.mu.Unlock()
+	return r.MemoryBoardCacheStore.LoadBoardCacheSince(ctx, since)
+}
+
+// TestBoardPollRefreshUsesIncrementalHighWater verifies the per-sweep
+// cross-replica refresh goes through LoadBoardCacheSince with an advancing
+// high-water mark: the first refresh after hydration starts from the mark
+// hydration armed (non-zero), and each subsequent refresh starts from the
+// mark captured by the previous one — steady-state cost is O(delta), not a
+// full-table reload per sweep.
+func TestBoardPollRefreshUsesIncrementalHighWater(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, boardCacheMeta())
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	inner := state.NewMemoryBoardCacheStore()
+	cache := &recordingBoardCacheStore{MemoryBoardCacheStore: inner}
+	f := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f)
+	w := hub.NewTaskWatcher(srv, f, time.Minute, hub.WithBoardCache(cache))
+
+	w.PollOnce(context.Background())
+	w.PollOnce(context.Background())
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if len(cache.since) != 2 {
+		t.Fatalf("LoadBoardCacheSince calls = %d, want 2 (one per sweep refresh)", len(cache.since))
+	}
+	if cache.since[0].IsZero() {
+		t.Fatal("first refresh used a zero watermark; hydration must arm the high-water mark")
+	}
+	if !cache.since[1].After(cache.since[0]) {
+		t.Fatalf("second watermark %v not after first %v; the mark must advance each sweep", cache.since[1], cache.since[0])
 	}
 }
 

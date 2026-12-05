@@ -26,8 +26,8 @@ func TestBoardCacheMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 2 {
-		t.Fatalf("embedded migration count = %d, want 2 (001 + 002)", len(migrations))
+	if len(migrations) != 3 {
+		t.Fatalf("embedded migration count = %d, want 3 (001 + 002 + 003)", len(migrations))
 	}
 	m := migrations[1]
 	if m.version != 2 || m.name != "002_board_cache.sql" {
@@ -50,6 +50,26 @@ func TestBoardCacheMigrationIntegrity(t *testing.T) {
 	// Both record tables carry the composite (repo, number) primary key.
 	if n := strings.Count(m.sql, "PRIMARY KEY (repo, number)"); n != 2 {
 		t.Errorf("PRIMARY KEY (repo, number) count = %d, want 2 (issues + pull_requests)", n)
+	}
+
+	// Migration 003: claim scoping (repos.registered_at) + incremental
+	// refresh (changed_at high-water columns with indexes).
+	m3 := migrations[2]
+	if m3.version != 3 || m3.name != "003_board_claim_scoping.sql" {
+		t.Fatalf("third migration = %d/%q, want 3/003_board_claim_scoping.sql", m3.version, m3.name)
+	}
+	for _, want := range []string{
+		"ALTER TABLE repos ADD COLUMN IF NOT EXISTS registered_at TIMESTAMPTZ",
+		"ALTER TABLE repos ADD COLUMN IF NOT EXISTS changed_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+		"ALTER TABLE issues ADD COLUMN IF NOT EXISTS changed_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+		"ALTER TABLE pull_requests ADD COLUMN IF NOT EXISTS changed_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+		"CREATE INDEX IF NOT EXISTS idx_board_repos_changed_at",
+		"CREATE INDEX IF NOT EXISTS idx_board_issues_changed_at",
+		"CREATE INDEX IF NOT EXISTS idx_board_prs_changed_at",
+	} {
+		if !strings.Contains(m3.sql, want) {
+			t.Errorf("003_board_claim_scoping.sql missing %q", want)
+		}
 	}
 }
 
@@ -377,11 +397,13 @@ func assignBoardFake(src any, dest any) error {
 
 type fakeBoardQuerier struct {
 	sqls  []string
+	args  [][]any
 	resps []any // *fakeBoardRows or error, consumed in order
 }
 
-func (f *fakeBoardQuerier) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+func (f *fakeBoardQuerier) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	f.sqls = append(f.sqls, sql)
+	f.args = append(f.args, args)
 	if len(f.resps) == 0 {
 		return nil, errors.New("unexpected extra query")
 	}
@@ -741,13 +763,14 @@ func TestClaimDueRepoSQLShape(t *testing.T) {
 	if len(tx.sqls) != 1 {
 		t.Fatalf("tx statements = %v, want just the SELECT", tx.sqls)
 	}
-	for _, want := range []string{"SELECT repo FROM repos", "next_poll_at <= $1", "rate_limited_until", "ORDER BY next_poll_at ASC", "FOR UPDATE SKIP LOCKED"} {
+	for _, want := range []string{"SELECT repo FROM repos", "next_poll_at <= $1", "rate_limited_until", "registered_at IS NULL OR registered_at > $2", "ORDER BY next_poll_at ASC", "FOR UPDATE SKIP LOCKED"} {
 		if !strings.Contains(tx.sqls[0], want) {
 			t.Errorf("claim SELECT missing %q: %s", want, tx.sqls[0])
 		}
 	}
-	if len(tx.args[0]) != 1 || !tx.args[0][0].(time.Time).Equal(now) {
-		t.Errorf("claim SELECT args = %v, want [%v]", tx.args[0], now)
+	cutoff := boardClaimCutoff(now, interval)
+	if len(tx.args[0]) != 2 || !tx.args[0][0].(time.Time).Equal(now) || !tx.args[0][1].(time.Time).Equal(cutoff) {
+		t.Errorf("claim SELECT args = %v, want [%v %v] (now, registration cutoff)", tx.args[0], now, cutoff)
 	}
 
 	// One due row: the schedule UPDATE runs with (now, now+interval, repo)
@@ -791,8 +814,8 @@ func TestRegisterReposSQLShape(t *testing.T) {
 	if len(ex.sqls) != 1 {
 		t.Fatalf("statements = %d, want 1", len(ex.sqls))
 	}
-	if !strings.Contains(ex.sqls[0], "INSERT INTO repos (repo) VALUES ($1, $2) ON CONFLICT (repo) DO NOTHING") {
-		t.Errorf("register SQL = %q", ex.sqls[0])
+	if !strings.Contains(ex.sqls[0], "INSERT INTO repos (repo, registered_at) VALUES ($1, now()), ($2, now()) ON CONFLICT (repo) DO UPDATE SET registered_at = now()") {
+		t.Errorf("register SQL = %q, want an insert that also refreshes registered_at on conflict", ex.sqls[0])
 	}
 	if len(ex.args[0]) != 2 || ex.args[0][0] != "o/a" || ex.args[0][1] != "o/b" {
 		t.Errorf("register args = %v, want [o/a o/b] (blanks + dups dropped)", ex.args[0])
@@ -825,10 +848,11 @@ func TestRegisterReposSQLShape(t *testing.T) {
 // write-through never clobbers the claim schedule or the rate-limit deadline
 // on conflict: the UPDATE branch omits next_poll_at / last_polled_at (they
 // are written on insert only), so a write-through cannot rewind an in-flight
-// ClaimDueRepo claim, and omits rate_limited_until, so a non-rate-limited
+// ClaimDueRepo claim, omits rate_limited_until, so a non-rate-limited
 // replica's routine write-through (zero value) cannot clear a peer replica's
 // active rate-limit deadline (the deadline is raised only via the dedicated
-// GREATEST update in extendRepoRateLimit).
+// GREATEST update in extendRepoRateLimit), and omits registered_at (owned by
+// RegisterRepos registration refreshes).
 func TestUpsertRepoCacheSQLShapeKeepsClaimSchedule(t *testing.T) {
 	ex := &fakeBoardExecer{}
 	if err := upsertRepoCache(context.Background(), ex, RepoCacheRecord{Repo: "o/r", NextPollAt: time.Now(), LastPolledAt: time.Now(), RateLimitedUntil: time.Now().Add(time.Minute)}); err != nil {
@@ -840,9 +864,53 @@ func TestUpsertRepoCacheSQLShapeKeepsClaimSchedule(t *testing.T) {
 	} else {
 		t.Fatal("upsert SQL missing ON CONFLICT branch")
 	}
-	for _, col := range []string{"next_poll_at", "last_polled_at", "rate_limited_until"} {
+	for _, col := range []string{"next_poll_at", "last_polled_at", "rate_limited_until", "registered_at"} {
 		if strings.Contains(setClause, col) {
 			t.Errorf("conflict branch writes %s; it must be insert-only (claim/rate-limit-owned)", col)
+		}
+	}
+	if !strings.Contains(setClause, "changed_at        = now()") {
+		t.Errorf("conflict branch must bump changed_at (LoadBoardCacheSince high-water), got: %s", setClause)
+	}
+}
+
+// TestLoadBoardCacheSinceSQLShape pins the incremental refresh contract: a
+// non-zero high-water mark renders a "WHERE changed_at > $1" clause with the
+// mark as the bound parameter on all three load queries, while a zero mark
+// (warm hydration) keeps the unconditional full-table load. This is what
+// keeps the per-sweep cross-replica refresh O(delta) instead of reloading the
+// full tables on every sweep.
+func TestLoadBoardCacheSinceSQLShape(t *testing.T) {
+	ctx := context.Background()
+	since := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+
+	q := &fakeBoardQuerier{resps: []any{&fakeBoardRows{}, &fakeBoardRows{}, &fakeBoardRows{}}}
+	if _, err := loadBoardCacheSince(ctx, q, since); err != nil {
+		t.Fatal(err)
+	}
+	if len(q.sqls) != 3 {
+		t.Fatalf("queries = %d, want 3", len(q.sqls))
+	}
+	for i, sql := range q.sqls {
+		if !strings.Contains(sql, "WHERE changed_at > $1") {
+			t.Errorf("query %d missing high-water clause: %s", i, sql)
+		}
+		if len(q.args[i]) != 1 || !q.args[i][0].(time.Time).Equal(since) {
+			t.Errorf("query %d args = %v, want [%v]", i, q.args[i], since)
+		}
+	}
+
+	// Zero since: no WHERE clause and no bound parameter (full load).
+	q2 := &fakeBoardQuerier{resps: []any{&fakeBoardRows{}, &fakeBoardRows{}, &fakeBoardRows{}}}
+	if _, err := loadBoardCacheSince(ctx, q2, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, sql := range q2.sqls {
+		if strings.Contains(sql, "WHERE") || strings.Contains(sql, "changed_at") {
+			t.Errorf("full-load query %d must not filter: %s", i, sql)
+		}
+		if len(q2.args[i]) != 0 {
+			t.Errorf("full-load query %d args = %v, want none", i, q2.args[i])
 		}
 	}
 }
