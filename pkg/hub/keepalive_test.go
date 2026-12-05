@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -150,9 +151,7 @@ func TestHandleHubEventsEmitsKeepalivesAndCleansUpOnDisconnect(t *testing.T) {
 	_ = resp.Body.Close()
 	deadline = time.Now().Add(5 * time.Second)
 	for {
-		s.subsMu.Lock()
-		n := len(s.subs)
-		s.subsMu.Unlock()
+		n := s.EventLog().(*events.MemoryEventLog).Subscribers()
 		if n == 0 {
 			break
 		}
@@ -184,9 +183,7 @@ func TestHandleHubEventsBroadcastReachesSubscriber(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		s.subsMu.Lock()
-		n := len(s.subs)
-		s.subsMu.Unlock()
+		n := s.EventLog().(*events.MemoryEventLog).Subscribers()
 		if n == 1 {
 			break
 		}

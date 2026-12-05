@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -45,6 +46,7 @@ type Config struct {
 	StreamKeepaliveInterval time.Duration           // interval for SSE keepalive comments on active streams (zero = default 25s)
 	GitHubAPIBaseURL        string                  // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
 	StateStore              state.SessionStateStore // optional override for the session-metadata state layer (tests); nil = state.NewBlobStateStore(Store)
+	EventLog                events.EventLog         // optional hub event log behind GET /api/hub/events SSE; nil = in-memory ring buffer
 }
 
 // Server is the session-hub HTTP control plane.
@@ -69,8 +71,7 @@ type Server struct {
 	// Get/Save/Update; the atomicity contract lives in that package.
 	state state.SessionStateStore
 
-	subsMu sync.Mutex
-	subs   map[chan []byte]struct{}
+	eventLog events.EventLog
 
 	// GitHub App installation repos cache for GET /api/repos (nil provider = disabled).
 	githubAppTokenProvider TokenProvider
@@ -142,6 +143,10 @@ func NewServer(cfg Config) *Server {
 	if stateStore == nil {
 		stateStore = state.NewBlobStateStore(cfg.Store)
 	}
+	eventLog := cfg.EventLog
+	if eventLog == nil {
+		eventLog = events.NewMemoryEventLog(events.DefaultCapacity)
+	}
 	return &Server{
 		store:                   cfg.Store,
 		auth:                    normalizeAuthConfig(cfg.Auth),
@@ -156,12 +161,15 @@ func NewServer(cfg Config) *Server {
 		public:                  public,
 		streamKeepaliveInterval: streamKeepaliveInterval,
 		state:                   stateStore,
-		subs:                    map[chan []byte]struct{}{},
+		eventLog:                eventLog,
 		githubAppTokenProvider:  cfg.GitHubAppTokenProvider,
 		repoListCacheTTL:        repoListCacheTTL,
 		githubAPIBaseURL:        githubAPIBaseURL,
 	}
 }
+
+// EventLog returns the hub's event log (tests publish/inspect directly).
+func (s *Server) EventLog() events.EventLog { return s.eventLog }
 
 // SetHubBaseURL updates the internal URL passed to spawned pi-sessiond processes
 // (useful in tests when binding to an ephemeral port).
@@ -510,13 +518,17 @@ func (s *Server) broadcastBoardUpdate() {
 	if err != nil {
 		return
 	}
-	s.subsMu.Lock()
-	defer s.subsMu.Unlock()
-	for ch := range s.subs {
-		select {
-		case ch <- b:
-		default:
-		}
+	s.publishEvent(events.Event{Type: "board_updated", Payload: json.RawMessage(b)})
+}
+
+// publishEvent publishes to the hub event log with a bounded background
+// context (broadcasters run outside request scopes; Publish itself is
+// non-blocking).
+func (s *Server) publishEvent(ev events.Event) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := s.eventLog.Publish(ctx, ev); err != nil {
+		log.Printf("hub events: publish %s: %v", ev.Type, err)
 	}
 }
 
@@ -1311,23 +1323,28 @@ func (s *Server) handleHubEvents(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprint(w, "retry: 2000\n\n")
 	flusher.Flush()
 
-	ch := make(chan []byte, 64)
-	s.subsMu.Lock()
-	s.subs[ch] = struct{}{}
-	s.subsMu.Unlock()
-	defer func() {
-		s.subsMu.Lock()
-		delete(s.subs, ch)
-		s.subsMu.Unlock()
-	}()
+	// Last-Event-ID is the reconnect cursor; an unparseable/unknown cursor
+	// degrades to live-only streaming rather than erroring, so browser
+	// EventSource does not retry-loop on a hard failure.
+	ch, err := s.eventLog.Subscribe(r.Context(), strings.TrimSpace(r.Header.Get("Last-Event-ID")))
+	if err != nil {
+		ch, err = s.eventLog.Subscribe(r.Context(), "")
+		if err != nil {
+			http.Error(w, "event stream unavailable", http.StatusInternalServerError)
+			return
+		}
+	}
 
 	ping := time.NewTicker(s.streamKeepaliveInterval)
 	defer ping.Stop()
 
 	for {
 		select {
-		case msg := <-ch:
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", msg); err != nil {
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if _, err := fmt.Fprintf(w, "id: %s\ndata: %s\n\n", ev.ID, ev.Payload); err != nil {
 				return
 			}
 			flusher.Flush()
@@ -1360,14 +1377,12 @@ func (s *Server) broadcastSessionUpdate(meta *sessions.Metadata) {
 	if err != nil {
 		return
 	}
-	s.subsMu.Lock()
-	defer s.subsMu.Unlock()
-	for ch := range s.subs {
-		select {
-		case ch <- b:
-		default:
-		}
-	}
+	s.publishEvent(events.Event{
+		Type:      "session_updated",
+		Repo:      evMeta.Repo,
+		SessionID: meta.SessionID,
+		Payload:   json.RawMessage(b),
+	})
 }
 
 func (s *Server) postDaemon(ctx context.Context, sessionID, endpoint string) error {
