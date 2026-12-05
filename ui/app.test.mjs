@@ -621,7 +621,11 @@ test("session_updated refreshes the transcript and swaps the banner on active→
 
 test("session_updated paints the metrics chip for an automated session carrying resource_summary", async () => {
   const env = await bootApp({ metaOverride: automatedMeta });
-  assert.equal(env.element("#f-metrics").hidden, true, "chip starts hidden (no resource_summary at boot)");
+  // Issue #228: the uptime chip is visible from boot even without a
+  // resource_summary; only the summary parts wait for the SSE update.
+  assert.equal(env.element("#f-metrics").hidden, false, "uptime chip shows at boot without resource_summary");
+  assert.match(env.element("#f-metrics").textContent, /^⏱ /, "uptime-only chip before resource_summary arrives");
+  assert.ok(!/peak /.test(env.element("#f-metrics").textContent), "no summary parts before resource_summary");
   env.fireSessionEvent({
     type: "session_updated",
     session: {
@@ -658,6 +662,133 @@ test("session_updated with closed status keeps the metrics chip visible/updated"
   assert.match(chip.textContent, /peak 1\.4Gi/);
   assert.match(chip.textContent, /42\.1s CPU/);
   assert.match(chip.textContent, /18p$/);
+});
+
+// ── live CI session uptime (issue #228) ──
+
+const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
+const metricsRows = (env) => findChildrenByClass(env.element("#metrics-popover"), "metrics-row");
+const runningTimeRow = (env) => metricsRows(env).find((r) => r.children[0] && r.children[0].textContent === "Running time");
+
+test("live automated session shows a running time that ticks forward without resource_summary", async () => {
+  const env = await bootApp({ metaOverride: { ...automatedMeta, started_at: isoAgo(5 * 60 * 1000) } });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /^⏱ 5m0\d+s/, "uptime shown without a resource_summary");
+  assert.ok(!/peak /.test(chip.textContent), "uptime-only chip has no summary parts");
+  assert.equal(env.metricsCalls().length, 0, "no live poller fetch for automated sessions");
+  const before = chip.textContent;
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.notEqual(chip.textContent, before, "uptime ticks forward locally with no network updates");
+});
+
+test("closed automated session shows the static run time ended_at − started_at", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, running: false, status: "closed", started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:12:34Z" },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /⏱ 12m34s/, "static total run time on the chip");
+  const before = chip.textContent;
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(chip.textContent, before, "closed run time does not tick");
+});
+
+test("active→closed SSE transition swaps the ticking uptime for the static total", async () => {
+  const env = await bootApp({ metaOverride: { ...automatedMeta, started_at: isoAgo(60 * 1000) } });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const before = env.element("#f-metrics").textContent;
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.notEqual(env.element("#f-metrics").textContent, before, "live uptime ticks while active");
+  env.fireSessionEvent({
+    type: "session_updated",
+    session: { ...automatedMeta, started_at: isoAgo(125 * 1000), ended_at: new Date().toISOString(), status: "closed", end_reason: "completed" },
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /⏱ 2m0\ds/, "static total after close");
+  const staticText = chip.textContent;
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(chip.textContent, staticText, "no ticking after the session leaves active");
+});
+
+test("deadline_at pairs the uptime with the budget and warn styling near the deadline", async () => {
+  const start = Date.now() - 26 * 60 * 1000; // 26m of a 30m budget → 87% used
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      started_at: new Date(start).toISOString(),
+      deadline_at: new Date(start + 30 * 60 * 1000).toISOString(),
+    },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /⏱ 26m0\d+s of 30m00s/, "paired uptime / deadline budget");
+  assert.ok(chip.classList.contains("warn"), "warn highlight at ≥80% of the budget");
+});
+
+test("a past deadline_at is flagged as fail on the chip", async () => {
+  const start = Date.now() - 31 * 60 * 1000; // 31m against a 30m deadline
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      started_at: new Date(start).toISOString(),
+      deadline_at: new Date(start + 30 * 60 * 1000).toISOString(),
+    },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /of 30m00s/, "paired budget after the deadline passed");
+  assert.ok(chip.classList.contains("fail"), "fail highlight past the deadline");
+});
+
+test("automated session metadata without deadline_at shows no deadline pair", async () => {
+  const env = await bootApp({ metaOverride: { ...automatedMeta, started_at: isoAgo(65 * 1000) } });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  assert.match(env.element("#f-metrics").textContent, /^⏱ 1m0\d+s$/);
+});
+
+test("metrics popover shows a Running time row with the deadline pair for automated sessions", async () => {
+  const start = Date.now() - 60 * 1000;
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      started_at: new Date(start).toISOString(),
+      deadline_at: new Date(start + 10 * 60 * 1000).toISOString(),
+    },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  const row = runningTimeRow(env);
+  assert.ok(row, "Running time row rendered");
+  assert.match(row.children[1].textContent, /^1m0\d+s of 10m00s$/, "paired live uptime / budget");
+});
+
+test("metrics popover without deadline_at shows a Running time row without a pair", async () => {
+  const env = await bootApp({ metaOverride: { ...automatedMeta, started_at: isoAgo(125 * 1000) } });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  const row = runningTimeRow(env);
+  assert.ok(row, "Running time row rendered");
+  assert.match(row.children[1].textContent, /^2m0\d+s$/, "no deadline pair without deadline_at");
+});
+
+test("interactive session chip is unchanged by the uptime feature", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      running: false,
+      status: "closed",
+      started_at: "2025-01-01T00:00:00Z",
+      ended_at: "2025-01-01T00:05:00Z",
+      resource_summary: { cpu_sec: 5, peak_mem_bytes: Math.round(1 * 1024 * 1024 * 1024) },
+    },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "summary chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /5\.0s CPU/);
+  assert.ok(!chip.textContent.includes("⏱"), "interactive chip shows no uptime segment");
 });
 
 test("automated session chip click opens the archived popover with samples", async () => {
@@ -3574,8 +3705,11 @@ test("pollMetrics ignores a stale response after switching sessions mid-flight",
   await new Promise((r) => setTimeout(r, 50));
 
   assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "still on the second session");
-  assert.equal(env.element("#f-metrics").hidden, true, "chip must not paint session A's live metrics under session B");
-  assert.equal(env.element("#f-metrics").textContent, "", "chip text must not be session A's live metrics");
+  // The second session is an archived automated CI run: it may show its own
+  // uptime chip (issue #228), but never session A's live metrics.
+  const chipText = env.element("#f-metrics").textContent;
+  assert.ok(!chipText.includes("MEM"), "chip must not paint session A's live metrics under session B");
+  assert.ok(!chipText.includes("CPU "), "chip must not paint session A's live CPU under session B");
   assert.equal(vm.runInContext("lastLiveRecords", env.context), null, "stale response must not overwrite lastLiveRecords");
 });
 
