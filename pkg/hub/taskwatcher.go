@@ -3126,12 +3126,24 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	if newETag != "" {
 		w.etags[key] = newETag
 	}
+	var invalidated []int
 	if changed {
-		w.invalidateReleaseCacheForRepoLocked(repo, prev, tags)
+		invalidated = w.invalidateReleaseCacheForRepoLocked(repo, prev, tags)
 	}
 	w.mu.Unlock()
 	if changed || newETag != "" {
 		w.upsertRepoCache(ctx, repo)
+	}
+	// Write the invalidated release state through to the store: the clear
+	// above only mutates the in-memory maps, so a persisted row still
+	// carrying the old ReleaseTag/ReleaseResolved would be resurrected by
+	// warm hydration on the next startup — re-applying a stale chip and
+	// releaseDone forever, skipping re-resolution against the new tag set.
+	// Re-persisting each affected PR row here records the cleared
+	// (unresolved) state; later resolutions in this sweep write fresh
+	// results on top.
+	for _, pr := range invalidated {
+		w.upsertPRCache(ctx, repo, pr)
 	}
 	return changed
 }
@@ -3357,30 +3369,55 @@ func tagsAreNewerPrefixAdditionsLocked(prev, next []BoardRelease) bool {
 // no releaseData) are dropped so a new tag can pick them up. If any
 // previously known tag was removed, tags were added out of order, or this is
 // the first fetch, both releaseData and releaseDone are dropped for the
-// repo. The probe budget is always re-sized for the new tag count. Caller
-// must hold w.mu.
-func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string, prev, next []BoardRelease) {
+// repo. The probe budget is always re-sized for the new tag count. Returns
+// the (sorted, deduped) PR numbers whose resolutions were invalidated so the
+// caller can write the cleared state through to the board cache store —
+// otherwise stale ReleaseTag/ReleaseResolved rows survive in the store and
+// warm hydration would resurrect them on the next startup. Caller must hold
+// w.mu.
+func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string, prev, next []BoardRelease) []int {
 	prefix := repo + "#"
+	affected := map[int]bool{}
+	collect := func(k string) {
+		if n, err := strconv.Atoi(k[len(prefix):]); err == nil {
+			affected[n] = true
+		}
+	}
 	if tagsAreNewerPrefixAdditionsLocked(prev, next) {
 		for k := range w.releaseDone {
 			if strings.HasPrefix(k, prefix) && w.releaseData[k] == nil {
 				delete(w.releaseDone, k)
+				collect(k)
 			}
 		}
 		delete(w.releaseProbeBudget, repo)
-		return
+		return sortedAffectedPRs(affected)
 	}
 	for k := range w.releaseData {
 		if strings.HasPrefix(k, prefix) {
 			delete(w.releaseData, k)
+			collect(k)
 		}
 	}
 	for k := range w.releaseDone {
 		if strings.HasPrefix(k, prefix) {
 			delete(w.releaseDone, k)
+			collect(k)
 		}
 	}
 	delete(w.releaseProbeBudget, repo)
+	return sortedAffectedPRs(affected)
+}
+
+// sortedAffectedPRs turns the affected-PR set from
+// invalidateReleaseCacheForRepoLocked into a deterministic slice.
+func sortedAffectedPRs(set map[int]bool) []int {
+	out := make([]int, 0, len(set))
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
 }
 
 // resolveRelease resolves pr's merge commit to the oldest tag whose commit

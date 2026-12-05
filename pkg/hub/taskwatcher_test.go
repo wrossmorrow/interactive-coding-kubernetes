@@ -4806,3 +4806,56 @@ func TestBoardCacheUpsertFailOpen(t *testing.T) {
 		t.Fatal("sweep performed no write-through upserts")
 	}
 }
+
+// TestBoardCacheInvalidateWritesThroughClearedRelease verifies that a tag-set
+// change which invalidates release resolutions is persisted to the board
+// cache store: the cleared (no ReleaseTag, unresolved) row overwrites the
+// stale resolved row, so warm hydration on the next startup cannot resurrect
+// a stale chip and permanently skip re-resolution against the new tag set.
+func TestBoardCacheInvalidateWritesThroughClearedRelease(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	m := boardCacheMeta()
+	seedBoardMeta(t, store, m)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	cache := state.NewMemoryBoardCacheStore()
+	f := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f)
+	w := hub.NewTaskWatcher(srv, f, 0, hub.WithBoardCache(cache))
+	w.PollOnce(context.Background())
+
+	snap, err := cache.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.PRs) != 1 || snap.PRs[0].ReleaseTag != "v1.0.0" || !snap.PRs[0].ReleaseResolved {
+		t.Fatalf("initial store rows = %+v, want one PR resolved to v1.0.0", snap.PRs)
+	}
+
+	// A tag added out of order (an older tag after known tags): the whole
+	// repo's release cache is invalidated. Force the subsequent
+	// re-resolution to fail (the new oldest tag's probe errors) so the sweep
+	// cannot immediately re-resolve a fresh chip — the store row must end
+	// the sweep cleared, not stale-resolved.
+	f.mu.Lock()
+	f.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}, {Tag: "v0.8.0"}}
+	f.tegs["tags:o/r"] = "etag-changed" // defeat the 304 so the new tag set is fetched
+	f.compareErr["o/r#m1#v0.8.0"] = errors.New("compare boom")
+	f.mu.Unlock()
+
+	w.PollOnce(context.Background())
+
+	snap, err = cache.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.PRs) != 1 {
+		t.Fatalf("store rows = %+v, want one PR", snap.PRs)
+	}
+	if snap.PRs[0].ReleaseTag != "" || snap.PRs[0].ReleaseResolved {
+		t.Fatalf("store row after invalidation = tag %q resolved %v, want cleared (\"\"/false), not the stale chip",
+			snap.PRs[0].ReleaseTag, snap.PRs[0].ReleaseResolved)
+	}
+}
