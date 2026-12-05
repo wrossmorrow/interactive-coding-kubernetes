@@ -520,10 +520,19 @@ func parseMigrations(fsys embed.FS) ([]migration, error) {
 	return out, nil
 }
 
-// runMigrations applies every unapplied embedded migration in version order,
-// each inside its own transaction and recorded in schema_migrations. DDL in
-// the migration files is additionally IF NOT EXISTS so a migration is
-// idempotent on its own.
+// migrationLockKey is the fixed store-level advisory-lock key that
+// serializes the migration check-then-apply across concurrent hub replicas
+// (same hashtextextended pattern as the per-session lock in updateSessionTx).
+const migrationLockKey = "k8s-agents:state:migrations"
+
+// runMigrations applies every unapplied embedded migration in version order.
+// The whole check-then-apply runs inside a single transaction that first
+// takes a transaction-scoped advisory lock (see applyMigrationsTx), so two
+// replicas booting simultaneously cannot both observe the same migration as
+// unapplied: the second blocks on the lock until the first commits, then
+// re-reads schema_migrations and no-ops. The tracking table itself is
+// created before the lock transaction (CREATE TABLE IF NOT EXISTS is safe
+// against concurrent boots).
 func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 	migrations, err := parseMigrations(migrationFS)
 	if err != nil {
@@ -535,8 +544,35 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 )`); err != nil {
 		return fmt.Errorf("state: create schema_migrations: %w", err)
 	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	if err := applyMigrationsTx(ctx, tx, migrations); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("state: commit migrations: %w", err)
+	}
+	return nil
+}
+
+// applyMigrationsTx performs the entire check-then-apply on tx: its first
+// statement is pg_advisory_xact_lock on the fixed store-level key, so a
+// lock failure aborts before any DDL and before schema_migrations is read.
+// Under the lock it reads schema_migrations and applies every unapplied
+// migration in version order (DDL + INSERT INTO schema_migrations per
+// migration; all DDL is idempotent and Postgres DDL is transactional). The
+// lock is released on the caller's commit/rollback — no explicit unlock, and
+// an abort (e.g. a unique violation from a racing replica) rolls the whole
+// transaction back cleanly.
+func applyMigrationsTx(ctx context.Context, tx pgx.Tx, migrations []migration) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, migrationLockKey); err != nil {
+		return fmt.Errorf("state: advisory lock migrations: %w", err)
+	}
 	applied := map[int]bool{}
-	rows, err := pool.Query(ctx, `SELECT version FROM schema_migrations`)
+	rows, err := tx.Query(ctx, `SELECT version FROM schema_migrations`)
 	if err != nil {
 		return fmt.Errorf("state: read schema_migrations: %w", err)
 	}
@@ -556,20 +592,11 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		if applied[m.version] {
 			continue
 		}
-		tx, err := pool.Begin(ctx)
-		if err != nil {
-			return err
-		}
 		if _, err := tx.Exec(ctx, m.sql); err != nil {
-			tx.Rollback(ctx) //nolint:errcheck // cleanup
 			return fmt.Errorf("state: apply migration %s: %w", m.name, err)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, m.version); err != nil {
-			tx.Rollback(ctx) //nolint:errcheck // cleanup
 			return fmt.Errorf("state: record migration %s: %w", m.name, err)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return fmt.Errorf("state: commit migration %s: %w", m.name, err)
 		}
 	}
 	return nil

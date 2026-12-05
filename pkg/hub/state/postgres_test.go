@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -434,6 +435,141 @@ func TestUpdateSessionTxNoWritePathsDoNotCommit(t *testing.T) {
 	}
 }
 
+// --- Migration transaction tests (zero-infra: fake pgx.Tx) ---
+//
+// These pin the serialization discipline of applyMigrationsTx without a
+// database: the first statement in the migration transaction must be the
+// advisory lock, a lock failure must abort before any DDL and before
+// schema_migrations is read, and already-applied versions must no-op.
+
+// fakeMigRows serves the schema_migrations version read.
+type fakeMigRows struct {
+	vals []int
+	i    int
+}
+
+func (f *fakeMigRows) Next() bool                                   { return f.i < len(f.vals) }
+func (f *fakeMigRows) Close()                                       {}
+func (f *fakeMigRows) Err() error                                   { return nil }
+func (f *fakeMigRows) RawValues() [][]byte                          { return nil }
+func (f *fakeMigRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (f *fakeMigRows) Values() ([]any, error)                       { return nil, errors.New("Values not implemented") }
+func (f *fakeMigRows) CommandTag() pgconn.CommandTag                { return pgconn.NewCommandTag("SELECT 1") }
+func (f *fakeMigRows) Conn() *pgx.Conn                              { return nil }
+func (f *fakeMigRows) TypeMap() *pgtype.Map                         { return nil }
+func (f *fakeMigRows) Scan(dest ...any) error {
+	*(dest[0].(*int)) = f.vals[f.i]
+	f.i++
+	return nil
+}
+
+// fakeMigTx is a fake pgx.Tx for applyMigrationsTx: it records every
+// statement in order (via the embedded fakeTx), serves the
+// schema_migrations read from versions, and can fail the advisory-lock Exec
+// (lockErr) or any statement whose SQL contains failSQL (to exercise the
+// per-migration error wrapping).
+type fakeMigTx struct {
+	fakeTx
+	versions []int
+	lockErr  error
+	failSQL  string
+	queries  int
+}
+
+func (f *fakeMigTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	f.stmts = append(f.stmts, sql)
+	if f.lockErr != nil && strings.HasPrefix(sql, "SELECT pg_advisory_xact_lock") {
+		return pgconn.CommandTag{}, f.lockErr
+	}
+	if f.failSQL != "" && strings.Contains(sql, f.failSQL) {
+		return pgconn.CommandTag{}, errors.New("fake failure: " + f.failSQL)
+	}
+	return pgconn.NewCommandTag("SELECT 1"), nil
+}
+
+func (f *fakeMigTx) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
+	f.queries++
+	return &fakeMigRows{vals: f.versions}, nil
+}
+
+// The advisory lock is what serializes simultaneous boots: every migration
+// transaction must take it first, and only unapplied versions get DDL.
+func TestRunMigrationsTxAdvisoryLockFirst(t *testing.T) {
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("fresh database applies every migration under the lock", func(t *testing.T) {
+		tx := &fakeMigTx{} // no applied versions
+		if err := applyMigrationsTx(context.Background(), tx, migrations); err != nil {
+			t.Fatal(err)
+		}
+		if len(tx.stmts) == 0 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
+			t.Fatalf("first statement must be the advisory lock, got %v", tx.stmts)
+		}
+		if tx.queries != 1 {
+			t.Errorf("expected exactly one schema_migrations read, got %d", tx.queries)
+		}
+		// Every unapplied migration contributes a DDL + record pair, in
+		// version order, after the lock.
+		for i, m := range migrations {
+			ddl := tx.stmts[1+2*i]
+			rec := tx.stmts[2+2*i]
+			if ddl != m.sql {
+				t.Errorf("stmt %d = migration DDL of %s? got %q", 1+2*i, m.name, ddl)
+			}
+			if !strings.HasPrefix(rec, "INSERT INTO schema_migrations") {
+				t.Errorf("stmt %d = record of %s, got %q", 2+2*i, m.name, rec)
+			}
+		}
+		if len(tx.stmts) != 1+2*len(migrations) {
+			t.Errorf("expected lock + %d DDL/record pairs, got %d statements", len(migrations), len(tx.stmts))
+		}
+	})
+	t.Run("already-migrated database no-ops", func(t *testing.T) {
+		versions := make([]int, 0, len(migrations))
+		for _, m := range migrations {
+			versions = append(versions, m.version)
+		}
+		tx := &fakeMigTx{versions: versions}
+		if err := applyMigrationsTx(context.Background(), tx, migrations); err != nil {
+			t.Fatal(err)
+		}
+		if len(tx.stmts) != 1 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
+			t.Fatalf("expected only the advisory lock, got %v", tx.stmts)
+		}
+	})
+}
+
+func TestRunMigrationsTxAdvisoryLockError(t *testing.T) {
+	// A lock failure must abort before any DDL and before schema_migrations
+	// is read: no statements beyond the lock, no Query.
+	tx := &fakeMigTx{lockErr: errors.New("lock boom")}
+	err := applyMigrationsTx(context.Background(), tx, []migration{{version: 1, name: "001_x.sql", sql: "SELECT 1"}})
+	if err == nil || !strings.Contains(err.Error(), "advisory lock") {
+		t.Fatalf("expected advisory-lock error wrapping 'advisory lock', got %v", err)
+	}
+	if tx.queries != 0 {
+		t.Errorf("schema_migrations must not be read when the lock fails, got %d reads", tx.queries)
+	}
+	if len(tx.stmts) != 1 {
+		t.Errorf("expected only the failed lock statement, got %v", tx.stmts)
+	}
+}
+
+func TestRunMigrationsTxApplyErrorWrapping(t *testing.T) {
+	// DDL failures keep the per-migration wrapping and abort the transaction
+	// (the caller rolls back; the lock releases on abort).
+	tx := &fakeMigTx{failSQL: "CREATE TABLE sessions"}
+	err := applyMigrationsTx(context.Background(), tx, []migration{{version: 1, name: "001_sessions.sql", sql: "CREATE TABLE sessions (id INT)"}})
+	if err == nil || !strings.Contains(err.Error(), "state: apply migration 001_sessions.sql") {
+		t.Fatalf("expected 'state: apply migration 001_sessions.sql' wrapping, got %v", err)
+	}
+	if tx.commits != 0 {
+		t.Errorf("expected no commit after DDL failure, got %d", tx.commits)
+	}
+}
+
 // --- Integration tests (gated on TEST_DATABASE_URL; skipped by just check) ---
 //
 // NOTE: CI does not set TEST_DATABASE_URL, so the end-to-end Postgres write
@@ -744,6 +880,78 @@ func TestPostgresStateStoreList(t *testing.T) {
 	}
 	if !archived {
 		t.Error("archived column not derived for idB")
+	}
+}
+
+// TestNewPostgresStateStoreConcurrentBoot launches N=8 concurrent
+// NewPostgresStateStore calls against the same URL (fresh or already
+// migrated): the advisory lock serializes the check-then-apply so every
+// caller succeeds — no schema_migrations unique violation — and the table
+// ends up with exactly one row per migration version.
+func TestNewPostgresStateStoreConcurrentBoot(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL unset; skipping Postgres integration test")
+	}
+	const n = 8
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		wg    sync.WaitGroup
+		start = make(chan struct{})
+		errs  = make([]error, n)
+	)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			s, err := NewPostgresStateStore(context.Background(), url)
+			if err == nil {
+				s.Close()
+			}
+			errs[i] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent boot %d: %v", i, err)
+		}
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatalf("connect TEST_DATABASE_URL: %v", err)
+	}
+	defer pool.Close()
+	rows, err := pool.Query(ctx, `SELECT version, count(*) FROM schema_migrations GROUP BY version`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int]int{}
+	for rows.Next() {
+		var v, c int
+		if err := rows.Scan(&v, &c); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		seen[v] = c
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != len(migrations) {
+		t.Fatalf("schema_migrations holds %d versions, want %d (%v)", len(seen), len(migrations), seen)
+	}
+	for _, m := range migrations {
+		if seen[m.version] != 1 {
+			t.Errorf("migration %d recorded %d times, want exactly 1", m.version, seen[m.version])
+		}
 	}
 }
 
