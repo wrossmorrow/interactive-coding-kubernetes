@@ -1815,11 +1815,12 @@ async function restoreInitialSession() {
 // ---------------------------------------------------------------- boot
 
 (async function boot() {
-  // Defer the first paint by one microtask: paintFooter calls paintMetricsChip,
-  // which lives in metrics.js — a later classic script in the same realm. The
-  // microtask only runs after all scripts have evaluated (microtasks drain
-  // between classic <script> evaluations), preserving paint ordering.
-  await Promise.resolve();
+  // Defer the first paint by one macrotask: paintFooter calls paintMetricsChip,
+  // which lives in metrics.js — a later classic script in the same realm.
+  // A microtask checkpoint would run before board.js/metrics.js evaluate
+  // (microtasks drain between classic <script> evaluations); a macrotask
+  // runs after they have.
+  await new Promise((resolve) => setTimeout(resolve, 0));
   paintFooter();
   await Promise.all([loadModels(), loadSessions()]);
   // Fire-and-forget: a slow cold-cache /api/repos fetch must not block the

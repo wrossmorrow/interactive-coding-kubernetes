@@ -386,6 +386,12 @@ async function bootApp(opts) {
   if (opts && opts.holdRepos) env.holdRepos();
   for (const f of UI_SCRIPTS) {
     vm.runInContext(readUI(f), env.context, { filename: f });
+    // Browser fidelity: a microtask checkpoint runs between classic <script>
+    // evaluations (the parser is single-task, so timers/macrotasks cannot
+    // interleave), letting any microtask a script queues drain BEFORE the next
+    // script evaluates. Drain here so tests catch boot code that (incorrectly)
+    // depends on later scripts already existing.
+    await drainMicrotasks();
   }
   const title = (opts && opts.storedView === "factory")
     ? "factory"
@@ -399,6 +405,15 @@ async function bootApp(opts) {
   throw new Error("boot did not complete");
 }
 
+// Drain pending microtasks (a browser-style checkpoint) WITHOUT giving the
+// event loop a chance to run timers/macrotasks: classic <script> tags in one
+// document parse within a single task, so only microtasks can interleave.
+// Each `await null` yields and lets queued microtasks (and anything they
+// queue) run; the bound handles finite chains.
+async function drainMicrotasks() {
+  for (let i = 0; i < 100; i++) await null;
+}
+
 const ENTER = { key: "Enter", shiftKey: false, isComposing: false, altKey: false, preventDefault() {} };
 const ESC = { key: "Escape", preventDefault() {} };
 
@@ -409,6 +424,28 @@ test("streaming toggles the Stop button and spinner", async () => {
   env.fireSessionEvent({ type: "agent_start" });
   assert.equal(env.element("#working").hidden, false, "working row visible while streaming");
   assert.equal(env.element("#spinner").textContent, "● working…");
+});
+
+// Regression (PR #218 review): boot must defer its first paint with a
+// macrotask, not a microtask. Microtasks drain between classic <script>
+// evaluations, so a microtask deferral in app.js would run before
+// board.js/metrics.js evaluate; paintFooter would throw a ReferenceError on
+// metrics.js symbols and the whole boot IIFE would reject, leaving a dead UI.
+test("boot completes with a microtask checkpoint between each script (browser ordering)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  // Drain the microtask queue — the checkpoint that runs between scripts in a browser.
+  await drainMicrotasks();
+  vm.runInContext(readUI("board.js"), env.context, { filename: "board.js" });
+  await drainMicrotasks();
+  vm.runInContext(readUI("metrics.js"), env.context, { filename: "metrics.js" });
+  for (let i = 0; i < 200 && env.element("#tb-title").textContent !== baseMeta.session_name; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(env.element("#tb-title").textContent, baseMeta.session_name,
+    "boot completed: title painted despite the between-script checkpoint");
+  assert.equal(env.element("#f-bell").textContent, "\ud83d\udd15",
+    "paintFooter ran after all three scripts evaluated (metrics.js symbols resolved)");
 });
 
 test("Stop button click sends cmd(\"abort\")", async () => {
