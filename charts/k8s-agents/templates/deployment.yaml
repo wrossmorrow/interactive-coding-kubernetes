@@ -75,6 +75,20 @@ spec:
                   key: {{ .Values.sessionSink.secretKey | default "token" }}
                   optional: {{ .Values.sessionSink.optional }}
             {{- end }}
+            {{- if .Values.postgres.enabled }}
+            {{- if .Values.postgres.existingSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret }}
+                  key: uri
+            {{- else if .Values.postgres.url }}
+            - name: DATABASE_URL
+              value: {{ .Values.postgres.url | quote }}
+            {{- else }}
+            {{- fail "postgres.enabled requires postgres.existingSecret or postgres.url" }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.mcp.tokensSecretName }}
             - name: MCP_TOKENS_FILE
               value: "/etc/session-hub-mcp/{{ .Values.mcp.tokensSecretKey | default "mcp-tokens.json" }}"
