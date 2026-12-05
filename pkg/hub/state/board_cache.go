@@ -13,12 +13,15 @@ import (
 // forge-specific names and no pkg/hub types; opaque JSON payloads are decoded
 // by the hub. Implementations must be safe for concurrent use. There is no
 // delete method: stale store rows are harmless (worst case a re-fetch or a
-// 304).
+// 304). Close releases any resources the store owns itself; the Postgres
+// implementation's Close is a no-op because its pool is shared with the
+// PostgresStateStore.
 type BoardCacheStore interface {
 	LoadBoardCache(ctx context.Context) (*BoardCacheSnapshot, error)
 	UpsertRepo(ctx context.Context, rec RepoCacheRecord) error
 	UpsertIssue(ctx context.Context, rec IssueCacheRecord) error
 	UpsertPR(ctx context.Context, rec PRCacheRecord) error
+	Close() error
 }
 
 // BoardCacheSnapshot is the full board cache returned by LoadBoardCache: one
@@ -98,6 +101,10 @@ type MemoryBoardCacheStore struct {
 
 // NewMemoryBoardCacheStore creates an empty in-memory board cache store.
 func NewMemoryBoardCacheStore() *MemoryBoardCacheStore { return &MemoryBoardCacheStore{} }
+
+// Close implements BoardCacheStore: no-op (an in-memory store owns nothing
+// that needs releasing).
+func (m *MemoryBoardCacheStore) Close() error { return nil }
 
 func repoKey(repo string) string         { return repo }
 func issueKey(repo string, n int) string { return repo + "#" + strconv.Itoa(n) }

@@ -4646,6 +4646,8 @@ func (f *failingBoardCacheStore) UpsertPR(_ context.Context, _ state.PRCacheReco
 	return f.upsertErr
 }
 
+func (f *failingBoardCacheStore) Close() error { return nil }
+
 func boardCacheMeta() sessions.Metadata {
 	return sessions.Metadata{
 		SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner,
