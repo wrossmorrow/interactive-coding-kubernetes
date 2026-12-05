@@ -1294,6 +1294,7 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "", draf
   const titleEl = $("#im-title"); if (titleEl) titleEl.value = title || "";
   const bodyEl = $("#im-body"); if (bodyEl) bodyEl.value = body || "";
   const solveEl = $("#im-solve"); if (solveEl) solveEl.checked = false;
+  const queueEl = $("#im-queue-solve"); if (queueEl) queueEl.checked = false;
   const sidEl = $("#im-session-id"); if (sidEl) sidEl.value = sessionId || "";
   // Draft picker: one row per draft title. Clicking a row pre-fills the
   // title/body fields with that draft (the modal keeps the same session_id).
@@ -1335,6 +1336,7 @@ function closeIssueModal(reset) {
     const title = $("#im-title"); if (title) title.value = "";
     const body = $("#im-body"); if (body) body.value = "";
     const solve = $("#im-solve"); if (solve) solve.checked = false;
+    const queue = $("#im-queue-solve"); if (queue) queue.checked = false;
     const sid = $("#im-session-id"); if (sid) sid.value = "";
   }
   const errBox = $("#im-error");
@@ -1344,6 +1346,19 @@ function closeIssueModal(reset) {
 }
 
 $("#im-cancel").onclick = () => closeIssueModal(true);
+// The two execution options are mutually exclusive: checking one unchecks
+// the other (an issue is either solved now or queued until its dependencies
+// close, never both).
+$("#im-solve").addEventListener("change", () => {
+  if ($("#im-solve").checked) {
+    const queue = $("#im-queue-solve"); if (queue) queue.checked = false;
+  }
+});
+$("#im-queue-solve").addEventListener("change", () => {
+  if ($("#im-queue-solve").checked) {
+    const solve = $("#im-solve"); if (solve) solve.checked = false;
+  }
+});
 $("#issue-modal").addEventListener("submit", async (e) => {
   e.preventDefault();
   const errBox = $("#im-error");
@@ -1357,6 +1372,7 @@ $("#issue-modal").addEventListener("submit", async (e) => {
   const title = ($("#im-title").value || "").trim();
   const body = $("#im-body").value || "";
   const solve = !!$("#im-solve").checked;
+  const queueSolve = !!$("#im-queue-solve").checked;
   const sessionId = String(($("#im-session-id") && $("#im-session-id").value) || "").trim();
   if (!repo || !title) {
     showError("Repo and title are required");
@@ -1369,7 +1385,7 @@ $("#issue-modal").addEventListener("submit", async (e) => {
     // lines to "Depends on #N" for drafts already submitted from this session.
     const resolved = sessionId ? resolvedDraftIssues.get(sessionId) : null;
     const submitBody = (resolved && resolved.size) ? resolveDraftDependencies(body, resolved) : body;
-    const payload = { repo, title, body: submitBody, solve };
+    const payload = { repo, title, body: submitBody, solve, queue_solve: queueSolve };
     if (sessionId) payload.session_id = sessionId;
     const data = await postBoardAction("/api/board/issues", payload);
     if (sessionId && data && data.issue_number != null) {

@@ -32,6 +32,10 @@ type fakeGitHub struct {
 	Status int
 	// Body is the response body returned for POSTs.
 	Body map[string]any
+	// PathStatus optionally overrides Status for an individual "METHOD
+	// path" key, so one upstream call can fail (e.g. a 422 on the labels
+	// POST) while the others succeed.
+	PathStatus map[string]int
 }
 
 func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +52,9 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status := f.Status
 	if status == 0 {
 		status = http.StatusCreated
+	}
+	if override, ok := f.PathStatus[r.Method+" "+r.URL.Path]; ok {
+		status = override
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if status >= 300 {
@@ -288,6 +295,133 @@ func TestBoardCreateIssueWithAndWithoutSolve(t *testing.T) {
 	}
 	if commentBody["body"] != "/solve" {
 		t.Fatalf("request 3 body = %s", reqs[2].Body)
+	}
+}
+
+func TestBoardCreateIssueQueueSolveLabel(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	// queue_solve: true creates the issue and then labels it.
+	rec := boardPost(t, h, "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "body": "world", "queue_solve": true,
+	}, headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var created map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created["queued_solve"] != true {
+		t.Fatalf("expected queued_solve=true, got %s", rec.Body.String())
+	}
+	if _, hasWarning := created["queued_solve_warning"]; hasWarning {
+		t.Fatalf("expected no queued_solve_warning, got %s", rec.Body.String())
+	}
+	if _, hasComment := created["solve_comment_url"]; hasComment {
+		t.Fatalf("expected no solve_comment_url, got %s", rec.Body.String())
+	}
+
+	// queue_solve: false sends no labels call (issue creation only).
+	rec = boardPost(t, h, "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "queue_solve": false,
+	}, headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var created2 map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &created2); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasQueue := created2["queued_solve"]; hasQueue {
+		t.Fatalf("expected no queued_solve in response, got %s", rec.Body.String())
+	}
+
+	// Verify the exact GitHub requests: create + labels, then create only.
+	reqs := gh.recorded()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 recorded requests, got %d: %+v", len(reqs), reqs)
+	}
+	if reqs[0].Method != http.MethodPost || reqs[0].Path != "/repos/owner/name/issues" {
+		t.Fatalf("request 1: %s %s", reqs[0].Method, reqs[0].Path)
+	}
+	if reqs[1].Method != http.MethodPost || reqs[1].Path != "/repos/owner/name/issues/42/labels" {
+		t.Fatalf("request 2: %s %s", reqs[1].Method, reqs[1].Path)
+	}
+	if reqs[1].Auth != "Bearer ghp_test_token" {
+		t.Fatalf("request 2 auth = %q", reqs[1].Auth)
+	}
+	var labelBody struct {
+		Labels []string `json:"labels"`
+	}
+	if err := json.Unmarshal(reqs[1].Body, &labelBody); err != nil {
+		t.Fatal(err)
+	}
+	if len(labelBody.Labels) != 1 || labelBody.Labels[0] != "queued-solve" {
+		t.Fatalf("request 2 labels = %s", reqs[1].Body)
+	}
+	if reqs[2].Path != "/repos/owner/name/issues" {
+		t.Fatalf("request 3: %s %s", reqs[2].Method, reqs[2].Path)
+	}
+}
+
+func TestBoardCreateIssueQueueSolveLabelFailureIsWarning(t *testing.T) {
+	t.Parallel()
+	// The labels call 422s (e.g. the label does not exist yet): the issue
+	// creation must still return 201 with queued_solve_warning instead of a
+	// hard failure.
+	gh := &fakeGitHub{
+		Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"},
+		PathStatus: map[string]int{
+			"POST /repos/owner/name/issues/42/labels": http.StatusUnprocessableEntity,
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	rec := boardPost(t, h, "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "queue_solve": true,
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var created map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created["queued_solve"] != true {
+		t.Fatalf("expected queued_solve=true, got %s", rec.Body.String())
+	}
+	warning, ok := created["queued_solve_warning"].(string)
+	if !ok || strings.TrimSpace(warning) == "" {
+		t.Fatalf("expected non-empty queued_solve_warning, got %s", rec.Body.String())
+	}
+	if !strings.Contains(warning, "422") {
+		t.Fatalf("expected the warning to mention the 422, got %q", warning)
+	}
+	if strings.Contains(rec.Body.String(), "ghp_test_token") {
+		t.Fatalf("warning echoed the access token: %s", rec.Body.String())
+	}
+	// Both the create and the labels call were attempted.
+	reqs := gh.recorded()
+	if len(reqs) != 2 || reqs[1].Path != "/repos/owner/name/issues/42/labels" {
+		t.Fatalf("expected create + labels requests, got %+v", reqs)
 	}
 }
 
