@@ -2051,8 +2051,7 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	stats := &sweepStats{minRemaining: -1, limit: -1}
 	ctx = withBoardSweepStats(ctx, stats)
 	sweep := &sweepState{
-		polledPolicy: map[string]bool{},
-		polledRuns:   map[string]bool{},
+		polledRuns: map[string]bool{},
 	}
 	// Refresh the per-repo open-issue caches: once per unique repo (the
 	// union of repos seen in normalized sessions and, when configured, the
@@ -2072,11 +2071,19 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 			}
 		}
 	}
+	// Fetch the automerge policy per repo here, before any card worker
+	// starts: every card's repo is a member of repoSet, so policyData is
+	// fresh for all in-pool fetchPullFiles gating, and fetchPolicy never
+	// runs concurrently with other fetchers (no stale repo-row
+	// write-through, no in-sweep policy/files race).
 	for repo := range repoSet {
 		if w.fetchOpenIssues(ctx, repo) {
 			sweep.markChanged()
 		}
 		if w.fetchTags(ctx, repo) {
+			sweep.markChanged()
+		}
+		if w.fetchPolicy(ctx, repo) {
 			sweep.markChanged()
 		}
 	}
@@ -2161,21 +2168,9 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 
 // sweepState holds the per-sweep dedup maps and changed flag, guarded by mu.
 type sweepState struct {
-	mu           sync.Mutex
-	polledPolicy map[string]bool
-	polledRuns   map[string]bool
-	changed      bool
-}
-
-// claimPolicy reports true exactly once per repo per sweep.
-func (s *sweepState) claimPolicy(repo string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.polledPolicy[repo] {
-		return false
-	}
-	s.polledPolicy[repo] = true
-	return true
+	mu         sync.Mutex
+	polledRuns map[string]bool
+	changed    bool
 }
 
 // claimRuns reports true exactly once per repo#<merge-sha> per sweep.
@@ -2528,13 +2523,8 @@ func (w *TaskWatcher) pollCard(ctx context.Context, c *taskCard, sweep *sweepSta
 	changed := false
 	repo := c.repo
 
-	// Automerge policy (per repo, ETag-cached).
-	if sweep.claimPolicy(repo) {
-		if w.fetchPolicy(ctx, repo) {
-			changed = true
-		}
-	}
-
+	// The automerge policy for this repo was already fetched in the
+	// pre-pool per-repo loop of PollOnce.
 	var pr *PullInfo
 	if c.prNumber > 0 {
 		if w.fetchPR(ctx, repo, c.prNumber) {

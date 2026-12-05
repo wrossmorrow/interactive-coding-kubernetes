@@ -1325,6 +1325,79 @@ func TestBoardSweepDedupsPolicyAndRunsPerRepo(t *testing.T) {
 	}
 }
 
+// gatedPolicyFetcher delays FetchAutomergePolicy until FetchPull has
+// completed for `want` distinct PRs (or the release timeout expires),
+// forcing deterministic interleaving between the policy fetch and the
+// card workers. If the policy is fetched in-pool (old behavior), a
+// non-claiming worker sees a nil policy and skips fetchPullFiles while
+// the claimed policy fetch is still blocked in flight; if the policy is
+// fetched pre-pool (fixed behavior), the gate always expires on timeout
+// because no card pull has happened yet, and both cards get file fetches.
+type gatedPolicyFetcher struct {
+	*fakeBoardFetcher
+	mu       sync.Mutex
+	pullDone map[int]bool
+	want     int
+	released chan struct{}
+}
+
+func (g *gatedPolicyFetcher) FetchPull(ctx context.Context, repo string, pr int, etag string) (*hub.PullInfo, string, bool, error) {
+	out, tag, notModified, err := g.fakeBoardFetcher.FetchPull(ctx, repo, pr, etag)
+	g.mu.Lock()
+	g.pullDone[pr] = true
+	if len(g.pullDone) >= g.want {
+		g.mu.Unlock()
+		select {
+		case <-g.released:
+		default:
+			close(g.released)
+		}
+		return out, tag, notModified, err
+	}
+	g.mu.Unlock()
+	return out, tag, notModified, err
+}
+
+func (g *gatedPolicyFetcher) FetchAutomergePolicy(ctx context.Context, repo string, etag string) (*hub.AutomergePolicy, string, bool, error) {
+	// Wait for both card pulls to land, but never longer than a bounded
+	// timeout: on the fixed (pre-pool) code path no card worker has run
+	// yet, so the wait must expire and let the sweep proceed.
+	select {
+	case <-g.released:
+	case <-time.After(2 * time.Second):
+	}
+	return g.fakeBoardFetcher.FetchAutomergePolicy(ctx, repo, etag)
+}
+
+func TestBoardSweepFetchesPolicyBeforeCardWorkers(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-b", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 53})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	inner := newFakeBoardFetcher()
+	inner.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "open", Base: "main", HeadSHA: "hsha-1"}
+	inner.pulls["o/r#53"] = &hub.PullInfo{Number: 53, State: "open", Base: "main", HeadSHA: "hsha-2"}
+	inner.policies["o/r"] = &hub.AutomergePolicy{MaxChangedFiles: intPtr(10)}
+	fetcher := &gatedPolicyFetcher{
+		fakeBoardFetcher: inner,
+		want:             2,
+		released:         make(chan struct{}),
+		pullDone:         map[int]bool{},
+	}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithBoardPollWorkers(2))
+	w.PollOnce(context.Background())
+
+	// Both PRs must get file fetches in the same sweep: policyData is
+	// guaranteed fresh before any card worker reads it.
+	if got := inner.callsFor("files:"); got != 2 {
+		t.Fatalf("files calls = %d, want 2 (policy must be fetched before any card worker runs)", got)
+	}
+}
+
 func TestBoardMergedCardIgnoresBranchWideNoise(t *testing.T) {
 	t.Parallel()
 	mergedTime := "2026-08-01T10:00:00Z"
