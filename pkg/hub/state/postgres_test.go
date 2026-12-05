@@ -765,6 +765,65 @@ func TestPostgresStateStoreMigrationIdempotent(t *testing.T) {
 	second.Close()
 }
 
+// TestPostgresStateStoreBackfillUsesMetadataUpdatedAt imports an object with
+// an ancient UpdatedAt and pins that the updated_at column carries the
+// metadata's own timestamp (not the import wall clock) and that List orders
+// it below a freshly Saved row. Requires a live database (TEST_DATABASE_URL).
+func TestPostgresStateStoreBackfillUsesMetadataUpdatedAt(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	ancient := "2024-01-01T00:00:00Z"
+	oldID, freshID := itestID(), itestID()
+
+	ds, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(&sessions.Metadata{
+		SessionID: oldID, Status: sessions.StatusClosed, Repo: "org/repo",
+		StartedAt: ancient, UpdatedAt: ancient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.Put(ctx, sessions.MetadataKey(oldID), data, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BackfillFromStore(ctx, ds); err != nil {
+		t.Fatal(err)
+	}
+
+	want, err := time.Parse(time.RFC3339, ancient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT updated_at FROM sessions WHERE session_id = $1`, oldID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Equal(want) {
+		t.Errorf("backfilled updated_at = %v, want %v (metadata timestamp, not cutover time)", got, want)
+	}
+
+	if err := s.Save(ctx, &sessions.Metadata{
+		SessionID: freshID, Status: sessions.StatusActive, Repo: "org/repo",
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iFresh, iOld := indexOf(list, freshID), indexOf(list, oldID)
+	if iFresh < 0 || iOld < 0 {
+		t.Fatalf("List missing rows: fresh=%d old=%d", iFresh, iOld)
+	}
+	if iOld < iFresh {
+		t.Error("List must order the freshly Saved row above the ancient backfilled row (updated_at DESC)")
+	}
+}
+
 func indexOf(list []sessions.Metadata, id string) int {
 	for i := range list {
 		if list[i].SessionID == id {
