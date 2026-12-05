@@ -1815,16 +1815,18 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 	if store == nil {
 		return
 	}
+	// Capture the high-water mark BEFORE the query (same as
+	// refreshUnclaimedRepos): a row written concurrently with the load is
+	// guaranteed changed_at > mark, so the first incremental refresh
+	// re-reads it even though the hydration snapshot was already taken
+	// without it. A failed load leaves the mark zero, so every later
+	// refresh falls back to a full load until one succeeds.
+	mark := time.Now()
 	snap, err := store.LoadBoardCache(ctx)
 	if err != nil {
 		log.Printf("board poll: load board cache failed (cold start): %v", err)
 		return
 	}
-	// Full load done: arm the high-water mark (captured before the load
-	// completes) so the per-sweep refresh only reads rows newer than this
-	// point. A failed load leaves the mark zero, so every later refresh
-	// falls back to a full load until one succeeds.
-	mark := time.Now()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.boardWatermark.IsZero() {

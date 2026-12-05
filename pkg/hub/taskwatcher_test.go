@@ -5116,6 +5116,88 @@ func TestBoardCacheHydrateSkipsLegacyOpenIssuesETag(t *testing.T) {
 	}
 }
 
+// concurrentWriteBoardCacheStore wraps a memory store and simulates the
+// concurrent-writer race on the hydration load: while the full
+// LoadBoardCache is executing, a peer's write-through lands new rows (issue
+// payload for a repo this replica does NOT claim this tick, plus a repo row
+// scheduled for the future so ClaimDueRepo skips it). The hydration snapshot
+// was already taken without those rows, so they must be recovered by the
+// first incremental refresh — which only works if the high-water mark is
+// captured BEFORE LoadBoardCache (rows written during the load get
+// changed_at > mark); capturing it after the load returns would silently
+// swallow the write until the row changes again.
+type concurrentWriteBoardCacheStore struct {
+	*state.MemoryBoardCacheStore
+	once sync.Once
+}
+
+func (s *concurrentWriteBoardCacheStore) LoadBoardCache(ctx context.Context) (*state.BoardCacheSnapshot, error) {
+	snap, err := s.MemoryBoardCacheStore.LoadBoardCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.once.Do(func() {
+		data, _ := json.Marshal(hub.IssueInfo{Number: 12, Title: "Landed during hydration", State: "open"})
+		_ = s.MemoryBoardCacheStore.UpsertRepo(ctx, state.RepoCacheRecord{
+			Repo: "o/peer", Forge: "github", NextPollAt: time.Now().Add(time.Hour),
+		})
+		_ = s.MemoryBoardCacheStore.UpsertIssue(ctx, state.IssueCacheRecord{
+			Repo: "o/peer", Forge: "github", Number: 12, State: "open",
+			Title: "Landed during hydration", Data: data,
+		})
+	})
+	return snap, err
+}
+
+// TestBoardCacheHydrationWatermarkCoversConcurrentWrite verifies the
+// hydration high-water mark is armed BEFORE the full load: rows whose
+// changed_at lands during the hydration query are absent from the hydration
+// snapshot but must still be applied by the same sweep's cross-replica
+// refresh (changed_at > mark), never stranded stale in the in-memory view.
+// The write target mirrors the production race: a repo another replica owns
+// (never claimed here) whose session IS on this replica's board, so the
+// applied cache row survives the sweep's stale-entry pruning.
+func TestBoardCacheHydrationWatermarkCoversConcurrentWrite(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	m := boardCacheMeta()
+	seedBoardMeta(t, store, m)
+	seedBoardMeta(t, store, sessions.Metadata{
+		SessionID: "sess-peer", Repo: "o/peer", SessionKind: sessions.KindSuggest,
+		Status: sessions.StatusActive, UpdatedAt: nowISO(), IssueNumber: 12,
+	})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	st := &concurrentWriteBoardCacheStore{MemoryBoardCacheStore: state.NewMemoryBoardCacheStore()}
+	f := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f)
+	w := hub.NewTaskWatcher(srv, f, 0, hub.WithBoardCache(st))
+	w.PollOnce(context.Background())
+
+	// o/peer's row was never due for claim (future NextPollAt), so the only
+	// path that can apply its issue row is the cross-replica refresh. If the
+	// armed mark was captured after the load returned, the refresh's
+	// changed_at > mark filter drops the row and the card renders without
+	// issue data.
+	views := w.BoardCards([]sessions.Metadata{m, {
+		SessionID: "sess-peer", Repo: "o/peer", SessionKind: sessions.KindSuggest,
+		Status: sessions.StatusActive, UpdatedAt: nowISO(), IssueNumber: 12,
+	}})
+	var card *hub.BoardCard
+	for i := range views {
+		if views[i].Repo == "o/peer" {
+			card = &views[i]
+		}
+	}
+	if card == nil {
+		t.Fatalf("o/peer card missing: %+v", views)
+	}
+	if card.Issue == nil || card.Issue.Title != "Landed during hydration" {
+		t.Fatalf("issue landed during hydration was missed by the incremental refresh (stale watermark): issue = %+v", card.Issue)
+	}
+}
+
 // TestBoardCacheLoadFailOpen verifies a LoadBoardCache error degrades to
 // today's cold-start behavior: the sweep fetches, resolves, and renders.
 func TestBoardCacheLoadFailOpen(t *testing.T) {
