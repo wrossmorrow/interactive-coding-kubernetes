@@ -2867,6 +2867,81 @@ test("extractIssueDrafts falls back to single-draft extractIssueDraft when no ma
   assert.equal(drafts[0].title, "Just one");
 });
 
+// ── intra-batch draft dependencies (issue #214) ──
+
+test("resolveDraftDependencies rewrites a single Depends on: <title> line to Depends on #N", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const map = new Map([["first draft", 7]]);
+  const out = env.context.resolveDraftDependencies("## Problem\nDepends on: First draft\nWork after it.", map);
+  assert.equal(out, "## Problem\nDepends on #7\nWork after it.");
+});
+
+test("resolveDraftDependencies rewrites multiple dependency lines", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const map = new Map([["alpha tool", 11], ["beta tool", 12]]);
+  const out = env.context.resolveDraftDependencies(
+    "Depends on: Alpha tool\nBlocked by: beta tool\nOther line",
+    map,
+  );
+  assert.equal(out, "Depends on #11\nBlocked by #12\nOther line");
+});
+
+test("resolveDraftDependencies matches titles case-insensitively and leaves non-matching titles untouched", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const map = new Map([["first draft", 7]]);
+  const out = env.context.resolveDraftDependencies(
+    "Depends on: FIRST DRAFT\nDepends on: Draft not submitted yet",
+    map,
+  );
+  assert.equal(out, "Depends on #7\nDepends on: Draft not submitted yet", "unmatched title kept for manual edit");
+});
+
+test("resolveDraftDependencies leaves existing #N references and fenced code blocks untouched", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const map = new Map([["first draft", 7]]);
+  const out = env.context.resolveDraftDependencies(
+    "Depends on #3, #4\n\n```\nDepends on: First draft\n```",
+    map,
+  );
+  assert.equal(out, "Depends on #3, #4\n\n```\nDepends on: First draft\n```");
+});
+
+test("resolveDraftDependencies is idempotent on double apply", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const map = new Map([["first draft", 7]]);
+  const once = env.context.resolveDraftDependencies("Depends on: First draft", map);
+  const twice = env.context.resolveDraftDependencies(once, map);
+  assert.equal(once, "Depends on #7");
+  assert.equal(twice, once, "second apply is a no-op");
+});
+
+test("submitting a planner batch resolves Depends on: <title> to the created issue number", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const drafts = [
+    { title: "First draft", body: "## Problem\nFirst problem." },
+    { title: "Second draft", body: "## Problem\nDepends on: First draft\nSecond problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().length === 1, { what: "first issue POST" });
+  await waitFor(() => env.element("#issue-modal").hidden === true, { what: "modal closed after success" });
+
+  // The user reopens the modal from the planner button (same drafts, same
+  // session_id) and picks the second draft.
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[1].title, body: drafts[1].body, sessionId: "sess_1", drafts });
+  const picker = env.element("#im-drafts");
+  const rows = findChildrenByClass(picker, "im-draft-row");
+  rows[1].click();
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().length === 2, { what: "second issue POST" });
+
+  const posts = env.boardActionCalls().filter((c) => c.url === "/api/board/issues");
+  assert.ok(!posts[0].body.body.includes("Depends on #"), "first draft posted unchanged");
+  assert.ok(posts[1].body.body.includes("Depends on #42"), "second draft dependency rewritten to the created issue number");
+  assert.ok(!posts[1].body.body.includes("Depends on: First draft"), "title form no longer present");
+  assert.equal(posts[1].body.session_id, "sess_1", "session_id kept on both submissions");
+});
+
 test("board planner button stays static Submit as Issue; only the topbar refreshes to Issue drafts (N)", async () => {
   const env = await bootApp({
     meResponse: writeMe,
