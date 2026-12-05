@@ -44,7 +44,7 @@ gcs:
 # SQL or a CNPG `<cluster>-app` secret). Provider-neutral: no cloud-specific
 # keys here. When enabled, either point at a secret containing the connection
 # URI (DATABASE_URL is injected via `secretKeyRef` on key `uri`) or inline the
-# URL directly. Enabling both is invalid; enabling neither fails at render time.
+# URL directly. If both are set, existingSecret wins; enabling neither fails at render time.
 # Note: DATABASE_URL is inert until the hub gains Postgres support.
 postgres:
   enabled: false
