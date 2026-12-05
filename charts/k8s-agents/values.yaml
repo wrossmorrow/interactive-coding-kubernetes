@@ -1,4 +1,25 @@
+# deprecated: use hub.replicas instead.
 replicaCount: 1
+
+# Multi-replica session-hub controls.
+hub:
+  # Number of session-hub replicas (default 1; set >1 for HA).
+  replicas: 1
+  # Optional shared token-signing key injected as SESSION_TOKEN_SIGNING_KEY
+  # (via secretKeyRef from an existing Secret) so per-session bearer tokens
+  # survive across replicas. Inert until the hub consumes
+  # SESSION_TOKEN_SIGNING_KEY for cross-replica token verification (follow-up
+  # in pkg/hub/tokens.go). Leave existingSecret empty to skip injection.
+  tokenSigningKey:
+    existingSecret: ""
+    secretKey: signing-key
+  # startupProbe gating liveness/readiness until cold-start initialization
+  # (e.g. Postgres migrations + one-time backfill) finishes. /healthz is
+  # served in both single-listener and split-listener modes.
+  startupProbe:
+    enabled: true
+    failureThreshold: 30
+    periodSeconds: 5
 
 image:
   repository: ghcr.io/wrossmorrow/k8s-agents-session-hub
