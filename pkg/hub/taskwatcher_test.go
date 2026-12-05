@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4882,6 +4883,116 @@ func TestRateLimit429PersistsDeadlineBatched(t *testing.T) {
 	}
 	if !seen["o/a"] || !seen["o/b"] {
 		t.Fatalf("last batched call covered %v, want both known repos", bc.lastRepos)
+	}
+}
+
+// flakyDeadlineStore fails the first ExtendRepoRateLimits batch and delegates
+// subsequent calls to the memory store, counting batched persistence calls.
+type flakyDeadlineStore struct {
+	*state.MemoryBoardCacheStore
+	mu            sync.Mutex
+	extendBatches int
+	failNext      bool
+}
+
+func (f *flakyDeadlineStore) ExtendRepoRateLimits(ctx context.Context, repos []string, until time.Time) error {
+	f.mu.Lock()
+	f.extendBatches++
+	fail := f.failNext
+	f.failNext = false
+	f.mu.Unlock()
+	if fail {
+		return errors.New("transient store failure")
+	}
+	return f.MemoryBoardCacheStore.ExtendRepoRateLimits(ctx, repos, until)
+}
+
+// TestRateLimit429PersistRetriesAfterStoreFailure pins the retry behavior of
+// the batched 429 persistence path: a transient ExtendRepoRateLimits failure
+// must not silence persistence for the rest of the storm. The failing repos
+// are un-marked from rateLimitDeadlineRepos, so the next 429 event carrying
+// the same deadline (moved=false) re-issues the batched call until the store
+// accepts it.
+func TestRateLimit429PersistRetriesAfterStoreFailure(t *testing.T) {
+	ctx := context.Background()
+	bc := &flakyDeadlineStore{MemoryBoardCacheStore: state.NewMemoryBoardCacheStore(), failNext: true}
+
+	// Absolute reset shared by both 403s: the second event does not move the
+	// deadline (moved=false), so persistence only re-runs because the failed
+	// repos were un-marked. The storm only arms after a clean first sweep, so
+	// the first 403 event already sees the full two-repo set (tagsData cached):
+	// with both repos marked and moved=false, only the un-mark-on-error retry
+	// re-issues persistence. o/a's 403 fires first (300ms) and its failing
+	// persist + un-mark completes before o/b's event (900ms) reads the marks.
+	want := time.Unix(time.Now().Add(300*time.Second).Unix(), 0)
+	var storm atomic.Bool
+	rateLimit403 := func(w http.ResponseWriter) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(want.Unix(), 10))
+		http.Error(w, `{"message":"rate limited"}`, http.StatusForbidden)
+	}
+	okJSON := func(w http.ResponseWriter, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/a/tags", "/repos/o/b/tags":
+			if !storm.Load() {
+				okJSON(w, `[]`)
+				return
+			}
+			if r.URL.Path == "/repos/o/a/tags" {
+				time.Sleep(300 * time.Millisecond)
+			} else {
+				time.Sleep(900 * time.Millisecond)
+			}
+			rateLimit403(w)
+		case "/repos/o/a/issues", "/repos/o/b/issues":
+			okJSON(w, `[]`)
+		case "/repos/o/a/contents/.github/automerge-policy.json", "/repos/o/b/contents/.github/automerge-policy.json":
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		default:
+			okJSON(w, `{}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/a", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 1})
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-b", Repo: "o/b", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 1})
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}})
+	w := hub.NewTaskWatcher(srv, &hub.GitHubBoardFetcher{BaseURL: server.URL}, 0, hub.WithBoardCache(bc))
+
+	// Sweep 1: clean fetches — both repos land in tagsData, no 429.
+	w.PollOnce(ctx)
+	if bc.mu.Lock(); bc.extendBatches != 0 {
+		bc.mu.Unlock()
+		t.Fatal("clean sweep persisted a rate-limit deadline")
+	}
+	bc.mu.Unlock()
+	storm.Store(true)
+
+	// Sweep 2: both tags fetches 403 with the same reset.
+	w.PollOnce(ctx)
+
+	bc.mu.Lock()
+	batches := bc.extendBatches
+	bc.mu.Unlock()
+	if batches != 2 {
+		t.Fatalf("batched persistence calls = %d; want 2 (retry after the transient failure, not silenced for the storm)", batches)
+	}
+
+	// The retried batch landed: both repos carry the extended deadline.
+	snap, err := bc.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range []string{"o/a", "o/b"} {
+		got := rateLimitedDeadlineOf(t, snap, repo)
+		if got.Before(want.Add(-10*time.Second)) || got.After(want.Add(10*time.Second)) {
+			t.Fatalf("%s deadline = %s, want ~%s (X-RateLimit-Reset)", repo, got, want)
+		}
 	}
 }
 

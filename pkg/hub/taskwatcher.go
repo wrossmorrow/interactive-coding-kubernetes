@@ -1521,7 +1521,9 @@ type TaskWatcher struct {
 	// persisted rate-limit deadline (last ExtendRepoRateLimits batch). The 429
 	// path persists only when the deadline moved or a repo not yet in this set
 	// appears, so the concurrent 429s of one storm sweep share a single
-	// batched statement instead of each re-running the persistence loop.
+	// batched statement instead of each re-running the persistence loop. Repos
+	// removed from the set when their batched persist fails, so a later 429 in
+	// the same storm retries the persistence.
 	// Guarded by mu.
 	rateLimitDeadlineRepos map[string]bool
 	// boardCache is the forge-agnostic board-cache persistence seam: warm
@@ -2676,6 +2678,15 @@ func (w *TaskWatcher) logFetchError(ctx context.Context, format string, args ...
 				// backoff lapses.
 				if err := store.ExtendRepoRateLimits(ctx, repos, deadline); err != nil {
 					log.Printf("board poll: persist rate-limit deadline for %d repos: %v", len(repos), err)
+					// Transient store failure: un-mark the failing repos so a
+					// later 429 event in the same storm (moved=false, same
+					// deadline) retries the batched persistence instead of the
+					// optimistic marks silencing it for the rest of the storm.
+					w.mu.Lock()
+					for _, r := range repos {
+						delete(w.rateLimitDeadlineRepos, r)
+					}
+					w.mu.Unlock()
 				}
 			}
 			if extended {
