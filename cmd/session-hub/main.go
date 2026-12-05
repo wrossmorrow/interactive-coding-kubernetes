@@ -349,6 +349,13 @@ func main() {
 		}
 		if fetcher != nil {
 			watcher := hub.NewWakeWatcher(srv, fetcher, time.Duration(*wakeupInterval)*time.Second)
+			if pgStore != nil {
+				// Cross-replica per-tick claim on the shared Postgres pool: only one
+				// replica sweeps per tick (peers skip; fail-open on claim errors —
+				// the TriggerWakeup idempotency guard carries correctness).
+				watcher.SetTickLock(state.NewPostgresWakeupTickLock(pgStore))
+				log.Printf("PR review wake-up tick claims shared via Postgres advisory lock")
+			}
 			stopWatcher := watcher.Start(context.Background())
 			defer stopWatcher()
 		}

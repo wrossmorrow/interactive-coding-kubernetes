@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1461,4 +1462,182 @@ func TestWakeWatcherAutoLinkUnlinkClearsNeedsAttention(t *testing.T) {
 		t.Fatalf("Status = %q, want paused (needs-attention must be cleared by the auto-unlink)", updated.Status)
 	}
 	requireBookkeepingReset(t, updated)
+}
+
+// --- Multi-replica dedupe additions for #200 ---
+
+// TestTriggerWakeupIdempotentForProcessedReview pins the cross-replica
+// idempotency backstop: a TriggerWakeup whose review ID is already at or
+// below the stored LastProcessedReviewID (processed by a peer replica or an
+// earlier tick) is a no-op — no second prompt POST, no counter increment —
+// while a newer review still wakes normally.
+func TestTriggerWakeupIdempotentForProcessedReview(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var injected []string
+	var injMu sync.Mutex
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var cmd map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&cmd)
+		if msg, ok := cmd["message"].(string); ok {
+			injMu.Lock()
+			injected = append(injected, msg)
+			injMu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer daemon.Close()
+
+	spawner := &fakeSpawner{endpoint: daemon.URL, running: map[string]bool{"sess-dedupe-1": true}}
+	srv := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+	})
+
+	seed := sessions.Metadata{
+		SessionID:              "sess-dedupe-1",
+		SessionKind:            sessions.KindInteractive,
+		Status:                 sessions.StatusNeedsAttention,
+		Repo:                   "wrossmorrow/k8s-agents",
+		PRNumber:               42,
+		HeadSHA:                "abc123",
+		WakePolicy:             sessions.WakePolicyEvaluateAndStage,
+		MaxWakeupsPerHumanTurn: 3,
+		WakeupsSinceHumanTurn:  1,
+		LastProcessedReviewID:  101,
+	}
+	seedSessionMeta(t, store, seed)
+
+	mkReview := func(id int64) hub.PullReview {
+		return hub.PullReview{
+			ID:       id,
+			State:    "CHANGES_REQUESTED",
+			Body:     "Fix the error handling.",
+			CommitID: "abc123",
+		}
+	}
+
+	// Peer replica (or earlier tick) already handled review 101: no-op, no
+	// prompt injection, no counter movement.
+	if err := srv.TriggerWakeup(context.Background(), &seed, mkReview(101)); err != nil {
+		t.Fatalf("TriggerWakeup(already-processed review): %v", err)
+	}
+	injMu.Lock()
+	if len(injected) != 0 {
+		injMu.Unlock()
+		t.Fatalf("duplicate wake-up injected: %v", injected)
+	}
+	injMu.Unlock()
+	updated := readStoredMetadata(t, store, seed.SessionID)
+	if updated.WakeupsSinceHumanTurn != 1 || updated.LastProcessedReviewID != 101 {
+		t.Fatalf("no-op wake-up mutated bookkeeping: %+v", updated)
+	}
+	// A review older than the stored ID (defensive) is a no-op too.
+	if err := srv.TriggerWakeup(context.Background(), &seed, mkReview(100)); err != nil {
+		t.Fatalf("TriggerWakeup(older review): %v", err)
+	}
+
+	// A genuinely newer review still wakes exactly once.
+	if err := srv.TriggerWakeup(context.Background(), &seed, mkReview(102)); err != nil {
+		t.Fatalf("TriggerWakeup(new review): %v", err)
+	}
+	injMu.Lock()
+	gotCount := len(injected)
+	injMu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("injected %d prompts, want 1", gotCount)
+	}
+	updated = readStoredMetadata(t, store, seed.SessionID)
+	if updated.WakeupsSinceHumanTurn != 2 || updated.LastProcessedReviewID != 102 {
+		t.Fatalf("new review did not advance bookkeeping: %+v", updated)
+	}
+}
+
+// stubWakeupTickLock is a test double for hub.WakeupTickLock.
+type stubWakeupTickLock struct {
+	claimed   bool
+	err       error
+	released  int
+	claimRuns int
+}
+
+func (l *stubWakeupTickLock) TryClaim(_ context.Context) (func(), bool, error) {
+	l.claimRuns++
+	if l.err != nil {
+		return nil, false, l.err
+	}
+	if !l.claimed {
+		return nil, false, nil
+	}
+	return func() { l.released++ }, true, nil
+}
+
+func newDedupeTestServer(t *testing.T) (*hub.Server, sessions.Store, *fakeReviewFetcher) {
+	t.Helper()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-tick-claim",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "wrossmorrow/k8s-agents",
+		PRNumber:    42,
+		HeadSHA:     "abc123",
+	})
+	fetcher := &fakeReviewFetcher{etag: `"etag-1"`}
+	return srv, store, fetcher
+}
+
+// TestWakeWatcherTickClaimSkipsSweepWhenPeerHoldsClaim pins that a watcher
+// with a claim-denying lock skips the sweep entirely (zero ListReviews calls,
+// so zero GitHub rate-limit cost for that tick).
+func TestWakeWatcherTickClaimSkipsSweepWhenPeerHoldsClaim(t *testing.T) {
+	t.Parallel()
+	srv, _, fetcher := newDedupeTestServer(t)
+	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+	lock := &stubWakeupTickLock{claimed: false}
+	watcher.SetTickLock(lock)
+
+	watcher.PollOnce(context.Background())
+
+	if lock.claimRuns != 1 {
+		t.Fatalf("TryClaim calls = %d, want 1", lock.claimRuns)
+	}
+	if fetcher.calls != 0 {
+		t.Fatalf("fetcher calls = %d, want 0 (sweep must be skipped)", fetcher.calls)
+	}
+}
+
+// TestWakeWatcherTickClaimFailOpenOnClaimError pins that a claim error does
+// not wedge the watcher: the sweep proceeds (fail-open), and a granted claim
+// is released after the sweep completes.
+func TestWakeWatcherTickClaimFailOpenOnClaimError(t *testing.T) {
+	t.Parallel()
+	srv, _, fetcher := newDedupeTestServer(t)
+	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
+
+	errLock := &stubWakeupTickLock{err: errors.New("postgres unavailable")}
+	watcher.SetTickLock(errLock)
+	watcher.PollOnce(context.Background())
+	if fetcher.calls != 1 {
+		t.Fatalf("fetcher calls after claim error = %d, want 1 (fail-open sweep)", fetcher.calls)
+	}
+
+	okLock := &stubWakeupTickLock{claimed: true}
+	watcher.SetTickLock(okLock)
+	watcher.PollOnce(context.Background())
+	if fetcher.calls != 2 {
+		t.Fatalf("fetcher calls with granted claim = %d, want 2", fetcher.calls)
+	}
+	if okLock.released != 1 {
+		t.Fatalf("claim releases = %d, want 1 (held across the sweep, then released)", okLock.released)
+	}
 }
