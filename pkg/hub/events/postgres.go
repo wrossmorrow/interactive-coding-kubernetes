@@ -46,8 +46,9 @@ var _ EventLog = (*PostgresEventLog)(nil)
 // PostgresEventLog is a durable EventLog backed by the partitioned hub_events
 // table (migration 004_hub_events.sql, applied by state.runMigrations): every
 // Publish is one transaction (INSERT RETURNING id, created_at + NOTIFY on
-// commit), and every subscriber receives replay-then-live delivery (live-only
-// when no cursor is supplied, matching the EventLog contract) fed by
+// commit), and every subscriber receives replay-then-live delivery (when no
+// cursor is supplied the stream is anchored to the tail id at Subscribe time,
+// so it is live-only in the true sense, matching the EventLog contract) fed by
 // LISTEN/NOTIFY plus a fallback poll, deduplicated structurally against a
 // monotonically advancing last-seen cursor. Cursors are the row id rendered
 // in the same zero-padded format as MemoryEventLog, so a cursor stays opaque,
@@ -57,9 +58,13 @@ var _ EventLog = (*PostgresEventLog)(nil)
 // constructs state.NewPostgresStateStore — which runs runMigrations — before
 // NewPostgresEventLog).
 type PostgresEventLog struct {
-	pool     *pgxpool.Pool
-	stopOnce sync.Once
-	stopPart chan struct{}
+	pool *pgxpool.Pool
+	// connString is kept for the per-subscriber LISTEN connections: each
+	// stream owns a dedicated pgx.Connect connection instead of pinning a
+	// pooled one (see notifyLoop).
+	connString string
+	stopOnce   sync.Once
+	stopPart   chan struct{}
 }
 
 // NewPostgresEventLog opens its own pgx pool for connString (same parse +
@@ -75,7 +80,7 @@ func NewPostgresEventLog(ctx context.Context, connString string) (*PostgresEvent
 		pool.Close()
 		return nil, fmt.Errorf("events: connect postgres: %w", err)
 	}
-	l := &PostgresEventLog{pool: pool, stopPart: make(chan struct{})}
+	l := &PostgresEventLog{pool: pool, connString: connString, stopPart: make(chan struct{})}
 	if err := l.ensurePartitions(ctx); err != nil {
 		// Fail-open: the hourly ticker retries; inserts only fail if a
 		// partition for the current month is genuinely missing.
@@ -296,6 +301,13 @@ func (l *PostgresEventLog) Subscribe(ctx context.Context, afterCursor string) (<
 			return nil, err
 		}
 		lastSeen = n
+	} else {
+		// Live-only: anchor to the current tail id so every live source
+		// (fallback poll, NOTIFY-triggered fetch) reads id > tail and can
+		// never stream the pre-subscribe hub_events backlog. Fail-open: a
+		// failed tail read logs and leaves lastSeen at 0 — the stream still
+		// delivers, at worst replaying whatever backlog exists.
+		lastSeen = anchorLiveTail(ctx, l.pool)
 	}
 	ch := make(chan Event, subscribeChannelBuffer)
 	s := &subscriber{ctx: ctx, ch: ch, lastSeen: lastSeen}
@@ -314,19 +326,50 @@ func (l *PostgresEventLog) Subscribe(ctx context.Context, afterCursor string) (<
 	return ch, nil
 }
 
-// notifyLoop keeps a dedicated pooled connection LISTENing on hub_events; on
+// anchorLiveTail reads the current hub_events tail (COALESCE(MAX(id), 0))
+// for a cursor-less Subscribe: every live source reads id > lastSeen, so
+// anchoring lastSeen here makes the stream genuinely live-only (no backlog
+// replay) instead of merely skipping the initial fetch. Fail-open: an error
+// is logged and 0 returned, which reproduces the old skip-only behavior
+// rather than breaking the stream.
+func anchorLiveTail(ctx context.Context, q eventQuerier) int64 {
+	rows, err := q.Query(ctx, `SELECT COALESCE(MAX(id), 0) FROM hub_events`)
+	if err != nil {
+		log.Printf("events: live-only tail anchor query: %v", err)
+		return 0
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			log.Printf("events: live-only tail anchor scan: %v", err)
+			return 0
+		}
+		return id
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("events: live-only tail anchor rows: %v", err)
+	}
+	return 0
+}
+
+// notifyLoop keeps a dedicated connection LISTENing on hub_events for the
+// life of the stream. The connection comes from pgx.Connect — outside the
+// shared pool — because each live subscriber would otherwise pin one pooled
+// connection forever, and the default pool size (max(4, NumCPU)) is quickly
+// exhausted by live SSE streams, starving the poll and Publish paths. On
 // each notification it fetches the new rows up to the notified id. Connection
 // loss (or PgBouncer silently dropping LISTEN state) reconnects with backoff;
 // resumption is free because every fetch reads against lastSeen.
 func (l *PostgresEventLog) notifyLoop(ctx context.Context, s *subscriber) {
 	backoff := listenBackoffInitial
 	for ctx.Err() == nil {
-		conn, err := l.pool.Acquire(ctx)
+		conn, err := pgx.Connect(ctx, l.connString)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			log.Printf("events: event-log listen acquire: %v", err)
+			log.Printf("events: event-log listen connect: %v", err)
 			if !sleepCtx(ctx, backoff) {
 				return
 			}
@@ -334,7 +377,7 @@ func (l *PostgresEventLog) notifyLoop(ctx context.Context, s *subscriber) {
 			continue
 		}
 		if _, err := conn.Exec(ctx, `LISTEN `+notifyChannel); err != nil {
-			conn.Release()
+			conn.Close(ctx)
 			if ctx.Err() != nil {
 				return
 			}
@@ -347,7 +390,7 @@ func (l *PostgresEventLog) notifyLoop(ctx context.Context, s *subscriber) {
 		}
 		backoff = listenBackoffInitial
 		for ctx.Err() == nil {
-			n, err := conn.Conn().WaitForNotification(ctx)
+			n, err := conn.WaitForNotification(ctx)
 			if err != nil {
 				break // connection lost or ctx done: fall out to reconnect/return
 			}
@@ -358,7 +401,7 @@ func (l *PostgresEventLog) notifyLoop(ctx context.Context, s *subscriber) {
 				s.fetch(ctx, l.pool, 0)
 			}
 		}
-		conn.Release()
+		conn.Close(ctx) //nolint:errcheck // reconnect path: ctx may be done
 		if ctx.Err() != nil {
 			return
 		}

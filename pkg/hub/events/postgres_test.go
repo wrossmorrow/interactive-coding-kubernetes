@@ -193,6 +193,74 @@ func TestInitialFetchEmptyCursorIsLiveOnly(t *testing.T) {
 	}
 }
 
+// TestAnchorLiveTail pins the tail read a cursor-less Subscribe anchors to:
+// COALESCE(MAX(id), 0), fail-open to 0 on a query error (delivery must never
+// break because the anchor failed).
+func TestAnchorLiveTail(t *testing.T) {
+	ctx := context.Background()
+	q := &fakeQuerier{batches: []*fakeRows{{rows: [][]any{{int64(123)}}}}}
+	if got := anchorLiveTail(ctx, q); got != 123 {
+		t.Fatalf("anchorLiveTail = %d, want 123", got)
+	}
+	if len(q.sqls) != 1 || !strings.Contains(q.sqls[0], "COALESCE(MAX(id), 0)") {
+		t.Fatalf("anchor query = %v, want the COALESCE(MAX(id), 0) tail read", q.sqls)
+	}
+	// Fail-open: a query error yields 0, not a failed Subscribe.
+	errQ := &fakeQuerier{err: errors.New("boom")}
+	if got := anchorLiveTail(ctx, errQ); got != 0 {
+		t.Fatalf("anchorLiveTail on error = %d, want 0 (fail-open)", got)
+	}
+	// Empty table: MAX(id) IS NULL coalesces to 0.
+	emptyQ := &fakeQuerier{batches: []*fakeRows{{rows: [][]any{{int64(0)}}}}}
+	if got := anchorLiveTail(ctx, emptyQ); got != 0 {
+		t.Fatalf("anchorLiveTail on empty table = %d, want 0", got)
+	}
+}
+
+// TestAnchoredLiveOnlyPollAndNotifyReadAfterTail closes the gap the empty-
+// cursor initialFetch test leaves open: with lastSeen anchored to the tail,
+// the fallback poll (id > lastSeen) and the NOTIFY-triggered fetch (bounded
+// by the notified id) can never re-read pre-subscribe rows, so the backlog is
+// never streamed to a live-only subscriber.
+func TestAnchoredLiveOnlyPollAndNotifyReadAfterTail(t *testing.T) {
+	ctx := context.Background()
+	const tail int64 = 100 // rows 1..100 exist as backlog at Subscribe time
+	q := &fakeQuerier{batches: []*fakeRows{
+		{rows: [][]any{}}, // poll returns nothing: the id > 100 filter excludes the backlog
+		{rows: [][]any{eventRow(tail+1, "session_updated", nil, "")}}, // notify delivers one post-subscribe row
+	}}
+	s := &subscriber{ctx: ctx, ch: make(chan Event, 8), lastSeen: tail}
+	// Fallback poll path.
+	if n := s.fetch(ctx, q, 0); n != 0 {
+		t.Fatalf("poll fetch read %d rows, want 0 (backlog must not be replayed)", n)
+	}
+	sql, args := q.sqls[0], q.args[0]
+	if !strings.Contains(sql, "id > $1") || strings.Contains(sql, "id <=") {
+		t.Fatalf("poll SQL = %q, want the unbounded id > $1 read", sql)
+	}
+	if len(args) != 1 || args[0].(int64) != tail {
+		t.Fatalf("poll args = %v, want [%d] (anchored tail)", args, tail)
+	}
+	// NOTIFY path: a notification for a pre-subscribe id (e.g. delivered
+	// during the anchor window) must still read nothing.
+	if n := s.fetch(ctx, q, tail+1); n != 1 {
+		t.Fatalf("notify fetch read %d rows, want 1 post-subscribe row", n)
+	}
+	sql, args = q.sqls[1], q.args[1]
+	if !strings.Contains(sql, "id > $1 AND id <= $2") {
+		t.Fatalf("notify SQL = %q, want the id > $1 AND id <= $2 bound", sql)
+	}
+	if len(args) != 2 || args[0].(int64) != tail || args[1].(int64) != tail+1 {
+		t.Fatalf("notify args = %v, want [%d %d]", args, tail, tail+1)
+	}
+	if ev := <-s.ch; ev.ID != formatCursor(uint64(tail+1)) {
+		t.Fatalf("delivered %q, want %q", ev.ID, formatCursor(uint64(tail+1)))
+	}
+	if s.cursor() != tail+1 {
+		t.Fatalf("lastSeen = %d, want %d", s.cursor(), tail+1)
+	}
+}
+
 func TestInitialFetchReplaysBacklogInBatches(t *testing.T) {
 	ctx := context.Background()
 	// First batch exactly hits fetchBatchLimit (keep draining), second is
@@ -513,6 +581,42 @@ func TestPostgresEventLogCrossInstanceFanOut(t *testing.T) {
 		if string(ev.Payload) != `{"n":1}` {
 			t.Errorf("%s payload = %s, want {\"n\":1}", name, ev.Payload)
 		}
+	}
+}
+
+// TestPostgresEventLogLiveOnlySkipsBacklog proves the afterCursor "" contract
+// end to end against a real database: a fresh subscriber must not receive any
+// pre-subscribe rows (poll or NOTIFY) and must receive rows published after
+// the Subscribe.
+func TestPostgresEventLogLiveOnlySkipsBacklog(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	l := newTestEventLog(t)
+
+	// Backlog published before the subscriber exists.
+	for i := 1; i <= 3; i++ {
+		if _, err := l.Publish(ctx, itestEvent(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ch, err := l.Subscribe(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait past two fallback-poll cycles: no backlog row may arrive.
+	time.Sleep(5 * time.Second)
+	select {
+	case ev := <-ch:
+		t.Fatalf("live-only subscriber received pre-subscribe event %q", ev.ID)
+	default:
+	}
+	// A post-subscribe publish is delivered.
+	cursor, err := l.Publish(ctx, itestEvent(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := recvEvent(t, ch, 5*time.Second); ev.ID != cursor {
+		t.Fatalf("live-only subscriber received %q, want %q", ev.ID, cursor)
 	}
 }
 
