@@ -287,6 +287,56 @@ func (g *GitHubBoardFetcher) httpClient() *http.Client {
 // surface a descriptive error.
 var errHTTPNotFound = fmt.Errorf("github board: HTTP 404 not found")
 
+// errGitHubRateLimited marks a GitHub rate-limit response (403 with
+// X-RateLimit-Remaining: 0, or 429). Reset carries the computed deadline
+// until which board sweeps should be skipped.
+type errGitHubRateLimited struct {
+	Reset time.Time
+}
+
+func (e *errGitHubRateLimited) Error() string {
+	return fmt.Sprintf("github board: rate limited until %s", e.Reset.Format(time.RFC3339))
+}
+
+// githubRateLimitedBackoff is the conservative backoff applied when the
+// rate-limit reset header is missing or unparseable, and the clamp for reset
+// deadlines already in the past, so a bad header can never disable backoff.
+const githubRateLimitedBackoff = 60 * time.Second
+
+// rateLimitDeadline computes the rate-limit reset deadline from a response,
+// reporting whether the response is a rate-limit response at all. Only 403
+// with X-RateLimit-Remaining: 0 (primary/secondary rate limit) and 429 are
+// rate limits; a plain 403 (bad token, permission) is not. The deadline comes
+// from X-RateLimit-Reset (unix epoch seconds) on 403 and Retry-After
+// (seconds, relative) on 429, falling back to githubRateLimitedBackoff when
+// the header is missing/unparseable or the reset is already in the past.
+func rateLimitDeadline(resp *http.Response) (time.Time, bool) {
+	var deadline time.Time
+	switch resp.StatusCode {
+	case http.StatusForbidden:
+		if rem, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining"))); err != nil || rem != 0 {
+			return time.Time{}, false
+		}
+		if reset, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")), 10, 64); err == nil {
+			deadline = time.Unix(reset, 0)
+		} else {
+			deadline = time.Now().Add(githubRateLimitedBackoff)
+		}
+	case http.StatusTooManyRequests:
+		if ra, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil {
+			deadline = time.Now().Add(time.Duration(ra) * time.Second)
+		} else {
+			deadline = time.Now().Add(githubRateLimitedBackoff)
+		}
+	default:
+		return time.Time{}, false
+	}
+	if now := time.Now(); deadline.Before(now) {
+		deadline = now.Add(githubRateLimitedBackoff)
+	}
+	return deadline, true
+}
+
 // boardGet performs a conditional GET and decodes the body into out.
 func (g *GitHubBoardFetcher) boardGet(ctx context.Context, rawURL string, etag string, out any) (fetched bool, newETag string, err error) {
 	req, err := g.newRequest(ctx, rawURL)
@@ -317,6 +367,9 @@ func (g *GitHubBoardFetcher) boardGet(ctx context.Context, rawURL string, etag s
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		if deadline, ok := rateLimitDeadline(resp); ok {
+			return false, etag, fmt.Errorf("github board get %s: %w", rawURL, &errGitHubRateLimited{Reset: deadline})
+		}
 		return false, etag, fmt.Errorf("github board get %s: HTTP %d: %s", rawURL, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
@@ -516,6 +569,9 @@ func (g *GitHubBoardFetcher) FetchOpenIssues(ctx context.Context, repo string, e
 			msg := strings.TrimSpace(string(body))
 			if len(msg) > 2048 {
 				msg = msg[:2048]
+			}
+			if deadline, ok := rateLimitDeadline(resp); ok {
+				return nil, etag, false, fmt.Errorf("github board get %s: %w", next, &errGitHubRateLimited{Reset: deadline})
 			}
 			return nil, etag, false, fmt.Errorf("github board get %s: HTTP %d: %s", next, resp.StatusCode, msg)
 		}
@@ -733,6 +789,9 @@ func (g *GitHubBoardFetcher) FetchTags(ctx context.Context, repo string, etag st
 			if len(msg) > 2048 {
 				msg = msg[:2048]
 			}
+			if deadline, ok := rateLimitDeadline(resp); ok {
+				return nil, etag, false, fmt.Errorf("github board get %s: %w", next, &errGitHubRateLimited{Reset: deadline})
+			}
 			return nil, etag, false, fmt.Errorf("github board get %s: HTTP %d: %s", next, resp.StatusCode, msg)
 		}
 		var pageRaw []rawTag
@@ -781,6 +840,9 @@ func (g *GitHubBoardFetcher) FetchCompare(ctx context.Context, repo string, base
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		if deadline, ok := rateLimitDeadline(resp); ok {
+			return 0, fmt.Errorf("github compare %s: %w", u, &errGitHubRateLimited{Reset: deadline})
+		}
 		return 0, fmt.Errorf("github compare %s: HTTP %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var raw struct {
@@ -1450,6 +1512,10 @@ type TaskWatcher struct {
 	// line: true once X-RateLimit-Remaining has been logged as low and the
 	// trigger has not yet re-armed (remaining recovered above the threshold).
 	sweepRateLowLogged bool
+	// rateLimitedUntil skips board sweeps entirely until the GitHub
+	// rate-limit reset deadline observed from a 403/429 response (max of all
+	// observed deadlines; zero = not rate limited).
+	rateLimitedUntil time.Time
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -1672,6 +1738,15 @@ func (c *taskCard) pollEligible() bool {
 // PollOnce performs one conditional-ETag sweep across all eligible cards.
 func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	if w == nil || w.fetcher == nil {
+		return
+	}
+	w.mu.Lock()
+	rateLimited := time.Now().Before(w.rateLimitedUntil)
+	w.mu.Unlock()
+	if rateLimited {
+		// GitHub rate limit not yet reset: skip the whole sweep (fetches,
+		// release resolution, broadcast). The deadline was already logged
+		// edge-triggered when set; do not log again on skipped ticks.
 		return
 	}
 	metas := w.hub.listSessionMetas(ctx)
@@ -2016,6 +2091,36 @@ func (f *statsBoardFetcher) FetchCompare(ctx context.Context, repo string, base 
 	return v, err
 }
 
+// boardRateLimitLogSlack suppresses re-logging when the deadline only moves
+// by a trivial amount — e.g. a relative Retry-After deadline recomputed a
+// moment later by a concurrent request in the same sweep. A genuine rate
+// limit extension moves the reset by far more than this.
+const boardRateLimitLogSlack = 30 * time.Second
+
+// logFetchError logs one per-call board fetch error line, except for GitHub
+// rate-limit responses: those extend the sweep-skip deadline instead of
+// logging per call. The deadline is logged edge-triggered (when first set,
+// and when extended by more than boardRateLimitLogSlack), matching the
+// maybeLogSweepStats style — never on each skipped tick.
+func (w *TaskWatcher) logFetchError(format string, args ...any) {
+	if len(args) > 0 {
+		var rl *errGitHubRateLimited
+		if err, ok := args[len(args)-1].(error); ok && errors.As(err, &rl) {
+			w.mu.Lock()
+			extended := w.rateLimitedUntil.IsZero() || rl.Reset.After(w.rateLimitedUntil.Add(boardRateLimitLogSlack))
+			if rl.Reset.After(w.rateLimitedUntil) {
+				w.rateLimitedUntil = rl.Reset
+			}
+			w.mu.Unlock()
+			if extended {
+				log.Printf("board poll: GitHub rate limited, skipping sweeps until %s", rl.Reset.Format(time.RFC3339))
+			}
+			return
+		}
+	}
+	log.Printf(format, args...)
+}
+
 // maybeLogSweepStats logs one compact per-sweep GitHub API stats line. It is
 // emitted when the sweep ran non-trivially (fresh fetches, compare calls,
 // real 404s, or board data changed), or when rate-limit headroom crossed
@@ -2180,7 +2285,7 @@ func (w *TaskWatcher) fetchPolicy(ctx context.Context, repo string) bool {
 			w.mu.Unlock()
 			return false
 		}
-		log.Printf("board poll %s policy: %v", repo, err)
+		w.logFetchError("board poll %s policy: %v", repo, err)
 		return false
 	}
 	if notModified || policy == nil {
@@ -2209,7 +2314,7 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	w.mu.Unlock()
 	info, newETag, notModified, err := w.fetcher.FetchPull(ctx, repo, pr, etag)
 	if err != nil {
-		log.Printf("board poll %s#%d pull: %v", repo, pr, err)
+		w.logFetchError("board poll %s#%d pull: %v", repo, pr, err)
 		return false
 	}
 	if notModified || info == nil {
@@ -2238,7 +2343,7 @@ func (w *TaskWatcher) fetchPullFiles(ctx context.Context, repo string, pr int) b
 	w.mu.Unlock()
 	paths, newETag, notModified, err := w.fetcher.FetchPullFiles(ctx, repo, pr, etag)
 	if err != nil {
-		log.Printf("board poll %s#%d files: %v", repo, pr, err)
+		w.logFetchError("board poll %s#%d files: %v", repo, pr, err)
 		return false
 	}
 	if notModified || paths == nil {
@@ -2267,7 +2372,7 @@ func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) b
 	w.mu.Unlock()
 	reviews, newETag, notModified, err := w.fetcher.FetchReviews(ctx, repo, pr, etag)
 	if err != nil {
-		log.Printf("board poll %s#%d reviews: %v", repo, pr, err)
+		w.logFetchError("board poll %s#%d reviews: %v", repo, pr, err)
 		return false
 	}
 	if notModified || reviews == nil {
@@ -2325,7 +2430,7 @@ func (w *TaskWatcher) fetchIssue(ctx context.Context, repo string, issue int) bo
 	w.mu.Unlock()
 	info, newETag, notModified, err := w.fetcher.FetchIssue(ctx, repo, issue, etag)
 	if err != nil {
-		log.Printf("board poll %s#issue-%d: %v", repo, issue, err)
+		w.logFetchError("board poll %s#issue-%d: %v", repo, issue, err)
 		return false
 	}
 	if notModified || info == nil {
@@ -2354,7 +2459,7 @@ func (w *TaskWatcher) fetchCheckRuns(ctx context.Context, repo string, sha strin
 	w.mu.Unlock()
 	runs, newETag, notModified, err := w.fetcher.FetchCheckRuns(ctx, repo, sha, etag)
 	if err != nil {
-		log.Printf("board poll %s#sha-%s: %v", repo, sha, err)
+		w.logFetchError("board poll %s#sha-%s: %v", repo, sha, err)
 		return false
 	}
 	if notModified || runs == nil {
@@ -2383,7 +2488,7 @@ func (w *TaskWatcher) fetchActionsRuns(ctx context.Context, repo string, sha str
 	w.mu.Unlock()
 	runs, newETag, notModified, err := w.fetcher.FetchActionsRuns(ctx, repo, sha, etag)
 	if err != nil {
-		log.Printf("board poll %s#runs-%s: %v", repo, sha, err)
+		w.logFetchError("board poll %s#runs-%s: %v", repo, sha, err)
 		return false
 	}
 	key2 := fmt.Sprintf("%s#%s", repo, sha)
@@ -2451,7 +2556,7 @@ func (w *TaskWatcher) fetchOpenIssues(ctx context.Context, repo string) bool {
 		w.mu.Lock()
 		delete(w.notFoundCache, repo)
 		w.mu.Unlock()
-		log.Printf("board poll %s open issues: %v", repo, err)
+		w.logFetchError("board poll %s open issues: %v", repo, err)
 		return false
 	}
 	w.mu.Lock()
@@ -2649,7 +2754,7 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	w.mu.Unlock()
 	tags, newETag, notModified, err := w.fetcher.FetchTags(ctx, repo, etag)
 	if err != nil {
-		log.Printf("board poll %s tags: %v", repo, err)
+		w.logFetchError("board poll %s tags: %v", repo, err)
 		return false
 	}
 	w.mu.Lock()
@@ -2956,7 +3061,7 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 		}
 		behind, err := w.fetcher.FetchCompare(ctx, repo, pr.MergeCommitSHA, tags[i].Tag)
 		if err != nil {
-			log.Printf("board poll %s#%d compare %s..%s: %v", repo, pr.Number, pr.MergeCommitSHA, tags[i].Tag, err)
+			w.logFetchError("board poll %s#%d compare %s..%s: %v", repo, pr.Number, pr.MergeCommitSHA, tags[i].Tag, err)
 			return 0, false
 		}
 		return behind, true

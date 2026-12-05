@@ -4374,3 +4374,223 @@ func TestBoardSweepStatsRateLimitEdgeTrigger(t *testing.T) {
 		t.Fatalf("second low-headroom crossing did not log; full log: %q", logBuf.String())
 	}
 }
+
+// ---------- GitHub rate-limit sweep backoff ----------
+
+// rateLimitTestEnv wires an httptest GitHub stub with a request counter and
+// captured logs into a TaskWatcher seeded with one paused session card.
+type rateLimitTestEnv struct {
+	w      *hub.TaskWatcher
+	logbuf *bytes.Buffer
+	hits   func() int
+}
+
+func newRateLimitTestEnv(t *testing.T, handler http.HandlerFunc) *rateLimitTestEnv {
+	t.Helper()
+	var mu sync.Mutex
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		handler(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-rl", Repo: "o/a", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 1})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	w := hub.NewTaskWatcher(srv, &hub.GitHubBoardFetcher{BaseURL: server.URL}, 0)
+
+	// Not parallel-safe logs: capture the process-global stdlib log and
+	// restore it after the test (matching the sweep-stats rate-limit test).
+	var logBuf bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(oldLog) })
+
+	return &rateLimitTestEnv{
+		w:      w,
+		logbuf: &logBuf,
+		hits:   func() int { mu.Lock(); defer mu.Unlock(); return hits },
+	}
+}
+
+// rateLimitedLogLines returns the captured log lines mentioning the
+// rate-limit sweep backoff.
+func rateLimitedLogLines(t *testing.T, env *rateLimitTestEnv) []string {
+	t.Helper()
+	return rateLimitedLines(env.logbuf)
+}
+
+func rateLimitedLines(buf *bytes.Buffer) []string {
+	var out []string
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(l, "board poll: GitHub rate limited") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// rateLimitLogDeadline parses the RFC3339 deadline out of a
+// "GitHub rate limited, skipping sweeps until <ts>" log line.
+func rateLimitLogDeadline(t *testing.T, line string) time.Time {
+	t.Helper()
+	f := strings.Fields(line)
+	ts, err := time.Parse(time.RFC3339, f[len(f)-1])
+	if err != nil {
+		t.Fatalf("rate-limit log line %q has no trailing RFC3339 deadline: %v", line, err)
+	}
+	return ts
+}
+
+// TestRateLimitSweepSkippedUntilReset verifies that a 403 with
+// X-RateLimit-Remaining: 0 sets the sweep-skip deadline (logged once), the
+// next PollOnce within the window issues zero HTTP requests, and polling
+// resumes once the reset has passed.
+func TestRateLimitSweepSkippedUntilReset(t *testing.T) {
+	// Not parallel: redirects the process-global stdlib log.
+	reset := time.Now().Add(2 * time.Second).Unix()
+	env := newRateLimitTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset, 10))
+		w.WriteHeader(http.StatusForbidden)
+	})
+
+	env.w.PollOnce(context.Background())
+	if env.hits() == 0 {
+		t.Fatal("first sweep issued no HTTP requests")
+	}
+	lines := rateLimitedLogLines(t, env)
+	if len(lines) != 1 {
+		t.Fatalf("rate-limit lines = %d, want 1 (logged once per deadline set): %v", len(lines), lines)
+	}
+	if want := time.Unix(reset, 0); !rateLimitLogDeadline(t, lines[0]).Equal(want) {
+		t.Fatalf("deadline = %s, want %s", rateLimitLogDeadline(t, lines[0]), want)
+	}
+	afterFirst := env.hits()
+	env.w.PollOnce(context.Background())
+	if got := env.hits(); got != afterFirst {
+		t.Fatalf("second PollOnce within backoff window issued %d more HTTP requests (%d -> %d)", got-afterFirst, afterFirst, got)
+	}
+	if lines2 := rateLimitedLogLines(t, env); len(lines2) != 1 {
+		t.Fatalf("skipped sweep re-logged the deadline: %v", lines2)
+	}
+
+	// Wait past the reset, then polling must resume (requests flow again;
+	// the stub keeps returning 403, which is fine — the point is that the
+	// sweep is no longer skipped).
+	time.Sleep(time.Until(time.Unix(reset, 0)) + 150*time.Millisecond)
+	env.w.PollOnce(context.Background())
+	if got := env.hits(); got <= afterFirst {
+		t.Fatalf("polling did not resume after rate-limit reset: %d -> %d", afterFirst, got)
+	}
+}
+
+// TestRateLimit429RetryAfter verifies that a 429 with Retry-After sets the
+// deadline from the relative header and skips subsequent sweeps.
+func TestRateLimit429RetryAfter(t *testing.T) {
+	// Not parallel: redirects the process-global stdlib log.
+	env := newRateLimitTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "2")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+
+	start := time.Now()
+	env.w.PollOnce(context.Background())
+	if env.hits() == 0 {
+		t.Fatal("first sweep issued no HTTP requests")
+	}
+	lines := rateLimitedLogLines(t, env)
+	if len(lines) != 1 {
+		t.Fatalf("rate-limit lines = %d, want 1: %v", len(lines), lines)
+	}
+	if got, want := rateLimitLogDeadline(t, lines[0]), start.Add(2*time.Second); got.Before(want.Add(-5*time.Second)) || got.After(want.Add(5*time.Second)) {
+		t.Fatalf("deadline = %s, want ~%s (Retry-After: 2)", got, want)
+	}
+
+	afterFirst := env.hits()
+	env.w.PollOnce(context.Background())
+	if got := env.hits(); got != afterFirst {
+		t.Fatalf("second PollOnce within Retry-After window issued %d more HTTP requests", got-afterFirst)
+	}
+}
+
+// TestRateLimitPlain403NoSweepSkip verifies that a 403 without rate-limit
+// headers (bad token, permission) is an ordinary per-call error: no backoff
+// deadline, no sweep skip, and the usual per-call error logging still runs.
+func TestRateLimitPlain403NoSweepSkip(t *testing.T) {
+	// Not parallel: redirects the process-global stdlib log.
+	env := newRateLimitTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"message":"Forbidden"}`, http.StatusForbidden)
+	})
+
+	env.w.PollOnce(context.Background())
+	if lines := rateLimitedLogLines(t, env); len(lines) != 0 {
+		t.Fatalf("plain 403 set a backoff deadline: %v", lines)
+	}
+	afterFirst := env.hits()
+	if afterFirst == 0 {
+		t.Fatal("sweep issued no HTTP requests")
+	}
+	env.w.PollOnce(context.Background())
+	if got := env.hits(); got <= afterFirst {
+		t.Fatalf("plain 403 must not skip sweeps: %d -> %d", afterFirst, got)
+	}
+}
+
+// TestRateLimitDeadlineFallback verifies deadline computation when the reset
+// headers are unusable: a past X-RateLimit-Reset and a missing/unparseable
+// Retry-After both clamp to the conservative fallback backoff (~60s), never
+// disabling backoff.
+func TestRateLimitDeadlineFallback(t *testing.T) {
+	// Not parallel: redirects the process-global stdlib log.
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{
+			name: "reset in the past",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(-5*time.Minute).Unix(), 10))
+				w.WriteHeader(http.StatusForbidden)
+			},
+		},
+		{
+			name: "unparseable Retry-After",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", "soon")
+				w.WriteHeader(http.StatusTooManyRequests)
+			},
+		},
+		{
+			name: "missing Retry-After",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusTooManyRequests)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newRateLimitTestEnv(t, tc.handler)
+			start := time.Now()
+			env.w.PollOnce(context.Background())
+			lines := rateLimitedLogLines(t, env)
+			if len(lines) != 1 {
+				t.Fatalf("rate-limit lines = %d, want 1: %v", len(lines), lines)
+			}
+			want := start.Add(60 * time.Second)
+			if got := rateLimitLogDeadline(t, lines[0]); got.Before(want.Add(-10*time.Second)) || got.After(want.Add(10*time.Second)) {
+				t.Fatalf("deadline = %s, want ~%s (fallback backoff)", got, want)
+			}
+			afterFirst := env.hits()
+			env.w.PollOnce(context.Background())
+			if got := env.hits(); got != afterFirst {
+				t.Fatalf("second PollOnce within fallback window issued %d more HTTP requests", got-afterFirst)
+			}
+		})
+	}
+}
