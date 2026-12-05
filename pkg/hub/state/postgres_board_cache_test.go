@@ -822,12 +822,16 @@ func TestRegisterReposSQLShape(t *testing.T) {
 }
 
 // TestUpsertRepoCacheSQLShapeKeepsClaimSchedule pins that the cache
-// write-through never clobbers the claim schedule on conflict: the UPDATE
-// branch omits next_poll_at / last_polled_at (they are written on insert
-// only), so a write-through cannot rewind an in-flight ClaimDueRepo claim.
+// write-through never clobbers the claim schedule or the rate-limit deadline
+// on conflict: the UPDATE branch omits next_poll_at / last_polled_at (they
+// are written on insert only), so a write-through cannot rewind an in-flight
+// ClaimDueRepo claim, and omits rate_limited_until, so a non-rate-limited
+// replica's routine write-through (zero value) cannot clear a peer replica's
+// active rate-limit deadline (the deadline is raised only via the dedicated
+// GREATEST update in extendRepoRateLimit).
 func TestUpsertRepoCacheSQLShapeKeepsClaimSchedule(t *testing.T) {
 	ex := &fakeBoardExecer{}
-	if err := upsertRepoCache(context.Background(), ex, RepoCacheRecord{Repo: "o/r", NextPollAt: time.Now(), LastPolledAt: time.Now()}); err != nil {
+	if err := upsertRepoCache(context.Background(), ex, RepoCacheRecord{Repo: "o/r", NextPollAt: time.Now(), LastPolledAt: time.Now(), RateLimitedUntil: time.Now().Add(time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
 	setClause := boardUpsertRepoSQL
@@ -836,9 +840,52 @@ func TestUpsertRepoCacheSQLShapeKeepsClaimSchedule(t *testing.T) {
 	} else {
 		t.Fatal("upsert SQL missing ON CONFLICT branch")
 	}
-	for _, col := range []string{"next_poll_at", "last_polled_at"} {
+	for _, col := range []string{"next_poll_at", "last_polled_at", "rate_limited_until"} {
 		if strings.Contains(setClause, col) {
-			t.Errorf("conflict branch writes %s; it must be insert-only (claim-owned)", col)
+			t.Errorf("conflict branch writes %s; it must be insert-only (claim/rate-limit-owned)", col)
 		}
+	}
+}
+
+// TestExtendRepoRateLimitSQLShape pins the dedicated deadline upsert: it uses
+// GREATEST(COALESCE(rate_limited_until, $2), $2) so a stale or zero incoming
+// value can never lower an existing deadline, keyed on the repo alone, and it
+// is an upsert (not a bare UPDATE) so a missing repo row is created with the
+// guarded deadline instead of the deadline being silently dropped.
+func TestExtendRepoRateLimitSQLShape(t *testing.T) {
+	ctx := context.Background()
+	until := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	ex := &fakeBoardExecer{}
+	if err := extendRepoRateLimit(ctx, ex, "o/r", until); err != nil {
+		t.Fatal(err)
+	}
+	if len(ex.sqls) != 1 {
+		t.Fatalf("statements = %d, want 1", len(ex.sqls))
+	}
+	sql := ex.sqls[0]
+	if !strings.Contains(sql, "INSERT INTO repos (repo, rate_limited_until)") || !strings.Contains(sql, "ON CONFLICT (repo) DO UPDATE SET") {
+		t.Fatalf("deadline SQL not a repo-keyed guarded upsert (a missing row would silently drop the deadline): %q", sql)
+	}
+	if !strings.Contains(sql, "GREATEST(COALESCE(rate_limited_until, $2), $2)") {
+		t.Errorf("deadline SQL lacks monotonic GREATEST semantics (a stale value could lower the deadline): %q", sql)
+	}
+	if strings.Contains(strings.ToLower(sql), "excluded") {
+		t.Errorf("deadline SQL must not read the upsert row: %q", sql)
+	}
+	if len(ex.args[0]) != 2 || ex.args[0][0] != "o/r" || !ex.args[0][1].(time.Time).Equal(until) {
+		t.Errorf("args = %v, want [o/r %v]", ex.args[0], until)
+	}
+
+	// A zero deadline is a no-op (cannot extend, never issued); a missing
+	// repo key is rejected.
+	ex2 := &fakeBoardExecer{}
+	if err := extendRepoRateLimit(ctx, ex2, "o/r", time.Time{}); err != nil || len(ex2.sqls) != 0 {
+		t.Errorf("zero deadline = (%d statements, %v), want (0, nil)", len(ex2.sqls), err)
+	}
+	if err := extendRepoRateLimit(ctx, &fakeBoardExecer{}, "", until); err == nil {
+		t.Error("expected error for empty repo key")
+	}
+	if err := extendRepoRateLimit(ctx, &fakeBoardExecer{err: errors.New("boom")}, "o/r", until); err == nil {
+		t.Error("expected error from failed deadline UPDATE")
 	}
 }

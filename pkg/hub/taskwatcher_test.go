@@ -4664,6 +4664,139 @@ func TestRateLimit429RetryAfter(t *testing.T) {
 	}
 }
 
+// TestRateLimitDeadlineSurvivesPeerReplicaUpsert is the two-watcher regression
+// test for the cross-replica LWW race: watcher A hits a simulated 429 and
+// persists the deadline (logFetchError backfills it onto every known repo
+// row); watcher B — a replica that never saw a rate limit — then performs a
+// routine write-through upsert of the same repo row (a record with a zero
+// RateLimitedUntil, exactly what TaskWatcher.upsertRepoCache sends when the
+// replica is not rate-limited). The deadline must survive: a fresh
+// LoadBoardCache still returns it, ClaimDueRepo still skips the repo, and
+// watcher B's own PollOnce claims nothing (its hydration restored the skip
+// deadline, so it issues zero HTTP requests).
+func TestRateLimitDeadlineSurvivesPeerReplicaUpsert(t *testing.T) {
+	ctx := context.Background()
+	bc := state.NewMemoryBoardCacheStore()
+
+	// Watcher A: the open-issues fetch succeeds (so o/a is a known repo for
+	// the deadline backfill), the tags fetch 429s with Retry-After: 300.
+	var aHits, bHits int
+	var mu sync.Mutex
+	aServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		aHits++
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/repos/o/a/tags":
+			w.Header().Set("Retry-After", "300")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/repos/o/a/issues":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		case "/repos/o/a/issues/1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"number":1,"state":"open"}`))
+		case "/repos/o/a/contents/.github/automerge-policy.json":
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(aServer.Close)
+	bServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		bHits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(bServer.Close)
+
+	newWatcher := func(name, serverURL string) *hub.TaskWatcher {
+		store := newStore(t)
+		seedBoardMeta(t, store, sessions.Metadata{SessionID: name, Repo: "o/a", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 1})
+		srv := hub.NewServer(hub.Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}})
+		return hub.NewTaskWatcher(srv, &hub.GitHubBoardFetcher{BaseURL: serverURL}, 0, hub.WithBoardCache(bc))
+	}
+
+	start := time.Now()
+	wA := newWatcher("sess-a", aServer.URL)
+	wA.PollOnce(ctx)
+	if aHits == 0 {
+		t.Fatal("watcher A sweep issued no HTTP requests")
+	}
+
+	// Watcher A persisted the deadline onto the repo row via the monotonic
+	// deadline UPDATE (a 429 sets it ~300s out).
+	snap, err := bc.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := rateLimitedDeadlineOf(t, snap, "o/a")
+	if want := start.Add(300 * time.Second); deadline.Before(want.Add(-10*time.Second)) || deadline.After(want.Add(10*time.Second)) {
+		t.Fatalf("persisted deadline = %s, want ~%s (Retry-After: 300)", deadline, want)
+	}
+
+	// Watcher B's routine write-through of the same row: a non-rate-limited
+	// replica's upsertRepoCache record — zero RateLimitedUntil. This must not
+	// clear the deadline a peer just persisted.
+	if err := bc.UpsertRepo(ctx, state.RepoCacheRecord{
+		Repo: "o/a", Forge: "github", ETags: map[string]string{"tags": `W/"b1"`}, Tags: []byte(`[]`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fresh load still returns the deadline.
+	snap, err = bc.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rateLimitedDeadlineOf(t, snap, "o/a"); !got.Equal(deadline) {
+		t.Fatalf("deadline after peer upsert = %s, want it preserved at %s", got, deadline)
+	}
+
+	// ClaimDueRepo still skips the repo for every replica while the deadline
+	// is active (next_poll_at is due by then; only the rate limit guards it).
+	if repo, ok, err := bc.ClaimDueRepo(ctx, time.Now().Add(time.Minute), time.Hour); ok || err != nil || repo != "" {
+		t.Fatalf("claim during active rate limit = (%q, %v, %v), want (\"\", false, nil)", repo, ok, err)
+	}
+
+	// Watcher B (never rate-limited on its own): hydration restores the skip
+	// deadline from the shared store, so its sweep is skipped entirely — zero
+	// HTTP requests — and the deadline is still intact afterwards.
+	wB := newWatcher("sess-b", bServer.URL)
+	wB.PollOnce(ctx)
+	if bHits != 0 {
+		t.Fatalf("watcher B issued %d HTTP requests; the shared rate-limit deadline should have skipped its sweep", bHits)
+	}
+	snap, err = bc.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rateLimitedDeadlineOf(t, snap, "o/a"); !got.Equal(deadline) {
+		t.Fatalf("deadline after watcher B sweep = %s, want it preserved at %s", got, deadline)
+	}
+}
+
+// rateLimitedDeadlineOf returns the persisted rate-limit deadline for a repo
+// in a board cache snapshot, failing the test when the repo or its deadline
+// is missing (the exact regression this guards: a peer's routine upsert
+// clearing the deadline back to zero).
+func rateLimitedDeadlineOf(t *testing.T, snap *state.BoardCacheSnapshot, repo string) time.Time {
+	t.Helper()
+	for _, r := range snap.Repos {
+		if r.Repo == repo {
+			if r.RateLimitedUntil.IsZero() {
+				t.Fatalf("repo %s lost its rate-limit deadline: %+v", repo, r)
+			}
+			return r.RateLimitedUntil
+		}
+	}
+	t.Fatalf("repo %s missing from board cache snapshot", repo)
+	return time.Time{}
+}
+
 // TestRateLimitPlain403NoSweepSkip verifies that a 403 without rate-limit
 // headers (bad token, permission) is an ordinary per-call error: no backoff
 // deadline, no sweep skip, and the usual per-call error logging still runs.
@@ -4806,6 +4939,10 @@ func (f *failingBoardCacheStore) RegisterRepos(ctx context.Context, repos []stri
 
 func (f *failingBoardCacheStore) ClaimDueRepo(ctx context.Context, now time.Time, pollInterval time.Duration) (string, bool, error) {
 	return f.claimsStore().ClaimDueRepo(ctx, now, pollInterval)
+}
+
+func (f *failingBoardCacheStore) ExtendRepoRateLimit(ctx context.Context, repo string, until time.Time) error {
+	return f.claimsStore().ExtendRepoRateLimit(ctx, repo, until)
 }
 
 func boardCacheMeta() sessions.Metadata {

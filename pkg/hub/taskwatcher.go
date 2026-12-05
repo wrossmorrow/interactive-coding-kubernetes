@@ -2595,6 +2595,7 @@ func (w *TaskWatcher) logFetchError(ctx context.Context, format string, args ...
 				w.rateLimitedUntil = rl.Reset
 			}
 			deadline := w.rateLimitedUntil
+			store := w.boardCache
 			// Persist the extended deadline onto every repo row we know of,
 			// so a warm-hydrated hub can skip sweeps across a restart.
 			seen := map[string]bool{}
@@ -2609,6 +2610,16 @@ func (w *TaskWatcher) logFetchError(ctx context.Context, format string, args ...
 			if deadline.After(time.Now()) {
 				for _, r := range repos {
 					w.upsertRepoCache(ctx, r)
+					// Raise the deadline monotonically (GREATEST) instead of
+					// relying on the write-through upsert: routine upserts from
+					// non-rate-limited replicas must never clear a peer's active
+					// deadline, and this replica's own upserts carry a zero
+					// value once the in-memory backoff lapses.
+					if store != nil {
+						if err := store.ExtendRepoRateLimit(ctx, r, deadline); err != nil {
+							log.Printf("board poll: persist rate-limit deadline %s: %v", r, err)
+						}
+					}
 				}
 			}
 			if extended {

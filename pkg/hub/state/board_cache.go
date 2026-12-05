@@ -35,6 +35,17 @@ type BoardCacheStore interface {
 	// per interval (Postgres: SELECT ... FOR UPDATE SKIP LOCKED; memory: the
 	// identical in-process selection under the store mutex).
 	ClaimDueRepo(ctx context.Context, now time.Time, pollInterval time.Duration) (repo string, ok bool, err error)
+	// ExtendRepoRateLimit monotonically raises a repo's rate-limit deadline:
+	// the stored deadline becomes the later of its current value and until.
+	// Routine write-through upserts must never carry the deadline (a replica
+	// that is not rate-limited would send a zero value and clear a peer's
+	// active backoff), so rate-limited replicas persist theirs exclusively
+	// through this method. A stale or zero until cannot lower an existing
+	// deadline; the deadline still expires naturally because every consumer
+	// compares it against now. A repo row that does not exist yet is created
+	// with only the deadline set (a guarded, rate-limit-blocked row), so the
+	// deadline is never silently dropped.
+	ExtendRepoRateLimit(ctx context.Context, repo string, until time.Time) error
 	Close() error
 }
 
@@ -166,10 +177,13 @@ func (r PRCacheRecord) clone() PRCacheRecord {
 }
 
 // UpsertRepo implements BoardCacheStore (last-write-wins). The claim
-// schedule columns (NextPollAt/LastPolledAt) are owned by
-// RegisterRepos/ClaimDueRepo: an existing row keeps its schedule regardless
-// of the incoming record, mirroring the Postgres upsert which only writes
-// them on insert. A new row takes the incoming schedule (zero = due now).
+// schedule columns (NextPollAt/LastPolledAt) and the rate-limit deadline
+// (RateLimitedUntil) are protected on an existing row: an existing row keeps
+// its schedule and its deadline regardless of the incoming record, mirroring
+// the Postgres upsert which writes them on insert only — a routine
+// write-through from a non-rate-limited replica must never clear a peer's
+// active backoff (use ExtendRepoRateLimit to raise the deadline). A new row
+// takes the incoming schedule (zero = due now) and deadline.
 func (m *MemoryBoardCacheStore) UpsertRepo(_ context.Context, rec RepoCacheRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -180,7 +194,35 @@ func (m *MemoryBoardCacheStore) UpsertRepo(_ context.Context, rec RepoCacheRecor
 	if old, ok := m.repos[key]; ok {
 		rec.NextPollAt = old.NextPollAt
 		rec.LastPolledAt = old.LastPolledAt
+		rec.RateLimitedUntil = old.RateLimitedUntil
 	}
+	m.repos[key] = rec.clone()
+	return nil
+}
+
+// ExtendRepoRateLimit implements BoardCacheStore: monotonically raise the
+// repo's rate-limit deadline to the later of the stored value and until. A
+// zero until is a no-op; an older-or-equal until leaves the row untouched.
+// A repo row that does not exist yet is created with only the deadline set
+// (zero NextPollAt = due now, still guarded by the deadline).
+func (m *MemoryBoardCacheStore) ExtendRepoRateLimit(_ context.Context, repo string, until time.Time) error {
+	if until.IsZero() {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.repos == nil {
+		m.repos = map[string]RepoCacheRecord{}
+	}
+	key := repoKey(repo)
+	rec, ok := m.repos[key]
+	if ok && !until.After(rec.RateLimitedUntil) {
+		return nil
+	}
+	if !ok {
+		rec = RepoCacheRecord{Repo: repo}
+	}
+	rec.RateLimitedUntil = until
 	m.repos[key] = rec.clone()
 	return nil
 }
