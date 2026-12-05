@@ -2629,6 +2629,44 @@ test("board planner button stays static Submit as Issue; only the topbar refresh
   assert.ok(env.element("#im-body").value.includes("Second problem."), "second draft pre-fills the body");
 });
 
+test("live planner session does not call /api/flush during topbar probes or session_updated repaints, and flushes only on explicit click", async () => {
+  const livePlannerMeta = {
+    session_id: "sess_1",
+    session_name: "plan-live",
+    session_kind: "planner",
+    status: "active",
+    running: true,
+    repo: "owner/repo",
+    updated_at: "2025-01-03T00:00:00Z",
+  };
+  const env = await bootApp({
+    meResponse: writeMe,
+    transcriptResponses: [
+      { messages: [{ role: "assistant", content: markedDraftMessage }] },
+      { messages: [{ role: "assistant", content: markedDraftMessage }] },
+    ],
+    metaOverride: livePlannerMeta,
+  });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Issue drafts (2)"), { what: "topbar issue drafts (2) label" });
+
+  // Simulate repeated session_updated SSE events with the same updated_at:
+  // neither /api/flush nor extra /transcript probes should fire.
+  env.fireHubEvent({ type: "session_updated", session: { ...livePlannerMeta } });
+  env.fireHubEvent({ type: "session_updated", session: { ...livePlannerMeta } });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const flushCalls = () => env.calls.filter((c) => c.url === "/s/sess_1/api/flush" && c.method === "POST");
+  const transcriptCalls = () => env.calls.filter((c) => c.url === "/api/sessions/sess_1/transcript");
+  assert.equal(flushCalls().length, 0, "passive topbar probes and session_updated repaints must never call /api/flush");
+  assert.equal(transcriptCalls().length, 1, "same updated_at reuses cached draft count without re-fetching transcript");
+
+  // Explicit click on the topbar button flushes once before reading the transcript.
+  findButtonByText(env.element("#tb-actions"), "Issue drafts (2)").click();
+  await waitFor(() => env.element("#issue-modal").hidden === false && env.element("#im-title").value === "First draft", { what: "issue modal opened from topbar" });
+  assert.equal(flushCalls().length, 1, "explicit click flushes the live session once");
+  assert.equal(transcriptCalls().length, 2, "explicit click fetches fresh transcript after flush");
+});
+
 test("board render with multiple planner cards issues zero flush/transcript probes for card sessions", async () => {
   const cardA = {
     ...plannerCard,

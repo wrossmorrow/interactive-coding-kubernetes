@@ -1402,24 +1402,50 @@ async function loadLatestAssistantText(sessionId) {
   return "";
 }
 
+const plannerDraftCountCache = new Map();
+
 // updatePlannerSubmitLabel refreshes a planner submit button's label once the
 // draft count is known: "Issue drafts (N)" when a session carries N>1 drafts.
-function updatePlannerSubmitLabel(btn, sessionId) {
+// Cached by (sessionId, updatedAt) and strictly read-only (never flushes) so
+// session_updated SSE repaints cannot trigger a flush -> SSE feedback loop.
+function updatePlannerSubmitLabel(btn, sessionId, updatedAt = "") {
   if (!btn || !sessionId) return;
-  loadIssueDrafts(sessionId).then((drafts) => {
-    if (drafts.length > 1) btn.textContent = `Issue drafts (${drafts.length})`;
-  }).catch(() => {});
+  const apply = (count) => {
+    if (count > 1) btn.textContent = `Issue drafts (${count})`;
+  };
+  const key = String(updatedAt || "");
+  const cached = plannerDraftCountCache.get(sessionId);
+  if (cached && cached.key === key) {
+    if (cached.count != null) {
+      apply(cached.count);
+      return;
+    }
+    if (cached.promise) {
+      cached.promise.then((drafts) => apply(drafts.length)).catch(() => {});
+      return;
+    }
+  }
+  const entry = { key, count: null, promise: null };
+  const promise = loadIssueDrafts(sessionId, { flush: false }).then((drafts) => {
+    if (plannerDraftCountCache.get(sessionId) === entry) {
+      entry.count = drafts.length;
+      entry.promise = null;
+    }
+    return drafts;
+  });
+  entry.promise = promise;
+  plannerDraftCountCache.set(sessionId, entry);
+  promise.then((drafts) => apply(drafts.length)).catch(() => {});
 }
 
-// loadIssueDrafts flushes the session best-effort, fetches the transcript,
-// and returns extractIssueDrafts() over its messages ([] on any failure).
-async function loadIssueDrafts(sessionId) {
+// loadIssueDrafts optionally flushes a live session best-effort, fetches the
+// transcript, and returns extractIssueDrafts() over its messages ([] on failure).
+async function loadIssueDrafts(sessionId, { flush = false } = {}) {
   try {
-    // Best-effort flush only makes sense for a live session; a closed/paused
-    // session cannot flush, so the probe is a wasted round-trip. The transcript
-    // fetch stays unconditional — closed-session transcripts are valid and are
-    // needed when opening the modal.
-    if (isLiveSession(H.sessions.get(sessionId))) {
+    // Only flush on explicit user actions (opening the modal) for live
+    // sessions; passive topbar label probes must never flush or they trigger
+    // a session_updated -> paintTopbar -> flush feedback loop.
+    if (flush && isLiveSession(H.sessions.get(sessionId))) {
       await fetch(`/s/${encodeURIComponent(sessionId)}/api/flush`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
     }
     const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/transcript`);
@@ -1436,8 +1462,16 @@ async function loadIssueDrafts(sessionId) {
 // With N>1 drafts the modal shows a per-draft picker; submission is one issue
 // per user action through the same POST /api/board/issues path.
 async function openSubmitIssueModal(sessionId, fallbackRepo) {
-  const repo = (H.sessions.get(sessionId) && H.sessions.get(sessionId).repo) || fallbackRepo || "";
-  const drafts = sessionId ? await loadIssueDrafts(sessionId) : [];
+  const meta = H.sessions.get(sessionId);
+  const repo = (meta && meta.repo) || fallbackRepo || "";
+  const drafts = sessionId ? await loadIssueDrafts(sessionId, { flush: true }) : [];
+  if (sessionId) {
+    plannerDraftCountCache.set(sessionId, {
+      key: String((meta && meta.updated_at) || ""),
+      count: drafts.length,
+      promise: null,
+    });
+  }
   const draft = drafts[0] || { title: "", body: "" };
   showIssueModal({ repo, title: draft.title, body: draft.body, sessionId: sessionId || "", drafts });
 }
@@ -2111,7 +2145,7 @@ function paintTopbar(meta) {
     submitBtn.title = "Submit this plan as a GitHub issue and stitch it into the factory card";
     submitBtn.onclick = () => { void openSubmitIssueModal(meta.session_id, meta.repo); };
     acts.append(submitBtn);
-    updatePlannerSubmitLabel(submitBtn, meta.session_id);
+    updatePlannerSubmitLabel(submitBtn, meta.session_id, meta.updated_at);
   }
   const isIssueLinkKind = !meta.session_kind || meta.session_kind === "interactive" || meta.session_kind === "planner";
   if (isIssueLinkKind) {
