@@ -245,12 +245,17 @@ func (m *TokenManager) Reconcile(sessionID string) bool {
 }
 
 // Revoke removes the active tokens for sessionID (called by NotifyExit and
-// handleCloseSession). In legacy mode this invalidates the session's token.
-// In signing-key mode the derived token remains verifiable on every replica
-// holding the key — that is the accepted stateless trade-off; closed/paused
-// sessions stay protected by the existing ingest/status guards (e.g.
-// mergeHubMetadata closed-state handling in pkg/hub/ingest.go). A shared
-// deny-list is explicitly out of scope (follow-up candidate).
+// handleCloseSession). In legacy mode this invalidates the session's token,
+// so subsequent ingest/status requests for that session fail with 401.
+// In signing-key mode Revoke cannot invalidate the derived token: it remains
+// verifiable on every replica holding the key until the key is rotated. In
+// particular, closed/paused sessions are NOT fully cut off — the internal
+// ingest path (pkg/hub/ingest.go handleInternalPutObject) has no session
+// status guard, so parts/workspace/metrics/metadata uploads for a closed
+// session still succeed in key mode; mergeHubMetadata only preserves the
+// closed status in the merged metadata. This is the accepted stateless
+// trade-off; a shared deny-list or a closed-session check in the ingest path
+// is explicitly out of scope (follow-up candidate).
 func (m *TokenManager) Revoke(sessionID string) {
 	m.mu.Lock()
 	delete(m.tokens, sessionID)

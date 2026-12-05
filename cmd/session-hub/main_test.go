@@ -63,6 +63,37 @@ func TestValidateInternalHubURL(t *testing.T) {
 	}
 }
 
+// TestResolveTokenSigningKey verifies the whitespace-only key is treated as
+// unset (nil, i.e. legacy tokens) so the startup length guard and the key
+// passed to hub.Config agree, while non-empty keys pass through as raw bytes
+// without trimming or decoding.
+func TestResolveTokenSigningKey(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want []byte
+	}{
+		{"empty is unset", "", nil},
+		{"whitespace-only is unset", "   \t \n", nil},
+		{"valid key passes through raw", "0123456789abcdef0123456789abcdef", []byte("0123456789abcdef0123456789abcdef")},
+		{"key with surrounding whitespace is kept as-is", " pad0123456789abcdef0123456789abcdef ", []byte(" pad0123456789abcdef0123456789abcdef ")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveTokenSigningKey(tc.raw)
+			if tc.want == nil {
+				if got != nil {
+					t.Errorf("resolveTokenSigningKey(%q) = %q, want nil", tc.raw, got)
+				}
+				return
+			}
+			if string(got) != string(tc.want) {
+				t.Errorf("resolveTokenSigningKey(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAwaitInternalFailure(t *testing.T) {
 	if err := awaitInternalFailure(nil); err != nil {
 		t.Errorf("nil channel: got %v, want nil", err)

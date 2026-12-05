@@ -96,7 +96,11 @@ func main() {
 	// Startup validation for the optional stateless token signing key: the
 	// raw bytes are used as-is (no decoding); non-empty but too short is a
 	// misconfiguration that must not silently degrade to per-process tokens.
-	if strings.TrimSpace(*tokenSigningKey) != "" && len(*tokenSigningKey) < 32 {
+	// Whitespace-only values are treated as unset (nil key) so the guard and
+	// the key actually handed to hub.Config always agree — otherwise a
+	// short, predictable whitespace key would silently enable key mode.
+	signingKey := resolveTokenSigningKey(*tokenSigningKey)
+	if len(signingKey) > 0 && len(signingKey) < 32 {
 		log.Fatalf("invalid --token-signing-key: must be at least 32 bytes (raw bytes, no decoding) or empty")
 	}
 
@@ -280,7 +284,7 @@ func main() {
 		HubBaseURL:             hubBaseURL,
 		ArchiveSinkToken:       *archiveSinkToken,
 		MCPTokens:              mcpTokens,
-		TokenSigningKey:        []byte(*tokenSigningKey),
+		TokenSigningKey:        signingKey,
 		TokenLookup:            tokenLookup,
 		AnalystTokenLookup:     analystTokenLookup,
 		AllowedHosts:           strings.Split(*allowedHosts, ","),
@@ -450,6 +454,18 @@ func awaitInternalFailure(internalErrCh <-chan error) error {
 	default:
 		return nil
 	}
+}
+
+// resolveTokenSigningKey normalizes the raw --token-signing-key value into
+// the bytes handed to hub.Config. A whitespace-only value is treated as unset
+// (nil key, i.e. legacy per-process tokens); any other value is used as raw
+// bytes without trimming or decoding, so the startup length guard and the
+// configured key always agree.
+func resolveTokenSigningKey(raw string) []byte {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	return []byte(raw)
 }
 
 // defaultHubBaseURL derives the sandbox-facing hub base URL when --hub-url is
