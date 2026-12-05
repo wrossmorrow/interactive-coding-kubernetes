@@ -42,7 +42,9 @@ type BoardCacheStore interface {
 	// active backoff), so rate-limited replicas persist theirs exclusively
 	// through this method. A stale or zero until cannot lower an existing
 	// deadline; the deadline still expires naturally because every consumer
-	// compares it against now.
+	// compares it against now. A repo row that does not exist yet is created
+	// with only the deadline set (a guarded, rate-limit-blocked row), so the
+	// deadline is never silently dropped.
 	ExtendRepoRateLimit(ctx context.Context, repo string, until time.Time) error
 	Close() error
 }

@@ -162,7 +162,9 @@ func (s *PostgresBoardCacheStore) UpsertRepo(ctx context.Context, rec RepoCacheR
 // ExtendRepoRateLimit implements BoardCacheStore: monotonically raise the
 // repo's rate-limit deadline (GREATEST keeps the later value, so a stale or
 // zero incoming value cannot lower an existing deadline). A zero until is a
-// no-op; an empty repo key is rejected.
+// no-op; an empty repo key is rejected. A repo row that does not exist yet
+// is created with only the deadline set — the same guarded-row fallback as
+// MemoryBoardCacheStore — so the deadline can never be silently dropped.
 func (s *PostgresBoardCacheStore) ExtendRepoRateLimit(ctx context.Context, repo string, until time.Time) error {
 	return extendRepoRateLimit(ctx, s.pool, repo, until)
 }
@@ -246,9 +248,19 @@ const boardClaimRepoUpdateSQL = `UPDATE repos SET next_poll_at = $2, last_polled
 // incoming value), so a stale or zero incoming deadline can never lower —
 // let alone clear — a peer replica's active backoff. The deadline still
 // expires naturally: every reader compares it against now.
-const boardExtendRateLimitSQL = `UPDATE repos
-SET rate_limited_until = GREATEST(COALESCE(rate_limited_until, $2), $2)
-WHERE repo = $1`
+//
+// It is an upsert, not a bare UPDATE: when the repo row does not exist (e.g.
+// the preceding write-through upsert in logFetchError failed and was only
+// logged) the INSERT branch creates a row with the deadline set, mirroring
+// MemoryBoardCacheStore.ExtendRepoRateLimit, which creates a guarded row for
+// the same call. A plain UPDATE would match 0 rows and silently drop the
+// cross-replica backoff. The inserted row defaults next_poll_at to now()
+// (immediately claimable) but is guarded by rate_limited_until, exactly like
+// the memory row with its zero (due-now) schedule.
+const boardExtendRateLimitSQL = `INSERT INTO repos (repo, rate_limited_until)
+VALUES ($1, $2)
+ON CONFLICT (repo) DO UPDATE SET
+	rate_limited_until = GREATEST(COALESCE(rate_limited_until, $2), $2)`
 
 // boardCacheTxStarter is the narrow SQL surface ClaimDueRepo needs; both
 // *pgxpool.Pool and test fakes satisfy it.

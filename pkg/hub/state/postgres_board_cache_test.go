@@ -847,9 +847,11 @@ func TestUpsertRepoCacheSQLShapeKeepsClaimSchedule(t *testing.T) {
 	}
 }
 
-// TestExtendRepoRateLimitSQLShape pins the dedicated deadline UPDATE: it uses
+// TestExtendRepoRateLimitSQLShape pins the dedicated deadline upsert: it uses
 // GREATEST(COALESCE(rate_limited_until, $2), $2) so a stale or zero incoming
-// value can never lower an existing deadline, keyed on the repo alone.
+// value can never lower an existing deadline, keyed on the repo alone, and it
+// is an upsert (not a bare UPDATE) so a missing repo row is created with the
+// guarded deadline instead of the deadline being silently dropped.
 func TestExtendRepoRateLimitSQLShape(t *testing.T) {
 	ctx := context.Background()
 	until := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -861,8 +863,8 @@ func TestExtendRepoRateLimitSQLShape(t *testing.T) {
 		t.Fatalf("statements = %d, want 1", len(ex.sqls))
 	}
 	sql := ex.sqls[0]
-	if !strings.Contains(sql, "UPDATE repos") || !strings.Contains(sql, "WHERE repo = $1") {
-		t.Fatalf("deadline SQL not a repo-keyed UPDATE: %q", sql)
+	if !strings.Contains(sql, "INSERT INTO repos (repo, rate_limited_until)") || !strings.Contains(sql, "ON CONFLICT (repo) DO UPDATE SET") {
+		t.Fatalf("deadline SQL not a repo-keyed guarded upsert (a missing row would silently drop the deadline): %q", sql)
 	}
 	if !strings.Contains(sql, "GREATEST(COALESCE(rate_limited_until, $2), $2)") {
 		t.Errorf("deadline SQL lacks monotonic GREATEST semantics (a stale value could lower the deadline): %q", sql)
