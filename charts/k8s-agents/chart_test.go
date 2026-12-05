@@ -166,3 +166,72 @@ func TestExtraEnvEmptyByDefault(t *testing.T) {
 		t.Errorf("default render must not contain extraEnv, got:\n%s", out)
 	}
 }
+
+func TestPostgresDisabledByDefault(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "DATABASE_URL") {
+		t.Errorf("default render must not contain DATABASE_URL, got:\n%s", out)
+	}
+}
+
+func TestPostgresExistingSecret(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.existingSecret=pg-app",
+	)
+	for _, want := range []string{
+		"name: DATABASE_URL",
+		"secretKeyRef:",
+		"name: pg-app",
+		"key: uri",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("postgres existingSecret render missing %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestPostgresExistingSecretTakesPrecedenceOverURL(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.existingSecret=pg-app",
+		"--set", "postgres.url=postgres://dev",
+	)
+	if !strings.Contains(out, "name: pg-app") {
+		t.Errorf("existingSecret should win when both set, got:\n%s", out)
+	}
+	if strings.Contains(out, "postgres://dev") {
+		t.Errorf("inline url must not be rendered when existingSecret is set, got:\n%s", out)
+	}
+}
+
+func TestPostgresInlineURL(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://dev",
+	)
+	for _, want := range []string{
+		"name: DATABASE_URL",
+		`value: "postgres://dev"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("postgres inline URL render missing %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestPostgresEnabledRequiresSecretOrURL(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	cmd := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "postgres.enabled=true")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected helm template to fail with postgres.enabled and no secret/url, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "postgres.enabled requires postgres.existingSecret or postgres.url") {
+		t.Errorf("expected fail guard message in error output, got:\n%s", out)
+	}
+}
