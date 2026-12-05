@@ -247,7 +247,36 @@ func (w *TaskWatcher) boardViews(normalized []sessions.Metadata) []*taskCard {
 			})
 		}
 	}
+	w.applyBlockedBy(cards, openSnapshot)
 	return cards
+}
+
+// applyBlockedBy computes each card's blockedBy list from its issue's
+// DependsOn set cross-referenced against the repo's cached open-issue list:
+// a dependency only blocks while it is still open. Self-references are
+// excluded. Fail-open: when the repo's open-issue list is unknown/empty,
+// blockedBy stays empty — missing data never blocks a card.
+func (w *TaskWatcher) applyBlockedBy(cards []*taskCard, openSnapshot map[string][]IssueInfo) {
+	for _, c := range cards {
+		if c == nil || c.issue == nil || len(c.issue.DependsOn) == 0 {
+			continue
+		}
+		open := openSnapshot[c.repo]
+		if len(open) == 0 {
+			continue // unknown open-issue list: fail open
+		}
+		for _, dep := range c.issue.DependsOn {
+			if dep <= 0 || dep == c.issueNumber {
+				continue // no self-blocking
+			}
+			for i := range open {
+				if open[i].Number == dep {
+					c.blockedBy = append(c.blockedBy, dep)
+					break
+				}
+			}
+		}
+	}
 }
 
 // BoardCards builds the JSON board view for a normalized session list,

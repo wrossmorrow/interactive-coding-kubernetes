@@ -2048,6 +2048,37 @@ test("Resume WIP resumes the newest write-branch WIP session (first by updated-d
   assert.equal(env.boardActionCalls().some((c) => c.body && c.body.resume_run_id === "run-old"), false, "must not resume the stale WIP run");
 });
 
+// Dependency visibility (issue #212): a card with blocked_by renders
+// "blocked by #N" chips plus a queued-solve chip, and its Solve button is
+// dimmed/disabled with a tooltip — clicks never post /api/board/solve.
+const boardBlockedIssueCard = {
+  ...boardIssueOnlyCard,
+  blocked_by: [12, 34],
+  issue: { ...boardIssueOnlyCard.issue, labels: ["queued-solve"] },
+};
+
+test("blocked card shows blocked-by/queued-solve chips and a disabled Solve that never posts", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardBlockedIssueCard] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+
+  const chipTexts = findChildrenByClass(card, "bchip").map((c) => c.textContent);
+  assert.ok(chipTexts.includes("blocked by #12"), `blocked by #12 chip present, got ${JSON.stringify(chipTexts)}`);
+  assert.ok(chipTexts.includes("blocked by #34"), `blocked by #34 chip present, got ${JSON.stringify(chipTexts)}`);
+  assert.ok(chipTexts.includes("queued-solve"), `queued-solve chip present, got ${JSON.stringify(chipTexts)}`);
+
+  const solve = findButtonByText(card, "Solve");
+  assert.ok(solve, "Solve button still renders (dimmed, not hidden)");
+  assert.equal(solve.disabled, true, "Solve is disabled while blocked");
+  const title = solve.title || "";
+  assert.ok(title.includes("#12") && title.includes("#34"), `tooltip lists open deps, got ${JSON.stringify(title)}`);
+  assert.ok(title.includes("queued-solve"), `tooltip notes queued-solve, got ${JSON.stringify(title)}`);
+
+  solve.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(env.boardActionCalls().filter((c) => c.url === "/api/board/solve").length, 0, "no /api/board/solve post while blocked");
+});
+
 // A resumed fork consumes the source's WIP patch (issue #227): once the fork
 // exists on the card, the source's stale has_wip_patch flag must not keep
 // offering "Resume WIP" — regardless of whether the (legacy) fork itself

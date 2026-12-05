@@ -28,6 +28,11 @@ type taskCard struct {
 	mainBuild *ActionsRunInfo
 	policy    *AutomergePolicy
 	release   *BoardRelease
+	// blockedBy holds the still-open same-repo dependencies (issue.DependsOn
+	// ∩ the repo's cached open-issue list, self-references excluded) that
+	// hold this card back. Computed by TaskWatcher.boardViews; empty when
+	// the open-issue list is unknown (fail-open).
+	blockedBy []int
 }
 
 // ---------- Stitching ----------
@@ -635,6 +640,7 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 		if c.release != nil {
 			card.Release = c.release
 		}
+		card.BlockedBy = c.blockedBy
 		out = append(out, card)
 	}
 	sortBoardCards(out)

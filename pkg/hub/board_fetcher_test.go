@@ -463,3 +463,40 @@ func TestFetchActionsRunsEmptySetReturnsNonNilEmpty(t *testing.T) {
 		t.Fatalf("out = %+v, want empty slice", out)
 	}
 }
+
+// TestFetchIssueCapturesDependsOn verifies the already-fetched issue bodies
+// feed parseIssueDependencies on both the single-issue and open-issue-list
+// endpoints: same-repo "Depends on"/"Blocked by" refs land in DependsOn and
+// cross-repo refs are ignored.
+func TestFetchIssueCapturesDependsOn(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/issues/10") {
+			_, _ = w.Write([]byte(`{"number":10,"title":"Blocked","state":"open","html_url":"https://example/issue/10","body":"Depends on #12, #13 and blocked by other/repo#14\n\n` + "```" + `\nDepends on #99\n` + "```" + `"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"number":12,"title":"Dep","state":"open","html_url":"https://example/issue/12","body":"Blocked by: #10"}]`))
+	}))
+	defer server.Close()
+
+	fetcher := &hub.GitHubBoardFetcher{BaseURL: server.URL}
+	info, _, _, err := fetcher.FetchIssue(context.Background(), "o/r", 10, "")
+	if err != nil {
+		t.Fatalf("FetchIssue err = %v", err)
+	}
+	if got, want := info.DependsOn, []int{12, 13}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("FetchIssue DependsOn = %v, want %v (fenced and cross-repo refs excluded)", got, want)
+	}
+
+	issues, _, _, err := fetcher.FetchOpenIssues(context.Background(), "o/r", "")
+	if err != nil {
+		t.Fatalf("FetchOpenIssues err = %v", err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("issues = %d, want 1", len(issues))
+	}
+	if got := issues[0].DependsOn; len(got) != 1 || got[0] != 10 {
+		t.Fatalf("FetchOpenIssues DependsOn = %v, want [10]", got)
+	}
+}

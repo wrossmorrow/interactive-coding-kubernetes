@@ -53,6 +53,30 @@ function isClosedCard(card) {
   return !liveCardSessions(card).some((s) => s && s.status !== "closed");
 }
 
+// boardBlockedByNumbers returns the still-open dependency issue numbers the
+// hub computed for a card (card.blocked_by), dropping any malformed/<=0
+// entries. Pure helper for the "blocked by #N" chips and the Solve guard.
+function boardBlockedByNumbers(card) {
+  const raw = card && Array.isArray(card.blocked_by) ? card.blocked_by : [];
+  return raw.filter((n) => typeof n === "number" && n > 0);
+}
+
+// boardHasQueuedSolveLabel reports whether the card's issue carries the
+// queued-solve label (case-insensitive).
+function boardHasQueuedSolveLabel(card) {
+  const issue = card && card.issue;
+  const labels = issue && Array.isArray(issue.labels) ? issue.labels : [];
+  return labels.some((l) => l != null && String(l).trim().toLowerCase() === "queued-solve");
+}
+
+// solveBlockedTooltip is the Solve button's title while the card is blocked
+// by open dependencies.
+function solveBlockedTooltip(blockedBy, card) {
+  let tip = `Blocked by open dependencies ${blockedBy.map((n) => "#" + n).join(", ")} — /solve is held until they close`;
+  if (boardHasQueuedSolveLabel(card)) tip += "; queued-solve run dispatches once the deps close";
+  return tip;
+}
+
 function stageChips(card) {
   const isPipeline = isPipelineCard(card);
   const closed = isClosedCard(card);
@@ -65,6 +89,10 @@ function stageChips(card) {
   } else if (card.issue_number) {
     chips.push({ text: `issue #${card.issue_number}`, cls: "dim" });
   }
+  // Dependency visibility: one chip per still-open dep, plus the
+  // queued-solve marker when the issue is waiting to be auto-dispatched.
+  for (const n of boardBlockedByNumbers(card)) chips.push({ text: `blocked by #${n}`, cls: "warn" });
+  if (boardHasQueuedSolveLabel(card)) chips.push({ text: "queued-solve", cls: "active" });
   const pr = card.pr;
   if (!pr) {
     const prN = fallbackPrNumber(card);
@@ -557,6 +585,10 @@ function addBoardActions(wrap, card) {
   const wip = boardLatestWriteBranchWip(card);
 
   const wantSolve = issueN > 0 && boardIssueOpen(card) && noPRYet;
+  // Dependencies still open on this issue hold /solve back: the button
+  // renders dimmed/disabled with a tooltip (no server-side rejection; the
+  // hub stays execution-agnostic).
+  const blockedBy = boardBlockedByNumbers(card);
   const wantFix = prNum > 0 && boardPROpen(card);
   const wantResume = !!wip && !prMerged && (prNum > 0 || issueN > 0);
   const plannerSession = liveCardSessions(card).find((s) => s && s.session_kind === "planner");
@@ -680,7 +712,15 @@ function addBoardActions(wrap, card) {
     wireButton("Submit as Issue", () => openSubmitIssueModal(plannerSession.session_id, card.repo));
   }
   if (wantLinkIssue) wireButton("Link Issue #", () => showLinkIssueGuidance());
-  if (wantSolve) wireButton(inFlight ? "Solving…" : "Solve", () => showGuidance("solve"), inFlight);
+  if (wantSolve) {
+    const solveBlocked = blockedBy.length > 0;
+    const solveBtn = wireButton(inFlight ? "Solving…" : "Solve", () => showGuidance("solve"), inFlight || solveBlocked);
+    if (solveBlocked) {
+      solveBtn.disabled = true;
+      solveBtn.onclick = null; // clicks while blocked never post /api/board/solve
+      solveBtn.title = solveBlockedTooltip(blockedBy, card);
+    }
+  }
   if (wantFix) wireButton(inFlight ? "Fixing…" : "Fix", () => showGuidance("fix", prNum), inFlight);
   if (wantResume) wireButton(inFlight ? "Resuming…" : "Resume WIP", async () => {
     setBusy(true);
