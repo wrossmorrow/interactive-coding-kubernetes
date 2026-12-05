@@ -106,7 +106,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25 } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25 } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -211,6 +211,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     }
     if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix") {
       if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
+      if (url === "/api/board/issues" && boardIssueWarning) return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", queued_solve: true, queued_solve_warning: boardIssueWarning });
       return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1" });
     }
     if (url === "/api/board") {
@@ -2190,7 +2191,7 @@ test("+ New Issue opens the modal, posts /api/board/issues, and refreshes the bo
 
   await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/issues"), { what: "issues POST" });
   const call = env.boardActionCalls().find((c) => c.url === "/api/board/issues");
-  assert.deepEqual(call.body, { repo: "owner/repo", title: "fix the flaky test", body: "keep retrying on CI flakes", solve: true });
+  assert.deepEqual(call.body, { repo: "owner/repo", title: "fix the flaky test", body: "keep retrying on CI flakes", solve: true, queue_solve: false });
   await waitFor(() => env.boardCalls() > before, { what: "board refresh after create" });
   assert.equal(env.element("#issue-modal").hidden, true, "modal closed after success");
   assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop closed after success");
@@ -2208,6 +2209,61 @@ test("+ New Issue surfaces an inline error on upstream failure without closing t
     return box && !box.hidden && box.textContent.includes("forbidden");
   }, { what: "inline error in modal" });
   assert.equal(env.element("#issue-modal").hidden, false, "modal stays open on failure");
+});
+
+test("#im-solve and #im-queue-solve are mutually exclusive and queue_solve rides the payload", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-new-issue").length === 1, { what: "+ New Issue button" });
+  findChildrenByClass(env.element("#board"), "board-new-issue")[0].click();
+  assert.equal(env.element("#issue-modal").hidden, false, "issue modal visible");
+
+  // Checking #im-solve unchecks #im-queue-solve and vice versa.
+  env.element("#im-solve").checked = true;
+  env.element("#im-solve")._fire("change", {});
+  assert.equal(env.element("#im-queue-solve").checked, false, "queue-solve unchecked when solve checked");
+  env.element("#im-queue-solve").checked = true;
+  env.element("#im-queue-solve")._fire("change", {});
+  assert.equal(env.element("#im-solve").checked, false, "solve unchecked when queue-solve checked");
+
+  env.element("#im-repo").value = "owner/repo";
+  env.element("#im-title").value = "queued thing";
+  env.element("#im-body").value = "Depends on #7";
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/issues"), { what: "issues POST" });
+  const call = env.boardActionCalls().find((c) => c.url === "/api/board/issues");
+  assert.deepEqual(call.body, { repo: "owner/repo", title: "queued thing", body: "Depends on #7", solve: false, queue_solve: true });
+  await waitFor(() => env.element("#issue-modal").hidden === true, { what: "modal closed after success" });
+
+  // A later open resets both checkboxes.
+  env.element("#im-solve").checked = true;
+  findChildrenByClass(env.element("#board"), "board-new-issue")[0].click();
+  assert.equal(env.element("#im-solve").checked, false, "solve reset on reopen");
+  assert.equal(env.element("#im-queue-solve").checked, false, "queue-solve reset on reopen");
+});
+
+test("+ New Issue surfaces queued_solve_warning inline and keeps the modal open with submit disabled", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardIssueWarning: "github api error (422)", boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-new-issue").length === 1, { what: "+ New Issue button" });
+  findChildrenByClass(env.element("#board"), "board-new-issue")[0].click();
+  env.element("#im-repo").value = "owner/repo";
+  env.element("#im-title").value = "queued thing";
+  env.element("#im-queue-solve").checked = true;
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => {
+    const box = env.element("#im-error");
+    return box && !box.hidden && box.textContent.includes("NOT queued");
+  }, { what: "queued-solve warning in modal" });
+  const box = env.element("#im-error");
+  assert.ok(box.textContent.includes("422"), "warning includes the upstream detail");
+  assert.ok(box.textContent.includes("#42"), "warning references the created issue number");
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open so the warning is seen");
+  assert.equal(env.element("#im-submit").disabled, true, "submit stays disabled to prevent a duplicate issue");
+  // Cancel still closes, and reopening resets the submit button.
+  env.element("#im-cancel").click();
+  assert.equal(env.element("#issue-modal").hidden, true, "cancel closes the modal");
+  findChildrenByClass(env.element("#board"), "board-new-issue")[0].click();
+  assert.equal(env.element("#im-submit").disabled, false, "submit re-enabled on reopen");
 });
 
 test("issue modal cancel hides the modal without dispatching", async () => {

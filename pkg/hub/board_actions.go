@@ -139,18 +139,23 @@ func (s *Server) githubPath(repo string, parts ...string) string {
 
 // handleBoardCreateIssue serves POST /api/board/issues: creates a GitHub
 // issue on behalf of the logged-in user. When solve is true it follows up
-// with a "/solve" comment on the new issue.
+// with a "/solve" comment on the new issue. When queue_solve is true it
+// best-effort applies the "queued-solve" label instead of failing: the
+// label failure (notably a 422 for a missing label) is logged and surfaced
+// as queued_solve_warning in the 201 response. solve and queue_solve are
+// mutually exclusive: sending both is a 400 (double-dispatches /solve).
 func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.boardIdentity(w, r)
 	if !ok {
 		return
 	}
 	var req struct {
-		Repo      string `json:"repo"`
-		Title     string `json:"title"`
-		Body      string `json:"body"`
-		Solve     bool   `json:"solve"`
-		SessionID string `json:"session_id"`
+		Repo       string `json:"repo"`
+		Title      string `json:"title"`
+		Body       string `json:"body"`
+		Solve      bool   `json:"solve"`
+		QueueSolve bool   `json:"queue_solve"`
+		SessionID  string `json:"session_id"`
 	}
 	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
 		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
@@ -165,6 +170,15 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.Title == "" {
 		boardError(w, http.StatusBadRequest, "title is required", id.AccessToken)
+		return
+	}
+	// solve and queue_solve are mutually exclusive (the UI enforces this via
+	// change listeners on the two checkboxes). Accepting both would double-
+	// dispatch /solve: a /solve comment plus a queued-solve label, so the
+	// workflow fires it again once dependencies close. Reject the combination
+	// before creating the issue.
+	if req.Solve && req.QueueSolve {
+		boardError(w, http.StatusBadRequest, "solve and queue_solve are mutually exclusive; set at most one", id.AccessToken)
 		return
 	}
 
@@ -202,6 +216,21 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		respBody["solve_comment_url"] = comment.HTMLURL
+	}
+	if req.QueueSolve {
+		respBody["queued_solve"] = true
+		// Best-effort: label the issue so the queued-solve GitHub Actions
+		// workflow dispatches /solve once its open dependencies close. The
+		// label is applied post-creation because GitHub 422s issue creation
+		// with a missing label; a label failure is logged and surfaced as
+		// queued_solve_warning, never a hard failure.
+		err := s.githubPost(r.Context(), id.AccessToken, s.githubPath(req.Repo, "issues", strconv.Itoa(created.Number), "labels"), map[string]any{
+			"labels": []string{"queued-solve"},
+		}, nil)
+		if err != nil {
+			log.Printf("board issues: add queued-solve label to %s issue #%d: %v", req.Repo, created.Number, err)
+			respBody["queued_solve_warning"] = err.Error()
+		}
 	}
 	writeJSON(w, http.StatusCreated, respBody)
 }
