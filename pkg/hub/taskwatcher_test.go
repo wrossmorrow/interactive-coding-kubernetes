@@ -5198,6 +5198,91 @@ func TestBoardCacheHydrationWatermarkCoversConcurrentWrite(t *testing.T) {
 	}
 }
 
+// laggedClockBoardCacheStore emulates the DB-vs-app clock skew of the
+// shared store: the watcher captures its high-water marks with the app
+// clock (time.Now()), while the store's changed_at comes from the DB clock
+// (now()), which lags the app clock by lag. A row committed at app time T
+// therefore carries changed_at = T - lag, and the incremental filter
+// (changed_at > since) only sees rows with app-time T > since + lag — the
+// caller's since is shifted forward to emulate that. This is the #208
+// failure mode: a peer's write committed just after the mark, but stamped
+// numerically below it by the lagging DB clock, is invisible to every
+// LoadBoardCacheSince call unless the mark carries a safety margin.
+type laggedClockBoardCacheStore struct {
+	*state.MemoryBoardCacheStore
+	lag time.Duration
+}
+
+func (s *laggedClockBoardCacheStore) LoadBoardCacheSince(ctx context.Context, since time.Time) (*state.BoardCacheSnapshot, error) {
+	if since.IsZero() {
+		return s.MemoryBoardCacheStore.LoadBoardCacheSince(ctx, since)
+	}
+	return s.MemoryBoardCacheStore.LoadBoardCacheSince(ctx, since.Add(s.lag))
+}
+
+// TestBoardCacheRefreshOverlapsLaggedClockPeerWrite is the #208 regression
+// test: a peer replica's upsert commits just after the replica's captured
+// high-water mark, but its changed_at (DB clock lagging the app clock, here
+// by 1s — within the boardCacheClockOverlap margin) lands numerically below
+// the mark. Without the overlap margin the row fails changed_at > mark for
+// this and every later incremental load, so the non-claiming replica serves
+// the card stale until the row changes again. With the margin the row is
+// re-read (idempotently) and applied.
+func TestBoardCacheRefreshOverlapsLaggedClockPeerWrite(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	m := boardCacheMeta()
+	seedBoardMeta(t, store, m)
+	seedBoardMeta(t, store, sessions.Metadata{
+		SessionID: "sess-lag-peer", Repo: "o/lagpeer", SessionKind: sessions.KindSuggest,
+		Status: sessions.StatusActive, UpdatedAt: nowISO(), IssueNumber: 21,
+	})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	// DB clock 1s behind the app clock: a peer write committed right after
+	// the first sweep's mark looks numerically older than the mark.
+	st := &laggedClockBoardCacheStore{MemoryBoardCacheStore: state.NewMemoryBoardCacheStore(), lag: time.Second}
+	f := newFakeBoardFetcher()
+	seedBoardCacheFetcher(f)
+	// Positive interval so the repos claimed by sweep 1 (both repos are
+	// freshly registered and immediately due) are NOT due again in sweep 2:
+	// a claimed repo is excluded from the cross-replica refresh's skip set,
+	// and this test's target row (o/lagpeer) must go through that refresh.
+	w := hub.NewTaskWatcher(srv, f, time.Minute, hub.WithBoardCache(st))
+
+	w.PollOnce(context.Background()) // hydration + first refresh arms the watermark
+
+	// A peer merge lands just after the mark.
+	ctx := context.Background()
+	data, _ := json.Marshal(hub.IssueInfo{Number: 21, Title: "Peer merge", State: "open"})
+	if err := st.UpsertIssue(ctx, state.IssueCacheRecord{
+		Repo: "o/lagpeer", Forge: "github", Number: 21, State: "open",
+		Title: "Peer merge", Data: data,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	w.PollOnce(context.Background())
+
+	views := w.BoardCards([]sessions.Metadata{m, {
+		SessionID: "sess-lag-peer", Repo: "o/lagpeer", SessionKind: sessions.KindSuggest,
+		Status: sessions.StatusActive, UpdatedAt: nowISO(), IssueNumber: 21,
+	}})
+	var card *hub.BoardCard
+	for i := range views {
+		if views[i].Repo == "o/lagpeer" {
+			card = &views[i]
+		}
+	}
+	if card == nil {
+		t.Fatalf("o/lagpeer card missing: %+v", views)
+	}
+	if card.Issue == nil || card.Issue.Title != "Peer merge" {
+		t.Fatalf("peer row with changed_at below the captured mark was skipped (missing clock-overlap margin): issue = %+v", card.Issue)
+	}
+}
+
 // TestBoardCacheLoadFailOpen verifies a LoadBoardCache error degrades to
 // today's cold-start behavior: the sweep fetches, resolves, and renders.
 func TestBoardCacheLoadFailOpen(t *testing.T) {
