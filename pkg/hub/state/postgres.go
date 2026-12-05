@@ -28,9 +28,10 @@ var migrationFS embed.FS
 // started_at, updated_at, ended_at) derived from the metadata on every write
 // so board-style queries can run over the indexes. updated_at (column) is set
 // to now() by the store on every successful upsert, independent of the JSONB
-// updated_at string, so (archived, updated_at DESC) is a reliable recency
-// index. Schema is created/updated by the embedded migrations in
-// migrations/*.sql applied at construction.
+// updated_at string (the one-time backfill is the exception: it binds the
+// imported metadata's own timestamp), so (archived, updated_at DESC) is a
+// reliable recency index. Schema is created/updated by the embedded
+// migrations in migrations/*.sql applied at construction.
 type PostgresStateStore struct {
 	pool *pgxpool.Pool
 }
@@ -221,14 +222,19 @@ type sessionColumns struct {
 	archived    bool
 	startedAt   *time.Time
 	endedAt     *time.Time
-	metadata    []byte
+	// updatedAt is populated only by the backfill path (updated_at column
+	// fallback chain in backfillFromStore); the regular upsert writes now().
+	updatedAt *time.Time
+	metadata  []byte
 }
 
 // deriveColumns projects meta onto the indexed columns. Empty strings become
 // NULL, zero issue/pr numbers become NULL (Metadata uses 0/"" for unset), and
 // StartedAt/EndedAt (RFC3339 strings written by the hub, e.g.
 // time.Now().UTC().Format(time.RFC3339)) parse to timestamptz with empty →
-// NULL. updated_at is deliberately absent: the store always writes now().
+// NULL. updated_at is deliberately not derived here: the regular upsert
+// always writes now(), and the backfill derives it via its own fallback
+// chain (UpdatedAt → StartedAt → import time).
 func deriveColumns(meta *sessions.Metadata) (*sessionColumns, error) {
 	if meta == nil {
 		return nil, errors.New("state: nil metadata")
@@ -307,6 +313,15 @@ func upsertArgs(c *sessionColumns) []any {
 	}
 }
 
+// backfillArgs serves the backfillInsertSQL placeholder list (updated_at is
+// $9 here, unlike the upsert's now()). Only the backfill populates c.updatedAt.
+func backfillArgs(c *sessionColumns) []any {
+	return []any{
+		c.sessionID, c.sessionKind, c.status, c.repo, c.issueNumber, c.prNumber,
+		c.archived, c.startedAt, c.updatedAt, c.endedAt, c.metadata,
+	}
+}
+
 func upsertMetadata(ctx context.Context, pool *pgxpool.Pool, meta *sessions.Metadata) error {
 	c, err := deriveColumns(meta)
 	if err != nil {
@@ -354,10 +369,13 @@ func (s *PostgresStateStore) IsEmpty(ctx context.Context) (bool, error) {
 // one: re-running the backfill is a no-op for already-imported ids
 // (ON CONFLICT DO NOTHING; the upsert's DO UPDATE is deliberately not used
 // here so a stale table row is never overwritten by the object store).
+// Unlike the regular upsert, updated_at is a bound parameter ($9): the
+// backfill stamps imported history with the metadata's own timestamp (see
+// backfillFromStore), not the cutover wall clock.
 const backfillInsertSQL = `INSERT INTO sessions (
 	session_id, session_kind, status, repo, issue_number, pr_number,
 	archived, started_at, updated_at, ended_at, metadata
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (session_id) DO NOTHING`
 
 // backfillExecutor is the narrow SQL surface the backfill insert needs;
@@ -371,9 +389,11 @@ type backfillExecutor interface {
 // sessions/*/metadata.json objects from store into the sessions table: each
 // parsed object is inserted with ON CONFLICT (session_id) DO NOTHING, so
 // existing rows are never overwritten and re-running the routine is a no-op
-// for already-imported ids. Unparseable or id-less objects are skipped (one
-// bad object must not wedge the import). Returns the number of rows actually
-// imported.
+// for already-imported ids. The updated_at column of an imported row carries
+// the metadata's own timestamp (UpdatedAt → StartedAt → import time), not the
+// import wall clock, so historical sessions keep a truthful recency order.
+// Unparseable or id-less objects are skipped (one bad object must not wedge
+// the import). Returns the number of rows actually imported.
 func (s *PostgresStateStore) BackfillFromStore(ctx context.Context, store sessions.Store) (int, error) {
 	return backfillFromStore(ctx, s.pool, store)
 }
@@ -408,7 +428,23 @@ func backfillFromStore(ctx context.Context, ex backfillExecutor, store sessions.
 			log.Printf("state: backfill skip %s: %v", key, err)
 			continue
 		}
-		tag, err := ex.Exec(ctx, backfillInsertSQL, upsertArgs(c)...)
+		// updated_at column fallback chain: the metadata's own RFC3339
+		// UpdatedAt when set and parseable, else its parsed StartedAt (an
+		// unparseable StartedAt is already skipped by deriveColumns above),
+		// else import time. Never NULL: List orders by updated_at DESC with no
+		// NULLS clause and Postgres sorts NULLs first, which would
+		// mis-order imported rows the same way now() would.
+		updatedAt := time.Now()
+		if c.startedAt != nil {
+			updatedAt = *c.startedAt
+		}
+		if meta.UpdatedAt != "" {
+			if t, err := time.Parse(time.RFC3339, meta.UpdatedAt); err == nil {
+				updatedAt = t
+			}
+		}
+		c.updatedAt = &updatedAt
+		tag, err := ex.Exec(ctx, backfillInsertSQL, backfillArgs(c)...)
 		if err != nil {
 			return imported, fmt.Errorf("state: backfill insert %s: %w", meta.SessionID, err)
 		}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -19,7 +20,10 @@ import (
 // affected rows), mirroring ON CONFLICT (session_id) DO NOTHING.
 type fakeBackfillExec struct {
 	rows map[string][]byte // session_id -> persisted metadata doc
-	err  error
+	// updated records the updated_at argument ($9 of backfillInsertSQL) per
+	// imported session_id.
+	updated map[string]time.Time
+	err     error
 }
 
 func (f *fakeBackfillExec) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -33,11 +37,18 @@ func (f *fakeBackfillExec) Exec(_ context.Context, sql string, args ...any) (pgc
 	if _, exists := f.rows[id]; exists {
 		return pgconn.NewCommandTag("INSERT 0 0"), nil // DO NOTHING: no row, no overwrite
 	}
-	doc, _ := args[9].([]byte)
+	doc, _ := args[10].([]byte)
 	if f.rows == nil {
 		f.rows = map[string][]byte{}
 	}
 	f.rows[id] = doc
+	t, _ := args[8].(*time.Time)
+	if t != nil {
+		if f.updated == nil {
+			f.updated = map[string]time.Time{}
+		}
+		f.updated[id] = *t
+	}
 	return pgconn.NewCommandTag("INSERT 0 1"), nil
 }
 
@@ -137,6 +148,97 @@ func TestBackfillInsertErrorPropagates(t *testing.T) {
 	}
 }
 
+// seedOneBackfillStore writes a single metadata.json object into a DirStore.
+func seedOneBackfillStore(t *testing.T, id string, meta *sessions.Metadata) sessions.Store {
+	t.Helper()
+	ds, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.Put(context.Background(), sessions.MetadataKey(id), data, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	return ds
+}
+
+func TestBackfillUpdatedAtFallbackChain(t *testing.T) {
+	ctx := context.Background()
+	parse := func(s string) time.Time {
+		tt, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tt
+	}
+
+	tests := []struct {
+		name    string
+		meta    sessions.Metadata
+		want    time.Time     // expected updated_at for the imported row
+		wantWin time.Duration // expected ± window (0 = exact)
+	}{
+		{
+			name: "ancient UpdatedAt wins over StartedAt and wall clock",
+			meta: sessions.Metadata{
+				SessionID: "s-bf-anc", Status: sessions.StatusClosed, Repo: "org/repo",
+				StartedAt: "2025-06-01T00:00:00Z", UpdatedAt: "2024-01-01T00:00:00Z",
+			},
+			want: parse("2024-01-01T00:00:00Z"),
+		},
+		{
+			name: "StartedAt-only metadata falls back to started time",
+			meta: sessions.Metadata{
+				SessionID: "s-bf-start", Status: sessions.StatusClosed, Repo: "org/repo",
+				StartedAt: "2025-02-03T04:05:06Z",
+			},
+			want: parse("2025-02-03T04:05:06Z"),
+		},
+		{
+			name:    "neither timestamp falls back to import time",
+			meta:    sessions.Metadata{SessionID: "s-bf-now", Status: sessions.StatusClosed, Repo: "org/repo"},
+			wantWin: time.Minute,
+		},
+		{
+			name: "unparseable UpdatedAt falls through to StartedAt without skipping",
+			meta: sessions.Metadata{
+				SessionID: "s-bf-badupd", Status: sessions.StatusClosed, Repo: "org/repo",
+				StartedAt: "2025-01-01T00:00:00Z", UpdatedAt: "not-a-time",
+			},
+			want: parse("2025-01-01T00:00:00Z"),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := seedOneBackfillStore(t, tc.meta.SessionID, &tc.meta)
+			ex := &fakeBackfillExec{}
+			before := time.Now().Add(-time.Minute)
+			n, err := backfillFromStore(ctx, ex, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := time.Now().Add(time.Minute)
+			if n != 1 || len(ex.rows) != 1 {
+				t.Fatalf("imported %d rows, want 1", n)
+			}
+			got, ok := ex.updated[tc.meta.SessionID]
+			if !ok {
+				t.Fatal("no updated_at argument bound for the imported row")
+			}
+			if tc.wantWin > 0 {
+				if got.Before(before) || got.After(after) {
+					t.Errorf("updated_at %v outside window [%v, %v]", got, before, after)
+				}
+			} else if !got.Equal(tc.want) {
+				t.Errorf("updated_at = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestBackfillInsertSQL pins the DO NOTHING shape of the backfill statement
 // against the real embedded SQL (guards against drifting into an upsert).
 func TestBackfillInsertSQL(t *testing.T) {
@@ -145,5 +247,15 @@ func TestBackfillInsertSQL(t *testing.T) {
 	}
 	if strings.Contains(backfillInsertSQL, "DO UPDATE") {
 		t.Errorf("backfillInsertSQL must never overwrite existing rows, got %q", backfillInsertSQL)
+	}
+	// updated_at must be a bound parameter, never now(): imported history
+	// must sort by its own metadata timestamp, not the cutover wall clock.
+	if strings.Contains(backfillInsertSQL, "now()") {
+		t.Errorf("backfillInsertSQL must bind updated_at to a placeholder, not now(), got %q", backfillInsertSQL)
+	}
+	for _, ph := range []string{"$8", "$9", "$10", "$11"} {
+		if !strings.Contains(backfillInsertSQL, ph) {
+			t.Errorf("backfillInsertSQL missing placeholder %s, got %q", ph, backfillInsertSQL)
+		}
 	}
 }
