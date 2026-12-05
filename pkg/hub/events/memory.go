@@ -81,19 +81,32 @@ func (l *MemoryEventLog) Subscribe(ctx context.Context, afterCursor string) (<-c
 	if afterCursor != "" && !validCursor(afterCursor) {
 		return nil, fmt.Errorf("%w: %q", ErrBadCursor, afterCursor)
 	}
-	ch := make(chan Event, 64)
 	l.mu.Lock()
 	// Replay + registration under one lock so no event published in between
-	// can be missed.
+	// can be missed. Count the replayable events first and size the channel
+	// to hold all of them, so replay never drops the tail when a reconnect
+	// cursor is further back than a fixed 64-slot buffer could carry. The
+	// sends below therefore never block (no lock-held deadlock) even for a
+	// gap up to the full ring-buffer capacity.
+	replay := 0
+	if afterCursor != "" {
+		for _, ev := range l.buf {
+			if ev.ID > afterCursor {
+				replay++
+			}
+		}
+	}
+	buf := replay
+	if buf < 64 {
+		buf = 64
+	}
+	ch := make(chan Event, buf)
 	if afterCursor != "" {
 		for _, ev := range l.buf {
 			if ev.ID <= afterCursor {
 				continue
 			}
-			select {
-			case ch <- ev:
-			default:
-			}
+			ch <- ev // guaranteed capacity: replay events already counted
 		}
 	}
 	l.subs[ch] = struct{}{}

@@ -83,6 +83,33 @@ func TestMemoryEventLogSubscribeReplay(t *testing.T) {
 	}
 }
 
+func TestMemoryEventLogReplayGapLargerThanFixedBuffer(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Replay gap far beyond the old fixed 64-slot subscriber channel: every
+	// buffered event after the cursor must arrive, in order, then live.
+	const n = 500
+	l := NewMemoryEventLog(DefaultCapacity)
+	var ids []string
+	for i := 0; i < n; i++ {
+		ids = append(ids, mustPublish(t, l))
+	}
+	cursor := ids[n-201] // 200 buffered events after the cursor
+	ch, err := l.Subscribe(ctx, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := n - 200; i < n; i++ {
+		recv(t, ch, ids[i])
+	}
+	live, err := l.Publish(ctx, Event{Type: "live", Payload: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv(t, ch, live)
+}
+
 func TestMemoryEventLogEvictedCursorReplaysFromOldest(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())

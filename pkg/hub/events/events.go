@@ -39,9 +39,10 @@ type EventLog interface {
 	Publish(ctx context.Context, ev Event) (string, error)
 	// Subscribe returns a channel closed when ctx is done. afterCursor ""
 	// is live-only; a valid cursor replays buffered events with ID after it
-	// in ascending order, then streams live (a cursor older than the oldest
-	// buffered event replays everything buffered); an unparseable cursor
-	// returns an error and the caller decides the fallback.
+	// in ascending order without dropping any, then streams live (a cursor
+	// older than the oldest buffered event replays everything buffered);
+	// an unparseable cursor returns an error and the caller decides the
+	// fallback. Live fan-out after replay remains drop-on-slow.
 	Subscribe(ctx context.Context, afterCursor string) (<-chan Event, error)
 	// List returns buffered events matching f in ascending ID order.
 	List(ctx context.Context, f EventFilter) ([]Event, error)
