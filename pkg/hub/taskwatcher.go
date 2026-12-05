@@ -3002,8 +3002,10 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 
 // pruneUnreferencedLocked evicts cache entries no longer referenced by any
 // card in this sweep's board (cards includes synthesized zero-session
-// backlog cards). Cards don't carry SHAs, so head/merge SHAs are resolved
-// through prData. Caller must hold w.mu.
+// backlog cards): per-item etags, files/reviews/checks/runs data, the
+// companion run flags, and the prData/issueData/releaseData/releaseDone
+// caches themselves. Cards don't carry SHAs, so head/merge SHAs are
+// resolved through prData before it is pruned. Caller must hold w.mu.
 //
 // Terminal (merged) cards stop being polled but remain in cards, so their
 // pr/checks/runs entries stay live and merged-card chips keep rendering.
@@ -3069,6 +3071,31 @@ func (w *TaskWatcher) pruneUnreferencedLocked(cards []*taskCard) {
 	for key := range w.emptyRunsStreak {
 		if !liveMergeSHAs[key] {
 			delete(w.emptyRunsStreak, key)
+		}
+	}
+	// The per-PR/per-issue caches themselves: prData/issueData feed
+	// applyCache/resolveReleases for on-board cards only, and the release
+	// maps are keyed by the same repo#PR keys, so entries whose card
+	// vanished are stale weight. prData is pruned here only after
+	// liveHeadSHAs/liveMergeSHAs were derived from it in the loop above.
+	for key := range w.prData {
+		if !livePRs[key] {
+			delete(w.prData, key)
+		}
+	}
+	for key := range w.issueData {
+		if !liveIssues[key] {
+			delete(w.issueData, key)
+		}
+	}
+	for key := range w.releaseData {
+		if !livePRs[key] {
+			delete(w.releaseData, key)
+		}
+	}
+	for key := range w.releaseDone {
+		if !livePRs[key] {
+			delete(w.releaseDone, key)
 		}
 	}
 	for key := range w.etags {

@@ -210,6 +210,7 @@ type pruneFakeFetcher struct {
 	issues  map[string]*IssueInfo
 	checks  map[string][]CheckRunInfo
 	runs    map[string][]ActionsRunInfo
+	tags    map[string][]BoardRelease
 }
 
 func newPruneFakeFetcher() *pruneFakeFetcher {
@@ -220,6 +221,7 @@ func newPruneFakeFetcher() *pruneFakeFetcher {
 		issues:  map[string]*IssueInfo{},
 		checks:  map[string][]CheckRunInfo{},
 		runs:    map[string][]ActionsRunInfo{},
+		tags:    map[string][]BoardRelease{},
 	}
 }
 
@@ -245,8 +247,8 @@ func (f *pruneFakeFetcher) FetchAutomergePolicy(_ context.Context, _ string, _ s
 	// A policy is present so pollCard also fetches PR files.
 	return &AutomergePolicy{}, "policy-etag", false, nil
 }
-func (f *pruneFakeFetcher) FetchTags(_ context.Context, _ string, _ string) ([]BoardRelease, string, bool, error) {
-	return nil, "tags-etag", false, nil
+func (f *pruneFakeFetcher) FetchTags(_ context.Context, repo string, _ string) ([]BoardRelease, string, bool, error) {
+	return f.tags[repo], "tags-etag", false, nil
 }
 func (f *pruneFakeFetcher) FetchOpenIssues(_ context.Context, _ string, _ string) ([]IssueInfo, string, bool, error) {
 	return nil, "open-issues-etag", false, nil
@@ -321,11 +323,13 @@ func TestPollOncePrunesVanishedCardEntries(t *testing.T) {
 	t.Parallel()
 	srv, store := newPruneTestServer(t)
 	now := time.Now().UTC().Format(time.RFC3339)
-	seedPruneMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: now, PRNumber: 52})
-	seedPruneMeta(t, store, sessions.Metadata{SessionID: "sess-b", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: now, PRNumber: 53})
+	seedPruneMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: now, PRNumber: 52, IssueNumber: 200})
+	seedPruneMeta(t, store, sessions.Metadata{SessionID: "sess-b", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: now, PRNumber: 53, IssueNumber: 201})
 	fetcher := newPruneFakeFetcher()
 	fetcher.pulls["o/r#52"] = &PullInfo{Number: 52, State: "open", Base: "main", HeadSHA: "h1"}
 	fetcher.pulls["o/r#53"] = &PullInfo{Number: 53, State: "open", Base: "main", HeadSHA: "h2"}
+	fetcher.issues["o/r#200"] = &IssueInfo{Number: 200, State: "open"}
+	fetcher.issues["o/r#201"] = &IssueInfo{Number: 201, State: "open"}
 	fetcher.files["o/r#52"] = []string{"a.go"}
 	fetcher.files["o/r#53"] = []string{"b.go"}
 	fetcher.reviews["o/r#52"] = []PullReview{{State: "APPROVED"}}
@@ -346,6 +350,12 @@ func TestPollOncePrunesVanishedCardEntries(t *testing.T) {
 	if _, ok := w.etags["pr:o/r#52"]; !ok {
 		t.Fatalf("etags missing pr:o/r#52 after first sweep: %+v", w.etags)
 	}
+	if _, ok := w.prData["o/r#52"]; !ok {
+		t.Fatalf("prData missing o/r#52 after first sweep: %+v", w.prData)
+	}
+	if _, ok := w.issueData["o/r#200"]; !ok {
+		t.Fatalf("issueData missing o/r#200 after first sweep: %+v", w.issueData)
+	}
 
 	// Vanish sess-a the way an out-of-band store deletion would present to
 	// the board: gone from the store and from the metadata index.
@@ -357,10 +367,16 @@ func TestPollOncePrunesVanishedCardEntries(t *testing.T) {
 	srv.indexMu.Unlock()
 	w.PollOnce(context.Background())
 
-	for _, key := range []string{"pr:o/r#52", "files:o/r#52", "pr-reviews:o/r#52", "checks:o/r#h1"} {
+	for _, key := range []string{"pr:o/r#52", "files:o/r#52", "pr-reviews:o/r#52", "checks:o/r#h1", "issue:o/r#200"} {
 		if _, ok := w.etags[key]; ok {
 			t.Fatalf("orphaned etag %s survived prune: %+v", key, w.etags)
 		}
+	}
+	if _, ok := w.prData["o/r#52"]; ok {
+		t.Fatalf("orphaned prData o/r#52 survived prune: %+v", w.prData)
+	}
+	if _, ok := w.issueData["o/r#200"]; ok {
+		t.Fatalf("orphaned issueData o/r#200 survived prune: %+v", w.issueData)
 	}
 	if _, ok := w.filesData["o/r#52"]; ok {
 		t.Fatalf("orphaned filesData o/r#52 survived prune: %+v", w.filesData)
@@ -394,6 +410,12 @@ func TestPollOncePrunesVanishedCardEntries(t *testing.T) {
 	}
 	if _, ok := w.etags["checks:o/r#h2"]; !ok {
 		t.Fatalf("survivor etag checks:o/r#h2 evicted: %+v", w.etags)
+	}
+	if _, ok := w.prData["o/r#53"]; !ok {
+		t.Fatalf("survivor prData o/r#53 evicted: %+v", w.prData)
+	}
+	if _, ok := w.issueData["o/r#201"]; !ok {
+		t.Fatalf("survivor issueData o/r#201 evicted: %+v", w.issueData)
 	}
 }
 
@@ -430,6 +452,58 @@ func TestPollOncePruneRetainsTerminalCardRunData(t *testing.T) {
 	}
 	if _, ok := w.prData["o/r#52"]; !ok {
 		t.Fatalf("terminal card prData o/r#52 evicted: %+v", w.prData)
+	}
+}
+
+// Release-cache prune: releaseData/releaseDone entries keyed by a vanished
+// PR are evicted, while a surviving card's resolution stays (release chips
+// for live cards must keep rendering).
+func TestPollOncePruneEvictsVanishedCardReleaseCache(t *testing.T) {
+	t.Parallel()
+	srv, store := newPruneTestServer(t)
+	now := time.Now().UTC().Format(time.RFC3339)
+	seedPruneMeta(t, store, sessions.Metadata{SessionID: "sess-a", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: now, PRNumber: 52})
+	seedPruneMeta(t, store, sessions.Metadata{SessionID: "sess-b", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: now, PRNumber: 53})
+	fetcher := newPruneFakeFetcher()
+	fetcher.tags["o/r"] = []BoardRelease{{Tag: "v1.0.0", PublishedAt: "2026-08-01T09:00:00Z"}}
+	fetcher.pulls["o/r#52"] = &PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha1", Base: "main", HeadSHA: "h1"}
+	fetcher.pulls["o/r#53"] = &PullInfo{Number: 53, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha2", Base: "main", HeadSHA: "h2"}
+	// FetchCompare returns behind_by=0: the single tag contains both merge
+	// commits, so both cards resolve to a release chip on the first sweep.
+	w := NewTaskWatcher(srv, fetcher, 0)
+
+	ctx := context.Background()
+	w.PollOnce(ctx)
+	for _, key := range []string{"o/r#52", "o/r#53"} {
+		if w.releaseData[key] == nil {
+			t.Fatalf("releaseData missing %s after first sweep: %+v", key, w.releaseData)
+		}
+		if !w.releaseDone[key] {
+			t.Fatalf("releaseDone missing %s after first sweep: %+v", key, w.releaseDone)
+		}
+	}
+
+	// Vanish sess-a the way an out-of-band store deletion would present to
+	// the board: gone from the store and from the metadata index.
+	if err := store.Delete(ctx, sessions.MetadataKey("sess-a")); err != nil {
+		t.Fatal(err)
+	}
+	srv.indexMu.Lock()
+	delete(srv.metaCache, "sess-a")
+	srv.indexMu.Unlock()
+	w.PollOnce(ctx)
+
+	if _, ok := w.releaseData["o/r#52"]; ok {
+		t.Fatalf("orphaned releaseData o/r#52 survived prune: %+v", w.releaseData)
+	}
+	if _, ok := w.releaseDone["o/r#52"]; ok {
+		t.Fatalf("orphaned releaseDone o/r#52 survived prune: %+v", w.releaseDone)
+	}
+	if w.releaseData["o/r#53"] == nil {
+		t.Fatalf("survivor releaseData o/r#53 evicted: %+v", w.releaseData)
+	}
+	if !w.releaseDone["o/r#53"] {
+		t.Fatalf("survivor releaseDone o/r#53 evicted: %+v", w.releaseDone)
 	}
 }
 
