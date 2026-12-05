@@ -1,0 +1,604 @@
+// ui/static/metrics.js — metrics view + live resource metrics, moved verbatim from app.js (issue #217).
+
+// ── metrics view (issue #142) ─────────────────────────────
+// Pure frontend roll-up over the existing /api/sessions and /api/board
+// payloads: tokens & cache economy, compute right-sizing, and the factory
+// funnel. No backend changes; hand-rolled aggregation only (zero-build).
+
+const METRICS_WINDOWS = [
+  { id: "24h", label: "24h", ms: 86400000 },
+  { id: "7d", label: "7d", ms: 604800000 },
+  { id: "30d", label: "30d", ms: 2592000000 },
+  { id: "all", label: "All", ms: 0 },
+];
+const METRICS_WINDOW_IDS = new Set(METRICS_WINDOWS.map((w) => w.id));
+
+function loadMetricsFilters() {
+  const raw = store.get("metricsFilters", null) || {};
+  return {
+    window: raw && METRICS_WINDOW_IDS.has(raw.window) ? raw.window : "all",
+    repo: raw && typeof raw.repo === "string" ? raw.repo : "all",
+  };
+}
+let metricsFilters = loadMetricsFilters();
+function saveMetricsFilters() { store.set("metricsFilters", metricsFilters); }
+
+// Last payloads backing the view (re-aggregated in place on filter changes).
+let lastMetricsSessions = null;
+let lastMetricsBoard = null;
+
+const fmtBytes = (n) => n == null ? "?" : n < 1024 ? n + "B" : n < 1048576 ? (n / 1024).toFixed(1) + "KiB" : n < 1073741824 ? (n / 1048576).toFixed(1) + "MiB" : (n / 1073741824).toFixed(1) + "GiB";
+const fmtPct = (r) => r == null ? "—" : (r * 100).toFixed(0) + "%";
+const fmtSecs = (n) => n == null ? "?" : String(Math.round(n * 10) / 10) + "s";
+
+function metricsSessionTime(s) { return Date.parse((s && (s.updated_at || s.started_at)) || "") || 0; }
+
+// Window (over updated_at/started_at) + repo filter over the raw session list.
+function metricsFilteredSessions(sessions) {
+  const win = METRICS_WINDOWS.find((w) => w.id === metricsFilters.window);
+  const cutoff = win && win.ms ? Date.now() - win.ms : 0;
+  return sessions.filter((s) => {
+    if (metricsFilters.repo !== "all" && (s.repo || "") !== metricsFilters.repo) return false;
+    if (cutoff && metricsSessionTime(s) < cutoff) return false;
+    return true;
+  });
+}
+
+function metricsDistinctRepos(sessions) {
+  const set = new Set();
+  for (const s of sessions) if (s.repo) set.add(s.repo);
+  return [...set].sort();
+}
+
+// Token roll-up (camelCase token keys: input/output/cacheRead/cacheWrite) and
+// the cache-hit ratio cacheRead / (input + cacheRead).
+function metricsTokenTotals(sessions) {
+  const t = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const s of sessions) {
+    const tok = (s && s.tokens) || {};
+    for (const k of Object.keys(t)) t[k] += Number(tok[k]) || 0;
+  }
+  const denom = t.input + t.cacheRead;
+  return { ...t, total: denom + t.output + t.cacheWrite, cacheHit: denom > 0 ? t.cacheRead / denom : null };
+}
+
+function metricsTokenRows(sessions, keyFn) {
+  const groups = new Map();
+  for (const s of sessions) {
+    const key = keyFn(s) || "(none)";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+  return [...groups.entries()]
+    .map(([key, list]) => ({ key, count: list.length, ...metricsTokenTotals(list) }))
+    .sort((a, b) => b.total - a.total);
+}
+
+function metricsQuantile(sorted, q) {
+  if (!sorted.length) return null;
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+const metricsMedian = (arr) => { const s = [...arr].sort((a, b) => a - b); return metricsQuantile(s, 0.5); };
+const metricsP95 = (arr) => { const s = [...arr].sort((a, b) => a - b); return metricsQuantile(s, 0.95); };
+
+// Per-kind compute profile: median/p95 of peak memory, cpu_sec, and the
+// throttle ratio (throttled_sec / cpu_sec). Sessions without a resource
+// roll-up (absent or all-zero summary) are skipped.
+function metricsComputeRows(sessions) {
+  const byKind = new Map();
+  for (const s of sessions) {
+    const rs = s && s.resource_summary;
+    const cpu = Number(rs && rs.cpu_sec) || 0;
+    const thr = Number(rs && rs.throttled_sec) || 0;
+    const mem = Number(rs && rs.peak_mem_bytes) || 0;
+    if (!cpu && !thr && !mem) continue;
+    const kind = s.session_kind || "interactive";
+    if (!byKind.has(kind)) byKind.set(kind, { mem: [], cpu: [], thr: [] });
+    const g = byKind.get(kind);
+    if (mem > 0) g.mem.push(mem);
+    if (cpu > 0) { g.cpu.push(cpu); g.thr.push(thr / cpu); }
+  }
+  return [...byKind.entries()].map(([kind, g]) => ({
+    kind,
+    n: Math.max(g.mem.length, g.cpu.length),
+    memMed: metricsMedian(g.mem), memP95: metricsP95(g.mem),
+    cpuMed: metricsMedian(g.cpu), cpuP95: metricsP95(g.cpu),
+    thrMed: metricsMedian(g.thr), thrP95: metricsP95(g.thr),
+  })).sort((a, b) => a.kind.localeCompare(b.kind));
+}
+
+// Factory funnel: merged PRs and per-card review/fix medians from /api/board;
+// end-reason grouping and WIP rescues from the (filtered) session list.
+function metricsFunnel(sessions, board) {
+  const cards = board && Array.isArray(board.cards) ? board.cards : [];
+  const prNum = (c) => (c.pr && c.pr.number) || c.pr_number || 0;
+  const prCards = cards.filter((c) => prNum(c) > 0);
+  const merged = prCards.filter((c) => c.pr && c.pr.merged);
+  const stat = (c, k) => Number((c.stats && c.stats[k]) || 0);
+  const firstPass = merged.length
+    ? merged.filter((c) => stat(c, "fix_sessions") === 0).length / merged.length
+    : null;
+  const reasons = new Map();
+  for (const s of sessions) {
+    const r = (s && s.end_reason) || "";
+    reasons.set(r, (reasons.get(r) || 0) + 1);
+  }
+  return {
+    prCards: prCards.length,
+    merged: merged.length,
+    medReview: metricsMedian(prCards.map((c) => stat(c, "review_sessions"))),
+    medFix: metricsMedian(prCards.map((c) => stat(c, "fix_sessions"))),
+    firstPass,
+    reasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]),
+    wip: sessions.filter((s) => s && s.has_wip_patch).length,
+  };
+}
+
+function metricsTable(headers, rows) {
+  const table = el("table", "metrics-table");
+  const hr = el("tr");
+  for (const h of headers) hr.append(el("th", null, h));
+  const thead = el("thead");
+  thead.append(hr);
+  table.append(thead);
+  const tbody = el("tbody");
+  for (const r of rows) {
+    const tr = el("tr");
+    for (const c of r) tr.append(el("td", null, c));
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  return table;
+}
+
+function renderMetricsTokensPanel(sessions) {
+  const panel = el("section", "metrics-panel");
+  const t = metricsTokenTotals(sessions);
+  panel.append(el("h3", "metrics-panel-title", "Tokens & cache"));
+  panel.append(el("div", "metrics-line",
+    `${sessions.length} sessions · ${fmtNum(t.total)} tokens (in ${fmtNum(t.input)} / out ${fmtNum(t.output)} / cache-read ${fmtNum(t.cacheRead)} / cache-write ${fmtNum(t.cacheWrite)}) · cache hit ${fmtPct(t.cacheHit)}`));
+  const modelKey = (s) => {
+    const mc = s && s.model_config;
+    if (!mc || !(mc.provider || mc.modelId)) return "";
+    return `${mc.provider || "?"}/${mc.modelId || "?"}`;
+  };
+  const grid = el("div", "metrics-groups");
+  for (const [label, keyFn] of [
+    ["By kind", (s) => s.session_kind || "interactive"],
+    ["By repo", (s) => s.repo || ""],
+    ["By model", modelKey],
+  ]) {
+    const wrap = el("div", "metrics-group");
+    wrap.append(el("div", "metrics-group-label", label));
+    wrap.append(metricsTable(["group", "n", "tokens", "in", "out", "cache hit"],
+      metricsTokenRows(sessions, keyFn).map((r) => [r.key, r.count, fmtNum(r.total), fmtNum(r.input), fmtNum(r.output), fmtPct(r.cacheHit)])));
+    grid.append(wrap);
+  }
+  panel.append(grid);
+  return panel;
+}
+
+function renderMetricsComputePanel(sessions) {
+  const panel = el("section", "metrics-panel");
+  panel.append(el("h3", "metrics-panel-title", "Compute & right-sizing"));
+  const rows = metricsComputeRows(sessions);
+  if (!rows.length) {
+    panel.append(el("div", "metrics-line dim", "No resource summaries in this window."));
+    return panel;
+  }
+  panel.append(metricsTable(
+    ["kind", "n", "peak mem med", "peak mem p95", "cpu med", "cpu p95", "throttle med", "throttle p95"],
+    rows.map((r) => [r.kind, r.n, fmtBytes(r.memMed), fmtBytes(r.memP95), fmtSecs(r.cpuMed), fmtSecs(r.cpuP95), fmtPct(r.thrMed), fmtPct(r.thrP95)])));
+  return panel;
+}
+
+function renderMetricsFunnelPanel(sessions, board) {
+  const panel = el("section", "metrics-panel");
+  panel.append(el("h3", "metrics-panel-title", "Factory funnel"));
+  const f = metricsFunnel(sessions, board);
+  panel.append(el("div", "metrics-line", `${f.merged} merged PR${f.merged === 1 ? "" : "s"} of ${f.prCards} card${f.prCards === 1 ? "" : "s"} with a PR`));
+  panel.append(el("div", "metrics-line", `median review/fix sessions per PR card: ${f.medReview == null ? "?" : f.medReview} / ${f.medFix == null ? "?" : f.medFix}`));
+  panel.append(el("div", "metrics-line", `first-pass approval: ${fmtPct(f.firstPass)} (merged cards with 0 fix sessions)`));
+  panel.append(el("div", "metrics-line", `WIP-patch rescues: ${f.wip}`));
+  panel.append(el("div", "metrics-group-label", "Sessions by end reason"));
+  panel.append(metricsTable(["end reason", "n"], f.reasons.map(([r, n]) => [r || "(none)", n])));
+  return panel;
+}
+
+function renderMetrics() {
+  const box = $("#metrics");
+  box.textContent = "";
+  const all = lastMetricsSessions || [];
+  const sessions = metricsFilteredSessions(all);
+  const head = el("div", "board-head");
+  head.append(el("span", "board-title", `metrics — ${sessions.length} of ${all.length} sessions`));
+  box.append(head);
+
+  // Filter bar mirroring the board filter bar: window + repo.
+  const repos = metricsDistinctRepos(all);
+  if (metricsFilters.repo !== "all" && !repos.includes(metricsFilters.repo)) {
+    metricsFilters.repo = "all";
+    saveMetricsFilters();
+  }
+  const bar = el("div", "board-filters");
+  const winWrap = el("label", "board-filter-item");
+  winWrap.append(el("span", "board-filter-label", "Window"));
+  const winSel = el("select", "board-filter-window metrics-filter-window");
+  for (const w of METRICS_WINDOWS) {
+    const o = el("option", null, w.label);
+    o.value = w.id;
+    winSel.append(o);
+  }
+  winSel.value = metricsFilters.window;
+  winSel.addEventListener("change", () => {
+    metricsFilters.window = winSel.value;
+    saveMetricsFilters();
+    renderMetrics();
+  });
+  winWrap.append(winSel);
+  const repoWrap = el("label", "board-filter-item");
+  repoWrap.append(el("span", "board-filter-label", "Repo"));
+  const repoSel = el("select", "board-filter-repo metrics-filter-repo");
+  const allOpt = el("option", null, "All repos");
+  allOpt.value = "all";
+  repoSel.append(allOpt);
+  for (const r of repos) {
+    const o = el("option", null, r);
+    o.value = r;
+    repoSel.append(o);
+  }
+  repoSel.value = metricsFilters.repo;
+  repoSel.addEventListener("change", () => {
+    metricsFilters.repo = repoSel.value;
+    saveMetricsFilters();
+    renderMetrics();
+  });
+  repoWrap.append(repoSel);
+  bar.append(winWrap, repoWrap);
+  box.append(bar);
+
+  if (!sessions.length) {
+    box.append(el("div", "board-empty dim", all.length ? "No sessions in the selected window." : "No sessions yet."));
+    return;
+  }
+  box.append(renderMetricsTokensPanel(sessions));
+  box.append(renderMetricsComputePanel(sessions));
+  box.append(renderMetricsFunnelPanel(sessions, lastMetricsBoard));
+}
+
+async function loadMetrics() {
+  if (currentView() !== VIEWS.METRICS) return;
+  try {
+    const [sr, br] = await Promise.all([
+      fetch("/api/sessions"),
+      fetch("/api/board").catch(() => null),
+    ]);
+    if (!sr.ok) throw new Error(`HTTP ${sr.status}`);
+    lastMetricsSessions = ((await sr.json()).sessions) || [];
+    lastMetricsBoard = br && br.ok ? await br.json() : null;
+    renderMetrics();
+  } catch (e) {
+    const box = $("#metrics");
+    box.textContent = "";
+    box.append(el("div", "board-error", `metrics failed: ${e.message}`));
+  }
+}
+
+// Keep the metrics view live: hub events (board_updated / session_updated)
+// debounce a re-fetch with the same 3s cadence the factory board uses, so
+// token roll-ups, right-sizing medians and the funnel do not go stale while
+// the view is open. No-op outside the metrics view (loadMetrics guards too).
+let metricsRefreshTimer = 0;
+function scheduleMetricsRefresh() {
+  if (currentView() !== VIEWS.METRICS) return;
+  clearTimeout(metricsRefreshTimer);
+  metricsRefreshTimer = setTimeout(() => loadMetrics(), REFRESH_DEBOUNCE_MS);
+}
+
+// ────────────────────────────────────────── resource metrics (#89)
+// Live chips/popover for the /s/{id}/api/metrics ring buffer (interactive /
+// planner / analyst sessions) and the /api/sessions/{id}/metrics archive.
+// Fail-open: any fetch error hides the chip silently; a 404 stops polling.
+
+const metricsFmtBytes = (n) => {
+  n = Number(n) || 0;
+  if (n >= 1 << 30) return (n / (1 << 30)).toFixed(1) + "Gi";
+  if (n >= 1 << 20) return (n / (1 << 20)).toFixed(1) + "Mi";
+  if (n >= 1 << 10) return (n / (1 << 10)).toFixed(1) + "Ki";
+  return n + "B";
+};
+
+const metricsFmtCpu = (sec) => {
+  const s = Number(sec) || 0;
+  if (s >= 3600) return (s / 3600).toFixed(1) + "h";
+  if (s >= 60) return Math.floor(s / 60) + "m" + String(Math.round(s % 60)).padStart(2, "0") + "s";
+  return s.toFixed(1) + "s";
+};
+
+// Fold consecutive cumulative-counter samples into totals/peaks (mirrors the
+// hub's SummarizeResourceSamples logic: CPU/throttle are delta-folded, peaks
+// are maxima).
+function foldMetricsSamples(samples) {
+  const sum = { cpu_sec: 0, throttled_sec: 0, peak_mem_bytes: 0, peak_disk_bytes: 0, peak_pids: 0, peak_threads: 0 };
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i] || {};
+    const prev = i > 0 ? samples[i - 1] : null;
+    const cpuDelta = prev ? (s.cpu_usec >= prev.cpu_usec ? s.cpu_usec - prev.cpu_usec : s.cpu_usec) : (s.cpu_usec || 0);
+    const thrDelta = prev ? (s.throttled_usec >= prev.throttled_usec ? s.throttled_usec - prev.throttled_usec : s.throttled_usec) : (s.throttled_usec || 0);
+    sum.cpu_sec += cpuDelta / 1e6;
+    sum.throttled_sec += thrDelta / 1e6;
+    const mem = Math.max(Number(s.mem_bytes) || 0, Number(s.mem_peak) || 0);
+    if (mem > sum.peak_mem_bytes) sum.peak_mem_bytes = mem;
+    if ((s.disk_used || 0) > sum.peak_disk_bytes) sum.peak_disk_bytes = s.disk_used;
+    if ((s.pids || 0) > sum.peak_pids) sum.peak_pids = s.pids;
+    if ((s.threads || 0) > sum.peak_threads) sum.peak_threads = s.threads;
+  }
+  return sum;
+}
+
+// Live CPU % from the last two records, computed as
+// delta_cpu_usec / (dt_sec * 1e6) * 100 (fraction of one core * 100).
+function liveCpuPercent(records) {
+  if (!records || records.length < 2) return null;
+  const cur = records[records.length - 1];
+  const prev = records[records.length - 2];
+  const dtSec = (Date.parse(cur.ts) - Date.parse(prev.ts)) / 1000;
+  if (!isFinite(dtSec) || dtSec <= 0) return null;
+  return Math.max(0, (cur.cpu_usec - prev.cpu_usec) / (dtSec * 1e6) * 100);
+}
+
+const metricsWarnLevel = (ratio) => ratio >= 0.9 ? "fail" : ratio >= 0.8 ? "warn" : "";
+
+// Per-interval series for the popover sparklines (issue #140). CPU % and
+// throttling % reuse the liveCpuPercent delta logic between consecutive
+// samples; counter resets fall back to the current value, mirroring
+// foldMetricsSamples. Samples with an unparseable ts are dropped; returns
+// null when fewer than 2 usable points remain (sparklines skip silently).
+function metricsSeries(samples) {
+  const pts = [];
+  for (const s of samples || []) {
+    const t = Date.parse(s && s.ts);
+    if (!isFinite(t)) continue;
+    pts.push({ t, s });
+  }
+  if (pts.length < 2) return null;
+  const out = [];
+  for (let i = 1; i < pts.length; i++) {
+    const dtSec = (pts[i].t - pts[i - 1].t) / 1000;
+    if (!isFinite(dtSec) || dtSec <= 0) continue;
+    const cur = pts[i].s, prev = pts[i - 1].s;
+    const cpuDelta = cur.cpu_usec >= prev.cpu_usec ? cur.cpu_usec - prev.cpu_usec : (cur.cpu_usec || 0);
+    const thrDelta = cur.throttled_usec >= prev.throttled_usec ? cur.throttled_usec - prev.throttled_usec : (cur.throttled_usec || 0);
+    out.push({
+      cpu: Math.max(0, cpuDelta / (dtSec * 1e6) * 100),
+      thr: Math.max(0, thrDelta / (dtSec * 1e6) * 100),
+      mem: Number(cur.mem_bytes) || 0,
+    });
+  }
+  return out.length >= 2 ? out : null;
+}
+
+// Tiny inline SVG sparkline (~100x24, zero dependencies): a polyline of the
+// values scaled between 0 and max(maxHint, max(values)). Returns null for
+// fewer than 2 values.
+const SVG_NS = "http://www.w3.org/2000/svg";
+function metricsSparkline(values, maxHint) {
+  if (!values || values.length < 2) return null;
+  const W = 100, H = 24, pad = 2;
+  const max = Math.max(maxHint || 0, ...values, 1e-9);
+  const span = max || 1;
+  const pts = values.map((v, i) => {
+    const x = pad + (W - 2 * pad) * (i / (values.length - 1));
+    const y = H - pad - (H - 2 * pad) * Math.min(1, Math.max(0, v / span));
+    return x.toFixed(1) + "," + y.toFixed(1);
+  }).join(" ");
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("class", "metrics-spark");
+  const line = document.createElementNS(SVG_NS, "polyline");
+  line.setAttribute("points", pts);
+  svg.append(line);
+  return svg;
+}
+
+function hideMetricsChip() {
+  const chip = $("#f-metrics");
+  chip.hidden = true;
+  chip.textContent = "";
+  chip.classList.remove("warn");
+  chip.classList.remove("fail");
+}
+
+function showMetricsChip(text, level) {
+  const chip = $("#f-metrics");
+  chip.textContent = text;
+  chip.classList.toggle("warn", level === "warn");
+  chip.classList.toggle("fail", level === "fail");
+  chip.hidden = false;
+}
+
+function hideMetricsPopover() {
+  const pop = $("#metrics-popover");
+  pop.hidden = true;
+  pop.textContent = "";
+}
+
+function metricsRatio(samples) {
+  // worst of current mem / disk vs limit on the latest sample
+  const cur = samples[samples.length - 1] || {};
+  let worst = 0;
+  if (cur.mem_limit > 0) worst = Math.max(worst, (cur.mem_bytes || 0) / cur.mem_limit);
+  if (cur.disk_limit > 0) worst = Math.max(worst, (cur.disk_used || 0) / cur.disk_limit);
+  return worst;
+}
+
+let metricsTimer = 0;
+let lastLiveRecords = null;
+
+function stopMetricsPolling() {
+  if (metricsTimer) { clearInterval(metricsTimer); metricsTimer = 0; }
+}
+
+async function pollMetrics() {
+  const id = H.currentId;
+  if (!id || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) {
+    stopMetricsPolling();
+    return;
+  }
+  let data;
+  try {
+    const r = await fetch(sessionAPI("/api/metrics"));
+    // The user may have switched sessions (or left the sessions view) while
+    // the fetch was in flight; a stale response must not touch the chip or
+    // stop the polling of the session that is current now.
+    if (H.currentId !== id || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) return;
+    if (r.status === 404) { stopMetricsPolling(); hideMetricsChip(); return; }
+    if (!r.ok) { hideMetricsChip(); return; }
+    data = await r.json();
+  } catch (e) {
+    // Only hide the chip if the failing response belongs to the current session.
+    if (H.currentId === id && currentView() === VIEWS.SESSIONS && isLiveSession(H.currentMeta)) hideMetricsChip();
+    return;
+  }
+  // Re-check identity after the whole fetch finished (r.json() is awaited).
+  if (H.currentId !== id || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) return;
+  const records = data && Array.isArray(data.records) ? data.records : [];
+  lastLiveRecords = records;
+  if (!records.length) { hideMetricsChip(); return; }
+  const cur = records[records.length - 1];
+  const parts = [];
+  const cpu = liveCpuPercent(records);
+  if (cpu != null) parts.push(`CPU ${Math.round(cpu)}%`);
+  if (cur.mem_limit > 0 || cur.mem_bytes) parts.push(`MEM ${metricsFmtBytes(cur.mem_bytes)}/${metricsFmtBytes(cur.mem_limit)}`);
+  if (cur.disk_limit > 0 || cur.disk_used) parts.push(`DISK ${metricsFmtBytes(cur.disk_used)}/${metricsFmtBytes(cur.disk_limit)}`);
+  if (cur.pids != null) parts.push(`${cur.pids}p`);
+  if (!parts.length) { hideMetricsChip(); return; }
+  showMetricsChip(parts.join(" · "), metricsWarnLevel(metricsRatio(records)));
+}
+
+function startMetricsPolling() {
+  stopMetricsPolling();
+  lastLiveRecords = null;
+  if (!H.currentMeta || !isLiveSession(H.currentMeta) || currentView() !== VIEWS.SESSIONS) {
+    hideMetricsChip();
+    return;
+  }
+  void pollMetrics();
+  metricsTimer = setInterval(() => void pollMetrics(), 5000);
+  // Keep the timer from holding open a test/node process; in the browser it is a no-op.
+  if (metricsTimer && typeof metricsTimer.unref === "function") metricsTimer.unref();
+}
+
+function paintMetricsChip() {
+  if (currentView() !== VIEWS.SESSIONS) { hideMetricsChip(); return; }
+  if (isLiveSession(H.currentMeta)) return; // chip is owned by the poller
+  const rs = H.currentMeta && H.currentMeta.resource_summary;
+  if (!rs) { hideMetricsChip(); return; }
+  const parts = [];
+  if (rs.peak_mem_bytes) parts.push(`peak ${metricsFmtBytes(rs.peak_mem_bytes)}`);
+  if (rs.cpu_sec) parts.push(`${rs.cpu_sec.toFixed(1)}s CPU`);
+  if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
+  if (!parts.length) { hideMetricsChip(); return; }
+  showMetricsChip(parts.join(" · "), "");
+}
+
+function metricsRow(parent, label, value, level) {
+  const row = el("div", "metrics-row");
+  row.append(el("span", "k", label));
+  const v = el("span", "v" + (level ? " " + level : ""), value);
+  row.append(v);
+  parent.append(row);
+}
+
+function renderMetricsPopover({ samples, summary }) {
+  if (!samples.length && !summary) return false;
+  const pop = $("#metrics-popover");
+  pop.textContent = "";
+  const head = el("div", "metrics-pop-head");
+  head.append(el("span", "metrics-pop-title", "Resource metrics"));
+  const close = el("button", "metrics-pop-close", "✕");
+  close.type = "button";
+  close.onclick = () => hideMetricsPopover();
+  head.append(close);
+  pop.append(head);
+
+  const sid = H.currentMeta && H.currentMeta.session_id ? H.currentMeta.session_id.slice(0, 8) : "";
+  if (sid) pop.append(el("div", "dim", sid));
+
+  const s = summary || foldMetricsSamples(samples);
+  metricsRow(pop, "CPU", `${metricsFmtCpu(s.cpu_sec)}${s.throttled_sec ? " · throttled " + metricsFmtCpu(s.throttled_sec) : ""}`);
+  metricsRow(pop, "Memory (peak)", metricsFmtBytes(s.peak_mem_bytes));
+  metricsRow(pop, "Disk (peak)", metricsFmtBytes(s.peak_disk_bytes));
+  metricsRow(pop, "PIDs / threads (peak)", `${s.peak_pids} / ${s.peak_threads}`);
+
+  const cur = samples[samples.length - 1] || {};
+  if (samples.length) {
+    const memRatio = cur.mem_limit > 0 ? (cur.mem_bytes || 0) / cur.mem_limit : 0;
+    const diskRatio = cur.disk_limit > 0 ? (cur.disk_used || 0) / cur.disk_limit : 0;
+    metricsRow(pop, "Memory now", `${metricsFmtBytes(cur.mem_bytes)} / ${metricsFmtBytes(cur.mem_limit)} (${Math.round(memRatio * 100)}%)`, metricsWarnLevel(memRatio));
+    metricsRow(pop, "Disk now", `${metricsFmtBytes(cur.disk_used)} / ${metricsFmtBytes(cur.disk_limit)} (${Math.round(diskRatio * 100)}%)`, metricsWarnLevel(diskRatio));
+    const cpu = liveCpuPercent(samples);
+    if (cpu != null) metricsRow(pop, "CPU now", `${Math.round(cpu)}%`);
+    metricsRow(pop, "PIDs / threads", `${cur.pids || 0} / ${cur.threads || 0}`);
+  }
+
+  // Sparklines over the sample time-series (issue #140); skipped silently
+  // when fewer than 2 samples have a parseable ts.
+  const series = metricsSeries(samples);
+  if (series) {
+    const block = el("div", "metrics-sparks");
+    const addSpark = (label, values, maxHint) => {
+      const row = el("div", "metrics-spark-row");
+      row.append(el("span", "k", label));
+      row.append(metricsSparkline(values, maxHint));
+      block.append(row);
+    };
+    addSpark("CPU %", series.map((p) => p.cpu));
+    addSpark("Memory", series.map((p) => p.mem), cur.mem_limit || 0);
+    addSpark("Throttling %", series.map((p) => p.thr));
+    pop.append(block);
+  }
+
+  const procs = (cur.top_procs || []).slice(0, 5);
+  if (procs.length) {
+    pop.append(el("div", "metrics-procs-head", "Top processes (latest)"));
+    for (const p of procs) {
+      const row = el("div", "metrics-proc");
+      row.append(el("span", "n", p.name), el("span", "m", metricsFmtBytes(p.mem_bytes)), el("span", "c", `${((p.cpu_usec || 0) / 1e6).toFixed(2)}s`));
+      pop.append(row);
+    }
+  }
+  pop.hidden = false;
+  return true;
+}
+
+function metricsChipClick() {
+  const pop = $("#metrics-popover");
+  if (!pop.hidden) { pop.hidden = true; return; }
+  if (isLiveSession(H.currentMeta)) {
+    if (lastLiveRecords && lastLiveRecords.length) renderMetricsPopover({ samples: lastLiveRecords, summary: null });
+    return;
+  }
+  void openArchivedMetricsPopover();
+}
+
+async function openArchivedMetricsPopover() {
+  const id = H.currentId;
+  if (!id) return;
+  let data = null;
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/metrics`);
+    if (!r.ok) return; // fail open on 404 / network error
+    data = await r.json();
+  } catch (e) { return; }
+  // The user may have switched sessions (or left the sessions view) while
+  // the fetch was in flight; a stale response must not render the popover.
+  if (H.currentId !== id || currentView() !== VIEWS.SESSIONS) return;
+  const samples = data && Array.isArray(data.samples) ? data.samples : [];
+  const summary = H.currentMeta && H.currentMeta.resource_summary ? H.currentMeta.resource_summary : null;
+  if (!samples.length && !summary) return;
+  renderMetricsPopover({ samples, summary });
+}

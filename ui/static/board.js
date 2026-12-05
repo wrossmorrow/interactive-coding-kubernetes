@@ -1,0 +1,1442 @@
+// ui/static/board.js — factory board view, moved verbatim from app.js (issue #217).
+
+// Completed checks whose conclusion is hard-failing. Any other completed
+// conclusion is non-red: cancelled renders as its own non-red chip, and
+// action_required/queued/waiting/in_progress render as pending.
+const FAILING_CHECK_CONCLUSIONS = new Set(["failure", "timed_out", "stale"]);
+const PENDING_CHECK_CONCLUSIONS = new Set(["action_required", "queued", "waiting", "in_progress"]);
+const CANCELLED_CHECK_CONCLUSION = "cancelled";
+const NON_FAILING_CHECK_CONCLUSIONS = new Set(["success", "skipped", "neutral", "cancelled"]);
+
+// Classify one check run: "fail" (red), "pending" (warn), "cancelled" (dim/warn,
+// non-red) or "pass" (green).
+function classifyCheckOutcome(c) {
+  if (c.status !== "completed") return "pending";
+  const conclusion = c.conclusion || "";
+  if (FAILING_CHECK_CONCLUSIONS.has(conclusion)) return "fail";
+  if (PENDING_CHECK_CONCLUSIONS.has(conclusion)) return "pending";
+  if (conclusion === CANCELLED_CHECK_CONCLUSION) return "cancelled";
+  if (NON_FAILING_CHECK_CONCLUSIONS.has(conclusion)) return "pass";
+  return "pending";
+}
+
+// Classify the main-build run the same way: a completed failure/timed_out/stale
+// run is red; pending states warn; cancelled is a distinct non-red chip.
+function classifyMainBuildConclusion(status, conclusion) {
+  if (status !== "completed") return "pending";
+  if (FAILING_CHECK_CONCLUSIONS.has(conclusion)) return "fail";
+  if (PENDING_CHECK_CONCLUSIONS.has(conclusion)) return "pending";
+  if (conclusion === CANCELLED_CHECK_CONCLUSION) return "cancelled";
+  if (NON_FAILING_CHECK_CONCLUSIONS.has(conclusion)) return "pass";
+  return "pending";
+}
+
+function fallbackPrNumber(card) {
+  return card && card.pr_number > 0 ? card.pr_number : null;
+}
+
+// A pipeline card is anchored to a tracked task: an issue and/or a PR, or a
+// planner session. Everything else (standalone interactive sessions,
+// release-draft and analyst cards) is "standalone".
+function isPipelineCard(card) {
+  if (!card) return false;
+  const issueN = (card.issue && card.issue.number) || card.issue_number || 0;
+  const prN = (card.pr && card.pr.number) || card.pr_number || 0;
+  if (issueN > 0 || prN > 0) return true;
+  return (card.sessions || []).some((s) => s && s.session_kind === "planner");
+}
+
+// True when every live (non-archived) session on the card is closed (or
+// there are no live sessions). Archived sessions are hidden in the default
+// view and must not affect the card's closed state.
+function isClosedCard(card) {
+  return !liveCardSessions(card).some((s) => s && s.status !== "closed");
+}
+
+function stageChips(card) {
+  const isPipeline = isPipelineCard(card);
+  const closed = isClosedCard(card);
+  const chips = [];
+  const issue = card.issue;
+  if (issue) {
+    chips.push(issue.state === "closed"
+      ? { text: `issue #${issue.number} closed`, cls: "dim" }
+      : { text: `issue #${issue.number} open`, cls: "active" });
+  } else if (card.issue_number) {
+    chips.push({ text: `issue #${card.issue_number}`, cls: "dim" });
+  }
+  const pr = card.pr;
+  if (!pr) {
+    const prN = fallbackPrNumber(card);
+    if (prN) chips.push({ text: `PR #${prN}`, cls: "dim" });
+    else if (isPipeline && !closed) chips.push({ text: "authoring", cls: "active" });
+  } else if (pr.merged) chips.push({ text: "PR merged", cls: "pass" });
+  else if (pr.state === "closed") chips.push({ text: "PR closed", cls: "dim" });
+  else chips.push({ text: "PR open", cls: "active" });
+  // Review-state chip (orthogonal to the auto-merge policy chips below):
+  // only for open, unmerged PRs; an absent review_state renders as unreviewed.
+  if (pr && !pr.merged && pr.state === "open") {
+    const rs = pr.review_state || "unreviewed";
+    if (rs === "approved") chips.push({ text: "approved ✓", cls: "pass" });
+    else if (rs === "changes_requested") chips.push({ text: "changes requested", cls: "fail" });
+    else if (rs === "commented") chips.push({ text: "commented", cls: "warn" });
+    else chips.push({ text: "unreviewed", cls: "dim" });
+  }
+  const checks = Array.isArray(card.checks) ? card.checks : [];
+  if (checks.length) {
+    const outcomes = checks.map(classifyCheckOutcome);
+    if (outcomes.some((o) => o === "fail")) chips.push({ text: "checks fail", cls: "fail" });
+    else if (outcomes.some((o) => o === "pending")) chips.push({ text: "checks pending", cls: "warn" });
+    else if (outcomes.some((o) => o === "cancelled")) chips.push({ text: "checks cancelled", cls: "warn" });
+    else chips.push({ text: "checks pass", cls: "pass" });
+  }
+  const mb = card.main_build;
+  if (mb) {
+    const verdict = classifyMainBuildConclusion(mb.status, mb.conclusion || "");
+    if (verdict === "fail") chips.push({ text: "main build ✗", cls: "fail" });
+    else if (verdict === "cancelled") chips.push({ text: "main build cancelled", cls: "warn" });
+    else if (verdict === "pending") chips.push({ text: "main build pending", cls: "warn" });
+    else chips.push({ text: "main build ✓", cls: "pass" });
+  }
+  return chips;
+}
+
+function policyProblems(p) {
+  const problems = [];
+  if (p && p.max_changed_files && !p.within_files) problems.push(`exceeds maxChangedFiles (${p.max_changed_files})`);
+  if (p && p.max_changed_lines && !p.within_lines) problems.push(`exceeds maxChangedLines (${p.max_changed_lines})`);
+  const hits = p && Array.isArray(p.blocked_path_hits) ? p.blocked_path_hits : [];
+  if (hits.length) problems.push(`blockedPaths: ${hits.join(", ")}`);
+  return problems;
+}
+
+// How many closed sessions a card shows by default. All non-closed sessions
+// (active / needs-attention / paused) are always shown; closed sessions are
+// kept up to this cap, newest first, with the remainder behind a "+N more" pill.
+const BOARD_CLOSED_VISIBLE = 4;
+
+// Non-archived sessions on a card. Board-wide action/state logic (live
+// accent, in-flight solve/fix, Resume WIP, planner submit/link) must ignore
+// archived sessions so they cannot fire on sessions that are hidden in the
+// default view.
+function liveCardSessions(card) {
+  return (card && Array.isArray(card.sessions) ? card.sessions : []).filter((s) => s && !s.archived);
+}
+
+// Cards with only non-active sessions (paused) are not "live": only active and
+// needs-attention sessions earn the live accent border and top-tier priority.
+function isActiveCard(card) {
+  return liveCardSessions(card).some(
+    (s) => s && (s.status === "active" || s.status === "needs-attention")
+  );
+}
+
+function cardKey(card) {
+  const pr = card ? (card.pr && card.pr.number) || card.pr_number : 0;
+  const issue = card ? (card.issue && card.issue.number) || card.issue_number : 0;
+  const repo = card ? card.repo || "" : "";
+  if (pr) return `${repo}#pr:${pr}`;
+  if (issue) return `${repo}#issue:${issue}`;
+  return `${repo}#standalone:${(card.sessions || []).map((s) => s.session_id).join(",")}`;
+}
+
+function cardSessionsForView(card) {
+  const viewArchived = boardFilters.state === "archived";
+  return (card ? card.sessions || [] : []).filter((s) => viewArchived ? !!(s && s.archived) : !(s && s.archived));
+}
+
+function visibleSessionsFor(card) {
+  const results = cardSessionsForView(card);
+  const nonClosed = [];
+  const closed = [];
+  for (const s of results) {
+    if (s && (s.status === "active" || s.status === "needs-attention" || s.status === "paused")) nonClosed.push(s);
+    else closed.push(s);
+  }
+  const newestClosed = [...closed]
+    .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")))
+    .slice(0, BOARD_CLOSED_VISIBLE);
+  const keep = new Set([...nonClosed, ...newestClosed]);
+  return { shown: results.filter((s) => keep.has(s)), hiddenCount: results.length - keep.size };
+}
+
+// Keys of cards whose session list has been expanded via the "+N more" pill.
+const expandedBoardKeys = new Set();
+
+// Standalone toggle state and last board payload (for in-place re-renders).
+let showStandaloneCards = false;
+let lastBoardData = null;
+// Set when the new-session modal is opened via "Pre-release Audit"; the submit
+// handler seeds the composer with the audit prompt after creating the session.
+let preReleaseAuditPending = false;
+let preReleaseAuditPrompt = "";
+let boardTitleEl = null;
+let boardClearBtn = null;
+let boardCardsContainer = null;
+
+// ── factory board filters (issue #81) ─────────────
+const BOARD_STATE_FILTERS = [
+  { id: "all", label: "All" },
+  { id: "active", label: "Open & Active" },
+  { id: "backlog", label: "Backlog" },
+  { id: "in-review", label: "In Review" },
+  { id: "needs-human", label: "Needs Human" },
+  { id: "closed", label: "Merged / Closed" },
+  { id: "archived", label: "Archived" },
+];
+const BOARD_STATE_IDS = new Set(BOARD_STATE_FILTERS.map((f) => f.id));
+
+// ── factory board sorting (issue #123) ─────────────
+const BOARD_SORT_OPTIONS = [
+  { id: "default", label: "Default" },
+  { id: "created-asc", label: "Created: oldest first" },
+  { id: "created-desc", label: "Created: newest first" },
+  { id: "updated-asc", label: "Updated: oldest first" },
+  { id: "updated-desc", label: "Updated: newest first" },
+  { id: "completed-asc", label: "Completed: earliest first" },
+  { id: "completed-desc", label: "Completed: latest first" },
+  { id: "issue-asc", label: "Issue #: low → high" },
+  { id: "issue-desc", label: "Issue #: high → low" },
+  { id: "pr-asc", label: "PR #: low → high" },
+  { id: "pr-desc", label: "PR #: high → low" },
+];
+const BOARD_SORT_IDS = new Set(BOARD_SORT_OPTIONS.map((f) => f.id));
+
+function loadBoardFilters() {
+  const raw = store.get("boardFilters", null) || {};
+  return {
+    state: raw && BOARD_STATE_IDS.has(raw.state) ? raw.state : "all",
+    repo: raw && typeof raw.repo === "string" ? raw.repo : "all",
+    search: raw && typeof raw.search === "string" ? raw.search : "",
+    sort: raw && BOARD_SORT_IDS.has(raw.sort) ? raw.sort : "default",
+  };
+}
+
+let boardFilters = loadBoardFilters();
+function saveBoardFilters() { store.set("boardFilters", boardFilters); }
+function boardFiltersActive() {
+  return boardFilters.state !== "all" || boardFilters.repo !== "all" || boardFilters.search.trim() !== "" || boardFilters.sort !== "default";
+}
+function cardLabels(card) {
+  const issue = card && card.issue;
+  const pr = card && card.pr;
+  const labels = [];
+  const seen = new Set();
+  for (const l of [...(issue && Array.isArray(issue.labels) ? issue.labels : []), ...(pr && Array.isArray(pr.labels) ? pr.labels : [])]) {
+    const s = l == null ? "" : String(l).trim();
+    if (!s) continue;
+    const key = s.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    labels.push(s);
+  }
+  return labels;
+}
+function cardNeedsHuman(card) {
+  if (liveCardSessions(card).some((s) => s && s.status === "needs-attention")) return true;
+  return cardLabels(card).some((l) => l.toLowerCase() === "needs-human");
+}
+function boardCreatedAt(card) {
+  // Card creation = min non-archived session started_at (GitHub-side
+  // created_at is not sent on the board payload).
+  let best = "";
+  for (const s of liveCardSessions(card)) {
+    const t = s ? String(s.started_at || "").trim() : "";
+    if (t && (best === "" || t < best)) best = t;
+  }
+  return best || null;
+}
+
+function boardUpdatedAt(card) {
+  // Mirrors boardCardUpdatedAt in pkg/hub/taskwatcher.go: max non-archived
+  // session updated_at (fallback started_at), then the issue's updated_at.
+  let best = "";
+  for (const s of liveCardSessions(card)) {
+    if (!s) continue;
+    let t = String(s.updated_at || "").trim();
+    if (t === "") t = String(s.started_at || "").trim();
+    if (t && t > best) best = t;
+  }
+  if (best === "" && card && card.issue) {
+    best = String(card.issue.updated_at || "").trim();
+  }
+  return best || null;
+}
+
+function boardCompletedAt(card) {
+  // Completion signal priority: PR merged_at → issue closed_at → max session ended_at.
+  const pr = card && card.pr;
+  if (pr && String(pr.merged_at || "").trim()) return String(pr.merged_at).trim();
+  const issue = card && card.issue;
+  if (issue && String(issue.closed_at || "").trim()) return String(issue.closed_at).trim();
+  let best = "";
+  for (const s of liveCardSessions(card)) {
+    if (!s) continue;
+    const t = String(s.ended_at || "").trim();
+    if (t && t > best) best = t;
+  }
+  return best || null;
+}
+
+function boardSortValue(sortId, card) {
+  switch (sortId) {
+    case "created-asc":
+    case "created-desc":
+      return boardCreatedAt(card);
+    case "updated-asc":
+    case "updated-desc":
+      return boardUpdatedAt(card);
+    case "completed-asc":
+    case "completed-desc":
+      return boardCompletedAt(card);
+    case "issue-asc":
+    case "issue-desc": {
+      const n = boardIssueNumber(card);
+      return n > 0 ? n : null;
+    }
+    case "pr-asc":
+    case "pr-desc": {
+      const n = boardPRNumber(card);
+      return n > 0 ? n : null;
+    }
+    default:
+      return null;
+  }
+}
+
+function boardSortTieBreak(x, y) {
+  const rc = String((x.card && x.card.repo) || "").localeCompare(String((y.card && y.card.repo) || ""));
+  if (rc) return rc;
+  return x.idx - y.idx; // current server order
+}
+
+// Sorts a copy of cards by the active sort; never mutates the input list.
+// Cards with no value for the sort always sort last in both directions.
+function sortBoardCardsList(cards, sortId) {
+  if (!sortId || sortId === "default") return cards.slice();
+  const dir = sortId.endsWith("-desc") ? -1 : 1;
+  return cards
+    .map((card, idx) => ({ card, idx, key: boardSortValue(sortId, card) }))
+    .sort((x, y) => {
+      const xMissing = x.key == null, yMissing = y.key == null;
+      if (xMissing && yMissing) return boardSortTieBreak(x, y);
+      if (xMissing) return 1;
+      if (yMissing) return -1;
+      let c;
+      if (typeof x.key === "number") c = x.key - y.key;
+      else c = String(x.key) < String(y.key) ? -1 : String(x.key) > String(y.key) ? 1 : 0;
+      if (c !== 0) return c * dir;
+      return boardSortTieBreak(x, y);
+    })
+    .map((w) => w.card);
+}
+
+function boardIssueN(card) { return boardIssueNumber(card) || 0; }
+function boardPRN(card) { return boardPRNumber(card) || 0; }
+function cardOpenActive(card) {
+  return isActiveCard(card) || (boardIssueN(card) > 0 && boardIssueOpen(card)) || (boardPRN(card) > 0 && boardPROpen(card));
+}
+function cardSessionsList(card) {
+  return card && Array.isArray(card.sessions) ? card.sessions : [];
+}
+function cardHasLiveSession(card) {
+  return cardSessionsList(card).some((s) => s && !s.archived);
+}
+function cardHasArchivedSession(card) {
+  return cardSessionsList(card).some((s) => s && s.archived);
+}
+function cardMatchesState(card, state) {
+  if (state === "archived") return cardHasArchivedSession(card);
+  // In every default view, cards composed entirely of archived sessions are
+  // hidden client-side (the archived sessions stay in the payload so the
+  // archived filter and Unarchive button can find them); archived sessions
+  // are also stripped client-side in cardSessionsForView. Cards with no
+  // sessions are unaffected.
+  const sessions = cardSessionsList(card).some((s) => s);
+  if (sessions && !cardHasLiveSession(card)) return false;
+  switch (state) {
+    case "all": return true;
+    case "active": return cardOpenActive(card);
+    case "backlog": return boardIssueN(card) > 0 && boardIssueOpen(card) && boardPRN(card) <= 0;
+    case "in-review": return boardPRN(card) > 0 && boardPROpen(card);
+    case "needs-human": return cardNeedsHuman(card);
+    case "closed": return !cardOpenActive(card);
+    default: return true;
+  }
+}
+function cardSearchText(card) {
+  const issue = card && card.issue;
+  const pr = card && card.pr;
+  const issueN = boardIssueN(card);
+  const prN = boardPRN(card);
+  const parts = [String((card && card.repo) || "")];
+  if (issueN) parts.push(`#${issueN}`, `issue #${issueN}`, String(issueN));
+  if (prN) parts.push(`#${prN}`, `pr #${prN}`, String(prN));
+  if (issue && issue.title) parts.push(String(issue.title));
+  if (pr && pr.title) parts.push(String(pr.title));
+  for (const l of cardLabels(card)) parts.push(l);
+  return parts.join(" ").toLowerCase();
+}
+function cardMatchesSearch(card, q) {
+  const needle = String(q || "").trim().toLowerCase();
+  if (!needle) return true;
+  return cardSearchText(card).includes(needle);
+}
+function cardMatchesRepo(card, repo) {
+  return repo === "all" || String((card && card.repo) || "") === repo;
+}
+function matchBoardFilters(card) {
+  return cardMatchesState(card, boardFilters.state)
+    && cardMatchesRepo(card, boardFilters.repo)
+    && cardMatchesSearch(card, boardFilters.search);
+}
+function distinctBoardRepos(allCards) {
+  const seen = new Set();
+  for (const c of allCards) { const r = c && c.repo; if (r) seen.add(r); }
+  return [...seen].sort();
+}
+
+function renderBoardSession(s) {
+  const btn = el("button", "bsess" + (s && s.archived ? " archived" : ""));
+  btn.type = "button";
+  btn.title = s.session_id || "";
+  const kind = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}] ` : "";
+  const name = s.session_name || (s.session_id ? s.session_id.slice(0, 8) : "session");
+  btn.append(el("span", "kind", kind), el("span", "bsess-name", name));
+  if (s.status) btn.append(el("span", "badge " + s.status, s.status));
+  btn.onclick = () => {
+    setView(VIEWS.SESSIONS);
+    selectSession(s.session_id, true);
+  };
+  return btn;
+}
+
+// ── factory board write controls (issue #62) ─────────────
+// Written only when the hub authoritatively reports write access; anything
+// else renders a strictly read-only board. Defaults to false (read-only).
+let canWriteGitHub = false;
+
+function boardIssueNumber(card) {
+  const issue = card.issue;
+  return issue ? issue.number : card.issue_number;
+}
+
+function boardPRNumber(card) {
+  const pr = card.pr;
+  if (pr && pr.number) return pr.number;
+  return fallbackPrNumber(card) || 0;
+}
+
+// Issue is open/unknown when it has no recorded state or is explicitly open.
+// When the issue object is missing entirely, only treat the card as open if
+// the card is not closed (at least one non-closed session) — closed cards
+// whose GitHub metadata hasn't loaded must classify as Merged / Closed.
+function boardIssueOpen(card) {
+  const issue = card.issue;
+  if (issue) return issue.state !== "closed";
+  return !isClosedCard(card);
+}
+
+// PR is open/unknown unless recorded merged-or-closed. When the PR object is
+// missing entirely, only treat the card as open if the card is not closed.
+function boardPROpen(card) {
+  const pr = card.pr;
+  if (!pr) return !isClosedCard(card);
+  if (pr.merged) return false;
+  return pr.state !== "closed";
+}
+
+function boardLatestWriteBranchWip(card) {
+  const wip = liveCardSessions(card).filter((s) => s && s.session_kind === "write-branch" && s.has_wip_patch && String(s.run_id || "").trim());
+  return wip.length ? wip[0] : null;
+}
+
+async function postBoardAction(url, payload) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+  return data;
+}
+
+function setCardFeedback(feedback, text, kind) {
+  if (!feedback) return;
+  feedback.hidden = false;
+  feedback.textContent = text;
+  feedback.className = "board-action-feedback " + kind;
+}
+
+function hideCardFeedback(feedback) {
+  if (!feedback) return;
+  feedback.hidden = true;
+  feedback.textContent = "";
+}
+
+// ── board archive controls (issue #114) ─────────────
+// Archive is a hub-local flag; it still renders only when the board write
+// path is available (canWriteGitHub), consistent with addBoardActions.
+function postArchiveVerdict(id, verb) {
+  return fetch(`/api/sessions/${encodeURIComponent(id)}/${verb}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    return data;
+  });
+}
+
+function addArchiveActions(wrap, card) {
+  const viewArchived = boardFilters.state === "archived";
+  const sessions = card && Array.isArray(card.sessions) ? card.sessions : [];
+  // Default view: archive the closed sessions on the card (none archived).
+  // Archived view: unarchive the archived sessions on the card.
+  const targets = viewArchived
+    ? sessions.filter((s) => s && s.archived)
+    : sessions.filter((s) => s && !s.archived && s.status === "closed");
+  if (!targets.length) return;
+  const verb = viewArchived ? "unarchive" : "archive";
+  const row = el("div", "board-actions");
+  const feedback = el("div", "board-action-feedback");
+  feedback.hidden = true;
+  const b = el("button", "bact archive", viewArchived ? "Unarchive" : "Archive");
+  b.type = "button";
+  b.title = viewArchived
+    ? "Unarchive every archived session on this card"
+    : "Archive every closed session on this card";
+  b.onclick = async () => {
+    b.disabled = true;
+    hideCardFeedback(feedback);
+    const failures = [];
+    for (const sess of targets) {
+      try { await postArchiveVerdict(sess.session_id, verb); }
+      catch (e) { failures.push(`${String(sess.session_id || "?").slice(0, 8)}: ${e && e.message ? e.message : "failed"}`); }
+    }
+    if (failures.length) {
+      setCardFeedback(feedback, "partial failure — " + failures.join("; "), "err");
+      b.disabled = false;
+      return;
+    }
+    setCardFeedback(feedback, viewArchived ? "✓ unarchived" : "✓ archived", "ok");
+    void loadBoard();
+  };
+  row.append(b);
+  wrap.append(row, feedback);
+}
+
+function addBoardActions(wrap, card) {
+  const issueN = boardIssueNumber(card);
+  const prNum = boardPRNumber(card);
+  const prMerged = !!(card.pr && card.pr.merged);
+  const noPRYet = !prNum;
+  const wip = boardLatestWriteBranchWip(card);
+
+  const wantSolve = issueN > 0 && boardIssueOpen(card) && noPRYet;
+  const wantFix = prNum > 0 && boardPROpen(card);
+  const wantResume = !!wip && !prMerged && (prNum > 0 || issueN > 0);
+  const plannerSession = liveCardSessions(card).find((s) => s && s.session_kind === "planner");
+  // Remaining drafts must stay submittable even once the session carries an
+  // issue number (and even once the card is linked to an issue). The only
+  // exception: a closed session that is already linked to an issue — its
+  // drafts were submitted, so re-offering "Submit as Issue" invites duplicates.
+  const wantPlannerSubmit = !!plannerSession && !(plannerSession.status === "closed" && Number(plannerSession.issue_number) > 0);
+  // Unlinked planner session + no card issue: allow linking the issue number.
+  const wantLinkIssue = !!plannerSession && !issueN;
+  // An in-flight write-branch run on this card must never be double-triggered.
+  const inFlight = liveCardSessions(card).some((s) => s && s.session_kind === "write-branch" && (s.status === "active" || s.status === "needs-attention"));
+  if (!wantPlannerSubmit && !wantLinkIssue && !wantSolve && !wantFix && !wantResume) return;
+
+  const row = el("div", "board-actions");
+  const guidance = el("div", "board-guidance");
+  guidance.hidden = true;
+  const feedback = el("div", "board-action-feedback");
+  feedback.hidden = true;
+  const buttons = [];
+  const setBusy = (busy) => { for (const entry of buttons) entry.b.disabled = entry.disabledAlways || busy; };
+
+  const showLinkIssueGuidance = () => {
+    guidance.hidden = false;
+    guidance.textContent = "";
+    const label = el("span", "board-guidance-label", "Link issue #");
+    const issueInput = el("input", "board-link-issue-input");
+    issueInput.type = "number";
+    issueInput.min = "0";
+    issueInput.step = "1";
+    issueInput.placeholder = "e.g. 74 (0 to unlink)";
+    issueInput.title = "GitHub issue number to link this planner session to";
+    const acts = el("div", "guidance-actions");
+    const go = el("button", "bact primary", "Link");
+    go.type = "button";
+    const cancel = el("button", "bact", "Cancel");
+    cancel.type = "button";
+    const submit = async () => {
+      const raw = String(issueInput.value == null ? "" : issueInput.value).trim();
+      if (!/^\d+$/.test(raw)) {
+        setCardFeedback(feedback, "issue number must be a non-negative integer", "err");
+        return;
+      }
+      const n = parseInt(raw, 10);
+      guidance.hidden = true;
+      guidance.textContent = "";
+      setBusy(true);
+      hideCardFeedback(feedback);
+      try {
+        const r = await fetch(`/api/sessions/${encodeURIComponent(plannerSession.session_id)}/settings`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ issue_number: n }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+        setCardFeedback(feedback, n > 0 ? `✓ linked issue #${n}` : "✓ issue unlinked", "ok");
+        void loadBoard();
+      } catch (e) {
+        setCardFeedback(feedback, e && e.message ? e.message : "link failed", "err");
+      } finally {
+        setBusy(false);
+      }
+    };
+    go.onclick = () => { void submit(); };
+    cancel.onclick = () => { guidance.hidden = true; guidance.textContent = ""; };
+    acts.append(go, cancel);
+    const inputRow = el("div", "guidance-link-row");
+    inputRow.append(label, issueInput);
+    guidance.append(inputRow, acts);
+  };
+
+  const showGuidance = (mode, prNumberArg) => {
+    guidance.hidden = false;
+    guidance.textContent = "";
+    const ta = document.createElement("textarea");
+    ta.rows = 2;
+    ta.placeholder = mode === "solve" ? "Optional extra instructions for /solve…" : "Optional extra instructions for /fix…";
+    const acts = el("div", "guidance-actions");
+    const go = el("button", "bact primary", "Dispatch");
+    go.type = "button";
+    const cancel = el("button", "bact", "Cancel");
+    cancel.type = "button";
+    const dispatch = async () => {
+      const instructions = ta.value.trim();
+      guidance.hidden = true;
+      guidance.textContent = "";
+      setBusy(true);
+      hideCardFeedback(feedback);
+      try {
+        if (mode === "solve") {
+          await postBoardAction("/api/board/solve", { repo: card.repo, issue_number: issueN, extra_instructions: instructions });
+        } else {
+          await postBoardAction("/api/board/fix", { repo: card.repo, pr_number: prNumberArg, extra_instructions: instructions });
+        }
+        setCardFeedback(feedback, mode === "solve" ? "✓ /solve dispatched" : "✓ /fix dispatched", "ok");
+        void loadBoard();
+      } catch (e) {
+        setCardFeedback(feedback, e && e.message ? e.message : "action failed", "err");
+      } finally {
+        setBusy(false);
+      }
+    };
+    go.onclick = () => { void dispatch(); };
+    cancel.onclick = () => { guidance.hidden = true; guidance.textContent = ""; };
+    acts.append(go, cancel);
+    guidance.append(ta, acts);
+  };
+
+  const wireButton = (label, onClick, disabledAlways = false) => {
+    const b = el("button", "bact", label);
+    b.type = "button";
+    if (disabledAlways) b.disabled = true;
+    b.onclick = () => { void onClick(); };
+    buttons.push({ b, disabledAlways });
+    row.append(b);
+    return b;
+  };
+
+  if (wantPlannerSubmit) {
+    wireButton("Submit as Issue", () => openSubmitIssueModal(plannerSession.session_id, card.repo));
+  }
+  if (wantLinkIssue) wireButton("Link Issue #", () => showLinkIssueGuidance());
+  if (wantSolve) wireButton(inFlight ? "Solving…" : "Solve", () => showGuidance("solve"), inFlight);
+  if (wantFix) wireButton(inFlight ? "Fixing…" : "Fix", () => showGuidance("fix", prNum), inFlight);
+  if (wantResume) wireButton("Resume WIP", async () => {
+    setBusy(true);
+    hideCardFeedback(feedback);
+    try {
+      const runId = String(wip.run_id).trim();
+      if (prNum > 0) {
+        await postBoardAction("/api/board/fix", { repo: card.repo, pr_number: prNum, resume_run_id: runId });
+      } else {
+        await postBoardAction("/api/board/solve", { repo: card.repo, issue_number: issueN, resume_run_id: runId });
+      }
+      setCardFeedback(feedback, "✓ resume dispatched", "ok");
+      void loadBoard();
+    } catch (e) {
+      setCardFeedback(feedback, e && e.message ? e.message : "resume failed", "err");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  wrap.append(row, guidance, feedback);
+}
+
+// Compact per-card resource rollup (issue #141): sum cpu_sec/throttled_sec
+// across the card's sessions and take the max peak_mem_bytes. All-zero
+// summaries are treated as absent (ResourceSummary.IsZero semantics), and the
+// segment is hidden entirely when nothing carries resource data.
+function boardResourceRollup(sessions) {
+  let cpuSec = 0, throttledSec = 0, peakMem = 0, hasData = false;
+  for (const sess of sessions || []) {
+    const rs = sess && sess.resource_summary;
+    if (!rs) continue;
+    if (!rs.cpu_sec && !rs.throttled_sec && !rs.peak_mem_bytes) continue;
+    hasData = true;
+    cpuSec += rs.cpu_sec || 0;
+    throttledSec += rs.throttled_sec || 0;
+    peakMem = Math.max(peakMem, rs.peak_mem_bytes || 0);
+  }
+  if (!hasData) return "";
+  const parts = [];
+  if (cpuSec > 0) {
+    parts.push(`CPU ${cpuSec >= 60 ? (cpuSec / 60).toFixed(1) + "m" : cpuSec.toFixed(1) + "s"}`);
+    if (throttledSec > 0) parts.push(`${Math.round((throttledSec / cpuSec) * 100)}% throttled`);
+  }
+  if (peakMem > 0) parts.push(`peak ${metricsFmtBytes(peakMem)}`);
+  return parts.join(" · ");
+}
+
+function renderBoardCard(card) {
+  const results = cardSessionsForView(card);
+  const wrap = el("article", "board-card" + (isActiveCard(card) ? " live" : ""));
+  const head = el("div", "board-card-head");
+  head.append(el("span", "board-repo", card.repo || "(no repo)"));
+  const issue = card.issue;
+  const issueN = issue ? issue.number : card.issue_number;
+  if (issueN) {
+    if (issue && issue.html_url) {
+      const a = el("a", "board-link", `issue #${issueN}`);
+      a.href = issue.html_url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      head.append(a);
+    } else {
+      head.append(el("span", "dim", `issue #${issueN}`));
+    }
+  }
+  const pr = card.pr;
+  if (pr) {
+    const a = el("a", "board-link", `PR #${pr.number}`);
+    if (pr.html_url) { a.href = pr.html_url; a.target = "_blank"; a.rel = "noopener noreferrer"; }
+    head.append(a);
+    if (pr.title) head.append(el("span", "board-pr-title", pr.title));
+  } else {
+    const prN = fallbackPrNumber(card);
+    if (prN) head.append(el("span", "dim", `PR #${prN}`));
+    else if (isPipelineCard(card)) head.append(el("span", "dim", "no PR yet"));
+    if (issue && issue.title) head.append(el("span", "board-issue-title", issue.title));
+  }
+  wrap.append(head);
+
+  const labels = cardLabels(card);
+  if (labels.length) {
+    const labelsRow = el("div", "board-labels");
+    for (const label of labels) {
+      const warn = label.toLowerCase() === "needs-human";
+      labelsRow.append(el("span", "blab" + (warn ? " warn" : ""), label));
+    }
+    wrap.append(labelsRow);
+  }
+
+  const chips = el("div", "board-chips");
+  for (const c of stageChips(card)) chips.append(el("span", "bchip " + c.cls, c.text));
+  if (card.release && card.release.tag) {
+    const chip = el("button", "bchip release", card.release.tag);
+    chip.type = "button";
+    chip.classList.add("release-chip");
+    chip.title = "Show what shipped in this release";
+    chip.onclick = () => openReleaseModal(card);
+    chips.append(chip);
+  }
+  wrap.append(chips);
+
+  if (pr) {
+    const diff = el("div", "board-line board-diff");
+    const files = pr.changed_files || 0;
+    diff.append(el("span", "", `${files} file${files === 1 ? "" : "s"}, +${fmtNum(pr.additions || 0)} −${fmtNum(pr.deletions || 0)}`));
+    const policy = card.policy;
+    if (policy) {
+      const problems = policyProblems(policy);
+      if (problems.length) {
+        const chip = el("button", "bchip warn policy-chip", `⚠ no auto-merge${problems.length > 1 ? ` ·${problems.length}` : ""}`);
+        chip.type = "button";
+        chip.title = "Why is this PR blocked from auto-merge? Click to see details";
+        chip.onclick = () => openPolicyModal(card);
+        diff.append(chip);
+      } else {
+        diff.append(el("span", "bchip pass", "auto-merge ✓"));
+      }
+    }
+    wrap.append(diff);
+  }
+
+  const s = card.stats || {};
+  const statParts = [];
+  const tokenText = fmtTokens(s.tokens);
+  if (tokenText) statParts.push(`tokens ${tokenText}`);
+  statParts.push(`${fmtNum(s.tool_calls || 0)} tools`);
+  statParts.push(`review ×${s.review_sessions || 0}`);
+  statParts.push(`fix ×${s.fix_sessions || 0}`);
+  statParts.push(`wakeups ${s.wakeups || 0}`);
+  const resourceRollup = boardResourceRollup(results);
+  if (resourceRollup) statParts.push(resourceRollup);
+  wrap.append(el("div", "board-line board-stats", statParts.join(" · ")));
+
+  if (results.length) {
+    const row = el("div", "board-sessions");
+    const key = cardKey(card);
+    const expanded = expandedBoardKeys.has(key);
+    const { shown, hiddenCount } = visibleSessionsFor(card);
+    const toRender = expanded ? results : shown;
+    for (const sess of toRender) row.append(renderBoardSession(sess));
+    if (hiddenCount > 0) {
+      const pill = el("button", "bsess more", expanded ? "show less" : `+${hiddenCount} more`);
+      pill.type = "button";
+      pill.title = expanded ? "Collapse sessions" : `Show ${hiddenCount} more session${hiddenCount === 1 ? "" : "s"}`;
+      pill.onclick = () => {
+        if (expanded) expandedBoardKeys.delete(key);
+        else expandedBoardKeys.add(key);
+        renderBoard(lastBoardData);
+      };
+      row.append(pill);
+    }
+    wrap.append(row);
+  }
+  if (canWriteGitHub) {
+    addBoardActions(wrap, card);
+    addArchiveActions(wrap, card);
+  }
+  return wrap;
+}
+
+function renderBoardError(e) {
+  const box = $("#board");
+  box.textContent = "";
+  const head = el("div", "board-head");
+  head.append(el("span", "board-title", "factory"));
+  box.append(head);
+  box.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}. The sessions view is unaffected.`));
+}
+
+// ──────────────────────────────────────────────── planner draft → issue
+
+// extractIssueDraft parses a planner draft's assistant message into
+// { title, body }. The planner writes `Title: <title>` (or a leading `# Heading`)
+// followed by a body that starts at `## Problem` (or the remaining markdown).
+// Unstructured messages fall back to an empty title + the full message text.
+function extractIssueDraft(text) {
+  const raw = String(text ?? "").trim();
+  const titleMatch = /^\s*Title\s*:\s*(.+?)\s*$/mi.exec(raw);
+  const headingMatch = /^#\s+(.+?)\s*$/m.exec(raw);
+  const title = titleMatch ? titleMatch[1].trim() : (headingMatch ? headingMatch[1].trim() : "");
+  const problemMatch = /^##\s+Problem\s*$/m.exec(raw);
+  if (problemMatch) {
+    return { title, body: raw.slice(problemMatch.index).trim() };
+  }
+  let body = raw;
+  if (titleMatch) {
+    body = (raw.slice(0, titleMatch.index) + "\n" + raw.slice(titleMatch.index + titleMatch[0].length)).trim();
+  }
+  return { title, body };
+}
+
+// Marker comments that wrap a planner draft block. They are HTML comments,
+// so DOMPurify.sanitize in renderMarkdown() strips them and they stay
+// invisible in the rendered transcript.
+const ISSUE_DRAFT_BEGIN = "<!-- BEGIN issue-draft -->";
+const ISSUE_DRAFT_END = "<!-- END issue-draft -->";
+
+// stripFencedCodeBlocks removes fenced code blocks (``` or ~~~, any length)
+// so marked drafts written inside them are ignored. Inline code spans are kept.
+function stripFencedCodeBlocks(text) {
+  return String(text ?? "").replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\r?\n[\s\S]*?^[ \t]*(`{3,}|~{3,})[ \t]*$/gm, "");
+}
+
+// extractMarkedDrafts scans one message's text for marked issue-draft blocks.
+// Blocks with no usable content are skipped; an unterminated block is ignored.
+function extractMarkedDrafts(text) {
+  const stripped = stripFencedCodeBlocks(text);
+  const drafts = [];
+  let idx = 0;
+  for (;;) {
+    const begin = stripped.indexOf(ISSUE_DRAFT_BEGIN, idx);
+    if (begin === -1) break;
+    const end = stripped.indexOf(ISSUE_DRAFT_END, begin + ISSUE_DRAFT_BEGIN.length);
+    if (end === -1) break;
+    const block = stripped.slice(begin + ISSUE_DRAFT_BEGIN.length, end).trim();
+    if (block) drafts.push(extractIssueDraft(block));
+    idx = end + ISSUE_DRAFT_END.length;
+  }
+  return drafts;
+}
+
+// extractIssueDrafts takes the transcript's messages and returns an array of
+// { title, body } drafts. It scans assistant messages for marked blocks,
+// taking the LATEST message containing one or more; marked blocks inside
+// fenced code blocks are ignored. When no message carries a marked block, it
+// falls back to the single-draft extractIssueDraft behavior on the latest
+// assistant message (back-compat). Returns [] when there is no assistant text.
+function extractIssueDrafts(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (!m || m.role !== "assistant") continue;
+    const t = textOf(m.content);
+    if (!t || !t.trim()) continue;
+    const drafts = extractMarkedDrafts(t);
+    if (drafts.length) return drafts;
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (!m || m.role !== "assistant") continue;
+    const t = textOf(m.content);
+    if (t && t.trim()) return [extractIssueDraft(t)];
+  }
+  return [];
+}
+
+// loadLatestAssistantText fetches the session transcript and returns the text of
+// the latest non-empty assistant message ("" when unavailable).
+async function loadLatestAssistantText(sessionId) {
+  try {
+    // Best-effort flush so an active session's latest assistant message is
+    // written to the store before we read the transcript. Fire-and-forget:
+    // any failure (503, not running, network) falls through to the read.
+    await fetch(`/s/${encodeURIComponent(sessionId)}/api/flush`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/transcript`);
+    if (!r.ok) return "";
+    const data = await r.json();
+    const msgs = (data && Array.isArray(data.messages)) ? data.messages : [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (!m || m.role !== "assistant") continue;
+      const t = textOf(m.content);
+      if (t && t.trim()) return t;
+    }
+  } catch (_) { /* fail open — the modal opens with whatever is available */ }
+  return "";
+}
+
+const plannerDraftCountCache = new Map();
+
+// updatePlannerSubmitLabel refreshes a planner submit button's label once the
+// draft count is known: "Issue drafts (N)" when a session carries N>1 drafts.
+// Cached by (sessionId, updatedAt) and strictly read-only (never flushes) so
+// session_updated SSE repaints cannot trigger a flush -> SSE feedback loop.
+function updatePlannerSubmitLabel(btn, sessionId, updatedAt = "") {
+  if (!btn || !sessionId) return;
+  const apply = (count) => {
+    if (count > 1) btn.textContent = `Issue drafts (${count})`;
+  };
+  const key = String(updatedAt || "");
+  const cached = plannerDraftCountCache.get(sessionId);
+  if (cached && cached.key === key) {
+    if (cached.count != null) {
+      apply(cached.count);
+      return;
+    }
+    if (cached.promise) {
+      cached.promise.then((drafts) => apply(drafts.length)).catch(() => {});
+      return;
+    }
+  }
+  const entry = { key, count: null, promise: null };
+  const promise = loadIssueDrafts(sessionId, { flush: false }).then((drafts) => {
+    if (plannerDraftCountCache.get(sessionId) === entry) {
+      entry.count = drafts.length;
+      entry.promise = null;
+    }
+    return drafts;
+  });
+  entry.promise = promise;
+  plannerDraftCountCache.set(sessionId, entry);
+  promise.then((drafts) => apply(drafts.length)).catch(() => {});
+}
+
+// loadIssueDrafts optionally flushes a live session best-effort, fetches the
+// transcript, and returns extractIssueDrafts() over its messages ([] on failure).
+async function loadIssueDrafts(sessionId, { flush = false } = {}) {
+  try {
+    // Only flush on explicit user actions (opening the modal) for live
+    // sessions; passive topbar label probes must never flush or they trigger
+    // a session_updated -> paintTopbar -> flush feedback loop.
+    if (flush && isLiveSession(H.sessions.get(sessionId))) {
+      await fetch(`/s/${encodeURIComponent(sessionId)}/api/flush`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+    }
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/transcript`);
+    if (!r.ok) return [];
+    const data = await r.json();
+    const msgs = (data && Array.isArray(data.messages)) ? data.messages : [];
+    return extractIssueDrafts(msgs);
+  } catch (_) { return []; }
+}
+
+// openSubmitIssueModal extracts drafts from the session's latest assistant
+// message and opens the issue modal pre-filled with the session's repo, the
+// first extracted draft, kept solve checkbox, and the session_id attached.
+// With N>1 drafts the modal shows a per-draft picker; submission is one issue
+// per user action through the same POST /api/board/issues path.
+async function openSubmitIssueModal(sessionId, fallbackRepo) {
+  const meta = H.sessions.get(sessionId);
+  const repo = (meta && meta.repo) || fallbackRepo || "";
+  const drafts = sessionId ? await loadIssueDrafts(sessionId, { flush: true }) : [];
+  if (sessionId) {
+    plannerDraftCountCache.set(sessionId, {
+      key: String((meta && meta.updated_at) || ""),
+      count: drafts.length,
+      promise: null,
+    });
+  }
+  const draft = drafts[0] || { title: "", body: "" };
+  showIssueModal({ repo, title: draft.title, body: draft.body, sessionId: sessionId || "", drafts });
+}
+
+function boardHeaderTitle() {
+  const allCards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+  const pipelineCards = allCards.filter(isPipelineCard);
+  const base = showStandaloneCards ? allCards : pipelineCards;
+  const filtered = base.filter(matchBoardFilters);
+  if (boardFiltersActive()) {
+    return `factory — ${filtered.length} of ${base.length} task${base.length === 1 ? "" : "s"}`;
+  }
+  // Board header count: standalone-revealed view shows the pipeline split of
+  // the total ("X of Y tasks"); otherwise the visible count ("X tasks").
+  return showStandaloneCards
+    ? `factory — ${pipelineCards.length} of ${allCards.length} task${allCards.length === 1 ? "" : "s"}`
+    : `factory — ${base.length} task${base.length === 1 ? "" : "s"}`;
+}
+
+function boardEmptyMessage() {
+  return boardFiltersActive() ? "No tasks match the active filters." : "No pipeline tasks yet.";
+}
+
+function populateBoardCards(container) {
+  const allCards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+  const base = showStandaloneCards ? allCards : allCards.filter(isPipelineCard);
+  const filtered = base.filter(matchBoardFilters);
+  const sorted = sortBoardCardsList(filtered, boardFilters.sort);
+  container.textContent = "";
+  if (!sorted.length) {
+    container.append(el("div", "board-empty dim", boardEmptyMessage()));
+    return;
+  }
+  for (const card of sorted) container.append(renderBoardCard(card));
+}
+
+function applyBoardFilters() {
+  if (boardTitleEl) boardTitleEl.textContent = boardHeaderTitle();
+  if (boardClearBtn) boardClearBtn.hidden = !boardFiltersActive();
+  if (boardCardsContainer) populateBoardCards(boardCardsContainer);
+}
+
+function renderBoard(data) {
+  lastBoardData = data || null;
+  const box = $("#board");
+  box.textContent = "";
+  const allCards = data && Array.isArray(data.cards) ? data.cards : [];
+  const pipelineCards = allCards.filter(isPipelineCard);
+  const standaloneCount = allCards.length - pipelineCards.length;
+  // Drop a persisted repo filter that no longer exists in the payload.
+  const repos = distinctBoardRepos(allCards);
+  if (boardFilters.repo !== "all" && !repos.includes(boardFilters.repo)) {
+    boardFilters.repo = "all";
+    saveBoardFilters();
+  }
+  const head = el("div", "board-head");
+  boardTitleEl = el("span", "board-title", boardHeaderTitle());
+  head.append(boardTitleEl);
+  if (standaloneCount > 0 || showStandaloneCards) {
+    const toggle = el("button", "board-toggle", showStandaloneCards ? "Hide standalone" : "Show standalone");
+    toggle.type = "button";
+    toggle.title = showStandaloneCards ? "Hide standalone interactive / release-draft / analyst cards" : "Show standalone interactive / release-draft / analyst cards";
+    toggle.onclick = () => { showStandaloneCards = !showStandaloneCards; renderBoard(lastBoardData); };
+    head.append(toggle);
+  }
+  if (!data || !data.github_configured) {
+    head.append(el("span", "board-hint", "GitHub not configured — issue/PR/checks shown from local meta only"));
+  }
+  if (canWriteGitHub) {
+    const planTask = el("button", "btn primary board-plan-task", "+ Plan Task");
+    planTask.type = "button";
+    planTask.title = "Open the new-session dialog pre-selected to Plan Task (issue drafter)";
+    planTask.onclick = () => openNewPlannerModal();
+    const preReleaseAudit = el("button", "btn board-pre-release-audit", "Pre-release Audit");
+    preReleaseAudit.type = "button";
+    preReleaseAudit.title = "Open a planner session that audits everything merged since the last tag";
+    preReleaseAudit.onclick = () => openPreReleaseAuditModal();
+    const newIssue = el("button", "btn primary board-new-issue", "+ New Issue");
+    newIssue.type = "button";
+    newIssue.onclick = () => openIssueModal();
+    head.append(planTask, preReleaseAudit, newIssue);
+  }
+  box.append(head);
+
+  const filterBar = el("div", "board-filters");
+  const stateWrap = el("label", "board-filter-item");
+  stateWrap.append(el("span", "board-filter-label", "State"));
+  const stateSel = el("select", "board-filter-state");
+  for (const f of BOARD_STATE_FILTERS) {
+    const o = el("option", null, f.label);
+    o.value = f.id;
+    stateSel.append(o);
+  }
+  stateSel.value = boardFilters.state;
+  stateSel.addEventListener("change", () => {
+    boardFilters.state = stateSel.value;
+    saveBoardFilters();
+    applyBoardFilters();
+  });
+  stateWrap.append(stateSel);
+  const repoWrap = el("label", "board-filter-item");
+  repoWrap.append(el("span", "board-filter-label", "Repo"));
+  const repoSel = el("select", "board-filter-repo");
+  const allOpt = el("option", null, "All repos");
+  allOpt.value = "all";
+  repoSel.append(allOpt);
+  for (const r of repos) {
+    const o = el("option", null, r);
+    o.value = r;
+    repoSel.append(o);
+  }
+  repoSel.value = boardFilters.repo;
+  repoSel.addEventListener("change", () => {
+    boardFilters.repo = repoSel.value;
+    saveBoardFilters();
+    applyBoardFilters();
+  });
+  repoWrap.append(repoSel);
+  const sortWrap = el("label", "board-filter-item");
+  sortWrap.append(el("span", "board-filter-label", "Sort"));
+  const sortSel = el("select", "board-filter-sort");
+  for (const f of BOARD_SORT_OPTIONS) {
+    const o = el("option", null, f.label);
+    o.value = f.id;
+    sortSel.append(o);
+  }
+  sortSel.value = boardFilters.sort;
+  sortSel.addEventListener("change", () => {
+    boardFilters.sort = sortSel.value;
+    saveBoardFilters();
+    applyBoardFilters();
+  });
+  sortWrap.append(sortSel);
+  const searchInput = el("input", "board-filter-search");
+  searchInput.type = "search";
+  searchInput.placeholder = "Search repo, issue, PR, title, labels…";
+  searchInput.value = boardFilters.search;
+  searchInput.addEventListener("input", () => {
+    boardFilters.search = searchInput.value;
+    saveBoardFilters();
+    applyBoardFilters();
+  });
+  boardClearBtn = el("button", "board-filter-clear", "Clear");
+  boardClearBtn.type = "button";
+  boardClearBtn.hidden = !boardFiltersActive();
+  boardClearBtn.onclick = () => {
+    boardFilters.state = "all";
+    boardFilters.repo = "all";
+    boardFilters.search = "";
+    boardFilters.sort = "default";
+    saveBoardFilters();
+    stateSel.value = "all";
+    repoSel.value = "all";
+    sortSel.value = "default";
+    searchInput.value = "";
+    applyBoardFilters();
+  };
+  filterBar.append(stateWrap, repoWrap, sortWrap, searchInput, boardClearBtn);
+  box.append(filterBar);
+
+  boardCardsContainer = el("div", "board-cards");
+  populateBoardCards(boardCardsContainer);
+  box.append(boardCardsContainer);
+}
+
+async function loadBoard() {
+  if (currentView() !== VIEWS.FACTORY) return;
+  try {
+    const r = await fetch("/api/board");
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    renderBoard(await r.json());
+  } catch (e) {
+    renderBoardError(e);
+  }
+}
+
+// Debounce (ms) for hub-event re-fetches of the board and metrics views.
+// Overridable via window.REFRESH_DEBOUNCE_MS so the UI test suite can run
+// fast; browsers never set it, so production keeps the 3s cadence.
+const REFRESH_DEBOUNCE_MS = (typeof window !== "undefined" && window.REFRESH_DEBOUNCE_MS > 0)
+  ? window.REFRESH_DEBOUNCE_MS
+  : 3000;
+
+let boardRefreshTimer = 0;
+function scheduleBoardRefresh() {
+  if (currentView() !== VIEWS.FACTORY) return;
+  clearTimeout(boardRefreshTimer);
+  boardRefreshTimer = setTimeout(() => loadBoard(), REFRESH_DEBOUNCE_MS);
+}
+
+// ────────────────────────────────────────────────---------------- new issue modal (board)
+
+// showIssueModal opens the issue modal, optionally pre-filled with a session's
+// repo, extracted title/body, and the session_id attached to the submission.
+function showIssueModal({ repo = "", title = "", body = "", sessionId = "", drafts = [] } = {}) {
+  $("#new-modal").hidden = true;
+  $("#fork-modal").hidden = true;
+  $("#policy-modal").hidden = true;
+  $("#release-modal").hidden = true;
+  const errBox = $("#im-error");
+  if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  const repoEl = $("#im-repo"); if (repoEl) repoEl.value = repo || "";
+  const titleEl = $("#im-title"); if (titleEl) titleEl.value = title || "";
+  const bodyEl = $("#im-body"); if (bodyEl) bodyEl.value = body || "";
+  const solveEl = $("#im-solve"); if (solveEl) solveEl.checked = false;
+  const sidEl = $("#im-session-id"); if (sidEl) sidEl.value = sessionId || "";
+  // Draft picker: one row per draft title. Clicking a row pre-fills the
+  // title/body fields with that draft (the modal keeps the same session_id).
+  const picker = $("#im-drafts");
+  if (picker) {
+    picker.hidden = true;
+    picker.textContent = "";
+    if (Array.isArray(drafts) && drafts.length > 1) {
+      picker.hidden = false;
+      const rows = [];
+      drafts.forEach((d, i) => {
+        const label = (d && String(d.title || "").trim()) || `Draft ${i + 1}`;
+        const row = el("button", "im-draft-row" + (i === 0 ? " active" : ""), label);
+        row.type = "button";
+        row.title = "Use this draft";
+        row.onclick = () => {
+          if (titleEl) titleEl.value = (d && d.title) || "";
+          if (bodyEl) bodyEl.value = (d && d.body) || "";
+          rows.forEach((r, j) => r.classList.toggle("active", j === i));
+        };
+        rows.push(row);
+        picker.append(row);
+      });
+    }
+  }
+  $("#issue-modal").hidden = false;
+  $("#modal-backdrop").hidden = false;
+  const focusEl = titleEl || $("#im-repo");
+  if (focusEl && focusEl.focus) focusEl.focus();
+}
+
+function openIssueModal() {
+  showIssueModal();
+}
+
+function closeIssueModal(reset) {
+  if (reset) {
+    const repo = $("#im-repo"); if (repo) repo.value = "";
+    const title = $("#im-title"); if (title) title.value = "";
+    const body = $("#im-body"); if (body) body.value = "";
+    const solve = $("#im-solve"); if (solve) solve.checked = false;
+    const sid = $("#im-session-id"); if (sid) sid.value = "";
+  }
+  const errBox = $("#im-error");
+  if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  $("#issue-modal").hidden = true;
+  $("#modal-backdrop").hidden = true;
+}
+
+$("#im-cancel").onclick = () => closeIssueModal(true);
+$("#issue-modal").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errBox = $("#im-error");
+  const showError = (msg) => {
+    if (!errBox) return;
+    errBox.hidden = false;
+    errBox.textContent = msg;
+  };
+  if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  const repo = ($("#im-repo").value || "").trim();
+  const title = ($("#im-title").value || "").trim();
+  const body = $("#im-body").value || "";
+  const solve = !!$("#im-solve").checked;
+  const sessionId = String(($("#im-session-id") && $("#im-session-id").value) || "").trim();
+  if (!repo || !title) {
+    showError("Repo and title are required");
+    return;
+  }
+  const submitBtn = $("#im-submit");
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const payload = { repo, title, body, solve };
+    if (sessionId) payload.session_id = sessionId;
+    await postBoardAction("/api/board/issues", payload);
+    closeIssueModal(true);
+    if (currentView() === VIEWS.FACTORY) void loadBoard();
+  } catch (err) {
+    showError((err && err.message) || "issue creation failed");
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+});
+
+// ───────── policy modal (board) ─────────
+
+// policyModalRows returns one row per automerge block, with actuals vs. limits.
+function policyModalRows(card) {
+  const policy = card.policy || {};
+  const pr = card.pr || {};
+  const rows = [];
+  if (policy.max_changed_files && !policy.within_files) {
+    rows.push({ kind: "text", text: `Exceeds maxChangedFiles: ${pr.changed_files || 0} files > limit ${policy.max_changed_files}` });
+  }
+  if (policy.max_changed_lines && !policy.within_lines) {
+    const lines = (pr.additions || 0) + (pr.deletions || 0);
+    rows.push({ kind: "text", text: `Exceeds maxChangedLines: ${lines} lines (+${pr.additions || 0}/−${pr.deletions || 0}) > limit ${policy.max_changed_lines}` });
+  }
+  const hits = Array.isArray(policy.blocked_path_hits) ? policy.blocked_path_hits : [];
+  if (hits.length) rows.push({ kind: "list", text: "Blocked paths touched:", items: hits });
+  return rows;
+}
+
+// openPolicyModal shows why a PR would not auto-merge, reusing the shared
+// #modal-backdrop (Escape and the Close button dismiss it, as for the other modals).
+function openPolicyModal(card) {
+  if (!card || !card.policy) return;
+  const pr = card.pr || {};
+  const num = pr.number != null ? `#${pr.number}` : "PR";
+  const titleEl = $("#policy-modal-title");
+  if (titleEl) titleEl.textContent = `PR ${num} — no auto-merge · ${card.repo || "(no repo)"}`;
+  const body = $("#policy-modal-body");
+  if (body) {
+    body.textContent = "";
+    for (const row of policyModalRows(card)) {
+      if (row.kind === "list") {
+        body.append(el("div", "policy-modal-row", row.text));
+        const ul = el("ul", "policy-modal-paths");
+        for (const p of row.items) ul.append(el("li", "", p));
+        body.append(ul);
+      } else {
+        body.append(el("div", "policy-modal-row", row.text));
+      }
+    }
+  }
+  $("#new-modal").hidden = true;
+  $("#fork-modal").hidden = true;
+  $("#issue-modal").hidden = true;
+  $("#release-modal").hidden = true;
+  $("#policy-modal").hidden = false;
+  $("#modal-backdrop").hidden = false;
+}
+
+function closePolicyModal() {
+  $("#policy-modal").hidden = true;
+  $("#modal-backdrop").hidden = true;
+}
+
+$("#policy-modal-close").onclick = () => closePolicyModal();
+
+// ───────── release modal (board) ─────────
+
+// releaseModalLink returns the best clickable link for a matching card.
+function releaseModalLink(card) {
+  const pr = card.pr;
+  if (pr && pr.html_url) return pr.html_url;
+  const issue = card.issue;
+  if (issue && issue.html_url) return issue.html_url;
+  return "";
+}
+
+// releaseModalID names the issue/PR a card stitches to.
+function releaseModalID(card) {
+  const pr = card.pr;
+  if (pr && pr.number) return `PR #${pr.number}`;
+  const issue = card.issue;
+  if (issue && issue.number) return `issue #${issue.number}`;
+  const n = card.issue_number || card.pr_number;
+  if (n && card.issue_number) return `issue #${card.issue_number}`;
+  if (n) return `PR #${card.pr_number}`;
+  return card.repo || "(no repo)";
+}
+
+// releaseModalRepoState returns the card's merge state label.
+function releaseModalState(card) {
+  const pr = card.pr;
+  if (pr) return pr.merged ? "merged" : "unmerged";
+  const issue = card.issue;
+  if (issue && issue.state === "closed") return "closed";
+  return "open";
+}
+
+// openReleaseModal lists every tracked card whose release tag matches the
+// clicked card's, grouped by issue/PR, reusing the shared #modal-backdrop.
+function openReleaseModal(card) {
+  if (!card || !card.release || !card.release.tag) return;
+  const tag = card.release.tag;
+  const titleEl = $("#release-modal-title");
+  if (titleEl) titleEl.textContent = `${tag} · ${card.repo || "(no repo)"}`;
+  const body = $("#release-modal-body");
+  if (body) {
+    body.textContent = "";
+    const all = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+    const matching = all.filter((c) => c && c.release && c.release.tag === tag && c.repo === card.repo);
+    if (!matching.length) {
+      body.append(el("div", "dim", "No tracked cards reference this release yet."));
+    } else {
+      const groups = [];
+      const byKey = new Map();
+      for (const c of matching) {
+        const pr = c.pr;
+        const issue = c.issue;
+        const key = pr && pr.number ? `p:${pr.number}` : (issue && issue.number ? `i:${issue.number}` : `r:${releaseModalID(c)}`);
+        let entry = byKey.get(key);
+        if (!entry) {
+          entry = { key, prNumber: pr && pr.number ? pr.number : null, issueNumber: issue && issue.number ? issue.number : (c.issue_number || null), cards: [] };
+          byKey.set(key, entry);
+          groups.push(entry);
+        }
+        entry.cards.push(c);
+      }
+      for (const group of groups) {
+        const headerBits = [];
+        if (group.prNumber) headerBits.push(`PR #${group.prNumber}`);
+        if (group.issueNumber) headerBits.push(`issue #${group.issueNumber}`);
+        body.append(el("div", "release-modal-group-meta", headerBits.join(" · ") || "release"));
+        for (const c of group.cards) {
+          const row = el("div", "release-modal-row");
+          const title = (c.pr && c.pr.title) || (c.issue && c.issue.title) || "";
+          const link = releaseModalLink(c);
+          if (title && link) {
+            const a = el("a", "board-link", title);
+            a.href = link; a.target = "_blank"; a.rel = "noopener noreferrer";
+            row.append(a);
+          } else if (title) {
+            row.append(el("span", "", title));
+          }
+          const pr = c.pr;
+          const meta = el("span", "dim", `${releaseModalID(c)} · ${releaseModalState(c)}`);
+          row.append(meta);
+          body.append(row);
+        }
+      }
+    }
+  }
+  $("#new-modal").hidden = true;
+  $("#fork-modal").hidden = true;
+  $("#issue-modal").hidden = true;
+  $("#policy-modal").hidden = true;
+  $("#release-modal").hidden = false;
+  $("#modal-backdrop").hidden = false;
+}
+
+function closeReleaseModal() {
+  $("#release-modal").hidden = true;
+  $("#modal-backdrop").hidden = true;
+}
+
+$("#release-modal-close").onclick = () => closeReleaseModal();

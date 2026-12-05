@@ -1,8 +1,9 @@
 // Unit tests for the Escape keybinding, Stop button, and /abort slash command
-// in ui/static/app.js (issue #12).
+// in the ui/static classic scripts (issues #12, #217).
 //
-// app.js is a classic script (no exports) that boots immediately, so each test
-// runs it in a fresh node:vm context with a minimal fake DOM + fetch/EventSource
+// The UI is three classic scripts (app.js, board.js, metrics.js) loaded in
+// order, sharing one global scope. They boot immediately, so each test runs
+// them in a fresh node:vm context with a minimal fake DOM + fetch/EventSource
 // stubs. The boot sequence and early paint are driven to completion before real
 // user interactions (Escape keydown, Stop button click, /abort in the input)
 // are simulated through the DOM stubs.
@@ -15,7 +16,8 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const APP_JS = readFileSync(path.join(__dirname, "static", "app.js"), "utf8");
+const UI_SCRIPTS = ["app.js", "board.js", "metrics.js"];
+const readUI = (f) => readFileSync(path.join(__dirname, "static", f), "utf8");
 
 const baseMeta = {
   session_id: "sess_1",
@@ -382,7 +384,9 @@ async function bootApp(opts) {
   if (opts && opts.hash) env.location.hash = opts.hash;
   if (opts && opts.holdTranscripts) env.holdTranscripts();
   if (opts && opts.holdRepos) env.holdRepos();
-  vm.runInContext(APP_JS, env.context, { filename: "app.js" });
+  for (const f of UI_SCRIPTS) {
+    vm.runInContext(readUI(f), env.context, { filename: f });
+  }
   const title = (opts && opts.storedView === "factory")
     ? "factory"
     : (opts && opts.storedView === "metrics")
