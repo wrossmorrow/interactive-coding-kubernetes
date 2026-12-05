@@ -1765,6 +1765,12 @@ type prCacheEnvelope struct {
 	Reviews []PullReview     `json:"reviews,omitempty"`
 	Checks  []CheckRunInfo   `json:"checks,omitempty"`
 	Runs    []ActionsRunInfo `json:"runs,omitempty"`
+	// RunsKnown records that the push-run set was definitively fetched,
+	// including a definitively empty set. JSON omitempty drops an empty
+	// (even non-nil) Runs slice, so without this flag a receiving replica
+	// hydrating a merged PR's row cannot tell "definitively zero runs"
+	// apart from "never fetched".
+	RunsKnown bool `json:"runs_known,omitempty"`
 }
 
 // parseCacheTime parses an ISO-8601 timestamp for a cache-record projection;
@@ -1954,7 +1960,11 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 					}
 					w.checksData[ck] = env.Checks
 				}
-				if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && len(env.Runs) > 0 {
+				if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && (len(env.Runs) > 0 || env.RunsKnown) {
+					// Hydrate the run set's definitiveness regardless of whether
+					// the payload is empty: a definitively empty set (RunsKnown)
+					// must restore runsFetched, or the vacuous-terminal streak on
+					// this replica could never advance on 304-only sweeps.
 					rk := rec.Repo + "#" + env.Pull.MergeCommitSHA
 					if !jsonDeepEqual(w.runsData[rk], env.Runs) {
 						changed = true
@@ -2084,10 +2094,15 @@ func (w *TaskWatcher) upsertPRCache(ctx context.Context, repo string, pr int) {
 		env.Checks = w.checksData[repo+"#"+env.Pull.HeadSHA]
 	}
 	if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" {
-		if v, ok := w.etags["runs:"+repo+"#"+env.Pull.MergeCommitSHA]; ok {
+		rk := repo + "#" + env.Pull.MergeCommitSHA
+		if v, ok := w.etags["runs:"+rk]; ok {
 			rec.ETags["runs"] = v
 		}
-		env.Runs = w.runsData[repo+"#"+env.Pull.MergeCommitSHA]
+		env.Runs = w.runsData[rk]
+		// Persist the definitiveness signal (including for a definitively
+		// empty set, whose JSON serialization omitempty drops) so warm
+		// hydration can restore runsFetched on a fresh replica.
+		env.RunsKnown = w.runsFetched[rk]
 	}
 	for _, kind := range []string{"pr", "files", "pr-reviews"} {
 		if v, ok := w.etags[kind+":"+key]; ok {
@@ -3001,9 +3016,13 @@ func (w *TaskWatcher) fetchActionsRuns(ctx context.Context, repo string, sha str
 	}
 	key2 := fmt.Sprintf("%s#%s", repo, sha)
 	if notModified {
-		// Stored data is unchanged and remains definitive.
+		// Stored data is unchanged and remains definitive. A 304 answering
+		// the etag we sent proves the stored — possibly empty — run set is
+		// unchanged and definitive, so mark the set fetched even if the
+		// payload was not (re)materialized on this replica (warm hydration
+		// restores the etag; an empty hydrated set may not be in runsData).
 		w.mu.Lock()
-		if _, seen := w.runsData[key2]; seen {
+		if _, seen := w.runsData[key2]; seen || etag != "" {
 			w.runsFetched[key2] = true
 		}
 		w.mu.Unlock()

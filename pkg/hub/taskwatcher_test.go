@@ -2784,6 +2784,72 @@ func TestBoardZeroPushRunsTerminalWithRealFetcher(t *testing.T) {
 	}
 }
 
+// TestBoardWarmHydrationEmptyRunsTerminal304Only (#203): a replica hydrated
+// from a store snapshot of a merged PR with a definitively empty push-run set
+// must reach the vacuous terminal after emptyRunsTerminalSweeps sweeps even
+// when every runs fetch is a 304 — the runs etag hydrates and the stored
+// empty set is never re-materialized as a fresh payload, so the definiteness
+// signal (runs_known in the envelope / the 304 itself) must carry runsFetched.
+func TestBoardWarmHydrationEmptyRunsTerminal304Only(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	cache := state.NewMemoryBoardCacheStore()
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha"}
+	fetcher.checks["o/r#hsha"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	// Definitively empty push-run set: fetched fresh once, every later fetch
+	// is a 304 (the fake keeps the etag it issued).
+	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{}
+
+	ctx := context.Background()
+
+	// Phase 1: a peer replica performs the fresh empty fetch and writes the
+	// row through. The empty Runs payload is dropped by JSON omitempty, so
+	// runs_known must carry the definiteness signal in the persisted envelope.
+	w1 := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithBoardCache(cache))
+	w1.PollOnce(ctx)
+
+	snap, err := cache.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.PRs) != 1 {
+		t.Fatalf("store rows = %+v, want 1 PR", snap.PRs)
+	}
+	if snap.PRs[0].ETags["runs"] == "" {
+		t.Fatalf("store row ETags = %+v, want a runs etag", snap.PRs[0].ETags)
+	}
+	var env map[string]any
+	if err := json.Unmarshal(snap.PRs[0].Data, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env["runs_known"] != true {
+		t.Fatalf("envelope = %s, want runs_known:true for a definitively empty run set", snap.PRs[0].Data)
+	}
+
+	// Phase 2: a fresh replica (hub restart) hydrates from the snapshot; the
+	// hydrated runs etag makes every runs fetch a 304. After
+	// emptyRunsTerminalSweeps (3) sweeps the card must be vacuously terminal:
+	// polling stops, with zero fresh (non-304) runs fetches.
+	w2 := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithBoardCache(cache))
+	freshRuns := fetcher.callsFor("etag:runs:o/r#msha")
+	for i := 0; i < 3; i++ { // emptyRunsTerminalSweeps
+		w2.PollOnce(ctx)
+	}
+	if got := fetcher.callsFor("etag:runs:o/r#msha"); got != freshRuns {
+		t.Fatalf("fresh runs fetches = %d, want %d (304-only sweeps must not issue fresh runs fetches)", got, freshRuns)
+	}
+	pullCalls := fetcher.callsFor("pull:")
+	w2.PollOnce(ctx)
+	if fetcher.callsFor("pull:") != pullCalls {
+		t.Fatalf("pull calls grew after vacuous-terminal sweep: %d -> %d", pullCalls, fetcher.callsFor("pull:"))
+	}
+}
+
 func TestBoardReleaseRetriesAfterTransientCompareError(t *testing.T) {
 	t.Parallel()
 	store := newStore(t)
