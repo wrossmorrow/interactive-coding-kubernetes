@@ -34,6 +34,7 @@ type Config struct {
 	HubBaseURL              string     // Internal URL passed to spawned pi-sessiond instances
 	ArchiveSinkToken        string     // Shared bearer token for agentrunner POST /internal/archive
 	MCPTokens               []MCPToken // Read-only repo-scoped bearer tokens for POST /mcp
+	TokenSigningKey         []byte     // optional shared HMAC-SHA256 key (>=32 bytes) enabling stateless per-session token derivation for multi-replica hubs; empty = legacy random in-memory tokens
 	TokenLookup             func(sessionID string) (string, bool)
 	AnalystTokenLookup      func(sessionID string) (string, bool)
 	AllowedHosts            []string
@@ -121,6 +122,16 @@ func NewServer(cfg Config) *Server {
 		repoListCacheTTL = 0 // explicitly disabled
 	}
 	tm := NewTokenManager()
+	if len(cfg.TokenSigningKey) > 0 {
+		var terr error
+		tm, terr = NewTokenManagerWithSigningKey(cfg.TokenSigningKey)
+		if terr != nil {
+			// Fail-fast: an unusable signing key must not silently degrade to
+			// per-process random tokens on a multi-replica deployment.
+			log.Fatalf("invalid token signing key: %v", terr)
+		}
+		log.Printf("stateless per-session token mode enabled (shared signing key)")
+	}
 	if cfg.TokenLookup != nil {
 		tm.SetLookup(cfg.TokenLookup)
 	}

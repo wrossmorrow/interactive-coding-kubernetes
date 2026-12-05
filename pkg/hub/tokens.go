@@ -1,9 +1,13 @@
 package hub
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"sync"
 )
@@ -11,19 +15,59 @@ import (
 // TokenManager issues and verifies per-session scoped bearer tokens so each
 // pi-sessiond sandbox can only access its own session's objects on session-hub.
 // It also manages separate read-only analyst tokens for /internal/analyst/*.
+//
+// TokenManager operates in one of two modes:
+//   - Legacy (default): tokens are random 32-byte hex values held in an
+//     in-memory map; cross-process recovery relies on the optional durable
+//     lookups (SetLookup/SetAnalystLookup).
+//   - Signing-key (stateless): built via NewTokenManagerWithSigningKey with a
+//     shared HMAC-SHA256 key; per-session tokens are derived deterministically
+//     so every hub replica holding the key can verify any sandbox pod's token
+//     with zero DB/Secret lookup. Analyst tokens remain random in both modes.
 type TokenManager struct {
 	mu            sync.RWMutex
 	tokens        map[string]string // sessionID -> write-scoped session token
 	analystTokens map[string]string // sessionID -> read-only analyst token
 	lookup        func(sessionID string) (string, bool)
 	analystLookup func(sessionID string) (string, bool)
+	signingKey    []byte // non-nil enables stateless deterministic token derivation
 }
+
+// tokenSigningKeyPrefix is domain-separated so derived session tokens can
+// never collide with tokens derived for other purposes from the same key.
+const tokenSigningKeyPrefix = "pi-session-token:"
 
 func NewTokenManager() *TokenManager {
 	return &TokenManager{
 		tokens:        map[string]string{},
 		analystTokens: map[string]string{},
 	}
+}
+
+// minSigningKeyLen is the minimum accepted length (in bytes) for the shared
+// HMAC signing key.
+const minSigningKeyLen = 32
+
+// NewTokenManagerWithSigningKey returns a stateless TokenManager that derives
+// per-session tokens as HMAC-SHA256(key, "pi-session-token:"+sessionID), so
+// any hub replica holding the same key verifies tokens issued by any other
+// replica without durable lookups. The key must be at least 32 bytes.
+func NewTokenManagerWithSigningKey(key []byte) (*TokenManager, error) {
+	if len(key) < minSigningKeyLen {
+		return nil, errors.New("token signing key must be at least 32 bytes")
+	}
+	m := NewTokenManager()
+	m.signingKey = key
+	return m, nil
+}
+
+// deriveToken returns the deterministic session token for sessionID in
+// signing-key mode: base64.RawURLEncoding (no padding) of
+// HMAC-SHA256(key, "pi-session-token:"+sessionID).
+func deriveToken(key []byte, sessionID string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(tokenSigningKeyPrefix + sessionID))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 // SetLookup configures an optional durable fallback (e.g. reading a per-session
@@ -99,20 +143,38 @@ func (m *TokenManager) VerifyAnalyst(token string) bool {
 	return false
 }
 
-// Issue returns a freshly generated bearer token bound exclusively to sessionID.
+// Issue returns a bearer token bound exclusively to sessionID. In signing-key
+// mode the token is derived deterministically (the same input always yields
+// the same token) and is still cached so Get behaves identically; in legacy
+// mode a fresh random token is generated and stored.
 func (m *TokenManager) Issue(sessionID string) string {
-	b := make([]byte, 32)
-	_, _ = rand.Read(b)
-	tok := hex.EncodeToString(b)
+	var tok string
+	m.mu.RLock()
+	key := m.signingKey
+	m.mu.RUnlock()
+	if key != nil {
+		tok = deriveToken(key, sessionID)
+	} else {
+		b := make([]byte, 32)
+		_, _ = rand.Read(b)
+		tok = hex.EncodeToString(b)
+	}
 	m.mu.Lock()
 	m.tokens[sessionID] = tok
 	m.mu.Unlock()
 	return tok
 }
 
-// Get returns the current token for sessionID, falling back to the durable
-// lookup (if configured) on cache miss.
+// Get returns the current token for sessionID. In signing-key mode it returns
+// the derived token (authoritative, no lookup needed); in legacy mode it falls
+// back to the durable lookup (if configured) on cache miss.
 func (m *TokenManager) Get(sessionID string) (string, bool) {
+	m.mu.RLock()
+	key := m.signingKey
+	m.mu.RUnlock()
+	if key != nil {
+		return deriveToken(key, sessionID), true
+	}
 	m.mu.RLock()
 	tok, ok := m.tokens[sessionID]
 	lookup := m.lookup
@@ -131,10 +193,19 @@ func (m *TokenManager) Get(sessionID string) (string, bool) {
 	return "", false
 }
 
-// Verify checks whether token is valid for sessionID.
+// Verify checks whether token is valid for sessionID. In signing-key mode it
+// recomputes the expected derived token and compares in constant time, so no
+// map or durable-lookup access is needed — any replica holding the key
+// verifies any pod's token with zero DB lookup. Legacy mode behaves as before.
 func (m *TokenManager) Verify(sessionID, token string) bool {
 	if token == "" {
 		return false
+	}
+	m.mu.RLock()
+	key := m.signingKey
+	m.mu.RUnlock()
+	if key != nil {
+		return subtle.ConstantTimeCompare([]byte(deriveToken(key, sessionID)), []byte(token)) == 1
 	}
 	want, ok := m.Get(sessionID)
 	if !ok || want == "" {
@@ -148,8 +219,15 @@ func (m *TokenManager) Verify(sessionID, token string) bool {
 // after a concurrent Spawn reused or re-created the shared token secret,
 // the hub verifies against the token the sandbox pod was actually started
 // with. It returns false when no durable lookup is configured or holds a
-// token.
+// token. In signing-key mode it is a no-op returning false: the derived
+// token is authoritative and there is nothing to sync.
 func (m *TokenManager) Reconcile(sessionID string) bool {
+	m.mu.RLock()
+	key := m.signingKey
+	m.mu.RUnlock()
+	if key != nil {
+		return false
+	}
 	m.mu.RLock()
 	lookup := m.lookup
 	m.mu.RUnlock()
@@ -166,7 +244,18 @@ func (m *TokenManager) Reconcile(sessionID string) bool {
 	return true
 }
 
-// Revoke removes the active tokens for sessionID.
+// Revoke removes the active tokens for sessionID (called by NotifyExit and
+// handleCloseSession). In legacy mode this invalidates the session's token,
+// so subsequent ingest/status requests for that session fail with 401.
+// In signing-key mode Revoke cannot invalidate the derived token: it remains
+// verifiable on every replica holding the key until the key is rotated. In
+// particular, closed/paused sessions are NOT fully cut off — the internal
+// ingest path (pkg/hub/ingest.go handleInternalPutObject) has no session
+// status guard, so parts/workspace/metrics/metadata uploads for a closed
+// session still succeed in key mode; mergeHubMetadata only preserves the
+// closed status in the merged metadata. This is the accepted stateless
+// trade-off; a shared deny-list or a closed-session check in the ingest path
+// is explicitly out of scope (follow-up candidate).
 func (m *TokenManager) Revoke(sessionID string) {
 	m.mu.Lock()
 	delete(m.tokens, sessionID)
