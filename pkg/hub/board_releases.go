@@ -1,0 +1,594 @@
+package hub
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+const (
+	// releaseProbeBudgetCeiling is the absolute cap on the FetchCompare
+	// budget for release resolution per repo per tag-set change. The budget
+	// is normally sized from actual need (unresolved merged PRs × the
+	// per-PR probe count, tags + slack, since every resolution crawls the
+	// tag list oldest-first); the ceiling only bounds pathological repos so
+	// one sweep cannot issue an unbounded number of compare calls. PRs
+	// beyond the budget stay unresolved until the next sweep tops the
+	// budget up (or the next tag-set change resets it).
+	releaseProbeBudgetCeiling = 2000
+	// releaseProbeBudgetDefault is the fallback budget when a repo's budget
+	// has not been sized yet for the current tag set (missing map key).
+	releaseProbeBudgetDefault = 200
+)
+
+// semverTagRe matches full "vMAJOR.MINOR.PATCH" tags with an optional
+// pre-release suffix (e.g. v0.1.10, v1.0.0-rc.1). Floating aliases like
+// "v0" or "v0.1" and non-version tags (e.g. "snapshot-1") do not match.
+var semverTagRe = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(-.+)?$`)
+
+// semverParts is a parsed full-semver tag used for numeric ordering.
+type semverParts struct {
+	major, minor, patch int
+	pre                 string // "" when absent, e.g. "-rc.1"
+}
+
+func parseSemverTag(tag string) (semverParts, bool) {
+	m := semverTagRe.FindStringSubmatch(tag)
+	if m == nil {
+		return semverParts{}, false
+	}
+	maj, err1 := strconv.Atoi(m[1])
+	min, err2 := strconv.Atoi(m[2])
+	pat, err3 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return semverParts{}, false
+	}
+	return semverParts{maj, min, pat, m[4]}, true
+}
+
+// semverNumericIdent reports whether id is a numeric semver identifier (digits
+// only) and returns it with leading zeros stripped for integer comparison
+// ("0" for all-zero ids). The stripped form lets us compare arbitrarily large
+// numbers by (length, lexicographic) without overflow.
+func semverNumericIdent(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return "", false
+		}
+	}
+	trimmed := strings.TrimLeft(id, "0")
+	if trimmed == "" {
+		trimmed = "0"
+	}
+	return trimmed, true
+}
+
+// compareSemverPre compares two pre-release suffixes per semver §11. Suffixes
+// may include the leading "-". Identifiers are split on "." and compared in
+// order: all-numeric identifiers compare as integers, other identifiers
+// compare as ASCII strings, and a numeric identifier always sorts lower than
+// an alphanumeric one. When one identifier list is a prefix of the other, the
+// shorter list sorts lower. Returns -1, 0, or 1.
+func compareSemverPre(a, b string) int {
+	as := strings.Split(strings.TrimPrefix(a, "-"), ".")
+	bs := strings.Split(strings.TrimPrefix(b, "-"), ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		x, y := as[i], bs[i]
+		xn, xIsNum := semverNumericIdent(x)
+		yn, yIsNum := semverNumericIdent(y)
+		switch {
+		case xIsNum && yIsNum:
+			if len(xn) != len(yn) {
+				if len(xn) < len(yn) {
+					return -1
+				}
+				return 1
+			}
+			if xn != yn {
+				if xn < yn {
+					return -1
+				}
+				return 1
+			}
+		case xIsNum:
+			return -1 // numeric identifiers sort lower than alphanumeric
+		case yIsNum:
+			return 1
+		default:
+			if x != y {
+				if x < y {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
+	switch {
+	case len(as) < len(bs):
+		return -1 // a prefix identifier list is older
+	case len(as) > len(bs):
+		return 1
+	}
+	return 0
+}
+
+// sortTagsSemverDesc normalizes a tag list to newest-first for release
+// resolution and LatestTags. It also reports whether the list was semver-
+// sorted (true); neither order is commit-time ancestry order, so tag
+// containment is never guaranteed monotonic and resolveRelease crawls
+// oldest-first regardless (see resolveRelease).
+//
+// When at least one tag parses as full vMAJOR.MINOR.PATCH, it filters the
+// list to those semver names and sorts them by true numeric semver: major,
+// minor, patch, then pre-release per semver §11 (a tag with a pre-release is
+// older than the same x.y.z; suffixes compared dot-by-dot), with tag name
+// ascending as a deterministic tie-break. Non-semver aliases are dropped so
+// they can never win or shadow a real release.
+//
+// When no tag parses as full semver (date-based, alias-only, or otherwise
+// non-semver repos), it keeps every tag in the order GitHub returned it
+// (newest-first per the list-tags API) and reports false. Neither order is
+// commit-time ancestry order, so resolveRelease crawls the list oldest-first
+// regardless of which order it came back in.
+func sortTagsSemverDesc(tags []BoardRelease) ([]BoardRelease, bool) {
+	type tagSemver struct {
+		release BoardRelease
+		parts   semverParts
+	}
+	kept := make([]tagSemver, 0, len(tags))
+	for _, t := range tags {
+		parts, ok := parseSemverTag(t.Tag)
+		if !ok {
+			continue
+		}
+		kept = append(kept, tagSemver{t, parts})
+	}
+	if len(kept) == 0 {
+		// No real semver releases exist for this repo: drop nothing and
+		// keep GitHub's order (not semver-sorted).
+		out := make([]BoardRelease, len(tags))
+		copy(out, tags)
+		return out, false
+	}
+	sort.SliceStable(kept, func(i, j int) bool {
+		a, b := kept[i], kept[j]
+		if a.parts.major != b.parts.major {
+			return a.parts.major > b.parts.major
+		}
+		if a.parts.minor != b.parts.minor {
+			return a.parts.minor > b.parts.minor
+		}
+		if a.parts.patch != b.parts.patch {
+			return a.parts.patch > b.parts.patch
+		}
+		if a.parts.pre == b.parts.pre {
+			return a.release.Tag < b.release.Tag
+		}
+		if a.parts.pre == "" {
+			return true // no pre-release is newer than a pre-release
+		}
+		if b.parts.pre == "" {
+			return false
+		}
+		return compareSemverPre(a.parts.pre, b.parts.pre) > 0
+	})
+	out := make([]BoardRelease, 0, len(kept))
+	for _, k := range kept {
+		out = append(out, k.release)
+	}
+	return out, true
+}
+
+// fetchTags refreshes the per-repo tag cache. changed reports whether the
+// tag set changed (or was first populated); when it does, cached release
+// resolutions for the repo are invalidated per
+// invalidateReleaseCacheForRepoLocked: a push that adds only strictly newer
+// tags preserves already-resolved chips, anything else (including out-of-
+// order tag additions) re-resolves cards against the new tags on the next
+// sweep.
+func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
+	key := "tags:" + repo
+	w.mu.Lock()
+	etag := w.etags[key]
+	w.mu.Unlock()
+	tags, newETag, notModified, err := w.fetcher.FetchTags(ctx, repo, etag)
+	if err != nil {
+		w.logFetchError(ctx, "board poll %s tags: %v", repo, err)
+		return false
+	}
+	w.mu.Lock()
+	w.tagsFetched[repo] = true
+	w.mu.Unlock()
+	if notModified {
+		return false
+	}
+	if tags == nil {
+		tags = []BoardRelease{}
+	}
+	// Normalize newest-first (semver-sorted when full semver tags exist,
+	// GitHub order otherwise) before change detection so the cache is
+	// stable across ETag 304/refetch cycles.
+	tags, _ = sortTagsSemverDesc(tags)
+	w.mu.Lock()
+	prev := w.tagsData[repo]
+	changed := !jsonDeepEqual(prev, tags)
+	w.tagsData[repo] = tags
+	if newETag != "" {
+		w.etags[key] = newETag
+	}
+	var invalidated []int
+	if changed {
+		invalidated = w.invalidateReleaseCacheForRepoLocked(repo, prev, tags)
+	}
+	w.mu.Unlock()
+	if changed || newETag != "" {
+		w.upsertRepoCache(ctx, repo)
+	}
+	// Write the invalidated release state through to the store: the clear
+	// above only mutates the in-memory maps, so a persisted row still
+	// carrying the old ReleaseTag/ReleaseResolved would be resurrected by
+	// warm hydration on the next startup — re-applying a stale chip and
+	// releaseDone forever, skipping re-resolution against the new tag set.
+	// Re-persisting each affected PR row here records the cleared
+	// (unresolved) state; later resolutions in this sweep write fresh
+	// results on top.
+	for _, pr := range invalidated {
+		w.upsertPRCache(ctx, repo, pr)
+	}
+	return changed
+}
+
+// LatestTags returns the newest known tag per repo (the first entry in each
+// repo's list — GitHub list-tags returns newest-first). Repos with an empty
+// list or an empty first tag name are skipped. Returns an empty map when
+// nothing is known so the JSON field is omitted.
+func (w *TaskWatcher) LatestTags() map[string]string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := map[string]string{}
+	for repo, tags := range w.tagsData {
+		if len(tags) == 0 {
+			continue
+		}
+		if tag := strings.TrimSpace(tags[0].Tag); tag != "" {
+			out[repo] = tag
+		}
+	}
+	return out
+}
+
+// resolveReleases resolves the release chip for every merged, tracked card
+// of each repo — regardless of card poll-eligibility — and reports whether
+// anything changed (new fetch data or newly resolved releases). PR state is
+// fetched for tracked cards whose PR is not yet cached, so a fresh watcher
+// (post hub-restart) discovers merge commits for cards it would never poll.
+// Jobs run concurrently on the bounded board-poll worker pool, newest card
+// first, so the top of the board resolves first on a cold start. The
+// per-repo FetchCompare budget for the current tag set is sized from actual
+// need (unresolved merged PRs × the per-PR probe count, capped)
+// so budget-starved resolutions complete within the same tag-set change
+// instead of waiting for the next tag push.
+func (w *TaskWatcher) resolveReleases(ctx context.Context, cards []*taskCard, sweep *sweepState) {
+	type releaseJob struct {
+		repo string
+		card *taskCard
+	}
+	byRepo := map[string][]*taskCard{}
+	repos := make([]string, 0, len(cards))
+	jobs := make([]releaseJob, 0, len(cards))
+	for _, c := range cards {
+		if c == nil || c.prNumber <= 0 {
+			continue
+		}
+		repo := strings.TrimSpace(c.repo)
+		if repo == "" {
+			continue
+		}
+		if _, ok := byRepo[repo]; !ok {
+			repos = append(repos, repo)
+		}
+		byRepo[repo] = append(byRepo[repo], c)
+	}
+	sort.Strings(repos)
+	for _, repo := range repos {
+		// Without a known, non-empty tag set there is nothing to resolve
+		// (no chips are possible), so skip the repo entirely — including
+		// its per-card PR fetches.
+		w.mu.Lock()
+		tagsKnown := w.tagsFetched[repo]
+		nTags := len(w.tagsData[repo])
+		w.mu.Unlock()
+		if !tagsKnown || nTags == 0 {
+			continue
+		}
+		// Queue one job per tracked card whose release is not yet resolved
+		// (releaseDone unset); resolveRelease re-checks the cache under the
+		// watcher mutex, so a job can never re-probe an already-resolved PR.
+		pending := 0
+		for _, c := range byRepo[repo] {
+			w.mu.Lock()
+			done := w.releaseDone[fmt.Sprintf("%s#%d", repo, c.prNumber)]
+			w.mu.Unlock()
+			if done {
+				continue
+			}
+			jobs = append(jobs, releaseJob{repo: repo, card: c})
+			pending++
+		}
+		if pending == 0 {
+			continue
+		}
+		// No tag order (semver version order OR GitHub's tag-creation order)
+		// is commit-time ancestry order: a backport/divergent-line tag can be
+		// newer yet not contain the merge commit, so containment is never
+		// trusted to be monotonic and every resolution crawls the list
+		// oldest-first (worst case nTags compares). Size the budget from
+		// that, with per-PR slack, so all resolutions complete within this
+		// tag-set change.
+		w.ensureReleaseProbeBudget(repo, pending*(nTags+2))
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	// Newest cards first so the most recent chips appear first.
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].card.prNumber > jobs[j].card.prNumber })
+	workers := w.boardPollWorkers
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	jobCh := make(chan releaseJob)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobCh {
+				// Ensure PR state is known even for cards outside the poll
+				// window (fresh watcher after a hub restart).
+				if w.getPull(job.repo, job.card.prNumber) == nil {
+					if w.fetchPR(ctx, job.repo, job.card.prNumber) {
+						sweep.markChanged()
+					}
+				}
+				pr := w.getPull(job.repo, job.card.prNumber)
+				if pr == nil || !pr.Merged || pr.MergeCommitSHA == "" {
+					continue
+				}
+				res, found := w.resolveRelease(ctx, job.repo, pr)
+				if found {
+					sweep.markChanged()
+				}
+				if res {
+					// Persist the resolution outcome (found chip or exhausted
+					// crawl) so a warm start needs no FetchCompare probes.
+					w.upsertPRCache(ctx, job.repo, job.card.prNumber)
+				}
+			}
+		}()
+	}
+	for _, job := range jobs {
+		jobCh <- job
+	}
+	close(jobCh)
+	wg.Wait()
+}
+
+// tryReleaseProbe reports whether a release-resolution FetchCompare may be
+// issued for repo on the current tag set. It is true while budget remains;
+// the budget is sized per tag-set change by resolveReleases (see
+// ensureReleaseProbeBudget), falling back to releaseProbeBudgetDefault when
+// it has not been sized yet.
+func (w *TaskWatcher) tryReleaseProbe(repo string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, ok := w.releaseProbeBudget[repo]
+	if !ok {
+		n = releaseProbeBudgetDefault
+	}
+	if n <= 0 {
+		return false
+	}
+	w.releaseProbeBudget[repo] = n - 1
+	return true
+}
+
+// ensureReleaseProbeBudget raises the per-repo release-probe budget for the
+// current tag set to at least need FetchCompare calls, capped at
+// releaseProbeBudgetCeiling. It never lowers an existing budget.
+func (w *TaskWatcher) ensureReleaseProbeBudget(repo string, need int) {
+	if need <= 0 {
+		return
+	}
+	if need > releaseProbeBudgetCeiling {
+		need = releaseProbeBudgetCeiling
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if cur, ok := w.releaseProbeBudget[repo]; !ok || need > cur {
+		w.releaseProbeBudget[repo] = need
+	}
+}
+
+// tagsAreNewerPrefixAdditionsLocked reports whether next is prev with only
+// strictly newer tags added: every tag in prev is still present in next, AND
+// every tag of next that prev does not know sits in a strict prefix of next
+// (in the newest-first order) — no added tag lands mid-list or at the tail.
+// An out-of-order push (e.g. tagging an old commit with a lower version,
+// which sorts into the middle/tail) fails this check and falls through to
+// full invalidation, because such a tag can supersede a cached chip. An
+// empty prev (the first fetch for the repo) is never an addition: there is
+// nothing cached yet, and it keeps invalidation semantics simple.
+func tagsAreNewerPrefixAdditionsLocked(prev, next []BoardRelease) bool {
+	if len(prev) == 0 {
+		return false
+	}
+	inPrev := make(map[string]bool, len(prev))
+	for _, t := range prev {
+		inPrev[t.Tag] = true
+	}
+	inNext := make(map[string]bool, len(next))
+	for _, t := range next {
+		inNext[t.Tag] = true
+	}
+	for _, t := range prev {
+		if !inNext[t.Tag] {
+			return false
+		}
+	}
+	// In the newest-first order the added (newer) tags must all precede every
+	// known tag: an added tag appearing after a known one was pushed out of
+	// order and can supersede a cached chip.
+	seenKnown := false
+	for _, t := range next {
+		if inPrev[t.Tag] {
+			seenKnown = true
+			continue
+		}
+		if seenKnown {
+			return false
+		}
+	}
+	return true
+}
+
+// invalidateReleaseCacheForRepoLocked drops release resolutions for repo when
+// its tag set changes. When next adds only strictly newer tags to prev
+// (tagsAreNewerPrefixAdditionsLocked), already-resolved PRs keep their chips
+// — their tag still exists and still contains the merge commit, and no added
+// tag can be older than it — and only unreleased entries (releaseDone set,
+// no releaseData) are dropped so a new tag can pick them up. If any
+// previously known tag was removed, tags were added out of order, or this is
+// the first fetch, both releaseData and releaseDone are dropped for the
+// repo. The probe budget is always re-sized for the new tag count. Returns
+// the (sorted, deduped) PR numbers whose resolutions were invalidated so the
+// caller can write the cleared state through to the board cache store —
+// otherwise stale ReleaseTag/ReleaseResolved rows survive in the store and
+// warm hydration would resurrect them on the next startup. Caller must hold
+// w.mu.
+func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string, prev, next []BoardRelease) []int {
+	prefix := repo + "#"
+	affected := map[int]bool{}
+	collect := func(k string) {
+		if n, err := strconv.Atoi(k[len(prefix):]); err == nil {
+			affected[n] = true
+		}
+	}
+	if tagsAreNewerPrefixAdditionsLocked(prev, next) {
+		for k := range w.releaseDone {
+			if strings.HasPrefix(k, prefix) && w.releaseData[k] == nil {
+				delete(w.releaseDone, k)
+				collect(k)
+			}
+		}
+		delete(w.releaseProbeBudget, repo)
+		return sortedAffectedPRs(affected)
+	}
+	for k := range w.releaseData {
+		if strings.HasPrefix(k, prefix) {
+			delete(w.releaseData, k)
+			collect(k)
+		}
+	}
+	for k := range w.releaseDone {
+		if strings.HasPrefix(k, prefix) {
+			delete(w.releaseDone, k)
+			collect(k)
+		}
+	}
+	delete(w.releaseProbeBudget, repo)
+	return sortedAffectedPRs(affected)
+}
+
+// sortedAffectedPRs turns the affected-PR set from
+// invalidateReleaseCacheForRepoLocked into a deterministic slice.
+func sortedAffectedPRs(set map[int]bool) []int {
+	out := make([]int, 0, len(set))
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// resolveRelease resolves pr's merge commit to the oldest tag whose commit
+// contains it (the commit is contained in the tag iff behind_by == 0). The
+// result is cached per PR; it is recomputed only when the repo's tag set
+// changes.
+//
+// No tag order may be trusted to have monotonic containment: semver-sorted
+// lists are in version order (a newer-semver tag can point at an
+// older/maintenance-branch commit, e.g. a v2.0.0 cut from a backport
+// branch), and GitHub-ordered lists are in tag-creation order (a date-based
+// tag from a divergent line can be newer yet not contain the commit). So
+// every repo crawls the list oldest-first: probe from the oldest tag
+// upward; the first containing tag is the oldest containing tag, and only
+// an exhausted crawl proves the commit unreleased.
+//
+// Any failed compare (or an exhausted probe budget) leaves the PR
+// unresolved for retry on the next sweep (fail-open).
+//
+// resolveRelease reports (resolved, found): resolved reports whether the
+// crawl completed and the outcome was cached (chip found or exhausted-crawl
+// unreleased), found reports whether a containing tag was located.
+func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullInfo) (bool, bool) {
+	key := fmt.Sprintf("%s#%d", repo, pr.Number)
+	w.mu.Lock()
+	done := w.releaseDone[key]
+	tagsKnown := w.tagsFetched[repo]
+	tags := w.tagsData[repo]
+	w.mu.Unlock()
+	if done || !tagsKnown || len(tags) == 0 {
+		return false, false // nothing to do yet / cache already resolved
+	}
+	// probe reports whether a compare may be issued and, when it succeeds,
+	// the behind_by count for tags[i].
+	probe := func(i int) (int, bool) {
+		if !w.tryReleaseProbe(repo) {
+			// Per-tag-set probe budget exhausted for this repo: leave the PR
+			// unresolved so no chip is shown until the next tag-set change.
+			return 0, false
+		}
+		behind, err := w.fetcher.FetchCompare(ctx, repo, pr.MergeCommitSHA, tags[i].Tag)
+		if err != nil {
+			w.logFetchError(ctx, "board poll %s#%d compare %s..%s: %v", repo, pr.Number, pr.MergeCommitSHA, tags[i].Tag, err)
+			return 0, false
+		}
+		return behind, true
+	}
+	// Crawl oldest-first: neither version order nor tag-creation order is
+	// commit-time ancestry order, so a newest-tag miss proves nothing and a
+	// binary search may skip a containing tag. The first containing tag from
+	// the tail is the oldest containing tag.
+	release := (*BoardRelease)(nil)
+	found := false
+	for i := len(tags) - 1; i >= 0; i-- {
+		behind, ok := probe(i)
+		if !ok {
+			return false, false // failed compare / exhausted budget: retry next sweep
+		}
+		if behind == 0 {
+			r := tags[i]
+			release = &r
+			found = true
+			break
+		}
+	}
+	w.mu.Lock()
+	w.releaseDone[key] = true
+	if found {
+		w.releaseData[key] = release
+	} else {
+		// Every tag probed and none contains the commit: unreleased (only an
+		// exhausted crawl may cache this).
+		delete(w.releaseData, key)
+	}
+	w.mu.Unlock()
+	return true, found
+}
