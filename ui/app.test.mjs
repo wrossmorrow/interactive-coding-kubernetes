@@ -621,7 +621,11 @@ test("session_updated refreshes the transcript and swaps the banner on active→
 
 test("session_updated paints the metrics chip for an automated session carrying resource_summary", async () => {
   const env = await bootApp({ metaOverride: automatedMeta });
-  assert.equal(env.element("#f-metrics").hidden, true, "chip starts hidden (no resource_summary at boot)");
+  // Issue #228: the uptime chip is visible from boot even without a
+  // resource_summary; only the summary parts wait for the SSE update.
+  assert.equal(env.element("#f-metrics").hidden, false, "uptime chip shows at boot without resource_summary");
+  assert.match(env.element("#f-metrics").textContent, /^⏱ /, "uptime-only chip before resource_summary arrives");
+  assert.ok(!/peak /.test(env.element("#f-metrics").textContent), "no summary parts before resource_summary");
   env.fireSessionEvent({
     type: "session_updated",
     session: {
@@ -658,6 +662,133 @@ test("session_updated with closed status keeps the metrics chip visible/updated"
   assert.match(chip.textContent, /peak 1\.4Gi/);
   assert.match(chip.textContent, /42\.1s CPU/);
   assert.match(chip.textContent, /18p$/);
+});
+
+// ── live CI session uptime (issue #228) ──
+
+const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
+const metricsRows = (env) => findChildrenByClass(env.element("#metrics-popover"), "metrics-row");
+const runningTimeRow = (env) => metricsRows(env).find((r) => r.children[0] && r.children[0].textContent === "Running time");
+
+test("live automated session shows a running time that ticks forward without resource_summary", async () => {
+  const env = await bootApp({ metaOverride: { ...automatedMeta, started_at: isoAgo(5 * 60 * 1000) } });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /^⏱ 5m0\d+s/, "uptime shown without a resource_summary");
+  assert.ok(!/peak /.test(chip.textContent), "uptime-only chip has no summary parts");
+  assert.equal(env.metricsCalls().length, 0, "no live poller fetch for automated sessions");
+  const before = chip.textContent;
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.notEqual(chip.textContent, before, "uptime ticks forward locally with no network updates");
+});
+
+test("closed automated session shows the static run time ended_at − started_at", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, running: false, status: "closed", started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:12:34Z" },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /⏱ 12m34s/, "static total run time on the chip");
+  const before = chip.textContent;
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(chip.textContent, before, "closed run time does not tick");
+});
+
+test("active→closed SSE transition swaps the ticking uptime for the static total", async () => {
+  const env = await bootApp({ metaOverride: { ...automatedMeta, started_at: isoAgo(60 * 1000) } });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const before = env.element("#f-metrics").textContent;
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.notEqual(env.element("#f-metrics").textContent, before, "live uptime ticks while active");
+  env.fireSessionEvent({
+    type: "session_updated",
+    session: { ...automatedMeta, started_at: isoAgo(125 * 1000), ended_at: new Date().toISOString(), status: "closed", end_reason: "completed" },
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /⏱ 2m0\ds/, "static total after close");
+  const staticText = chip.textContent;
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(chip.textContent, staticText, "no ticking after the session leaves active");
+});
+
+test("deadline_at pairs the uptime with the budget and warn styling near the deadline", async () => {
+  const start = Date.now() - 26 * 60 * 1000; // 26m of a 30m budget → 87% used
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      started_at: new Date(start).toISOString(),
+      deadline_at: new Date(start + 30 * 60 * 1000).toISOString(),
+    },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /⏱ 26m0\d+s of 30m00s/, "paired uptime / deadline budget");
+  assert.ok(chip.classList.contains("warn"), "warn highlight at ≥80% of the budget");
+});
+
+test("a past deadline_at is flagged as fail on the chip", async () => {
+  const start = Date.now() - 31 * 60 * 1000; // 31m against a 30m deadline
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      started_at: new Date(start).toISOString(),
+      deadline_at: new Date(start + 30 * 60 * 1000).toISOString(),
+    },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /of 30m00s/, "paired budget after the deadline passed");
+  assert.ok(chip.classList.contains("fail"), "fail highlight past the deadline");
+});
+
+test("automated session metadata without deadline_at shows no deadline pair", async () => {
+  const env = await bootApp({ metaOverride: { ...automatedMeta, started_at: isoAgo(65 * 1000) } });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  assert.match(env.element("#f-metrics").textContent, /^⏱ 1m0\d+s$/);
+});
+
+test("metrics popover shows a Running time row with the deadline pair for automated sessions", async () => {
+  const start = Date.now() - 60 * 1000;
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      started_at: new Date(start).toISOString(),
+      deadline_at: new Date(start + 10 * 60 * 1000).toISOString(),
+    },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  const row = runningTimeRow(env);
+  assert.ok(row, "Running time row rendered");
+  assert.match(row.children[1].textContent, /^1m0\d+s of 10m00s$/, "paired live uptime / budget");
+});
+
+test("metrics popover without deadline_at shows a Running time row without a pair", async () => {
+  const env = await bootApp({ metaOverride: { ...automatedMeta, started_at: isoAgo(125 * 1000) } });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "uptime chip" });
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  const row = runningTimeRow(env);
+  assert.ok(row, "Running time row rendered");
+  assert.match(row.children[1].textContent, /^2m0\d+s$/, "no deadline pair without deadline_at");
+});
+
+test("interactive session chip is unchanged by the uptime feature", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      running: false,
+      status: "closed",
+      started_at: "2025-01-01T00:00:00Z",
+      ended_at: "2025-01-01T00:05:00Z",
+      resource_summary: { cpu_sec: 5, peak_mem_bytes: Math.round(1 * 1024 * 1024 * 1024) },
+    },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "summary chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /5\.0s CPU/);
+  assert.ok(!chip.textContent.includes("⏱"), "interactive chip shows no uptime segment");
 });
 
 test("automated session chip click opens the archived popover with samples", async () => {
@@ -1946,6 +2077,66 @@ test("blocked card shows blocked-by/queued-solve chips and a disabled Solve that
   solve.click();
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(env.boardActionCalls().filter((c) => c.url === "/api/board/solve").length, 0, "no /api/board/solve post while blocked");
+});
+
+// A resumed fork consumes the source's WIP patch (issue #227): once the fork
+// exists on the card, the source's stale has_wip_patch flag must not keep
+// offering "Resume WIP" — regardless of whether the (legacy) fork itself
+// carries the flag with the inherited base SHA or not.
+const boardConsumedWipCard = (forkHasWipPatch) => ({
+  repo: "owner/repo",
+  issue_number: 26,
+  issue: { number: 26, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/26" },
+  pr_number: 34,
+  pr: { number: 34, title: "wip fix", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-26", body: "", changed_files: 2, additions: 50, deletions: 5, html_url: "https://github.com/owner/repo/pull/34" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_resumed", session_name: "worker-wip-resumed", session_kind: "write-branch", status: "closed", run_id: "run-resumed", forked_from: "sess_wip_src", has_wip_patch: forkHasWipPatch, wip_patch_base_sha: "sha-src", updated_at: "2025-01-05T00:00:00Z" },
+    { session_id: "sess_wip_src", session_name: "worker-wip-src", session_kind: "write-branch", status: "closed", run_id: "run-src", has_wip_patch: true, wip_patch_base_sha: "sha-src", updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+});
+
+test("Resume WIP hides once the WIP patch is consumed by a fork (fork flag true and false)", async () => {
+  for (const forkHasWipPatch of [true, false]) {
+    const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-05T00:00:00Z", github_configured: true, cards: [boardConsumedWipCard(forkHasWipPatch)] } });
+    await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "card" });
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    assert.equal(findButtonByText(card, "Resume WIP"), null, `no Resume WIP when the patch is consumed by a fork (fork has_wip_patch=${forkHasWipPatch})`);
+  }
+});
+
+// A resumed run that fails resumably again captures its own fresh patch (new
+// base SHA): it must keep offering "Resume WIP" and dispatch that session's
+// fresh run_id, not the consumed source run.
+const boardRefailedWipCard = {
+  repo: "owner/repo",
+  issue_number: 27,
+  issue: { number: 27, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/27" },
+  pr_number: 35,
+  pr: { number: 35, title: "wip fix", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-27", body: "", changed_files: 2, additions: 50, deletions: 5, html_url: "https://github.com/owner/repo/pull/35" },
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [
+    { session_id: "sess_refail", session_name: "worker-wip-refail", session_kind: "write-branch", status: "closed", run_id: "run-refail", forked_from: "sess_wip_src", has_wip_patch: true, wip_patch_base_sha: "sha-new", updated_at: "2025-01-05T00:00:00Z" },
+    { session_id: "sess_wip_src", session_name: "worker-wip-src", session_kind: "write-branch", status: "closed", run_id: "run-src", has_wip_patch: true, wip_patch_base_sha: "sha-src", updated_at: "2025-01-03T00:00:00Z" },
+  ],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+
+test("Resume WIP reappears for a re-failed resumed session with its own fresh patch", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-05T00:00:00Z", github_configured: true, cards: [boardRefailedWipCard] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.ok(findButtonByText(card, "Resume WIP"), "Resume WIP shown for the fresh patch");
+  findButtonByText(card, "Resume WIP").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/fix" && c.body.resume_run_id === "run-refail"), { what: "Resume WIP POST" });
+  const wipCall = env.boardActionCalls().find((c) => c.url === "/api/board/fix" && c.body.resume_run_id === "run-refail");
+  assert.deepEqual(wipCall.body, { repo: "owner/repo", pr_number: 35, resume_run_id: "run-refail" });
+  assert.equal(env.boardActionCalls().some((c) => c.body && c.body.resume_run_id === "run-src"), false, "must not resume the consumed source run");
 });
 
 test("Solve guidance is optional: empty instructions dispatch with an empty string", async () => {
@@ -3605,8 +3796,11 @@ test("pollMetrics ignores a stale response after switching sessions mid-flight",
   await new Promise((r) => setTimeout(r, 50));
 
   assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "still on the second session");
-  assert.equal(env.element("#f-metrics").hidden, true, "chip must not paint session A's live metrics under session B");
-  assert.equal(env.element("#f-metrics").textContent, "", "chip text must not be session A's live metrics");
+  // The second session is an archived automated CI run: it may show its own
+  // uptime chip (issue #228), but never session A's live metrics.
+  const chipText = env.element("#f-metrics").textContent;
+  assert.ok(!chipText.includes("MEM"), "chip must not paint session A's live metrics under session B");
+  assert.ok(!chipText.includes("CPU "), "chip must not paint session A's live CPU under session B");
   assert.equal(vm.runInContext("lastLiveRecords", env.context), null, "stale response must not overwrite lastLiveRecords");
 });
 

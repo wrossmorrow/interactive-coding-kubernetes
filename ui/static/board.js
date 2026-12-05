@@ -474,8 +474,29 @@ function boardPROpen(card) {
   return pr.state !== "closed";
 }
 
+// A rescued WIP patch is "consumed" in two ways (issue #227):
+//   1. the session that captured it was forked: the fork rehydrates the
+//      patch at startup, so resuming the source again would re-fork already-
+//      consumed work. Scan the full card session list (archived included) —
+//      consumption is a fact, not a display state.
+//   2. the session IS a fork whose patch was inherited from its source at
+//      startup rather than captured by its own run (legacy forks stamped
+//      has_wip_patch at fork time). Its base SHA still equals the source's;
+//      a re-failed resumed run rescues a fresh patch with a new base SHA.
+function boardWipPatchConsumed(card, s) {
+  const all = card && Array.isArray(card.sessions) ? card.sessions : [];
+  const sid = String(s.session_id || "");
+  if (all.some((o) => o && o !== s && String(o.forked_from || "") === sid)) return true;
+  const parent = String(s.forked_from || "");
+  if (parent) {
+    const src = all.find((o) => o && String(o.session_id || "") === parent);
+    if (src && String(src.wip_patch_base_sha || "") === String(s.wip_patch_base_sha || "")) return true;
+  }
+  return false;
+}
+
 function boardLatestWriteBranchWip(card) {
-  const wip = liveCardSessions(card).filter((s) => s && s.session_kind === "write-branch" && s.has_wip_patch && String(s.run_id || "").trim());
+  const wip = liveCardSessions(card).filter((s) => s && s.session_kind === "write-branch" && s.has_wip_patch && String(s.run_id || "").trim() && !boardWipPatchConsumed(card, s));
   return wip.length ? wip[0] : null;
 }
 
@@ -701,7 +722,7 @@ function addBoardActions(wrap, card) {
     }
   }
   if (wantFix) wireButton(inFlight ? "Fixing…" : "Fix", () => showGuidance("fix", prNum), inFlight);
-  if (wantResume) wireButton("Resume WIP", async () => {
+  if (wantResume) wireButton(inFlight ? "Resuming…" : "Resume WIP", async () => {
     setBusy(true);
     hideCardFeedback(feedback);
     try {
@@ -718,7 +739,7 @@ function addBoardActions(wrap, card) {
     } finally {
       setBusy(false);
     }
-  });
+  }, inFlight);
 
   wrap.append(row, guidance, feedback);
 }
