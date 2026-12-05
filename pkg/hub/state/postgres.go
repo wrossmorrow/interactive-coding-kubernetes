@@ -105,9 +105,17 @@ func (s *PostgresStateStore) Update(ctx context.Context, id string, fn func(exis
 		return nil, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	return updateSessionTx(ctx, tx, id, fn)
+}
 
+// updateSessionTx performs the Update read-modify-write on tx: it selects the
+// existing row FOR UPDATE (fn receives nil when absent), upserts fn's
+// non-nil result under the row lock, and commits the transaction before
+// returning. A nil fn result is a no-op (rollback discards the lock, no
+// write); an fn error aborts with no write.
+func updateSessionTx(ctx context.Context, tx pgx.Tx, id string, fn func(existing *sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
 	var doc []byte
-	err = tx.QueryRow(ctx, `SELECT metadata FROM sessions WHERE session_id = $1 FOR UPDATE`, id).Scan(&doc)
+	err := tx.QueryRow(ctx, `SELECT metadata FROM sessions WHERE session_id = $1 FOR UPDATE`, id).Scan(&doc)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		// Absent row: fn decides whether to create it.
@@ -134,6 +142,9 @@ func (s *PostgresStateStore) Update(ctx context.Context, id string, fn func(exis
 		if err := upsertMetadataTx(ctx, tx, out); err != nil {
 			return nil, err
 		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("state: commit update %s: %w", id, err)
+		}
 		return out, nil
 	}
 	out, err := fn(nil)
@@ -148,6 +159,9 @@ func (s *PostgresStateStore) Update(ctx context.Context, id string, fn func(exis
 	}
 	if err := upsertMetadataTx(ctx, tx, out); err != nil {
 		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("state: commit update %s: %w", id, err)
 	}
 	return out, nil
 }

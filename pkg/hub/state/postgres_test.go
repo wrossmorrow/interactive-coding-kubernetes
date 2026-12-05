@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -181,7 +183,150 @@ func TestNewPostgresStateStoreRejectsBadDSN(t *testing.T) {
 	}
 }
 
+// --- Update transaction tests (zero-infra: fake pgx.Tx) ---
+//
+// These pin the Update write path's transaction discipline without a
+// database: both write paths must commit (a missing Commit previously made
+// every Update a silent rollback reporting success), commit failures must
+// propagate, and nil-result / fn-error paths must not commit.
+
+type fakeRow struct {
+	doc []byte
+	err error
+}
+
+func (r *fakeRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	*(dest[0].(*[]byte)) = r.doc
+	return nil
+}
+
+type fakeTx struct {
+	row       pgx.Row // row returned by QueryRow (the FOR UPDATE select)
+	commitErr error
+	commits   int
+	rollbacks int
+	execs     int
+}
+
+func (f *fakeTx) Commit(context.Context) error {
+	f.commits++
+	return f.commitErr
+}
+
+func (f *fakeTx) Rollback(context.Context) error {
+	f.rollbacks++
+	return nil
+}
+
+func (f *fakeTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	f.execs++
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+
+func (f *fakeTx) QueryRow(context.Context, string, ...any) pgx.Row { return f.row }
+
+// Unused tx methods: fail loudly if the write path ever calls them.
+func (f *fakeTx) Begin(context.Context) (pgx.Tx, error) {
+	return nil, errors.New("unexpected Begin")
+}
+func (f *fakeTx) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 0, errors.New("unexpected CopyFrom")
+}
+func (f *fakeTx) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults {
+	panic("unexpected SendBatch")
+}
+func (f *fakeTx) LargeObjects() pgx.LargeObjects { return pgx.LargeObjects{} }
+func (f *fakeTx) Prepare(context.Context, string, string) (*pgconn.StatementDescription, error) {
+	return nil, errors.New("unexpected Prepare")
+}
+func (f *fakeTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, errors.New("unexpected Query")
+}
+func (f *fakeTx) Conn() *pgx.Conn { return nil }
+
+func TestUpdateSessionTxCommitsExistingRow(t *testing.T) {
+	existing := &sessions.Metadata{SessionID: "s-c1", Turns: 3}
+	doc, err := json.Marshal(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &fakeTx{row: &fakeRow{doc: doc}}
+	out, err := updateSessionTx(context.Background(), tx, "s-c1", func(e *sessions.Metadata) (*sessions.Metadata, error) {
+		e.Turns++
+		return e, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out == nil || out.Turns != 4 {
+		t.Fatalf("expected Turns 4, got %+v", out)
+	}
+	if tx.execs != 1 || tx.commits != 1 {
+		t.Errorf("expected 1 upsert + 1 commit, got execs=%d commits=%d", tx.execs, tx.commits)
+	}
+}
+
+func TestUpdateSessionTxCommitsAbsentRow(t *testing.T) {
+	tx := &fakeTx{row: &fakeRow{err: pgx.ErrNoRows}}
+	out, err := updateSessionTx(context.Background(), tx, "s-new", func(e *sessions.Metadata) (*sessions.Metadata, error) {
+		return &sessions.Metadata{SessionID: "s-new", Turns: 1}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out == nil || out.SessionID != "s-new" {
+		t.Fatalf("expected created row, got %+v", out)
+	}
+	if tx.execs != 1 || tx.commits != 1 {
+		t.Errorf("expected 1 upsert + 1 commit, got execs=%d commits=%d", tx.execs, tx.commits)
+	}
+}
+
+func TestUpdateSessionTxCommitError(t *testing.T) {
+	tx := &fakeTx{row: &fakeRow{err: pgx.ErrNoRows}, commitErr: errors.New("boom")}
+	_, err := updateSessionTx(context.Background(), tx, "s-fail", func(*sessions.Metadata) (*sessions.Metadata, error) {
+		return &sessions.Metadata{SessionID: "s-fail"}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "commit update") {
+		t.Fatalf("expected commit error wrapping 'commit update', got %v", err)
+	}
+	if tx.commits != 1 {
+		t.Errorf("expected 1 commit attempt, got %d", tx.commits)
+	}
+}
+
+func TestUpdateSessionTxNoWritePathsDoNotCommit(t *testing.T) {
+	// fn returns nil: no-op, no commit (the deferred rollback releases the lock).
+	tx := &fakeTx{row: &fakeRow{err: pgx.ErrNoRows}}
+	out, err := updateSessionTx(context.Background(), tx, "s-nil", func(*sessions.Metadata) (*sessions.Metadata, error) {
+		return nil, nil
+	})
+	if out != nil || err != nil {
+		t.Fatalf("expected (nil, nil), got (%+v, %v)", out, err)
+	}
+	// fn errors: no write, no commit.
+	boom := errors.New("fn failed")
+	_, err = updateSessionTx(context.Background(), tx, "s-err", func(*sessions.Metadata) (*sessions.Metadata, error) {
+		return nil, boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("expected fn error, got %v", err)
+	}
+	if tx.execs != 0 || tx.commits != 0 {
+		t.Errorf("expected no upsert/commit, got execs=%d commits=%d", tx.execs, tx.commits)
+	}
+}
+
 // --- Integration tests (gated on TEST_DATABASE_URL; skipped by just check) ---
+//
+// NOTE: CI does not set TEST_DATABASE_URL, so the end-to-end Postgres write
+// path (Save/Get/Update/List round-trips, concurrency, migration idempotency)
+// is NOT exercised by the merge gate (`just check`). It is verified manually
+// via `TEST_DATABASE_URL=postgres://... go test ./pkg/hub/state/`;
+// the zero-infra tests above are the only CI-enforced coverage for this store.
 
 func testStore(t *testing.T) *PostgresStateStore {
 	t.Helper()
