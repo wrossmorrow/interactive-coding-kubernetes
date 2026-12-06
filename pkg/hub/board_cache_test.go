@@ -1241,3 +1241,155 @@ func TestClaimDueReposRegisterErrorFailsOpen(t *testing.T) {
 		}
 	}
 }
+
+// ---------- #265: stale webhook write-through must not regress newer state ----------
+
+// TestBoardPollStaleWebhookWriteDoesNotRegressNewerState covers the #265
+// regression: on a multi-replica deployment a webhook POST can land on a
+// replica that never polls the repo (no local baseline), and its write-through
+// persists the older GitHub state to the shared store stamped with the
+// receiver's now() as changed_at. The claiming replica's cross-replica refresh
+// must NOT apply that stale record over its newer in-memory PR/issue state:
+// the replica's own still-valid ETag would 304 the repair fetch, so a merged
+// card would flip back to "open" and stay there indefinitely (merged PRs
+// change no more on GitHub).
+func TestBoardPollStaleWebhookWriteDoesNotRegressNewerState(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	meta := sessions.Metadata{
+		SessionID: "sess-265", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52, IssueNumber: 7,
+	}
+	seedBoardMeta(t, store, meta)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	shared := state.NewMemoryBoardCacheStore()
+	ctx := context.Background()
+
+	// Replica B claims o/r, polls PR 52 to the merged state S1 (updated_at
+	// U1) and issue 7 to its closed state, and writes both through.
+	fb := newFakeBoardFetcher()
+	fb.pulls["o/r#52"] = &hub.PullInfo{
+		Number: 52, Title: "PR", State: "closed", Merged: true, HeadSHA: "h52",
+		MergedAt: "2026-01-02T00:00:00Z", MergeCommitSHA: "m52", Base: "main",
+		UpdatedAt: "2026-01-02T00:00:00Z",
+	}
+	fb.issues["o/r#7"] = &hub.IssueInfo{Number: 7, Title: "issue v2", State: "closed", UpdatedAt: "2026-01-02T00:00:00Z"}
+	wb := hub.NewTaskWatcher(srv, fb, time.Minute, hub.WithBoardCache(shared))
+	wb.PollOnce(ctx)
+	{
+		cards := wb.BoardCards([]sessions.Metadata{meta})
+		if len(cards) != 1 || cards[0].PR == nil || !cards[0].PR.Merged ||
+			cards[0].Issue == nil || cards[0].Issue.Title != "issue v2" {
+			t.Fatalf("B board after first sweep = %+v, want merged PR + issue v2", cards)
+		}
+	}
+
+	// Replica A never polls o/r: it has no local baseline and receives an
+	// older webhook payload (pre-merge PR at updated_at U0 < U1, stale issue
+	// at U0) which it applies and writes through to the shared store.
+	fa := newFakeBoardFetcher()
+	wa := hub.NewTaskWatcher(srv, fa, time.Minute,
+		hub.WithBoardCache(shared), hub.WithWebhookBroadcastDebounce(0))
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "pull_request",
+		PullRequest: &hub.GitHubWebhookPullRequest{
+			Action: "opened", Number: 52, Title: "PR", State: "open", HeadSHA: "h52",
+			UpdatedAt: "2026-01-01T00:00:00Z",
+			Repo:      hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "issues",
+		Issue: &hub.GitHubWebhookIssue{
+			Action: "opened", Number: 7, Title: "issue v1", State: "open",
+			UpdatedAt: "2026-01-01T00:00:00Z",
+			Repo:      hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+	for _, p := range []string{"pull:", "issue:", "open_issues:", "tags:", "policy:"} {
+		if n := fa.callsFor(p); n != 0 {
+			t.Fatalf("replica A fetcher calls %s* = %d, want 0 (webhook must not fetch)", p, n)
+		}
+	}
+
+	// B's next sweep: o/r is not due (the interval has not elapsed), so B
+	// only refreshes from the store — which now carries A's stale records
+	// under a newer changed_at. B's newer in-memory state must survive.
+	wb.PollOnce(ctx)
+	cards := wb.BoardCards([]sessions.Metadata{meta})
+	if len(cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(cards))
+	}
+	if cards[0].PR == nil || !cards[0].PR.Merged || cards[0].PR.State != "closed" {
+		t.Errorf("PR after stale webhook refresh = %+v, want the merged S1 state (merged stays merged)", cards[0].PR)
+	}
+	if cards[0].Issue == nil || cards[0].Issue.Title != "issue v2" || cards[0].Issue.State != "closed" {
+		t.Errorf("issue after stale webhook refresh = %+v, want the newer closed issue v2", cards[0].Issue)
+	}
+}
+
+// TestBoardPollStaleWebhookReviewDoesNotRegressNewerReview covers the #265
+// per-ID review guard: a webhook review delivery older than the claiming
+// replica's cached same-ID review must not regress it through the store
+// refresh, even when the stale store record carries no PR payload at all
+// (the receiver never polled the PR, so its write-through envelope has
+// reviews but no pull).
+func TestBoardPollStaleWebhookReviewDoesNotRegressNewerReview(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	meta := sessions.Metadata{
+		SessionID: "sess-265-rv", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 53,
+	}
+	seedBoardMeta(t, store, meta)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	shared := state.NewMemoryBoardCacheStore()
+	ctx := context.Background()
+
+	// Replica B polls the open PR with an approved review (submitted_at U1).
+	fb := newFakeBoardFetcher()
+	fb.pulls["o/r#53"] = &hub.PullInfo{
+		Number: 53, Title: "PR", State: "open", HeadSHA: "h53", Base: "main",
+		UpdatedAt: "2026-01-02T00:00:00Z",
+	}
+	fb.reviews["o/r#53"] = []hub.PullReview{
+		{ID: 9, State: "APPROVED", SubmittedAt: "2026-01-02T00:00:00Z"},
+	}
+	wb := hub.NewTaskWatcher(srv, fb, time.Minute, hub.WithBoardCache(shared))
+	wb.PollOnce(ctx)
+	{
+		cards := wb.BoardCards([]sessions.Metadata{meta})
+		if len(cards) != 1 || cards[0].PR == nil || cards[0].PR.ReviewState != "approved" {
+			t.Fatalf("B board after first sweep = %+v, want review state approved", cards)
+		}
+	}
+
+	// Replica A (no local baseline) receives an older review delivery
+	// (same ID, older submitted_at, different state) and writes it through.
+	fa := newFakeBoardFetcher()
+	wa := hub.NewTaskWatcher(srv, fa, time.Minute,
+		hub.WithBoardCache(shared), hub.WithWebhookBroadcastDebounce(0))
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "pull_request_review",
+		Review: &hub.GitHubWebhookReview{
+			PullRequest: struct {
+				Number  int    `json:"number"`
+				HTMLURL string `json:"html_url"`
+			}{Number: 53},
+			Action: "submitted", ID: 9, State: "CHANGES_REQUESTED",
+			SubmittedAt: "2026-01-01T00:00:00Z",
+			Repo:        hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+
+	// B's refresh must keep the newer cached approval.
+	wb.PollOnce(ctx)
+	cards := wb.BoardCards([]sessions.Metadata{meta})
+	if len(cards) != 1 || cards[0].PR == nil || cards[0].PR.ReviewState != "approved" {
+		t.Fatalf("B board after stale webhook review refresh = %+v, want review state approved (newer cached review wins)", cards)
+	}
+}
