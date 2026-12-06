@@ -1009,6 +1009,44 @@ async function loadLatestAssistantText(sessionId) {
 // can resolve a "Depends on: <earlier draft title>" line into "Depends on #N".
 const resolvedDraftIssues = new Map();
 
+// draftSubmitModes maps <session_id> → Map(lowercased draft title → "solve" |
+// "queued" | "") recording HOW each draft was submitted (with /solve, queued,
+// or plain), so the picker rows can show a suffix next to the submitted chip
+// (issue #269). resolvedDraftIssues keeps the plain title → issue-number map
+// that resolveDraftDependencies consumes.
+const draftSubmitModes = new Map();
+
+// issueModalBatch is the multi-draft batch the issue modal currently shows:
+// { sessionId, drafts, rows, statusEls, depsEls, hintEl, submitted, activeIndex }
+// where submitted maps draft index → { n, mode } for drafts already created as
+// issues. null whenever the modal has no draft picker (fresh issue, single
+// draft), keeping today's close-on-success behavior for those flows.
+let issueModalBatch = null;
+
+// DEP_LINE_RE matches a "Depends on:" / "Blocked by:" dependency line: group
+// 1 is the label prefix (including any trailing spaces), group 2 the rest of
+// the line (the raw target title, possibly empty or already carrying #N).
+const DEP_LINE_RE = /^([ \t]*(?:[-*][ \t]+)?(?:Depends[ \t]+on|Blocked[ \t]+by)[ \t]*:?[ \t]*)(.*)$/i;
+
+// parseDependencyLines scans a draft body for "Depends on:" / "Blocked by:"
+// lines (case-insensitive; lines inside fenced code blocks are skipped) and
+// returns one { line, prefix, target } per match, in document order. Shared
+// by resolveDraftDependencies (body rewrite) and draftDependencyTargets
+// (picker subtitle) so display and rewrite cannot diverge (issue #269).
+function parseDependencyLines(body) {
+  const text = String(body ?? "");
+  if (!text) return [];
+  const out = [];
+  let inFence = false;
+  text.split("\n").forEach((line, i) => {
+    if (/^[ \t]*(`{3,}|~{3,})/.test(line)) { inFence = !inFence; return; }
+    if (inFence) return;
+    const m = DEP_LINE_RE.exec(line);
+    if (m) out.push({ line: i, prefix: m[1], target: m[2].trim() });
+  });
+  return out;
+}
+
 // resolveDraftDependencies rewrites "Depends on: <title>" lines in a draft
 // body to "Depends on #<n>" using resolvedByTitle (a Map of lowercased
 // title → issue number; matching is case-insensitive and exact). Lines that
@@ -1019,19 +1057,86 @@ const resolvedDraftIssues = new Map();
 function resolveDraftDependencies(body, resolvedByTitle) {
   const text = String(body ?? "");
   if (!text || !resolvedByTitle) return text;
-  const depLine = /^([ \t]*(?:[-*][ \t]+)?(?:Depends[ \t]+on|Blocked[ \t]+by)[ \t]*:?[ \t]*)(.*)$/i;
-  let inFence = false;
-  return text.split("\n").map((line) => {
-    if (/^[ \t]*(`{3,}|~{3,})/.test(line)) { inFence = !inFence; return line; }
-    if (inFence) return line;
-    const m = depLine.exec(line);
-    if (!m) return line;
-    const rest = m[2].trim();
-    if (!rest || rest.includes("#")) return line;
-    const n = resolvedByTitle.get(rest.toLowerCase());
-    if (n == null) return line;
-    return m[1].trimEnd().replace(/:$/, "") + " #" + n;
-  }).join("\n");
+  const out = text.split("\n");
+  for (const dep of parseDependencyLines(text)) {
+    if (!dep.target || dep.target.includes("#")) continue;
+    const n = resolvedByTitle.get(dep.target.toLowerCase());
+    if (n == null) continue;
+    out[dep.line] = dep.prefix.trimEnd().replace(/:$/, "") + " #" + n;
+  }
+  return out.join("\n");
+}
+
+// draftDependencyTargets returns the distinct dependency target titles a draft
+// body references ("Depends on:" / "Blocked by:" lines, fences skipped,
+// lines already carrying a #N reference excluded), in first-seen order.
+function draftDependencyTargets(body) {
+  const targets = [];
+  for (const dep of parseDependencyLines(body)) {
+    if (!dep.target || dep.target.includes("#")) continue;
+    if (!targets.some((t) => t.toLowerCase() === dep.target.toLowerCase())) targets.push(dep.target);
+  }
+  return targets;
+}
+
+// refreshDraftBatchState repaints the picker rows from the batch state: the
+// submitted chip (✓ #N, with a "· /solve" / "· queued" suffix), the resolved
+// dependency subtitles, and the "X of Y submitted" progress hint.
+function refreshDraftBatchState() {
+  const b = issueModalBatch;
+  if (!b) return;
+  const resolved = b.sessionId ? resolvedDraftIssues.get(b.sessionId) : null;
+  let done = 0;
+  b.rows.forEach((row, i) => {
+    const sub = b.submitted.get(i);
+    if (sub) {
+      done += 1;
+      row.classList.add("submitted");
+      const suffix = sub.mode === "solve" ? " · /solve" : sub.mode === "queued" ? " · queued" : "";
+      b.statusEls[i].textContent = `✓ #${sub.n}${suffix}`;
+    }
+    if (b.depsEls[i]) {
+      const targets = draftDependencyTargets(b.drafts[i] && b.drafts[i].body);
+      b.depsEls[i].textContent = "↳ " + targets.map((t) => {
+        const n = resolved ? resolved.get(t.toLowerCase()) : null;
+        return n != null ? `#${n}` : t;
+      }).join(", ");
+    }
+  });
+  if (b.hintEl) b.hintEl.textContent = `${done} of ${b.drafts.length} submitted`;
+}
+
+// selectDraftRow makes draft i the active picker row and pre-fills the
+// title/body fields with it (checkboxes are form-level and keep their values,
+// matching the original row-click behavior). Submitted rows keep their chip.
+function selectDraftRow(i) {
+  const b = issueModalBatch;
+  if (!b || !b.rows[i]) return;
+  const d = b.drafts[i];
+  const titleEl = $("#im-title"); if (titleEl) titleEl.value = (d && d.title) || "";
+  const bodyEl = $("#im-body"); if (bodyEl) bodyEl.value = (d && d.body) || "";
+  b.activeIndex = i;
+  b.rows.forEach((r, j) => r.classList.toggle("active", j === i));
+}
+
+// markBatchSubmitted records the draft at the batch's active index (the row
+// active at submit time) as submitted as issue #n with the given mode.
+function markBatchSubmitted(batch, n, mode) {
+  if (n == null || !batch.rows[batch.activeIndex]) return;
+  batch.submitted.set(batch.activeIndex, { n, mode });
+}
+
+// nextUnsubmittedDraft returns the first unsubmitted draft below the active
+// row (falling back to the first unsubmitted row overall), or null when every
+// draft in the batch is submitted.
+function nextUnsubmittedDraft(batch) {
+  for (let i = batch.activeIndex + 1; i < batch.drafts.length; i++) {
+    if (!batch.submitted.has(i)) return i;
+  }
+  for (let i = 0; i < batch.drafts.length; i++) {
+    if (!batch.submitted.has(i)) return i;
+  }
+  return null;
 }
 
 const plannerDraftCountCache = new Map();
@@ -1328,28 +1433,61 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "", draf
   const solveEl = $("#im-solve"); if (solveEl) solveEl.checked = false;
   const queueEl = $("#im-queue-solve"); if (queueEl) queueEl.checked = false;
   const sidEl = $("#im-session-id"); if (sidEl) sidEl.value = sessionId || "";
-  // Draft picker: one row per draft title. Clicking a row pre-fills the
-  // title/body fields with that draft (the modal keeps the same session_id).
+  // Draft picker: one row per draft title, with dependency and submitted
+  // state (issue #269). Clicking a row pre-fills the title/body fields with
+  // that draft (the modal keeps the same session_id); submitted rows keep
+  // their ✓ #N chip. The initial selection is the first draft not already
+  // submitted as an issue in this session, seeded from resolvedDraftIssues
+  // so a re-opened modal shows prior submissions.
   const picker = $("#im-drafts");
+  issueModalBatch = null;
   if (picker) {
     picker.hidden = true;
     picker.textContent = "";
     if (Array.isArray(drafts) && drafts.length > 1) {
       picker.hidden = false;
-      const rows = [];
+      const batch = {
+        sessionId: sessionId || "", drafts, rows: [], statusEls: [], depsEls: [],
+        hintEl: null, submitted: new Map(), activeIndex: 0,
+      };
+      issueModalBatch = batch;
       drafts.forEach((d, i) => {
         const label = (d && String(d.title || "").trim()) || `Draft ${i + 1}`;
-        const row = el("button", "im-draft-row" + (i === 0 ? " active" : ""), label);
+        const row = el("button", "im-draft-row");
         row.type = "button";
         row.title = "Use this draft";
-        row.onclick = () => {
-          if (titleEl) titleEl.value = (d && d.title) || "";
-          if (bodyEl) bodyEl.value = (d && d.body) || "";
-          rows.forEach((r, j) => r.classList.toggle("active", j === i));
-        };
-        rows.push(row);
+        row.append(el("span", "im-draft-title", label));
+        let depsEl = null;
+        if (draftDependencyTargets(d && d.body).length) {
+          depsEl = el("span", "im-draft-deps", "");
+          row.append(depsEl);
+        }
+        const statusEl = el("span", "im-draft-status", "");
+        row.append(statusEl);
+        row.onclick = () => selectDraftRow(i);
+        batch.rows.push(row);
+        batch.statusEls.push(statusEl);
+        batch.depsEls.push(depsEl);
         picker.append(row);
       });
+      batch.hintEl = el("div", "im-drafts-hint", "");
+      picker.append(batch.hintEl);
+      // Seed submitted chips from this session's earlier submissions.
+      const resolved = sessionId ? resolvedDraftIssues.get(sessionId) : null;
+      const modes = sessionId ? draftSubmitModes.get(sessionId) : null;
+      if (resolved) {
+        drafts.forEach((d, i) => {
+          const t = String((d && d.title) || "").trim().toLowerCase();
+          const n = t ? resolved.get(t) : null;
+          if (n != null) batch.submitted.set(i, { n, mode: (modes && modes.get(t)) || "" });
+        });
+      }
+      refreshDraftBatchState();
+      let initial = 0;
+      for (let i = 0; i < drafts.length; i++) {
+        if (!batch.submitted.has(i)) { initial = i; break; }
+      }
+      selectDraftRow(initial);
     }
   }
   $("#issue-modal").hidden = false;
@@ -1377,6 +1515,7 @@ function closeIssueModal(reset) {
   }
   const errBox = $("#im-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  issueModalBatch = null;
   $("#issue-modal").hidden = true;
   $("#modal-backdrop").hidden = true;
 }
@@ -1414,33 +1553,65 @@ $("#issue-modal").addEventListener("submit", async (e) => {
     showError("Repo and title are required");
     return;
   }
+  // Multi-draft planner batch (N>1 drafts + session_id): the modal stays open
+  // after each successful POST, marks the submitted row with its issue number,
+  // and auto-advances to the next unsubmitted draft; it closes only when the
+  // whole batch is submitted (issue #269).
+  const batch = (issueModalBatch && issueModalBatch.sessionId && issueModalBatch.drafts.length > 1)
+    ? issueModalBatch : null;
+  // Resolve intra-batch planner dependencies: rewrite "Depends on: <title>"
+  // lines to "Depends on #N" for drafts already submitted from this session.
+  const resolved = sessionId ? resolvedDraftIssues.get(sessionId) : null;
+  // Duplicate guard: this session already submitted an issue with this exact
+  // title. Blocks silent duplicates (including resubmits after a queued-solve
+  // label failure), replacing the old submit-disabled lock.
+  const dup = resolved ? resolved.get(title.toLowerCase()) : null;
+  if (dup != null) {
+    showError(`already submitted as #${dup} — edit the title to create a different issue`);
+    return;
+  }
   const submitBtn = $("#im-submit");
   if (submitBtn) submitBtn.disabled = true;
-  // Set when the issue was created but the queued-solve label failed: the
-  // modal stays open with submit disabled so a resubmit cannot duplicate the
-  // issue, and the warning is surfaced inline instead of silently closing.
-  let queuedWarning = false;
   try {
-    // Resolve intra-batch planner dependencies: rewrite "Depends on: <title>"
-    // lines to "Depends on #N" for drafts already submitted from this session.
-    const resolved = sessionId ? resolvedDraftIssues.get(sessionId) : null;
     const submitBody = (resolved && resolved.size) ? resolveDraftDependencies(body, resolved) : body;
     const payload = { repo, title, body: submitBody, solve, queue_solve: queueSolve };
     if (sessionId) payload.session_id = sessionId;
     const data = await postBoardAction("/api/board/issues", payload);
+    const mode = solve ? "solve" : queueSolve ? "queued" : "";
     if (sessionId && data && data.issue_number != null) {
       let byTitle = resolvedDraftIssues.get(sessionId);
       if (!byTitle) { byTitle = new Map(); resolvedDraftIssues.set(sessionId, byTitle); }
       byTitle.set(title.toLowerCase(), data.issue_number);
+      let modes = draftSubmitModes.get(sessionId);
+      if (!modes) { modes = new Map(); draftSubmitModes.set(sessionId, modes); }
+      modes.set(title.toLowerCase(), mode);
     }
     if (queueSolve && data && data.queued_solve_warning) {
       // The issue exists but the queued-solve label POST failed (e.g. 422
       // label-does-not-exist): the issue was NOT queued. Surface the warning
-      // and keep the modal open with submit disabled rather than closing as
-      // if the issue were queued.
-      queuedWarning = true;
+      // inline and keep the modal open; the duplicate guard above blocks a
+      // same-title resubmit, so submit stays available for the remaining
+      // drafts of the batch.
       console.warn("issue created without queued-solve label:", data.queued_solve_warning);
-      showError(`Issue #${data.issue_number} was created, but the queued-solve label failed — the issue was NOT queued. Add the "queued-solve" label (or solve it now) manually; resubmitting would duplicate the issue. (${data.queued_solve_warning})`);
+      if (batch) {
+        markBatchSubmitted(batch, data.issue_number, "queued");
+        refreshDraftBatchState();
+        const next = nextUnsubmittedDraft(batch);
+        if (next != null) selectDraftRow(next);
+      }
+      showError(`Issue #${data.issue_number} was created, but the queued-solve label failed — the issue was NOT queued. Add the "queued-solve" label (or solve it now) manually; resubmitting the same title is blocked. (${data.queued_solve_warning})`);
+      return;
+    }
+    if (batch) {
+      markBatchSubmitted(batch, data.issue_number, mode);
+      refreshDraftBatchState();
+      const next = nextUnsubmittedDraft(batch);
+      if (next == null) {
+        closeIssueModal(true);
+        if (currentView() === VIEWS.FACTORY) void loadBoard();
+      } else {
+        selectDraftRow(next);
+      }
       return;
     }
     closeIssueModal(true);
@@ -1448,7 +1619,7 @@ $("#issue-modal").addEventListener("submit", async (e) => {
   } catch (err) {
     showError((err && err.message) || "issue creation failed");
   } finally {
-    if (submitBtn && !queuedWarning) submitBtn.disabled = false;
+    if (submitBtn) submitBtn.disabled = false;
   }
 });
 
