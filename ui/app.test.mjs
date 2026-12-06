@@ -139,6 +139,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // When set, the /api/repos fetch waits on the gate until releaseRepos()
   // resolves it (used to hold a slow cold-cache /api/repos fetch).
   let repoGate = null;
+  // Mutable override for the /api/board status so tests can flip the board
+  // endpoint to failing mid-test (e.g. a transient refresh failure after a
+  // PR action succeeds — the card detail must keep a retry path).
+  let boardStatusOverride = null;
   // When armed, every transcript fetch waits on its own per-fetch gate
   // (appended to transcriptFetchGates, in issue order). releaseTranscriptFetch(i)
   // resolves gate i individually so tests can resolve concurrent fetches out of order.
@@ -249,7 +253,8 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1" });
     }
     if (url === "/api/board") {
-      if (boardStatus !== 200) return { ok: false, status: boardStatus, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
+      const status = boardStatusOverride != null ? boardStatusOverride : boardStatus;
+      if (status !== 200) return { ok: false, status, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
       return ok(boardResponse !== null ? boardResponse : { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [] });
     }
     if (url.startsWith("/api/board/pr-diff")) {
@@ -358,6 +363,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (typeof fakeWindow.onhashchange === "function") fakeWindow.onhashchange();
     },
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
+    setBoardStatus(status) { boardStatusOverride = status; },
     boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues"); },
     prDiffCalls() { return calls.filter((c) => c.url.startsWith("/api/board/pr-diff")); },
     prActionCalls() { return calls.filter((c) => c.url === "/api/board/pr/review" || c.url === "/api/board/pr/automerge" || c.url === "/api/board/pr/merge"); },
@@ -4809,6 +4815,30 @@ test("Approve posts /api/board/pr/review; Squash & Merge confirms and surfaces t
   const feedback = findChildrenByClass(fail.element("#board"), "board-action-feedback").find((x) => !x.hidden);
   assert.ok(feedback.classList.contains("err"), "feedback styled as an error");
   assert.ok(feedback.textContent.includes("PR has merge conflicts"), "upstream 405 message surfaced");
+});
+
+test("PR action success re-enables buttons when the post-action board refresh fails (issue #286 review)", async () => {
+  // renderBoardError keeps the card detail open on a transient /api/board
+  // failure; the Approve / auto-merge / Squash & Merge buttons must not stay
+  // stuck disabled — setBusy(false) runs on the success path regardless.
+  const env = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-diff-file").length === 3, { what: "diff panel" });
+  env.setBoardStatus(500);
+  findButtonByText(env.element("#board"), "Approve").click();
+  await waitFor(() => env.prActionCalls().some((c) => c.url === "/api/board/pr/review"), { what: "review POST" });
+  // The post-action refresh fires against the failing /api/board (boot +
+  // view-switch already produced two /api/board calls) and renderBoardError
+  // keeps the detail mounted (no-op).
+  await waitFor(() => env.boardCalls() >= 3, { what: "post-action board refresh attempt" });
+  assert.equal(findChildrenByClass(env.element("#board"), "card-detail").length, 1, "detail stays open on refresh failure");
+  const approve = findButtonByText(env.element("#board"), "Approve");
+  const autoMerge = findButtonByText(env.element("#board"), "Enable auto-merge");
+  const merge = findButtonByText(env.element("#board"), "Squash & Merge");
+  assert.ok(approve && !approve.disabled, "Approve re-enabled after success");
+  assert.ok(autoMerge && !autoMerge.disabled, "auto-merge re-enabled after success");
+  assert.ok(merge && !merge.disabled, "Squash & Merge re-enabled after success");
+  const feedback = findChildrenByClass(env.element("#board"), "board-action-feedback").find((x) => !x.hidden);
+  assert.ok(feedback && feedback.textContent.includes("review submitted"), "success feedback shown");
 });
 
 test("pr-diff 503 renders the GitHub-not-configured state with a PR link (issue #286)", async () => {

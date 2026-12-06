@@ -1563,6 +1563,9 @@ function renderPrActions(card, prN) {
     try {
       await postBoardAction(url, payload);
       setCardFeedback(feedback, okText, "ok");
+      // Always re-enable the buttons: if the post-action refresh fails the
+      // card detail stays open and the user must keep a retry path.
+      setBusy(false);
       void loadBoard();
     } catch (e) {
       setCardFeedback(feedback, (e && e.message) || "action failed", "err");
