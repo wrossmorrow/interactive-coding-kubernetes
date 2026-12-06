@@ -69,6 +69,7 @@ func main() {
 		githubInstallID       = flag.String("github-app-installation-id", os.Getenv("GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID for PR wake-up polling")
 		githubKeyPath         = flag.String("github-app-private-key-path", os.Getenv("GITHUB_APP_PRIVATE_KEY_PATH"), "path to GitHub App private key PEM for PR wake-up polling")
 		repoCacheTTLFlag      = flag.Duration("repo-cache-ttl", envDuration("SESSION_HUB_REPO_CACHE_TTL", 5*time.Minute), "repo list cache TTL (e.g. 5m); 0 disables caching")
+		eventsRetentionTTL    = flag.Duration("events-retention-ttl", envDuration("EVENTS_RETENTION_TTL", events.DefaultRetentionTTL), "hub_events retention TTL (e.g. 720h): monthly partitions whose range upper bound is at least this old are archived to events/YYYY-MM.jsonl.gz in the object store before being dropped; <= 0 disables the retention pruner")
 		boardPollConcurrency  = flag.Int("board-poll-concurrency", envInt("BOARD_POLL_CONCURRENCY", 8), "max concurrent GitHub fetches per board sweep (0/negative falls back to default 8)")
 		board404CacheTTLFlag  = flag.Duration("board-404-cache-ttl", envDuration("BOARD_404_CACHE_TTL", 15*time.Minute), "negative-cache TTL for per-repo open-issue 404s (e.g. 15m); 0 disables the cache")
 
@@ -160,13 +161,17 @@ func main() {
 		// Durable cross-replica event log on top of the same database. The
 		// state store above already ran runMigrations, so the hub_events
 		// partitioned table exists before the event log connects.
-		evLog, eerr := events.NewPostgresEventLog(context.Background(), dbURL)
+		evLog, eerr := events.NewPostgresEventLog(context.Background(), dbURL, events.WithRetention(store, *eventsRetentionTTL))
 		if eerr != nil {
 			log.Fatalf("init postgres event log: %v", eerr)
 		}
 		defer evLog.Close() //nolint:errcheck // shutdown path
 		eventLog = evLog
-		log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out)")
+		if *eventsRetentionTTL > 0 {
+			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention ttl=%s)", *eventsRetentionTTL)
+		} else {
+			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention disabled)")
+		}
 	}
 
 	cat := piconfig.DefaultCatalog()

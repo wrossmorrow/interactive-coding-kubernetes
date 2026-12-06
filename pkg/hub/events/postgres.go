@@ -63,15 +63,20 @@ type PostgresEventLog struct {
 	// stream owns a dedicated pgx.Connect connection instead of pinning a
 	// pooled one (see notifyLoop).
 	connString string
-	stopOnce   sync.Once
-	stopPart   chan struct{}
+	// pruner, when non-nil, archives and drops expired monthly partitions
+	// (see WithRetention); nil means retention is disabled.
+	pruner   *partitionPruner
+	stopOnce sync.Once
+	stopPart chan struct{}
 }
 
 // NewPostgresEventLog opens its own pgx pool for connString (same parse +
 // ping-fail-fast pattern as state.NewPostgresStateStore), creates the current
 // and next month's partitions (fail-open: a failure is logged and retried by
 // the hourly ticker, never fatal), and starts the partition-creation ticker.
-func NewPostgresEventLog(ctx context.Context, connString string) (*PostgresEventLog, error) {
+// Options (see WithRetention) are applied before the background loops start;
+// with no options the event log runs exactly as before.
+func NewPostgresEventLog(ctx context.Context, connString string, opts ...Option) (*PostgresEventLog, error) {
 	pool, err := pgxpool.New(ctx, connString)
 	if err != nil {
 		return nil, fmt.Errorf("events: parse postgres config: %w", err)
@@ -81,17 +86,22 @@ func NewPostgresEventLog(ctx context.Context, connString string) (*PostgresEvent
 		return nil, fmt.Errorf("events: connect postgres: %w", err)
 	}
 	l := &PostgresEventLog{pool: pool, connString: connString, stopPart: make(chan struct{})}
+	for _, opt := range opts {
+		opt(l)
+	}
 	if err := l.ensurePartitions(ctx); err != nil {
 		// Fail-open: the hourly ticker retries; inserts only fail if a
 		// partition for the current month is genuinely missing.
 		log.Printf("events: initial hub_events partition creation failed (will retry hourly): %v", err)
 	}
 	go l.partitionLoop()
+	l.startPruner()
 	return l, nil
 }
 
-// Close stops the partition ticker and closes the pool. Subscriber streams end
-// on their own contexts, not here.
+// Close stops the partition and retention-pruner tickers (both listen on
+// stopPart) and closes the pool. Subscriber streams end on their own
+// contexts, not here.
 func (l *PostgresEventLog) Close() error {
 	l.stopOnce.Do(func() { close(l.stopPart) })
 	l.pool.Close()
