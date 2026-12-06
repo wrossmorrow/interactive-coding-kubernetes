@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -280,6 +281,95 @@ func TestCancelSessionUnknownID(t *testing.T) {
 	}
 	if len(gh.recorded()) != 0 {
 		t.Fatalf("expected no upstream calls for an unknown session, got %+v", gh.recorded())
+	}
+}
+
+// concurrentFinalizeState wraps a SessionStateStore and, the first time the
+// cancel handler finalizes for id, commits a concurrent terminal outcome
+// (the archive handler's commit landing between the handler's outer status
+// check and its finalize Update) before delegating the real Update.
+type concurrentFinalizeState struct {
+	inner state.SessionStateStore
+	id    string
+	done  bool
+}
+
+var _ state.SessionStateStore = (*concurrentFinalizeState)(nil)
+
+func (c *concurrentFinalizeState) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	if id == c.id && !c.done {
+		c.done = true
+		if _, err := c.inner.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil {
+				return nil, nil
+			}
+			existing.Status = sessions.StatusClosed
+			existing.UpdatedAt = "2025-01-04T00:00:00Z"
+			existing.EndedAt = "2025-01-04T00:00:00Z"
+			existing.EndReason = "completed"
+			return existing, nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return c.inner.Update(ctx, id, fn)
+}
+
+func (c *concurrentFinalizeState) Get(ctx context.Context, id string) (*sessions.Metadata, error) {
+	return c.inner.Get(ctx, id)
+}
+
+func (c *concurrentFinalizeState) List(ctx context.Context) ([]sessions.Metadata, error) {
+	return c.inner.List(ctx)
+}
+
+func (c *concurrentFinalizeState) Save(ctx context.Context, meta *sessions.Metadata) error {
+	return c.inner.Save(ctx, meta)
+}
+
+func (c *concurrentFinalizeState) Close() error {
+	return c.inner.Close()
+}
+
+func TestCancelSessionConcurrentFinalizeNotClobbered(t *testing.T) {
+	t.Parallel()
+	// GitHub answers 409, but a concurrent finalize (the archive handler's
+	// commit) lands between the handler's outer status check and its
+	// finalize Update. The cancel finalize must leave the committed
+	// terminal metadata untouched and report the idempotent closed no-op
+	// response.
+	gh := &fakeGitHub{PathStatus: map[string]int{"POST " + cancelPath: http.StatusConflict}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		Spawner:          &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		Auth:             hub.AuthConfig{Mode: "proxy-headers"},
+		GitHubAPIBaseURL: ghServer.URL,
+		StateStore:       &concurrentFinalizeState{inner: state.NewBlobStateStore(store), id: "ci-run-7"},
+	})
+	seedCancelSession(t, store, "ci-run-7", "", "owner/name", "12345", "")
+
+	rec := boardPost(t, srv.Routes(), "/api/sessions/ci-run-7/cancel", nil, cancelHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["status"] != "closed" || out["cancelled"] != false {
+		t.Fatalf("unexpected response: %s", rec.Body.String())
+	}
+
+	meta := loadCancelMeta(t, store, "ci-run-7")
+	if meta.Status != sessions.StatusClosed || meta.EndReason != "completed" || meta.EndedAt != "2025-01-04T00:00:00Z" {
+		t.Fatalf("concurrent archive outcome was clobbered: %+v", meta)
 	}
 }
 

@@ -510,9 +510,10 @@ func (s *Server) handleBoardPRAutomerge(w http.ResponseWriter, r *http.Request) 
 //
 // On success (GitHub 202) the session is deliberately left active: the
 // cancel sends SIGTERM to the ARC runner, whose if: always() final archive
-// upload must still be accepted by the hub (marking the session closed here
-// would make handleArchive reject that upload with 409). The runner's final
-// archive finalizes the session on its own.
+// upload then arrives at the hub as the normal (still-active) session
+// finalization. Finalizing locally instead would race the runner's own
+// archive commit. The runner's final archive finalizes the session on its
+// own.
 //
 // A 409 from GitHub means the run already completed or was cancelled
 // upstream (the "zombie" case where the final upload never arrived): the
@@ -566,9 +567,19 @@ func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
 	if errors.As(err, &actionErr) && actionErr.status == http.StatusConflict {
 		// The run is already completed/cancelled upstream: the final archive
 		// upload will never arrive, so finalize the zombie session locally.
+		// The guard inside the Update fn protects the case where a concurrent
+		// finalize (e.g. the archive handler's commit) landed after the outer
+		// status check above: the archive-recorded outcome must not be
+		// clobbered with "cancelled", so an already-closed session is left
+		// untouched and answered with the idempotent closed no-op response.
+		var alreadyClosed bool
 		finalMeta, uerr := s.state.Update(r.Context(), sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 			if existing == nil {
 				return nil, &metaUpdateError{status: http.StatusNotFound, msg: "session not found"}
+			}
+			if existing.Status == sessions.StatusClosed {
+				alreadyClosed = true
+				return nil, nil // no save: keep the committed terminal metadata
 			}
 			now := time.Now().UTC().Format(time.RFC3339)
 			existing.Status = sessions.StatusClosed
@@ -579,6 +590,10 @@ func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
 		})
 		if uerr != nil {
 			respondMetaUpdate(w, uerr)
+			return
+		}
+		if alreadyClosed {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "closed", "cancelled": false})
 			return
 		}
 		rep := sessions.ClosedReport{
