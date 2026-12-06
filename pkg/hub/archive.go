@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,6 +18,86 @@ import (
 )
 
 var safeArchiveSessionID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// deletePartStream deletes every parts/part-*.jsonl.gz object for sessionID.
+// It is used at close time (and by the /events active compaction path) so
+// finalized sessions retain only the single composed transcript object.
+func deletePartStream(ctx context.Context, store sessions.Store, sessionID string) error {
+	keys, err := store.List(ctx, sessions.PartsPrefix(sessionID))
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if _, ok := sessions.ParsePartOffset(k); !ok {
+			continue
+		}
+		if err := store.Delete(ctx, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// compactClosedStream folds sessionID's part stream into compacted.jsonl.gz
+// via sessions.ComposeSession and deletes the consumed parts, reporting
+// whether any parts existed. It runs under the state layer's Update lock at
+// close time; compose happens before the deletes so a compose failure leaves
+// the parts (and the read path) intact.
+func compactClosedStream(ctx context.Context, store sessions.Store, sessionID string) (bool, error) {
+	keys, err := store.List(ctx, sessions.PartsPrefix(sessionID))
+	if err != nil {
+		return false, err
+	}
+	hasParts := false
+	for _, k := range keys {
+		if _, ok := sessions.ParsePartOffset(k); ok {
+			hasParts = true
+			break
+		}
+	}
+	if !hasParts {
+		return false, nil
+	}
+	if err := sessions.ComposeSession(ctx, store, sessionID); err != nil {
+		return false, err
+	}
+	if err := deletePartStream(ctx, store, sessionID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// compactPartStream composes sessionID's current part objects into a new base
+// part at number baseNumber and deletes the consumed parts, bounding the
+// part-stream size of an active /events session. Compose runs before the
+// deletes so a compose failure leaves the original parts intact; callers run
+// it under the state layer's Update lock and abort the update on error.
+func compactPartStream(ctx context.Context, store sessions.Store, sessionID string, baseNumber int64) error {
+	keys, err := store.List(ctx, sessions.PartsPrefix(sessionID))
+	if err != nil {
+		return err
+	}
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if _, ok := sessions.ParsePartOffset(k); ok {
+			parts = append(parts, k)
+		}
+	}
+	if len(parts) < 2 {
+		// Nothing to fold (and a single part already is the base).
+		return nil
+	}
+	sort.Strings(parts)
+	if err := store.Compose(ctx, sessions.PartKey(sessionID, baseNumber), parts, sessions.PartContentType); err != nil {
+		return err
+	}
+	for _, k := range parts {
+		if err := store.Delete(ctx, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // errLateActiveClosed aborts an Update fn when a late out-of-order "active"
 // archive update arrives for an already-finalized (closed) session: no save
@@ -340,12 +422,31 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			meta.LastOffset = int64(len(raw))
 			meta.PartCount = 1
 		} else if len(transcriptBytes) > 0 {
-			// Closed (terminal) update: unchanged compacted write. Terminal
-			// compaction shadowing the part stream on read is correct.
+			// Closed (terminal) update: unchanged compacted write, plus part-
+			// stream teardown: the shadowed part objects are deleted so the
+			// closed session settles to exactly one transcript object
+			// (compacted.jsonl.gz) instead of paying permanent 2x storage.
 			if err := s.store.Put(r.Context(), sessions.CompactedKey(sessionID), transcriptBytes, sessions.PartContentType); err != nil {
 				return nil, err
 			}
+			if err := deletePartStream(r.Context(), s.store, sessionID); err != nil {
+				return nil, err
+			}
 			meta.PartCount = 1
+		} else if !isActiveUpdate && existing != nil {
+			// Closed update without a transcript part: compact the existing
+			// part stream into compacted.jsonl.gz once (ComposeSession) and
+			// delete the parts, so the O(N)-GET read path does not persist
+			// after close. Without this the closed session keeps its N shadowed
+			// parts forever and ClosedReport.PartCount (always 1 here) stops
+			// reflecting the objects actually retained.
+			compactedStream, err := compactClosedStream(r.Context(), s.store, sessionID)
+			if err != nil {
+				return nil, err
+			}
+			if compactedStream {
+				meta.PartCount = 1
+			}
 		} else if isActiveUpdate && existing != nil {
 			// An active update without a transcript part must not reset the
 			// /events offset stream: preserve the recorded stream position.
