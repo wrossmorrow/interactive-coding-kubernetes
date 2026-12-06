@@ -154,22 +154,26 @@ function metricsTable(headers, rows) {
   return table;
 }
 
+// provider/modelId grouping key for the by-model token tables; "" when the
+// session records no model config (grouped as "(none)"). Shared by the
+// metrics view and the factory Card Detail (issue #280).
+function metricsModelKey(s) {
+  const mc = s && s.model_config;
+  if (!mc || !(mc.provider || mc.modelId)) return "";
+  return `${mc.provider || "?"}/${mc.modelId || "?"}`;
+}
+
 function renderMetricsTokensPanel(sessions) {
   const panel = el("section", "metrics-panel");
   const t = metricsTokenTotals(sessions);
   panel.append(el("h3", "metrics-panel-title", "Tokens & cache"));
   panel.append(el("div", "metrics-line",
     `${sessions.length} sessions · ${fmtNum(t.total)} tokens (in ${fmtNum(t.input)} / out ${fmtNum(t.output)} / cache-read ${fmtNum(t.cacheRead)} / cache-write ${fmtNum(t.cacheWrite)}) · cache hit ${fmtPct(t.cacheHit)}`));
-  const modelKey = (s) => {
-    const mc = s && s.model_config;
-    if (!mc || !(mc.provider || mc.modelId)) return "";
-    return `${mc.provider || "?"}/${mc.modelId || "?"}`;
-  };
   const grid = el("div", "metrics-groups");
   for (const [label, keyFn] of [
     ["By kind", (s) => s.session_kind || "interactive"],
     ["By repo", (s) => s.repo || ""],
-    ["By model", modelKey],
+    ["By model", metricsModelKey],
   ]) {
     const wrap = el("div", "metrics-group");
     wrap.append(el("div", "metrics-group-label", label));

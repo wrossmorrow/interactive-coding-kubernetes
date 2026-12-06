@@ -795,6 +795,14 @@ function renderBoardCard(card) {
   const results = cardSessionsForView(card);
   const wrap = el("article", "board-card" + (isActiveCard(card) ? " live" : ""));
   if (statsExpandedKeys.has(cardKey(card))) wrap.classList.add("stats-open");
+  // Card click opens the Card Detail sub-view (issue #280) — unless the click
+  // landed on interactive content inside the card (buttons, links, session
+  // chips, release/policy chips, guidance inputs).
+  wrap.onclick = (e) => {
+    const t = e && e.target;
+    if (t && typeof t.closest === "function" && t.closest("button, a, input, select, textarea")) return;
+    openCardDetail(card);
+  };
   const head = el("div", "board-card-head");
   head.append(el("span", "board-repo", card.repo || "(no repo)"));
   const issue = card.issue;
@@ -914,6 +922,9 @@ function renderBoardCard(card) {
 }
 
 function renderBoardError(e) {
+  // Keep the last-rendered Card Detail: a transient /api/board failure must
+  // not flicker the sub-view into the error state (issue #280).
+  if (boardDetailOpen) return;
   const box = $("#board");
   // Keep the mounted head + filter bar on transient failures (issue #271):
   // the error renders in the cards region instead of replacing the whole
@@ -922,6 +933,340 @@ function renderBoardError(e) {
   if (!boardCardsContainer) mountBoardChrome(box);
   boardCardsContainer.textContent = "";
   boardCardsContainer.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}. The sessions view is unaffected.`));
+}
+
+// ──────────────────────────────────────────────── Card Detail sub-view (issue #280)
+// A hash-routed (#task/<repo>/<anchor>) full-pane sub-view of the factory
+// view: NOT a new VIEWS entry, so currentView() keeps returning FACTORY and
+// the loadBoard()/scheduleBoard*Refresh() guards keep firing. The anchor
+// reuses the cardKey() format (issue:<N> | pr:<N> | standalone:<ids>) so
+// standalone cards are nameable too. All DOM via el(); data-only, no markdown.
+
+let boardDetailOpen = false;
+let boardDetailKey = null; // the #task/<repo>/<anchor> hash currently shown
+let boardDetailScroll = 0; // #board scrollTop captured when the detail opened
+
+// The #task/ hash naming a card: repo + the cardKey anchor (final path
+// segment), e.g. "#task/owner/repo/pr:42" or "#task//standalone:sess_1,sess_2".
+function taskHashForCard(card) {
+  const key = cardKey(card);
+  const i = key.indexOf("#");
+  return `#task/${(card && card.repo) || ""}/${i >= 0 ? key.slice(i + 1) : key}`;
+}
+
+// The card matching a #task/ hash (repo + anchor against lastBoardData), or
+// null when nothing matches.
+function findBoardCardByHash(h) {
+  if (!h || !h.startsWith("#task/")) return null;
+  const rest = h.slice("#task/".length);
+  const i = rest.lastIndexOf("/");
+  if (i < 0) return null;
+  const repo = rest.slice(0, i);
+  const anchor = rest.slice(i + 1);
+  const cards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+  for (const c of cards) {
+    if (!c) continue;
+    const key = cardKey(c);
+    const j = key.indexOf("#");
+    if ((c.repo || "") === repo && (j >= 0 ? key.slice(j + 1) : key) === anchor) return c;
+  }
+  return null;
+}
+
+function openCardDetail(card) {
+  if (!card) return;
+  const h = taskHashForCard(card);
+  if (boardDetailOpen && boardDetailKey === h) return;
+  location.hash = h;
+  applyBoardTaskHash();
+}
+
+// Back to the board list: clear the #task/ hash, re-render the list, and
+// restore the captured #board scrollTop. boardFilters is untouched.
+function closeCardDetail() {
+  if (!boardDetailOpen) return;
+  const scrollTop = boardDetailScroll;
+  boardDetailOpen = false;
+  boardDetailKey = null;
+  if ((location.hash || "").startsWith("#task/")) location.hash = "";
+  renderBoard(lastBoardData);
+  const box = $("#board");
+  if (box) box.scrollTop = scrollTop;
+}
+
+// Single entry point for both the hashchange listener and programmatic
+// opens/backs: syncs the open detail to location.hash.
+function applyBoardTaskHash() {
+  if (currentView() !== VIEWS.FACTORY) return;
+  const h = location.hash || "";
+  if (!h.startsWith("#task/")) {
+    if (!boardDetailOpen) return;
+    const scrollTop = boardDetailScroll;
+    boardDetailOpen = false;
+    boardDetailKey = null;
+    renderBoard(lastBoardData);
+    const box = $("#board");
+    if (box) box.scrollTop = scrollTop;
+    return;
+  }
+  const card = findBoardCardByHash(h);
+  if (!card) {
+    if (boardDetailOpen) {
+      boardDetailOpen = false;
+      boardDetailKey = null;
+      renderBoard(lastBoardData);
+    }
+    return;
+  }
+  if (boardDetailOpen && boardDetailKey === h) return; // already showing this card
+  const box = $("#board");
+  if (!boardDetailOpen && box) boardDetailScroll = box.scrollTop || 0;
+  boardDetailKey = h;
+  boardDetailOpen = true;
+  renderBoard(lastBoardData);
+}
+
+// The factory view honors only #task/ hashes; #s/<id> is the sessions view's
+// and is ignored here (issue #280).
+function handleBoardHashChange() {
+  if (currentView() !== VIEWS.FACTORY) return;
+  applyBoardTaskHash();
+}
+window.onhashchange = handleBoardHashChange;
+
+// Chronological run order: sessions arrive server-sorted by updated_at desc;
+// the timeline re-sorts by started_at (falling back to updated_at).
+function cardTimelineSessions(card) {
+  const sessions = (card && Array.isArray(card.sessions) ? card.sessions : []).filter(Boolean);
+  return [...sessions].sort((a, b) => String(a.started_at || a.updated_at || "").localeCompare(String(b.started_at || b.updated_at || "")));
+}
+
+// One run card in the session timeline: timestamps + duration, kind badge +
+// model, outcome (status/verdict/findings/exit_code, red end_reason/error,
+// WIP patch link), per-session stats (turns, tools, tokens + cache hit, CPU /
+// throttle / peak RAM), and an Open transcript button.
+function renderCardSessionRun(s) {
+  const out = terminalOutcome(s);
+  const run = el("div", "card-run" + (s.archived ? " archived" : "") + (out ? " failed" : ""));
+  const started = String((s && s.started_at) || (s && s.updated_at) || "");
+  const startMs = Date.parse(started);
+  const endMs = Date.parse(String((s && s.ended_at) || ""));
+  const dur = isFinite(startMs) && isFinite(endMs) ? fmtDur(Math.max(0, endMs - startMs)) : "active";
+  run.append(el("div", "card-run-head", `${started ? fmtEndedAt(started) : "(no timestamp)"} · ${dur}`));
+  const kindTxt = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}]` : "";
+  const nameTxt = s.session_name || (s.session_id ? s.session_id.slice(0, 8) : "session");
+  run.append(el("div", "card-run-meta",
+    [kindTxt, nameTxt, metricsModelKey(s), s.archived ? "archived" : ""].filter(Boolean).join(" · ")));
+  const outBits = [s.status, s.verdict, s.findings != null ? `${s.findings} findings` : "", s.exit_code ? `exit ${s.exit_code}` : ""].filter(Boolean);
+  if (outBits.length) run.append(el("div", "card-run-out", outBits.join(" · ")));
+  if (out) {
+    const fail = el("div", "card-run-fail", `✗ ${out.full}`);
+    const reason = String((s && s.end_reason) || "").trim();
+    const err = String((s && s.error) || "").trim();
+    if (reason) fail.append(el("div", "dim", `end_reason: ${reason}`));
+    if (err) fail.append(el("div", "dim", err));
+    run.append(fail);
+  }
+  if (s.has_wip_patch) {
+    const a = el("a", "badge wip-badge", "WIP patch");
+    a.href = `/api/sessions/${encodeURIComponent(s.session_id || "")}/patch`;
+    a.download = "wip.patch";
+    a.title = s.wip_patch_base_sha ? `WIP patch recorded (base ${String(s.wip_patch_base_sha).slice(0, 12)})` : "WIP patch";
+    run.append(a);
+  }
+  const statBits = [];
+  if (s.turns != null) statBits.push(`${s.turns} turns`);
+  if (s.tool_calls != null) statBits.push(`${s.tool_calls} tools`);
+  const tokText = fmtTokens(s.tokens);
+  if (tokText) {
+    const tt = metricsTokenTotals([s]);
+    statBits.push(`tokens ${tokText}${tt.cacheHit != null ? ` · ${fmtPct(tt.cacheHit)} cache hit` : ""}`);
+  }
+  const rs = s && s.resource_summary;
+  if (rs && (rs.cpu_sec || rs.throttled_sec || rs.peak_mem_bytes || rs.peak_disk_bytes || rs.peak_pids || rs.peak_threads)) {
+    const cpu = Number(rs.cpu_sec) || 0;
+    const thr = Number(rs.throttled_sec) || 0;
+    statBits.push(`CPU ${metricsFmtCpu(cpu)}${cpu > 0 && thr > 0 ? ` · ${fmtPct(thr / cpu)} throttled` : ""}`);
+    if (rs.peak_mem_bytes) statBits.push(`peak RAM ${metricsFmtBytes(rs.peak_mem_bytes)}`);
+  }
+  if (statBits.length) run.append(el("div", "card-run-stats", statBits.join(" · ")));
+  const open = el("button", "bact", "Open transcript →");
+  open.type = "button";
+  open.title = "Open this session in the sessions view";
+  open.onclick = () => {
+    setView(VIEWS.SESSIONS);
+    selectSession(s.session_id, true);
+  };
+  run.append(open);
+  return run;
+}
+
+function renderCardTimeline(card) {
+  const col = el("div", "card-detail-col");
+  col.append(el("h3", "metrics-panel-title", "Session timeline"));
+  const sessions = cardTimelineSessions(card);
+  if (!sessions.length) {
+    col.append(el("div", "metrics-line dim", "No sessions recorded for this task."));
+    return col;
+  }
+  for (const s of sessions) col.append(renderCardSessionRun(s));
+  return col;
+}
+
+// Task rollup & telemetry (right column): wall time (boardCompletedAt
+// precedence), Σ active session time, review/fix counts, Σ turns (BoardStats
+// has no turns rollup), by-model tokens, compute rollup, diff & dependencies.
+// Rollup inputs cover non-archived sessions only (board card convention).
+function renderCardTelemetry(card) {
+  const col = el("div", "card-detail-col");
+  col.append(el("h3", "metrics-panel-title", "Task rollup & telemetry"));
+  const sessions = liveCardSessions(card);
+  const st = (card && card.stats) || {};
+
+  const created = boardCreatedAt(card);
+  const completed = boardCompletedAt(card);
+  const cMs = Date.parse(String(created || ""));
+  const fMs = Date.parse(String(completed || ""));
+  metricsRow(col, "Wall time", isFinite(cMs) && isFinite(fMs) ? fmtDur(Math.max(0, fMs - cMs)) : "—");
+
+  let activeMs = 0;
+  let hasActive = false;
+  for (const s of sessions) {
+    const a = Date.parse(String((s && s.started_at) || ""));
+    const b = Date.parse(String((s && s.ended_at) || ""));
+    if (isFinite(a) && isFinite(b)) { activeMs += Math.max(0, b - a); hasActive = true; }
+  }
+  metricsRow(col, "Active session time", hasActive ? fmtDur(activeMs) : "—");
+  metricsRow(col, "Turns", String(sessions.reduce((n, s) => n + (Number(s && s.turns) || 0), 0)));
+  metricsRow(col, "Tool calls", String(st.tool_calls || 0));
+  metricsRow(col, "Review sessions", String(st.review_sessions || 0));
+  metricsRow(col, "Fix sessions", String(st.fix_sessions || 0));
+
+  col.append(el("div", "metrics-group-label", "Tokens by model"));
+  const tokenRows = metricsTokenRows(sessions, metricsModelKey);
+  if (tokenRows.length) {
+    col.append(metricsTable(["model", "n", "input", "output", "cacheRead", "total", "cache hit"],
+      tokenRows.map((r) => [r.key, r.count, fmtNum(r.input), fmtNum(r.output), fmtNum(r.cacheRead), fmtNum(r.total), fmtPct(r.cacheHit)])));
+  } else {
+    col.append(el("div", "metrics-line dim", "No token data."));
+  }
+
+  col.append(el("div", "metrics-group-label", "Compute rollup"));
+  let cpu = 0, thr = 0, mem = 0, disk = 0, pids = 0, hasCompute = false;
+  for (const s of sessions) {
+    const rs = s && s.resource_summary;
+    // Same all-zero-means-absent semantics as boardResourceRollup /
+    // ResourceSummary.IsZero.
+    if (!rs) continue;
+    if (!rs.cpu_sec && !rs.throttled_sec && !rs.peak_mem_bytes && !rs.peak_disk_bytes && !rs.peak_pids && !rs.peak_threads) continue;
+    hasCompute = true;
+    cpu += Number(rs.cpu_sec) || 0;
+    thr += Number(rs.throttled_sec) || 0;
+    mem = Math.max(mem, Number(rs.peak_mem_bytes) || 0);
+    disk = Math.max(disk, Number(rs.peak_disk_bytes) || 0);
+    pids = Math.max(pids, Number(rs.peak_pids) || 0);
+  }
+  if (hasCompute) {
+    metricsRow(col, "CPU", `${metricsFmtCpu(cpu)}${cpu > 0 ? ` · ${fmtPct(thr / cpu)} throttled` : ""}`);
+    metricsRow(col, "Peak RAM", metricsFmtBytes(mem));
+    metricsRow(col, "Peak disk", metricsFmtBytes(disk));
+    metricsRow(col, "Peak PIDs", String(pids));
+  } else {
+    col.append(el("div", "metrics-line dim", "No resource summaries."));
+  }
+
+  const pr = card && card.pr;
+  if (pr) {
+    const files = pr.changed_files || 0;
+    metricsRow(col, "Diff", `+${fmtNum(pr.additions || 0)} / −${fmtNum(pr.deletions || 0)} across ${files} file${files === 1 ? "" : "s"}`);
+  }
+  const deps = boardBlockedByNumbers(card);
+  if (deps.length) {
+    const row = el("div", "metrics-row");
+    row.append(el("span", "k", "Depends on"));
+    const v = el("span", "v");
+    deps.forEach((n, i) => {
+      if (i > 0) v.append(el("span", null, " · "));
+      const a = el("a", "board-link", `#${n}`);
+      a.href = `https://github.com/${(card && card.repo) || ""}/issues/${n}`;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      v.append(a);
+    });
+    row.append(v);
+    col.append(row);
+  }
+  return col;
+}
+
+// renderCardDetail paints the full-pane detail into #board (the board chrome
+// is unmounted while it is open; renderBoard remounts it on close).
+function renderCardDetail(card) {
+  const box = $("#board");
+  box.textContent = "";
+  const detail = el("div", "card-detail");
+
+  const head = el("div", "card-detail-head");
+  const back = el("button", "bact card-detail-back", "← Back to factory");
+  back.type = "button";
+  back.onclick = () => closeCardDetail();
+  head.append(back);
+
+  const meta = el("div", "card-detail-meta");
+  meta.append(el("span", "board-repo", card.repo || "(no repo)"));
+  const issueN = boardIssueNumber(card);
+  if (issueN) {
+    const a = el("a", "board-link", `issue #${issueN}`);
+    a.href = (card.issue && card.issue.html_url) || `https://github.com/${card.repo || ""}/issues/${issueN}`;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    meta.append(a);
+  }
+  const prN = boardPRNumber(card);
+  if (prN) {
+    const a = el("a", "board-link", `PR #${prN}`);
+    a.href = (card.pr && card.pr.html_url) || `https://github.com/${card.repo || ""}/pull/${prN}`;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    meta.append(a);
+  }
+  const title = (card.issue && card.issue.title) || (card.pr && card.pr.title) || "";
+  if (title) meta.append(el("span", "card-detail-title", title));
+  head.append(meta);
+
+  const chips = el("div", "board-chips");
+  for (const c of stageChips(card)) chips.append(el("span", "bchip " + c.cls, c.text));
+  if (card.release && card.release.tag) chips.append(el("span", "bchip release release-chip", card.release.tag));
+  head.append(chips);
+
+  // Policy problems render inline (display-only chip; no modal click needed).
+  if (card.policy && policyProblems(card.policy).length) {
+    const pol = el("div", "card-detail-policy");
+    pol.append(el("div", "bchip warn", "⚠ no auto-merge"));
+    for (const row of policyModalRows(card)) {
+      pol.append(el("div", "policy-modal-row", row.text));
+      if (row.kind === "list") {
+        const ul = el("ul", "policy-modal-paths");
+        for (const p of row.items) ul.append(el("li", "", p));
+        pol.append(ul);
+      }
+    }
+    head.append(pol);
+  }
+
+  const actions = el("div", "card-detail-actions");
+  if (canWriteGitHub) {
+    addBoardActions(actions, card);
+    addArchiveActions(actions, card);
+  }
+  head.append(actions);
+  detail.append(head);
+
+  const body = el("div", "card-detail-body");
+  body.append(renderCardTimeline(card));
+  body.append(renderCardTelemetry(card));
+  detail.append(body);
+  box.append(detail);
 }
 
 // ──────────────────────────────────────────────── planner draft → issue
@@ -1461,6 +1806,25 @@ function updateBoardChrome(data) {
 function renderBoard(data) {
   lastBoardData = data || null;
   const box = $("#board");
+  if (boardDetailOpen) {
+    const card = findBoardCardByHash(boardDetailKey);
+    if (!card) {
+      // The open card no longer exists in the payload: fall back to the list.
+      boardDetailOpen = false;
+      boardDetailKey = null;
+      if ((location.hash || "").startsWith("#task/")) location.hash = "";
+    } else {
+      // In-place detail re-render (SSE-driven refresh): keep the scroll
+      // position and drop the mounted chrome refs so the board list remounts
+      // cleanly when the detail closes.
+      const scrollTop = box.scrollTop;
+      boardCardsContainer = null;
+      boardRepoOptionsKey = null;
+      renderCardDetail(card);
+      box.scrollTop = scrollTop;
+      return;
+    }
+  }
   if (!boardCardsContainer) mountBoardChrome(box);
   updateBoardChrome(data);
   applyBoardFilters();

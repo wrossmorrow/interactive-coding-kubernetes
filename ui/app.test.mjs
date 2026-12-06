@@ -47,6 +47,18 @@ class ClassList {
   }
 }
 
+// Minimal selector matcher for FakeElement.closest(): supports comma groups
+// of simple type/class selectors ("button, a", ".bsess", "input.board-x").
+function fakeElMatches(el, selector) {
+  return String(selector).split(",").some((part) => {
+    const m = /^([a-zA-Z][a-zA-Z0-9]*)?((?:\.[\w-]+)*)$/.exec(part.trim());
+    if (!m) return false;
+    if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+    const classes = (m[2] || "").slice(1).split(".").filter(Boolean);
+    return classes.every((c) => el.classList.contains(c));
+  });
+}
+
 class FakeElement {
   constructor(tag = "div") {
     this.tagName = tag.toUpperCase();
@@ -78,6 +90,7 @@ class FakeElement {
   append(...nodes) {
     for (const n of nodes) {
       if (n == null) continue;
+      if (n instanceof FakeElement) n.parentNode = this;
       this.children.push(n instanceof FakeElement ? n : { text: String(n) });
     }
   }
@@ -99,7 +112,16 @@ class FakeElement {
   }
   focus() {}
   getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-  closest() { return null; }
+  // Walks self + ancestors (via append() parent tracking) so handlers can
+  // guard inner-control clicks with e.target.closest("button, a, ...") (issue #280).
+  closest(selector) {
+    let n = this;
+    while (n instanceof FakeElement) {
+      if (fakeElMatches(n, selector)) return n;
+      n = n.parentNode;
+    }
+    return null;
+  }
   querySelector() { return null; }
   querySelectorAll() { return []; }
   set innerHTML(_v) {}
@@ -156,7 +178,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#working", "#spinner", "#modal-backdrop", "#menu", "#dialog",
     "#archive-banner", "#busy-banner", "#conn", "#jump", "#editor",
     "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
-    "#board",
+    "#board", "#policy-modal", "#release-modal",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -316,6 +338,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       const es = eventSources.find((e) => e.url === "/api/hub/events");
       assert.ok(es, "expected a hub EventSource");
       es.onmessage({ data: JSON.stringify(ev) });
+    },
+    // Simulates a browser hashchange after the test mutates env.location.hash
+    // (issue #280 card detail routing).
+    fireHashChange() {
+      if (typeof fakeWindow.onhashchange === "function") fakeWindow.onhashchange();
     },
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
     boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues"); },
@@ -4220,6 +4247,288 @@ test("card with PR-only labels matches Needs Human and highlights the warn chip"
   search._fire("input");
   await waitFor(() => boardCardEls(env).length === 1, { what: "search by PR label" });
   assert.equal(boardCardEls(env)[0].children[0].children[0].textContent, "beta/repo", "PR-label search match");
+});
+
+// ── factory Card Detail sub-view (issue #280) ──
+
+const CARD_DETAIL_HASH = "#task/alpha/repo/pr:77";
+
+// One card with five sessions deliberately out of chronological order (the
+// server sorts by updated_at desc; the timeline must re-sort by started_at).
+// sess_1 reuses the harness's served session id so the "Open transcript" test
+// can complete a real selectSession() round trip.
+function cardDetailBoard() {
+  return {
+    cards: [
+      {
+        repo: "alpha/repo",
+        issue_number: 42,
+        issue: { number: 42, title: "Card detail task", state: "open", closed_at: "", labels: [], html_url: "https://github.com/alpha/repo/issues/42" },
+        pr_number: 77,
+        pr: { number: 77, title: "card detail PR", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-42", body: "", changed_files: 3, additions: 120, deletions: 25, html_url: "https://github.com/alpha/repo/pull/77", review_state: "approved" },
+        checks: [],
+        main_build: null,
+        policy: { present: true, max_changed_files: 2, max_changed_lines: 500, within_files: false, within_lines: true, blocked_path_hits: [".github/workflows/ci.yml"] },
+        release: { tag: "v1.2.3" },
+        blocked_by: [9],
+        stats: { tokens: {}, tool_calls: 12, review_sessions: 2, fix_sessions: 1, wakeups: 0 },
+        sessions: [
+          {
+            session_id: "sess_fix", session_name: "fix-run", session_kind: "write-branch",
+            status: "active", running: true,
+            started_at: "2025-01-05T02:00:00Z", updated_at: "2025-01-05T02:30:00Z", ended_at: "",
+            model_config: { provider: "anthropic", modelId: "claude-fix" },
+            tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            turns: 2, tool_calls: 4,
+            has_wip_patch: true, wip_patch_base_sha: "abcdef1234567890", run_id: "run_fix",
+            resource_summary: { cpu_sec: 90, throttled_sec: 0, peak_mem_bytes: 2097152, peak_disk_bytes: 1048576, peak_pids: 8, peak_threads: 10 },
+          },
+          {
+            session_id: "sess_fail", session_name: "failed-run", session_kind: "review",
+            status: "closed", running: false,
+            started_at: "2025-01-05T00:30:00Z", updated_at: "2025-01-05T01:40:00Z", ended_at: "2025-01-05T00:35:00Z",
+            model_config: { provider: "openai", modelId: "gpt-x" },
+            tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            turns: 1, tool_calls: 0,
+            end_reason: "error", error: "boom", exit_code: 1,
+            resource_summary: { cpu_sec: 0, throttled_sec: 0, peak_mem_bytes: 0, peak_disk_bytes: 0, peak_pids: 0, peak_threads: 0 },
+          },
+          {
+            session_id: "sess_old", session_name: "old-planner-run", session_kind: "analyst",
+            status: "closed", running: false, archived: true,
+            started_at: "2025-01-04T23:00:00Z", updated_at: "2025-01-05T00:40:00Z", ended_at: "2025-01-04T23:10:00Z",
+            model_config: { provider: "anthropic", modelId: "claude-plan" },
+            tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            turns: 3, tool_calls: 0,
+          },
+          {
+            session_id: "sess_review", session_name: "review-run", session_kind: "review",
+            status: "closed", running: false,
+            started_at: "2025-01-05T00:20:00Z", updated_at: "2025-01-05T01:30:00Z", ended_at: "2025-01-05T00:25:00Z",
+            model_config: { provider: "anthropic", modelId: "claude-review" },
+            tokens: { input: 200, output: 30, cacheRead: 400, cacheWrite: 0 },
+            turns: 5, tool_calls: 5, verdict: "APPROVE", findings: 0, exit_code: 0,
+            resource_summary: { cpu_sec: 120, throttled_sec: 30, peak_mem_bytes: 3145728, peak_disk_bytes: 0, peak_pids: 20, peak_threads: 30 },
+          },
+          {
+            session_id: "sess_1", session_name: "planner-run", session_kind: "planner",
+            status: "closed", running: false,
+            started_at: "2025-01-05T00:00:00Z", updated_at: "2025-01-05T01:00:00Z", ended_at: "2025-01-05T00:10:00Z",
+            model_config: { provider: "anthropic", modelId: "claude-plan" },
+            tokens: { input: 100, output: 10, cacheRead: 300, cacheWrite: 5 },
+            turns: 4, tool_calls: 3,
+            resource_summary: { cpu_sec: 60, throttled_sec: 6, peak_mem_bytes: 1048576, peak_disk_bytes: 2097152, peak_pids: 12, peak_threads: 20 },
+          },
+        ],
+      },
+    ],
+  };
+}
+
+async function bootCardDetail(opts = {}) {
+  const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard(), ...opts });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "card detail to render" });
+  return env;
+}
+
+test("card click opens Card Detail, sets the #task hash, and stays in the factory view (issue #280)", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard() });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  assert.equal(env.location.hash, CARD_DETAIL_HASH, "#task/<repo>/<anchor> hash set on open");
+  assert.equal(env.element("#view-factory").classList.contains("active"), true, "detail is a factory sub-view");
+  assert.equal(env.storageView(), "factory", "no new VIEWS entry is stored");
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail to render" });
+  assert.equal(boardCardEls(env).length, 0, "board list unmounts while the detail is open");
+  // A hashchange to the same hash is a no-op; a stale #task hash falls back.
+  env.fireHashChange();
+  assert.equal(findChildrenByClass(env.element("#board"), "card-detail").length, 1, "same-hash hashchange keeps the detail");
+  env.location.hash = "#task/alpha/repo/issue:999";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 0, { what: "stale hash fallback" });
+  assert.equal(boardCardEls(env).length, 1, "board list returns for an unmatched #task hash");
+});
+
+test("boot restores Card Detail from a #task hash while the factory view is stored (issue #280)", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard(), hash: CARD_DETAIL_HASH });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail restored on boot" });
+  assert.ok(textTree(env.element("#board")).includes("planner-run"), "timeline rendered from the deep link");
+  assert.equal(boardCardEls(env).length, 0, "board list stays unmounted while the deep-linked detail is open");
+});
+
+test("clicks on inner card controls never open Card Detail (issue #280)", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard() });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  const card = boardCardEls(env)[0];
+  const controls = [
+    findChildrenByClass(card, "board-stats-toggle")[0],
+    findChildrenByClass(card, "bsess")[0],
+    findChildrenByClass(card, "policy-chip")[0],
+    findChildrenByClass(card, "release-chip")[0],
+  ];
+  for (const ctrl of controls) {
+    assert.ok(ctrl, "expected an inner control to exercise");
+    card.onclick({ target: ctrl });
+  }
+  assert.equal(env.location.hash, "", "no #task hash set by inner-control clicks");
+  assert.equal(findChildrenByClass(env.element("#board"), "card-detail").length, 0, "detail never opened");
+  assert.equal(boardCardEls(env).length, 1, "board list intact");
+});
+
+test("Card Detail timeline orders sessions chronologically despite out-of-order server data (issue #280)", async () => {
+  const env = await bootCardDetail();
+  const runs = findChildrenByClass(env.element("#board"), "card-run");
+  assert.equal(runs.length, 5, "timeline includes archived sessions");
+  assert.deepEqual(runs.map((r) => r.children[0].textContent), [
+    "2025-01-04 23:00 · 10m00s",
+    "2025-01-05 00:00 · 10m00s",
+    "2025-01-05 00:20 · 5m00s",
+    "2025-01-05 00:30 · 5m00s",
+    "2025-01-05 02:00 · active",
+  ]);
+  assert.ok(runs[0].classList.contains("archived"), "archived run marked");
+  assert.ok(textTree(runs[0]).includes("[analyst]"), "session_kind badge shown");
+  // Failed run: red terminal outcome with end_reason + error.
+  const failed = runs.find((r) => r.classList.contains("failed"));
+  assert.ok(failed, "failed run highlighted");
+  const failedText = textTree(failed);
+  assert.ok(failedText.includes("end_reason: error") && failedText.includes("boom") && failedText.includes("error · boom (exit 1)"), "terminal outcome rendered");
+  // WIP patch link on the active write-branch run.
+  const wip = runs.flatMap((r) => r.children).find((c) => c instanceof FakeElement && (c.className || "") === "badge wip-badge");
+  assert.ok(wip, "WIP patch link present");
+  assert.equal(wip.href, "/api/sessions/sess_fix/patch");
+  assert.equal(wip.download, "wip.patch");
+  assert.ok(wip.title.includes("abcdef123456"), "title carries the wip_patch_base_sha");
+});
+
+test("Card Detail telemetry: rollup rows, by-model tokens, compute rollup, diff and deps (issue #280)", async () => {
+  const env = await bootCardDetail();
+  const board = env.element("#board");
+  const t = textTree(board);
+  const rows = findChildrenByClass(board, "metrics-row");
+  const rowValue = (label) => {
+    const row = rows.find((r) => r.children[0].textContent === label);
+    assert.ok(row, `expected a "${label}" row`);
+    return row.children[1].textContent;
+  };
+  // Wall time: earliest non-archived started_at → latest ended_at (00:00 → 00:35).
+  assert.equal(rowValue("Wall time"), "35m00s");
+  // Σ active session time over finished non-archived sessions (10+5+5m).
+  assert.equal(rowValue("Active session time"), "20m00s");
+  // Turns summed client-side (archived excluded: 4+5+1+2).
+  assert.equal(rowValue("Turns"), "12");
+  assert.equal(rowValue("Tool calls"), "12");
+  assert.equal(rowValue("Review sessions"), "2");
+  assert.equal(rowValue("Fix sessions"), "1");
+  // By-model token table (sorted by total desc): claude-review first.
+  const tables = findChildrenByClass(board, "metrics-table");
+  assert.equal(tables.length, 1, "one by-model token table");
+  const rowTexts = (container) => container.children.map((tr) => tr.children.map((c) => c.textContent));
+  assert.deepEqual(rowTexts(tables[0].children[0])[0], ["model", "n", "input", "output", "cacheRead", "total", "cache hit"]);
+  const dataRows = rowTexts(tables[0].children[1]);
+  assert.deepEqual(dataRows[0], ["anthropic/claude-review", "1", "200", "30", "400", "630", "67%"]);
+  assert.deepEqual(dataRows[1], ["anthropic/claude-plan", "1", "100", "10", "300", "415", "75%"]);
+  // Compute rollup: Σ cpu 270s → 4m30s, throttled 36/270 → 13%, peak maxima.
+  assert.ok(t.includes("4m30s") && t.includes("13%"), "Σ cpu_sec + throttle % of CPU");
+  assert.ok(t.includes("3.0Mi"), "max peak RAM across sessions");
+  assert.ok(t.includes("2.0Mi"), "max peak disk across sessions");
+  // Diff + dependencies.
+  assert.ok(t.includes("+120 / −25 across 3 files"), "PR diff summary");
+  const dep = findChildrenByClass(board, "board-link").find((a) => a.textContent === "#9");
+  assert.ok(dep, "Depends-on link for blocked_by #9");
+  assert.equal(dep.href, "https://github.com/alpha/repo/issues/9", "fallback issue URL (blocked_by has no html_url)");
+});
+
+test("Card Detail renders the policy breakdown inline without the modal (issue #280)", async () => {
+  const env = await bootCardDetail();
+  const board = env.element("#board");
+  const t = textTree(board);
+  assert.ok(t.includes("Exceeds maxChangedFiles: 3 files > limit 2"), "inline maxChangedFiles breakdown");
+  assert.ok(t.includes("Blocked paths touched:") && t.includes(".github/workflows/ci.yml"), "inline blocked-path list");
+  assert.ok(t.includes("⚠ no auto-merge"), "display-only no-auto-merge chip in the header");
+  assert.equal(findChildrenByClass(board, "policy-chip").length, 0, "no clickable policy chip in the detail header");
+  assert.equal(env.element("#policy-modal").hidden, true, "policy modal untouched");
+  // Header carries the stage chips + release chip + issue/PR links.
+  assert.ok(t.includes("blocked by #9"), "dependency chip in the header");
+  assert.ok(t.includes("v1.2.3"), "release chip in the header");
+  const links = findChildrenByClass(board, "board-link");
+  const issueLink = links.find((a) => a.textContent === "issue #42");
+  const prLink = links.find((a) => a.textContent === "PR #77");
+  assert.ok(issueLink && prLink, "issue + PR links in the header");
+  assert.equal(issueLink.href, "https://github.com/alpha/repo/issues/42");
+  assert.equal(prLink.href, "https://github.com/alpha/repo/pull/77");
+});
+
+test("Card Detail 'Open transcript →' switches to the sessions view (issue #280)", async () => {
+  const env = await bootCardDetail();
+  const runs = findChildrenByClass(env.element("#board"), "card-run");
+  const plannerRun = runs.find((r) => textTree(r).includes("[planner]"));
+  assert.ok(plannerRun, "planner run rendered");
+  const open = findButtonByText(plannerRun, "Open transcript →");
+  assert.ok(open, "Open transcript button present");
+  open.click();
+  assert.equal(env.storageView(), "sessions", "sessions view now active");
+  assert.equal(env.location.hash, "s/sess_1", "selectSession hash");
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "sessions topbar to paint" });
+});
+
+test("Card Detail Back button and Escape restore the list, filters and scroll (issue #280)", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: cardDetailBoard(),
+    boardFilters: { state: "all", repo: "alpha/repo", search: "detail", sort: "default" },
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  env.element("#board").scrollTop = 456;
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail reopened" });
+  // Back button.
+  const back = findButtonByText(env.element("#board"), "← Back to factory");
+  assert.ok(back, "back button present");
+  back.click();
+  assert.equal(env.location.hash, "", "#task hash cleared");
+  assert.equal(findChildrenByClass(env.element("#board"), "card-detail").length, 0, "list restored");
+  assert.equal(boardCardEls(env).length, 1, "board card back");
+  assert.equal(env.element("#board").scrollTop, 456, "#board scrollTop restored");
+  const filters = JSON.parse(env.storage.get("piworkbench.boardFilters"));
+  assert.equal(filters.repo, "alpha/repo", "boardFilters.repo preserved");
+  assert.equal(filters.search, "detail", "boardFilters.search preserved");
+  // Escape closes the detail too, restoring the captured scroll.
+  env.element("#board").scrollTop = 456;
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail reopened" });
+  env.element("#board").scrollTop = 789; // scroll drifted while the detail was open
+  env.document._fire("keydown", ESC);
+  assert.equal(env.location.hash, "", "Escape clears the #task hash");
+  assert.equal(boardCardEls(env).length, 1, "Escape restores the board list");
+  assert.equal(env.element("#board").scrollTop, 456, "Escape restores the captured scroll");
+});
+
+test("Card Detail survives SSE board refreshes and falls back when the card vanishes (issue #280)", async () => {
+  const board = cardDetailBoard();
+  const env = await bootApp({ storedView: "factory", boardResponse: board });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail to render" });
+  const runsBefore = findChildrenByClass(env.element("#board"), "card-run").length;
+  // The server adds a session to the same card; a board_updated SSE repaints
+  // the detail in place without dropping the open card.
+  board.cards[0].sessions.unshift({
+    session_id: "sess_late", session_name: "late-run", session_kind: "interactive",
+    status: "active", running: true,
+    started_at: "2025-01-05T03:00:00Z", updated_at: "2025-01-05T03:00:00Z",
+  });
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:01Z" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-run").length === runsBefore + 1, { what: "detail re-rendered in place" });
+  assert.ok(textTree(env.element("#board")).includes("late-run"), "new session appears in the timeline");
+  assert.equal(env.location.hash, CARD_DETAIL_HASH, "open card survives the refresh");
+  // The card disappears from the payload → fall back to the board list.
+  board.cards = [];
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:02Z" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 0, { what: "fallback to the list" });
+  assert.equal(env.location.hash, "", "stale #task hash cleared on fallback");
 });
 
 // ────────────────────────────────────────── resource metrics (issue #89)

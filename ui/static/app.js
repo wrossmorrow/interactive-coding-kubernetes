@@ -1848,7 +1848,11 @@ document.addEventListener("keydown", (e) => {
   const metricsPop = $("#metrics-popover");
   if (!metricsPop.hidden) { metricsPop.hidden = true; return; }
   // The factory view is read-only: Escape must never abort the active run.
-  if (currentView() === VIEWS.FACTORY) return;
+  // The Card Detail sub-view (#task/…) closes with Escape instead (issue #280).
+  if (currentView() === VIEWS.FACTORY) {
+    if (boardDetailOpen) closeCardDetail();
+    return;
+  }
   if (S.streaming && isLiveSession(H.currentMeta)) abortActiveRun();
 });
 
@@ -1890,6 +1894,9 @@ async function boot() {
   connectHubEvents();
   if (currentView() === VIEWS.FACTORY) {
     await loadBoard();
+    // Restore a #task/<repo>/<anchor> Card Detail deep link once the board
+    // payload has rendered (no-op when the hash is absent or stale).
+    applyBoardTaskHash();
     return;
   }
   if (currentView() === VIEWS.METRICS) {
