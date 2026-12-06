@@ -650,3 +650,57 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .card-run-out { color: var(--fg); }
 .card-run-fail { color: var(--error); }
 .card-run .bact { align-self: flex-start; }
+
+/* ── Card Detail "Diff & Review" tab (issue #286) ── */
+.card-detail-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--borderMuted); }
+.card-detail-tab {
+  background: none; border: none; border-bottom: 2px solid transparent;
+  color: var(--muted); font: inherit; font-size: 12px;
+  padding: 4px 10px; cursor: pointer;
+}
+.card-detail-tab.active { color: var(--fg); border-bottom-color: var(--accent); }
+.card-diff-tab { display: flex; flex-direction: column; gap: 12px; }
+.card-diff-empty { font-size: 12px; color: var(--muted); }
+.card-diff-loading, .card-diff-error { font-size: 12px; color: var(--muted); }
+.card-diff-error { color: var(--error); }
+.card-pr-actions { display: flex; flex-direction: column; gap: 6px; }
+.card-pr-actions-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.card-pr-reviews { display: flex; flex-direction: column; gap: 8px; }
+.card-review {
+  display: flex; flex-direction: column; gap: 6px;
+  border: 1px solid var(--borderMuted); border-radius: 6px;
+  padding: 8px 10px; font-size: 12px;
+}
+.card-review-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; color: var(--muted); }
+.card-review-user { color: var(--fg); }
+.card-review-user.bot { color: var(--accent); font-weight: 600; }
+.card-review-body { overflow-wrap: anywhere; }
+.card-diff-panel { display: flex; flex-direction: column; gap: 8px; }
+.card-diff-head { display: flex; gap: 8px; align-items: center; }
+.card-diff-viewtoggle, .card-diff-refresh { margin-left: auto; }
+.card-diff-refresh { margin-left: 0; }
+.card-diff-files { display: flex; flex-direction: column; gap: 4px; }
+.card-diff-file { border: 1px solid var(--borderMuted); border-radius: 6px; }
+.card-diff-file-head {
+  display: flex; gap: 8px; align-items: center; width: 100%;
+  background: none; border: none; color: var(--fg); font: inherit; font-size: 12px;
+  padding: 6px 10px; cursor: pointer; text-align: left;
+}
+.card-diff-file-name { overflow-wrap: anywhere; }
+.card-diff-file-counts { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.card-diff-file-body[hidden] { display: none; }
+.card-diff-nopatch { padding: 6px 10px; font-size: 12px; color: var(--muted); }
+.card-diff-pre {
+  margin: 0; padding: 8px 10px; font-size: 12px; overflow-x: auto;
+  border-top: 1px solid var(--borderMuted); white-space: pre;
+}
+.card-diff-pre .diff-line { display: block; }
+.diff-line.add, .card-diff-split td.add { background: rgba(60, 130, 60, 0.18); }
+.diff-line.del, .card-diff-split td.del { background: rgba(190, 60, 55, 0.18); }
+.diff-line.ctx, .card-diff-split td.ctx { color: var(--muted); }
+.card-diff-split { border-collapse: collapse; width: 100%; font-size: 12px; border-top: 1px solid var(--borderMuted); }
+.card-diff-split td { padding: 1px 8px; vertical-align: top; overflow-wrap: anywhere; white-space: pre-wrap; }
+.card-diff-split td.ln {
+  width: 1%; min-width: 36px; text-align: right; color: var(--dim);
+  border-right: 1px solid var(--borderMuted); user-select: none;
+}
