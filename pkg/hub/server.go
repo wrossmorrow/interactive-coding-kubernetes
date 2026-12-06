@@ -303,6 +303,7 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 
 	// Internal sandbox ingest API + agentrunner multipart archive sink + read-only analyst API.
 	mux.HandleFunc("POST /internal/archive", s.handleInternalArchive)
+	mux.HandleFunc("POST /internal/sessions/{id}/events", s.handleInternalSessionEvents)
 	mux.HandleFunc("GET /internal/analyst/sessions", s.handleAnalystListSessions)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/transcript", s.handleAnalystGetTranscript)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/metrics", s.handleAnalystGetMetrics)
