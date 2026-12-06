@@ -2,8 +2,10 @@ package hub
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,52 +15,70 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
-// Per-chunk caps for the incremental events ingest endpoint. A single chunk
-// delta is far smaller than a full transcript snapshot, so the caps sit well
-// below the /internal/archive 64 MiB snapshot budget.
-const (
-	maxEventsBodyBytes         = 64 << 20
-	maxEventsDeltaCompressed   = 8 << 20
-	maxEventsDeltaDecompressed = 32 << 20
+// Cap for the (decompressed) events request body: one JSONL chunk delta is
+// far smaller than a full transcript snapshot, so 8 MiB sits well below the
+// /internal/archive snapshot budget.
+const maxEventsRequestBytes = 8 << 20
+
+// DefaultEventsMaxTranscriptBytes is the cumulative uncompressed transcript
+// cap for POST /internal/sessions/{id}/events when
+// Config.EventsMaxTranscriptBytes is unset. It must stay <= the 60 MiB
+// /internal/archive transcript-part cap so the 413 -> full archive resync
+// fallback is always feasible near the cap.
+const DefaultEventsMaxTranscriptBytes = int64(60) << 20
+
+// Sentinel errors aborting the state-layer Update fn in
+// handleInternalSessionEvents: an fn error means no save and no part writes,
+// and the handler maps each sentinel to its wire status.
+var (
+	errEventsNotFound       = errors.New("session not found")
+	errEventsGap            = errors.New("offset gap: client must resync")
+	errEventsBadChunk       = errors.New("chunk contains an invalid JSONL line")
+	errEventsTranscriptFull = errors.New("cumulative transcript cap reached")
 )
 
-// archiveEventsPayload is the body of POST /internal/sessions/{id}/events. It
-// embeds agentrunnerArchiveMetadata so the initial-session fields (carried
-// when seq == 0) and the optional turns/stats/resource_summary updates share
-// the /internal/archive metadata shape. Seq is the monotonic chunk index
-// (>= 0); Offset is an accepted alias for the same ordering value. Delta
-// carries the new JSONL transcript lines, raw or gzipped.
-type archiveEventsPayload struct {
-	agentrunnerArchiveMetadata
-	Seq    *int64 `json:"seq,omitempty"`
-	Offset *int64 `json:"offset,omitempty"`
-	Delta  string `json:"delta,omitempty"`
+// eventsChunkRequest is the body of POST /internal/sessions/{id}/events
+// (github-agent-runner v0.2.4 wire contract). Offset is the byte offset of
+// the chunk within the uncompressed transcript stream; Chunk holds raw JSONL
+// transcript lines. Turns/ResourceSummary are optional forward-only metadata
+// bumps.
+type eventsChunkRequest struct {
+	Offset          int64                     `json:"offset"`
+	Turns           int                       `json:"turns,omitempty"`
+	ResourceSummary *sessions.ResourceSummary `json:"resource_summary,omitempty"`
+	Chunk           string                    `json:"chunk"`
 }
 
-// decodeEventsDelta normalizes a raw events delta: gzip-framed input is
-// decompressed (bounded), otherwise the bytes are returned as-is.
-func decodeEventsDelta(raw []byte) ([]byte, error) {
-	if len(raw) == 0 {
-		return nil, nil
+// validateEventsJSONL rejects a chunk whose non-empty lines are not all valid
+// JSON (JSONL validity). Blank lines (including a single trailing newline)
+// are allowed.
+func validateEventsJSONL(chunk []byte) error {
+	for _, line := range bytes.Split(chunk, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		if !json.Valid(line) {
+			return errEventsBadChunk
+		}
 	}
-	if len(raw) > maxEventsDeltaCompressed {
-		return nil, fmt.Errorf("delta exceeds %d-byte cap", maxEventsDeltaCompressed)
-	}
-	if bytes.HasPrefix(raw, []byte{0x1f, 0x8b}) {
-		return sessions.GunzipBytes(raw, maxEventsDeltaDecompressed)
-	}
-	return raw, nil
+	return nil
 }
 
 // handleInternalSessionEvents accepts incremental CI transcript chunks posted
-// by agentrunnerd: each chunk is stored as an immutable numbered part
-// (sessions/<id>/parts/part-<12-digit-seq>.jsonl.gz, idempotent per seq) and
-// the metadata is updated atomically under the state layer's Update lock, so
-// sessions.ReadRawJSONL stitches chunks in key order without any
-// compacted.jsonl.gz. Final status="closed" finalization stays on POST
-// /internal/archive (unchanged); a chunk for a closed session is rejected
-// 409. Authenticated with the shared SESSION_SINK_TOKEN bearer secret,
-// mirroring handleInternalArchive.
+// by agentrunnerd (github-agent-runner v0.2.4 contract): each chunk is
+// appended as an immutable numbered part (sessions/<id>/parts/part-<12-digit-
+// count>.jsonl.gz, the part number being the sequential part count) and the
+// metadata (LastOffset, PartCount, forward-only Turns/ResourceSummary) is
+// updated atomically under the state layer's Update lock, so
+// sessions.ReadRawJSONL stitches chunks in key order. The endpoint never
+// creates session records: an unknown id is 404 and the client falls back to
+// POST /internal/archive initialization. Chunks for a closed session are an
+// idempotent 200 no-op (never reopened); a gap (offset > LastOffset) is 409
+// with expected_offset so the client resyncs via /internal/archive; a chunk
+// that would push the cumulative transcript past Config.EventsMaxTranscriptBytes
+// is 413 for the same fallback. Authenticated with the shared
+// SESSION_SINK_TOKEN bearer secret, mirroring handleInternalArchive.
 func (s *Server) handleInternalSessionEvents(w http.ResponseWriter, r *http.Request) {
 	if s.archiveSinkToken == "" {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "archive sink not configured"})
@@ -71,205 +91,139 @@ func (s *Server) handleInternalSessionEvents(w http.ResponseWriter, r *http.Requ
 	}
 	sessionID := r.PathValue("id")
 	if !safeArchiveSessionID.MatchString(sessionID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid session id"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid session id"})
 		return
 	}
 
-	var in archiveEventsPayload
-	var deltaRaw []byte
-	r.Body = http.MaxBytesReader(w, r.Body, maxEventsBodyBytes)
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
-		if err := r.ParseMultipartForm(16 << 20); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid multipart form: " + err.Error()})
-			return
-		}
-		defer func() {
-			if r.MultipartForm != nil {
-				_ = r.MultipartForm.RemoveAll()
-			}
-		}()
-		for _, name := range []string{"metadata", "meta"} {
-			f, _, err := r.FormFile(name)
-			if err != nil {
-				continue
-			}
-			metaBytes, _ := io.ReadAll(io.LimitReader(f, 4<<20))
-			_ = f.Close()
-			if err := json.Unmarshal(metaBytes, &in); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid metadata json: " + err.Error()})
-				return
-			}
-			break
-		}
-		if f, _, err := r.FormFile("delta"); err == nil {
-			deltaRaw, _ = io.ReadAll(io.LimitReader(f, maxEventsDeltaCompressed+1))
-			_ = f.Close()
-		} else if v := r.FormValue("delta"); v != "" {
-			deltaRaw = []byte(v)
-		}
-	} else {
-		body, err := io.ReadAll(r.Body)
+	// Optional Content-Encoding: gzip on the request body; the cap applies to
+	// the decompressed body.
+	var body io.Reader = r.Body
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+		gr, err := gzip.NewReader(r.Body)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "read body: " + err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid gzip body: " + err.Error()})
 			return
 		}
-		if err := json.Unmarshal(body, &in); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid json body: " + err.Error()})
-			return
-		}
-		deltaRaw = []byte(in.Delta)
+		defer func() { _ = gr.Close() }()
+		body = gr
 	}
-
-	// Ordering value: seq, with offset as an accepted alias. Negative values
-	// are rejected so they can never masquerade as a valid part key.
-	seq := int64(0)
-	if in.Seq != nil {
-		seq = *in.Seq
-	} else if in.Offset != nil {
-		seq = *in.Offset
-	}
-	if seq < 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "seq must be >= 0"})
+	raw, err := io.ReadAll(io.LimitReader(body, maxEventsRequestBytes+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body: " + err.Error()})
 		return
 	}
-	delta, err := decodeEventsDelta(deltaRaw)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid delta: " + err.Error()})
+	if int64(len(raw)) > maxEventsRequestBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": fmt.Sprintf("body exceeds %d-byte cap", maxEventsRequestBytes)})
+		return
+	}
+	var req eventsChunkRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body: " + err.Error()})
 		return
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	startedAt := ""
-	if !in.StartedAt.IsZero() {
-		startedAt = in.StartedAt.UTC().Format(time.RFC3339)
-	}
-	kind := sessions.Kind(strings.TrimSpace(in.SessionKind))
-	// A pr_number-echoing issue_number is bogus (mirror handleInternalArchive).
-	issueNumber := in.IssueNumber
-	if issueNumber > 0 && issueNumber == in.PRNumber {
-		issueNumber = 0
-	}
-	// putPart stores one chunk delta as an immutable gzip part; the unique
-	// per-seq key makes retries idempotent.
-	putPart := func() error {
-		if len(delta) == 0 {
-			return nil
-		}
-		gz, err := sessions.GzipBytes(delta)
-		if err != nil {
-			return err
-		}
-		return s.store.Put(r.Context(), sessions.PartKey(sessionID, seq), gz, sessions.PartContentType)
-	}
+	maxBytes := s.eventsMaxTranscriptBytes
 
-	var conflict bool
+	var (
+		notFound    bool
+		gap         bool
+		gapExpected int64
+		badChunk    bool
+		full        bool
+		respOffset  int64
+	)
 	meta, uerr := s.state.Update(r.Context(), sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
-		// A late chunk must never resurrect a finalized session (mirror
-		// errLateActiveClosed): reject with 409, no writes.
-		if existing != nil && existing.Status == sessions.StatusClosed {
-			conflict = true
-			return nil, errLateActiveClosed
+		if existing == nil {
+			// The endpoint never creates records: the client falls back to
+			// POST /internal/archive initialization.
+			notFound = true
+			return nil, errEventsNotFound
 		}
-		created := existing == nil
-		meta := existing
-		if created {
-			// A seq == 0 chunk creates the record when absent.
-			meta = &sessions.Metadata{SessionID: sessionID}
+		if existing.Status == sessions.StatusClosed {
+			// Idempotent no-op: never reopens a finalized session.
+			respOffset = existing.LastOffset
+			return nil, nil
 		}
-		// Monotonicity guard: a chunk whose seq is not past the last recorded
-		// one is a replay or out-of-order duplicate; the part write is
-		// skipped and LastOffset/PartCount never decrease or duplicate.
-		replay := !created && seq <= existing.LastOffset
-		if !replay {
-			if err := putPart(); err != nil {
-				return nil, err
+		if req.Offset > existing.LastOffset {
+			gap = true
+			gapExpected = existing.LastOffset
+			return nil, errEventsGap
+		}
+		// Forward-only metadata bumps shared by the replay, tick, and append
+		// paths: an absent/zero turns or an all-zero/absent roll-up never
+		// clears recorded state (mergeHubMetadata convention).
+		bump := func(m *sessions.Metadata) {
+			if req.Turns > m.Turns {
+				m.Turns = req.Turns
 			}
-			meta.LastOffset = seq
-			meta.PartCount++
-		}
-		// Initial session fields are carried on the seq == 0 chunk (or the
-		// creating chunk); fill absent values without clearing recorded ones
-		// (mirror mergeHubMetadata preservation; hub-owned issue/fork linkage
-		// is never touched here).
-		if created || seq == 0 {
-			fill := func(dst *string, v string) {
-				if v != "" && *dst == "" {
-					*dst = v
-				}
+			if req.ResourceSummary != nil && !req.ResourceSummary.IsZero() {
+				m.ResourceSummary = req.ResourceSummary
 			}
-			fill(&meta.SessionName, in.SessionName)
-			fill(&meta.Repo, in.Repo)
-			fill(&meta.BaseRef, in.BaseRef)
-			fill(&meta.HeadSHA, in.HeadSHA)
-			fill(&meta.RunID, in.RunID)
-			fill(&meta.Tag, in.Tag)
-			fill(&meta.StartedAt, startedAt)
-			if kind != "" && meta.SessionKind == "" {
-				meta.SessionKind = kind
-			}
-			if in.PRNumber > 0 && meta.PRNumber == 0 {
-				meta.PRNumber = in.PRNumber
-			}
-			if issueNumber > 0 {
-				meta.IssueNumber = issueNumber
-			}
-			if in.Provider != "" || in.Model != "" {
-				if meta.ModelConfig == nil {
-					meta.ModelConfig = map[string]any{}
-				}
-				if in.Provider != "" {
-					meta.ModelConfig["provider"] = in.Provider
-				}
-				if in.Model != "" {
-					meta.ModelConfig["modelId"] = in.Model
-				}
-			}
+			m.UpdatedAt = now
 		}
-		// Optional incremental metadata updates: absent/zero values mean "not
-		// reported here" and never clear recorded state (an all-zero
-		// resource_summary preserves the prior roll-up, mirror the archive).
-		if in.Turns > 0 {
-			meta.Turns = in.Turns
+		if req.Offset < existing.LastOffset {
+			// Replay: no part write; LastOffset/PartCount never decrease.
+			bump(existing)
+			respOffset = existing.LastOffset
+			return existing, nil
 		}
-		if len(in.Stats) > 0 {
-			meta.Tokens = sessions.TokensFromStats(in.Stats)
-			meta.ToolCalls = sessions.ToolCallsFromStats(in.Stats)
-			meta.MessageCounts = sessions.MessageCountsFromStats(in.Stats)
+		// req.Offset == existing.LastOffset.
+		if req.Chunk == "" {
+			// Metadata-only tick.
+			bump(existing)
+			respOffset = existing.LastOffset
+			return existing, nil
 		}
-		if !in.ResourceSummary.IsZero() {
-			meta.ResourceSummary = in.ResourceSummary
+		chunk := []byte(req.Chunk)
+		if err := validateEventsJSONL(chunk); err != nil {
+			badChunk = true
+			return nil, err
 		}
-		// Status transitions are additive, not resets: a late CI chunk (or a
-		// replay/fill) must not resurrect hub-owned paused / needs-attention
-		// records (mirror mergeHubMetadata's needs-attention preservation;
-		// closed is already rejected above). Only creating chunks or records
-		// that are already empty/active are set to active.
-		if created || meta.Status == "" || meta.Status == sessions.StatusActive {
-			meta.Status = sessions.StatusActive
+		if existing.LastOffset+int64(len(chunk)) > maxBytes {
+			full = true
+			return nil, errEventsTranscriptFull
 		}
-		meta.UpdatedAt = now
-		return meta, nil
+		gz, err := sessions.GzipBytes(chunk)
+		if err != nil {
+			return nil, err
+		}
+		// Immutable part at the sequential part count (not a byte offset — a
+		// distinct numbering domain from the pi-sessiond daemon path, which
+		// cannot coexist for the same CI session; ReadRawJSONL stitches by
+		// key order regardless). A unique key per chunk makes retries
+		// idempotent with no same-key overwrite contention.
+		if err := s.store.Put(r.Context(), sessions.PartKey(sessionID, existing.PartCount), gz, sessions.PartContentType); err != nil {
+			return nil, err
+		}
+		existing.LastOffset += int64(len(chunk))
+		existing.PartCount++
+		bump(existing)
+		respOffset = existing.LastOffset
+		return existing, nil
 	})
 	if uerr != nil {
-		if conflict {
+		switch {
+		case notFound:
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
+		case gap:
 			writeJSON(w, http.StatusConflict, map[string]any{
-				"success":   false,
-				"error":     "session is already closed; ignoring late events chunk",
-				"sessionId": sessionID,
+				"expected_offset": gapExpected,
+				"error":           "offset gap; resync via POST /internal/archive",
 			})
-			return
+		case badChunk:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "chunk contains an invalid JSONL line"})
+		case full:
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error": fmt.Sprintf("cumulative transcript would exceed %d-byte cap; resync via POST /internal/archive", maxBytes),
+			})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": uerr.Error()})
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": uerr.Error()})
 		return
 	}
-
-	s.broadcastSessionUpdate(meta)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"success":    true,
-		"sessionId":  sessionID,
-		"seq":        seq,
-		"status":     meta.Status,
-		"lastOffset": meta.LastOffset,
-		"partCount":  meta.PartCount,
-	})
+	if meta != nil {
+		s.broadcastSessionUpdate(meta)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"next_offset": respOffset})
 }

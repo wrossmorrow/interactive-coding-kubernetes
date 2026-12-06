@@ -33,46 +33,47 @@ import (
 
 func main() {
 	var (
-		addr                  = flag.String("addr", envOr("SESSION_HUB_ADDR", "127.0.0.1:8787"), "HTTP listen address")
-		internalAddr          = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
-		hubURL                = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<internal-addr> in split mode, else http://<addr>); in split mode this MUST point at the internal listener")
-		spawnerMode           = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
-		storeDir              = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket is empty)")
-		gcsBucket             = flag.String("gcs-bucket", os.Getenv("SESSION_GCS_BUCKET"), "GCS bucket for session storage (uses Workload Identity / ADC)")
-		tokenSigningKey       = flag.String("token-signing-key", envOr("SESSION_TOKEN_SIGNING_KEY", ""), "optional shared per-session token signing key (raw bytes, >=32 chars; no decoding); when non-empty, tokens are derived via HMAC-SHA256 so any hub replica verifies any sandbox pod's uploads (multi-replica mode)")
-		databaseURL           = flag.String("database-url", envOr("DATABASE_URL", ""), "optional Postgres connection URL for session-metadata state (e.g. postgres://user:pass@host/db); empty = object-store-backed state (default, fully backwards-compatible). The object store (--gcs-bucket/--store-dir) remains required because non-metadata objects still live there.")
-		backfillFromStore     = flag.Bool("backfill-from-store", envBool("BACKFILL_FROM_STORE", false), "one-time import of existing store metadata.json objects into the Postgres sessions table (requires --database-url; also runs automatically when the table is empty; existing rows are never overwritten)")
-		workDir               = flag.String("work-dir", envOr("SESSION_WORK_DIR", ".dev/work"), "local work directory for LocalSpawner")
-		sessiondBin           = flag.String("sessiond-bin", envOr("PI_SESSIOND_BIN", "pi-sessiond"), "path to pi-sessiond binary for LocalSpawner")
-		piBin                 = flag.String("pi-bin", envOr("PI_BIN", "pi"), "pi binary passed to LocalSpawner")
-		piArgs                = flag.String("pi-args", os.Getenv("PI_ARGS"), "optional override args for pi")
-		agentsMD              = flag.String("agents-md", os.Getenv("PI_AGENTS_MD"), "optional AGENTS.md path for LocalSpawner interactive sessions")
-		analystAgentsMD       = flag.String("analyst-agents-md", envOr("PI_ANALYST_AGENTS_MD", existingFile("agents/analyst.md")), "optional AGENTS.md path for LocalSpawner analyst sessions")
-		plannerAgentsMD       = flag.String("planner-agents-md", envOr("PI_PLANNER_AGENTS_MD", existingFile("agents/planner.md")), "optional AGENTS.md path for LocalSpawner planner sessions")
-		modelCatalog          = flag.String("model-catalog", os.Getenv("PI_MODEL_CATALOG"), "optional JSON model catalog path")
-		archiveSinkToken      = flag.String("archive-sink-token", os.Getenv("SESSION_SINK_TOKEN"), "bearer token accepted on POST /internal/archive for agentrunner CI archives")
-		mcpTokensFile         = flag.String("mcp-tokens-file", os.Getenv("MCP_TOKENS_FILE"), "optional JSON file path defining repo-scoped read-only bearer tokens for POST /mcp")
-		mcpTokensJSON         = flag.String("mcp-tokens", os.Getenv("SESSION_HUB_MCP_TOKENS"), "optional inline JSON array defining repo-scoped read-only bearer tokens for POST /mcp")
-		allowedHosts          = flag.String("allowed-hosts", os.Getenv("SESSION_HUB_ALLOWED_HOSTS"), "comma-separated extra allowed Host headers")
-		publicURL             = flag.String("public-url", os.Getenv("SESSION_PUBLIC_URL"), "public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); when set, WebSocket/SSE Origins are validated against it and its host is added to the Host allowlist")
-		authMode              = flag.String("auth-mode", envOr("SESSION_AUTH_MODE", "none"), "auth mode: none or proxy-headers")
-		authUserHeader        = flag.String("auth-user-header", envOr("SESSION_AUTH_USER_HEADER", "X-Forwarded-User"), "header carrying the authenticated user (proxy-headers mode)")
-		authEmailHeader       = flag.String("auth-email-header", envOr("SESSION_AUTH_EMAIL_HEADER", "X-Forwarded-Email"), "fallback email header (proxy-headers mode)")
-		authAccessTokenHeader = flag.String("auth-access-token-header", envOr("SESSION_AUTH_ACCESS_TOKEN_HEADER", "X-Forwarded-Access-Token"), "header carrying the logged-in user's GitHub access token (proxy-headers mode)")
-		authAllowedUsersFlag  = flag.String("auth-allowed-users", os.Getenv("SESSION_AUTH_ALLOWED_USERS"), "comma-separated allowlist matching user or email (proxy-headers mode; empty = allow all authenticated)")
-		authLogoutURL         = flag.String("auth-logout-url", os.Getenv("SESSION_AUTH_LOGOUT_URL"), "sign-out URL surfaced to the UI (e.g. /oauth2/sign_out)")
-		flushIntervalSec      = flag.Int("flush-interval", 30, "periodic flush interval (seconds) for spawned daemons")
-		wakeupInterval        = flag.Int("wakeup-interval", 60, "GitHub PR wake-up poll interval in seconds (0 disables polling)")
-		boardInterval         = flag.Int("board-interval", 30, "PR board poll interval in seconds (0 disables polling)")
-		githubToken           = flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "optional static GitHub token for PR wake-up polling")
-		githubAppID           = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID for PR wake-up polling (preferred over static token)")
-		githubInstallID       = flag.String("github-app-installation-id", os.Getenv("GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID for PR wake-up polling")
-		githubKeyPath         = flag.String("github-app-private-key-path", os.Getenv("GITHUB_APP_PRIVATE_KEY_PATH"), "path to GitHub App private key PEM for PR wake-up polling")
-		repoCacheTTLFlag      = flag.Duration("repo-cache-ttl", envDuration("SESSION_HUB_REPO_CACHE_TTL", 5*time.Minute), "repo list cache TTL (e.g. 5m); 0 disables caching")
-		eventsRetentionTTL    = flag.Duration("events-retention-ttl", envDuration("EVENTS_RETENTION_TTL", events.DefaultRetentionTTL), "hub_events retention TTL (e.g. 720h): monthly partitions whose range upper bound is at least this old are archived to events/YYYY-MM.jsonl.gz in the object store before being dropped; <= 0 disables the retention pruner")
-		boardPollConcurrency  = flag.Int("board-poll-concurrency", envInt("BOARD_POLL_CONCURRENCY", 8), "max concurrent GitHub fetches per board sweep (0/negative falls back to default 8)")
-		board404CacheTTLFlag  = flag.Duration("board-404-cache-ttl", envDuration("BOARD_404_CACHE_TTL", 15*time.Minute), "negative-cache TTL for per-repo open-issue 404s (e.g. 15m); 0 disables the cache")
-		githubWebhookSecret   = flag.String("github-webhook-secret", envOr("GITHUB_WEBHOOK_SECRET", ""), "optional HMAC-SHA256 secret (raw bytes, no decoding) for the GitHub webhook receiver at POST /webhooks/github; empty disables the receiver (route answers 404)")
+		addr                     = flag.String("addr", envOr("SESSION_HUB_ADDR", "127.0.0.1:8787"), "HTTP listen address")
+		internalAddr             = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
+		hubURL                   = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<internal-addr> in split mode, else http://<addr>); in split mode this MUST point at the internal listener")
+		spawnerMode              = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
+		storeDir                 = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket is empty)")
+		gcsBucket                = flag.String("gcs-bucket", os.Getenv("SESSION_GCS_BUCKET"), "GCS bucket for session storage (uses Workload Identity / ADC)")
+		tokenSigningKey          = flag.String("token-signing-key", envOr("SESSION_TOKEN_SIGNING_KEY", ""), "optional shared per-session token signing key (raw bytes, >=32 chars; no decoding); when non-empty, tokens are derived via HMAC-SHA256 so any hub replica verifies any sandbox pod's uploads (multi-replica mode)")
+		databaseURL              = flag.String("database-url", envOr("DATABASE_URL", ""), "optional Postgres connection URL for session-metadata state (e.g. postgres://user:pass@host/db); empty = object-store-backed state (default, fully backwards-compatible). The object store (--gcs-bucket/--store-dir) remains required because non-metadata objects still live there.")
+		backfillFromStore        = flag.Bool("backfill-from-store", envBool("BACKFILL_FROM_STORE", false), "one-time import of existing store metadata.json objects into the Postgres sessions table (requires --database-url; also runs automatically when the table is empty; existing rows are never overwritten)")
+		workDir                  = flag.String("work-dir", envOr("SESSION_WORK_DIR", ".dev/work"), "local work directory for LocalSpawner")
+		sessiondBin              = flag.String("sessiond-bin", envOr("PI_SESSIOND_BIN", "pi-sessiond"), "path to pi-sessiond binary for LocalSpawner")
+		piBin                    = flag.String("pi-bin", envOr("PI_BIN", "pi"), "pi binary passed to LocalSpawner")
+		piArgs                   = flag.String("pi-args", os.Getenv("PI_ARGS"), "optional override args for pi")
+		agentsMD                 = flag.String("agents-md", os.Getenv("PI_AGENTS_MD"), "optional AGENTS.md path for LocalSpawner interactive sessions")
+		analystAgentsMD          = flag.String("analyst-agents-md", envOr("PI_ANALYST_AGENTS_MD", existingFile("agents/analyst.md")), "optional AGENTS.md path for LocalSpawner analyst sessions")
+		plannerAgentsMD          = flag.String("planner-agents-md", envOr("PI_PLANNER_AGENTS_MD", existingFile("agents/planner.md")), "optional AGENTS.md path for LocalSpawner planner sessions")
+		modelCatalog             = flag.String("model-catalog", os.Getenv("PI_MODEL_CATALOG"), "optional JSON model catalog path")
+		archiveSinkToken         = flag.String("archive-sink-token", os.Getenv("SESSION_SINK_TOKEN"), "bearer token accepted on POST /internal/archive for agentrunner CI archives")
+		eventsMaxTranscriptBytes = flag.Int64("events-max-transcript-bytes", envInt64("SESSION_EVENTS_MAX_TRANSCRIPT_BYTES", int64(60)<<20), "cumulative uncompressed transcript cap (bytes) for POST /internal/sessions/{id}/events; must stay <= the 60 MiB /internal/archive transcript-part cap so the 413 full-archive-resync fallback is feasible; <= 0 falls back to the hub default (60 MiB)")
+		mcpTokensFile            = flag.String("mcp-tokens-file", os.Getenv("MCP_TOKENS_FILE"), "optional JSON file path defining repo-scoped read-only bearer tokens for POST /mcp")
+		mcpTokensJSON            = flag.String("mcp-tokens", os.Getenv("SESSION_HUB_MCP_TOKENS"), "optional inline JSON array defining repo-scoped read-only bearer tokens for POST /mcp")
+		allowedHosts             = flag.String("allowed-hosts", os.Getenv("SESSION_HUB_ALLOWED_HOSTS"), "comma-separated extra allowed Host headers")
+		publicURL                = flag.String("public-url", os.Getenv("SESSION_PUBLIC_URL"), "public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); when set, WebSocket/SSE Origins are validated against it and its host is added to the Host allowlist")
+		authMode                 = flag.String("auth-mode", envOr("SESSION_AUTH_MODE", "none"), "auth mode: none or proxy-headers")
+		authUserHeader           = flag.String("auth-user-header", envOr("SESSION_AUTH_USER_HEADER", "X-Forwarded-User"), "header carrying the authenticated user (proxy-headers mode)")
+		authEmailHeader          = flag.String("auth-email-header", envOr("SESSION_AUTH_EMAIL_HEADER", "X-Forwarded-Email"), "fallback email header (proxy-headers mode)")
+		authAccessTokenHeader    = flag.String("auth-access-token-header", envOr("SESSION_AUTH_ACCESS_TOKEN_HEADER", "X-Forwarded-Access-Token"), "header carrying the logged-in user's GitHub access token (proxy-headers mode)")
+		authAllowedUsersFlag     = flag.String("auth-allowed-users", os.Getenv("SESSION_AUTH_ALLOWED_USERS"), "comma-separated allowlist matching user or email (proxy-headers mode; empty = allow all authenticated)")
+		authLogoutURL            = flag.String("auth-logout-url", os.Getenv("SESSION_AUTH_LOGOUT_URL"), "sign-out URL surfaced to the UI (e.g. /oauth2/sign_out)")
+		flushIntervalSec         = flag.Int("flush-interval", 30, "periodic flush interval (seconds) for spawned daemons")
+		wakeupInterval           = flag.Int("wakeup-interval", 60, "GitHub PR wake-up poll interval in seconds (0 disables polling)")
+		boardInterval            = flag.Int("board-interval", 30, "PR board poll interval in seconds (0 disables polling)")
+		githubToken              = flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "optional static GitHub token for PR wake-up polling")
+		githubAppID              = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID for PR wake-up polling (preferred over static token)")
+		githubInstallID          = flag.String("github-app-installation-id", os.Getenv("GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID for PR wake-up polling")
+		githubKeyPath            = flag.String("github-app-private-key-path", os.Getenv("GITHUB_APP_PRIVATE_KEY_PATH"), "path to GitHub App private key PEM for PR wake-up polling")
+		repoCacheTTLFlag         = flag.Duration("repo-cache-ttl", envDuration("SESSION_HUB_REPO_CACHE_TTL", 5*time.Minute), "repo list cache TTL (e.g. 5m); 0 disables caching")
+		eventsRetentionTTL       = flag.Duration("events-retention-ttl", envDuration("EVENTS_RETENTION_TTL", events.DefaultRetentionTTL), "hub_events retention TTL (e.g. 720h): monthly partitions whose range upper bound is at least this old are archived to events/YYYY-MM.jsonl.gz in the object store before being dropped; <= 0 disables the retention pruner")
+		boardPollConcurrency     = flag.Int("board-poll-concurrency", envInt("BOARD_POLL_CONCURRENCY", 8), "max concurrent GitHub fetches per board sweep (0/negative falls back to default 8)")
+		board404CacheTTLFlag     = flag.Duration("board-404-cache-ttl", envDuration("BOARD_404_CACHE_TTL", 15*time.Minute), "negative-cache TTL for per-repo open-issue 404s (e.g. 15m); 0 disables the cache")
+		githubWebhookSecret      = flag.String("github-webhook-secret", envOr("GITHUB_WEBHOOK_SECRET", ""), "optional HMAC-SHA256 secret (raw bytes, no decoding) for the GitHub webhook receiver at POST /webhooks/github; empty disables the receiver (route answers 404)")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace      = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
@@ -301,22 +302,23 @@ func main() {
 		// defaulting to the in-memory ring buffer (today's single-replica
 		// behavior). With Postgres, every replica shares the hub_events log
 		// and sees every other replica's SSE events.
-		EventLog:               eventLog,
-		Auth:                   hub.AuthConfig{Mode: *authMode, UserHeader: *authUserHeader, EmailHeader: *authEmailHeader, AccessTokenHeader: *authAccessTokenHeader, AllowedUsers: authAllowedUsers, LogoutURL: *authLogoutURL},
-		Spawner:                spawner,
-		Catalog:                cat,
-		UIFS:                   ui.FS(),
-		HubBaseURL:             hubBaseURL,
-		ArchiveSinkToken:       *archiveSinkToken,
-		MCPTokens:              mcpTokens,
-		TokenSigningKey:        signingKey,
-		TokenLookup:            tokenLookup,
-		AnalystTokenLookup:     analystTokenLookup,
-		AllowedHosts:           strings.Split(*allowedHosts, ","),
-		PublicURL:              strings.TrimSpace(*publicURL),
-		GitHubAppTokenProvider: githubAppTokenProvider,
-		RepoListCacheTTL:       repoCacheTTL,
-		GitHubWebhookSecret:    *githubWebhookSecret,
+		EventLog:                 eventLog,
+		Auth:                     hub.AuthConfig{Mode: *authMode, UserHeader: *authUserHeader, EmailHeader: *authEmailHeader, AccessTokenHeader: *authAccessTokenHeader, AllowedUsers: authAllowedUsers, LogoutURL: *authLogoutURL},
+		Spawner:                  spawner,
+		Catalog:                  cat,
+		UIFS:                     ui.FS(),
+		HubBaseURL:               hubBaseURL,
+		ArchiveSinkToken:         *archiveSinkToken,
+		EventsMaxTranscriptBytes: *eventsMaxTranscriptBytes,
+		MCPTokens:                mcpTokens,
+		TokenSigningKey:          signingKey,
+		TokenLookup:              tokenLookup,
+		AnalystTokenLookup:       analystTokenLookup,
+		AllowedHosts:             strings.Split(*allowedHosts, ","),
+		PublicURL:                strings.TrimSpace(*publicURL),
+		GitHubAppTokenProvider:   githubAppTokenProvider,
+		RepoListCacheTTL:         repoCacheTTL,
+		GitHubWebhookSecret:      *githubWebhookSecret,
 	})
 	if strings.TrimSpace(*githubWebhookSecret) != "" {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")
@@ -602,6 +604,21 @@ func envInt(key string, def int) int {
 		return def
 	}
 	n, err := strconv.Atoi(v)
+	if err != nil {
+		log.Printf("WARNING: invalid %s %q (%v); using default %d", key, v, err, def)
+		return def
+	}
+	return n
+}
+
+// envInt64 parses an optional int64 env var, falling back to def. Logs a
+// warning and falls back to def on an unparseable value.
+func envInt64(key string, def int64) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
 		log.Printf("WARNING: invalid %s %q (%v); using default %d", key, v, err, def)
 		return def

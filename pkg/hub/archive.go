@@ -57,6 +57,13 @@ type agentrunnerArchiveMetadata struct {
 const (
 	maxWipPatchBytes        = 5 << 20
 	maxWipPatchDecompressed = 32 << 20
+
+	// maxArchiveTranscriptUncompressed bounds the decompressed transcript of
+	// an active archive resync: the transcript part must be a valid gzip
+	// stream (it becomes the part-0 full-snapshot part whose uncompressed
+	// byte length is recorded as LastOffset for the /events offset stream),
+	// so a decompression cap is required to bound memory on a crafted part.
+	maxArchiveTranscriptUncompressed = 256 << 20
 )
 
 // handleInternalArchive accepts fail-open multipart/form-data session archives
@@ -238,6 +245,7 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	// observe a pre-finalize state that a concurrent patch-bearing update
 	// has already committed.
 	var lateActive bool
+	var badTranscript bool
 	_, uerr := s.state.Update(r.Context(), sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if len(patchBytes) == 0 && existing != nil && existing.HasWipPatch {
 			// Preserve hub/archive-owned patch linkage across updates that omit the patch part.
@@ -296,11 +304,53 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			return nil, errLateActiveClosed
 		}
 
-		if len(transcriptBytes) > 0 {
+		if len(transcriptBytes) > 0 && isActiveUpdate {
+			// Active resync: the transcript is the full snapshot of the
+			// uncompressed stream, so it becomes the part-0 full-snapshot part
+			// (not compacted.jsonl.gz, which ReadRawJSONL prefers and which
+			// would shadow/shatter the part stream the /events endpoint keeps
+			// appending to). LastOffset is recorded as the uncompressed byte
+			// length so subsequent /events chunks line up (mirror the fork
+			// path's LastOffset). Stale pre-resync parts and any stale
+			// compacted.jsonl.gz are deleted so reads see exactly the snapshot
+			// plus later appends, with no duplication.
+			raw, err := sessions.GunzipBytes(transcriptBytes, maxArchiveTranscriptUncompressed)
+			if err != nil {
+				badTranscript = true
+				return nil, fmt.Errorf("invalid transcript part: %w", err)
+			}
+			if err := s.store.Put(r.Context(), sessions.PartKey(sessionID, 0), transcriptBytes, sessions.PartContentType); err != nil {
+				return nil, err
+			}
+			keys, err := s.store.List(r.Context(), sessions.PartsPrefix(sessionID))
+			if err != nil {
+				return nil, err
+			}
+			for _, k := range keys {
+				if k == sessions.PartKey(sessionID, 0) {
+					continue
+				}
+				if err := s.store.Delete(r.Context(), k); err != nil {
+					return nil, err
+				}
+			}
+			if err := s.store.Delete(r.Context(), sessions.CompactedKey(sessionID)); err != nil {
+				return nil, err
+			}
+			meta.LastOffset = int64(len(raw))
+			meta.PartCount = 1
+		} else if len(transcriptBytes) > 0 {
+			// Closed (terminal) update: unchanged compacted write. Terminal
+			// compaction shadowing the part stream on read is correct.
 			if err := s.store.Put(r.Context(), sessions.CompactedKey(sessionID), transcriptBytes, sessions.PartContentType); err != nil {
 				return nil, err
 			}
 			meta.PartCount = 1
+		} else if isActiveUpdate && existing != nil {
+			// An active update without a transcript part must not reset the
+			// /events offset stream: preserve the recorded stream position.
+			meta.LastOffset = existing.LastOffset
+			meta.PartCount = existing.PartCount
 		}
 
 		if len(patchBytes) > 0 {
@@ -327,6 +377,10 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 				"error":     "session is already closed; ignoring late active update",
 				"sessionId": sessionID,
 			})
+			return
+		}
+		if badTranscript {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": uerr.Error()})
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": uerr.Error()})
