@@ -216,9 +216,13 @@
     <label id="cr-repo-input-wrap" hidden>Repo <input id="cr-repo" type="text" list="repo-list" placeholder="owner/repo"></label>
     <label>Tag <input id="cr-tag" type="text" placeholder="v1.2.4"></label>
     <div id="cr-tag-hint" class="dim" hidden></div>
+    <div id="cr-workflow" class="dim" hidden></div>
+    <label id="cr-ref-wrap" hidden>Ref <input id="cr-ref" type="text" placeholder="main"></label>
+    <label id="cr-dry-run-wrap" hidden><input id="cr-dry-run" type="checkbox"> dry run</label>
     <details id="cr-advanced">
       <summary>Advanced</summary>
-      <label>Target commit-ish <input id="cr-commitish" type="text" placeholder="default branch HEAD (optional)"></label>
+      <label id="cr-commitish-wrap">Target commit-ish <input id="cr-commitish" type="text" placeholder="default branch HEAD (optional)"></label>
+      <label id="cr-force-tag-wrap" hidden><input id="cr-force-tag" type="checkbox"> Create release + tag instead</label>
     </details>
     <div id="cr-error" class="modal-error" hidden></div>
     <div class="modal-actions">

@@ -1783,12 +1783,20 @@ async function resolveLatestTag(repo) {
 // read-only repo display (editable input fallback when the session meta has no
 // repo), tag pre-filled with the next patch version, and optional advanced
 // target_commitish. Submission goes through POST /api/board/releases (the same
-// postBoardAction path as the other board actions).
+// postBoardAction path as the other board actions). When the repo has a
+// release workflow (.github/workflows/release.yml|yaml, detected via
+// GET /api/board/workflow-dispatch-target), the modal switches into dispatch
+// mode and submits via POST /api/board/workflow-dispatches instead; the
+// "Create release + tag instead" escape hatch forces the tag path back.
 let cutReleaseRepo = "";
+let cutReleaseWorkflow = null; // {workflow, path, name} when dispatch mode is available
+let cutReleaseSeq = 0; // bumped per open so a late detection fetch cannot repaint a newer modal
 async function openCutReleaseModal(sessionId, fallbackRepo) {
+  const seq = ++cutReleaseSeq;
   const meta = (sessionId && H.sessions.get(sessionId)) || (sessionId === H.currentId ? H.currentMeta : null);
   const repo = String((meta && meta.repo) || fallbackRepo || (H.currentMeta && H.currentMeta.repo) || "").trim();
   cutReleaseRepo = repo;
+  cutReleaseWorkflow = null;
   const display = $("#cr-repo-display");
   const inputWrap = $("#cr-repo-input-wrap");
   const input = $("#cr-repo");
@@ -1801,6 +1809,15 @@ async function openCutReleaseModal(sessionId, fallbackRepo) {
   if (hint) { hint.hidden = true; hint.textContent = ""; }
   const commitish = $("#cr-commitish");
   if (commitish) commitish.value = "";
+  const workflowLine = $("#cr-workflow");
+  if (workflowLine) { workflowLine.hidden = true; workflowLine.textContent = ""; }
+  const refInput = $("#cr-ref");
+  if (refInput) refInput.value = "main";
+  const dryRun = $("#cr-dry-run");
+  if (dryRun) dryRun.checked = false;
+  const forceTag = $("#cr-force-tag");
+  if (forceTag) forceTag.checked = false;
+  applyCutReleaseMode();
   const errBox = $("#cr-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
   const latest = await resolveLatestTag(repo);
@@ -1819,7 +1836,47 @@ async function openCutReleaseModal(sessionId, fallbackRepo) {
   $("#cut-release-modal").hidden = false;
   $("#modal-backdrop").hidden = false;
   if (tagInput && tagInput.focus) tagInput.focus();
+  if (repo) {
+    // Detect the repo's release workflow; on failure or found:false the modal
+    // stays in tag mode unchanged.
+    try {
+      const r = await fetch(`/api/board/workflow-dispatch-target?repo=${encodeURIComponent(repo)}`);
+      if (r.ok && cutReleaseSeq === seq) {
+        const d = await r.json().catch(() => ({}));
+        if (d && d.found && d.workflow) {
+          cutReleaseWorkflow = { workflow: String(d.workflow), path: String(d.path || ""), name: String(d.name || "") };
+          applyCutReleaseMode();
+        }
+      }
+    } catch { /* keep tag mode */ }
+  }
 }
+
+// cutReleaseDispatchMode reports whether the modal is in dispatch mode: a
+// release workflow was detected AND the "Create release + tag instead"
+// escape hatch is unchecked.
+function cutReleaseDispatchMode() {
+  const forceTag = $("#cr-force-tag");
+  return !!cutReleaseWorkflow && !(forceTag && forceTag.checked);
+}
+
+// applyCutReleaseMode toggles the cut-release modal between tag mode (POST
+// /api/board/releases) and dispatch mode (POST /api/board/workflow-dispatches
+// with {ref, inputs: {version, dry_run}}).
+function applyCutReleaseMode() {
+  const dispatch = cutReleaseDispatchMode();
+  const set = (sel, hidden) => { const e = $(sel); if (e) e.hidden = hidden; };
+  const workflowLine = $("#cr-workflow");
+  if (workflowLine) {
+    workflowLine.hidden = !cutReleaseWorkflow;
+    workflowLine.textContent = cutReleaseWorkflow ? `release workflow ${cutReleaseWorkflow.workflow}` : "";
+  }
+  set("#cr-ref-wrap", !dispatch);
+  set("#cr-dry-run-wrap", !dispatch);
+  set("#cr-commitish-wrap", dispatch);
+  set("#cr-force-tag-wrap", !cutReleaseWorkflow);
+}
+$("#cr-force-tag").addEventListener("change", applyCutReleaseMode);
 $("#cr-cancel").onclick = () => {
   $("#cut-release-modal").hidden = true;
   $("#modal-backdrop").hidden = true;
@@ -1835,12 +1892,27 @@ $("#cut-release-modal").addEventListener("submit", async (e) => {
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
   const repo = (cutReleaseRepo || $("#cr-repo").value || "").trim();
   const tagName = ($("#cr-tag").value || "").trim();
-  const commitish = ($("#cr-commitish").value || "").trim();
   if (!repo || !tagName) {
     showError("Repo and tag are required");
     return;
   }
   try {
+    if (cutReleaseDispatchMode()) {
+      const ref = ($("#cr-ref").value || "").trim() || "main";
+      const dryRun = !!($("#cr-dry-run") && $("#cr-dry-run").checked);
+      // dry_run is the string "true"/"false" per the GitHub dispatch contract.
+      await postBoardAction("/api/board/workflow-dispatches", {
+        repo,
+        workflow: cutReleaseWorkflow.workflow,
+        ref,
+        inputs: { version: tagName, dry_run: dryRun ? "true" : "false" },
+      });
+      $("#cut-release-modal").hidden = true;
+      $("#modal-backdrop").hidden = true;
+      notice("info", `release workflow dispatched for ${repo} (${tagName})`);
+      return;
+    }
+    const commitish = ($("#cr-commitish").value || "").trim();
     const data = await postBoardAction("/api/board/releases", { repo, tag_name: tagName, target_commitish: commitish });
     $("#cut-release-modal").hidden = true;
     $("#modal-backdrop").hidden = true;
