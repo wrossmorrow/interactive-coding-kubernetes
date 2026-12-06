@@ -1023,6 +1023,7 @@ function applyBoardTaskHash() {
   if (!boardDetailOpen && box) boardDetailScroll = box.scrollTop || 0;
   cardDetailTab = "overview"; // fresh open resets the tab/view state (issue #286)
   cardDiffView = "unified";
+  cardDiffExpanded.clear(); // fresh open also resets expanded diff files (issue #302)
   boardDetailKey = h;
   boardDetailOpen = true;
   renderBoard(lastBoardData);
@@ -1241,6 +1242,12 @@ function renderCardTelemetry(card) {
 let cardDetailTab = "overview"; // "overview" | "diff"
 let cardDiffView = "unified";   // "unified" | "split"
 
+// Which diff file rows are expanded (diffFileKey per row). Module-level like
+// the tab/view state above so expansions survive the Unified/Split toggle and
+// SSE-driven in-place re-renders; applyBoardTaskHash clears it whenever the
+// detail is (re)opened, so a fresh open starts collapsed (issue #302).
+const cardDiffExpanded = new Set();
+
 // "repo|pr" → Promise resolving to the /api/board/pr-diff outcome. Caching
 // the promise (not the data) dedupes concurrent opens and makes SSE-driven
 // detail re-renders reuse the in-flight/fetched result instead of refetching;
@@ -1371,11 +1378,21 @@ const DIFF_STATUS_CHIP = {
   copied: { text: "copied", cls: "active" },
 };
 
-// One collapsed-by-default file row in the compacted diff list: header with
+// Stable per-PR identity for a diff file row (issue #302): "pr:filename",
+// with previous_filename included for renames so renamed paths don't collide
+// with same-named rows.
+function diffFileKey(prN, f) {
+  const prev = f && f.previous_filename ? `${f.previous_filename} → ` : "";
+  return `${prN}:${prev}${(f && f.filename) || ""}`;
+}
+
+// One file row in the compacted diff list: header with
 // filename (previous → new on rename), status chip and +A/−D counts; the
 // body renders the unified or split view of `patch`, or a "no inline diff"
 // notice + raw link when GitHub withheld the patch (binary / >3000 lines).
-function renderDiffFile(f) {
+// `key` (diffFileKey) records the row in cardDiffExpanded so expansion
+// survives re-renders; the row starts open iff the key is in that Set.
+function renderDiffFile(f, key) {
   const file = el("div", "card-diff-file");
   const status = DIFF_STATUS_CHIP[f && f.status] || { text: String((f && f.status) || "changed"), cls: "dim" };
   const header = el("button", "card-diff-file-head");
@@ -1385,9 +1402,11 @@ function renderDiffFile(f) {
   header.append(el("span", "bchip " + status.cls, status.text));
   header.append(el("span", "card-diff-file-counts", `+${Number(f && f.additions) || 0} −${Number(f && f.deletions) || 0}`));
   const body = el("div", "card-diff-file-body");
-  body.hidden = true;
+  body.hidden = !cardDiffExpanded.has(key);
   header.onclick = () => {
     body.hidden = !body.hidden;
+    if (body.hidden) cardDiffExpanded.delete(key);
+    else cardDiffExpanded.add(key);
     header.classList.toggle("open", !body.hidden);
   };
   if (f && f.patch == null) {
@@ -1488,7 +1507,7 @@ function renderPrDiffPanel(card, prN) {
       files.append(el("div", "metrics-line dim", "No file changes reported."));
       return;
     }
-    for (const f of fileList) files.append(renderDiffFile(f));
+    for (const f of fileList) files.append(renderDiffFile(f, diffFileKey(prN, f)));
   };
   const loadDiff = (bust) => {
     if (bust) prDiffCache.delete(prDiffKey(card.repo, prN));

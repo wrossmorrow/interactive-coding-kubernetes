@@ -5297,14 +5297,15 @@ test("Diff & Review lists files collapsed with status chip, counts, rename + no-
   ]);
   assert.equal(lines[1].textContent, "-removed line\n", "del line keeps its - marker");
   assert.ok(!textTree(pre).includes("@@"), "hunk headers excluded from the colored lines");
-  // Split toggle re-renders the bodies as a 4-column table (files re-collapse).
+  // Split toggle re-renders the bodies as a 4-column table; expanded rows
+  // stay open across the re-render (issue #302).
   const toggle = findButtonByText(board, "Split view");
   assert.ok(toggle, "split toggle present");
   toggle.click();
   assert.ok(findButtonByText(board, "Unified view"), "toggle label flips to Unified view");
   const files2 = findChildrenByClass(board, "card-diff-file");
-  assert.equal(files2[0].children[1].hidden, true, "bodies collapse after the toggle re-render");
-  files2[0].children[0].click();
+  assert.equal(files2[0].children[1].hidden, false, "expanded row stays open across the toggle re-render");
+  assert.equal(files2[2].children[1].hidden, false, "the other expanded row stays open too");
   const table = findChildrenByClass(files2[0], "card-diff-split")[0];
   assert.ok(table, "split table rendered");
   const rows = table.children[0].children.map((tr) => tr.children.map((td) => [td.textContent, td.className]));
@@ -5492,6 +5493,37 @@ test("Diff & Review empty state without a PR links the issue; cache survives SSE
   assert.equal(env.prDiffCalls().length, 1, "no pr-diff refetch on the SSE-driven re-render");
   findButtonByText(env.element("#board"), "Refresh").click();
   await waitFor(() => env.prDiffCalls().length === 2, { what: "refresh busts the cache" });
+});
+
+test("Diff & Review file expansion survives SSE re-renders and resets on fresh open (issue #302)", async () => {
+  const env = await bootDiffTab({}, { prDiffBody: prDiffFixture });
+  const board = env.element("#board");
+  await waitFor(() => findChildrenByClass(board, "card-diff-file").length === 3, { what: "file rows" });
+  // Expand a row, then let a board_updated SSE re-render the detail in place:
+  // the cached diff refills the file list from scratch, but the expansion set
+  // is module state, so the row must stay open.
+  findChildrenByClass(board, "card-diff-file")[0].children[0].click();
+  assert.equal(findChildrenByClass(board, "card-diff-file")[0].children[1].hidden, false, "row expanded");
+  const boardsBefore = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:01Z" });
+  await waitFor(() => env.boardCalls() > boardsBefore, { what: "board refetch" });
+  await new Promise((r) => setTimeout(r, 30)); // let the in-place re-render land
+  const rows = findChildrenByClass(board, "card-diff-file");
+  assert.equal(rows.length, 3, "file rows re-rendered in place");
+  assert.equal(rows[0].children[1].hidden, false, "expanded row stays open through the SSE re-render");
+  assert.equal(env.prDiffCalls().length, 1, "no pr-diff refetch on the SSE-driven re-render");
+  // Closing and reopening the card (fresh open) resets expansion to collapsed.
+  env.location.hash = "";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(board, "card-detail").length === 0, { what: "detail closed" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(board, "card-detail").length === 1, { what: "detail reopened" });
+  findButtonByText(board, "Diff & Review").click();
+  await waitFor(() => findChildrenByClass(board, "card-diff-file").length === 3, { what: "file rows after reopen" });
+  for (const f of findChildrenByClass(board, "card-diff-file")) {
+    assert.equal(f.children[1].hidden, true, "bodies collapsed again on fresh open");
+  }
+  assert.equal(env.prDiffCalls().length, 1, "cached diff reused on reopen");
 });
 
 // ────────────────────────────────────────── resource metrics (issue #89)
