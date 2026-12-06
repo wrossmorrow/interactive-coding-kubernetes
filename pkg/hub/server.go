@@ -344,6 +344,7 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("POST /api/board/pr/automerge", s.handleBoardPRAutomerge)
 	pub.HandleFunc("POST /api/board/pr/merge", s.handleBoardPRMerge)
 	pub.HandleFunc("POST /api/board/releases", s.handleBoardCreateRelease)
+	pub.HandleFunc("POST /api/board/tags", s.handleBoardCreateTag)
 	pub.HandleFunc("GET /api/board/workflow-dispatch-target", s.handleBoardWorkflowDispatchTarget)
 	pub.HandleFunc("POST /api/board/workflow-dispatches", s.handleBoardWorkflowDispatch)
 	pub.HandleFunc("POST /api/sessions", s.handleCreateSession)

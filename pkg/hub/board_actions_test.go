@@ -20,9 +20,11 @@ import (
 // recordedGitHubRequest captures one inbound request to the fake GitHub API.
 type recordedGitHubRequest struct {
 	Method string
-	Path   string
-	Auth   string
-	Body   []byte
+	// Path is the on-wire escaped path (URL.EscapedPath), so tests can
+	// assert that path segments like refs containing '/' stay escaped.
+	Path string
+	Auth string
+	Body []byte
 }
 
 // fakeGitHub is an httptest server standing in for the GitHub REST API.
@@ -53,7 +55,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests = append(f.requests, recordedGitHubRequest{
 		Method: r.Method,
-		Path:   r.URL.Path,
+		Path:   r.URL.EscapedPath(),
 		Auth:   r.Header.Get("Authorization"),
 		Body:   body,
 	})
