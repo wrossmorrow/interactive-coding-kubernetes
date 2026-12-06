@@ -23,6 +23,7 @@ type BoardPR struct {
 	Title          string   `json:"title"`
 	State          string   `json:"state"`
 	Merged         bool     `json:"merged"`
+	Draft          bool     `json:"draft,omitempty"`
 	MergedAt       string   `json:"merged_at"`
 	MergeCommitSHA string   `json:"merge_commit_sha"`
 	Base           string   `json:"base"`
@@ -121,6 +122,7 @@ type PullInfo struct {
 	Title          string   `json:"title"`
 	State          string   `json:"state"`
 	Merged         bool     `json:"merged"`
+	Draft          bool     `json:"draft,omitempty"`
 	MergedAt       string   `json:"merged_at"`
 	MergeCommitSHA string   `json:"merge_commit_sha"`
 	Body           string   `json:"body"`

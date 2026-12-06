@@ -1,0 +1,392 @@
+package hub
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ---------- GitHub webhook → board cache write-through ----------
+//
+// HandleGitHubWebhookEvent applies parsed webhook events (webhooks.go)
+// straight into the watcher's in-memory caches and BoardCacheStore
+// write-through, so board updates land in well under a poll interval with
+// zero GitHub API polling. Invariants for the five data events
+// (issues/pull_request/pull_request_review/check_run/workflow_run):
+// never call the BoardFetcher, never mutate GitHub, never spawn pods, never
+// touch session metadata — the hook invocation stays in-request and fast
+// (in-memory only, plus fail-open store writes outside w.mu).
+
+// webhookRefJobTimeout bounds the asynchronous tag-push (create/delete)
+// job: fetchTags + release re-resolution may issue GitHub reads (compare
+// probes), so they run off-request with a bounded context instead of in the
+// webhook request.
+const webhookRefJobTimeout = 30 * time.Second
+
+// HandleGitHubWebhookEvent applies one parsed GitHub webhook event to the
+// board caches. It is wired as the server's GitHubWebhookHandler (main.go).
+func (w *TaskWatcher) HandleGitHubWebhookEvent(ctx context.Context, ev GitHubWebhookEvent) {
+	if w == nil {
+		return
+	}
+	switch ev.Type {
+	case "issues":
+		w.webhookIssue(ctx, ev.Issue)
+	case "pull_request":
+		w.webhookPullRequest(ctx, ev.PullRequest)
+	case "pull_request_review":
+		w.webhookReview(ctx, ev.Review)
+	case "check_run":
+		w.webhookCheckRun(ctx, ev.CheckRun)
+	case "workflow_run":
+		w.webhookWorkflowRun(ctx, ev.WorkflowRun)
+	case "create", "delete":
+		w.webhookRefAsync(ev)
+	}
+}
+
+// broadcastWebhookUpdate fans out a board_updated event (no-op without a
+// server).
+func (w *TaskWatcher) broadcastWebhookUpdate() {
+	if w.hub != nil {
+		w.hub.broadcastBoardUpdate()
+	}
+}
+
+// webhookIssue applies an "issues" event payload to issueData and the
+// per-repo open-issue list. PRs delivered via the issues event are skipped
+// (the board's issue feed excludes them).
+func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue) {
+	if iss == nil || iss.Number <= 0 || iss.IsPullRequest {
+		return
+	}
+	repo := strings.TrimSpace(iss.Repo.FullName)
+	if repo == "" {
+		return
+	}
+	info := &IssueInfo{
+		Number:    iss.Number,
+		Title:     iss.Title,
+		State:     iss.State,
+		UpdatedAt: iss.UpdatedAt,
+		Labels:    iss.Labels,
+		HTMLURL:   iss.HTMLURL,
+		DependsOn: parseIssueDependencies(iss.Body),
+	}
+	w.mu.Lock()
+	key := fmt.Sprintf("%s#%d", repo, iss.Number)
+	if cached := w.issueData[key]; cached != nil {
+		// Stale guard: a cached issue strictly newer than the payload wins.
+		cachedAt := parseCacheTime(cached.UpdatedAt)
+		payloadAt := parseCacheTime(iss.UpdatedAt)
+		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
+			w.mu.Unlock()
+			return
+		}
+	}
+	changed := !jsonDeepEqual(w.issueData[key], info)
+	w.issueData[key] = info
+	switch strings.ToLower(strings.TrimSpace(iss.Action)) {
+	case "opened", "reopened":
+		if !containsOpenIssueLocked(w.openIssuesData[repo], iss.Number) {
+			list := make([]IssueInfo, 0, len(w.openIssuesData[repo])+1)
+			list = append(list, w.openIssuesData[repo]...)
+			list = append(list, *info)
+			w.openIssuesData[repo] = list
+			changed = true
+		}
+	case "closed":
+		src := w.openIssuesData[repo]
+		if kept := filterOpenIssues(src, iss.Number); len(kept) != len(src) {
+			w.openIssuesData[repo] = kept
+			changed = true
+		}
+	}
+	w.mu.Unlock()
+	if changed {
+		w.upsertIssueCache(ctx, repo, iss.Number)
+		w.broadcastWebhookUpdate()
+	}
+}
+
+// containsOpenIssueLocked reports whether the open-issue list holds the
+// number. Caller must hold w.mu.
+func containsOpenIssueLocked(list []IssueInfo, number int) bool {
+	for i := range list {
+		if list[i].Number == number {
+			return true
+		}
+	}
+	return false
+}
+
+// filterOpenIssues returns the list without the given issue number, or the
+// original slice when the number is absent (no allocation).
+func filterOpenIssues(list []IssueInfo, number int) []IssueInfo {
+	for i := range list {
+		if list[i].Number == number {
+			out := make([]IssueInfo, 0, len(list)-1)
+			out = append(out, list[:i]...)
+			return append(out, list[i+1:]...)
+		}
+	}
+	return list
+}
+
+// webhookPullRequest applies a "pull_request" event payload to prData.
+// Merge-monotonic: once Merged/MergeCommitSHA/MergedAt are cached, a later
+// payload (e.g. an out-of-order "opened" delivery) must never demote them.
+func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookPullRequest) {
+	if pr == nil || pr.Number <= 0 {
+		return
+	}
+	repo := strings.TrimSpace(pr.Repo.FullName)
+	if repo == "" {
+		return
+	}
+	info := &PullInfo{
+		Number:         pr.Number,
+		Title:          pr.Title,
+		State:          pr.State,
+		Merged:         pr.Merged,
+		MergedAt:       pr.MergedAt,
+		MergeCommitSHA: pr.MergeCommitSHA,
+		Body:           pr.Body,
+		HTMLURL:        pr.HTMLURL,
+		ChangedFiles:   pr.ChangedFiles,
+		Additions:      pr.Additions,
+		Deletions:      pr.Deletions,
+		Base:           pr.Base.Ref,
+		Head:           pr.Head.Ref,
+		HeadSHA:        pr.HeadSHA,
+		Labels:         pr.Labels,
+		Draft:          pr.Draft,
+	}
+	w.mu.Lock()
+	key := fmt.Sprintf("%s#%d", repo, pr.Number)
+	if cached := w.prData[key]; cached != nil && cached.Merged && !info.Merged {
+		info.Merged = true
+		info.State = "closed"
+		if info.MergeCommitSHA == "" {
+			info.MergeCommitSHA = cached.MergeCommitSHA
+		}
+		if info.MergedAt == "" {
+			info.MergedAt = cached.MergedAt
+		}
+	}
+	changed := !jsonDeepEqual(w.prData[key], info)
+	w.prData[key] = info
+	w.mu.Unlock()
+	if changed {
+		w.upsertPRCache(ctx, repo, pr.Number)
+		w.broadcastWebhookUpdate()
+	}
+}
+
+// webhookReview applies a "pull_request_review" event payload to reviewsData,
+// upserting by review ID (replace same-ID, keep the list sorted by ID) so the
+// derived review-state chip updates immediately.
+func (w *TaskWatcher) webhookReview(ctx context.Context, rv *GitHubWebhookReview) {
+	if rv == nil || rv.ID <= 0 || rv.PullRequest.Number <= 0 {
+		return
+	}
+	repo := strings.TrimSpace(rv.Repo.FullName)
+	if repo == "" {
+		return
+	}
+	review := PullReview{
+		ID:          rv.ID,
+		State:       rv.State,
+		Body:        rv.Body,
+		CommitID:    rv.CommitID,
+		HTMLURL:     rv.HTMLURL,
+		SubmittedAt: rv.SubmittedAt,
+	}
+	review.User.Login = rv.User.Login
+	w.mu.Lock()
+	key := fmt.Sprintf("%s#%d", repo, rv.PullRequest.Number)
+	list := make([]PullReview, 0, len(w.reviewsData[key])+1)
+	list = append(list, w.reviewsData[key]...)
+	replaced := false
+	for i := range list {
+		if list[i].ID == review.ID {
+			list[i] = review
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, review)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	changed := !jsonDeepEqual(w.reviewsData[key], list)
+	w.reviewsData[key] = list
+	w.mu.Unlock()
+	if changed {
+		w.upsertPRCache(ctx, repo, rv.PullRequest.Number)
+		w.broadcastWebhookUpdate()
+	}
+}
+
+// webhookPRsForSHA returns the PR numbers of repo whose cached PullInfo
+// matches the predicate. Caller must hold w.mu.
+func (w *TaskWatcher) webhookPRsForSHALocked(repo string, match func(*PullInfo) bool) []int {
+	prefix := repo + "#"
+	out := []int{}
+	for k, pr := range w.prData {
+		if !strings.HasPrefix(k, prefix) || pr == nil || !match(pr) {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimPrefix(k, prefix)); err == nil {
+			out = append(out, n)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+// webhookCheckRun applies a "check_run" event payload to checksData, keyed
+// by check name on the head SHA. Stale guard: a same-named cached run with a
+// higher Id wins. Persistence rides the PR envelope: the repo's PRs whose
+// HeadSHA matches are write-through persistenced (the in-memory update
+// applies even when none is found).
+func (w *TaskWatcher) webhookCheckRun(ctx context.Context, cr *GitHubWebhookCheckRun) {
+	if cr == nil || cr.Name == "" || strings.TrimSpace(cr.HeadSHA) == "" {
+		return
+	}
+	repo := strings.TrimSpace(cr.Repo.FullName)
+	if repo == "" {
+		return
+	}
+	run := CheckRunInfo{Id: cr.ID, Name: cr.Name, Status: cr.Status, Conclusion: cr.Conclusion}
+	w.mu.Lock()
+	key := fmt.Sprintf("%s#%s", repo, cr.HeadSHA)
+	prev := w.checksData[key]
+	idx := -1
+	for i := range prev {
+		if prev[i].Name == cr.Name {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 && prev[idx].Id > run.Id {
+		// Stale delivery: the cached run for this name is newer.
+		w.mu.Unlock()
+		return
+	}
+	list := make([]CheckRunInfo, 0, len(prev)+1)
+	if idx >= 0 {
+		list = append(list, prev[:idx]...)
+	} else {
+		list = append(list, prev...)
+	}
+	list = append(list, run)
+	changed := !jsonDeepEqual(prev, list)
+	w.checksData[key] = list
+	persist := w.webhookPRsForSHALocked(repo, func(pr *PullInfo) bool { return pr.HeadSHA == cr.HeadSHA })
+	w.mu.Unlock()
+	if changed {
+		for _, n := range persist {
+			w.upsertPRCache(ctx, repo, n)
+		}
+		w.broadcastWebhookUpdate()
+	}
+}
+
+// webhookWorkflowRun applies a "workflow_run" event payload (push events
+// only) to runsData, keyed by workflowKey on the merge SHA. runsFetched is
+// deliberately NOT set: run-set definitiveness remains the poller's job, so
+// a late webhook run cannot pin a vacuous terminal. Persistence scans the
+// repo's PRs whose MergeCommitSHA matches.
+func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookWorkflowRun) {
+	if wr == nil || wr.Event != "push" || strings.TrimSpace(wr.HeadSHA) == "" {
+		return
+	}
+	repo := strings.TrimSpace(wr.Repo.FullName)
+	if repo == "" {
+		return
+	}
+	run := ActionsRunInfo{
+		Status:     wr.Status,
+		Conclusion: wr.Conclusion,
+		HTMLURL:    wr.HTMLURL,
+		CreatedAt:  wr.CreatedAt,
+		Path:       wr.Path,
+		Name:       wr.Name,
+	}
+	w.mu.Lock()
+	key := fmt.Sprintf("%s#%s", repo, wr.HeadSHA)
+	prev := w.runsData[key]
+	k := workflowKey(run)
+	idx := -1
+	for i := range prev {
+		if workflowKey(prev[i]) == k {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		if prev[idx].CreatedAt >= run.CreatedAt {
+			// Same workflow, no newer payload: superseded/stale delivery.
+			w.mu.Unlock()
+			return
+		}
+	}
+	list := make([]ActionsRunInfo, 0, len(prev)+1)
+	if idx >= 0 {
+		list = append(list, prev[:idx]...)
+	} else {
+		list = append(list, prev...)
+	}
+	list = append(list, run)
+	changed := !jsonDeepEqual(prev, list)
+	w.runsData[key] = list
+	persist := w.webhookPRsForSHALocked(repo, func(pr *PullInfo) bool { return pr.MergeCommitSHA == wr.HeadSHA })
+	w.mu.Unlock()
+	if changed {
+		for _, n := range persist {
+			w.upsertPRCache(ctx, repo, n)
+		}
+		w.broadcastWebhookUpdate()
+	}
+}
+
+// webhookRefAsync handles create/delete (tag push) events off-request: the
+// tag set is re-fetched and release chips re-resolved in a bounded
+// background job (both may issue GitHub reads, unlike the five in-memory
+// data events). Tag deletion takes the same path: the changed tag set drives
+// invalidateReleaseCacheForRepoLocked re-resolution.
+func (w *TaskWatcher) webhookRefAsync(ev GitHubWebhookEvent) {
+	if ev.Ref == nil || ev.Ref.RefType != "tag" {
+		return
+	}
+	repo := strings.TrimSpace(ev.Repo)
+	if repo == "" || w.hub == nil || w.fetcher == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), webhookRefJobTimeout)
+		defer cancel()
+		sweep := &sweepState{polledRuns: map[string]bool{}}
+		if w.fetchTags(ctx, repo) {
+			sweep.markChanged()
+		}
+		metas := w.hub.listSessionMetas(ctx)
+		if metas != nil {
+			cards := w.boardViews(w.hub.normalizeSessions(ctx, metas))
+			repoCards := make([]*taskCard, 0, len(cards))
+			for _, c := range cards {
+				if c != nil && c.repo == repo {
+					repoCards = append(repoCards, c)
+				}
+			}
+			w.resolveReleases(ctx, repoCards, sweep)
+		}
+		if sweep.changedNow() {
+			w.broadcastWebhookUpdate()
+		}
+	}()
+}

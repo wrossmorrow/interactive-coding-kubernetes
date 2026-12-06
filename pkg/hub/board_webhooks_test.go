@@ -1,0 +1,540 @@
+package hub_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// ---------- Board webhook wiring: parsed events → watcher caches ----------
+//
+// Each test drives a signed POST /webhooks/github end-to-end through
+// srv.Routes() and asserts: the rendered board (GET /api/board) reflects the
+// event, the row is persisted in the BoardCacheStore, exactly one
+// board_updated event was broadcast, and the BoardFetcher was NEVER called
+// (zero GitHub polling for the five data events) and no pods were spawned.
+
+type boardWebhookEnv struct {
+	srv     *hub.Server
+	fetcher *fakeBoardFetcher
+	cache   *state.MemoryBoardCacheStore
+	spawner *fakeSpawner
+	store   sessions.Store
+	w       *hub.TaskWatcher
+}
+
+func newBoardWebhookEnv(t *testing.T) *boardWebhookEnv {
+	t.Helper()
+	store := newStore(t)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{
+		Store:               store,
+		Spawner:             spawner,
+		GitHubWebhookSecret: webhookTestSecret,
+	})
+	fetcher := newFakeBoardFetcher()
+	cache := state.NewMemoryBoardCacheStore()
+	// Interval 0 disables the poller: every BoardFetcher call observed here
+	// would come from the webhook path (which must never fetch).
+	w := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithBoardCache(cache))
+	srv.SetTaskWatcher(w)
+	srv.SetGitHubWebhookHandler(w.HandleGitHubWebhookEvent)
+	return &boardWebhookEnv{srv: srv, fetcher: fetcher, cache: cache, spawner: spawner, store: store, w: w}
+}
+
+// post drives a signed webhook delivery and requires a 200 acknowledgment.
+func (e *boardWebhookEnv) post(t *testing.T, eventType, body string) {
+	t.Helper()
+	rec := postWebhook(e.srv, eventType, "d-"+eventType, body, signBody(t, webhookTestSecret, body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /webhooks/github %s = %d, want 200: %s", eventType, rec.Code, rec.Body.String())
+	}
+}
+
+// wbCard is one decoded GET /api/board card.
+type wbCard struct {
+	Repo        string `json:"repo"`
+	IssueNumber int    `json:"issue_number"`
+	PRNumber    int    `json:"pr_number"`
+	Issue       *struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		State  string `json:"state"`
+	} `json:"issue"`
+	PR *struct {
+		Number         int      `json:"number"`
+		Title          string   `json:"title"`
+		State          string   `json:"state"`
+		Merged         bool     `json:"merged"`
+		Draft          bool     `json:"draft"`
+		MergeCommitSHA string   `json:"merge_commit_sha"`
+		ReviewState    string   `json:"review_state"`
+		Labels         []string `json:"labels"`
+	} `json:"pr"`
+	Checks []struct {
+		Id         int64  `json:"id"`
+		Name       string `json:"name"`
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+	} `json:"checks"`
+	MainBuild *struct {
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+	} `json:"main_build"`
+}
+
+// wbBoard decodes the GET /api/board response.
+type wbBoard struct {
+	Cards      []wbCard          `json:"cards"`
+	LatestTags map[string]string `json:"latest_tags"`
+}
+
+func (e *boardWebhookEnv) board(t *testing.T) wbBoard {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	e.srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var b wbBoard
+	if err := json.Unmarshal(rec.Body.Bytes(), &b); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	return b
+}
+
+// boardUpdates counts board_updated events on the hub event log.
+func (e *boardWebhookEnv) boardUpdates(t *testing.T) int {
+	t.Helper()
+	evs, err := e.srv.EventLog().List(context.Background(), events.EventFilter{Type: "board_updated", Limit: 1000})
+	if err != nil {
+		t.Fatalf("list board_updated events: %v", err)
+	}
+	return len(evs)
+}
+
+// assertNoFetcherCalls fails when any BoardFetcher call (or ETag bump) was
+// recorded: the webhook data paths must not poll GitHub.
+func (e *boardWebhookEnv) assertNoFetcherCalls(t *testing.T) {
+	t.Helper()
+	for _, p := range []string{"pull:", "files:", "reviews:", "issue:", "open_issues:", "checks:", "runs:", "policy:", "compare:", "tags:", "etag:"} {
+		if n := e.fetcher.callsFor(p); n != 0 {
+			t.Fatalf("fetcher calls %s* = %d, want 0", p, n)
+		}
+	}
+}
+
+// assertNoSpawns fails when the fake spawner recorded any Spawn call.
+func (e *boardWebhookEnv) assertNoSpawns(t *testing.T) {
+	t.Helper()
+	e.spawner.mu.Lock()
+	defer e.spawner.mu.Unlock()
+	if e.spawner.spawns != 0 {
+		t.Fatalf("spawner spawns = %d, want 0", e.spawner.spawns)
+	}
+}
+
+// wbEnvelope decodes the hub-owned prCacheEnvelope in PRCacheRecord.Data.
+type wbEnvelope struct {
+	Pull    *hub.PullInfo        `json:"pull"`
+	Reviews []hub.PullReview     `json:"reviews"`
+	Checks  []hub.CheckRunInfo   `json:"checks"`
+	Runs    []hub.ActionsRunInfo `json:"runs"`
+}
+
+func (e *boardWebhookEnv) cachedPR(t *testing.T, repo string, num int) (state.PRCacheRecord, wbEnvelope) {
+	t.Helper()
+	snap, err := e.cache.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	for _, rec := range snap.PRs {
+		if rec.Repo == repo && rec.Number == num {
+			var env wbEnvelope
+			if err := json.Unmarshal(rec.Data, &env); err != nil {
+				t.Fatalf("decode PR cache envelope: %v", err)
+			}
+			return rec, env
+		}
+	}
+	t.Fatalf("no cached PR record for %s#%d (%d PRs cached)", repo, num, len(snap.PRs))
+	return state.PRCacheRecord{}, wbEnvelope{}
+}
+
+func (e *boardWebhookEnv) cachedIssue(t *testing.T, repo string, num int) state.IssueCacheRecord {
+	t.Helper()
+	snap, err := e.cache.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	for _, rec := range snap.Issues {
+		if rec.Repo == repo && rec.Number == num {
+			return rec
+		}
+	}
+	t.Fatalf("no cached issue record for %s#%d (%d issues cached)", repo, num, len(snap.Issues))
+	return state.IssueCacheRecord{}
+}
+
+func wbPRBody(number int, extra string) string {
+	return `{"action":"opened","pull_request":{"number":` + itoa(number) + `,"title":"Webhook PR","state":"open","draft":false,` +
+		extra +
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-` + itoa(number) + `","sha":"h` + itoa(number) + `"},` +
+		`"labels":[{"name":"enhancement"}]},"repository":{"full_name":"o/r"}}`
+}
+
+func itoa(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}
+
+// seedPRSession adds one session pinned to PR 52 so the card renders.
+func (e *boardWebhookEnv) seedPRSession(t *testing.T) {
+	t.Helper()
+	seedBoardMeta(t, e.store, sessions.Metadata{
+		SessionID: "sess-wh", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52,
+	})
+}
+
+// TestBoardWebhookIssueEvent drives an issues event end-to-end: the backlog
+// card appears with parsed dependencies, the row persists, one
+// board_updated fires, and nothing is fetched or spawned.
+func TestBoardWebhookIssueEvent(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	body := `{"action":"opened","issue":{"number":2,"title":"Webhook issue","state":"open",` +
+		`"body":"Depends on #1\nBlocked by: #3","html_url":"http://x/issues/2",` +
+		`"updated_at":"2026-01-01T00:00:00Z","labels":[{"name":"bug"}]},` +
+		`"repository":{"full_name":"o/r"}}`
+	e.post(t, "issues", body)
+
+	b := e.board(t)
+	var card *wbCard
+	for i := range b.Cards {
+		if b.Cards[i].IssueNumber == 2 {
+			card = &b.Cards[i]
+		}
+	}
+	if card == nil || card.Issue == nil {
+		t.Fatalf("no issue-2 card on board: %+v", b.Cards)
+	}
+	if card.Issue.Title != "Webhook issue" || card.Issue.State != "open" {
+		t.Fatalf("issue card = %+v", card.Issue)
+	}
+
+	rec := e.cachedIssue(t, "o/r", 2)
+	var info hub.IssueInfo
+	if err := json.Unmarshal(rec.Data, &info); err != nil {
+		t.Fatalf("decode cached issue: %v", err)
+	}
+	if len(info.DependsOn) != 2 || info.DependsOn[0] != 1 || info.DependsOn[1] != 3 {
+		t.Fatalf("cached issue DependsOn = %v, want [1 3]", info.DependsOn)
+	}
+
+	if n := e.boardUpdates(t); n != 1 {
+		t.Fatalf("board_updated events = %d, want 1", n)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+
+	// An issues delivery that carries the pull_request sibling key is a PR:
+	// skipped entirely (no cache row, no broadcast).
+	before := e.boardUpdates(t)
+	e.post(t, "issues", `{"action":"opened","issue":{"number":9,"title":"PR-ish","state":"open",`+
+		`"pull_request":{"url":"http://x/pr/9"}},"repository":{"full_name":"o/r"}}`)
+	if n := e.boardUpdates(t); n != before {
+		t.Fatalf("PR-sibling issues event broadcast %d events, want 0", n-before)
+	}
+	snap, err := e.cache.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range snap.Issues {
+		if r.Number == 9 {
+			t.Fatalf("PR-sibling issues event persisted issue 9")
+		}
+	}
+
+	// Closing removes the backlog card and persists the closed state.
+	e.post(t, "issues", `{"action":"closed","issue":{"number":2,"title":"Webhook issue","state":"closed",`+
+		`"body":"","updated_at":"2026-01-02T00:00:00Z"},"repository":{"full_name":"o/r"}}`)
+	b = e.board(t)
+	for _, c := range b.Cards {
+		if c.IssueNumber == 2 {
+			t.Fatalf("closed issue still on board: %+v", c)
+		}
+	}
+	e.cachedIssue(t, "o/r", 2)
+	if n := e.boardUpdates(t); n != 2 {
+		t.Fatalf("board_updated events after close = %d, want 2", n)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookPullRequestEvent drives a pull_request event end-to-end,
+// including the draft flag surfacing on the rendered board.
+func TestBoardWebhookPullRequestEvent(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	body := `{"action":"opened","pull_request":{"number":52,"title":"Draft thing","state":"open","draft":true,` +
+		`"body":"Closes #248","base":{"ref":"main"},"head":{"ref":"bot/issue-248","sha":"h52"},` +
+		`"changed_files":3,"additions":9,"deletions":1,` +
+		`"labels":[{"name":"enhancement"}]},"repository":{"full_name":"o/r"}}`
+	e.post(t, "pull_request", body)
+
+	b := e.board(t)
+	var pr *wbCard
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 {
+			pr = &b.Cards[i]
+		}
+	}
+	if pr == nil || pr.PR == nil {
+		t.Fatalf("no PR-52 card on board: %+v", b.Cards)
+	}
+	if !pr.PR.Draft || pr.PR.State != "open" || pr.PR.Title != "Draft thing" {
+		t.Fatalf("PR card = %+v", pr.PR)
+	}
+	if len(pr.PR.Labels) != 1 || pr.PR.Labels[0] != "enhancement" {
+		t.Fatalf("PR labels = %v", pr.PR.Labels)
+	}
+
+	rec, env := e.cachedPR(t, "o/r", 52)
+	if env.Pull == nil || !env.Pull.Draft || env.Pull.HeadSHA != "h52" || env.Pull.Base != "main" {
+		t.Fatalf("cached pull = %+v", env.Pull)
+	}
+	if rec.HeadSHA != "h52" || rec.State != "open" {
+		t.Fatalf("cached PR record = %+v", rec)
+	}
+
+	if n := e.boardUpdates(t); n != 1 {
+		t.Fatalf("board_updated events = %d, want 1", n)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookReviewEvent drives a pull_request_review event end-to-end:
+// the approved chip flips on the rendered board immediately.
+func TestBoardWebhookReviewEvent(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", wbPRBody(52, ""))
+	e.post(t, "pull_request_review", `{"action":"submitted","review":{`+
+		`"id":777,"state":"APPROVED","body":"lgtm","commit_id":"h52",`+
+		`"html_url":"http://x/review/777","submitted_at":"2026-01-01T01:00:00Z",`+
+		`"user":{"login":"rev"},"pull_request":{"number":52}},"repository":{"full_name":"o/r"}}`)
+
+	b := e.board(t)
+	var pr *wbCard
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 {
+			pr = &b.Cards[i]
+		}
+	}
+	if pr == nil || pr.PR == nil {
+		t.Fatalf("no PR-52 card on board: %+v", b.Cards)
+	}
+	if pr.PR.ReviewState != "approved" {
+		t.Fatalf("PR review_state = %q, want approved", pr.PR.ReviewState)
+	}
+
+	_, env := e.cachedPR(t, "o/r", 52)
+	if len(env.Reviews) != 1 || env.Reviews[0].ID != 777 || env.Reviews[0].State != "APPROVED" {
+		t.Fatalf("cached reviews = %+v", env.Reviews)
+	}
+
+	if n := e.boardUpdates(t); n != 2 {
+		t.Fatalf("board_updated events = %d, want 2 (PR + review)", n)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookCheckRunEvent drives a check_run event end-to-end: the
+// Checks chip lands on the card and persists in the PR envelope.
+func TestBoardWebhookCheckRunEvent(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", wbPRBody(52, ""))
+	e.post(t, "check_run", `{"check_run":{"id":100,"name":"build","status":"completed",`+
+		`"conclusion":"success","head_sha":"h52"},"repository":{"full_name":"o/r"}}`)
+
+	b := e.board(t)
+	var pr *wbCard
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 {
+			pr = &b.Cards[i]
+		}
+	}
+	if pr == nil {
+		t.Fatalf("no PR-52 card on board: %+v", b.Cards)
+	}
+	if len(pr.Checks) != 1 || pr.Checks[0].Name != "build" || pr.Checks[0].Conclusion != "success" || pr.Checks[0].Id != 100 {
+		t.Fatalf("checks = %+v", pr.Checks)
+	}
+
+	_, env := e.cachedPR(t, "o/r", 52)
+	if len(env.Checks) != 1 || env.Checks[0].Name != "build" {
+		t.Fatalf("cached checks = %+v", env.Checks)
+	}
+
+	if n := e.boardUpdates(t); n != 2 {
+		t.Fatalf("board_updated events = %d, want 2 (PR + check)", n)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookWorkflowRunEvent drives a workflow_run (push) event
+// end-to-end: MainBuild renders from the merge-commit run set.
+func TestBoardWebhookWorkflowRunEvent(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Merged thing","state":"closed",`+
+		`"merged":true,"merged_at":"2026-01-01T02:00:00Z","merge_commit_sha":"m52",`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	e.post(t, "workflow_run", `{"workflow_run":{"id":555,"name":"CI","event":"push",`+
+		`"path":".github/workflows/ci.yml","head_sha":"m52","status":"completed",`+
+		`"conclusion":"success","html_url":"http://x/run/555","created_at":"2026-01-01T02:05:00Z"},`+
+		`"repository":{"full_name":"o/r"}}`)
+
+	b := e.board(t)
+	var pr *wbCard
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 {
+			pr = &b.Cards[i]
+		}
+	}
+	if pr == nil {
+		t.Fatalf("no PR-52 card on board: %+v", b.Cards)
+	}
+	if pr.PR == nil || !pr.PR.Merged || pr.PR.MergeCommitSHA != "m52" {
+		t.Fatalf("PR card = %+v", pr.PR)
+	}
+	if pr.MainBuild == nil || pr.MainBuild.Status != "completed" || pr.MainBuild.Conclusion != "success" {
+		t.Fatalf("main_build = %+v", pr.MainBuild)
+	}
+
+	_, env := e.cachedPR(t, "o/r", 52)
+	if len(env.Runs) != 1 || env.Runs[0].Conclusion != "success" || env.Runs[0].Path != ".github/workflows/ci.yml" {
+		t.Fatalf("cached runs = %+v", env.Runs)
+	}
+
+	if n := e.boardUpdates(t); n != 2 {
+		t.Fatalf("board_updated events = %d, want 2 (PR + run)", n)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookTagEvent drives a create (tag push) event end-to-end:
+// exactly one FetchTags call (async, off-request), LatestTags updates, and
+// the board broadcasts once tags land.
+func TestBoardWebhookTagEvent(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.fetcher.mu.Lock()
+	e.fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.2.3"}}
+	e.fetcher.mu.Unlock()
+
+	e.post(t, "create", `{"ref":"v1.2.3","ref_type":"tag","repository":{"full_name":"o/r"}}`)
+
+	waitForCondition(t, 5*time.Second, func() bool {
+		return e.fetcher.callsFor("tags:o/r") == 1
+	}, "tag webhook never triggered FetchTags")
+	for _, p := range []string{"pull:", "files:", "reviews:", "issue:", "open_issues:", "checks:", "runs:", "policy:", "compare:"} {
+		if n := e.fetcher.callsFor(p); n != 0 {
+			t.Fatalf("fetcher calls %s* = %d, want 0", p, n)
+		}
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		return e.boardUpdates(t) >= 1
+	}, "tag webhook never broadcast board_updated")
+
+	b := e.board(t)
+	if b.LatestTags["o/r"] != "v1.2.3" {
+		t.Fatalf("latest_tags = %v, want o/r -> v1.2.3", b.LatestTags)
+	}
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookStaleGuards covers the out-of-order protections:
+//  1. a merged pull_request delivery followed by a stale "open" payload must
+//     not demote the cached merge state;
+//  2. a check_run with a lower Id for the same name must not overwrite a
+//     higher-Id cached run.
+func TestBoardWebhookStaleGuards(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Merged thing","state":"closed",`+
+		`"merged":true,"merged_at":"2026-01-01T02:00:00Z","merge_commit_sha":"m52",`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	// Stale out-of-order delivery: an "open" payload without merge fields.
+	e.post(t, "pull_request", `{"action":"opened","pull_request":{"number":52,"title":"Merged thing","state":"open",`+
+		`"merged":false,"merge_commit_sha":null,"merged_at":null,`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+
+	b := e.board(t)
+	var pr *wbCard
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 {
+			pr = &b.Cards[i]
+		}
+	}
+	if pr == nil || pr.PR == nil {
+		t.Fatalf("no PR-52 card on board: %+v", b.Cards)
+	}
+	if !pr.PR.Merged || pr.PR.MergeCommitSHA != "m52" {
+		t.Fatalf("stale open payload demoted the merge: %+v", pr.PR)
+	}
+	if pr.PR.State != "closed" {
+		t.Fatalf("stale open payload demoted State: got %q, want closed", pr.PR.State)
+	}
+	rec, env := e.cachedPR(t, "o/r", 52)
+	if !rec.Merged || rec.MergeCommitSHA != "m52" || env.Pull == nil || !env.Pull.Merged {
+		t.Fatalf("persisted merge state demoted: rec=%+v pull=%+v", rec, env.Pull)
+	}
+	if env.Pull.State != "closed" {
+		t.Fatalf("persisted State demoted: got %q, want closed", env.Pull.State)
+	}
+
+	// Check-run monotonicity by Id.
+	e.post(t, "check_run", `{"check_run":{"id":100,"name":"build","status":"completed",`+
+		`"conclusion":"success","head_sha":"h52"},"repository":{"full_name":"o/r"}}`)
+	updates := e.boardUpdates(t)
+	e.post(t, "check_run", `{"check_run":{"id":50,"name":"build","status":"completed",`+
+		`"conclusion":"failure","head_sha":"h52"},"repository":{"full_name":"o/r"}}`)
+
+	b = e.board(t)
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 {
+			pr = &b.Cards[i]
+		}
+	}
+	if pr == nil || len(pr.Checks) != 1 || pr.Checks[0].Id != 100 || pr.Checks[0].Conclusion != "success" {
+		t.Fatalf("lower-Id check_run overwrote the higher-Id run: %+v", pr)
+	}
+	if n := e.boardUpdates(t); n != updates {
+		t.Fatalf("stale check_run broadcast %d events, want 0", n-updates)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
