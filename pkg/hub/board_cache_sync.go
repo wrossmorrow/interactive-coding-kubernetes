@@ -154,6 +154,20 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // chip) differed from the current in-memory state; ETag-only changes do not
 // count. On one-shot hydration the result is deliberately ignored: the same
 // sweep's fetches drive change detection.
+//
+// Stale-record guard (multi-replica write-through, #265): a webhook POST
+// landing on a replica that does not poll the repo upserts the payload's
+// GitHub state to the store stamped changed_at = now(), so the shared store
+// can hold older state (older updated_at/submitted_at) under a newer
+// changed_at. A store record strictly older than the receiver's in-memory
+// entry — by updated_at for issues/PRs, by submitted_at per review ID —
+// never overwrites it (nor restores its ETags): the receiver's own still-
+// valid ETag would 304 the repair fetch and the stale state would persist
+// (a merged card flipping back to "open" forever, since merged PRs change
+// no more on GitHub). Merge evidence stays exempt, mirroring the
+// board_webhooks.go stale guards: a late merged delivery on a stale record
+// still lands on the newer cached PR. Reviews merge per ID with the same
+// guard (a cached dismissed or strictly newer review wins).
 func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
 	changed := false
 	now := time.Now()
@@ -207,6 +221,16 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 			continue
 		}
 		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
+		if cached := w.issueData[key]; cached != nil {
+			// Stale-record guard: a store record strictly older than the
+			// in-memory issue (older updated_at, both known) must not regress
+			// it — nor restore its ETag, which belongs to the older state.
+			if cachedAt := parseCacheTime(cached.UpdatedAt); !cachedAt.IsZero() {
+				if recordAt := parseCacheTime(info.UpdatedAt); !recordAt.IsZero() && cachedAt.After(recordAt) {
+					continue
+				}
+			}
+		}
 		if !jsonDeepEqual(w.issueData[key], &info) {
 			changed = true
 		}
@@ -220,41 +244,81 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 			continue
 		}
 		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
-		for kind, v := range rec.ETags {
-			switch kind {
-			case "pr", "files", "pr-reviews":
-				w.etags[kind+":"+key] = v
-			case "checks":
-				if rec.HeadSHA != "" {
-					w.etags["checks:"+rec.Repo+"#"+rec.HeadSHA] = v
-				}
-			case "runs":
-				if rec.MergeCommitSHA != "" {
-					w.etags["runs:"+rec.Repo+"#"+rec.MergeCommitSHA] = v
+		var env prCacheEnvelope
+		var haveEnv bool
+		if len(rec.Data) > 0 {
+			haveEnv = json.Unmarshal(rec.Data, &env) == nil
+		}
+		// Stale-record guard: a store record strictly older than the
+		// in-memory PR (older updated_at, both known) must not regress it —
+		// and must not restore its ETags, which belong to the older state
+		// (restoring them would pair them with the newer in-memory payload
+		// and 304 the repair fetch). Merge evidence is exempt (mirrors the
+		// webhookPullRequest stale guard): a late merged delivery on a stale
+		// record still lands on the newer cached PR, carrying only the merge
+		// fields over.
+		stale := false
+		if haveEnv && env.Pull != nil {
+			if cached := w.prData[key]; cached != nil {
+				cachedAt := parseCacheTime(cached.UpdatedAt)
+				recordAt := parseCacheTime(env.Pull.UpdatedAt)
+				if !cachedAt.IsZero() && !recordAt.IsZero() && cachedAt.After(recordAt) {
+					stale = true
+					if env.Pull.Merged && !cached.Merged {
+						cached.Merged = true
+						cached.State = "closed"
+						if cached.MergeCommitSHA == "" {
+							cached.MergeCommitSHA = env.Pull.MergeCommitSHA
+						}
+						if cached.MergedAt == "" {
+							cached.MergedAt = env.Pull.MergedAt
+						}
+						changed = true
+					}
 				}
 			}
 		}
-		if len(rec.Data) > 0 {
-			var env prCacheEnvelope
-			if json.Unmarshal(rec.Data, &env) == nil {
-				if env.Pull != nil {
-					if !jsonDeepEqual(w.prData[key], env.Pull) {
-						changed = true
+		if !stale {
+			for kind, v := range rec.ETags {
+				switch kind {
+				case "pr", "files", "pr-reviews":
+					w.etags[kind+":"+key] = v
+				case "checks":
+					if rec.HeadSHA != "" {
+						w.etags["checks:"+rec.Repo+"#"+rec.HeadSHA] = v
 					}
-					w.prData[key] = env.Pull
-				}
-				if len(env.Files) > 0 {
-					if !jsonDeepEqual(w.filesData[key], env.Files) {
-						changed = true
+				case "runs":
+					if rec.MergeCommitSHA != "" {
+						w.etags["runs:"+rec.Repo+"#"+rec.MergeCommitSHA] = v
 					}
-					w.filesData[key] = env.Files
 				}
-				if len(env.Reviews) > 0 {
-					if !jsonDeepEqual(w.reviewsData[key], env.Reviews) {
-						changed = true
-					}
-					w.reviewsData[key] = env.Reviews
+			}
+		}
+		if haveEnv {
+			if env.Pull != nil && !stale {
+				if !jsonDeepEqual(w.prData[key], env.Pull) {
+					changed = true
 				}
+				w.prData[key] = env.Pull
+			}
+			if !stale && len(env.Files) > 0 {
+				if !jsonDeepEqual(w.filesData[key], env.Files) {
+					changed = true
+				}
+				w.filesData[key] = env.Files
+			}
+			if len(env.Reviews) > 0 {
+				// Reviews merge per ID with the stale guard (a cached
+				// dismissed or strictly newer review wins) even for a stale
+				// record: the record may carry review IDs the in-memory list
+				// never saw, while its older same-ID reviews must not regress.
+				merged := mergeBoardReviews(w.reviewsData[key], env.Reviews)
+				if !jsonDeepEqual(w.reviewsData[key], merged) {
+					changed = true
+				}
+				w.reviewsData[key] = merged
+			}
+			if !stale {
 				if env.Pull != nil && env.Pull.HeadSHA != "" && len(env.Checks) > 0 {
 					ck := rec.Repo + "#" + env.Pull.HeadSHA
 					if !jsonDeepEqual(w.checksData[ck], env.Checks) {
@@ -288,6 +352,47 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		}
 	}
 	return changed
+}
+
+// mergeBoardReviews merges a store record's reviews into the current
+// in-memory list, replacing per review ID: an incoming review with the same
+// ID replaces the cached one unless the cached review is dismissed or
+// strictly newer by submitted_at (both timestamps known) — mirroring the
+// webhookReview stale guard — so a record written from a peer's stale
+// webhook payload cannot regress newer in-memory review state. New IDs are
+// appended and the list stays sorted by ID. The inputs are not mutated.
+func mergeBoardReviews(cur, incoming []PullReview) []PullReview {
+	out := make([]PullReview, 0, len(cur)+len(incoming))
+	out = append(out, cur...)
+	appended := false
+	for _, r := range incoming {
+		idx := -1
+		for i := range out {
+			if out[i].ID == r.ID {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			cached := out[idx]
+			if strings.EqualFold(strings.TrimSpace(cached.State), "DISMISSED") {
+				continue
+			}
+			cachedAt := parseCacheTime(cached.SubmittedAt)
+			payloadAt := parseCacheTime(r.SubmittedAt)
+			if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
+				continue
+			}
+			out[idx] = r
+			continue
+		}
+		out = append(out, r)
+		appended = true
+	}
+	if appended {
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	}
+	return out
 }
 
 // upsertRepoCache writes through the repo's current watcher cache row: the
