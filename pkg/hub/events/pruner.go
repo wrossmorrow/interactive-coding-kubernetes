@@ -30,7 +30,7 @@ const (
 	prunerStartupDelay = 1 * time.Minute
 	// prunerInterval is the steady-state cadence of retention sweeps.
 	prunerInterval = 1 * time.Hour
-	// prunerSweepTimeout bounds one sweep (archive Put + DETACH/DROP DDL).
+	// prunerSweepTimeout bounds one sweep (archive Put + DROP DDL).
 	prunerSweepTimeout = 5 * time.Minute
 	// archiveKeyPrefix is the blob-store key namespace: events/YYYY-MM.jsonl.gz.
 	archiveKeyPrefix = "events/"
@@ -239,9 +239,9 @@ func archiveKey(name string) (string, error) {
 }
 
 // prunePartition archives one expired partition to the blob store and, only
-// after a successful Put, detaches and drops it. Any error keeps the
-// partition for the next sweep's retry (Put overwrites in both DirStore and
-// GCSStore, so re-archiving is idempotent).
+// after a successful Put, drops it. Any error keeps the partition for the
+// next sweep's retry (Put overwrites in both DirStore and GCSStore, so
+// re-archiving is idempotent).
 func (p *partitionPruner) prunePartition(ctx context.Context, part partitionRef) error {
 	key, err := archiveKey(part.name)
 	if err != nil {
@@ -254,13 +254,12 @@ func (p *partitionPruner) prunePartition(ctx context.Context, part partitionRef)
 	if err := p.store.Put(ctx, key, data, sessions.PartContentType); err != nil {
 		return fmt.Errorf("put archive %s: %w", key, err)
 	}
-	// DETACH first so a crash between the two statements leaves a detached
-	// table (re-archived idempotently next sweep) rather than a child that
-	// silently keeps receiving nothing; DROP alone on an attached partition
-	// would also work, but DETACH-then-DROP is the documented idiom.
-	if _, err := p.pool.Exec(ctx, `ALTER TABLE hub_events DETACH PARTITION `+part.name); err != nil {
-		return fmt.Errorf("detach %s: %w", part.name, err)
-	}
+	// DROP alone: on an attached partition, DROP TABLE detaches it in the
+	// same statement, so there is no crash window in which the table exists
+	// but is invisible to the next sweep (a separate DETACH beforehand would
+	// leave a detached orphan that pg_inherits no longer lists, which no
+	// sweep would ever re-archive). If DROP fails the partition stays
+	// attached and the next sweep retries.
 	if _, err := p.pool.Exec(ctx, `DROP TABLE `+part.name); err != nil {
 		return fmt.Errorf("drop %s: %w", part.name, err)
 	}

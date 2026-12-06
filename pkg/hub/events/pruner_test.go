@@ -7,9 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -25,6 +29,49 @@ func gzipBytes(b []byte) []byte {
 // fakeStore is a no-op sessions.Store for the WithRetention option tests
 // (only the non-nil-ness matters there).
 type fakeStore struct{ sessions.Store }
+
+// okStore is a sessions.Store whose Put always succeeds, recording keys so
+// zero-infra tests can assert the archive was uploaded before the DROP.
+type okStore struct {
+	sessions.Store
+	puts []string
+}
+
+func (s *okStore) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	s.puts = append(s.puts, key)
+	return nil
+}
+
+// emptyRows is a pgx.Rows yielding no rows, standing in for an empty
+// partition archive query.
+type emptyRows struct{}
+
+func (emptyRows) Close()                                       {}
+func (emptyRows) Err() error                                   { return nil }
+func (emptyRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (emptyRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (emptyRows) Next() bool                                   { return false }
+func (emptyRows) Scan(dest ...any) error                       { return nil }
+func (emptyRows) Values() ([]any, error)                       { return nil, nil }
+func (emptyRows) RawValues() [][]byte                          { return nil }
+func (emptyRows) Conn() *pgx.Conn                              { return nil }
+func (emptyRows) TypeMap() *pgtype.Map                         { return nil }
+
+// recordingPool is a pgxpoolLike that records every Exec statement and
+// answers every Query with an empty row set, letting zero-infra tests pin
+// the exact DDL the pruner issues.
+type recordingPool struct {
+	execs []string
+}
+
+func (p *recordingPool) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return emptyRows{}, nil
+}
+
+func (p *recordingPool) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	p.execs = append(p.execs, sql)
+	return pgconn.CommandTag{}, nil
+}
 
 // --- Zero-infra unit tests (CI-enforced; no database required) ---
 
@@ -192,6 +239,38 @@ func TestArchiveKey(t *testing.T) {
 	for _, bad := range []string{"hub_events", "hub_events_2026_13", "hub_events_all", "hub_events_2026_1; DROP TABLE hub_events"} {
 		if _, err := archiveKey(bad); err == nil {
 			t.Errorf("archiveKey(%q) err = nil, want refusal", bad)
+		}
+	}
+}
+
+// TestPrunePartitionDropsWithoutSeparateDetach pins the crash-safety
+// invariant from review: pruning issues exactly one destructive statement,
+// DROP TABLE, after a successful archive Put. A separate DETACH PARTITION
+// before the DROP would leave a detached orphan invisible to pg_inherits if
+// the process crashed between the two; DROP TABLE on an attached partition
+// detaches it in the same statement, eliminating the window. And no DETACH
+// may be issued at all.
+func TestPrunePartitionDropsWithoutSeparateDetach(t *testing.T) {
+	ctx := context.Background()
+	store := &okStore{}
+	pool := &recordingPool{}
+	p := &partitionPruner{pool: pool, store: store, ttl: 24 * time.Hour}
+
+	if err := p.prunePartition(ctx, partitionRef{name: "hub_events_2026_12"}); err != nil {
+		t.Fatalf("prunePartition: %v", err)
+	}
+	if len(store.puts) != 1 || store.puts[0] != "events/2026-12.jsonl.gz" {
+		t.Errorf("archive Put keys = %v, want [events/2026-12.jsonl.gz]", store.puts)
+	}
+	if len(pool.execs) != 1 {
+		t.Fatalf("Exec statements = %q, want exactly one DROP", pool.execs)
+	}
+	if pool.execs[0] != `DROP TABLE hub_events_2026_12` {
+		t.Errorf("Exec statement = %q, want `DROP TABLE hub_events_2026_12`", pool.execs[0])
+	}
+	for _, sql := range pool.execs {
+		if strings.Contains(strings.ToUpper(sql), "DETACH") {
+			t.Errorf("prune issued DETACH (%q); DROP alone must detach in the same statement", sql)
 		}
 	}
 }
