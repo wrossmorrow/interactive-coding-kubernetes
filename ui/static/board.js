@@ -1021,6 +1021,8 @@ function applyBoardTaskHash() {
   if (boardDetailOpen && boardDetailKey === h) return; // already showing this card
   const box = $("#board");
   if (!boardDetailOpen && box) boardDetailScroll = box.scrollTop || 0;
+  cardDetailTab = "overview"; // fresh open resets the tab/view state (issue #286)
+  cardDiffView = "unified";
   boardDetailKey = h;
   boardDetailOpen = true;
   renderBoard(lastBoardData);
@@ -1199,6 +1201,421 @@ function renderCardTelemetry(card) {
   return col;
 }
 
+// ── Diff & Review tab (issue #286) ────────────────────────────────
+// Module-level tab/view state for the Card Detail sub-view: it survives the
+// SSE-driven in-place re-render (renderBoard → renderCardDetail) and resets
+// to "overview" whenever a card is (re)opened (applyBoardTaskHash).
+let cardDetailTab = "overview"; // "overview" | "diff"
+let cardDiffView = "unified";   // "unified" | "split"
+
+// "repo|pr" → Promise resolving to the /api/board/pr-diff outcome. Caching
+// the promise (not the data) dedupes concurrent opens and makes SSE-driven
+// detail re-renders reuse the in-flight/fetched result instead of refetching;
+// the Refresh button busts the entry.
+const prDiffCache = new Map();
+
+function prDiffKey(repo, pr) { return `${repo}|${pr}`; }
+
+// Fetches /api/board/pr-diff for a card's PR, memoized in prDiffCache. Never
+// rejects: failures resolve to {error} and a 503 / configured:false response
+// to {notConfigured} so the panel can render the GitHub-not-configured state.
+function fetchPrDiff(repo, pr) {
+  const key = prDiffKey(repo, pr);
+  const cached = prDiffCache.get(key);
+  if (cached) return cached;
+  const promise = (async () => {
+    try {
+      const r = await fetch(`/api/board/pr-diff?repo=${encodeURIComponent(repo)}&pr=${encodeURIComponent(pr)}`);
+      const data = await r.json().catch(() => ({}));
+      if (r.status === 503 || (data && data.configured === false)) {
+        return { notConfigured: true, error: (data && data.error) || "" };
+      }
+      if (!r.ok) return { error: (data && data.error) || `HTTP ${r.status}` };
+      return { data: data || {} };
+    } catch (e) {
+      return { error: (e && e.message) || "fetch failed" };
+    }
+  })();
+  prDiffCache.set(key, promise);
+  return promise;
+}
+
+// Unified-diff hunk header: "@@ -oldStart[,oldCount] +newStart[,newCount] @@"
+// (counts default to 1 when omitted, per the unified-diff format).
+const UNIFIED_HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+// parseUnifiedPatch walks a unified diff's hunks and returns an ordered list
+// of line records {type: "ctx"|"add"|"del", old, new, text} with resolved
+// line numbers. Hunk headers reset both counters (so numbering is correct
+// across hunks); the "\ No newline" marker and out-of-hunk lines (diff/
+// index/---/+++ headers) are ignored.
+function parseUnifiedPatch(patch) {
+  const out = [];
+  let oldNo = 0, newNo = 0, left = 0, right = 0; // current hunk + remaining counts
+  for (const line of String(patch == null ? "" : patch).split("\n")) {
+    const m = UNIFIED_HUNK_RE.exec(line);
+    if (m) {
+      oldNo = parseInt(m[1], 10);
+      newNo = parseInt(m[3], 10);
+      left = m[2] === undefined ? 1 : parseInt(m[2], 10);
+      right = m[4] === undefined ? 1 : parseInt(m[4], 10);
+      continue;
+    }
+    if (left <= 0 && right <= 0) continue; // outside any hunk
+    if (line.startsWith(" ")) {
+      out.push({ type: "ctx", old: oldNo++, new: newNo++, text: line.slice(1) });
+      left--; right--;
+    } else if (line.startsWith("+")) {
+      out.push({ type: "add", old: 0, new: newNo++, text: line.slice(1) });
+      right--;
+    } else if (line.startsWith("-")) {
+      out.push({ type: "del", old: oldNo++, new: 0, text: line.slice(1) });
+      left--;
+    }
+  }
+  return out;
+}
+
+// splitUnifiedPatch pairs unified-diff hunks into side-by-side rows for the
+// GitHub-like split view: within each hunk, removed/added runs are paired
+// positionally (pairs never span context lines or hunk boundaries); leftover
+// removals render as old-side-only rows and leftover additions as
+// new-side-only rows. Line numbering carries across hunks via the hunk
+// headers. Row shapes:
+//   {kind:"ctx",  old, new, textOld, textNew}
+//   {kind:"pair", old, textOld, new, textNew}
+//   {kind:"del",  old, text}
+//   {kind:"add",  new, text}
+function splitUnifiedPatch(patch) {
+  const rows = [];
+  let dels = [], adds = [];
+  const flush = () => {
+    const n = Math.min(dels.length, adds.length);
+    for (let i = 0; i < n; i++) {
+      rows.push({ kind: "pair", old: dels[i].old, textOld: dels[i].text, new: adds[i].new, textNew: adds[i].text });
+    }
+    for (let i = n; i < dels.length; i++) rows.push({ kind: "del", old: dels[i].old, text: dels[i].text });
+    for (let i = n; i < adds.length; i++) rows.push({ kind: "add", new: adds[i].new, text: adds[i].text });
+    dels = []; adds = [];
+  };
+  let oldNo = 0, newNo = 0, left = 0, right = 0;
+  for (const line of String(patch == null ? "" : patch).split("\n")) {
+    const m = UNIFIED_HUNK_RE.exec(line);
+    if (m) {
+      flush();
+      oldNo = parseInt(m[1], 10);
+      newNo = parseInt(m[3], 10);
+      left = m[2] === undefined ? 1 : parseInt(m[2], 10);
+      right = m[4] === undefined ? 1 : parseInt(m[4], 10);
+      continue;
+    }
+    if (left <= 0 && right <= 0) continue; // outside any hunk
+    if (line.startsWith(" ")) {
+      flush();
+      rows.push({ kind: "ctx", old: oldNo, new: newNo, textOld: line.slice(1), textNew: line.slice(1) });
+      oldNo++; newNo++; left--; right--;
+    } else if (line.startsWith("+")) {
+      adds.push({ new: newNo, text: line.slice(1) });
+      newNo++; right--;
+    } else if (line.startsWith("-")) {
+      dels.push({ old: oldNo, text: line.slice(1) });
+      oldNo++; left--;
+    }
+  }
+  flush();
+  return rows;
+}
+
+// Status → chip mapping for the compacted file-list expanders (unknown
+// GitHub statuses fall back to a dim chip carrying the raw status).
+const DIFF_STATUS_CHIP = {
+  added: { text: "added", cls: "pass" },
+  modified: { text: "modified", cls: "active" },
+  changed: { text: "modified", cls: "active" },
+  removed: { text: "removed", cls: "fail" },
+  deleted: { text: "removed", cls: "fail" },
+  renamed: { text: "renamed", cls: "warn" },
+  copied: { text: "copied", cls: "active" },
+};
+
+// One collapsed-by-default file row in the compacted diff list: header with
+// filename (previous → new on rename), status chip and +A/−D counts; the
+// body renders the unified or split view of `patch`, or a "no inline diff"
+// notice + raw link when GitHub withheld the patch (binary / >3000 lines).
+function renderDiffFile(f) {
+  const file = el("div", "card-diff-file");
+  const status = DIFF_STATUS_CHIP[f && f.status] || { text: String((f && f.status) || "changed"), cls: "dim" };
+  const header = el("button", "card-diff-file-head");
+  header.type = "button";
+  const name = f && f.previous_filename ? `${f.previous_filename} → ${f.filename}` : (f && f.filename) || "(unknown file)";
+  header.append(el("span", "card-diff-file-name", name));
+  header.append(el("span", "bchip " + status.cls, status.text));
+  header.append(el("span", "card-diff-file-counts", `+${Number(f && f.additions) || 0} −${Number(f && f.deletions) || 0}`));
+  const body = el("div", "card-diff-file-body");
+  body.hidden = true;
+  header.onclick = () => {
+    body.hidden = !body.hidden;
+    header.classList.toggle("open", !body.hidden);
+  };
+  if (f && f.patch == null) {
+    const notice = el("div", "card-diff-nopatch", "no inline diff");
+    if (f.raw_url) {
+      const a = el("a", "board-link", "raw");
+      a.href = f.raw_url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      notice.append(" — ", a);
+    }
+    body.append(notice);
+  } else {
+    body.append(cardDiffView === "split" ? renderDiffSplit(f.patch) : renderDiffUnified(f.patch));
+  }
+  file.append(header, body);
+  return file;
+}
+
+// Unified view: the patch as a <pre> with per-line add/remove/context spans.
+function renderDiffUnified(patch) {
+  const pre = el("pre", "card-diff-pre card-diff-unified");
+  for (const l of parseUnifiedPatch(patch)) {
+    const mark = l.type === "add" ? "+" : l.type === "del" ? "-" : " ";
+    pre.append(el("span", "diff-line " + l.type, mark + l.text + "\n"));
+  }
+  return pre;
+}
+
+// Split view: 4-column table (old #, old code, new #, new code) built from
+// splitUnifiedPatch; context rows fill both sides, pairs color old-side del
+// and new-side add, one-sided rows leave the other side blank.
+function renderDiffSplit(patch) {
+  const table = el("table", "card-diff-split");
+  const tbody = el("tbody");
+  for (const row of splitUnifiedPatch(patch)) {
+    const tr = el("tr");
+    if (row.kind === "add") {
+      tr.append(el("td", "ln"), el("td", ""), el("td", "ln", String(row.new)), el("td", "add", row.text));
+    } else if (row.kind === "del") {
+      tr.append(el("td", "ln", String(row.old)), el("td", "del", row.text), el("td", "ln"), el("td", ""));
+    } else {
+      const oldCls = row.kind === "ctx" ? "ctx" : "del";
+      const newCls = row.kind === "ctx" ? "ctx" : "add";
+      tr.append(
+        el("td", "ln", String(row.old)), el("td", oldCls, row.textOld),
+        el("td", "ln", String(row.new)), el("td", newCls, row.textNew));
+    }
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  return table;
+}
+
+// The diff panel: header with the Unified|Split toggle and a cache-busting
+// Refresh button, then the file list. Fills from fetchPrDiff (cached across
+// re-renders) with a loading state; 503/configured:false renders the
+// "GitHub not configured" state with a link to the PR on github.com; other
+// failures render an error line + Retry.
+function renderPrDiffPanel(card, prN) {
+  const panel = el("div", "card-diff-panel");
+  const head = el("div", "card-diff-head");
+  head.append(el("span", "metrics-panel-title", "Changed files"));
+  const toggle = el("button", "bact card-diff-viewtoggle", cardDiffView === "split" ? "Unified view" : "Split view");
+  toggle.type = "button";
+  toggle.title = "Toggle the GitHub-like side-by-side (split) view";
+  const refresh = el("button", "bact card-diff-refresh", "Refresh");
+  refresh.type = "button";
+  refresh.title = "Refetch the diff from GitHub";
+  head.append(toggle, refresh);
+  const files = el("div", "card-diff-files");
+  panel.append(head, files);
+
+  let result = null;
+  const fill = (res) => {
+    result = res;
+    files.textContent = "";
+    if (res.notConfigured) {
+      const line = el("div", "card-diff-error", "GitHub not configured");
+      const a = el("a", "board-link", `PR #${prN} on github.com`);
+      a.href = (card.pr && card.pr.html_url) || `https://github.com/${card.repo || ""}/pull/${prN}`;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      line.append(a);
+      files.append(line);
+      return;
+    }
+    if (res.error) {
+      files.append(el("div", "card-diff-error", `Diff unavailable — ${res.error}`));
+      const retry = el("button", "bact card-diff-retry", "Retry");
+      retry.type = "button";
+      retry.onclick = () => loadDiff(true);
+      files.append(retry);
+      return;
+    }
+    const fileList = res.data && Array.isArray(res.data.files) ? res.data.files : [];
+    if (!fileList.length) {
+      files.append(el("div", "metrics-line dim", "No file changes reported."));
+      return;
+    }
+    for (const f of fileList) files.append(renderDiffFile(f));
+  };
+  const loadDiff = (bust) => {
+    if (bust) prDiffCache.delete(prDiffKey(card.repo, prN));
+    files.textContent = "";
+    files.append(el("div", "card-diff-loading", "Loading diff…"));
+    toggle.disabled = true;
+    refresh.disabled = true;
+    fetchPrDiff(card.repo, prN).then((res) => {
+      toggle.disabled = false;
+      refresh.disabled = false;
+      fill(res);
+    });
+  };
+  toggle.onclick = () => {
+    cardDiffView = cardDiffView === "split" ? "unified" : "split";
+    toggle.textContent = cardDiffView === "split" ? "Unified view" : "Split view";
+    if (result && !result.error && !result.notConfigured) fill(result);
+  };
+  refresh.onclick = () => loadDiff(true);
+  loadDiff(false);
+  return panel;
+}
+
+// State → chip mapping for PR reviews.
+const REVIEW_STATE_CHIP = {
+  approved: { text: "approved", cls: "pass" },
+  changes_requested: { text: "changes requested", cls: "fail" },
+  commented: { text: "commented", cls: "warn" },
+  dismissed: { text: "dismissed", cls: "dim" },
+};
+
+// Bot/human reviews section (card.pr.reviews, PullReview shape), newest
+// first: reviewer login (emphasized for [bot] logins), state chip,
+// submitted_at, and the body via renderMarkdown.
+function renderPrReviews(card) {
+  const sec = el("div", "card-pr-reviews");
+  sec.append(el("h3", "metrics-panel-title", "Reviews"));
+  const raw = card && card.pr && Array.isArray(card.pr.reviews) ? card.pr.reviews : [];
+  if (!raw.length) {
+    sec.append(el("div", "metrics-line dim", "No reviews yet."));
+    return sec;
+  }
+  const reviews = [...raw].sort((a, b) => String((b && b.submitted_at) || "").localeCompare(String((a && a.submitted_at) || "")));
+  for (const r of reviews) {
+    if (!r) continue;
+    const entry = el("div", "card-review");
+    const rhead = el("div", "card-review-head");
+    const login = String((r.user && r.user.login) || "unknown");
+    rhead.append(el("span", "card-review-user" + (login.endsWith("[bot]") ? " bot" : ""), login));
+    const chip = REVIEW_STATE_CHIP[r.state] || { text: String(r.state || "commented"), cls: "dim" };
+    rhead.append(el("span", "bchip " + chip.cls, chip.text));
+    if (r.submitted_at) rhead.append(el("span", null, String(r.submitted_at)));
+    if (r.html_url) {
+      const a = el("a", "board-link", "view");
+      a.href = r.html_url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      rhead.append(a);
+    }
+    entry.append(rhead);
+    const body = el("div", "card-review-body");
+    renderMarkdown(body, r.body || "");
+    entry.append(body);
+    sec.append(entry);
+  }
+  return sec;
+}
+
+// Write access + an open, unmerged, non-draft PR gates the action buttons
+// (consistent with addBoardActions, which only offers Fix for open PRs).
+function cardPrActionsAllowed(card) {
+  if (!canWriteGitHub || boardPRNumber(card) <= 0) return false;
+  const pr = card.pr;
+  if (pr && (pr.merged || pr.draft)) return false;
+  return boardPROpen(card);
+}
+
+// PR action buttons for the Diff & Review tab: Approve (also triggers the
+// policy-gated automerge workflow), Enable/Disable auto-merge (label derived
+// from the card's automerge label), and Squash & Merge (confirm() first;
+// upstream 405 merge-conflict messages surface in the feedback line). Every
+// action posts as the proxied user, shows a busy state, and refreshes the
+// board on success.
+function renderPrActions(card, prN) {
+  const wrap = el("div", "card-pr-actions");
+  const row = el("div", "card-pr-actions-row");
+  const feedback = el("div", "board-action-feedback");
+  feedback.hidden = true;
+  const buttons = [];
+  const setBusy = (busy) => { for (const b of buttons) b.disabled = busy; };
+
+  const wireButton = (label, title, onClick) => {
+    const b = el("button", "bact", label);
+    b.type = "button";
+    if (title) b.title = title;
+    b.onclick = () => { void onClick(); };
+    buttons.push(b);
+    row.append(b);
+    return b;
+  };
+
+  const runAction = async (url, payload, okText) => {
+    setBusy(true);
+    hideCardFeedback(feedback);
+    try {
+      await postBoardAction(url, payload);
+      setCardFeedback(feedback, okText, "ok");
+      // Always re-enable the buttons: if the post-action refresh fails the
+      // card detail stays open and the user must keep a retry path.
+      setBusy(false);
+      void loadBoard();
+    } catch (e) {
+      setCardFeedback(feedback, (e && e.message) || "action failed", "err");
+      setBusy(false);
+    }
+  };
+
+  wireButton("Approve",
+    "Approve this PR as the signed-in user — approval also triggers the policy-gated automerge workflow",
+    () => runAction("/api/board/pr/review", { repo: card.repo, pr_number: prN }, "✓ review submitted"));
+  const hasAutoMerge = !!(card.pr && Array.isArray(card.pr.labels) &&
+    card.pr.labels.some((l) => l != null && String(l).toLowerCase() === "automerge"));
+  wireButton(hasAutoMerge ? "Disable auto-merge" : "Enable auto-merge",
+    hasAutoMerge ? "Remove the automerge label from this PR" : "Arm the policy-gated automerge workflow for this PR",
+    () => runAction("/api/board/pr/automerge", { repo: card.repo, pr_number: prN, enabled: !hasAutoMerge },
+      hasAutoMerge ? "✓ auto-merge disabled" : "✓ auto-merge enabled"));
+  wireButton("Squash & Merge",
+    "Squash-merge this PR now (bypasses the automerge policy)",
+    async () => {
+      if (!confirm(`Squash-merge PR #${prN} in ${(card && card.repo) || ""}?`)) return;
+      await runAction("/api/board/pr/merge", { repo: card.repo, pr_number: prN, merge_method: "squash" }, "✓ merge dispatched");
+    });
+
+  wrap.append(row, feedback);
+  return wrap;
+}
+
+// The full "Diff & Review" tab pane. No PR → the empty state with the issue
+// link; otherwise the action row (gated), the diff panel, and the reviews.
+function renderDiffReviewTab(card) {
+  const wrap = el("div", "card-diff-tab");
+  const prN = boardPRNumber(card);
+  if (!prN) {
+    wrap.append(el("div", "card-diff-empty", "No PR on this card yet."));
+    const issueN = boardIssueN(card);
+    if (issueN > 0) {
+      const a = el("a", "board-link", `issue #${issueN}`);
+      a.href = (card.issue && card.issue.html_url) || `https://github.com/${card.repo || ""}/issues/${issueN}`;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      wrap.append(a);
+    }
+    return wrap;
+  }
+  if (cardPrActionsAllowed(card)) wrap.append(renderPrActions(card, prN));
+  wrap.append(renderPrDiffPanel(card, prN));
+  wrap.append(renderPrReviews(card));
+  return wrap;
+}
+
 // renderCardDetail paints the full-pane detail into #board (the board chrome
 // is unmounted while it is open; renderBoard remounts it on close).
 function renderCardDetail(card) {
@@ -1262,10 +1679,33 @@ function renderCardDetail(card) {
   head.append(actions);
   detail.append(head);
 
-  const body = el("div", "card-detail-body");
-  body.append(renderCardTimeline(card));
-  body.append(renderCardTelemetry(card));
-  detail.append(body);
+  // Tab bar (issue #286): Overview keeps the two-column layout; Diff & Review
+  // is always visible. Tab switches re-render the detail in place; the
+  // module-level cardDetailTab survives SSE-driven re-renders.
+  const tabbar = el("div", "card-detail-tabs");
+  const mkTab = (id, label) => {
+    const t = el("button", "card-detail-tab" + (cardDetailTab === id ? " active" : ""), label);
+    t.type = "button";
+    t.onclick = () => {
+      if (cardDetailTab === id) return;
+      cardDetailTab = id;
+      renderCardDetail(card);
+    };
+    return t;
+  };
+  tabbar.append(mkTab("overview", "Overview"), mkTab("diff", "Diff & Review"));
+  detail.append(tabbar);
+
+  if (cardDetailTab === "diff") {
+    const pane = el("div", "card-detail-diff");
+    pane.append(renderDiffReviewTab(card));
+    detail.append(pane);
+  } else {
+    const body = el("div", "card-detail-body");
+    body.append(renderCardTimeline(card));
+    body.append(renderCardTelemetry(card));
+    detail.append(body);
+  }
   box.append(detail);
 }
 
