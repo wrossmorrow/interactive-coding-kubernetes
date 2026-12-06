@@ -20,6 +20,9 @@ const (
 	proxyWaitCap = 10 * time.Second
 	// proxyDialTimeout bounds a single TCP dial attempt against the proxy.
 	proxyDialTimeout = 250 * time.Millisecond
+	// proxyRetryBackoff pauses between failed proxy dials so waitForProxy
+	// does not busy-spin at 100% CPU while the proxy is still starting.
+	proxyRetryBackoff = 50 * time.Millisecond
 	// maxCloneAttempts bounds retries of a plain `git clone` that fails with a
 	// transient connection error (e.g. proxy not up yet).
 	maxCloneAttempts = 3
@@ -113,10 +116,12 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("git clone %s: %w: %s (gh fallback: %v)", cloneURL, ctxErr, strings.TrimSpace(string(out)), ghErr)
 		}
+		// Record the failure before the transient check so non-transient errors
+		// (e.g. repository not found) do not lose git's stderr.
+		lastErr, lastOut = cerr, strings.TrimSpace(string(out))
 		if !isTransientCloneError(string(out)) {
 			break
 		}
-		lastErr, lastOut = cerr, strings.TrimSpace(string(out))
 	}
 	if ghErr != nil {
 		return fmt.Errorf("git clone %s: %w: %s (gh fallback: %v)", cloneURL, lastErr, lastOut, ghErr)
@@ -217,6 +222,12 @@ func waitForProxy(ctx context.Context, proxyURL string) error {
 				return fmt.Errorf("proxy %s not reachable within %s: %w", addr, proxyWaitCap, lastErr)
 			}
 			return waitCtx.Err()
+		}
+		// Pause between attempts (bounded by the wait context so cancellation
+		// remains responsive) to avoid busy-looping while the proxy is down.
+		select {
+		case <-time.After(proxyRetryBackoff):
+		case <-waitCtx.Done():
 		}
 	}
 }

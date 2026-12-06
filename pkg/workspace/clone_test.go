@@ -249,6 +249,50 @@ func TestWaitForProxyContextCancelFailsFast(t *testing.T) {
 	}
 }
 
+func TestEnsureClonedPreservesGitStderrOnNonTransientFailure(t *testing.T) {
+	setupBin(t, "")
+
+	// A nonexistent source fails non-transiently on the first attempt; the
+	// returned error must carry git's real stderr instead of a nil wrapped
+	// error (previous bug: `%!w(<nil>)` with stderr dropped).
+	dest := filepath.Join(t.TempDir(), "repo")
+	err := EnsureCloned(context.Background(), dest, "file:///nonexistent/repo.git", "")
+	if err == nil {
+		t.Fatal("expected error when cloning a nonexistent repository")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "fatal:") || !strings.Contains(msg, "remote repository") {
+		t.Fatalf("expected git stderr in error, got: %v", err)
+	}
+	if strings.Contains(msg, "%!w(") {
+		t.Fatalf("error wraps a nil error, real stderr lost: %v", err)
+	}
+}
+
+func TestEnsureClonedFailsWhenProxyUnreachable(t *testing.T) {
+	setupBin(t, "")
+
+	// Reserve a loopback port and release it so nothing listens there.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HTTPS_PROXY", "http://"+addr)
+
+	// A short context ends the proxy wait before proxyWaitCap elapses; the
+	// wait must surface as an error, not hang or silently proceed.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err = EnsureCloned(ctx, filepath.Join(t.TempDir(), "repo"), "https://github.com/x/y.git", "")
+	if err == nil || !strings.Contains(err.Error(), "wait for egress proxy") {
+		t.Fatalf("expected proxy wait error, got: %v", err)
+	}
+}
+
 func TestNoProxyExcludes(t *testing.T) {
 	t.Setenv("NO_PROXY", "localhost,127.0.0.1,.example.com")
 	if !noProxyExcludes("http://127.0.0.1:3128", "localhost") {
