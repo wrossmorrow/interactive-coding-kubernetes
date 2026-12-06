@@ -137,6 +137,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     let resolve;
     archivedMetricsGate = { promise: new Promise((r) => { resolve = r; }), resolve };
   }
+  // When armed, the /api/board/issues POST waits on the gate until
+  // releaseIssues() resolves it (used to mutate modal state while an issue
+  // submit is in flight, issue #269 review).
+  let issuesGate = null;
   const sessionGates = new Map();
   const calls = [];
   const elements = new Map();
@@ -213,6 +217,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ session_id: id, archived: verb === "archive", archived_at: verb === "archive" ? "2025-01-02T00:00:00Z" : "" });
     }
     if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix") {
+      if (issuesGate) await issuesGate.promise;
       if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
       if (url === "/api/board/issues" && boardIssueWarning) return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", queued_solve: true, queued_solve_warning: boardIssueWarning });
       return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1" });
@@ -353,6 +358,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!archivedMetricsGate) return;
       const g = archivedMetricsGate;
       archivedMetricsGate = null;
+      g.resolve();
+    },
+    holdIssues() {
+      if (issuesGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      issuesGate = { promise, resolve };
+    },
+    releaseIssues() {
+      if (!issuesGate) return;
+      const g = issuesGate;
+      issuesGate = null;
       g.resolve();
     },
     holdSessionFetch(id) {
@@ -2355,7 +2372,7 @@ test("#im-solve and #im-queue-solve are mutually exclusive and queue_solve rides
   assert.equal(env.element("#im-queue-solve").checked, false, "queue-solve reset on reopen");
 });
 
-test("+ New Issue surfaces queued_solve_warning inline and keeps the modal open with submit disabled", async () => {
+test("+ New Issue surfaces queued_solve_warning inline and keeps the modal open with submit re-enabled", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardIssueWarning: "github api error (422)", boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-new-issue").length === 1, { what: "+ New Issue button" });
   findChildrenByClass(env.element("#board"), "board-new-issue")[0].click();
@@ -2371,7 +2388,10 @@ test("+ New Issue surfaces queued_solve_warning inline and keeps the modal open 
   assert.ok(box.textContent.includes("422"), "warning includes the upstream detail");
   assert.ok(box.textContent.includes("#42"), "warning references the created issue number");
   assert.equal(env.element("#issue-modal").hidden, false, "modal stays open so the warning is seen");
-  assert.equal(env.element("#im-submit").disabled, true, "submit stays disabled to prevent a duplicate issue");
+  // The duplicate guard (session-bound) replaces the old submit-disabled
+  // lock, so submit stays available; a same-title resubmit is what must not
+  // silently create a duplicate.
+  assert.equal(env.element("#im-submit").disabled, false, "submit no longer locked by the queued-solve warning");
   // Cancel still closes, and reopening resets the submit button.
   env.element("#im-cancel").click();
   assert.equal(env.element("#issue-modal").hidden, true, "cancel closes the modal");
@@ -3139,22 +3159,230 @@ test("submitting a planner batch resolves Depends on: <title> to the created iss
   env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
   env.element("#issue-modal")._fire("submit", { preventDefault() {} });
   await waitFor(() => env.boardActionCalls().length === 1, { what: "first issue POST" });
-  await waitFor(() => env.element("#issue-modal").hidden === true, { what: "modal closed after success" });
-
-  // The user reopens the modal from the planner button (same drafts, same
-  // session_id) and picks the second draft.
-  env.context.showIssueModal({ repo: "owner/repo", title: drafts[1].title, body: drafts[1].body, sessionId: "sess_1", drafts });
+  // Batch mode (N>1 drafts + session_id): the modal stays open, row 0 gets
+  // the submitted chip, and the selection auto-advances to row 1 — no manual
+  // reopen and no manual row click.
+  await waitFor(() => env.element("#im-title").value === "Second draft", { what: "auto-advance to the second draft" });
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open through the batch");
   const picker = env.element("#im-drafts");
   const rows = findChildrenByClass(picker, "im-draft-row");
-  rows[1].click();
+  assert.ok(rows[0].classList.contains("submitted"), "row 0 marked submitted");
+  assert.ok(textTree(rows[0]).includes("✓ #42"), "row 0 chip references the created issue number");
+  assert.ok(rows[1].classList.contains("active"), "row 1 advanced to active");
+  assert.ok(env.element("#im-body").value.includes("Depends on: First draft"), "second draft body pre-filled");
+
   env.element("#issue-modal")._fire("submit", { preventDefault() {} });
   await waitFor(() => env.boardActionCalls().length === 2, { what: "second issue POST" });
+  await waitFor(() => env.element("#issue-modal").hidden === true, { what: "modal closed after the last draft" });
 
   const posts = env.boardActionCalls().filter((c) => c.url === "/api/board/issues");
   assert.ok(!posts[0].body.body.includes("Depends on #"), "first draft posted unchanged");
   assert.ok(posts[1].body.body.includes("Depends on #42"), "second draft dependency rewritten to the created issue number");
   assert.ok(!posts[1].body.body.includes("Depends on: First draft"), "title form no longer present");
   assert.equal(posts[1].body.session_id, "sess_1", "session_id kept on both submissions");
+});
+
+test("planner batch picker shows per-draft submitted chips with /solve and queued suffix and seeds on reopen", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const drafts = [
+    { title: "Alpha draft", body: "Alpha problem." },
+    { title: "Beta draft", body: "Beta problem." },
+    { title: "Gamma draft", body: "Gamma problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  const picker = env.element("#im-drafts");
+  assert.equal(picker.hidden, false, "picker visible for the 3-draft batch");
+  assert.ok(textTree(picker).includes("0 of 3 submitted"), "progress hint starts at 0 of 3");
+
+  env.element("#im-solve").checked = true;
+  env.element("#im-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => findChildrenByClass(picker, "im-draft-row")[0].classList.contains("submitted"), { what: "first row submitted" });
+  const rows = findChildrenByClass(picker, "im-draft-row");
+  assert.ok(textTree(rows[0]).includes("✓ #42 · /solve"), "chip shows /solve suffix for a solve submission");
+  assert.ok(rows[1].classList.contains("active"), "selection advanced to the second draft");
+  assert.equal(env.element("#im-solve").checked, true, "solve checkbox keeps its value across advances");
+
+  env.element("#im-queue-solve").checked = true;
+  env.element("#im-queue-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => findChildrenByClass(picker, "im-draft-row")[1].classList.contains("submitted"), { what: "second row submitted" });
+  assert.ok(textTree(findChildrenByClass(picker, "im-draft-row")[1]).includes("✓ #42 · queued"), "chip shows queued suffix for a queued submission");
+  assert.ok(textTree(picker).includes("2 of 3 submitted"), "progress hint after two submissions");
+
+  // Re-opening seeds the chips from resolvedDraftIssues and selects the
+  // first unsubmitted draft.
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  const rows2 = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(rows2[0].classList.contains("submitted"), "row 0 still submitted after reopen");
+  assert.ok(rows2[1].classList.contains("submitted"), "row 1 still submitted after reopen");
+  assert.ok(!rows2[2].classList.contains("submitted"), "row 2 still pending after reopen");
+  assert.ok(rows2[2].classList.contains("active"), "first unsubmitted draft selected on reopen");
+  assert.equal(env.element("#im-title").value, "Gamma draft", "unsubmitted draft pre-filled on reopen");
+  assert.equal(env.element("#im-solve").checked, false, "checkboxes reset on reopen");
+});
+
+test("planner batch picker: up-clicking a submitted row pre-fills for review and the duplicate guard blocks resubmit", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const drafts = [
+    { title: "First draft", body: "## Problem\nFirst problem." },
+    { title: "Second draft", body: "## Problem\nSecond problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#im-title").value === "Second draft", { what: "auto-advance to second draft" });
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  const postsBefore = env.boardActionCalls().filter((c) => c.url === "/api/board/issues").length;
+
+  // Up-click the submitted row: pre-fills the form but keeps the chip.
+  rows[0].click();
+  assert.equal(env.element("#im-title").value, "First draft", "submitted row pre-fills the form for review");
+  assert.ok(rows[0].classList.contains("submitted"), "row keeps its submitted chip");
+  assert.ok(rows[0].classList.contains("active"), "row becomes the active row for review");
+
+  // Submitting the unchanged recorded title is blocked inline, no POST.
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => {
+    const box = env.element("#im-error");
+    return box && !box.hidden && box.textContent.includes("already submitted as #42");
+  }, { what: "duplicate guard error" });
+  const postsAfter = env.boardActionCalls().filter((c) => c.url === "/api/board/issues").length;
+  assert.equal(postsAfter, postsBefore, "no POST dispatched for the duplicate title");
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open on the duplicate guard");
+});
+
+test("planner batch picker shows dependency subtitles resolved from draft titles to issue numbers", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const drafts = [
+    { title: "Base draft", body: "## Problem\nBase problem." },
+    { title: "Followup draft", body: "## Problem\nDepends on: Base draft\nFollowup problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows[1]).includes("↳ Base draft"), "subtitle shows the target draft title before it is submitted");
+  assert.ok(!textTree(rows[0]).includes("↳"), "dependency-free draft shows no subtitle");
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => textTree(rows[1]).includes("↳ #42"), { what: "dependency subtitle resolved to #42" });
+  assert.ok(env.element("#im-title").value === "Followup draft", "advanced to the dependent draft");
+});
+
+test("planner batch modal closes and refreshes the board only after the last unsubmitted draft", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  const drafts = [
+    { title: "One draft", body: "One problem." },
+    { title: "Two draft", body: "Two problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  const before = env.boardCalls();
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#im-title").value === "Two draft", { what: "auto-advance to second draft" });
+  assert.equal(env.boardCalls(), before, "no board refresh while drafts remain");
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().filter((c) => c.url === "/api/board/issues").length === 2, { what: "second issue POST" });
+  await waitFor(() => env.element("#issue-modal").hidden === true, { what: "modal closed after the last draft" });
+  await waitFor(() => env.boardCalls() > before, { what: "board refresh after the batch completed" });
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop closed with the batch");
+});
+
+test("single-draft planner modal keeps close-on-success with the picker hidden", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const drafts = [{ title: "Solo draft", body: "Solo problem." }];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  assert.equal(env.element("#im-drafts").hidden, true, "picker hidden for a single draft");
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/issues"), { what: "issues POST" });
+  await waitFor(() => env.element("#issue-modal").hidden === true, { what: "modal closes on success like today" });
+});
+
+test("queued-solve warning in a batch marks the row submitted and leaves submit enabled for the remaining drafts", async () => {
+  const env = await bootApp({ meResponse: writeMe, boardIssueWarning: "github api error (422)" });
+  const drafts = [
+    { title: "Alpha draft", body: "Alpha problem." },
+    { title: "Beta draft", body: "Beta problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  env.element("#im-queue-solve").checked = true;
+  env.element("#im-queue-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => {
+    const box = env.element("#im-error");
+    return box && !box.hidden && box.textContent.includes("NOT queued");
+  }, { what: "queued-solve warning in modal" });
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.equal(env.element("#im-submit").disabled, false, "submit no longer locked by the queued-solve warning");
+  assert.ok(rows[0].classList.contains("submitted"), "row marked submitted despite the label failure");
+  assert.ok(textTree(rows[0]).includes("✓ #42 · queued"), "row chip shows the queued submission");
+  assert.ok(rows[1].classList.contains("active"), "advanced to the remaining draft");
+  // The remaining draft is not the recorded title, so it submits.
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().filter((c) => c.url === "/api/board/issues").length === 2, { what: "second issue POST through the warning" });
+});
+
+// Regression (PR #270 review): the batch captured at submit time can go stale
+// while the POST is in flight. A cancelled-and-reopened modal must not be
+// touched by the stale success path.
+test("planner batch: cancelling and reopening the modal mid-POST shields the reopened modal from the stale success path", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const drafts = [
+    { title: "Alpha draft", body: "Alpha problem." },
+    { title: "Beta draft", body: "Beta problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  env.holdIssues();
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().filter((c) => c.url === "/api/board/issues").length === 1, { what: "issue POST in flight" });
+
+  // Cancel and reopen while the POST is still pending: issueModalBatch is
+  // reassigned to a fresh batch object.
+  env.context.closeIssueModal(true);
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[1].title, body: drafts[1].body, sessionId: "sess_1", drafts });
+  env.releaseIssues();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(env.element("#issue-modal").hidden, false, "reopened modal stays open");
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(!rows[0].classList.contains("submitted"), "no stale chip lands on the reopened batch");
+  assert.ok(!rows[1].classList.contains("submitted"), "no stale chip lands on the reopened batch");
+  assert.equal(env.element("#im-title").value, "Alpha draft", "reopened form fields untouched by the stale success path (reopen pre-fills the first unsubmitted draft)");
+  const errBox = env.element("#im-error");
+  assert.ok(!errBox || errBox.hidden, "no stale error surfaced on the reopened modal");
+
+  // The session-level record still survives: a fresh open seeds the chip.
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  const rows2 = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows2[0]).includes("✓ #42"), "the created issue is recorded for the next open");
+});
+
+test("planner batch: clicking another picker row mid-POST keeps the stale success path from mutating the picker", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const drafts = [
+    { title: "Alpha draft", body: "Alpha problem." },
+    { title: "Beta draft", body: "Beta problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  env.holdIssues();
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().filter((c) => c.url === "/api/board/issues").length === 1, { what: "issue POST in flight" });
+
+  // Click another row while the POST is pending: selectDraftRow moves the
+  // active index and re-fills the shared form fields.
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  rows[1].click();
+  env.releaseIssues();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open");
+  assert.ok(!rows[0].classList.contains("submitted"), "the chip does not land on a row the user moved to");
+  assert.ok(!rows[1].classList.contains("submitted"), "no auto-advance over the row the user selected");
+  assert.ok(rows[1].classList.contains("active"), "the user's mid-flight row selection is preserved");
+  assert.equal(env.element("#im-title").value, "Beta draft", "form fields not overwritten by the stale success path");
+
+  // The submission itself was recorded, so a fresh open seeds the chip and
+  // the duplicate guard would block a same-title resubmit.
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  const rows2 = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows2[0]).includes("✓ #42"), "the created issue is recorded for the next open");
 });
 
 test("board planner button stays static Submit as Issue; only the topbar refreshes to Issue drafts (N)", async () => {
@@ -3176,8 +3404,8 @@ test("board planner button stays static Submit as Issue; only the topbar refresh
   assert.equal(picker.hidden, false, "picker visible with 2 drafts");
   const rows = findChildrenByClass(picker, "im-draft-row");
   assert.equal(rows.length, 2, "one row per draft");
-  assert.equal(rows[0].textContent, "First draft");
-  assert.equal(rows[1].textContent, "Second draft");
+  assert.ok(textTree(rows[0]).includes("First draft"), "row 0 shows the draft title");
+  assert.ok(textTree(rows[1]).includes("Second draft"), "row 1 shows the draft title");
   rows[1].click();
   assert.equal(env.element("#im-title").value, "Second draft", "second draft pre-fills the title");
   assert.ok(env.element("#im-body").value.includes("Second problem."), "second draft pre-fills the body");
