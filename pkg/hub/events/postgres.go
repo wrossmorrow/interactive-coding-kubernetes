@@ -35,6 +35,12 @@ const (
 	// connection.
 	listenBackoffInitial = 1 * time.Second
 	listenBackoffMax     = 30 * time.Second
+	// notifyFanoutBuffer buffers per-subscriber notification ids between
+	// the shared LISTEN loop and each subscriber's fetch goroutine. It is
+	// intentionally small: a full channel means the subscriber is already
+	// behind, and the fallback poll covers the gap (delivery is never lost,
+	// only paced by the poll).
+	notifyFanoutBuffer = 8
 	// partitionTickInterval re-runs ensurePartitions so the next month's
 	// partition always exists before it can receive rows.
 	partitionTickInterval = 1 * time.Hour
@@ -59,10 +65,19 @@ var _ EventLog = (*PostgresEventLog)(nil)
 // NewPostgresEventLog).
 type PostgresEventLog struct {
 	pool *pgxpool.Pool
-	// connString is kept for the per-subscriber LISTEN connections: each
-	// stream owns a dedicated pgx.Connect connection instead of pinning a
-	// pooled one (see notifyLoop).
+	// connString backs the single shared LISTEN connection (see
+	// notifyLoop): one dedicated pgx.Connect connection for the whole event
+	// log, fanned out in-process to every subscriber, so Postgres
+	// connection count does not scale with viewer count.
 	connString string
+	// subs holds one notification fan-out channel per live subscriber
+	// (keyed by pointer); guarded by subsMu.
+	subsMu sync.Mutex
+	subs   map[*subscriber]chan int64
+	// notifyCtx/notifyCancel bound the shared LISTEN loop's lifetime; Close
+	// cancels them.
+	notifyCtx    context.Context
+	notifyCancel context.CancelFunc
 	// pruner, when non-nil, archives and drops expired monthly partitions
 	// (see WithRetention); nil means retention is disabled.
 	pruner   *partitionPruner
@@ -85,7 +100,12 @@ func NewPostgresEventLog(ctx context.Context, connString string, opts ...Option)
 		pool.Close()
 		return nil, fmt.Errorf("events: connect postgres: %w", err)
 	}
-	l := &PostgresEventLog{pool: pool, connString: connString, stopPart: make(chan struct{})}
+	l := &PostgresEventLog{
+		pool:       pool,
+		connString: connString,
+		stopPart:   make(chan struct{}),
+		subs:       map[*subscriber]chan int64{},
+	}
 	for _, opt := range opts {
 		opt(l)
 	}
@@ -94,16 +114,23 @@ func NewPostgresEventLog(ctx context.Context, connString string, opts ...Option)
 		// partition for the current month is genuinely missing.
 		log.Printf("events: initial hub_events partition creation failed (will retry hourly): %v", err)
 	}
+	l.notifyCtx, l.notifyCancel = context.WithCancel(context.Background())
 	go l.partitionLoop()
+	go l.notifyLoop(l.notifyCtx)
 	l.startPruner()
 	return l, nil
 }
 
 // Close stops the partition and retention-pruner tickers (both listen on
-// stopPart) and closes the pool. Subscriber streams end on their own
-// contexts, not here.
+// stopPart), stops the shared LISTEN loop, and closes the pool. Subscriber
+// streams end on their own contexts, not here.
 func (l *PostgresEventLog) Close() error {
-	l.stopOnce.Do(func() { close(l.stopPart) })
+	l.stopOnce.Do(func() {
+		close(l.stopPart)
+		if l.notifyCancel != nil {
+			l.notifyCancel()
+		}
+	})
 	l.pool.Close()
 	return nil
 }
@@ -299,10 +326,10 @@ func (s *subscriber) initialFetch(ctx context.Context, q eventQuerier, afterCurs
 // Subscribe implements EventLog: when afterCursor is supplied, replay
 // everything with id > afterCursor (in batches, bounded by what still exists
 // in Postgres — pruned history is not replayed); when it is empty, start
-// live-only. Either way, live delivery is fed by LISTEN/NOTIFY plus the
-// fallback poll. The returned channel is closed when ctx is done. An
-// unparseable afterCursor returns ErrBadCursor for the caller to handle (the
-// SSE handler falls back to live-only).
+// live-only. Either way, live delivery is fed by the shared LISTEN/NOTIFY
+// fan-out plus the fallback poll. The returned channel is closed when ctx is
+// done. An unparseable afterCursor returns ErrBadCursor for the caller to
+// handle (the SSE handler falls back to live-only).
 func (l *PostgresEventLog) Subscribe(ctx context.Context, afterCursor string) (<-chan Event, error) {
 	var lastSeen int64
 	if afterCursor != "" {
@@ -321,19 +348,41 @@ func (l *PostgresEventLog) Subscribe(ctx context.Context, afterCursor string) (<
 	}
 	ch := make(chan Event, subscribeChannelBuffer)
 	s := &subscriber{ctx: ctx, ch: ch, lastSeen: lastSeen}
+	notifyCh := make(chan int64, notifyFanoutBuffer)
+	l.addSubscriber(s, notifyCh)
 	go func() {
 		defer close(ch)
+		defer l.removeSubscriber(s)
 		s.initialFetch(ctx, l.pool, afterCursor)
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			l.notifyLoop(ctx, s)
+			serveNotify(ctx, l.pool, s, notifyCh)
 		}()
 		l.pollLoop(ctx, s)
 		wg.Wait()
 	}()
 	return ch, nil
+}
+
+// addSubscriber registers s's notification fan-out channel so the shared
+// LISTEN loop dispatches notifications to it (see dispatchNotify).
+func (l *PostgresEventLog) addSubscriber(s *subscriber, notifyCh chan int64) {
+	l.subsMu.Lock()
+	defer l.subsMu.Unlock()
+	l.subs[s] = notifyCh
+}
+
+// removeSubscriber unregisters s and closes its fan-out channel, so
+// dispatchNotify stops targeting it and serveNotify drains and exits.
+func (l *PostgresEventLog) removeSubscriber(s *subscriber) {
+	l.subsMu.Lock()
+	defer l.subsMu.Unlock()
+	if ch, ok := l.subs[s]; ok {
+		delete(l.subs, s)
+		close(ch)
+	}
 }
 
 // anchorLiveTail reads the current hub_events tail (COALESCE(MAX(id), 0))
@@ -363,15 +412,17 @@ func anchorLiveTail(ctx context.Context, q eventQuerier) int64 {
 	return 0
 }
 
-// notifyLoop keeps a dedicated connection LISTENing on hub_events for the
-// life of the stream. The connection comes from pgx.Connect — outside the
-// shared pool — because each live subscriber would otherwise pin one pooled
-// connection forever, and the default pool size (max(4, NumCPU)) is quickly
-// exhausted by live SSE streams, starving the poll and Publish paths. On
-// each notification it fetches the new rows up to the notified id. Connection
-// loss (or PgBouncer silently dropping LISTEN state) reconnects with backoff;
-// resumption is free because every fetch reads against lastSeen.
-func (l *PostgresEventLog) notifyLoop(ctx context.Context, s *subscriber) {
+// notifyLoop keeps the single shared connection LISTENing on hub_events for
+// the life of the event log (not per subscriber). The connection comes from
+// pgx.Connect — outside the shared pool — so LISTEN state never depends on a
+// pooled connection being pinned, and the subscriber count never scales
+// Postgres connection count: notifications are fanned out in-process via
+// dispatchNotify to each subscriber's own fetch goroutine (see serveNotify),
+// which reads against that subscriber's lastSeen. Connection loss (or PgBouncer
+// silently dropping LISTEN state) reconnects with backoff; resumption is free
+// because every fetch reads against lastSeen and the fallback poll bounds the
+// worst-case gap.
+func (l *PostgresEventLog) notifyLoop(ctx context.Context) {
 	backoff := listenBackoffInitial
 	for ctx.Err() == nil {
 		conn, err := pgx.Connect(ctx, l.connString)
@@ -404,12 +455,7 @@ func (l *PostgresEventLog) notifyLoop(ctx context.Context, s *subscriber) {
 			if err != nil {
 				break // connection lost or ctx done: fall out to reconnect/return
 			}
-			if id, perr := strconv.ParseInt(n.Payload, 10, 64); perr == nil {
-				s.fetch(ctx, l.pool, id)
-			} else {
-				// Malformed payload: still catch up, just without a bound.
-				s.fetch(ctx, l.pool, 0)
-			}
+			l.dispatchNotify(n.Payload)
 		}
 		conn.Close(ctx) //nolint:errcheck // reconnect path: ctx may be done
 		if ctx.Err() != nil {
@@ -419,6 +465,48 @@ func (l *PostgresEventLog) notifyLoop(ctx context.Context, s *subscriber) {
 			return
 		}
 		backoff = nextBackoff(backoff)
+	}
+}
+
+// dispatchNotify fans one notification payload out to every live subscriber's
+// fan-out channel. The payload is the new row id (decimal text); a malformed
+// payload fans out 0, which each subscriber's fetch interprets as "catch up
+// without a bound". Sends are non-blocking: a subscriber whose channel is
+// full is already behind, and the fallback poll reads against lastSeen and
+// picks up whatever the dropped notification would have carried — so dropping
+// here delays delivery at most one poll interval, never loses it.
+func (l *PostgresEventLog) dispatchNotify(payload string) {
+	upTo := int64(0)
+	if id, err := strconv.ParseInt(payload, 10, 64); err == nil {
+		upTo = id
+	}
+	l.subsMu.Lock()
+	defer l.subsMu.Unlock()
+	for _, ch := range l.subs {
+		select {
+		case ch <- upTo:
+		default:
+			// Subscriber behind: fallback poll covers the gap.
+		}
+	}
+}
+
+// serveNotify is one subscriber's NOTIFY consumer: each dispatched id becomes
+// a fetch bounded at that id. Fetches for a subscriber are strictly
+// serialized here (never concurrent), preserving the single-fetcher id-order
+// guarantee offer's dedup gate relies on; the channel closes when the stream
+// ends (removeSubscriber) or ctx is done.
+func serveNotify(ctx context.Context, q eventQuerier, s *subscriber, notifyCh <-chan int64) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case upTo, ok := <-notifyCh:
+			if !ok {
+				return
+			}
+			s.fetch(ctx, q, upTo)
+		}
 	}
 }
 
