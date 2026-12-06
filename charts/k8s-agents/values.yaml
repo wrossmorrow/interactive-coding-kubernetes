@@ -6,10 +6,13 @@ hub:
   # Number of session-hub replicas (default 1; set >1 for HA).
   replicas: 1
   # Optional shared token-signing key injected as SESSION_TOKEN_SIGNING_KEY
-  # (via secretKeyRef from an existing Secret) so per-session bearer tokens
-  # survive across replicas. Inert until the hub consumes
-  # SESSION_TOKEN_SIGNING_KEY for cross-replica token verification (follow-up
-  # in pkg/hub/tokens.go). Leave existingSecret empty to skip injection.
+  # (via secretKeyRef from an existing Secret). session-hub already consumes
+  # SESSION_TOKEN_SIGNING_KEY (>=32 bytes) to derive bearer tokens statelessly
+  # (hub.NewTokenManagerWithSigningKey), so per-session token verification
+  # works identically across replicas without shared session state; the hub
+  # fails fast on a short key rather than silently degrading. Leave
+  # existingSecret empty to skip injection. Recommended alongside
+  # postgres.enabled when hub.replicas > 1.
   tokenSigningKey:
     existingSecret: ""
     secretKey: signing-key
@@ -66,7 +69,12 @@ gcs:
 # keys here. When enabled, either point at a secret containing the connection
 # URI (DATABASE_URL is injected via `secretKeyRef` on key `uri`) or inline the
 # URL directly. If both are set, existingSecret wins; enabling neither fails at render time.
-# Note: DATABASE_URL is inert until the hub gains Postgres support.
+# Note: when enabled, DATABASE_URL backs session metadata in Postgres (JSONB
+# metadata + indexed projection columns, with a one-time backfill): Postgres is
+# the source of truth and terminal metadata.json is mirrored to the object store
+# fail-open. It also enables the Postgres event log with cross-replica SSE
+# fan-out (LISTEN/NOTIFY). Pair hub.replicas > 1 with postgres.enabled and
+# hub.tokenSigningKey.existingSecret for the supported HA configuration.
 postgres:
   enabled: false
   # Name of an existing secret with a `uri` key holding the Postgres URL.
