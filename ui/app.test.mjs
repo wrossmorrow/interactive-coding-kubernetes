@@ -2881,6 +2881,51 @@ test("submit-issue and cut-release openers are mutually exclusive under a race (
   assert.deepEqual(visiblePanels(env2), ["issue-modal"], "superseded cut-release modal never opens");
 });
 
+// Regression (issue #317): every dismissal path bumps modalOpenSeq, so an
+// async opener whose fetch is still in flight when the user dismisses a modal
+// aborts instead of repainting the backdrop they just closed.
+test("every modal dismissal path bumps modalOpenSeq (issue #317)", async () => {
+  const env = await bootApp();
+  const seq = () => vm.runInContext("modalOpenSeq", env.context);
+  // #cr-cancel additionally resets cutReleaseTagCreated; every other case is
+  // a plain dismiss.
+  const paths = [
+    ["#fm-cancel"],
+    ["#nm-cancel"],
+    ["#cr-cancel"],
+    ["#im-cancel"],
+    ["#policy-modal-close"],
+    ["#release-modal-close"],
+  ];
+  for (const [sel] of paths) {
+    const before = seq();
+    env.element(sel).click();
+    assert.equal(env.element("#modal-backdrop").hidden, true, `${sel} hides the backdrop`);
+    assert.equal(seq(), before + 1, `${sel} bumps modalOpenSeq`);
+  }
+  // Escape: needs a visible backdrop to take the modal-dismiss branch.
+  env.element("#modal-backdrop").hidden = false;
+  const beforeEsc = seq();
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#modal-backdrop").hidden, true, "Escape hides the backdrop");
+  assert.equal(seq(), beforeEsc + 1, "Escape bumps modalOpenSeq");
+});
+
+test("a modal dismissed mid-flight is not repainted by a late fetch (issue #317)", async () => {
+  const env = await bootApp();
+  env.holdBoard();
+  // Kick off openCutReleaseModal, then dismiss it via #cr-cancel while
+  // resolveLatestTag is still in flight.
+  const cutP = vm.runInContext("openCutReleaseModal('sess_1', 'owner/repo')", env.context);
+  env.element("#cr-cancel").click();
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop hidden after cancel");
+  assert.equal(env.element("#cut-release-modal").hidden, true, "cut-release modal hidden after cancel");
+  env.releaseBoard();
+  await cutP;
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop not repainted by the late fetch");
+  assert.equal(env.element("#cut-release-modal").hidden, true, "cut-release modal not repainted by the late fetch");
+});
+
 test("+ New Issue surfaces an inline error on upstream failure without closing the modal", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardActionFail: 403, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-new-issue").length === 1, { what: "+ New Issue button" });

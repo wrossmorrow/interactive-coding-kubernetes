@@ -2465,8 +2465,7 @@ function closeIssueModal(reset) {
   const errBox = $("#im-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
   issueModalBatch = null;
-  $("#issue-modal").hidden = true;
-  $("#modal-backdrop").hidden = true;
+  dismissModal();
 }
 
 $("#im-cancel").onclick = () => closeIssueModal(true);
@@ -2629,8 +2628,7 @@ function openPolicyModal(card) {
 }
 
 function closePolicyModal() {
-  $("#policy-modal").hidden = true;
-  $("#modal-backdrop").hidden = true;
+  dismissModal();
 }
 
 $("#policy-modal-close").onclick = () => closePolicyModal();
@@ -2725,8 +2723,7 @@ function openReleaseModal(card) {
 }
 
 function closeReleaseModal() {
-  $("#release-modal").hidden = true;
-  $("#modal-backdrop").hidden = true;
+  dismissModal();
 }
 
 $("#release-modal-close").onclick = () => closeReleaseModal();

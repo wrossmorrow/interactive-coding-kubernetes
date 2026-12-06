@@ -48,6 +48,18 @@ function showOnlyModal(id) {
   if (target) target.hidden = false;
 }
 
+// dismissModal closes the shared backdrop and every modal panel and bumps
+// modalOpenSeq, so an async opener whose fetch is still in flight aborts
+// instead of repainting a modal the user just dismissed (#317).
+function dismissModal() {
+  $("#modal-backdrop").hidden = true;
+  for (const pid of MODAL_PANEL_IDS) {
+    const p = $(`#${pid}`);
+    if (p) p.hidden = true;
+  }
+  modalOpenSeq++;
+}
+
 // ---------------------------------------------------------------- hub & session state
 
 const H = {
@@ -1330,7 +1342,7 @@ function openForkModal(meta) {
   $("#fm-name").focus();
 }
 
-$("#fm-cancel").onclick = () => { $("#modal-backdrop").hidden = true; };
+$("#fm-cancel").onclick = dismissModal;
 
 $("#fork-modal").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1646,7 +1658,7 @@ $("#btn-new").onclick = () => {
   showOnlyModal("new-modal");
   $("#nm-name").focus();
 };
-$("#nm-cancel").onclick = () => { $("#modal-backdrop").hidden = true; };
+$("#nm-cancel").onclick = dismissModal;
 function applyNmKindDefaults() {
   const kind = $("#nm-kind").value;
   const isAnalyst = kind === "analyst";
@@ -1935,8 +1947,7 @@ function applyCutReleaseMode() {
 $("#cr-force-tag").addEventListener("change", applyCutReleaseMode);
 $("#cr-cancel").onclick = () => {
   cutReleaseTagCreated = false;
-  $("#cut-release-modal").hidden = true;
-  $("#modal-backdrop").hidden = true;
+  dismissModal();
 };
 $("#cut-release-modal").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -2306,14 +2317,10 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || e.ctrlKey || e.metaKey || e.altKey) return;
   const modal = $("#modal-backdrop");
   if (!modal.hidden) {
-    modal.hidden = true;
-    // Hide every modal panel: they all reuse the shared backdrop, and leaving
-    // any of them visible would stack it on any later modal opened over the
-    // backdrop. Driven by MODAL_PANEL_IDS so this list can't drift (#317).
-    for (const pid of MODAL_PANEL_IDS) {
-      const p = $(`#${pid}`);
-      if (p) p.hidden = true;
-    }
+    // dismissModal also hides every modal panel (they all reuse the shared
+    // backdrop) and bumps modalOpenSeq so a late-resolving fetch aborts
+    // instead of repainting the dismissed modal (#317).
+    dismissModal();
     return;
   }
   const menu = $("#menu");
