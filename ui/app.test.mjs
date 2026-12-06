@@ -188,6 +188,13 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // releaseIssues() resolves it (used to mutate modal state while an issue
   // submit is in flight, issue #269 review).
   let issuesGate = null;
+  // When armed, POST /s/{id}/api/flush awaits its gate until releaseFlush()
+  // resolves it (issue #317 modal-race regression test: hold the submit-issue
+  // draft fetch in flight while a newer modal opens).
+  let flushGate = null;
+  // When armed, GET /api/board awaits its gate until releaseBoard() resolves
+  // it (issue #317: hold resolveLatestTag's fetch in flight).
+  let boardGate = null;
   const sessionGates = new Map();
   const calls = [];
   const elements = new Map();
@@ -282,7 +289,12 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     if (url.startsWith("/api/board/workflow-dispatch-target")) {
       return ok(workflowDispatchTarget || { found: false });
     }
+    if (url === `/s/${meta.session_id}/api/flush` && method === "POST") {
+      if (flushGate) await flushGate.promise;
+      return ok({ flushed: true });
+    }
     if (url === "/api/board") {
+      if (boardGate) await boardGate.promise;
       const status = boardStatusOverride != null ? boardStatusOverride : boardStatus;
       if (status !== 200) return { ok: false, status, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
       if (pendingClosedBoard) {
@@ -493,6 +505,30 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!issuesGate) return;
       const g = issuesGate;
       issuesGate = null;
+      g.resolve();
+    },
+    holdFlush() {
+      if (flushGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      flushGate = { promise, resolve };
+    },
+    releaseFlush() {
+      if (!flushGate) return;
+      const g = flushGate;
+      flushGate = null;
+      g.resolve();
+    },
+    holdBoard() {
+      if (boardGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      boardGate = { promise, resolve };
+    },
+    releaseBoard() {
+      if (!boardGate) return;
+      const g = boardGate;
+      boardGate = null;
       g.resolve();
     },
     holdSessionFetch(id) {
@@ -2800,6 +2836,94 @@ test("+ New Issue opens the modal, posts /api/board/issues, and refreshes the bo
   await waitFor(() => env.boardCalls() > before, { what: "board refresh after create" });
   assert.equal(env.element("#issue-modal").hidden, true, "modal closed after success");
   assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop closed after success");
+});
+
+// Regression (issue #317): modal openers are mutually exclusive. The backdrop
+// is a flex row, so two unhidden panels render side-by-side; a late-resolving
+// draft/tag fetch must never paint a modal superseded by a newer click.
+test("submit-issue and cut-release openers are mutually exclusive under a race (issue #317)", async () => {
+  const PANELS = ["fork-modal", "new-modal", "issue-modal", "cut-release-modal", "policy-modal", "release-modal"];
+
+  // Hold every async dependency of the two racing openers: the flush POST and
+  // transcript GET (openSubmitIssueModal -> loadIssueDrafts) and the
+  // /api/board GET (openCutReleaseModal -> resolveLatestTag).
+  const arm = (e) => { e.holdTranscriptFetches(); e.holdFlush(); e.holdBoard(); };
+  const visiblePanels = (e) => PANELS.filter((id) => e.element(`#${id}`).hidden === false);
+
+  // Scenario 1: tap "Submit as Issue", then quickly "Cut release". Resolve the
+  // cut-release side first, then the submit-issue side.
+  const env = await bootApp();
+  arm(env);
+  const submitP = vm.runInContext("openSubmitIssueModal('sess_1', 'owner/repo')", env.context);
+  const cutP = vm.runInContext("openCutReleaseModal('sess_1', 'owner/repo')", env.context);
+  env.releaseBoard();
+  await cutP;
+  assert.deepEqual(visiblePanels(env), ["cut-release-modal"], "cut-release modal is the only visible panel");
+  env.releaseFlush();
+  await new Promise((r) => setTimeout(r, 5)); // let the transcript fetch issue
+  env.releaseTranscriptFetch(0);
+  await submitP;
+  assert.deepEqual(visiblePanels(env), ["cut-release-modal"], "superseded issue modal never opens");
+
+  // Mirror ordering: tap "Cut release" first, then "Submit as Issue". Resolve
+  // the submit-issue side first, then the cut-release side.
+  const env2 = await bootApp();
+  arm(env2);
+  const cutP2 = vm.runInContext("openCutReleaseModal('sess_1', 'owner/repo')", env2.context);
+  const submitP2 = vm.runInContext("openSubmitIssueModal('sess_1', 'owner/repo')", env2.context);
+  env2.releaseFlush();
+  await new Promise((r) => setTimeout(r, 5));
+  env2.releaseTranscriptFetch(0);
+  await submitP2;
+  assert.deepEqual(visiblePanels(env2), ["issue-modal"], "submit-issue modal is the only visible panel");
+  env2.releaseBoard();
+  await cutP2;
+  assert.deepEqual(visiblePanels(env2), ["issue-modal"], "superseded cut-release modal never opens");
+});
+
+// Regression (issue #317): every dismissal path bumps modalOpenSeq, so an
+// async opener whose fetch is still in flight when the user dismisses a modal
+// aborts instead of repainting the backdrop they just closed.
+test("every modal dismissal path bumps modalOpenSeq (issue #317)", async () => {
+  const env = await bootApp();
+  const seq = () => vm.runInContext("modalOpenSeq", env.context);
+  // #cr-cancel additionally resets cutReleaseTagCreated; every other case is
+  // a plain dismiss.
+  const paths = [
+    ["#fm-cancel"],
+    ["#nm-cancel"],
+    ["#cr-cancel"],
+    ["#im-cancel"],
+    ["#policy-modal-close"],
+    ["#release-modal-close"],
+  ];
+  for (const [sel] of paths) {
+    const before = seq();
+    env.element(sel).click();
+    assert.equal(env.element("#modal-backdrop").hidden, true, `${sel} hides the backdrop`);
+    assert.equal(seq(), before + 1, `${sel} bumps modalOpenSeq`);
+  }
+  // Escape: needs a visible backdrop to take the modal-dismiss branch.
+  env.element("#modal-backdrop").hidden = false;
+  const beforeEsc = seq();
+  env.document._fire("keydown", ESC);
+  assert.equal(env.element("#modal-backdrop").hidden, true, "Escape hides the backdrop");
+  assert.equal(seq(), beforeEsc + 1, "Escape bumps modalOpenSeq");
+});
+
+test("a modal dismissed mid-flight is not repainted by a late fetch (issue #317)", async () => {
+  const env = await bootApp();
+  env.holdBoard();
+  // Kick off openCutReleaseModal, then dismiss it via #cr-cancel while
+  // resolveLatestTag is still in flight.
+  const cutP = vm.runInContext("openCutReleaseModal('sess_1', 'owner/repo')", env.context);
+  env.element("#cr-cancel").click();
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop hidden after cancel");
+  assert.equal(env.element("#cut-release-modal").hidden, true, "cut-release modal hidden after cancel");
+  env.releaseBoard();
+  await cutP;
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop not repainted by the late fetch");
+  assert.equal(env.element("#cut-release-modal").hidden, true, "cut-release modal not repainted by the late fetch");
 });
 
 test("+ New Issue surfaces an inline error on upstream failure without closing the modal", async () => {
