@@ -2490,6 +2490,52 @@ test("cards with more than 4 closed sessions render 4 chips and a +N more pill",
   await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length === 5, { what: "collapsed again" });
 });
 
+test("board cards carry a ≡ stats toggle chip that toggles the stats-open class (issue #243)", async () => {
+  const card = {
+    repo: "owner/repo",
+    issue_number: 51,
+    pr_number: null,
+    pr: null,
+    issue: { number: 51, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/51" },
+    checks: [],
+    main_build: null,
+    policy: null,
+    sessions: [],
+    stats: { tokens: {}, tool_calls: 2, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+
+  const board = env.element("#board");
+  const cardEl = findChildrenByClass(board, "board-card")[0];
+  // Toggle chip lives in the card head; stats line still renders (visible on desktop).
+  const toggles = findChildrenByClass(cardEl, "board-stats-toggle");
+  assert.equal(toggles.length, 1, "one stats toggle chip per card");
+  assert.equal(toggles[0].textContent, "≡ stats", "toggle chip label");
+  assert.ok(findChildrenByClass(cardEl, "board-card-head")[0].children.includes(toggles[0]), "toggle chip is in the card head");
+  assert.equal(findChildrenByClass(cardEl, "board-stats").length, 1, "stats line renders alongside the toggle");
+  assert.equal(cardEl.classList.contains("stats-open"), false, "no stats-open class initially");
+
+  toggles[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card")[0].classList.contains("stats-open"), { what: "stats expanded" });
+  const expandedCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.equal(findChildrenByClass(expandedCard, "board-stats").length, 1, "stats line still present when expanded");
+  assert.equal(findChildrenByClass(expandedCard, "board-stats-toggle").length, 1, "toggle chip survives re-render");
+
+  // A full board re-render preserves the expanded state (module-level Set).
+  env.element("#view-sessions").click();
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board re-render" });
+  const rerenderedCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.equal(rerenderedCard.classList.contains("stats-open"), true, "stats-open survives re-render");
+
+  findButtonByText(rerenderedCard, "≡ stats").click();
+  await waitFor(() => !findChildrenByClass(env.element("#board"), "board-card")[0].classList.contains("stats-open"), { what: "stats collapsed" });
+});
+
 test("cards with only paused sessions are not .live; active/needs-attention cards are", async () => {
   const cardActive = { ...boardPipelineCard, sessions: [{ ...boardPipelineCard.sessions[0], status: "active", session_name: "active-one" }] };
   const cardAttention = { ...boardPipelineCard, issue_number: 23, pr_number: 24, sessions: [{ ...boardPipelineCard.sessions[0], status: "needs-attention", session_name: "attention-one" }] };

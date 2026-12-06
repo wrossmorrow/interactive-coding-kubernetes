@@ -191,6 +191,10 @@ function visibleSessionsFor(card) {
 // Keys of cards whose session list has been expanded via the "+N more" pill.
 const expandedBoardKeys = new Set();
 
+// Keys of cards whose per-card stats line has been expanded via the
+// "≡ stats" chip (narrow viewports hide the stats line by default, issue #243).
+const statsExpandedKeys = new Set();
+
 // Standalone toggle state and last board payload (for in-place re-renders).
 let showStandaloneCards = false;
 let lastBoardData = null;
@@ -772,6 +776,7 @@ function boardResourceRollup(sessions) {
 function renderBoardCard(card) {
   const results = cardSessionsForView(card);
   const wrap = el("article", "board-card" + (isActiveCard(card) ? " live" : ""));
+  if (statsExpandedKeys.has(cardKey(card))) wrap.classList.add("stats-open");
   const head = el("div", "board-card-head");
   head.append(el("span", "board-repo", card.repo || "(no repo)"));
   const issue = card.issue;
@@ -797,6 +802,16 @@ function renderBoardCard(card) {
     else if (isPipelineCard(card)) head.append(el("span", "dim", "no PR yet"));
     if (issue && issue.title) head.append(el("span", "board-issue-title", issue.title));
   }
+  const statsToggle = el("button", "bchip board-stats-toggle", "≡ stats");
+  statsToggle.type = "button";
+  statsToggle.title = "Show or hide the stats line";
+  statsToggle.onclick = () => {
+    const key = cardKey(card);
+    if (statsExpandedKeys.has(key)) statsExpandedKeys.delete(key);
+    else statsExpandedKeys.add(key);
+    renderBoard(lastBoardData);
+  };
+  head.append(statsToggle);
   wrap.append(head);
 
   const labels = cardLabels(card);

@@ -407,6 +407,15 @@ button, input, select { font: inherit; color: inherit; }
 .bchip.active { color: var(--accent); border-color: var(--borderAccent); }
 .bchip.dim { color: var(--dim); }
 .board-line { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.board-stats-toggle { display: none; }
+button.board-stats-toggle { cursor: pointer; background: transparent; font: inherit; }
+@media (max-width: 640px) {
+  /* Narrow viewports: hide the per-card stats line (issue #243); the "≡ stats"
+     chip in the card head reveals it per card via the .stats-open class. */
+  .board-stats { display: none; }
+  .board-card.stats-open .board-stats { display: flex; }
+  .board-stats-toggle { display: inline-block; }
+}
 button.policy-chip { cursor: pointer; background: transparent; font: inherit; }
 .bchip.release { color: var(--accent); border-color: var(--borderAccent); }
 button.release-chip { cursor: pointer; background: transparent; font: inherit; }
