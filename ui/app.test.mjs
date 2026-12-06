@@ -107,6 +107,9 @@ class FakeElement {
   }
   _fire(type, evt) { for (const fn of [...(this.listeners.get(type) || [])]) fn(evt); }
   click() {
+    // Browsers never dispatch click on disabled controls; mirror that so
+    // disabled-button tests exercise the same path as production.
+    if (this.disabled) return;
     if (typeof this.onclick === "function") this.onclick({ target: this, currentTarget: this });
     this._fire("click", { target: this, currentTarget: this });
   }
@@ -728,40 +731,34 @@ test("Cancel run 202 disables the button as Cancelling… and an SSE close swaps
     return !!b && b.disabled === true;
   }, { what: "button to flip to a disabled Cancelling… label" });
   assert.equal(tbButton(env, "Cancel run"), null, "pre-cancel label gone");
-  assert.ok(textTree(env.element("#transcript")).includes("Cancel requested for run #4242"), "info notice shown");
+  // The notice is a transient toast (outside the transcript), so repaints
+  // of the session view cannot wipe it before the user sees it.
+  assert.ok(textTree(env.element("#toast-stack")).includes("Cancel requested for run #4242"), "info toast shown");
 
   // The hub reporting the session closed repaints the topbar: Fork replaces
-  // the Cancelling… button.
+  // the Cancelling… button, and the refreshAutomatedTranscript re-render
+  // leaves the toast intact.
   env.fireSessionEvent({ type: "session_updated", session: { ...cancelRunMeta, status: "closed", running: false, updated_at: "2025-01-01T00:00:10Z", ended_at: "2025-01-01T00:00:10Z", end_reason: "completed" } });
   await waitFor(() => !!tbButton(env, "Fork"), { what: "Fork button after close" });
   assert.equal(tbButton(env, "Cancelling…"), null, "Cancelling… button replaced by the closed repaint");
+  assert.ok(textTree(env.element("#toast-stack")).includes("Cancel requested for run #4242"), "toast survives the closed-session transcript refresh");
 });
 
-test("Cancel run 200 finalized_stale shows the info notice and refreshes to the closed state", async () => {
+test("Cancel run 200 finalized_stale refreshes to the closed state and toasts the notice outside the transcript", async () => {
   const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta, cancelStatus: 200 });
-  // The post-cancel refresh re-selects the session, which clears the
-  // transcript (and the info notice) in the same microtask chain — record
-  // transcript appends so the notice is observable before the clear.
-  const transcript = env.element("#transcript");
-  const appendedTexts = [];
-  const origAppend = transcript.append.bind(transcript);
-  transcript.append = (...nodes) => {
-    for (const n of nodes) appendedTexts.push(n && n.textContent ? String(n.textContent) : "");
-    origAppend(...nodes);
-  };
   tbButton(env, "Cancel run").click();
   await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
-  await waitFor(() => appendedTexts.some((t) => t.includes("Run already ended on GitHub")), { what: "stale-run info notice" });
-  assert.ok(
-    appendedTexts.some((t) => t.includes("Run already ended on GitHub")),
-    "stale-run info notice shown");
   // Same refresh pattern as closeSessionById: the session list reloads and
-  // the session is re-selected, painting the closed topbar (Fork).
+  // the session is re-selected, painting the closed topbar (Fork). The
+  // notice is a toast, so the selectSession clearTranscript() cannot wipe it.
   await waitFor(() => !!tbButton(env, "Fork"), { what: "topbar repaint as closed" });
   assert.ok(
     env.calls.some((c) => c.url === "/api/sessions" && (!c.method || c.method === "GET")),
     "session list reloaded via loadSessions()");
   assert.equal(tbButton(env, "Cancel run"), null, "no Cancel run once closed");
+  assert.ok(
+    textTree(env.element("#toast-stack")).includes("Run already ended on GitHub"),
+    "stale-run toast shown and surviving the transcript clear");
 });
 
 test("Cancel run error surfaces the hub message and leaves the button retryable", async () => {
@@ -828,6 +825,38 @@ test("card timeline shows Cancel run under the same gates and dispatches the sha
   await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
   assert.equal(env.cancelCalls()[0].method, "POST");
   assert.equal(env.cancelCalls()[0].url, "/api/sessions/sess_ci/cancel");
+});
+
+test("card timeline Cancel run locks into Cancelling… after a 202 and does not re-POST", async () => {
+  const env = await bootCancelRunCardDetail({ meResponse: wipMe });
+  const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  const btn = findButtonByText(detail, "Cancel run");
+  btn.click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
+  // After the accepted (202) response the button is locked as a disabled
+  // "Cancelling…"; a second click must not POST /cancel again.
+  await waitFor(() => findButtonByText(detail, "Cancelling…") != null, { what: "Cancelling… label on the card button" });
+  const cancelling = findButtonByText(detail, "Cancelling…");
+  assert.equal(cancelling.disabled, true, "card button disabled after 202");
+  cancelling.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(env.cancelCalls().length, 1, "second click on a Cancelling… button posts nothing");
+});
+
+test("card timeline Cancel run returns to the retryable label after a rejected request", async () => {
+  const env = await bootCancelRunCardDetail({
+    meResponse: wipMe,
+    boardResponse: cancelRunCard(ciSession()),
+    cancelStatus: 403,
+    cancelErrorMsg: "github app lacks actions:write scope",
+  });
+  const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  const btn = findButtonByText(detail, "Cancel run");
+  btn.click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
+  await waitFor(() => findButtonByText(detail, "Cancel run") != null, { what: "button restored after the error" });
+  const again = findButtonByText(detail, "Cancel run");
+  assert.equal(again.disabled, false, "card button stays retryable after an error");
 });
 
 test("card timeline omits Cancel run when any gate fails", async () => {

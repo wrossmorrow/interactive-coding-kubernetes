@@ -1103,14 +1103,25 @@ function renderCardSessionRun(s) {
   // Cancel the GitHub Actions run for an active automated session (issue
   // #294). cancelAutomatedSession lives in app.js (loaded first, same global
   // scope); the shared canCancelAutomatedRun gate applies the same rules as
-  // the sessions-view topbar.
+  // the sessions-view topbar. Once a cancel is accepted (202) this button
+  // locks into a disabled "Cancelling…" state (and renders that way on any
+  // board repaint while the id is in cancellingSessions) so a second click
+  // cannot re-POST; on a rejected request it returns to the retryable label.
   if (canCancelAutomatedRun(s)) {
-    const cancel = el("button", "bact", "Cancel run");
+    const cancelling = cancellingSessions.has(s.session_id);
+    const cancel = el("button", "bact", cancelling ? "Cancelling…" : "Cancel run");
     cancel.type = "button";
     cancel.title = `Cancel the GitHub Actions run #${s.run_id} backing this session`;
-    cancel.onclick = () => {
+    cancel.disabled = cancelling;
+    cancel.onclick = async () => {
       if (!confirm(`Cancel GitHub Actions run #${s.run_id} on ${s.repo}?`)) return;
-      void cancelAutomatedSession(s.session_id, s.run_id);
+      cancel.disabled = true;
+      cancel.textContent = "Cancelling…";
+      const ok = await cancelAutomatedSession(s.session_id, s.run_id);
+      if (!ok) {
+        cancel.disabled = false;
+        cancel.textContent = "Cancel run";
+      }
     };
     run.append(cancel);
   }

@@ -215,6 +215,25 @@ function notice(level, text, cls = "") {
   return append(el("div", `entry notice ${level} ${cls}`, text));
 }
 
+// toast surfaces a transient notification OUTSIDE the transcript (issue #294
+// review). notice() entries are destroyed by clearTranscript()/transcript
+// re-renders (selectSession, refreshAutomatedTranscript), so status notices
+// that fire right before such a repaint would never be seen; a toast lives in
+// its own fixed container and auto-dismisses after `ms`.
+function toast(text, level = "info", ms = 8000) {
+  let stack = $("#toast-stack");
+  if (!stack) {
+    stack = el("div", "toast-stack");
+    stack.id = "toast-stack";
+    document.body.append(stack);
+  }
+  const t = el("div", `toast ${level}`, text);
+  stack.append(t);
+  const timer = setTimeout(() => t.remove(), ms);
+  // node:test env: never hold the test event loop open for a pending toast.
+  if (timer && typeof timer.unref === "function") timer.unref();
+}
+
 function assistantEntry() {
   const e = el("div", "entry assistant");
   const actions = el("div", "entry-actions");
@@ -1034,6 +1053,8 @@ const cancellingSessions = new Set();
 // (the runner still archives), 200 with finalized_stale means the run already
 // ended on GitHub and the hub closed the session (refresh), and any error
 // surfaces the hub's message and leaves the button enabled for a retry.
+// Returns true when the request was accepted (202/200) so callers can lock
+// their button into the "Cancelling…" state, false on error.
 async function cancelAutomatedSession(id, runId = "") {
   let r;
   try {
@@ -1042,22 +1063,25 @@ async function cancelAutomatedSession(id, runId = "") {
     });
   } catch (e) {
     notice("error", `cancel failed: ${e.message}`);
-    return;
+    return false;
   }
   if (r.status === 202) {
     cancellingSessions.add(id);
-    notice("info", `Cancel requested for run #${runId} — waiting for runner to finish archiving`);
+    toast(`Cancel requested for run #${runId} — waiting for runner to finish archiving`);
     if (H.currentId === id && H.currentMeta) paintTopbar(H.currentMeta);
-    return;
+    return true;
   }
   if (r.ok) {
-    notice("info", "Run already ended on GitHub; marked session closed.");
+    // Toast AFTER the refresh: the notice must not be a transcript entry,
+    // which selectSession's clearTranscript would wipe before it is seen.
     await loadSessions();
     await selectSession(id, true);
-    return;
+    toast("Run already ended on GitHub; marked session closed.");
+    return true;
   }
   const j = await r.json().catch(() => ({}));
   notice("error", `cancel failed: ${j.error || r.statusText || ("HTTP " + r.status)}`);
+  return false;
 }
 
 async function rejoinSession(id) {
