@@ -690,8 +690,13 @@ function paintTopbar(meta) {
   const badge = $("#tb-badge");
   badge.hidden = false;
   const out = terminalOutcome(meta);
-  badge.className = "badge " + (meta.status || "paused") + (out ? " fail" : "");
-  badge.textContent = meta.status || "paused";
+  if (out) {
+    badge.className = "badge fail";
+    badge.textContent = "error";
+  } else {
+    badge.className = "badge " + (meta.status || "paused");
+    badge.textContent = meta.status || "paused";
+  }
   const tbMeta = $("#tb-meta");
   const metaParts = [meta.repo, meta.branch, meta.toolchain].filter(Boolean);
   if (out) metaParts.push(out.short);
@@ -1387,12 +1392,13 @@ function paintSidebar() {
   }
   for (const s of items) {
     const out = terminalOutcome(s);
-    const cls = "sb-item" + (s.session_id === H.currentId ? " selected" : "") + (s.status === "closed" && out ? " failed" : "");
+    const cls = "sb-item" + (s.session_id === H.currentId ? " selected" : "");
     const btn = el("button", cls);
     btn.type = "button";
     const row = el("div", "sb-row");
     row.append(el("span", "sb-name", s.session_name || s.session_id.slice(0, 8)));
-    row.append(el("span", "badge " + (s.status || "paused") + (out ? " fail" : ""), s.status || "paused"));
+    if (out) row.append(el("span", "badge fail", "error"));
+    else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
     const kindTag = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}]` : "";
     const subParts = [kindTag, s.repo || (s.session_kind === "analyst" ? "archive" : "local"), s.branch, s.verdict, s.model_config?.modelId].filter(Boolean);
     if (out) subParts.push(out.short);

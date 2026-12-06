@@ -6417,7 +6417,7 @@ test("terminalOutcome renders the archive-reported terminal outcome", async () =
 const failedBoardSession = { session_id: "sess_2", session_name: "review-1", session_kind: "review", status: "closed", error: "exceeded maxTurns (100)", exit_code: 1, updated_at: "2025-01-02T00:00:00Z" };
 const boardFailedCard = { ...boardMergedCard, sessions: [failedBoardSession] };
 
-test("a failed board session chip carries the failed class, ✗ short outcome, and full title", async () => {
+test("a failed board session chip drops the failed styling and renders a red error badge", async () => {
   const env = await bootApp({
     storedView: "factory",
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardFailedCard] },
@@ -6426,11 +6426,13 @@ test("a failed board session chip carries the failed class, ✗ short outcome, a
   const chip = findChildrenByClass(env.element("#board"), "bsess")[0];
   const out = env.context.terminalOutcome(failedBoardSession);
   assert.equal(out.full, "error · exceeded maxTurns (100) (exit 1)");
-  assert.ok(chip.classList.contains("failed"), "chip carries the failed class");
-  const outSpan = findChildrenByClass(chip, "out")[0];
-  assert.ok(outSpan, "outcome span rendered");
-  assert.equal(outSpan.textContent, `✗ ${out.short}`);
-  assert.ok(out.short.length <= 48, "chip outcome is the truncated form");
+  assert.ok(!chip.classList.contains("failed"), "chip keeps the normal border");
+  assert.equal(findChildrenByClass(chip, "out").length, 0, "no outcome span");
+  assert.ok(!chip.textContent.includes("✗"), "no visible error text on the chip");
+  const badge = findChildrenByClass(chip, "badge")[0];
+  assert.ok(badge, "badge rendered");
+  assert.equal(badge.textContent, "error", "badge reads error");
+  assert.ok(badge.classList.contains("fail"), "badge carries the fail class");
   assert.ok(chip.title.includes(out.full), "chip title carries the full outcome");
 });
 
@@ -6443,7 +6445,9 @@ test("a failed closed session topbar shows the outcome in #tb-meta with fail sty
   assert.ok(tbMeta.textContent.includes(full), "#tb-meta shows the outcome");
   assert.equal(tbMeta.title, full, "tooltip carries the full outcome");
   assert.ok(tbMeta.classList.contains("err"), "#tb-meta carries the err class");
-  assert.ok(env.element("#tb-badge").classList.contains("fail"), "#tb-badge carries the fail class");
+  const tbBadge = env.element("#tb-badge");
+  assert.ok(tbBadge.classList.contains("fail"), "#tb-badge carries the fail class");
+  assert.equal(tbBadge.textContent, "error", "#tb-badge reads error");
   assert.equal(
     env.element("#archive-msg").textContent,
     `Archived session failed: ${full} · ended 2025-01-01 00:05. Fork to continue in a new session.`,
@@ -6451,9 +6455,11 @@ test("a failed closed session topbar shows the outcome in #tb-meta with fail sty
   );
   const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
   assert.ok(sbItem, "sidebar item rendered");
-  assert.ok(sbItem.classList.contains("failed"), "sidebar row carries the failed class");
+  assert.ok(!sbItem.classList.contains("failed"), "sidebar row keeps the normal border");
   assert.ok(env.element("#archive-banner").classList.contains("failed"), "banner carries the failed class");
-  assert.ok(findChildrenByClass(sbItem, "badge")[0].classList.contains("fail"), "sidebar badge carries fail");
+  const sbBadge = findChildrenByClass(sbItem, "badge")[0];
+  assert.ok(sbBadge.classList.contains("fail"), "sidebar badge carries fail");
+  assert.equal(sbBadge.textContent, "error", "sidebar badge reads error");
   assert.ok(textTree(sbItem).includes(full), "sidebar sub row shows the outcome");
 });
 
@@ -6485,7 +6491,7 @@ test("a closed failed session banner shows end_reason and ended_at and carries t
   );
 });
 
-test("the sidebar row of a closed failed session carries the failed class (issue #273)", async () => {
+test("the sidebar row of a closed failed session shows a red error badge without the failed class (issue #307)", async () => {
   const env = await bootApp({
     metaOverride: {
       ...automatedMeta,
@@ -6497,7 +6503,11 @@ test("the sidebar row of a closed failed session carries the failed class (issue
   });
   const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
   assert.ok(sbItem, "sidebar item rendered");
-  assert.ok(sbItem.classList.contains("failed"), "sidebar row carries the failed class");
+  assert.ok(!sbItem.classList.contains("failed"), "sidebar row keeps the normal border");
+  const badge = findChildrenByClass(sbItem, "badge")[0];
+  assert.ok(badge, "sidebar badge rendered");
+  assert.equal(badge.textContent, "error", "badge reads error");
+  assert.ok(badge.classList.contains("fail"), "badge carries the fail class");
 });
 
 test("a closed session with no error and exit_code 0 is not painted red (issue #273)", async () => {
