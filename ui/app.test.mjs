@@ -6463,6 +6463,18 @@ test("app.css: #session-header is a flex sub-bar that wraps on narrow screens", 
   assert.match(media, /#session-header \{ flex-wrap: wrap; \}/);
 });
 
+// Issue #313: the session action buttons (up to six controls: Submit as Issue,
+// Cut release, the Issue # input, Link Issue, Pause, Close) must wrap on
+// narrow viewports instead of overflowing past the right edge. Layout is only
+// verifiable from app.css directly (the fake-DOM harness is ID-based).
+test("app.css: .tb-actions wraps and stays within the header width (issue #313)", () => {
+  const css = readUI("app.css");
+  assert.match(css, /\.tb-actions \{ display: flex; gap: 8px; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; \}/);
+  // The title/meta must ellipsize rather than compete with wrapped actions.
+  assert.match(css, /#session-header \.tb-title \{ min-width: 0; \}/);
+  assert.match(css, /\.tb-title \{[^}]*overflow: hidden; text-overflow: ellipsis;[^}]*\}/);
+});
+
 // ── terminal error/exit_code display (issue #267) ──
 
 test("terminalOutcome renders the archive-reported terminal outcome", async () => {
