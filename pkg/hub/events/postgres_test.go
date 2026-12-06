@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -473,6 +475,153 @@ func TestListRejectsBadAfterCursor(t *testing.T) {
 	}
 }
 
+// TestHubEventsIDIndexMigration pins migration 005: the id-leading index on
+// the partitioned hub_events parent (inherited by every monthly partition)
+// that makes the hot read path — fetch's `id > $1 [AND id <= $2] ORDER BY id`,
+// the replay batch reads, and anchorLiveTail's MAX(id) — index-backed instead
+// of a per-poll seq scan of the monthly partitions.
+func TestHubEventsIDIndexMigration(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("..", "state", "migrations", "005_hub_events_id_index.sql"))
+	if err != nil {
+		t.Fatalf("read 005 migration: %v", err)
+	}
+	want := "CREATE INDEX IF NOT EXISTS idx_hub_events_id ON hub_events (id);"
+	if !strings.Contains(string(body), want) {
+		t.Errorf("005 migration missing %q:\n%s", want, body)
+	}
+}
+
+// TestHotReadSQLIsIDOnly pins the access-path shape the id index serves:
+// fetch (both the bounded NOTIFY form and the unbounded poll form) and
+// anchorLiveTail filter/order on id alone. Any regression to a created_at-led
+// predicate or ordering would fall off idx_hub_events_id.
+func TestHotReadSQLIsIDOnly(t *testing.T) {
+	ctx := context.Background()
+	// fetch, unbounded (fallback poll / replay batch).
+	q := &fakeQuerier{}
+	s := &subscriber{ctx: ctx, ch: make(chan Event, 8), lastSeen: 2}
+	s.fetch(ctx, q, 0)
+	s.fetch(ctx, q, 9) // bounded (NOTIFY) form
+	if len(q.sqls) != 2 {
+		t.Fatalf("fetch issued %d queries, want 2", len(q.sqls))
+	}
+	for _, sql := range q.sqls {
+		// The column projection carries created_at (it is part of every
+		// Event); the WHERE/ORDER predicates must be id-only.
+		if pred := sql[strings.Index(sql, "WHERE"):]; strings.Contains(pred, "created_at") {
+			t.Errorf("fetch predicates reference created_at (would fall off the id index): %s", sql)
+		}
+		if !strings.Contains(sql, "ORDER BY id") {
+			t.Errorf("fetch SQL missing ORDER BY id: %s", sql)
+		}
+	}
+	// anchorLiveTail: MAX(id) over the id column only.
+	aq := &fakeQuerier{batches: []*fakeRows{{rows: [][]any{{int64(7)}}}}}
+	anchorLiveTail(ctx, aq)
+	if !strings.Contains(aq.sqls[0], "MAX(id)") || strings.Contains(aq.sqls[0], "created_at") {
+		t.Errorf("anchor SQL = %q, want the id-only MAX(id) tail read", aq.sqls[0])
+	}
+}
+
+// TestDispatchNotifyFanOut pins the shared-LISTEN fan-out: one dispatched
+// notification reaches every registered subscriber's channel; a malformed
+// payload fans out 0 (unbounded catch-up); a full subscriber channel drops
+// without blocking the fan-out (the fallback poll covers the gap);
+// removeSubscriber stops future dispatch and closes the channel.
+func TestDispatchNotifyFanOut(t *testing.T) {
+	l := &PostgresEventLog{subs: map[*subscriber]chan int64{}}
+	ctx := context.Background()
+	a := &subscriber{ctx: ctx, ch: make(chan Event, 1)}
+	b := &subscriber{ctx: ctx, ch: make(chan Event, 1)}
+	na := make(chan int64, 4)
+	nb := make(chan int64, 4)
+	l.addSubscriber(a, na)
+	l.addSubscriber(b, nb)
+
+	l.dispatchNotify("42")
+	for name, ch := range map[string]<-chan int64{"a": na, "b": nb} {
+		if got := <-ch; got != 42 {
+			t.Errorf("subscriber %s got notify %d, want 42", name, got)
+		}
+	}
+	// Malformed payload: both subscribers still get notified, unbounded (0).
+	l.dispatchNotify("not-an-id")
+	if got := <-na; got != 0 {
+		t.Errorf("malformed payload fanned out %d, want 0 (unbounded catch-up)", got)
+	}
+	if got := <-nb; got != 0 {
+		t.Errorf("malformed payload fanned out %d to b, want 0", got)
+	}
+	// Full channel: dispatch must not block or drop the other subscriber.
+	for i := 0; i < cap(na); i++ {
+		l.dispatchNotify("1")
+	}
+	for len(nb) > 0 {
+		<-nb // free b's slot so its next dispatch is observable
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); l.dispatchNotify("2") }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatchNotify blocked on a full subscriber channel")
+	}
+	if got := <-nb; got != 2 {
+		t.Errorf("healthy subscriber got %d, want 2 while the other was full", got)
+	}
+	// Unregistered: no dispatch, channel closed.
+	for len(na) > 0 {
+		<-na // drain a's buffered drops before checking closure
+	}
+	l.removeSubscriber(a)
+	if _, ok := <-na; ok {
+		t.Error("removeSubscriber did not close the fan-out channel")
+	}
+	l.dispatchNotify("3")
+	l.removeSubscriber(a) // idempotent: no panic on double remove
+}
+
+// TestServeNotifyFetchesSerialized pins the per-subscriber NOTIFY consumer:
+// each dispatched id drives one fetch bounded at that id, deliveries reach
+// the subscriber, and closing the fan-out channel ends the loop.
+func TestServeNotifyFetchesSerialized(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := &fakeQuerier{batches: []*fakeRows{
+		{rows: [][]any{eventRow(9, "session_updated", nil, "")}},
+	}}
+	s := &subscriber{ctx: ctx, ch: make(chan Event, 8), lastSeen: 8}
+	notifyCh := make(chan int64, 4)
+	finished := make(chan struct{})
+	go func() { defer close(finished); serveNotify(ctx, q, s, notifyCh) }()
+
+	notifyCh <- 9
+	select {
+	case ev := <-s.ch:
+		if ev.ID != formatCursor(9) {
+			t.Fatalf("delivered %q, want %q", ev.ID, formatCursor(9))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveNotify never delivered the fetched event")
+	}
+	if len(q.sqls) != 1 || !strings.Contains(q.sqls[0], "id > $1 AND id <= $2") {
+		t.Fatalf("serveNotify fetch SQL = %v, want the NOTIFY-bounded read", q.sqls)
+	}
+	if len(q.args[0]) != 2 || q.args[0][0].(int64) != 8 || q.args[0][1].(int64) != 9 {
+		t.Fatalf("serveNotify fetch args = %v, want [8 9]", q.args[0])
+	}
+	if s.cursor() != 9 {
+		t.Fatalf("lastSeen = %d, want 9", s.cursor())
+	}
+	// Channel closed (subscriber stream ended): the loop must exit.
+	close(notifyCh)
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveNotify did not exit after fan-out channel close")
+	}
+}
+
 // --- Integration tests (gated on TEST_DATABASE_URL; skipped by just check) ---
 //
 // NOTE: CI does not set TEST_DATABASE_URL, so these never run there — the
@@ -662,6 +811,68 @@ func TestPostgresEventLogReplayAfterCursor(t *testing.T) {
 	}
 	if len(got) != n-k-1 {
 		t.Fatalf("replayed %d events, want %d", len(got), n-k-1)
+	}
+}
+
+// TestPostgresEventLogFetchUsesIDIndex proves the 005 index serves the hot
+// fetch read path against a real database: with the planner's seq-scan
+// preference disabled (the test table is tiny, so it is not the natural
+// choice there), EXPLAIN of the fetch query must show an index scan on a
+// hub_events partition — and the parent index must exist and be inherited by
+// the current partition.
+func TestPostgresEventLogFetchUsesIDIndex(t *testing.T) {
+	l := newTestEventLog(t)
+	ctx := context.Background()
+
+	// The index exists on the partitioned parent.
+	var count int
+	if err := l.pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_indexes
+		WHERE tablename = 'hub_events' AND indexname = 'idx_hub_events_id'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("pg_indexes rows for idx_hub_events_id = %d, want 1", count)
+	}
+	// The current month's partition inherited an id-led index (children of a
+	// named parent index get generated names like hub_events_YYYY_MM_id_idx).
+	var inherited int
+	specs := partitionSpecs(time.Now())
+	if err := l.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM pg_inherits i
+		JOIN pg_class c ON c.oid = i.inhrelid
+		JOIN pg_class p ON p.oid = i.inhparent
+		JOIN pg_index x ON x.indrelid = c.oid
+		JOIN pg_class ix ON ix.oid = x.indexrelid
+		WHERE p.relname = 'hub_events' AND c.relname = $1
+		  AND ix.relname LIKE '%_id_idx'`, specs[0].name).Scan(&inherited); err != nil {
+		t.Fatal(err)
+	}
+	if inherited != 1 {
+		t.Fatalf("partition %s inherited %d id indexes, want 1", specs[0].name, inherited)
+	}
+
+	// EXPLAIN the fetch read path: index-backed, no seq scan.
+	tx, err := l.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // read-only probe
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	if err := tx.QueryRow(ctx,
+		`EXPLAIN SELECT `+eventColumns+` FROM hub_events WHERE id > $1 ORDER BY id LIMIT `+strconv.Itoa(fetchBatchLimit),
+		int64(0)).Scan(&plan); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "Index Scan") && !strings.Contains(plan, "Index Only Scan") {
+		t.Errorf("fetch plan has no index scan:\n%s", plan)
+	}
+	if strings.Contains(plan, "Seq Scan") {
+		t.Errorf("fetch plan fell back to a seq scan:\n%s", plan)
 	}
 }
 
