@@ -485,6 +485,10 @@ function applyView(view) {
   $("#metrics").hidden = !metrics;
   $("#scroll").hidden = factory || metrics;
   $("#bottom").hidden = factory || metrics;
+  // The session sidebar only exists in the sessions view, and there it
+  // honors the persisted collapse state (default: expanded).
+  $("#btn-toggle-sidebar").hidden = factory || metrics;
+  $("#sidebar").hidden = factory || metrics || store.get("sidebarCollapsed", false);
   if (factory || metrics) {
     // The board owns the view: hide any session-side banner/pill that was
     // already visible in the sessions view so it cannot leak over the board.
@@ -551,6 +555,14 @@ function setView(view) {
 $("#view-factory").onclick = () => setView(VIEWS.FACTORY);
 $("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
 $("#view-metrics").onclick = () => setView(VIEWS.METRICS);
+
+// Collapse/expand the session sidebar (sessions view only); the state
+// persists across view switches and reloads via the store wrapper.
+$("#btn-toggle-sidebar").onclick = () => {
+  const collapsed = !store.get("sidebarCollapsed", false);
+  store.set("sidebarCollapsed", collapsed);
+  $("#sidebar").hidden = collapsed;
+};
 
 // ---------------------------------------------------------------- session switching & archive mode
 

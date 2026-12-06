@@ -381,6 +381,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
 async function bootApp(opts) {
   const env = makeEnv(opts);
   if (opts && opts.storedView) env.storage.set("piworkbench.view", JSON.stringify(opts.storedView));
+  if (opts && opts.storedSidebarCollapsed != null) env.storage.set("piworkbench.sidebarCollapsed", JSON.stringify(opts.storedSidebarCollapsed));
   if (opts && opts.boardFilters) env.storage.set("piworkbench.boardFilters", JSON.stringify(opts.boardFilters));
   if (opts && opts.hash) env.location.hash = opts.hash;
   if (opts && opts.holdTranscripts) env.holdTranscripts();
@@ -1110,6 +1111,58 @@ test("view switcher toggles the factory/sessions views and persists the selectio
   assert.equal(env.element("#bottom").hidden, false);
   assert.equal(env.element("#tb-title").textContent, baseMeta.session_name, "sessions view restores the session topbar");
   assert.equal(env.storageView(), "sessions");
+});
+
+test("sidebar is only rendered in the sessions view", async () => {
+  const env = await bootApp();
+  assert.equal(env.element("#sidebar").hidden, false, "sidebar visible by default in sessions view");
+  assert.equal(env.element("#btn-toggle-sidebar").hidden, false, "sidebar toggle visible in sessions view");
+
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#sidebar").hidden, true, "factory view hides the session sidebar");
+  assert.equal(env.element("#btn-toggle-sidebar").hidden, true, "toggle hidden outside sessions view");
+
+  env.element("#view-metrics").click();
+  assert.equal(env.element("#sidebar").hidden, true, "metrics view hides the session sidebar");
+  assert.equal(env.element("#btn-toggle-sidebar").hidden, true);
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#sidebar").hidden, false, "sessions view shows the sidebar again");
+  assert.equal(env.element("#btn-toggle-sidebar").hidden, false);
+});
+
+test("sidebar toggle collapses/expands the sidebar and persists the state", async () => {
+  const env = await bootApp();
+  assert.equal(env.element("#sidebar").hidden, false, "expanded is the default for a fresh profile");
+
+  // Collapse: sidebar hidden, state persisted.
+  env.element("#btn-toggle-sidebar").click();
+  assert.equal(env.element("#sidebar").hidden, true, "toggle collapses the sidebar");
+  assert.equal(JSON.parse(env.storage.get("piworkbench.sidebarCollapsed")), true);
+
+  // The collapsed state survives a view switch away from and back to sessions.
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#sidebar").hidden, true, "collapsed state survives the view switch");
+  assert.equal(env.element("#btn-toggle-sidebar").hidden, false, "toggle stays visible in sessions view");
+
+  // Expand again.
+  env.element("#btn-toggle-sidebar").click();
+  assert.equal(env.element("#sidebar").hidden, false, "toggle expands the sidebar");
+  assert.equal(JSON.parse(env.storage.get("piworkbench.sidebarCollapsed")), false);
+});
+
+test("collapsed sidebar state survives a reload", async () => {
+  const collapsed = await bootApp({ storedSidebarCollapsed: true });
+  assert.equal(collapsed.element("#sidebar").hidden, true, "boot honors the persisted collapsed state");
+  assert.equal(collapsed.element("#btn-toggle-sidebar").hidden, false);
+  collapsed.element("#btn-toggle-sidebar").click();
+  assert.equal(collapsed.element("#sidebar").hidden, false, "toggle expands after boot with persisted collapse");
+
+  const expanded = await bootApp({ storedSidebarCollapsed: false });
+  assert.equal(expanded.element("#sidebar").hidden, false, "persisted expansion keeps the sidebar visible");
 });
 
 test("factory board renders cards, policy problems, and merged/main-build states", async () => {
