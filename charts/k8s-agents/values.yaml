@@ -87,6 +87,14 @@ mcp:
   tokensSecretKey: mcp-tokens.json
   optional: true
 
+# Optional inbound GitHub webhook receiver (HMAC-verified). When
+# existingSecret names an existing Secret, its key is injected as
+# GITHUB_WEBHOOK_SECRET and the /github/webhook endpoint is enabled.
+# Leave existingSecret empty to keep the endpoint disabled (404).
+githubWebhook:
+  existingSecret: ""
+  secretKey: secret
+
 # Optional outbound conditional-ETag GitHub PR review wake-up poller.
 # Preferred: sync the interactive GitHub App PEM into the release namespace as
 # `githubAppSecretName` (reuses sandbox.githubApp.appId & installationId).

@@ -77,6 +77,13 @@ spec:
                   name: {{ .Values.hub.tokenSigningKey.existingSecret }}
                   key: {{ .Values.hub.tokenSigningKey.secretKey | default "signing-key" }}
             {{- end }}
+            {{- if .Values.githubWebhook.existingSecret }}
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.githubWebhook.existingSecret }}
+                  key: {{ .Values.githubWebhook.secretKey | default "secret" }}
+            {{- end }}
             {{- if .Values.sessionSink.secretName }}
             - name: SESSION_SINK_TOKEN
               valueFrom:

@@ -314,3 +314,34 @@ func TestHubTokenSigningKeySecret(t *testing.T) {
 		}
 	}
 }
+
+func TestGitHubWebhookDisabledByDefault(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "GITHUB_WEBHOOK_SECRET") {
+		t.Errorf("default render must not contain GITHUB_WEBHOOK_SECRET, got:\n%s", out)
+	}
+}
+
+func TestGitHubWebhookExistingSecret(t *testing.T) {
+	out := renderChart(t, "--set", "githubWebhook.existingSecret=gh-webhook")
+	for _, want := range []string{
+		"name: GITHUB_WEBHOOK_SECRET",
+		"secretKeyRef:",
+		"name: gh-webhook",
+		"key: secret",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("githubWebhook render missing %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestGitHubWebhookCustomSecretKey(t *testing.T) {
+	out := renderChart(t,
+		"--set", "githubWebhook.existingSecret=gh-webhook",
+		"--set", "githubWebhook.secretKey=mac",
+	)
+	if !strings.Contains(out, "key: mac") {
+		t.Errorf("githubWebhook custom-key render missing %q, got:\n%s", "key: mac", out)
+	}
+}
