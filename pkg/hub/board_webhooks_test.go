@@ -505,9 +505,15 @@ func TestBoardWebhookStaleGuards(t *testing.T) {
 	if !pr.PR.Merged || pr.PR.MergeCommitSHA != "m52" {
 		t.Fatalf("stale open payload demoted the merge: %+v", pr.PR)
 	}
+	if pr.PR.State != "closed" {
+		t.Fatalf("stale open payload demoted State: got %q, want closed", pr.PR.State)
+	}
 	rec, env := e.cachedPR(t, "o/r", 52)
 	if !rec.Merged || rec.MergeCommitSHA != "m52" || env.Pull == nil || !env.Pull.Merged {
 		t.Fatalf("persisted merge state demoted: rec=%+v pull=%+v", rec, env.Pull)
+	}
+	if env.Pull.State != "closed" {
+		t.Fatalf("persisted State demoted: got %q, want closed", env.Pull.State)
 	}
 
 	// Check-run monotonicity by Id.

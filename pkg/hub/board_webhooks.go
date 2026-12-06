@@ -169,6 +169,7 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	key := fmt.Sprintf("%s#%d", repo, pr.Number)
 	if cached := w.prData[key]; cached != nil && cached.Merged && !info.Merged {
 		info.Merged = true
+		info.State = "closed"
 		if info.MergeCommitSHA == "" {
 			info.MergeCommitSHA = cached.MergeCommitSHA
 		}
