@@ -202,9 +202,25 @@ let lastBoardData = null;
 // handler seeds the composer with the audit prompt after creating the session.
 let preReleaseAuditPending = false;
 let preReleaseAuditPrompt = "";
+// Persistent board chrome refs (issue #271): the head, filter bar, and cards
+// container are mounted once on the first renderBoard() and updated in place
+// by every later repaint, so the filter controls keep focus/caret and open
+// dropdowns and #board keeps its scroll position. See mountBoardChrome().
+let boardHeadEl = null;
 let boardTitleEl = null;
+let boardStandaloneToggleEl = null;
+let boardHintEl = null;
+let boardPlanTaskBtn = null;
+let boardPreReleaseAuditBtn = null;
+let boardNewIssueBtn = null;
+let boardActionsCanWrite = false;
+let boardStateSel = null;
+let boardRepoSel = null;
+let boardSortSel = null;
+let boardSearchInput = null;
 let boardClearBtn = null;
 let boardCardsContainer = null;
+let boardRepoOptionsKey = null;
 
 // ── factory board filters (issue #81) ─────────────
 const BOARD_STATE_FILTERS = [
@@ -899,11 +915,13 @@ function renderBoardCard(card) {
 
 function renderBoardError(e) {
   const box = $("#board");
-  box.textContent = "";
-  const head = el("div", "board-head");
-  head.append(el("span", "board-title", "factory"));
-  box.append(head);
-  box.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}. The sessions view is unaffected.`));
+  // Keep the mounted head + filter bar on transient failures (issue #271):
+  // the error renders in the cards region instead of replacing the whole
+  // board. If nothing is mounted yet (the very first load failed), mount the
+  // chrome so the filter tools are present too.
+  if (!boardCardsContainer) mountBoardChrome(box);
+  boardCardsContainer.textContent = "";
+  boardCardsContainer.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}. The sessions view is unaffected.`));
 }
 
 // ──────────────────────────────────────────────── planner draft → issue
@@ -1148,103 +1166,93 @@ function applyBoardFilters() {
   if (boardCardsContainer) populateBoardCards(boardCardsContainer);
 }
 
-function renderBoard(data) {
-  lastBoardData = data || null;
-  const box = $("#board");
+// appendBoardHeadActions adds the write-mode head buttons (+ Plan Task,
+// Pre-release Audit, + New Issue) to the mounted head. Only created when the
+// hub authoritatively reports write access, so a read-only board renders zero
+// write controls in the DOM (not merely hidden).
+function appendBoardHeadActions(head) {
+  boardPlanTaskBtn = el("button", "btn primary board-plan-task", "+ Plan Task");
+  boardPlanTaskBtn.type = "button";
+  boardPlanTaskBtn.title = "Open the new-session dialog pre-selected to Plan Task (issue drafter)";
+  boardPlanTaskBtn.onclick = () => openNewPlannerModal();
+  boardPreReleaseAuditBtn = el("button", "btn board-pre-release-audit", "Pre-release Audit");
+  boardPreReleaseAuditBtn.type = "button";
+  boardPreReleaseAuditBtn.title = "Open a planner session that audits everything merged since the last tag";
+  boardPreReleaseAuditBtn.onclick = () => openPreReleaseAuditModal();
+  boardNewIssueBtn = el("button", "btn primary board-new-issue", "+ New Issue");
+  boardNewIssueBtn.type = "button";
+  boardNewIssueBtn.onclick = () => openIssueModal();
+  head.append(boardPlanTaskBtn, boardPreReleaseAuditBtn, boardNewIssueBtn);
+}
+
+// mountBoardChrome builds the persistent board structure once (issue #271):
+// the head (title, standalone toggle, GitHub hint, write controls), the
+// filter bar (State/Repo/Sort selects, search input, Clear button) with its
+// change handlers wired once, and the .board-cards container. Later renders
+// never replace these elements — they only sync values and repopulate the
+// cards, so focus/caret, open dropdowns, and #board's scrollTop survive.
+function mountBoardChrome(box) {
   box.textContent = "";
-  const allCards = data && Array.isArray(data.cards) ? data.cards : [];
-  const pipelineCards = allCards.filter(isPipelineCard);
-  const standaloneCount = allCards.length - pipelineCards.length;
-  // Drop a persisted repo filter that no longer exists in the payload.
-  const repos = distinctBoardRepos(allCards);
-  if (boardFilters.repo !== "all" && !repos.includes(boardFilters.repo)) {
-    boardFilters.repo = "all";
-    saveBoardFilters();
-  }
   const head = el("div", "board-head");
-  boardTitleEl = el("span", "board-title", boardHeaderTitle());
-  head.append(boardTitleEl);
-  if (standaloneCount > 0 || showStandaloneCards) {
-    const toggle = el("button", "board-toggle", showStandaloneCards ? "Hide standalone" : "Show standalone");
-    toggle.type = "button";
-    toggle.title = showStandaloneCards ? "Hide standalone interactive / release-draft / analyst cards" : "Show standalone interactive / release-draft / analyst cards";
-    toggle.onclick = () => { showStandaloneCards = !showStandaloneCards; renderBoard(lastBoardData); };
-    head.append(toggle);
-  }
-  if (!data || !data.github_configured) {
-    head.append(el("span", "board-hint", "GitHub not configured — issue/PR/checks shown from local meta only"));
-  }
-  if (canWriteGitHub) {
-    const planTask = el("button", "btn primary board-plan-task", "+ Plan Task");
-    planTask.type = "button";
-    planTask.title = "Open the new-session dialog pre-selected to Plan Task (issue drafter)";
-    planTask.onclick = () => openNewPlannerModal();
-    const preReleaseAudit = el("button", "btn board-pre-release-audit", "Pre-release Audit");
-    preReleaseAudit.type = "button";
-    preReleaseAudit.title = "Open a planner session that audits everything merged since the last tag";
-    preReleaseAudit.onclick = () => openPreReleaseAuditModal();
-    const newIssue = el("button", "btn primary board-new-issue", "+ New Issue");
-    newIssue.type = "button";
-    newIssue.onclick = () => openIssueModal();
-    head.append(planTask, preReleaseAudit, newIssue);
-  }
+  boardHeadEl = head;
+  boardTitleEl = el("span", "board-title", "factory");
+  boardStandaloneToggleEl = el("button", "board-toggle", "Show standalone");
+  boardStandaloneToggleEl.type = "button";
+  boardStandaloneToggleEl.hidden = true;
+  boardStandaloneToggleEl.onclick = () => { showStandaloneCards = !showStandaloneCards; renderBoard(lastBoardData); };
+  boardHintEl = el("span", "board-hint", "GitHub not configured — issue/PR/checks shown from local meta only");
+  boardHintEl.hidden = true;
+  head.append(boardTitleEl, boardStandaloneToggleEl, boardHintEl);
+  boardActionsCanWrite = canWriteGitHub;
+  if (canWriteGitHub) appendBoardHeadActions(head);
   box.append(head);
 
   const filterBar = el("div", "board-filters");
   const stateWrap = el("label", "board-filter-item");
   stateWrap.append(el("span", "board-filter-label", "State"));
-  const stateSel = el("select", "board-filter-state");
+  boardStateSel = el("select", "board-filter-state");
   for (const f of BOARD_STATE_FILTERS) {
     const o = el("option", null, f.label);
     o.value = f.id;
-    stateSel.append(o);
+    boardStateSel.append(o);
   }
-  stateSel.value = boardFilters.state;
-  stateSel.addEventListener("change", () => {
-    boardFilters.state = stateSel.value;
+  boardStateSel.value = boardFilters.state;
+  boardStateSel.addEventListener("change", () => {
+    boardFilters.state = boardStateSel.value;
     saveBoardFilters();
     applyBoardFilters();
   });
-  stateWrap.append(stateSel);
+  stateWrap.append(boardStateSel);
   const repoWrap = el("label", "board-filter-item");
   repoWrap.append(el("span", "board-filter-label", "Repo"));
-  const repoSel = el("select", "board-filter-repo");
-  const allOpt = el("option", null, "All repos");
-  allOpt.value = "all";
-  repoSel.append(allOpt);
-  for (const r of repos) {
-    const o = el("option", null, r);
-    o.value = r;
-    repoSel.append(o);
-  }
-  repoSel.value = boardFilters.repo;
-  repoSel.addEventListener("change", () => {
-    boardFilters.repo = repoSel.value;
+  boardRepoSel = el("select", "board-filter-repo");
+  boardRepoSel.addEventListener("change", () => {
+    boardFilters.repo = boardRepoSel.value;
     saveBoardFilters();
     applyBoardFilters();
   });
-  repoWrap.append(repoSel);
+  repoWrap.append(boardRepoSel);
   const sortWrap = el("label", "board-filter-item");
   sortWrap.append(el("span", "board-filter-label", "Sort"));
-  const sortSel = el("select", "board-filter-sort");
+  boardSortSel = el("select", "board-filter-sort");
   for (const f of BOARD_SORT_OPTIONS) {
     const o = el("option", null, f.label);
     o.value = f.id;
-    sortSel.append(o);
+    boardSortSel.append(o);
   }
-  sortSel.value = boardFilters.sort;
-  sortSel.addEventListener("change", () => {
-    boardFilters.sort = sortSel.value;
+  boardSortSel.value = boardFilters.sort;
+  boardSortSel.addEventListener("change", () => {
+    boardFilters.sort = boardSortSel.value;
     saveBoardFilters();
     applyBoardFilters();
   });
-  sortWrap.append(sortSel);
-  const searchInput = el("input", "board-filter-search");
-  searchInput.type = "search";
-  searchInput.placeholder = "Search repo, issue, PR, title, labels…";
-  searchInput.value = boardFilters.search;
-  searchInput.addEventListener("input", () => {
-    boardFilters.search = searchInput.value;
+  sortWrap.append(boardSortSel);
+  boardSearchInput = el("input", "board-filter-search");
+  boardSearchInput.type = "search";
+  boardSearchInput.placeholder = "Search repo, issue, PR, title, labels…";
+  boardSearchInput.value = boardFilters.search;
+  boardSearchInput.addEventListener("input", () => {
+    boardFilters.search = boardSearchInput.value;
     saveBoardFilters();
     applyBoardFilters();
   });
@@ -1257,18 +1265,100 @@ function renderBoard(data) {
     boardFilters.search = "";
     boardFilters.sort = "default";
     saveBoardFilters();
-    stateSel.value = "all";
-    repoSel.value = "all";
-    sortSel.value = "default";
-    searchInput.value = "";
+    boardStateSel.value = "all";
+    boardRepoSel.value = "all";
+    boardSortSel.value = "default";
+    boardSearchInput.value = "";
     applyBoardFilters();
   };
-  filterBar.append(stateWrap, repoWrap, sortWrap, searchInput, boardClearBtn);
+  filterBar.append(stateWrap, repoWrap, sortWrap, boardSearchInput, boardClearBtn);
   box.append(filterBar);
 
   boardCardsContainer = el("div", "board-cards");
-  populateBoardCards(boardCardsContainer);
   box.append(boardCardsContainer);
+  syncBoardRepoOptions([]);
+}
+
+// syncBoardRepoOptions rebuilds the repo select's options only when the
+// distinct repo set changes, then syncs the value to boardFilters.repo. A
+// selected repo missing from a non-empty payload is kept as a disabled
+// "(missing)" option so the select never silently resets itself (issue #271).
+function syncBoardRepoOptions(allCards) {
+  const repos = distinctBoardRepos(allCards);
+  const missing = boardFilters.repo !== "all" && !repos.includes(boardFilters.repo);
+  const key = repos.join("\u0000") + (missing ? `\u0000${boardFilters.repo}` : "");
+  if (key !== boardRepoOptionsKey) {
+    boardRepoOptionsKey = key;
+    boardRepoSel.textContent = "";
+    const allOpt = el("option", null, "All repos");
+    allOpt.value = "all";
+    boardRepoSel.append(allOpt);
+    for (const r of repos) {
+      const o = el("option", null, r);
+      o.value = r;
+      boardRepoSel.append(o);
+    }
+    if (missing) {
+      const o = el("option", null, `${boardFilters.repo} (missing)`);
+      o.value = boardFilters.repo;
+      o.disabled = true;
+      boardRepoSel.append(o);
+    }
+  }
+  if (boardRepoSel.value !== boardFilters.repo) boardRepoSel.value = boardFilters.repo;
+}
+
+// updateBoardChrome syncs the mounted chrome to a fresh payload in place:
+// title count, Clear visibility, standalone toggle, GitHub hint, repo
+// options, and drifted filter values (issue #271). It never replaces the
+// filter control elements.
+function updateBoardChrome(data) {
+  const allCards = data && Array.isArray(data.cards) ? data.cards : [];
+  const pipelineCards = allCards.filter(isPipelineCard);
+  const standaloneCount = allCards.length - pipelineCards.length;
+  // Repo-drop guard (issue #271): drop a selected repo only when a NON-EMPTY
+  // repo list arrives without it. /api/board can transiently return an empty
+  // card set while the hub board cache rebuilds; that must neither reset
+  // boardFilters.repo nor persist a reset.
+  if (boardFilters.repo !== "all") {
+    const repos = distinctBoardRepos(allCards);
+    if (repos.length && !repos.includes(boardFilters.repo)) {
+      boardFilters.repo = "all";
+      saveBoardFilters();
+    }
+  }
+  syncBoardRepoOptions(allCards);
+  if (boardStateSel.value !== boardFilters.state) boardStateSel.value = boardFilters.state;
+  if (boardSortSel.value !== boardFilters.sort) boardSortSel.value = boardFilters.sort;
+  if (boardSearchInput.value !== boardFilters.search) boardSearchInput.value = boardFilters.search;
+  boardStandaloneToggleEl.hidden = !(standaloneCount > 0 || showStandaloneCards);
+  boardStandaloneToggleEl.textContent = showStandaloneCards ? "Hide standalone" : "Show standalone";
+  boardStandaloneToggleEl.title = showStandaloneCards
+    ? "Hide standalone interactive / release-draft / analyst cards"
+    : "Show standalone interactive / release-draft / analyst cards";
+  boardHintEl.hidden = !!(data && data.github_configured);
+  // Auth resolution can flip write access after the first mount; rebuild the
+  // head's write controls in place when it does (issue #271).
+  if (canWriteGitHub !== boardActionsCanWrite) {
+    for (const b of [boardPlanTaskBtn, boardPreReleaseAuditBtn, boardNewIssueBtn]) {
+      if (b && b.parentNode) b.parentNode.removeChild(b);
+    }
+    boardPlanTaskBtn = boardPreReleaseAuditBtn = boardNewIssueBtn = null;
+    boardActionsCanWrite = canWriteGitHub;
+    if (canWriteGitHub) appendBoardHeadActions(boardHeadEl);
+  }
+}
+
+// renderBoard is the in-place update path (issue #271): it mounts the board
+// structure once, then every repaint (board_updated, session_updated, view
+// switch, card action) only syncs the chrome values and repopulates the cards
+// region — the filter bar DOM instances and #board's scroll position survive.
+function renderBoard(data) {
+  lastBoardData = data || null;
+  const box = $("#board");
+  if (!boardCardsContainer) mountBoardChrome(box);
+  updateBoardChrome(data);
+  applyBoardFilters();
 }
 
 async function loadBoard() {

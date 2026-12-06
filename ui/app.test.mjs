@@ -3509,6 +3509,83 @@ test("persisted filters are restored on a fresh board render", async () => {
   assert.equal(boardCardEls(env).length, 1);
 });
 
+// ── in-place board repaints (issue #271) ──
+
+test("board_updated repaints keep the same filter-bar DOM instances and scroll position", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: boardFilterCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+  const before = filterBarSelects(env);
+  env.element("#board").scrollTop = 123;
+
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "debounced board_updated refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+
+  const after = filterBarSelects(env);
+  assert.equal(after.state, before.state, "state select is the same element instance");
+  assert.equal(after.repo, before.repo, "repo select is the same element instance");
+  assert.equal(after.sort, before.sort, "sort select is the same element instance");
+  assert.equal(after.search, before.search, "search input is the same element instance");
+  assert.equal(after.clear, before.clear, "Clear button is the same element instance");
+  assert.equal(env.element("#board").scrollTop, 123, "#board scroll position preserved across the repaint");
+  assert.equal(boardCardEls(env).length, 3, "cards repopulated");
+});
+
+test("an empty board payload never resets the repo filter; a non-empty payload without it does", async () => {
+  const alphaCard = {
+    repo: "alpha/repo",
+    issue_number: 7,
+    issue: { number: 7, title: "Alpha task", state: "open", closed_at: "", labels: [], html_url: "https://github.com/alpha/repo/issues/7" },
+    pr_number: 0,
+    pr: null,
+    checks: [],
+    main_build: null,
+    policy: null,
+    sessions: [],
+    stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  };
+  const resp = { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [alphaCard, boardFilterActiveCard] };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: resp,
+    boardFilters: { state: "all", repo: "alpha/repo", search: "" },
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "alpha card only" });
+  assert.equal(filterBarSelects(env).repo.value, "alpha/repo", "persisted repo filter restored");
+
+  // Cold start / cache rebuild: an empty card set must not drop or persist a
+  // repo-filter reset.
+  resp.cards = [];
+  let calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "empty-payload refetch" });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(filterBarSelects(env).repo.value, "alpha/repo", "repo filter kept on an empty payload");
+  assert.equal(storageBoardFilters(env).repo, "alpha/repo", "repo reset not persisted on an empty payload");
+  assert.ok(textTree(env.element("#board")).includes("No tasks match the active filters."), "filtered empty state shown");
+
+  // A non-empty payload without the selected repo: the filter falls back to "all".
+  resp.cards = [boardFilterActiveCard, boardFilterClosedCard];
+  calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:20Z" });
+  await waitFor(() => filterBarSelects(env).repo.value === "all", { what: "repo reset on non-empty payload" });
+  assert.equal(storageBoardFilters(env).repo, "all", "repo reset persisted");
+  await waitFor(() => boardCardEls(env).length === 2, { what: "all cards shown after reset" });
+});
+
+test("a failing /api/board keeps the head and filter bar mounted", async () => {
+  const env = await bootApp({ storedView: "factory", boardStatus: 503 });
+  await waitFor(() => textTree(env.element("#board")).includes("Board unavailable"), { what: "error hint" });
+  const { state, repo, sort, search, clear } = filterBarSelects(env);
+  assert.ok(state, "state select mounted with the error");
+  assert.ok(repo, "repo select mounted with the error");
+  assert.ok(sort, "sort select mounted with the error");
+  assert.ok(search, "search input mounted with the error");
+  assert.ok(clear, "Clear button mounted with the error");
+  assert.equal(findChildrenByClass(env.element("#board"), "board-title").length, 1, "head title mounted");
+});
+
 // ── factory board sort (issue #123) ──
 
 const boardSortCardA = {
