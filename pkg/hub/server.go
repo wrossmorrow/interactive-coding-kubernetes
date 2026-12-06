@@ -339,6 +339,7 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("POST /api/board/issues", s.handleBoardCreateIssue)
 	pub.HandleFunc("POST /api/board/solve", s.handleBoardSolve)
 	pub.HandleFunc("POST /api/board/fix", s.handleBoardFix)
+	pub.HandleFunc("POST /api/board/releases", s.handleBoardCreateRelease)
 	pub.HandleFunc("GET /api/board/pr-diff", s.handleBoardPRDiff)
 	pub.HandleFunc("POST /api/board/pr/review", s.handleBoardPRReview)
 	pub.HandleFunc("POST /api/board/pr/automerge", s.handleBoardPRAutomerge)

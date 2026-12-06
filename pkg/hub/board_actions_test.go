@@ -163,7 +163,7 @@ func TestBoardActionsNoneModeForbidden(t *testing.T) {
 	h := srv.Routes()
 
 	// even with a token-shaped header, none mode must not pick it up
-	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix"} {
+	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix", "/api/board/releases"} {
 		rec := boardPost(t, h, target, map[string]any{"repo": "owner/name", "title": "t"}, map[string]string{
 			"X-Forwarded-Access-Token": "ghp_should_be_ignored",
 		})
@@ -192,7 +192,7 @@ func TestBoardActionsProxyHeadersWithoutTokenForbidden(t *testing.T) {
 	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, "https://github.invalid")
 	h := srv.Routes()
 
-	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix"} {
+	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix", "/api/board/releases"} {
 		rec := boardPost(t, h, target, map[string]any{"repo": "owner/name", "title": "t", "issue_number": 1}, map[string]string{
 			"X-Forwarded-User": "alice",
 		})
@@ -621,6 +621,11 @@ func TestBoardActionsValidation(t *testing.T) {
 		{"non-numeric resume_run_id (fix)", "/api/board/fix", map[string]any{"repo": "owner/name", "pr_number": 1, "resume_run_id": "1x"}},
 		{"non-positive issue_number", "/api/board/solve", map[string]any{"repo": "owner/name", "issue_number": 0}},
 		{"non-positive pr_number", "/api/board/fix", map[string]any{"repo": "owner/name", "pr_number": -3}},
+		{"bad repo (releases)", "/api/board/releases", map[string]any{"repo": "../etc", "tag_name": "v1.0.0"}},
+		{"missing tag_name (releases)", "/api/board/releases", map[string]any{"repo": "owner/name"}},
+		{"blank tag_name (releases)", "/api/board/releases", map[string]any{"repo": "owner/name", "tag_name": "   "}},
+		{"control char in tag_name (releases)", "/api/board/releases", map[string]any{"repo": "owner/name", "tag_name": "v1.0.0\nbad"}},
+		{"control char in target_commitish (releases)", "/api/board/releases", map[string]any{"repo": "owner/name", "tag_name": "v1.0.0", "target_commitish": "a\u0000b"}},
 	}
 	for _, tc := range cases {
 		rec := boardPost(t, h, tc.target, tc.body, headers)
@@ -1303,6 +1308,107 @@ func TestBoardPRMergeDefaultAndValidation(t *testing.T) {
 	}
 	if body1["merge_method"] != "squash" || body2["merge_method"] != "rebase" {
 		t.Fatalf("merge bodies = %s / %s", reqs[0].Body, reqs[1].Body)
+	}
+}
+
+func TestBoardCreateRelease(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Body: map[string]any{"html_url": "https://github.com/owner/name/releases/tag/v1.2.4"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	// happy path: tag_name + target_commitish
+	rec := boardPost(t, h, "/api/board/releases", map[string]any{
+		"repo": "owner/name", "tag_name": "v1.2.4", "target_commitish": "abc1234",
+	}, headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/releases status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["success"] != true || out["tag_name"] != "v1.2.4" ||
+		out["html_url"] != "https://github.com/owner/name/releases/tag/v1.2.4" {
+		t.Fatalf("unexpected release response: %s", rec.Body.String())
+	}
+
+	// without target_commitish: the field is omitted from the upstream payload
+	rec = boardPost(t, h, "/api/board/releases", map[string]any{
+		"repo": "owner/name", "tag_name": "v1.2.5",
+	}, headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/releases (no commitish) status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	reqs := gh.recorded()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 recorded requests, got %d: %+v", len(reqs), reqs)
+	}
+	for i, req := range reqs {
+		if req.Method != http.MethodPost || req.Path != "/repos/owner/name/releases" {
+			t.Fatalf("request %d: %s %s", i+1, req.Method, req.Path)
+		}
+		if req.Auth != "Bearer ghp_test_token" {
+			t.Fatalf("request %d auth = %q", i+1, req.Auth)
+		}
+	}
+	var body1 map[string]any
+	if err := json.Unmarshal(reqs[0].Body, &body1); err != nil {
+		t.Fatal(err)
+	}
+	if body1["tag_name"] != "v1.2.4" || body1["target_commitish"] != "abc1234" {
+		t.Fatalf("request 1 body = %s", reqs[0].Body)
+	}
+	var body2 map[string]any
+	if err := json.Unmarshal(reqs[1].Body, &body2); err != nil {
+		t.Fatal(err)
+	}
+	if body2["tag_name"] != "v1.2.5" {
+		t.Fatalf("request 2 body = %s", reqs[1].Body)
+	}
+	if _, has := body2["target_commitish"]; has {
+		t.Fatalf("request 2 should omit target_commitish, got %s", reqs[1].Body)
+	}
+}
+
+func TestBoardCreateReleaseUpstreamError(t *testing.T) {
+	t.Parallel()
+	// GitHub answers 422 (e.g. tag already exists): the hub propagates the 422
+	// and never echoes the user's token.
+	gh := &fakeGitHub{
+		Status:     http.StatusUnprocessableEntity,
+		Body:       map[string]any{"message": "ghp_secret_token_value name already exists"},
+		PathStatus: map[string]int{"POST /repos/owner/name/releases": http.StatusUnprocessableEntity},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	rec := boardPost(t, srv.Routes(), "/api/board/releases", map[string]any{
+		"repo": "owner/name", "tag_name": "v1.2.4",
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_secret_token_value",
+	})
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "ghp_secret_token_value") {
+		t.Fatalf("upstream error echoed the access token: %s", rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["success"] != false {
+		t.Fatalf("expected success=false, got %s", rec.Body.String())
 	}
 }
 
