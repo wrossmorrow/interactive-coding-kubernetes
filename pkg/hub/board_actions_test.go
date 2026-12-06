@@ -163,7 +163,7 @@ func TestBoardActionsNoneModeForbidden(t *testing.T) {
 	h := srv.Routes()
 
 	// even with a token-shaped header, none mode must not pick it up
-	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix"} {
+	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix", "/api/board/releases"} {
 		rec := boardPost(t, h, target, map[string]any{"repo": "owner/name", "title": "t"}, map[string]string{
 			"X-Forwarded-Access-Token": "ghp_should_be_ignored",
 		})
@@ -192,7 +192,7 @@ func TestBoardActionsProxyHeadersWithoutTokenForbidden(t *testing.T) {
 	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, "https://github.invalid")
 	h := srv.Routes()
 
-	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix"} {
+	for _, target := range []string{"/api/board/issues", "/api/board/solve", "/api/board/fix", "/api/board/releases"} {
 		rec := boardPost(t, h, target, map[string]any{"repo": "owner/name", "title": "t", "issue_number": 1}, map[string]string{
 			"X-Forwarded-User": "alice",
 		})
@@ -621,6 +621,10 @@ func TestBoardActionsValidation(t *testing.T) {
 		{"non-numeric resume_run_id (fix)", "/api/board/fix", map[string]any{"repo": "owner/name", "pr_number": 1, "resume_run_id": "1x"}},
 		{"non-positive issue_number", "/api/board/solve", map[string]any{"repo": "owner/name", "issue_number": 0}},
 		{"non-positive pr_number", "/api/board/fix", map[string]any{"repo": "owner/name", "pr_number": -3}},
+		{"bad repo (releases)", "/api/board/releases", map[string]any{"repo": "../etc", "tag_name": "v1.0.0"}},
+		{"missing tag_name (releases)", "/api/board/releases", map[string]any{"repo": "owner/name"}},
+		{"blank tag_name (releases)", "/api/board/releases", map[string]any{"repo": "owner/name", "tag_name": "   "}},
+		{"control char in tag_name (releases)", "/api/board/releases", map[string]any{"repo": "owner/name", "tag_name": "v1.0.0\nbad"}},
 	}
 	for _, tc := range cases {
 		rec := boardPost(t, h, tc.target, tc.body, headers)
