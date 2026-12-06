@@ -183,7 +183,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#working", "#spinner", "#modal-backdrop", "#menu", "#dialog",
     "#archive-banner", "#busy-banner", "#conn", "#jump", "#editor",
     "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
-    "#board", "#policy-modal", "#release-modal",
+    "#board", "#policy-modal", "#release-modal", "#cut-release-modal",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -246,9 +246,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       const verb = url.endsWith("/archive") ? "archive" : "unarchive";
       return ok({ session_id: id, archived: verb === "archive", archived_at: verb === "archive" ? "2025-01-02T00:00:00Z" : "" });
     }
-    if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix") {
+    if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix" || url === "/api/board/releases") {
       if (issuesGate) await issuesGate.promise;
       if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
+      if (url === "/api/board/releases") return ok({ success: true, tag_name: body ? body.tag_name : "", html_url: `https://github.com/${(body && body.repo) || "owner/repo"}/releases/tag/${(body && body.tag_name) || "v0.0.0"}` });
       if (url === "/api/board/issues" && boardIssueWarning) return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", queued_solve: true, queued_solve_warning: boardIssueWarning });
       return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1" });
     }
@@ -364,7 +365,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     },
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
     setBoardStatus(status) { boardStatusOverride = status; },
-    boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues"); },
+    boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues" || c.url === "/api/board/releases"); },
     prDiffCalls() { return calls.filter((c) => c.url.startsWith("/api/board/pr-diff")); },
     prActionCalls() { return calls.filter((c) => c.url === "/api/board/pr/review" || c.url === "/api/board/pr/automerge" || c.url === "/api/board/pr/merge"); },
     settingsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/settings` && c.method === "POST"); },
@@ -2778,6 +2779,100 @@ test("Pre-release Audit does not stage the prompt when the kind is switched away
   // Give the submit handler a beat to (not) stage the prompt.
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(env.element("#input").value, "", "interactive kind must not inherit the audit prompt");
+});
+
+// ── Cut-release confirm modal on Pre-release Audit READY verdict (issue #288) ──
+
+const auditMeta = { session_kind: "planner", session_name: "Pre-release audit (v1.2.3..HEAD)", repo: "owner/repo" };
+
+async function bootAuditSession(opts = {}) {
+  const env = await bootApp({ meResponse: writeMe, metaOverride: auditMeta, boardResponse: boardAuditResponse(), ...opts });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Submit as Issue"), { what: "topbar planner controls" });
+  return env;
+}
+
+function fireAuditRunEnd(env, text) {
+  env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } });
+  env.fireSessionEvent({ type: "agent_end" });
+}
+
+test("suggestNextTag bumps the patch component and preserves the prefix style", async () => {
+  const env = await bootApp({});
+  const suggest = env.context.suggestNextTag;
+  assert.equal(suggest("v1.2.3"), "v1.2.4");
+  assert.equal(suggest("v1.2.3-rc.1"), "v1.2.4", "pre-release suffix dropped");
+  assert.equal(suggest("1.2.3"), "1.2.4", "no-v prefix stays unprefixed");
+  assert.equal(suggest("v0.0.9"), "v0.0.10");
+  assert.equal(suggest("v1.10.0"), "v1.10.1");
+  assert.equal(suggest("release-day"), "", "non-semver tag yields no suggestion");
+  assert.equal(suggest(""), "");
+});
+
+test("Cut release appears only for a READY verdict in a planner audit session with write access", async () => {
+  const env = await bootAuditSession();
+  assert.equal(findButtonByText(env.element("#tb-actions"), "Cut release"), null, "no Cut release before the verdict");
+  fireAuditRunEnd(env, "Audit complete, all checks pass.\n\n`READY`");
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release button" });
+
+  // HOLD verdict: no affordance.
+  const holdEnv = await bootAuditSession();
+  fireAuditRunEnd(holdEnv, "Blocking follow-up found.\n\nHOLD");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(findButtonByText(holdEnv.element("#tb-actions"), "Cut release"), null, "no Cut release for HOLD");
+
+  // Non-planner session carrying the audit name: no affordance.
+  const nonPlannerEnv = await bootApp({ meResponse: writeMe, metaOverride: { ...auditMeta, session_kind: "interactive" }, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(nonPlannerEnv.element("#tb-actions"), "Link Issue"), { what: "topbar interactive controls" });
+  fireAuditRunEnd(nonPlannerEnv, "done\nREADY");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(findButtonByText(nonPlannerEnv.element("#tb-actions"), "Cut release"), null, "no Cut release outside planner sessions");
+
+  // No write access: no affordance.
+  const noWriteEnv = await bootApp({ meResponse: noWriteMe, metaOverride: auditMeta, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(noWriteEnv.element("#tb-actions"), "Link Issue"), { what: "planner topbar controls" });
+  await new Promise((r) => setTimeout(r, 20));
+  fireAuditRunEnd(noWriteEnv, "done\nREADY");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(findButtonByText(noWriteEnv.element("#tb-actions"), "Cut release"), null, "no Cut release without write access");
+});
+
+test("Cut release detects the audit session from the first user message when the name does not match", async () => {
+  const env = await bootApp({ meResponse: writeMe, metaOverride: { session_kind: "planner", session_name: "release-check" }, boardResponse: boardAuditResponse() });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Submit as Issue"), { what: "topbar planner controls" });
+  env.fireSessionEvent({ type: "message_end", message: { role: "user", content: "You are running a pre-release audit of owner/repo. This is read-only: inspect, do not modify files." } });
+  fireAuditRunEnd(env, "all clear\nREADY");
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release button" });
+});
+
+test("Cut release modal prefills the next patch tag and POSTs /api/board/releases", async () => {
+  const env = await bootAuditSession();
+  fireAuditRunEnd(env, "all clear\n`READY`");
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release button" });
+  findButtonByText(env.element("#tb-actions"), "Cut release").click();
+  await waitFor(() => env.element("#cut-release-modal").hidden === false && env.element("#cr-tag").value === "v1.2.4", { what: "modal open with prefilled tag" });
+  assert.equal(env.element("#cr-repo-display").textContent, "owner/repo", "read-only repo display from session meta");
+  assert.equal(env.element("#cr-repo-display").hidden, false);
+  assert.equal(env.element("#cr-repo-input-wrap").hidden, true, "editable repo input hidden when the meta repo exists");
+  assert.equal(env.element("#cr-commitish").value, "", "advanced target_commitish empty by default");
+  env.element("#cr-commitish").value = "abc1234";
+  env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/releases"), { what: "releases POST" });
+  const call = env.boardActionCalls().find((c) => c.url === "/api/board/releases");
+  assert.deepEqual(call.body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "abc1234" });
+  await waitFor(() => env.element("#cut-release-modal").hidden === true, { what: "modal closed after success" });
+  assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop closed after success");
+});
+
+test("Cut release submit surfaces the API error inline and keeps the modal open", async () => {
+  const env = await bootAuditSession({ boardActionFail: 403 });
+  fireAuditRunEnd(env, "all clear\nREADY");
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release button" });
+  findButtonByText(env.element("#tb-actions"), "Cut release").click();
+  await waitFor(() => env.element("#cr-tag").value === "v1.2.4", { what: "modal prefill" });
+  env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#cr-error").hidden === false, { what: "inline error" });
+  assert.ok(env.element("#cr-error").textContent.includes("proxy-headers"), "error text carried from the response");
+  assert.equal(env.element("#cut-release-modal").hidden, false, "modal stays open on failure");
 });
 
 test("Pre-release Audit pins the Repo field and hints the pin", async () => {
