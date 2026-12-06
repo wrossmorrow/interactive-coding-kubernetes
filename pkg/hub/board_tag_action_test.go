@@ -240,3 +240,71 @@ func TestHandleBoardCreateTagValidation(t *testing.T) {
 		t.Fatalf("expected no GitHub requests on validation failure, got %+v", gh.recorded())
 	}
 }
+
+// Slash-containing refs (a default branch like "feature/foo" or an explicit
+// target_commitish like "release/2024.1") must be percent-escaped into a
+// single path segment on GET /repos/{repo}/commits/{ref}, matching the hub
+// convention in board_fetcher.go — otherwise the lookup misroutes and 404s.
+func TestHandleBoardCreateTagSlashContainingRefStaysEscaped(t *testing.T) {
+	t.Parallel()
+	const sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	cases := []struct {
+		name      string
+		commitish string
+		defaultBR string
+		ref       string // unescaped path segment served by the fake
+		onWire    string // escaped on-wire path segment asserted on the request
+	}{
+		{"default branch with slash", "", "feature/foo", "feature/foo", "feature%2Ffoo"},
+		{"explicit target_commitish with slash", "release/2024.1", "main", "release/2024.1", "release%2F2024.1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gh := tagFakeGitHub()
+			gh.GETBodies["GET /repos/o/r"] = map[string]any{
+				"name":           "r",
+				"full_name":      "o/r",
+				"default_branch": tc.defaultBR,
+			}
+			gh.GETBodies["GET /repos/o/r/commits/"+tc.ref] = map[string]any{"sha": sha}
+			ghServer := httptest.NewServer(gh)
+			defer ghServer.Close()
+			srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+			h := srv.Routes()
+
+			payload := map[string]any{"repo": "o/r", "tag_name": "v1.2.3"}
+			if tc.commitish != "" {
+				payload["target_commitish"] = tc.commitish
+			}
+			rec := boardPost(t, h, "/api/board/tags", payload, boardTagHeaders)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+			}
+
+			wantRequests := 3 // repo (default-branch case), commit, ref
+			if tc.commitish != "" {
+				wantRequests = 2
+			}
+			reqs := gh.recorded()
+			if len(reqs) != wantRequests {
+				t.Fatalf("expected %d upstream requests, got %d: %+v", wantRequests, len(reqs), reqs)
+			}
+			commitReq := reqs[len(reqs)-2]
+			if commitReq.Method != http.MethodGet || commitReq.Path != "/repos/o/r/commits/"+tc.onWire {
+				t.Fatalf("commit lookup = %s %s, want /repos/o/r/commits/%s (escaped)", commitReq.Method, commitReq.Path, tc.onWire)
+			}
+			refReq := reqs[len(reqs)-1]
+			if refReq.Method != http.MethodPost || refReq.Path != "/repos/o/r/git/refs" {
+				t.Fatalf("ref POST = %s %s", refReq.Method, refReq.Path)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(refReq.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["sha"] != sha {
+				t.Fatalf("sha = %v, want the resolved commit sha", body["sha"])
+			}
+		})
+	}
+}

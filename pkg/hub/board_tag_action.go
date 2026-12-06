@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -80,11 +81,14 @@ func (s *Server) handleBoardCreateTag(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. Resolve the target to a 40-char commit SHA.
+	// 2. Resolve the target to a 40-char commit SHA. PathEscape keeps
+	// slash-containing refs ("feature/foo", an explicit target_commitish
+	// like "release/2024.1") a single path segment, matching the hub
+	// convention in board_fetcher.go.
 	var commit struct {
 		SHA string `json:"sha"`
 	}
-	if err := s.githubRequest(r.Context(), id.AccessToken, http.MethodGet, s.githubPath(req.Repo, "commits", target), nil, &commit); err != nil {
+	if err := s.githubRequest(r.Context(), id.AccessToken, http.MethodGet, s.githubPath(req.Repo, "commits", url.PathEscape(target)), nil, &commit); err != nil {
 		s.respondBoardGitHubError(w, id.AccessToken, err)
 		return
 	}

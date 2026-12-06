@@ -1802,6 +1802,11 @@ async function resolveLatestTag(repo) {
 let cutReleaseRepo = "";
 let cutReleaseWorkflow = null; // {workflow, path, name} when dispatch mode is available
 let cutReleaseSeq = 0; // bumped per open so a late detection fetch cannot repaint a newer modal
+// cutReleaseTagCreated tracks that the tag POST already succeeded for this
+// modal session: if the follow-up release POST then fails (403/422), a retry
+// must skip the tag step (GitHub would answer 422 "Reference already
+// exists") and re-attempt only the release.
+let cutReleaseTagCreated = false;
 async function openCutReleaseModal(sessionId, fallbackRepo) {
   const seq = ++cutReleaseSeq;
   const meta = (sessionId && H.sessions.get(sessionId)) || (sessionId === H.currentId ? H.currentMeta : null);
@@ -1830,6 +1835,7 @@ async function openCutReleaseModal(sessionId, fallbackRepo) {
   if (forceTag) forceTag.checked = false;
   const alsoRelease = $("#cr-also-release");
   if (alsoRelease) alsoRelease.checked = false;
+  cutReleaseTagCreated = false;
   applyCutReleaseMode();
   const errBox = $("#cr-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
@@ -1893,6 +1899,7 @@ function applyCutReleaseMode() {
 }
 $("#cr-force-tag").addEventListener("change", applyCutReleaseMode);
 $("#cr-cancel").onclick = () => {
+  cutReleaseTagCreated = false;
   $("#cut-release-modal").hidden = true;
   $("#modal-backdrop").hidden = true;
 };
@@ -1932,13 +1939,20 @@ $("#cut-release-modal").addEventListener("submit", async (e) => {
     // so the tag push fires on: push: tags: workflows with no duplicate
     // release draft. Optionally follow with a GitHub Release on the existing
     // tag (no target_commitish — the tag already exists). Two sequential
-    // user-token calls keep each failure individually visible.
-    await postBoardAction("/api/board/tags", { repo, tag_name: tagName, target_commitish: commitish });
+    // user-token calls keep each failure individually visible; on a retry
+    // after a partial failure the tag step is skipped (cutReleaseTagCreated)
+    // so the release is re-attempted instead of hitting 422 "Reference
+    // already exists" on the tag.
+    if (!cutReleaseTagCreated) {
+      await postBoardAction("/api/board/tags", { repo, tag_name: tagName, target_commitish: commitish });
+      cutReleaseTagCreated = true;
+    }
     const also = $("#cr-also-release");
     let releaseData = null;
     if (also && also.checked) {
       releaseData = await postBoardAction("/api/board/releases", { repo, tag_name: tagName });
     }
+    cutReleaseTagCreated = false;
     $("#cut-release-modal").hidden = true;
     $("#modal-backdrop").hidden = true;
     const n = notice("info", releaseData ? `release ${tagName} created for ${repo}` : `tag ${tagName} created for ${repo}`);
@@ -1951,7 +1965,10 @@ $("#cut-release-modal").addEventListener("submit", async (e) => {
       n.append(a);
     }
   } catch (err) {
-    showError(err && err.message ? err.message : String(err));
+    const msg = err && err.message ? err.message : String(err);
+    // Surface the already-created tag so the user knows the retry re-attempts
+    // only the failed follow-up step, never the tag.
+    showError(cutReleaseTagCreated ? `tag ${tagName} was created; the follow-up step failed: ${msg}` : msg);
   }
 });
 $("#new-modal").addEventListener("submit", async (e) => {

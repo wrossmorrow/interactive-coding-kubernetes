@@ -131,7 +131,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardActionFailWhen = null, boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
   workflowDispatchTarget = null } = {}) {
@@ -272,7 +272,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     }
     if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix" || url === "/api/board/releases" || url === "/api/board/tags" || url === "/api/board/workflow-dispatches") {
       if (issuesGate) await issuesGate.promise;
-      if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
+      if (boardActionFail && (!boardActionFailWhen || boardActionFailWhen(url))) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
       if (url === "/api/board/workflow-dispatches") return ok({ success: true, repo: body ? body.repo : "", workflow: body ? body.workflow : "", ref: body ? body.ref : "" });
       if (url === "/api/board/tags") return ok({ success: true, tag_name: body ? body.tag_name : "", ref: `refs/tags/${(body && body.tag_name) || "v0.0.0"}` });
       if (url === "/api/board/releases") return ok({ success: true, tag_name: body ? body.tag_name : "", html_url: `https://github.com/${(body && body.repo) || "owner/repo"}/releases/tag/${(body && body.tag_name) || "v0.0.0"}` });
@@ -3313,6 +3313,33 @@ test("Cut release submit surfaces the API error inline and keeps the modal open"
   await waitFor(() => env.element("#cr-error").hidden === false, { what: "inline error" });
   assert.ok(env.element("#cr-error").textContent.includes("proxy-headers"), "error text carried from the response");
   assert.equal(env.element("#cut-release-modal").hidden, false, "modal stays open on failure");
+});
+
+test("Cut release partial failure surfaces the tag and retries only the release step", async () => {
+  let failReleases = true;
+  const env = await bootAuditSession({
+    boardActionFail: 422,
+    boardActionFailMsg: "Validation Failed: Reference already exists",
+    boardActionFailWhen: (u) => u === "/api/board/releases" && failReleases,
+  });
+  fireAuditRunEnd(env, "all clear\nREADY");
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release button" });
+  findButtonByText(env.element("#tb-actions"), "Cut release").click();
+  await waitFor(() => env.element("#cr-tag").value === "v1.2.4", { what: "modal prefill" });
+  env.element("#cr-also-release").checked = true;
+  env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#cr-error").hidden === false, { what: "inline error" });
+  assert.ok(env.element("#cr-error").textContent.includes("tag v1.2.4 was created"), "error surfaces the already-created tag");
+  assert.ok(env.element("#cr-error").textContent.includes("Reference already exists"), "release error text carried from the response");
+  assert.equal(env.element("#cut-release-modal").hidden, false, "modal stays open after the release failure");
+
+  // Retry: the tag POST must be skipped (it already succeeded) and only the
+  // release step re-attempted.
+  failReleases = false;
+  env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().filter((c) => c.url === "/api/board/releases").length === 2, { what: "release retried" });
+  assert.equal(env.boardActionCalls().filter((c) => c.url === "/api/board/tags").length, 1, "tag POST not re-issued on retry");
+  await waitFor(() => env.element("#cut-release-modal").hidden === true, { what: "modal closed after retry success" });
 });
 
 async function bootCutReleaseDispatch(opts = {}) {
