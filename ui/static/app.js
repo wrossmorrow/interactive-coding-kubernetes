@@ -933,7 +933,20 @@ async function loadArchivedTranscript(id) {
   const data = await r.json();
   if (H.currentId !== id) return;
   if (!isLatestTranscriptSeq(id, seq)) return;
-  renderTranscriptMessages(data.messages || []);
+  const messages = data.messages || [];
+  renderTranscriptMessages(messages);
+  // Closed/paused sessions never connect an EventSource, so resyncActive
+  // never runs for them; re-derive the audit verdict trackers from the
+  // archived transcript here (same derivation as resyncActive) so reopening
+  // a prior READY audit session still surfaces the "Cut release"
+  // affordance (issue #314). The Cut release flow posts to board endpoints,
+  // not session cmds, so it works on closed sessions too.
+  auditVerdict = null; auditLastAssistantText = ""; auditFirstUserText = "";
+  for (const m of messages) {
+    if (m.role === "assistant") auditLastAssistantText = textOf(m.content);
+    else if (m.role === "user" && !auditFirstUserText) auditFirstUserText = textOf(m.content);
+  }
+  maybeRecordAuditVerdict();
   stick = true;
   afterContent();
 }

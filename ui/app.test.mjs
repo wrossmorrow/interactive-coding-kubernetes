@@ -3293,7 +3293,13 @@ async function bootAuditSessionWithReplay(messages) {
 test("resync re-derives a READY verdict from replayed history and shows Cut release without a live agent_end", async () => {
   const env = await bootAuditSessionWithReplay(replayedReadyMessages);
   await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release after resync" });
-  assert.ok(!env.calls.some((c) => c.body && (c.body.type === "agent_end" || c.body.type === "agent_settled")), "no live agent_end fired");
+  // The verdict came from the resync get_messages replay (fireSessionEvent
+  // produces no network calls, so an env.calls scan for agent_end bodies
+  // would be vacuous): assert the replay actually happened instead.
+  assert.ok(
+    env.calls.some((c) => c.url.endsWith("/api/cmd") && c.body && c.body.type === "get_messages"),
+    "verdict re-derived from the resync get_messages replay",
+  );
 });
 
 test("resync replay ending in HOLD shows no Cut release button", async () => {
@@ -3311,6 +3317,27 @@ test("a live agent_start still clears a previously replayed READY verdict (new r
   env.fireSessionEvent({ type: "agent_start" });
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(findButtonByText(env.element("#tb-actions"), "Cut release"), null, "new run clears the replayed verdict");
+});
+
+test("reopening a closed READY audit session shows Cut release from the archived transcript", async () => {
+  // Closed/paused sessions never connect an EventSource (resyncActive never
+  // runs); the verdict must be re-derived from the /transcript archive load.
+  const env = await bootAuditSession({
+    metaOverride: { ...auditMeta, running: false, status: "closed", started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:12:34Z" },
+    transcriptResponses: [{ messages: replayedReadyMessages }],
+  });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release after reopening a closed audit session" });
+  assert.ok(!env.eventSources.some((es) => es.url !== "/api/hub/events"), "closed session connects no session EventSource (only hub events)");
+  assert.ok(textTree(env.element("#transcript")).includes("Audit complete, all checks pass"), "archived transcript rendered");
+
+  // A closed HOLD session shows no affordance.
+  const holdEnv = await bootAuditSession({
+    metaOverride: { ...auditMeta, running: false, status: "closed", started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:12:34Z" },
+    transcriptResponses: [{ messages: replayedHoldMessages }],
+  });
+  await waitFor(() => textTree(holdEnv.element("#transcript")).includes("Blocking follow-up found"), { what: "archived HOLD transcript rendered" });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(findButtonByText(holdEnv.element("#tb-actions"), "Cut release"), null, "no Cut release for a closed HOLD verdict");
 });
 
 test("Cut release modal prefills the next patch tag and POSTs /api/board/tags by default", async () => {
