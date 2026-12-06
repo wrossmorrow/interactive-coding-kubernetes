@@ -176,7 +176,7 @@ button, input, select { font: inherit; color: inherit; }
 }
 .tb-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .tb-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tb-actions { display: flex; gap: 8px; flex: none; }
+.tb-actions { display: flex; gap: 8px; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
 .tb-right { display: flex; align-items: center; gap: 12px; flex: none; min-width: 0; }
 .tb-auth { display: flex; align-items: center; gap: 8px; flex: none; }
 .tb-auth[hidden] { display: none; }
