@@ -107,6 +107,9 @@ class FakeElement {
   }
   _fire(type, evt) { for (const fn of [...(this.listeners.get(type) || [])]) fn(evt); }
   click() {
+    // Browsers never dispatch click on disabled controls; mirror that so
+    // disabled-button tests exercise the same path as production.
+    if (this.disabled) return;
     if (typeof this.onclick === "function") this.onclick({ target: this, currentTarget: this });
     this._fire("click", { target: this, currentTarget: this });
   }
@@ -129,7 +132,8 @@ class FakeElement {
 }
 
 function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
-  prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true } = {}) {
+  prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
+  cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -143,6 +147,21 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // endpoint to failing mid-test (e.g. a transient refresh failure after a
   // PR action succeeds — the card detail must keep a retry path).
   let boardStatusOverride = null;
+  // When cancelStatus is 200 (finalized_stale) and closedBoardResponse is set,
+  // the NEXT /api/board fetch after the cancel returns this payload: the hub
+  // would report the session closed on the board too, so the app's repaint
+  // after the stale-cancel refresh must show the closed card.
+  let pendingClosedBoard = null;
+  // When cancelRefreshFail is armed, the /api/sessions list fetch that
+  // immediately follows a 200 (finalized_stale) cancel rejects once, simulating
+  // the transient network failure that cancelAutomatedSession's 200 path must
+  // survive without stranding the button on "Cancelling…" (review #295).
+  // Armed by the 200 cancel response itself, so boot-time fetches succeed.
+  let failNextSessionList = false;
+  // When armed, the /api/sessions/{id}/cancel POST awaits its gate until
+  // releaseCancel() resolves it (used to hold a cancel request in flight so a
+  // board repaint can rebuild the card button — review #295 in-flight race).
+  let cancelGate = null;
   // When armed, every transcript fetch waits on its own per-fetch gate
   // (appended to transcriptFetchGates, in issue order). releaseTranscriptFetch(i)
   // resolves gate i individually so tests can resolve concurrent fetches out of order.
@@ -218,6 +237,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     // confirm() stub for the Squash & Merge dialog (issue #286); tests arm
     // confirmAnswer:false to exercise the cancel path.
     confirm: () => confirmAnswer,
+    // Shrink app.js's "Cancelling…" cancel-lock timeout so the lock-release
+    // test finishes in ~20ms instead of the production 5 minutes (issue #294 review).
+    CANCEL_LOCK_TIMEOUT_MS: cancelLockMs,
   };
 
   const fakeLocation = { hash };
@@ -256,6 +278,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     if (url === "/api/board") {
       const status = boardStatusOverride != null ? boardStatusOverride : boardStatus;
       if (status !== 200) return { ok: false, status, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
+      if (pendingClosedBoard) {
+        const closed = pendingClosedBoard;
+        pendingClosedBoard = null;
+        return ok(closed);
+      }
       return ok(boardResponse !== null ? boardResponse : { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [] });
     }
     if (url.startsWith("/api/board/pr-diff")) {
@@ -267,13 +294,29 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ success: true });
     }
     if (url === "/api/models") return ok(modelsResponse || { models: [], defaultModel: "" });
+    if (/^\/api\/sessions\/[^/]+\/cancel$/.test(url) && method === "POST") {
+      if (cancelGate) await cancelGate.promise;
+      if (cancelStatus === 200) {
+        // Simulate the hub finalizing an already-ended run: the session
+        // now reads back as closed, so the post-cancel refresh paints Fork.
+        Object.assign(meta, { status: "closed", running: false });
+        if (closedBoardResponse) pendingClosedBoard = closedBoardResponse;
+        if (cancelRefreshFail) failNextSessionList = true;
+        return ok({ status: "closed", finalized_stale: true });
+      }
+      if (cancelStatus >= 400) return { ok: false, status: cancelStatus, statusText: "Forbidden", json: async () => ({ error: cancelErrorMsg }) };
+      return { ok: true, status: 202, statusText: "Accepted", json: async () => ({ status: "cancelling" }) };
+    }
     if (url === "/api/repos") {
       if (repoGate) await repoGate.promise;
       if (repoListStatus !== 200) return { ok: false, status: repoListStatus, statusText: "Unavailable", json: async () => ({ configured: false, repos: [], error: "github app not configured" }) };
       return ok({ configured: true, repos: repoList || [] });
     }
     if (url === "/api/sessions" && method === "POST") return ok({ session_id: meta.session_id, session_name: body ? body.name : "", repo: body ? body.repo : "", kind: body ? body.kind : "interactive" });
-    if (url === "/api/sessions") return ok({ sessions: sessionsList !== null ? sessionsList : [meta] });
+    if (url === "/api/sessions") {
+      if (failNextSessionList) { failNextSessionList = false; throw new Error("network down"); }
+      return ok({ sessions: sessionsList !== null ? sessionsList : [meta] });
+    }
     if (url === `/api/sessions/${meta.session_id}`) {
       const g = sessionGates.get(meta.session_id);
       if (g) await g.promise;
@@ -370,6 +413,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     prActionCalls() { return calls.filter((c) => c.url === "/api/board/pr/review" || c.url === "/api/board/pr/automerge" || c.url === "/api/board/pr/merge"); },
     settingsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/settings` && c.method === "POST"); },
     archiveCalls() { return calls.filter((c) => /\/api\/sessions\/[^/]+\/(archive|unarchive)$/.test(c.url) && c.method === "POST"); },
+    cancelCalls() { return calls.filter((c) => /\/api\/sessions\/[^/]+\/cancel$/.test(c.url) && c.method === "POST"); },
     abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
     metricsCalls() { return calls.filter((c) => c.url === `/s/${meta.session_id}/api/metrics`); },
     archivedMetricsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/metrics`); },
@@ -384,6 +428,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       let resolve;
       const promise = new Promise((r) => { resolve = r; });
       repoGate = { promise, resolve };
+    },
+    holdCancel() {
+      if (cancelGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      cancelGate = { promise, resolve };
+    },
+    releaseCancel() {
+      if (!cancelGate) return;
+      const g = cancelGate;
+      cancelGate = null;
+      g.resolve();
     },
     releaseRepos() {
       if (!repoGate) return;
@@ -663,6 +719,358 @@ test("live automated session shows live read-only banner and offers Fork", async
   const acts = env.element("#archive-actions").children.map((c) => c.textContent);
   assert.ok(acts.includes("Fork Session"), `expected Fork button, got ${JSON.stringify(acts)}`);
   assert.ok(!acts.includes("Rejoin Session"), "no Rejoin button for automated sessions");
+});
+
+// ── Cancel run for active automated CI sessions (issue #294) ──
+
+const cancelRunMeta = {
+  ...automatedMeta,
+  session_kind: "write-branch",
+  run_id: "4242",
+};
+
+function tbButton(env, text) {
+  return findButtonByText(env.element("#tb-actions"), text);
+}
+
+test("topbar renders Cancel run only when all automated-run gates hold", async () => {
+  const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta });
+  const btn = tbButton(env, "Cancel run");
+  assert.ok(btn, "Cancel run present for an active automated session with write access");
+  assert.ok((btn.className || "").split(/\s+/).includes("danger"), "styled as a danger button");
+
+  // Declining the confirm must not POST.
+  const declined = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta, confirmAnswer: false });
+  tbButton(declined, "Cancel run").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(declined.cancelCalls().length, 0, "declined confirm posts nothing");
+});
+
+test("topbar omits Cancel run when any gate fails", async () => {
+  const cases = [
+    { what: "interactive kind", me: wipMe, meta: { ...cancelRunMeta, session_kind: "interactive" } },
+    { what: "planner kind", me: wipMe, meta: { ...cancelRunMeta, session_kind: "planner" } },
+    { what: "closed session", me: wipMe, meta: { ...cancelRunMeta, status: "closed" } },
+    { what: "read-only auth", me: noWriteMe, meta: cancelRunMeta },
+    { what: "missing run_id", me: wipMe, meta: { ...cancelRunMeta, run_id: undefined } },
+    { what: "non-numeric run_id", me: wipMe, meta: { ...cancelRunMeta, run_id: "run-abc" } },
+    { what: "missing repo", me: wipMe, meta: { ...cancelRunMeta, repo: "" } },
+  ];
+  for (const c of cases) {
+    const env = await bootApp({ meResponse: c.me, metaOverride: c.meta });
+    assert.equal(tbButton(env, "Cancel run"), null, `no Cancel run for ${c.what}`);
+  }
+});
+
+test("Cancel run 202 disables the button as Cancelling… and an SSE close swaps it for Fork", async () => {
+  const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta });
+  tbButton(env, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  assert.equal(env.cancelCalls()[0].method, "POST");
+  assert.equal(env.cancelCalls()[0].url, "/api/sessions/sess_1/cancel");
+  await waitFor(() => {
+    const b = tbButton(env, "Cancelling…");
+    return !!b && b.disabled === true;
+  }, { what: "button to flip to a disabled Cancelling… label" });
+  assert.equal(tbButton(env, "Cancel run"), null, "pre-cancel label gone");
+  // The notice is a transient toast (outside the transcript), so repaints
+  // of the session view cannot wipe it before the user sees it.
+  assert.ok(textTree(env.element("#toast-stack")).includes("Cancel requested for run #4242"), "info toast shown");
+
+  // The hub reporting the session closed repaints the topbar: Fork replaces
+  // the Cancelling… button, and the refreshAutomatedTranscript re-render
+  // leaves the toast intact.
+  env.fireSessionEvent({ type: "session_updated", session: { ...cancelRunMeta, status: "closed", running: false, updated_at: "2025-01-01T00:00:10Z", ended_at: "2025-01-01T00:00:10Z", end_reason: "completed" } });
+  await waitFor(() => !!tbButton(env, "Fork"), { what: "Fork button after close" });
+  assert.equal(tbButton(env, "Cancelling…"), null, "Cancelling… button replaced by the closed repaint");
+  assert.ok(textTree(env.element("#toast-stack")).includes("Cancel requested for run #4242"), "toast survives the closed-session transcript refresh");
+});
+
+test("Cancel run 200 finalized_stale refreshes to the closed state and toasts the notice outside the transcript", async () => {
+  const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta, cancelStatus: 200 });
+  tbButton(env, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  // Same refresh pattern as closeSessionById: the session list reloads and
+  // the session is re-selected, painting the closed topbar (Fork). The
+  // notice is a toast, so the selectSession clearTranscript() cannot wipe it.
+  await waitFor(() => !!tbButton(env, "Fork"), { what: "topbar repaint as closed" });
+  assert.ok(
+    env.calls.some((c) => c.url === "/api/sessions" && (!c.method || c.method === "GET")),
+    "session list reloaded via loadSessions()");
+  assert.equal(tbButton(env, "Cancel run"), null, "no Cancel run once closed");
+  assert.ok(
+    textTree(env.element("#toast-stack")).includes("Run already ended on GitHub"),
+    "stale-run toast shown and surviving the transcript clear");
+});
+
+test("Cancel run 200 finalized_stale releases the lock and toasts when the post-cancel refresh fails", async () => {
+  // Review #295: the 200 (finalized_stale) refreshes must be guarded — if a
+  // transient loadSessions()/selectSession() fetch rejects after the hub
+  // already finalized the run, the exception must not escape
+  // cancelAutomatedSession: the optimistic "Cancelling…" lock has to be
+  // released (not stranded until CANCEL_LOCK_TIMEOUT_MS) and an error toast
+  // shown instead.
+  const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta, cancelStatus: 200, cancelRefreshFail: true });
+  tbButton(env, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  await waitFor(() => textTree(env.element("#toast-stack")).includes("refresh failed"), { what: "refresh-failure toast" });
+  assert.equal(tbButton(env, "Cancelling…"), null, "button not stranded on Cancelling… after the guarded refresh failure");
+  assert.ok(tbButton(env, "Fork"), "topbar repaints the closed session instead of a stuck Cancelling… lock");
+});
+
+test("Cancel run error toasts the hub message outside the transcript and leaves the button retryable", async () => {
+  const env = await bootApp({
+    meResponse: wipMe,
+    metaOverride: cancelRunMeta,
+    cancelStatus: 403,
+    cancelErrorMsg: "github app lacks actions:write scope",
+  });
+  const btn = tbButton(env, "Cancel run");
+  btn.click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  // The error is a toast (outside the transcript) so it is visible in the
+  // factory/board view and survives transcript repaints (issue #294 review).
+  await waitFor(() => textTree(env.element("#toast-stack")).includes("github app lacks actions:write scope"), { what: "error toast" });
+  assert.ok(
+    textTree(env.element("#toast-stack")).includes("cancel failed: github app lacks actions:write scope"),
+    "error toast carries the hub error message");
+  assert.ok(
+    !textTree(env.element("#transcript")).includes("cancel failed"),
+    "error is not appended to the transcript");
+  const again = tbButton(env, "Cancel run");
+  assert.ok(again, "Cancel run button still present after an error");
+  assert.equal(again.disabled, false, "button stays enabled for a retry");
+});
+
+test("topbar Cancel run locks optimistically in flight so a double-click posts once", async () => {
+  // Review #295: the topbar button must lock synchronously on click (the
+  // same pattern the board card timeline uses) — between confirm() and the
+  // 202 arriving the button is already disabled "Cancelling…", so a
+  // double-click cannot fire a duplicate POST /cancel.
+  const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta });
+  const btn = tbButton(env, "Cancel run");
+  btn.click();
+  assert.equal(btn.disabled, true, "button disabled synchronously on click, before the 202");
+  assert.equal(btn.textContent, "Cancelling…", "label flips synchronously on click");
+  btn.click(); // double-click while the first request is in flight
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(env.cancelCalls().length, 1, "double-click posts /cancel exactly once");
+});
+
+test("topbar Cancel run reverts the optimistic lock to a retryable button on error", async () => {
+  // The rejected path must release the optimistic cancellingSessions lock so
+  // the same button returns to an enabled "Cancel run" (no repaint needed).
+  const env = await bootApp({
+    meResponse: wipMe,
+    metaOverride: cancelRunMeta,
+    cancelStatus: 403,
+    cancelErrorMsg: "nope",
+  });
+  const btn = tbButton(env, "Cancel run");
+  btn.click();
+  assert.equal(btn.disabled, true, "button locked optimistically on click");
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  await waitFor(() => textTree(env.element("#toast-stack")).includes("cancel failed: nope"), { what: "error toast" });
+  assert.equal(btn.disabled, false, "same button element re-enabled after rejection");
+  assert.equal(btn.textContent, "Cancel run", "label reverted to the retryable one");
+  btn.click(); // retry must go through again
+  await waitFor(() => env.cancelCalls().length === 2, { what: "retry cancel POST" });
+});
+
+test("Cancelling… lock times out when the closed repaint never arrives and returns the button to retryable", async () => {
+  // Dropped SSE / hub restart / stuck archiver: the 202 lock must not disable
+  // the button forever; after the (test-shrunk) timeout it repaints as a
+  // retryable "Cancel run" and the timeout itself never re-POSTs.
+  const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta, cancelLockMs: 20 });
+  tbButton(env, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  await waitFor(() => {
+    const b = tbButton(env, "Cancelling…");
+    return !!b && b.disabled === true;
+  }, { what: "button to flip to a disabled Cancelling… label" });
+  await waitFor(() => {
+    const b = tbButton(env, "Cancel run");
+    return !!b && b.disabled === false;
+  }, { what: "lock timeout to release the button" });
+  assert.equal(env.cancelCalls().length, 1, "lock timeout does not re-POST /cancel");
+});
+
+// Board card timeline (renderCardTimeline → renderCardSessionRun) mirrors the
+// same gates and delegates to app.js's shared cancelAutomatedSession.
+const ciSession = (patch = {}) => ({
+  session_id: "sess_ci", session_name: "ci-run", session_kind: "write-branch",
+  status: "active", running: false, repo: "alpha/repo", run_id: "8675309",
+  started_at: "2025-01-05T01:00:00Z", updated_at: "2025-01-05T01:30:00Z", ended_at: "",
+  turns: 2, tool_calls: 4,
+  ...patch,
+});
+
+const cancelRunCard = (session) => ({
+  generated_at: "2025-01-05T00:00:00Z",
+  github_configured: true,
+  cards: [{
+    repo: "alpha/repo",
+    issue_number: 99,
+    issue: { number: 99, state: "open", closed_at: "", labels: [], html_url: "https://github.com/alpha/repo/issues/99" },
+    pr_number: 0,
+    pr: null,
+    checks: [],
+    main_build: null,
+    policy: null,
+    sessions: [session],
+    stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+  }],
+});
+
+async function bootCancelRunCardDetail(opts = {}) {
+  const boardResponse = opts.boardResponse !== undefined ? opts.boardResponse : cancelRunCard(ciSession());
+  const env = await bootApp({ storedView: "factory", boardResponse, ...opts });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "card detail to render" });
+  return env;
+}
+
+test("card timeline shows Cancel run under the same gates and dispatches the shared cancel POST", async () => {
+  const env = await bootCancelRunCardDetail({ meResponse: wipMe });
+  const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  assert.ok(findButtonByText(detail, "Cancel run"), "Cancel run rendered for the active automated run");
+  assert.ok(findButtonByText(detail, "Open transcript →"), "Open transcript button unaffected");
+  findButtonByText(detail, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
+  assert.equal(env.cancelCalls()[0].method, "POST");
+  assert.equal(env.cancelCalls()[0].url, "/api/sessions/sess_ci/cancel");
+});
+
+test("card timeline Cancel run locks into Cancelling… after a 202 and does not re-POST", async () => {
+  const env = await bootCancelRunCardDetail({ meResponse: wipMe });
+  const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  const btn = findButtonByText(detail, "Cancel run");
+  btn.click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
+  // After the accepted (202) response the button is locked as a disabled
+  // "Cancelling…"; a second click must not POST /cancel again.
+  await waitFor(() => findButtonByText(detail, "Cancelling…") != null, { what: "Cancelling… label on the card button" });
+  const cancelling = findButtonByText(detail, "Cancelling…");
+  assert.equal(cancelling.disabled, true, "card button disabled after 202");
+  cancelling.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(env.cancelCalls().length, 1, "second click on a Cancelling… button posts nothing");
+});
+
+test("board card Cancel run locks the id synchronously so an in-flight board repaint cannot duplicate the POST", async () => {
+  // Review #295: the card button used to lock only its local element until
+  // the 202 arrived; a repaint in that in-flight window (e.g. a debounced
+  // board_updated refresh re-rendering the open card) rebuilt the card with
+  // a fresh enabled "Cancel run". The handler now adds the id to
+  // cancellingSessions synchronously on click, so the rebuilt button must
+  // also render as a disabled "Cancelling…" and a second click cannot
+  // re-POST /cancel.
+  const env = await bootCancelRunCardDetail({ meResponse: wipMe });
+  env.holdCancel(); // keep the first cancel POST in flight
+  let detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  const btn = findButtonByText(detail, "Cancel run");
+  btn.click();
+  assert.equal(btn.disabled, true, "card button disabled synchronously on click, before the 202");
+  assert.equal(btn.textContent, "Cancelling…", "card label flips synchronously on click");
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST in flight" });
+  // Debounced board_updated refresh re-renders the open card detail while
+  // the first POST is still pending.
+  env.fireHubEvent({ type: "board_updated" });
+  await waitFor(() => {
+    detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+    return !!findButtonByText(detail, "Cancelling…");
+  }, { what: "repainted card button to render the locked state" });
+  const repainted = findButtonByText(detail, "Cancelling…");
+  assert.equal(repainted.disabled, true, "repainted card button is locked while the POST is in flight");
+  repainted.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(env.cancelCalls().length, 1, "repainted button cannot duplicate the in-flight POST");
+  env.releaseCancel();
+  await waitFor(() => textTree(env.element("#toast-stack")).includes("Cancel requested"), { what: "202 toast after release" });
+  assert.equal(env.cancelCalls().length, 1, "exactly one POST /cancel for the whole interaction");
+});
+
+test("card timeline Cancelling… lock times out and restores the retryable button", async () => {
+  // Same lock-release path as the topbar: after the (test-shrunk) timeout the
+  // board repaints and the card button returns to "Cancel run", retryable.
+  const env = await bootCancelRunCardDetail({ meResponse: wipMe, cancelLockMs: 20 });
+  const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  findButtonByText(detail, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
+  await waitFor(() => findButtonByText(detail, "Cancelling…") != null, { what: "Cancelling… label on the card button" });
+  await waitFor(() => {
+    // The repaint rebuilds the detail, so re-fetch it each poll.
+    const d = findChildrenByClass(env.element("#board"), "card-detail")[0];
+    const b = d && findButtonByText(d, "Cancel run");
+    return !!b && b.disabled === false;
+  }, { what: "lock timeout to restore the card button" });
+  assert.equal(env.cancelCalls().length, 1, "lock timeout does not re-POST /cancel");
+});
+
+test("card timeline Cancel run returns to the retryable label after a rejected request", async () => {
+  const env = await bootCancelRunCardDetail({
+    meResponse: wipMe,
+    boardResponse: cancelRunCard(ciSession()),
+    cancelStatus: 403,
+    cancelErrorMsg: "github app lacks actions:write scope",
+  });
+  const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  const btn = findButtonByText(detail, "Cancel run");
+  btn.click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
+  await waitFor(() => findButtonByText(detail, "Cancel run") != null, { what: "button restored after the error" });
+  const again = findButtonByText(detail, "Cancel run");
+  assert.equal(again.disabled, false, "card button stays retryable after an error");
+});
+
+test("card timeline Cancel run 200 finalized_stale repaints the board instead of leaving Cancelling… on the card", async () => {
+  // Review #295: loadSessions() only repaints the sidebar and selectSession()
+  // leaves the factory view, so cancelAutomatedSession's 200 path must also
+  // re-render the board — otherwise the clicked card keeps its optimistically
+  // disabled "Cancelling…" button after the run is already closed hub-side.
+  // Use the env's boot session id so the post-cancel selectSession(id) refetch
+  // of /api/sessions/{id} resolves to the (now closed) mocked meta.
+  const closedBoard = cancelRunCard(ciSession({ session_id: "sess_1", status: "closed", running: false, ended_at: "2025-01-05T02:00:00Z" }));
+  const env = await bootCancelRunCardDetail({
+    meResponse: wipMe,
+    cancelStatus: 200,
+    boardResponse: cancelRunCard(ciSession({ session_id: "sess_1" })),
+    closedBoardResponse: closedBoard,
+  });
+  const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  const before = env.boardCalls();
+  findButtonByText(detail, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
+  await waitFor(() => env.boardCalls() > before, { what: "board repaint after the finalized_stale refresh" });
+  assert.equal(
+    findButtonByText(env.element("#board"), "Cancelling…"), null,
+    "repainted board carries no stale Cancelling… button");
+  assert.equal(
+    findButtonByText(env.element("#board"), "Cancel run"), null,
+    "repainted board shows the closed run (no cancel button)");
+  assert.ok(
+    textTree(env.element("#toast-stack")).includes("Run already ended on GitHub"),
+    "stale-run toast still shown after the repaint");
+});
+
+test("card timeline omits Cancel run when any gate fails", async () => {
+  const cases = [
+    { what: "closed session", me: wipMe, session: ciSession({ status: "closed" }) },
+    { what: "interactive kind", me: wipMe, session: ciSession({ session_kind: "interactive" }) },
+    { what: "planner kind", me: wipMe, session: ciSession({ session_kind: "planner" }) },
+    { what: "missing run_id", me: wipMe, session: ciSession({ run_id: "" }) },
+    { what: "non-numeric run_id", me: wipMe, session: ciSession({ run_id: "run-x" }) },
+    { what: "missing repo", me: wipMe, session: ciSession({ repo: "" }) },
+    { what: "read-only auth", me: noWriteMe, session: ciSession() },
+  ];
+  for (const c of cases) {
+    const env = await bootCancelRunCardDetail({ meResponse: c.me, boardResponse: cancelRunCard(c.session) });
+    const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+    assert.equal(findButtonByText(detail, "Cancel run"), null, `no Cancel run for ${c.what}`);
+    assert.ok(findButtonByText(detail, "Open transcript →"), `timeline still rendered for ${c.what}`);
+  }
 });
 
 test("session_updated refreshes the transcript and swaps the banner on active→closed", async () => {

@@ -1100,6 +1100,39 @@ function renderCardSessionRun(s) {
     selectSession(s.session_id, true);
   };
   run.append(open);
+  // Cancel the GitHub Actions run for an active automated session (issue
+  // #294). cancelAutomatedSession lives in app.js (loaded first, same global
+  // scope); the shared canCancelAutomatedRun gate applies the same rules as
+  // the sessions-view topbar. Once a cancel is accepted (202) this button
+  // locks into a disabled "Cancelling…" state (and renders that way on any
+  // board repaint while the id is in cancellingSessions) so a second click
+  // cannot re-POST; on a rejected request it returns to the retryable label.
+  if (canCancelAutomatedRun(s)) {
+    const cancelling = cancellingSessions.has(s.session_id);
+    const cancel = el("button", "bact", cancelling ? "Cancelling…" : "Cancel run");
+    cancel.type = "button";
+    cancel.title = `Cancel the GitHub Actions run #${s.run_id} backing this session`;
+    cancel.disabled = cancelling;
+    cancel.onclick = async () => {
+      if (!confirm(`Cancel GitHub Actions run #${s.run_id} on ${s.repo}?`)) return;
+      // Lock synchronously (before the await), like paintTopbar does: the
+      // cancellingSessions entry makes any in-flight repaint rebuild this
+      // button as a disabled "Cancelling…", so a board re-render cannot
+      // re-enable it and allow a duplicate POST /cancel (review #295).
+      cancellingSessions.add(s.session_id);
+      cancel.disabled = true;
+      cancel.textContent = "Cancelling…";
+      const ok = await cancelAutomatedSession(s.session_id, s.run_id);
+      if (!ok) {
+        // Rejected request: release the optimistic lock and restore the
+        // retryable label (cancelAutomatedSession toasts the hub message).
+        cancellingSessions.delete(s.session_id);
+        cancel.disabled = false;
+        cancel.textContent = "Cancel run";
+      }
+    };
+    run.append(cancel);
+  }
   return run;
 }
 
