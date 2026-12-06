@@ -65,9 +65,10 @@ type wbCard struct {
 	IssueNumber int    `json:"issue_number"`
 	PRNumber    int    `json:"pr_number"`
 	Issue       *struct {
-		Number int    `json:"number"`
-		Title  string `json:"title"`
-		State  string `json:"state"`
+		Number   int    `json:"number"`
+		Title    string `json:"title"`
+		State    string `json:"state"`
+		ClosedAt string `json:"closed_at"`
 	} `json:"issue"`
 	PR *struct {
 		Number         int      `json:"number"`
@@ -280,6 +281,78 @@ func TestBoardWebhookIssueEvent(t *testing.T) {
 		t.Fatalf("board_updated events after close = %d, want 2", n)
 	}
 	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookIssueClosedAtPreserved covers the closed_at regression
+// guard: a poller-seeded closed issue keeps its closed_at through a signed
+// issues/edited delivery whose payload lacks closed_at, on both the rendered
+// board and the persisted IssueCacheRecord. A later delivery that carries
+// closed_at (e.g. the close event itself) still wins.
+func TestBoardWebhookIssueClosedAtPreserved(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	seedBoardMeta(t, e.store, sessions.Metadata{
+		SessionID: "sess-closed-at", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 7,
+	})
+	// Poller-style seed: one sweep fetches a closed issue carrying its
+	// closed_at (issueData + persisted IssueCacheRecord).
+	e.fetcher.mu.Lock()
+	e.fetcher.issues["o/r#7"] = &hub.IssueInfo{
+		Number: 7, Title: "Closed issue", State: "closed",
+		ClosedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z",
+	}
+	e.fetcher.mu.Unlock()
+	e.w.PollOnce(context.Background())
+
+	boardClosedAt := func(t *testing.T) string {
+		t.Helper()
+		b := e.board(t)
+		for _, c := range b.Cards {
+			if c.IssueNumber == 7 && c.Issue != nil {
+				return c.Issue.ClosedAt
+			}
+		}
+		t.Fatalf("no issue-7 card on board: %+v", b.Cards)
+		return ""
+	}
+	if got := boardClosedAt(t); got != "2026-01-01T00:00:00Z" {
+		t.Fatalf("seeded board closed_at = %q, want 2026-01-01T00:00:00Z", got)
+	}
+
+	// An issues/edited delivery without closed_at must not blank it.
+	e.post(t, "issues", `{"action":"edited","issue":{"number":7,"title":"Closed issue","state":"closed",`+
+		`"body":"","updated_at":"2026-01-02T00:00:00Z"},"repository":{"full_name":"o/r"}}`)
+	if got := boardClosedAt(t); got != "2026-01-01T00:00:00Z" {
+		t.Fatalf("edited webhook blanked closed_at: %q", got)
+	}
+	rec := e.cachedIssue(t, "o/r", 7)
+	var info hub.IssueInfo
+	if err := json.Unmarshal(rec.Data, &info); err != nil {
+		t.Fatalf("decode cached issue: %v", err)
+	}
+	if info.ClosedAt != "2026-01-01T00:00:00Z" {
+		t.Fatalf("persisted IssueInfo closed_at = %q, want 2026-01-01T00:00:00Z", info.ClosedAt)
+	}
+	if rec.ClosedAt.IsZero() {
+		t.Fatalf("persisted IssueCacheRecord.ClosedAt is zero, want the seeded timestamp")
+	}
+
+	// A delivery that carries closed_at wins over the cached value.
+	e.post(t, "issues", `{"action":"closed","issue":{"number":7,"title":"Closed issue","state":"closed",`+
+		`"body":"","updated_at":"2026-01-03T00:00:00Z","closed_at":"2026-01-03T00:00:00Z"},`+
+		`"repository":{"full_name":"o/r"}}`)
+	if got := boardClosedAt(t); got != "2026-01-03T00:00:00Z" {
+		t.Fatalf("board closed_at after close event = %q, want 2026-01-03T00:00:00Z", got)
+	}
+	rec = e.cachedIssue(t, "o/r", 7)
+	if err := json.Unmarshal(rec.Data, &info); err != nil {
+		t.Fatalf("decode cached issue: %v", err)
+	}
+	if info.ClosedAt != "2026-01-03T00:00:00Z" {
+		t.Fatalf("persisted IssueInfo closed_at = %q, want 2026-01-03T00:00:00Z", info.ClosedAt)
+	}
 	e.assertNoSpawns(t)
 }
 

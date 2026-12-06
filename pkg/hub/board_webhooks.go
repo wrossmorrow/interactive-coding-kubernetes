@@ -72,6 +72,7 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 		Title:     iss.Title,
 		State:     iss.State,
 		UpdatedAt: iss.UpdatedAt,
+		ClosedAt:  iss.ClosedAt,
 		Labels:    iss.Labels,
 		HTMLURL:   iss.HTMLURL,
 		DependsOn: parseIssueDependencies(iss.Body),
@@ -85,6 +86,12 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
 			w.mu.Unlock()
 			return
+		}
+		// Monotonic closed_at: a payload without closed_at must never blank a
+		// cached closed timestamp (the poller sweep skips terminal cards, so
+		// a regression here would persist on settled cards indefinitely).
+		if info.ClosedAt == "" && cached.ClosedAt != "" {
+			info.ClosedAt = cached.ClosedAt
 		}
 	}
 	changed := !jsonDeepEqual(w.issueData[key], info)
