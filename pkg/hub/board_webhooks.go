@@ -87,10 +87,14 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 			w.mu.Unlock()
 			return
 		}
-		// Monotonic closed_at: a payload without closed_at must never blank a
-		// cached closed timestamp (the poller sweep skips terminal cards, so
-		// a regression here would persist on settled cards indefinitely).
-		if info.ClosedAt == "" && cached.ClosedAt != "" {
+		// Monotonic closed_at: a closed payload without closed_at must never
+		// blank a cached closed timestamp (the poller sweep skips terminal
+		// cards, so a regression here would persist on settled cards
+		// indefinitely). Only preserved while the payload state is still
+		// "closed": an "opened"/"reopened" delivery must clear a stale
+		// closed_at so an open card never reports a completion timestamp.
+		if info.ClosedAt == "" && cached.ClosedAt != "" &&
+			strings.EqualFold(strings.TrimSpace(iss.State), "closed") {
 			info.ClosedAt = cached.ClosedAt
 		}
 	}

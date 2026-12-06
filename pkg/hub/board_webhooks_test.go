@@ -288,7 +288,9 @@ func TestBoardWebhookIssueEvent(t *testing.T) {
 // guard: a poller-seeded closed issue keeps its closed_at through a signed
 // issues/edited delivery whose payload lacks closed_at, on both the rendered
 // board and the persisted IssueCacheRecord. A later delivery that carries
-// closed_at (e.g. the close event itself) still wins.
+// closed_at (e.g. the close event itself) still wins. A reopen (state
+// "open", no closed_at) clears the stale closed_at so the card never reports
+// a completion timestamp while open.
 func TestBoardWebhookIssueClosedAtPreserved(t *testing.T) {
 	t.Parallel()
 	e := newBoardWebhookEnv(t)
@@ -352,6 +354,25 @@ func TestBoardWebhookIssueClosedAtPreserved(t *testing.T) {
 	}
 	if info.ClosedAt != "2026-01-03T00:00:00Z" {
 		t.Fatalf("persisted IssueInfo closed_at = %q, want 2026-01-03T00:00:00Z", info.ClosedAt)
+	}
+
+	// A reopened delivery (state "open", no closed_at) must clear the stale
+	// closed_at instead of preserving it: an open card never reports a
+	// completion timestamp.
+	e.post(t, "issues", `{"action":"reopened","issue":{"number":7,"title":"Closed issue","state":"open",`+
+		`"body":"","updated_at":"2026-01-04T00:00:00Z"},"repository":{"full_name":"o/r"}}`)
+	if got := boardClosedAt(t); got != "" {
+		t.Fatalf("board closed_at after reopen = %q, want empty", got)
+	}
+	rec = e.cachedIssue(t, "o/r", 7)
+	if err := json.Unmarshal(rec.Data, &info); err != nil {
+		t.Fatalf("decode cached issue: %v", err)
+	}
+	if info.ClosedAt != "" || info.State != "open" {
+		t.Fatalf("persisted IssueInfo after reopen = %+v, want state open with empty closed_at", info)
+	}
+	if !rec.ClosedAt.IsZero() {
+		t.Fatalf("persisted IssueCacheRecord.ClosedAt after reopen = %v, want zero", rec.ClosedAt)
 	}
 	e.assertNoSpawns(t)
 }
