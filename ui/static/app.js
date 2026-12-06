@@ -983,11 +983,19 @@ async function resyncActive() {
   if (st.success) S.state = st.data;
   clearTranscript();
   S.history = [];
-  // Resync replays history through historyMessage (not apply), so the audit
-  // verdict trackers cannot be rebuilt here — reset per issue #288.
+  // Resync replays history through historyMessage (not apply): reset the
+  // audit verdict trackers per issue #288, then re-derive them from the
+  // replayed transcript so a prior READY verdict still surfaces the "Cut
+  // release" affordance after a reload/reconnect (issue #314). A buffered
+  // agent_start (new run) still resets afterwards via apply().
   auditVerdict = null; auditLastAssistantText = ""; auditFirstUserText = "";
   const messages = msgs.success ? msgs.data.messages || [] : [];
-  for (const m of messages) historyMessage(m);
+  for (const m of messages) {
+    if (m.role === "assistant") auditLastAssistantText = textOf(m.content);
+    else if (m.role === "user" && !auditFirstUserText) auditFirstUserText = textOf(m.content);
+    historyMessage(m);
+  }
+  maybeRecordAuditVerdict();
   if (!messages.length) {
     const wrap = el("div", "empty");
     wrap.append(el("div", "", `Session ready · ${S.state?.model?.name || "model"}`), el("div", "hints", "/ commands · ! bash · /pause · /close"));
@@ -1713,9 +1721,10 @@ function openPreReleaseAuditModal() {
 
 // ---------------------------------------------------------------- pre-release audit verdict → cut release (issue #288)
 
-// Per-session Pre-release Audit verdict state, reset on session switch and
-// resync (and on the start of a new run): "READY" | "HOLD" | null. Only READY
-// produces a topbar affordance; HOLD is recorded but inert.
+// Per-session Pre-release Audit verdict state, reset on session switch (and
+// on the start of a new run; re-derived from replayed history on resync per
+// issue #314): "READY" | "HOLD" | null. Only READY produces a topbar
+// affordance; HOLD is recorded but inert.
 let auditVerdict = null;
 let auditLastAssistantText = "";
 let auditFirstUserText = "";
