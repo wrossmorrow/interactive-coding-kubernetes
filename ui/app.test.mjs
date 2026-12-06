@@ -799,6 +799,42 @@ test("Cancel run error toasts the hub message outside the transcript and leaves 
   assert.equal(again.disabled, false, "button stays enabled for a retry");
 });
 
+test("topbar Cancel run locks optimistically in flight so a double-click posts once", async () => {
+  // Review #295: the topbar button must lock synchronously on click (the
+  // same pattern the board card timeline uses) — between confirm() and the
+  // 202 arriving the button is already disabled "Cancelling…", so a
+  // double-click cannot fire a duplicate POST /cancel.
+  const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta });
+  const btn = tbButton(env, "Cancel run");
+  btn.click();
+  assert.equal(btn.disabled, true, "button disabled synchronously on click, before the 202");
+  assert.equal(btn.textContent, "Cancelling…", "label flips synchronously on click");
+  btn.click(); // double-click while the first request is in flight
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(env.cancelCalls().length, 1, "double-click posts /cancel exactly once");
+});
+
+test("topbar Cancel run reverts the optimistic lock to a retryable button on error", async () => {
+  // The rejected path must release the optimistic cancellingSessions lock so
+  // the same button returns to an enabled "Cancel run" (no repaint needed).
+  const env = await bootApp({
+    meResponse: wipMe,
+    metaOverride: cancelRunMeta,
+    cancelStatus: 403,
+    cancelErrorMsg: "nope",
+  });
+  const btn = tbButton(env, "Cancel run");
+  btn.click();
+  assert.equal(btn.disabled, true, "button locked optimistically on click");
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  await waitFor(() => textTree(env.element("#toast-stack")).includes("cancel failed: nope"), { what: "error toast" });
+  assert.equal(btn.disabled, false, "same button element re-enabled after rejection");
+  assert.equal(btn.textContent, "Cancel run", "label reverted to the retryable one");
+  btn.click(); // retry must go through again
+  await waitFor(() => env.cancelCalls().length === 2, { what: "retry cancel POST" });
+});
+
 test("Cancelling… lock times out when the closed repaint never arrives and returns the button to retryable", async () => {
   // Dropped SSE / hub restart / stuck archiver: the 202 lock must not disable
   // the button forever; after the (test-shrunk) timeout it repaints as a

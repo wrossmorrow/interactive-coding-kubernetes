@@ -773,18 +773,32 @@ function paintTopbar(meta) {
     forkBtn.onclick = () => openForkModal(meta);
     acts.append(forkBtn);
   }
-  // Cancel run for an active automated CI session (issue #294). While a
-  // cancel request is in flight (202) the button stays disabled with the
-  // "Cancelling…" label until session_updated flips the session to closed,
-  // at which point the closed → Fork repaint above replaces it.
+  // Cancel run for an active automated CI session (issue #294). The click
+  // handler locks the button optimistically (disabled "Cancelling…" and a
+  // cancellingSessions entry, synchronously before the await) so a double-
+  // click cannot re-POST /cancel while the first request is in flight — the
+  // same pattern the board card timeline uses. The lock persists until
+  // session_updated flips the session to closed (the closed → Fork repaint
+  // above replaces it), the lock timeout releases it, or a failed request
+  // reverts it to a retryable "Cancel run".
   if (canCancelAutomatedRun(meta)) {
     const cancelling = cancellingSessions.has(meta.session_id);
     const cancelBtn = el("button", "btn danger", cancelling ? "Cancelling…" : "Cancel run");
     cancelBtn.disabled = cancelling;
     cancelBtn.title = `Cancel the GitHub Actions run #${meta.run_id} backing this session`;
-    cancelBtn.onclick = () => {
+    cancelBtn.onclick = async () => {
       if (!window.confirm(`Cancel GitHub Actions run #${meta.run_id} on ${meta.repo}?`)) return;
-      void cancelAutomatedSession(meta.session_id, meta.run_id);
+      cancellingSessions.add(meta.session_id);
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "Cancelling…";
+      const ok = await cancelAutomatedSession(meta.session_id, meta.run_id);
+      if (!ok) {
+        // Rejected request: release the optimistic lock and restore the
+        // retryable label (cancelAutomatedSession toasts the hub message).
+        cancellingSessions.delete(meta.session_id);
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = "Cancel run";
+      }
     };
     acts.append(cancelBtn);
   }
