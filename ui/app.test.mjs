@@ -270,10 +270,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       const verb = url.endsWith("/archive") ? "archive" : "unarchive";
       return ok({ session_id: id, archived: verb === "archive", archived_at: verb === "archive" ? "2025-01-02T00:00:00Z" : "" });
     }
-    if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix" || url === "/api/board/releases" || url === "/api/board/workflow-dispatches") {
+    if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix" || url === "/api/board/releases" || url === "/api/board/tags" || url === "/api/board/workflow-dispatches") {
       if (issuesGate) await issuesGate.promise;
       if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
       if (url === "/api/board/workflow-dispatches") return ok({ success: true, repo: body ? body.repo : "", workflow: body ? body.workflow : "", ref: body ? body.ref : "" });
+      if (url === "/api/board/tags") return ok({ success: true, tag_name: body ? body.tag_name : "", ref: `refs/tags/${(body && body.tag_name) || "v0.0.0"}` });
       if (url === "/api/board/releases") return ok({ success: true, tag_name: body ? body.tag_name : "", html_url: `https://github.com/${(body && body.repo) || "owner/repo"}/releases/tag/${(body && body.tag_name) || "v0.0.0"}` });
       if (url === "/api/board/issues" && boardIssueWarning) return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", queued_solve: true, queued_solve_warning: boardIssueWarning });
       return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1" });
@@ -414,7 +415,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     },
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
     setBoardStatus(status) { boardStatusOverride = status; },
-    boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues" || c.url === "/api/board/releases" || c.url === "/api/board/workflow-dispatches"); },
+    boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues" || c.url === "/api/board/releases" || c.url === "/api/board/tags" || c.url === "/api/board/workflow-dispatches"); },
     prDiffCalls() { return calls.filter((c) => c.url.startsWith("/api/board/pr-diff")); },
     prActionCalls() { return calls.filter((c) => c.url === "/api/board/pr/review" || c.url === "/api/board/pr/automerge" || c.url === "/api/board/pr/merge"); },
     settingsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/settings` && c.method === "POST"); },
@@ -3258,7 +3259,7 @@ test("Cut release detects the audit session from the first user message when the
   await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release button" });
 });
 
-test("Cut release modal prefills the next patch tag and POSTs /api/board/releases", async () => {
+test("Cut release modal prefills the next patch tag and POSTs /api/board/tags by default", async () => {
   const env = await bootAuditSession();
   fireAuditRunEnd(env, "all clear\n`READY`");
   await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release button" });
@@ -3269,16 +3270,37 @@ test("Cut release modal prefills the next patch tag and POSTs /api/board/release
   assert.equal(env.element("#cr-repo-input-wrap").hidden, true, "editable repo input hidden when the meta repo exists");
   assert.equal(env.element("#cr-commitish").value, "", "advanced target_commitish empty by default");
   assert.equal(env.element("#cr-commitish-wrap").hidden, false, "target commit-ish shown in tag mode");
+  assert.equal(env.element("#cr-also-release-wrap").hidden, false, "also-create-release toggle shown in tag mode");
+  assert.equal(!!env.element("#cr-also-release").checked, false, "also-create-release unchecked by default");
   assert.equal(env.element("#cr-workflow").hidden, true, "no dispatch line when the repo has no release workflow");
   assert.equal(env.element("#cr-ref-wrap").hidden, true, "ref input hidden in tag mode");
   assert.equal(env.element("#cr-dry-run-wrap").hidden, true, "dry_run checkbox hidden in tag mode");
   env.element("#cr-commitish").value = "abc1234";
   env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
-  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/releases"), { what: "releases POST" });
-  const call = env.boardActionCalls().find((c) => c.url === "/api/board/releases");
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/tags"), { what: "tags POST" });
+  const call = env.boardActionCalls().find((c) => c.url === "/api/board/tags");
   assert.deepEqual(call.body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "abc1234" });
+  assert.ok(!env.boardActionCalls().some((c) => c.url === "/api/board/releases"), "no releases POST by default (tag-only)");
   await waitFor(() => env.element("#cut-release-modal").hidden === true, { what: "modal closed after success" });
   assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop closed after success");
+});
+
+test("Cut release tag mode also POSTs /api/board/releases when the Advanced toggle is checked", async () => {
+  const env = await bootAuditSession();
+  fireAuditRunEnd(env, "all clear\n`READY`");
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release button" });
+  findButtonByText(env.element("#tb-actions"), "Cut release").click();
+  await waitFor(() => env.element("#cr-tag").value === "v1.2.4", { what: "modal prefill" });
+  env.element("#cr-also-release").checked = true;
+  env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/tags"), { what: "tags POST" });
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/releases"), { what: "releases POST" });
+  const calls = env.boardActionCalls().filter((c) => c.url === "/api/board/tags" || c.url === "/api/board/releases");
+  assert.equal(calls[0].url, "/api/board/tags", "tag created first");
+  assert.equal(calls[1].url, "/api/board/releases", "release created second");
+  assert.deepEqual(calls[0].body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "" });
+  assert.deepEqual(calls[1].body, { repo: "owner/repo", tag_name: "v1.2.4" }, "release attaches to the existing tag: no target_commitish");
+  await waitFor(() => env.element("#cut-release-modal").hidden === true, { what: "modal closed after success" });
 });
 
 test("Cut release submit surfaces the API error inline and keeps the modal open", async () => {
@@ -3330,6 +3352,14 @@ test("Cut release dispatch mode sends dry_run \"true\" when checked and honors a
   await waitFor(() => env.element("#cut-release-modal").hidden === true, { what: "modal closed after success" });
 });
 
+test("Cut release dispatch mode hides the also-create-release toggle", async () => {
+  const env = await bootCutReleaseDispatch();
+  assert.equal(env.element("#cr-also-release-wrap").hidden, true, "also-create-release toggle hidden in dispatch mode");
+  env.element("#cr-force-tag").checked = true;
+  env.element("#cr-force-tag")._fire("change", {});
+  assert.equal(env.element("#cr-also-release-wrap").hidden, false, "also-create-release toggle back in tag mode");
+});
+
 test("Cut release escape hatch forces the tag path in a repo with a release workflow", async () => {
   const env = await bootCutReleaseDispatch();
   env.element("#cr-force-tag").checked = true;
@@ -3339,9 +3369,10 @@ test("Cut release escape hatch forces the tag path in a repo with a release work
   assert.equal(env.element("#cr-commitish-wrap").hidden, false, "target commit-ish back in tag mode");
   env.element("#cr-commitish").value = "abc1234";
   env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
-  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/releases"), { what: "releases POST" });
-  const call = env.boardActionCalls().find((c) => c.url === "/api/board/releases");
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/tags"), { what: "tags POST" });
+  const call = env.boardActionCalls().find((c) => c.url === "/api/board/tags");
   assert.deepEqual(call.body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "abc1234" });
+  assert.ok(!env.boardActionCalls().some((c) => c.url === "/api/board/releases"), "no releases POST by default (tag-only)");
   assert.ok(!env.boardActionCalls().some((c) => c.url === "/api/board/workflow-dispatches"), "no dispatch POST after forcing tag mode");
 });
 

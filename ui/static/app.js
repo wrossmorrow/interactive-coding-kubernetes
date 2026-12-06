@@ -1788,12 +1788,17 @@ async function resolveLatestTag(repo) {
 // openCutReleaseModal opens the cut-release dialog for an audit READY verdict:
 // read-only repo display (editable input fallback when the session meta has no
 // repo), tag pre-filled with the next patch version, and optional advanced
-// target_commitish. Submission goes through POST /api/board/releases (the same
-// postBoardAction path as the other board actions). When the repo has a
-// release workflow (.github/workflows/release.yml|yaml, detected via
+// target_commitish. When the repo has a release workflow
+// (.github/workflows/release.yml|yaml, detected via
 // GET /api/board/workflow-dispatch-target), the modal switches into dispatch
-// mode and submits via POST /api/board/workflow-dispatches instead; the
-// "Create release + tag instead" escape hatch forces the tag path back.
+// mode and submits via POST /api/board/workflow-dispatches; the "Create
+// release + tag instead" escape hatch forces the tag path back.
+// Otherwise (the default), submitting creates a lightweight git tag only via
+// POST /api/board/tags — the tag push fires on: push: tags: workflows with no
+// duplicate release drafts. With the Advanced "Also create GitHub Release"
+// toggle checked, the modal additionally POSTs /api/board/releases with the
+// same tag_name afterwards (tag first, so each failure is individually
+// visible).
 let cutReleaseRepo = "";
 let cutReleaseWorkflow = null; // {workflow, path, name} when dispatch mode is available
 let cutReleaseSeq = 0; // bumped per open so a late detection fetch cannot repaint a newer modal
@@ -1823,6 +1828,8 @@ async function openCutReleaseModal(sessionId, fallbackRepo) {
   if (dryRun) dryRun.checked = false;
   const forceTag = $("#cr-force-tag");
   if (forceTag) forceTag.checked = false;
+  const alsoRelease = $("#cr-also-release");
+  if (alsoRelease) alsoRelease.checked = false;
   applyCutReleaseMode();
   const errBox = $("#cr-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
@@ -1866,9 +1873,10 @@ function cutReleaseDispatchMode() {
   return !!cutReleaseWorkflow && !(forceTag && forceTag.checked);
 }
 
-// applyCutReleaseMode toggles the cut-release modal between tag mode (POST
-// /api/board/releases) and dispatch mode (POST /api/board/workflow-dispatches
-// with {ref, inputs: {version, dry_run}}).
+// applyCutReleaseMode toggles the cut-release modal between tag mode
+// (POST /api/board/tags, plus an optional POST /api/board/releases via the
+// "Also create GitHub Release" toggle) and dispatch mode
+// (POST /api/board/workflow-dispatches with {ref, inputs: {version, dry_run}}).
 function applyCutReleaseMode() {
   const dispatch = cutReleaseDispatchMode();
   const set = (sel, hidden) => { const e = $(sel); if (e) e.hidden = hidden; };
@@ -1880,6 +1888,7 @@ function applyCutReleaseMode() {
   set("#cr-ref-wrap", !dispatch);
   set("#cr-dry-run-wrap", !dispatch);
   set("#cr-commitish-wrap", dispatch);
+  set("#cr-also-release-wrap", dispatch);
   set("#cr-force-tag-wrap", !cutReleaseWorkflow);
 }
 $("#cr-force-tag").addEventListener("change", applyCutReleaseMode);
@@ -1919,11 +1928,21 @@ $("#cut-release-modal").addEventListener("submit", async (e) => {
       return;
     }
     const commitish = ($("#cr-commitish").value || "").trim();
-    const data = await postBoardAction("/api/board/releases", { repo, tag_name: tagName, target_commitish: commitish });
+    // Tag-first default: create only the lightweight tag (POST /api/board/tags),
+    // so the tag push fires on: push: tags: workflows with no duplicate
+    // release draft. Optionally follow with a GitHub Release on the existing
+    // tag (no target_commitish — the tag already exists). Two sequential
+    // user-token calls keep each failure individually visible.
+    await postBoardAction("/api/board/tags", { repo, tag_name: tagName, target_commitish: commitish });
+    const also = $("#cr-also-release");
+    let releaseData = null;
+    if (also && also.checked) {
+      releaseData = await postBoardAction("/api/board/releases", { repo, tag_name: tagName });
+    }
     $("#cut-release-modal").hidden = true;
     $("#modal-backdrop").hidden = true;
-    const n = notice("info", `release ${tagName} created for ${repo}`);
-    const url = data && data.html_url ? String(data.html_url) : "";
+    const n = notice("info", releaseData ? `release ${tagName} created for ${repo}` : `tag ${tagName} created for ${repo}`);
+    const url = releaseData && releaseData.html_url ? String(releaseData.html_url) : "";
     if (url) {
       const a = el("a", "", url);
       a.href = url;
