@@ -602,6 +602,7 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 				Title:          c.pr.Title,
 				State:          c.pr.State,
 				Merged:         c.pr.Merged,
+				Draft:          c.pr.Draft,
 				MergedAt:       c.pr.MergedAt,
 				MergeCommitSHA: c.pr.MergeCommitSHA,
 				Base:           c.pr.Base,

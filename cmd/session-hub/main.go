@@ -358,6 +358,11 @@ func main() {
 			}
 			board := hub.NewTaskWatcher(srv, fetcher, time.Duration(*boardInterval)*time.Second, boardOpts...)
 			srv.SetTaskWatcher(board)
+			// Wire parsed webhook events into the watcher's caches for
+			// sub-second board updates (zero GitHub polling for data events).
+			// With no board watcher the hook stays nil: deliveries are still
+			// accepted with 200 and ignored.
+			srv.SetGitHubWebhookHandler(board.HandleGitHubWebhookEvent)
 			stopBoard := board.Start(context.Background())
 			defer stopBoard()
 		}
