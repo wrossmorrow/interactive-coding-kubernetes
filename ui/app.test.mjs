@@ -3384,6 +3384,21 @@ test("Cut release dispatch failure surfaces the API error inline and keeps the m
   assert.equal(env.element("#cut-release-modal").hidden, false, "modal stays open on failure");
 });
 
+// Issue #310: the Cut release modal must render as a solid panel like the
+// other modals, not as bare content on the backdrop. Layout is only
+// verifiable from app.css directly (the fake-DOM harness is ID-based).
+test("app.css: #cut-release-modal has the standard modal panel styling (issue #310)", () => {
+  const css = readUI("app.css");
+  assert.match(css, /#cut-release-modal \{[^}]*background: var\(--bgElevated\); border: 1px solid var\(--borderAccent\);[^}]*padding: 16px; width: 420px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px;[^}]*\}/);
+  assert.match(css, /#cut-release-modal\[hidden\] \{ display: none; \}/);
+  assert.match(css, /#cut-release-modal label \{ display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var\(--muted\); \}/);
+  assert.match(css, /#cut-release-modal label\[hidden\] \{ display: none; \}/);
+  assert.match(css, /#cut-release-modal input \{[^}]*background: var\(--bg\); border: 1px solid var\(--border\); padding: 5px 8px; color: var\(--fg\);[^}]*\}/);
+  assert.match(css, /#cut-release-modal #cr-dry-run-wrap, #cut-release-modal #cr-force-tag-wrap \{ flex-direction: row; align-items: center; gap: 6px; color: var\(--fg\); \}/);
+  assert.match(css, /#cut-release-modal #cr-dry-run-wrap input, #cut-release-modal #cr-force-tag-wrap input \{ width: auto; \}/);
+  assert.match(css, /#cut-release-modal #cr-advanced summary \{[^}]*font-size: 12px; color: var\(--muted\);[^}]*\}/);
+});
+
 test("Pre-release Audit pins the Repo field and hints the pin", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
   await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
