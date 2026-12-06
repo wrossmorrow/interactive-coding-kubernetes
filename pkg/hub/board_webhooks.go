@@ -198,6 +198,7 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		Number:         pr.Number,
 		Title:          pr.Title,
 		State:          pr.State,
+		UpdatedAt:      pr.UpdatedAt,
 		Merged:         pr.Merged,
 		MergedAt:       pr.MergedAt,
 		MergeCommitSHA: pr.MergeCommitSHA,
@@ -214,6 +215,39 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	}
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%d", repo, pr.Number)
+	changed := false
+	if cached := w.prData[key]; cached != nil {
+		// Stale guard (mirrors webhookIssue): a cached PR strictly newer
+		// than the payload wins, so a GitHub retry that lands after the
+		// poller already fetched newer state cannot clobber the cache
+		// (fetchPR 304s otherwise and could never repair it). Merge
+		// evidence is exempt: a late merged delivery whose payload is
+		// older than the freshly-polled cache must still land, since
+		// the cache lacks merge state and fetchPR would 304 the repair.
+		// Only the merge fields carry over — the cached record's newer
+		// Title/UpdatedAt/Labels/etc. stay authoritative.
+		cachedAt := parseCacheTime(cached.UpdatedAt)
+		payloadAt := parseCacheTime(pr.UpdatedAt)
+		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
+			if info.Merged && !cached.Merged {
+				cached.Merged = true
+				cached.State = "closed"
+				if cached.MergeCommitSHA == "" {
+					cached.MergeCommitSHA = info.MergeCommitSHA
+				}
+				if cached.MergedAt == "" {
+					cached.MergedAt = info.MergedAt
+				}
+				changed = true
+			}
+			w.mu.Unlock()
+			if changed {
+				w.upsertPRCache(ctx, repo, pr.Number)
+				w.broadcastWebhookUpdate()
+			}
+			return
+		}
+	}
 	if cached := w.prData[key]; cached != nil && cached.Merged && !info.Merged {
 		info.Merged = true
 		info.State = "closed"
@@ -224,7 +258,7 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 			info.MergedAt = cached.MergedAt
 		}
 	}
-	changed := !jsonDeepEqual(w.prData[key], info)
+	changed = !jsonDeepEqual(w.prData[key], info)
 	w.prData[key] = info
 	w.mu.Unlock()
 	if changed {
@@ -253,8 +287,37 @@ func (w *TaskWatcher) webhookReview(ctx context.Context, rv *GitHubWebhookReview
 		SubmittedAt: rv.SubmittedAt,
 	}
 	review.User.Login = rv.User.Login
+	// A "dismissed" delivery is terminal for this review ID: record the
+	// DISMISSED state so deriveReviewState stops counting it and a replayed
+	// submitted/edited delivery cannot resurrect the old approval.
+	if strings.EqualFold(strings.TrimSpace(rv.Action), "dismissed") {
+		review.State = "DISMISSED"
+	}
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%d", repo, rv.PullRequest.Number)
+	for i := range w.reviewsData[key] {
+		if w.reviewsData[key][i].ID != review.ID {
+			continue
+		}
+		// Stale guard (mirrors webhookIssue/webhookPullRequest): a cached
+		// same-ID review that is dismissed or strictly newer by
+		// submitted_at wins over the payload.
+		cached := &w.reviewsData[key][i]
+		if strings.EqualFold(cached.State, "DISMISSED") {
+			w.mu.Unlock()
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(rv.Action), "dismissed") {
+			break
+		}
+		cachedAt := parseCacheTime(cached.SubmittedAt)
+		payloadAt := parseCacheTime(rv.SubmittedAt)
+		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
+			w.mu.Unlock()
+			return
+		}
+		break
+	}
 	list := make([]PullReview, 0, len(w.reviewsData[key])+1)
 	list = append(list, w.reviewsData[key]...)
 	replaced := false

@@ -574,6 +574,113 @@ func TestBoardWebhookTagEvent(t *testing.T) {
 	e.assertNoSpawns(t)
 }
 
+// TestBoardWebhookPullRequestStaleDelivery covers the out-of-order pull_request
+// guard: a retry delivery whose updated_at is older than the cached PR must
+// not clobber the cache — no broadcast and no store write (the poller 304s
+// and could never repair it).
+func TestBoardWebhookPullRequestStaleDelivery(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", wbPRBody(52, `"updated_at":"2026-01-02T00:00:00Z",`))
+	rec1, env1 := e.cachedPR(t, "o/r", 52)
+	if env1.Pull == nil || env1.Pull.UpdatedAt != "2026-01-02T00:00:00Z" {
+		t.Fatalf("cached pull UpdatedAt = %+v, want 2026-01-02T00:00:00Z", env1.Pull)
+	}
+
+	// Stale retry: older updated_at with a stale title.
+	updates := e.boardUpdates(t)
+	e.post(t, "pull_request", `{"action":"opened","pull_request":{"number":52,"title":"Stale title","state":"open",`+
+		`"updated_at":"2026-01-01T00:00:00Z",`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	if n := e.boardUpdates(t); n != updates {
+		t.Fatalf("stale pull_request delivery broadcast %d events, want 0", n-updates)
+	}
+	rec2, env2 := e.cachedPR(t, "o/r", 52)
+	if env2.Pull == nil || env2.Pull.Title != "Webhook PR" || env2.Pull.UpdatedAt != "2026-01-02T00:00:00Z" {
+		t.Fatalf("stale pull_request delivery clobbered the cache: %+v", env2.Pull)
+	}
+	if !rec2.FetchedAt.Equal(rec1.FetchedAt) {
+		t.Fatalf("stale pull_request delivery wrote through the store (FetchedAt %v -> %v)", rec1.FetchedAt, rec2.FetchedAt)
+	}
+
+	// A genuinely newer delivery (later updated_at) still applies.
+	e.post(t, "pull_request", `{"action":"edited","pull_request":{"number":52,"title":"Newer title","state":"open",`+
+		`"updated_at":"2026-01-03T00:00:00Z",`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	if n := e.boardUpdates(t); n != updates+1 {
+		t.Fatalf("newer pull_request delivery broadcast %d events, want 1", n-updates)
+	}
+	_, env3 := e.cachedPR(t, "o/r", 52)
+	if env3.Pull == nil || env3.Pull.Title != "Newer title" || env3.Pull.UpdatedAt != "2026-01-03T00:00:00Z" {
+		t.Fatalf("newer pull_request delivery did not apply: %+v", env3.Pull)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookReviewStaleDelivery covers the out-of-order review guards:
+//  1. a retry with an older submitted_at must not clobber a newer cached
+//     same-ID review;
+//  2. a dismissed delivery flips the review to DISMISSED (chip unreviewed);
+//  3. a replayed submitted delivery cannot resurrect the approved state.
+func TestBoardWebhookReviewStaleDelivery(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", wbPRBody(52, ""))
+	e.post(t, "pull_request_review", `{"action":"submitted","review":{`+
+		`"id":777,"state":"APPROVED","body":"lgtm","commit_id":"h52",`+
+		`"html_url":"http://x/review/777","submitted_at":"2026-01-02T00:00:00Z",`+
+		`"user":{"login":"rev"},"pull_request":{"number":52}},"repository":{"full_name":"o/r"}}`)
+
+	// Stale retry: same ID, older submitted_at, stale state.
+	updates := e.boardUpdates(t)
+	e.post(t, "pull_request_review", `{"action":"submitted","review":{`+
+		`"id":777,"state":"COMMENTED","body":"old","commit_id":"h52",`+
+		`"html_url":"http://x/review/777","submitted_at":"2026-01-01T00:00:00Z",`+
+		`"user":{"login":"rev"},"pull_request":{"number":52}},"repository":{"full_name":"o/r"}}`)
+	if n := e.boardUpdates(t); n != updates {
+		t.Fatalf("stale review delivery broadcast %d events, want 0", n-updates)
+	}
+	_, env := e.cachedPR(t, "o/r", 52)
+	if len(env.Reviews) != 1 || env.Reviews[0].State != "APPROVED" || env.Reviews[0].SubmittedAt != "2026-01-02T00:00:00Z" {
+		t.Fatalf("stale review delivery clobbered the cache: %+v", env.Reviews)
+	}
+
+	// Dismissal: the cached review flips to DISMISSED and the chip drops.
+	e.post(t, "pull_request_review", `{"action":"dismissed","review":{`+
+		`"id":777,"state":"APPROVED","body":"lgtm","commit_id":"h52",`+
+		`"html_url":"http://x/review/777","submitted_at":"2026-01-02T00:00:00Z",`+
+		`"user":{"login":"rev"},"pull_request":{"number":52}},"repository":{"full_name":"o/r"}}`)
+	b := e.board(t)
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 && b.Cards[i].PR != nil && b.Cards[i].PR.ReviewState != "unreviewed" {
+			t.Fatalf("dismissed review review_state = %q, want unreviewed", b.Cards[i].PR.ReviewState)
+		}
+	}
+	_, env = e.cachedPR(t, "o/r", 52)
+	if len(env.Reviews) != 1 || env.Reviews[0].State != "DISMISSED" {
+		t.Fatalf("dismissed review not recorded: %+v", env.Reviews)
+	}
+
+	// Replayed submitted delivery (same submitted_at) must not resurrect.
+	updates = e.boardUpdates(t)
+	e.post(t, "pull_request_review", `{"action":"submitted","review":{`+
+		`"id":777,"state":"APPROVED","body":"lgtm","commit_id":"h52",`+
+		`"html_url":"http://x/review/777","submitted_at":"2026-01-02T00:00:00Z",`+
+		`"user":{"login":"rev"},"pull_request":{"number":52}},"repository":{"full_name":"o/r"}}`)
+	if n := e.boardUpdates(t); n != updates {
+		t.Fatalf("replayed review delivery broadcast %d events, want 0", n-updates)
+	}
+	_, env = e.cachedPR(t, "o/r", 52)
+	if len(env.Reviews) != 1 || env.Reviews[0].State != "DISMISSED" {
+		t.Fatalf("replayed review delivery resurrected the approval: %+v", env.Reviews)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
 // TestBoardWebhookStaleGuards covers the out-of-order protections:
 //  1. a merged pull_request delivery followed by a stale "open" payload must
 //     not demote the cached merge state;
@@ -747,5 +854,55 @@ func TestBoardWebhookTagCoalescing(t *testing.T) {
 	waitForCondition(t, 5*time.Second, func() bool {
 		return e.boardUpdates(t) >= 1
 	}, "tag webhook never broadcast board_updated")
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookStaleMergedApplied covers the merge-evidence exemption to
+// the PR stale guard: a late merged delivery whose updated_at predates a
+// freshly-polled cached PR must still land its merge fields, so the board
+// converges on the merge immediately instead of one poll later — while the
+// fresher cached non-merge fields (title/updated_at) are retained rather
+// than regressed to the stale payload's snapshot.
+func TestBoardWebhookStaleMergedApplied(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	// Poller-like fresh delivery: cache holds open state, updated_at newer
+	// than the merge delivery that follows.
+	e.post(t, "pull_request", `{"action":"synchronize","pull_request":{"number":52,"title":"Fresh title","state":"open",`+
+		`"updated_at":"2026-01-03T00:00:00Z","merged":false,`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	// Late merged delivery with an older updated_at: stale by timestamp but
+	// carries merge evidence the cache lacks, so only the merge fields must
+	// be carried over the fresher cached record.
+	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Stale title","state":"closed",`+
+		`"updated_at":"2026-01-02T00:00:00Z","merged":true,"merged_at":"2026-01-02T12:00:00Z","merge_commit_sha":"m52",`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+
+	b := e.board(t)
+	var pr *wbCard
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 {
+			pr = &b.Cards[i]
+		}
+	}
+	if pr == nil || pr.PR == nil {
+		t.Fatalf("no PR-52 card on board: %+v", b.Cards)
+	}
+	if !pr.PR.Merged || pr.PR.MergeCommitSHA != "m52" || pr.PR.State != "closed" {
+		t.Fatalf("late merged delivery was dropped by the stale guard: %+v", pr.PR)
+	}
+	if pr.PR.Title != "Fresh title" {
+		t.Fatalf("stale payload regressed fresher cached title: %+v", pr.PR)
+	}
+	rec, env := e.cachedPR(t, "o/r", 52)
+	if !rec.Merged || rec.MergeCommitSHA != "m52" {
+		t.Fatalf("persisted merge state missing: rec=%+v", rec)
+	}
+	if env.Pull == nil || env.Pull.Title != "Fresh title" || env.Pull.UpdatedAt != "2026-01-03T00:00:00Z" ||
+		!env.Pull.Merged || env.Pull.MergeCommitSHA != "m52" || env.Pull.MergedAt != "2026-01-02T12:00:00Z" {
+		t.Fatalf("persisted record regressed to the stale payload: %+v", env.Pull)
+	}
+	e.assertNoFetcherCalls(t)
 	e.assertNoSpawns(t)
 }

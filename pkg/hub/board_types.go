@@ -118,9 +118,13 @@ type boardResponse struct {
 
 // PullInfo is the subset of GitHub's pulls response used by the board.
 type PullInfo struct {
-	Number         int      `json:"number"`
-	Title          string   `json:"title"`
-	State          string   `json:"state"`
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	State  string `json:"state"`
+	// UpdatedAt is GitHub's last-modified timestamp for the PR; webhook
+	// write-through uses it as the freshness signal for stale-delivery
+	// guards (see webhookPullRequest).
+	UpdatedAt      string   `json:"updated_at,omitempty"`
 	Merged         bool     `json:"merged"`
 	Draft          bool     `json:"draft,omitempty"`
 	MergedAt       string   `json:"merged_at"`
