@@ -22,6 +22,32 @@ const resultText = (r) => !r ? "" : typeof r === "string" ? r : Array.isArray(r)
 const lineCount = (s) => !s ? 0 : s.replace(/\n$/, "").split("\n").length;
 const home = (p) => p ? p.replace(/^\/home\/[^/]+/, "~") : p;
 
+// ---------------------------------------------------------------- modal exclusivity
+
+// MODAL_PANEL_IDS names every panel that shares #modal-backdrop. All openers
+// must go through showOnlyModal so exactly one panel is visible at a time: the
+// backdrop is a flex row, so two unhidden panels render side-by-side (issue #317).
+const MODAL_PANEL_IDS = ["fork-modal", "new-modal", "issue-modal", "cut-release-modal", "policy-modal", "release-modal"];
+
+// modalOpenSeq is a monotonic generation counter bumped at the entry of every
+// modal-opening path (mirroring cutReleaseSeq). Async openers capture it before
+// their first await and abort the show step when it has moved on, so a late-
+// resolving fetch can never paint a superseded modal over a newer one: last
+// click wins.
+let modalOpenSeq = 0;
+
+// showOnlyModal hides every modal panel, reveals the shared backdrop, then
+// reveals only the target panel.
+function showOnlyModal(id) {
+  for (const pid of MODAL_PANEL_IDS) {
+    const p = $(`#${pid}`);
+    if (p) p.hidden = true;
+  }
+  $("#modal-backdrop").hidden = false;
+  const target = $(`#${id}`);
+  if (target) target.hidden = false;
+}
+
 // ---------------------------------------------------------------- hub & session state
 
 const H = {
@@ -1299,11 +1325,8 @@ function openForkModal(meta) {
   // tell the user when one exists.
   $("#fm-wip-note").hidden = !meta.has_wip_patch;
 
-  $("#new-modal").hidden = true;
-  $("#policy-modal").hidden = true;
-  $("#release-modal").hidden = true;
-  $("#fork-modal").hidden = false;
-  $("#modal-backdrop").hidden = false;
+  modalOpenSeq++;
+  showOnlyModal("fork-modal");
   $("#fm-name").focus();
 }
 
@@ -1619,11 +1642,8 @@ $("#btn-new").onclick = () => {
   preReleaseAuditPending = false;
   preReleaseAuditPrompt = "";
   unpinRepoField();
-  $("#fork-modal").hidden = true;
-  $("#policy-modal").hidden = true;
-  $("#release-modal").hidden = true;
-  $("#new-modal").hidden = false;
-  $("#modal-backdrop").hidden = false;
+  modalOpenSeq++;
+  showOnlyModal("new-modal");
   $("#nm-name").focus();
 };
 $("#nm-cancel").onclick = () => { $("#modal-backdrop").hidden = true; };
@@ -1643,11 +1663,8 @@ function openNewPlannerModal() {
   preReleaseAuditPending = false;
   preReleaseAuditPrompt = "";
   unpinRepoField();
-  $("#fork-modal").hidden = true;
-  $("#policy-modal").hidden = true;
-  $("#release-modal").hidden = true;
-  $("#new-modal").hidden = false;
-  $("#modal-backdrop").hidden = false;
+  modalOpenSeq++;
+  showOnlyModal("new-modal");
   $("#nm-kind").value = "planner";
   applyNmKindDefaults();
   const nameEl = $("#nm-name");
@@ -1717,11 +1734,8 @@ function openPreReleaseAuditModal() {
   const tags = lastBoardData && lastBoardData.latest_tags ? lastBoardData.latest_tags : {};
   const lastTag = repo ? String(tags[repo] || "").trim() : "";
   preReleaseAuditPrompt = auditPromptText(repo, lastTag);
-  $("#fork-modal").hidden = true;
-  $("#policy-modal").hidden = true;
-  $("#release-modal").hidden = true;
-  $("#new-modal").hidden = false;
-  $("#modal-backdrop").hidden = false;
+  modalOpenSeq++;
+  showOnlyModal("new-modal");
   $("#nm-kind").value = "planner";
   applyNmKindDefaults();
   $("#nm-name").value = lastTag ? `Pre-release audit (${lastTag}..HEAD)` : "Pre-release audit (HEAD)";
@@ -1831,6 +1845,7 @@ let cutReleaseSeq = 0; // bumped per open so a late detection fetch cannot repai
 let cutReleaseTagCreated = false;
 async function openCutReleaseModal(sessionId, fallbackRepo) {
   const seq = ++cutReleaseSeq;
+  const modalSeq = ++modalOpenSeq;
   const meta = (sessionId && H.sessions.get(sessionId)) || (sessionId === H.currentId ? H.currentMeta : null);
   const repo = String((meta && meta.repo) || fallbackRepo || (H.currentMeta && H.currentMeta.repo) || "").trim();
   cutReleaseRepo = repo;
@@ -1862,6 +1877,9 @@ async function openCutReleaseModal(sessionId, fallbackRepo) {
   const errBox = $("#cr-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
   const latest = await resolveLatestTag(repo);
+  // Last click wins: if another modal opened while the tag fetch was in flight,
+  // abort so this late-resolving fetch cannot paint a superseded modal (#317).
+  if (modalSeq !== modalOpenSeq) return;
   const next = suggestNextTag(latest);
   if (tagInput) tagInput.value = next;
   if (hint && !next) {
@@ -1870,12 +1888,7 @@ async function openCutReleaseModal(sessionId, fallbackRepo) {
       ? `latest tag ${latest} is not a full semver tag — enter one manually`
       : `no full-semver tag known for ${repo || "this repo"} — enter one manually`;
   }
-  $("#fork-modal").hidden = true;
-  $("#policy-modal").hidden = true;
-  $("#release-modal").hidden = true;
-  $("#issue-modal").hidden = true;
-  $("#cut-release-modal").hidden = false;
-  $("#modal-backdrop").hidden = false;
+  showOnlyModal("cut-release-modal");
   if (tagInput && tagInput.focus) tagInput.focus();
   if (repo) {
     // Detect the repo's release workflow; on failure or found:false the modal
@@ -2294,15 +2307,13 @@ document.addEventListener("keydown", (e) => {
   const modal = $("#modal-backdrop");
   if (!modal.hidden) {
     modal.hidden = true;
-    // Hide the policy modal as well: it reuses the shared backdrop, and
-    // leaving it visible would stack it on any later modal opened
-    // over the backdrop.
-    const policyModal = $("#policy-modal");
-    if (policyModal) policyModal.hidden = true;
-    const releaseModal = $("#release-modal");
-    if (releaseModal) releaseModal.hidden = true;
-    const cutReleaseModal = $("#cut-release-modal");
-    if (cutReleaseModal) cutReleaseModal.hidden = true;
+    // Hide every modal panel: they all reuse the shared backdrop, and leaving
+    // any of them visible would stack it on any later modal opened over the
+    // backdrop. Driven by MODAL_PANEL_IDS so this list can't drift (#317).
+    for (const pid of MODAL_PANEL_IDS) {
+      const p = $(`#${pid}`);
+      if (p) p.hidden = true;
+    }
     return;
   }
   const menu = $("#menu");

@@ -2056,9 +2056,14 @@ async function loadIssueDrafts(sessionId, { flush = false } = {}) {
 // With N>1 drafts the modal shows a per-draft picker; submission is one issue
 // per user action through the same POST /api/board/issues path.
 async function openSubmitIssueModal(sessionId, fallbackRepo) {
+  const modalSeq = ++modalOpenSeq;
   const meta = H.sessions.get(sessionId);
   const repo = (meta && meta.repo) || fallbackRepo || "";
   const drafts = sessionId ? await loadIssueDrafts(sessionId, { flush: true }) : [];
+  // Last click wins: if another modal opened while the draft fetch was in
+  // flight, abort so this late-resolving fetch cannot paint a superseded
+  // modal over it (#317).
+  if (modalSeq !== modalOpenSeq) return;
   if (sessionId) {
     plannerDraftCountCache.set(sessionId, {
       key: String((meta && meta.updated_at) || ""),
@@ -2369,10 +2374,6 @@ function scheduleBoardUpdateRefresh() {
 // showIssueModal opens the issue modal, optionally pre-filled with a session's
 // repo, extracted title/body, and the session_id attached to the submission.
 function showIssueModal({ repo = "", title = "", body = "", sessionId = "", drafts = [] } = {}) {
-  $("#new-modal").hidden = true;
-  $("#fork-modal").hidden = true;
-  $("#policy-modal").hidden = true;
-  $("#release-modal").hidden = true;
   const errBox = $("#im-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
   const repoEl = $("#im-repo"); if (repoEl) repoEl.value = repo || "";
@@ -2438,8 +2439,7 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "", draf
       selectDraftRow(initial);
     }
   }
-  $("#issue-modal").hidden = false;
-  $("#modal-backdrop").hidden = false;
+  showOnlyModal("issue-modal");
   const focusEl = titleEl || $("#im-repo");
   if (focusEl && focusEl.focus) focusEl.focus();
   // A prior queued-solve warning keeps submit disabled while the modal is
@@ -2449,6 +2449,7 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "", draf
 }
 
 function openIssueModal() {
+  modalOpenSeq++;
   showIssueModal();
 }
 
@@ -2623,12 +2624,8 @@ function openPolicyModal(card) {
       }
     }
   }
-  $("#new-modal").hidden = true;
-  $("#fork-modal").hidden = true;
-  $("#issue-modal").hidden = true;
-  $("#release-modal").hidden = true;
-  $("#policy-modal").hidden = false;
-  $("#modal-backdrop").hidden = false;
+  modalOpenSeq++;
+  showOnlyModal("policy-modal");
 }
 
 function closePolicyModal() {
@@ -2723,12 +2720,8 @@ function openReleaseModal(card) {
       }
     }
   }
-  $("#new-modal").hidden = true;
-  $("#fork-modal").hidden = true;
-  $("#issue-modal").hidden = true;
-  $("#policy-modal").hidden = true;
-  $("#release-modal").hidden = false;
-  $("#modal-backdrop").hidden = false;
+  modalOpenSeq++;
+  showOnlyModal("release-modal");
 }
 
 function closeReleaseModal() {
