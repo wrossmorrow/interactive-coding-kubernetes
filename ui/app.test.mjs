@@ -3502,9 +3502,18 @@ test("app.css: #cut-release-modal has the standard modal panel styling (issue #3
   assert.match(css, /#cut-release-modal label \{ display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var\(--muted\); \}/);
   assert.match(css, /#cut-release-modal label\[hidden\] \{ display: none; \}/);
   assert.match(css, /#cut-release-modal input \{[^}]*background: var\(--bg\); border: 1px solid var\(--border\); padding: 5px 8px; color: var\(--fg\);[^}]*\}/);
-  assert.match(css, /#cut-release-modal #cr-dry-run-wrap, #cut-release-modal #cr-force-tag-wrap \{ flex-direction: row; align-items: center; gap: 6px; color: var\(--fg\); \}/);
-  assert.match(css, /#cut-release-modal #cr-dry-run-wrap input, #cut-release-modal #cr-force-tag-wrap input \{ width: auto; \}/);
+  assert.match(css, /#cut-release-modal #cr-dry-run-wrap, #cut-release-modal #cr-force-tag-wrap, #cut-release-modal #cr-also-release-wrap \{ flex-direction: row; align-items: center; gap: 6px; color: var\(--fg\); \}/);
+  assert.match(css, /#cut-release-modal #cr-dry-run-wrap input, #cut-release-modal #cr-force-tag-wrap input, #cut-release-modal #cr-also-release-wrap input \{ width: auto; \}/);
   assert.match(css, /#cut-release-modal #cr-advanced summary \{[^}]*font-size: 12px; color: var\(--muted\);[^}]*\}/);
+});
+
+// Issue #318: the "Also create GitHub Release" checkbox must render inline
+// with its label (row layout like the other modal checkboxes), not stacked
+// above it by the generic column-flex label rule.
+test("app.css: #cr-also-release-wrap uses row layout with inline checkbox (issue #318)", () => {
+  const css = readUI("app.css");
+  assert.match(css, /#cut-release-modal #cr-dry-run-wrap, #cut-release-modal #cr-force-tag-wrap, #cut-release-modal #cr-also-release-wrap \{ flex-direction: row; align-items: center; gap: 6px; color: var\(--fg\); \}/);
+  assert.match(css, /#cut-release-modal #cr-dry-run-wrap input, #cut-release-modal #cr-force-tag-wrap input, #cut-release-modal #cr-also-release-wrap input \{ width: auto; \}/);
 });
 
 test("Pre-release Audit pins the Repo field and hints the pin", async () => {

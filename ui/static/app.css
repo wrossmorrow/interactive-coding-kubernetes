@@ -493,8 +493,8 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 #cut-release-modal input {
   background: var(--bg); border: 1px solid var(--border); padding: 5px 8px; color: var(--fg);
 }
-#cut-release-modal #cr-dry-run-wrap, #cut-release-modal #cr-force-tag-wrap { flex-direction: row; align-items: center; gap: 6px; color: var(--fg); }
-#cut-release-modal #cr-dry-run-wrap input, #cut-release-modal #cr-force-tag-wrap input { width: auto; }
+#cut-release-modal #cr-dry-run-wrap, #cut-release-modal #cr-force-tag-wrap, #cut-release-modal #cr-also-release-wrap { flex-direction: row; align-items: center; gap: 6px; color: var(--fg); }
+#cut-release-modal #cr-dry-run-wrap input, #cut-release-modal #cr-force-tag-wrap input, #cut-release-modal #cr-also-release-wrap input { width: auto; }
 #cut-release-modal #cr-advanced { font-size: 12px; color: var(--muted); }
 #cut-release-modal #cr-advanced summary { font-size: 12px; color: var(--muted); cursor: pointer; }
 /* ───────── policy modal (auto-merge block details) ───────── */
