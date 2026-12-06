@@ -198,6 +198,7 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		Number:         pr.Number,
 		Title:          pr.Title,
 		State:          pr.State,
+		UpdatedAt:      pr.UpdatedAt,
 		Merged:         pr.Merged,
 		MergedAt:       pr.MergedAt,
 		MergeCommitSHA: pr.MergeCommitSHA,
@@ -214,6 +215,18 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	}
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%d", repo, pr.Number)
+	if cached := w.prData[key]; cached != nil {
+		// Stale guard (mirrors webhookIssue): a cached PR strictly newer
+		// than the payload wins, so a GitHub retry that lands after the
+		// poller already fetched newer state cannot clobber the cache
+		// (fetchPR 304s otherwise and could never repair it).
+		cachedAt := parseCacheTime(cached.UpdatedAt)
+		payloadAt := parseCacheTime(pr.UpdatedAt)
+		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
+			w.mu.Unlock()
+			return
+		}
+	}
 	if cached := w.prData[key]; cached != nil && cached.Merged && !info.Merged {
 		info.Merged = true
 		info.State = "closed"
@@ -253,8 +266,37 @@ func (w *TaskWatcher) webhookReview(ctx context.Context, rv *GitHubWebhookReview
 		SubmittedAt: rv.SubmittedAt,
 	}
 	review.User.Login = rv.User.Login
+	// A "dismissed" delivery is terminal for this review ID: record the
+	// DISMISSED state so deriveReviewState stops counting it and a replayed
+	// submitted/edited delivery cannot resurrect the old approval.
+	if strings.EqualFold(strings.TrimSpace(rv.Action), "dismissed") {
+		review.State = "DISMISSED"
+	}
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%d", repo, rv.PullRequest.Number)
+	for i := range w.reviewsData[key] {
+		if w.reviewsData[key][i].ID != review.ID {
+			continue
+		}
+		// Stale guard (mirrors webhookIssue/webhookPullRequest): a cached
+		// same-ID review that is dismissed or strictly newer by
+		// submitted_at wins over the payload.
+		cached := &w.reviewsData[key][i]
+		if strings.EqualFold(cached.State, "DISMISSED") {
+			w.mu.Unlock()
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(rv.Action), "dismissed") {
+			break
+		}
+		cachedAt := parseCacheTime(cached.SubmittedAt)
+		payloadAt := parseCacheTime(rv.SubmittedAt)
+		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
+			w.mu.Unlock()
+			return
+		}
+		break
+	}
 	list := make([]PullReview, 0, len(w.reviewsData[key])+1)
 	list = append(list, w.reviewsData[key]...)
 	replaced := false

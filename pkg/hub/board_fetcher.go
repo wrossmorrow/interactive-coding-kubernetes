@@ -197,6 +197,7 @@ func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int,
 		Number         int    `json:"number"`
 		Title          string `json:"title"`
 		State          string `json:"state"`
+		UpdatedAt      string `json:"updated_at"`
 		Merged         bool   `json:"merged"`
 		MergedAt       string `json:"merged_at"`
 		MergeCommitSHA string `json:"merge_commit_sha"`
@@ -233,6 +234,7 @@ func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int,
 		Number:         raw.Number,
 		Title:          raw.Title,
 		State:          raw.State,
+		UpdatedAt:      raw.UpdatedAt,
 		Merged:         raw.Merged,
 		MergedAt:       raw.MergedAt,
 		MergeCommitSHA: raw.MergeCommitSHA,

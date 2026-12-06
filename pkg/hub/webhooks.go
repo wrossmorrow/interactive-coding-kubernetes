@@ -88,6 +88,7 @@ type GitHubWebhookPullRequest struct {
 	Title          string `json:"title"`
 	State          string `json:"state"`
 	HTMLURL        string `json:"html_url"`
+	UpdatedAt      string `json:"updated_at"`
 	Body           string `json:"body"`
 	Draft          bool   `json:"draft"`
 	Merged         bool   `json:"merged"`
