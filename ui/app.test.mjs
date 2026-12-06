@@ -5142,13 +5142,95 @@ test("a failed closed session topbar shows the outcome in #tb-meta with fail sty
   assert.ok(env.element("#tb-badge").classList.contains("fail"), "#tb-badge carries the fail class");
   assert.equal(
     env.element("#archive-msg").textContent,
-    `Archived session failed: ${full}. Fork to continue in a new session.`,
-    "banner leads with the failure outcome"
+    `Archived session failed: ${full} · ended 2025-01-01 00:05. Fork to continue in a new session.`,
+    "banner leads with the failure outcome, ended_at, and no reason when absent"
   );
   const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
   assert.ok(sbItem, "sidebar item rendered");
+  assert.ok(sbItem.classList.contains("failed"), "sidebar row carries the failed class");
+  assert.ok(env.element("#archive-banner").classList.contains("failed"), "banner carries the failed class");
   assert.ok(findChildrenByClass(sbItem, "badge")[0].classList.contains("fail"), "sidebar badge carries fail");
   assert.ok(textTree(sbItem).includes(full), "sidebar sub row shows the outcome");
+});
+
+// ── session page: full terminal outcome + red paint for failures (issue #273) ──
+
+test("a closed failed session banner shows end_reason and ended_at and carries the failed class (issue #273)", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      status: "closed",
+      error: "timeout",
+      exit_code: 1,
+      end_reason: "max_turns",
+      started_at: "2025-01-01T00:00:00Z",
+      ended_at: "2025-01-01T00:05:00Z",
+    },
+  });
+  const banner = env.element("#archive-banner");
+  assert.equal(banner.hidden, false, "banner visible for the closed session");
+  assert.ok(banner.classList.contains("failed"), "banner carries the failed class");
+  const msg = env.element("#archive-msg").textContent;
+  assert.match(msg, /^Archived session failed: error · timeout \(exit 1\)/, "banner leads with the outcome");
+  assert.match(msg, / · ended 2025-01-01 00:05 · reason: max_turns/, "banner shows ended_at and end_reason");
+  assert.ok(msg.endsWith(". Fork to continue in a new session."), "banner keeps the fork prompt");
+  assert.match(
+    msg,
+    /^Archived session failed: error · timeout \(exit 1\) · ended 2025-01-01 00:05 · reason: max_turns\. Fork to continue in a new session\.$/,
+    "full expected message"
+  );
+});
+
+test("the sidebar row of a closed failed session carries the failed class (issue #273)", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      status: "closed",
+      error: "exceeded maxTurns (100)",
+      exit_code: 1,
+      end_reason: "max_turns",
+    },
+  });
+  const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
+  assert.ok(sbItem, "sidebar item rendered");
+  assert.ok(sbItem.classList.contains("failed"), "sidebar row carries the failed class");
+});
+
+test("a closed session with no error and exit_code 0 is not painted red (issue #273)", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      status: "closed",
+      error: "",
+      exit_code: 0,
+      end_reason: "closed",
+      started_at: "2025-01-01T00:00:00Z",
+      ended_at: "2025-01-01T00:05:00Z",
+    },
+  });
+  const banner = env.element("#archive-banner");
+  assert.equal(banner.hidden, false, "banner still visible for a cleanly closed session");
+  assert.ok(!banner.classList.contains("failed"), "banner keeps neutral styling");
+  assert.equal(
+    env.element("#archive-msg").textContent,
+    "Read-only archived session (0 running daemons). Fork to continue in a new session.",
+    "no failure outcome in the message"
+  );
+  const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
+  assert.ok(sbItem, "sidebar item rendered");
+  assert.ok(!sbItem.classList.contains("failed"), "sidebar row not painted");
+});
+
+test("a non-closed session with a terminal outcome is never painted (issue #273)", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "paused", error: "stale error from a previous run", exit_code: 2 },
+  });
+  const banner = env.element("#archive-banner");
+  assert.equal(banner.hidden, false, "banner visible for the paused session");
+  assert.ok(!banner.classList.contains("failed"), "banner keeps neutral styling");
+  const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
+  assert.ok(sbItem, "sidebar item rendered");
+  assert.ok(!sbItem.classList.contains("failed"), "sidebar row not painted for a non-closed session");
 });
 
 test("a failed automated session chip is visible with fail class even without resource_summary (issue #267)", async () => {

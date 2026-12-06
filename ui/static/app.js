@@ -761,17 +761,33 @@ async function updateSessionSettings(id, patch) {
   if (currentView() === VIEWS.FACTORY) void loadBoard();
 }
 
+// fmtEndedAt renders an ISO timestamp as a human-readable UTC date/time
+// ("2026-01-02 15:04"); unparsable values fall back to the raw string.
+function fmtEndedAt(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  return d.toISOString().slice(0, 16).replace("T", " ");
+}
+
 function showArchiveBanner(meta) {
   const banner = $("#archive-banner");
   banner.hidden = false;
+  if (meta.status === "closed" && terminalOutcome(meta)) banner.classList.add("failed");
+  else banner.classList.remove("failed");
   const automated = isAutomatedSession(meta);
   if (automated && meta.status === "active") {
     $("#archive-msg").textContent = "Live CI session (read-only — updates automatically).";
   } else if (meta.status === "closed") {
     const out = terminalOutcome(meta);
-    $("#archive-msg").textContent = out
-      ? `Archived session failed: ${out.full}. Fork to continue in a new session.`
-      : "Read-only archived session (0 running daemons). Fork to continue in a new session.";
+    if (out) {
+      const extras = [];
+      if (meta.ended_at) extras.push(`ended ${fmtEndedAt(meta.ended_at)}`);
+      if (meta.end_reason) extras.push(`reason: ${meta.end_reason}`);
+      const tail = extras.length ? ` · ${extras.join(" · ")}` : "";
+      $("#archive-msg").textContent = `Archived session failed: ${out.full}${tail}. Fork to continue in a new session.`;
+    } else {
+      $("#archive-msg").textContent = "Read-only archived session (0 running daemons). Fork to continue in a new session.";
+    }
   } else if (automated) {
     $("#archive-msg").textContent = `Automated CI session is ${meta.status} (0 running daemons). Fork to continue in a new session.`;
   } else if (meta.status === "needs-attention") {
@@ -1199,9 +1215,10 @@ function paintSidebar() {
     return;
   }
   for (const s of items) {
-    const btn = el("button", "sb-item" + (s.session_id === H.currentId ? " selected" : ""));
-    btn.type = "button";
     const out = terminalOutcome(s);
+    const cls = "sb-item" + (s.session_id === H.currentId ? " selected" : "") + (s.status === "closed" && out ? " failed" : "");
+    const btn = el("button", cls);
+    btn.type = "button";
     const row = el("div", "sb-row");
     row.append(el("span", "sb-name", s.session_name || s.session_id.slice(0, 8)));
     row.append(el("span", "badge " + (s.status || "paused") + (out ? " fail" : ""), s.status || "paused"));
