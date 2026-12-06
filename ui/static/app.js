@@ -629,13 +629,35 @@ async function selectSession(id, force = false, claim = null) {
   paintFooter();
 }
 
+// terminalOutcome(s) renders a session's archive-reported terminal outcome
+// (error reason + exit code) for display, or null when the session reports
+// neither. `full` is the tooltip/popover text; `short` is a chip-safe
+// 48-char truncation (never truncate `full` — it always goes into titles).
+function terminalOutcome(s) {
+  if (!s) return null;
+  const reason = s.error ? String(s.error) : "";
+  const code = Number(s.exit_code || 0);
+  if (!reason && !code) return null;
+  let full = "";
+  if (reason) full = `error · ${reason}`;
+  if (code) full += full ? ` (exit ${code})` : `exit ${code}`;
+  const short = full.length > 48 ? full.slice(0, 48) + "…" : full;
+  return { short, full };
+}
+
 function paintTopbar(meta) {
   $("#tb-title").textContent = meta.session_name || meta.session_id.slice(0, 8);
   const badge = $("#tb-badge");
   badge.hidden = false;
-  badge.className = "badge " + (meta.status || "paused");
+  const out = terminalOutcome(meta);
+  badge.className = "badge " + (meta.status || "paused") + (out ? " fail" : "");
   badge.textContent = meta.status || "paused";
-  $("#tb-meta").textContent = [meta.repo, meta.branch, meta.toolchain].filter(Boolean).join(" · ");
+  const tbMeta = $("#tb-meta");
+  const metaParts = [meta.repo, meta.branch, meta.toolchain].filter(Boolean);
+  if (out) metaParts.push(out.short);
+  tbMeta.textContent = metaParts.join(" · ");
+  tbMeta.title = out ? out.full : "";
+  tbMeta.className = out ? "dim err" : "dim";
 
   const acts = $("#tb-actions");
   acts.textContent = "";
@@ -746,7 +768,10 @@ function showArchiveBanner(meta) {
   if (automated && meta.status === "active") {
     $("#archive-msg").textContent = "Live CI session (read-only — updates automatically).";
   } else if (meta.status === "closed") {
-    $("#archive-msg").textContent = "Read-only archived session (0 running daemons). Fork to continue in a new session.";
+    const out = terminalOutcome(meta);
+    $("#archive-msg").textContent = out
+      ? `Archived session failed: ${out.full}. Fork to continue in a new session.`
+      : "Read-only archived session (0 running daemons). Fork to continue in a new session.";
   } else if (automated) {
     $("#archive-msg").textContent = `Automated CI session is ${meta.status} (0 running daemons). Fork to continue in a new session.`;
   } else if (meta.status === "needs-attention") {
@@ -1176,11 +1201,14 @@ function paintSidebar() {
   for (const s of items) {
     const btn = el("button", "sb-item" + (s.session_id === H.currentId ? " selected" : ""));
     btn.type = "button";
+    const out = terminalOutcome(s);
     const row = el("div", "sb-row");
     row.append(el("span", "sb-name", s.session_name || s.session_id.slice(0, 8)));
-    row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
+    row.append(el("span", "badge " + (s.status || "paused") + (out ? " fail" : ""), s.status || "paused"));
     const kindTag = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}]` : "";
-    const sub = el("div", "sb-sub", [kindTag, s.repo || (s.session_kind === "analyst" ? "archive" : "local"), s.branch, s.verdict, s.model_config?.modelId].filter(Boolean).join(" · "));
+    const subParts = [kindTag, s.repo || (s.session_kind === "analyst" ? "archive" : "local"), s.branch, s.verdict, s.model_config?.modelId].filter(Boolean);
+    if (out) subParts.push(out.short);
+    const sub = el("div", "sb-sub", subParts.join(" · "));
     btn.append(row, sub);
     btn.onclick = () => {
       if (currentView() !== VIEWS.SESSIONS) setView(VIEWS.SESSIONS);

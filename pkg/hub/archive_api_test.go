@@ -188,6 +188,70 @@ func TestDaemonFlushPreservesArchived(t *testing.T) {
 	}
 }
 
+// TestDaemonFlushPreservesTerminalOutcome verifies the archive-reported
+// terminal outcome (error/exit_code) survives a daemon metadata flush: the
+// daemon never carries those fields, so a flush with empty values must not
+// wipe an outcome recorded by POST /internal/archive.
+func TestDaemonFlushPreservesTerminalOutcome(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := sessions.Metadata{
+		SessionID:   "sess-outcome-flush",
+		SessionKind: sessions.KindReview,
+		Status:      sessions.StatusClosed,
+		Repo:        "wrossmorrow/k8s-agents",
+		Error:       "timeout",
+		ExitCode:    1,
+	}
+	seedSessionMeta(t, store, seed)
+
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == seed.SessionID {
+				return "tok-outcome", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	body, _ := json.Marshal(map[string]any{
+		"session_id":   seed.SessionID,
+		"session_kind": "review",
+		"status":       "closed",
+		"repo":         "wrossmorrow/k8s-agents",
+	})
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+seed.SessionID+"/objects/metadata.json", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer tok-outcome")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d", resp.StatusCode)
+	}
+
+	gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got sessions.Metadata
+	_ = json.Unmarshal(gotBytes, &got)
+	if got.Error != "timeout" {
+		t.Fatalf("error = %q after daemon flush, want preserved", got.Error)
+	}
+	if got.ExitCode != 1 {
+		t.Fatalf("exit_code = %d after daemon flush, want preserved", got.ExitCode)
+	}
+}
+
 // recordingStore wraps a sessions.Store and records every Get call, so the
 // archive-guard test can assert the running snapshot happens after metadata
 // is loaded.

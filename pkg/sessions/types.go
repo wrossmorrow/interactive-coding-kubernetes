@@ -134,11 +134,17 @@ type Metadata struct {
 	ClientHost             string         `json:"client_host,omitempty"`
 	// Author records the authenticated trusted-proxy user that created the
 	// session (proxy-headers auth mode). Empty for ARC/ingest-written sessions.
-	Author        string         `json:"author,omitempty"`
-	StartedAt     string         `json:"started_at,omitempty"`
-	UpdatedAt     string         `json:"updated_at,omitempty"`
-	EndedAt       string         `json:"ended_at,omitempty"`
-	EndReason     string         `json:"end_reason,omitempty"`
+	Author    string `json:"author,omitempty"`
+	StartedAt string `json:"started_at,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	EndedAt   string `json:"ended_at,omitempty"`
+	EndReason string `json:"end_reason,omitempty"`
+	// Error is the terminal failure reason reported by the archiver (e.g.
+	// "exceeded maxTurns (100)", "timeout"); empty for successful runs.
+	Error string `json:"error,omitempty"`
+	// ExitCode is the terminal exit code reported by the archiver; 0/absent
+	// means success or unreported.
+	ExitCode      int            `json:"exit_code,omitempty"`
 	Tokens        map[string]any `json:"tokens,omitempty"`
 	ToolCalls     int64          `json:"tool_calls,omitempty"`
 	MessageCounts map[string]any `json:"message_counts,omitempty"`

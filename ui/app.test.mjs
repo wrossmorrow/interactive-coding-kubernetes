@@ -4780,3 +4780,107 @@ test("app.css: #session-header is a flex sub-bar that wraps on narrow screens", 
   const media = css.slice(css.indexOf("@media (max-width: 640px)"));
   assert.match(media, /#session-header \{ flex-wrap: wrap; \}/);
 });
+
+// ── terminal error/exit_code display (issue #267) ──
+
+test("terminalOutcome renders the archive-reported terminal outcome", async () => {
+  const env = await bootApp();
+  const to = env.context.terminalOutcome;
+  // Error reason only.
+  assert.equal(to({ error: "timeout" }).full, "error · timeout");
+  assert.equal(to({ error: "timeout" }).short, "error · timeout");
+  // Non-zero exit code without a reason.
+  assert.equal(to({ exit_code: 1 }).full, "exit 1");
+  assert.equal(to({ exit_code: 1 }).short, "exit 1");
+  // Both fields.
+  assert.equal(to({ error: "exceeded maxTurns (100)", exit_code: 1 }).full, "error · exceeded maxTurns (100) (exit 1)");
+  // Absent or zero values render nothing (older archives round-trip unchanged).
+  assert.equal(to({}), null);
+  assert.equal(to({ error: "", exit_code: 0 }), null);
+  assert.equal(to(null), null);
+  // A long reason truncates `short` to 48 chars + ellipsis; `full` stays intact.
+  const long = to({ error: "x".repeat(60), exit_code: 1 });
+  assert.equal(long.full, `error · ${"x".repeat(60)} (exit 1)`);
+  assert.equal(long.short, `error · ${"x".repeat(40)}…`);
+  assert.ok(long.short.length === 49 && long.short.endsWith("…"), "chip-safe truncation");
+});
+
+const failedBoardSession = { session_id: "sess_2", session_name: "review-1", session_kind: "review", status: "closed", error: "exceeded maxTurns (100)", exit_code: 1, updated_at: "2025-01-02T00:00:00Z" };
+const boardFailedCard = { ...boardMergedCard, sessions: [failedBoardSession] };
+
+test("a failed board session chip carries the failed class, ✗ short outcome, and full title", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardFailedCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length === 1, { what: "session chip" });
+  const chip = findChildrenByClass(env.element("#board"), "bsess")[0];
+  const out = env.context.terminalOutcome(failedBoardSession);
+  assert.equal(out.full, "error · exceeded maxTurns (100) (exit 1)");
+  assert.ok(chip.classList.contains("failed"), "chip carries the failed class");
+  const outSpan = findChildrenByClass(chip, "out")[0];
+  assert.ok(outSpan, "outcome span rendered");
+  assert.equal(outSpan.textContent, `✗ ${out.short}`);
+  assert.ok(out.short.length <= 48, "chip outcome is the truncated form");
+  assert.ok(chip.title.includes(out.full), "chip title carries the full outcome");
+});
+
+test("a failed closed session topbar shows the outcome in #tb-meta with fail styling (issue #267)", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "closed", error: "timeout", exit_code: 1, started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:05:00Z" },
+  });
+  const full = "error · timeout (exit 1)";
+  const tbMeta = env.element("#tb-meta");
+  assert.ok(tbMeta.textContent.includes(full), "#tb-meta shows the outcome");
+  assert.equal(tbMeta.title, full, "tooltip carries the full outcome");
+  assert.ok(tbMeta.classList.contains("err"), "#tb-meta carries the err class");
+  assert.ok(env.element("#tb-badge").classList.contains("fail"), "#tb-badge carries the fail class");
+  assert.equal(
+    env.element("#archive-msg").textContent,
+    `Archived session failed: ${full}. Fork to continue in a new session.`,
+    "banner leads with the failure outcome"
+  );
+  const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
+  assert.ok(sbItem, "sidebar item rendered");
+  assert.ok(findChildrenByClass(sbItem, "badge")[0].classList.contains("fail"), "sidebar badge carries fail");
+  assert.ok(textTree(sbItem).includes(full), "sidebar sub row shows the outcome");
+});
+
+test("a failed automated session chip is visible with fail class even without resource_summary (issue #267)", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, running: false, status: "closed", error: "timeout", exit_code: 1, started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:05:00Z" },
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "outcome chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /✗ error · timeout \(exit 1\)$/, "chip carries the outcome segment");
+  assert.ok(chip.classList.contains("fail"), "chip forced to the fail level");
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  const termRow = metricsRows(env).find((r) => r.children[0] && r.children[0].textContent === "Terminal");
+  assert.ok(termRow, "Terminal row rendered");
+  assert.equal(termRow.children[1].textContent, "error · timeout (exit 1)", "Terminal row carries the full outcome");
+  assert.ok(termRow.children[1].classList.contains("fail"), "Terminal row value is fail-styled");
+});
+
+test("a failed session with no timestamps or resource_summary still gets a visible outcome chip", async () => {
+  const env = await bootApp({ metaOverride: { ...automatedMeta, running: false, status: "closed", error: "boom" } });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "outcome-only chip" });
+  assert.equal(env.element("#f-metrics").textContent, "✗ error · boom");
+  assert.ok(env.element("#f-metrics").classList.contains("fail"));
+});
+
+test("a failed session without a metrics object still opens the popover with the Terminal row", async () => {
+  const env = await bootApp({
+    metaOverride: { running: false, status: "closed", error: "timeout", exit_code: 1 },
+    archivedMetricsStatus: 404,
+  });
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "outcome chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /✗ error · timeout \(exit 1\)$/);
+  assert.ok(chip.classList.contains("fail"));
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  const termRow = metricsRows(env).find((r) => r.children[0] && r.children[0].textContent === "Terminal");
+  assert.ok(termRow, "Terminal row rendered despite the 404 metrics fetch");
+  assert.equal(termRow.children[1].textContent, "error · timeout (exit 1)");
+});
