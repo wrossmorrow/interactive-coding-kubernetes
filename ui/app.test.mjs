@@ -128,7 +128,8 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25 } = {}) {
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
+  prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -210,6 +211,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     // Shrink board.js's board_updated burst-coalescing debounce so the
     // coalescing test finishes in ~50ms instead of the production 300ms.
     BOARD_UPDATE_DEBOUNCE_MS: 50,
+    // confirm() stub for the Squash & Merge dialog (issue #286); tests arm
+    // confirmAnswer:false to exercise the cancel path.
+    confirm: () => confirmAnswer,
   };
 
   const fakeLocation = { hash };
@@ -247,6 +251,14 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     if (url === "/api/board") {
       if (boardStatus !== 200) return { ok: false, status: boardStatus, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
       return ok(boardResponse !== null ? boardResponse : { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [] });
+    }
+    if (url.startsWith("/api/board/pr-diff")) {
+      if (prDiffStatus !== 200) return { ok: false, status: prDiffStatus, statusText: "Service Unavailable", json: async () => ({ success: false, error: "github app not configured" }) };
+      return ok(prDiffBody !== null ? prDiffBody : { configured: true, files: [] });
+    }
+    if (url === "/api/board/pr/review" || url === "/api/board/pr/automerge" || url === "/api/board/pr/merge") {
+      if (prActionFail) return { ok: false, status: prActionFail, statusText: "Bad Request", json: async () => ({ success: false, error: prActionFailMsg }) };
+      return ok({ success: true });
     }
     if (url === "/api/models") return ok(modelsResponse || { models: [], defaultModel: "" });
     if (url === "/api/repos") {
@@ -318,6 +330,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     })(),
     navigator: { clipboard: { writeText: async () => {} } },
     fetch: fetchImpl,
+    confirm: () => confirmAnswer,
     EventSource: FakeEventSource,
     performance: { now: () => Date.now() },
     requestAnimationFrame: (cb) => setTimeout(cb, 0),
@@ -346,6 +359,8 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     },
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
     boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues"); },
+    prDiffCalls() { return calls.filter((c) => c.url.startsWith("/api/board/pr-diff")); },
+    prActionCalls() { return calls.filter((c) => c.url === "/api/board/pr/review" || c.url === "/api/board/pr/automerge" || c.url === "/api/board/pr/merge"); },
     settingsCalls() { return calls.filter((c) => c.url === `/api/sessions/${meta.session_id}/settings` && c.method === "POST"); },
     archiveCalls() { return calls.filter((c) => /\/api\/sessions\/[^/]+\/(archive|unarchive)$/.test(c.url) && c.method === "POST"); },
     abortCalls() { return calls.filter((c) => c.body && c.body.type === "abort"); },
@@ -4529,6 +4544,351 @@ test("Card Detail survives SSE board refreshes and falls back when the card vani
   env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:02Z" });
   await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 0, { what: "fallback to the list" });
   assert.equal(env.location.hash, "", "stale #task hash cleared on fallback");
+});
+
+// ── Card Detail "Diff & Review" tab (issue #286) ──
+
+// Evaluates an expression in the app's vm realm and returns the JSON-safe
+// result (cross-realm objects fail strict deepEqual otherwise).
+function boardEvalJSON(env, expr) {
+  return JSON.parse(vm.runInContext(`JSON.stringify(${expr})`, env.context));
+}
+
+// A /api/board/pr-diff payload exercising modified (mixed multi-hunk),
+// add-only, and renamed-with-null-patch files.
+const prDiffFixture = {
+  configured: true,
+  files: [
+    {
+      filename: "ui/static/board.js", status: "modified", additions: 12, deletions: 3,
+      patch: [
+        "@@ -10,5 +10,7 @@",
+        " context one",
+        "-removed line",
+        "+added line A",
+        "+added line B",
+        " context two",
+        "@@ -40,2 +42,0 @@",
+        "-dropped one",
+        "-dropped two",
+      ].join("\n"),
+      raw_url: "https://raw.example/board.js",
+    },
+    {
+      filename: "docs/new.md", status: "added", additions: 4, deletions: 0,
+      patch: "@@ -0,0 +1,4 @@\n+title\n+body\n+more\n+end",
+      raw_url: "https://raw.example/new.md",
+    },
+    {
+      filename: "docs/renamed.md", previous_filename: "docs/old-name.md", status: "renamed", additions: 0, deletions: 0,
+      patch: null,
+      raw_url: "https://raw.example/renamed.md",
+    },
+  ],
+};
+
+// cardDetailBoard() with an optional pr/card patch applied.
+function diffReviewBoard(prPatch = {}, cardPatch = {}) {
+  const board = cardDetailBoard();
+  Object.assign(board.cards[0], cardPatch);
+  if (board.cards[0].pr) Object.assign(board.cards[0].pr, prPatch);
+  return board;
+}
+
+// Boots the factory view, opens the card detail, switches to the Diff &
+// Review tab, and waits for the tab pane to mount.
+async function bootDiffTab(prPatch = {}, opts = {}) {
+  const env = await bootApp({ storedView: "factory", boardResponse: diffReviewBoard(prPatch), ...opts });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "card detail to render" });
+  const tab = findButtonByText(env.element("#board"), "Diff & Review");
+  assert.ok(tab, "Diff & Review tab present");
+  tab.click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-diff-tab").length === 1, { what: "diff tab to render" });
+  return env;
+}
+
+test("unified→split parser: mixed-hunk pairing, add-only, delete-only (issue #286)", async () => {
+  const env = await bootApp({});
+  // Embed the patch text as a JSON string literal so real newlines never
+  // break the vm source.
+  const split = (patch) => boardEvalJSON(env, `splitUnifiedPatch(${JSON.stringify(patch)})`);
+  // Mixed hunk: context + del/add run + trailing context.
+  const mixed = split("@@ -1,4 +1,4 @@\n ctx\n-old\n+new\n-more\n+newer\n ctx2");
+  assert.deepEqual(mixed, [
+    { kind: "ctx", old: 1, new: 1, textOld: "ctx", textNew: "ctx" },
+    { kind: "pair", old: 2, textOld: "old", new: 2, textNew: "new" },
+    { kind: "pair", old: 3, textOld: "more", new: 3, textNew: "newer" },
+    { kind: "ctx", old: 4, new: 4, textOld: "ctx2", textNew: "ctx2" },
+  ]);
+  // Add-only hunk (-0,0 header) pairs against nothing → new-side-only rows.
+  assert.deepEqual(split("@@ -0,0 +1,2 @@\n+a\n+b"), [
+    { kind: "add", new: 1, text: "a" },
+    { kind: "add", new: 2, text: "b" },
+  ]);
+  // Delete-only hunk (+0,0 header) → old-side-only rows.
+  assert.deepEqual(split("@@ -5,2 +6,0 @@\n-x\n-y"), [
+    { kind: "del", old: 5, text: "x" },
+    { kind: "del", old: 6, text: "y" },
+  ]);
+  // Uneven runs: leftover del after the single add pairs positionally first.
+  assert.deepEqual(split("@@ -1,3 +1,2 @@\n-a\n+b\n-c"), [
+    { kind: "pair", old: 1, textOld: "a", new: 1, textNew: "b" },
+    { kind: "del", old: 2, text: "c" },
+  ]);
+  // Empty / null patches yield no rows.
+  assert.deepEqual(split(""), []);
+  assert.deepEqual(split(null), []);
+});
+
+test("unified parser + split numbering carry correctly across hunks (issue #286)", async () => {
+  const env = await bootApp({});
+  const parse = (patch) => boardEvalJSON(env, `parseUnifiedPatch(${JSON.stringify(patch)})`);
+  const split = (patch) => boardEvalJSON(env, `splitUnifiedPatch(${JSON.stringify(patch)})`);
+  // File headers and \ No-newline markers are ignored; counters reset per hunk.
+  const rows = parse([
+    "diff --git a/x b/x",
+    "index 111..222 100644",
+    "--- a/x",
+    "+++ b/x",
+    "@@ -1,3 +1,4 @@",
+    " a",
+    "-b",
+    "+c",
+    " d",
+    "\\ No newline at end of file",
+    "@@ -40 +42 @@",
+    "-e",
+  ].join("\n"));
+  assert.deepEqual(rows, [
+    { type: "ctx", old: 1, new: 1, text: "a" },
+    { type: "del", old: 2, new: 0, text: "b" },
+    { type: "add", old: 0, new: 2, text: "c" },
+    { type: "ctx", old: 3, new: 3, text: "d" },
+    { type: "del", old: 40, new: 0, text: "e" },
+  ]);
+  // Omitted hunk counts default to 1.
+  assert.deepEqual(parse("@@ -7 +7 @@\n-x\n+y"), [
+    { type: "del", old: 7, new: 0, text: "x" },
+    { type: "add", old: 0, new: 7, text: "y" },
+  ]);
+  // Split view: pairs never span hunks; numbering resets from each header.
+  assert.deepEqual(split("@@ -10,1 +10,2 @@\n x\n+y\n@@ -30,1 +30,0 @@\n-z"), [
+    { kind: "ctx", old: 10, new: 10, textOld: "x", textNew: "x" },
+    { kind: "add", new: 11, text: "y" },
+    { kind: "del", old: 30, text: "z" },
+  ]);
+  assert.deepEqual(parse(""), []);
+});
+
+test("Diff & Review lists files collapsed with status chip, counts, rename + no-patch notice (issue #286)", async () => {
+  const env = await bootDiffTab({}, { prDiffBody: prDiffFixture });
+  const board = env.element("#board");
+  await waitFor(() => findChildrenByClass(board, "card-diff-file").length === 3, { what: "file rows" });
+  assert.equal(env.prDiffCalls().length, 1, "pr-diff fetched once on first tab open");
+  const files = findChildrenByClass(board, "card-diff-file");
+  for (const f of files) assert.equal(f.children[1].hidden, true, "file body collapsed by default");
+  // Modified file: chip + counts.
+  const heads = files.map((f) => f.children[0]);
+  assert.ok(textTree(heads[0]).includes("ui/static/board.js"), "filename in header");
+  const chip0 = findChildrenByClass(heads[0], "bchip")[0];
+  assert.equal(chip0.textContent, "modified");
+  assert.ok(chip0.classList.contains("active"), "modified chip class");
+  assert.ok(textTree(heads[0]).includes("+12 −3"), "+A −D counts");
+  // Renamed file: previous → filename, warn chip, null patch → notice + raw link.
+  assert.ok(textTree(heads[2]).includes("docs/old-name.md → docs/renamed.md"), "rename shown in header");
+  const chip2 = findChildrenByClass(heads[2], "bchip")[0];
+  assert.equal(chip2.textContent, "renamed");
+  assert.ok(chip2.classList.contains("warn"), "renamed chip class");
+  // Expand the renamed file → no-inline-diff notice with a raw_url link.
+  heads[2].click();
+  assert.equal(files[2].children[1].hidden, false, "expanded on header click");
+  assert.ok(textTree(files[2]).includes("no inline diff"), "no-inline-diff notice");
+  const raw = findChildrenByClass(files[2], "board-link")[0];
+  assert.equal(raw.href, "https://raw.example/renamed.md");
+  assert.equal(raw.target, "_blank");
+  // Expand the modified file → unified <pre> with per-line coloring.
+  heads[0].click();
+  const pre = findChildrenByClass(files[0], "card-diff-pre")[0];
+  assert.ok(pre, "unified pre rendered");
+  const lines = findChildrenByClass(pre, "diff-line");
+  assert.deepEqual(lines.map((l) => l.className), [
+    "diff-line ctx", "diff-line del", "diff-line add", "diff-line add", "diff-line ctx", "diff-line del", "diff-line del",
+  ]);
+  assert.equal(lines[1].textContent, "-removed line\n", "del line keeps its - marker");
+  assert.ok(!textTree(pre).includes("@@"), "hunk headers excluded from the colored lines");
+  // Split toggle re-renders the bodies as a 4-column table (files re-collapse).
+  const toggle = findButtonByText(board, "Split view");
+  assert.ok(toggle, "split toggle present");
+  toggle.click();
+  assert.ok(findButtonByText(board, "Unified view"), "toggle label flips to Unified view");
+  const files2 = findChildrenByClass(board, "card-diff-file");
+  assert.equal(files2[0].children[1].hidden, true, "bodies collapse after the toggle re-render");
+  files2[0].children[0].click();
+  const table = findChildrenByClass(files2[0], "card-diff-split")[0];
+  assert.ok(table, "split table rendered");
+  const rows = table.children[0].children.map((tr) => tr.children.map((td) => [td.textContent, td.className]));
+  assert.equal(rows.length, 6, "ctx, 2 pairs, ctx, 2 dels (hunk 2)");
+  assert.deepEqual(rows[1], [["11", "ln"], ["removed line", "del"], ["11", "ln"], ["added line A", "add"]]);
+  assert.deepEqual(rows[4], [["40", "ln"], ["dropped one", "del"], ["", "ln"], ["", ""]]);
+  // The add-only file renders new-side rows with blank old cells.
+  files2[1].children[0].click();
+  const addRows = findChildrenByClass(files2[1], "card-diff-split")[0].children[0].children
+    .map((tr) => tr.children.map((td) => [td.textContent, td.className]));
+  assert.deepEqual(addRows, [
+    [["", "ln"], ["", ""], ["1", "ln"], ["title", "add"]],
+    [["", "ln"], ["", ""], ["2", "ln"], ["body", "add"]],
+    [["", "ln"], ["", ""], ["3", "ln"], ["more", "add"]],
+    [["", "ln"], ["", ""], ["4", "ln"], ["end", "add"]],
+  ]);
+});
+
+test("PR action buttons gated by canWriteGitHub + open/unmerged/nondraft (issue #286)", async () => {
+  // Write access + open, unmerged, non-draft PR → all three actions render.
+  const env = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-diff-file").length === 3, { what: "diff panel" });
+  const board = env.element("#board");
+  assert.ok(findButtonByText(board, "Approve"), "Approve renders");
+  assert.ok(findButtonByText(board, "Enable auto-merge"), "Enable auto-merge renders");
+  assert.ok(findButtonByText(board, "Squash & Merge"), "Squash & Merge renders");
+  assert.ok(findButtonByText(board, "Approve").title.includes("automerge workflow"), "approve hint mentions automerge workflow");
+  // Read-only board → zero PR action buttons.
+  const ro = await bootDiffTab({}, { prDiffBody: prDiffFixture });
+  const roBoard = ro.element("#board");
+  assert.equal(findButtonByText(roBoard, "Approve"), null, "no Approve without canWriteGitHub");
+  assert.equal(findButtonByText(roBoard, "Squash & Merge"), null, "no merge without canWriteGitHub");
+  // Merged PR.
+  const mg = await bootDiffTab({ merged: true, state: "closed" }, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  assert.equal(findButtonByText(mg.element("#board"), "Approve"), null, "no Approve on a merged PR");
+  // Draft PR.
+  const dr = await bootDiffTab({ draft: true }, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  assert.equal(findButtonByText(dr.element("#board"), "Approve"), null, "no Approve on a draft PR");
+});
+
+test("auto-merge button label flips with the automerge label and posts enabled (issue #286)", async () => {
+  const off = await bootDiffTab({ labels: [] }, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  const offBtn = findButtonByText(off.element("#board"), "Enable auto-merge");
+  assert.ok(offBtn, "Enable auto-merge without the label");
+  assert.equal(findButtonByText(off.element("#board"), "Disable auto-merge"), null);
+  offBtn.click();
+  await waitFor(() => off.prActionCalls().some((c) => c.url === "/api/board/pr/automerge"), { what: "automerge POST" });
+  const call = off.prActionCalls().find((c) => c.url === "/api/board/pr/automerge");
+  assert.deepEqual(call.body, { repo: "alpha/repo", pr_number: 77, enabled: true });
+  // With the automerge label the label flips to Disable and posts enabled:false.
+  const on = await bootDiffTab({ labels: ["automerge"] }, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  const onBtn = findButtonByText(on.element("#board"), "Disable auto-merge");
+  assert.ok(onBtn, "Disable auto-merge with the label");
+  onBtn.click();
+  await waitFor(() => on.prActionCalls().some((c) => c.url === "/api/board/pr/automerge"), { what: "automerge POST" });
+  assert.equal(on.prActionCalls().find((c) => c.url === "/api/board/pr/automerge").body.enabled, false);
+});
+
+test("Approve posts /api/board/pr/review; Squash & Merge confirms and surfaces the 405 (issue #286)", async () => {
+  const env = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-diff-file").length === 3, { what: "diff panel" });
+  findButtonByText(env.element("#board"), "Approve").click();
+  await waitFor(() => env.prActionCalls().some((c) => c.url === "/api/board/pr/review"), { what: "review POST" });
+  assert.deepEqual(env.prActionCalls().find((c) => c.url === "/api/board/pr/review").body, { repo: "alpha/repo", pr_number: 77 });
+  // Confirm() declined → no merge POST.
+  const cancel = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture, confirmAnswer: false });
+  findButtonByText(cancel.element("#board"), "Squash & Merge").click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(cancel.prActionCalls().length, 0, "no merge POST when confirm() is declined");
+  // Upstream 405 (merge conflict) surfaces in the feedback line.
+  const fail = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture, prActionFail: 405 });
+  findButtonByText(fail.element("#board"), "Squash & Merge").click();
+  await waitFor(() => fail.prActionCalls().length === 1, { what: "merge POST" });
+  assert.deepEqual(fail.prActionCalls()[0].body, { repo: "alpha/repo", pr_number: 77, merge_method: "squash" });
+  // The detail header also mounts a (hidden) board-action feedback element
+  // for Solve/Fix; pick the visible diff-tab feedback line instead.
+  await waitFor(() => {
+    const f = findChildrenByClass(fail.element("#board"), "board-action-feedback").find((x) => !x.hidden);
+    return !!f && f.textContent.includes("PR has merge conflicts");
+  }, { what: "405 feedback line" });
+  const feedback = findChildrenByClass(fail.element("#board"), "board-action-feedback").find((x) => !x.hidden);
+  assert.ok(feedback.classList.contains("err"), "feedback styled as an error");
+  assert.ok(feedback.textContent.includes("PR has merge conflicts"), "upstream 405 message surfaced");
+});
+
+test("pr-diff 503 renders the GitHub-not-configured state with a PR link (issue #286)", async () => {
+  const env = await bootDiffTab({}, { prDiffStatus: 503 });
+  await waitFor(() => textTree(env.element("#board")).includes("GitHub not configured"), { what: "not-configured state" });
+  const link = findChildrenByClass(env.element("#board"), "board-link").find((a) => a.textContent === "PR #77 on github.com");
+  assert.ok(link, "github.com PR link present");
+  assert.equal(link.href, "https://github.com/alpha/repo/pull/77");
+  assert.equal(link.target, "_blank");
+  assert.equal(env.prDiffCalls().length, 1, "one pr-diff attempt");
+});
+
+test("Diff & Review renders bot + human reviews newest first, empty state otherwise (issue #286)", async () => {
+  const board = diffReviewBoard({
+    reviews: [
+      { user: { login: "ci-bot[bot]" }, state: "changes_requested", body: "please fix the diff", submitted_at: "2025-01-05T01:00:00Z", html_url: "https://github.com/alpha/repo/pull/77#pullrequestreview-1" },
+      { user: { login: "alice" }, state: "approved", body: "lgtm", submitted_at: "2025-01-05T02:00:00Z", html_url: "https://github.com/alpha/repo/pull/77#pullrequestreview-2" },
+    ],
+  });
+  const env = await bootApp({ storedView: "factory", boardResponse: board, prDiffBody: prDiffFixture });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail" });
+  findButtonByText(env.element("#board"), "Diff & Review").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-review").length === 2, { what: "reviews" });
+  const entries = findChildrenByClass(env.element("#board"), "card-review");
+  // Newest first: alice (02:00) then ci-bot[bot] (01:00).
+  assert.ok(entries[0].children[0].children[0].classList.contains("card-review-user"), "plain user, not bot");
+  assert.ok(!entries[0].children[0].children[0].classList.contains("bot"), "human login not bot-emphasized");
+  assert.ok(entries[1].children[0].children[0].classList.contains("bot"), "[bot] login emphasized");
+  assert.ok(textTree(entries[0]).includes("alice") && textTree(entries[0]).includes("lgtm"), "newest review + body");
+  const chips = entries.map((e) => findChildrenByClass(e, "bchip")[0]);
+  assert.equal(chips[0].textContent, "approved");
+  assert.ok(chips[0].classList.contains("pass"));
+  assert.equal(chips[1].textContent, "changes requested");
+  assert.ok(chips[1].classList.contains("fail"));
+  // No reviews on the fixture card → empty state.
+  const empty = await bootDiffTab({}, { prDiffBody: prDiffFixture });
+  assert.ok(textTree(empty.element("#board")).includes("No reviews yet."), "reviews empty state");
+});
+
+test("Diff & Review empty state without a PR links the issue; cache survives SSE re-renders (issue #286)", async () => {
+  // No PR on the card → empty state with the issue link, no pr-diff fetch.
+  const board = cardDetailBoard();
+  board.cards[0].pr = null;
+  board.cards[0].pr_number = 0;
+  const noPr = await bootApp({ storedView: "factory", boardResponse: board });
+  await waitFor(() => boardCardEls(noPr).length === 1, { what: "board card to render" });
+  boardCardEls(noPr)[0].click();
+  await waitFor(() => findChildrenByClass(noPr.element("#board"), "card-detail").length === 1, { what: "detail" });
+  findButtonByText(noPr.element("#board"), "Diff & Review").click();
+  await waitFor(() => findChildrenByClass(noPr.element("#board"), "card-diff-tab").length === 1, { what: "diff tab" });
+  assert.ok(textTree(noPr.element("#board")).includes("No PR on this card yet."), "empty state");
+  const issueLink = findChildrenByClass(noPr.element("#board"), "board-link").find((a) => a.textContent === "issue #42");
+  assert.ok(issueLink, "issue link in the empty state");
+  assert.equal(issueLink.href, "https://github.com/alpha/repo/issues/42");
+  assert.equal(noPr.prDiffCalls().length, 0, "no pr-diff fetch without a PR");
+  assert.equal(noPr.element("#board") && findButtonByText(noPr.element("#board"), "Approve"), null, "no action buttons without a PR");
+  // Cache behavior: SSE-driven in-place re-renders reuse the cached promise;
+  // only the Refresh button busts it.
+  const b2 = cardDetailBoard();
+  const env = await bootApp({ storedView: "factory", boardResponse: b2, prDiffBody: prDiffFixture });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail" });
+  findButtonByText(env.element("#board"), "Diff & Review").click();
+  await waitFor(() => env.prDiffCalls().length === 1, { what: "pr-diff fetch" });
+  b2.cards[0].sessions.unshift({
+    session_id: "sess_late", session_name: "late-run", session_kind: "interactive",
+    status: "active", running: true,
+    started_at: "2025-01-05T03:00:00Z", updated_at: "2025-01-05T03:00:00Z",
+  });
+  const boardsBefore = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:01Z" });
+  await waitFor(() => env.boardCalls() > boardsBefore, { what: "board refetch" });
+  await new Promise((r) => setTimeout(r, 30)); // let the in-place re-render land
+  assert.equal(findChildrenByClass(env.element("#board"), "card-diff-tab").length === 1, true, "still on the Diff & Review tab after the re-render");
+  assert.equal(env.prDiffCalls().length, 1, "no pr-diff refetch on the SSE-driven re-render");
+  findButtonByText(env.element("#board"), "Refresh").click();
+  await waitFor(() => env.prDiffCalls().length === 2, { what: "refresh busts the cache" });
 });
 
 // ────────────────────────────────────────── resource metrics (issue #89)
