@@ -1116,15 +1116,32 @@ async function cancelAutomatedSession(id, runId = "") {
   if (r.ok) {
     // Toast AFTER the refresh: the notice must not be a transcript entry,
     // which selectSession's clearTranscript would wipe before it is seen.
-    await loadSessions();
-    await selectSession(id, true);
-    // In the factory/board view loadSessions only repaints the sidebar and
-    // selectSession leaves the view untouched, so without an explicit repaint
-    // the card from the Cancel run click would keep its stale pre-cancel
-    // state until the next SSE/board refresh. Repaint the board here so it
-    // promptly returns to the closed/stale card.
-    if (currentView() === VIEWS.FACTORY) void loadBoard();
-    toast("Run already ended on GitHub; marked session closed.");
+    //
+    // The refreshes are guarded (review #295): even if one of them rejects
+    // (transient network failure), the hub already finalized the run, so a
+    // failure must not escape cancelAutomatedSession — that would leave the
+    // caller's optimistic lock stuck on "Cancelling…" until the lock timeout
+    // with no toast. Swallow it with an error toast instead; the finally
+    // releases the lock and repaints, restoring a retryable/closed state.
+    try {
+      await loadSessions();
+      await selectSession(id, true);
+      // In the factory/board view loadSessions only repaints the sidebar and
+      // selectSession leaves the view untouched, so without an explicit repaint
+      // the card from the Cancel run click would keep its stale pre-cancel
+      // state until the next SSE/board refresh. Repaint the board here so it
+      // promptly returns to the closed/stale card.
+      if (currentView() === VIEWS.FACTORY) void loadBoard();
+      toast("Run already ended on GitHub; marked session closed.");
+    } catch (e) {
+      toast(`cancel: run ended on GitHub, but refresh failed: ${e.message}`, "error");
+    } finally {
+      // Hub-side finalization is complete, so no lock is needed anymore:
+      // drop the id (no stale entry for a closed session) and repaint the
+      // topbar so the button returns to a retryable "Cancel run" when the
+      // refresh above failed, instead of sticking on "Cancelling…".
+      if (cancellingSessions.delete(id) && H.currentId === id && H.currentMeta) paintTopbar(H.currentMeta);
+    }
     return true;
   }
   const j = await r.json().catch(() => ({}));

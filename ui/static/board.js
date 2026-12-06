@@ -1115,10 +1115,18 @@ function renderCardSessionRun(s) {
     cancel.disabled = cancelling;
     cancel.onclick = async () => {
       if (!confirm(`Cancel GitHub Actions run #${s.run_id} on ${s.repo}?`)) return;
+      // Lock synchronously (before the await), like paintTopbar does: the
+      // cancellingSessions entry makes any in-flight repaint rebuild this
+      // button as a disabled "Cancelling…", so a board re-render cannot
+      // re-enable it and allow a duplicate POST /cancel (review #295).
+      cancellingSessions.add(s.session_id);
       cancel.disabled = true;
       cancel.textContent = "Cancelling…";
       const ok = await cancelAutomatedSession(s.session_id, s.run_id);
       if (!ok) {
+        // Rejected request: release the optimistic lock and restore the
+        // retryable label (cancelAutomatedSession toasts the hub message).
+        cancellingSessions.delete(s.session_id);
         cancel.disabled = false;
         cancel.textContent = "Cancel run";
       }

@@ -133,7 +133,7 @@ class FakeElement {
 
 function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
-  cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null } = {}) {
+  cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -152,6 +152,16 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // would report the session closed on the board too, so the app's repaint
   // after the stale-cancel refresh must show the closed card.
   let pendingClosedBoard = null;
+  // When cancelRefreshFail is armed, the /api/sessions list fetch that
+  // immediately follows a 200 (finalized_stale) cancel rejects once, simulating
+  // the transient network failure that cancelAutomatedSession's 200 path must
+  // survive without stranding the button on "Cancelling…" (review #295).
+  // Armed by the 200 cancel response itself, so boot-time fetches succeed.
+  let failNextSessionList = false;
+  // When armed, the /api/sessions/{id}/cancel POST awaits its gate until
+  // releaseCancel() resolves it (used to hold a cancel request in flight so a
+  // board repaint can rebuild the card button — review #295 in-flight race).
+  let cancelGate = null;
   // When armed, every transcript fetch waits on its own per-fetch gate
   // (appended to transcriptFetchGates, in issue order). releaseTranscriptFetch(i)
   // resolves gate i individually so tests can resolve concurrent fetches out of order.
@@ -284,11 +294,13 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     }
     if (url === "/api/models") return ok(modelsResponse || { models: [], defaultModel: "" });
     if (/^\/api\/sessions\/[^/]+\/cancel$/.test(url) && method === "POST") {
+      if (cancelGate) await cancelGate.promise;
       if (cancelStatus === 200) {
         // Simulate the hub finalizing an already-ended run: the session
         // now reads back as closed, so the post-cancel refresh paints Fork.
         Object.assign(meta, { status: "closed", running: false });
         if (closedBoardResponse) pendingClosedBoard = closedBoardResponse;
+        if (cancelRefreshFail) failNextSessionList = true;
         return ok({ status: "closed", finalized_stale: true });
       }
       if (cancelStatus >= 400) return { ok: false, status: cancelStatus, statusText: "Forbidden", json: async () => ({ error: cancelErrorMsg }) };
@@ -300,7 +312,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ configured: true, repos: repoList || [] });
     }
     if (url === "/api/sessions" && method === "POST") return ok({ session_id: meta.session_id, session_name: body ? body.name : "", repo: body ? body.repo : "", kind: body ? body.kind : "interactive" });
-    if (url === "/api/sessions") return ok({ sessions: sessionsList !== null ? sessionsList : [meta] });
+    if (url === "/api/sessions") {
+      if (failNextSessionList) { failNextSessionList = false; throw new Error("network down"); }
+      return ok({ sessions: sessionsList !== null ? sessionsList : [meta] });
+    }
     if (url === `/api/sessions/${meta.session_id}`) {
       const g = sessionGates.get(meta.session_id);
       if (g) await g.promise;
@@ -412,6 +427,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       let resolve;
       const promise = new Promise((r) => { resolve = r; });
       repoGate = { promise, resolve };
+    },
+    holdCancel() {
+      if (cancelGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      cancelGate = { promise, resolve };
+    },
+    releaseCancel() {
+      if (!cancelGate) return;
+      const g = cancelGate;
+      cancelGate = null;
+      g.resolve();
     },
     releaseRepos() {
       if (!repoGate) return;
@@ -775,6 +802,21 @@ test("Cancel run 200 finalized_stale refreshes to the closed state and toasts th
     "stale-run toast shown and surviving the transcript clear");
 });
 
+test("Cancel run 200 finalized_stale releases the lock and toasts when the post-cancel refresh fails", async () => {
+  // Review #295: the 200 (finalized_stale) refreshes must be guarded — if a
+  // transient loadSessions()/selectSession() fetch rejects after the hub
+  // already finalized the run, the exception must not escape
+  // cancelAutomatedSession: the optimistic "Cancelling…" lock has to be
+  // released (not stranded until CANCEL_LOCK_TIMEOUT_MS) and an error toast
+  // shown instead.
+  const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta, cancelStatus: 200, cancelRefreshFail: true });
+  tbButton(env, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  await waitFor(() => textTree(env.element("#toast-stack")).includes("refresh failed"), { what: "refresh-failure toast" });
+  assert.equal(tbButton(env, "Cancelling…"), null, "button not stranded on Cancelling… after the guarded refresh failure");
+  assert.ok(tbButton(env, "Fork"), "topbar repaints the closed session instead of a stuck Cancelling… lock");
+});
+
 test("Cancel run error toasts the hub message outside the transcript and leaves the button retryable", async () => {
   const env = await bootApp({
     meResponse: wipMe,
@@ -914,6 +956,39 @@ test("card timeline Cancel run locks into Cancelling… after a 202 and does not
   cancelling.click();
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(env.cancelCalls().length, 1, "second click on a Cancelling… button posts nothing");
+});
+
+test("board card Cancel run locks the id synchronously so an in-flight board repaint cannot duplicate the POST", async () => {
+  // Review #295: the card button used to lock only its local element until
+  // the 202 arrived; a repaint in that in-flight window (e.g. a debounced
+  // board_updated refresh re-rendering the open card) rebuilt the card with
+  // a fresh enabled "Cancel run". The handler now adds the id to
+  // cancellingSessions synchronously on click, so the rebuilt button must
+  // also render as a disabled "Cancelling…" and a second click cannot
+  // re-POST /cancel.
+  const env = await bootCancelRunCardDetail({ meResponse: wipMe });
+  env.holdCancel(); // keep the first cancel POST in flight
+  let detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  const btn = findButtonByText(detail, "Cancel run");
+  btn.click();
+  assert.equal(btn.disabled, true, "card button disabled synchronously on click, before the 202");
+  assert.equal(btn.textContent, "Cancelling…", "card label flips synchronously on click");
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST in flight" });
+  // Debounced board_updated refresh re-renders the open card detail while
+  // the first POST is still pending.
+  env.fireHubEvent({ type: "board_updated" });
+  await waitFor(() => {
+    detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+    return !!findButtonByText(detail, "Cancelling…");
+  }, { what: "repainted card button to render the locked state" });
+  const repainted = findButtonByText(detail, "Cancelling…");
+  assert.equal(repainted.disabled, true, "repainted card button is locked while the POST is in flight");
+  repainted.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(env.cancelCalls().length, 1, "repainted button cannot duplicate the in-flight POST");
+  env.releaseCancel();
+  await waitFor(() => textTree(env.element("#toast-stack")).includes("Cancel requested"), { what: "202 toast after release" });
+  assert.equal(env.cancelCalls().length, 1, "exactly one POST /cancel for the whole interaction");
 });
 
 test("card timeline Cancelling… lock times out and restores the retryable button", async () => {
