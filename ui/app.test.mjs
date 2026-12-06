@@ -354,6 +354,17 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     if (url.endsWith("/api/cmd")) {
       if (body && body.type === "get_available_thinking_levels" && thinkingLevels) return ok({ success: true, data: { levels: thinkingLevels } });
       if (body && body.type === "get_state" && cmdState) return ok({ success: true, data: cmdState });
+      if (body && body.type === "get_messages") {
+        // Resync replays messages via get_messages; serve the configured
+        // transcriptResponses body (issue #314) so the audit trackers can be
+        // re-derived from replayed history.
+        const tb = transcriptBodies && transcriptBodies.length > 1
+          ? transcriptBodies.shift()
+          : transcriptBodies && transcriptBodies.length === 1
+            ? transcriptBodies[0]
+            : { messages: [] };
+        return ok({ success: true, data: { messages: (tb && tb.messages) || [] } });
+      }
       return ok({ success: true, data: { isStreaming: false } });
     }
     if (url.endsWith("/api/info")) return ok({ cwd: "/home/pi", branch: "main" });
@@ -3257,6 +3268,76 @@ test("Cut release detects the audit session from the first user message when the
   env.fireSessionEvent({ type: "message_end", message: { role: "user", content: "You are running a pre-release audit of owner/repo. This is read-only: inspect, do not modify files." } });
   fireAuditRunEnd(env, "all clear\nREADY");
   await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release button" });
+});
+
+// ── Resync re-derives the audit verdict from replayed history (issue #314) ──
+
+const replayedReadyMessages = [
+  { role: "user", content: "You are running a pre-release audit of owner/repo. This is read-only: inspect, do not modify files." },
+  { role: "assistant", content: [{ type: "text", text: "Audit complete, all checks pass.\n\n`READY`" }] },
+];
+const replayedHoldMessages = [
+  { role: "user", content: "You are running a pre-release audit of owner/repo. This is read-only: inspect, do not modify files." },
+  { role: "assistant", content: [{ type: "text", text: "Blocking follow-up found.\n\nHOLD" }] },
+];
+
+async function bootAuditSessionWithReplay(messages) {
+  const env = await bootAuditSession({ transcriptResponses: [{ messages }] });
+  // Simulate the EventSource opening (initial connect or reconnect) so the
+  // app resyncs and replays history through resyncActive().
+  const es = env.eventSources[env.eventSources.length - 1];
+  es.onopen();
+  return env;
+}
+
+test("resync re-derives a READY verdict from replayed history and shows Cut release without a live agent_end", async () => {
+  const env = await bootAuditSessionWithReplay(replayedReadyMessages);
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release after resync" });
+  // The verdict came from the resync get_messages replay (fireSessionEvent
+  // produces no network calls, so an env.calls scan for agent_end bodies
+  // would be vacuous): assert the replay actually happened instead.
+  assert.ok(
+    env.calls.some((c) => c.url.endsWith("/api/cmd") && c.body && c.body.type === "get_messages"),
+    "verdict re-derived from the resync get_messages replay",
+  );
+});
+
+test("resync replay ending in HOLD shows no Cut release button", async () => {
+  const env = await bootAuditSessionWithReplay(replayedHoldMessages);
+  // Let any (incorrect) verdict repaint settle before asserting absence.
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(findButtonByText(env.element("#tb-actions"), "Cut release"), null, "no Cut release for a replayed HOLD verdict");
+  // The transcript was still replayed.
+  assert.ok(textTree(env.element("#transcript")).includes("Blocking follow-up found"), "replayed transcript rendered");
+});
+
+test("a live agent_start still clears a previously replayed READY verdict (new run supersedes)", async () => {
+  const env = await bootAuditSessionWithReplay(replayedReadyMessages);
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release after resync" });
+  env.fireSessionEvent({ type: "agent_start" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(findButtonByText(env.element("#tb-actions"), "Cut release"), null, "new run clears the replayed verdict");
+});
+
+test("reopening a closed READY audit session shows Cut release from the archived transcript", async () => {
+  // Closed/paused sessions never connect an EventSource (resyncActive never
+  // runs); the verdict must be re-derived from the /transcript archive load.
+  const env = await bootAuditSession({
+    metaOverride: { ...auditMeta, running: false, status: "closed", started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:12:34Z" },
+    transcriptResponses: [{ messages: replayedReadyMessages }],
+  });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: "Cut release after reopening a closed audit session" });
+  assert.ok(!env.eventSources.some((es) => es.url !== "/api/hub/events"), "closed session connects no session EventSource (only hub events)");
+  assert.ok(textTree(env.element("#transcript")).includes("Audit complete, all checks pass"), "archived transcript rendered");
+
+  // A closed HOLD session shows no affordance.
+  const holdEnv = await bootAuditSession({
+    metaOverride: { ...auditMeta, running: false, status: "closed", started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:12:34Z" },
+    transcriptResponses: [{ messages: replayedHoldMessages }],
+  });
+  await waitFor(() => textTree(holdEnv.element("#transcript")).includes("Blocking follow-up found"), { what: "archived HOLD transcript rendered" });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(findButtonByText(holdEnv.element("#tb-actions"), "Cut release"), null, "no Cut release for a closed HOLD verdict");
 });
 
 test("Cut release modal prefills the next patch tag and POSTs /api/board/tags by default", async () => {
