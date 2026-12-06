@@ -363,11 +363,20 @@ function handleEvent(ev) {
 
 function apply(ev, known) {
   switch (ev.type) {
-    case "agent_start": setStreaming(true); break;
+    case "agent_start":
+      setStreaming(true);
+      // A new run supersedes any previous Pre-release Audit verdict (issue #288).
+      auditLastAssistantText = "";
+      if (auditVerdict) {
+        auditVerdict = null;
+        if (currentView() === VIEWS.SESSIONS && H.currentMeta) paintTopbar(H.currentMeta);
+      }
+      break;
     case "agent_end":
     case "agent_settled":
       setStreaming(false);
       refreshStats();
+      maybeRecordAuditVerdict();
       break;
     case "message_start": {
       const m = ev.message;
@@ -406,7 +415,9 @@ function apply(ev, known) {
         const v = T.cur || assistantEntry();
         T.cur = null;
         finalizeAssistant(v, m);
+        auditLastAssistantText = textOf(m.content);
       } else if (m.role === "user") {
+        if (!auditFirstUserText) auditFirstUserText = textOf(m.content);
         userEntry(m);
       } else if (m.role === "toolResult") {
         const t = T.tools.get(m.toolCallId);
@@ -591,6 +602,7 @@ async function selectSession(id, force = false, claim = null) {
   H.currentId = id;
   location.hash = "s/" + id;
   S.state = null; S.stats = null; S.info = {}; S.dialogs = []; S.ext.status.clear();
+  auditVerdict = null; auditLastAssistantText = ""; auditFirstUserText = "";
   setStreaming(false);
   clearTranscript();
   paintSidebar();
@@ -702,6 +714,13 @@ function paintTopbar(meta) {
     submitBtn.onclick = () => { void openSubmitIssueModal(meta.session_id, meta.repo); };
     acts.append(submitBtn);
     updatePlannerSubmitLabel(submitBtn, meta.session_id, meta.updated_at);
+    // Pre-release Audit READY verdict (issue #288): offer to cut the release.
+    if (auditVerdict === "READY") {
+      const cutBtn = el("button", "btn primary", "Cut release");
+      cutBtn.title = "Pre-release audit verdict is READY — create the GitHub release";
+      cutBtn.onclick = () => { void openCutReleaseModal(meta.session_id, meta.repo); };
+      acts.append(cutBtn);
+    }
   }
   const isIssueLinkKind = !meta.session_kind || meta.session_kind === "interactive" || meta.session_kind === "planner";
   if (isIssueLinkKind) {
@@ -902,6 +921,9 @@ async function resyncActive() {
   if (st.success) S.state = st.data;
   clearTranscript();
   S.history = [];
+  // Resync replays history through historyMessage (not apply), so the audit
+  // verdict trackers cannot be rebuilt here — reset per issue #288.
+  auditVerdict = null; auditLastAssistantText = ""; auditFirstUserText = "";
   const messages = msgs.success ? msgs.data.messages || [] : [];
   for (const m of messages) historyMessage(m);
   if (!messages.length) {
@@ -1533,6 +1555,159 @@ function openPreReleaseAuditModal() {
   const nameEl = $("#nm-name");
   if (nameEl && nameEl.focus) nameEl.focus();
 }
+
+// ---------------------------------------------------------------- pre-release audit verdict → cut release (issue #288)
+
+// Per-session Pre-release Audit verdict state, reset on session switch and
+// resync (and on the start of a new run): "READY" | "HOLD" | null. Only READY
+// produces a topbar affordance; HOLD is recorded but inert.
+let auditVerdict = null;
+let auditLastAssistantText = "";
+let auditFirstUserText = "";
+
+// auditVerdictFromText extracts the audit verdict from an assistant message:
+// the last non-empty line, trimmed with surrounding backticks stripped, must
+// be exactly READY or HOLD. Returns "READY", "HOLD", or null.
+function auditVerdictFromText(text) {
+  const lines = String(text || "").split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const stripped = line.replace(/^`+|`+$/g, "").trim();
+    if (stripped === "READY") return "READY";
+    if (stripped === "HOLD") return "HOLD";
+    return null;
+  }
+  return null;
+}
+
+// isAuditSessionMeta identifies a planner session that runs the staged
+// Pre-release Audit prompt: by name (matching openPreReleaseAuditModal) or by
+// the audit prompt's opening line in the first user message.
+function isAuditSessionMeta(meta) {
+  if (!meta || String(meta.session_kind || "") !== "planner") return false;
+  if (String(meta.session_name || "").startsWith("Pre-release audit")) return true;
+  return String(auditFirstUserText || "").includes("You are running a pre-release audit");
+}
+
+// maybeRecordAuditVerdict records the verdict of a completed audit run on the
+// current session and repaints the topbar so a READY verdict surfaces the
+// "Cut release" affordance.
+function maybeRecordAuditVerdict() {
+  const meta = H.currentMeta;
+  if (!meta || meta.session_id !== H.currentId) return;
+  if (!isAuditSessionMeta(meta)) return;
+  const verdict = auditVerdictFromText(auditLastAssistantText);
+  if (!verdict || auditVerdict === verdict) return;
+  auditVerdict = verdict;
+  if (currentView() === VIEWS.SESSIONS) paintTopbar(meta);
+}
+
+// suggestNextTag returns the same-prefix next patch version of a tag
+// ("v1.2.3" -> "v1.2.4", "v1.2.3-rc.1" -> "v1.2.4", "1.2.3" -> "1.2.4"),
+// dropping any pre-release suffix; "" when the tag is not a full semver tag.
+function suggestNextTag(lastTag) {
+  const tag = String(lastTag || "").trim();
+  const m = tag.match(/^v?(\d+)\.(\d+)\.(\d+)(-.+)?$/);
+  if (!m) return "";
+  const prefix = tag.startsWith("v") ? "v" : "";
+  return `${prefix}${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
+}
+
+// resolveLatestTag reads the repo's latest tag from the last board payload,
+// falling back to a one-shot GET /api/board when it is absent/stale.
+async function resolveLatestTag(repo) {
+  if (!repo) return "";
+  const tags = lastBoardData && lastBoardData.latest_tags ? lastBoardData.latest_tags : {};
+  const known = String(tags[repo] || "").trim();
+  if (known) return known;
+  try {
+    const r = await fetch("/api/board");
+    if (!r.ok) return "";
+    const d = await r.json().catch(() => ({}));
+    const t = d && d.latest_tags ? String(d.latest_tags[repo] || "").trim() : "";
+    return t;
+  } catch { return ""; }
+}
+
+// openCutReleaseModal opens the cut-release dialog for an audit READY verdict:
+// read-only repo display (editable input fallback when the session meta has no
+// repo), tag pre-filled with the next patch version, and optional advanced
+// target_commitish. Submission goes through POST /api/board/releases (the same
+// postBoardAction path as the other board actions).
+let cutReleaseRepo = "";
+async function openCutReleaseModal(sessionId, fallbackRepo) {
+  const meta = (sessionId && H.sessions.get(sessionId)) || (sessionId === H.currentId ? H.currentMeta : null);
+  const repo = String((meta && meta.repo) || fallbackRepo || (H.currentMeta && H.currentMeta.repo) || "").trim();
+  cutReleaseRepo = repo;
+  const display = $("#cr-repo-display");
+  const inputWrap = $("#cr-repo-input-wrap");
+  const input = $("#cr-repo");
+  if (display) { display.textContent = repo; display.hidden = !repo; }
+  if (inputWrap) inputWrap.hidden = !!repo;
+  if (input && !repo) input.value = "";
+  const tagInput = $("#cr-tag");
+  const hint = $("#cr-tag-hint");
+  if (tagInput) tagInput.value = "";
+  if (hint) { hint.hidden = true; hint.textContent = ""; }
+  const commitish = $("#cr-commitish");
+  if (commitish) commitish.value = "";
+  const errBox = $("#cr-error");
+  if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  const latest = await resolveLatestTag(repo);
+  const next = suggestNextTag(latest);
+  if (tagInput) tagInput.value = next;
+  if (hint && !next) {
+    hint.hidden = false;
+    hint.textContent = latest
+      ? `latest tag ${latest} is not a full semver tag — enter one manually`
+      : `no full-semver tag known for ${repo || "this repo"} — enter one manually`;
+  }
+  $("#fork-modal").hidden = true;
+  $("#policy-modal").hidden = true;
+  $("#release-modal").hidden = true;
+  $("#issue-modal").hidden = true;
+  $("#cut-release-modal").hidden = false;
+  $("#modal-backdrop").hidden = false;
+  if (tagInput && tagInput.focus) tagInput.focus();
+}
+$("#cr-cancel").onclick = () => {
+  $("#cut-release-modal").hidden = true;
+  $("#modal-backdrop").hidden = true;
+};
+$("#cut-release-modal").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errBox = $("#cr-error");
+  const showError = (msg) => {
+    if (!errBox) return;
+    errBox.hidden = false;
+    errBox.textContent = msg;
+  };
+  if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  const repo = (cutReleaseRepo || $("#cr-repo").value || "").trim();
+  const tagName = ($("#cr-tag").value || "").trim();
+  const commitish = ($("#cr-commitish").value || "").trim();
+  if (!repo || !tagName) {
+    showError("Repo and tag are required");
+    return;
+  }
+  try {
+    const data = await postBoardAction("/api/board/releases", { repo, tag_name: tagName, target_commitish: commitish });
+    $("#cut-release-modal").hidden = true;
+    $("#modal-backdrop").hidden = true;
+    const n = notice("info", `release ${tagName} created for ${repo}`);
+    const url = data && data.html_url ? String(data.html_url) : "";
+    if (url) {
+      const a = el("a", "", url);
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      n.append(a);
+    }
+  } catch (err) {
+    showError(err && err.message ? err.message : String(err));
+  }
+});
 $("#new-modal").addEventListener("submit", async (e) => {
   e.preventDefault();
   const [provider, model] = ($("#nm-model").value || "|").split("|");
@@ -1841,6 +2016,8 @@ document.addEventListener("keydown", (e) => {
     if (policyModal) policyModal.hidden = true;
     const releaseModal = $("#release-modal");
     if (releaseModal) releaseModal.hidden = true;
+    const cutReleaseModal = $("#cut-release-modal");
+    if (cutReleaseModal) cutReleaseModal.hidden = true;
     return;
   }
   const menu = $("#menu");

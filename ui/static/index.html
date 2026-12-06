@@ -210,6 +210,22 @@
       <button type="submit" class="btn primary" id="im-submit">Create Issue</button>
     </div>
   </form>
+  <form id="cut-release-modal" hidden>
+    <div class="modal-title">Cut release</div>
+    <div id="cr-repo-display" class="dim" hidden></div>
+    <label id="cr-repo-input-wrap" hidden>Repo <input id="cr-repo" type="text" list="repo-list" placeholder="owner/repo"></label>
+    <label>Tag <input id="cr-tag" type="text" placeholder="v1.2.4"></label>
+    <div id="cr-tag-hint" class="dim" hidden></div>
+    <details id="cr-advanced">
+      <summary>Advanced</summary>
+      <label>Target commit-ish <input id="cr-commitish" type="text" placeholder="default branch HEAD (optional)"></label>
+    </details>
+    <div id="cr-error" class="modal-error" hidden></div>
+    <div class="modal-actions">
+      <button type="button" class="btn" id="cr-cancel">Cancel</button>
+      <button type="submit" class="btn primary">Create release</button>
+    </div>
+  </form>
   <div id="policy-modal" hidden>
     <div class="modal-title" id="policy-modal-title">no auto-merge</div>
     <div class="policy-modal-body" id="policy-modal-body"></div>
