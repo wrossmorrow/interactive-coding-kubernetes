@@ -1138,19 +1138,22 @@ test("sidebar is only rendered in the sessions view", async () => {
   assert.equal(env.element("#btn-toggle-sidebar").hidden, false);
 });
 
-test("new-session button is only visible in the sessions view", async () => {
+test("new-session button lives in the sidebar and is only shown via it", async () => {
   const env = await bootApp();
   assert.equal(env.element("#btn-new").hidden, false, "visible in the sessions view");
 
+  // The button is no longer toggled directly by applyView: it sits inside
+  // #sidebar, so its visibility follows the sidebar's own hidden state.
   env.element("#view-factory").click();
   await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
-  assert.equal(env.element("#btn-new").hidden, true, "hidden in the factory view");
+  assert.equal(env.element("#btn-new").hidden, false, "applyView no longer hides the button directly");
+  assert.equal(env.element("#sidebar").hidden, true, "factory view hides the sidebar that contains the button");
 
   env.element("#view-metrics").click();
-  assert.equal(env.element("#btn-new").hidden, true, "hidden in the metrics view");
+  assert.equal(env.element("#sidebar").hidden, true, "metrics view hides the sidebar that contains the button");
 
   env.element("#view-sessions").click();
-  assert.equal(env.element("#btn-new").hidden, false, "visible again in the sessions view");
+  assert.equal(env.element("#sidebar").hidden, false, "sessions view shows the sidebar (and the button) again");
 });
 
 test("sidebar toggle collapses/expands the sidebar and persists the state", async () => {

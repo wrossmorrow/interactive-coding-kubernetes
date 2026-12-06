@@ -488,8 +488,8 @@ function applyView(view) {
   // The session sidebar only exists in the sessions view, and there it
   // honors the persisted collapse state (default: expanded).
   $("#btn-toggle-sidebar").hidden = factory || metrics;
-  // Creating a session is a sessions-view action: hide the button elsewhere.
-  $("#btn-new").hidden = factory || metrics;
+  // The + new button lives inside the sidebar head, so its visibility
+  // follows #sidebar (sessions view only, honoring the collapse state).
   $("#sidebar").hidden = factory || metrics || store.get("sidebarCollapsed", false);
   if (factory || metrics) {
     // The board owns the view: hide any session-side banner/pill that was
