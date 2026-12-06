@@ -133,7 +133,7 @@ class FakeElement {
 
 function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
-  cancelStatus = 202, cancelErrorMsg = "github actions write scope missing" } = {}) {
+  cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000 } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -222,6 +222,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     // confirm() stub for the Squash & Merge dialog (issue #286); tests arm
     // confirmAnswer:false to exercise the cancel path.
     confirm: () => confirmAnswer,
+    // Shrink app.js's "Cancelling…" cancel-lock timeout so the lock-release
+    // test finishes in ~20ms instead of the production 5 minutes (issue #294 review).
+    CANCEL_LOCK_TIMEOUT_MS: cancelLockMs,
   };
 
   const fakeLocation = { hash };
@@ -761,7 +764,7 @@ test("Cancel run 200 finalized_stale refreshes to the closed state and toasts th
     "stale-run toast shown and surviving the transcript clear");
 });
 
-test("Cancel run error surfaces the hub message and leaves the button retryable", async () => {
+test("Cancel run error toasts the hub message outside the transcript and leaves the button retryable", async () => {
   const env = await bootApp({
     meResponse: wipMe,
     metaOverride: cancelRunMeta,
@@ -771,13 +774,36 @@ test("Cancel run error surfaces the hub message and leaves the button retryable"
   const btn = tbButton(env, "Cancel run");
   btn.click();
   await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
-  await waitFor(() => textTree(env.element("#transcript")).includes("github app lacks actions:write scope"), { what: "error notice" });
+  // The error is a toast (outside the transcript) so it is visible in the
+  // factory/board view and survives transcript repaints (issue #294 review).
+  await waitFor(() => textTree(env.element("#toast-stack")).includes("github app lacks actions:write scope"), { what: "error toast" });
   assert.ok(
-    textTree(env.element("#transcript")).includes("github app lacks actions:write scope"),
-    "error notice carries the hub error message");
+    textTree(env.element("#toast-stack")).includes("cancel failed: github app lacks actions:write scope"),
+    "error toast carries the hub error message");
+  assert.ok(
+    !textTree(env.element("#transcript")).includes("cancel failed"),
+    "error is not appended to the transcript");
   const again = tbButton(env, "Cancel run");
   assert.ok(again, "Cancel run button still present after an error");
   assert.equal(again.disabled, false, "button stays enabled for a retry");
+});
+
+test("Cancelling… lock times out when the closed repaint never arrives and returns the button to retryable", async () => {
+  // Dropped SSE / hub restart / stuck archiver: the 202 lock must not disable
+  // the button forever; after the (test-shrunk) timeout it repaints as a
+  // retryable "Cancel run" and the timeout itself never re-POSTs.
+  const env = await bootApp({ meResponse: wipMe, metaOverride: cancelRunMeta, cancelLockMs: 20 });
+  tbButton(env, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST" });
+  await waitFor(() => {
+    const b = tbButton(env, "Cancelling…");
+    return !!b && b.disabled === true;
+  }, { what: "button to flip to a disabled Cancelling… label" });
+  await waitFor(() => {
+    const b = tbButton(env, "Cancel run");
+    return !!b && b.disabled === false;
+  }, { what: "lock timeout to release the button" });
+  assert.equal(env.cancelCalls().length, 1, "lock timeout does not re-POST /cancel");
 });
 
 // Board card timeline (renderCardTimeline → renderCardSessionRun) mirrors the
@@ -841,6 +867,23 @@ test("card timeline Cancel run locks into Cancelling… after a 202 and does not
   cancelling.click();
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(env.cancelCalls().length, 1, "second click on a Cancelling… button posts nothing");
+});
+
+test("card timeline Cancelling… lock times out and restores the retryable button", async () => {
+  // Same lock-release path as the topbar: after the (test-shrunk) timeout the
+  // board repaints and the card button returns to "Cancel run", retryable.
+  const env = await bootCancelRunCardDetail({ meResponse: wipMe, cancelLockMs: 20 });
+  const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  findButtonByText(detail, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
+  await waitFor(() => findButtonByText(detail, "Cancelling…") != null, { what: "Cancelling… label on the card button" });
+  await waitFor(() => {
+    // The repaint rebuilds the detail, so re-fetch it each poll.
+    const d = findChildrenByClass(env.element("#board"), "card-detail")[0];
+    const b = d && findButtonByText(d, "Cancel run");
+    return !!b && b.disabled === false;
+  }, { what: "lock timeout to restore the card button" });
+  assert.equal(env.cancelCalls().length, 1, "lock timeout does not re-POST /cancel");
 });
 
 test("card timeline Cancel run returns to the retryable label after a rejected request", async () => {

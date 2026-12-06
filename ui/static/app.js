@@ -1048,11 +1048,38 @@ async function closeSessionById(id) {
 // state until the session_updated closed repaint replaces the button.
 const cancellingSessions = new Set();
 
+// Upper bound on the "Cancelling…" lock (issue #294 review). If the hub's
+// closed repaint never arrives (dropped SSE, hub restart, a stuck archiver),
+// releasing the lock after this timeout returns the button to a retryable
+// "Cancel run" state instead of leaving it disabled forever. Overridable via
+// window.CANCEL_LOCK_TIMEOUT_MS so the UI test suite can run it fast;
+// browsers never set it, so production keeps the 5-minute window.
+const CANCEL_LOCK_TIMEOUT_MS = (typeof window !== "undefined" && window.CANCEL_LOCK_TIMEOUT_MS > 0)
+  ? window.CANCEL_LOCK_TIMEOUT_MS
+  : 5 * 60 * 1000;
+
+// Arm the lock-release timeout for a session id. When it fires and the id is
+// STILL locked (the session never reached closed), drop it and repaint any
+// visible view so the user regains a retryable "Cancel run" button. If the
+// closed repaint already replaced the button, the id stays in the set
+// harmlessly (no cancel button renders for a closed session).
+function releaseCancelLock(id) {
+  const timer = setTimeout(() => {
+    if (!cancellingSessions.delete(id)) return; // already released
+    if (H.currentId === id && H.currentMeta && canCancelAutomatedRun(H.currentMeta)) paintTopbar(H.currentMeta);
+    if (currentView() === VIEWS.FACTORY) void loadBoard();
+  }, CANCEL_LOCK_TIMEOUT_MS);
+  // node:test env: never hold the test event loop open for a pending lock.
+  if (timer && typeof timer.unref === "function") timer.unref();
+}
+
 // Cancel the GitHub Actions run backing an active automated CI session
 // (issue #294). Modeled on closeSessionById: 202 means the request is queued
 // (the runner still archives), 200 with finalized_stale means the run already
 // ended on GitHub and the hub closed the session (refresh), and any error
-// surfaces the hub's message and leaves the button enabled for a retry.
+// toasts the hub's message outside the transcript (notice() entries live in
+// the transcript, which is invisible in the factory/board view and wiped by
+// repaints) and leaves the button enabled for a retry.
 // Returns true when the request was accepted (202/200) so callers can lock
 // their button into the "Cancelling…" state, false on error.
 async function cancelAutomatedSession(id, runId = "") {
@@ -1062,11 +1089,12 @@ async function cancelAutomatedSession(id, runId = "") {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
     });
   } catch (e) {
-    notice("error", `cancel failed: ${e.message}`);
+    toast(`cancel failed: ${e.message}`, "error");
     return false;
   }
   if (r.status === 202) {
     cancellingSessions.add(id);
+    releaseCancelLock(id);
     toast(`Cancel requested for run #${runId} — waiting for runner to finish archiving`);
     if (H.currentId === id && H.currentMeta) paintTopbar(H.currentMeta);
     return true;
@@ -1080,7 +1108,7 @@ async function cancelAutomatedSession(id, runId = "") {
     return true;
   }
   const j = await r.json().catch(() => ({}));
-  notice("error", `cancel failed: ${j.error || r.statusText || ("HTTP " + r.status)}`);
+  toast(`cancel failed: ${j.error || r.statusText || ("HTTP " + r.status)}`, "error");
   return false;
 }
 
