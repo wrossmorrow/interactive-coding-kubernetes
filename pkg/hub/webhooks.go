@@ -205,15 +205,30 @@ func verifyGitHubWebhookSignature(secret string, raw []byte, sigHeader string) b
 
 // parseGitHubWebhookEvent unmarshals a raw delivery body into the union
 // event for the given GitHub event name.
+//
+// Real GitHub payloads place "repository" at the top level of the event body,
+// not inside the per-event object (issue/pull_request/review/check_run/
+// workflow_run); the parsers prefer the top-level copy and fall back to a
+// nested copy for synthetic payloads that embed it in the object.
 func parseGitHubWebhookEvent(eventType string, raw []byte) (GitHubWebhookEvent, error) {
 	var ev GitHubWebhookEvent
+	// webhookRepo picks the repo section: the top-level payload repository
+	// wins when present, else the nested object copy.
+	webhookRepo := func(top, nested GitHubWebhookRepo) GitHubWebhookRepo {
+		if top.FullName != "" {
+			return top
+		}
+		return nested
+	}
 	switch eventType {
 	case "issues":
 		// The pull_request sibling key inside the issue object marks
 		// issues-event payloads that actually describe a PR (GitHub fires
 		// issues events for PRs too).
 		var wire struct {
-			Issue struct {
+			Action string            `json:"action"`
+			Repo   GitHubWebhookRepo `json:"repository"`
+			Issue  *struct {
 				GitHubWebhookIssue
 				PullRequest json.RawMessage `json:"pull_request"`
 			} `json:"issue"`
@@ -221,13 +236,21 @@ func parseGitHubWebhookEvent(eventType string, raw []byte) (GitHubWebhookEvent, 
 		if err := json.Unmarshal(raw, &wire); err != nil {
 			return ev, err
 		}
+		if wire.Issue == nil {
+			return ev, errors.New("issues payload missing issue object")
+		}
 		issue := wire.Issue.GitHubWebhookIssue
+		if issue.Action == "" {
+			issue.Action = wire.Action
+		}
+		issue.Repo = webhookRepo(wire.Repo, issue.Repo)
 		issue.IsPullRequest = len(wire.Issue.PullRequest) > 0
 		ev.Issue = &issue
 		ev.Repo = issue.Repo.FullName
 	case "pull_request":
 		var wire struct {
 			Action      string                    `json:"action"`
+			Repo        GitHubWebhookRepo         `json:"repository"`
 			PullRequest *GitHubWebhookPullRequest `json:"pull_request"`
 		}
 		if err := json.Unmarshal(raw, &wire); err != nil {
@@ -240,12 +263,14 @@ func parseGitHubWebhookEvent(eventType string, raw []byte) (GitHubWebhookEvent, 
 		if pr.Action == "" {
 			pr.Action = wire.Action
 		}
+		pr.Repo = webhookRepo(wire.Repo, pr.Repo)
 		pr.HeadSHA = pr.Head.SHA
 		ev.PullRequest = pr
 		ev.Repo = pr.Repo.FullName
 	case "pull_request_review":
 		var wire struct {
 			Action string               `json:"action"`
+			Repo   GitHubWebhookRepo    `json:"repository"`
 			Review *GitHubWebhookReview `json:"review"`
 		}
 		if err := json.Unmarshal(raw, &wire); err != nil {
@@ -257,24 +282,35 @@ func parseGitHubWebhookEvent(eventType string, raw []byte) (GitHubWebhookEvent, 
 		if wire.Review.Action == "" {
 			wire.Review.Action = wire.Action
 		}
+		wire.Review.Repo = webhookRepo(wire.Repo, wire.Review.Repo)
 		ev.Review = wire.Review
 		ev.Repo = wire.Review.Repo.FullName
 	case "check_run":
 		var cr struct {
+			Repo     GitHubWebhookRepo      `json:"repository"`
 			CheckRun *GitHubWebhookCheckRun `json:"check_run"`
 		}
 		if err := json.Unmarshal(raw, &cr); err != nil {
 			return ev, err
 		}
+		if cr.CheckRun == nil {
+			return ev, errors.New("check_run payload missing check_run object")
+		}
+		cr.CheckRun.Repo = webhookRepo(cr.Repo, cr.CheckRun.Repo)
 		ev.CheckRun = cr.CheckRun
 		ev.Repo = cr.CheckRun.Repo.FullName
 	case "workflow_run":
 		var wr struct {
+			Repo        GitHubWebhookRepo         `json:"repository"`
 			WorkflowRun *GitHubWebhookWorkflowRun `json:"workflow_run"`
 		}
 		if err := json.Unmarshal(raw, &wr); err != nil {
 			return ev, err
 		}
+		if wr.WorkflowRun == nil {
+			return ev, errors.New("workflow_run payload missing workflow_run object")
+		}
+		wr.WorkflowRun.Repo = webhookRepo(wr.Repo, wr.WorkflowRun.Repo)
 		ev.WorkflowRun = wr.WorkflowRun
 		ev.Repo = wr.WorkflowRun.Repo.FullName
 	case "create", "delete":

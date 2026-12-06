@@ -201,7 +201,7 @@ func TestGitHubWebhookParsing(t *testing.T) {
 	}{
 		{
 			event: "issues",
-			body:  `{"action":"labeled","issue":{"number":247,"title":"Add webhook receiver","state":"open","state_reason":"none","body":"Please add one","html_url":"https://github.com/acme/repo/issues/247","updated_at":"2026-02-01T12:00:00Z","user":{"login":"octocat"},"labels":[{"id":1,"name":"bug"},{"id":2,"name":"enhancement"}],` + repo + `}}`,
+			body:  `{"action":"labeled","issue":{"number":247,"title":"Add webhook receiver","state":"open","state_reason":"none","body":"Please add one","html_url":"https://github.com/acme/repo/issues/247","updated_at":"2026-02-01T12:00:00Z","user":{"login":"octocat"},"labels":[{"id":1,"name":"bug"},{"id":2,"name":"enhancement"}]},` + repo + `}`,
 			check: func(t *testing.T, ev hub.GitHubWebhookEvent) {
 				is := ev.Issue
 				if is == nil {
@@ -209,6 +209,9 @@ func TestGitHubWebhookParsing(t *testing.T) {
 				}
 				if is.Number != 247 || is.State != "open" || is.Title != "Add webhook receiver" || is.User.Login != "octocat" {
 					t.Fatalf("issue = %+v", is)
+				}
+				if is.Action != "labeled" {
+					t.Fatalf("issue action = %q, want %q (top-level action not surfaced)", is.Action, "labeled")
 				}
 				if len(is.Labels) != 2 || is.Labels[0] != "bug" || is.Labels[1] != "enhancement" {
 					t.Fatalf("issue labels = %v", is.Labels)
@@ -219,11 +222,14 @@ func TestGitHubWebhookParsing(t *testing.T) {
 				if ev.Repo != "acme/repo" || ev.Type != "issues" || ev.DeliveryID != "d-issues" {
 					t.Fatalf("event meta = %+v", ev)
 				}
+				if is.Repo.FullName != "acme/repo" {
+					t.Fatalf("issue repo = %+v, want top-level repository populated", is.Repo)
+				}
 			},
 		},
 		{
 			event: "pull_request",
-			body:  `{"action":"synchronize","number":9,"pull_request":{"number":9,"title":"Wire it up","state":"open","html_url":"https://github.com/acme/repo/pull/9","body":"body text","draft":true,"merged":false,"merged_at":null,"merge_commit_sha":null,"changed_files":3,"additions":120,"deletions":4,"base":{"ref":"main"},"head":{"ref":"feature/wire","sha":"abc123"},"labels":[{"name":"enhancement"}],` + repo + `}}`,
+			body:  `{"action":"synchronize","number":9,"pull_request":{"number":9,"title":"Wire it up","state":"open","html_url":"https://github.com/acme/repo/pull/9","body":"body text","draft":true,"merged":false,"merged_at":null,"merge_commit_sha":null,"changed_files":3,"additions":120,"deletions":4,"base":{"ref":"main"},"head":{"ref":"feature/wire","sha":"abc123"},"labels":[{"name":"enhancement"}]},` + repo + `}`,
 			check: func(t *testing.T, ev hub.GitHubWebhookEvent) {
 				pr := ev.PullRequest
 				if pr == nil {
@@ -240,6 +246,9 @@ func TestGitHubWebhookParsing(t *testing.T) {
 				}
 				if len(pr.Labels) != 1 || pr.Labels[0] != "enhancement" {
 					t.Fatalf("pr labels = %v", pr.Labels)
+				}
+				if pr.Repo.FullName != "acme/repo" || ev.Repo != "acme/repo" {
+					t.Fatalf("pr repo = %+v / ev.Repo = %q, want top-level repository populated", pr.Repo, ev.Repo)
 				}
 			},
 		},
@@ -260,11 +269,14 @@ func TestGitHubWebhookParsing(t *testing.T) {
 				if rv.PullRequest.Number != 9 {
 					t.Fatalf("review PR = %+v", rv.PullRequest)
 				}
+				if rv.Repo.FullName != "acme/repo" || ev.Repo != "acme/repo" {
+					t.Fatalf("review repo = %+v / ev.Repo = %q, want top-level repository populated", rv.Repo, ev.Repo)
+				}
 			},
 		},
 		{
 			event: "check_run",
-			body:  `{"action":"completed","check_run":{"id":555,"name":"ci","status":"completed","conclusion":"success","head_sha":"abc123",` + repo + `}}`,
+			body:  `{"action":"completed","check_run":{"id":555,"name":"ci","status":"completed","conclusion":"success","head_sha":"abc123"},` + repo + `}`,
 			check: func(t *testing.T, ev hub.GitHubWebhookEvent) {
 				cr := ev.CheckRun
 				if cr == nil {
@@ -273,11 +285,14 @@ func TestGitHubWebhookParsing(t *testing.T) {
 				if cr.ID != 555 || cr.Name != "ci" || cr.Status != "completed" || cr.Conclusion != "success" || cr.HeadSHA != "abc123" {
 					t.Fatalf("check run = %+v", cr)
 				}
+				if cr.Repo.FullName != "acme/repo" || ev.Repo != "acme/repo" {
+					t.Fatalf("check run repo = %+v / ev.Repo = %q, want top-level repository populated", cr.Repo, ev.Repo)
+				}
 			},
 		},
 		{
 			event: "workflow_run",
-			body:  `{"action":"completed","workflow_run":{"id":314,"event":"push","name":"CI","path":".github/workflows/ci.yml","head_sha":"abc123","status":"completed","conclusion":"failure","html_url":"https://github.com/acme/repo/actions/runs/314","created_at":"2026-02-01T14:00:00Z",` + repo + `}}`,
+			body:  `{"action":"completed","workflow_run":{"id":314,"event":"push","name":"CI","path":".github/workflows/ci.yml","head_sha":"abc123","status":"completed","conclusion":"failure","html_url":"https://github.com/acme/repo/actions/runs/314","created_at":"2026-02-01T14:00:00Z"},` + repo + `}`,
 			check: func(t *testing.T, ev hub.GitHubWebhookEvent) {
 				wr := ev.WorkflowRun
 				if wr == nil {
@@ -288,6 +303,9 @@ func TestGitHubWebhookParsing(t *testing.T) {
 				}
 				if wr.Status != "completed" || wr.Conclusion != "failure" || wr.HeadSHA != "abc123" || wr.CreatedAt != "2026-02-01T14:00:00Z" {
 					t.Fatalf("workflow run meta = %+v", wr)
+				}
+				if wr.Repo.FullName != "acme/repo" || ev.Repo != "acme/repo" {
+					t.Fatalf("workflow run repo = %+v / ev.Repo = %q, want top-level repository populated", wr.Repo, ev.Repo)
 				}
 			},
 		},
@@ -313,7 +331,7 @@ func TestGitHubWebhookParsing(t *testing.T) {
 func TestGitHubWebhookIssueWithPullRequest(t *testing.T) {
 	t.Parallel()
 	srv, captured := newWebhookTestServer(t, webhookTestSecret)
-	body := `{"action":"opened","issue":{"number":5,"title":"PR as issue","state":"open","html_url":"https://github.com/acme/repo/pull/5","user":{"login":"octocat"},"labels":[],"pull_request":{"url":"https://api.github.com/repos/acme/repo/pulls/5"},"repository":{"id":42,"name":"repo","full_name":"acme/repo","html_url":"https://github.com/acme/repo"}}}`
+	body := `{"action":"opened","issue":{"number":5,"title":"PR as issue","state":"open","html_url":"https://github.com/acme/repo/pull/5","user":{"login":"octocat"},"labels":[],"pull_request":{"url":"https://api.github.com/repos/acme/repo/pulls/5"}},"repository":{"id":42,"name":"repo","full_name":"acme/repo","html_url":"https://github.com/acme/repo"}}`
 	rec := postWebhook(srv, "issues", "d-prissue", body, signBody(t, webhookTestSecret, body))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("issues-with-PR = %d, want 200", rec.Code)
@@ -323,6 +341,37 @@ func TestGitHubWebhookIssueWithPullRequest(t *testing.T) {
 	}
 	if !(*captured)[0].Issue.IsPullRequest {
 		t.Fatal("IsPullRequest = false for payload with pull_request key")
+	}
+	if (*captured)[0].Repo != "acme/repo" {
+		t.Fatalf("ev.Repo = %q, want top-level repository %q", (*captured)[0].Repo, "acme/repo")
+	}
+}
+
+// TestGitHubWebhookMissingObject verifies signed deliveries for a supported
+// event that omit the event's payload object (issue/pull_request/review/
+// check_run/workflow_run) are rejected with 400 — never dispatched (nil
+// deref) and never acknowledged.
+func TestGitHubWebhookMissingObject(t *testing.T) {
+	t.Parallel()
+	srv, captured := newWebhookTestServer(t, webhookTestSecret)
+	cases := []struct {
+		event string
+		body  string
+	}{
+		{"issues", `{"action":"labeled"}`},
+		{"pull_request", `{"action":"opened"}`},
+		{"pull_request_review", `{"action":"submitted"}`},
+		{"check_run", `{"action":"completed"}`},
+		{"workflow_run", `{"action":"completed"}`},
+	}
+	for _, tc := range cases {
+		rec := postWebhook(srv, tc.event, "d-"+tc.event, tc.body, signBody(t, webhookTestSecret, tc.body))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("event %s without payload object = %d, want 400", tc.event, rec.Code)
+		}
+	}
+	if len(*captured) != 0 {
+		t.Fatalf("hook invoked for missing-object payloads: %d events", len(*captured))
 	}
 }
 
