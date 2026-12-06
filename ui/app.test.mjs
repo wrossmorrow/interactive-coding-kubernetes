@@ -395,13 +395,19 @@ async function bootApp(opts) {
     // depends on later scripts already existing.
     await drainMicrotasks();
   }
-  const title = (opts && opts.storedView === "factory")
-    ? "factory"
-    : (opts && opts.storedView === "metrics")
-      ? "metrics"
-      : (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
+  // Boot sentinel: for factory/metrics views wait until the view is active
+  // and its panel is shown; for sessions views wait until the topbar paints
+  // the selected session's name.
+  const storedView = (opts && opts.storedView) || null;
+  const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
-    if (env.element("#tb-title").textContent === title) return env;
+    if (storedView === "factory") {
+      if (env.element("#view-factory").classList.contains("active") && env.element("#board").hidden === false) return env;
+    } else if (storedView === "metrics") {
+      if (env.element("#view-metrics").classList.contains("active") && env.element("#metrics").hidden === false) return env;
+    } else if (env.element("#tb-title").textContent === title) {
+      return env;
+    }
     await new Promise((r) => setTimeout(r, 5));
   }
   throw new Error("boot did not complete");
@@ -1101,7 +1107,7 @@ test("view switcher toggles the factory/sessions views and persists the selectio
   assert.equal(env.element("#board").hidden, false);
   assert.equal(env.element("#scroll").hidden, true);
   assert.equal(env.element("#bottom").hidden, true);
-  assert.equal(env.element("#tb-title").textContent, "factory");
+  assert.equal(env.element("#tb-title").textContent, "");
   assert.equal(env.storageView(), "factory");
 
   env.element("#view-sessions").click();
@@ -1130,6 +1136,21 @@ test("sidebar is only rendered in the sessions view", async () => {
   env.element("#view-sessions").click();
   assert.equal(env.element("#sidebar").hidden, false, "sessions view shows the sidebar again");
   assert.equal(env.element("#btn-toggle-sidebar").hidden, false);
+});
+
+test("new-session button is only visible in the sessions view", async () => {
+  const env = await bootApp();
+  assert.equal(env.element("#btn-new").hidden, false, "visible in the sessions view");
+
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#btn-new").hidden, true, "hidden in the factory view");
+
+  env.element("#view-metrics").click();
+  assert.equal(env.element("#btn-new").hidden, true, "hidden in the metrics view");
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#btn-new").hidden, false, "visible again in the sessions view");
 });
 
 test("sidebar toggle collapses/expands the sidebar and persists the state", async () => {
@@ -1442,14 +1463,14 @@ test("session_updated in factory view does not repaint the topbar or banner", as
   const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   env.element("#view-factory").click();
   await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
-  assert.equal(env.element("#tb-title").textContent, "factory");
+  assert.equal(env.element("#tb-title").textContent, "");
   assert.equal(env.element("#tb-badge").hidden, true);
   assert.equal(env.element("#tb-actions").children.length, 0);
   assert.equal(env.element("#archive-banner").hidden, true);
 
   env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, session_name: "renamed-session", updated_at: "2025-01-03T00:00:05Z" } });
   await waitFor(() => env.boardCalls() >= 2, { timeoutMs: 500, what: "debounced board refetch" });
-  assert.equal(env.element("#tb-title").textContent, "factory", "factory title must survive session_updated");
+  assert.equal(env.element("#tb-title").textContent, "", "factory view keeps the topbar title empty across session_updated");
   assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in factory view");
   assert.equal(env.element("#tb-actions").children.length, 0, "no live action buttons in factory view");
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
@@ -1471,12 +1492,12 @@ test("session_paused in factory view does not repaint the topbar or banner or co
   const env = await bootApp();
   env.element("#view-factory").click();
   await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
-  assert.equal(env.element("#tb-title").textContent, "factory");
+  assert.equal(env.element("#tb-title").textContent, "");
 
   const sessionESesBefore = env.eventSources.filter((e) => e.url.endsWith("/api/events")).length;
   env.fireSessionEvent({ type: "session_paused" });
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(env.element("#tb-title").textContent, "factory", "factory title must survive session_paused");
+  assert.equal(env.element("#tb-title").textContent, "", "factory view keeps the topbar title empty across session_paused");
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
   assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "no session EventSource connected in factory view");
 });
@@ -1488,7 +1509,7 @@ test("session_closed in factory view does not repaint the topbar or banner", asy
 
   env.fireSessionEvent({ type: "session_closed" });
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(env.element("#tb-title").textContent, "factory", "factory title must survive session_closed");
+  assert.equal(env.element("#tb-title").textContent, "", "factory view keeps the topbar title empty across session_closed");
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in factory view");
 });
 
@@ -1510,7 +1531,7 @@ test("switch to the factory view hides a pre-existing archive banner", async () 
   env.element("#view-factory").click();
   await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner hidden in factory view");
-  assert.equal(env.element("#tb-title").textContent, "factory");
+  assert.equal(env.element("#tb-title").textContent, "");
 });
 
 test("switch to the factory view hides the reconnecting pill and keeps it hidden on stream errors", async () => {
@@ -1595,7 +1616,7 @@ test("factory-view boot restores the hash session on switch back to the sessions
   // the board owns the UI until the user switches back.
   await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
   assert.equal(env.element("#view-factory").classList.contains("active"), true);
-  assert.equal(env.element("#tb-title").textContent, "factory");
+  assert.equal(env.element("#tb-title").textContent, "");
   assert.equal(env.storageView(), "factory");
 
   env.element("#view-sessions").click();
@@ -1611,7 +1632,7 @@ test("factory-view boot falls back to the first session on switch back", async (
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
   });
   await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
-  assert.equal(env.element("#tb-title").textContent, "factory");
+  assert.equal(env.element("#tb-title").textContent, "");
 
   env.element("#view-sessions").click();
   await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
@@ -1641,7 +1662,7 @@ test("factory-view chip click: explicit selection wins over the in-flight hash r
     secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
   });
   await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
-  assert.equal(env.element("#tb-title").textContent, "factory");
+  assert.equal(env.element("#tb-title").textContent, "");
 
   // Hold both per-session fetches so the hash-restore (sess_1) resolves LAST,
   // mimicking the race the review flagged.
@@ -4436,7 +4457,7 @@ test("metrics view renders tokens/cache, compute, and funnel panels with correct
     sessionsList: metricsFixtureSessions(),
     boardResponse: metricsFunnelBoard,
   });
-  assert.equal(env.element("#tb-title").textContent, "metrics");
+  assert.equal(env.element("#tb-title").textContent, "");
   assert.equal(env.element("#metrics").hidden, false);
   assert.equal(env.element("#board").hidden, true);
   assert.equal(env.element("#scroll").hidden, true);
@@ -4532,7 +4553,7 @@ test("view switcher reaches metrics from the factory view and back", async () =>
   assert.equal(env.element("#board").hidden, true);
   assert.equal(env.element("#view-metrics").classList.contains("active"), true);
   assert.equal(env.element("#view-factory").classList.contains("active"), false);
-  assert.equal(env.element("#tb-title").textContent, "metrics");
+  assert.equal(env.element("#tb-title").textContent, "");
   assert.equal(env.storageView(), "metrics");
   await waitFor(() => textTree(env.element("#metrics")).includes("2 merged PRs"), { what: "metrics fetch + render" });
   env.element("#view-sessions").click();
@@ -4579,7 +4600,7 @@ async function bootMetricsWithSelectedSession(envOpts = {}) {
 
 test("session_updated in metrics view does not repaint the topbar, banner, or transcript", async () => {
   const env = await bootMetricsWithSelectedSession();
-  assert.equal(env.element("#tb-title").textContent, "metrics");
+  assert.equal(env.element("#tb-title").textContent, "");
   assert.equal(env.element("#tb-badge").hidden, true);
   assert.equal(env.element("#tb-actions").children.length, 0);
   assert.equal(env.element("#archive-banner").hidden, true);
@@ -4596,7 +4617,7 @@ test("session_updated in metrics view does not repaint the topbar, banner, or tr
   });
   await waitFor(() => countSessionsGets(env) > getsBefore, { timeoutMs: 500, what: "debounced metrics refetch" });
 
-  assert.equal(env.element("#tb-title").textContent, "metrics", "metrics title must survive session_updated");
+  assert.equal(env.element("#tb-title").textContent, "", "metrics view keeps the topbar title empty across session_updated");
   assert.equal(env.element("#tb-badge").hidden, true, "badge stays hidden in the metrics view");
   assert.equal(env.element("#tb-actions").children.length, 0, "no live action buttons in the metrics view");
   assert.equal(env.element("#archive-banner").hidden, true, "archive banner untouched in the metrics view");

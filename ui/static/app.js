@@ -488,6 +488,8 @@ function applyView(view) {
   // The session sidebar only exists in the sessions view, and there it
   // honors the persisted collapse state (default: expanded).
   $("#btn-toggle-sidebar").hidden = factory || metrics;
+  // Creating a session is a sessions-view action: hide the button elsewhere.
+  $("#btn-new").hidden = factory || metrics;
   $("#sidebar").hidden = factory || metrics || store.get("sidebarCollapsed", false);
   if (factory || metrics) {
     // The board owns the view: hide any session-side banner/pill that was
@@ -496,7 +498,9 @@ function applyView(view) {
     $("#conn").hidden = true;
     $("#archive-banner").hidden = true;
     $("#busy-banner").hidden = true;
-    $("#tb-title").textContent = factory ? "factory" : "metrics";
+    // The active tab in the view switcher already labels the view; keep the
+    // topbar title empty so no redundant text competes with it.
+    $("#tb-title").textContent = "";
     $("#tb-badge").hidden = true;
     $("#tb-meta").textContent = "";
     $("#tb-actions").textContent = "";
