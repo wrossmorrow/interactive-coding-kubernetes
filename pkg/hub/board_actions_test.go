@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +37,15 @@ type fakeGitHub struct {
 	// path" key, so one upstream call can fail (e.g. a 422 on the labels
 	// POST) while the others succeed.
 	PathStatus map[string]int
+	// GETBodies provides canned response bodies for "GET path" keys, served
+	// with 200 unless PathStatus overrides the status.
+	GETBodies map[string]any
+	// GETFuncs provides custom GET handling per "GET path" key and takes
+	// precedence over GETBodies (used for Link: rel="next" pagination).
+	GETFuncs map[string]func(w http.ResponseWriter, r *http.Request)
+	// Headers sets extra response headers per "METHOD path" key (e.g. the
+	// rate-limit headers behind a 403/429).
+	Headers map[string]map[string]string
 }
 
 func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -49,14 +59,27 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	f.mu.Unlock()
 
+	key := r.Method + " " + r.URL.Path
+	if fn := f.GETFuncs[key]; fn != nil {
+		fn(w, r)
+		return
+	}
+
 	status := f.Status
 	if status == 0 {
 		status = http.StatusCreated
 	}
-	if override, ok := f.PathStatus[r.Method+" "+r.URL.Path]; ok {
+	if override, ok := f.PathStatus[key]; ok {
 		status = override
+	} else if r.Method == http.MethodGet {
+		if _, ok := f.GETBodies[key]; ok {
+			status = http.StatusOK
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
+	for k, v := range f.Headers[key] {
+		w.Header().Set(k, v)
+	}
 	if status >= 300 {
 		w.WriteHeader(status)
 		if f.Body != nil {
@@ -66,14 +89,23 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"message":"Forbidden"}`))
 		return
 	}
-	if f.Body == nil {
-		f.Body = map[string]any{
-			"number":   42,
-			"html_url": "https://github.com/owner/name/issues/42",
+	var out any
+	if r.Method == http.MethodGet {
+		if canned, ok := f.GETBodies[key]; ok {
+			out = canned
 		}
 	}
+	if out == nil {
+		if f.Body == nil {
+			f.Body = map[string]any{
+				"number":   42,
+				"html_url": "https://github.com/owner/name/issues/42",
+			}
+		}
+		out = f.Body
+	}
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(f.Body)
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (f *fakeGitHub) recorded() []recordedGitHubRequest {
@@ -811,5 +843,490 @@ func TestBoardCreateIssueFailsOpenOnUnknownSessionID(t *testing.T) {
 	}, headers)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+// ---------- PR diff (GET /api/board/pr-diff) ----------
+
+// boardDiffHeaders satisfies the proxy-headers auth middleware for pr-diff
+// requests: the endpoint itself runs on the app token, but the middleware
+// still requires an identity header in proxy-headers mode.
+var boardDiffHeaders = map[string]string{"X-Forwarded-User": "alice"}
+
+// stubTokenProvider is a fixed-token hub.TokenProvider for tests.
+type stubTokenProvider struct{ token string }
+
+func (p stubTokenProvider) Token(context.Context) (string, error) { return p.token, nil }
+
+func boardGet(t *testing.T, h http.Handler, target string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.Host = "localhost"
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func newPRDiffServer(t *testing.T, auth hub.AuthConfig, githubURL, appToken string) *hub.Server {
+	t.Helper()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := hub.Config{
+		Store:            store,
+		Spawner:          &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		Auth:             auth,
+		GitHubAPIBaseURL: githubURL,
+	}
+	if appToken != "" {
+		cfg.GitHubAppTokenProvider = stubTokenProvider{token: appToken}
+	}
+	return hub.NewServer(cfg)
+}
+
+func TestBoardPRDiffHappyPath(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{GETBodies: map[string]any{
+		"GET /repos/owner/name/pulls/7/files": []any{
+			map[string]any{
+				"filename":          "a.go",
+				"previous_filename": "old_a.go",
+				"status":            "modified",
+				"additions":         3,
+				"deletions":         1,
+				"patch":             "@@ -1 +1 @@\n-old\n+new",
+				"raw_url":           "https://raw.example/a.go",
+				"blob_url":          "https://blob.example/a.go",
+			},
+			map[string]any{
+				"filename":  "binary.png",
+				"status":    "added",
+				"additions": 0,
+				"deletions": 0,
+				"patch":     nil, // GitHub omits patch for binary files
+				"raw_url":   "https://raw.example/binary.png",
+				"blob_url":  "https://blob.example/binary.png",
+			},
+		},
+	}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newPRDiffServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL, "ghs_apptoken_xyz")
+	h := srv.Routes()
+
+	rec := boardGet(t, h, "/api/board/pr-diff?repo=owner/name&pr=7", boardDiffHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Configured bool             `json:"configured"`
+		Repo       string           `json:"repo"`
+		PR         int              `json:"pr"`
+		Files      []map[string]any `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Configured || out.Repo != "owner/name" || out.PR != 7 {
+		t.Fatalf("unexpected envelope: %s", rec.Body.String())
+	}
+	if len(out.Files) != 2 {
+		t.Fatalf("expected 2 files, got %d (%s)", len(out.Files), rec.Body.String())
+	}
+	f0 := out.Files[0]
+	if f0["filename"] != "a.go" || f0["previous_filename"] != "old_a.go" || f0["status"] != "modified" ||
+		f0["additions"] != float64(3) || f0["deletions"] != float64(1) ||
+		f0["patch"] != "@@ -1 +1 @@\n-old\n+new" || f0["raw_url"] != "https://raw.example/a.go" || f0["blob_url"] != "https://blob.example/a.go" {
+		t.Fatalf("file 0 mismatch: %+v", f0)
+	}
+	// A file without a patch must serialize as explicit null, not be dropped.
+	if _, ok := out.Files[1]["patch"]; !ok || out.Files[1]["patch"] != nil {
+		t.Fatalf("expected patch:null for file 1, got %v (present=%v)", out.Files[1]["patch"], out.Files[1] != nil)
+	}
+	if !strings.Contains(rec.Body.String(), `"patch":null`) {
+		t.Fatalf("expected raw JSON patch:null, got %s", rec.Body.String())
+	}
+
+	reqs := gh.recorded()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 upstream request, got %d", len(reqs))
+	}
+	if reqs[0].Method != http.MethodGet || reqs[0].Path != "/repos/owner/name/pulls/7/files" {
+		t.Fatalf("upstream request = %s %s", reqs[0].Method, reqs[0].Path)
+	}
+	if reqs[0].Auth != "Bearer ghs_apptoken_xyz" {
+		t.Fatalf("upstream auth = %q, want the app token", reqs[0].Auth)
+	}
+}
+
+func TestBoardPRDiffFollowsPagination(t *testing.T) {
+	t.Parallel()
+	filesPath := "GET /repos/owner/name/pulls/7/files"
+	gh := &fakeGitHub{GETFuncs: map[string]func(http.ResponseWriter, *http.Request){
+		filesPath: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("page") == "2" {
+				_ = json.NewEncoder(w).Encode([]any{
+					map[string]any{"filename": "b.go", "status": "added", "raw_url": "u2", "blob_url": "b2"},
+				})
+				return
+			}
+			// Relative Link URLs resolve against the request URL.
+			w.Header().Set("Link", "</repos/owner/name/pulls/7/files?page=2>; rel=\"next\"")
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"filename": "a.go", "status": "modified", "raw_url": "u1", "blob_url": "b1"},
+			})
+		},
+	}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newPRDiffServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL, "ghs_app")
+	rec := boardGet(t, srv.Routes(), "/api/board/pr-diff?repo=owner/name&pr=7", boardDiffHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Files []map[string]any `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Files) != 2 || out.Files[0]["filename"] != "a.go" || out.Files[1]["filename"] != "b.go" {
+		t.Fatalf("expected files from both pages, got %s", rec.Body.String())
+	}
+	reqs := gh.recorded()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 upstream page requests, got %d", len(reqs))
+	}
+}
+
+func TestBoardPRDiffPaginationCap(t *testing.T) {
+	t.Parallel()
+	// An upstream that always advertises rel="next" must be cut off at the
+	// hard page cap (5 pages), reported as 502, not looped forever.
+	filesPath := "GET /repos/owner/name/pulls/7/files"
+	gh := &fakeGitHub{GETFuncs: map[string]func(http.ResponseWriter, *http.Request){
+		filesPath: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Link", "</repos/owner/name/pulls/7/files?page=99>; rel=\"next\"")
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"filename": "f.go", "status": "modified", "raw_url": "u", "blob_url": "b"},
+			})
+		},
+	}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newPRDiffServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL, "ghs_app")
+	rec := boardGet(t, srv.Routes(), "/api/board/pr-diff?repo=owner/name&pr=7", boardDiffHeaders)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "too many pages") {
+		t.Fatalf("expected a too-many-pages error, got %s", rec.Body.String())
+	}
+	if got := len(gh.recorded()); got != 5 {
+		t.Fatalf("expected the 5-page cap to stop at 5 requests, got %d", got)
+	}
+}
+
+func TestBoardPRDiffValidationAndUnconfigured(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	// No token provider: fail-open 503 mirroring /api/repos.
+	srv := newPRDiffServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL, "")
+	rec := boardGet(t, srv.Routes(), "/api/board/pr-diff?repo=owner/name&pr=7", boardDiffHeaders)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["configured"] != false || out["error"] != "github app not configured" {
+		t.Fatalf("unexpected unconfigured body: %s", rec.Body.String())
+	}
+
+	srv = newPRDiffServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL, "ghs_app")
+	h := srv.Routes()
+	for _, target := range []string{
+		"/api/board/pr-diff?repo=../etc&pr=7",
+		"/api/board/pr-diff?repo=owner&pr=7",
+		"/api/board/pr-diff?repo=owner/name&pr=0",
+		"/api/board/pr-diff?repo=owner/name&pr=abc",
+		"/api/board/pr-diff?pr=7",
+	} {
+		rec := boardGet(t, h, target, boardDiffHeaders)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status = %d, want 400 (body=%s)", target, rec.Code, rec.Body.String())
+		}
+	}
+	if len(gh.recorded()) != 0 {
+		t.Fatalf("expected no upstream requests for invalid input, got %+v", gh.recorded())
+	}
+}
+
+func TestBoardPRDiffUpstreamErrorMapping(t *testing.T) {
+	t.Parallel()
+	filesPath := "/repos/owner/name/pulls/7/files"
+
+	t.Run("404 passthrough", func(t *testing.T) {
+		gh := &fakeGitHub{PathStatus: map[string]int{"GET " + filesPath: http.StatusNotFound}}
+		ghServer := httptest.NewServer(gh)
+		defer ghServer.Close()
+		srv := newPRDiffServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL, "ghs_app")
+		rec := boardGet(t, srv.Routes(), "/api/board/pr-diff?repo=owner/name&pr=7", boardDiffHeaders)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("rate limited 403", func(t *testing.T) {
+		gh := &fakeGitHub{
+			PathStatus: map[string]int{"GET " + filesPath: http.StatusForbidden},
+			Headers: map[string]map[string]string{"GET " + filesPath: {
+				"X-RateLimit-Remaining": "0",
+				"X-RateLimit-Reset":     strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10),
+			}},
+		}
+		ghServer := httptest.NewServer(gh)
+		defer ghServer.Close()
+		srv := newPRDiffServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL, "ghs_app")
+		rec := boardGet(t, srv.Routes(), "/api/board/pr-diff?repo=owner/name&pr=7", boardDiffHeaders)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "rate limited until") {
+			t.Fatalf("expected the rate-limit deadline message, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("rate limited 429", func(t *testing.T) {
+		gh := &fakeGitHub{
+			PathStatus: map[string]int{"GET " + filesPath: http.StatusTooManyRequests},
+			Headers:    map[string]map[string]string{"GET " + filesPath: {"Retry-After": "42"}},
+		}
+		ghServer := httptest.NewServer(gh)
+		defer ghServer.Close()
+		srv := newPRDiffServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL, "ghs_app")
+		rec := boardGet(t, srv.Routes(), "/api/board/pr-diff?repo=owner/name&pr=7", boardDiffHeaders)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "rate limited until") {
+			t.Fatalf("expected the rate-limit deadline message, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("other upstream failure", func(t *testing.T) {
+		gh := &fakeGitHub{
+			PathStatus: map[string]int{"GET " + filesPath: http.StatusInternalServerError},
+			Body:       map[string]any{"message": "server oops"},
+		}
+		ghServer := httptest.NewServer(gh)
+		defer ghServer.Close()
+		srv := newPRDiffServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL, "ghs_app")
+		rec := boardGet(t, srv.Routes(), "/api/board/pr-diff?repo=owner/name&pr=7", boardDiffHeaders)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "server oops") {
+			t.Fatalf("expected the upstream message, got %s", rec.Body.String())
+		}
+	})
+}
+
+// ---------- PR actions (review / automerge / merge) ----------
+
+func TestBoardPRReviewApprove(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	rec := boardPost(t, h, "/api/board/pr/review", map[string]any{"repo": "owner/name", "pr_number": 9}, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["success"] != true {
+		t.Fatalf("expected success=true, got %s", rec.Body.String())
+	}
+
+	reqs := gh.recorded()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 upstream request, got %d", len(reqs))
+	}
+	if reqs[0].Method != http.MethodPost || reqs[0].Path != "/repos/owner/name/pulls/9/reviews" {
+		t.Fatalf("upstream request = %s %s", reqs[0].Method, reqs[0].Path)
+	}
+	if reqs[0].Auth != "Bearer ghp_test_token" {
+		t.Fatalf("upstream auth = %q, want the logged-in user's token", reqs[0].Auth)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(reqs[0].Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["event"] != "APPROVE" {
+		t.Fatalf("review body = %s, want event=APPROVE", reqs[0].Body)
+	}
+}
+
+func TestBoardPRReviewRequiresUserToken(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	// proxy-headers auth without a token: fail closed with 403.
+	rec := boardPost(t, srv.Routes(), "/api/board/pr/review", map[string]any{"repo": "owner/name", "pr_number": 9}, map[string]string{
+		"X-Forwarded-User": "alice",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if len(gh.recorded()) != 0 {
+		t.Fatalf("expected no upstream requests without a user token, got %+v", gh.recorded())
+	}
+}
+
+func TestBoardPRAutomergeAddAndRemove(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Status: http.StatusOK}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	rec := boardPost(t, h, "/api/board/pr/automerge", map[string]any{"repo": "owner/name", "pr_number": 9, "enabled": true}, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("add status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	rec = boardPost(t, h, "/api/board/pr/automerge", map[string]any{"repo": "owner/name", "pr_number": 9, "enabled": false}, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("remove status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	reqs := gh.recorded()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 upstream requests, got %d", len(reqs))
+	}
+	if reqs[0].Method != http.MethodPost || reqs[0].Path != "/repos/owner/name/issues/9/labels" {
+		t.Fatalf("add request = %s %s", reqs[0].Method, reqs[0].Path)
+	}
+	var labelBody struct {
+		Labels []string `json:"labels"`
+	}
+	if err := json.Unmarshal(reqs[0].Body, &labelBody); err != nil {
+		t.Fatal(err)
+	}
+	if len(labelBody.Labels) != 1 || labelBody.Labels[0] != "automerge" {
+		t.Fatalf("add labels = %s, want [automerge]", reqs[0].Body)
+	}
+	if reqs[1].Method != http.MethodDelete || reqs[1].Path != "/repos/owner/name/issues/9/labels/automerge" {
+		t.Fatalf("remove request = %s %s", reqs[1].Method, reqs[1].Path)
+	}
+	if len(reqs[1].Body) != 0 {
+		t.Fatalf("expected an empty body on the label DELETE, got %s", reqs[1].Body)
+	}
+}
+
+func TestBoardPRMergeDefaultAndValidation(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Status: http.StatusOK}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	headers := map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	}
+	// Default merge_method is squash.
+	rec := boardPost(t, h, "/api/board/pr/merge", map[string]any{"repo": "owner/name", "pr_number": 9}, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	// Explicit rebase passes through.
+	rec = boardPost(t, h, "/api/board/pr/merge", map[string]any{"repo": "owner/name", "pr_number": 9, "merge_method": "rebase"}, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rebase status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	// Unknown method is a 400 before touching GitHub.
+	rec = boardPost(t, h, "/api/board/pr/merge", map[string]any{"repo": "owner/name", "pr_number": 9, "merge_method": "teleport"}, headers)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad method status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	reqs := gh.recorded()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 upstream requests (400 rejected before GitHub), got %d", len(reqs))
+	}
+	for _, req := range reqs {
+		if req.Method != http.MethodPut || req.Path != "/repos/owner/name/pulls/9/merge" {
+			t.Fatalf("merge request = %s %s", req.Method, req.Path)
+		}
+		if req.Auth != "Bearer ghp_test_token" {
+			t.Fatalf("merge auth = %q", req.Auth)
+		}
+	}
+	var body1, body2 map[string]any
+	if err := json.Unmarshal(reqs[0].Body, &body1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(reqs[1].Body, &body2); err != nil {
+		t.Fatal(err)
+	}
+	if body1["merge_method"] != "squash" || body2["merge_method"] != "rebase" {
+		t.Fatalf("merge bodies = %s / %s", reqs[0].Body, reqs[1].Body)
+	}
+}
+
+func TestBoardPRMergeConflictPassthroughAndRedaction(t *testing.T) {
+	t.Parallel()
+	// GitHub answers 405 "PR cannot be merged" on merge conflicts: the hub
+	// must passthrough the 405 and never echo the user's token.
+	gh := &fakeGitHub{
+		Status:     http.StatusMethodNotAllowed,
+		Body:       map[string]any{"message": "ghp_secret_token_value cannot be merged: conflicts"},
+		PathStatus: map[string]int{"PUT /repos/owner/name/pulls/9/merge": http.StatusMethodNotAllowed},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	rec := boardPost(t, srv.Routes(), "/api/board/pr/merge", map[string]any{"repo": "owner/name", "pr_number": 9}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_secret_token_value",
+	})
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "ghp_secret_token_value") {
+		t.Fatalf("upstream error echoed the access token: %s", rec.Body.String())
 	}
 }

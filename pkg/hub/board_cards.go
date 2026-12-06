@@ -617,6 +617,8 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 			if !c.pr.Merged && c.pr.State == "open" {
 				card.PR.ReviewState = deriveReviewState(c.prReviews)
 			}
+			// Expose the raw reviews for open and merged PRs alike.
+			card.PR.Reviews = c.prReviews
 		}
 		if c.issue != nil {
 			card.Issue = &BoardIssue{

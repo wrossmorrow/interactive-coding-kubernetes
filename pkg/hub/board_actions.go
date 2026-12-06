@@ -84,23 +84,30 @@ func boardBodyLimit(w http.ResponseWriter, r *http.Request) io.Reader {
 	return http.MaxBytesReader(w, r.Body, maxBoardActionBodyBytes)
 }
 
-// githubPost performs an authenticated POST against the GitHub REST API and
-// decodes the response body into out (when non-nil). It returns a
-// *boardActionError for non-2xx upstream responses (status preserved) and
-// network-style errors otherwise. The error message is always capped to a
-// small body and never includes the access token.
-func (s *Server) githubPost(ctx context.Context, token, rawURL string, payload any, out any) error {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("encode request body: %w", err)
+// githubRequest performs an authenticated REST call (any method) against the
+// GitHub API and decodes the response body into out (when non-nil). A nil
+// payload sends no request body. It returns a *boardActionError for non-2xx
+// upstream responses (status preserved) and network-style errors otherwise.
+// The error message is always capped to a small body and never includes the
+// access token.
+func (s *Server) githubRequest(ctx context.Context, token, method, rawURL string, payload any, out any) error {
+	var bodyReader io.Reader
+	if payload != nil {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("encode request body: %w", err)
+		}
+		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Content-Type", "application/json")
+	if bodyReader != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("User-Agent", "k8s-agents-session-hub")
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
@@ -131,6 +138,12 @@ func (s *Server) githubPost(ctx context.Context, token, rawURL string, payload a
 		}
 	}
 	return nil
+}
+
+// githubPost performs an authenticated POST against the GitHub REST API.
+// See githubRequest for error semantics.
+func (s *Server) githubPost(ctx context.Context, token, rawURL string, payload any, out any) error {
+	return s.githubRequest(ctx, token, http.MethodPost, rawURL, payload, out)
 }
 
 func (s *Server) githubPath(repo string, parts ...string) string {
@@ -386,14 +399,14 @@ func (s *Server) handleBoardFix(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"comment_url": commentResp.HTMLURL})
 }
 
-// respondBoardGitHubError maps a githubPost error onto a JSON response.
-// 401/403/404/422 propagate their upstream status; everything else becomes
-// 502. The message is always token-redacted and size-capped.
+// respondBoardGitHubError maps a githubRequest error onto a JSON response.
+// 401/403/404/405/422 propagate their upstream status; everything else
+// becomes 502. The message is always token-redacted and size-capped.
 func (s *Server) respondBoardGitHubError(w http.ResponseWriter, token string, err error) {
 	var actionErr *boardActionError
 	if errors.As(err, &actionErr) {
 		switch actionErr.status {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
 			boardError(w, actionErr.status, actionErr.message, token)
 			return
 		}
@@ -401,4 +414,128 @@ func (s *Server) respondBoardGitHubError(w http.ResponseWriter, token string, er
 		return
 	}
 	boardError(w, http.StatusBadGateway, err.Error(), token)
+}
+
+// boardAutomergeLabel is the fixed opt-in label name from the repo's
+// .github/automerge-policy.json ("optInLabel"). It is a constant, never user
+// input: /api/board/pr/automerge only ever adds or removes this label.
+const boardAutomergeLabel = "automerge"
+
+// validateBoardPRAction validates the repo/pr_number pair shared by the board
+// PR actions after the handler has decoded its own body. It writes the 400
+// response and returns ok=false when invalid.
+func validateBoardPRAction(w http.ResponseWriter, token, repo string, prNumber int) bool {
+	if !validBoardRepo(repo) {
+		boardError(w, http.StatusBadRequest, "invalid repo: want owner/name", token)
+		return false
+	}
+	if prNumber <= 0 {
+		boardError(w, http.StatusBadRequest, "pr_number must be a positive integer", token)
+		return false
+	}
+	return true
+}
+
+// handleBoardPRReview serves POST /api/board/pr/review: approves a pull
+// request on behalf of the logged-in user. v1 submits the APPROVE event only.
+func (s *Server) handleBoardPRReview(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.boardIdentity(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Repo     string `json:"repo"`
+		PRNumber int    `json:"pr_number"`
+	}
+	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
+		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
+		return
+	}
+	req.Repo = strings.TrimSpace(req.Repo)
+	if !validateBoardPRAction(w, id.AccessToken, req.Repo, req.PRNumber) {
+		return
+	}
+	err := s.githubPost(r.Context(), id.AccessToken, s.githubPath(req.Repo, "pulls", strconv.Itoa(req.PRNumber), "reviews"), map[string]any{
+		"event": "APPROVE",
+	}, nil)
+	if err != nil {
+		s.respondBoardGitHubError(w, id.AccessToken, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+// handleBoardPRAutomerge serves POST /api/board/pr/automerge: adds or removes
+// the fixed "automerge" opt-in label on a pull request on behalf of the
+// logged-in user. The label name is a constant, never user input.
+func (s *Server) handleBoardPRAutomerge(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.boardIdentity(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Repo     string `json:"repo"`
+		PRNumber int    `json:"pr_number"`
+		Enabled  bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
+		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
+		return
+	}
+	req.Repo = strings.TrimSpace(req.Repo)
+	if !validateBoardPRAction(w, id.AccessToken, req.Repo, req.PRNumber) {
+		return
+	}
+	var err error
+	if req.Enabled {
+		err = s.githubPost(r.Context(), id.AccessToken, s.githubPath(req.Repo, "issues", strconv.Itoa(req.PRNumber), "labels"), map[string]any{
+			"labels": []string{boardAutomergeLabel},
+		}, nil)
+	} else {
+		err = s.githubRequest(r.Context(), id.AccessToken, http.MethodDelete, s.githubPath(req.Repo, "issues", strconv.Itoa(req.PRNumber), "labels", boardAutomergeLabel), nil, nil)
+	}
+	if err != nil {
+		s.respondBoardGitHubError(w, id.AccessToken, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "automerge": req.Enabled})
+}
+
+// handleBoardPRMerge serves POST /api/board/pr/merge: merges a pull request
+// on behalf of the logged-in user. merge_method defaults to "squash" and is
+// validated against {squash, merge, rebase} before touching GitHub.
+func (s *Server) handleBoardPRMerge(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.boardIdentity(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Repo        string `json:"repo"`
+		PRNumber    int    `json:"pr_number"`
+		MergeMethod string `json:"merge_method"`
+	}
+	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
+		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
+		return
+	}
+	req.Repo = strings.TrimSpace(req.Repo)
+	if !validateBoardPRAction(w, id.AccessToken, req.Repo, req.PRNumber) {
+		return
+	}
+	method := strings.TrimSpace(req.MergeMethod)
+	if method == "" {
+		method = "squash"
+	}
+	if !slices.Contains([]string{"squash", "merge", "rebase"}, method) {
+		boardError(w, http.StatusBadRequest, "merge_method must be one of squash, merge, rebase", id.AccessToken)
+		return
+	}
+	err := s.githubRequest(r.Context(), id.AccessToken, http.MethodPut, s.githubPath(req.Repo, "pulls", strconv.Itoa(req.PRNumber), "merge"), map[string]any{
+		"merge_method": method,
+	}, nil)
+	if err != nil {
+		s.respondBoardGitHubError(w, id.AccessToken, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "merged": true, "merge_method": method})
 }
