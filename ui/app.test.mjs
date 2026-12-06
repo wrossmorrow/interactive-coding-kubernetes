@@ -4634,3 +4634,33 @@ test("session_updated in metrics view keeps the sessions-view state fresh on swi
   assert.equal(env.element("#tb-title").textContent, "renamed-session", "sessions view paints the latest session meta on switch back");
   assert.equal(env.element("#metrics").hidden, true);
 });
+
+// Issue #242: the top bar must span the full window width in every view, with
+// the sidebar confined to the content row below it. These structural tests
+// check index.html + app.css directly (the fake-DOM harness is ID-based and
+// layout-agnostic, so layout is only verifiable from the sources).
+test("index.html hoists #topbar out of #app: first child of #shell, sidebar+#app inside #content", () => {
+  const html = readUI("index.html");
+  const shellIdx = html.indexOf('<div id="shell">');
+  const headerIdx = html.indexOf('<header id="topbar">');
+  const headerEnd = html.indexOf("</header>");
+  const contentIdx = html.indexOf('<div id="content">');
+  const sidebarIdx = html.indexOf('<aside id="sidebar">');
+  const appIdx = html.indexOf('<div id="app">');
+
+  assert.ok(shellIdx >= 0, "#shell exists");
+  assert.ok(headerIdx > shellIdx, "#topbar lives inside #shell");
+  assert.equal(html.slice(shellIdx + '<div id="shell">'.length, headerIdx).trim(), "", "#topbar is the first child of #shell");
+  assert.ok(headerEnd < contentIdx, "#topbar closes before #content opens");
+  assert.ok(contentIdx > shellIdx, "#content exists");
+  assert.ok(sidebarIdx > contentIdx, "#sidebar lives inside #content");
+  assert.ok(appIdx > sidebarIdx, "#app follows #sidebar inside #content");
+  assert.ok(headerEnd < appIdx, "#topbar sits outside #app");
+});
+
+test("app.css: #shell is a column with a flex #content row; #app fills it", () => {
+  const css = readUI("app.css");
+  assert.match(css, /#shell \{ display: flex; flex-direction: column; height: 100%; width: 100%; overflow: hidden; \}/);
+  assert.match(css, /#content \{ display: flex; flex: 1; min-height: 0; \}/);
+  assert.match(css, /#app \{ flex: 1; min-width: 0; display: flex; flex-direction: column; \}/);
+});
