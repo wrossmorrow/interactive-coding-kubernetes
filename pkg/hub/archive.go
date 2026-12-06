@@ -42,6 +42,8 @@ type agentrunnerArchiveMetadata struct {
 	Findings        int                       `json:"findings"`
 	Turns           int                       `json:"turns"`
 	EndReason       string                    `json:"end_reason"`
+	Error           string                    `json:"error,omitempty"`
+	ExitCode        int                       `json:"exit_code,omitempty"`
 	Status          string                    `json:"status,omitempty"`
 	StartedAt       time.Time                 `json:"started_at"`
 	EndedAt         time.Time                 `json:"ended_at"`
@@ -204,6 +206,8 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:     endedAt,
 		EndedAt:       endedAt,
 		EndReason:     endReason,
+		Error:         in.Error,
+		ExitCode:      in.ExitCode,
 		Tokens:        sessions.TokensFromStats(in.Stats),
 		ToolCalls:     sessions.ToolCallsFromStats(in.Stats),
 		MessageCounts: sessions.MessageCountsFromStats(in.Stats),
@@ -217,6 +221,10 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		meta.UpdatedAt = now
 		meta.EndedAt = ""
 		meta.EndReason = ""
+		// A late "active" update can never carry a stale terminal outcome (a
+		// late active update for a closed session is already rejected 409).
+		meta.Error = ""
+		meta.ExitCode = 0
 	}
 
 	// Serialize the late-active check, the preservation reads, and the
@@ -262,6 +270,20 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// the fork (issue #227).
 		if meta.ForkedFrom == "" && existing != nil && existing.ForkedFrom != "" {
 			meta.ForkedFrom = existing.ForkedFrom
+		}
+
+		// The archive-reported terminal outcome must survive update parts that
+		// omit it: an empty error / zero exit code is "not reported here", not
+		// "clear the recorded failure" (mirror the ForkedFrom preservation and
+		// mergeHubMetadata). Skipped for active updates, which deliberately
+		// clear the outcome above.
+		if !isActiveUpdate {
+			if meta.Error == "" && existing != nil && existing.Error != "" {
+				meta.Error = existing.Error
+			}
+			if meta.ExitCode == 0 && existing != nil && existing.ExitCode != 0 {
+				meta.ExitCode = existing.ExitCode
+			}
 		}
 
 		// Late out-of-order "active" updates must never regress a finalized

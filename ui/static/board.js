@@ -429,13 +429,15 @@ function distinctBoardRepos(allCards) {
 }
 
 function renderBoardSession(s) {
-  const btn = el("button", "bsess" + (s && s.archived ? " archived" : ""));
+  const out = terminalOutcome(s);
+  const btn = el("button", "bsess" + (s && s.archived ? " archived" : "") + (out ? " failed" : ""));
   btn.type = "button";
-  btn.title = s.session_id || "";
+  btn.title = out && s.session_id ? `${s.session_id} · ${out.full}` : (s.session_id || "");
   const kind = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}] ` : "";
   const name = s.session_name || (s.session_id ? s.session_id.slice(0, 8) : "session");
   btn.append(el("span", "kind", kind), el("span", "bsess-name", name));
   if (s.status) btn.append(el("span", "badge " + s.status, s.status));
+  if (out) btn.append(el("span", "out", `✗ ${out.short}`));
   btn.onclick = () => {
     setView(VIEWS.SESSIONS);
     selectSession(s.session_id, true);

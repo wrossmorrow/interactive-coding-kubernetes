@@ -177,6 +177,15 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if incoming.WipPatchBaseSHA == "" && existing.WipPatchBaseSHA != "" {
 		incoming.WipPatchBaseSHA = existing.WipPatchBaseSHA
 	}
+	// Archive-reported terminal outcome is hub-owned: a daemon metadata.json
+	// flush carries neither field, so empty incoming values must never wipe an
+	// outcome recorded by POST /internal/archive.
+	if incoming.Error == "" && existing.Error != "" {
+		incoming.Error = existing.Error
+	}
+	if incoming.ExitCode == 0 && existing.ExitCode != 0 {
+		incoming.ExitCode = existing.ExitCode
+	}
 	// Hub-owned archive flag is authoritative: daemon flushes never carry it.
 	incoming.Archived = existing.Archived
 	incoming.ArchivedAt = existing.ArchivedAt

@@ -583,19 +583,28 @@ function paintMetricsChipInner() {
       if (rs.cpu_sec) parts.push(`${rs.cpu_sec.toFixed(1)}s CPU`);
       if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
     }
+    // A terminal failure keeps the chip visible (even with no uptime or
+    // resource_summary) and forces the fail highlight.
+    const out = terminalOutcome(meta);
+    if (out) { parts.push(`✗ ${out.short}`); level = "fail"; }
     if (!parts.length) hideMetricsChip();
     else showMetricsChip(parts.join(" · "), level);
     return;
   }
-  // Interactive / planner / analyst sessions: unchanged summary chip.
+  // Interactive / planner / analyst sessions: unchanged summary chip, plus a
+  // terminal-outcome segment when the session reports a failure.
+  const out = terminalOutcome(meta);
   const rs = meta && meta.resource_summary;
-  if (!rs) { hideMetricsChip(); return; }
+  if (!rs && !out) { hideMetricsChip(); return; }
   const parts = [];
-  if (rs.peak_mem_bytes) parts.push(`peak ${metricsFmtBytes(rs.peak_mem_bytes)}`);
-  if (rs.cpu_sec) parts.push(`${rs.cpu_sec.toFixed(1)}s CPU`);
-  if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
+  if (rs) {
+    if (rs.peak_mem_bytes) parts.push(`peak ${metricsFmtBytes(rs.peak_mem_bytes)}`);
+    if (rs.cpu_sec) parts.push(`${rs.cpu_sec.toFixed(1)}s CPU`);
+    if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
+  }
+  if (out) parts.push(`✗ ${out.short}`);
   if (!parts.length) { hideMetricsChip(); return; }
-  showMetricsChip(parts.join(" · "), "");
+  showMetricsChip(parts.join(" · "), out ? "fail" : "");
 }
 
 function paintMetricsChip() {
@@ -616,7 +625,8 @@ function metricsRow(parent, label, value, level) {
 
 function renderMetricsPopover({ samples, summary }) {
   const up = automatedUptimeParts(H.currentMeta);
-  if (!samples.length && !summary && !up) return false;
+  const out = terminalOutcome(H.currentMeta);
+  if (!samples.length && !summary && !up && !out) return false;
   const pop = $("#metrics-popover");
   pop.textContent = "";
   const head = el("div", "metrics-pop-head");
@@ -633,6 +643,7 @@ function renderMetricsPopover({ samples, summary }) {
   // Running time for automated (CI) sessions (issue #228): live uptime or
   // static total, paired with the deadline budget when deadline_at exists.
   if (up) metricsRow(pop, "Running time", up.text, up.level);
+  if (out) metricsRow(pop, "Terminal", out.full, "fail");
 
   // Resource rows only when there is actual resource data to summarize; an
   // uptime-only automated session renders just the Running time row.
@@ -701,16 +712,22 @@ async function openArchivedMetricsPopover() {
   let data = null;
   try {
     const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/metrics`);
-    if (!r.ok) return; // fail open on 404 / network error
-    data = await r.json();
-  } catch (e) { return; }
+    if (r.ok) {
+      data = await r.json();
+    } else if (!terminalOutcome(H.currentMeta)) {
+      return; // fail open on 404 / network error; a failed session still opens the popover below (the Terminal row needs no metrics)
+    }
+  } catch (e) {
+    if (!terminalOutcome(H.currentMeta)) return;
+  }
   // The user may have switched sessions (or left the sessions view) while
   // the fetch was in flight; a stale response must not render the popover.
   if (H.currentId !== id || currentView() !== VIEWS.SESSIONS) return;
   const samples = data && Array.isArray(data.samples) ? data.samples : [];
   const summary = H.currentMeta && H.currentMeta.resource_summary ? H.currentMeta.resource_summary : null;
   const up = automatedUptimeParts(H.currentMeta);
-  if (!samples.length && !summary && !up) return;
+  const out = terminalOutcome(H.currentMeta);
+  if (!samples.length && !summary && !up && !out) return;
   renderMetricsPopover({ samples, summary });
 }
 

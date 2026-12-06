@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -422,5 +423,91 @@ func TestAgentrunnerArchiveResourceSummaryZeroPreserves(t *testing.T) {
 		sess.ResourceSummary.PeakMemBytes != 2_500_000_000 || sess.ResourceSummary.PeakDiskBytes != 4_000_000_000 ||
 		sess.ResourceSummary.PeakPids != 12 || sess.ResourceSummary.PeakThreads != 30 {
 		t.Fatalf("resource_summary not preserved: %+v", sess.ResourceSummary)
+	}
+}
+
+// TestArchiveTerminalOutcomePersistedAndPreserved verifies POST
+// /internal/archive persists the optional terminal outcome fields
+// (error/exit_code), that a follow-up archive update omitting them
+// preserves the recorded outcome, and that an archive carrying neither
+// stores zero values with no error/exit_code keys in the persisted
+// metadata.json (omitempty back-compat with older archives).
+func TestArchiveTerminalOutcomePersistedAndPreserved(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	getMeta := func(t *testing.T, id string) sessions.Metadata {
+		t.Helper()
+		rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/"+id, nil)
+		rGet.Host = "localhost"
+		wGet := httptest.NewRecorder()
+		h.ServeHTTP(wGet, rGet)
+		if wGet.Code != http.StatusOK {
+			t.Fatalf("GET /api/sessions/%s status = %d (%s)", id, wGet.Code, wGet.Body.String())
+		}
+		var sess sessions.Metadata
+		if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+			t.Fatal(err)
+		}
+		return sess
+	}
+
+	// 1. Archive with error + exit_code persists both.
+	w1 := httptest.NewRecorder()
+	h.ServeHTTP(w1, buildArchiveRequest(t, "sink-secret-token", map[string]any{
+		"error":     "exceeded maxTurns (100)",
+		"exit_code": 1,
+	}))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("archive status = %d (%s)", w1.Code, w1.Body.String())
+	}
+	sess := getMeta(t, "ar-review-1234")
+	if sess.Error != "exceeded maxTurns (100)" || sess.ExitCode != 1 {
+		t.Fatalf("terminal outcome not persisted: error=%q exit_code=%d", sess.Error, sess.ExitCode)
+	}
+
+	// 2. A follow-up update that omits both fields preserves the outcome.
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, buildArchiveRequest(t, "sink-secret-token", nil))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("follow-up archive status = %d (%s)", w2.Code, w2.Body.String())
+	}
+	sess = getMeta(t, "ar-review-1234")
+	if sess.Error != "exceeded maxTurns (100)" || sess.ExitCode != 1 {
+		t.Fatalf("terminal outcome not preserved across an update omitting it: error=%q exit_code=%d", sess.Error, sess.ExitCode)
+	}
+
+	// 3. An archive carrying neither field stores zero values, and the
+	// persisted metadata.json contains no error/exit_code keys (omitempty).
+	w3 := httptest.NewRecorder()
+	h.ServeHTTP(w3, buildArchiveRequest(t, "sink-secret-token", map[string]any{"session_id": "ar-ok-5678"}))
+	if w3.Code != http.StatusOK {
+		t.Fatalf("clean archive status = %d (%s)", w3.Code, w3.Body.String())
+	}
+	sess = getMeta(t, "ar-ok-5678")
+	if sess.Error != "" || sess.ExitCode != 0 {
+		t.Fatalf("clean archive recorded an outcome: error=%q exit_code=%d", sess.Error, sess.ExitCode)
+	}
+	gb, err := store.Get(context.Background(), sessions.MetadataKey("ar-ok-5678"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(gb, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["error"]; ok {
+		t.Fatalf("metadata.json contains an error key for a clean archive: %s", gb)
+	}
+	if _, ok := raw["exit_code"]; ok {
+		t.Fatalf("metadata.json contains an exit_code key for a clean archive: %s", gb)
 	}
 }
