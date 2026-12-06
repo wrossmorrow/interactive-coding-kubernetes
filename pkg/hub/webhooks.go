@@ -70,6 +70,7 @@ type GitHubWebhookIssue struct {
 	Body        string            `json:"body"`
 	HTMLURL     string            `json:"html_url"`
 	UpdatedAt   string            `json:"updated_at"`
+	ClosedAt    string            `json:"closed_at"`
 	User        GitHubWebhookUser `json:"user"`
 	Labels      webhookLabels     `json:"labels"`
 	Repo        GitHubWebhookRepo `json:"repository"`
