@@ -558,20 +558,24 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 			// main container. Without it, planner/analyst pods (which omit
 			// github-auth) race Squid's bind and `git clone` via HTTPS_PROXY fails
 			// with connection-refused, leaving /work/repo empty.
+			//
+			// Squid binds 127.0.0.1:<port> only (in-pod-netns proxy access), and
+			// kubelet TCPSocket probes dial the pod IP from the node, so a
+			// TCPSocket probe can never succeed. Use an exec probe that dials the
+			// loopback address from inside the container netns (bash /dev/tcp;
+			// the squid image is Ubuntu-based and ships bash), mirroring the
+			// github-auth sidecar's exec-probe pattern. No ReadinessProbe: it
+			// does not gate the main container and a loopback-only listener would
+			// flap the sidecar's Ready condition forever.
 			StartupProbe: &corev1.Probe{
 				ProbeHandler: corev1.ProbeHandler{
-					TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(cfg.ProxyPort)},
+					Exec: &corev1.ExecAction{
+						Command: []string{"bash", "-c", fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d", cfg.ProxyPort)},
+					},
 				},
 				InitialDelaySeconds: 1,
 				PeriodSeconds:       1,
 				FailureThreshold:    30,
-			},
-			ReadinessProbe: &corev1.Probe{
-				ProbeHandler: corev1.ProbeHandler{
-					TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(cfg.ProxyPort)},
-				},
-				InitialDelaySeconds: 1,
-				PeriodSeconds:       2,
 			},
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
