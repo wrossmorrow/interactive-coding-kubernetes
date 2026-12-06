@@ -1138,6 +1138,23 @@ test("sidebar is only rendered in the sessions view", async () => {
   assert.equal(env.element("#btn-toggle-sidebar").hidden, false);
 });
 
+test("session header row lives in #app and is only visible in the sessions view", async () => {
+  const env = await bootApp();
+  assert.equal(env.element("#session-header").hidden, false, "session header visible by default in sessions view");
+
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "board fetch" });
+  assert.equal(env.element("#session-header").hidden, true, "factory view hides the session header");
+  assert.equal(env.element("#tb-actions").children.length, 0, "factory view leaves the action buttons cleared");
+
+  env.element("#view-metrics").click();
+  assert.equal(env.element("#session-header").hidden, true, "metrics view hides the session header");
+
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#session-header").hidden, false, "sessions view shows the session header again");
+  assert.equal(env.element("#tb-title").textContent, baseMeta.session_name, "switching back repaints the header for the restored session");
+});
+
 test("new-session button lives in the sidebar and is only shown via it", async () => {
   const env = await bootApp();
   assert.equal(env.element("#btn-new").hidden, false, "visible in the sessions view");
@@ -4712,4 +4729,35 @@ test("app.css: #shell is a column with a flex #content row; #app fills it", () =
   assert.match(css, /#shell \{ display: flex; flex-direction: column; height: 100%; width: 100%; overflow: hidden; \}/);
   assert.match(css, /#content \{ display: flex; flex: 1; min-height: 0; \}/);
   assert.match(css, /#app \{ flex: 1; min-width: 0; display: flex; flex-direction: column; \}/);
+});
+
+// Issue #253: the topbar is the constant bar (view tabs + auth); the
+// session-specific chrome lives in #session-header inside #app.
+test("index.html splits the topbar: constant bar keeps view tabs + auth; #session-header inside #app holds session chrome", () => {
+  const html = readUI("index.html");
+  const headerStart = html.indexOf('<header id="topbar">');
+  const headerEnd = html.indexOf("</header>");
+  const topbar = html.slice(headerStart, headerEnd);
+  assert.ok(topbar.includes('id="view-factory"') && topbar.includes('id="view-sessions"') && topbar.includes('id="view-metrics"'), "topbar keeps the view tabs");
+  assert.ok(topbar.includes('id="tb-auth"'), "topbar keeps the auth controls");
+  assert.ok(!topbar.includes('id="tb-title"') && !topbar.includes('id="tb-badge"') && !topbar.includes('id="tb-meta"'), "session name/badge/meta leave the topbar");
+  assert.ok(!topbar.includes('id="tb-actions"'), "session action buttons leave the topbar");
+  assert.ok(!topbar.includes('id="btn-toggle-sidebar"'), "sidebar toggle leaves the topbar");
+
+  const appIdx = html.indexOf('<div id="app">');
+  const sessionHeaderIdx = html.indexOf('<div id="session-header">');
+  assert.ok(sessionHeaderIdx > appIdx, "#session-header lives inside #app");
+  assert.equal(html.slice(appIdx + '<div id="app">'.length, sessionHeaderIdx).trim(), "", "#session-header is the first child of #app");
+  const sessionHeaderEnd = html.indexOf("<div id=\"busy-banner\"", sessionHeaderIdx);
+  const sessionHeader = html.slice(sessionHeaderIdx, sessionHeaderEnd);
+  for (const id of ["btn-toggle-sidebar", "tb-title", "tb-badge", "tb-meta", "tb-actions"]) {
+    assert.ok(sessionHeader.includes(`id="${id}"`), `#session-header contains #${id}`);
+  }
+});
+
+test("app.css: #session-header is a flex sub-bar that wraps on narrow screens", () => {
+  const css = readUI("app.css");
+  assert.match(css, /#session-header \{[^}]*display: flex; align-items: center;[^}]*\}/);
+  const media = css.slice(css.indexOf("@media (max-width: 640px)"));
+  assert.match(media, /#session-header \{ flex-wrap: wrap; \}/);
 });

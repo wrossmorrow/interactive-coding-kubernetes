@@ -488,6 +488,9 @@ function applyView(view) {
   // The session sidebar only exists in the sessions view, and there it
   // honors the persisted collapse state (default: expanded).
   $("#btn-toggle-sidebar").hidden = factory || metrics;
+  // The session header (name/badge/meta/actions) lives in the sessions pane,
+  // below the constant topbar; it only belongs to the sessions view.
+  $("#session-header").hidden = factory || metrics;
   // The + new button lives inside the sidebar head, so its visibility
   // follows #sidebar (sessions view only, honoring the collapse state).
   $("#sidebar").hidden = factory || metrics || store.get("sidebarCollapsed", false);
