@@ -239,7 +239,14 @@ func (s *Server) handleInternalSessionEvents(w http.ResponseWriter, r *http.Requ
 		if !in.ResourceSummary.IsZero() {
 			meta.ResourceSummary = in.ResourceSummary
 		}
-		meta.Status = sessions.StatusActive
+		// Status transitions are additive, not resets: a late CI chunk (or a
+		// replay/fill) must not resurrect hub-owned paused / needs-attention
+		// records (mirror mergeHubMetadata's needs-attention preservation;
+		// closed is already rejected above). Only creating chunks or records
+		// that are already empty/active are set to active.
+		if created || meta.Status == "" || meta.Status == sessions.StatusActive {
+			meta.Status = sessions.StatusActive
+		}
 		meta.UpdatedAt = now
 		return meta, nil
 	})

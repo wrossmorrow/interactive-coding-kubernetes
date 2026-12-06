@@ -166,6 +166,76 @@ func TestSessionEventsChunkedIngest(t *testing.T) {
 	expectStatus(t, postEventsJSON(t, h, eventsToken, "ev-live-2", map[string]any{"seq": -1}), http.StatusBadRequest, "negative seq")
 }
 
+func TestSessionEventsPreservesPausedAndNeedsAttention(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, ArchiveSinkToken: eventsToken})
+	h := srv.Routes()
+
+	delta := `{"type":"message","message":{"role":"user","content":[{"type":"text","text":"late chunk"}]}}` + "\n"
+
+	// storedMeta reads the raw stored record; the detail endpoint derives a
+	// display status (active + not running -> paused), so assert on storage.
+	storedMeta := func(sid string) sessions.Metadata {
+		b, err := store.Get(context.Background(), sessions.MetadataKey(sid))
+		if err != nil {
+			t.Fatalf("%s: read stored metadata: %v", sid, err)
+		}
+		var meta sessions.Metadata
+		if err := json.Unmarshal(b, &meta); err != nil {
+			t.Fatalf("%s: parse stored metadata: %v", sid, err)
+		}
+		return meta
+	}
+
+	for _, tc := range []struct {
+		sid    string
+		status sessions.Status
+	}{
+		{"ev-paused-1", sessions.StatusPaused},
+		{"ev-attention-1", sessions.StatusNeedsAttention},
+	} {
+		seedSessionMeta(t, store, sessions.Metadata{
+			SessionID:   tc.sid,
+			SessionKind: sessions.KindInteractive,
+			Status:      tc.status,
+		})
+
+		// An active chunk still appends (parts/stats advance)...
+		w := postEventsJSON(t, h, eventsToken, tc.sid, map[string]any{"seq": 1, "delta": delta, "turns": 1})
+		expectEventsOK(t, w, 1, 1)
+
+		// ...but must not resurrect a hub-owned paused / needs-attention
+		// session back to active (mirror mergeHubMetadata).
+		meta := storedMeta(tc.sid)
+		if meta.Status != tc.status {
+			t.Fatalf("%s: status = %q, want %q preserved", tc.sid, meta.Status, tc.status)
+		}
+		if meta.Turns != 1 {
+			t.Fatalf("%s: turns = %d, want 1", tc.sid, meta.Turns)
+		}
+
+		// A replay of the same seq also preserves the status.
+		w = postEventsJSON(t, h, eventsToken, tc.sid, map[string]any{"seq": 1, "delta": delta})
+		expectEventsOK(t, w, 1, 1)
+		if got := storedMeta(tc.sid).Status; got != tc.status {
+			t.Fatalf("%s: replayed status = %q, want %q preserved", tc.sid, got, tc.status)
+		}
+	}
+
+	// A session with an empty status is still forced to active, and an
+	// already-active session stays active.
+	seedSessionMeta(t, store, sessions.Metadata{SessionID: "ev-empty-status", SessionKind: sessions.KindInteractive})
+	w := postEventsJSON(t, h, eventsToken, "ev-empty-status", map[string]any{"seq": 1, "delta": delta})
+	expectEventsOK(t, w, 1, 1)
+	if got := storedMeta("ev-empty-status").Status; got != sessions.StatusActive {
+		t.Fatalf("empty-status chunk: status = %q, want active", got)
+	}
+}
+
 func TestSessionEventsMultipartGzipDelta(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
