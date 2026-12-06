@@ -1100,6 +1100,20 @@ function renderCardSessionRun(s) {
     selectSession(s.session_id, true);
   };
   run.append(open);
+  // Cancel the GitHub Actions run for an active automated session (issue
+  // #294). cancelAutomatedSession lives in app.js (loaded first, same global
+  // scope); the shared canCancelAutomatedRun gate applies the same rules as
+  // the sessions-view topbar.
+  if (canCancelAutomatedRun(s)) {
+    const cancel = el("button", "bact", "Cancel run");
+    cancel.type = "button";
+    cancel.title = `Cancel the GitHub Actions run #${s.run_id} backing this session`;
+    cancel.onclick = () => {
+      if (!confirm(`Cancel GitHub Actions run #${s.run_id} on ${s.repo}?`)) return;
+      void cancelAutomatedSession(s.session_id, s.run_id);
+    };
+    run.append(cancel);
+  }
   return run;
 }
 

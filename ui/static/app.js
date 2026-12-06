@@ -82,6 +82,15 @@ function isLiveSession(meta) {
   return !!(meta && !isAutomatedSession(meta) && meta.running && (meta.status === "active" || meta.status === "needs-attention"));
 }
 
+// Whether an automated CI session offers a "Cancel run" affordance (issue
+// #294): hub-reported write access, an automated kind, not yet closed, a
+// repo configured, and a numeric GitHub Actions run id. Shared by the
+// topbar (paintTopbar) and the board card timeline (board.js renderCardSessionRun).
+function canCancelAutomatedRun(s) {
+  return !!(canWriteGitHub && isAutomatedSession(s) && s && s.status !== "closed" &&
+    s.repo && /^\d+$/.test(String(s.run_id || "")));
+}
+
 async function cmd(type, params = {}) {
   if (!H.currentId || !isLiveSession(H.currentMeta)) {
     return { success: false, error: "session is not active" };
@@ -745,6 +754,21 @@ function paintTopbar(meta) {
     forkBtn.onclick = () => openForkModal(meta);
     acts.append(forkBtn);
   }
+  // Cancel run for an active automated CI session (issue #294). While a
+  // cancel request is in flight (202) the button stays disabled with the
+  // "Cancelling…" label until session_updated flips the session to closed,
+  // at which point the closed → Fork repaint above replaces it.
+  if (canCancelAutomatedRun(meta)) {
+    const cancelling = cancellingSessions.has(meta.session_id);
+    const cancelBtn = el("button", "btn danger", cancelling ? "Cancelling…" : "Cancel run");
+    cancelBtn.disabled = cancelling;
+    cancelBtn.title = `Cancel the GitHub Actions run #${meta.run_id} backing this session`;
+    cancelBtn.onclick = () => {
+      if (!window.confirm(`Cancel GitHub Actions run #${meta.run_id} on ${meta.repo}?`)) return;
+      void cancelAutomatedSession(meta.session_id, meta.run_id);
+    };
+    acts.append(cancelBtn);
+  }
 }
 
 async function updateSessionSettings(id, patch) {
@@ -998,6 +1022,42 @@ async function closeSessionById(id) {
   } finally {
     stopBusy();
   }
+}
+
+// Session ids whose cancel request was accepted by the hub (HTTP 202). Kept
+// at module level so paintTopbar re-renders keep the disabled "Cancelling…"
+// state until the session_updated closed repaint replaces the button.
+const cancellingSessions = new Set();
+
+// Cancel the GitHub Actions run backing an active automated CI session
+// (issue #294). Modeled on closeSessionById: 202 means the request is queued
+// (the runner still archives), 200 with finalized_stale means the run already
+// ended on GitHub and the hub closed the session (refresh), and any error
+// surfaces the hub's message and leaves the button enabled for a retry.
+async function cancelAutomatedSession(id, runId = "") {
+  let r;
+  try {
+    r = await fetch(`/api/sessions/${encodeURIComponent(id)}/cancel`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+  } catch (e) {
+    notice("error", `cancel failed: ${e.message}`);
+    return;
+  }
+  if (r.status === 202) {
+    cancellingSessions.add(id);
+    notice("info", `Cancel requested for run #${runId} — waiting for runner to finish archiving`);
+    if (H.currentId === id && H.currentMeta) paintTopbar(H.currentMeta);
+    return;
+  }
+  if (r.ok) {
+    notice("info", "Run already ended on GitHub; marked session closed.");
+    await loadSessions();
+    await selectSession(id, true);
+    return;
+  }
+  const j = await r.json().catch(() => ({}));
+  notice("error", `cancel failed: ${j.error || r.statusText || ("HTTP " + r.status)}`);
 }
 
 async function rejoinSession(id) {
