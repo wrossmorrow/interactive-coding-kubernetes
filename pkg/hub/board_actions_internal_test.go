@@ -204,3 +204,31 @@ func sessionIDs(c *taskCard) []string {
 	}
 	return out
 }
+
+// BoardPR.Reviews exposes the cached review bodies on open and merged PRs
+// alike (issue #285), not just the derived ReviewState string.
+func TestBoardViewExposesReviewsForOpenAndMergedPRs(t *testing.T) {
+	t.Parallel()
+	reviews := []PullReview{{ID: 1, State: "APPROVED", Body: "lgtm"}}
+
+	open := &taskCard{repo: "o/r", prNumber: 3, pr: &PullInfo{Number: 3, State: "open", Title: "t"}, prReviews: reviews}
+	merged := &taskCard{repo: "o/r", prNumber: 4, pr: &PullInfo{Number: 4, State: "closed", Merged: true, Title: "t"}, prReviews: reviews}
+	cards := boardViewFromCards([]*taskCard{open, merged})
+	if len(cards) != 2 {
+		t.Fatalf("expected 2 cards, got %d", len(cards))
+	}
+	for _, card := range cards {
+		if card.PR == nil {
+			t.Fatal("expected a PR on both cards")
+		}
+		if len(card.PR.Reviews) != 1 || card.PR.Reviews[0].Body != "lgtm" {
+			t.Fatalf("card %d: reviews not exposed: %+v", card.PR.Number, card.PR.Reviews)
+		}
+	}
+	if cards[0].PR.ReviewState == "" {
+		t.Fatalf("open PR should still derive a review state: %+v", cards[0].PR)
+	}
+	if cards[1].PR.ReviewState != "" {
+		t.Fatalf("merged PR should not carry a review state: %+v", cards[1].PR)
+	}
+}

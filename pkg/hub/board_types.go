@@ -39,6 +39,10 @@ type BoardPR struct {
 	// newest qualifying review. It is only populated for open, unmerged PRs;
 	// merged/closed cards carry the "PR merged"/"PR closed" chips instead.
 	ReviewState string `json:"review_state,omitempty"`
+	// Reviews holds the PR's reviews (the bodies behind ReviewState), so the
+	// UI can show review context without a second fetch. Populated for open
+	// and merged PRs alike; omitted when there are no reviews.
+	Reviews []PullReview `json:"reviews,omitempty"`
 }
 
 // BoardCheck is a single check-run on the merge (or head) commit.
