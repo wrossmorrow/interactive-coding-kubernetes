@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,7 +32,7 @@ type boardWebhookEnv struct {
 	w       *hub.TaskWatcher
 }
 
-func newBoardWebhookEnv(t *testing.T) *boardWebhookEnv {
+func newBoardWebhookEnv(t *testing.T, opts ...hub.TaskWatcherOption) *boardWebhookEnv {
 	t.Helper()
 	store := newStore(t)
 	spawner := &fakeSpawner{running: map[string]bool{}}
@@ -43,8 +44,12 @@ func newBoardWebhookEnv(t *testing.T) *boardWebhookEnv {
 	fetcher := newFakeBoardFetcher()
 	cache := state.NewMemoryBoardCacheStore()
 	// Interval 0 disables the poller: every BoardFetcher call observed here
-	// would come from the webhook path (which must never fetch).
-	w := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithBoardCache(cache))
+	// would come from the webhook path (which must never fetch). The
+	// broadcast debounce defaults to 0 (immediate) so the single-event
+	// assertions below stay deterministic; the coalescing tests pass their
+	// own WithWebhookBroadcastDebounce.
+	w := hub.NewTaskWatcher(srv, fetcher, 0,
+		append([]hub.TaskWatcherOption{hub.WithWebhookBroadcastDebounce(0), hub.WithBoardCache(cache)}, opts...)...)
 	srv.SetTaskWatcher(w)
 	srv.SetGitHubWebhookHandler(w.HandleGitHubWebhookEvent)
 	return &boardWebhookEnv{srv: srv, fetcher: fetcher, cache: cache, spawner: spawner, store: store, w: w}
@@ -536,5 +541,117 @@ func TestBoardWebhookStaleGuards(t *testing.T) {
 		t.Fatalf("stale check_run broadcast %d events, want 0", n-updates)
 	}
 	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookBroadcastCoalescing drives a burst of signed check_run
+// deliveries (a CI push shape) through the debounce window: every delivery
+// still updates the caches, but the burst produces exactly ONE
+// board_updated SSE notification, on the trailing edge, and it reflects the
+// newest state of every delivery.
+func TestBoardWebhookBroadcastCoalescing(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t, hub.WithWebhookBroadcastDebounce(150*time.Millisecond))
+	e.seedPRSession(t)
+	e.post(t, "pull_request", wbPRBody(52, ""))
+
+	const n = 6
+	for i := 1; i <= n; i++ {
+		e.post(t, "check_run", `{"check_run":{"id":`+itoa(100+i)+`,"name":"check-`+itoa(i)+`","status":"completed",`+
+			`"conclusion":"success","head_sha":"h52"},"repository":{"full_name":"o/r"}}`)
+	}
+
+	// The PR delivery and the whole burst share one debounce window: no
+	// notification has fired yet while events keep arriving.
+	if got := e.boardUpdates(t); got != 0 {
+		t.Fatalf("board_updated events during the burst window = %d, want 0", got)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return e.boardUpdates(t) == 1
+	}, "coalesced board_updated never fired")
+
+	// The single trailing notification covers the newest state: all n checks
+	// are on the card and persisted.
+	b := e.board(t)
+	var pr *wbCard
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 {
+			pr = &b.Cards[i]
+		}
+	}
+	if pr == nil || len(pr.Checks) != n {
+		t.Fatalf("checks on card = %+v, want %d", pr, n)
+	}
+	_, env := e.cachedPR(t, "o/r", 52)
+	if len(env.Checks) != n {
+		t.Fatalf("cached checks = %d, want %d", len(env.Checks), n)
+	}
+
+	// Once the burst settles, no further notifications fire.
+	time.Sleep(250 * time.Millisecond)
+	if got := e.boardUpdates(t); got != 1 {
+		t.Fatalf("board_updated events after settle = %d, want 1", got)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookTagCoalescing drives a burst of concurrent tag deliveries
+// for one repo while the first rebuild job is blocked in FetchTags: the
+// burst collapses to the in-flight rebuild plus a single queued re-run (two
+// FetchTags calls total, not one per delivery), and a second repo's
+// deliveries run independently instead of queueing behind o/r's job.
+func TestBoardWebhookTagCoalescing(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	gate := make(chan struct{})
+	e.fetcher.mu.Lock()
+	e.fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1"}, {Tag: "v2"}, {Tag: "v3"}}
+	e.fetcher.tags["o2/r"] = []hub.BoardRelease{{Tag: "v9"}}
+	e.fetcher.tagsGate = map[string]chan struct{}{"o/r": gate}
+	e.fetcher.mu.Unlock()
+
+	// First delivery: the job records its FetchTags call, then blocks.
+	e.post(t, "create", `{"ref":"v1","ref_type":"tag","repository":{"full_name":"o/r"}}`)
+	waitForCondition(t, 5*time.Second, func() bool {
+		return e.fetcher.callsFor("tags:o/r") == 1
+	}, "first tag job never reached FetchTags")
+
+	// Burst of four more deliveries for o/r while the job is in flight.
+	for _, body := range []string{
+		`{"ref":"v2","ref_type":"tag","repository":{"full_name":"o/r"}}`,
+		`{"ref":"v3","ref_type":"tag","repository":{"full_name":"o/r"}}`,
+		`{"ref":"v3","ref_type":"delete","repository":{"full_name":"o/r"}}`,
+		`{"ref":"v3","ref_type":"tag","repository":{"full_name":"o/r"}}`,
+	} {
+		evType := "create"
+		if strings.Contains(body, "delete") {
+			evType = "delete"
+		}
+		e.post(t, evType, body)
+	}
+
+	// A different repo is NOT coalesced behind o/r's in-flight job.
+	e.post(t, "create", `{"ref":"v9","ref_type":"tag","repository":{"full_name":"o2/r"}}`)
+	waitForCondition(t, 5*time.Second, func() bool {
+		return e.fetcher.callsFor("tags:o2/r") == 1
+	}, "second repo's tag job never ran")
+	if n := e.fetcher.callsFor("tags:o/r"); n != 1 {
+		t.Fatalf("o/r FetchTags calls while the job is blocked = %d, want 1", n)
+	}
+
+	// Release the in-flight job: it finishes, then runs exactly one queued
+	// re-run for o/r despite the four collapsed deliveries.
+	close(gate)
+	waitForCondition(t, 5*time.Second, func() bool {
+		return e.fetcher.callsFor("tags:o/r") == 2
+	}, "queued tag re-run never ran")
+	time.Sleep(200 * time.Millisecond)
+	if n := e.fetcher.callsFor("tags:o/r"); n != 2 {
+		t.Fatalf("o/r FetchTags calls after settle = %d, want 2 (in-flight + one queued re-run)", n)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		return e.boardUpdates(t) >= 1
+	}, "tag webhook never broadcast board_updated")
 	e.assertNoSpawns(t)
 }

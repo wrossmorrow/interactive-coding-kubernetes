@@ -26,6 +26,12 @@ import (
 // webhook request.
 const webhookRefJobTimeout = 30 * time.Second
 
+// defaultWebhookBroadcastDebounce is the trailing-edge coalescing window for
+// webhook-originated board_updated broadcasts: a burst of webhook deliveries
+// (a CI push emitting N check_run + N workflow_run events) produces a single
+// SSE notification, matching the poller's at-most-once-per-sweep cadence.
+const defaultWebhookBroadcastDebounce = time.Second
+
 // HandleGitHubWebhookEvent applies one parsed GitHub webhook event to the
 // board caches. It is wired as the server's GitHubWebhookHandler (main.go).
 func (w *TaskWatcher) HandleGitHubWebhookEvent(ctx context.Context, ev GitHubWebhookEvent) {
@@ -49,11 +55,41 @@ func (w *TaskWatcher) HandleGitHubWebhookEvent(ctx context.Context, ev GitHubWeb
 }
 
 // broadcastWebhookUpdate fans out a board_updated event (no-op without a
-// server).
+// server), coalescing webhook-originated bursts on a trailing edge: each
+// trigger within webhookBroadcastDelay of the previous one re-arms the
+// pending timer so the whole burst delivers exactly one SSE notification
+// after the last trigger (guaranteeing subscribers see the newest board
+// state). The poller's own once-per-sweep broadcast calls
+// hub.broadcastBoardUpdate directly and stays undebounced.
 func (w *TaskWatcher) broadcastWebhookUpdate() {
-	if w.hub != nil {
-		w.hub.broadcastBoardUpdate()
+	if w.hub == nil {
+		return
 	}
+	if d := w.webhookBroadcastDelay; d > 0 {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.webhookBroadcastTimer != nil {
+			w.webhookBroadcastTimer.Reset(d)
+			return
+		}
+		w.webhookBroadcastTimer = time.AfterFunc(d, w.fireWebhookBroadcast)
+		return
+	}
+	w.hub.broadcastBoardUpdate()
+}
+
+// fireWebhookBroadcast disarms the coalescing timer and fans out the pending
+// board_updated notification. The hub publish runs outside w.mu.
+func (w *TaskWatcher) fireWebhookBroadcast() {
+	w.mu.Lock()
+	if w.webhookBroadcastTimer != nil {
+		// A Reset racing this firing may have re-armed the timer; stopping it
+		// here keeps the burst at a single notification for the window.
+		w.webhookBroadcastTimer.Stop()
+		w.webhookBroadcastTimer = nil
+	}
+	w.mu.Unlock()
+	w.hub.broadcastBoardUpdate()
 }
 
 // webhookIssue applies an "issues" event payload to issueData and the
@@ -358,7 +394,11 @@ func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookW
 // tag set is re-fetched and release chips re-resolved in a bounded
 // background job (both may issue GitHub reads, unlike the five in-memory
 // data events). Tag deletion takes the same path: the changed tag set drives
-// invalidateReleaseCacheForRepoLocked re-resolution.
+// invalidateReleaseCacheForRepoLocked re-resolution. Per-repo coalescing:
+// while one repo's rebuild is in flight, later deliveries of that repo set a
+// single queued re-run instead of spawning another concurrent job (a
+// release script pushing K tags would otherwise fan out K hub-wide
+// rebuilds); the re-run's fetchTags observes the newest tag set.
 func (w *TaskWatcher) webhookRefAsync(ev GitHubWebhookEvent) {
 	if ev.Ref == nil || ev.Ref.RefType != "tag" {
 		return
@@ -367,26 +407,57 @@ func (w *TaskWatcher) webhookRefAsync(ev GitHubWebhookEvent) {
 	if repo == "" || w.hub == nil || w.fetcher == nil {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), webhookRefJobTimeout)
-		defer cancel()
-		sweep := &sweepState{polledRuns: map[string]bool{}}
-		if w.fetchTags(ctx, repo) {
-			sweep.markChanged()
+	w.mu.Lock()
+	if w.webhookRefRunning[repo] {
+		w.webhookRefQueued[repo] = true
+		w.mu.Unlock()
+		return
+	}
+	w.webhookRefRunning[repo] = true
+	w.mu.Unlock()
+	go w.runWebhookRefJob(repo)
+}
+
+// runWebhookRefJob runs the repo's tag rebuild (see runWebhookRefOnce), then
+// either stops or performs the single queued re-run requested by a later tag
+// delivery (see webhookRefAsync), clearing the in-flight flag on exit.
+func (w *TaskWatcher) runWebhookRefJob(repo string) {
+	for {
+		w.runWebhookRefOnce(repo)
+		w.mu.Lock()
+		queued := w.webhookRefQueued[repo]
+		delete(w.webhookRefQueued, repo)
+		if !queued {
+			delete(w.webhookRefRunning, repo)
 		}
-		metas := w.hub.listSessionMetas(ctx)
-		if metas != nil {
-			cards := w.boardViews(w.hub.normalizeSessions(ctx, metas))
-			repoCards := make([]*taskCard, 0, len(cards))
-			for _, c := range cards {
-				if c != nil && c.repo == repo {
-					repoCards = append(repoCards, c)
-				}
+		w.mu.Unlock()
+		if !queued {
+			return
+		}
+	}
+}
+
+// runWebhookRefOnce re-fetches the repo's tag set and re-resolves release
+// chips for the repo's cards in a bounded background job.
+func (w *TaskWatcher) runWebhookRefOnce(repo string) {
+	ctx, cancel := context.WithTimeout(context.Background(), webhookRefJobTimeout)
+	defer cancel()
+	sweep := &sweepState{polledRuns: map[string]bool{}}
+	if w.fetchTags(ctx, repo) {
+		sweep.markChanged()
+	}
+	metas := w.hub.listSessionMetas(ctx)
+	if metas != nil {
+		cards := w.boardViews(w.hub.normalizeSessions(ctx, metas))
+		repoCards := make([]*taskCard, 0, len(cards))
+		for _, c := range cards {
+			if c != nil && c.repo == repo {
+				repoCards = append(repoCards, c)
 			}
-			w.resolveReleases(ctx, repoCards, sweep)
 		}
-		if sweep.changedNow() {
-			w.broadcastWebhookUpdate()
-		}
-	}()
+		w.resolveReleases(ctx, repoCards, sweep)
+	}
+	if sweep.changedNow() {
+		w.broadcastWebhookUpdate()
+	}
 }

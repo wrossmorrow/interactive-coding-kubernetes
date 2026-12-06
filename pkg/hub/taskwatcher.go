@@ -97,6 +97,23 @@ type TaskWatcher struct {
 	// nothing loaded yet, so the next refresh falls back to a full load.
 	// Guarded by mu.
 	boardWatermark time.Time
+	// webhookBroadcastDelay is the trailing-edge coalescing window for
+	// webhook-originated board_updated broadcasts: repeated triggers within
+	// the window (a CI push delivering N check_run + N workflow_run events,
+	// for example) collapse to one SSE notification after the last trigger.
+	// 0 = broadcast every trigger immediately. Immutable after construction
+	// (set by NewTaskWatcher / WithWebhookBroadcastDebounce).
+	webhookBroadcastDelay time.Duration
+	// webhookBroadcastTimer is the armed coalescing timer for the pending
+	// webhook broadcast (nil = none pending). Guarded by mu.
+	webhookBroadcastTimer *time.Timer
+	// webhookRefRunning marks repos with an in-flight tag-push rebuild and
+	// webhookRefQueued records a single pending re-run requested while the
+	// job runs, so a K-tag push collapses to at most one running + one
+	// queued rebuild per repo instead of K concurrent hub-wide rebuilds.
+	// Guarded by mu.
+	webhookRefRunning map[string]bool
+	webhookRefQueued  map[string]bool
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -118,6 +135,14 @@ func WithNotFoundCacheTTL(d time.Duration) TaskWatcherOption {
 // hydration and write-through. nil restores the default in-memory store.
 func WithBoardCache(store state.BoardCacheStore) TaskWatcherOption {
 	return func(w *TaskWatcher) { w.boardCache = store }
+}
+
+// WithWebhookBroadcastDebounce sets the trailing-edge coalescing window for
+// webhook-originated board_updated broadcasts: an event burst produces one
+// SSE notification per window instead of one per delivery. d <= 0 disables
+// coalescing (every trigger broadcasts immediately).
+func WithWebhookBroadcastDebounce(d time.Duration) TaskWatcherOption {
+	return func(w *TaskWatcher) { w.webhookBroadcastDelay = d }
 }
 
 // NewTaskWatcher creates a board poller. interval<=0 disables Start.
@@ -153,6 +178,11 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		releaseData:        map[string]*BoardRelease{},
 		releaseDone:        map[string]bool{},
 		releaseProbeBudget: map[string]int{},
+		// Production default: coalesce webhook-driven board_updated bursts on
+		// a ~1s trailing edge (see broadcastWebhookUpdate).
+		webhookBroadcastDelay: defaultWebhookBroadcastDebounce,
+		webhookRefRunning:     map[string]bool{},
+		webhookRefQueued:      map[string]bool{},
 	}
 	for _, opt := range opts {
 		opt(w)

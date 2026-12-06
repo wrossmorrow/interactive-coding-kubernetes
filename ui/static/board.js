@@ -1294,6 +1294,23 @@ function scheduleBoardRefresh() {
   boardRefreshTimer = setTimeout(() => loadBoard(), REFRESH_DEBOUNCE_MS);
 }
 
+// Shorter trailing debounce for board_updated hub events. Webhook bursts can
+// deliver notifications close together (the hub coalesces webhook broadcasts
+// too, but a poller sweep and a webhook can still land back-to-back); this
+// collapses a burst into one /api/board refetch while keeping webhook-driven
+// updates near-immediate — unlike the 3s session_updated cadence above.
+// Overridable via window.BOARD_UPDATE_DEBOUNCE_MS for the UI test suite.
+const BOARD_UPDATE_DEBOUNCE_MS = (typeof window !== "undefined" && window.BOARD_UPDATE_DEBOUNCE_MS > 0)
+  ? window.BOARD_UPDATE_DEBOUNCE_MS
+  : 300;
+
+let boardUpdateTimer = 0;
+function scheduleBoardUpdateRefresh() {
+  if (currentView() !== VIEWS.FACTORY) return;
+  clearTimeout(boardUpdateTimer);
+  boardUpdateTimer = setTimeout(() => loadBoard(), BOARD_UPDATE_DEBOUNCE_MS);
+}
+
 // ────────────────────────────────────────────────---------------- new issue modal (board)
 
 // showIssueModal opens the issue modal, optionally pre-filled with a session's

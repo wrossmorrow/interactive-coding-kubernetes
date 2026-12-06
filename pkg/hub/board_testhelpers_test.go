@@ -42,6 +42,9 @@ type fakeBoardFetcher struct {
 	// (used by the board-cache hydration tests to verify stored ETags are
 	// sent on a warm start).
 	seenEtag map[string]string
+	// tagsGate, when non-nil for a repo, blocks FetchTags after the call has
+	// been recorded (tag coalescing tests hold the first job in flight).
+	tagsGate map[string]chan struct{}
 }
 
 func newFakeBoardFetcher() *fakeBoardFetcher {
@@ -191,8 +194,16 @@ func (f *fakeBoardFetcher) FetchAutomergePolicy(_ context.Context, repo string, 
 
 func (f *fakeBoardFetcher) FetchTags(_ context.Context, repo string, etag string) ([]hub.BoardRelease, string, bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls["tags:"+repo]++
+	gate := f.tagsGate[repo]
+	f.mu.Unlock()
+	if gate != nil {
+		// Record the call before blocking so tests can observe the in-flight
+		// job, then wait outside f.mu (the gate is closed by the test).
+		<-gate
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.notModified(etag, "tags:"+repo) {
 		return nil, etag, true, nil
 	}

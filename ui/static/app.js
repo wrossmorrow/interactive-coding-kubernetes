@@ -1197,7 +1197,7 @@ function connectHubEvents() {
     try {
       const ev = JSON.parse(m.data);
       if (ev.type === "board_updated") {
-        loadBoard();
+        scheduleBoardUpdateRefresh();
         scheduleMetricsRefresh();
       } else if (ev.type === "session_updated" && ev.session) {
         scheduleBoardRefresh();

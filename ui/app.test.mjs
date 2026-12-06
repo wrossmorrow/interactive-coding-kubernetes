@@ -181,6 +181,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     // Shrink app.js's board/metrics refresh debounce so the debounce tests
     // finish in ~25ms instead of the production 3000ms.
     REFRESH_DEBOUNCE_MS: refreshDebounceMs,
+    // Shrink board.js's board_updated burst-coalescing debounce so the
+    // coalescing test finishes in ~50ms instead of the production 300ms.
+    BOARD_UPDATE_DEBOUNCE_MS: 50,
   };
 
   const fakeLocation = { hash };
@@ -1445,13 +1448,29 @@ test("session_updated does NOT refetch the board while the sessions view is acti
   assert.equal(env.boardCalls(), 0, "no /api/board fetch while sessions view is active");
 });
 
-test("board_updated hub events refetch the board immediately", async () => {
+test("board_updated hub events refetch the board after a short debounce", async () => {
   const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   env.element("#view-factory").click();
   await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
   const before = env.boardCalls();
   env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
-  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "immediate board_updated refetch" });
+  assert.equal(env.boardCalls(), before, "refetch must be debounced (not immediate)");
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board_updated refetch" });
+});
+
+test("a board_updated burst is coalesced into a single board refetch", async () => {
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  const before = env.boardCalls();
+  // A webhook-shaped burst: five notifications within the same tick.
+  for (let i = 0; i < 5; i++) {
+    env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  }
+  assert.equal(env.boardCalls(), before, "no refetch while the debounce window is open");
+  await waitFor(() => env.boardCalls() === before + 1, { timeoutMs: 3000, what: "coalesced board_updated refetch" });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(env.boardCalls(), before + 1, "the burst must produce exactly one refetch");
 });
 
 test("a failed /api/board fetch fails open and leaves the sessions view usable", async () => {
