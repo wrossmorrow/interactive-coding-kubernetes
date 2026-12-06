@@ -26,19 +26,52 @@ import (
 
 func requireProxyProbes(t *testing.T, c corev1.Container) {
 	t.Helper()
-	for _, pp := range []struct {
-		name  string
-		probe *corev1.Probe
-	}{
-		{"StartupProbe", c.StartupProbe},
-		{"ReadinessProbe", c.ReadinessProbe},
-	} {
-		if pp.probe == nil {
-			t.Fatalf("egress-proxy sidecar must configure %s so kubelet delays the agent container until Squid is listening", pp.name)
+	// Squid binds 127.0.0.1 only; kubelet TCPSocket probes dial the pod IP from
+	// the node and can never succeed, so the startup probe must be an exec probe
+	// that dials loopback from inside the container netns. A ReadinessProbe must
+	// not exist: it cannot gate the main container and would flap Ready forever.
+	if c.StartupProbe == nil {
+		t.Fatal("egress-proxy sidecar must configure a StartupProbe so kubelet delays the agent container until Squid is listening")
+	}
+	exec := c.StartupProbe.Exec
+	if exec == nil {
+		t.Fatalf("egress-proxy StartupProbe must be an Exec probe (squid binds 127.0.0.1 only, unreachable by kubelet TCPSocket probes), got %+v", c.StartupProbe)
+	}
+	want := fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d", DefaultProxyPort)
+	if len(exec.Command) != 3 || exec.Command[0] != "bash" || exec.Command[1] != "-c" || exec.Command[2] != want {
+		t.Fatalf("egress-proxy StartupProbe must exec-dial loopback port %d, got %v", DefaultProxyPort, exec.Command)
+	}
+	if c.ReadinessProbe != nil {
+		t.Fatalf("egress-proxy sidecar must not configure a ReadinessProbe (sidecar readiness does not gate the main container and a loopback probe never succeeds), got %+v", c.ReadinessProbe)
+	}
+}
+
+func TestBuildSandboxPodProxyExecProbeInterpolatesCustomPort(t *testing.T) {
+	cfg := PodConfig{}.WithDefaults()
+	cfg.ProxyPort = 3129
+	cfg.GatewaySecretName = "agent-gateway-token"
+
+	spec := hub.SpawnSpec{
+		SessionID:   "019dbbc7-1111-2222-3333-444455556667",
+		SessionName: "custom-port",
+		SessionKind: sessions.KindPlanner,
+		Repo:        "wrossmorrow/k8s-agents",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+	}
+
+	pod := BuildSandboxPod(cfg, spec)
+	var egress *corev1.Container
+	for i := range pod.Spec.InitContainers {
+		if pod.Spec.InitContainers[i].Name == "egress-proxy" {
+			egress = &pod.Spec.InitContainers[i]
 		}
-		if pp.probe.TCPSocket == nil || pp.probe.TCPSocket.Port.IntValue() != DefaultProxyPort {
-			t.Fatalf("egress-proxy %s must TCP-probe port %d, got %+v", pp.name, DefaultProxyPort, pp.probe)
-		}
+	}
+	if egress == nil {
+		t.Fatal("egress-proxy sidecar missing from pod spec")
+	}
+	exec := egress.StartupProbe.Exec
+	if exec == nil || len(exec.Command) != 3 || exec.Command[2] != "exec 3<>/dev/tcp/127.0.0.1/3129" {
+		t.Fatalf("egress-proxy StartupProbe must interpolate cfg.ProxyPort (3129), got %+v", egress.StartupProbe)
 	}
 }
 
