@@ -72,6 +72,7 @@ func main() {
 		eventsRetentionTTL    = flag.Duration("events-retention-ttl", envDuration("EVENTS_RETENTION_TTL", events.DefaultRetentionTTL), "hub_events retention TTL (e.g. 720h): monthly partitions whose range upper bound is at least this old are archived to events/YYYY-MM.jsonl.gz in the object store before being dropped; <= 0 disables the retention pruner")
 		boardPollConcurrency  = flag.Int("board-poll-concurrency", envInt("BOARD_POLL_CONCURRENCY", 8), "max concurrent GitHub fetches per board sweep (0/negative falls back to default 8)")
 		board404CacheTTLFlag  = flag.Duration("board-404-cache-ttl", envDuration("BOARD_404_CACHE_TTL", 15*time.Minute), "negative-cache TTL for per-repo open-issue 404s (e.g. 15m); 0 disables the cache")
+		githubWebhookSecret   = flag.String("github-webhook-secret", envOr("GITHUB_WEBHOOK_SECRET", ""), "optional HMAC-SHA256 secret (raw bytes, no decoding) for the GitHub webhook receiver at POST /webhooks/github; empty disables the receiver (route answers 404)")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace      = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
@@ -315,7 +316,11 @@ func main() {
 		PublicURL:              strings.TrimSpace(*publicURL),
 		GitHubAppTokenProvider: githubAppTokenProvider,
 		RepoListCacheTTL:       repoCacheTTL,
+		GitHubWebhookSecret:    *githubWebhookSecret,
 	})
+	if strings.TrimSpace(*githubWebhookSecret) != "" {
+		log.Printf("github webhook receiver enabled (POST /webhooks/github)")
+	}
 
 	// Explicit 0 disables caching; a zero hub value defaults to 15m, so the
 	// disabled state is passed as an explicit negative sentinel.

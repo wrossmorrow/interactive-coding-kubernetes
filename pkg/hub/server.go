@@ -47,6 +47,8 @@ type Config struct {
 	GitHubAPIBaseURL        string                  // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
 	StateStore              state.SessionStateStore // optional override for the session-metadata state layer (tests); nil = state.NewBlobStateStore(Store)
 	EventLog                events.EventLog         // optional hub event log behind GET /api/hub/events SSE; nil = in-memory ring buffer
+	GitHubWebhookSecret     string                  // HMAC-SHA256 secret (raw bytes, no decoding) for POST /webhooks/github; empty = receiver disabled (route answers 404)
+	GitHubWebhookHandler    GitHubWebhookHandler    // optional hook invoked for verified/parsed webhook events; nil = no-op
 }
 
 // Server is the session-hub HTTP control plane.
@@ -81,6 +83,11 @@ type Server struct {
 	repoListCache          []string
 	repoListCacheAt        time.Time
 	reposFetchMu           sync.Mutex
+
+	// GitHub webhook receiver (POST /webhooks/github): empty secret =
+	// disabled (404); handler nil = no-op.
+	githubWebhookSecret  string
+	githubWebhookHandler GitHubWebhookHandler
 }
 
 // NewServer creates a session-hub Server.
@@ -165,6 +172,8 @@ func NewServer(cfg Config) *Server {
 		githubAppTokenProvider:  cfg.GitHubAppTokenProvider,
 		repoListCacheTTL:        repoListCacheTTL,
 		githubAPIBaseURL:        githubAPIBaseURL,
+		githubWebhookSecret:     strings.TrimSpace(cfg.GitHubWebhookSecret),
+		githubWebhookHandler:    cfg.GitHubWebhookHandler,
 	}
 }
 
@@ -235,6 +244,12 @@ func (s *Server) Routes() http.Handler {
 	// agentrunner multipart archive sink + read-only analyst API.
 	s.registerInternal(mux)
 
+	// GitHub webhook receiver (opt-in via GitHubWebhookSecret). Mounted on
+	// the outer mux so it bypasses the browser Host/Origin guard and the
+	// proxy-headers auth middleware: GitHub cannot send OAuth2 Proxy
+	// identity headers, and its authentication is the HMAC signature only.
+	mux.HandleFunc("POST /webhooks/github", s.handleGitHubWebhook)
+
 	mux.Handle("/", s.publicHandler())
 	return mux
 }
@@ -258,6 +273,10 @@ func (s *Server) PublicRoutes() http.Handler {
 	mux.HandleFunc("/mcp/", notFound)
 	mux.HandleFunc("/internal/", notFound)
 	mux.HandleFunc("/internal", notFound)
+
+	// GitHub webhook receiver (opt-in via GitHubWebhookSecret); see Routes()
+	// for why it sits outside publicHandler()'s guard/auth wrapping.
+	mux.HandleFunc("POST /webhooks/github", s.handleGitHubWebhook)
 
 	mux.Handle("/", s.publicHandler())
 	return mux
@@ -507,6 +526,13 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 // SetTaskWatcher attaches the board poller. Safe to call with nil.
 func (s *Server) SetTaskWatcher(w *TaskWatcher) {
 	s.taskWatcher = w
+}
+
+// SetGitHubWebhookHandler attaches the webhook event hook (the seam a board
+// push-path consumer uses to receive verified GitHub webhook events).
+// Safe to call with nil.
+func (s *Server) SetGitHubWebhookHandler(h GitHubWebhookHandler) {
+	s.githubWebhookHandler = h
 }
 
 // broadcastBoardUpdate notifies SSE subscribers that the board changed.
