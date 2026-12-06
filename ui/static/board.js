@@ -1559,6 +1559,11 @@ $("#issue-modal").addEventListener("submit", async (e) => {
   // whole batch is submitted (issue #269).
   const batch = (issueModalBatch && issueModalBatch.sessionId && issueModalBatch.drafts.length > 1)
     ? issueModalBatch : null;
+  // Row active at submit time: selectDraftRow mutates the shared batch (and
+  // the form fields) if another picker row is clicked while the POST is in
+  // flight, so the success path must run against this snapshot, not the
+  // possibly-mutated batch (issue #269 review).
+  const batchSubmitIndex = batch ? batch.activeIndex : -1;
   // Resolve intra-batch planner dependencies: rewrite "Depends on: <title>"
   // lines to "Depends on #N" for drafts already submitted from this session.
   const resolved = sessionId ? resolvedDraftIssues.get(sessionId) : null;
@@ -1586,6 +1591,12 @@ $("#issue-modal").addEventListener("submit", async (e) => {
       if (!modes) { modes = new Map(); draftSubmitModes.set(sessionId, modes); }
       modes.set(title.toLowerCase(), mode);
     }
+    // Staleness guard: the captured batch is stale if the modal was
+    // cancelled and reopened (issueModalBatch reassigned) or the user clicked
+    // another picker row mid-POST (activeIndex moved). The issue WAS created
+    // and is recorded above (session-level state), but the batch-specific UI
+    // work below must not run against the new modal state.
+    if (batch && (issueModalBatch !== batch || batch.activeIndex !== batchSubmitIndex)) return;
     if (queueSolve && data && data.queued_solve_warning) {
       // The issue exists but the queued-solve label POST failed (e.g. 422
       // label-does-not-exist): the issue was NOT queued. Surface the warning

@@ -137,6 +137,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     let resolve;
     archivedMetricsGate = { promise: new Promise((r) => { resolve = r; }), resolve };
   }
+  // When armed, the /api/board/issues POST waits on the gate until
+  // releaseIssues() resolves it (used to mutate modal state while an issue
+  // submit is in flight, issue #269 review).
+  let issuesGate = null;
   const sessionGates = new Map();
   const calls = [];
   const elements = new Map();
@@ -213,6 +217,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ session_id: id, archived: verb === "archive", archived_at: verb === "archive" ? "2025-01-02T00:00:00Z" : "" });
     }
     if (url === "/api/board/issues" || url === "/api/board/solve" || url === "/api/board/fix") {
+      if (issuesGate) await issuesGate.promise;
       if (boardActionFail) return { ok: false, status: boardActionFail, statusText: "Forbidden", json: async () => ({ success: false, error: boardActionFailMsg }) };
       if (url === "/api/board/issues" && boardIssueWarning) return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", queued_solve: true, queued_solve_warning: boardIssueWarning });
       return ok({ success: true, issue_number: 42, html_url: "https://github.com/owner/repo/issues/42", comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1" });
@@ -353,6 +358,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!archivedMetricsGate) return;
       const g = archivedMetricsGate;
       archivedMetricsGate = null;
+      g.resolve();
+    },
+    holdIssues() {
+      if (issuesGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      issuesGate = { promise, resolve };
+    },
+    releaseIssues() {
+      if (!issuesGate) return;
+      const g = issuesGate;
+      issuesGate = null;
       g.resolve();
     },
     holdSessionFetch(id) {
@@ -3300,6 +3317,72 @@ test("queued-solve warning in a batch marks the row submitted and leaves submit 
   // The remaining draft is not the recorded title, so it submits.
   env.element("#issue-modal")._fire("submit", { preventDefault() {} });
   await waitFor(() => env.boardActionCalls().filter((c) => c.url === "/api/board/issues").length === 2, { what: "second issue POST through the warning" });
+});
+
+// Regression (PR #270 review): the batch captured at submit time can go stale
+// while the POST is in flight. A cancelled-and-reopened modal must not be
+// touched by the stale success path.
+test("planner batch: cancelling and reopening the modal mid-POST shields the reopened modal from the stale success path", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const drafts = [
+    { title: "Alpha draft", body: "Alpha problem." },
+    { title: "Beta draft", body: "Beta problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  env.holdIssues();
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().filter((c) => c.url === "/api/board/issues").length === 1, { what: "issue POST in flight" });
+
+  // Cancel and reopen while the POST is still pending: issueModalBatch is
+  // reassigned to a fresh batch object.
+  env.context.closeIssueModal(true);
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[1].title, body: drafts[1].body, sessionId: "sess_1", drafts });
+  env.releaseIssues();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(env.element("#issue-modal").hidden, false, "reopened modal stays open");
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(!rows[0].classList.contains("submitted"), "no stale chip lands on the reopened batch");
+  assert.ok(!rows[1].classList.contains("submitted"), "no stale chip lands on the reopened batch");
+  assert.equal(env.element("#im-title").value, "Alpha draft", "reopened form fields untouched by the stale success path (reopen pre-fills the first unsubmitted draft)");
+  const errBox = env.element("#im-error");
+  assert.ok(!errBox || errBox.hidden, "no stale error surfaced on the reopened modal");
+
+  // The session-level record still survives: a fresh open seeds the chip.
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  const rows2 = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows2[0]).includes("✓ #42"), "the created issue is recorded for the next open");
+});
+
+test("planner batch: clicking another picker row mid-POST keeps the stale success path from mutating the picker", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const drafts = [
+    { title: "Alpha draft", body: "Alpha problem." },
+    { title: "Beta draft", body: "Beta problem." },
+  ];
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  env.holdIssues();
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().filter((c) => c.url === "/api/board/issues").length === 1, { what: "issue POST in flight" });
+
+  // Click another row while the POST is pending: selectDraftRow moves the
+  // active index and re-fills the shared form fields.
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  rows[1].click();
+  env.releaseIssues();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open");
+  assert.ok(!rows[0].classList.contains("submitted"), "the chip does not land on a row the user moved to");
+  assert.ok(!rows[1].classList.contains("submitted"), "no auto-advance over the row the user selected");
+  assert.ok(rows[1].classList.contains("active"), "the user's mid-flight row selection is preserved");
+  assert.equal(env.element("#im-title").value, "Beta draft", "form fields not overwritten by the stale success path");
+
+  // The submission itself was recorded, so a fresh open seeds the chip and
+  // the duplicate guard would block a same-title resubmit.
+  env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
+  const rows2 = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows2[0]).includes("✓ #42"), "the created issue is recorded for the next open");
 });
 
 test("board planner button stays static Submit as Issue; only the topbar refreshes to Issue drafts (N)", async () => {
