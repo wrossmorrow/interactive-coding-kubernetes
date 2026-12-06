@@ -215,19 +215,36 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	}
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%d", repo, pr.Number)
+	changed := false
 	if cached := w.prData[key]; cached != nil {
 		// Stale guard (mirrors webhookIssue): a cached PR strictly newer
 		// than the payload wins, so a GitHub retry that lands after the
 		// poller already fetched newer state cannot clobber the cache
 		// (fetchPR 304s otherwise and could never repair it). Merge
 		// evidence is exempt: a late merged delivery whose payload is
-		// older than the freshly-polled cache must still apply, since
+		// older than the freshly-polled cache must still land, since
 		// the cache lacks merge state and fetchPR would 304 the repair.
+		// Only the merge fields carry over — the cached record's newer
+		// Title/UpdatedAt/Labels/etc. stay authoritative.
 		cachedAt := parseCacheTime(cached.UpdatedAt)
 		payloadAt := parseCacheTime(pr.UpdatedAt)
-		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) &&
-			!(info.Merged && !cached.Merged) {
+		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
+			if info.Merged && !cached.Merged {
+				cached.Merged = true
+				cached.State = "closed"
+				if cached.MergeCommitSHA == "" {
+					cached.MergeCommitSHA = info.MergeCommitSHA
+				}
+				if cached.MergedAt == "" {
+					cached.MergedAt = info.MergedAt
+				}
+				changed = true
+			}
 			w.mu.Unlock()
+			if changed {
+				w.upsertPRCache(ctx, repo, pr.Number)
+				w.broadcastWebhookUpdate()
+			}
 			return
 		}
 	}
@@ -241,7 +258,7 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 			info.MergedAt = cached.MergedAt
 		}
 	}
-	changed := !jsonDeepEqual(w.prData[key], info)
+	changed = !jsonDeepEqual(w.prData[key], info)
 	w.prData[key] = info
 	w.mu.Unlock()
 	if changed {

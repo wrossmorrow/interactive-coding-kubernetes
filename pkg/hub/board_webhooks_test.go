@@ -859,20 +859,23 @@ func TestBoardWebhookTagCoalescing(t *testing.T) {
 
 // TestBoardWebhookStaleMergedApplied covers the merge-evidence exemption to
 // the PR stale guard: a late merged delivery whose updated_at predates a
-// freshly-polled cached PR must still apply, so the board converges on the
-// merge immediately instead of one poll later.
+// freshly-polled cached PR must still land its merge fields, so the board
+// converges on the merge immediately instead of one poll later — while the
+// fresher cached non-merge fields (title/updated_at) are retained rather
+// than regressed to the stale payload's snapshot.
 func TestBoardWebhookStaleMergedApplied(t *testing.T) {
 	t.Parallel()
 	e := newBoardWebhookEnv(t)
 	e.seedPRSession(t)
 	// Poller-like fresh delivery: cache holds open state, updated_at newer
 	// than the merge delivery that follows.
-	e.post(t, "pull_request", `{"action":"synchronize","pull_request":{"number":52,"title":"Merged thing","state":"open",`+
+	e.post(t, "pull_request", `{"action":"synchronize","pull_request":{"number":52,"title":"Fresh title","state":"open",`+
 		`"updated_at":"2026-01-03T00:00:00Z","merged":false,`+
 		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
 	// Late merged delivery with an older updated_at: stale by timestamp but
-	// carries merge evidence the cache lacks, so it must be applied.
-	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Merged thing","state":"closed",`+
+	// carries merge evidence the cache lacks, so only the merge fields must
+	// be carried over the fresher cached record.
+	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Stale title","state":"closed",`+
 		`"updated_at":"2026-01-02T00:00:00Z","merged":true,"merged_at":"2026-01-02T12:00:00Z","merge_commit_sha":"m52",`+
 		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
 
@@ -889,9 +892,16 @@ func TestBoardWebhookStaleMergedApplied(t *testing.T) {
 	if !pr.PR.Merged || pr.PR.MergeCommitSHA != "m52" || pr.PR.State != "closed" {
 		t.Fatalf("late merged delivery was dropped by the stale guard: %+v", pr.PR)
 	}
-	rec, _ := e.cachedPR(t, "o/r", 52)
+	if pr.PR.Title != "Fresh title" {
+		t.Fatalf("stale payload regressed fresher cached title: %+v", pr.PR)
+	}
+	rec, env := e.cachedPR(t, "o/r", 52)
 	if !rec.Merged || rec.MergeCommitSHA != "m52" {
 		t.Fatalf("persisted merge state missing: rec=%+v", rec)
+	}
+	if env.Pull == nil || env.Pull.Title != "Fresh title" || env.Pull.UpdatedAt != "2026-01-03T00:00:00Z" ||
+		!env.Pull.Merged || env.Pull.MergeCommitSHA != "m52" || env.Pull.MergedAt != "2026-01-02T12:00:00Z" {
+		t.Fatalf("persisted record regressed to the stale payload: %+v", env.Pull)
 	}
 	e.assertNoFetcherCalls(t)
 	e.assertNoSpawns(t)
