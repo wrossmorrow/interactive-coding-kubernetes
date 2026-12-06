@@ -24,6 +24,24 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
+func requireProxyProbes(t *testing.T, c corev1.Container) {
+	t.Helper()
+	for _, pp := range []struct {
+		name  string
+		probe *corev1.Probe
+	}{
+		{"StartupProbe", c.StartupProbe},
+		{"ReadinessProbe", c.ReadinessProbe},
+	} {
+		if pp.probe == nil {
+			t.Fatalf("egress-proxy sidecar must configure %s so kubelet delays the agent container until Squid is listening", pp.name)
+		}
+		if pp.probe.TCPSocket == nil || pp.probe.TCPSocket.Port.IntValue() != DefaultProxyPort {
+			t.Fatalf("egress-proxy %s must TCP-probe port %d, got %+v", pp.name, DefaultProxyPort, pp.probe)
+		}
+	}
+}
+
 func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 	cfg := PodConfig{
 		GatewaySecretName:      "agent-gateway-token",
@@ -59,6 +77,7 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 	if pod.Spec.InitContainers[1].StartupProbe == nil {
 		t.Fatal("github-auth sidecar must configure StartupProbe so agent waits for /tokens/token")
 	}
+	requireProxyProbes(t, pod.Spec.InitContainers[0])
 	if len(pod.Spec.Containers) != 1 || pod.Spec.Containers[0].Image != "ghcr.io/wrossmorrow/k8s-agents-sandbox-golang:latest" {
 		t.Fatalf("unexpected main container: %+v", pod.Spec.Containers)
 	}
@@ -1419,6 +1438,9 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 	if len(pod.Spec.InitContainers) != 1 || pod.Spec.InitContainers[0].Name != "egress-proxy" {
 		t.Fatalf("planner pod should only have the egress-proxy sidecar, got %+v", pod.Spec.InitContainers)
 	}
+	// Without the github-auth sidecar to gate on, the egress-proxy sidecar's own
+	// probes must keep the agent container from racing Squid's bind.
+	requireProxyProbes(t, pod.Spec.InitContainers[0])
 	for _, vol := range pod.Spec.Volumes {
 		if vol.Name == "gh-app-key" {
 			t.Fatal("planner pod must not mount the gh-app-key volume")

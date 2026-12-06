@@ -2,11 +2,27 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
+)
+
+const (
+	// proxyWaitCap bounds how long we wait for a configured egress proxy to
+	// accept TCP connections before giving up (the probe-based startup gate in
+	// pkg/k8s/render.go normally covers this; this is defense-in-depth).
+	proxyWaitCap = 10 * time.Second
+	// proxyDialTimeout bounds a single TCP dial attempt against the proxy.
+	proxyDialTimeout = 250 * time.Millisecond
+	// maxCloneAttempts bounds retries of a plain `git clone` that fails with a
+	// transient connection error (e.g. proxy not up yet).
+	maxCloneAttempts = 3
 )
 
 // EnsureCloned clones repo (owner/name) into dir when dir does not yet contain
@@ -28,6 +44,20 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create workdir %s: %w", dir, err)
+	}
+
+	// Normalize the clone URL: owner/name shorthand becomes the GitHub HTTPS URL.
+	cloneURL := repo
+	if !strings.Contains(repo, "://") && !strings.HasPrefix(repo, "git@") {
+		cloneURL = "https://github.com/" + strings.TrimPrefix(repo, "/") + ".git"
+	}
+
+	// Defense-in-depth for the sidecar startup-probe gate: if an http(s) proxy
+	// is configured for this URL, wait for it to accept TCP before cloning so
+	// `git clone` does not race Squid's bind (which leaves /work/repo empty).
+	// No-op when no proxy applies (local dev, file:// URLs).
+	if err := waitForProxy(ctx, proxyForURL(cloneURL)); err != nil {
+		return fmt.Errorf("wait for egress proxy: %w", err)
 	}
 
 	var ghErr error
@@ -53,18 +83,164 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 
 	// Fall back to plain `git clone` over HTTPS (public repos clone
 	// anonymously). Private repos will still fail without credentials.
-	url := repo
-	if !strings.Contains(repo, "://") && !strings.HasPrefix(repo, "git@") {
-		url = "https://github.com/" + strings.TrimPrefix(repo, "/") + ".git"
-	}
-	cmd := exec.CommandContext(ctx, "git", "clone", url, dir)
-	if out, cerr := cmd.CombinedOutput(); cerr != nil {
-		if ghErr != nil {
-			return fmt.Errorf("git clone %s: %w: %s (gh fallback: %v)", url, cerr, strings.TrimSpace(string(out)), ghErr)
+	// Retry transient connection errors (e.g. proxy not up yet) while no .git
+	// exists, cleaning up partial clone state between attempts.
+	var lastErr error
+	var lastOut string
+	for attempt := 0; attempt < maxCloneAttempts; attempt++ {
+
+		if attempt > 0 {
+			if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+				// A .git exists: never touch dir again.
+				break
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				break
+			}
+			// Remove partial clone state (safe only when .git is absent).
+			if err := os.RemoveAll(dir); err != nil {
+				return fmt.Errorf("remove partial clone %s: %w", dir, err)
+			}
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("recreate workdir %s: %w", dir, err)
+			}
 		}
-		return fmt.Errorf("git clone %s: %w: %s", url, cerr, strings.TrimSpace(string(out)))
+		cmd := exec.CommandContext(ctx, "git", "clone", cloneURL, dir)
+		out, cerr := cmd.CombinedOutput()
+		if cerr == nil {
+			return checkoutBranch(ctx, dir, branch)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("git clone %s: %w: %s (gh fallback: %v)", cloneURL, ctxErr, strings.TrimSpace(string(out)), ghErr)
+		}
+		if !isTransientCloneError(string(out)) {
+			break
+		}
+		lastErr, lastOut = cerr, strings.TrimSpace(string(out))
 	}
-	return checkoutBranch(ctx, dir, branch)
+	if ghErr != nil {
+		return fmt.Errorf("git clone %s: %w: %s (gh fallback: %v)", cloneURL, lastErr, lastOut, ghErr)
+	}
+	return fmt.Errorf("git clone %s: %w: %s", cloneURL, lastErr, lastOut)
+}
+
+// isTransientCloneError reports whether git clone output indicates a transient
+// connection failure (e.g. egress proxy not yet listening) worth retrying.
+func isTransientCloneError(out string) bool {
+	l := strings.ToLower(out)
+	return strings.Contains(l, "couldn't connect to server") ||
+		strings.Contains(l, "connection refused") ||
+		strings.Contains(l, "failed to connect to")
+}
+
+// proxyForURL returns the proxy URL that applies to repoURL based on the
+// environment (HTTPS_PROXY/https_proxy for https, HTTP_PROXY/http_proxy for
+// http), or "" when no proxy applies or the host is excluded via NO_PROXY.
+func proxyForURL(repoURL string) string {
+	u, err := url.Parse(repoURL)
+	if err != nil {
+		return ""
+	}
+	var proxy string
+	switch u.Scheme {
+	case "https":
+		proxy = firstEnv("HTTPS_PROXY", "https_proxy")
+	case "http":
+		proxy = firstEnv("HTTP_PROXY", "http_proxy")
+	default:
+		return ""
+	}
+	if proxy == "" {
+		return ""
+	}
+	if noProxyExcludes(proxy, u.Hostname()) {
+		return ""
+	}
+	return proxy
+}
+
+func firstEnv(names ...string) string {
+	for _, n := range names {
+		if v := os.Getenv(n); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// noProxyExcludes reports whether host matches the NO_PROXY/no_proxy list.
+func noProxyExcludes(proxy, host string) bool {
+	noProxy := firstEnv("NO_PROXY", "no_proxy")
+	if noProxy == "" {
+		return false
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, entry := range strings.Split(noProxy, ",") {
+		entry = strings.ToLower(strings.TrimSpace(entry))
+		if entry == "" {
+			continue
+		}
+		if entry == "*" {
+			return true
+		}
+		entry = strings.TrimPrefix(entry, ".")
+		if host == entry || strings.HasSuffix(host, "."+entry) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForProxy waits until the host:port of proxyURL accepts a TCP connection.
+// It is a no-op when proxyURL is empty. The wait is bounded by ctx and by
+// proxyWaitCap.
+func waitForProxy(ctx context.Context, proxyURL string) error {
+	if proxyURL == "" {
+		return nil
+	}
+	addr, err := proxyAddr(proxyURL)
+	if err != nil {
+		return err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, proxyWaitCap)
+	defer cancel()
+	var lastErr error
+	for {
+		conn, derr := (&net.Dialer{Timeout: proxyDialTimeout}).DialContext(waitCtx, "tcp", addr)
+		if derr == nil {
+			_ = conn.Close()
+			return nil
+		}
+		lastErr = derr
+		if waitCtx.Err() != nil {
+			if errors.Is(waitCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				return fmt.Errorf("proxy %s not reachable within %s: %w", addr, proxyWaitCap, lastErr)
+			}
+			return waitCtx.Err()
+		}
+	}
+}
+
+// proxyAddr extracts a dialable host:port from a proxy URL such as
+// "http://127.0.0.1:3128".
+func proxyAddr(proxyURL string) (string, error) {
+	u, err := url.Parse(proxyURL)
+	if err != nil {
+		return "", fmt.Errorf("parse proxy %q: %w", proxyURL, err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", fmt.Errorf("parse proxy %q: missing host", proxyURL)
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 func checkoutBranch(ctx context.Context, dir, branch string) error {

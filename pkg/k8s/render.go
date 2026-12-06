@@ -553,6 +553,26 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "egress-config", MountPath: "/etc/squid/conf.d", ReadOnly: true},
 			},
+			// Gate the main agent container on Squid actually accepting TCP on the
+			// proxy port: with native sidecars, a sidecar StartupProbe delays the
+			// main container. Without it, planner/analyst pods (which omit
+			// github-auth) race Squid's bind and `git clone` via HTTPS_PROXY fails
+			// with connection-refused, leaving /work/repo empty.
+			StartupProbe: &corev1.Probe{
+				ProbeHandler: corev1.ProbeHandler{
+					TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(cfg.ProxyPort)},
+				},
+				InitialDelaySeconds: 1,
+				PeriodSeconds:       1,
+				FailureThreshold:    30,
+			},
+			ReadinessProbe: &corev1.Probe{
+				ProbeHandler: corev1.ProbeHandler{
+					TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(cfg.ProxyPort)},
+				},
+				InitialDelaySeconds: 1,
+				PeriodSeconds:       2,
+			},
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
 					corev1.ResourceCPU:    resource.MustParse("100m"),
