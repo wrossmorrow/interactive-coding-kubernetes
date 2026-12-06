@@ -4711,7 +4711,7 @@ test("index.html hoists #topbar out of #app: first child of #shell, sidebar+#app
   const headerIdx = html.indexOf('<header id="topbar">');
   const headerEnd = html.indexOf("</header>");
   const contentIdx = html.indexOf('<div id="content">');
-  const sidebarIdx = html.indexOf('<aside id="sidebar">');
+  const sidebarIdx = html.indexOf('<aside id="sidebar"');
   const appIdx = html.indexOf('<div id="app">');
 
   assert.ok(shellIdx >= 0, "#shell exists");

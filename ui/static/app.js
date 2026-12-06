@@ -1834,6 +1834,7 @@ async function restoreInitialSession() {
 // ---------------------------------------------------------------- boot
 
 async function boot() {
+  applyView(currentView());
   paintFooter();
   await Promise.all([loadModels(), loadSessions()]);
   // Fire-and-forget: a slow cold-cache /api/repos fetch must not block the
@@ -1842,7 +1843,6 @@ async function boot() {
   // Fire-and-forget: the signed-in user/sign-out link fills in independently.
   void loadAuthInfo();
   connectHubEvents();
-  applyView(currentView());
   if (currentView() === VIEWS.FACTORY) {
     await loadBoard();
     return;
