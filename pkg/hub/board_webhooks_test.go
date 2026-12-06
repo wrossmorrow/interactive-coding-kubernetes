@@ -856,3 +856,43 @@ func TestBoardWebhookTagCoalescing(t *testing.T) {
 	}, "tag webhook never broadcast board_updated")
 	e.assertNoSpawns(t)
 }
+
+// TestBoardWebhookStaleMergedApplied covers the merge-evidence exemption to
+// the PR stale guard: a late merged delivery whose updated_at predates a
+// freshly-polled cached PR must still apply, so the board converges on the
+// merge immediately instead of one poll later.
+func TestBoardWebhookStaleMergedApplied(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	// Poller-like fresh delivery: cache holds open state, updated_at newer
+	// than the merge delivery that follows.
+	e.post(t, "pull_request", `{"action":"synchronize","pull_request":{"number":52,"title":"Merged thing","state":"open",`+
+		`"updated_at":"2026-01-03T00:00:00Z","merged":false,`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	// Late merged delivery with an older updated_at: stale by timestamp but
+	// carries merge evidence the cache lacks, so it must be applied.
+	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Merged thing","state":"closed",`+
+		`"updated_at":"2026-01-02T00:00:00Z","merged":true,"merged_at":"2026-01-02T12:00:00Z","merge_commit_sha":"m52",`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+
+	b := e.board(t)
+	var pr *wbCard
+	for i := range b.Cards {
+		if b.Cards[i].PRNumber == 52 {
+			pr = &b.Cards[i]
+		}
+	}
+	if pr == nil || pr.PR == nil {
+		t.Fatalf("no PR-52 card on board: %+v", b.Cards)
+	}
+	if !pr.PR.Merged || pr.PR.MergeCommitSHA != "m52" || pr.PR.State != "closed" {
+		t.Fatalf("late merged delivery was dropped by the stale guard: %+v", pr.PR)
+	}
+	rec, _ := e.cachedPR(t, "o/r", 52)
+	if !rec.Merged || rec.MergeCommitSHA != "m52" {
+		t.Fatalf("persisted merge state missing: rec=%+v", rec)
+	}
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}

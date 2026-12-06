@@ -219,10 +219,14 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		// Stale guard (mirrors webhookIssue): a cached PR strictly newer
 		// than the payload wins, so a GitHub retry that lands after the
 		// poller already fetched newer state cannot clobber the cache
-		// (fetchPR 304s otherwise and could never repair it).
+		// (fetchPR 304s otherwise and could never repair it). Merge
+		// evidence is exempt: a late merged delivery whose payload is
+		// older than the freshly-polled cache must still apply, since
+		// the cache lacks merge state and fetchPR would 304 the repair.
 		cachedAt := parseCacheTime(cached.UpdatedAt)
 		payloadAt := parseCacheTime(pr.UpdatedAt)
-		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
+		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) &&
+			!(info.Merged && !cached.Merged) {
 			w.mu.Unlock()
 			return
 		}
