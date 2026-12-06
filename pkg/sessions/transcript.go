@@ -10,7 +10,14 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"sync"
 )
+
+// maxPartFetchConcurrency caps the number of concurrent Store.Get calls
+// ReadRawJSONL issues while fetching a session's transcript parts, so the
+// read path stays bounded-parallel (one List + N parallel GETs) instead of
+// paying N sequential round-trips for part-heavy sessions.
+const maxPartFetchConcurrency = 8
 
 // ReadRawJSONL reconstructs the uncompressed JSONL byte stream for sessionID
 // from Store. It prefers compacted.jsonl.gz when present and falls back to
@@ -36,17 +43,45 @@ func ReadRawJSONL(ctx context.Context, store Store, sessionID string) ([]byte, e
 		}
 	}
 	sort.Strings(parts)
+	return readPartsInOrder(ctx, store, parts)
+}
+
+// readPartsInOrder fetches and gunzips parts with bounded parallelism
+// (maxPartFetchConcurrency in-flight Gets) and concatenates the decompressed
+// content in sorted key order, preserving the sequential part-stream order.
+func readPartsInOrder(ctx context.Context, store Store, parts []string) ([]byte, error) {
+	raw := make([][]byte, len(parts))
+	errs := make([]error, len(parts))
+	sem := make(chan struct{}, maxPartFetchConcurrency)
+	var wg sync.WaitGroup
+	for i, k := range parts {
+		wg.Add(1)
+		go func(i int, k string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			gz, err := store.Get(ctx, k)
+			if err != nil {
+				errs[i] = fmt.Errorf("read part %s: %w", k, err)
+				return
+			}
+			out, err := gunzipAll(gz)
+			if err != nil {
+				errs[i] = fmt.Errorf("gunzip part %s: %w", k, err)
+				return
+			}
+			raw[i] = out
+		}(i, k)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
 	var out bytes.Buffer
-	for _, k := range parts {
-		gz, err := store.Get(ctx, k)
-		if err != nil {
-			return nil, fmt.Errorf("read part %s: %w", k, err)
-		}
-		raw, err := gunzipAll(gz)
-		if err != nil {
-			return nil, fmt.Errorf("gunzip part %s: %w", k, err)
-		}
-		out.Write(raw)
+	for _, b := range raw {
+		out.Write(b)
 	}
 	return out.Bytes(), nil
 }

@@ -35,6 +35,7 @@ type Config struct {
 	HubBaseURL               string     // Internal URL passed to spawned pi-sessiond instances
 	ArchiveSinkToken         string     // Shared bearer token for agentrunner POST /internal/archive
 	EventsMaxTranscriptBytes int64      // cumulative uncompressed transcript cap for POST /internal/sessions/{id}/events (zero = DefaultEventsMaxTranscriptBytes)
+	EventsCompactPartEvery   int        // compact the /events part stream into one base part every N appends (zero = DefaultEventsCompactPartEvery, negative = disabled)
 	MCPTokens                []MCPToken // Read-only repo-scoped bearer tokens for POST /mcp
 	TokenSigningKey          []byte     // optional shared HMAC-SHA256 key (>=32 bytes) enabling stateless per-session token derivation for multi-replica hubs; empty = legacy random in-memory tokens
 	TokenLookup              func(sessionID string) (string, bool)
@@ -62,6 +63,7 @@ type Server struct {
 	hubBaseURL               string
 	archiveSinkToken         string
 	eventsMaxTranscriptBytes int64
+	eventsCompactPartEvery   int
 	mcpTokens                []MCPToken
 	allowedHosts             map[string]bool
 	tokens                   *TokenManager
@@ -123,6 +125,9 @@ func NewServer(cfg Config) *Server {
 	if cfg.EventsMaxTranscriptBytes <= 0 {
 		cfg.EventsMaxTranscriptBytes = DefaultEventsMaxTranscriptBytes
 	}
+	if cfg.EventsCompactPartEvery == 0 {
+		cfg.EventsCompactPartEvery = DefaultEventsCompactPartEvery
+	}
 	githubAPIBaseURL := strings.TrimRight(strings.TrimSpace(cfg.GitHubAPIBaseURL), "/")
 	if githubAPIBaseURL == "" {
 		githubAPIBaseURL = "https://api.github.com"
@@ -168,6 +173,7 @@ func NewServer(cfg Config) *Server {
 		hubBaseURL:               strings.TrimRight(cfg.HubBaseURL, "/"),
 		archiveSinkToken:         strings.TrimSpace(cfg.ArchiveSinkToken),
 		eventsMaxTranscriptBytes: cfg.EventsMaxTranscriptBytes,
+		eventsCompactPartEvery:   cfg.EventsCompactPartEvery,
 		mcpTokens:                normalizeMCPTokens(cfg.MCPTokens),
 		allowedHosts:             hosts,
 		tokens:                   tm,

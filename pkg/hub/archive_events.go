@@ -27,6 +27,15 @@ const maxEventsRequestBytes = 8 << 20
 // fallback is always feasible near the cap.
 const DefaultEventsMaxTranscriptBytes = int64(60) << 20
 
+// DefaultEventsCompactPartEvery bounds the /events part-stream growth for
+// active CI sessions: once the sequential part count reaches a multiple of
+// this threshold, the hub composes all existing parts into a new base part
+// and deletes the consumed ones (under the state-layer Update lock,
+// preserving LastOffset), so read cost stays bounded instead of growing
+// linearly with the active session's chunk count. Config.EventsCompactPartEvery
+// overrides it; a negative value disables active compaction entirely.
+const DefaultEventsCompactPartEvery = 128
+
 // Sentinel errors aborting the state-layer Update fn in
 // handleInternalSessionEvents: an fn error means no save and no part writes,
 // and the handler maps each sentinel to its wire status.
@@ -71,7 +80,11 @@ func validateEventsJSONL(chunk []byte) error {
 // count>.jsonl.gz, the part number being the sequential part count) and the
 // metadata (LastOffset, PartCount, forward-only Turns/ResourceSummary) is
 // updated atomically under the state layer's Update lock, so
-// sessions.ReadRawJSONL stitches chunks in key order. The endpoint never
+// sessions.ReadRawJSONL stitches chunks in key order. When the part count
+// reaches a multiple of Config.EventsCompactPartEvery, the stream is
+// size-triggered-compacted into a single base part (consumed parts deleted,
+// LastOffset preserved), so active sessions cannot accumulate unbounded part
+// counts. The endpoint never
 // creates session records: an unknown id is 404 and the client falls back to
 // POST /internal/archive initialization. Chunks for a closed session are an
 // idempotent 200 no-op (never reopened); a gap (offset > LastOffset) is 409
@@ -198,6 +211,21 @@ func (s *Server) handleInternalSessionEvents(w http.ResponseWriter, r *http.Requ
 		}
 		existing.LastOffset += int64(len(chunk))
 		existing.PartCount++
+		if every := s.eventsCompactPartEvery; every > 0 && existing.PartCount%int64(every) == 0 {
+			// Size-triggered active compaction: fold the whole part stream into
+			// one new base part and delete the consumed parts, so an active CI
+			// session cannot accumulate unbounded part counts (and the
+			// ReadRawJSONL read cost stays bounded). LastOffset is preserved so
+			// the /events offset contract and subsequent appends are unaffected;
+			// PartCount continues from the base part's key (the base carries all
+			// prior content, so reads stitch it before later appends with no
+			// duplication or gap). Compose runs before the deletes; any error
+			// aborts the update (no save), mirroring the active-resync path.
+			if err := compactPartStream(r.Context(), s.store, sessionID, existing.PartCount); err != nil {
+				return nil, err
+			}
+			existing.PartCount++
+		}
 		bump(existing)
 		respOffset = existing.LastOffset
 		return existing, nil
