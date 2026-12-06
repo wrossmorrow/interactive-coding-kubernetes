@@ -1104,6 +1104,12 @@ async function cancelAutomatedSession(id, runId = "") {
     // which selectSession's clearTranscript would wipe before it is seen.
     await loadSessions();
     await selectSession(id, true);
+    // In the factory/board view loadSessions only repaints the sidebar and
+    // selectSession leaves the view untouched, so without an explicit repaint
+    // the card from the Cancel run click would keep its stale pre-cancel
+    // state until the next SSE/board refresh. Repaint the board here so it
+    // promptly returns to the closed/stale card.
+    if (currentView() === VIEWS.FACTORY) void loadBoard();
     toast("Run already ended on GitHub; marked session closed.");
     return true;
   }

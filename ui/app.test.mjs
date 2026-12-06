@@ -133,7 +133,7 @@ class FakeElement {
 
 function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
-  cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000 } = {}) {
+  cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -147,6 +147,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // endpoint to failing mid-test (e.g. a transient refresh failure after a
   // PR action succeeds — the card detail must keep a retry path).
   let boardStatusOverride = null;
+  // When cancelStatus is 200 (finalized_stale) and closedBoardResponse is set,
+  // the NEXT /api/board fetch after the cancel returns this payload: the hub
+  // would report the session closed on the board too, so the app's repaint
+  // after the stale-cancel refresh must show the closed card.
+  let pendingClosedBoard = null;
   // When armed, every transcript fetch waits on its own per-fetch gate
   // (appended to transcriptFetchGates, in issue order). releaseTranscriptFetch(i)
   // resolves gate i individually so tests can resolve concurrent fetches out of order.
@@ -262,6 +267,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     if (url === "/api/board") {
       const status = boardStatusOverride != null ? boardStatusOverride : boardStatus;
       if (status !== 200) return { ok: false, status, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
+      if (pendingClosedBoard) {
+        const closed = pendingClosedBoard;
+        pendingClosedBoard = null;
+        return ok(closed);
+      }
       return ok(boardResponse !== null ? boardResponse : { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [] });
     }
     if (url.startsWith("/api/board/pr-diff")) {
@@ -278,6 +288,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
         // Simulate the hub finalizing an already-ended run: the session
         // now reads back as closed, so the post-cancel refresh paints Fork.
         Object.assign(meta, { status: "closed", running: false });
+        if (closedBoardResponse) pendingClosedBoard = closedBoardResponse;
         return ok({ status: "closed", finalized_stale: true });
       }
       if (cancelStatus >= 400) return { ok: false, status: cancelStatus, statusText: "Forbidden", json: async () => ({ error: cancelErrorMsg }) };
@@ -900,6 +911,36 @@ test("card timeline Cancel run returns to the retryable label after a rejected r
   await waitFor(() => findButtonByText(detail, "Cancel run") != null, { what: "button restored after the error" });
   const again = findButtonByText(detail, "Cancel run");
   assert.equal(again.disabled, false, "card button stays retryable after an error");
+});
+
+test("card timeline Cancel run 200 finalized_stale repaints the board instead of leaving Cancelling… on the card", async () => {
+  // Review #295: loadSessions() only repaints the sidebar and selectSession()
+  // leaves the factory view, so cancelAutomatedSession's 200 path must also
+  // re-render the board — otherwise the clicked card keeps its optimistically
+  // disabled "Cancelling…" button after the run is already closed hub-side.
+  // Use the env's boot session id so the post-cancel selectSession(id) refetch
+  // of /api/sessions/{id} resolves to the (now closed) mocked meta.
+  const closedBoard = cancelRunCard(ciSession({ session_id: "sess_1", status: "closed", running: false, ended_at: "2025-01-05T02:00:00Z" }));
+  const env = await bootCancelRunCardDetail({
+    meResponse: wipMe,
+    cancelStatus: 200,
+    boardResponse: cancelRunCard(ciSession({ session_id: "sess_1" })),
+    closedBoardResponse: closedBoard,
+  });
+  const detail = findChildrenByClass(env.element("#board"), "card-detail")[0];
+  const before = env.boardCalls();
+  findButtonByText(detail, "Cancel run").click();
+  await waitFor(() => env.cancelCalls().length === 1, { what: "cancel POST from the card timeline" });
+  await waitFor(() => env.boardCalls() > before, { what: "board repaint after the finalized_stale refresh" });
+  assert.equal(
+    findButtonByText(env.element("#board"), "Cancelling…"), null,
+    "repainted board carries no stale Cancelling… button");
+  assert.equal(
+    findButtonByText(env.element("#board"), "Cancel run"), null,
+    "repainted board shows the closed run (no cancel button)");
+  assert.ok(
+    textTree(env.element("#toast-stack")).includes("Run already ended on GitHub"),
+    "stale-run toast still shown after the repaint");
 });
 
 test("card timeline omits Cancel run when any gate fails", async () => {
