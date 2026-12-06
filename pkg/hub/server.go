@@ -352,6 +352,7 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("POST /api/sessions/{id}/rejoin", s.handleRejoinSession)
 	pub.HandleFunc("POST /api/sessions/{id}/pause", s.handlePauseSession)
 	pub.HandleFunc("POST /api/sessions/{id}/close", s.handleCloseSession)
+	pub.HandleFunc("POST /api/sessions/{id}/cancel", s.handleCancelSession)
 	pub.HandleFunc("POST /api/sessions/{id}/fork", s.handleForkSession)
 	pub.HandleFunc("POST /api/sessions/{id}/settings", s.handleUpdateSettings)
 	pub.HandleFunc("POST /api/sessions/{id}/archive", s.handleSetArchived(true))

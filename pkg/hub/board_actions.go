@@ -501,6 +501,113 @@ func (s *Server) handleBoardPRAutomerge(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "automerge": req.Enabled})
 }
 
+// handleCancelSession serves POST /api/sessions/{id}/cancel: cancels an
+// in-flight automated CI session (write-branch / review / suggest /
+// release-draft) by asking GitHub Actions to cancel its workflow run.
+// Automated sessions run as GitHub Actions runs in ARC runner pods and are
+// not spawned by the hub spawner, so /close cannot reach them and this
+// endpoint is the only cancel path.
+//
+// On success (GitHub 202) the session is deliberately left active: the
+// cancel sends SIGTERM to the ARC runner, whose if: always() final archive
+// upload must still be accepted by the hub (marking the session closed here
+// would make handleArchive reject that upload with 409). The runner's final
+// archive finalizes the session on its own.
+//
+// A 409 from GitHub means the run already completed or was cancelled
+// upstream (the "zombie" case where the final upload never arrived): the
+// session is finalized locally, mirroring handleCloseSession's direct-
+// finalize branch. Any other upstream error propagates via
+// respondBoardGitHubError (token-redacted).
+func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.boardIdentity(w, r)
+	if !ok {
+		return
+	}
+	sessionID := r.PathValue("id")
+	meta, err := s.state.Get(r.Context(), sessionID)
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if meta.Status == sessions.StatusClosed {
+		// Idempotent no-op: nothing to cancel, no state mutation.
+		writeJSON(w, http.StatusOK, map[string]any{"status": "closed", "cancelled": false})
+		return
+	}
+	if !meta.SessionKind.IsAutomated() {
+		boardError(w, http.StatusBadRequest, "session is not automated; use POST /api/sessions/{id}/close", id.AccessToken)
+		return
+	}
+	if !validBoardRepo(meta.Repo) {
+		boardError(w, http.StatusBadRequest, "session metadata has an invalid repo; cannot cancel", id.AccessToken)
+		return
+	}
+	if meta.RunID == "" || !boardResumeRunIDPattern.MatchString(meta.RunID) {
+		boardError(w, http.StatusBadRequest, "session metadata has no numeric run_id; cannot cancel", id.AccessToken)
+		return
+	}
+	err = s.githubPost(r.Context(), id.AccessToken, s.githubPath(meta.Repo, "actions", "runs", meta.RunID, "cancel"), nil, nil)
+	if err == nil {
+		// GitHub accepted the cancel (202). Leave the session active so the
+		// runner's if: always() final archive upload is still accepted.
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status": "cancelling",
+			"run_id": meta.RunID,
+			"repo":   meta.Repo,
+		})
+		return
+	}
+	var actionErr *boardActionError
+	if errors.As(err, &actionErr) && actionErr.status == http.StatusConflict {
+		// The run is already completed/cancelled upstream: the final archive
+		// upload will never arrive, so finalize the zombie session locally.
+		finalMeta, uerr := s.state.Update(r.Context(), sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil {
+				return nil, &metaUpdateError{status: http.StatusNotFound, msg: "session not found"}
+			}
+			now := time.Now().UTC().Format(time.RFC3339)
+			existing.Status = sessions.StatusClosed
+			existing.UpdatedAt = now
+			existing.EndedAt = now
+			existing.EndReason = "cancelled"
+			return existing, nil
+		})
+		if uerr != nil {
+			respondMetaUpdate(w, uerr)
+			return
+		}
+		rep := sessions.ClosedReport{
+			Status:      "ok",
+			FinalOffset: finalMeta.LastOffset,
+			PartCount:   finalMeta.PartCount,
+			Hash:        finalMeta.Hash,
+		}
+		cb, _ := json.Marshal(rep)
+		_ = s.store.Put(r.Context(), sessions.ClosedKey(sessionID), cb, sessions.JSONContentType)
+		_ = sessions.ComposeSession(r.Context(), s.store, sessionID)
+		s.tokens.Revoke(sessionID)
+		finalMeta.Running = s.spawner != nil && s.spawner.Running(sessionID)
+		s.broadcastSessionUpdate(finalMeta)
+		raw, merr := json.Marshal(finalMeta)
+		if merr == nil {
+			var out map[string]any
+			if json.Unmarshal(raw, &out) == nil {
+				out["finalized_stale"] = true
+				writeJSON(w, http.StatusOK, out)
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, finalMeta)
+		return
+	}
+	s.respondBoardGitHubError(w, id.AccessToken, err)
+}
+
 // handleBoardPRMerge serves POST /api/board/pr/merge: merges a pull request
 // on behalf of the logged-in user. merge_method defaults to "squash" and is
 // validated against {squash, merge, rebase} before touching GitHub.
