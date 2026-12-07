@@ -7000,6 +7000,34 @@ test("buildFlowDAG links planner → issue → pr nodes with correctly typed edg
   }
 });
 
+test("buildFlowDAG places a mixed merged+Unreleased planner in its issue's epoch, not Unreleased", async () => {
+  const env = await flowModelEnv();
+  const planner = { session_id: "s_mixed", session_kind: "planner", session_name: "plan mixed", status: "closed", archived: false, issue_numbers: [31, 32] };
+  const mergedCard = flowMerged(31, "2025-01-02T00:00:00Z", "v1.0.0");
+  mergedCard.sessions = [planner];
+  const openCard = flowCard({ issue: 32, sessions: [planner] }); // open issue → Unreleased
+  const d = flowDAG(env, {
+    tags: { "alpha/repo": [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }] },
+    cards: [mergedCard, openCard],
+  }, "alpha/repo");
+  const planners = flowNodesOf(d, "planner");
+  assert.equal(planners.length, 1, "one planner node");
+  const issue31 = d.nodes.find((n) => n.id === "issue:31");
+  const issue32 = d.nodes.find((n) => n.id === "issue:32");
+  assert.equal(issue32.epoch, -1, "the open issue stays in the Unreleased region");
+  assert.notEqual(issue31.epoch, -1, "the merged issue sits in a shown epoch");
+  // The -1 (Unreleased) issue must not win the min: the planner follows the
+  // earliest real epoch its issues live in.
+  assert.equal(planners[0].epoch, issue31.epoch, "planner follows the merged issue's epoch, not Unreleased");
+  assert.equal(planners[0].stage, "planner", "planner stage, not drafts");
+  // An all-Unreleased planner still falls back to the Unreleased region.
+  const openPlanner = { session_id: "s_open", session_kind: "planner", session_name: "plan open", status: "closed", archived: false, issue_numbers: [41] };
+  const d2 = flowDAG(env, { cards: [flowCard({ issue: 41, sessions: [openPlanner] })] }, "alpha/repo");
+  const p2 = flowNodesOf(d2, "planner")[0];
+  assert.equal(p2.epoch, -1, "all-Unreleased planner stays in the Unreleased region");
+  assert.equal(p2.stage, "drafts");
+});
+
 test("buildFlowDAG matches a Pre-release Audit to its release with pr_to_audit + audit_to_release edges", async () => {
   const env = await flowModelEnv();
   const tags = [

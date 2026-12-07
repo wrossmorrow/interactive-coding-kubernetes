@@ -261,13 +261,19 @@ function buildFlowDAG(boardData, repo, opts) {
       });
       continue;
     }
-    // Place the planner at the earliest epoch its issues live in; issues that
-    // are all Unreleased put the planner on the open wave's far left.
+    // Place the planner at the earliest epoch its issues live in; Unreleased
+    // issues (epoch -1) are ignored by the min so a merged + open mix does not
+    // drag the planner into the far-right Unreleased region. Issues that are
+    // all Unreleased put the planner on the open wave's far left.
     let epoch = Infinity;
-    for (const n of kept) epoch = Math.min(epoch, issueNodes.get(`issue:${n}`).epoch);
+    for (const n of kept) {
+      const e = issueNodes.get(`issue:${n}`).epoch;
+      if (e >= 0) epoch = Math.min(epoch, e);
+    }
+    if (epoch === Infinity) epoch = -1;
     const node = addNode({
       id: `planner:${sid}`, kind: "planner",
-      epoch: epoch === -1 ? -1 : epoch, stage: epoch === -1 ? "drafts" : "planner", depth: 0,
+      epoch, stage: epoch === -1 ? "drafts" : "planner", depth: 0,
       label: oneLine(String(s.session_name || "").trim() || "planner plan", 28),
       title: String(s.session_name || "").trim() || "Planner session",
       status: String(s.status || ""), timestamp: String(s.updated_at || s.started_at || "").trim(),
