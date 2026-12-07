@@ -3526,6 +3526,79 @@ test("Cut release appears only for a READY verdict in a planner audit session wi
   assert.equal(findButtonByText(noWriteEnv.element("#tb-actions"), "Cut release"), null, "no Cut release without write access");
 });
 
+test("auditVerdictFromText tolerates markdown formatting, a Verdict label, and trailing notes", async () => {
+  const env = await bootApp({});
+  const parse = env.context.auditVerdictFromText;
+  const acceptedReady = [
+    "READY",
+    "`READY`",
+    "**READY**",
+    "__READY__",
+    "*READY*",
+    "_READY_",
+    "READY.",
+    "READY,",
+    "READY!",
+    "READY?",
+    "READY:",
+    "# READY",
+    "## READY",
+    "Verdict: READY",
+    "verdict READY",
+    "Final verdict: READY",
+    "**Verdict: READY**",
+    "READY - all clear",
+    "READY (pending final review)",
+  ];
+  const acceptedHold = [
+    "HOLD",
+    "`HOLD`",
+    "**HOLD**",
+    "_HOLD_",
+    "HOLD.",
+    "# HOLD",
+    "Verdict: HOLD",
+    "HOLD - needs follow-up",
+    "HOLD:",
+  ];
+  for (const text of acceptedReady) {
+    assert.equal(parse(text), "READY", `expected READY for ${JSON.stringify(text)}`);
+  }
+  for (const text of acceptedHold) {
+    assert.equal(parse(text), "HOLD", `expected HOLD for ${JSON.stringify(text)}`);
+  }
+  const rejected = [
+    "READINESS is good",
+    "HOLDA",
+    "All READY to go",
+    "The release is READY",
+    "Verdict",
+    "Looks good",
+    "ready",
+    "",
+  ];
+  for (const text of rejected) {
+    assert.equal(parse(text), null, `expected null for ${JSON.stringify(text)}`);
+  }
+  assert.equal(parse("Audit complete.\n\n**Verdict: READY** - all clear"), "READY", "multi-line message parses the last line");
+});
+
+test("Cut release tolerates formatted READY verdict lines and ignores READY lookalikes", async () => {
+  const readyTexts = ["all clear\n**READY**", "all clear\nVerdict: READY", "all clear\nREADY - all clear", "all clear\nREADY."];
+  for (const text of readyTexts) {
+    const env = await bootAuditSession();
+    fireAuditRunEnd(env, text);
+    await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: `Cut release button for ${JSON.stringify(text)}` });
+  }
+  const absentTexts = ["blocking\nHOLD - needs follow-up", "blocking\nREADINESS is good", "blocking\nAll READY to go"];
+  for (const text of absentTexts) {
+    const env = await bootAuditSession();
+    fireAuditRunEnd(env, text);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(findButtonByText(env.element("#tb-actions"), "Cut release"), null, `no Cut release for ${JSON.stringify(text)}`);
+  }
+});
+
 test("Cut release detects the audit session from the first user message when the name does not match", async () => {
   const env = await bootApp({ meResponse: writeMe, metaOverride: { session_kind: "planner", session_name: "release-check" }, boardResponse: boardAuditResponse() });
   await waitFor(() => findButtonByText(env.element("#tb-actions"), "Submit as Issue"), { what: "topbar planner controls" });
