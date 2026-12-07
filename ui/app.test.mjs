@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const UI_SCRIPTS = ["app.js", "board.js", "metrics.js"];
+const UI_SCRIPTS = ["app.js", "board.js", "flow.js", "metrics.js"];
 const readUI = (f) => readFileSync(path.join(__dirname, "static", f), "utf8");
 
 const baseMeta = {
@@ -210,7 +210,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#working", "#spinner", "#modal-backdrop", "#menu", "#dialog",
     "#archive-banner", "#busy-banner", "#conn", "#jump", "#editor",
     "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
-    "#board", "#policy-modal", "#release-modal", "#cut-release-modal",
+    "#board", "#flow-view", "#policy-modal", "#release-modal", "#cut-release-modal",
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
   ]) getEl(sel).hidden = true;
 
@@ -584,6 +584,8 @@ async function bootApp(opts) {
       if (env.element("#view-factory").classList.contains("active") && env.element("#board").hidden === false) return env;
     } else if (storedView === "metrics") {
       if (env.element("#view-metrics").classList.contains("active") && env.element("#metrics").hidden === false) return env;
+    } else if (storedView === "flow") {
+      if (env.element("#view-flow").classList.contains("active") && env.element("#flow-view").hidden === false) return env;
     } else if (env.element("#tb-title").textContent === title) {
       return env;
     }
@@ -6883,4 +6885,141 @@ test("a failed session without a metrics object still opens the popover with the
   const termRow = metricsRows(env).find((r) => r.children[0] && r.children[0].textContent === "Terminal");
   assert.ok(termRow, "Terminal row rendered despite the 404 metrics fetch");
   assert.equal(termRow.children[1].textContent, "error · timeout (exit 1)");
+});
+
+// ──────────────────────────────────────────────── flow view (issue #321)
+
+// flowModelEnv runs app.js + board.js + flow.js WITHOUT metrics.js (no boot
+// runs), so buildFlowGraph is reachable as a pure global.
+async function flowModelEnv() {
+  const env = makeEnv({});
+  for (const f of ["app.js", "board.js", "flow.js"]) { vm.runInContext(readUI(f), env.context, { filename: f }); await drainMicrotasks(); }
+  return env;
+}
+
+const flowCard = ({ repo = "alpha/repo", issue = 0, title = "", pr = null, release = null, blocked = [], sessions = [] }) => ({
+  repo, issue_number: issue, pr_number: pr ? pr.number : 0, pr, release, checks: [], main_build: null, policy: null,
+  issue: issue ? { number: issue, title: title || `issue ${issue}`, state: "open", closed_at: "", updated_at: "2025-01-01T00:00:00Z", labels: [], html_url: "" } : null,
+  blocked_by: blocked, sessions, stats: {},
+});
+
+const flowMerged = (n, mergedAt, tag) => flowCard({
+  issue: n,
+  pr: { number: n + 100, title: `merged ${n}`, state: "merged", merged: true, merged_at: mergedAt },
+  release: tag ? { tag, name: tag, published_at: "", html_url: "" } : null,
+});
+
+const flowNode = (graph, issue) => graph.waves.flatMap((w) => w.nodes).find((n) => n.issue === issue) || null;
+
+test("buildFlowGraph orders tagged merged cards into release epochs and surfaces untagged ones as unreleased", async () => {
+  const env = await flowModelEnv();
+  const tagged = ["v1.0.0", "v1.0.1", "v1.0.2", "v1.0.3"].map((tag, i) => flowMerged(10 + i, `2025-01-0${i + 1}T00:00:00Z`, tag));
+  const g = env.context.buildFlowGraph({ cards: tagged, latest_tags: {} }, "alpha/repo");
+  assert.deepEqual(Array.from(g.releases, (r) => r.tag), ["v1.0.0", "v1.0.1", "v1.0.2", "v1.0.3"]);
+  assert.deepEqual(Array.from(g.releases, (r) => r.expanded), [false, true, true, true], "oldest release collapsed, last 3 expanded");
+  assert.equal(g.unreleased.count, 0);
+  assert.equal(g.waves.length, 0, "no wave nodes for all-merged input");
+  const mixed = [flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0"), flowMerged(2, "2025-01-03T00:00:00Z", null), flowMerged(3, "2025-01-02T00:00:00Z", null)];
+  const g2 = env.context.buildFlowGraph({ cards: mixed, latest_tags: { "alpha/repo": "v1.0.0" } }, "alpha/repo");
+  assert.equal(g2.unreleased.count, 2);
+  assert.equal(g2.latestTag, "v1.0.0");
+  assert.deepEqual(Array.from(g2.unreleased.cards, (c) => c.issue_number), [2, 3], "unreleased ordered merged_at desc");
+});
+
+test("buildFlowGraph computes dependency wave depths and keeps a chain on one track", async () => {
+  const env = await flowModelEnv();
+  const cards = [flowCard({ issue: 10 }), flowCard({ issue: 11, blocked: [10] }), flowCard({ issue: 12, blocked: [11] })];
+  const g = env.context.buildFlowGraph({ cards }, "alpha/repo");
+  assert.equal(flowNode(g, 10).depth, 0);
+  assert.equal(flowNode(g, 11).depth, 1);
+  assert.equal(flowNode(g, 12).depth, 2);
+  assert.deepEqual(Array.from(g.waves, (w) => w.depth), [0, 1, 2]);
+  assert.equal(flowNode(g, 10).track, flowNode(g, 12).track, "dep chain stays on one track");
+});
+
+test("buildFlowGraph flags cycles with equal finite depths and places planner-sharing cards on adjacent tracks", async () => {
+  const env = await flowModelEnv();
+  const g = env.context.buildFlowGraph({ cards: [flowCard({ issue: 20, blocked: [21] }), flowCard({ issue: 21, blocked: [20] })] }, "alpha/repo");
+  assert.equal(g.waves.length, 1, "cycle collapses into one wave");
+  assert.equal(g.waves[0].cyclic, true);
+  const a = flowNode(g, 20), b = flowNode(g, 21);
+  assert.equal(a.depth, b.depth, "cycle members share a depth");
+  assert.ok(Number.isInteger(a.track) && a.track >= 0 && Number.isInteger(b.track) && b.track >= 0,
+    "cyclic deps without a placed track still yield finite integer tracks (no undefined) ");
+  const planner = { session_id: "sess_p", session_kind: "planner", session_name: "plan two", status: "closed", archived: false, issue_numbers: [22, 23] };
+  const g2 = env.context.buildFlowGraph({ cards: [flowCard({ issue: 22, sessions: [planner] }), flowCard({ issue: 23, sessions: [planner] })] }, "alpha/repo");
+  assert.equal(Math.abs(flowNode(g2, 22).track - flowNode(g2, 23).track), 1, "planner-sharing cards land on adjacent tracks");
+});
+
+function flowBoardFixture() {
+  return {
+    github_configured: true,
+    latest_tags: { "alpha/repo": "v1.0.0", "beta/repo": "v2.0.0" },
+    cards: [
+      flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0"),
+      flowMerged(2, "2025-01-05T00:00:00Z", null),
+      flowCard({ repo: "alpha/repo", issue: 3, title: "alpha in flight", sessions: [{ session_id: "s_alpha", status: "active", session_kind: "write-branch", archived: false, updated_at: "2025-01-10T00:00:00Z" }] }),
+      flowCard({ repo: "beta/repo", issue: 7, title: "beta planned" }),
+      flowCard({ repo: "beta/repo", issue: 8, title: "beta blocked by 7", blocked: [7], sessions: [{ session_id: "s_beta", status: "active", session_kind: "interactive", archived: false, updated_at: "2025-02-01T00:00:00Z" }] }),
+    ],
+  };
+}
+
+const flowPills = (env) => findChildrenByClass(env.element("#flow-view"), "flow-pill");
+const flowCanvas = (env) => findChildrenByClass(env.element("#flow-view"), "flow-canvas");
+
+test("flow view boots into the causal canvas; 'all' resolves to the most recently active repo", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  assert.ok(env.element("#view-flow").classList.contains("active"), "flow tab active");
+  assert.equal(env.element("#board").hidden, true, "factory board stays hidden");
+  // Boot fetch + one auth-resolution refresh: loadAuthInfo repaints every
+  // board-family view (isBoardFamilyView), so the flow view repaints once
+  // auth resolves — same as the factory board.
+  await waitFor(() => env.boardCalls() >= 2, { what: "auth-refresh board repaint" });
+  await waitFor(() => flowCanvas(env).length === 1, { what: "flow canvas" });
+  assert.ok(flowPills(env).length >= 2, "pills rendered for the resolved repo (beta: 2 cards)");
+  const sel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+  assert.equal(sel.value, "beta/repo", "'all' resolves to the repo with the newest boardUpdatedAt");
+  const text = textTree(env.element("#flow-view"));
+  assert.ok(text.includes("beta planned") && !text.includes("alpha in flight"), "beta cards shown, alpha absent");
+  // Tab switch from sessions: fetches /api/board and paints (no #flow hash route).
+  const env2 = await bootApp({ boardResponse: flowBoardFixture() });
+  assert.equal(env2.boardCalls(), 0, "sessions boot does not fetch /api/board");
+  env2.element("#view-flow").click();
+  await waitFor(() => env2.boardCalls() >= 1 && flowCanvas(env2).length === 1, { what: "flow canvas after tab switch" });
+  assert.ok(env2.element("#view-flow").classList.contains("active"));
+});
+
+test("flow pill click opens Card Detail in #flow-view and back returns to the canvas", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  await waitFor(() => flowPills(env).length >= 1, { what: "flow pills" });
+  const pill = flowPills(env)[0];
+  assert.ok(pill.getAttribute("data-card-key"), "pill carries data-card-key");
+  pill.click();
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "card-detail").length === 1, { what: "card detail in flow pane" });
+  assert.match(env.location.hash, /^#task\/beta\/repo\//, "pill click sets the #task/ deep link");
+  const back = findButtonByText(env.element("#flow-view"), "← Back to flow");
+  assert.ok(back, "back button labeled for the flow view");
+  back.click();
+  await waitFor(() => flowCanvas(env).length === 1 && findChildrenByClass(env.element("#flow-view"), "card-detail").length === 0, { what: "canvas restored" });
+  assert.equal(env.location.hash, "", "hash cleared on back");
+});
+
+test("Shift+Tab in the flow view does not cycle the thinking level", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  let prevented = false;
+  env.document._fire("keydown", { key: "Tab", shiftKey: true, target: env.document.body, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "preventDefault not called in the flow view");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level in the flow view");
+});
+
+test("issue-modal submit refreshes the board in the flow view", async () => {
+  const env = await bootApp({ storedView: "flow", meResponse: wipMe, boardResponse: flowBoardFixture() });
+  const before = env.boardCalls();
+  env.element("#im-repo").value = "alpha/repo";
+  env.element("#im-title").value = "flow view refresh probe";
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/issues"), { what: "issues POST" });
+  await waitFor(() => env.boardCalls() > before, { what: "board refresh after create from flow view" });
 });

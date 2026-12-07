@@ -946,6 +946,15 @@ let boardDetailOpen = false;
 let boardDetailKey = null; // the #task/<repo>/<anchor> hash currently shown
 let boardDetailScroll = 0; // #board scrollTop captured when the detail opened
 
+// boardDetailBox / renderActiveBoardView: active board-family view's container + list renderer (#321).
+function boardDetailBox() {
+  return currentView() === VIEWS.FLOW ? $("#flow-view") : $("#board");
+}
+
+function renderActiveBoardView(data) {
+  return currentView() === VIEWS.FLOW ? renderFlow(data) : renderBoard(data);
+}
+
 // The #task/ hash naming a card: repo + the cardKey anchor (final path
 // segment), e.g. "#task/owner/repo/pr:42" or "#task//standalone:sess_1,sess_2".
 function taskHashForCard(card) {
@@ -989,24 +998,23 @@ function closeCardDetail() {
   boardDetailOpen = false;
   boardDetailKey = null;
   if ((location.hash || "").startsWith("#task/")) location.hash = "";
-  renderBoard(lastBoardData);
-  const box = $("#board");
+  renderActiveBoardView(lastBoardData);
+  const box = boardDetailBox();
   if (box) box.scrollTop = scrollTop;
 }
 
 // Single entry point for both the hashchange listener and programmatic
 // opens/backs: syncs the open detail to location.hash.
 function applyBoardTaskHash() {
-  if (currentView() !== VIEWS.FACTORY) return;
+  if (!isBoardFamilyView()) return;
   const h = location.hash || "";
   if (!h.startsWith("#task/")) {
     if (!boardDetailOpen) return;
-    const scrollTop = boardDetailScroll;
     boardDetailOpen = false;
     boardDetailKey = null;
-    renderBoard(lastBoardData);
-    const box = $("#board");
-    if (box) box.scrollTop = scrollTop;
+    renderActiveBoardView(lastBoardData);
+    const box = boardDetailBox();
+    if (box) box.scrollTop = boardDetailScroll;
     return;
   }
   const card = findBoardCardByHash(h);
@@ -1014,25 +1022,25 @@ function applyBoardTaskHash() {
     if (boardDetailOpen) {
       boardDetailOpen = false;
       boardDetailKey = null;
-      renderBoard(lastBoardData);
+      renderActiveBoardView(lastBoardData);
     }
     return;
   }
   if (boardDetailOpen && boardDetailKey === h) return; // already showing this card
-  const box = $("#board");
+  const box = boardDetailBox();
   if (!boardDetailOpen && box) boardDetailScroll = box.scrollTop || 0;
   cardDetailTab = "overview"; // fresh open resets the tab/view state (issue #286)
   cardDiffView = "unified";
   cardDiffExpanded.clear(); // fresh open also resets expanded diff files (issue #302)
   boardDetailKey = h;
   boardDetailOpen = true;
-  renderBoard(lastBoardData);
+  renderActiveBoardView(lastBoardData);
 }
 
 // The factory view honors only #task/ hashes; #s/<id> is the sessions view's
 // and is ignored here (issue #280).
 function handleBoardHashChange() {
-  if (currentView() !== VIEWS.FACTORY) return;
+  if (!isBoardFamilyView()) return;
   applyBoardTaskHash();
 }
 window.onhashchange = handleBoardHashChange;
@@ -1671,12 +1679,12 @@ function renderDiffReviewTab(card) {
 // renderCardDetail paints the full-pane detail into #board (the board chrome
 // is unmounted while it is open; renderBoard remounts it on close).
 function renderCardDetail(card) {
-  const box = $("#board");
+  const box = boardDetailBox();
   box.textContent = "";
   const detail = el("div", "card-detail");
 
   const head = el("div", "card-detail-head");
-  const back = el("button", "bact card-detail-back", "← Back to factory");
+  const back = el("button", "bact card-detail-back", currentView() === VIEWS.FLOW ? "← Back to flow" : "← Back to factory");
   back.type = "button";
   back.onclick = () => closeCardDetail();
   head.append(back);
@@ -2328,13 +2336,13 @@ function renderBoard(data) {
 }
 
 async function loadBoard() {
-  if (currentView() !== VIEWS.FACTORY) return;
+  if (!isBoardFamilyView()) return;
   try {
     const r = await fetch("/api/board");
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    renderBoard(await r.json());
+    renderActiveBoardView(await r.json());
   } catch (e) {
-    renderBoardError(e);
+    (currentView() === VIEWS.FLOW ? renderFlowError : renderBoardError)(e);
   }
 }
 
@@ -2347,7 +2355,7 @@ const REFRESH_DEBOUNCE_MS = (typeof window !== "undefined" && window.REFRESH_DEB
 
 let boardRefreshTimer = 0;
 function scheduleBoardRefresh() {
-  if (currentView() !== VIEWS.FACTORY) return;
+  if (!isBoardFamilyView()) return;
   clearTimeout(boardRefreshTimer);
   boardRefreshTimer = setTimeout(() => loadBoard(), REFRESH_DEBOUNCE_MS);
 }
@@ -2364,7 +2372,7 @@ const BOARD_UPDATE_DEBOUNCE_MS = (typeof window !== "undefined" && window.BOARD_
 
 let boardUpdateTimer = 0;
 function scheduleBoardUpdateRefresh() {
-  if (currentView() !== VIEWS.FACTORY) return;
+  if (!isBoardFamilyView()) return;
   clearTimeout(boardUpdateTimer);
   boardUpdateTimer = setTimeout(() => loadBoard(), BOARD_UPDATE_DEBOUNCE_MS);
 }
@@ -2567,14 +2575,14 @@ $("#issue-modal").addEventListener("submit", async (e) => {
       const next = nextUnsubmittedDraft(batch);
       if (next == null) {
         closeIssueModal(true);
-        if (currentView() === VIEWS.FACTORY) void loadBoard();
+        if (isBoardFamilyView()) void loadBoard();
       } else {
         selectDraftRow(next);
       }
       return;
     }
     closeIssueModal(true);
-    if (currentView() === VIEWS.FACTORY) void loadBoard();
+    if (isBoardFamilyView()) void loadBoard();
   } catch (err) {
     showError((err && err.message) || "issue creation failed");
   } finally {

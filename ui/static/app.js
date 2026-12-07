@@ -199,7 +199,7 @@ scroller.addEventListener("scroll", () => {
   if (stick) $("#jump").hidden = true;
 });
 function afterContent() {
-  if (currentView() === VIEWS.FACTORY) return;
+  if (isBoardFamilyView()) return;
   if (stick) scroller.scrollTop = scroller.scrollHeight;
   else $("#jump").hidden = false;
 }
@@ -523,7 +523,7 @@ function apply(ev, known) {
       // In the read-only factory view the board owns the topbar/banner:
       // keep the sessions state fresh (sidebar) but skip the session-side
       // repaint (selectSession paints topbar/banner and connects an ES).
-      if (currentView() === VIEWS.FACTORY) {
+      if (isBoardFamilyView()) {
         void loadSessions();
         break;
       }
@@ -533,13 +533,19 @@ function apply(ev, known) {
 }
 
 // ---------------------------------------------------------- view switch (pi factory <-> pi sessions)
-const VIEWS = { FACTORY: "factory", SESSIONS: "sessions", METRICS: "metrics" };
+const VIEWS = { FACTORY: "factory", SESSIONS: "sessions", METRICS: "metrics", FLOW: "flow" };
 
 function currentView() {
   const v = store.get("view", VIEWS.SESSIONS);
   if (v === VIEWS.FACTORY) return VIEWS.FACTORY;
   if (v === VIEWS.METRICS) return VIEWS.METRICS;
+  if (v === VIEWS.FLOW) return VIEWS.FLOW;
   return VIEWS.SESSIONS;
+}
+
+// isBoardFamilyView: factory or flow is active — both share lastBoardData, loadBoard(), SSE refresh, #task/ detail.
+function isBoardFamilyView() {
+  return currentView() === VIEWS.FACTORY || currentView() === VIEWS.FLOW;
 }
 
 function fmtTokens(tokens) {
@@ -555,23 +561,27 @@ function fmtTokens(tokens) {
 function applyView(view) {
   const factory = view === VIEWS.FACTORY;
   const metrics = view === VIEWS.METRICS;
+  const flow = view === VIEWS.FLOW;
+  const readOnly = factory || metrics || flow;
   $("#view-factory").classList.toggle("active", factory);
   $("#view-metrics").classList.toggle("active", metrics);
-  $("#view-sessions").classList.toggle("active", !factory && !metrics);
+  $("#view-flow").classList.toggle("active", flow);
+  $("#view-sessions").classList.toggle("active", !readOnly);
   $("#board").hidden = !factory;
+  $("#flow-view").hidden = !flow;
   $("#metrics").hidden = !metrics;
-  $("#scroll").hidden = factory || metrics;
-  $("#bottom").hidden = factory || metrics;
+  $("#scroll").hidden = readOnly;
+  $("#bottom").hidden = readOnly;
   // The session sidebar only exists in the sessions view, and there it
   // honors the persisted collapse state (default: expanded).
-  $("#btn-toggle-sidebar").hidden = factory || metrics;
+  $("#btn-toggle-sidebar").hidden = readOnly;
   // The session header (name/badge/meta/actions) lives in the sessions pane,
   // below the constant topbar; it only belongs to the sessions view.
-  $("#session-header").hidden = factory || metrics;
+  $("#session-header").hidden = readOnly;
   // The + new button lives inside the sidebar head, so its visibility
   // follows #sidebar (sessions view only, honoring the collapse state).
-  $("#sidebar").hidden = factory || metrics || store.get("sidebarCollapsed", false);
-  if (factory || metrics) {
+  $("#sidebar").hidden = readOnly || store.get("sidebarCollapsed", false);
+  if (readOnly) {
     // The board owns the view: hide any session-side banner/pill that was
     // already visible in the sessions view so it cannot leak over the board.
     $("#jump").hidden = true;
@@ -608,11 +618,11 @@ function applyView(view) {
 }
 
 function setView(view) {
-  const next = view === VIEWS.FACTORY ? VIEWS.FACTORY : (view === VIEWS.METRICS ? VIEWS.METRICS : VIEWS.SESSIONS);
+  const next = [VIEWS.FACTORY, VIEWS.METRICS, VIEWS.FLOW].includes(view) ? view : VIEWS.SESSIONS;
   if (next === currentView()) return;
   store.set("view", next);
   applyView(next);
-  if (next === VIEWS.FACTORY) {
+  if (next === VIEWS.FACTORY || next === VIEWS.FLOW) {
     stopMetricsPolling();
     hideMetricsChip();
     hideMetricsPopover();
@@ -639,6 +649,7 @@ function setView(view) {
 $("#view-factory").onclick = () => setView(VIEWS.FACTORY);
 $("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
 $("#view-metrics").onclick = () => setView(VIEWS.METRICS);
+$("#view-flow").onclick = () => setView(VIEWS.FLOW);
 
 // Collapse/expand the session sidebar (sessions view only); the state
 // persists across view switches and reloads via the store wrapper.
@@ -877,7 +888,7 @@ async function updateSessionSettings(id, patch) {
   H.sessions.set(id, updated);
   if (H.currentId === id) { H.currentMeta = updated; paintTopbar(updated); }
   paintSidebar();
-  if (currentView() === VIEWS.FACTORY) void loadBoard();
+  if (isBoardFamilyView()) void loadBoard();
 }
 
 // fmtEndedAt renders an ISO timestamp as a human-readable UTC date/time
@@ -1018,7 +1029,7 @@ function connectActiveSession(id) {
   es.onmessage = (m) => { try { handleEvent(JSON.parse(m.data)); } catch (e) { console.error(e); } };
   es.onerror = () => {
     // The factory view is read-only: never surface the reconnecting pill on it.
-    if (currentView() === VIEWS.FACTORY) { $("#conn").hidden = true; return; }
+    if (isBoardFamilyView()) { $("#conn").hidden = true; return; }
     if (H.currentId === id && isLiveSession(H.currentMeta)) $("#conn").hidden = false;
   };
 }
@@ -1167,7 +1178,7 @@ function releaseCancelLock(id) {
   const timer = setTimeout(() => {
     if (!cancellingSessions.delete(id)) return; // already released
     if (H.currentId === id && H.currentMeta && canCancelAutomatedRun(H.currentMeta)) paintTopbar(H.currentMeta);
-    if (currentView() === VIEWS.FACTORY) void loadBoard();
+    if (isBoardFamilyView()) void loadBoard();
   }, CANCEL_LOCK_TIMEOUT_MS);
   // node:test env: never hold the test event loop open for a pending lock.
   if (timer && typeof timer.unref === "function") timer.unref();
@@ -1217,7 +1228,7 @@ async function cancelAutomatedSession(id, runId = "") {
       // the card from the Cancel run click would keep its stale pre-cancel
       // state until the next SSE/board refresh. Repaint the board here so it
       // promptly returns to the closed/stale card.
-      if (currentView() === VIEWS.FACTORY) void loadBoard();
+      if (isBoardFamilyView()) void loadBoard();
       toast("Run already ended on GitHub; marked session closed.");
     } catch (e) {
       toast(`cancel: run ended on GitHub, but refresh failed: ${e.message}`, "error");
@@ -1558,7 +1569,7 @@ async function loadAuthInfo() {
   // Auth resolution can flip write access after the topbar/board first
   // rendered — re-render so the controls appear (or are removed) without a
   // full reload.
-  if (currentView() === VIEWS.FACTORY) void loadBoard();
+  if (isBoardFamilyView()) void loadBoard();
   if (H.currentMeta) paintTopbar(H.currentMeta);
 }
 
@@ -2300,14 +2311,14 @@ document.addEventListener("keydown", (e) => {
 // control (the composer relies on Shift+Enter, and plain Shift+Tab must keep
 // working in inputs), never when focus sits on another interactive element
 // (footer chips are <button>s — the cycle would trap keyboard focus), and not
-// in the read-only factory view.
+// in read-only board-family views (factory or flow).
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Tab" || !e.shiftKey) return;
   const t = e.target;
   const tag = t && t.tagName ? t.tagName.toUpperCase() : "";
   const focusable = t && (t.isContentEditable || (typeof t.tabIndex === "number" && t.tabIndex >= 0));
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "A" || focusable) return;
-  if (currentView() === VIEWS.FACTORY) return;
+  if (isBoardFamilyView()) return;
   e.preventDefault();
   cmd("cycle_thinking_level").then(() => refreshStats());
 });
@@ -2329,7 +2340,7 @@ document.addEventListener("keydown", (e) => {
   if (!metricsPop.hidden) { metricsPop.hidden = true; return; }
   // The factory view is read-only: Escape must never abort the active run.
   // The Card Detail sub-view (#task/…) closes with Escape instead (issue #280).
-  if (currentView() === VIEWS.FACTORY) {
+  if (isBoardFamilyView()) {
     if (boardDetailOpen) closeCardDetail();
     return;
   }
@@ -2372,7 +2383,7 @@ async function boot() {
   // Fire-and-forget: the signed-in user/sign-out link fills in independently.
   void loadAuthInfo();
   connectHubEvents();
-  if (currentView() === VIEWS.FACTORY) {
+  if (isBoardFamilyView()) {
     await loadBoard();
     // Restore a #task/<repo>/<anchor> Card Detail deep link once the board
     // payload has rendered (no-op when the hash is absent or stale).
