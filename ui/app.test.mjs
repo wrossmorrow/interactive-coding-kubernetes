@@ -7171,6 +7171,12 @@ test("buildFlowDAG links planner → issue → pr nodes with correctly typed edg
   assert.equal(flowNodesOf(d, "planner")[0].label, "planner", "kind label on line 1 (issue #340)");
   assert.equal(flowNodesOf(d, "planner")[0].title, "plan two", "session name stays on line 2");
   assert.equal(flowNodesOf(d, "issue").length, 2, "one node per real issue");
+  // Spread into a host-realm array: node arrays come from the vm realm.
+  assert.deepEqual(
+    [...flowNodesOf(d, "issue")].map((n) => n.label).sort(),
+    ["Issue #11", "Issue #12"],
+    "kind-prefixed issue labels on line 1 (issue #345)",
+  );
   assert.equal(flowNodesOf(d, "pr").length, 1, "one node per real PR");
   assert.equal(flowNodesOf(d, "release").length, 1);
   assert.equal(flowEdgesOf(d, "planner_to_issue").length, 2, "planner links to every spawned issue");
