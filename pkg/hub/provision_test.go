@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -473,5 +474,173 @@ func TestBootReconcileStartingSessions(t *testing.T) {
 	}
 	if survivor.Status != sessions.StatusActive {
 		t.Fatalf("surviving starting session reconciled to %q, want active", survivor.Status)
+	}
+}
+
+// stoppedIDs snapshots the spawner's Stop log.
+func (g *gatedSpawner) stoppedIDs() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.stopped...)
+}
+
+// settleSignalStateStore signals once the settle guard's guarded state
+// Update commits a non-nil result, so tests can synchronize with the
+// request-detached provisioning goroutine after Spawn has returned (the
+// spawner's done channel closes before the settle update runs).
+type settleSignalStateStore struct {
+	state.SessionStateStore
+	settled chan struct{}
+	once    sync.Once
+}
+
+func (s *settleSignalStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	out, err := s.SessionStateStore.Update(ctx, id, fn)
+	if err == nil && out != nil {
+		s.once.Do(func() { close(s.settled) })
+	}
+	return out, err
+}
+
+// TestProvisionDaemonFlushDuringStartingDoesNotStop reproduces issue #355:
+// the sandbox daemon's periodic uploader unconditionally re-asserts status
+// "active" on every flush (pkg/sessions/uploader.go). A flush ingested while
+// the detached create-spawn is still in flight must not settle the session
+// out from under the settle guard: the hub-owned "starting" state survives
+// the flush, and the healthy, just-provisioned sandbox is never stopped.
+func TestProvisionDaemonFlushDuringStartingDoesNotStop(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := newGatedSpawner()
+	srv := NewServer(Config{
+		Store:   store,
+		Spawner: sp,
+	})
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
+	var created sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201", resp.StatusCode)
+	}
+
+	sp.waitSpawnBlocked(t)
+
+	// The scoped session token the daemon holds (issued at create).
+	sessTok, ok := srv.tokens.Get(created.SessionID)
+	if !ok {
+		t.Fatal("no session token issued for the created session")
+	}
+
+	// Simulate the daemon's periodic flush: an unconditional "active"
+	// re-assertion for a session the hub still owns as starting.
+	body, _ := json.Marshal(map[string]any{
+		"session_id": created.SessionID,
+		"status":     "active",
+	})
+	req, err := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+created.SessionID+"/objects/metadata.json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+sessTok)
+	req.Header.Set("Content-Type", "application/json")
+	flushResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = flushResp.Body.Close()
+	if flushResp.StatusCode != http.StatusOK {
+		t.Fatalf("daemon flush status = %d, want 200", flushResp.StatusCode)
+	}
+
+	// The flush must not settle the hub-owned in-flight state.
+	if m := getSessionJSONByID(t, ts.URL, created.SessionID); m.Status != sessions.StatusStarting {
+		t.Fatalf("status after daemon flush during starting = %q, want starting preserved", m.Status)
+	}
+
+	sp.releaseSpawn()
+	sp.waitDone(t)
+
+	// "active" now appears only via the settle guard's guarded transition;
+	// the healthy sandbox must survive it.
+	m := waitSessionStatus(t, ts.URL, created.SessionID, sessions.StatusActive)
+	if !m.Running {
+		t.Fatalf("settled session active but running=false: %+v", m)
+	}
+	// Grace period for any (incorrect) Stop to land before asserting none.
+	time.Sleep(100 * time.Millisecond)
+	if stopped := sp.stoppedIDs(); len(stopped) != 0 {
+		t.Fatalf("spawner stopped %v for a healthy starting session", stopped)
+	}
+}
+
+// TestProvisionActiveFlipDuringStartingDoesNotStop pins the settle-guard
+// contract of issue #355 directly: if the persisted status flips to "active"
+// while the spawner reports a live sandbox (e.g. a flush ingested by a
+// replica running pre-fix merge rules), the settle treats the session as
+// already settled — broadcast active, never Stop the healthy sandbox.
+func TestProvisionActiveFlipDuringStartingDoesNotStop(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := newGatedSpawner()
+	blob := state.NewBlobStateStore(store)
+	st := &settleSignalStateStore{
+		SessionStateStore: blob,
+		settled:           make(chan struct{}),
+	}
+	srv := NewServer(Config{Store: store, Spawner: sp, StateStore: st})
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
+	var created sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201", resp.StatusCode)
+	}
+
+	sp.waitSpawnBlocked(t)
+
+	// Flip the persisted status to active and mark the sandbox live while
+	// the spawn is still gated, simulating a daemon-flip landing mid-settle.
+	// Bypass the signal wrapper so only the settle guard's update signals.
+	_, uerr := blob.Update(context.Background(), created.SessionID, func(m *sessions.Metadata) (*sessions.Metadata, error) {
+		m.Status = sessions.StatusActive
+		return m, nil
+	})
+	if uerr != nil {
+		t.Fatal(uerr)
+	}
+	sp.setRunning(created.SessionID)
+
+	sp.releaseSpawn()
+	sp.waitDone(t)
+
+	select {
+	case <-st.settled:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for the settle to commit; stops recorded: %v", sp.stoppedIDs())
+	}
+
+	if stopped := sp.stoppedIDs(); len(stopped) != 0 {
+		t.Fatalf("spawner stopped %v for an active+running session", stopped)
+	}
+	m := getSessionJSONByID(t, ts.URL, created.SessionID)
+	if m.Status != sessions.StatusActive || !m.Running {
+		t.Fatalf("session after settle = status %q running %v, want active/true", m.Status, m.Running)
 	}
 }

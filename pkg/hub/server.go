@@ -753,7 +753,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 // request scope (issue #348) and flips the guarded starting → active/paused
 // transition once the spawner settles. A user close/pause that lands during
 // provisioning wins: the transition only applies while the persisted status
-// is still StatusStarting.
+// is still StatusStarting. A daemon flush that re-asserts "active" while the
+// sandbox is live (issue #355) is treated as already settled, never as a
+// user exit whose sandbox must be stopped.
 func (s *Server) provisionSession(spec SpawnSpec) {
 	id := spec.SessionID
 	ctx, cancel := context.WithTimeout(context.Background(), s.provisionTimeout)
@@ -766,8 +768,23 @@ func (s *Server) provisionSession(spec SpawnSpec) {
 	// PostgresStateStore opens its transaction with the ctx) would fail the
 	// update, stranding the session at "starting" with only a log line.
 	updated, uerr := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
-		if existing == nil || existing.Status != sessions.StatusStarting {
-			// Closed/paused (or gone) during provisioning: leave it alone.
+		if existing == nil {
+			// Deleted during provisioning: nothing to settle.
+			return nil, nil
+		}
+		if existing.Status != sessions.StatusStarting {
+			// The daemon's periodic uploader unconditionally re-asserts
+			// "active" (pkg/sessions/uploader.go); a flush ingested between
+			// the spawn and this update can flip the persisted status even
+			// though the settle has not run (issue #355). With the spawner
+			// reporting a live sandbox, treat that flip as already settled —
+			// the broadcast below finalizes it — instead of a user exit whose
+			// sandbox must be stopped.
+			if err == nil && existing.Status == sessions.StatusActive && s.spawner != nil && s.spawner.Running(id) {
+				existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				return existing, nil
+			}
+			// Closed/paused (or otherwise exited) during provisioning: leave it alone.
 			return nil, nil
 		}
 		if err != nil {
@@ -784,9 +801,15 @@ func (s *Server) provisionSession(spec SpawnSpec) {
 		return
 	}
 	if updated == nil {
-		// Session left starting (closed/deleted) while the spawn was in
-		// flight; a successfully started sandbox must not leak a pod or
-		// process for a session nobody will attach to.
+		// Session left starting via user close/pause or deletion while the
+		// spawn was in flight; a successfully started sandbox must not leak a
+		// pod or process for a session nobody will attach to (a closed
+		// session whose spawn completed after the close still has its
+		// sandbox stopped here). A healthy sandbox whose status was flipped
+		// by a daemon flush never reaches this Stop: the already-settled
+		// branch above handles active + running (issue #355), and
+		// mergeHubMetadata keeps "starting" durable across flushes. Stop is
+		// a no-op when the sandbox already exited.
 		if err == nil && s.spawner != nil {
 			_ = s.spawner.Stop(context.WithoutCancel(ctx), id)
 		}
