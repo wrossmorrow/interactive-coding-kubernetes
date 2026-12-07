@@ -632,6 +632,12 @@ function applyView(view) {
         if (isLiveSession(meta)) {
           $("#editor").hidden = false;
           stagePromptIntoInput(H.currentId);
+          // Mirror selectSession's deferred attach too: a session that was
+          // starting while this view was open never opened a session
+          // EventSource (and session_updated skips the sessions-view repaint
+          // in a read-only view), so reattach the live stream on return or
+          // the transcript/working indicator stay dead until re-selection.
+          if (!H.es) connectActiveSession(H.currentId);
         } else {
           $("#editor").hidden = true;
         }

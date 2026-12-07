@@ -8204,6 +8204,7 @@ test("returning from the factory view to a live session re-derives the editor an
   const env = await bootApp(startingOpts({ sessionStorage: sharedStorage }));
   await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner" });
   assert.equal(env.element("#editor").hidden, true, "editor hidden while starting");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no session EventSource while starting");
   env.element("#view-menu-factory").click();
   assert.equal(env.element("#view-factory").classList.contains("active"), true, "factory view open");
   // The session settles to active while the factory view owns the UI: only
@@ -8214,4 +8215,9 @@ test("returning from the factory view to a live session re-derives the editor an
   await waitFor(() => env.element("#editor").hidden === false, { what: "editor shown for the live session" });
   await waitFor(() => env.element("#input").value.includes("pre-release audit"), { what: "staged prompt restored in the composer" });
   assert.equal(env.element("#provision-banner").hidden, true, "no stale provisioning banner");
+  // The deferred session EventSource must be attached on the return path:
+  // the flip to active happened in a read-only view, so the session_updated
+  // handler never connected it — without the reattach the transcript and
+  // working indicator would stay dead until the user re-selects the session.
+  await waitFor(() => env.eventSources.some((e) => e.url === "/s/sess_1/api/events"), { what: "deferred session EventSource attached on return" });
 });
