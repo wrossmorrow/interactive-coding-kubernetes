@@ -6694,6 +6694,30 @@ test("hub events refresh the metrics view (debounced) while it is open", async (
   assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 3, "panels still rendered after the refresh");
 });
 
+// Issue #338: the metrics view adopts the board's in-place repaint pattern
+// (#271) — hub-event refreshes must keep the filter-bar select DOM instances
+// and #metrics' scroll position instead of rebuilding #metrics wholesale.
+test("metrics hub-event repaints keep the same filter-bar DOM instances and scroll position", async () => {
+  const env = await bootApp({ storedView: "metrics", sessionsList: metricsFixtureSessions(), boardResponse: metricsFunnelBoard });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial metrics render" });
+  const winBefore = findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0];
+  const repoBefore = findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0];
+  assert.ok(winBefore && repoBefore, "filter selects exist");
+  env.element("#metrics").scrollTop = 123;
+
+  const before = countSessionsGets(env);
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: new Date().toISOString() } });
+  env.fireHubEvent({ type: "board_updated", at: new Date().toISOString() });
+  assert.equal(countSessionsGets(env), before, "metrics refetch must be debounced (not immediate)");
+  await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 500, what: "debounced metrics refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0], winBefore, "window select is the same element instance");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0], repoBefore, "repo select is the same element instance");
+  assert.equal(env.element("#metrics").scrollTop, 123, "#metrics scroll position preserved across the repaint");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 3, "three panels still rendered after the repaint");
+});
+
 test("hub events do NOT refetch metrics while the sessions view is active", async () => {
   const env = await bootApp({ boardResponse: metricsFunnelBoard });
   await new Promise((r) => setTimeout(r, 100)); // let boot settle

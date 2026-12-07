@@ -212,65 +212,124 @@ function renderMetricsFunnelPanel(sessions, board) {
   return panel;
 }
 
-function renderMetrics() {
-  const box = $("#metrics");
+// Persistent metrics chrome refs (issue #338, mirroring the board's issue
+// #271 pattern): the head, Window/Repo selects, and the panels container are
+// mounted once on the first renderMetrics(); every later repaint only syncs
+// chrome values and repopulates the panels region, so filter focus / open
+// dropdowns and #metrics' scrollTop survive hub-event refreshes.
+let metricsTitleEl = null;
+let metricsWinSel = null;
+let metricsRepoSel = null;
+let metricsPanelsEl = null;
+let metricsRepoOptionsKey = null;
+
+// syncMetricsRepoOptions rebuilds the repo select's options only when the
+// distinct repo set changes, then syncs the value to metricsFilters.repo
+// (mirrors syncBoardRepoOptions, issue #271).
+function syncMetricsRepoOptions(all) {
+  const repos = metricsDistinctRepos(all);
+  const key = repos.join("\u0000");
+  if (key !== metricsRepoOptionsKey) {
+    metricsRepoOptionsKey = key;
+    metricsRepoSel.textContent = "";
+    const allOpt = el("option", null, "All repos");
+    allOpt.value = "all";
+    metricsRepoSel.append(allOpt);
+    for (const r of repos) {
+      const o = el("option", null, r);
+      o.value = r;
+      metricsRepoSel.append(o);
+    }
+  }
+  if (metricsRepoSel.value !== metricsFilters.repo) metricsRepoSel.value = metricsFilters.repo;
+}
+
+// mountMetricsChrome builds the persistent metrics structure once (issue
+// #338, mirroring mountBoardChrome, issue #271): the head (title), the filter
+// bar (Window/Repo selects) with its change handlers wired once, and the
+// panels container. The container carries the board-cards class so its
+// existing `display: contents` rule keeps the panels laid out as direct
+// flex children of #metrics.
+function mountMetricsChrome(box) {
   box.textContent = "";
-  const all = lastMetricsSessions || [];
-  const sessions = metricsFilteredSessions(all);
   const head = el("div", "board-head");
-  head.append(el("span", "board-title", `metrics — ${sessions.length} of ${all.length} sessions`));
+  metricsTitleEl = el("span", "board-title", "metrics");
+  head.append(metricsTitleEl);
   box.append(head);
 
-  // Filter bar mirroring the board filter bar: window + repo.
-  const repos = metricsDistinctRepos(all);
-  if (metricsFilters.repo !== "all" && !repos.includes(metricsFilters.repo)) {
-    metricsFilters.repo = "all";
-    saveMetricsFilters();
-  }
   const bar = el("div", "board-filters");
   const winWrap = el("label", "board-filter-item");
   winWrap.append(el("span", "board-filter-label", "Window"));
-  const winSel = el("select", "board-filter-window metrics-filter-window");
+  metricsWinSel = el("select", "board-filter-window metrics-filter-window");
   for (const w of METRICS_WINDOWS) {
     const o = el("option", null, w.label);
     o.value = w.id;
-    winSel.append(o);
+    metricsWinSel.append(o);
   }
-  winSel.value = metricsFilters.window;
-  winSel.addEventListener("change", () => {
-    metricsFilters.window = winSel.value;
+  metricsWinSel.value = metricsFilters.window;
+  metricsWinSel.addEventListener("change", () => {
+    metricsFilters.window = metricsWinSel.value;
     saveMetricsFilters();
     renderMetrics();
   });
-  winWrap.append(winSel);
+  winWrap.append(metricsWinSel);
   const repoWrap = el("label", "board-filter-item");
   repoWrap.append(el("span", "board-filter-label", "Repo"));
-  const repoSel = el("select", "board-filter-repo metrics-filter-repo");
-  const allOpt = el("option", null, "All repos");
-  allOpt.value = "all";
-  repoSel.append(allOpt);
-  for (const r of repos) {
-    const o = el("option", null, r);
-    o.value = r;
-    repoSel.append(o);
-  }
-  repoSel.value = metricsFilters.repo;
-  repoSel.addEventListener("change", () => {
-    metricsFilters.repo = repoSel.value;
+  metricsRepoSel = el("select", "board-filter-repo metrics-filter-repo");
+  metricsRepoSel.addEventListener("change", () => {
+    metricsFilters.repo = metricsRepoSel.value;
     saveMetricsFilters();
     renderMetrics();
   });
-  repoWrap.append(repoSel);
+  repoWrap.append(metricsRepoSel);
   bar.append(winWrap, repoWrap);
   box.append(bar);
 
-  if (!sessions.length) {
-    box.append(el("div", "board-empty dim", all.length ? "No sessions in the selected window." : "No sessions yet."));
-    return;
+  metricsPanelsEl = el("div", "board-cards");
+  box.append(metricsPanelsEl);
+  syncMetricsRepoOptions([]);
+}
+
+// renderMetrics is the in-place update path (issue #338, mirroring
+// renderBoard, issue #271): it mounts the structure once, then every repaint
+// (hub-event refetch, filter change) only syncs chrome values and
+// repopulates the panels region — the filter select DOM instances and
+// #metrics' scroll position survive.
+function renderMetrics() {
+  const box = $("#metrics");
+  const all = lastMetricsSessions || [];
+  const sessions = metricsFilteredSessions(all);
+  if (!metricsPanelsEl) mountMetricsChrome(box);
+  const scrollTop = box.scrollTop;
+  metricsTitleEl.textContent = `metrics — ${sessions.length} of ${all.length} sessions`;
+
+  // Filter bar mirroring the board filter bar: window + repo.
+  if (metricsFilters.repo !== "all" && !metricsDistinctRepos(all).includes(metricsFilters.repo)) {
+    metricsFilters.repo = "all";
+    saveMetricsFilters();
   }
-  box.append(renderMetricsTokensPanel(sessions));
-  box.append(renderMetricsComputePanel(sessions));
-  box.append(renderMetricsFunnelPanel(sessions, lastMetricsBoard));
+  syncMetricsRepoOptions(all);
+  if (metricsWinSel.value !== metricsFilters.window) metricsWinSel.value = metricsFilters.window;
+
+  metricsPanelsEl.textContent = "";
+  if (!sessions.length) {
+    metricsPanelsEl.append(el("div", "board-empty dim", all.length ? "No sessions in the selected window." : "No sessions yet."));
+  } else {
+    metricsPanelsEl.append(renderMetricsTokensPanel(sessions));
+    metricsPanelsEl.append(renderMetricsComputePanel(sessions));
+    metricsPanelsEl.append(renderMetricsFunnelPanel(sessions, lastMetricsBoard));
+  }
+  box.scrollTop = scrollTop;
+}
+
+// renderMetricsError mirrors renderBoardError (issues #271/#280): a
+// transient fetch failure keeps the mounted head + filter bar and paints the
+// error in the panels region instead of replacing the whole view.
+function renderMetricsError(e) {
+  const box = $("#metrics");
+  if (!metricsPanelsEl) mountMetricsChrome(box);
+  metricsPanelsEl.textContent = "";
+  metricsPanelsEl.append(el("div", "board-error", `metrics failed: ${e.message}`));
 }
 
 async function loadMetrics() {
@@ -285,9 +344,7 @@ async function loadMetrics() {
     lastMetricsBoard = br && br.ok ? await br.json() : null;
     renderMetrics();
   } catch (e) {
-    const box = $("#metrics");
-    box.textContent = "";
-    box.append(el("div", "board-error", `metrics failed: ${e.message}`));
+    renderMetricsError(e);
   }
 }
 
