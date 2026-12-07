@@ -7227,6 +7227,147 @@ test("issue-modal submit refreshes the board in the flow view", async () => {
   await waitFor(() => env.boardCalls() > before, { what: "board refresh after create from flow view" });
 });
 
+// ───────── flow view v2.1 (issue #330): lineage hover, window, auto-scroll
+
+test("computeLineage returns the transitive upstream + downstream closure incl. self", async () => {
+  const env = await flowModelEnv();
+  const nodes = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }, { id: "z" }];
+  const edges = [
+    { id: "e1", from: "a", to: "b" },
+    { id: "e2", from: "b", to: "c" },
+    { id: "e3", from: "c", to: "d" },
+    { id: "e4", from: "x", to: "a" }, // x is an upstream ancestor of a..d
+  ];
+  const mid = env.context.computeLineage(nodes, edges, "b");
+  assert.deepEqual([...mid.nodes].sort(), ["a", "b", "c", "d", "x"], "ancestors + descendants + self, transitive both ways (x feeds a)");
+  assert.deepEqual([...mid.edges].sort(), ["e1", "e2", "e3", "e4"], "every edge on the connected lineage");
+  const leaf = env.context.computeLineage(nodes, edges, "d");
+  assert.deepEqual([...leaf.nodes].sort(), ["a", "b", "c", "d", "x"], "from a leaf the whole upstream chain lights");
+  const isolated = env.context.computeLineage(nodes, edges, "z");
+  assert.deepEqual([...isolated.nodes], ["z"], "an edgeless node's lineage is just itself");
+  assert.equal(isolated.edges.size, 0, "no edges for an edgeless node");
+});
+
+test("computeLineage is empty-safe for unknown ids and cycle-safe on blocked_by loops", async () => {
+  const env = await flowModelEnv();
+  const empty = env.context.computeLineage([], [], "issue:1");
+  assert.equal(empty.nodes.size, 0, "no nodes for an empty graph");
+  assert.equal(empty.edges.size, 0, "no edges for an empty graph");
+  const unknown = env.context.computeLineage([{ id: "issue:1" }], [{ id: "e1", from: "issue:1", to: "issue:2" }], "issue:99");
+  assert.equal(unknown.nodes.size, 0, "unknown id yields empty lineage");
+  const noId = env.context.computeLineage([{ id: "issue:1" }], [], null);
+  assert.equal(noId.nodes.size, 0, "null id yields empty lineage");
+  const lonely = env.context.computeLineage([{ id: "issue:5" }], [], "issue:5");
+  assert.deepEqual([...lonely.nodes], ["issue:5"], "isolated node's lineage is itself");
+  // Cycle: a → b → a must terminate and light the whole loop.
+  const cyc = env.context.computeLineage([{ id: "a" }, { id: "b" }], [{ id: "e1", from: "a", to: "b" }, { id: "e2", from: "b", to: "a" }], "a");
+  assert.deepEqual([...cyc.nodes].sort(), ["a", "b"], "cycle closure is finite");
+  assert.deepEqual([...cyc.edges].sort(), ["e1", "e2"]);
+});
+
+test("flowScrollCanvasToLatest pins the canvas to its right edge (clamped at zero)", async () => {
+  const env = await flowModelEnv();
+  const wide = { scrollWidth: 2000, clientWidth: 500 };
+  assert.equal(env.context.flowScrollCanvasToLatest(wide), 1500, "scrolls scrollWidth - clientWidth");
+  assert.equal(wide.scrollLeft, 1500, "scrollLeft applied to the canvas");
+  const fits = { scrollWidth: 100, clientWidth: 500, scrollLeft: 42 };
+  assert.equal(env.context.flowScrollCanvasToLatest(fits), 0, "a canvas that fits never scrolls left");
+  assert.equal(fits.scrollLeft, 0);
+  const junk = {};
+  assert.equal(env.context.flowScrollCanvasToLatest(junk), 0, "missing metrics are safe");
+  assert.equal(junk.scrollLeft, 0);
+});
+
+test("flow canvas auto-scrolls to the latest on first render and window change, not on refresh", async () => {
+  // The fake DOM does no layout, so feed fake scroll metrics via the
+  // prototype: scrollWidth 5000 / clientWidth 500 → right edge = 4500.
+  Object.defineProperty(FakeElement.prototype, "scrollWidth", { configurable: true, get() { return 5000; } });
+  Object.defineProperty(FakeElement.prototype, "clientWidth", { configurable: true, get() { return 500; } });
+  try {
+    // Boot on sessions (no board fetch), then switch to flow: the tab switch
+    // triggers exactly one loadBoard() → one renderFlow() with no auth
+    // repaint racing, so the first-render scroll assertion is deterministic.
+    const env = await bootApp({ boardResponse: flowBoardFixture() });
+    env.element("#view-flow").click();
+    await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes after tab switch" });
+    assert.equal(flowCanvas(env)[0].scrollLeft, 4500, "initial render pins the canvas to the right edge");
+    // A plain re-render (repo switch) keeps the user's scroll position.
+    const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+    repoSel.value = "alpha/repo";
+    repoSel.onchange();
+    await waitFor(() => flowNodeEls(env).length >= 1 && flowCanvas(env).length === 1 && flowNodeEls(env).some((n) => n.getAttribute("data-node-kind") === "release"), { what: "repo-switch repaint" });
+    assert.notEqual(flowCanvas(env)[0].scrollLeft, 4500, "repo switch does not yank the scroll");
+    // Release-window change re-renders AND guides the eye back to the edge.
+    const winSel = findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0];
+    winSel.value = "All";
+    winSel.onchange();
+    await waitFor(() => flowNodeEls(env).length >= 1, { what: "window-change repaint" });
+    assert.equal(flowCanvas(env)[0].scrollLeft, 4500, "window change re-scrolls to the latest");
+  } finally {
+    delete FakeElement.prototype.scrollWidth;
+    delete FakeElement.prototype.clientWidth;
+  }
+});
+
+test("flow node hover lights the connected lineage, dims the rest, and clears on leave", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  // Switch to alpha/repo: v1.0.0 ← PR 101 ← issue 1, plus an untagged merged
+  // pair (issue 2/PR 102) and open issue 3, all outside the release's lineage.
+  const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+  repoSel.value = "alpha/repo";
+  repoSel.onchange();
+  await waitFor(() => flowNodeEls(env).some((n) => n.getAttribute("data-node-kind") === "release"), { what: "release node" });
+  const nodes = flowNodeEls(env);
+  const release = nodes.find((n) => n.getAttribute("data-node-id") === "release:v1.0.0");
+  const openIssue = nodes.find((n) => n.getAttribute("data-node-id") === "issue:3");
+  assert.ok(release && openIssue, "release + unrelated open issue present");
+  release._fire("mouseenter", {});
+  assert.ok(release.classList.contains("is-lineage"), "hovered release is lineage");
+  assert.ok(!release.classList.contains("is-dimmed"), "hovered node is not dimmed");
+  assert.ok(openIssue.classList.contains("is-dimmed"), "unrelated open issue dims");
+  for (const id of ["issue:1", "pr:101"]) {
+    assert.ok(nodes.find((n) => n.getAttribute("data-node-id") === id).classList.contains("is-lineage"), `${id} stays lit`);
+  }
+  for (const id of ["issue:2", "pr:102"]) {
+    assert.ok(nodes.find((n) => n.getAttribute("data-node-id") === id).classList.contains("is-dimmed"), `${id} (untagged merged pair) dims`);
+  }
+  assert.ok(nodes.every((n) => n.classList.contains("is-lineage") !== n.classList.contains("is-dimmed")), "every node is lit XOR dimmed");
+  // Edge paths follow the same treatment (SVG layer children carry the classes).
+  const svg = findChildrenByClass(env.element("#flow-view"), "flow-edges")[0];
+  const paths = (svg.children || []).filter((c) => c.classList && c.classList.contains("flow-edge"));
+  assert.ok(paths.length >= 3, "connector paths rendered (issue_to_pr ×2 + pr_to_release)");
+  assert.ok(paths.some((p) => p.classList.contains("is-lineage")), "lineage edges highlighted");
+  assert.ok(paths.some((p) => p.classList.contains("is-dimmed")), "unrelated edges dimmed");
+  assert.ok(paths.every((p) => p.classList.contains("is-lineage") !== p.classList.contains("is-dimmed")), "every edge is lit XOR dimmed");
+  release._fire("mouseleave", {});
+  assert.ok(nodes.every((n) => !n.classList.contains("is-lineage") && !n.classList.contains("is-dimmed")), "mouseleave clears all node classes");
+  assert.ok(paths.every((p) => !p.classList.contains("is-lineage") && !p.classList.contains("is-dimmed")), "mouseleave clears all edge classes");
+  // Hover must not interfere with click-to-navigate.
+  openIssue._fire("mouseenter", {});
+  openIssue.click();
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "card-detail").length === 1, { what: "card detail after hover+click" });
+});
+
+test("release-window select re-renders buildFlowDAG with the chosen releaseWindow", async () => {
+  const env = await flowModelEnv();
+  // 8 releases, each with a merged PR; Last 5 shows 5, All shows 8.
+  const tags = Array.from({ length: 8 }, (_, i) => `v1.0.${i}`).map((t) => ({ tag: t, name: t, published_at: `2025-01-01T00:00:0${8 - Number(t.slice(-1))}Z`, html_url: "" }));
+  const cards = Array.from({ length: 8 }, (_, i) => flowMerged(100 + i, "", tags[7 - i].tag));
+  const board = { cards, tags: { "alpha/repo": tags } };
+  assert.equal(flowNodesOf(env.context.buildFlowDAG(board, "alpha/repo", { releaseWindow: 5 }), "release").length, 5, "window 5");
+  assert.equal(flowNodesOf(env.context.buildFlowDAG(board, "alpha/repo", { releaseWindow: Infinity }), "release").length, 8, "window All");
+  // UI wiring: changing the select updates flowState.win (persisted) and the canvas.
+  const env2 = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  await waitFor(() => flowNodeEls(env2).length >= 1, { what: "flow nodes" });
+  const winSel = findChildrenByClass(env2.element("#flow-view"), "board-filter-window")[0];
+  assert.equal(winSel.value, "5", "defaults to Last 5");
+  winSel.value = "All";
+  winSel.onchange();
+  await waitFor(() => flowNodeEls(env2).length >= 1, { what: "window-change repaint" });
+  assert.equal(JSON.parse(env2.storage.get("piworkbench.flowState")).win, "All", "window choice persists in the store wrapper");
+});
+
 // ---------------------------------------------------------------- theme toggle (#324)
 
 test("stored piworkbench.theme applies data-theme on the document element at boot", async () => {

@@ -9,7 +9,11 @@
 // No blank/ghost nodes: every node wraps a real entity (issue, PR, planner
 // session, audit session, release tag, release-draft session) with a readable
 // label. Shares the board family's lastBoardData, loadBoard() and #task/
-// Card Detail. No boot() here (metrics.js boots last).
+// Card Detail. Lineage hover (issue #330): mouseenter lights a node's full
+// upstream + downstream closure (computeLineage) and dims the rest via
+// .is-lineage/.is-dimmed classes (pure CSS transition, no re-render); the
+// canvas auto-scrolls to the latest release on first render and after a
+// release-window change. No boot() here (metrics.js boots last).
 
 // ── model constants (pure layout; the renderer mirrors them via node x/y/w/h) ──
 
@@ -495,6 +499,43 @@ function buildFlowDAG(boardData, repo, opts) {
   return { nodes, edges, width, height, epochs };
 }
 
+// computeLineage(nodes, edges, nodeId) — pure transitive closure of one
+// node's full causal lineage: every upstream ancestor and downstream
+// descendant (BFS in both directions over the edge list, cycle-safe),
+// including the node itself. Returns { nodes: Set<id>, edges: Set<edgeId> }
+// with the edges traversed. Empty-safe: unknown/empty ids yield empty sets.
+function computeLineage(nodes, edges, nodeId) {
+  const result = { nodes: new Set(), edges: new Set() };
+  const id = String(nodeId || "");
+  const valid = new Set((Array.isArray(nodes) ? nodes : []).map((n) => n && n.id));
+  if (!id || !valid.has(id)) return result;
+  const out = new Map(); // from → [edges]
+  const inc = new Map(); // to → [edges]
+  for (const e of (Array.isArray(edges) ? edges : [])) {
+    if (!out.has(e.from)) out.set(e.from, []);
+    out.get(e.from).push(e);
+    if (!inc.has(e.to)) inc.set(e.to, []);
+    inc.get(e.to).push(e);
+  }
+  const walk = (start, dir) => {
+    const seen = new Set([start]);
+    const stack = [start];
+    while (stack.length) {
+      const cur = stack.pop();
+      for (const e of (dir === "down" ? out.get(cur) : inc.get(cur)) || []) {
+        result.edges.add(e.id);
+        const next = dir === "down" ? e.to : e.from;
+        if (!seen.has(next)) { seen.add(next); stack.push(next); }
+      }
+    }
+    return seen;
+  };
+  for (const n of walk(id, "up")) result.nodes.add(n);
+  for (const n of walk(id, "down")) result.nodes.add(n);
+  result.nodes.add(id);
+  return result;
+}
+
 // ── render side ──
 
 // Flow view state (store wrapper): { repo, win }. win: "5" | "10" | "All".
@@ -504,6 +545,20 @@ const flowState = { repo: "all", win: "5", ...( (() => {
 })() ) };
 if (typeof flowState.win !== "string" || !["5", "10", "All"].includes(flowState.win)) flowState.win = "5";
 if (typeof flowState.repo !== "string") flowState.repo = "all";
+
+// Auto-scroll-to-latest flag (issue #330): true on first render and after a
+// release-window change; consumed by the next renderFlow so SSE/board
+// refreshes never yank the user's scroll position.
+let flowScrollToLatest = true;
+
+// flowScrollCanvasToLatest: pin the horizontal canvas to its right edge so
+// the newest release (and the Unreleased region) are visible. Pure-ish DOM
+// helper — returns the scrollLeft it applied.
+function flowScrollCanvasToLatest(canvas) {
+  const max = Math.max(0, (Number(canvas && canvas.scrollWidth) || 0) - (Number(canvas && canvas.clientWidth) || 0));
+  canvas.scrollLeft = max;
+  return max;
+}
 
 const flowWinLimit = (win) => (win === "All" ? Infinity : Number(win) || FLOW_DEFAULT_WINDOW);
 
@@ -571,8 +626,11 @@ function flowEdgePathD(e) {
 }
 
 // flowEdgesSvg: the connector layer — one <path data-edge-id> per edge plus
-// a subtle arrowhead marker; pointer-events: none via CSS.
+// a subtle arrowhead marker; pointer-events: none via CSS. Returns
+// { svg, paths } where paths maps edge id → its <path> element so the hover
+// lineage highlighting can restyle edges without re-querying the DOM.
 function flowEdgesSvg(dag) {
+  const paths = new Map();
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("class", "flow-edges");
   svg.setAttribute("width", Math.max(dag.width, 1));
@@ -600,8 +658,29 @@ function flowEdgesSvg(dag) {
     path.setAttribute("d", flowEdgePathD(e));
     path.setAttribute("marker-end", "url(#flow-arrow)");
     svg.append(path);
+    paths.set(e.id, path);
   }
-  return svg;
+  return { svg, paths };
+}
+
+// flowSetHoverClasses / flowClearHover: the purely visual lineage treatment
+// (issue #330) — lineage members get .is-lineage, everything else
+// .is-dimmed (CSS transition in app.css); clearing removes both. No
+// positions or layout are touched, and the click handlers stay intact.
+function flowSetHoverClasses(nodeEls, edgePaths, lineage) {
+  for (const [id, elm] of nodeEls) {
+    elm.classList.toggle("is-lineage", lineage.nodes.has(id));
+    elm.classList.toggle("is-dimmed", !lineage.nodes.has(id));
+  }
+  for (const [id, p] of edgePaths) {
+    p.classList.toggle("is-lineage", lineage.edges.has(id));
+    p.classList.toggle("is-dimmed", !lineage.edges.has(id));
+  }
+}
+
+function flowClearHoverClasses(nodeEls, edgePaths) {
+  for (const [, elm] of nodeEls) { elm.classList.remove("is-lineage"); elm.classList.remove("is-dimmed"); }
+  for (const [, p] of edgePaths) { p.classList.remove("is-lineage"); p.classList.remove("is-dimmed"); }
 }
 
 // renderFlow: single render entry for the flow view (called by the family
@@ -654,6 +733,7 @@ function renderFlow(data) {
   winSel.onchange = () => {
     flowState.win = winSel.value;
     store.set("flowState", { repo: flowState.repo, win: flowState.win });
+    flowScrollToLatest = true; // new window → guide the eye to the newest edge
     renderFlow(lastBoardData);
   };
   winWrap.append(winSel);
@@ -675,16 +755,30 @@ function renderFlow(data) {
   const stage = el("div", "flow-stage");
   stage.style.width = `${dag.width}px`;
   stage.style.height = `${dag.height}px`;
-  stage.append(flowEdgesSvg(dag));
+  const { svg: edgeSvg, paths: edgePaths } = flowEdgesSvg(dag);
+  stage.append(edgeSvg);
   for (const h of dag.epochs) {
     const s = el("span", "flow-epoch" + (h.unreleased ? " flow-epoch-unreleased" : ""), h.label);
     s.style.left = `${h.x}px`;
     s.style.width = `${Math.max(h.w, 24)}px`;
     stage.append(s);
   }
-  for (const n of dag.nodes) stage.append(flowNodeEl(n, byKey));
+  const nodeEls = new Map(); // node id → element (lineage hover targets)
+  for (const n of dag.nodes) {
+    const nodeEl = flowNodeEl(n, byKey);
+    nodeEls.set(n.id, nodeEl);
+    // Lineage hover (issue #330): mouseenter lights the full upstream +
+    // downstream connected lineage and dims the rest; mouseleave restores.
+    // mouseenter/leave never touch the click-to-navigate handlers.
+    nodeEl.addEventListener("mouseenter", () => flowSetHoverClasses(nodeEls, edgePaths, computeLineage(dag.nodes, dag.edges, n.id)));
+    nodeEl.addEventListener("mouseleave", () => flowClearHoverClasses(nodeEls, edgePaths));
+    stage.append(nodeEl);
+  }
   canvas.append(stage);
   box.append(canvas);
+  // Auto-scroll to latest (issue #330): initial render and window changes
+  // land the user on the newest release / Unreleased edge of the canvas.
+  if (flowScrollToLatest) { flowScrollCanvasToLatest(canvas); flowScrollToLatest = false; }
 }
 
 // Like renderBoardError: a transient /api/board failure must never clobber

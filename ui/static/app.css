@@ -734,15 +734,25 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 }
 .flow-epoch-unreleased { color: var(--accent); }
 .flow-edges { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
-.flow-edges path { fill: none; stroke-width: 1.5; }
+.flow-edges path { fill: none; stroke-width: 1.5; transition: opacity 0.15s ease, stroke-width 0.15s ease; }
 .flow-edge { stroke: var(--borderAccent); opacity: 0.45; }
+/* depends_on keeps its own accent + dash pattern so it stays distinct from
+   the solid issue_to_pr / pr_to_release / pr_to_audit connectors (#330). */
 .flow-edge-depends_on { stroke: var(--accent); stroke-dasharray: 5 3; opacity: 0.7; }
 .flow-edge-release_spine { stroke: var(--borderMuted); opacity: 0.5; }
 .flow-arrow-head { fill: var(--borderAccent); stroke: none; }
+/* Lineage hover (issue #330): connected nodes/edges get .is-lineage, the
+   unrelated rest .is-dimmed — opacity only, no layout change. The dimmed
+   level keeps text/borders readable in both themes (bg stays visible). */
+.flow-node.is-dimmed { opacity: 0.4; }
+.flow-node.is-lineage { border-color: var(--accent); background: var(--selectedBg); }
+.flow-edges path.is-dimmed { opacity: 0.08; }
+.flow-edges path.is-lineage { stroke: var(--accent); opacity: 0.9; stroke-width: 2.25; }
 .flow-node {
   position: absolute; box-sizing: border-box; cursor: pointer; overflow: hidden;
   display: flex; flex-direction: column; gap: 2px; justify-content: center;
   border: 1px solid var(--borderMuted); border-radius: 6px; background: var(--bg); padding: 4px 8px; font-size: 12px;
+  transition: opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease;
 }
 .flow-node:hover { background: var(--selectedBg); border-color: var(--borderAccent); }
 .flow-node-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
