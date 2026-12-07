@@ -261,7 +261,7 @@ button, input, select { font: inherit; color: inherit; }
   flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 8px 16px; border-bottom: 1px solid var(--borderMuted); background: var(--bgElevated);
 }
-.tb-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.tb-left { position: relative; display: flex; align-items: center; gap: 10px; min-width: 0; }
 .tb-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tb-actions { display: flex; gap: 8px; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
 .tb-right { display: flex; align-items: center; gap: 12px; flex: none; min-width: 0; }
@@ -487,6 +487,21 @@ button, input, select { font: inherit; color: inherit; }
 .view-btn:hover { color: var(--fg); }
 .view-btn.active { background: var(--selectedBg); color: var(--accent); border-color: var(--borderAccent); }
 
+/* Narrow-viewport compact switcher (issue #333): below 640px the pill row
+   overflows phone-width topbars, so CSS swaps it for a single bubble
+   labelled with the active view plus a dropdown menu. Hidden at ≥641px;
+   app.js keeps the bubble label + active menu item in sync via applyView(). */
+.view-bubble { display: none; align-items: center; gap: 6px; }
+.view-bubble .view-caret { font-size: 10px; }
+.view-menu {
+  display: none; position: absolute; top: 100%; left: 0; z-index: 30;
+  margin-top: 6px; flex-direction: column; gap: 4px; min-width: 132px;
+  background: var(--bgElevated); border: 1px solid var(--border);
+  border-radius: 10px; padding: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+.view-menu[hidden] { display: none; }
+.view-menu .view-btn { width: 100%; text-align: left; }
+
 /* ───────── factory board (read-only) ───────── */
 .board { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
 .board[hidden] { display: none; }
@@ -531,6 +546,11 @@ button.board-stats-toggle { cursor: pointer; background: transparent; font: inhe
   .board-stats-toggle { display: inline-block; }
   /* Issue #253: let the session header wrap instead of overflowing. */
   #session-header { flex-wrap: wrap; }
+  /* Issue #333: swap the overflowing pill row for the compact bubble +
+     dropdown switcher; both stay in sync through setView()/applyView(). */
+  .view-switch { display: none; }
+  .view-bubble { display: inline-flex; }
+  .view-menu:not([hidden]) { display: flex; }
 }
 button.policy-chip { cursor: pointer; background: transparent; font: inherit; }
 .bchip.release { color: var(--accent); border-color: var(--borderAccent); }
