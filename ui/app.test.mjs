@@ -213,6 +213,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
     "#board", "#flow-view", "#policy-modal", "#release-modal", "#cut-release-modal",
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
+    "#view-menu",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -699,6 +700,107 @@ test("Escape with the popup menu open dismisses it and does not abort", async ()
   env.document._fire("keydown", ESC);
   assert.equal(env.element("#menu").hidden, true, "menu dismissed");
   assert.equal(env.abortCalls().length, 0);
+});
+
+// ------------------------------------------------- narrow view bubble (issue #333)
+// The harness pins window.innerWidth to 1280 and stubs matchMedia, so the
+// narrow UI is driven directly (hidden state + clicks) instead of relying on
+// the 640px media query — production show/hide is pure CSS.
+
+test("narrow bubble label tracks the current view on boot and view switches", async () => {
+  const env = await bootApp();
+  assert.equal(env.element("#view-bubble-label").textContent, "sessions", "sessions is the default view");
+  assert.equal(env.element("#view-menu-sessions").classList.contains("active"), true, "sessions menu item marked active at boot");
+  assert.equal(env.element("#view-menu-sessions").getAttribute("aria-current"), "page");
+  env.element("#view-factory").click();
+  assert.equal(env.element("#view-bubble-label").textContent, "factory");
+  assert.equal(env.element("#view-menu-sessions").getAttribute("aria-current"), null, "previous active item unmarked");
+  env.element("#view-metrics").click();
+  assert.equal(env.element("#view-bubble-label").textContent, "metrics");
+  assert.equal(env.element("#view-menu-metrics").classList.contains("active"), true);
+  env.element("#view-flow").click();
+  assert.equal(env.element("#view-bubble-label").textContent, "flow");
+  assert.equal(env.element("#view-menu-metrics").getAttribute("aria-current"), null);
+  env.element("#view-sessions").click();
+  assert.equal(env.element("#view-bubble-label").textContent, "sessions");
+});
+
+test("narrow bubble boots labelled with the stored view", async () => {
+  const env = await bootApp({ storedView: "factory" });
+  assert.equal(env.element("#view-bubble-label").textContent, "factory", "applyView(currentView()) labels the bubble at boot");
+});
+
+test("narrow menu item clicks switch views, mark the active item, and close the menu", async () => {
+  const env = await bootApp();
+  const bubble = env.element("#view-bubble");
+  const menu = env.element("#view-menu");
+  assert.equal(menu.hidden, true, "menu closed initially");
+  bubble.click();
+  assert.equal(menu.hidden, false, "bubble click opens the menu");
+  assert.equal(bubble.getAttribute("aria-expanded"), "true");
+
+  env.element("#view-menu-factory").click();
+  assert.equal(env.element("#board").hidden, false, "factory panel shown");
+  assert.equal(env.element("#view-factory").classList.contains("active"), true, "wide pill row stays in sync");
+  assert.equal(env.element("#view-menu-factory").classList.contains("active"), true);
+  assert.equal(env.element("#view-menu-factory").getAttribute("aria-current"), "page");
+  assert.equal(env.element("#view-bubble-label").textContent, "factory");
+  assert.equal(menu.hidden, true, "menu closed on selection");
+  assert.equal(bubble.getAttribute("aria-expanded"), "false");
+
+  bubble.click();
+  env.element("#view-menu-sessions").click();
+  assert.equal(env.element("#scroll").hidden, false, "sessions transcript shown");
+  assert.equal(env.element("#session-header").hidden, false, "session header visible in sessions view");
+  assert.equal(env.element("#view-bubble-label").textContent, "sessions");
+
+  bubble.click();
+  env.element("#view-menu-metrics").click();
+  assert.equal(env.element("#metrics").hidden, false, "metrics panel shown");
+  assert.equal(env.element("#view-bubble-label").textContent, "metrics");
+  assert.equal(menu.hidden, true);
+
+  bubble.click();
+  env.element("#view-menu-flow").click();
+  assert.equal(env.element("#flow-view").hidden, false, "flow panel shown");
+  assert.equal(env.element("#view-bubble-label").textContent, "flow");
+  assert.equal(menu.hidden, true);
+});
+
+test("outside click and Escape close the open narrow view menu", async () => {
+  const env = await bootApp();
+  // The harness creates elements on demand without static classes; mirror the
+  // production classList so the closest() guards behave like the real DOM.
+  const bubble = env.element("#view-bubble");
+  bubble.className = "view-btn view-bubble";
+  const menu = env.element("#view-menu");
+  menu.className = "view-menu";
+
+  // Outside click closes.
+  bubble.click();
+  assert.equal(menu.hidden, false, "menu open");
+  env.document._fire("mousedown", { target: env.document.createElement("div") });
+  assert.equal(menu.hidden, true, "outside click closes the menu");
+  assert.equal(bubble.getAttribute("aria-expanded"), "false");
+
+  // Mousedown on the bubble itself keeps it open (the toggle handler owns close).
+  bubble.click();
+  env.document._fire("mousedown", { target: bubble });
+  assert.equal(menu.hidden, false, "bubble mousedown does not close the menu");
+
+  // Mousedown inside the menu keeps it open.
+  const item = env.element("#view-menu-flow");
+  item.className = "view-btn";
+  menu.append(item);
+  env.document._fire("mousedown", { target: item });
+  assert.equal(menu.hidden, false, "menu-internal mousedown does not close the menu");
+
+  // Escape closes the menu instead of aborting the active stream.
+  env.fireSessionEvent({ type: "agent_start" });
+  env.document._fire("keydown", ESC);
+  assert.equal(menu.hidden, true, "Escape closes the view menu");
+  assert.equal(bubble.getAttribute("aria-expanded"), "false");
+  assert.equal(env.abortCalls().length, 0, "Escape dismissed the menu rather than aborting");
 });
 
 test("Escape with an extension dialog open leaves it alone and does not abort", async () => {

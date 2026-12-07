@@ -19,6 +19,16 @@
         <button id="view-metrics" type="button" class="view-btn" role="tab" title="Factory economics, right-sizing, and funnel">metrics</button>
         <button id="view-flow" type="button" class="view-btn" role="tab" title="Causal pipeline map: release history → in-flight work → Unreleased">flow</button>
       </div>
+      <!-- Narrow-viewport compact switcher (issue #333): shown below 640px
+           in place of the overflowing pill row. CSS show/hide only; both
+           variants share setView()/applyView() as the single source of truth. -->
+      <button id="view-bubble" type="button" class="view-btn view-bubble" aria-haspopup="true" aria-expanded="false" title="Switch view"><span id="view-bubble-label">sessions</span><span class="view-caret" aria-hidden="true">▾</span></button>
+      <div id="view-menu" class="view-menu" role="menu" aria-label="View" hidden>
+        <button id="view-menu-factory" type="button" class="view-btn" role="menuitem" title="Read-only pipeline board">factory</button>
+        <button id="view-menu-sessions" type="button" class="view-btn" role="menuitem" title="Session list and transcript">sessions</button>
+        <button id="view-menu-metrics" type="button" class="view-btn" role="menuitem" title="Factory economics, right-sizing, and funnel">metrics</button>
+        <button id="view-menu-flow" type="button" class="view-btn" role="menuitem" title="Causal pipeline map: release history → in-flight work → Unreleased">flow</button>
+      </div>
     </div>
     <div class="tb-right">
       <button type="button" class="chip" id="tb-theme" title="Switch between light and dark mode"></button>

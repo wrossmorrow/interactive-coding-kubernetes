@@ -567,6 +567,17 @@ function applyView(view) {
   $("#view-metrics").classList.toggle("active", metrics);
   $("#view-flow").classList.toggle("active", flow);
   $("#view-sessions").classList.toggle("active", !readOnly);
+  // The narrow-viewport bubble + dropdown (issue #333) mirror the pill row:
+  // same view state, repainted on every applyView (boot, setView, SSE
+  // repaints) so both switcher variants never drift apart.
+  $("#view-bubble-label").textContent = view;
+  for (const v of Object.values(VIEWS)) {
+    const item = $("#view-menu-" + v);
+    const on = view === v;
+    item.classList.toggle("active", on);
+    if (on) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  }
   $("#board").hidden = !factory;
   $("#flow-view").hidden = !flow;
   $("#metrics").hidden = !metrics;
@@ -650,6 +661,31 @@ $("#view-factory").onclick = () => setView(VIEWS.FACTORY);
 $("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
 $("#view-metrics").onclick = () => setView(VIEWS.METRICS);
 $("#view-flow").onclick = () => setView(VIEWS.FLOW);
+
+// Narrow-viewport compact switcher (issue #333): the bubble opens/closes the
+// dropdown; menu items call the same setView() as the wide pill row and close
+// the menu on selection. No second persistence path — the "view" store key,
+// location.hash restore, and restoreInitialSession all keep working untouched.
+function closeViewMenu() {
+  $("#view-menu").hidden = true;
+  $("#view-bubble").setAttribute("aria-expanded", "false");
+}
+$("#view-bubble").onclick = () => {
+  const open = $("#view-menu").hidden;
+  $("#view-menu").hidden = !open;
+  $("#view-bubble").setAttribute("aria-expanded", open ? "true" : "false");
+};
+for (const [id, view] of [["#view-menu-factory", VIEWS.FACTORY], ["#view-menu-sessions", VIEWS.SESSIONS], ["#view-menu-metrics", VIEWS.METRICS], ["#view-menu-flow", VIEWS.FLOW]]) {
+  $(id).onclick = () => { setView(view); closeViewMenu(); };
+}
+// Outside click closes the dropdown. Class-based closest() guards (issue #280
+// FakeElement pattern); the bubble is excluded so its own toggle decides
+// open/close rather than racing the mousedown close.
+document.addEventListener("mousedown", (e) => {
+  if ($("#view-menu").hidden) return;
+  if (e.target.closest(".view-bubble") || e.target.closest(".view-menu")) return;
+  closeViewMenu();
+});
 
 // Collapse/expand the session sidebar (sessions view only); the state
 // persists across view switches and reloads via the store wrapper.
@@ -2369,6 +2405,8 @@ document.addEventListener("keydown", (e) => {
   }
   const menu = $("#menu");
   if (!menu.hidden) { menu.hidden = true; return; }
+  const viewMenu = $("#view-menu");
+  if (!viewMenu.hidden) { closeViewMenu(); return; }
   const metricsPop = $("#metrics-popover");
   if (!metricsPop.hidden) { metricsPop.hidden = true; return; }
   // The factory view is read-only: Escape must never abort the active run.
