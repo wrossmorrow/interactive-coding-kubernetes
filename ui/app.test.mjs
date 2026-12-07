@@ -6918,7 +6918,7 @@ test("a failed session without a metrics object still opens the popover with the
 // ──────────────────────────────────────────────── flow view (issue #321)
 
 // flowModelEnv runs app.js + board.js + flow.js WITHOUT metrics.js (no boot
-// runs), so buildFlowGraph is reachable as a pure global.
+// runs), so buildFlowDAG is reachable as a pure global.
 async function flowModelEnv() {
   const env = makeEnv({});
   for (const f of ["app.js", "board.js", "flow.js"]) { vm.runInContext(readUI(f), env.context, { filename: f }); await drainMicrotasks(); }
@@ -6937,70 +6937,210 @@ const flowMerged = (n, mergedAt, tag) => flowCard({
   release: tag ? { tag, name: tag, published_at: "", html_url: "" } : null,
 });
 
-const flowNode = (graph, issue) => graph.waves.flatMap((w) => w.nodes).find((n) => n.issue === issue) || null;
+const flowDAG = (env, board, repo, opts) => env.context.buildFlowDAG(board, repo, opts);
+const flowNodesOf = (dag, kind) => dag.nodes.filter((n) => n.kind === kind);
+const flowEdgesOf = (dag, kind) => dag.edges.filter((e) => e.kind === kind);
 
-test("buildFlowGraph orders tagged merged cards into release epochs and surfaces untagged ones as unreleased", async () => {
+test("buildFlowDAG keeps archived cards in the release history and honors the releaseWindow", async () => {
   const env = await flowModelEnv();
-  const tagged = ["v1.0.0", "v1.0.1", "v1.0.2", "v1.0.3"].map((tag, i) => flowMerged(10 + i, `2025-01-0${i + 1}T00:00:00Z`, tag));
-  const g = env.context.buildFlowGraph({ cards: tagged, latest_tags: {} }, "alpha/repo");
-  assert.deepEqual(Array.from(g.releases, (r) => r.tag), ["v1.0.0", "v1.0.1", "v1.0.2", "v1.0.3"]);
-  assert.deepEqual(Array.from(g.releases, (r) => r.expanded), [false, true, true, true], "oldest release collapsed, last 3 expanded");
-  assert.equal(g.unreleased.count, 0);
-  assert.equal(g.waves.length, 0, "no wave nodes for all-merged input");
-  const mixed = [flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0"), flowMerged(2, "2025-01-03T00:00:00Z", null), flowMerged(3, "2025-01-02T00:00:00Z", null)];
-  const g2 = env.context.buildFlowGraph({ cards: mixed, latest_tags: { "alpha/repo": "v1.0.0" } }, "alpha/repo");
-  assert.equal(g2.unreleased.count, 2);
-  assert.equal(g2.latestTag, "v1.0.0");
-  assert.deepEqual(Array.from(g2.unreleased.cards, (c) => c.issue_number), [2, 3], "unreleased ordered merged_at desc");
+  const tags = ["v1.5.0", "v1.4.0", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"].map((t) => ({ tag: t, name: t, published_at: "", html_url: "" }));
+  const cards = [];
+  for (let i = 0; i < 6; i++) {
+    const c = flowMerged(10 + i, `2025-01-0${i + 1}T00:00:00Z`, tags[5 - i].tag);
+    if (i < 2) c.sessions = [{ session_id: `s_arch_${i}`, session_kind: "write-branch", status: "closed", archived: true }];
+    cards.push(c);
+  }
+  const board = { cards, tags: { "alpha/repo": tags } };
+  const d = flowDAG(env, board, "alpha/repo");
+  assert.equal(flowNodesOf(d, "release").length, 5, "default window keeps the newest 5 releases");
+  assert.ok(!d.nodes.some((n) => n.id === "release:v1.0.0"), "oldest release dropped by the default window");
+  const dAll = flowDAG(env, board, "alpha/repo", { releaseWindow: Infinity });
+  assert.equal(flowNodesOf(dAll, "release").length, 6, "All window renders the full history");
+  assert.ok(flowNodesOf(dAll, "pr").length >= 6, "archived-session cards still produce PR nodes (not dropped)");
+  assert.ok(flowNodesOf(dAll, "issue").length >= 6, "archived-session cards still produce issue nodes (not dropped)");
 });
 
-test("buildFlowGraph uses the hub-exposed tag list as the authoritative gate order", async () => {
+test("buildFlowDAG emits no ghost nodes for closed standalone planner sessions", async () => {
   const env = await flowModelEnv();
-  const tags = ["v1.2.0", "v1.1.0", "v1.0.0"].map((t) => ({ tag: t, name: t, published_at: "", html_url: "" }));
-  const cards = [flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0")];
-  const g = env.context.buildFlowGraph({ cards, tags: { "alpha/repo": tags } }, "alpha/repo");
-  assert.deepEqual(Array.from(g.releases, (r) => r.tag), ["v1.0.0", "v1.1.0", "v1.2.0"], "gates oldest→newest per exposed (newest-first) list");
-  assert.deepEqual(Array.from(g.releases, (r) => r.cards.length), [1, 0, 0], "tags with no tracked cards are empty gates");
-  assert.equal(g.releases[0].cards[0].issue_number, 1, "card attaches to its exposed gate");
-  assert.deepEqual(Array.from(g.releases, (r) => r.expanded), [true, true, true], "last 3 gates expanded");
-  // A card-attributed tag missing from the exposed list appends after the
-  // gates, ordered by max member merged_at.
-  const g2 = env.context.buildFlowGraph({
-    cards: [flowMerged(2, "2025-01-02T00:00:00Z", "v0.9.0"), flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0")],
-    tags: { "alpha/repo": [{ tag: "v1.0.0" }] },
+  const ghost = { session_id: "g1", session_kind: "planner", session_name: "plan something", status: "closed", archived: false, issue_numbers: [] };
+  const d = flowDAG(env, { cards: [flowCard({ issue: 0, sessions: [ghost] }), flowCard({ issue: 0, sessions: [ghost] })] }, "alpha/repo");
+  assert.equal(flowNodesOf(d, "planner").length, 0, "closed unlinked planner sessions render nothing");
+  assert.equal(d.nodes.length, 0, "no blank nodes at all from unlinked sessions");
+  // A live (active) planner session without linked issues is an unsubmitted
+  // draft: it earns exactly one Unreleased planner node with a readable title.
+  const live = { session_id: "g2", session_kind: "planner", session_name: "drafting epic", status: "active", archived: false };
+  const d2 = flowDAG(env, { cards: [flowCard({ issue: 0, sessions: [live] })] }, "alpha/repo");
+  const planners = flowNodesOf(d2, "planner");
+  assert.equal(planners.length, 1, "active unsubmitted planner draft renders");
+  assert.equal(planners[0].epoch, -1, "the draft sits in the Unreleased region");
+  assert.ok(planners[0].label && planners[0].title, "readable label + title");
+  // Every node in every DAG carries a readable label + title.
+  for (const n of [...d.nodes, ...d2.nodes]) assert.ok(n.label && n.title, `node ${n.id} has label + title`);
+});
+
+test("buildFlowDAG links planner → issue → pr nodes with correctly typed edges", async () => {
+  const env = await flowModelEnv();
+  const planner = { session_id: "s_p", session_kind: "planner", session_name: "plan two", status: "closed", archived: false, issue_numbers: [11, 12] };
+  const c11 = flowMerged(11, "2025-01-02T00:00:00Z", "v1.0.0");
+  c11.sessions = [planner];
+  const d = flowDAG(env, {
+    tags: { "alpha/repo": [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }] },
+    cards: [c11, flowCard({ issue: 12, sessions: [planner] })],
   }, "alpha/repo");
-  assert.deepEqual(Array.from(g2.releases, (r) => r.tag), ["v1.0.0", "v0.9.0"], "orphaned card tag appends after exposed gates");
-  // Regression guard: without a tags field the issue-#321 card-inferred
-  // ordering (max member merged_at) still applies.
-  const g3 = env.context.buildFlowGraph({
-    cards: [flowMerged(1, "2025-01-02T00:00:00Z", "v1.0.0"), flowMerged(2, "2025-01-01T00:00:00Z", "v2.0.0")],
+  assert.equal(flowNodesOf(d, "planner").length, 1, "one node for the planner session");
+  assert.equal(flowNodesOf(d, "issue").length, 2, "one node per real issue");
+  assert.equal(flowNodesOf(d, "pr").length, 1, "one node per real PR");
+  assert.equal(flowNodesOf(d, "release").length, 1);
+  assert.equal(flowEdgesOf(d, "planner_to_issue").length, 2, "planner links to every spawned issue");
+  assert.equal(flowEdgesOf(d, "issue_to_pr").length, 1);
+  assert.equal(flowEdgesOf(d, "pr_to_release").length, 1, "merged PR without an audit links straight to the release");
+  assert.equal(flowEdgesOf(d, "release_spine").length, 0, "a single release has no spine");
+  for (const e of d.edges) {
+    assert.ok(d.nodes.some((n) => n.id === e.from) && d.nodes.some((n) => n.id === e.to), `edge ${e.id} endpoints exist`);
+  }
+});
+
+test("buildFlowDAG places a mixed merged+Unreleased planner in its issue's epoch, not Unreleased", async () => {
+  const env = await flowModelEnv();
+  const planner = { session_id: "s_mixed", session_kind: "planner", session_name: "plan mixed", status: "closed", archived: false, issue_numbers: [31, 32] };
+  const mergedCard = flowMerged(31, "2025-01-02T00:00:00Z", "v1.0.0");
+  mergedCard.sessions = [planner];
+  const openCard = flowCard({ issue: 32, sessions: [planner] }); // open issue → Unreleased
+  const d = flowDAG(env, {
+    tags: { "alpha/repo": [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }] },
+    cards: [mergedCard, openCard],
   }, "alpha/repo");
-  assert.deepEqual(Array.from(g3.releases, (r) => r.tag), ["v2.0.0", "v1.0.0"], "card-inferred ordering when tags absent");
+  const planners = flowNodesOf(d, "planner");
+  assert.equal(planners.length, 1, "one planner node");
+  const issue31 = d.nodes.find((n) => n.id === "issue:31");
+  const issue32 = d.nodes.find((n) => n.id === "issue:32");
+  assert.equal(issue32.epoch, -1, "the open issue stays in the Unreleased region");
+  assert.notEqual(issue31.epoch, -1, "the merged issue sits in a shown epoch");
+  // The -1 (Unreleased) issue must not win the min: the planner follows the
+  // earliest real epoch its issues live in.
+  assert.equal(planners[0].epoch, issue31.epoch, "planner follows the merged issue's epoch, not Unreleased");
+  assert.equal(planners[0].stage, "planner", "planner stage, not drafts");
+  // An all-Unreleased planner still falls back to the Unreleased region.
+  const openPlanner = { session_id: "s_open", session_kind: "planner", session_name: "plan open", status: "closed", archived: false, issue_numbers: [41] };
+  const d2 = flowDAG(env, { cards: [flowCard({ issue: 41, sessions: [openPlanner] })] }, "alpha/repo");
+  const p2 = flowNodesOf(d2, "planner")[0];
+  assert.equal(p2.epoch, -1, "all-Unreleased planner stays in the Unreleased region");
+  assert.equal(p2.stage, "drafts");
 });
 
-test("buildFlowGraph computes dependency wave depths and keeps a chain on one track", async () => {
+test("buildFlowDAG matches a Pre-release Audit to its release with pr_to_audit + audit_to_release edges", async () => {
   const env = await flowModelEnv();
-  const cards = [flowCard({ issue: 10 }), flowCard({ issue: 11, blocked: [10] }), flowCard({ issue: 12, blocked: [11] })];
-  const g = env.context.buildFlowGraph({ cards }, "alpha/repo");
-  assert.equal(flowNode(g, 10).depth, 0);
-  assert.equal(flowNode(g, 11).depth, 1);
-  assert.equal(flowNode(g, 12).depth, 2);
-  assert.deepEqual(Array.from(g.waves, (w) => w.depth), [0, 1, 2]);
-  assert.equal(flowNode(g, 10).track, flowNode(g, 12).track, "dep chain stays on one track");
+  const tags = [
+    { tag: "v1.1.0", name: "v1.1.0", published_at: "2025-01-03T00:00:00Z", html_url: "" },
+    { tag: "v1.0.0", name: "v1.0.0", published_at: "2025-01-01T00:00:00Z", html_url: "" },
+  ];
+  const audit = { session_id: "s_audit", session_kind: "planner", session_name: "Pre-release audit (v1.0.0..HEAD)", status: "closed", archived: false, started_at: "2025-01-02T00:00:00Z" };
+  const board = {
+    tags: { "alpha/repo": tags },
+    cards: [
+      Object.assign(flowMerged(21, "2025-01-02T00:00:00Z", "v1.1.0"), { sessions: [audit] }),
+      flowMerged(22, "2025-01-05T00:00:00Z", "v1.1.0"),
+    ],
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const audits = flowNodesOf(d, "audit");
+  assert.equal(audits.length, 1, "one audit node for the audit session");
+  assert.equal(audits[0].epoch, 1, "audit of (v1.0.0..HEAD) lands in the v1.1.0 epoch");
+  assert.equal(flowEdgesOf(d, "pr_to_audit").length, 2, "both merged PRs of v1.1.0 fan into the audit");
+  assert.equal(flowEdgesOf(d, "audit_to_release").length, 1);
+  assert.equal(flowEdgesOf(d, "pr_to_release").length, 0, "no direct PR→release edges when an audit exists");
+  const release = flowNodesOf(d, "release").find((n) => n.id === "release:v1.1.0");
+  const spine = flowEdgesOf(d, "release_spine");
+  assert.equal(spine.length, 1, "consecutive releases get a spine connector");
+  assert.equal(spine[0].to, release.id);
 });
 
-test("buildFlowGraph flags cycles with equal finite depths and places planner-sharing cards on adjacent tracks", async () => {
+test("buildFlowDAG places Unreleased audit nodes in a rank with finite geometry", async () => {
   const env = await flowModelEnv();
-  const g = env.context.buildFlowGraph({ cards: [flowCard({ issue: 20, blocked: [21] }), flowCard({ issue: 21, blocked: [20] })] }, "alpha/repo");
-  assert.equal(g.waves.length, 1, "cycle collapses into one wave");
-  assert.equal(g.waves[0].cyclic, true);
-  const a = flowNode(g, 20), b = flowNode(g, 21);
-  assert.equal(a.depth, b.depth, "cycle members share a depth");
-  assert.ok(Number.isInteger(a.track) && a.track >= 0 && Number.isInteger(b.track) && b.track >= 0,
-    "cyclic deps without a placed track still yield finite integer tracks (no undefined) ");
-  const planner = { session_id: "sess_p", session_kind: "planner", session_name: "plan two", status: "closed", archived: false, issue_numbers: [22, 23] };
-  const g2 = env.context.buildFlowGraph({ cards: [flowCard({ issue: 22, sessions: [planner] }), flowCard({ issue: 23, sessions: [planner] })] }, "alpha/repo");
-  assert.equal(Math.abs(flowNode(g2, 22).track - flowNode(g2, 23).track), 1, "planner-sharing cards land on adjacent tracks");
+  // An audit whose prev tag falls outside the exposed window (no published_at
+  // fallback possible) lands in the Unreleased region and must still be
+  // placed: finite box, an Unreleased epoch spanning it, valid edge coords.
+  const audit = { session_id: "s_audit_unrel", session_kind: "planner", session_name: "Pre-release audit (v0.9.0..HEAD)", status: "closed", archived: false, started_at: "2025-01-02T00:00:00Z" };
+  const board = {
+    tags: { "alpha/repo": [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }] },
+    cards: [
+      Object.assign(flowMerged(41, "2025-01-01T00:00:00Z", "v1.0.0"), { sessions: [audit] }),
+      flowCard({ issue: 42, title: "open after audit", sessions: [] }),
+    ],
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const audits = flowNodesOf(d, "audit");
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].epoch, -1, "audit with an unexposed prev tag is Unreleased");
+  assert.ok(Number.isFinite(audits[0].x) && Number.isFinite(audits[0].y) && audits[0].w > 0 && audits[0].h > 0, "audit node gets finite geometry");
+  assert.ok(Number.isInteger(audits[0].rank), "audit node is placed into a rank");
+  const unrel = d.epochs.find((e) => e.unreleased);
+  assert.ok(unrel && unrel.label === "Unreleased", "Unreleased region exists");
+  assert.ok(audits[0].x >= unrel.x - 1 && audits[0].x + audits[0].w <= unrel.x + unrel.w + 1, "audit node spans the Unreleased region");
+  for (const e of d.edges) {
+    assert.ok([e.x1, e.y1, e.x2, e.y2].every(Number.isFinite), `edge ${e.id} has finite coordinates`);
+  }
+});
+
+test("buildFlowDAG produces depends_on edges with topological Unreleased ranks and survives blocked_by cycles", async () => {
+  const env = await flowModelEnv();
+  const d = flowDAG(env, { cards: [flowCard({ issue: 10 }), flowCard({ issue: 11, blocked: [10] }), flowCard({ issue: 12, blocked: [11] })] }, "alpha/repo");
+  assert.equal(flowEdgesOf(d, "depends_on").length, 2, "one edge per declared dep");
+  const rank = (n) => d.nodes.find((x) => x.id === `issue:${n}`).rank;
+  assert.ok(rank(11) > rank(10) && rank(12) > rank(11), "downstream open issues get topologically later ranks");
+  assert.ok(d.epochs.some((e) => e.label === "Unreleased" && e.unreleased), "open wave renders an Unreleased region");
+  // A blocked_by cycle must not hang or crash: finite geometry, both edges kept.
+  const g = flowDAG(env, { cards: [flowCard({ issue: 20, blocked: [21] }), flowCard({ issue: 21, blocked: [20] })] }, "alpha/repo");
+  assert.equal(flowEdgesOf(g, "depends_on").length, 2);
+  assert.ok(g.nodes.every((n) => Number.isFinite(n.x) && Number.isFinite(n.y)), "cycle geometry stays finite");
+});
+
+test("buildFlowDAG attaches a release_draft node after its release with a release_to_notes edge", async () => {
+  const env = await flowModelEnv();
+  const draft = { session_id: "s_draft", session_kind: "release-draft", session_name: "Release notes v1.0.0", status: "closed", archived: false, tag: "v1.0.0", started_at: "2025-01-02T00:00:00Z" };
+  const board = {
+    tags: { "alpha/repo": [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }] },
+    cards: [Object.assign(flowMerged(31, "2025-01-01T00:00:00Z", "v1.0.0"), { sessions: [draft] })],
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const drafts = flowNodesOf(d, "release_draft");
+  assert.equal(drafts.length, 1);
+  const notes = flowEdgesOf(d, "release_to_notes");
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].from, "release:v1.0.0");
+  assert.equal(notes[0].to, drafts[0].id);
+  assert.ok(drafts[0].x > d.nodes.find((n) => n.id === "release:v1.0.0").x, "the draft sits right of its release");
+});
+
+test("buildFlowDAG geometry: finite non-overlapping nodes and a tightly bounded canvas", async () => {
+  const env = await flowModelEnv();
+  const tags = ["v1.0.0", "v1.0.1"].map((t) => ({ tag: t, name: t, published_at: "", html_url: "" }));
+  const cards = [
+    flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0"),
+    flowMerged(2, "2025-01-05T00:00:00Z", "v1.0.1"),
+    flowCard({ issue: 3, title: "open three" }),
+    flowCard({ issue: 4, title: "open four", blocked: [3] }),
+  ];
+  const d = flowDAG(env, { cards, tags: { "alpha/repo": tags } }, "alpha/repo");
+  assert.ok(d.nodes.length >= 6, "issues, PRs and releases all placed");
+  for (const n of d.nodes) {
+    assert.ok(Number.isFinite(n.x) && Number.isFinite(n.y) && n.w > 0 && n.h > 0, `finite box for ${n.id}`);
+    assert.ok(Number.isInteger(n.rank) && Number.isInteger(n.lane), `rank/lane for ${n.id}`);
+  }
+  for (let i = 0; i < d.nodes.length; i++) {
+    for (let j = i + 1; j < d.nodes.length; j++) {
+      const a = d.nodes[i], b = d.nodes[j];
+      const overlaps = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+      assert.ok(!overlaps, `${a.id} and ${b.id} do not overlap`);
+    }
+  }
+  const right = Math.max(...d.nodes.map((n) => n.x + n.w));
+  const bottom = Math.max(...d.nodes.map((n) => n.y + n.h));
+  assert.ok(d.width >= right && d.width - right <= 8, "canvas width tightly bounds the nodes");
+  assert.ok(d.height >= bottom && d.height - bottom <= 8, "canvas height tightly bounds the nodes");
+  for (const e of d.edges) {
+    assert.ok([e.x1, e.y1, e.x2, e.y2].every(Number.isFinite), `finite endpoints for ${e.id}`);
+  }
 });
 
 function flowBoardFixture() {
@@ -7017,10 +7157,20 @@ function flowBoardFixture() {
   };
 }
 
-const flowPills = (env) => findChildrenByClass(env.element("#flow-view"), "flow-pill");
 const flowCanvas = (env) => findChildrenByClass(env.element("#flow-view"), "flow-canvas");
 
-test("flow view boots into the causal canvas; 'all' resolves to the most recently active repo", async () => {
+// Deep collector: flow nodes live inside .flow-canvas > .flow-stage.
+const flowNodeEls = (env) => {
+  const out = [];
+  const walk = (n) => {
+    if (n.getAttribute && n.classList && n.classList.contains("flow-node")) out.push(n);
+    for (const c of n.children || []) if (c && c.tagName) walk(c);
+  };
+  walk(env.element("#flow-view"));
+  return out;
+};
+
+test("flow view boots into the layered canvas; 'all' resolves to the most recently active repo", async () => {
   const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
   assert.ok(env.element("#view-flow").classList.contains("active"), "flow tab active");
   assert.equal(env.element("#board").hidden, true, "factory board stays hidden");
@@ -7028,28 +7178,29 @@ test("flow view boots into the causal canvas; 'all' resolves to the most recentl
   // board-family view (isBoardFamilyView), so the flow view repaints once
   // auth resolves — same as the factory board.
   await waitFor(() => env.boardCalls() >= 2, { what: "auth-refresh board repaint" });
-  await waitFor(() => flowCanvas(env).length === 1, { what: "flow canvas" });
-  assert.ok(flowPills(env).length >= 2, "pills rendered for the resolved repo (beta: 2 cards)");
+  await waitFor(() => flowNodeEls(env).length >= 2, { what: "flow nodes" });
   const sel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
   assert.equal(sel.value, "beta/repo", "'all' resolves to the repo with the newest boardUpdatedAt");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-window").length, 1, "release-window filter present");
   const text = textTree(env.element("#flow-view"));
   assert.ok(text.includes("beta planned") && !text.includes("alpha in flight"), "beta cards shown, alpha absent");
+  assert.ok(text.includes("Unreleased"), "Unreleased epoch header for the in-flight open wave");
   // Tab switch from sessions: fetches /api/board and paints (no #flow hash route).
   const env2 = await bootApp({ boardResponse: flowBoardFixture() });
   assert.equal(env2.boardCalls(), 0, "sessions boot does not fetch /api/board");
   env2.element("#view-flow").click();
-  await waitFor(() => env2.boardCalls() >= 1 && flowCanvas(env2).length === 1, { what: "flow canvas after tab switch" });
+  await waitFor(() => env2.boardCalls() >= 1 && flowNodeEls(env2).length >= 1, { what: "flow nodes after tab switch" });
   assert.ok(env2.element("#view-flow").classList.contains("active"));
 });
 
-test("flow pill click opens Card Detail in #flow-view and back returns to the canvas", async () => {
+test("flow node click opens Card Detail in #flow-view and back returns to the canvas", async () => {
   const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
-  await waitFor(() => flowPills(env).length >= 1, { what: "flow pills" });
-  const pill = flowPills(env)[0];
-  assert.ok(pill.getAttribute("data-card-key"), "pill carries data-card-key");
-  pill.click();
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  const node = flowNodeEls(env).find((n) => n.getAttribute("data-card-key"));
+  assert.ok(node, "issue node carries data-card-key");
+  node.click();
   await waitFor(() => findChildrenByClass(env.element("#flow-view"), "card-detail").length === 1, { what: "card detail in flow pane" });
-  assert.match(env.location.hash, /^#task\/beta\/repo\//, "pill click sets the #task/ deep link");
+  assert.match(env.location.hash, /^#task\/beta\/repo\//, "node click sets the #task/ deep link");
   const back = findButtonByText(env.element("#flow-view"), "← Back to flow");
   assert.ok(back, "back button labeled for the flow view");
   back.click();
@@ -7119,163 +7270,3 @@ test("stored theme choice is unaffected by OS prefers-color-scheme changes", asy
   assert.equal(env.element("#tb-theme").textContent, "🌙", "icon stays truthful for the pinned palette");
 });
 
-// ─────────────────── flow connectors + hover lineage (issue #322)
-
-const flowPillByKey = (env, key) => {
-  let found = null;
-  const walk = (n) => {
-    if (found) return;
-    if (n.getAttribute && n.getAttribute("data-card-key") === key) { found = n; return; }
-    for (const c of n.children || []) if (c && c.tagName) walk(c);
-  };
-  walk(env.element("#flow-view"));
-  return found;
-};
-
-const flowEdgePaths = (env) => {
-  const out = [];
-  const walk = (n) => {
-    if (n.getAttribute && n.getAttribute("data-edge-id") != null) out.push(n);
-    for (const c of n.children || []) if (c && c.tagName) walk(c);
-  };
-  walk(env.element("#flow-view"));
-  return out;
-};
-
-test("flowEdges derives dep edges with canvas-grid col/row endpoints", async () => {
-  const env = await flowModelEnv();
-  const cards = [flowCard({ issue: 10 }), flowCard({ issue: 11, blocked: [10] }), flowCard({ issue: 12, blocked: [11] })];
-  const g = env.context.buildFlowGraph({ cards }, "alpha/repo");
-  const edges = env.context.flowEdges(g);
-  assert.equal(edges.length, 2, "one dep edge per declared dep");
-  const dep = (a, b) => edges.find((e) => e.id === `dep:${a}>${b}`);
-  assert.ok(dep(10, 11) && dep(11, 12), "an edge for each declared dep");
-  // Columns: [Next release rail, wave 0, wave 1, wave 2]; the chain stays on one track.
-  assert.deepEqual({ ...dep(10, 11).from }, { col: 1, row: 0 });
-  assert.deepEqual({ ...dep(10, 11).to }, { col: 2, row: 0 });
-  assert.deepEqual({ ...dep(11, 12).from }, { col: 2, row: 0 });
-  assert.deepEqual({ ...dep(11, 12).to }, { col: 3, row: 0 });
-  assert.ok(edges.every((e) => e.kind === "dep"), "no epic brackets without a planner session");
-});
-
-test("flowEdges is cycle-safe: a 2-cycle yields exactly two finite edges", async () => {
-  const env = await flowModelEnv();
-  const g = env.context.buildFlowGraph({ cards: [flowCard({ issue: 20, blocked: [21] }), flowCard({ issue: 21, blocked: [20] })] }, "alpha/repo");
-  const edges = env.context.flowEdges(g);
-  assert.equal(edges.length, 2, "one edge per declared dep, no expansion");
-  for (const e of edges) {
-    assert.equal(e.kind, "dep");
-    assert.ok(Number.isInteger(e.from.col) && Number.isInteger(e.from.row) && Number.isInteger(e.to.col) && Number.isInteger(e.to.row), "finite endpoints");
-  }
-});
-
-test("flowEdges emits one epic bracket for planner-session cards clustered in a wave column", async () => {
-  const env = await flowModelEnv();
-  const planner = { session_id: "sess_epic", session_kind: "planner", session_name: "epic plan", status: "closed", archived: false, issue_numbers: [22, 23] };
-  const g = env.context.buildFlowGraph({ cards: [flowCard({ issue: 22, sessions: [planner] }), flowCard({ issue: 23, sessions: [planner] })] }, "alpha/repo");
-  const epic = env.context.flowEdges(g).filter((e) => e.kind === "epic");
-  assert.equal(epic.length, 1, "one bracket per session, deduped across member cards");
-  assert.equal(epic[0].from.col, epic[0].to.col, "bracket spans one wave column");
-  assert.equal(Math.abs(epic[0].from.row - epic[0].to.row), 1, "span the two adjacent tracks");
-});
-
-test("flowLineage returns strict upstream ancestors and the downstream closure", async () => {
-  const env = await flowModelEnv();
-  // A ← B ← D and A ← C: lineage of B sees upstream [A], downstream [C, D].
-  const cards = [flowCard({ issue: 1 }), flowCard({ issue: 2, blocked: [1] }), flowCard({ issue: 3, blocked: [1] }), flowCard({ issue: 4, blocked: [2] })];
-  const g = env.context.buildFlowGraph({ cards }, "alpha/repo");
-  const lin = env.context.flowLineage(g, "alpha/repo#issue:2");
-  assert.deepEqual([...lin.upstream], ["alpha/repo#issue:1"], "upstream is the strict ancestor chain");
-  assert.deepEqual([...lin.downstream].sort(), ["alpha/repo#issue:3", "alpha/repo#issue:4"], "downstream closure reaches the sibling through the shared ancestor");
-  assert.ok(lin.edgeIds.length >= 2, "touched edge ids collected for highlighting");
-});
-
-test("flowLineage terminates on cycles; a cycle pair reports its partner both directions", async () => {
-  const env = await flowModelEnv();
-  const g = env.context.buildFlowGraph({ cards: [flowCard({ issue: 20, blocked: [21] }), flowCard({ issue: 21, blocked: [20] })] }, "alpha/repo");
-  const lin = env.context.flowLineage(g, "alpha/repo#issue:20");
-  assert.ok(lin.upstream.includes("alpha/repo#issue:21"), "cycle partner is upstream");
-  assert.ok(lin.downstream.includes("alpha/repo#issue:21"), "cycle partner is also downstream");
-});
-
-test("flow hover highlights the causal chain, dims the rest, and tears down cleanly", async () => {
-  const fixture = flowBoardFixture();
-  fixture.cards.push(flowCard({ repo: "beta/repo", issue: 9, title: "beta unrelated" }));
-  const env = await bootApp({ storedView: "flow", boardResponse: fixture });
-  await waitFor(() => flowPills(env).length >= 3, { what: "beta pills" });
-  const view = env.element("#flow-view");
-  const pill8 = flowPillByKey(env, "beta/repo#issue:8");
-  assert.ok(pill8, "pill located via data-card-key");
-  pill8._fire("mouseenter", {});
-  assert.ok(pill8.classList.contains("flow-hl"), "hovered pill highlighted");
-  assert.ok(flowPillByKey(env, "beta/repo#issue:7").classList.contains("flow-hl"), "upstream dep pill highlighted");
-  assert.ok(!flowPillByKey(env, "beta/repo#issue:9").classList.contains("flow-hl"), "unrelated pill stays dimmed");
-  assert.ok(view.classList.contains("flow-hover"), "view carries flow-hover for the dim rule");
-  const hl = flowEdgePaths(env).filter((p) => p.classList.contains("flow-hl"));
-  assert.ok(hl.length >= 1, "the dep edge path highlights");
-  pill8._fire("mouseleave", {});
-  assert.ok(!view.classList.contains("flow-hover"), "flow-hover cleared");
-  assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded pill highlights");
-  assert.ok(flowEdgePaths(env).every((p) => !p.classList.contains("flow-hl")), "no stranded edge highlights");
-});
-
-test("hovering a card inside a dependency cycle highlights without hanging and tears down", async () => {
-  const fixture = { github_configured: true, latest_tags: {}, cards: [
-    flowCard({ repo: "beta/repo", issue: 20, blocked: [21] }),
-    flowCard({ repo: "beta/repo", issue: 21, blocked: [20] }),
-  ] };
-  const env = await bootApp({ storedView: "flow", boardResponse: fixture });
-  await waitFor(() => flowPills(env).length >= 2, { what: "cycle pills" });
-  const pill = flowPillByKey(env, "beta/repo#issue:20");
-  assert.ok(pill, "cycle pill located");
-  pill._fire("mouseenter", {});
-  assert.ok(pill.classList.contains("flow-hl") && flowPillByKey(env, "beta/repo#issue:21").classList.contains("flow-hl"), "both cycle members highlighted");
-  pill._fire("mouseleave", {});
-  assert.ok(!env.element("#flow-view").classList.contains("flow-hover"), "teardown safe on cycles");
-  assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded highlights after a cycle hover");
-});
-
-test("rail hover highlights pills across every wave column, not just the last", async () => {
-  // Two wave columns: 30 and 32 unblocked (wave 0), 31 blocked by 30 (wave 1).
-  // Both columns share data-flow-region="wave"; the regions map must append
-  // per column so a Next-release rail hover highlights all of them.
-  const fixture = { github_configured: true, latest_tags: { "alpha/repo": "v1.0.0" }, cards: [
-    flowCard({ issue: 30 }),
-    flowCard({ issue: 32 }),
-    flowCard({ issue: 31, blocked: [30] }),
-  ] };
-  const env = await bootApp({ storedView: "flow", boardResponse: fixture });
-  await waitFor(() => flowPills(env).length >= 3, { what: "wave pills" });
-  const waves = findChildrenByClass(env.element("#flow-view"), "flow-col").filter((c) => c.getAttribute("data-flow-region") === "wave");
-  assert.equal(waves.length, 2, "fixture yields two wave columns");
-  const next = findChildrenByClass(env.element("#flow-view"), "flow-rail").find((r) => r.getAttribute("data-flow-gate") === "next");
-  assert.ok(next, "Next release rail located");
-  next._fire("mouseenter", {});
-  for (const n of [30, 31, 32]) {
-    const pill = flowPillByKey(env, `alpha/repo#issue:${n}`);
-    assert.ok(pill && pill.classList.contains("flow-hl"), `issue:${n} pill highlighted regardless of which wave column holds it`);
-  }
-  next._fire("mouseleave", {});
-  assert.ok(!env.element("#flow-view").classList.contains("flow-hover"), "rail hover tears down cleanly");
-  assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded highlights after rail hover");
-});
-
-test("a board refresh landing mid-hover clears stale flow-hover state", async () => {
-  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
-  await waitFor(() => flowPills(env).length >= 2, { what: "beta pills" });
-  const view = env.element("#flow-view");
-  const pill8 = flowPillByKey(env, "beta/repo#issue:8");
-  assert.ok(pill8, "pill located via data-card-key");
-  pill8._fire("mouseenter", {});
-  assert.ok(view.classList.contains("flow-hover"), "hover dims the view via flow-hover");
-  // Simulate a loadBoard refresh (SSE/poll/auth) landing while the pill is
-  // hovered: renderFlow rebuilds #flow-view, so mouseleave never fires on the
-  // destroyed pill. The rebuild must clear the stale dim state.
-  env.context.renderFlow(flowBoardFixture());
-  assert.ok(!view.classList.contains("flow-hover"), "refresh clears stale flow-hover");
-  assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded pill highlights after refresh");
-  // Hovering again after the refresh still highlights normally.
-  const pill8b = flowPillByKey(env, "beta/repo#issue:8");
-  pill8b._fire("mouseenter", {});
-  assert.ok(view.classList.contains("flow-hover") && pill8b.classList.contains("flow-hl"), "hover works after a mid-hover refresh");
-});
