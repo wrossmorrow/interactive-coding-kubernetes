@@ -399,7 +399,7 @@ function buildFlowDAG(boardData, repo, opts) {
   const depths = [...new Set(unIssues.map((n) => n.depth || 0))].sort((a, b) => a - b);
   for (const d of depths) pushRank(unIssues.filter((n) => (n.depth || 0) === d), "Unreleased", true);
   pushRank(at(-1, "prs"), "Unreleased", true);
-  pushRank(at(-1, "audits"), "Unreleased", true);
+  pushRank(at(-1, "audit"), "Unreleased", true);
 
   // Horizontal: consecutive ranks, x accumulates by rank width + gutter.
   let x = FLOW_PAD;

@@ -7027,6 +7027,33 @@ test("buildFlowDAG matches a Pre-release Audit to its release with pr_to_audit +
   assert.equal(spine[0].to, release.id);
 });
 
+test("buildFlowDAG places Unreleased audit nodes in a rank with finite geometry", async () => {
+  const env = await flowModelEnv();
+  // An audit whose prev tag falls outside the exposed window (no published_at
+  // fallback possible) lands in the Unreleased region and must still be
+  // placed: finite box, an Unreleased epoch spanning it, valid edge coords.
+  const audit = { session_id: "s_audit_unrel", session_kind: "planner", session_name: "Pre-release audit (v0.9.0..HEAD)", status: "closed", archived: false, started_at: "2025-01-02T00:00:00Z" };
+  const board = {
+    tags: { "alpha/repo": [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }] },
+    cards: [
+      Object.assign(flowMerged(41, "2025-01-01T00:00:00Z", "v1.0.0"), { sessions: [audit] }),
+      flowCard({ issue: 42, title: "open after audit", sessions: [] }),
+    ],
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const audits = flowNodesOf(d, "audit");
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].epoch, -1, "audit with an unexposed prev tag is Unreleased");
+  assert.ok(Number.isFinite(audits[0].x) && Number.isFinite(audits[0].y) && audits[0].w > 0 && audits[0].h > 0, "audit node gets finite geometry");
+  assert.ok(Number.isInteger(audits[0].rank), "audit node is placed into a rank");
+  const unrel = d.epochs.find((e) => e.unreleased);
+  assert.ok(unrel && unrel.label === "Unreleased", "Unreleased region exists");
+  assert.ok(audits[0].x >= unrel.x - 1 && audits[0].x + audits[0].w <= unrel.x + unrel.w + 1, "audit node spans the Unreleased region");
+  for (const e of d.edges) {
+    assert.ok([e.x1, e.y1, e.x2, e.y2].every(Number.isFinite), `edge ${e.id} has finite coordinates`);
+  }
+});
+
 test("buildFlowDAG produces depends_on edges with topological Unreleased ranks and survives blocked_by cycles", async () => {
   const env = await flowModelEnv();
   const d = flowDAG(env, { cards: [flowCard({ issue: 10 }), flowCard({ issue: 11, blocked: [10] }), flowCard({ issue: 12, blocked: [11] })] }, "alpha/repo");
