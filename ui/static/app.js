@@ -1439,14 +1439,18 @@ async function loadSessions() {
   paintSidebar();
 }
 
-// client-side sidebar filtering (search + kind + status); pure over H.sessions.
-const SF = { q: "", kind: "all", status: "all" };
+// client-side sidebar filtering (search + kind + status + archived); pure
+// over H.sessions. Archived sessions are hidden by default (mirroring the
+// hub-owned Archived flag's documented intent and the factory board default)
+// and revealed + marked when #sb-show-archived is checked.
+const SF = { q: "", kind: "all", status: "all", showArchived: false };
 
 function sidebarFiltersActive() {
-  return SF.q !== "" || SF.kind !== "all" || SF.status !== "all";
+  return SF.q !== "" || SF.kind !== "all" || SF.status !== "all" || SF.showArchived;
 }
 
 function sessionMatches(s) {
+  if (!SF.showArchived && s.archived) return false;
   if (SF.kind !== "all" && (s.session_kind || "interactive") !== SF.kind) return false;
   if (SF.status === "live") {
     if (s.status !== "active" && s.status !== "needs-attention") return false;
@@ -1471,11 +1475,13 @@ $("#sb-search").addEventListener("input", () => {
 });
 $("#sb-kind").addEventListener("change", () => { SF.kind = $("#sb-kind").value; paintSidebar(); });
 $("#sb-status").addEventListener("change", () => { SF.status = $("#sb-status").value; paintSidebar(); });
+$("#sb-show-archived").addEventListener("change", () => { SF.showArchived = !!$("#sb-show-archived").checked; paintSidebar(); });
 $("#sb-clear").addEventListener("click", () => {
-  SF.q = ""; SF.kind = "all"; SF.status = "all";
+  SF.q = ""; SF.kind = "all"; SF.status = "all"; SF.showArchived = false;
   $("#sb-search").value = "";
   $("#sb-kind").value = "all";
   $("#sb-status").value = "all";
+  $("#sb-show-archived").checked = false;
   paintSidebar();
 });
 
@@ -1484,7 +1490,9 @@ function paintSidebar() {
   list.textContent = "";
   const all = [...H.sessions.values()].sort((a, b) => (b.updated_at || b.started_at || "").localeCompare(a.updated_at || a.started_at || ""));
   const active = sidebarFiltersActive();
-  const items = active ? all.filter(sessionMatches) : all;
+  // Always run the filter: archived sessions are hidden even when no other
+  // filter is active (sessionMatches short-circuits to true otherwise).
+  const items = all.filter(sessionMatches);
   const metaRow = $("#sb-filter-meta");
   metaRow.hidden = !active;
   if (active) $("#sb-count").textContent = `${items.length} / ${all.length}`;
@@ -1495,7 +1503,7 @@ function paintSidebar() {
   }
   for (const s of items) {
     const out = terminalOutcome(s);
-    const cls = "sb-item" + (s.session_id === H.currentId ? " selected" : "");
+    const cls = "sb-item" + (s.archived ? " archived" : "") + (s.session_id === H.currentId ? " selected" : "");
     const btn = el("button", cls);
     btn.type = "button";
     const row = el("div", "sb-row");
@@ -1504,6 +1512,7 @@ function paintSidebar() {
     else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
     const kindTag = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}]` : "";
     const subParts = [kindTag, s.repo || (s.session_kind === "analyst" ? "archive" : "local"), s.branch, s.verdict, s.model_config?.modelId].filter(Boolean);
+    if (s.archived) subParts.unshift("archived");
     if (out) subParts.push(out.short);
     const sub = el("div", "sb-sub", subParts.join(" · "));
     btn.append(row, sub);
