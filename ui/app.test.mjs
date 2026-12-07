@@ -7260,7 +7260,8 @@ test("buildFlowDAG places Unreleased audit nodes in a rank with finite geometry"
   assert.ok(Number.isInteger(audits[0].rank), "audit node is placed into a rank");
   const unrel = d.epochs.find((e) => e.unreleased);
   assert.ok(unrel && unrel.label === "Unreleased", "Unreleased region exists");
-  assert.ok(audits[0].x >= unrel.x - 1 && audits[0].x + audits[0].w <= unrel.x + unrel.w + 1, "audit node spans the Unreleased region");
+  assert.ok(unrel.y != null && unrel.h > 0, "Unreleased epoch band spans the region vertically (y/h)");
+  assert.ok(audits[0].y >= unrel.y - 1 && audits[0].y + audits[0].h <= unrel.y + unrel.h + 1, "audit node sits inside the Unreleased band");
   for (const e of d.edges) {
     assert.ok([e.x1, e.y1, e.x2, e.y2].every(Number.isFinite), `edge ${e.id} has finite coordinates`);
   }
@@ -7270,8 +7271,13 @@ test("buildFlowDAG produces depends_on edges with topological Unreleased ranks a
   const env = await flowModelEnv();
   const d = flowDAG(env, { cards: [flowCard({ issue: 10 }), flowCard({ issue: 11, blocked: [10] }), flowCard({ issue: 12, blocked: [11] })] }, "alpha/repo");
   assert.equal(flowEdgesOf(d, "depends_on").length, 2, "one edge per declared dep");
-  const rank = (n) => d.nodes.find((x) => x.id === `issue:${n}`).rank;
-  assert.ok(rank(11) > rank(10) && rank(12) > rank(11), "downstream open issues get topologically later ranks");
+  // Issue #339: rank is now the intra-band stage-column index, so all open
+  // issues share the single issues column; the topological (depends_on depth)
+  // order shows up as the vertical stack within that column.
+  const node = (n) => d.nodes.find((x) => x.id === `issue:${n}`);
+  assert.equal(node(10).rank, node(11).rank, "open issues share one issues-column rank");
+  assert.equal(node(11).rank, node(12).rank);
+  assert.ok(node(11).y > node(10).y && node(12).y > node(11).y, "downstream open issues stack below their dependencies");
   assert.ok(d.epochs.some((e) => e.label === "Unreleased" && e.unreleased), "open wave renders an Unreleased region");
   // A blocked_by cycle must not hang or crash: finite geometry, both edges kept.
   const g = flowDAG(env, { cards: [flowCard({ issue: 20, blocked: [21] }), flowCard({ issue: 21, blocked: [20] })] }, "alpha/repo");
@@ -7327,6 +7333,150 @@ test("buildFlowDAG geometry: finite non-overlapping nodes and a tightly bounded 
   for (const e of d.edges) {
     assert.ok([e.x1, e.y1, e.x2, e.y2].every(Number.isFinite), `finite endpoints for ${e.id}`);
   }
+});
+
+test("buildFlowDAG stacks releases as vertical bands (asc/desc) with horizontal stage columns", async () => {
+  const env = await flowModelEnv();
+  const tags = ["v2.0.0", "v1.1.0", "v1.0.0"].map((t) => ({ tag: t, name: t, published_at: "", html_url: "" }));
+  const cards = [
+    flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0"),
+    flowMerged(2, "2025-01-03T00:00:00Z", "v1.1.0"),
+    flowMerged(3, "2025-01-05T00:00:00Z", "v2.0.0"),
+  ];
+  const board = { cards, tags: { "alpha/repo": tags } };
+  const node = (d, id) => { const n = d.nodes.find((x) => x.id === id); assert.ok(n, `${id} exists`); return n; };
+  const asc = flowDAG(env, board, "alpha/repo");
+  assert.ok(node(asc, "release:v1.0.0").y < node(asc, "release:v1.1.0").y && node(asc, "release:v1.1.0").y < node(asc, "release:v2.0.0").y,
+    "asc: release bands stack oldest top → newest bottom");
+  // Within a band the causal flow stays horizontal: issues column left of
+  // the PR column left of the audit/release columns.
+  assert.ok(node(asc, "issue:2").x < node(asc, "pr:102").x && node(asc, "pr:102").x < node(asc, "release:v1.1.0").x,
+    "issues → PRs → release read left→right within a band");
+  const desc = flowDAG(env, board, "alpha/repo", { sort: "desc" });
+  assert.ok(node(desc, "release:v2.0.0").y < node(desc, "release:v1.1.0").y && node(desc, "release:v1.1.0").y < node(desc, "release:v1.0.0").y,
+    "desc: newest release band on top, oldest at the bottom");
+});
+
+test("buildFlowDAG two-pass barycenter: backward sweep re-aligns issues against the PR column", async () => {
+  const env = await flowModelEnv();
+  const tags = [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }];
+  const merged = (n) => ({ number: n, title: `pr ${n}`, state: "merged", merged: true, merged_at: "2025-01-01T00:00:00Z" });
+  const card = (issue, pr) => flowCard({ issue, pr: merged(pr), release: { tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" } });
+  // Issue #2 owns the two low-numbered PRs (101/102) while issues #1 and #3
+  // both link pr:103. The backward barycenter sweep must then reorder the
+  // issues column to [#2, #1, #3] so rows align with the PRs. A regression
+  // that indexes the reversed stage order with forward indexes compares
+  // issues against nothing (sweep no-ops) and the issues column stays in
+  // #1/#2/#3 order.
+  const board = {
+    tags: { "alpha/repo": tags },
+    cards: [card(2, 101), card(2, 102), card(1, 103), card(3, 103)],
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const y = (id) => { const n = d.nodes.find((x) => x.id === id); assert.ok(n, `${id} exists`); return n.y; };
+  assert.ok(y("issue:2") < y("issue:1") && y("issue:1") < y("issue:3"),
+    "backward pass reorders issues [#2, #1, #3] against the PR rows");
+  assert.ok(y("pr:101") < y("pr:102") && y("pr:102") < y("pr:103"),
+    "PR rows keep natural number order here");
+});
+
+test("buildFlowDAG keeps the Unreleased band adjacent to the newest release band under both sorts", async () => {
+  const env = await flowModelEnv();
+  const tags = ["v2.0.0", "v1.0.0"].map((t) => ({ tag: t, name: t, published_at: "", html_url: "" }));
+  const board = {
+    tags: { "alpha/repo": tags },
+    cards: [flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0"), flowMerged(2, "2025-01-05T00:00:00Z", "v2.0.0"), flowCard({ issue: 3, title: "in flight" })],
+  };
+  const bandOf = (d, label) => d.epochs.find((e) => e.label === label);
+  const asc = flowDAG(env, board, "alpha/repo");
+  const ascUnrel = bandOf(asc, "Unreleased");
+  const ascNewest = bandOf(asc, "v2.0.0");
+  assert.ok(ascUnrel && ascNewest, "both bands present");
+  assert.ok(ascUnrel.y >= ascNewest.y + ascNewest.h && ascUnrel.y - (ascNewest.y + ascNewest.h) <= 64,
+    "asc: Unreleased band sits directly below the newest release band");
+  assert.ok(Math.min(...asc.nodes.filter((n) => n.epoch === -1).map((n) => n.y)) > Math.max(...flowNodesOf(asc, "release").map((n) => n.y)),
+    "asc: Unreleased band is the very bottom of the stack");
+  const desc = flowDAG(env, board, "alpha/repo", { sort: "desc" });
+  const descUnrel = bandOf(desc, "Unreleased");
+  const descNewest = bandOf(desc, "v2.0.0");
+  assert.ok(descNewest.y >= descUnrel.y + descUnrel.h && descNewest.y - (descUnrel.y + descUnrel.h) <= 64,
+    "desc: newest release band sits directly below the Unreleased band");
+  assert.ok(Math.max(...desc.nodes.filter((n) => n.epoch === -1).map((n) => n.y)) < Math.min(...flowNodesOf(desc, "release").map((n) => n.y)),
+    "desc: Unreleased band is the very top of the stack");
+});
+
+test("release_spine (and cross-epoch planner_to_issue) edges cross bands as vertical béziers, flipping under desc", async () => {
+  const env = await flowModelEnv();
+  const tags = ["v2.0.0", "v1.1.0", "v1.0.0"].map((t) => ({ tag: t, name: t, published_at: "", html_url: "" }));
+  const c1 = flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0");
+  const spanning = { session_id: "s_span", session_kind: "planner", session_name: "spanning plan", status: "closed", archived: false, issue_numbers: [1, 3] };
+  c1.sessions = [spanning]; // planner spans the v1.0.0 and v2.0.0 epochs
+  const board = { cards: [c1, flowMerged(2, "2025-01-03T00:00:00Z", "v1.1.0"), flowMerged(3, "2025-01-05T00:00:00Z", "v2.0.0")], tags: { "alpha/repo": tags } };
+  const node = (d, id) => d.nodes.find((n) => n.id === id);
+  for (const sort of ["asc", "desc"]) {
+    const d = flowDAG(env, board, "alpha/repo", { sort });
+    const spine = flowEdgesOf(d, "release_spine");
+    assert.equal(spine.length, 2, `one spine edge per consecutive release pair (${sort})`);
+    for (const e of spine) {
+      assert.equal(e.vertical, true, `cross-band spine edge is flagged vertical (${sort})`);
+      assert.ok([e.x1, e.y1, e.x2, e.y2].every(Number.isFinite), `finite endpoints for ${e.id}`);
+      const a = node(d, e.from), b = node(d, e.to);
+      if (sort === "asc") {
+        assert.ok(a.y < b.y, `asc: ${e.from} (older) above ${e.to} (newer)`);
+        assert.equal(e.y1, a.y + a.h, "source bottom edge");
+        assert.equal(e.y2, b.y, "target top edge");
+      } else {
+        assert.ok(b.y < a.y, `desc: ${e.to} (newer) above ${e.from} — direction flips`);
+        assert.equal(e.y1, a.y, "source top edge");
+        assert.equal(e.y2, b.y + b.h, "target bottom edge");
+      }
+    }
+    // Same-band edges stay horizontal (no vertical flag, right→left centers).
+    for (const e of flowEdgesOf(d, "issue_to_pr")) {
+      assert.ok(!e.vertical, `issue_to_pr stays horizontal (${sort})`);
+    }
+    // A planner whose earliest epoch precedes a linked issue's later epoch
+    // draws a vertical cross-band edge too.
+    const plan3 = d.edges.find((e) => e.kind === "planner_to_issue" && e.to === "issue:3");
+    assert.ok(plan3 && plan3.vertical, `planner→issue:3 crosses bands vertically (${sort})`);
+    const plan1 = d.edges.find((e) => e.kind === "planner_to_issue" && e.to === "issue:1");
+    assert.ok(plan1 && !plan1.vertical, `planner→issue:1 shares the planner's band (${sort})`);
+  }
+});
+
+test("buildFlowDAG sorts shown tags by semver asc/desc and keeps non-parseable tags in hub order", async () => {
+  const env = await flowModelEnv();
+  // Hub (newest-first) order with loose tags interleaved; the window keeps all.
+  const tags = ["v2.0.0", "nightly", "v1.0.0", "v1.0.0-rc.1", "snapshot"].map((t) => ({ tag: t, name: t, published_at: "", html_url: "" }));
+  const cards = tags.map((t, i) => flowMerged(50 + i, `2025-01-0${i + 1}T00:00:00Z`, t.tag));
+  const board = { cards, tags: { "alpha/repo": tags } };
+  const orderOf = (d) => [...flowNodesOf(d, "release")].sort((a, b) => a.y - b.y).map((n) => n.id.replace("release:", ""));
+  assert.deepEqual(orderOf(flowDAG(env, board, "alpha/repo")),
+    ["v1.0.0-rc.1", "v1.0.0", "v2.0.0", "nightly", "snapshot"],
+    "semver asc bands; non-parseable tags keep hub relative order at the end");
+  assert.deepEqual(orderOf(flowDAG(env, board, "alpha/repo", { sort: "desc" })),
+    ["snapshot", "nightly", "v2.0.0", "v1.0.0", "v1.0.0-rc.1"],
+    "desc reverses the band stack");
+});
+
+test("flowCompareSemverTag mirrors pkg/hub/board_releases.go semver ordering", async () => {
+  const env = await flowModelEnv();
+  const cmp = env.context.flowCompareSemverTag;
+  assert.ok(cmp("v1.0.0-rc.1", "v1.0.0") < 0, "a pre-release sorts lower than its release");
+  assert.ok(cmp("v1.0.0", "v1.0.1") < 0 && cmp("v1.9.9", "v1.10.0") < 0 && cmp("v1.10.0", "v2.0.0") < 0,
+    "major/minor/patch compare numerically, not lexicographically");
+  assert.equal(cmp("v1.2.3", "v1.2.3"), 0, "equal tags compare equal");
+  assert.ok(cmp("v1.0.0-rc.2", "v1.0.0-rc.11") < 0, "numeric identifiers compare as integers, not strings");
+  assert.ok(cmp("v1.0.0-1", "v1.0.0-alpha") < 0, "numeric identifiers sort lower than alphanumeric");
+  assert.ok(cmp("v1.0.0-rc.1", "v1.0.0-rc.1.1") < 0, "a shorter prefix identifier list is older");
+  assert.equal(cmp("snapshot-1", "v1.0.0"), 0, "non-semver tags are not comparable (hub order kept)");
+  assert.equal(env.context.flowParseSemver("v0.1"), null, "floating aliases do not parse");
+  assert.equal(env.context.flowParseSemver("snapshot-1"), null, "non-version tags do not parse");
+  const parsed = env.context.flowParseSemver("v1.2.3-rc.1");
+  assert.equal(parsed.major, 1);
+  assert.equal(parsed.minor, 2);
+  assert.equal(parsed.patch, 3);
+  assert.equal(parsed.pre, "-rc.1");
 });
 
 function flowBoardFixture() {
@@ -7451,24 +7601,26 @@ test("computeLineage is empty-safe for unknown ids and cycle-safe on blocked_by 
   assert.deepEqual([...cyc.edges].sort(), ["e1", "e2"]);
 });
 
-test("flowScrollCanvasToLatest pins the canvas to its right edge (clamped at zero)", async () => {
+test("flowScrollBoxToLatest pins the outer flow view (the real vertical scroller) to the newest end of the stack (clamped at zero)", async () => {
   const env = await flowModelEnv();
-  const wide = { scrollWidth: 2000, clientWidth: 500 };
-  assert.equal(env.context.flowScrollCanvasToLatest(wide), 1500, "scrolls scrollWidth - clientWidth");
-  assert.equal(wide.scrollLeft, 1500, "scrollLeft applied to the canvas");
-  const fits = { scrollWidth: 100, clientWidth: 500, scrollLeft: 42 };
-  assert.equal(env.context.flowScrollCanvasToLatest(fits), 0, "a canvas that fits never scrolls left");
-  assert.equal(fits.scrollLeft, 0);
+  const tall = { scrollHeight: 2000, clientHeight: 500 };
+  assert.equal(env.context.flowScrollBoxToLatest(tall, "asc"), 1500, "asc scrolls scrollHeight - clientHeight");
+  assert.equal(tall.scrollTop, 1500, "scrollTop applied to the #flow-view box");
+  assert.equal(env.context.flowScrollBoxToLatest({ scrollHeight: 2000, clientHeight: 500 }, "desc"), 0, "desc lands on the top (Unreleased) end");
+  const fits = { scrollHeight: 100, clientHeight: 500, scrollTop: 42 };
+  assert.equal(env.context.flowScrollBoxToLatest(fits, "asc"), 0, "a box whose content fits never scrolls");
+  assert.equal(fits.scrollTop, 0);
   const junk = {};
-  assert.equal(env.context.flowScrollCanvasToLatest(junk), 0, "missing metrics are safe");
-  assert.equal(junk.scrollLeft, 0);
+  assert.equal(env.context.flowScrollBoxToLatest(junk, "asc"), 0, "missing metrics are safe");
+  assert.equal(junk.scrollTop, 0);
 });
 
-test("flow canvas auto-scrolls to the latest on first render and window change, not on refresh", async () => {
+test("flow view auto-scrolls to the newest end on first render and window change, not on refresh", async () => {
   // The fake DOM does no layout, so feed fake scroll metrics via the
-  // prototype: scrollWidth 5000 / clientWidth 500 → right edge = 4500.
-  Object.defineProperty(FakeElement.prototype, "scrollWidth", { configurable: true, get() { return 5000; } });
-  Object.defineProperty(FakeElement.prototype, "clientWidth", { configurable: true, get() { return 500; } });
+  // prototype: scrollHeight 5000 / clientHeight 500 → bottom edge = 4500.
+  // (No-op setters keep FakeElement's own scrollHeight = 0 assignment legal.)
+  Object.defineProperty(FakeElement.prototype, "scrollHeight", { configurable: true, get() { return 5000; }, set() {} });
+  Object.defineProperty(FakeElement.prototype, "clientHeight", { configurable: true, get() { return 500; }, set() {} });
   try {
     // Boot on sessions (no board fetch), then switch to flow: the tab switch
     // triggers exactly one loadBoard() → one renderFlow() with no auth
@@ -7476,28 +7628,38 @@ test("flow canvas auto-scrolls to the latest on first render and window change, 
     const env = await bootApp({ boardResponse: flowBoardFixture() });
     env.element("#view-flow").click();
     await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes after tab switch" });
-    assert.equal(flowCanvas(env)[0].scrollLeft, 4500, "initial render pins the canvas to the right edge");
+    // #flow-view (not the inner .flow-canvas) is the vertical scroller and
+    // must be pinned to the newest end.
+    const flowBox = env.element("#flow-view");
+    assert.equal(flowBox.scrollTop, 4500, "initial render pins #flow-view to the newest (bottom) end");
     // A plain re-render (repo switch) rebuilds the stage but keeps the user's
-    // scroll position: simulate the user scrolling back to 123, then assert
-    // the ACTUAL preserved value (issue #337 — the old assertion passed
-    // trivially on reset-to-zero because the whole subtree was rebuilt).
+    // scroll position: simulate the user scrolling away first and require it
+    // to stay (issue #337 — the old assertion passed trivially on
+    // reset-to-zero because the whole subtree was rebuilt).
+    flowBox.scrollTop = 123;
     const canvasBefore = flowCanvas(env)[0];
-    canvasBefore.scrollLeft = 123;
     const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
     repoSel.value = "alpha/repo";
     repoSel.onchange();
     await waitFor(() => flowNodeEls(env).length >= 1 && flowCanvas(env).length === 1 && flowNodeEls(env).some((n) => n.getAttribute("data-node-kind") === "release"), { what: "repo-switch repaint" });
     assert.equal(flowCanvas(env)[0], canvasBefore, "repo switch keeps the same canvas element instance");
-    assert.equal(flowCanvas(env)[0].scrollLeft, 123, "repo switch preserves the user's scroll position");
+    assert.equal(flowBox.scrollTop, 123, "repo switch does not yank the scroll");
     // Release-window change re-renders AND guides the eye back to the edge.
     const winSel = findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0];
     winSel.value = "All";
     winSel.onchange();
     await waitFor(() => flowNodeEls(env).length >= 1, { what: "window-change repaint" });
-    assert.equal(flowCanvas(env)[0].scrollLeft, 4500, "window change re-scrolls to the latest");
+    assert.equal(flowBox.scrollTop, 4500, "window change re-scrolls to the newest end");
+    // Sort flip to desc re-pins to the top (the newest band under desc).
+    flowBox.scrollTop = 4321; // simulate the user scrolled away again
+    const sortSel = findChildrenByClass(env.element("#flow-view"), "board-filter-sort")[0];
+    sortSel.value = "desc";
+    sortSel.onchange();
+    await waitFor(() => flowNodeEls(env).length >= 1, { what: "sort-change repaint" });
+    assert.equal(flowBox.scrollTop, 0, "desc sort pins #flow-view to the top (newest end)");
   } finally {
-    delete FakeElement.prototype.scrollWidth;
-    delete FakeElement.prototype.clientWidth;
+    delete FakeElement.prototype.scrollHeight;
+    delete FakeElement.prototype.clientHeight;
   }
 });
 
@@ -7686,6 +7848,32 @@ test("release-window select re-renders buildFlowDAG with the chosen releaseWindo
   winSel.onchange();
   await waitFor(() => flowNodeEls(env2).length >= 1, { what: "window-change repaint" });
   assert.equal(JSON.parse(env2.storage.get("piworkbench.flowState")).win, "All", "window choice persists in the store wrapper");
+});
+
+test("Sort select flips the release band stack and persists in piworkbench.flowState", async () => {
+  const board = {
+    cards: [flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0"), flowMerged(2, "2025-01-05T00:00:00Z", "v1.1.0")],
+    tags: { "alpha/repo": [
+      { tag: "v1.1.0", name: "v1.1.0", published_at: "", html_url: "" },
+      { tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" },
+    ] },
+  };
+  const env = await bootApp({ storedView: "flow", boardResponse: board });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  const sortSel = findChildrenByClass(env.element("#flow-view"), "board-filter-sort")[0];
+  assert.ok(sortSel, "Sort select present beside the Repo/Releases selects");
+  assert.equal(sortSel.value, "asc", "defaults to Semver (old → new)");
+  const topOf = (tag) => {
+    const n = flowNodeEls(env).find((e) => e.getAttribute("data-node-id") === `release:${tag}`);
+    assert.ok(n, `release ${tag} rendered`);
+    return parseFloat(n.style.top);
+  };
+  assert.ok(topOf("v1.0.0") < topOf("v1.1.0"), "asc: oldest release band on top");
+  sortSel.value = "desc";
+  sortSel.onchange();
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "sort-change repaint" });
+  assert.equal(JSON.parse(env.storage.get("piworkbench.flowState")).sort, "desc", "sort choice persists in the store wrapper");
+  assert.ok(topOf("v1.1.0") < topOf("v1.0.0"), "desc flips the stack: newest release band on top");
 });
 
 // ---------------------------------------------------------------- theme toggle (#324)
