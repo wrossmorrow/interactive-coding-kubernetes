@@ -3426,6 +3426,10 @@ test("Pre-release Audit stages the audit prompt into the composer after a succes
   assert.ok(staged.includes("git log --oneline v1.2.3..HEAD"), "staged prompt contains the log command");
   assert.ok(staged.includes("git merge-base --is-ancestor v1.2.3 HEAD"), "staged prompt contains the ancestry check");
   assert.ok(staged.includes("detached reference"), "staged prompt requires a detached-reference note in the verdict");
+  assert.ok(staged.includes("Do not run builds, linters, or test suites"), "staged prompt tells the auditor to skip builds/tests");
+  assert.ok(staged.includes("assume CI has already validated the merged changes"), "staged prompt assumes CI validated the merged changes");
+  assert.ok(staged.includes("concrete reason to doubt"), "staged prompt covers concrete-doubt HOLD guidance");
+  assert.ok(staged.includes("end with `HOLD` and emit a blocking follow-up"), "staged prompt requires HOLD + blocking follow-up on concrete doubt");
   const posts = env.calls.filter((c) => c.method === "POST");
   assert.equal(posts.length, 1, "nothing else was posted — the prompt is staged, not sent");
   const create = posts[0];

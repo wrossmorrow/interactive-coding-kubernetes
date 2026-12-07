@@ -1776,6 +1776,8 @@ function auditPromptText(repo, lastTag) {
     "(d) backwards-compatibility breaks (API/chart values/CLI flags).",
     "",
     "End your final message with a verdict line: `READY` or `HOLD`.",
+    "Do not run builds, linters, or test suites in this session; assume CI has already validated the merged changes.",
+    "If static code inspection gives concrete reason to doubt a change is sound or verified despite CI, end with `HOLD` and emit a blocking follow-up (issue-draft below) until it is confirmed.",
     "For each blocking follow-up, emit a marked issue-draft block:",
     "<!-- BEGIN issue-draft -->",
     "Title: <short title>",
