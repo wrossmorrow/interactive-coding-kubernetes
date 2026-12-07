@@ -988,6 +988,103 @@ func TestLatestTagsAccessor(t *testing.T) {
 	}
 }
 
+func TestTagsByRepoAccessor(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO()})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	// 60 full-semver tags: the exposure cap (boardTagsExposureCap = 50) must
+	// truncate to the newest 50, newest-first as fetchTags caches them.
+	fetcher := newFakeBoardFetcher()
+	var tags []hub.BoardRelease
+	for i := 1; i <= 60; i++ {
+		name := fmt.Sprintf("v1.0.%d", i)
+		tags = append(tags, hub.BoardRelease{Tag: name, Name: name})
+	}
+	fetcher.tags["o/r"] = tags
+	fetcher.tags["o/other"] = []hub.BoardRelease{}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	w.PollOnce(context.Background())
+
+	got := w.TagsByRepo()
+	if len(got["o/r"]) != 50 {
+		t.Fatalf("TagsByRepo[o/r] = %d tags, want 50 (exposure cap)", len(got["o/r"]))
+	}
+	if got["o/r"][0].Tag != "v1.0.60" || got["o/r"][49].Tag != "v1.0.11" {
+		t.Fatalf("TagsByRepo[o/r] first/last = %s/%s, want v1.0.60/v1.0.11 (newest-first, capped)", got["o/r"][0].Tag, got["o/r"][49].Tag)
+	}
+	if _, ok := got["o/other"]; ok {
+		t.Fatal("TagsByRepo[o/other] present, want skipped empty list")
+	}
+
+	// Returned slices are independent copies: mutating them must not touch
+	// the cache (nor the map itself).
+	got["o/r"][0].Tag = "mutated"
+	got["o/r"] = append(got["o/r"], hub.BoardRelease{Tag: "appended"})
+	again := w.TagsByRepo()
+	if again["o/r"][0].Tag != "v1.0.60" || len(again["o/r"]) != 50 {
+		t.Fatalf("cache mutated through TagsByRepo result: first=%q len=%d", again["o/r"][0].Tag, len(again["o/r"]))
+	}
+
+	// Nothing cached yet (fresh watcher, no sweep): empty map so the
+	// payload's "tags" field stays omitted.
+	fresh := hub.NewTaskWatcher(srv, newFakeBoardFetcher(), 0)
+	if m := fresh.TagsByRepo(); len(m) != 0 {
+		t.Fatalf("TagsByRepo on fresh watcher = %v, want empty", m)
+	}
+}
+
+func TestBoardRouteTags(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-solve", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), IssueNumber: 51, PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v0.3.0", Name: "v0.3.0"}, {Tag: "v0.2.0", Name: "v0.2.0"}}
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		Tags map[string][]hub.BoardRelease `json:"tags"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode board response: %v", err)
+	}
+	got := resp.Tags["o/r"]
+	if len(got) != 2 || got[0].Tag != "v0.3.0" || got[1].Tag != "v0.2.0" {
+		t.Fatalf("body tags[o/r] = %+v, want newest-first [v0.3.0 v0.2.0]", got)
+	}
+
+	// No GitHub watcher: the tags field must be absent ("latest_tags" is a
+	// distinct key, so match the quoted form to avoid a false positive).
+	store2 := newStore(t)
+	seedBoardMeta(t, store2, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusActive, UpdatedAt: "2026-08-02T00:00:00Z", IssueNumber: 7, PRNumber: 9})
+	srv2 := hub.NewServer(hub.Config{Store: store2, Spawner: &fakeSpawner{running: map[string]bool{}}})
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req2.Host = "localhost"
+	srv2.Routes().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /api/board without watcher = %d, want 200", rec2.Code)
+	}
+	if strings.Contains(rec2.Body.String(), `"tags":`) {
+		t.Fatalf("body contains tags without watcher: %s", rec2.Body.String())
+	}
+}
+
 // TestBoardTagsSemverPreReleaseOrdering covers semver §11 pre-release
 // ordering end-to-end. The sorted tag list drives both the release-chip
 // resolution and LatestTags, so a misordered pre-release suffix would

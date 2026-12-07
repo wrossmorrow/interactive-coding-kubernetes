@@ -116,6 +116,11 @@ type boardResponse struct {
 	GitHubConfigured bool              `json:"github_configured"`
 	Cards            []BoardCard       `json:"cards"`
 	LatestTags       map[string]string `json:"latest_tags,omitempty"`
+	// Tags is the per-repo tag list the watcher already holds for release
+	// resolution, newest-first as cached and capped at
+	// boardTagsExposureCap per repo (issue #323). Omitted when no tags are
+	// known so older consumers and non-GitHub mode see neither key.
+	Tags map[string][]BoardRelease `json:"tags,omitempty"`
 }
 
 // ---------- Watcher-internal cache shapes ----------

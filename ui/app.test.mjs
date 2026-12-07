@@ -6954,6 +6954,30 @@ test("buildFlowGraph orders tagged merged cards into release epochs and surfaces
   assert.deepEqual(Array.from(g2.unreleased.cards, (c) => c.issue_number), [2, 3], "unreleased ordered merged_at desc");
 });
 
+test("buildFlowGraph uses the hub-exposed tag list as the authoritative gate order", async () => {
+  const env = await flowModelEnv();
+  const tags = ["v1.2.0", "v1.1.0", "v1.0.0"].map((t) => ({ tag: t, name: t, published_at: "", html_url: "" }));
+  const cards = [flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0")];
+  const g = env.context.buildFlowGraph({ cards, tags: { "alpha/repo": tags } }, "alpha/repo");
+  assert.deepEqual(Array.from(g.releases, (r) => r.tag), ["v1.0.0", "v1.1.0", "v1.2.0"], "gates oldest→newest per exposed (newest-first) list");
+  assert.deepEqual(Array.from(g.releases, (r) => r.cards.length), [1, 0, 0], "tags with no tracked cards are empty gates");
+  assert.equal(g.releases[0].cards[0].issue_number, 1, "card attaches to its exposed gate");
+  assert.deepEqual(Array.from(g.releases, (r) => r.expanded), [true, true, true], "last 3 gates expanded");
+  // A card-attributed tag missing from the exposed list appends after the
+  // gates, ordered by max member merged_at.
+  const g2 = env.context.buildFlowGraph({
+    cards: [flowMerged(2, "2025-01-02T00:00:00Z", "v0.9.0"), flowMerged(1, "2025-01-01T00:00:00Z", "v1.0.0")],
+    tags: { "alpha/repo": [{ tag: "v1.0.0" }] },
+  }, "alpha/repo");
+  assert.deepEqual(Array.from(g2.releases, (r) => r.tag), ["v1.0.0", "v0.9.0"], "orphaned card tag appends after exposed gates");
+  // Regression guard: without a tags field the issue-#321 card-inferred
+  // ordering (max member merged_at) still applies.
+  const g3 = env.context.buildFlowGraph({
+    cards: [flowMerged(1, "2025-01-02T00:00:00Z", "v1.0.0"), flowMerged(2, "2025-01-01T00:00:00Z", "v2.0.0")],
+  }, "alpha/repo");
+  assert.deepEqual(Array.from(g3.releases, (r) => r.tag), ["v2.0.0", "v1.0.0"], "card-inferred ordering when tags absent");
+});
+
 test("buildFlowGraph computes dependency wave depths and keeps a chain on one track", async () => {
   const env = await flowModelEnv();
   const cards = [flowCard({ issue: 10 }), flowCard({ issue: 11, blocked: [10] }), flowCard({ issue: 12, blocked: [11] })];

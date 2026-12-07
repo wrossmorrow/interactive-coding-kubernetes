@@ -534,14 +534,17 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		cards = boardViewFromCards(buildCards(normalized, nil))
 	}
 	var latestTags map[string]string
+	var tags map[string][]BoardRelease
 	if githubConfigured {
 		latestTags = s.taskWatcher.LatestTags()
+		tags = s.taskWatcher.TagsByRepo()
 	}
 	writeJSON(w, http.StatusOK, boardResponse{
 		GeneratedAt:      time.Now().UTC().Format(time.RFC3339),
 		GitHubConfigured: githubConfigured,
 		Cards:            cards,
 		LatestTags:       latestTags,
+		Tags:             tags,
 	})
 }
 
