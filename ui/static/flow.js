@@ -34,10 +34,16 @@ function flowSharePlanner(a, b) {
   return false;
 }
 
-// buildFlowGraph maps one repo's /api/board cards into the causal model. v1
-// release ordering is card-inferred (BoardRelease has no publish date): sort
-// by max member pr.merged_at. Wave depth = longest path from unblocked cards
-// (Kahn peel); cycle members take (last peeled depth) + 1, flagged cyclic.
+// buildFlowGraph maps one repo's /api/board cards into the causal model.
+// Release gate order is authoritative when the hub exposes the per-repo tag
+// list (boardData.tags[repo], newest-first BoardRelease[]): flip to
+// oldest→newest, tags with no tracked cards become empty gates, and card-
+// attributed tags missing from the list (e.g. deleted after resolution)
+// append after it by max member pr.merged_at. Without the tag list (older
+// hub or github_configured: false) order falls back to card-inference:
+// sort by max member pr.merged_at. Wave depth = longest path from unblocked
+// cards (Kahn peel); cycle members take (last peeled depth) + 1, flagged
+// cyclic.
 function buildFlowGraph(boardData, repo) {
   const recentReleases = 3;
   const cards = (boardData && Array.isArray(boardData.cards) ? boardData.cards : [])
@@ -60,11 +66,33 @@ function buildFlowGraph(boardData, repo) {
 
   // Release epochs oldest→newest; the last recentReleases expanded (v1
   // renders only those), older ones collapsed.
-  const releases = [...byTag.entries()].map(([tag, members]) => ({
+  const releaseOf = (tag, members) => ({
     tag, maxMergedAt: members.map(flowMaxMergedAt).sort().pop() || "", cards: members,
-  }));
-  releases.sort((a, b) => (a.maxMergedAt === b.maxMergedAt
-    ? (a.tag < b.tag ? -1 : (a.tag > b.tag ? 1 : 0)) : (a.maxMergedAt < b.maxMergedAt ? -1 : 1)));
+  });
+  let releases;
+  const exposed = boardData && boardData.tags && Array.isArray(boardData.tags[repo]) ? boardData.tags[repo] : null;
+  if (exposed && exposed.length) {
+    // Authoritative semver gate order from the hub (newest-first): flip to
+    // oldest→newest. Tags with no tracked cards render as empty rails.
+    const gates = [];
+    const seen = new Set();
+    for (let i = exposed.length - 1; i >= 0; i--) {
+      const tag = String((exposed[i] && exposed[i].tag) || "").trim();
+      if (!tag || seen.has(tag)) continue;
+      seen.add(tag);
+      gates.push(releaseOf(tag, byTag.get(tag) || []));
+    }
+    // Card-attributed tags not in the exposed list (e.g. deleted after
+    // resolution) append after the gates in ascending max-member merged_at.
+    const orphaned = [...byTag.entries()].filter(([tag]) => !seen.has(tag)).map(([tag, members]) => releaseOf(tag, members));
+    orphaned.sort((a, b) => (a.maxMergedAt === b.maxMergedAt
+      ? (a.tag < b.tag ? -1 : (a.tag > b.tag ? 1 : 0)) : (a.maxMergedAt < b.maxMergedAt ? -1 : 1)));
+    releases = gates.concat(orphaned);
+  } else {
+    releases = [...byTag.entries()].map(([tag, members]) => releaseOf(tag, members));
+    releases.sort((a, b) => (a.maxMergedAt === b.maxMergedAt
+      ? (a.tag < b.tag ? -1 : (a.tag > b.tag ? 1 : 0)) : (a.maxMergedAt < b.maxMergedAt ? -1 : 1)));
+  }
   releases.forEach((r, i) => { r.expanded = i >= releases.length - recentReleases; });
 
   // Unreleased merged PRs: newest merged first.

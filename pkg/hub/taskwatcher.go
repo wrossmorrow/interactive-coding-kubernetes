@@ -367,6 +367,36 @@ func (w *TaskWatcher) applyCache(c *taskCard) {
 	}
 }
 
+// boardTagsExposureCap bounds the per-repo tag list exposed by TagsByRepo
+// (the board payload's "tags" field): the fetcher caches up to 10 pages of
+// 100 tags per repo, so the cap keeps the JSON payload bounded for
+// tag-heavy repos. The newest boardTagsExposureCap tags (newest-first as
+// cached) are exposed.
+const boardTagsExposureCap = 50
+
+// TagsByRepo returns copies of each repo's cached tag list (newest-first,
+// semver-normalized by fetchTags), truncated to boardTagsExposureCap.
+// Returned slices are independent of the cache — mutating them must not
+// touch tagsData. Repos with an empty or absent list are skipped so the
+// payload's "tags" field stays omitted via omitempty.
+func (w *TaskWatcher) TagsByRepo() map[string][]BoardRelease {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := map[string][]BoardRelease{}
+	for repo, tags := range w.tagsData {
+		if len(tags) == 0 {
+			continue
+		}
+		if len(tags) > boardTagsExposureCap {
+			tags = tags[:boardTagsExposureCap]
+		}
+		cp := make([]BoardRelease, len(tags))
+		copy(cp, tags)
+		out[repo] = cp
+	}
+	return out
+}
+
 // PollOnce performs one conditional-ETag sweep across all eligible cards.
 func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	if w == nil {
