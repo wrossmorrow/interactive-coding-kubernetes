@@ -681,14 +681,16 @@ if (typeof flowState.repo !== "string") flowState.repo = "all";
 // refreshes never yank the user's scroll position.
 let flowScrollToLatest = true;
 
-// flowScrollCanvasToLatest: pin the canvas vertically to the newest end of
+// flowScrollBoxToLatest: pin the flow view vertically to the newest end of
 // the release stack (issue #339) — the bottom (newest release / Unreleased)
-// under asc sort, the top under desc. Pure-ish DOM helper; returns the
+// under asc sort, the top under desc. The vertical scroller is the outer
+// #flow-view box (overflow-y: auto; .flow-canvas has no height constraint,
+// so it only ever scrolls horizontally). Pure-ish DOM helper; returns the
 // scrollTop it applied.
-function flowScrollCanvasToLatest(canvas, sort) {
-  const max = Math.max(0, (Number(canvas && canvas.scrollHeight) || 0) - (Number(canvas && canvas.clientHeight) || 0));
+function flowScrollBoxToLatest(box, sort) {
+  const max = Math.max(0, (Number(box && box.scrollHeight) || 0) - (Number(box && box.clientHeight) || 0));
   const top = sort === "desc" ? 0 : max;
-  canvas.scrollTop = top;
+  box.scrollTop = top;
   return top;
 }
 
@@ -1051,7 +1053,7 @@ function renderFlow(data) {
   // Auto-scroll to latest (issue #330/#339): initial render and window/sort
   // changes land the user on the newest release / Unreleased end of the band
   // stack (bottom for asc, top for desc).
-  if (flowScrollToLatest) { flowScrollCanvasToLatest(flowCanvasEl, flowState.sort); flowScrollToLatest = false; }
+  if (flowScrollToLatest) { flowScrollBoxToLatest(box, flowState.sort); flowScrollToLatest = false; }
 }
 
 // Like renderBoardError (issue #271/#280): keep the mounted chrome on a

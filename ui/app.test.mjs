@@ -7601,21 +7601,21 @@ test("computeLineage is empty-safe for unknown ids and cycle-safe on blocked_by 
   assert.deepEqual([...cyc.edges].sort(), ["e1", "e2"]);
 });
 
-test("flowScrollCanvasToLatest pins the canvas to the newest end of the vertical stack (clamped at zero)", async () => {
+test("flowScrollBoxToLatest pins the outer flow view (the real vertical scroller) to the newest end of the stack (clamped at zero)", async () => {
   const env = await flowModelEnv();
   const tall = { scrollHeight: 2000, clientHeight: 500 };
-  assert.equal(env.context.flowScrollCanvasToLatest(tall, "asc"), 1500, "asc scrolls scrollHeight - clientHeight");
-  assert.equal(tall.scrollTop, 1500, "scrollTop applied to the canvas");
-  assert.equal(env.context.flowScrollCanvasToLatest({ scrollHeight: 2000, clientHeight: 500 }, "desc"), 0, "desc lands on the top (Unreleased) end");
+  assert.equal(env.context.flowScrollBoxToLatest(tall, "asc"), 1500, "asc scrolls scrollHeight - clientHeight");
+  assert.equal(tall.scrollTop, 1500, "scrollTop applied to the #flow-view box");
+  assert.equal(env.context.flowScrollBoxToLatest({ scrollHeight: 2000, clientHeight: 500 }, "desc"), 0, "desc lands on the top (Unreleased) end");
   const fits = { scrollHeight: 100, clientHeight: 500, scrollTop: 42 };
-  assert.equal(env.context.flowScrollCanvasToLatest(fits, "asc"), 0, "a canvas that fits never scrolls");
+  assert.equal(env.context.flowScrollBoxToLatest(fits, "asc"), 0, "a box whose content fits never scrolls");
   assert.equal(fits.scrollTop, 0);
   const junk = {};
-  assert.equal(env.context.flowScrollCanvasToLatest(junk, "asc"), 0, "missing metrics are safe");
+  assert.equal(env.context.flowScrollBoxToLatest(junk, "asc"), 0, "missing metrics are safe");
   assert.equal(junk.scrollTop, 0);
 });
 
-test("flow canvas auto-scrolls to the newest end on first render and window change, not on refresh", async () => {
+test("flow view auto-scrolls to the newest end on first render and window change, not on refresh", async () => {
   // The fake DOM does no layout, so feed fake scroll metrics via the
   // prototype: scrollHeight 5000 / clientHeight 500 → bottom edge = 4500.
   // (No-op setters keep FakeElement's own scrollHeight = 0 assignment legal.)
@@ -7628,25 +7628,35 @@ test("flow canvas auto-scrolls to the newest end on first render and window chan
     const env = await bootApp({ boardResponse: flowBoardFixture() });
     env.element("#view-flow").click();
     await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes after tab switch" });
-    assert.equal(flowCanvas(env)[0].scrollTop, 4500, "initial render pins the canvas to the newest (bottom) end");
+    // #flow-view (not the inner .flow-canvas) is the vertical scroller and
+    // must be pinned to the newest end.
+    const flowBox = env.element("#flow-view");
+    assert.equal(flowBox.scrollTop, 4500, "initial render pins #flow-view to the newest (bottom) end");
     // A plain re-render (repo switch) rebuilds the stage but keeps the user's
-    // scroll position: simulate the user scrolling back to 123, then assert
-    // the ACTUAL preserved value (issue #337 — the old assertion passed
-    // trivially on reset-to-zero because the whole subtree was rebuilt).
+    // scroll position: simulate the user scrolling away first and require it
+    // to stay (issue #337 — the old assertion passed trivially on
+    // reset-to-zero because the whole subtree was rebuilt).
+    flowBox.scrollTop = 123;
     const canvasBefore = flowCanvas(env)[0];
-    canvasBefore.scrollTop = 123;
     const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
     repoSel.value = "alpha/repo";
     repoSel.onchange();
     await waitFor(() => flowNodeEls(env).length >= 1 && flowCanvas(env).length === 1 && flowNodeEls(env).some((n) => n.getAttribute("data-node-kind") === "release"), { what: "repo-switch repaint" });
     assert.equal(flowCanvas(env)[0], canvasBefore, "repo switch keeps the same canvas element instance");
-    assert.equal(flowCanvas(env)[0].scrollTop, 123, "repo switch preserves the user's scroll position");
+    assert.equal(flowBox.scrollTop, 123, "repo switch does not yank the scroll");
     // Release-window change re-renders AND guides the eye back to the edge.
     const winSel = findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0];
     winSel.value = "All";
     winSel.onchange();
     await waitFor(() => flowNodeEls(env).length >= 1, { what: "window-change repaint" });
-    assert.equal(flowCanvas(env)[0].scrollTop, 4500, "window change re-scrolls to the newest end");
+    assert.equal(flowBox.scrollTop, 4500, "window change re-scrolls to the newest end");
+    // Sort flip to desc re-pins to the top (the newest band under desc).
+    flowBox.scrollTop = 4321; // simulate the user scrolled away again
+    const sortSel = findChildrenByClass(env.element("#flow-view"), "board-filter-sort")[0];
+    sortSel.value = "desc";
+    sortSel.onchange();
+    await waitFor(() => flowNodeEls(env).length >= 1, { what: "sort-change repaint" });
+    assert.equal(flowBox.scrollTop, 0, "desc sort pins #flow-view to the top (newest end)");
   } finally {
     delete FakeElement.prototype.scrollHeight;
     delete FakeElement.prototype.clientHeight;
