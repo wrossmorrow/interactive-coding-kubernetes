@@ -263,7 +263,7 @@ function buildFlowDAG(boardData, repo, opts) {
       if (st !== "active" && st !== "paused" && st !== "needs-attention") continue;
       addNode({
         id: `planner:${sid}`, kind: "planner", epoch: -1, stage: "drafts", depth: 0,
-        label: oneLine(String(s.session_name || "").trim() || "planner draft", 28),
+        label: "planner",
         title: String(s.session_name || "").trim() || "Planner session (unsubmitted draft)",
         status: st, timestamp: String(s.updated_at || s.started_at || "").trim(),
         cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
@@ -283,7 +283,7 @@ function buildFlowDAG(boardData, repo, opts) {
     const node = addNode({
       id: `planner:${sid}`, kind: "planner",
       epoch, stage: epoch === -1 ? "drafts" : "planner", depth: 0,
-      label: oneLine(String(s.session_name || "").trim() || "planner plan", 28),
+      label: "planner",
       title: String(s.session_name || "").trim() || "Planner session",
       status: String(s.status || ""), timestamp: String(s.updated_at || s.started_at || "").trim(),
       cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
@@ -302,7 +302,7 @@ function buildFlowDAG(boardData, repo, opts) {
     const name = String(s.session_name || "").trim();
     addNode({
       id: `audit:${sid}`, kind: "audit", epoch, stage: "audit", depth: 0,
-      label: oneLine(name || "Pre-release audit", 28),
+      label: "audit",
       title: name || "Pre-release audit session",
       status: String(s.status || ""), timestamp: String(s.started_at || s.updated_at || "").trim(),
       cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
@@ -367,8 +367,8 @@ function buildFlowDAG(boardData, repo, opts) {
     const k = epochIdxByTag.get(tag);
     const node = addNode({
       id: `release_draft:${sid || tag}`, kind: "release_draft", epoch: k, stage: "draft", depth: 0,
-      label: oneLine(String(s.session_name || "").trim() || `notes ${tag}`, 28),
-      title: String(s.session_name || "").trim() || `Release notes for ${tag}`,
+      label: "release notes",
+      title: tag || String(s.session_name || "").trim(),
       status: String(s.status || ""), timestamp: String(s.started_at || s.updated_at || "").trim(),
       cardKey: cardKey(c), sessionId: sid || null, url: "", badge: "", _num: k,
     });
