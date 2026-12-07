@@ -135,7 +135,7 @@ class FakeElement {
 function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardActionFailWhen = null, boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
-  workflowDispatchTarget = null } = {}) {
+  workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -209,7 +209,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // Element ids whose static HTML starts them hidden.
   for (const sel of [
     "#working", "#spinner", "#modal-backdrop", "#menu", "#dialog",
-    "#archive-banner", "#busy-banner", "#conn", "#jump", "#editor",
+    "#archive-banner", "#busy-banner", "#provision-banner", "#conn", "#jump", "#editor",
     "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
     "#board", "#flow-view", "#policy-modal", "#release-modal", "#cut-release-modal",
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
@@ -253,6 +253,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     // Shrink app.js's "Cancelling…" cancel-lock timeout so the lock-release
     // test finishes in ~20ms instead of the production 5 minutes (issue #294 review).
     CANCEL_LOCK_TIMEOUT_MS: cancelLockMs,
+    // Shrink app.js's provisioning slow-message threshold so the provisioning
+    // banner test finishes fast instead of waiting the production 25s (issue #350).
+    ...(provisionSlowMs != null ? { PROVISION_SLOW_MS: provisionSlowMs } : {}),
   };
 
   const fakeLocation = { hash };
@@ -335,7 +338,14 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (repoListStatus !== 200) return { ok: false, status: repoListStatus, statusText: "Unavailable", json: async () => ({ configured: false, repos: [], error: "github app not configured" }) };
       return ok({ configured: true, repos: repoList || [] });
     }
-    if (url === "/api/sessions" && method === "POST") return ok({ session_id: meta.session_id, session_name: body ? body.name : "", repo: body ? body.repo : "", kind: body ? body.kind : "interactive" });
+    if (url === "/api/sessions" && method === "POST") {
+      const created = { session_id: meta.session_id, session_name: body ? body.name : "", repo: body ? body.repo : "", kind: body ? body.kind : "interactive" };
+      // Detached provisioning (issue #350): the create stub only reports a
+      // status when the test arms one (e.g. "starting"); existing create tests
+      // read only created.session_id and keep working unchanged.
+      if (createStatus) created.status = createStatus;
+      return ok(created);
+    }
     if (url === "/api/sessions") {
       if (failNextSessionList) { failNextSessionList = false; throw new Error("network down"); }
       return ok({ sessions: sessionsList !== null ? sessionsList : [meta] });
@@ -416,12 +426,23 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     };
   };
 
+  // sessionStorage fake (issue #350): Map-backed, bindable as a bare vm
+  // context global (app.js references bare sessionStorage). A shared map lets
+  // a second makeEnv simulate a page reload carrying the staged prompts.
+  const ssMap = sharedSessionStorage || new Map();
+  const sessionStorageImpl = {
+    getItem: (k) => (ssMap.has(k) ? ssMap.get(k) : null),
+    setItem: (k, v) => { ssMap.set(k, String(v)); },
+    removeItem: (k) => { ssMap.delete(k); },
+  };
+
   const context = vm.createContext({
     console,
     document,
     matchMedia: matchMediaImpl,
     window: fakeWindow,
     location: fakeLocation,
+    sessionStorage: sessionStorageImpl,
     localStorage: (() => {
       const map = new Map();
       return {
@@ -443,6 +464,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   return {
     context, document, eventSources, calls, meta, location: fakeLocation,
     storage: context.localStorage._map,
+    sessionStorage: ssMap,
     storageView() { const v = context.localStorage.getItem("piworkbench.view"); return v == null ? null : JSON.parse(v); },
     element(sel) { return getEl(sel); },
     fireSessionEvent(ev) {
@@ -8062,3 +8084,231 @@ test("stored theme choice is unaffected by OS prefers-color-scheme changes", asy
   assert.equal(env.element("#tb-theme").textContent, "🌙", "icon stays truthful for the pinned palette");
 });
 
+
+// ── Provisioning banner, deferred SSE attach, staged-prompt persistence (issue #350) ──
+
+// A "starting" session meta with started_at 200ms in the past: fresh enough
+// that the provisioning banner's first paint is the normal message (below the
+// PROVISION_SLOW_MS threshold used in the tests), old enough that the elapsed
+// counter crosses 1s within ~1s of ticking.
+const startingOpts = (extra = {}) => ({
+  metaOverride: { status: "starting", running: false, started_at: new Date(Date.now() - 200).toISOString() },
+  ...extra,
+});
+
+test("starting session renders the provisioning banner (slow message after threshold) and never opens a session EventSource", async () => {
+  const env = await bootApp(startingOpts({ createStatus: "starting", provisionSlowMs: 700 }));
+  // Exercise the modal create path too: the create stub reports status "starting".
+  env.element("#btn-new").click();
+  env.element("#nm-name").value = "test-session";
+  env.element("#new-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner" });
+  assert.equal(env.element("#provision-msg").textContent, "Provisioning sandbox pod…", "initial provisioning message");
+  assert.equal(env.element("#editor").hidden, true, "editor hidden while starting");
+  assert.equal(env.element("#archive-banner").hidden, true, "no archive banner while starting");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no per-session EventSource while starting");
+  assert.ok(env.eventSources.some((e) => e.url === "/api/hub/events"), "hub events EventSource open");
+  assert.equal(env.calls.some((c) => c.url.startsWith("/s/sess_1/")), false, "no /s/{id}/* fetches while starting");
+  await waitFor(() => env.element("#provision-elapsed").textContent !== "0s", { timeoutMs: 3000, what: "elapsed tick" });
+  assert.equal(env.element("#provision-msg").textContent, "Taking longer than usual — likely pulling a new image or scaling a node…", "slow-provisioning message after PROVISION_SLOW_MS");
+});
+
+test("session_updated starting→active attaches the deferred session EventSource and clears the banner", async () => {
+  const env = await bootApp(startingOpts());
+  assert.equal(env.element("#provision-banner").hidden, false, "banner up while starting");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no session EventSource while starting");
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "active", running: true, updated_at: "2025-01-01T00:00:05Z" } });
+  await waitFor(() => env.eventSources.some((e) => e.url === "/s/sess_1/api/events"), { what: "deferred session EventSource" });
+  assert.equal(env.element("#provision-banner").hidden, true, "banner hidden once active");
+  assert.equal(env.element("#editor").hidden, false, "editor shown once active");
+  assert.equal(env.calls.some((c) => c.url.startsWith("/s/sess_1/")), false, "no /s/{id}/* fetch was made while starting");
+});
+
+test("staged Pre-release Audit prompt survives reload, is not auto-sent, and clears once sent", async () => {
+  const env1 = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse(), createStatus: "starting" });
+  await waitFor(() => findButtonByText(env1.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
+  findButtonByText(env1.element("#board"), "Pre-release Audit").click();
+  env1.element("#new-modal")._fire("submit", { preventDefault() {} });
+  const stagedKey = "piworkbench.staged.sess_1";
+  await waitFor(() => env1.sessionStorage.has(stagedKey), { what: "persisted staged prompt" });
+  assert.ok(String(env1.sessionStorage.get(stagedKey)).includes("pre-release audit"), "persisted prompt is the audit prompt");
+
+  // "Reload": a second env sharing the same sessionStorage map; the session
+  // is active now, so boot restores it and the staged prompt lands in #input.
+  const env2 = await bootApp({ sessionStorage: env1.sessionStorage, metaOverride: { status: "active", running: true }, hash: "#s/sess_1" });
+  await waitFor(() => env2.element("#input").value.includes("pre-release audit"), { what: "restored staged prompt" });
+  assert.equal(env2.calls.some((c) => c.body && c.body.type === "prompt"), false, "restored prompt is not auto-sent");
+  env2.element("#input")._fire("keydown", ENTER);
+  await waitFor(() => env2.calls.some((c) => c.url.endsWith("/api/cmd") && c.body && c.body.type === "prompt"), { what: "prompt cmd" });
+  await waitFor(() => !env2.sessionStorage.has(stagedKey), { what: "staged prompt cleared once sent" });
+  assert.equal(env2.sessionStorage.has(stagedKey), false, "staged prompt cleared once sent");
+});
+
+test("starting session settling to paused without an error hides the banner and re-selects the session", async () => {
+  const env = await bootApp(startingOpts());
+  assert.equal(env.element("#provision-banner").hidden, false, "banner up while starting");
+  // An external actor (other tab, CLI, hub reconcile) paused the session
+  // without the (paused + error) failed shape: the generic path must still
+  // drop the banner and re-derive state via re-selection. Fire the event
+  // first (the handler reads the still-starting H.currentMeta), then flip
+  // the stub's mutable meta so the re-selection refetch reports paused.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "paused", running: false, updated_at: "2025-01-01T00:00:05Z" } });
+  Object.assign(env.meta, { status: "paused", running: false });
+  await waitFor(() => env.element("#provision-banner").hidden === true, { what: "provision banner hidden" });
+  await waitFor(() => env.element("#archive-banner").hidden === false, { what: "archive banner after re-selection" });
+  assert.equal(env.element("#editor").hidden, true, "editor hidden for a paused session");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no session EventSource for a paused session");
+});
+
+test("leaving the sessions view while starting stops the provisioning banner timer", async () => {
+  const env = await bootApp(startingOpts());
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner" });
+  await waitFor(() => env.element("#provision-elapsed").textContent !== "0s", { timeoutMs: 3000, what: "elapsed tick" });
+  // Count repaints of the banner message to prove the 500ms interval stops.
+  const msg = env.element("#provision-msg");
+  let writes = 0;
+  Object.defineProperty(msg, "textContent", {
+    get() { return msg._text; },
+    set(v) { writes++; msg._text = typeof v === "string" ? v : String(v ?? ""); msg.children = []; },
+  });
+  env.element("#view-menu-factory").click();
+  assert.equal(env.element("#provision-banner").hidden, true, "banner hidden in the factory view");
+  writes = 0;
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(writes, 0, "no provisioning repaints while the read-only view is open");
+  // Returning to the sessions view restores the banner (and its timer) for a
+  // still-starting session.
+  env.element("#view-menu-sessions").click();
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "banner restored in sessions view" });
+});
+
+test("spawn failure (starting→paused+error) flips the banner to failed with a Retry that rejoins", async () => {
+  const env = await bootApp(startingOpts());
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "paused", running: false, error: "image pull timed out" } });
+  assert.equal(env.element("#provision-banner").hidden, false, "banner still visible in failed state");
+  assert.ok(env.element("#provision-banner").classList.contains("failed"), "failed styling applied");
+  assert.ok(env.element("#provision-msg").textContent.includes("image pull timed out"), "error text shown");
+  const retry = findButtonByText(env.element("#provision-actions"), "Retry");
+  assert.ok(retry, "Retry button rendered");
+  retry.click();
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_1/rejoin" && c.method === "POST"), { what: "rejoin POST" });
+});
+
+test("returning from the factory view to a live session re-derives the editor and staged prompt", async () => {
+  // Issue #350 review regression: applyView's sessions branch must re-derive
+  // the live-session state, not just the archive banner. Session starts up
+  // (editor hidden), the user switches to the factory view, the session flips
+  // to active while the read-only view owns the UI, then the user returns:
+  // the composer must be visible again and the staged prompt restored.
+  const sharedStorage = new Map([["piworkbench.staged.sess_1", "pre-release audit prompt v9"]]);
+  const env = await bootApp(startingOpts({ sessionStorage: sharedStorage }));
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner" });
+  assert.equal(env.element("#editor").hidden, true, "editor hidden while starting");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no session EventSource while starting");
+  env.element("#view-menu-factory").click();
+  assert.equal(env.element("#view-factory").classList.contains("active"), true, "factory view open");
+  // The session settles to active while the factory view owns the UI: only
+  // the hub event handler's state updates run, no session-side repaint.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "active", running: true, updated_at: "2025-01-01T00:00:05Z" } });
+  await waitFor(() => env.element("#view-bubble-label").textContent === "factory", { what: "still in factory view" });
+  env.element("#view-menu-sessions").click();
+  await waitFor(() => env.element("#editor").hidden === false, { what: "editor shown for the live session" });
+  await waitFor(() => env.element("#input").value.includes("pre-release audit"), { what: "staged prompt restored in the composer" });
+  assert.equal(env.element("#provision-banner").hidden, true, "no stale provisioning banner");
+  // The deferred session EventSource must be attached on the return path:
+  // the flip to active happened in a read-only view, so the session_updated
+  // handler never connected it — without the reattach the transcript and
+  // working indicator would stay dead until the user re-selects the session.
+  await waitFor(() => env.eventSources.some((e) => e.url === "/s/sess_1/api/events"), { what: "deferred session EventSource attached on return" });
+});
+
+test("returning from the factory view after an active→starting flip hides the composer", async () => {
+  // Issue #350 review regression: a session that flipped live→starting while
+  // a read-only view was open must not keep a live composer visible beside
+  // the provisioning banner on return — the read-only branch of applyView
+  // never hides #editor, so the sessions branch has to do it.
+  const env = await bootApp();
+  await waitFor(() => env.element("#editor").hidden === false, { what: "editor for the live session" });
+  env.element("#view-menu-factory").click();
+  // The flip to 'starting' happens in the factory view: hub-event state
+  // updates run, but no session-side repaint (and no editor hide) there.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "starting", running: false, started_at: new Date(Date.now() - 200).toISOString(), updated_at: "2025-01-01T00:00:05Z" } });
+  env.element("#view-menu-sessions").click();
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner on return" });
+  assert.equal(env.element("#editor").hidden, true, "composer hidden while starting");
+  assert.equal(env.element("#archive-banner").hidden, true, "no archive banner while starting");
+});
+
+test("automated session selected while starting clears the provision banner when it flips to active", async () => {
+  // Issue #350 review regression: the automated branch of the session_updated
+  // handler must not leave the provision banner (and its 500ms elapsed
+  // interval) stuck when an ARC session selected while 'starting' settles
+  // into active.
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "starting", running: false, started_at: new Date(Date.now() - 200).toISOString() },
+    transcriptResponses: [
+      { messages: [userMsg("turn one")] },
+      { messages: [userMsg("turn one"), { role: "assistant", content: [{ type: "text", text: "turn two" }] }] },
+    ],
+  });
+  assert.equal(env.element("#provision-banner").hidden, false, "banner up while the automated session is starting");
+  assert.equal(env.element("#editor").hidden, true, "editor hidden while starting");
+  await waitFor(() => env.element("#provision-elapsed").textContent !== "0s", { timeoutMs: 3000, what: "elapsed tick" });
+  env.fireHubEvent({ type: "session_updated", session: { ...automatedMeta, status: "active", running: true, updated_at: "2025-01-01T00:00:05Z" } });
+  await waitFor(() => env.element("#provision-banner").hidden === true, { what: "provision banner cleared on active" });
+  await waitFor(() => env.calls.some((c) => c.url.endsWith("/transcript")), { what: "transcript re-fetched for the active automated run" });
+  assert.equal(env.element("#editor").hidden, true, "editor stays hidden for the automated session");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no interactive session EventSource for the automated session");
+  // The banner timer must be torn down with the banner: no more repaints.
+  const msg = env.element("#provision-msg");
+  let writes = 0;
+  Object.defineProperty(msg, "textContent", {
+    get() { return msg._text; },
+    set(v) { writes++; msg._text = typeof v === "string" ? v : String(v ?? ""); msg.children = []; },
+  });
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(writes, 0, "no provisioning repaints after the banner cleared");
+});
+
+test("automated session settling starting→paused+error re-shows the archive banner instead of dropping all failure feedback", async () => {
+  // Issue #350 review regression: the automated branch of session_updated
+  // hid the provision banner on any settle out of 'starting', but only
+  // re-showed the archive banner for active→non-active. A starting→paused
+  // (or any non-active) automated session must show the archive banner so
+  // the failure state and Fork affordance stay visible.
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "starting", running: false, started_at: new Date(Date.now() - 200).toISOString() },
+    transcriptResponses: [{ messages: [userMsg("turn one")] }],
+  });
+  assert.equal(env.element("#provision-banner").hidden, false, "banner up while the automated session is starting");
+  env.fireHubEvent({ type: "session_updated", session: { ...automatedMeta, status: "paused", running: false, error: "image pull timed out", updated_at: "2025-01-01T00:00:05Z" } });
+  await waitFor(() => env.element("#provision-banner").hidden === true, { what: "provision banner cleared on settle" });
+  await waitFor(() => env.element("#archive-banner").hidden === false, { what: "archive banner shown on settle to paused" });
+  assert.ok(env.element("#archive-msg").textContent.includes("paused"), "archive banner reports the paused state");
+  assert.ok(findButtonByText(env.element("#archive-actions"), "Fork Session"), "Fork affordance visible for the failed automated session");
+  assert.equal(env.element("#editor").hidden, true, "editor stays hidden for the automated session");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no interactive session EventSource for the automated session");
+});
+
+test("failed provision banner re-arms when the session transitions paused+error back to starting", async () => {
+  // Issue #350 review regression: after the failed banner (with Retry) is
+  // armed, prevMeta.status is 'paused', so a later 'starting' session_updated
+  // (hub re-provisioning) used to fall into the generic branch and leave the
+  // stale 'failed' banner lingering. It must re-arm the provisioning banner
+  // and its timer, then settle normally back to active.
+  const env = await bootApp(startingOpts());
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "paused", running: false, error: "image pull timed out", updated_at: "2025-01-01T00:00:05Z" } });
+  assert.equal(env.element("#provision-banner").hidden, false, "failed banner still up");
+  assert.ok(env.element("#provision-banner").classList.contains("failed"), "failed styling applied");
+  // The hub re-provisions (e.g. the user clicked Retry): back to 'starting'.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "starting", running: false, error: "", started_at: new Date(Date.now() - 200).toISOString(), updated_at: "2025-01-01T00:00:10Z" } });
+  assert.equal(env.element("#provision-banner").hidden, false, "banner re-armed while re-provisioning");
+  assert.equal(env.element("#provision-banner").classList.contains("failed"), false, "failed styling cleared");
+  assert.ok(env.element("#provision-msg").textContent.includes("Provisioning sandbox pod"), "fresh provisioning message");
+  assert.equal(findButtonByText(env.element("#provision-actions"), "Retry"), null, "no stale Retry button while re-provisioning");
+  await waitFor(() => env.element("#provision-elapsed").textContent !== "0s", { timeoutMs: 3000, what: "elapsed timer re-armed" });
+  // The re-armed banner must still settle to active like the first attempt.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "active", running: true, updated_at: "2025-01-01T00:00:15Z" } });
+  await waitFor(() => env.element("#provision-banner").hidden === true, { what: "banner cleared once active again" });
+  assert.equal(env.element("#editor").hidden, false, "editor shown once active again");
+});

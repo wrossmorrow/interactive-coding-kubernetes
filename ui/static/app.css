@@ -245,6 +245,7 @@ button, input, select { font: inherit; color: inherit; }
 .badge.paused { color: var(--warning); border-color: var(--warning); }
 .badge.needs-attention { color: var(--accent); border-color: var(--accent); }
 .badge.closed { color: var(--dim); border-color: var(--borderMuted); }
+.badge.starting { color: var(--accent); border-color: var(--accent); }
 .badge.fail { color: var(--error); border-color: var(--error); }
 .badge.wip-badge {
   display: inline-flex; align-items: center; gap: 4px;
@@ -296,6 +297,16 @@ button, input, select { font: inherit; color: inherit; }
 #archive-banner.failed { border-left: 2px solid var(--error); background: var(--toolErrorBg); }
 #archive-banner.failed #archive-msg { color: var(--error); }
 #archive-actions { display: flex; gap: 8px; }
+
+#provision-banner {
+  flex: none; display: flex; align-items: center; gap: 10px;
+  padding: 8px 16px; background: var(--selectedBg); border-bottom: 1px solid var(--borderAccent);
+  font-size: 12.5px; color: var(--fg);
+}
+#provision-banner[hidden] { display: none; }
+#provision-banner.failed { border-left: 2px solid var(--error); background: var(--toolErrorBg); }
+#provision-banner.failed #provision-msg { color: var(--error); }
+#provision-actions { display: flex; gap: 8px; }
 
 /* ---------- transcript ---------- */
 #scroll { flex: 1; overflow-y: auto; overflow-anchor: none; scrollbar-color: var(--border) transparent; }
