@@ -7397,12 +7397,18 @@ test("flow canvas auto-scrolls to the latest on first render and window change, 
     env.element("#view-flow").click();
     await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes after tab switch" });
     assert.equal(flowCanvas(env)[0].scrollLeft, 4500, "initial render pins the canvas to the right edge");
-    // A plain re-render (repo switch) keeps the user's scroll position.
+    // A plain re-render (repo switch) rebuilds the stage but keeps the user's
+    // scroll position: simulate the user scrolling back to 123, then assert
+    // the ACTUAL preserved value (issue #337 — the old assertion passed
+    // trivially on reset-to-zero because the whole subtree was rebuilt).
+    const canvasBefore = flowCanvas(env)[0];
+    canvasBefore.scrollLeft = 123;
     const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
     repoSel.value = "alpha/repo";
     repoSel.onchange();
     await waitFor(() => flowNodeEls(env).length >= 1 && flowCanvas(env).length === 1 && flowNodeEls(env).some((n) => n.getAttribute("data-node-kind") === "release"), { what: "repo-switch repaint" });
-    assert.notEqual(flowCanvas(env)[0].scrollLeft, 4500, "repo switch does not yank the scroll");
+    assert.equal(flowCanvas(env)[0], canvasBefore, "repo switch keeps the same canvas element instance");
+    assert.equal(flowCanvas(env)[0].scrollLeft, 123, "repo switch preserves the user's scroll position");
     // Release-window change re-renders AND guides the eye back to the edge.
     const winSel = findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0];
     winSel.value = "All";
@@ -7413,6 +7419,44 @@ test("flow canvas auto-scrolls to the latest on first render and window change, 
     delete FakeElement.prototype.scrollWidth;
     delete FakeElement.prototype.clientWidth;
   }
+});
+
+test("flow board_updated/session_updated repaints keep the same chrome instances and canvas scroll (issue #337)", async () => {
+  // Mirrors the #271 board test: hub-event repaints must not rebuild #flow-view
+  // wholesale — the canvas scroll, #flow-view scroll, and toolbar select DOM
+  // instances all survive an unchanged-payload repaint.
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  await waitFor(() => flowNodeEls(env).length >= 2, { what: "flow nodes" });
+  await waitFor(() => env.boardCalls() >= 2, { what: "auth-resolution repaint settled" });
+  const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+  const winSel = findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0];
+  const canvas = flowCanvas(env)[0];
+  canvas.scrollLeft = 123;
+  env.element("#flow-view").scrollTop = 45;
+
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "debounced board_updated refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+
+  assert.equal(flowCanvas(env)[0], canvas, "canvas element is the same instance across the repaint");
+  assert.equal(flowCanvas(env)[0].scrollLeft, 123, "canvas scrollLeft preserved across the repaint");
+  assert.equal(env.element("#flow-view").scrollTop, 45, "#flow-view scrollTop preserved across the repaint");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0], repoSel, "repo select is the same element instance");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0], winSel, "window select is the same element instance");
+  assert.ok(flowNodeEls(env).length >= 2, "nodes still rendered after the repaint");
+
+  // session_updated (fired for ANY session, any repo) must not yank the
+  // canvas either.
+  const calls2 = env.boardCalls();
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:12Z" } });
+  await waitFor(() => env.boardCalls() > calls2, { what: "debounced session_updated refetch" });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(flowCanvas(env)[0], canvas, "canvas survives the session_updated repaint");
+  assert.equal(flowCanvas(env)[0].scrollLeft, 123, "scrollLeft still preserved after session_updated");
+  assert.equal(env.element("#flow-view").scrollTop, 45, "#flow-view scrollTop still preserved");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0], repoSel, "repo select is still the same instance");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0], winSel, "window select is still the same instance");
 });
 
 test("flow node hover lights the connected lineage, dims the rest, and clears on leave", async () => {

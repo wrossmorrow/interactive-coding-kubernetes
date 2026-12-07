@@ -13,7 +13,12 @@
 // upstream + downstream closure (computeLineage) and dims the rest via
 // .is-lineage/.is-dimmed classes (pure CSS transition, no re-render); the
 // canvas auto-scrolls to the latest release on first render and after a
-// release-window change. No boot() here (metrics.js boots last).
+// release-window change. renderFlow() is the in-place update path (issue
+// #337, mirroring renderBoard/mountBoardChrome from #271): the toolbar and
+// .flow-canvas mount once, repaints sync chrome values and only rebuild the
+// stage when the DAG signature changes, so the canvas scroll, toolbar
+// focus/hover, and lineage hover survive SSE-driven refreshes. No boot() here
+// (metrics.js boots last).
 
 // ── model constants (pure layout; the renderer mirrors them via node x/y/w/h) ──
 
@@ -560,6 +565,20 @@ function flowScrollCanvasToLatest(canvas) {
   return max;
 }
 
+// ── in-place render state (issue #337, mirroring #271's mountBoardChrome) ──
+
+// Mounted-once chrome refs: the toolbar selects and the persistent
+// .flow-canvas scroll container. null = chrome not mounted (first render, or
+// dropped while a Card Detail occupies the pane).
+let flowRepoSel = null;
+let flowWinSel = null;
+let flowCanvasEl = null;
+let flowRepoOptionsKey = null; // distinct-repo list the options were last built from
+let flowDagSig = null; // signature of the DAG last painted into the canvas
+// cardKey → card for the latest payload; node click handlers read this at
+// click time (survives skipped repaints whose closures would be stale).
+let flowByKey = new Map();
+
 const flowWinLimit = (win) => (win === "All" ? Infinity : Number(win) || FLOW_DEFAULT_WINDOW);
 
 // The effective repo: the selected one, or when "all", the most recently
@@ -589,8 +608,10 @@ function flowDotClass(n) {
 // One absolutely positioned node card: line 1 = ID/kind badge + status dot +
 // optional run badge, line 2 = truncated title. Native title tooltip carries
 // the full title + timestamp. Clicks: issue/pr → Card Detail; planner/audit/
-// release_draft → the session in the sessions view; release → GitHub.
-function flowNodeEl(n, byKey) {
+// release_draft → the session in the sessions view; release → GitHub. Card
+// lookups resolve through flowByKey at click time so a card node that
+// survived a skipped (unchanged-signature) repaint never opens stale data.
+function flowNodeEl(n) {
   const node = el("div", `flow-node flow-node-${n.kind}`);
   node.style.left = `${n.x}px`;
   node.style.top = `${n.y}px`;
@@ -605,7 +626,7 @@ function flowNodeEl(n, byKey) {
   node.title = `${n.title}${n.timestamp ? " · " + n.timestamp : ""}`;
   node.onclick = () => {
     if ((n.kind === "issue" || n.kind === "pr") && n.cardKey) {
-      const card = byKey.get(n.cardKey);
+      const card = flowByKey.get(n.cardKey);
       if (card) openCardDetail(card);
     } else if (n.kind === "release") {
       if (n.url && typeof window !== "undefined" && typeof window.open === "function") window.open(n.url, "_blank");
@@ -683,9 +704,101 @@ function flowClearHoverClasses(nodeEls, edgePaths) {
   for (const [, p] of edgePaths) { p.classList.remove("is-lineage"); p.classList.remove("is-dimmed"); }
 }
 
+// mountFlowChrome builds the persistent flow-view structure once (issue
+// #337, mirroring mountBoardChrome): the .board-head toolbar with the repo
+// and release-window selects (change handlers wired once) and the
+// .flow-canvas scroll container. Later repaints never replace these
+// elements — they only sync select values and repopulate the stage, so
+// focus/hover/open-dropdown state and the canvas scroll survive.
+function mountFlowChrome(box) {
+  box.textContent = "";
+  const head = el("div", "board-head");
+  head.append(el("span", "board-title", "flow"));
+  const filters = el("div", "board-filters");
+  const repoWrap = el("label", "board-filter-item");
+  repoWrap.append(el("span", "board-filter-label", "Repo"));
+  flowRepoSel = el("select", "board-filter-repo");
+  // "all" resolves to the most recently active repo; changing either select
+  // re-renders without a refetch.
+  flowRepoSel.onchange = () => {
+    flowState.repo = flowRepoSel.value;
+    store.set("flowState", { repo: flowState.repo, win: flowState.win });
+    renderFlow(lastBoardData);
+  };
+  repoWrap.append(flowRepoSel);
+  const winWrap = el("label", "board-filter-item");
+  winWrap.append(el("span", "board-filter-label", "Releases"));
+  flowWinSel = el("select", "board-filter-window");
+  for (const [value, label] of [["5", "Last 5"], ["10", "Last 10"], ["All", "All"]]) {
+    const o = el("option", null, label); o.value = value; flowWinSel.append(o);
+  }
+  flowWinSel.value = flowState.win;
+  flowWinSel.onchange = () => {
+    flowState.win = flowWinSel.value;
+    store.set("flowState", { repo: flowState.repo, win: flowState.win });
+    flowScrollToLatest = true; // new window → guide the eye to the newest edge
+    renderFlow(lastBoardData);
+  };
+  winWrap.append(flowWinSel);
+  filters.append(repoWrap, winWrap);
+  head.append(filters);
+  box.append(head);
+  flowCanvasEl = el("div", "flow-canvas");
+  box.append(flowCanvasEl);
+}
+
+// dropFlowChrome forgets the mounted chrome so the next renderFlow remounts
+// it cleanly (called when a Card Detail occupies the pane, mirroring
+// renderBoard's boardCardsContainer = null on the detail path).
+function dropFlowChrome() {
+  flowRepoSel = null;
+  flowWinSel = null;
+  flowCanvasEl = null;
+  flowRepoOptionsKey = null;
+  flowDagSig = null;
+}
+
+// syncFlowChrome syncs the mounted toolbar to a fresh payload in place:
+// rebuilds the repo <option> list only when the distinct repo set changes,
+// restores the resolved repo value, and syncs the window select. Returns the
+// resolved repo. Never replaces the select DOM instances.
+function syncFlowChrome(allCards) {
+  const repos = distinctBoardRepos(allCards);
+  const repo = flowResolveRepo(allCards, flowState.repo);
+  const value = repos.includes(repo) ? repo : (repos.length ? repos[0] : "all");
+  const key = repos.join("\u0000");
+  if (key !== flowRepoOptionsKey) {
+    flowRepoOptionsKey = key;
+    flowRepoSel.textContent = "";
+    for (const [v, label] of [["all", "All repos"], ...repos.map((r) => [r, r])]) {
+      const o = el("option", null, label); o.value = v; flowRepoSel.append(o);
+    }
+  }
+  if (flowRepoSel.value !== value) flowRepoSel.value = value;
+  if (flowWinSel.value !== flowState.win) flowWinSel.value = flowState.win;
+  return value;
+}
+
+// flowDagSignature: a cheap content fingerprint of a built DAG (repo + window
+// + sorted node id/kind/geometry/status/label + sorted edge ids). When a
+// repaint's signature matches the last rendered one, the canvas is left
+// untouched — no DOM churn during webhook bursts, and a lineage hover under
+// a stationary cursor (#330) keeps its mouseenter state.
+function flowDagSignature(repo, win, dag) {
+  const nodes = [...dag.nodes]
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map((n) => `${n.id}|${n.kind}|${n.x},${n.y},${n.w},${n.h}|${n.status}|${n.label}`)
+    .join(";");
+  const edges = dag.edges.map((e) => e.id).sort().join(";");
+  return `${repo}|${win}|${dag.width}x${dag.height}|${nodes}|${edges}`;
+}
+
 // renderFlow: single render entry for the flow view (called by the family
-// loadBoard()). Mirrors renderBoard's Card Detail path; otherwise renders
-// toolbar + layered-DAG canvas into #flow-view.
+// loadBoard()). In-place update path (issue #337, mirroring renderBoard):
+// the chrome mounts once; each repaint only syncs select values and, when
+// the DAG signature changed, repopulates the stage inside the persistent
+// .flow-canvas — the canvas and #flow-view scroll positions survive every
+// hub-event repaint, and unchanged repaints do nothing beyond chrome sync.
 function renderFlow(data) {
   lastBoardData = data || null;
   const box = $("#flow-view");
@@ -696,62 +809,41 @@ function renderFlow(data) {
       boardDetailOpen = false; boardDetailKey = null;
       if ((location.hash || "").startsWith("#task/")) location.hash = "";
     } else {
-      const scrollTop = box.scrollTop; renderCardDetail(card); box.scrollTop = scrollTop; return;
+      // The detail replaces the whole pane: drop the mounted chrome so it
+      // remounts cleanly when the detail closes (mirrors renderBoard).
+      const scrollTop = box.scrollTop;
+      dropFlowChrome();
+      renderCardDetail(card);
+      box.scrollTop = scrollTop;
+      return;
     }
   }
-  box.textContent = "";
+  if (!flowCanvasEl) mountFlowChrome(box);
   const allCards = data && Array.isArray(data.cards) ? data.cards : [];
-
-  // Toolbar: repo select + release-window select (board filter classes).
-  // "all" resolves to the most recently active repo; changing either
-  // re-renders without a refetch.
-  const head = el("div", "board-head");
-  head.append(el("span", "board-title", "flow"));
-  const filters = el("div", "board-filters");
-  const repoWrap = el("label", "board-filter-item");
-  repoWrap.append(el("span", "board-filter-label", "Repo"));
-  const repoSel = el("select", "board-filter-repo");
-  const repos = distinctBoardRepos(allCards);
-  for (const [value, label] of [["all", "All repos"], ...repos.map((r) => [r, r])]) {
-    const o = el("option", null, label); o.value = value; repoSel.append(o);
-  }
-  const repo = flowResolveRepo(allCards, flowState.repo);
-  repoSel.value = repos.includes(repo) ? repo : (repos.length ? repos[0] : "all");
-  repoSel.onchange = () => {
-    flowState.repo = repoSel.value;
-    store.set("flowState", { repo: flowState.repo, win: flowState.win });
-    renderFlow(lastBoardData);
-  };
-  repoWrap.append(repoSel);
-  const winWrap = el("label", "board-filter-item");
-  winWrap.append(el("span", "board-filter-label", "Releases"));
-  const winSel = el("select", "board-filter-window");
-  for (const [value, label] of [["5", "Last 5"], ["10", "Last 10"], ["All", "All"]]) {
-    const o = el("option", null, label); o.value = value; winSel.append(o);
-  }
-  winSel.value = flowState.win;
-  winSel.onchange = () => {
-    flowState.win = winSel.value;
-    store.set("flowState", { repo: flowState.repo, win: flowState.win });
-    flowScrollToLatest = true; // new window → guide the eye to the newest edge
-    renderFlow(lastBoardData);
-  };
-  winWrap.append(winSel);
-  filters.append(repoWrap, winWrap);
-  head.append(filters);
-  box.append(head);
+  flowByKey = new Map(allCards.map((c) => [cardKey(c), c]));
+  const repo = syncFlowChrome(allCards);
 
   if (!allCards.length) {
-    box.append(el("div", "board-empty", "No board cards yet."));
+    flowDagSig = null;
+    flowCanvasEl.textContent = "";
+    flowCanvasEl.append(el("div", "board-empty", "No board cards yet."));
     return;
   }
   const dag = buildFlowDAG(data, repo, { releaseWindow: flowWinLimit(flowState.win) });
+  const sig = flowDagSignature(repo, flowState.win, dag);
+  if (sig === flowDagSig && flowCanvasEl.children.length && !flowScrollToLatest) {
+    return; // unchanged DAG: chrome sync only — no flicker, hover state kept
+  }
+  flowDagSig = sig;
   if (!dag.nodes.length) {
-    box.append(el("div", "board-empty", `No flow cards for ${repo || "(repo unknown)"}.`));
+    flowCanvasEl.textContent = "";
+    flowCanvasEl.append(el("div", "board-empty", `No flow cards for ${repo || "(repo unknown)"}.`));
     return;
   }
-  const byKey = new Map(allCards.map((c) => [cardKey(c), c]));
-  const canvas = el("div", "flow-canvas");
+  // Rebuild the stage inside the persistent canvas: replacing the stage (not
+  // the canvas) keeps .flow-canvas's scrollLeft/scrollTop untouched, except
+  // when flowScrollToLatest pins it to the newest edge (issue #330).
+  flowCanvasEl.textContent = "";
   const stage = el("div", "flow-stage");
   stage.style.width = `${dag.width}px`;
   stage.style.height = `${dag.height}px`;
@@ -765,7 +857,7 @@ function renderFlow(data) {
   }
   const nodeEls = new Map(); // node id → element (lineage hover targets)
   for (const n of dag.nodes) {
-    const nodeEl = flowNodeEl(n, byKey);
+    const nodeEl = flowNodeEl(n);
     nodeEls.set(n.id, nodeEl);
     // Lineage hover (issue #330): mouseenter lights the full upstream +
     // downstream connected lineage and dims the rest; mouseleave restores.
@@ -774,18 +866,21 @@ function renderFlow(data) {
     nodeEl.addEventListener("mouseleave", () => flowClearHoverClasses(nodeEls, edgePaths));
     stage.append(nodeEl);
   }
-  canvas.append(stage);
-  box.append(canvas);
+  flowCanvasEl.append(stage);
   // Auto-scroll to latest (issue #330): initial render and window changes
   // land the user on the newest release / Unreleased edge of the canvas.
-  if (flowScrollToLatest) { flowScrollCanvasToLatest(canvas); flowScrollToLatest = false; }
+  if (flowScrollToLatest) { flowScrollCanvasToLatest(flowCanvasEl); flowScrollToLatest = false; }
 }
 
-// Like renderBoardError: a transient /api/board failure must never clobber
-// an open Card Detail.
+// Like renderBoardError (issue #271/#280): keep the mounted chrome on a
+// transient /api/board failure and paint the error in the canvas region
+// instead of replacing the whole #flow-view; never clobber an open Card
+// Detail. The error clears flowDagSig so the next good payload rebuilds.
 function renderFlowError(e) {
   if (boardDetailOpen) return;
   const box = $("#flow-view");
-  box.textContent = "";
-  box.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}.`));
+  if (!flowCanvasEl) mountFlowChrome(box);
+  flowDagSig = null;
+  flowCanvasEl.textContent = "";
+  flowCanvasEl.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}.`));
 }
