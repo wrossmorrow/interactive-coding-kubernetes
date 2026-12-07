@@ -2575,14 +2575,14 @@ $("#issue-modal").addEventListener("submit", async (e) => {
       const next = nextUnsubmittedDraft(batch);
       if (next == null) {
         closeIssueModal(true);
-        if (currentView() === VIEWS.FACTORY) void loadBoard();
+        if (isBoardFamilyView()) void loadBoard();
       } else {
         selectDraftRow(next);
       }
       return;
     }
     closeIssueModal(true);
-    if (currentView() === VIEWS.FACTORY) void loadBoard();
+    if (isBoardFamilyView()) void loadBoard();
   } catch (err) {
     showError((err && err.message) || "issue creation failed");
   } finally {

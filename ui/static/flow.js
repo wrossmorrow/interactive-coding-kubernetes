@@ -111,7 +111,9 @@ function buildFlowGraph(boardData, repo) {
     if (!usedRows.has(n.depth)) usedRows.set(n.depth, new Set());
     const rows = usedRows.get(n.depth);
     let row = -1;
-    if (n.deps.length && !rows.has(n.deps[0].track)) row = n.deps[0].track;
+    // Cyclic deps have no track yet (undefined), so only copy a real dep track.
+    const depTrack = n.deps[0] && n.deps[0].track;
+    if (depTrack != null && !rows.has(depTrack)) row = depTrack;
     const mate = row < 0 ? nodes.find((m) => m !== n && m.depth === n.depth && m.track != null && flowSharePlanner(n, m)) : null;
     if (mate && !rows.has(mate.track + 1)) row = mate.track + 1;
     else if (mate && mate.track - 1 >= 0 && !rows.has(mate.track - 1)) row = mate.track - 1;

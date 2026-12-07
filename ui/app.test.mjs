@@ -6944,6 +6944,8 @@ test("buildFlowGraph flags cycles with equal finite depths and places planner-sh
   assert.equal(g.waves[0].cyclic, true);
   const a = flowNode(g, 20), b = flowNode(g, 21);
   assert.equal(a.depth, b.depth, "cycle members share a depth");
+  assert.ok(Number.isInteger(a.track) && a.track >= 0 && Number.isInteger(b.track) && b.track >= 0,
+    "cyclic deps without a placed track still yield finite integer tracks (no undefined) ");
   const planner = { session_id: "sess_p", session_kind: "planner", session_name: "plan two", status: "closed", archived: false, issue_numbers: [22, 23] };
   const g2 = env.context.buildFlowGraph({ cards: [flowCard({ issue: 22, sessions: [planner] }), flowCard({ issue: 23, sessions: [planner] })] }, "alpha/repo");
   assert.equal(Math.abs(flowNode(g2, 22).track - flowNode(g2, 23).track), 1, "planner-sharing cards land on adjacent tracks");
@@ -6970,7 +6972,10 @@ test("flow view boots into the causal canvas; 'all' resolves to the most recentl
   const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
   assert.ok(env.element("#view-flow").classList.contains("active"), "flow tab active");
   assert.equal(env.element("#board").hidden, true, "factory board stays hidden");
-  assert.equal(env.boardCalls(), 1, "/api/board fetched once at boot");
+  // Boot fetch + one auth-resolution refresh: loadAuthInfo repaints every
+  // board-family view (isBoardFamilyView), so the flow view repaints once
+  // auth resolves — same as the factory board.
+  await waitFor(() => env.boardCalls() >= 2, { what: "auth-refresh board repaint" });
   await waitFor(() => flowCanvas(env).length === 1, { what: "flow canvas" });
   assert.ok(flowPills(env).length >= 2, "pills rendered for the resolved repo (beta: 2 cards)");
   const sel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
@@ -6998,4 +7003,23 @@ test("flow pill click opens Card Detail in #flow-view and back returns to the ca
   back.click();
   await waitFor(() => flowCanvas(env).length === 1 && findChildrenByClass(env.element("#flow-view"), "card-detail").length === 0, { what: "canvas restored" });
   assert.equal(env.location.hash, "", "hash cleared on back");
+});
+
+test("Shift+Tab in the flow view does not cycle the thinking level", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  let prevented = false;
+  env.document._fire("keydown", { key: "Tab", shiftKey: true, target: env.document.body, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "preventDefault not called in the flow view");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cycleCalls(env).length, 0, "no cycle_thinking_level in the flow view");
+});
+
+test("issue-modal submit refreshes the board in the flow view", async () => {
+  const env = await bootApp({ storedView: "flow", meResponse: wipMe, boardResponse: flowBoardFixture() });
+  const before = env.boardCalls();
+  env.element("#im-repo").value = "alpha/repo";
+  env.element("#im-title").value = "flow view refresh probe";
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/issues"), { what: "issues POST" });
+  await waitFor(() => env.boardCalls() > before, { what: "board refresh after create from flow view" });
 });

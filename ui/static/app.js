@@ -888,7 +888,7 @@ async function updateSessionSettings(id, patch) {
   H.sessions.set(id, updated);
   if (H.currentId === id) { H.currentMeta = updated; paintTopbar(updated); }
   paintSidebar();
-  if (currentView() === VIEWS.FACTORY) void loadBoard();
+  if (isBoardFamilyView()) void loadBoard();
 }
 
 // fmtEndedAt renders an ISO timestamp as a human-readable UTC date/time
@@ -1178,7 +1178,7 @@ function releaseCancelLock(id) {
   const timer = setTimeout(() => {
     if (!cancellingSessions.delete(id)) return; // already released
     if (H.currentId === id && H.currentMeta && canCancelAutomatedRun(H.currentMeta)) paintTopbar(H.currentMeta);
-    if (currentView() === VIEWS.FACTORY) void loadBoard();
+    if (isBoardFamilyView()) void loadBoard();
   }, CANCEL_LOCK_TIMEOUT_MS);
   // node:test env: never hold the test event loop open for a pending lock.
   if (timer && typeof timer.unref === "function") timer.unref();
@@ -1228,7 +1228,7 @@ async function cancelAutomatedSession(id, runId = "") {
       // the card from the Cancel run click would keep its stale pre-cancel
       // state until the next SSE/board refresh. Repaint the board here so it
       // promptly returns to the closed/stale card.
-      if (currentView() === VIEWS.FACTORY) void loadBoard();
+      if (isBoardFamilyView()) void loadBoard();
       toast("Run already ended on GitHub; marked session closed.");
     } catch (e) {
       toast(`cancel: run ended on GitHub, but refresh failed: ${e.message}`, "error");
@@ -1569,7 +1569,7 @@ async function loadAuthInfo() {
   // Auth resolution can flip write access after the topbar/board first
   // rendered — re-render so the controls appear (or are removed) without a
   // full reload.
-  if (currentView() === VIEWS.FACTORY) void loadBoard();
+  if (isBoardFamilyView()) void loadBoard();
   if (H.currentMeta) paintTopbar(H.currentMeta);
 }
 
@@ -2311,14 +2311,14 @@ document.addEventListener("keydown", (e) => {
 // control (the composer relies on Shift+Enter, and plain Shift+Tab must keep
 // working in inputs), never when focus sits on another interactive element
 // (footer chips are <button>s — the cycle would trap keyboard focus), and not
-// in the read-only factory view.
+// in read-only board-family views (factory or flow).
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Tab" || !e.shiftKey) return;
   const t = e.target;
   const tag = t && t.tagName ? t.tagName.toUpperCase() : "";
   const focusable = t && (t.isContentEditable || (typeof t.tabIndex === "number" && t.tabIndex >= 0));
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "A" || focusable) return;
-  if (currentView() === VIEWS.FACTORY) return;
+  if (isBoardFamilyView()) return;
   e.preventDefault();
   cmd("cycle_thinking_level").then(() => refreshStats());
 });
