@@ -229,7 +229,7 @@ function buildFlowDAG(boardData, repo, opts) {
       if (!issueNode) {
         issueNode = addNode({
           id, kind: "issue", epoch: where.epoch, stage: "issues", depth: 0,
-          label: `#${issue.number}`,
+          label: `Issue #${issue.number}`,
           title: String(issue.title || "").trim() || `Issue #${issue.number}`,
           status: merged ? "merged" : "open",
           timestamp: String(issue.updated_at || issue.closed_at || "").trim(),
