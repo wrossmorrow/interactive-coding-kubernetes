@@ -396,9 +396,29 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     close() { this.readyState = 2; }
   }
 
+  // matchMedia stub (issue #326 review): tracks change listeners on
+  // prefers-color-scheme so tests can simulate an OS scheme flip. Defaults to
+  // "system dark" so behavior matches a harness without matchMedia.
+  let systemLight = false;
+  const mediaListeners = [];
+  const matchMediaImpl = (query) => {
+    const isLight = query === "(prefers-color-scheme: light)";
+    return {
+      get matches() { return isLight ? systemLight : false; },
+      addEventListener(type, fn) { if (isLight && type === "change") mediaListeners.push(fn); },
+      removeEventListener(type, fn) {
+        if (isLight && type === "change") {
+          const i = mediaListeners.indexOf(fn);
+          if (i >= 0) mediaListeners.splice(i, 1);
+        }
+      },
+    };
+  };
+
   const context = vm.createContext({
     console,
     document,
+    matchMedia: matchMediaImpl,
     window: fakeWindow,
     location: fakeLocation,
     localStorage: (() => {
@@ -556,6 +576,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     releaseTranscriptFetch(index) {
       const g = transcriptFetchGates && transcriptFetchGates[index];
       if (g) g.resolve();
+    },
+    setSystemLight(v) {
+      systemLight = v;
+      for (const fn of [...mediaListeners]) fn({ matches: systemLight });
     },
   };
 }
@@ -7050,4 +7074,23 @@ test("#tb-theme click flips data-theme and persists to localStorage", async () =
   assert.equal(env.document.documentElement.getAttribute("data-theme"), "dark");
   assert.equal(JSON.parse(env.storage.get("piworkbench.theme")), "dark");
   assert.equal(env.element("#tb-theme").textContent, "☀");
+});
+
+test("OS prefers-color-scheme change flips the #tb-theme icon while following the system", async () => {
+  const env = await bootApp();
+  // No stored choice: icon follows the (stubbed) system scheme.
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), null);
+  assert.equal(env.element("#tb-theme").textContent, "☀", "system dark -> icon offers light");
+  env.setSystemLight(true);
+  assert.equal(env.element("#tb-theme").textContent, "🌙", "system light -> icon offers dark");
+  env.setSystemLight(false);
+  assert.equal(env.element("#tb-theme").textContent, "☀", "back to system dark -> icon offers light");
+});
+
+test("stored theme choice is unaffected by OS prefers-color-scheme changes", async () => {
+  const env = await bootApp({ storedTheme: "light" });
+  assert.equal(env.element("#tb-theme").textContent, "🌙", "pinned light -> icon offers dark");
+  env.setSystemLight(false);
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), "light", "pin survives OS flip");
+  assert.equal(env.element("#tb-theme").textContent, "🌙", "icon stays truthful for the pinned palette");
 });

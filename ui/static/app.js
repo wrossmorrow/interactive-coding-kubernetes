@@ -2314,6 +2314,11 @@ function applyThemeChoice() {
   $("#tb-theme").textContent = effectiveTheme() === "dark" ? "☀" : "🌙";
 }
 applyThemeChoice();
+// Keep the icon truthful when the OS scheme flips while the app is open with
+// no stored choice: the media-query fallback repaints, so repaint the icon too.
+if (typeof matchMedia === "function") {
+  matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyThemeChoice);
+}
 $("#tb-theme").onclick = () => {
   const next = effectiveTheme() === "dark" ? "light" : "dark";
   store.set("theme", next);
