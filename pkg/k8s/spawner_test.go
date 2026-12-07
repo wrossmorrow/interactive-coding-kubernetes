@@ -1544,6 +1544,10 @@ func TestPlannerAgentsMDDocumentsReadOnlyHandoff(t *testing.T) {
 		"## Problem",
 		"## Requested Changes",
 		"## Verification",
+		// Planners inspect statically; running builds/tests wastes turns on a
+		// lightweight toolchain sandbox (issue #335).
+		"statically",
+		"linters, or test suites",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("agents/planner.md missing %q; planner sandboxes are token-level read-only and issue submission happens via the Hub UI", want)
