@@ -261,6 +261,17 @@ func TestMetadataCacheWriteThrough(t *testing.T) {
 	if m, ok := findSession(getSessions(t, ts.URL+"/api/sessions"), created.SessionID); !ok || m.SessionName != "created" {
 		t.Fatalf("created session not served from cache: %+v (ok=%v)", m, ok)
 	}
+	// Let the request-detached provisioning settle before the test ends
+	// (issue #348). This fakeSpawner never marks sessions running, so the
+	// transition lands as active-then-downgraded: poll until it is no longer
+	// starting rather than pinning the post-normalization value.
+	provDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(provDeadline) {
+		if m, ok := findSession(getSessions(t, ts.URL+"/api/sessions"), created.SessionID); ok && m.Status != sessions.StatusStarting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	// 2. Daemon ingest (PUT metadata.json with the scoped token).
 	tok := srv.tokens.Issue("sess-live")

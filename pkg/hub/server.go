@@ -613,6 +613,13 @@ func (s *Server) modelSupportsReasoning(provider, modelID string) bool {
 	return true
 }
 
+// defaultProvisionTimeout bounds the request-detached spawn of a newly
+// created session. It covers slow cold-start provisioning (~40s image pulls
+// after a release or node scale-up) while ensuring a wedged spawn cannot run
+// forever; the spawner's own ctx handling (LocalSpawner waitHealthy, PodSpawner
+// pod readiness) bounds the actual wait inside this budget.
+const defaultProvisionTimeout = 5 * time.Minute
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name          string        `json:"name"`
@@ -680,7 +687,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		SessionID:              id,
 		SessionName:            req.Name,
 		SessionKind:            req.Kind,
-		Status:                 sessions.StatusActive,
+		Status:                 sessions.StatusStarting,
 		Repo:                   req.Repo,
 		Branch:                 req.Branch,
 		Toolchain:              req.Toolchain,
@@ -691,7 +698,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Author:                 ActorFromContext(r.Context()),
 		StartedAt:              now,
 		UpdatedAt:              now,
-		Running:                true,
+		Running:                false,
 	}
 	if req.ThinkingLevel != "" {
 		meta.ModelConfig["thinkingLevel"] = req.ThinkingLevel
@@ -707,7 +714,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == sessions.KindAnalyst {
 		analystTok = s.tokens.IssueAnalyst(id)
 	}
-	if _, err := s.spawner.Spawn(r.Context(), SpawnSpec{
+	spec := SpawnSpec{
 		SessionID:     id,
 		SessionName:   req.Name,
 		SessionKind:   req.Kind,
@@ -721,16 +728,51 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		HubToken:      tok,
 		AnalystToken:  analystTok,
 		ThinkingLevel: req.ThinkingLevel,
-	}); err != nil {
-		meta.Status = sessions.StatusPaused
-		meta.Running = false
-		_ = s.saveMetadata(r.Context(), meta)
-		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
-		return
 	}
+	// Provision in the background with a detached context: the create request
+	// answers 201 immediately, and a slow cold pull (or a client hanging up /
+	// gateway timeout) cannot cancel a half-started sandbox. The outcome is
+	// observed via session_updated and GET /api/sessions/{id}.
+	go s.provisionSession(spec)
 
 	s.broadcastSessionUpdate(meta)
 	writeJSON(w, http.StatusCreated, meta)
+}
+
+// provisionSession runs the spawn for a freshly created session outside the
+// request scope (issue #348) and flips the guarded starting → active/paused
+// transition once the spawner settles. A user close/pause that lands during
+// provisioning wins: the transition only applies while the persisted status
+// is still StatusStarting.
+func (s *Server) provisionSession(spec SpawnSpec) {
+	id := spec.SessionID
+	ctx, cancel := context.WithTimeout(context.Background(), defaultProvisionTimeout)
+	defer cancel()
+	_, err := s.spawner.Spawn(ctx, spec)
+
+	updated, uerr := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil || existing.Status != sessions.StatusStarting {
+			// Closed/paused (or gone) during provisioning: leave it alone.
+			return nil, nil
+		}
+		if err != nil {
+			existing.Status = sessions.StatusPaused
+			existing.Error = err.Error()
+		} else {
+			existing.Status = sessions.StatusActive
+		}
+		existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		return existing, nil
+	})
+	if uerr != nil {
+		log.Printf("hub provision %s: state update: %v", id, uerr)
+		return
+	}
+	if updated == nil {
+		return
+	}
+	updated.Running = s.spawner != nil && s.spawner.Running(id)
+	s.broadcastSessionUpdate(updated)
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -815,6 +857,12 @@ func (s *Server) handleRejoinSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if meta.SessionKind.IsAutomated() {
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "cannot rejoin automated CI session; fork it instead"})
+		return
+	}
+	if meta.Status == sessions.StatusStarting {
+		// The blocking rejoin path must not double-spawn a session whose
+		// detached create-spawn is still in flight (issue #348).
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "session is still provisioning; wait for it to become active or paused"})
 		return
 	}
 	if s.spawner.Running(id) {

@@ -78,6 +78,26 @@ func (f *fakeSpawner) Stop(_ context.Context, id string) error {
 }
 func (f *fakeSpawner) CloseAll() error { return nil }
 
+// waitSpawned polls until the spawner has recorded a SpawnSpec for id and
+// returns it. Session create is request-detached (issue #348), so the
+// recorded spec is briefly unavailable when POST /api/sessions returns.
+func (f *fakeSpawner) waitSpawned(t *testing.T, id string) hub.SpawnSpec {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.mu.Lock()
+		spec := f.lastSpec
+		f.mu.Unlock()
+		if spec.SessionID == id {
+			return spec
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for spawn of session %s (last spec: %q)", id, spec.SessionID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestParseAgentrunnerFooterAndReviewFiltering(t *testing.T) {
 	t.Parallel()
 	body := "Please fix the race condition.\n\n<!-- agentrunner-session: 019dbbc7-aaaa-bbbb-cccc-111122223333 -->"
