@@ -780,14 +780,15 @@ function syncFlowChrome(allCards) {
 }
 
 // flowDagSignature: a cheap content fingerprint of a built DAG (repo + window
-// + sorted node id/kind/geometry/status/label + sorted edge ids). When a
+// + sorted node id/kind/geometry/status/label/title/timestamp/badge/
+// sessionId/url + sorted edge ids). When a
 // repaint's signature matches the last rendered one, the canvas is left
 // untouched — no DOM churn during webhook bursts, and a lineage hover under
 // a stationary cursor (#330) keeps its mouseenter state.
 function flowDagSignature(repo, win, dag) {
   const nodes = [...dag.nodes]
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map((n) => `${n.id}|${n.kind}|${n.x},${n.y},${n.w},${n.h}|${n.status}|${n.label}`)
+    .map((n) => `${n.id}|${n.kind}|${n.x},${n.y},${n.w},${n.h}|${n.status}|${n.label}|${n.title}|${n.timestamp}|${n.badge}|${n.sessionId}|${n.url}`)
     .join(";");
   const edges = dag.edges.map((e) => e.id).sort().join(";");
   return `${repo}|${win}|${dag.width}x${dag.height}|${nodes}|${edges}`;

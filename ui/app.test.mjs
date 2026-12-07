@@ -7470,6 +7470,35 @@ test("flow board_updated/session_updated repaints keep the same chrome instances
   assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0], winSel, "window select is still the same instance");
 });
 
+test("flowDagSignature fingerprints tooltip-only changes so repaints do not leave stale node content", async () => {
+  // Review #343: the signature drives the skip-repaint path, so it must cover
+  // every user-facing node field — otherwise a payload that only refreshes a
+  // session's timestamp (or a long title's tail) leaves the stale tooltip on
+  // the canvas. id/kind/geometry/status/label stay the same across all of
+  // these, which the old fingerprint missed.
+  const env = await flowModelEnv();
+  const sig = (board) => {
+    const dag = flowDAG(env, JSON.parse(JSON.stringify(board)), "alpha/repo", { releaseWindow: "5" });
+    return env.context.flowDagSignature("alpha/repo", "5", dag);
+  };
+  const session = { session_id: "s1", session_kind: "planner", session_name: "plan the widget", status: "active", archived: false, updated_at: "2025-01-01T00:00:00Z" };
+  const board = { cards: [flowCard({ issue: 1, title: "alpha widget with a very long title", sessions: [session] })], tags: {} };
+  const base = sig(board);
+  // Identical payload → identical signature (the skip path still engages).
+  assert.equal(sig(board), base, "unchanged payload keeps the same signature");
+  // Session timestamp-only refresh (session_updated with a new updated_at).
+  const tsChanged = { cards: [flowCard({ issue: 1, title: "alpha widget with a very long title", sessions: [{ ...session, updated_at: "2025-01-01T00:00:05Z" }] })], tags: {} };
+  assert.notEqual(sig(tsChanged), base, "session timestamp refresh changes the signature");
+  // Issue title refresh whose first chars are unchanged (the label truncates,
+  // so only the full-title field catches it).
+  const titleChanged = { cards: [flowCard({ issue: 1, title: "alpha widget with a very long title — NOW BLOCKED", sessions: [session] })], tags: {} };
+  assert.notEqual(sig(titleChanged), base, "full-title refresh changes the signature");
+  // Issue updated_at change (no session): timestamp field on the issue node.
+  const issueTs = { cards: [{ ...flowCard({ issue: 2, title: "plain issue", sessions: [] }), issue: { number: 2, title: "plain issue", state: "open", closed_at: "", updated_at: "2025-01-02T00:00:00Z", labels: [], html_url: "" } }], tags: {} };
+  const issueTsOld = { cards: [{ ...flowCard({ issue: 2, title: "plain issue", sessions: [] }), issue: { number: 2, title: "plain issue", state: "open", closed_at: "", updated_at: "2025-01-01T00:00:00Z", labels: [], html_url: "" } }], tags: {} };
+  assert.notEqual(sig(issueTs), sig(issueTsOld), "issue updated_at refresh changes the signature");
+});
+
 test("flow node hover lights the connected lineage, dims the rest, and clears on leave", async () => {
   const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
   await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
