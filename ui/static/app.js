@@ -1439,14 +1439,18 @@ async function loadSessions() {
   paintSidebar();
 }
 
-// client-side sidebar filtering (search + kind + status); pure over H.sessions.
-const SF = { q: "", kind: "all", status: "all" };
+// client-side sidebar filtering (search + kind + status + archived); pure
+// over H.sessions. Archived sessions are hidden by default (mirroring the
+// hub-owned Archived flag's documented intent and the factory board default)
+// and revealed + marked when #sb-show-archived is checked.
+const SF = { q: "", kind: "all", status: "all", showArchived: false };
 
 function sidebarFiltersActive() {
-  return SF.q !== "" || SF.kind !== "all" || SF.status !== "all";
+  return SF.q !== "" || SF.kind !== "all" || SF.status !== "all" || SF.showArchived;
 }
 
 function sessionMatches(s) {
+  if (!SF.showArchived && s.archived) return false;
   if (SF.kind !== "all" && (s.session_kind || "interactive") !== SF.kind) return false;
   if (SF.status === "live") {
     if (s.status !== "active" && s.status !== "needs-attention") return false;
@@ -1471,11 +1475,13 @@ $("#sb-search").addEventListener("input", () => {
 });
 $("#sb-kind").addEventListener("change", () => { SF.kind = $("#sb-kind").value; paintSidebar(); });
 $("#sb-status").addEventListener("change", () => { SF.status = $("#sb-status").value; paintSidebar(); });
+$("#sb-show-archived").addEventListener("change", () => { SF.showArchived = !!$("#sb-show-archived").checked; paintSidebar(); });
 $("#sb-clear").addEventListener("click", () => {
-  SF.q = ""; SF.kind = "all"; SF.status = "all";
+  SF.q = ""; SF.kind = "all"; SF.status = "all"; SF.showArchived = false;
   $("#sb-search").value = "";
   $("#sb-kind").value = "all";
   $("#sb-status").value = "all";
+  $("#sb-show-archived").checked = false;
   paintSidebar();
 });
 
@@ -1484,7 +1490,9 @@ function paintSidebar() {
   list.textContent = "";
   const all = [...H.sessions.values()].sort((a, b) => (b.updated_at || b.started_at || "").localeCompare(a.updated_at || a.started_at || ""));
   const active = sidebarFiltersActive();
-  const items = active ? all.filter(sessionMatches) : all;
+  // Always run the filter: archived sessions are hidden even when no other
+  // filter is active (sessionMatches short-circuits to true otherwise).
+  const items = all.filter(sessionMatches);
   const metaRow = $("#sb-filter-meta");
   metaRow.hidden = !active;
   if (active) $("#sb-count").textContent = `${items.length} / ${all.length}`;
@@ -1495,7 +1503,7 @@ function paintSidebar() {
   }
   for (const s of items) {
     const out = terminalOutcome(s);
-    const cls = "sb-item" + (s.session_id === H.currentId ? " selected" : "");
+    const cls = "sb-item" + (s.archived ? " archived" : "") + (s.session_id === H.currentId ? " selected" : "");
     const btn = el("button", cls);
     btn.type = "button";
     const row = el("div", "sb-row");
@@ -1504,6 +1512,7 @@ function paintSidebar() {
     else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
     const kindTag = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}]` : "";
     const subParts = [kindTag, s.repo || (s.session_kind === "analyst" ? "archive" : "local"), s.branch, s.verdict, s.model_config?.modelId].filter(Boolean);
+    if (s.archived) subParts.unshift("archived");
     if (out) subParts.push(out.short);
     const sub = el("div", "sb-sub", subParts.join(" · "));
     btn.append(row, sub);
@@ -1818,16 +1827,29 @@ let auditLastAssistantText = "";
 let auditFirstUserText = "";
 
 // auditVerdictFromText extracts the audit verdict from an assistant message:
-// the last non-empty line, trimmed with surrounding backticks stripped, must
-// be exactly READY or HOLD. Returns "READY", "HOLD", or null.
+// it normalizes the last non-empty line and requires a case-sensitive READY
+// or HOLD at the start of the normalized line (word boundary, so a trailing
+// note like "READY - all clear" is fine but "READINESS" is not). Normalization
+// (repeated to a fixed point): strip a leading markdown heading marker
+// (#-##), a leading case-insensitive "verdict"/"final verdict" label with an
+// optional ":" or "-", and surrounding markdown emphasis/backticks (*, **, _,
+// __, `). Returns "READY", "HOLD", or null.
 function auditVerdictFromText(text) {
   const lines = String(text || "").split("\n");
   for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i].trim();
+    let line = lines[i].trim();
     if (!line) continue;
-    const stripped = line.replace(/^`+|`+$/g, "").trim();
-    if (stripped === "READY") return "READY";
-    if (stripped === "HOLD") return "HOLD";
+    let prev;
+    do {
+      prev = line;
+      line = line
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^(?:final\s+verdict|verdict)\s*[:\-]?\s*/i, "")
+        .replace(/^[* `_]+|[* `_]+$/g, "")
+        .trim();
+    } while (line !== prev);
+    if (/^READY\b/.test(line)) return "READY";
+    if (/^HOLD\b/.test(line)) return "HOLD";
     return null;
   }
   return null;

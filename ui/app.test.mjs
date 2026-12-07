@@ -2452,6 +2452,38 @@ test("factory-view: two rapid explicit selections — stale older selection reso
   assert.equal(env.eventSources.filter((e) => e.url.endsWith("/api/events")).length, sessionESesBefore, "stale selection must not connect an EventSource");
 });
 
+// ── issue #351: archived sessions are hidden from the sidebar by default ──
+
+test("sessions sidebar hides archived sessions by default; show-archived reveals + marks them; clear resets", async () => {
+  const archivedSess = { ...baseMeta, session_id: "sess_arch", session_name: "retired-sess", running: false, status: "closed", archived: true };
+  const env = await bootApp({ sessionsList: [baseMeta, archivedSess] });
+  const items = () => findChildrenByClass(env.element("#session-list"), "sb-item");
+  const hasArchived = () => items().some((b) => textTree(b).includes("retired-sess"));
+  await waitFor(() => items().length > 0, { what: "sidebar list painted" });
+  assert.ok(items().some((b) => textTree(b).includes("test-session")), "non-archived session listed");
+  assert.ok(!hasArchived(), "archived session hidden by default");
+
+  const cb = env.element("#sb-show-archived");
+  cb.checked = true;
+  cb._fire("change", {});
+  const shown = items().find((b) => textTree(b).includes("retired-sess"));
+  assert.ok(shown, "archived session appears when show-archived is checked");
+  assert.ok(shown.className.split(" ").includes("archived"), "shown item carries the archived class (mirrors .bsess.archived)");
+  assert.ok(textTree(shown).includes("archived"), "sub-row marks the session as archived");
+
+  cb.checked = false;
+  cb._fire("change", {});
+  assert.ok(!hasArchived(), "unchecking show-archived hides the archived session again");
+
+  // Re-check, then #sb-clear resets everything, including the checkbox.
+  cb.checked = true;
+  cb._fire("change", {});
+  assert.ok(hasArchived(), "archived session visible after re-checking");
+  env.element("#sb-clear").click();
+  assert.equal(cb.checked, false, "clear filters resets the show-archived checkbox");
+  assert.ok(!hasArchived(), "archived session hidden again after clear filters");
+});
+
 test("switching to the sessions view with no pending explicit selection still restores the hash session", async () => {
   const env = await bootApp({
     storedView: "factory",
@@ -3524,6 +3556,79 @@ test("Cut release appears only for a READY verdict in a planner audit session wi
   fireAuditRunEnd(noWriteEnv, "done\nREADY");
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(findButtonByText(noWriteEnv.element("#tb-actions"), "Cut release"), null, "no Cut release without write access");
+});
+
+test("auditVerdictFromText tolerates markdown formatting, a Verdict label, and trailing notes", async () => {
+  const env = await bootApp({});
+  const parse = env.context.auditVerdictFromText;
+  const acceptedReady = [
+    "READY",
+    "`READY`",
+    "**READY**",
+    "__READY__",
+    "*READY*",
+    "_READY_",
+    "READY.",
+    "READY,",
+    "READY!",
+    "READY?",
+    "READY:",
+    "# READY",
+    "## READY",
+    "Verdict: READY",
+    "verdict READY",
+    "Final verdict: READY",
+    "**Verdict: READY**",
+    "READY - all clear",
+    "READY (pending final review)",
+  ];
+  const acceptedHold = [
+    "HOLD",
+    "`HOLD`",
+    "**HOLD**",
+    "_HOLD_",
+    "HOLD.",
+    "# HOLD",
+    "Verdict: HOLD",
+    "HOLD - needs follow-up",
+    "HOLD:",
+  ];
+  for (const text of acceptedReady) {
+    assert.equal(parse(text), "READY", `expected READY for ${JSON.stringify(text)}`);
+  }
+  for (const text of acceptedHold) {
+    assert.equal(parse(text), "HOLD", `expected HOLD for ${JSON.stringify(text)}`);
+  }
+  const rejected = [
+    "READINESS is good",
+    "HOLDA",
+    "All READY to go",
+    "The release is READY",
+    "Verdict",
+    "Looks good",
+    "ready",
+    "",
+  ];
+  for (const text of rejected) {
+    assert.equal(parse(text), null, `expected null for ${JSON.stringify(text)}`);
+  }
+  assert.equal(parse("Audit complete.\n\n**Verdict: READY** - all clear"), "READY", "multi-line message parses the last line");
+});
+
+test("Cut release tolerates formatted READY verdict lines and ignores READY lookalikes", async () => {
+  const readyTexts = ["all clear\n**READY**", "all clear\nVerdict: READY", "all clear\nREADY - all clear", "all clear\nREADY."];
+  for (const text of readyTexts) {
+    const env = await bootAuditSession();
+    fireAuditRunEnd(env, text);
+    await waitFor(() => findButtonByText(env.element("#tb-actions"), "Cut release"), { what: `Cut release button for ${JSON.stringify(text)}` });
+  }
+  const absentTexts = ["blocking\nHOLD - needs follow-up", "blocking\nREADINESS is good", "blocking\nAll READY to go"];
+  for (const text of absentTexts) {
+    const env = await bootAuditSession();
+    fireAuditRunEnd(env, text);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(findButtonByText(env.element("#tb-actions"), "Cut release"), null, `no Cut release for ${JSON.stringify(text)}`);
+  }
 });
 
 test("Cut release detects the audit session from the first user message when the name does not match", async () => {
@@ -7133,6 +7238,38 @@ test("buildFlowDAG keeps archived cards in the release history and honors the re
   assert.equal(flowNodesOf(dAll, "release").length, 6, "All window renders the full history");
   assert.ok(flowNodesOf(dAll, "pr").length >= 6, "archived-session cards still produce PR nodes (not dropped)");
   assert.ok(flowNodesOf(dAll, "issue").length >= 6, "archived-session cards still produce issue nodes (not dropped)");
+});
+
+test("buildFlowDAG emits no audit/planner/release_draft nodes for archived sessions (issue #351)", async () => {
+  const env = await flowModelEnv();
+  const tags = [{ tag: "v1.0.0", name: "v1.0.0", published_at: "2025-01-01T00:00:00Z", html_url: "" }];
+  const sessionSet = (archived) => [
+    { session_id: "s_p", session_kind: "planner", session_name: "plan archived", status: "closed", archived, issue_numbers: [51] },
+    { session_id: "s_a", session_kind: "planner", session_name: "Pre-release audit (v1.0.0..HEAD)", status: "closed", archived, started_at: "2025-01-02T00:00:00Z" },
+    { session_id: "s_d", session_kind: "release-draft", tag: "v1.0.0", status: "closed", archived, started_at: "2025-01-03T00:00:00Z" },
+  ];
+  const board = (archived) => ({
+    tags: { "alpha/repo": tags },
+    cards: [Object.assign(flowMerged(51, "2025-01-02T00:00:00Z", "v1.0.0"), { sessions: sessionSet(archived) })],
+  });
+  const d = flowDAG(env, board(true), "alpha/repo");
+  assert.equal(flowNodesOf(d, "planner").length, 0, "archived planner renders no planner node");
+  assert.equal(flowNodesOf(d, "audit").length, 0, "archived Pre-release audit renders no audit node");
+  assert.equal(flowNodesOf(d, "release_draft").length, 0, "archived release-draft session renders no release_draft node");
+  assert.equal(flowNodesOf(d, "release").length, 1, "release nodes are unaffected by archived sessions");
+  assert.ok(flowNodesOf(d, "issue").length >= 1 && flowNodesOf(d, "pr").length >= 1, "issue + PR nodes still render");
+  const sessionEdgeKinds = ["planner_to_issue", "pr_to_audit", "audit_to_release", "release_to_notes"];
+  for (const e of d.edges) assert.ok(!sessionEdgeKinds.includes(e.kind), `no ${e.kind} edge without the session node`);
+  // Control: the same sessions with archived:false still earn their nodes.
+  const d2 = flowDAG(env, board(false), "alpha/repo");
+  assert.equal(flowNodesOf(d2, "planner").length, 1);
+  assert.equal(flowNodesOf(d2, "audit").length, 1);
+  assert.equal(flowNodesOf(d2, "release_draft").length, 1);
+  // An archived planner that failed to launch (still "active", no linked
+  // issue) must not earn the Unreleased unsubmitted-draft node either.
+  const failed = { session_id: "s_failed", session_kind: "planner", session_name: "Pre-release audit (v1.0.0..HEAD)", status: "active", archived: true };
+  const d3 = flowDAG(env, { cards: [flowCard({ sessions: [failed] })] }, "alpha/repo");
+  assert.equal(d3.nodes.length, 0, "archived unlaunched planner earns no node at all");
 });
 
 test("buildFlowDAG emits no ghost nodes for closed standalone planner sessions", async () => {

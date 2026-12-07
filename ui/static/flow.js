@@ -1,7 +1,9 @@
 // ui/static/flow.js — read-only "flow" view v2 (issue #329): the causal
 // pipeline as a real layered DAG. buildFlowDAG is a pure function (no DOM)
 // that maps one repo's /api/board payload — including archived cards and the
-// hub-exposed tag list — onto { nodes, edges, width, height, epochs } with
+// hub-exposed tag list (archived *sessions* never become planner/audit/
+// release-draft nodes, issue #351; the factory board is where they are
+// inspected) — onto { nodes, edges, width, height, epochs } with
 // finite, non-overlapping coordinates. The render side draws one SVG cubic
 // bézier connector per edge plus absolutely positioned 2-line HTML node
 // cards. Releases stack vertically — one horizontal band per release
@@ -309,12 +311,12 @@ function buildFlowDAG(boardData, repo, opts) {
   const draftSessions = [];
   for (const c of cards) {
     for (const s of Array.isArray(c.sessions) ? c.sessions : []) {
-      if (!s || s.session_kind !== "planner") continue;
+      if (!s || s.archived || s.session_kind !== "planner") continue;
       if (String(s.session_name || "").startsWith("Pre-release audit")) auditSessions.push({ s, c });
       else plannerSessions.push({ s, c });
     }
     for (const s of Array.isArray(c.sessions) ? c.sessions : []) {
-      if (s && s.session_kind === "release-draft") draftSessions.push({ s, c });
+      if (s && !s.archived && s.session_kind === "release-draft") draftSessions.push({ s, c });
     }
   }
 
