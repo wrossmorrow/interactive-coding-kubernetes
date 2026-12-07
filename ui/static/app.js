@@ -599,6 +599,7 @@ function applyView(view) {
     $("#conn").hidden = true;
     $("#archive-banner").hidden = true;
     $("#busy-banner").hidden = true;
+    $("#provision-banner").hidden = true;
     // The active tab in the view switcher already labels the view; keep the
     // topbar title empty so no redundant text competes with it.
     $("#tb-title").textContent = "";
@@ -614,13 +615,20 @@ function applyView(view) {
       paintTopbar(H.currentMeta);
       // Restore the archive banner for sessions that require it (paused,
       // closed, automated non-active, or needs-attention); keep it hidden
-      // otherwise.
+      // otherwise. A starting session shows the provisioning banner instead
+      // (returning from factory/metrics must not lose it — issue #350).
       const meta = H.currentMeta;
-      // Mirror selectSession: the banner is hidden only for a live,
-      // interactive, active session; every other state shows it.
-      const showBanner = !(meta.running && meta.status === "active" && !isAutomatedSession(meta));
-      if (showBanner) showArchiveBanner(meta);
-      else $("#archive-banner").hidden = true;
+      if (meta.status === "starting") {
+        $("#archive-banner").hidden = true;
+        showProvisionBanner();
+      } else {
+        hideProvisionBanner();
+        // Mirror selectSession: the banner is hidden only for a live,
+        // interactive, active session; every other state shows it.
+        const showBanner = !(meta.running && meta.status === "active" && !isAutomatedSession(meta));
+        if (showBanner) showArchiveBanner(meta);
+        else $("#archive-banner").hidden = true;
+      }
     } else {
       $("#archive-banner").hidden = true;
       $("#tb-title").textContent = "Select or create a session";
@@ -712,6 +720,7 @@ async function selectSession(id, force = false, claim = null) {
   if (claim === null) restoreClaim++;
   if (!force && H.currentId === id && H.es) return;
   disconnectSessionES();
+  hideProvisionBanner();
   H.currentId = id;
   location.hash = "s/" + id;
   S.state = null; S.stats = null; S.info = {}; S.dialogs = []; S.ext.status.clear();
@@ -738,10 +747,19 @@ async function selectSession(id, force = false, claim = null) {
   paintSidebar();
   paintTopbar(meta);
 
-  if (meta.running && (meta.status === "active" || meta.status === "needs-attention")) {
+  if (meta.status === "starting") {
+    // Detached provisioning (issue #350): the pod is not up yet. Never touch
+    // /s/{id}/* while starting (the hub proxy 409s) — the provision banner
+    // carries the state, and the hub session_updated event attaches the
+    // session (connectActiveSession) when it flips to active.
+    $("#editor").hidden = true;
+    $("#archive-banner").hidden = true;
+    showProvisionBanner();
+  } else if (meta.running && (meta.status === "active" || meta.status === "needs-attention")) {
     if (meta.status === "needs-attention") showArchiveBanner(meta);
     else $("#archive-banner").hidden = true;
     $("#editor").hidden = false;
+    stagePromptIntoInput(id);
     connectActiveSession(id);
   } else {
     $("#editor").hidden = true;
@@ -1155,6 +1173,74 @@ function stopBusy() {
   $("#btn-new").disabled = false;
 }
 
+// ---------------------------------------------------------------- provisioning banner (issue #350)
+
+// Threshold after which the provisioning banner switches to the
+// "taking longer than usual" message. Overridable via window.PROVISION_SLOW_MS
+// so the UI test suite can run it fast; browsers never set it.
+const PROVISION_SLOW_MS = (typeof window !== "undefined" && window.PROVISION_SLOW_MS > 0)
+  ? window.PROVISION_SLOW_MS
+  : 25000;
+
+let provisionTimer = 0;
+
+// paintProvisionBanner recomputes the banner text/elapsed from the current
+// session's meta.started_at (set at create time).
+function paintProvisionBanner() {
+  const meta = H.currentMeta || {};
+  const started = meta.started_at ? Date.parse(meta.started_at) : NaN;
+  const elapsedMs = isNaN(started) ? 0 : Date.now() - started;
+  $("#provision-msg").textContent = elapsedMs > PROVISION_SLOW_MS
+    ? "Taking longer than usual — likely pulling a new image or scaling a node…"
+    : "Provisioning sandbox pod…";
+  $("#provision-elapsed").textContent = Math.max(0, Math.floor(elapsedMs / 1000)) + "s";
+}
+
+function showProvisionBanner() {
+  hideProvisionBanner();
+  const banner = $("#provision-banner");
+  banner.hidden = false;
+  paintProvisionBanner();
+  provisionTimer = setInterval(paintProvisionBanner, 500);
+  // node:test env: never hold the test event loop open for a pending tick.
+  if (provisionTimer && typeof provisionTimer.unref === "function") provisionTimer.unref();
+}
+
+function hideProvisionBanner() {
+  clearInterval(provisionTimer);
+  provisionTimer = 0;
+  const banner = $("#provision-banner");
+  banner.hidden = true;
+  banner.classList.remove("failed");
+  $("#provision-actions").textContent = "";
+}
+
+// Staged-prompt persistence (issue #350): prompts staged before create (the
+// Pre-release Audit prompt) survive reloads and slow provisioning via
+// sessionStorage, keyed per session id; they are restored into the composer
+// once the session is live and cleared once actually sent.
+const stagedPromptKey = (id) => `piworkbench.staged.${id}`;
+function persistStagedPrompt(id, prompt) {
+  try { if (typeof sessionStorage !== "undefined") sessionStorage.setItem(stagedPromptKey(id), prompt); } catch {}
+}
+function restoreStagedPrompt(id) {
+  try { if (typeof sessionStorage !== "undefined") return sessionStorage.getItem(stagedPromptKey(id)); } catch {}
+  return null;
+}
+function clearStagedPrompt(id) {
+  try { if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(stagedPromptKey(id)); } catch {}
+}
+
+// stagePromptIntoInput restores a persisted staged prompt into the composer,
+// but only when the composer is empty (never clobber a draft the user typed).
+function stagePromptIntoInput(id) {
+  if (!id) return;
+  const prompt = restoreStagedPrompt(id);
+  if (!prompt) return;
+  const inp = $("#input");
+  if (inp && !inp.value) { inp.value = prompt; autoGrow(); }
+}
+
 async function pauseCurrentSession() {
   if (!H.currentId) return;
   const id = H.currentId;
@@ -1561,12 +1647,37 @@ function connectHubEvents() {
               paintMetricsChip();
               if (wasActive && ev.session.status !== "active") showArchiveBanner(ev.session);
             } else {
-              const wasLive = isLiveSession(prevMeta);
-              if (wasLive && !nowLive) {
-                selectSession(H.currentId, true);
-              } else if (nowLive) {
-                if (ev.session.status === "needs-attention") showArchiveBanner(ev.session);
-                else $("#archive-banner").hidden = true;
+              const wasStarting = prevMeta && prevMeta.status === "starting";
+              if (wasStarting && nowLive) {
+                // Provisioning finished (issue #350): drop the banner, reveal
+                // the editor, attach the deferred session EventSource (never
+                // opened while starting), and restore any staged prompt into
+                // the composer.
+                hideProvisionBanner();
+                $("#editor").hidden = false;
+                connectActiveSession(ev.session.session_id);
+                stagePromptIntoInput(H.currentId);
+              } else if (wasStarting && ev.session.status === "paused" && ev.session.error) {
+                // Provisioning failed: flip the banner to the failed state
+                // with a Retry that runs the (blocking) rejoin flow.
+                clearInterval(provisionTimer);
+                provisionTimer = 0;
+                $("#provision-banner").hidden = false;
+                $("#provision-banner").classList.add("failed");
+                $("#provision-msg").textContent = "Provisioning failed: " + ev.session.error;
+                const acts = $("#provision-actions");
+                acts.textContent = "";
+                const retry = el("button", "btn", "Retry");
+                retry.onclick = () => rejoinSession(H.currentId);
+                acts.append(retry);
+              } else {
+                const wasLive = isLiveSession(prevMeta);
+                if (wasLive && !nowLive) {
+                  selectSession(H.currentId, true);
+                } else if (nowLive) {
+                  if (ev.session.status === "needs-attention") showArchiveBanner(ev.session);
+                  else $("#archive-banner").hidden = true;
+                }
               }
             }
           }
@@ -2105,8 +2216,7 @@ $("#new-modal").addEventListener("submit", async (e) => {
   const thinking = $("#nm-thinking") ? $("#nm-thinking").value : "";
   if (thinking) payload.thinking_level = thinking;
   $("#modal-backdrop").hidden = true;
-  const label = payload.name ? ` (${payload.name})` : "";
-  startBusy(`Provisioning sandbox pod${label}…`);
+  $("#new-modal").hidden = true;
   try {
     const r = await fetch("/api/sessions", {
       method: "POST",
@@ -2120,22 +2230,22 @@ $("#new-modal").addEventListener("submit", async (e) => {
     }
     const created = await r.json();
     $("#nm-name").value = "";
+    if (preReleaseAuditPending && kind === "planner") {
+      // Persist the staged audit prompt (before the audit-pending state is
+      // reset below): selectSession restores it into the composer once the
+      // session is live, and sessionStorage carries it across reloads and
+      // slow provisioning (issue #350). A planner kind switched away inside
+      // the modal is not an audit session, so the staged prompt is dropped.
+      persistStagedPrompt(created.session_id, preReleaseAuditPrompt);
+    }
+    // No blocking spinner (issue #350): provisioning is detached — the create
+    // POST returns as soon as the hub has the session; the provision banner
+    // (starting status) or the live attach carries the rest.
     await loadSessions();
     await selectSession(created.session_id, true);
-    if (preReleaseAuditPending && kind === "planner") {
-      // Stage the audit prompt in the composer; the user reviews and sends it.
-      // A planner kind switched away inside the modal is not an audit session,
-      // so the staged prompt is dropped.
-      const auditInput = $("#input");
-      if (auditInput) {
-        auditInput.value = preReleaseAuditPrompt;
-        autoGrow();
-      }
-    }
   } finally {
     preReleaseAuditPending = false;
     preReleaseAuditPrompt = "";
-    stopBusy();
   }
 });
 
@@ -2270,6 +2380,7 @@ async function submit(mode) {
   stick = true;
   const r = await cmd(type, params);
   if (!r.success) { input.value = raw; autoGrow(); }
+  else if (H.currentId) clearStagedPrompt(H.currentId);
 }
 
 input.addEventListener("input", autoGrow);
