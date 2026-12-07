@@ -741,15 +741,19 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 /* ───────── flow view v2 (issue #329): layered DAG canvas ─────────
    buildFlowDAG places every node at a finite (x, y); the canvas is a
    position:relative scroll box holding an absolutely positioned SVG
-   connector layer (pointer-events: none) plus HTML node cards. Epoch
-   labels float at the top of each rank group — no Kanban column
-   borders. */
+   connector layer (pointer-events: none) plus HTML node cards. Each release
+   is one horizontal band stacked vertically (issue #339); the band labels
+   live in the fixed-width left gutter — no Kanban column borders. */
 .flow-view { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
 .flow-view[hidden] { display: none; }
 .flow-canvas { position: relative; overflow: auto; padding-bottom: 8px; }
 .flow-stage { position: relative; }
+/* Left-gutter band label (issue #339): one row header per band, vertically
+   centered on the band. The width must match FLOW_GUTTER_W in flow.js. */
 .flow-epoch {
-  position: absolute; top: 0; font-size: 11px; letter-spacing: 0.03em; text-transform: uppercase;
+  position: absolute; left: 0; width: 132px; box-sizing: border-box; padding-right: 8px;
+  display: flex; align-items: center; justify-content: flex-end; text-align: right;
+  font-size: 11px; letter-spacing: 0.03em; text-transform: uppercase;
   color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .flow-epoch-unreleased { color: var(--accent); }

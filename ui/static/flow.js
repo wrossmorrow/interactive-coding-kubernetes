@@ -4,28 +4,31 @@
 // hub-exposed tag list — onto { nodes, edges, width, height, epochs } with
 // finite, non-overlapping coordinates. The render side draws one SVG cubic
 // bézier connector per edge plus absolutely positioned 2-line HTML node
-// cards. Horizontal = causal order (release epochs oldest→newest, then an
-// Unreleased region for in-flight work); vertical = barycenter-ordered lanes.
+// cards. Releases stack vertically — one horizontal band per release
+// (planner → issues → PRs → audit → release → notes reads left→right), with
+// the Unreleased band adjacent to the newest release; band order follows the
+// "semver asc/desc" sort option (issue #339).
 // No blank/ghost nodes: every node wraps a real entity (issue, PR, planner
 // session, audit session, release tag, release-draft session) with a readable
 // label. Shares the board family's lastBoardData, loadBoard() and #task/
 // Card Detail. Lineage hover (issue #330): mouseenter lights a node's full
 // upstream + downstream closure (computeLineage) and dims the rest via
 // .is-lineage/.is-dimmed classes (pure CSS transition, no re-render); the
-// canvas auto-scrolls to the latest release on first render and after a
-// release-window change. renderFlow() is the in-place update path (issue
-// #337, mirroring renderBoard/mountBoardChrome from #271): the toolbar and
-// .flow-canvas mount once, repaints sync chrome values and only rebuild the
-// stage when the DAG signature changes, so the canvas scroll, toolbar
-// focus/hover, and lineage hover survive SSE-driven refreshes. No boot() here
-// (metrics.js boots last).
+// canvas auto-scrolls to the newest end of the band stack on first render
+// and after a release-window/sort change. renderFlow() is the in-place
+// update path (issue #337, mirroring renderBoard/mountBoardChrome from
+// #271): the toolbar and .flow-canvas mount once, repaints sync chrome
+// values and only rebuild the stage when the DAG signature changes, so the
+// canvas scroll, toolbar focus/hover, and lineage hover survive SSE-driven
+// refreshes. No boot() here (metrics.js boots last).
 
 // ── model constants (pure layout; the renderer mirrors them via node x/y/w/h) ──
 
-const FLOW_TOP = 26; // epoch header strip above rank 0
 const FLOW_PAD = 8; // canvas padding around the placed nodes
-const FLOW_RANK_GAP = 64; // horizontal gutter between rank columns (arrows live here)
-const FLOW_LANE_GAP = 10; // vertical gap between nodes in one rank
+const FLOW_GUTTER_W = 132; // fixed-width left gutter: one band label row per release
+const FLOW_BAND_GAP = 48; // vertical gutter between release bands
+const FLOW_RANK_GAP = 64; // horizontal gutter between stage columns within a band
+const FLOW_LANE_GAP = 10; // vertical gap between nodes in one stage column
 const FLOW_DEFAULT_WINDOW = 5; // releaseWindow default: the newest 5 tags
 
 const FLOW_DIMS = {
@@ -62,6 +65,63 @@ function flowRunsBadge(card) {
   return "interactive";
 }
 
+// ── semver ordering (issue #339): a pure-JS mirror of pkg/hub/
+// board_releases.go (parseSemverTag + compareSemverPre) used to order the
+// release bands by true version under the Sort select. ──
+
+// flowParseSemver: matches full "vMAJOR.MINOR.PATCH" tags with an optional
+// pre-release suffix (the hub's semverTagRe regex — floating aliases like
+// "v0.1" and non-version tags do not match); null for anything else.
+function flowParseSemver(tag) {
+  const m = /^v(\d+)\.(\d+)\.(\d+)(-.+)?$/.exec(String(tag || ""));
+  return m ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), pre: m[4] || "" } : null;
+}
+
+// flowSemverNumericIdent: an all-digits identifier with leading zeros
+// stripped for integer comparison (compared by (length, lexicographic),
+// mirroring the hub's overflow-free numeric compare); null when not numeric.
+function flowSemverNumericIdent(id) {
+  if (!id || !/^[0-9]+$/.test(id)) return null;
+  return id.replace(/^0+/, "") || "0";
+}
+
+// flowCompareSemverPre: pre-release suffix comparison per semver §11 —
+// numeric identifiers sort lower than alphanumeric ones, numeric identifiers
+// compare numerically, and a shorter prefix identifier list is older.
+// Returns -1, 0, or 1.
+function flowCompareSemverPre(a, b) {
+  const as = String(a).replace(/^-/, "").split(".");
+  const bs = String(b).replace(/^-/, "").split(".");
+  for (let i = 0; i < as.length && i < bs.length; i++) {
+    const xn = flowSemverNumericIdent(as[i]);
+    const yn = flowSemverNumericIdent(bs[i]);
+    if (xn != null && yn != null) {
+      if (xn.length !== yn.length) return xn.length < yn.length ? -1 : 1;
+      if (xn !== yn) return xn < yn ? -1 : 1;
+    } else if (xn != null) return -1; // numeric identifier sorts lower
+    else if (yn != null) return 1;
+    else if (as[i] !== bs[i]) return as[i] < bs[i] ? -1 : 1;
+  }
+  if (as.length !== bs.length) return as.length < bs.length ? -1 : 1;
+  return 0;
+}
+
+// flowCompareSemverTag: orders two full-semver tags oldest→newest (major,
+// minor, patch, then the pre-release; no pre-release is newer than a
+// pre-release). Returns 0 for tags that fail to parse — callers keep hub
+// order for those.
+function flowCompareSemverTag(a, b) {
+  const pa = flowParseSemver(a), pb = flowParseSemver(b);
+  if (!pa || !pb) return 0;
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return flowCompareSemverPre(pa.pre, pb.pre);
+}
+
 // The Pre-release Audit session's source tag, parsed from its title
 // "Pre-release audit (vX.Y.Z..HEAD)" — "" when the title carries no range.
 function flowAuditPrevTag(session) {
@@ -71,12 +131,15 @@ function flowAuditPrevTag(session) {
 
 // buildFlowDAG(boardData, repo, opts) — pure layered-DAG model for one repo.
 // opts.releaseWindow is a count limit over the newest-first tag list (5, 10,
-// Infinity); it defaults to the newest 5 releases. Nodes: planner / issue /
-// pr / audit / release / release_draft, each { id, kind, rank, lane, x, y, w,
-// h, label, title, status, timestamp, cardKey, sessionId, url, badge }.
-// Edges: { id, from, to, kind, x1, y1, x2, y2 } with kinds planner_to_issue,
-// issue_to_pr, depends_on, pr_to_audit, pr_to_release, audit_to_release,
-// release_to_notes, release_spine. Every node wraps a real entity: closed
+// Infinity); it defaults to the newest 5 releases. opts.sort is "asc"
+// (default: oldest band top, Unreleased bottom) or "desc" (newest top,
+// Unreleased top) — it only reorders the bands, never the window selection.
+// Nodes: planner / issue / pr / audit / release / release_draft, each
+// { id, kind, rank (intra-band stage-column index), lane (index within the
+// column), x, y, w, h, label, title, status, timestamp, cardKey, sessionId,
+// url, badge }. Edges: { id, from, to, kind, x1, y1, x2, y2, vertical? } with
+// kinds planner_to_issue, issue_to_pr, depends_on, pr_to_audit, pr_to_release,
+// audit_to_release, release_to_notes, release_spine. Every node wraps a real entity: closed
 // standalone planner sessions with zero linked issues, and closed issues
 // without a PR, are dropped so the canvas never renders ghost pills.
 function buildFlowDAG(boardData, repo, opts) {
@@ -112,7 +175,14 @@ function buildFlowDAG(boardData, repo, opts) {
   let win = opts && opts.releaseWindow !== undefined ? opts.releaseWindow : FLOW_DEFAULT_WINDOW;
   if (typeof win !== "number" || !(win > 0)) win = FLOW_DEFAULT_WINDOW;
   const shown = tagOrder.slice(0, win); // newest-first, windowed
-  const epochList = [...shown].reverse(); // oldest→newest layout order
+  // Layout base order (issue #339): parseable semvers ordered by true version
+  // oldest→newest (mirroring pkg/hub/board_releases.go); tags that fail to
+  // parse keep their hub relative order at the end — the "desc" band sort
+  // simply reverses this stack.
+  const semverTags = [], looseTags = [];
+  for (const t of shown) (flowParseSemver(t.tag) ? semverTags : looseTags).push(t);
+  semverTags.sort((a, b) => flowCompareSemverTag(a.tag, b.tag));
+  const epochList = [...semverTags, ...looseTags]; // oldest→newest layout base
   const epochIdxByTag = new Map(epochList.map((e, i) => [e.tag, i]));
   const tagIdxNewestFirst = new Map(tagOrder.map((t, i) => [t.tag, i]));
 
@@ -391,108 +461,158 @@ function buildFlowDAG(boardData, repo, opts) {
     addEdge(n.id, `release:${epochList[n.epoch].tag}`, "audit_to_release");
   }
 
-  // ── layered layout ──
-  // One rank per non-empty stage: [planner] [issues] [PRs] [audit] [release]
-  // [draft] per epoch, then the Unreleased region (drafts → open-issue topo
-  // depths → PRs → audits).
-  const ranks = [];
-  const pushRank = (stageNodes, tag, unreleased) => {
-    if (stageNodes.length) ranks.push({ nodes: stageNodes, tag, unreleased: !!unreleased });
-  };
+  // ── band layout (issue #339) ──
+  // One horizontal band per displayed release: stage columns left→right
+  // planner → issues → PRs → audit → release → release_draft, same-stage
+  // nodes stacking vertically inside their column. The Unreleased band
+  // (drafts → open issues by depends_on topological depth → PRs → audit)
+  // sits adjacent to the newest release band. Bands stack vertically:
+  // sort "asc" puts the oldest band on top and Unreleased at the very bottom,
+  // "desc" flips the stack. Stage columns are global slots across bands, so
+  // the columns align and release_spine connectors run vertically between
+  // consecutive release bands.
+  const slotOf = { planner: 0, drafts: 0, issues: 1, prs: 2, audit: 3, release: 4, draft: 5 };
   const at = (epoch, stage) => nodes.filter((n) => n.epoch === epoch && n.stage === stage)
     .sort((a, b) => (a._num - b._num) || (a.timestamp < b.timestamp ? -1 : 1) || (a.id < b.id ? -1 : 1));
-  epochList.forEach((_rel, k) => {
-    pushRank(at(k, "planner"), _rel.tag, false);
-    pushRank(at(k, "issues"), _rel.tag, false);
-    pushRank(at(k, "prs"), _rel.tag, false);
-    pushRank(at(k, "audit"), _rel.tag, false);
-    pushRank(at(k, "release"), _rel.tag, false);
-    pushRank(at(k, "draft"), _rel.tag, false);
+  const bands = [];
+  epochList.forEach((rel, k) => {
+    const stages = [
+      { slot: 0, nodes: at(k, "planner") },
+      { slot: 1, nodes: at(k, "issues") },
+      { slot: 2, nodes: at(k, "prs") },
+      { slot: 3, nodes: at(k, "audit") },
+      { slot: 4, nodes: at(k, "release") },
+      { slot: 5, nodes: at(k, "draft") },
+    ].filter((st) => st.nodes.length);
+    if (stages.length) bands.push({ epoch: k, label: rel.tag, unreleased: false, stages });
   });
-  pushRank(at(-1, "drafts"), "Unreleased", true);
-  const unIssues = at(-1, "issues");
-  const depths = [...new Set(unIssues.map((n) => n.depth || 0))].sort((a, b) => a - b);
-  for (const d of depths) pushRank(unIssues.filter((n) => (n.depth || 0) === d), "Unreleased", true);
-  pushRank(at(-1, "prs"), "Unreleased", true);
-  pushRank(at(-1, "audit"), "Unreleased", true);
+  // The Unreleased issues column is topologically ordered (upstream issues
+  // above their dependents) and fixed — barycenter reordering must not
+  // scramble the depends_on depth order.
+  const unIssues = at(-1, "issues").sort((a, b) => (a.depth || 0) - (b.depth || 0) || (a._num - b._num) || (a.id < b.id ? -1 : 1));
+  const unBand = {
+    epoch: -1, label: "Unreleased", unreleased: true,
+    stages: [
+      { slot: 0, nodes: at(-1, "drafts") },
+      { slot: 1, nodes: unIssues, fixed: true },
+      { slot: 2, nodes: at(-1, "prs") },
+      { slot: 3, nodes: at(-1, "audit") },
+    ].filter((st) => st.nodes.length),
+  };
+  const sort = opts && opts.sort === "desc" ? "desc" : "asc";
+  const ordered = sort === "desc" ? [...bands].reverse() : bands;
+  const display = unBand.stages.length
+    ? (sort === "desc" ? [unBand, ...ordered] : [...ordered, unBand])
+    : ordered;
+  display.forEach((band, i) => { band.pos = i; });
 
-  // Horizontal: consecutive ranks, x accumulates by rank width + gutter.
-  let x = FLOW_PAD;
-  ranks.forEach((r, i) => {
-    r.i = i;
-    r.w = r.nodes.reduce((m, n) => Math.max(m, n.w), 0);
-    r.x = x;
-    x += r.w + FLOW_RANK_GAP;
-  });
-  ranks.forEach((r) => r.nodes.forEach((n, i) => { n._ord = i; n.rank = r.i; }));
+  // Global column widths: one width per slot — the max node width in that
+  // column across all bands — so stage columns align across bands. x
+  // accumulates left→right over the occupied slots after the left gutter.
+  const colW = new Array(6).fill(0);
+  for (const n of nodes) {
+    const s = slotOf[n.stage];
+    if (s != null && n.w > colW[s]) colW[s] = n.w;
+  }
+  const colX = new Map();
+  let cx = FLOW_PAD + FLOW_GUTTER_W;
+  for (let s = 0; s < 6; s++) {
+    if (!colW[s]) continue;
+    colX.set(s, cx);
+    cx += colW[s] + FLOW_RANK_GAP;
+  }
 
-  // Vertical: 2-pass barycenter sweep (average neighbor order index across
-  // the adjacent rank) so planner→issue→PR rows align with minimal crossings.
-  for (let pass = 0; pass < 2; pass++) {
-    const order = pass === 0 ? ranks : [...ranks].reverse();
-    for (const r of order) {
-      const adj = pass === 0 ? ranks[r.i - 1] : ranks[r.i + 1];
-      if (!adj) continue;
-      const idx = new Map(adj.nodes.map((n, i) => [n.id, i]));
-      for (const n of r.nodes) {
-        let sum = 0, cnt = 0;
-        for (const e of edges) {
-          const other = e.from === n.id ? e.to : (e.to === n.id ? e.from : null);
-          if (other != null && idx.has(other)) { sum += idx.get(other); cnt++; }
+  // Per-band barycenter sweep (2 passes, forward/backward): neighbors are the
+  // adjacent stage columns within the same band, so planner→issue→PR rows
+  // align with minimal crossings without dragging across bands.
+  for (const band of display) {
+    for (let pass = 0; pass < 2; pass++) {
+      const order = pass === 0 ? band.stages : [...band.stages].reverse();
+      for (let si = 0; si < order.length; si++) {
+        const st = order[si];
+        if (st.fixed) continue;
+        const adj = pass === 0 ? band.stages[si - 1] : band.stages[si + 1];
+        if (!adj) continue;
+        const idx = new Map(adj.nodes.map((n, i) => [n.id, i]));
+        for (const n of st.nodes) {
+          let sum = 0, cnt = 0;
+          for (const e of edges) {
+            const other = e.from === n.id ? e.to : (e.to === n.id ? e.from : null);
+            if (other != null && idx.has(other)) { sum += idx.get(other); cnt++; }
+          }
+          n._bary = cnt ? sum / cnt : null;
         }
-        n._bary = cnt ? sum / cnt : null;
+        st.nodes.forEach((n, i) => { n._ord = i; });
+        st.nodes.sort((a, b) => {
+          if (a._bary != null && b._bary != null && a._bary !== b._bary) return a._bary - b._bary;
+          if (a._bary != null && b._bary == null) return -1;
+          if (a._bary == null && b._bary != null) return 1;
+          return a._ord - b._ord;
+        });
       }
-      r.nodes.sort((a, b) => {
-        if (a._bary != null && b._bary != null && a._bary !== b._bary) return a._bary - b._bary;
-        if (a._bary != null && b._bary == null) return -1;
-        if (a._bary == null && b._bary != null) return 1;
-        return a._ord - b._ord;
-      });
     }
   }
 
-  // Y assignment, left→right: audit and release nodes center on the midpoint
-  // of the PRs fanning into them; other nodes stack on a running cursor.
-  // max(desired, cursor) keeps ranks ordered and overlap-free.
-  for (const r of ranks) {
-    let cursor = FLOW_TOP;
-    for (const n of r.nodes) {
-      let desired = cursor;
-      if (n.kind === "audit" || n.kind === "release") {
-        const centers = [];
-        for (const e of edges) {
-          if (e.to !== n.id || (e.kind !== "pr_to_audit" && e.kind !== "pr_to_release")) continue;
-          const src = nodeById.get(e.from);
-          if (src) centers.push(src.y + src.h / 2);
+  // Per-band Y assignment, columns left→right: audit and release nodes center
+  // on the midpoint of the PRs fanning into them; other nodes stack on a
+  // running cursor. max(bandTop, desired, cursor) keeps bands overlap-free.
+  // Bands stack vertically with FLOW_BAND_GAP between them.
+  let bandY = FLOW_PAD;
+  for (const band of display) {
+    let bottom = bandY;
+    for (const st of band.stages) {
+      let cursor = bandY;
+      for (const n of st.nodes) {
+        let desired = cursor;
+        if (n.kind === "audit" || n.kind === "release") {
+          const centers = [];
+          for (const e of edges) {
+            if (e.to !== n.id || (e.kind !== "pr_to_audit" && e.kind !== "pr_to_release")) continue;
+            const src = nodeById.get(e.from);
+            if (src) centers.push(src.y + src.h / 2);
+          }
+          if (centers.length) desired = centers.reduce((a, b) => a + b, 0) / centers.length - n.h / 2;
         }
-        if (centers.length) desired = centers.reduce((a, b) => a + b, 0) / centers.length - n.h / 2;
+        n.y = Math.max(bandY, desired, cursor);
+        cursor = n.y + n.h + FLOW_LANE_GAP;
+        n.x = colX.get(st.slot);
+        n.rank = st.slot;
+        n.lane = st.nodes.indexOf(n);
+        n.pos = band.pos;
+        if (n.y + n.h > bottom) bottom = n.y + n.h;
       }
-      n.y = Math.max(FLOW_TOP, desired, cursor);
-      cursor = n.y + n.h + FLOW_LANE_GAP;
-      n.x = r.x;
-      n.lane = r.nodes.indexOf(n);
     }
+    band.y = bandY;
+    band.h = Math.max(bottom - bandY, 0);
+    bandY += band.h + FLOW_BAND_GAP;
   }
 
-  // Edge geometry: right edge of source → left edge of target, horizontal
-  // cubic bézier (the renderer builds the path from these endpoints).
+  // Edge geometry. Same-band edges keep the horizontal right-center→
+  // left-center cubic bézier (flowEdgePathD). Cross-band edges (release_spine,
+  // and planner_to_issue where the planner's earliest epoch precedes a
+  // linked issue's later epoch) draw as vertical béziers between the lower
+  // node's top edge and the upper node's bottom edge — the direction flips
+  // under desc sort.
   for (const e of edges) {
     const a = nodeById.get(e.from), b = nodeById.get(e.to);
-    e.x1 = a.x + a.w; e.y1 = a.y + a.h / 2;
-    e.x2 = b.x; e.y2 = b.y + b.h / 2;
-  }
-
-  // Epoch header labels along the top: one per contiguous rank group.
-  const epochs = [];
-  for (const r of ranks) {
-    const label = r.unreleased ? "Unreleased" : r.tag;
-    const last = epochs[epochs.length - 1];
-    if (last && last.label === label && last.unreleased === r.unreleased) {
-      last.w = r.x + r.w - last.x;
+    if (a.pos !== b.pos) {
+      e.vertical = true;
+      if (a.pos < b.pos) {
+        e.x1 = a.x + a.w / 2; e.y1 = a.y + a.h;
+        e.x2 = b.x + b.w / 2; e.y2 = b.y;
+      } else {
+        e.x1 = a.x + a.w / 2; e.y1 = a.y;
+        e.x2 = b.x + b.w / 2; e.y2 = b.y + b.h;
+      }
     } else {
-      epochs.push({ label, unreleased: r.unreleased, x: r.x, w: r.w });
+      e.x1 = a.x + a.w; e.y1 = a.y + a.h / 2;
+      e.x2 = b.x; e.y2 = b.y + b.h / 2;
     }
   }
+
+  // One left-gutter band label per band (issue #339): { label, unreleased,
+  // y, h } — y/h span the band vertically.
+  const epochs = display.map((band) => ({ label: band.label, unreleased: band.unreleased, y: band.y, h: band.h }));
 
   let width = 0, height = 0;
   for (const n of nodes) {
@@ -500,7 +620,7 @@ function buildFlowDAG(boardData, repo, opts) {
     if (n.y + n.h > height) height = n.y + n.h;
   }
   if (nodes.length) { width += FLOW_PAD; height += FLOW_PAD; }
-  for (const n of nodes) { delete n._num; delete n._ord; delete n._bary; }
+  for (const n of nodes) { delete n._num; delete n._ord; delete n._bary; delete n.pos; }
   return { nodes, edges, width, height, epochs };
 }
 
@@ -543,26 +663,30 @@ function computeLineage(nodes, edges, nodeId) {
 
 // ── render side ──
 
-// Flow view state (store wrapper): { repo, win }. win: "5" | "10" | "All".
-const flowState = { repo: "all", win: "5", ...( (() => {
+// Flow view state (store wrapper): { repo, win, sort }. win: "5" | "10" |
+// "All"; sort: "asc" | "desc" (issue #339 semver band ordering).
+const flowState = { repo: "all", win: "5", sort: "asc", ...( (() => {
   const raw = store.get("flowState", null) || {};
   return raw && typeof raw === "object" ? raw : {};
 })() ) };
 if (typeof flowState.win !== "string" || !["5", "10", "All"].includes(flowState.win)) flowState.win = "5";
+if (typeof flowState.sort !== "string" || !["asc", "desc"].includes(flowState.sort)) flowState.sort = "asc";
 if (typeof flowState.repo !== "string") flowState.repo = "all";
 
 // Auto-scroll-to-latest flag (issue #330): true on first render and after a
-// release-window change; consumed by the next renderFlow so SSE/board
+// release-window or sort change; consumed by the next renderFlow so SSE/board
 // refreshes never yank the user's scroll position.
 let flowScrollToLatest = true;
 
-// flowScrollCanvasToLatest: pin the horizontal canvas to its right edge so
-// the newest release (and the Unreleased region) are visible. Pure-ish DOM
-// helper — returns the scrollLeft it applied.
-function flowScrollCanvasToLatest(canvas) {
-  const max = Math.max(0, (Number(canvas && canvas.scrollWidth) || 0) - (Number(canvas && canvas.clientWidth) || 0));
-  canvas.scrollLeft = max;
-  return max;
+// flowScrollCanvasToLatest: pin the canvas vertically to the newest end of
+// the release stack (issue #339) — the bottom (newest release / Unreleased)
+// under asc sort, the top under desc. Pure-ish DOM helper; returns the
+// scrollTop it applied.
+function flowScrollCanvasToLatest(canvas, sort) {
+  const max = Math.max(0, (Number(canvas && canvas.scrollHeight) || 0) - (Number(canvas && canvas.clientHeight) || 0));
+  const top = sort === "desc" ? 0 : max;
+  canvas.scrollTop = top;
+  return top;
 }
 
 // ── in-place render state (issue #337, mirroring #271's mountBoardChrome) ──
@@ -572,6 +696,7 @@ function flowScrollCanvasToLatest(canvas) {
 // dropped while a Card Detail occupies the pane).
 let flowRepoSel = null;
 let flowWinSel = null;
+let flowSortSel = null;
 let flowCanvasEl = null;
 let flowRepoOptionsKey = null; // distinct-repo list the options were last built from
 let flowDagSig = null; // signature of the DAG last painted into the canvas
@@ -639,10 +764,17 @@ function flowNodeEl(n) {
   return node;
 }
 
-// flowEdgePathD: horizontal cubic bézier from the source's right edge to the
-// target's left edge (M x1 y1 C mx y1, mx y2, x2 y2), endpoints precomputed
-// by buildFlowDAG — deterministic, never measured from the DOM.
+// flowEdgePathD: cubic bézier built from the endpoints precomputed by
+// buildFlowDAG — deterministic, never measured from the DOM. Same-band edges
+// run source right-center → target left-center (M x1 y1 C mx y1, mx y2,
+// x2 y2); cross-band edges (e.vertical, issue #339) run between the lower
+// node's top edge and the upper node's bottom edge with vertical control
+// handles.
 function flowEdgePathD(e) {
+  if (e.vertical) {
+    const my = (e.y1 + e.y2) / 2;
+    return `M ${e.x1} ${e.y1} C ${e.x1} ${my}, ${e.x2} ${my}, ${e.x2} ${e.y2}`;
+  }
   const mx = (e.x1 + e.x2) / 2;
   return `M ${e.x1} ${e.y1} C ${mx} ${e.y1}, ${mx} ${e.y2}, ${e.x2} ${e.y2}`;
 }
@@ -706,8 +838,8 @@ function flowClearHoverClasses(nodeEls, edgePaths) {
 }
 
 // mountFlowChrome builds the persistent flow-view structure once (issue
-// #337, mirroring mountBoardChrome): the .board-head toolbar with the repo
-// and release-window selects (change handlers wired once) and the
+// #337, mirroring mountBoardChrome): the .board-head toolbar with the repo,
+// release-window, and semver-sort selects (change handlers wired once) and the
 // .flow-canvas scroll container. Later repaints never replace these
 // elements — they only sync select values and repopulate the stage, so
 // focus/hover/open-dropdown state and the canvas scroll survive.
@@ -723,7 +855,7 @@ function mountFlowChrome(box) {
   // re-renders without a refetch.
   flowRepoSel.onchange = () => {
     flowState.repo = flowRepoSel.value;
-    store.set("flowState", { repo: flowState.repo, win: flowState.win });
+    store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
     renderFlow(lastBoardData);
   };
   repoWrap.append(flowRepoSel);
@@ -736,12 +868,26 @@ function mountFlowChrome(box) {
   flowWinSel.value = flowState.win;
   flowWinSel.onchange = () => {
     flowState.win = flowWinSel.value;
-    store.set("flowState", { repo: flowState.repo, win: flowState.win });
+    store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
     flowScrollToLatest = true; // new window → guide the eye to the newest edge
     renderFlow(lastBoardData);
   };
   winWrap.append(flowWinSel);
-  filters.append(repoWrap, winWrap);
+  const sortWrap = el("label", "board-filter-item");
+  sortWrap.append(el("span", "board-filter-label", "Sort"));
+  flowSortSel = el("select", "board-filter-sort");
+  for (const [value, label] of [["asc", "Semver (old → new)"], ["desc", "Semver (new → old)"]]) {
+    const o = el("option", null, label); o.value = value; flowSortSel.append(o);
+  }
+  flowSortSel.value = flowState.sort;
+  flowSortSel.onchange = () => {
+    flowState.sort = flowSortSel.value;
+    store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
+    flowScrollToLatest = true; // new stack order → land on the newest end
+    renderFlow(lastBoardData);
+  };
+  sortWrap.append(flowSortSel);
+  filters.append(repoWrap, winWrap, sortWrap);
   head.append(filters);
   box.append(head);
   flowCanvasEl = el("div", "flow-canvas");
@@ -754,6 +900,7 @@ function mountFlowChrome(box) {
 function dropFlowChrome() {
   flowRepoSel = null;
   flowWinSel = null;
+  flowSortSel = null;
   flowCanvasEl = null;
   flowRepoOptionsKey = null;
   flowDagSig = null;
@@ -762,7 +909,7 @@ function dropFlowChrome() {
 
 // syncFlowChrome syncs the mounted toolbar to a fresh payload in place:
 // rebuilds the repo <option> list only when the distinct repo set changes,
-// restores the resolved repo value, and syncs the window select. Returns the
+// restores the resolved repo value, and syncs the window/sort selects. Returns the
 // RESOLVED repo (the one buildFlowDAG must render for), never the select's
 // fallback-display value — the DAG and the select must both track
 // flowState.repo. Never replaces the select DOM instances.
@@ -774,7 +921,7 @@ function syncFlowChrome(allCards) {
   // flowState.repo nor persist a reset.
   if (flowState.repo !== "all" && repos.length && !repos.includes(flowState.repo)) {
     flowState.repo = "all";
-    store.set("flowState", { repo: flowState.repo, win: flowState.win });
+    store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
   }
   const repo = flowResolveRepo(allCards, flowState.repo);
   // A selected repo missing from the payload (transient empty set) stays as a
@@ -797,6 +944,7 @@ function syncFlowChrome(allCards) {
   }
   if (flowRepoSel.value !== value) flowRepoSel.value = value;
   if (flowWinSel.value !== flowState.win) flowWinSel.value = flowState.win;
+  if (flowSortSel.value !== flowState.sort) flowSortSel.value = flowState.sort;
   return repo;
 }
 
@@ -854,7 +1002,7 @@ function renderFlow(data) {
     }
     return;
   }
-  const dag = buildFlowDAG(data, repo, { releaseWindow: flowWinLimit(flowState.win) });
+  const dag = buildFlowDAG(data, repo, { releaseWindow: flowWinLimit(flowState.win), sort: flowState.sort });
   const sig = flowDagSignature(repo, flowState.win, dag);
   if (sig === flowDagSig && flowCanvasEl.children.length && !flowScrollToLatest) {
     return; // unchanged DAG: chrome sync only — no flicker, hover state kept
@@ -881,8 +1029,8 @@ function renderFlow(data) {
   stage.append(edgeSvg);
   for (const h of dag.epochs) {
     const s = el("span", "flow-epoch" + (h.unreleased ? " flow-epoch-unreleased" : ""), h.label);
-    s.style.left = `${h.x}px`;
-    s.style.width = `${Math.max(h.w, 24)}px`;
+    s.style.top = `${h.y}px`;
+    s.style.height = `${Math.max(h.h, 18)}px`;
     stage.append(s);
   }
   const nodeEls = new Map(); // node id → element (lineage hover targets)
@@ -897,9 +1045,10 @@ function renderFlow(data) {
     stage.append(nodeEl);
   }
   flowCanvasEl.append(stage);
-  // Auto-scroll to latest (issue #330): initial render and window changes
-  // land the user on the newest release / Unreleased edge of the canvas.
-  if (flowScrollToLatest) { flowScrollCanvasToLatest(flowCanvasEl); flowScrollToLatest = false; }
+  // Auto-scroll to latest (issue #330/#339): initial render and window/sort
+  // changes land the user on the newest release / Unreleased end of the band
+  // stack (bottom for asc, top for desc).
+  if (flowScrollToLatest) { flowScrollCanvasToLatest(flowCanvasEl, flowState.sort); flowScrollToLatest = false; }
 }
 
 // Like renderBoardError (issue #271/#280): keep the mounted chrome on a
