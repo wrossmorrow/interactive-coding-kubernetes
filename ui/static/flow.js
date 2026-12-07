@@ -456,6 +456,11 @@ function flowWireHover(box, graph, canvas) {
 function renderFlow(data) {
   lastBoardData = data || null;
   const box = $("#flow-view");
+  // Clear hover state on every rebuild: a loadBoard refresh (SSE/poll/auth)
+  // can land mid-hover, destroying the hovered pill before mouseleave fires.
+  // Leaving flow-hover on #flow-view would dim the whole view with no
+  // recovery path (CSS: #flow-view.flow-hover dims non-.flow-hl pills).
+  box.classList.remove("flow-hover");
   if (boardDetailOpen) {
     const card = findBoardCardByHash(boardDetailKey);
     if (!card) {
@@ -529,6 +534,7 @@ function renderFlow(data) {
 function renderFlowError(e) {
   if (boardDetailOpen) return;
   const box = $("#flow-view");
+  box.classList.remove("flow-hover");
   box.textContent = "";
   box.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}.`));
 }

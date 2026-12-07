@@ -7234,3 +7234,23 @@ test("hovering a card inside a dependency cycle highlights without hanging and t
   assert.ok(!env.element("#flow-view").classList.contains("flow-hover"), "teardown safe on cycles");
   assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded highlights after a cycle hover");
 });
+
+test("a board refresh landing mid-hover clears stale flow-hover state", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  await waitFor(() => flowPills(env).length >= 2, { what: "beta pills" });
+  const view = env.element("#flow-view");
+  const pill8 = flowPillByKey(env, "beta/repo#issue:8");
+  assert.ok(pill8, "pill located via data-card-key");
+  pill8._fire("mouseenter", {});
+  assert.ok(view.classList.contains("flow-hover"), "hover dims the view via flow-hover");
+  // Simulate a loadBoard refresh (SSE/poll/auth) landing while the pill is
+  // hovered: renderFlow rebuilds #flow-view, so mouseleave never fires on the
+  // destroyed pill. The rebuild must clear the stale dim state.
+  env.context.renderFlow(flowBoardFixture());
+  assert.ok(!view.classList.contains("flow-hover"), "refresh clears stale flow-hover");
+  assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded pill highlights after refresh");
+  // Hovering again after the refresh still highlights normally.
+  const pill8b = flowPillByKey(env, "beta/repo#issue:8");
+  pill8b._fire("mouseenter", {});
+  assert.ok(view.classList.contains("flow-hover") && pill8b.classList.contains("flow-hl"), "hover works after a mid-hover refresh");
+});
