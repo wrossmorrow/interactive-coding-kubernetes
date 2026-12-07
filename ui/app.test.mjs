@@ -97,6 +97,7 @@ class FakeElement {
   remove() {}
   setAttribute(k, v) { this.attrs[k] = String(v); if (k === "class") this.className = String(v); }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; if (k === "class") this.className = ""; }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(fn);
@@ -219,6 +220,8 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     createElement: (tag) => new FakeElement(tag),
     createElementNS: (_ns, tag) => new FakeElement(tag),
     body: new FakeElement("body"),
+    // documentElement backs the data-theme attribute set by #tb-theme (issue #324).
+    documentElement: new FakeElement("html"),
     listeners: new Map(),
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
@@ -393,9 +396,29 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     close() { this.readyState = 2; }
   }
 
+  // matchMedia stub (issue #326 review): tracks change listeners on
+  // prefers-color-scheme so tests can simulate an OS scheme flip. Defaults to
+  // "system dark" so behavior matches a harness without matchMedia.
+  let systemLight = false;
+  const mediaListeners = [];
+  const matchMediaImpl = (query) => {
+    const isLight = query === "(prefers-color-scheme: light)";
+    return {
+      get matches() { return isLight ? systemLight : false; },
+      addEventListener(type, fn) { if (isLight && type === "change") mediaListeners.push(fn); },
+      removeEventListener(type, fn) {
+        if (isLight && type === "change") {
+          const i = mediaListeners.indexOf(fn);
+          if (i >= 0) mediaListeners.splice(i, 1);
+        }
+      },
+    };
+  };
+
   const context = vm.createContext({
     console,
     document,
+    matchMedia: matchMediaImpl,
     window: fakeWindow,
     location: fakeLocation,
     localStorage: (() => {
@@ -554,6 +577,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       const g = transcriptFetchGates && transcriptFetchGates[index];
       if (g) g.resolve();
     },
+    setSystemLight(v) {
+      systemLight = v;
+      for (const fn of [...mediaListeners]) fn({ matches: systemLight });
+    },
   };
 }
 
@@ -562,6 +589,7 @@ async function bootApp(opts) {
   if (opts && opts.storedView) env.storage.set("piworkbench.view", JSON.stringify(opts.storedView));
   if (opts && opts.storedSidebarCollapsed != null) env.storage.set("piworkbench.sidebarCollapsed", JSON.stringify(opts.storedSidebarCollapsed));
   if (opts && opts.boardFilters) env.storage.set("piworkbench.boardFilters", JSON.stringify(opts.boardFilters));
+  if (opts && opts.storedTheme != null) env.storage.set("piworkbench.theme", JSON.stringify(opts.storedTheme));
   if (opts && opts.hash) env.location.hash = opts.hash;
   if (opts && opts.holdTranscripts) env.holdTranscripts();
   if (opts && opts.holdRepos) env.holdRepos();
@@ -7022,4 +7050,47 @@ test("issue-modal submit refreshes the board in the flow view", async () => {
   env.element("#issue-modal")._fire("submit", { preventDefault() {} });
   await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/issues"), { what: "issues POST" });
   await waitFor(() => env.boardCalls() > before, { what: "board refresh after create from flow view" });
+});
+
+// ---------------------------------------------------------------- theme toggle (#324)
+
+test("stored piworkbench.theme applies data-theme on the document element at boot", async () => {
+  const env = await bootApp({ storedTheme: "light" });
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), "light");
+  // Icon shows the theme a click would switch TO (system/light active -> moon).
+  assert.equal(env.element("#tb-theme").textContent, "🌙");
+});
+
+test("#tb-theme click flips data-theme and persists to localStorage", async () => {
+  const env = await bootApp();
+  // No stored choice: attribute stays absent (follow OS), dark is the fallback.
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), null);
+  assert.equal(env.element("#tb-theme").textContent, "☀");
+  env.element("#tb-theme").click();
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), "light");
+  assert.equal(JSON.parse(env.storage.get("piworkbench.theme")), "light");
+  assert.equal(env.element("#tb-theme").textContent, "🌙");
+  env.element("#tb-theme").click();
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), "dark");
+  assert.equal(JSON.parse(env.storage.get("piworkbench.theme")), "dark");
+  assert.equal(env.element("#tb-theme").textContent, "☀");
+});
+
+test("OS prefers-color-scheme change flips the #tb-theme icon while following the system", async () => {
+  const env = await bootApp();
+  // No stored choice: icon follows the (stubbed) system scheme.
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), null);
+  assert.equal(env.element("#tb-theme").textContent, "☀", "system dark -> icon offers light");
+  env.setSystemLight(true);
+  assert.equal(env.element("#tb-theme").textContent, "🌙", "system light -> icon offers dark");
+  env.setSystemLight(false);
+  assert.equal(env.element("#tb-theme").textContent, "☀", "back to system dark -> icon offers light");
+});
+
+test("stored theme choice is unaffected by OS prefers-color-scheme changes", async () => {
+  const env = await bootApp({ storedTheme: "light" });
+  assert.equal(env.element("#tb-theme").textContent, "🌙", "pinned light -> icon offers dark");
+  env.setSystemLight(false);
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), "light", "pin survives OS flip");
+  assert.equal(env.element("#tb-theme").textContent, "🌙", "icon stays truthful for the pinned palette");
 });

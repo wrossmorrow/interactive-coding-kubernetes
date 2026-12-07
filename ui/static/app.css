@@ -88,6 +88,93 @@
   }
 }
 
+/* Explicit palette overrides set via the #tb-theme topbar toggle:
+   :root[data-theme="…"] pins one palette regardless of the OS. Higher
+   specificity than the bare :root rule and the prefers-color-scheme block,
+   so a stored choice always wins. With no data-theme attribute the :root
+   dark default plus the media-query fallback above apply unchanged. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #121117;
+  --bgElevated: #181620;
+  --fg: #dcd8e6;
+  --text: var(--fg);
+  --muted: #9a95aa;
+  --dim: #66627a;
+  --accent: #c9b8ff;
+  --border: #3b3550;
+  --borderMuted: #2a2638;
+  --borderAccent: #a08cf0;
+  --success: #94c98d;
+  --error: #ec8686;
+  --warning: #e8c47c;
+  --selectedBg: #2a2638;
+  --userMessageBg: #221f2c;
+  --customMessageBg: #1d1b26;
+  --toolPendingBg: #1b1a25;
+  --toolSuccessBg: #171d19;
+  --toolErrorBg: #241819;
+  --toolTitle: #c9b8ff;
+  --toolOutput: #b9b5c6;
+  --toolDiffAdded: #94c98d;
+  --toolDiffRemoved: #ec8686;
+  --toolDiffContext: #66627a;
+  --mdHeading: #e8c47c;
+  --mdLink: #9db8ff;
+  --mdCode: #8fd6e0;
+  --mdCodeBlockBorder: #3b3550;
+  --mdQuote: #9a95aa;
+  --mdListBullet: #8fd6e0;
+  --thinkingText: #8a859b;
+  --thinkingOff: #3b3550;
+  --thinkingMinimal: #6f7896;
+  --thinkingLow: #7c9cf0;
+  --thinkingMedium: #8fd6e0;
+  --thinkingHigh: #c792ea;
+  --bashMode: #e8c47c;
+  --editorBorder: var(--thinkingOff);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fbfaf7;
+  --bgElevated: #f4f2f8;
+  --fg: #26232e;
+  --muted: #6d6879;
+  --dim: #9a95a5;
+  --accent: #5b3fb0;
+  --border: #d4cfe0;
+  --borderMuted: #e6e2ee;
+  --borderAccent: #7c62d6;
+  --success: #3c7d3a;
+  --error: #b4383a;
+  --warning: #9a6a10;
+  --selectedBg: #ece8f5;
+  --userMessageBg: #efecf4;
+  --customMessageBg: #f3f1f7;
+  --toolPendingBg: #f1f0f7;
+  --toolSuccessBg: #eef5ee;
+  --toolErrorBg: #f8ecec;
+  --toolTitle: #5b3fb0;
+  --toolOutput: #4a4656;
+  --toolDiffAdded: #3c7d3a;
+  --toolDiffRemoved: #b4383a;
+  --toolDiffContext: #9a95a5;
+  --mdHeading: #8a5a00;
+  --mdLink: #2f5fc4;
+  --mdCode: #1f7a86;
+  --mdCodeBlockBorder: #d4cfe0;
+  --mdQuote: #6d6879;
+  --mdListBullet: #1f7a86;
+  --thinkingText: #7d7889;
+  --thinkingOff: #d4cfe0;
+  --thinkingMinimal: #8a93b0;
+  --thinkingLow: #4f74d0;
+  --thinkingMedium: #1f8a96;
+  --thinkingHigh: #9a4fc9;
+  --bashMode: #9a6a10;
+}
+
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
