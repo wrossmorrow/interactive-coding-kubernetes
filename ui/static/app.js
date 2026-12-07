@@ -1201,6 +1201,11 @@ const PROVISION_SLOW_MS = (typeof window !== "undefined" && window.PROVISION_SLO
   : 25000;
 
 let provisionTimer = 0;
+// Session id currently showing the failed provisioning banner (the
+// starting→paused+error state, issue #350 review): a later 'starting'
+// session_updated for the same session re-arms the provisioning banner so
+// the stale 'failed' banner cannot linger while the hub re-provisions.
+let provisionFailedFor = null;
 
 // paintProvisionBanner recomputes the banner text/elapsed from the current
 // session's meta.started_at (set at create time).
@@ -1227,6 +1232,7 @@ function showProvisionBanner() {
 function hideProvisionBanner() {
   clearInterval(provisionTimer);
   provisionTimer = 0;
+  provisionFailedFor = null;
   const banner = $("#provision-banner");
   banner.hidden = true;
   banner.classList.remove("failed");
@@ -1666,6 +1672,12 @@ function connectHubEvents() {
               // editor/banner handling never applies to automated kinds.
               if (prevMeta && prevMeta.status === "starting" && ev.session.status !== "starting") {
                 hideProvisionBanner();
+                // Settle into a non-active state (e.g. failed or externally
+                // paused provisioning): same as active→non-active, re-show the
+                // archive banner so the failure state (error string + Fork
+                // affordance) is not lost — the interactive path re-selects
+                // and does show it.
+                if (ev.session.status !== "active") showArchiveBanner(ev.session);
               }
               refreshAutomatedTranscript();
               // Paint the summary-backed metrics chip from the new meta; the
@@ -1689,6 +1701,7 @@ function connectHubEvents() {
                 // with a Retry that runs the (blocking) rejoin flow.
                 clearInterval(provisionTimer);
                 provisionTimer = 0;
+                provisionFailedFor = H.currentId;
                 $("#provision-banner").hidden = false;
                 $("#provision-banner").classList.add("failed");
                 $("#provision-msg").textContent = "Provisioning failed: " + ev.session.error;
@@ -1704,6 +1717,13 @@ function connectHubEvents() {
                 // state by re-selecting the session.
                 hideProvisionBanner();
                 selectSession(H.currentId, true);
+              } else if (provisionFailedFor === H.currentId && ev.session.status === "starting") {
+                // The hub is provisioning again after a failure (e.g. after
+                // Retry): re-arm the provisioning banner and its elapsed
+                // timer so the stale 'failed' banner does not linger while
+                // the session is actively starting. (prevMeta.status is
+                // 'paused', so the starting branches above do not apply.)
+                showProvisionBanner();
               } else {
                 const wasLive = isLiveSession(prevMeta);
                 if (wasLive && !nowLive) {

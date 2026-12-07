@@ -8252,3 +8252,46 @@ test("automated session selected while starting clears the provision banner when
   await new Promise((r) => setTimeout(r, 1200));
   assert.equal(writes, 0, "no provisioning repaints after the banner cleared");
 });
+
+test("automated session settling starting→paused+error re-shows the archive banner instead of dropping all failure feedback", async () => {
+  // Issue #350 review regression: the automated branch of session_updated
+  // hid the provision banner on any settle out of 'starting', but only
+  // re-showed the archive banner for active→non-active. A starting→paused
+  // (or any non-active) automated session must show the archive banner so
+  // the failure state and Fork affordance stay visible.
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "starting", running: false, started_at: new Date(Date.now() - 200).toISOString() },
+    transcriptResponses: [{ messages: [userMsg("turn one")] }],
+  });
+  assert.equal(env.element("#provision-banner").hidden, false, "banner up while the automated session is starting");
+  env.fireHubEvent({ type: "session_updated", session: { ...automatedMeta, status: "paused", running: false, error: "image pull timed out", updated_at: "2025-01-01T00:00:05Z" } });
+  await waitFor(() => env.element("#provision-banner").hidden === true, { what: "provision banner cleared on settle" });
+  await waitFor(() => env.element("#archive-banner").hidden === false, { what: "archive banner shown on settle to paused" });
+  assert.ok(env.element("#archive-msg").textContent.includes("paused"), "archive banner reports the paused state");
+  assert.ok(findButtonByText(env.element("#archive-actions"), "Fork Session"), "Fork affordance visible for the failed automated session");
+  assert.equal(env.element("#editor").hidden, true, "editor stays hidden for the automated session");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no interactive session EventSource for the automated session");
+});
+
+test("failed provision banner re-arms when the session transitions paused+error back to starting", async () => {
+  // Issue #350 review regression: after the failed banner (with Retry) is
+  // armed, prevMeta.status is 'paused', so a later 'starting' session_updated
+  // (hub re-provisioning) used to fall into the generic branch and leave the
+  // stale 'failed' banner lingering. It must re-arm the provisioning banner
+  // and its timer, then settle normally back to active.
+  const env = await bootApp(startingOpts());
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "paused", running: false, error: "image pull timed out", updated_at: "2025-01-01T00:00:05Z" } });
+  assert.equal(env.element("#provision-banner").hidden, false, "failed banner still up");
+  assert.ok(env.element("#provision-banner").classList.contains("failed"), "failed styling applied");
+  // The hub re-provisions (e.g. the user clicked Retry): back to 'starting'.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "starting", running: false, error: "", started_at: new Date(Date.now() - 200).toISOString(), updated_at: "2025-01-01T00:00:10Z" } });
+  assert.equal(env.element("#provision-banner").hidden, false, "banner re-armed while re-provisioning");
+  assert.equal(env.element("#provision-banner").classList.contains("failed"), false, "failed styling cleared");
+  assert.ok(env.element("#provision-msg").textContent.includes("Provisioning sandbox pod"), "fresh provisioning message");
+  assert.equal(findButtonByText(env.element("#provision-actions"), "Retry"), null, "no stale Retry button while re-provisioning");
+  await waitFor(() => env.element("#provision-elapsed").textContent !== "0s", { timeoutMs: 3000, what: "elapsed timer re-armed" });
+  // The re-armed banner must still settle to active like the first attempt.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "active", running: true, updated_at: "2025-01-01T00:00:15Z" } });
+  await waitFor(() => env.element("#provision-banner").hidden === true, { what: "banner cleared once active again" });
+  assert.equal(env.element("#editor").hidden, false, "editor shown once active again");
+});
