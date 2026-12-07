@@ -590,6 +590,7 @@ async function bootApp(opts) {
   if (opts && opts.storedView) env.storage.set("piworkbench.view", JSON.stringify(opts.storedView));
   if (opts && opts.storedSidebarCollapsed != null) env.storage.set("piworkbench.sidebarCollapsed", JSON.stringify(opts.storedSidebarCollapsed));
   if (opts && opts.boardFilters) env.storage.set("piworkbench.boardFilters", JSON.stringify(opts.boardFilters));
+  if (opts && opts.storedMetricsFilters) env.storage.set("piworkbench.metricsFilters", JSON.stringify(opts.storedMetricsFilters));
   if (opts && opts.storedTheme != null) env.storage.set("piworkbench.theme", JSON.stringify(opts.storedTheme));
   if (opts && opts.hash) env.location.hash = opts.hash;
   if (opts && opts.holdTranscripts) env.holdTranscripts();
@@ -6692,6 +6693,71 @@ test("hub events refresh the metrics view (debounced) while it is open", async (
   assert.equal(countSessionsGets(env), before, "metrics refetch must be debounced (not immediate)");
   await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 500, what: "debounced metrics refetch" });
   assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 3, "panels still rendered after the refresh");
+});
+
+// Issue #338: the metrics view adopts the board's in-place repaint pattern
+// (#271) — hub-event refreshes must keep the filter-bar select DOM instances
+// and #metrics' scroll position instead of rebuilding #metrics wholesale.
+test("metrics hub-event repaints keep the same filter-bar DOM instances and scroll position", async () => {
+  const env = await bootApp({ storedView: "metrics", sessionsList: metricsFixtureSessions(), boardResponse: metricsFunnelBoard });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial metrics render" });
+  const winBefore = findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0];
+  const repoBefore = findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0];
+  assert.ok(winBefore && repoBefore, "filter selects exist");
+  env.element("#metrics").scrollTop = 123;
+
+  const before = countSessionsGets(env);
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: new Date().toISOString() } });
+  env.fireHubEvent({ type: "board_updated", at: new Date().toISOString() });
+  assert.equal(countSessionsGets(env), before, "metrics refetch must be debounced (not immediate)");
+  await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 500, what: "debounced metrics refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0], winBefore, "window select is the same element instance");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0], repoBefore, "repo select is the same element instance");
+  assert.equal(env.element("#metrics").scrollTop, 123, "#metrics scroll position preserved across the repaint");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 3, "three panels still rendered after the repaint");
+});
+
+// Issue #338 review: the metrics repo-drop guard must mirror the board's
+// updateBoardChrome pattern (#271) — only a NON-EMPTY payload without the
+// selected repo resets (and persists) the filter; a transient empty
+// /api/sessions list keeps it, with a disabled "(missing)" option.
+test("an empty metrics payload never resets the repo filter; a non-empty payload without it does", async () => {
+  const sessions = metricsFixtureSessions();
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: sessions,
+    boardResponse: metricsFunnelBoard,
+    storedMetricsFilters: { window: "all", repo: "owner/repo" },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial metrics render" });
+  const repoSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0];
+  assert.equal(repoSel.value, "owner/repo", "persisted repo filter restored");
+
+  // Cold start / hub rebuild: an empty session list must not drop or persist
+  // a repo-filter reset.
+  sessions.length = 0;
+  let calls = countSessionsGets(env);
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: new Date().toISOString() } });
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => countSessionsGets(env) > calls, { timeoutMs: 500, what: "empty-payload refetch" });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(repoSel.value, "owner/repo", "repo filter kept on an empty payload");
+  assert.equal(vm.runInContext("metricsFilters.repo", env.context), "owner/repo", "in-context filter kept on an empty payload");
+  assert.equal(JSON.parse(env.storage.get("piworkbench.metricsFilters")).repo, "owner/repo", "repo reset not persisted on an empty payload");
+  const missingOpt = repoSel.children.filter((c) => c instanceof FakeElement).find((o) => o.value === "owner/repo");
+  assert.ok(missingOpt, "a '(missing)' option keeps the select value consistent");
+  assert.equal(missingOpt.disabled, true, "the '(missing)' option is disabled");
+  assert.ok(textTree(env.element("#metrics")).includes("No sessions yet."), "filtered empty state shown");
+
+  // A non-empty payload without the selected repo: the filter falls back to "all".
+  sessions.push({ ...baseMeta, session_id: "z1", repo: "zeta/repo", updated_at: "2025-01-03T00:00:20Z" });
+  calls = countSessionsGets(env);
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:30Z" });
+  await waitFor(() => repoSel.value === "all", { timeoutMs: 500, what: "repo reset on non-empty payload" });
+  assert.equal(JSON.parse(env.storage.get("piworkbench.metricsFilters")).repo, "all", "repo reset persisted");
+  assert.ok(!textTree(env.element("#metrics")).includes("(missing)"), "no stale '(missing)' option after the reset");
 });
 
 test("hub events do NOT refetch metrics while the sessions view is active", async () => {
