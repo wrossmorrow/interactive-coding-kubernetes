@@ -7357,6 +7357,29 @@ test("buildFlowDAG stacks releases as vertical bands (asc/desc) with horizontal 
     "desc: newest release band on top, oldest at the bottom");
 });
 
+test("buildFlowDAG two-pass barycenter: backward sweep re-aligns issues against the PR column", async () => {
+  const env = await flowModelEnv();
+  const tags = [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }];
+  const merged = (n) => ({ number: n, title: `pr ${n}`, state: "merged", merged: true, merged_at: "2025-01-01T00:00:00Z" });
+  const card = (issue, pr) => flowCard({ issue, pr: merged(pr), release: { tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" } });
+  // Issue #2 owns the two low-numbered PRs (101/102) while issues #1 and #3
+  // both link pr:103. The backward barycenter sweep must then reorder the
+  // issues column to [#2, #1, #3] so rows align with the PRs. A regression
+  // that indexes the reversed stage order with forward indexes compares
+  // issues against nothing (sweep no-ops) and the issues column stays in
+  // #1/#2/#3 order.
+  const board = {
+    tags: { "alpha/repo": tags },
+    cards: [card(2, 101), card(2, 102), card(1, 103), card(3, 103)],
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const y = (id) => { const n = d.nodes.find((x) => x.id === id); assert.ok(n, `${id} exists`); return n.y; };
+  assert.ok(y("issue:2") < y("issue:1") && y("issue:1") < y("issue:3"),
+    "backward pass reorders issues [#2, #1, #3] against the PR rows");
+  assert.ok(y("pr:101") < y("pr:102") && y("pr:102") < y("pr:103"),
+    "PR rows keep natural number order here");
+});
+
 test("buildFlowDAG keeps the Unreleased band adjacent to the newest release band under both sorts", async () => {
   const env = await flowModelEnv();
   const tags = ["v2.0.0", "v1.0.0"].map((t) => ({ tag: t, name: t, published_at: "", html_url: "" }));

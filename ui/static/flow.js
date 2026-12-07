@@ -531,7 +531,10 @@ function buildFlowDAG(boardData, repo, opts) {
       for (let si = 0; si < order.length; si++) {
         const st = order[si];
         if (st.fixed) continue;
-        const adj = pass === 0 ? band.stages[si - 1] : band.stages[si + 1];
+        // Index off the forward stage list: pass 1 iterates a reversed copy,
+        // so `si` no longer maps to band.stages positions.
+        const stIdx = band.stages.indexOf(st);
+        const adj = pass === 0 ? band.stages[stIdx - 1] : band.stages[stIdx + 1];
         if (!adj) continue;
         const idx = new Map(adj.nodes.map((n, i) => [n.id, i]));
         for (const n of st.nodes) {
