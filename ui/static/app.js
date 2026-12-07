@@ -1818,16 +1818,29 @@ let auditLastAssistantText = "";
 let auditFirstUserText = "";
 
 // auditVerdictFromText extracts the audit verdict from an assistant message:
-// the last non-empty line, trimmed with surrounding backticks stripped, must
-// be exactly READY or HOLD. Returns "READY", "HOLD", or null.
+// it normalizes the last non-empty line and requires a case-sensitive READY
+// or HOLD at the start of the normalized line (word boundary, so a trailing
+// note like "READY - all clear" is fine but "READINESS" is not). Normalization
+// (repeated to a fixed point): strip a leading markdown heading marker
+// (#-##), a leading case-insensitive "verdict"/"final verdict" label with an
+// optional ":" or "-", and surrounding markdown emphasis/backticks (*, **, _,
+// __, `). Returns "READY", "HOLD", or null.
 function auditVerdictFromText(text) {
   const lines = String(text || "").split("\n");
   for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i].trim();
+    let line = lines[i].trim();
     if (!line) continue;
-    const stripped = line.replace(/^`+|`+$/g, "").trim();
-    if (stripped === "READY") return "READY";
-    if (stripped === "HOLD") return "HOLD";
+    let prev;
+    do {
+      prev = line;
+      line = line
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^(?:final\s+verdict|verdict)\s*[:\-]?\s*/i, "")
+        .replace(/^[* `_]+|[* `_]+$/g, "")
+        .trim();
+    } while (line !== prev);
+    if (/^READY\b/.test(line)) return "READY";
+    if (/^HOLD\b/.test(line)) return "HOLD";
     return null;
   }
   return null;
