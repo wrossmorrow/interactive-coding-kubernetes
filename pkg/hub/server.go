@@ -51,6 +51,7 @@ type Config struct {
 	EventLog                 events.EventLog         // optional hub event log behind GET /api/hub/events SSE; nil = in-memory ring buffer
 	GitHubWebhookSecret      string                  // HMAC-SHA256 secret (raw bytes, no decoding) for POST /webhooks/github; empty = receiver disabled (route answers 404)
 	GitHubWebhookHandler     GitHubWebhookHandler    // optional hook invoked for verified/parsed webhook events; nil = no-op
+	ProvisionTimeout         time.Duration           // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
 }
 
 // Server is the session-hub HTTP control plane.
@@ -76,6 +77,10 @@ type Server struct {
 	// lock (pkg/hub/state). All metadata mutations go through
 	// Get/Save/Update; the atomicity contract lives in that package.
 	state state.SessionStateStore
+
+	// provisionTimeout bounds the request-detached spawn of a newly
+	// created session (defaultProvisionTimeout unless overridden).
+	provisionTimeout time.Duration
 
 	eventLog events.EventLog
 
@@ -164,6 +169,10 @@ func NewServer(cfg Config) *Server {
 	if eventLog == nil {
 		eventLog = events.NewMemoryEventLog(events.DefaultCapacity)
 	}
+	provisionTimeout := cfg.ProvisionTimeout
+	if provisionTimeout <= 0 {
+		provisionTimeout = defaultProvisionTimeout
+	}
 	return &Server{
 		store:                    cfg.Store,
 		auth:                     normalizeAuthConfig(cfg.Auth),
@@ -180,6 +189,7 @@ func NewServer(cfg Config) *Server {
 		public:                   public,
 		streamKeepaliveInterval:  streamKeepaliveInterval,
 		state:                    stateStore,
+		provisionTimeout:         provisionTimeout,
 		eventLog:                 eventLog,
 		githubAppTokenProvider:   cfg.GitHubAppTokenProvider,
 		repoListCacheTTL:         repoListCacheTTL,
@@ -746,11 +756,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 // is still StatusStarting.
 func (s *Server) provisionSession(spec SpawnSpec) {
 	id := spec.SessionID
-	ctx, cancel := context.WithTimeout(context.Background(), defaultProvisionTimeout)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), s.provisionTimeout)
 	_, err := s.spawner.Spawn(ctx, spec)
+	cancel()
 
-	updated, uerr := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+	// The guarded update runs on a context that outlives the spawn: in the
+	// wedged-spawn case this timeout exists for, the deadline has already
+	// fired and cancelled ctx, and a ctx-aware store path (e.g.
+	// PostgresStateStore opens its transaction with the ctx) would fail the
+	// update, stranding the session at "starting" with only a log line.
+	updated, uerr := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil || existing.Status != sessions.StatusStarting {
 			// Closed/paused (or gone) during provisioning: leave it alone.
 			return nil, nil
@@ -769,10 +784,61 @@ func (s *Server) provisionSession(spec SpawnSpec) {
 		return
 	}
 	if updated == nil {
+		// Session left starting (closed/deleted) while the spawn was in
+		// flight; a successfully started sandbox must not leak a pod or
+		// process for a session nobody will attach to.
+		if err == nil && s.spawner != nil {
+			_ = s.spawner.Stop(context.WithoutCancel(ctx), id)
+		}
 		return
 	}
 	updated.Running = s.spawner != nil && s.spawner.Running(id)
 	s.broadcastSessionUpdate(updated)
+}
+
+// ReconcileStartingSessions re-settles sessions persisted with status
+// "starting" while the hub was down (issue #348): a hub restart/crash between
+// the 201 and the guarded starting → active/paused transition would otherwise
+// strand the session at "starting" forever, since the detached provisioning
+// goroutine did not survive and no read path downgrades starting. Called once
+// at startup: each starting session is flipped to active when the spawner
+// still reports a live sandbox (e.g. a k8s pod that survived the hub restart),
+// otherwise settled as paused with Error set. Fail-open on store errors.
+func (s *Server) ReconcileStartingSessions() {
+	ctx := context.Background()
+	metas := s.listSessionMetas(ctx)
+	settled := 0
+	for i := range metas {
+		if metas[i].Status != sessions.StatusStarting {
+			continue
+		}
+		id := metas[i].SessionID
+		updated, err := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil || existing.Status != sessions.StatusStarting {
+				return nil, nil
+			}
+			if s.spawner != nil && s.spawner.Running(existing.SessionID) {
+				existing.Status = sessions.StatusActive
+			} else {
+				existing.Status = sessions.StatusPaused
+				existing.Error = "hub restarted while the session was provisioning; sandbox not running"
+			}
+			existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			return existing, nil
+		})
+		if err != nil {
+			log.Printf("hub reconcile starting %s: %v", id, err)
+			continue
+		}
+		if updated != nil {
+			updated.Running = s.spawner != nil && s.spawner.Running(updated.SessionID)
+			s.broadcastSessionUpdate(updated)
+			settled++
+		}
+	}
+	if settled > 0 {
+		log.Printf("hub reconcile: re-settled %d starting session(s) from the previous run", settled)
+	}
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {

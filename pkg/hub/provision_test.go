@@ -12,18 +12,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // gatedSpawner blocks every Spawn until release, then either fails (err set)
 // or marks the session running. done is closed when the blocked Spawn returns
-// so tests can synchronize with the request-detached provisioning goroutine.
+// (including the ctx-cancelled path) so tests can synchronize with the
+// request-detached provisioning goroutine. Stop records the stopped session
+// so tests can assert that a closed-during-provisioning spawn is cleaned up.
 type gatedSpawner struct {
 	mu      sync.Mutex
 	release chan struct{}
 	err     error
 	specs   []SpawnSpec
 	running map[string]bool
+	stopped []string
 	done    chan struct{}
 }
 
@@ -39,12 +43,12 @@ func (g *gatedSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	g.mu.Lock()
 	g.specs = append(g.specs, spec)
 	g.mu.Unlock()
+	defer close(g.done)
 	select {
 	case <-g.release:
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
-	defer close(g.done)
 	if g.err != nil {
 		return "", g.err
 	}
@@ -69,9 +73,43 @@ func (g *gatedSpawner) Running(id string) bool {
 	return g.running[id]
 }
 
-func (g *gatedSpawner) WaitExit(context.Context, string)   {}
-func (g *gatedSpawner) Stop(context.Context, string) error { return nil }
-func (g *gatedSpawner) CloseAll() error                    { return nil }
+func (g *gatedSpawner) WaitExit(context.Context, string) {}
+
+func (g *gatedSpawner) Stop(_ context.Context, id string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stopped = append(g.stopped, id)
+	delete(g.running, id)
+	return nil
+}
+
+func (g *gatedSpawner) CloseAll() error { return nil }
+
+// setRunning marks a session as having a live sandbox without going through
+// Spawn (used by the boot-reconcile test).
+func (g *gatedSpawner) setRunning(id string) {
+	g.mu.Lock()
+	g.running[id] = true
+	g.mu.Unlock()
+}
+
+// waitStopped polls until the provisioning path has called Stop for id.
+func (g *gatedSpawner) waitStopped(t *testing.T, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		g.mu.Lock()
+		for _, s := range g.stopped {
+			if s == id {
+				g.mu.Unlock()
+				return
+			}
+		}
+		g.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("spawner.Stop was never called for %s", id)
+}
 
 func (g *gatedSpawner) releaseSpawn() { close(g.release) }
 
@@ -262,6 +300,12 @@ func TestProvisionCloseDuringProvisioningWins(t *testing.T) {
 	if m.Status != sessions.StatusClosed {
 		t.Fatalf("status after close-during-provisioning = %q, want closed (no resurrection)", m.Status)
 	}
+	// The spawn succeeded after the close landed; the successfully started
+	// sandbox must be stopped so a closed session does not leak a process/pod.
+	sp.waitStopped(t, created.SessionID)
+	if sp.Running(created.SessionID) {
+		t.Fatalf("session %s still reports a running sandbox after close-during-provisioning", created.SessionID)
+	}
 }
 
 // TestProvisionRejoinWhileStartingConflicts verifies the (still-blocking)
@@ -333,4 +377,101 @@ func TestProvisionReadPathsReportStarting(t *testing.T) {
 	sp.releaseSpawn()
 	sp.waitDone(t)
 	waitSessionStatus(t, ts.URL, created.SessionID, sessions.StatusActive)
+}
+
+// ctxStrictStateStore simulates a ctx-aware store backend (PostgresStateStore
+// begins its transaction with the caller's ctx): an already-cancelled ctx
+// aborts the update instead of succeeding like the blob store does.
+type ctxStrictStateStore struct {
+	state.SessionStateStore
+}
+
+func (c ctxStrictStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.SessionStateStore.Update(ctx, id, fn)
+}
+
+// TestProvisionTimeoutStillSettlesSession verifies the guarded starting →
+// paused transition runs on a context that outlives the spawn: when the
+// wedged-spawn timeout fires (the very budget this timeout exists for), the
+// update ctx is already cancelled, and a ctx-aware store would fail the
+// update and strand the session at "starting".
+func TestProvisionTimeoutStillSettlesSession(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := newGatedSpawner()
+	srv := NewServer(Config{
+		Store:            store,
+		Spawner:          sp,
+		StateStore:       ctxStrictStateStore{state.NewBlobStateStore(store)},
+		ProvisionTimeout: 100 * time.Millisecond,
+	})
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
+	var created sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201", resp.StatusCode)
+	}
+
+	sp.waitSpawnBlocked(t)
+	// Never release: the spawn stays wedged until the bounded ctx fires.
+	m := waitSessionStatus(t, ts.URL, created.SessionID, sessions.StatusPaused)
+	if !strings.Contains(m.Error, "context deadline exceeded") {
+		t.Fatalf("wedged spawn settled with error %q, want the deadline error", m.Error)
+	}
+	sp.waitDone(t)
+}
+
+// TestBootReconcileStartingSessions verifies the startup sweep re-settles
+// sessions stranded at "starting" by a previous hub run: a surviving live
+// sandbox becomes active, an orphaned session becomes paused with Error set.
+func TestBootReconcileStartingSessions(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := newGatedSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp})
+
+	ctx := context.Background()
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, id := range []string{"orphan-starting", "survivor-starting"} {
+		meta := &sessions.Metadata{SessionID: id, Status: sessions.StatusStarting, StartedAt: now, UpdatedAt: now}
+		if err := srv.state.Save(ctx, meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sp.setRunning("survivor-starting")
+
+	srv.ReconcileStartingSessions()
+
+	orphan, err := srv.state.Get(ctx, "orphan-starting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orphan.Status != sessions.StatusPaused {
+		t.Fatalf("orphaned starting session reconciled to %q, want paused", orphan.Status)
+	}
+	if orphan.Error == "" {
+		t.Fatal("orphaned starting session reconciled to paused without an Error")
+	}
+	survivor, err := srv.state.Get(ctx, "survivor-starting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if survivor.Status != sessions.StatusActive {
+		t.Fatalf("surviving starting session reconciled to %q, want active", survivor.Status)
+	}
 }
