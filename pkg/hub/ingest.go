@@ -157,6 +157,15 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if incoming.Status == "" {
 		incoming.Status = existing.Status
 	}
+	// The hub-owned in-flight "starting" state survives daemon flushes
+	// (issue #355): the uploader's unconditional active re-assertion must
+	// not settle a provisioning session out from under the settle guard in
+	// provisionSession. Only an explicit daemon close may leave "starting";
+	// the settle guard and the startup reconcile own the starting →
+	// active/paused transition.
+	if existing.Status == sessions.StatusStarting && incoming.Status != sessions.StatusClosed {
+		incoming.Status = sessions.StatusStarting
+	}
 	// Preserve needs-attention across both active flushes and idle-pause to $0;
 	// only an explicit close overwrites needs-attention.
 	if existing.Status == sessions.StatusNeedsAttention && incoming.Status != sessions.StatusClosed {
