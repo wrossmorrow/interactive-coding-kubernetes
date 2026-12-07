@@ -721,8 +721,8 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 /* ───────── flow view (issue #321): causal pipeline map ───────── */
 .flow-view { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
 .flow-view[hidden] { display: none; }
-.flow-canvas { display: flex; flex-direction: row; align-items: stretch; gap: 10px; overflow-x: auto; padding-bottom: 8px; }
-.flow-rail { display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; border-left: 3px solid var(--borderAccent); padding: 4px 10px 4px 8px; }
+.flow-canvas { position: relative; display: flex; flex-direction: row; align-items: stretch; gap: 10px; overflow-x: auto; padding-bottom: 8px; }
+.flow-rail { display: flex; flex-direction: column; gap: 6px; flex: 0 0 170px; min-width: 0; border-left: 3px solid var(--borderAccent); padding: 4px 10px 4px 8px; }
 .flow-rail-tag { font-weight: 700; color: var(--accent); font-size: 12px; white-space: nowrap; }
 .flow-col { display: flex; flex-direction: column; gap: 4px; flex: 0 0 260px; }
 .flow-col-head { font-size: 11px; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
@@ -737,6 +737,16 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .flow-dot.pass { background: var(--success); } .flow-dot.fail { background: var(--error); } .flow-dot.warn { background: var(--warning); }
 .flow-dot.active { background: var(--accent); } .flow-dot.dim { background: var(--dim); }
 .flow-badge { align-self: flex-start; border: 1px solid var(--borderAccent); border-radius: 5px; padding: 1px 7px; font-size: 10px; color: var(--accent); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* #322: SVG dep connectors + hover lineage highlighting. Geometry is fixed
+   (FLOW_* constants in flow.js mirror these rules); the overlay never takes
+   pointer events and never shifts layout. */
+.flow-edges { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+.flow-edges path { fill: none; stroke-width: 1.5; }
+.flow-dep { stroke: var(--borderAccent); opacity: 0.5; }
+.flow-epic { stroke: var(--accent); stroke-dasharray: 4 3; opacity: 0.65; }
+#flow-view.flow-hover .flow-pill:not(.flow-hl) { opacity: 0.35; }
+#flow-view.flow-hover .flow-edges path:not(.flow-hl) { opacity: 0.1; }
+#flow-view.flow-hover .flow-edges path.flow-hl { opacity: 1; stroke: var(--accent); }
 
 /* ───────── metrics view (issue #142) ───────── */
 .metrics { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }

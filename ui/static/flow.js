@@ -157,6 +157,133 @@ function buildFlowGraph(boardData, repo) {
   return { repo: String(repo || ""), latestTag, releases, unreleased: { count: unreleasedCards.length, cards: unreleasedCards }, nextRelease, waves };
 }
 
+// ── grid geometry + connectors (issue #322) ──
+// Constants mirror .flow-col / .flow-row / .flow-rail / .flow-canvas in
+// app.css. All edge endpoints derive from these fixed constants — never from
+// getBoundingClientRect (the node:test fake DOM reports zero rects, and the
+// layout is deterministic).
+const FLOW_GAP = 10; // .flow-canvas gap
+const FLOW_COL_W = 260; // .flow-col flex basis
+const FLOW_RAIL_W = 170; // .flow-rail fixed width (matches CSS)
+const FLOW_HEAD_H = 18; // column/rail header strip above row 0
+const FLOW_ROW_H = 26; // .flow-row min-height
+const FLOW_ROW_GAP = 4; // .flow-row gap
+
+// flowRowY: vertical center of grid row `row`, in SVG coordinate space.
+const flowRowY = (row) => FLOW_HEAD_H + row * (FLOW_ROW_H + FLOW_ROW_GAP) + FLOW_ROW_H / 2;
+
+// flowLayout maps buildFlowGraph's output onto the canvas grid: one column
+// entry per rendered rail/column (release rails → unreleased → next-release
+// rail → wave columns) plus an issue-number → {col, row, card, key} placement
+// map. Pure — no DOM. Wave pills sit at row = track; rail/unreleased pills at
+// their stack index.
+function flowLayout(graph) {
+  const cols = [];
+  const byIssue = new Map();
+  const addCol = (kind, width) => { cols.push({ kind, width, entries: [] }); return cols.length - 1; };
+  const place = (colIdx, card, row) => {
+    cols[colIdx].entries.push({ card, row });
+    const issue = flowIssueNumber(card);
+    if (issue > 0 && !byIssue.has(issue)) byIssue.set(issue, { col: colIdx, row, card, key: cardKey(card) });
+  };
+  for (const rel of graph.releases) if (rel.expanded) {
+    const ci = addCol("release", FLOW_RAIL_W);
+    rel.cards.forEach((c, row) => place(ci, c, row));
+  }
+  if (graph.unreleased.count > 0) {
+    const ci = addCol("unreleased", FLOW_COL_W);
+    graph.unreleased.cards.forEach((c, row) => place(ci, c, row));
+  }
+  addCol("next", FLOW_RAIL_W); // the Next release rail is always rendered
+  for (const w of graph.waves) {
+    const ci = addCol("wave", FLOW_COL_W);
+    for (const n of w.nodes) place(ci, n.card, n.track || 0);
+  }
+  const colLeft = [];
+  let x = 0;
+  for (const c of cols) { colLeft.push(x); x += c.width + FLOW_GAP; }
+  const maxRow = cols.reduce((m, c) => c.entries.reduce((mm, e) => Math.max(mm, e.row), m), 0);
+  return { cols, colLeft, byIssue, width: Math.max(x - FLOW_GAP, 0), height: FLOW_HEAD_H + (maxRow + 1) * (FLOW_ROW_H + FLOW_ROW_GAP) };
+}
+
+// flowEdges: the connector list in canvas grid space — one dep edge per
+// blocked_by dep whose upstream card also has a placement in this graph
+// (released, unreleased, or wave), plus one epic bracket per non-archived
+// planner session whose issue cards cluster in a single wave column. Finite
+// and cycle-safe by construction: one edge per declared dep.
+function flowEdges(graph) {
+  const layout = flowLayout(graph);
+  const edges = [];
+  for (const [issue, p] of layout.byIssue) {
+    for (const dep of boardBlockedByNumbers(p.card)) {
+      const up = layout.byIssue.get(dep);
+      if (!up || up === p) continue;
+      edges.push({ id: `dep:${dep}>${issue}`, from: { col: up.col, row: up.row }, to: { col: p.col, row: p.row }, kind: "dep", fromKey: up.key, toKey: p.key });
+    }
+  }
+  const seen = new Set();
+  for (const p of layout.byIssue.values()) {
+    for (const s of Array.isArray(p.card.sessions) ? p.card.sessions : []) {
+      if (!s || s.archived || s.session_kind !== "planner") continue;
+      const nums = [...new Set((Array.isArray(s.issue_numbers) ? s.issue_numbers : []).filter((n) => typeof n === "number" && n > 0))].sort((a, b) => a - b);
+      if (nums.length < 2) continue;
+      const dedup = nums.join("+");
+      if (seen.has(dedup)) continue;
+      seen.add(dedup);
+      const placed = nums.map((n) => layout.byIssue.get(n));
+      if (placed.some((q) => !q || layout.cols[q.col].kind !== "wave")) continue; // needs every card in one wave column
+      if (placed.some((q) => q.col !== placed[0].col)) continue;
+      const rows = placed.map((q) => q.row);
+      edges.push({ id: `epic:${placed[0].col}:${dedup}`, from: { col: placed[0].col, row: Math.min(...rows) }, to: { col: placed[0].col, row: Math.max(...rows) }, kind: "epic" });
+    }
+  }
+  return edges;
+}
+
+// flowLineage(graph, key): the hovered card's full causal context, computed
+// with explicit visited-set walks (terminates on cycles). upstream = strict
+// ancestors; downstream = everything reachable in the undirected component
+// that is not an acyclic ancestor — descendants plus siblings sharing an
+// ancestor count downstream, and a card in a 2-cycle reports its partner in
+// both lists. Released/unreleased cards participate as terminal upstream
+// nodes because their placements exist in the graph.
+function flowLineage(graph, key) {
+  const edges = flowEdges(graph);
+  const fwd = new Map(), rev = new Map(), both = new Map();
+  const push = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push({ key: v, edgeId: null }); };
+  for (const e of edges) {
+    if (!e.fromKey || !e.toKey) continue;
+    push(fwd, e.fromKey, e.toKey); push(rev, e.toKey, e.fromKey);
+    push(both, e.fromKey, e.toKey); push(both, e.toKey, e.fromKey);
+  }
+  const edgeIdBetween = (a, b) => {
+    const e = edges.find((x) => (x.fromKey === a && x.toKey === b) || (x.fromKey === b && x.toKey === a));
+    return e ? e.id : null;
+  };
+  const edgeIds = new Set();
+  const walk = (start, adj) => {
+    const seen = new Set([start]);
+    const order = [];
+    let frontier = [start];
+    while (frontier.length) {
+      const next = [];
+      for (const k of frontier) for (const step of adj.get(k) || []) {
+        const id = edgeIdBetween(k, step.key);
+        if (id != null) edgeIds.add(id);
+        if (!seen.has(step.key)) { seen.add(step.key); order.push(step.key); next.push(step.key); }
+      }
+      frontier = next;
+    }
+    return order;
+  };
+  const up = walk(key, rev);
+  const down = walk(key, fwd);
+  const comp = walk(key, both);
+  const acyclicUp = up.filter((k) => !down.includes(k));
+  const downstream = comp.filter((k) => k !== key && !acyclicUp.includes(k));
+  return { upstream: up, downstream, edgeIds: [...edgeIds] };
+}
+
 // Flow view state (store wrapper): { repo: "all" | "owner/repo" }.
 const flowState = { repo: (() => {
   const raw = store.get("flowState", null) || {};
@@ -204,6 +331,7 @@ function flowPill(card, state) {
 
 function flowReleaseRail(rel) {
   const rail = el("div", "flow-rail");
+  rail.setAttribute("data-flow-gate", "release");
   rail.append(el("div", "flow-rail-tag", rel.tag));
   for (const c of rel.cards) rail.append(flowPill(c, "released"));
   return rail;
@@ -211,6 +339,7 @@ function flowReleaseRail(rel) {
 
 function flowWaveColumn(wave) {
   const col = el("div", "flow-col");
+  col.setAttribute("data-flow-region", "wave");
   col.append(el("div", "flow-col-head", `Wave ${wave.depth}${wave.cyclic ? " ⚠" : ""}`));
   const maxTrack = wave.nodes.reduce((m, n) => Math.max(m, n.track || 0), 0);
   for (let t = 0; t <= maxTrack; t++) {
@@ -219,6 +348,106 @@ function flowWaveColumn(wave) {
     col.append(row);
   }
   return col;
+}
+
+// flowEdgePathD: SVG path data for one connector. Dep edges are smooth cubic
+// béziers from the source column's right edge to the target column's left
+// edge; epic brackets are simple polylines on the wave column's outer edge.
+function flowEdgePathD(e, layout) {
+  const x1 = layout.colLeft[e.from.col] + layout.cols[e.from.col].width;
+  const y1 = flowRowY(e.from.row);
+  if (e.kind === "epic") {
+    const x = x1 + 2;
+    const y2 = flowRowY(e.to.row);
+    return `M ${x} ${y1} L ${x + 7} ${y1} L ${x + 7} ${y2} L ${x} ${y2}`;
+  }
+  const x2 = layout.colLeft[e.to.col];
+  const y2 = flowRowY(e.to.row);
+  const dx = Math.max(30, (x2 - x1) / 2);
+  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+}
+
+// flowEdgesSvg: inline <svg class="flow-edges"> overlay sized to the grid —
+// one <path data-edge-id> per flowEdges entry, pointer-events: none via CSS.
+function flowEdgesSvg(graph) {
+  const layout = flowLayout(graph);
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "flow-edges");
+  svg.setAttribute("width", layout.width);
+  svg.setAttribute("height", layout.height);
+  svg.setAttribute("viewBox", `0 0 ${Math.max(layout.width, 1)} ${Math.max(layout.height, 1)}`);
+  for (const e of flowEdges(graph)) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("data-edge-id", e.id);
+    path.setAttribute("class", e.kind === "epic" ? "flow-epic" : "flow-dep");
+    path.setAttribute("d", flowEdgePathD(e, layout));
+    svg.append(path);
+  }
+  return svg;
+}
+
+// flowTreeWalk: depth-first walk over element children (skips text nodes in
+// the node:test fake DOM).
+function flowTreeWalk(node, fn) {
+  fn(node);
+  for (const c of Array.from(node.children || [])) if (c && c.tagName) flowTreeWalk(c, fn);
+}
+
+// flowWireHover: hover lineage as class toggles only — no state, no re-render.
+// Pill mouseenter highlights its flowLineage pills + edge paths and adds
+// flow-hover to #flow-view (CSS dims everything else); rail gates highlight
+// the region they gate (release rail → unreleased column + Next release rail;
+// Next release rail → wave columns). mouseleave clears everything, so cycles
+// (visited-set walks) can never strand highlight classes.
+function flowWireHover(box, graph, canvas) {
+  const pills = new Map();
+  const regions = new Map();
+  flowTreeWalk(canvas, (n) => {
+    if (!n.classList || !n.getAttribute) return;
+    if (n.classList.contains("flow-pill")) {
+      const key = n.getAttribute("data-card-key");
+      if (key != null) pills.set(key, n);
+    }
+    const region = n.getAttribute("data-flow-region");
+    if (region != null) {
+      const list = [];
+      flowTreeWalk(n, (m) => { if (m.classList && m.classList.contains("flow-pill")) list.push(m); });
+      regions.set(region, list);
+    }
+  });
+  const highlight = (keys, edgeIds) => {
+    box.classList.add("flow-hover");
+    for (const k of keys) { const p = pills.get(k); if (p) p.classList.add("flow-hl"); }
+    if (edgeIds && edgeIds.length) flowTreeWalk(canvas, (n) => {
+      const id = n.getAttribute && n.getAttribute("data-edge-id");
+      if (id != null && edgeIds.includes(id)) n.classList.add("flow-hl");
+    });
+  };
+  const clear = () => {
+    box.classList.remove("flow-hover");
+    flowTreeWalk(box, (n) => { if (n.classList && n.classList.contains("flow-hl")) n.classList.remove("flow-hl"); });
+  };
+  flowTreeWalk(canvas, (n) => {
+    if (!n.classList || !n.getAttribute) return;
+    if (n.classList.contains("flow-pill")) {
+      n.addEventListener("mouseenter", () => {
+        const key = n.getAttribute("data-card-key");
+        const lin = flowLineage(graph, key);
+        highlight([key, ...lin.upstream, ...lin.downstream], lin.edgeIds);
+      });
+      n.addEventListener("mouseleave", clear);
+    } else if (n.classList.contains("flow-rail")) {
+      const targets = n.getAttribute("data-flow-gate") === "next" ? ["wave"] : ["unreleased", "next"];
+      n.addEventListener("mouseenter", () => {
+        const keys = [];
+        for (const [region, list] of regions) if (targets.includes(region)) {
+          for (const p of list) keys.push(p.getAttribute("data-card-key"));
+        }
+        highlight(keys, []);
+      });
+      n.addEventListener("mouseleave", clear);
+    }
+  });
 }
 
 // renderFlow: single render entry for the flow view (called by the family
@@ -278,16 +507,21 @@ function renderFlow(data) {
   for (const rel of graph.releases) if (rel.expanded) canvas.append(flowReleaseRail(rel));
   if (graph.unreleased.count > 0) {
     const col = el("div", "flow-col");
+    col.setAttribute("data-flow-region", "unreleased");
     col.append(el("div", "flow-col-head", graph.latestTag ? `Unreleased (since ${graph.latestTag})` : "Unreleased"));
     for (const c of graph.unreleased.cards) col.append(flowPill(c, "unreleased"));
     canvas.append(col);
   }
   const nextRail = el("div", "flow-rail");
+  nextRail.setAttribute("data-flow-gate", "next");
+  nextRail.setAttribute("data-flow-region", "next");
   nextRail.append(el("div", "flow-rail-tag", "Next release"), el("div", "flow-col-head", `${graph.unreleased.count} unreleased`));
   if (graph.nextRelease.auditRef) nextRail.append(el("div", "flow-badge", oneLine(graph.nextRelease.auditRef.session_name, 40)));
   canvas.append(nextRail);
   for (const w of graph.waves) canvas.append(flowWaveColumn(w));
+  canvas.append(flowEdgesSvg(graph));
   box.append(canvas);
+  flowWireHover(box, graph, canvas);
 }
 
 // Like renderBoardError: a transient /api/board failure must never clobber

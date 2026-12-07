@@ -7118,3 +7118,119 @@ test("stored theme choice is unaffected by OS prefers-color-scheme changes", asy
   assert.equal(env.document.documentElement.getAttribute("data-theme"), "light", "pin survives OS flip");
   assert.equal(env.element("#tb-theme").textContent, "🌙", "icon stays truthful for the pinned palette");
 });
+
+// ─────────────────── flow connectors + hover lineage (issue #322)
+
+const flowPillByKey = (env, key) => {
+  let found = null;
+  const walk = (n) => {
+    if (found) return;
+    if (n.getAttribute && n.getAttribute("data-card-key") === key) { found = n; return; }
+    for (const c of n.children || []) if (c && c.tagName) walk(c);
+  };
+  walk(env.element("#flow-view"));
+  return found;
+};
+
+const flowEdgePaths = (env) => {
+  const out = [];
+  const walk = (n) => {
+    if (n.getAttribute && n.getAttribute("data-edge-id") != null) out.push(n);
+    for (const c of n.children || []) if (c && c.tagName) walk(c);
+  };
+  walk(env.element("#flow-view"));
+  return out;
+};
+
+test("flowEdges derives dep edges with canvas-grid col/row endpoints", async () => {
+  const env = await flowModelEnv();
+  const cards = [flowCard({ issue: 10 }), flowCard({ issue: 11, blocked: [10] }), flowCard({ issue: 12, blocked: [11] })];
+  const g = env.context.buildFlowGraph({ cards }, "alpha/repo");
+  const edges = env.context.flowEdges(g);
+  assert.equal(edges.length, 2, "one dep edge per declared dep");
+  const dep = (a, b) => edges.find((e) => e.id === `dep:${a}>${b}`);
+  assert.ok(dep(10, 11) && dep(11, 12), "an edge for each declared dep");
+  // Columns: [Next release rail, wave 0, wave 1, wave 2]; the chain stays on one track.
+  assert.deepEqual({ ...dep(10, 11).from }, { col: 1, row: 0 });
+  assert.deepEqual({ ...dep(10, 11).to }, { col: 2, row: 0 });
+  assert.deepEqual({ ...dep(11, 12).from }, { col: 2, row: 0 });
+  assert.deepEqual({ ...dep(11, 12).to }, { col: 3, row: 0 });
+  assert.ok(edges.every((e) => e.kind === "dep"), "no epic brackets without a planner session");
+});
+
+test("flowEdges is cycle-safe: a 2-cycle yields exactly two finite edges", async () => {
+  const env = await flowModelEnv();
+  const g = env.context.buildFlowGraph({ cards: [flowCard({ issue: 20, blocked: [21] }), flowCard({ issue: 21, blocked: [20] })] }, "alpha/repo");
+  const edges = env.context.flowEdges(g);
+  assert.equal(edges.length, 2, "one edge per declared dep, no expansion");
+  for (const e of edges) {
+    assert.equal(e.kind, "dep");
+    assert.ok(Number.isInteger(e.from.col) && Number.isInteger(e.from.row) && Number.isInteger(e.to.col) && Number.isInteger(e.to.row), "finite endpoints");
+  }
+});
+
+test("flowEdges emits one epic bracket for planner-session cards clustered in a wave column", async () => {
+  const env = await flowModelEnv();
+  const planner = { session_id: "sess_epic", session_kind: "planner", session_name: "epic plan", status: "closed", archived: false, issue_numbers: [22, 23] };
+  const g = env.context.buildFlowGraph({ cards: [flowCard({ issue: 22, sessions: [planner] }), flowCard({ issue: 23, sessions: [planner] })] }, "alpha/repo");
+  const epic = env.context.flowEdges(g).filter((e) => e.kind === "epic");
+  assert.equal(epic.length, 1, "one bracket per session, deduped across member cards");
+  assert.equal(epic[0].from.col, epic[0].to.col, "bracket spans one wave column");
+  assert.equal(Math.abs(epic[0].from.row - epic[0].to.row), 1, "span the two adjacent tracks");
+});
+
+test("flowLineage returns strict upstream ancestors and the downstream closure", async () => {
+  const env = await flowModelEnv();
+  // A ← B ← D and A ← C: lineage of B sees upstream [A], downstream [C, D].
+  const cards = [flowCard({ issue: 1 }), flowCard({ issue: 2, blocked: [1] }), flowCard({ issue: 3, blocked: [1] }), flowCard({ issue: 4, blocked: [2] })];
+  const g = env.context.buildFlowGraph({ cards }, "alpha/repo");
+  const lin = env.context.flowLineage(g, "alpha/repo#issue:2");
+  assert.deepEqual([...lin.upstream], ["alpha/repo#issue:1"], "upstream is the strict ancestor chain");
+  assert.deepEqual([...lin.downstream].sort(), ["alpha/repo#issue:3", "alpha/repo#issue:4"], "downstream closure reaches the sibling through the shared ancestor");
+  assert.ok(lin.edgeIds.length >= 2, "touched edge ids collected for highlighting");
+});
+
+test("flowLineage terminates on cycles; a cycle pair reports its partner both directions", async () => {
+  const env = await flowModelEnv();
+  const g = env.context.buildFlowGraph({ cards: [flowCard({ issue: 20, blocked: [21] }), flowCard({ issue: 21, blocked: [20] })] }, "alpha/repo");
+  const lin = env.context.flowLineage(g, "alpha/repo#issue:20");
+  assert.ok(lin.upstream.includes("alpha/repo#issue:21"), "cycle partner is upstream");
+  assert.ok(lin.downstream.includes("alpha/repo#issue:21"), "cycle partner is also downstream");
+});
+
+test("flow hover highlights the causal chain, dims the rest, and tears down cleanly", async () => {
+  const fixture = flowBoardFixture();
+  fixture.cards.push(flowCard({ repo: "beta/repo", issue: 9, title: "beta unrelated" }));
+  const env = await bootApp({ storedView: "flow", boardResponse: fixture });
+  await waitFor(() => flowPills(env).length >= 3, { what: "beta pills" });
+  const view = env.element("#flow-view");
+  const pill8 = flowPillByKey(env, "beta/repo#issue:8");
+  assert.ok(pill8, "pill located via data-card-key");
+  pill8._fire("mouseenter", {});
+  assert.ok(pill8.classList.contains("flow-hl"), "hovered pill highlighted");
+  assert.ok(flowPillByKey(env, "beta/repo#issue:7").classList.contains("flow-hl"), "upstream dep pill highlighted");
+  assert.ok(!flowPillByKey(env, "beta/repo#issue:9").classList.contains("flow-hl"), "unrelated pill stays dimmed");
+  assert.ok(view.classList.contains("flow-hover"), "view carries flow-hover for the dim rule");
+  const hl = flowEdgePaths(env).filter((p) => p.classList.contains("flow-hl"));
+  assert.ok(hl.length >= 1, "the dep edge path highlights");
+  pill8._fire("mouseleave", {});
+  assert.ok(!view.classList.contains("flow-hover"), "flow-hover cleared");
+  assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded pill highlights");
+  assert.ok(flowEdgePaths(env).every((p) => !p.classList.contains("flow-hl")), "no stranded edge highlights");
+});
+
+test("hovering a card inside a dependency cycle highlights without hanging and tears down", async () => {
+  const fixture = { github_configured: true, latest_tags: {}, cards: [
+    flowCard({ repo: "beta/repo", issue: 20, blocked: [21] }),
+    flowCard({ repo: "beta/repo", issue: 21, blocked: [20] }),
+  ] };
+  const env = await bootApp({ storedView: "flow", boardResponse: fixture });
+  await waitFor(() => flowPills(env).length >= 2, { what: "cycle pills" });
+  const pill = flowPillByKey(env, "beta/repo#issue:20");
+  assert.ok(pill, "cycle pill located");
+  pill._fire("mouseenter", {});
+  assert.ok(pill.classList.contains("flow-hl") && flowPillByKey(env, "beta/repo#issue:21").classList.contains("flow-hl"), "both cycle members highlighted");
+  pill._fire("mouseleave", {});
+  assert.ok(!env.element("#flow-view").classList.contains("flow-hover"), "teardown safe on cycles");
+  assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded highlights after a cycle hover");
+});
