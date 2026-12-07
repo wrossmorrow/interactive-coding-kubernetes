@@ -8222,6 +8222,23 @@ test("returning from the factory view to a live session re-derives the editor an
   await waitFor(() => env.eventSources.some((e) => e.url === "/s/sess_1/api/events"), { what: "deferred session EventSource attached on return" });
 });
 
+test("returning from the factory view after an active→starting flip hides the composer", async () => {
+  // Issue #350 review regression: a session that flipped live→starting while
+  // a read-only view was open must not keep a live composer visible beside
+  // the provisioning banner on return — the read-only branch of applyView
+  // never hides #editor, so the sessions branch has to do it.
+  const env = await bootApp();
+  await waitFor(() => env.element("#editor").hidden === false, { what: "editor for the live session" });
+  env.element("#view-menu-factory").click();
+  // The flip to 'starting' happens in the factory view: hub-event state
+  // updates run, but no session-side repaint (and no editor hide) there.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "starting", running: false, started_at: new Date(Date.now() - 200).toISOString(), updated_at: "2025-01-01T00:00:05Z" } });
+  env.element("#view-menu-sessions").click();
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner on return" });
+  assert.equal(env.element("#editor").hidden, true, "composer hidden while starting");
+  assert.equal(env.element("#archive-banner").hidden, true, "no archive banner while starting");
+});
+
 test("automated session selected while starting clears the provision banner when it flips to active", async () => {
   // Issue #350 review regression: the automated branch of the session_updated
   // handler must not leave the provision banner (and its 500ms elapsed

@@ -623,6 +623,11 @@ function applyView(view) {
       const meta = H.currentMeta;
       if (meta.status === "starting") {
         $("#archive-banner").hidden = true;
+        // Mirror selectSession: a session that flipped live→starting while a
+        // read-only view was open keeps the (now stale) composer visible,
+        // since applyView's read-only branch never hides #editor. Hide it so
+        // no send path targets a pod that has not provisioned yet.
+        $("#editor").hidden = true;
         showProvisionBanner();
       } else {
         hideProvisionBanner();
