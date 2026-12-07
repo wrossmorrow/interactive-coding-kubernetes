@@ -575,6 +575,7 @@ let flowWinSel = null;
 let flowCanvasEl = null;
 let flowRepoOptionsKey = null; // distinct-repo list the options were last built from
 let flowDagSig = null; // signature of the DAG last painted into the canvas
+let flowEmptyMsg = null; // empty-state message currently painted into the canvas
 // cardKey → card for the latest payload; node click handlers read this at
 // click time (survives skipped repaints whose closures would be stale).
 let flowByKey = new Map();
@@ -756,27 +757,47 @@ function dropFlowChrome() {
   flowCanvasEl = null;
   flowRepoOptionsKey = null;
   flowDagSig = null;
+  flowEmptyMsg = null;
 }
 
 // syncFlowChrome syncs the mounted toolbar to a fresh payload in place:
 // rebuilds the repo <option> list only when the distinct repo set changes,
 // restores the resolved repo value, and syncs the window select. Returns the
-// resolved repo. Never replaces the select DOM instances.
+// RESOLVED repo (the one buildFlowDAG must render for), never the select's
+// fallback-display value — the DAG and the select must both track
+// flowState.repo. Never replaces the select DOM instances.
 function syncFlowChrome(allCards) {
   const repos = distinctBoardRepos(allCards);
+  // Repo-drop guard (issue #271/#280, mirrored from the board): drop a
+  // selected repo only when a NON-EMPTY repo list arrives without it. A
+  // transient empty payload (hub board cache rebuild) must not reset
+  // flowState.repo nor persist a reset.
+  if (flowState.repo !== "all" && repos.length && !repos.includes(flowState.repo)) {
+    flowState.repo = "all";
+    store.set("flowState", { repo: flowState.repo, win: flowState.win });
+  }
   const repo = flowResolveRepo(allCards, flowState.repo);
-  const value = repos.includes(repo) ? repo : (repos.length ? repos[0] : "all");
-  const key = repos.join("\u0000");
+  // A selected repo missing from the payload (transient empty set) stays as a
+  // disabled "(missing)" option so the select never silently resets itself.
+  const missing = flowState.repo !== "all" && !repos.includes(flowState.repo);
+  const value = missing ? flowState.repo : (repos.includes(repo) ? repo : (repos.length ? repos[0] : "all"));
+  const key = repos.join("\u0000") + (missing ? `\u0000${flowState.repo}` : "");
   if (key !== flowRepoOptionsKey) {
     flowRepoOptionsKey = key;
     flowRepoSel.textContent = "";
     for (const [v, label] of [["all", "All repos"], ...repos.map((r) => [r, r])]) {
       const o = el("option", null, label); o.value = v; flowRepoSel.append(o);
     }
+    if (missing) {
+      const o = el("option", null, `${flowState.repo} (missing)`);
+      o.value = flowState.repo;
+      o.disabled = true;
+      flowRepoSel.append(o);
+    }
   }
   if (flowRepoSel.value !== value) flowRepoSel.value = value;
   if (flowWinSel.value !== flowState.win) flowWinSel.value = flowState.win;
-  return value;
+  return repo;
 }
 
 // flowDagSignature: a cheap content fingerprint of a built DAG (repo + window
@@ -826,8 +847,11 @@ function renderFlow(data) {
 
   if (!allCards.length) {
     flowDagSig = null;
-    flowCanvasEl.textContent = "";
-    flowCanvasEl.append(el("div", "board-empty", "No board cards yet."));
+    if (flowEmptyMsg !== "No board cards yet.") {
+      flowEmptyMsg = "No board cards yet.";
+      flowCanvasEl.textContent = "";
+      flowCanvasEl.append(el("div", "board-empty", flowEmptyMsg));
+    }
     return;
   }
   const dag = buildFlowDAG(data, repo, { releaseWindow: flowWinLimit(flowState.win) });
@@ -837,13 +861,18 @@ function renderFlow(data) {
   }
   flowDagSig = sig;
   if (!dag.nodes.length) {
-    flowCanvasEl.textContent = "";
-    flowCanvasEl.append(el("div", "board-empty", `No flow cards for ${repo || "(repo unknown)"}.`));
+    const msg = `No flow cards for ${repo || "(repo unknown)"}.`;
+    if (flowEmptyMsg !== msg) {
+      flowEmptyMsg = msg;
+      flowCanvasEl.textContent = "";
+      flowCanvasEl.append(el("div", "board-empty", msg));
+    }
     return;
   }
   // Rebuild the stage inside the persistent canvas: replacing the stage (not
   // the canvas) keeps .flow-canvas's scrollLeft/scrollTop untouched, except
   // when flowScrollToLatest pins it to the newest edge (issue #330).
+  flowEmptyMsg = null; // a real stage replaced any empty-state message
   flowCanvasEl.textContent = "";
   const stage = el("div", "flow-stage");
   stage.style.width = `${dag.width}px`;
@@ -880,8 +909,15 @@ function renderFlow(data) {
 function renderFlowError(e) {
   if (boardDetailOpen) return;
   const box = $("#flow-view");
-  if (!flowCanvasEl) mountFlowChrome(box);
+  if (!flowCanvasEl) {
+    mountFlowChrome(box);
+    // Mirror mountBoardChrome: chrome mounted on the error path still syncs
+    // its repo options ("All repos" for an empty payload) instead of leaving
+    // the select with zero <option>s.
+    syncFlowChrome([]);
+  }
   flowDagSig = null;
+  flowEmptyMsg = null;
   flowCanvasEl.textContent = "";
   flowCanvasEl.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}.`));
 }
