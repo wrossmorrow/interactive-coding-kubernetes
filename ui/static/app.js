@@ -2292,6 +2292,34 @@ $("#f-view-tools").onclick = () => toggleView("expand-tools");
 $("#f-bell").onclick = () => { S.bell = !S.bell; store.set("bell", S.bell); paintFooter(); };
 $("#f-metrics").onclick = () => metricsChipClick();
 
+// ---------------------------------------------------------------- theme toggle
+// #tb-theme flips an explicit palette via data-theme on <html>; with no
+// stored choice the attribute stays absent and the CSS media query follows
+// the OS prefers-color-scheme. document.documentElement and matchMedia are
+// guarded so non-browser harnesses (ui/app.test.mjs) can boot safely.
+function effectiveTheme() {
+  const de = document.documentElement;
+  const attr = de && typeof de.getAttribute === "function" ? de.getAttribute("data-theme") : null;
+  if (attr === "light" || attr === "dark") return attr;
+  if (typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches) return "light";
+  return "dark";
+}
+function applyThemeChoice() {
+  const de = document.documentElement;
+  const t = store.get("theme", null);
+  // Only pin the attribute when a choice is stored; absent attribute means
+  // "follow the OS" and must stay absent otherwise.
+  if (de && typeof de.setAttribute === "function" && (t === "light" || t === "dark")) de.setAttribute("data-theme", t);
+  // Icon mirrors #f-bell: show the theme a click would switch TO.
+  $("#tb-theme").textContent = effectiveTheme() === "dark" ? "☀" : "🌙";
+}
+applyThemeChoice();
+$("#tb-theme").onclick = () => {
+  const next = effectiveTheme() === "dark" ? "light" : "dark";
+  store.set("theme", next);
+  applyThemeChoice();
+};
+
 $("#f-flush").onclick = async () => {
   if (!H.currentMeta?.running) return;
   const r = await fetch(sessionAPI("/api/flush"), { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
