@@ -7079,9 +7079,14 @@ test("buildFlowDAG emits no ghost nodes for closed standalone planner sessions",
   const planners = flowNodesOf(d2, "planner");
   assert.equal(planners.length, 1, "active unsubmitted planner draft renders");
   assert.equal(planners[0].epoch, -1, "the draft sits in the Unreleased region");
-  assert.ok(planners[0].label && planners[0].title, "readable label + title");
-  // Every node in every DAG carries a readable label + title.
-  for (const n of [...d.nodes, ...d2.nodes]) assert.ok(n.label && n.title, `node ${n.id} has label + title`);
+  assert.equal(planners[0].label, "planner", "line 1 is the kind label, not the session name");
+  assert.equal(planners[0].title, "drafting epic", "line 2 keeps the session name");
+  // Every node in every DAG carries a readable label + title, and no node
+  // repeats the same text on both lines (issue #340).
+  for (const n of [...d.nodes, ...d2.nodes]) {
+    assert.ok(n.label && n.title, `node ${n.id} has label + title`);
+    assert.ok(!(n.label && n.title && n.label === n.title), `node ${n.id} does not repeat its label on line 2`);
+  }
 });
 
 test("buildFlowDAG links planner → issue → pr nodes with correctly typed edges", async () => {
@@ -7094,6 +7099,8 @@ test("buildFlowDAG links planner → issue → pr nodes with correctly typed edg
     cards: [c11, flowCard({ issue: 12, sessions: [planner] })],
   }, "alpha/repo");
   assert.equal(flowNodesOf(d, "planner").length, 1, "one node for the planner session");
+  assert.equal(flowNodesOf(d, "planner")[0].label, "planner", "kind label on line 1 (issue #340)");
+  assert.equal(flowNodesOf(d, "planner")[0].title, "plan two", "session name stays on line 2");
   assert.equal(flowNodesOf(d, "issue").length, 2, "one node per real issue");
   assert.equal(flowNodesOf(d, "pr").length, 1, "one node per real PR");
   assert.equal(flowNodesOf(d, "release").length, 1);
@@ -7151,6 +7158,8 @@ test("buildFlowDAG matches a Pre-release Audit to its release with pr_to_audit +
   const d = flowDAG(env, board, "alpha/repo");
   const audits = flowNodesOf(d, "audit");
   assert.equal(audits.length, 1, "one audit node for the audit session");
+  assert.equal(audits[0].label, "audit", "kind label on line 1 (issue #340)");
+  assert.equal(audits[0].title, "Pre-release audit (v1.0.0..HEAD)", "audit session name stays on line 2");
   assert.equal(audits[0].epoch, 1, "audit of (v1.0.0..HEAD) lands in the v1.1.0 epoch");
   assert.equal(flowEdgesOf(d, "pr_to_audit").length, 2, "both merged PRs of v1.1.0 fan into the audit");
   assert.equal(flowEdgesOf(d, "audit_to_release").length, 1);
@@ -7203,7 +7212,7 @@ test("buildFlowDAG produces depends_on edges with topological Unreleased ranks a
 
 test("buildFlowDAG attaches a release_draft node after its release with a release_to_notes edge", async () => {
   const env = await flowModelEnv();
-  const draft = { session_id: "s_draft", session_kind: "release-draft", session_name: "Release notes v1.0.0", status: "closed", archived: false, tag: "v1.0.0", started_at: "2025-01-02T00:00:00Z" };
+  const draft = { session_id: "s_draft", session_kind: "release-draft", session_name: "alpha/repo", status: "closed", archived: false, tag: "v1.0.0", started_at: "2025-01-02T00:00:00Z" }; // CI names draft sessions after the repo
   const board = {
     tags: { "alpha/repo": [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }] },
     cards: [Object.assign(flowMerged(31, "2025-01-01T00:00:00Z", "v1.0.0"), { sessions: [draft] })],
@@ -7211,6 +7220,8 @@ test("buildFlowDAG attaches a release_draft node after its release with a releas
   const d = flowDAG(env, board, "alpha/repo");
   const drafts = flowNodesOf(d, "release_draft");
   assert.equal(drafts.length, 1);
+  assert.equal(drafts[0].label, "release notes", "kind label on line 1 (issue #340)");
+  assert.equal(drafts[0].title, "v1.0.0", "line 2 is the tag, not the repo-name session_name");
   const notes = flowEdgesOf(d, "release_to_notes");
   assert.equal(notes.length, 1);
   assert.equal(notes[0].from, "release:v1.0.0");
