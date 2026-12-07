@@ -8193,3 +8193,25 @@ test("spawn failure (starting→paused+error) flips the banner to failed with a 
   retry.click();
   await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_1/rejoin" && c.method === "POST"), { what: "rejoin POST" });
 });
+
+test("returning from the factory view to a live session re-derives the editor and staged prompt", async () => {
+  // Issue #350 review regression: applyView's sessions branch must re-derive
+  // the live-session state, not just the archive banner. Session starts up
+  // (editor hidden), the user switches to the factory view, the session flips
+  // to active while the read-only view owns the UI, then the user returns:
+  // the composer must be visible again and the staged prompt restored.
+  const sharedStorage = new Map([["piworkbench.staged.sess_1", "pre-release audit prompt v9"]]);
+  const env = await bootApp(startingOpts({ sessionStorage: sharedStorage }));
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner" });
+  assert.equal(env.element("#editor").hidden, true, "editor hidden while starting");
+  env.element("#view-menu-factory").click();
+  assert.equal(env.element("#view-factory").classList.contains("active"), true, "factory view open");
+  // The session settles to active while the factory view owns the UI: only
+  // the hub event handler's state updates run, no session-side repaint.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "active", running: true, updated_at: "2025-01-01T00:00:05Z" } });
+  await waitFor(() => env.element("#view-bubble-label").textContent === "factory", { what: "still in factory view" });
+  env.element("#view-menu-sessions").click();
+  await waitFor(() => env.element("#editor").hidden === false, { what: "editor shown for the live session" });
+  await waitFor(() => env.element("#input").value.includes("pre-release audit"), { what: "staged prompt restored in the composer" });
+  assert.equal(env.element("#provision-banner").hidden, true, "no stale provisioning banner");
+});

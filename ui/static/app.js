@@ -626,6 +626,15 @@ function applyView(view) {
         showProvisionBanner();
       } else {
         hideProvisionBanner();
+        // Mirror selectSession for the composer too (issue #350): returning
+        // from factory/metrics with a live current session must unhide the
+        // editor and restore any staged prompt into the composer.
+        if (isLiveSession(meta)) {
+          $("#editor").hidden = false;
+          stagePromptIntoInput(H.currentId);
+        } else {
+          $("#editor").hidden = true;
+        }
         // Mirror selectSession: the banner is hidden only for a live,
         // interactive, active session; every other state shows it.
         const showBanner = !(meta.running && meta.status === "active" && !isAutomatedSession(meta));
