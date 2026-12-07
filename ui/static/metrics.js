@@ -226,9 +226,14 @@ let metricsRepoOptionsKey = null;
 // syncMetricsRepoOptions rebuilds the repo select's options only when the
 // distinct repo set changes, then syncs the value to metricsFilters.repo
 // (mirrors syncBoardRepoOptions, issue #271).
+// syncMetricsRepoOptions mirrors syncBoardRepoOptions (issue #271): it only
+// rebuilds the options when the option set changes, and keeps a disabled
+// "(missing)" option for a persisted repo that is absent from the payload so
+// the select value stays consistent while the filter is kept (not reset).
 function syncMetricsRepoOptions(all) {
   const repos = metricsDistinctRepos(all);
-  const key = repos.join("\u0000");
+  const missing = metricsFilters.repo !== "all" && !repos.includes(metricsFilters.repo);
+  const key = repos.join("\u0000") + (missing ? `\u0000${metricsFilters.repo}` : "");
   if (key !== metricsRepoOptionsKey) {
     metricsRepoOptionsKey = key;
     metricsRepoSel.textContent = "";
@@ -238,6 +243,12 @@ function syncMetricsRepoOptions(all) {
     for (const r of repos) {
       const o = el("option", null, r);
       o.value = r;
+      metricsRepoSel.append(o);
+    }
+    if (missing) {
+      const o = el("option", null, `${metricsFilters.repo} (missing)`);
+      o.value = metricsFilters.repo;
+      o.disabled = true;
       metricsRepoSel.append(o);
     }
   }
@@ -304,9 +315,16 @@ function renderMetrics() {
   metricsTitleEl.textContent = `metrics — ${sessions.length} of ${all.length} sessions`;
 
   // Filter bar mirroring the board filter bar: window + repo.
-  if (metricsFilters.repo !== "all" && !metricsDistinctRepos(all).includes(metricsFilters.repo)) {
-    metricsFilters.repo = "all";
-    saveMetricsFilters();
+  // Repo-drop guard (issue #338, mirroring updateBoardChrome, issue #271):
+  // drop a selected repo only when a NON-EMPTY session list arrives without
+  // it. /api/sessions can transiently return an empty list while the hub
+  // rebuilds; that must neither reset metricsFilters.repo nor persist a reset.
+  if (metricsFilters.repo !== "all") {
+    const repos = metricsDistinctRepos(all);
+    if (repos.length && !repos.includes(metricsFilters.repo)) {
+      metricsFilters.repo = "all";
+      saveMetricsFilters();
+    }
   }
   syncMetricsRepoOptions(all);
   if (metricsWinSel.value !== metricsFilters.window) metricsWinSel.value = metricsFilters.window;
