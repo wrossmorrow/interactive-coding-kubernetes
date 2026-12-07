@@ -324,6 +324,14 @@ func main() {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")
 	}
 
+	// Re-settle any sessions stranded at "starting" by a previous hub run
+	// (issue #348): the detached provisioning goroutine did not survive the
+	// restart, so without this sweep the 201-final "starting" status would be
+	// the terminal persisted truth. Deliberately not inside NewServer: an
+	// earlier attempt there pinned the blob state index before out-of-band
+	// seeded sessions could be added.
+	srv.ReconcileStartingSessions()
+
 	// Explicit 0 disables caching; a zero hub value defaults to 15m, so the
 	// disabled state is passed as an explicit negative sentinel.
 	var board404CacheTTL time.Duration

@@ -96,6 +96,50 @@ func postJSON(t *testing.T, url string, body any) *http.Response {
 	return resp
 }
 
+// waitForProvisioned polls the recorder-served mux until the session's
+// persisted status reaches want. Create is request-detached (issue #348):
+// the starting → active/paused transition lands shortly after the 201.
+func waitForProvisioned(t *testing.T, h http.Handler, id string, want sessions.Status) sessions.Metadata {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var m sessions.Metadata
+	for time.Now().Before(deadline) {
+		r := httptest.NewRequest(http.MethodGet, "/api/sessions/"+id, nil)
+		r.Host = "127.0.0.1:8787"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		_ = json.Unmarshal(w.Body.Bytes(), &m)
+		if m.Status == want {
+			return m
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for session %s status %q (last %q)", id, want, m.Status)
+	return m
+}
+
+// waitForActive polls GET /api/sessions/{id} until the session reports status
+// active. Session create is request-detached (issue #348): the 201 arrives
+// while the sandbox is still provisioning, so tests must wait for the spawn
+// to settle before exercising the live session.
+func waitForActive(t *testing.T, url, id string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(url + "/api/sessions/" + id)
+		if err == nil {
+			var m sessions.Metadata
+			err := json.NewDecoder(resp.Body).Decode(&m)
+			_ = resp.Body.Close()
+			if err == nil && m.Status == sessions.StatusActive {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for session %s to become active", id)
+}
+
 // TestEndToEndCreateLeavePauseBrowseRejoinCloseFork exercises the full
 // Milestone 1 lifecycle locally with session-hub + LocalSpawner + pi-sessiond +
 // fake-pi.mjs + DirStore.
@@ -154,9 +198,10 @@ func TestEndToEndCreateLeavePauseBrowseRejoinCloseFork(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 	id := created.SessionID
-	if id == "" || created.Status != sessions.StatusActive || !spawner.Running(id) {
+	if id == "" || created.Status != sessions.StatusStarting || created.Running {
 		t.Fatalf("unexpected created session: %+v", created)
 	}
+	waitForActive(t, ts.URL, id)
 
 	// 2. ATTACH SSE, send prompt, wait for agent_settled, then LEAVE (disconnect SSE).
 	sseCtx, sseCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -386,6 +431,9 @@ func TestThinkingLevelCreateSpawnFlush(t *testing.T) {
 	if lvl, _ := created.ModelConfig["thinkingLevel"].(string); lvl != "high" {
 		t.Fatalf("created metadata thinkingLevel = %v, want high", created.ModelConfig["thinkingLevel"])
 	}
+	// Create is request-detached (issue #348): wait for the spawn to settle
+	// before driving the live session over /s/{id}/api/cmd.
+	waitForActive(t, ts.URL, id)
 
 	// GET metadata carries the recorded level.
 	getResp, err := http.Get(ts.URL + "/api/sessions/" + id)
@@ -475,5 +523,12 @@ func TestThinkingLevelCreateSpawnFlush(t *testing.T) {
 		b, _ := io.ReadAll(okOff.Body)
 		t.Fatalf("off level create status = %d: %s", okOff.StatusCode, string(b))
 	}
+	var offCreated sessions.Metadata
+	if err := json.NewDecoder(okOff.Body).Decode(&offCreated); err != nil {
+		t.Fatal(err)
+	}
 	_ = okOff.Body.Close()
+	// Let the detached spawn settle so its daemon is fully up (and later
+	// stopped by CloseAll) before TempDir cleanup runs (issue #348).
+	waitForActive(t, ts.URL, offCreated.SessionID)
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -303,6 +304,21 @@ func TestAuthProxyHeadersAttachAuthorToCreatedSession(t *testing.T) {
 	}
 	if persisted.Author != "alice" {
 		t.Fatalf("expected author=alice on persisted metadata, got %+v", persisted)
+	}
+	// Let the request-detached provisioning settle before the test ends (issue #348).
+	provDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(provDeadline) {
+		pollReq := authRequest(t, http.MethodGet, "/api/sessions/"+created.SessionID)
+		pollReq.Header.Set("X-Forwarded-User", "alice")
+		pollReq.Header.Set("X-Forwarded-Email", "alice@example.com")
+		pollRec := httptest.NewRecorder()
+		h.ServeHTTP(pollRec, pollReq)
+		var m sessions.Metadata
+		_ = json.Unmarshal(pollRec.Body.Bytes(), &m)
+		if m.Status == sessions.StatusActive {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

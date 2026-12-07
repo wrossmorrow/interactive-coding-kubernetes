@@ -168,10 +168,18 @@ func TestAnalystReadOnlyAPIAndSecurityBoundaries(t *testing.T) {
 	}
 	var created sessions.Metadata
 	_ = json.Unmarshal(wCreate.Body.Bytes(), &created)
-	origTok := spawner.lastSpec.AnalystToken
+	// Create is request-detached (issue #348): poll until the spawn recorded
+	// (the stub marks the session running in the same locked update).
+	spec := spawner.waitSpawned(t, created.SessionID)
+	origTok := spec.AnalystToken
 	if origTok == "" {
 		t.Fatal("expected analyst token on initial Spawn")
 	}
+
+	// Wait for the detached provisioning to flip the session starting → active
+	// so the rejoin below exercises the rejoin-while-running path (a starting
+	// session is rejected with 409 until provisioning settles).
+	waitForProvisioned(t, h, created.SessionID, sessions.StatusActive)
 
 	rRejoin := httptest.NewRequest(http.MethodPost, "/api/sessions/"+created.SessionID+"/rejoin", nil)
 	rRejoin.Host = "127.0.0.1:8787"

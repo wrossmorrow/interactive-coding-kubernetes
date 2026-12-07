@@ -48,6 +48,7 @@ type Status string
 
 const (
 	StatusActive         Status = "active"
+	StatusStarting       Status = "starting" // create request accepted; sandbox provisioning in flight
 	StatusPaused         Status = "paused"
 	StatusNeedsAttention Status = "needs-attention"
 	StatusClosed         Status = "closed"

@@ -64,19 +64,24 @@ func TestPlannerSessionCreationDefaults(t *testing.T) {
 		t.Fatalf("branch = %q, want main", created.Branch)
 	}
 
-	if spawner.lastSpec.SessionKind != sessions.KindPlanner {
-		t.Fatalf("spawned kind = %q, want %q", spawner.lastSpec.SessionKind, sessions.KindPlanner)
+	// Create is request-detached (issue #348): poll until the spawn recorded.
+	spec := spawner.waitSpawned(t, created.SessionID)
+	if spec.SessionKind != sessions.KindPlanner {
+		t.Fatalf("spawned kind = %q, want %q", spec.SessionKind, sessions.KindPlanner)
 	}
-	if spawner.lastSpec.Toolchain != "agent" {
-		t.Fatalf("spawned toolchain = %q, want agent", spawner.lastSpec.Toolchain)
+	if spec.Toolchain != "agent" {
+		t.Fatalf("spawned toolchain = %q, want agent", spec.Toolchain)
 	}
-	if spawner.lastSpec.Repo != "wrossmorrow/k8s-agents" {
-		t.Fatalf("spawned repo = %q, want wrossmorrow/k8s-agents", spawner.lastSpec.Repo)
+	if spec.Repo != "wrossmorrow/k8s-agents" {
+		t.Fatalf("spawned repo = %q, want wrossmorrow/k8s-agents", spec.Repo)
 	}
 	// Planner sessions carry no analyst token / analyst metadata.
-	if spawner.lastSpec.AnalystToken != "" {
-		t.Fatalf("planner spawn got analyst token %q, want empty", spawner.lastSpec.AnalystToken)
+	if spec.AnalystToken != "" {
+		t.Fatalf("planner spawn got analyst token %q, want empty", spec.AnalystToken)
 	}
+
+	// Let the detached provisioning settle before the test ends (issue #348).
+	waitForProvisioned(t, h, created.SessionID, sessions.StatusActive)
 }
 
 func TestPlannerSessionCreationKeepsExplicitToolchain(t *testing.T) {
@@ -104,6 +109,8 @@ func TestPlannerSessionCreationKeepsExplicitToolchain(t *testing.T) {
 	if created.Toolchain != "golang" {
 		t.Fatalf("explicit toolchain = %q, want golang (explicit choice must win)", created.Toolchain)
 	}
+	// Let the detached provisioning settle before the test ends (issue #348).
+	waitForProvisioned(t, h, created.SessionID, sessions.StatusActive)
 }
 
 // ── issue_number settings (issue #94) ──
