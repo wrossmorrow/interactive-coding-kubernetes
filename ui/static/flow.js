@@ -412,7 +412,9 @@ function flowWireHover(box, graph, canvas) {
     if (region != null) {
       const list = [];
       flowTreeWalk(n, (m) => { if (m.classList && m.classList.contains("flow-pill")) list.push(m); });
-      regions.set(region, list);
+      // Append, don't overwrite: several columns share a region name (every
+      // wave column is "wave"), and a Map.set would keep only the last one.
+      regions.set(region, (regions.get(region) || []).concat(list));
     }
   });
   const highlight = (keys, edgeIds) => {

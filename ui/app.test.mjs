@@ -7235,6 +7235,31 @@ test("hovering a card inside a dependency cycle highlights without hanging and t
   assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded highlights after a cycle hover");
 });
 
+test("rail hover highlights pills across every wave column, not just the last", async () => {
+  // Two wave columns: 30 and 32 unblocked (wave 0), 31 blocked by 30 (wave 1).
+  // Both columns share data-flow-region="wave"; the regions map must append
+  // per column so a Next-release rail hover highlights all of them.
+  const fixture = { github_configured: true, latest_tags: { "alpha/repo": "v1.0.0" }, cards: [
+    flowCard({ issue: 30 }),
+    flowCard({ issue: 32 }),
+    flowCard({ issue: 31, blocked: [30] }),
+  ] };
+  const env = await bootApp({ storedView: "flow", boardResponse: fixture });
+  await waitFor(() => flowPills(env).length >= 3, { what: "wave pills" });
+  const waves = findChildrenByClass(env.element("#flow-view"), "flow-col").filter((c) => c.getAttribute("data-flow-region") === "wave");
+  assert.equal(waves.length, 2, "fixture yields two wave columns");
+  const next = findChildrenByClass(env.element("#flow-view"), "flow-rail").find((r) => r.getAttribute("data-flow-gate") === "next");
+  assert.ok(next, "Next release rail located");
+  next._fire("mouseenter", {});
+  for (const n of [30, 31, 32]) {
+    const pill = flowPillByKey(env, `alpha/repo#issue:${n}`);
+    assert.ok(pill && pill.classList.contains("flow-hl"), `issue:${n} pill highlighted regardless of which wave column holds it`);
+  }
+  next._fire("mouseleave", {});
+  assert.ok(!env.element("#flow-view").classList.contains("flow-hover"), "rail hover tears down cleanly");
+  assert.equal(flowPills(env).filter((p) => p.classList.contains("flow-hl")).length, 0, "no stranded highlights after rail hover");
+});
+
 test("a board refresh landing mid-hover clears stale flow-hover state", async () => {
   const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
   await waitFor(() => flowPills(env).length >= 2, { what: "beta pills" });
