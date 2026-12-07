@@ -462,6 +462,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     },
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
     setBoardStatus(status) { boardStatusOverride = status; },
+    // Swap the /api/board payload mid-test (transient hub cache-rebuild
+    // scenarios: empty or repo-drop payloads on a later refetch).
+    setBoardResponse(b) { boardResponse = b; },
     boardActionCalls() { return calls.filter((c) => c.url === "/api/board/solve" || c.url === "/api/board/fix" || c.url === "/api/board/issues" || c.url === "/api/board/releases" || c.url === "/api/board/tags" || c.url === "/api/board/workflow-dispatches"); },
     prDiffCalls() { return calls.filter((c) => c.url.startsWith("/api/board/pr-diff")); },
     prActionCalls() { return calls.filter((c) => c.url === "/api/board/pr/review" || c.url === "/api/board/pr/automerge" || c.url === "/api/board/pr/merge"); },
@@ -7474,12 +7477,18 @@ test("flow canvas auto-scrolls to the latest on first render and window change, 
     env.element("#view-flow").click();
     await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes after tab switch" });
     assert.equal(flowCanvas(env)[0].scrollLeft, 4500, "initial render pins the canvas to the right edge");
-    // A plain re-render (repo switch) keeps the user's scroll position.
+    // A plain re-render (repo switch) rebuilds the stage but keeps the user's
+    // scroll position: simulate the user scrolling back to 123, then assert
+    // the ACTUAL preserved value (issue #337 — the old assertion passed
+    // trivially on reset-to-zero because the whole subtree was rebuilt).
+    const canvasBefore = flowCanvas(env)[0];
+    canvasBefore.scrollLeft = 123;
     const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
     repoSel.value = "alpha/repo";
     repoSel.onchange();
     await waitFor(() => flowNodeEls(env).length >= 1 && flowCanvas(env).length === 1 && flowNodeEls(env).some((n) => n.getAttribute("data-node-kind") === "release"), { what: "repo-switch repaint" });
-    assert.notEqual(flowCanvas(env)[0].scrollLeft, 4500, "repo switch does not yank the scroll");
+    assert.equal(flowCanvas(env)[0], canvasBefore, "repo switch keeps the same canvas element instance");
+    assert.equal(flowCanvas(env)[0].scrollLeft, 123, "repo switch preserves the user's scroll position");
     // Release-window change re-renders AND guides the eye back to the edge.
     const winSel = findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0];
     winSel.value = "All";
@@ -7490,6 +7499,134 @@ test("flow canvas auto-scrolls to the latest on first render and window change, 
     delete FakeElement.prototype.scrollWidth;
     delete FakeElement.prototype.clientWidth;
   }
+});
+
+test("flow board_updated/session_updated repaints keep the same chrome instances and canvas scroll (issue #337)", async () => {
+  // Mirrors the #271 board test: hub-event repaints must not rebuild #flow-view
+  // wholesale — the canvas scroll, #flow-view scroll, and toolbar select DOM
+  // instances all survive an unchanged-payload repaint.
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  await waitFor(() => flowNodeEls(env).length >= 2, { what: "flow nodes" });
+  await waitFor(() => env.boardCalls() >= 2, { what: "auth-resolution repaint settled" });
+  const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+  const winSel = findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0];
+  const canvas = flowCanvas(env)[0];
+  canvas.scrollLeft = 123;
+  env.element("#flow-view").scrollTop = 45;
+
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "debounced board_updated refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+
+  assert.equal(flowCanvas(env)[0], canvas, "canvas element is the same instance across the repaint");
+  assert.equal(flowCanvas(env)[0].scrollLeft, 123, "canvas scrollLeft preserved across the repaint");
+  assert.equal(env.element("#flow-view").scrollTop, 45, "#flow-view scrollTop preserved across the repaint");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0], repoSel, "repo select is the same element instance");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0], winSel, "window select is the same element instance");
+  assert.ok(flowNodeEls(env).length >= 2, "nodes still rendered after the repaint");
+
+  // session_updated (fired for ANY session, any repo) must not yank the
+  // canvas either.
+  const calls2 = env.boardCalls();
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:12Z" } });
+  await waitFor(() => env.boardCalls() > calls2, { what: "debounced session_updated refetch" });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(flowCanvas(env)[0], canvas, "canvas survives the session_updated repaint");
+  assert.equal(flowCanvas(env)[0].scrollLeft, 123, "scrollLeft still preserved after session_updated");
+  assert.equal(env.element("#flow-view").scrollTop, 45, "#flow-view scrollTop still preserved");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0], repoSel, "repo select is still the same instance");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0], winSel, "window select is still the same instance");
+});
+
+test("flow repo-drop guard + resolved-repo DAG track flowState.repo on transient payloads (review #343)", async () => {
+  // syncFlowChrome must return the RESOLVED repo (the one buildFlowDAG
+  // renders for), and the board's #271/#280 repo-drop guard must apply here:
+  // a transient /api/board payload that omits the selected repo must not
+  // silently render another repo's DAG.
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  await waitFor(() => flowNodeEls(env).length >= 2, { what: "flow nodes" });
+  await waitFor(() => env.boardCalls() >= 2, { what: "auth-resolution repaint settled" });
+  const repoSel = () => findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+  // Select beta/repo; the DAG must be beta's.
+  repoSel().value = "beta/repo";
+  repoSel().onchange();
+  await waitFor(() => flowNodeEls(env).some((n) => n.getAttribute("data-node-id") === "issue:7"), { what: "beta DAG" });
+  assert.equal(JSON.parse(env.storage.get("piworkbench.flowState")).repo, "beta/repo", "selection persists in the store");
+
+  // Transient EMPTY payload (hub board cache rebuild): neither the selection
+  // nor the resolved repo may reset; the canvas keeps the empty state for the
+  // selected repo and the select keeps a disabled "(missing)" option.
+  env.setBoardResponse({ generated_at: "2025-01-04T00:00:00Z", github_configured: true, cards: [] });
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-04T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "empty-payload refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+  assert.equal(JSON.parse(env.storage.get("piworkbench.flowState")).repo, "beta/repo", "transient empty payload does not reset the selection");
+  const empties = findChildrenByClass(env.element("#flow-view"), "board-empty");
+  assert.ok(empties.some((n) => n.textContent === "No board cards yet."), "empty payload renders the empty state, not another repo's DAG");
+  assert.ok(!flowNodeEls(env).length, "no nodes painted while the payload is empty");
+  assert.ok(repoSel().children.some((o) => o.value === "beta/repo" && o.disabled && o.textContent === "beta/repo (missing)"), "missing repo kept as a disabled option");
+  // Identical empty repaint: the empty state is not repainted (stable instance).
+  const emptyEl = empties.find((n) => n.textContent === "No board cards yet.");
+  const calls2 = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-04T00:00:15Z" });
+  await waitFor(() => env.boardCalls() > calls2, { what: "second empty refetch" });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-empty")[0], emptyEl, "unchanged empty state is not repainted");
+
+  // NON-EMPTY payload that omits beta/repo: the guard drops the selection to
+  // "all" (persisted) and the DAG renders the payload's repos — the select
+  // and the DAG both track flowState.repo.
+  env.setBoardResponse({ generated_at: "2025-01-04T00:00:00Z", github_configured: true, cards: [
+    flowCard({ repo: "alpha/repo", issue: 1, title: "alpha widget", sessions: [] }),
+    flowCard({ repo: "alpha/repo", issue: 2, title: "alpha two", sessions: [] }),
+  ] });
+  const calls3 = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-04T00:00:20Z" });
+  await waitFor(() => env.boardCalls() > calls3, { what: "alpha-only refetch" });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(JSON.parse(env.storage.get("piworkbench.flowState")).repo, "all", "repo-drop guard resets a selected repo missing from a non-empty payload");
+  assert.ok(flowNodeEls(env).some((n) => n.getAttribute("data-node-id") === "issue:1"), "the payload's repo DAG renders (no silent switch to the stale selection)");
+  assert.ok(!flowNodeEls(env).some((n) => n.getAttribute("data-node-id") === "issue:7"), "stale beta nodes are gone");
+  assert.ok(repoSel().children.some((o) => o.value === repoSel().value && !o.disabled), "select value stays within its enabled options");
+});
+
+test("flow error-path mount still populates the repo select options (review #343)", async () => {
+  const env = await bootApp({ storedView: "flow", boardStatus: 500 });
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "board-error").length === 1, { what: "flow error state" });
+  const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+  assert.ok(repoSel, "chrome mounted on the error path");
+  assert.ok(repoSel.children.some((o) => o.value === "all" && o.textContent === "All repos"), "repo select has the All repos option instead of zero <option>s");
+});
+
+test("flowDagSignature fingerprints tooltip-only changes so repaints do not leave stale node content", async () => {
+  // Review #343: the signature drives the skip-repaint path, so it must cover
+  // every user-facing node field — otherwise a payload that only refreshes a
+  // session's timestamp (or a long title's tail) leaves the stale tooltip on
+  // the canvas. id/kind/geometry/status/label stay the same across all of
+  // these, which the old fingerprint missed.
+  const env = await flowModelEnv();
+  const sig = (board) => {
+    const dag = flowDAG(env, JSON.parse(JSON.stringify(board)), "alpha/repo", { releaseWindow: "5" });
+    return env.context.flowDagSignature("alpha/repo", "5", dag);
+  };
+  const session = { session_id: "s1", session_kind: "planner", session_name: "plan the widget", status: "active", archived: false, updated_at: "2025-01-01T00:00:00Z" };
+  const board = { cards: [flowCard({ issue: 1, title: "alpha widget with a very long title", sessions: [session] })], tags: {} };
+  const base = sig(board);
+  // Identical payload → identical signature (the skip path still engages).
+  assert.equal(sig(board), base, "unchanged payload keeps the same signature");
+  // Session timestamp-only refresh (session_updated with a new updated_at).
+  const tsChanged = { cards: [flowCard({ issue: 1, title: "alpha widget with a very long title", sessions: [{ ...session, updated_at: "2025-01-01T00:00:05Z" }] })], tags: {} };
+  assert.notEqual(sig(tsChanged), base, "session timestamp refresh changes the signature");
+  // Issue title refresh whose first chars are unchanged (the label truncates,
+  // so only the full-title field catches it).
+  const titleChanged = { cards: [flowCard({ issue: 1, title: "alpha widget with a very long title — NOW BLOCKED", sessions: [session] })], tags: {} };
+  assert.notEqual(sig(titleChanged), base, "full-title refresh changes the signature");
+  // Issue updated_at change (no session): timestamp field on the issue node.
+  const issueTs = { cards: [{ ...flowCard({ issue: 2, title: "plain issue", sessions: [] }), issue: { number: 2, title: "plain issue", state: "open", closed_at: "", updated_at: "2025-01-02T00:00:00Z", labels: [], html_url: "" } }], tags: {} };
+  const issueTsOld = { cards: [{ ...flowCard({ issue: 2, title: "plain issue", sessions: [] }), issue: { number: 2, title: "plain issue", state: "open", closed_at: "", updated_at: "2025-01-01T00:00:00Z", labels: [], html_url: "" } }], tags: {} };
+  assert.notEqual(sig(issueTs), sig(issueTsOld), "issue updated_at refresh changes the signature");
 });
 
 test("flow node hover lights the connected lineage, dims the rest, and clears on leave", async () => {
