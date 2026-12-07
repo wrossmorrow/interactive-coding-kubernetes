@@ -17,6 +17,7 @@
         <button id="view-factory" type="button" class="view-btn" role="tab" title="Read-only pipeline board">factory</button>
         <button id="view-sessions" type="button" class="view-btn" role="tab" title="Session list and transcript">sessions</button>
         <button id="view-metrics" type="button" class="view-btn" role="tab" title="Factory economics, right-sizing, and funnel">metrics</button>
+        <button id="view-flow" type="button" class="view-btn" role="tab" title="Causal pipeline map: releases → unreleased → in-flight → planned">flow</button>
       </div>
     </div>
     <div class="tb-right">
@@ -87,6 +88,7 @@
     </main>
     <div id="board" class="board" hidden></div>
     <div id="metrics" class="metrics" hidden></div>
+    <div id="flow-view" class="flow-view" hidden></div>
     <button id="jump" type="button" hidden>↓ new output</button>
 
     <section id="bottom">
@@ -249,6 +251,7 @@
 
 <script src="app.js"></script>
 <script src="board.js"></script>
+<script src="flow.js"></script>
 <script src="metrics.js"></script>
 </body>
 </html>

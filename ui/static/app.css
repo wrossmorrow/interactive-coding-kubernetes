@@ -631,6 +631,26 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 #issue-modal .im-draft-row.submitted .im-draft-status { color: var(--success); }
 #issue-modal .im-drafts-hint { font-size: 11px; color: var(--muted); }
 
+/* ───────── flow view (issue #321): causal pipeline map ───────── */
+.flow-view { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
+.flow-view[hidden] { display: none; }
+.flow-canvas { display: flex; flex-direction: row; align-items: stretch; gap: 10px; overflow-x: auto; padding-bottom: 8px; }
+.flow-rail { display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; border-left: 3px solid var(--borderAccent); padding: 4px 10px 4px 8px; }
+.flow-rail-tag { font-weight: 700; color: var(--accent); font-size: 12px; white-space: nowrap; }
+.flow-col { display: flex; flex-direction: column; gap: 4px; flex: 0 0 260px; }
+.flow-col-head { font-size: 11px; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+.flow-row { display: flex; flex-direction: column; gap: 4px; min-height: 26px; }
+.flow-pill {
+  display: flex; align-items: center; gap: 6px; cursor: pointer; min-width: 0; white-space: nowrap; overflow: hidden;
+  border: 1px solid var(--borderMuted); border-radius: 6px; background: transparent; padding: 3px 8px; font-size: 12px; text-overflow: ellipsis;
+}
+.flow-pill:hover { background: var(--selectedBg); border-color: var(--borderAccent); }
+.flow-pill-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
+.flow-dot.pass { background: var(--success); } .flow-dot.fail { background: var(--error); } .flow-dot.warn { background: var(--warning); }
+.flow-dot.active { background: var(--accent); } .flow-dot.dim { background: var(--dim); }
+.flow-badge { align-self: flex-start; border: 1px solid var(--borderAccent); border-radius: 5px; padding: 1px 7px; font-size: 10px; color: var(--accent); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* ───────── metrics view (issue #142) ───────── */
 .metrics { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
 .metrics[hidden] { display: none; }
