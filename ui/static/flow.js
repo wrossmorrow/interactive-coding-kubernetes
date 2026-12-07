@@ -1,294 +1,505 @@
-// ui/static/flow.js — read-only "flow" view: causal pipeline map (issue #321).
-// One repo's pipeline laid left→right — [release gates] → [unreleased merged
-// PRs] → [Next release rail] → [planned waves]: horizontal = causal order,
-// vertical = tracks. Shares the board family's lastBoardData, loadBoard(),
-// SSE refresh and #task/ Card Detail. No boot() here (metrics.js boots last).
+// ui/static/flow.js — read-only "flow" view v2 (issue #329): the causal
+// pipeline as a real layered DAG. buildFlowDAG is a pure function (no DOM)
+// that maps one repo's /api/board payload — including archived cards and the
+// hub-exposed tag list — onto { nodes, edges, width, height, epochs } with
+// finite, non-overlapping coordinates. The render side draws one SVG cubic
+// bézier connector per edge plus absolutely positioned 2-line HTML node
+// cards. Horizontal = causal order (release epochs oldest→newest, then an
+// Unreleased region for in-flight work); vertical = barycenter-ordered lanes.
+// No blank/ghost nodes: every node wraps a real entity (issue, PR, planner
+// session, audit session, release tag, release-draft session) with a readable
+// label. Shares the board family's lastBoardData, loadBoard() and #task/
+// Card Detail. No boot() here (metrics.js boots last).
 
-// ── model (pure, no DOM — testable via the global) ──
+// ── model constants (pure layout; the renderer mirrors them via node x/y/w/h) ──
 
-const flowMaxMergedAt = (card) => String((card && card.pr && card.pr.merged_at) || "").trim();
+const FLOW_TOP = 26; // epoch header strip above rank 0
+const FLOW_PAD = 8; // canvas padding around the placed nodes
+const FLOW_RANK_GAP = 64; // horizontal gutter between rank columns (arrows live here)
+const FLOW_LANE_GAP = 10; // vertical gap between nodes in one rank
+const FLOW_DEFAULT_WINDOW = 5; // releaseWindow default: the newest 5 tags
 
-const flowIssueNumber = (card) => Number((card.issue && card.issue.number) || card.issue_number || 0);
+const FLOW_DIMS = {
+  issue: { w: 220, h: 44 },
+  pr: { w: 220, h: 44 },
+  planner: { w: 190, h: 34 },
+  audit: { w: 210, h: 34 },
+  release: { w: 150, h: 44 },
+  release_draft: { w: 160, h: 34 },
+};
 
-// The card's Pre-release Audit session (planner-kind; name set by openPreReleaseAuditModal), or null.
-function flowAuditRefFromCard(card) {
-  const sessions = card && Array.isArray(card.sessions) ? card.sessions : [];
-  return sessions.find((s) => s && !s.archived && s.session_kind === "planner" && String(s.session_name || "").startsWith("Pre-release audit")) || null;
+const flowCardIssue = (card) => {
+  const i = card && card.issue;
+  if (i && Number(i.number) > 0) return i;
+  const n = Number(card && card.issue_number) || 0;
+  return n > 0 ? { number: n, title: "", state: "", closed_at: "", updated_at: "", html_url: "" } : null;
+};
+
+const flowCardPR = (card) => {
+  const p = card && card.pr;
+  if (p && Number(p.number) > 0) return p;
+  const n = Number(card && card.pr_number) || 0;
+  return n > 0 ? { number: n, title: "", state: "open", merged: false, merged_at: "", html_url: "" } : null;
+};
+
+// Tiny secondary badge for issue/PR nodes: session activity is a dot, never a
+// separate untitled node. Automated sessions dominate; else "interactive".
+function flowRunsBadge(card) {
+  const list = (card && Array.isArray(card.sessions) ? card.sessions : []).filter(
+    (s) => s && !s.archived && s.session_kind !== "planner");
+  if (!list.length) return "";
+  const automated = list.filter((s) => s.session_kind && s.session_kind !== "interactive" && s.session_kind !== "analyst").length;
+  if (automated) return `${automated} run${automated > 1 ? "s" : ""}`;
+  return "interactive";
 }
 
-// Wave state: "active" with a non-closed live session or an open unmerged PR; "planned" otherwise.
-function flowCardWaveState(card) {
-  if (liveCardSessions(card).some((s) => s && s.status !== "closed")) return "active";
-  const pr = card && card.pr;
-  return (pr && pr.state === "open" && !pr.merged) ? "active" : "planned";
+// The Pre-release Audit session's source tag, parsed from its title
+// "Pre-release audit (vX.Y.Z..HEAD)" — "" when the title carries no range.
+function flowAuditPrevTag(session) {
+  const m = /\(([^()]+?)\.\.HEAD\)/.exec(String((session && session.session_name) || ""));
+  return m ? m[1].trim() : "";
 }
 
-// True when a non-archived planner session on one card carries both cards' issue numbers in issue_numbers.
-function flowSharePlanner(a, b) {
-  if (a.issue <= 0 || b.issue <= 0) return false;
-  for (const s of (a.card && Array.isArray(a.card.sessions) ? a.card.sessions : [])) {
-    if (!s || s.archived || s.session_kind !== "planner") continue;
-    const nums = Array.isArray(s.issue_numbers) ? s.issue_numbers : [];
-    if (nums.includes(a.issue) && nums.includes(b.issue)) return true;
-  }
-  return false;
-}
-
-// buildFlowGraph maps one repo's /api/board cards into the causal model.
-// Release gate order is authoritative when the hub exposes the per-repo tag
-// list (boardData.tags[repo], newest-first BoardRelease[]): flip to
-// oldest→newest, tags with no tracked cards become empty gates, and card-
-// attributed tags missing from the list (e.g. deleted after resolution)
-// append after it by max member pr.merged_at. Without the tag list (older
-// hub or github_configured: false) order falls back to card-inference:
-// sort by max member pr.merged_at. Wave depth = longest path from unblocked
-// cards (Kahn peel); cycle members take (last peeled depth) + 1, flagged
-// cyclic.
-function buildFlowGraph(boardData, repo) {
-  const recentReleases = 3;
+// buildFlowDAG(boardData, repo, opts) — pure layered-DAG model for one repo.
+// opts.releaseWindow is a count limit over the newest-first tag list (5, 10,
+// Infinity); it defaults to the newest 5 releases. Nodes: planner / issue /
+// pr / audit / release / release_draft, each { id, kind, rank, lane, x, y, w,
+// h, label, title, status, timestamp, cardKey, sessionId, url, badge }.
+// Edges: { id, from, to, kind, x1, y1, x2, y2 } with kinds planner_to_issue,
+// issue_to_pr, depends_on, pr_to_audit, pr_to_release, audit_to_release,
+// release_to_notes, release_spine. Every node wraps a real entity: closed
+// standalone planner sessions with zero linked issues, and closed issues
+// without a PR, are dropped so the canvas never renders ghost pills.
+function buildFlowDAG(boardData, repo, opts) {
+  const repoName = String(repo || "");
   const cards = (boardData && Array.isArray(boardData.cards) ? boardData.cards : [])
-    .filter((c) => c && String(c.repo || "") === String(repo || ""));
-  const latestTag = boardData && boardData.latest_tags && typeof boardData.latest_tags === "object"
-    ? String(boardData.latest_tags[repo] || "") : "";
+    .filter((c) => c && String(c.repo || "") === repoName);
 
-  const byTag = new Map();
-  const unreleasedCards = [];
-  const pending = [];
-  for (const c of cards) {
-    const pr = c.pr;
-    if (!pr || !pr.merged) { pending.push(c); continue; }
-    const tag = c.release && c.release.tag ? String(c.release.tag) : "";
-    if (tag) {
-      if (!byTag.has(tag)) byTag.set(tag, []);
-      byTag.get(tag).push(c);
-    } else unreleasedCards.push(c);
+  // ── release tags, newest-first: the hub-exposed list is authoritative;
+  // without it (older hub) fall back to card-inferred order by max member
+  // pr.merged_at (desc), tag asc tie-break. ──
+  let tagOrder = [];
+  const seenTag = new Set();
+  const exposed = boardData && boardData.tags && Array.isArray(boardData.tags[repoName]) ? boardData.tags[repoName] : [];
+  for (const t of exposed) {
+    const tag = String((t && t.tag) || "").trim();
+    if (!tag || seenTag.has(tag)) continue;
+    seenTag.add(tag);
+    tagOrder.push({ tag, publishedAt: String((t && t.published_at) || "").trim(), url: String((t && t.html_url) || "").trim() });
   }
-
-  // Release epochs oldest→newest; the last recentReleases expanded (v1
-  // renders only those), older ones collapsed.
-  const releaseOf = (tag, members) => ({
-    tag, maxMergedAt: members.map(flowMaxMergedAt).sort().pop() || "", cards: members,
-  });
-  let releases;
-  const exposed = boardData && boardData.tags && Array.isArray(boardData.tags[repo]) ? boardData.tags[repo] : null;
-  if (exposed && exposed.length) {
-    // Authoritative semver gate order from the hub (newest-first): flip to
-    // oldest→newest. Tags with no tracked cards render as empty rails.
-    const gates = [];
-    const seen = new Set();
-    for (let i = exposed.length - 1; i >= 0; i--) {
-      const tag = String((exposed[i] && exposed[i].tag) || "").trim();
-      if (!tag || seen.has(tag)) continue;
-      seen.add(tag);
-      gates.push(releaseOf(tag, byTag.get(tag) || []));
+  if (!tagOrder.length) {
+    const byTag = new Map();
+    for (const c of cards) {
+      const tag = String((c.release && c.release.tag) || "").trim();
+      if (!tag) continue;
+      if (!byTag.has(tag)) byTag.set(tag, { tag, publishedAt: "", url: "", max: "" });
+      const t = String((c.pr && c.pr.merged_at) || "").trim();
+      if (t > byTag.get(tag).max) byTag.get(tag).max = t;
     }
-    // Card-attributed tags not in the exposed list (e.g. deleted after
-    // resolution) append after the gates in ascending max-member merged_at.
-    const orphaned = [...byTag.entries()].filter(([tag]) => !seen.has(tag)).map(([tag, members]) => releaseOf(tag, members));
-    orphaned.sort((a, b) => (a.maxMergedAt === b.maxMergedAt
-      ? (a.tag < b.tag ? -1 : (a.tag > b.tag ? 1 : 0)) : (a.maxMergedAt < b.maxMergedAt ? -1 : 1)));
-    releases = gates.concat(orphaned);
-  } else {
-    releases = [...byTag.entries()].map(([tag, members]) => releaseOf(tag, members));
-    releases.sort((a, b) => (a.maxMergedAt === b.maxMergedAt
-      ? (a.tag < b.tag ? -1 : (a.tag > b.tag ? 1 : 0)) : (a.maxMergedAt < b.maxMergedAt ? -1 : 1)));
+    tagOrder = [...byTag.values()]
+      .sort((a, b) => (a.max === b.max ? (a.tag < b.tag ? -1 : (a.tag > b.tag ? 1 : 0)) : (a.max < b.max ? 1 : -1)))
+      .map((e) => ({ tag: e.tag, publishedAt: e.publishedAt, url: e.url }));
   }
-  releases.forEach((r, i) => { r.expanded = i >= releases.length - recentReleases; });
+  let win = opts && opts.releaseWindow !== undefined ? opts.releaseWindow : FLOW_DEFAULT_WINDOW;
+  if (typeof win !== "number" || !(win > 0)) win = FLOW_DEFAULT_WINDOW;
+  const shown = tagOrder.slice(0, win); // newest-first, windowed
+  const epochList = [...shown].reverse(); // oldest→newest layout order
+  const epochIdxByTag = new Map(epochList.map((e, i) => [e.tag, i]));
+  const tagIdxNewestFirst = new Map(tagOrder.map((t, i) => [t.tag, i]));
 
-  // Unreleased merged PRs: newest merged first.
-  unreleasedCards.sort((a, b) => {
-    const at = flowMaxMergedAt(a), bt = flowMaxMergedAt(b);
-    return at === bt ? flowIssueNumber(b) - flowIssueNumber(a) : (at > bt ? -1 : 1);
-  });
-
-  const nextRelease = { auditRef: cards.map(flowAuditRefFromCard).find(Boolean) || null };
-
-  // Wave nodes + deps restricted to the non-merged set (an already-merged dep
-  // is external and does not deepen the chain).
-  const nodes = pending.map((c) => ({ card: c, issue: flowIssueNumber(c), deps: [], state: flowCardWaveState(c), track: null }));
-  const nodeByIssue = new Map();
-  for (const n of nodes) if (n.issue > 0 && !nodeByIssue.has(n.issue)) nodeByIssue.set(n.issue, n);
-  for (const n of nodes) n.deps = boardBlockedByNumbers(n.card).map((d) => nodeByIssue.get(d)).filter((d) => d && d !== n);
-
-  const waveOrder = (a, b) => ((a.state === "active" ? 0 : 1) - (b.state === "active" ? 0 : 1)) || (a.issue - b.issue);
-  const inDegree = new Map(nodes.map((n) => [n, n.deps.length]));
-  const dependents = new Map(nodes.map((n) => [n, []]));
-  for (const n of nodes) for (const d of n.deps) dependents.get(d).push(n);
-  let ready = nodes.filter((n) => inDegree.get(n) === 0).sort(waveOrder);
-  let maxPeeled = -1;
-  while (ready.length) {
-    const next = [];
-    for (const n of ready) {
-      n.depth = n.deps.reduce((m, d) => Math.max(m, d.depth + 1), 0);
-      if (n.depth > maxPeeled) maxPeeled = n.depth;
-      for (const m of dependents.get(n)) {
-        const left = inDegree.get(m) - 1;
-        inDegree.set(m, left);
-        if (!left) next.push(m);
-      }
-    }
-    ready = next.sort(waveOrder);
-  }
-  for (const n of nodes) if (n.depth == null) { n.depth = maxPeeled + 1; n.cyclic = true; }
-
-  // Tracks (rows), stable order: a card takes its first-placed upstream dep's
-  // track when free in its column, else a track adjacent to an already-placed
-  // planner-sharing card, else the smallest free track.
-  const usedRows = new Map();
-  for (const n of nodes.slice().sort((a, b) => a.depth - b.depth || waveOrder(a, b))) {
-    if (!usedRows.has(n.depth)) usedRows.set(n.depth, new Set());
-    const rows = usedRows.get(n.depth);
-    let row = -1;
-    // Cyclic deps have no track yet (undefined), so only copy a real dep track.
-    const depTrack = n.deps[0] && n.deps[0].track;
-    if (depTrack != null && !rows.has(depTrack)) row = depTrack;
-    const mate = row < 0 ? nodes.find((m) => m !== n && m.depth === n.depth && m.track != null && flowSharePlanner(n, m)) : null;
-    if (mate && !rows.has(mate.track + 1)) row = mate.track + 1;
-    else if (mate && mate.track - 1 >= 0 && !rows.has(mate.track - 1)) row = mate.track - 1;
-    if (row < 0) { while (rows.has(row + 1)) row++; row++; }
-    n.track = row;
-    rows.add(row);
-  }
-
-  const waves = [...new Set(nodes.map((n) => n.depth))].sort((a, b) => a - b).map((depth) => {
-    const members = nodes.filter((n) => n.depth === depth).sort(waveOrder);
-    return { depth, cyclic: members.some((m) => m.cyclic), nodes: members };
-  });
-  return { repo: String(repo || ""), latestTag, releases, unreleased: { count: unreleasedCards.length, cards: unreleasedCards }, nextRelease, waves };
-}
-
-// ── grid geometry + connectors (issue #322) ──
-// Constants mirror .flow-col / .flow-row / .flow-rail / .flow-canvas in
-// app.css. All edge endpoints derive from these fixed constants — never from
-// getBoundingClientRect (the node:test fake DOM reports zero rects, and the
-// layout is deterministic).
-const FLOW_GAP = 10; // .flow-canvas gap
-const FLOW_COL_W = 260; // .flow-col flex basis
-const FLOW_RAIL_W = 170; // .flow-rail fixed width (matches CSS)
-const FLOW_HEAD_H = 18; // column/rail header strip above row 0
-const FLOW_ROW_H = 26; // .flow-row min-height
-const FLOW_ROW_GAP = 4; // .flow-row gap
-
-// flowRowY: vertical center of grid row `row`, in SVG coordinate space.
-const flowRowY = (row) => FLOW_HEAD_H + row * (FLOW_ROW_H + FLOW_ROW_GAP) + FLOW_ROW_H / 2;
-
-// flowLayout maps buildFlowGraph's output onto the canvas grid: one column
-// entry per rendered rail/column (release rails → unreleased → next-release
-// rail → wave columns) plus an issue-number → {col, row, card, key} placement
-// map. Pure — no DOM. Wave pills sit at row = track; rail/unreleased pills at
-// their stack index.
-function flowLayout(graph) {
-  const cols = [];
-  const byIssue = new Map();
-  const addCol = (kind, width) => { cols.push({ kind, width, entries: [] }); return cols.length - 1; };
-  const place = (colIdx, card, row) => {
-    cols[colIdx].entries.push({ card, row });
-    const issue = flowIssueNumber(card);
-    if (issue > 0 && !byIssue.has(issue)) byIssue.set(issue, { col: colIdx, row, card, key: cardKey(card) });
+  // ── nodes + edges ──
+  const nodes = [];
+  const nodeById = new Map();
+  const addNode = (n) => {
+    const dims = FLOW_DIMS[n.kind] || { w: 180, h: 34 };
+    n.w = dims.w; n.h = dims.h;
+    nodes.push(n); nodeById.set(n.id, n);
+    return n;
   };
-  for (const rel of graph.releases) if (rel.expanded) {
-    const ci = addCol("release", FLOW_RAIL_W);
-    rel.cards.forEach((c, row) => place(ci, c, row));
-  }
-  if (graph.unreleased.count > 0) {
-    const ci = addCol("unreleased", FLOW_COL_W);
-    graph.unreleased.cards.forEach((c, row) => place(ci, c, row));
-  }
-  addCol("next", FLOW_RAIL_W); // the Next release rail is always rendered
-  for (const w of graph.waves) {
-    const ci = addCol("wave", FLOW_COL_W);
-    for (const n of w.nodes) place(ci, n.card, n.track || 0);
-  }
-  const colLeft = [];
-  let x = 0;
-  for (const c of cols) { colLeft.push(x); x += c.width + FLOW_GAP; }
-  const maxRow = cols.reduce((m, c) => c.entries.reduce((mm, e) => Math.max(mm, e.row), m), 0);
-  return { cols, colLeft, byIssue, width: Math.max(x - FLOW_GAP, 0), height: FLOW_HEAD_H + (maxRow + 1) * (FLOW_ROW_H + FLOW_ROW_GAP) };
-}
-
-// flowEdges: the connector list in canvas grid space — one dep edge per
-// blocked_by dep whose upstream card also has a placement in this graph
-// (released, unreleased, or wave), plus one epic bracket per non-archived
-// planner session whose issue cards cluster in a single wave column. Finite
-// and cycle-safe by construction: one edge per declared dep.
-function flowEdges(graph) {
-  const layout = flowLayout(graph);
   const edges = [];
-  for (const [issue, p] of layout.byIssue) {
-    for (const dep of boardBlockedByNumbers(p.card)) {
-      const up = layout.byIssue.get(dep);
-      if (!up || up === p) continue;
-      edges.push({ id: `dep:${dep}>${issue}`, from: { col: up.col, row: up.row }, to: { col: p.col, row: p.row }, kind: "dep", fromKey: up.key, toKey: p.key });
-    }
-  }
-  const seen = new Set();
-  for (const p of layout.byIssue.values()) {
-    for (const s of Array.isArray(p.card.sessions) ? p.card.sessions : []) {
-      if (!s || s.archived || s.session_kind !== "planner") continue;
-      const nums = [...new Set((Array.isArray(s.issue_numbers) ? s.issue_numbers : []).filter((n) => typeof n === "number" && n > 0))].sort((a, b) => a - b);
-      if (nums.length < 2) continue;
-      const dedup = nums.join("+");
-      if (seen.has(dedup)) continue;
-      seen.add(dedup);
-      const placed = nums.map((n) => layout.byIssue.get(n));
-      if (placed.some((q) => !q || layout.cols[q.col].kind !== "wave")) continue; // needs every card in one wave column
-      if (placed.some((q) => q.col !== placed[0].col)) continue;
-      const rows = placed.map((q) => q.row);
-      edges.push({ id: `epic:${placed[0].col}:${dedup}`, from: { col: placed[0].col, row: Math.min(...rows) }, to: { col: placed[0].col, row: Math.max(...rows) }, kind: "epic" });
-    }
-  }
-  return edges;
-}
-
-// flowLineage(graph, key): the hovered card's full causal context, computed
-// with explicit visited-set walks (terminates on cycles). upstream = strict
-// ancestors; downstream = everything reachable in the undirected component
-// that is not an acyclic ancestor — descendants plus siblings sharing an
-// ancestor count downstream, and a card in a 2-cycle reports its partner in
-// both lists. Released/unreleased cards participate as terminal upstream
-// nodes because their placements exist in the graph.
-function flowLineage(graph, key) {
-  const edges = flowEdges(graph);
-  const fwd = new Map(), rev = new Map(), both = new Map();
-  const push = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push({ key: v, edgeId: null }); };
-  for (const e of edges) {
-    if (!e.fromKey || !e.toKey) continue;
-    push(fwd, e.fromKey, e.toKey); push(rev, e.toKey, e.fromKey);
-    push(both, e.fromKey, e.toKey); push(both, e.toKey, e.fromKey);
-  }
-  const edgeIdBetween = (a, b) => {
-    const e = edges.find((x) => (x.fromKey === a && x.toKey === b) || (x.fromKey === b && x.toKey === a));
-    return e ? e.id : null;
+  const edgeSeen = new Set();
+  const addEdge = (from, to, kind) => {
+    if (!nodeById.has(from) || !nodeById.has(to) || from === to) return;
+    const id = `${kind}:${from}->${to}`;
+    if (edgeSeen.has(id)) return;
+    edgeSeen.add(id);
+    edges.push({ id, from, to, kind });
   };
-  const edgeIds = new Set();
-  const walk = (start, adj) => {
-    const seen = new Set([start]);
-    const order = [];
-    let frontier = [start];
-    while (frontier.length) {
-      const next = [];
-      for (const k of frontier) for (const step of adj.get(k) || []) {
-        const id = edgeIdBetween(k, step.key);
-        if (id != null) edgeIds.add(id);
-        if (!seen.has(step.key)) { seen.add(step.key); order.push(step.key); next.push(step.key); }
+
+  const issueNodes = new Map(); // "issue:N" → node
+  const prNodes = new Map(); // "pr:N" → node
+
+  // ── pass 1: issue + PR nodes from cards, epoch/unreleased placement ──
+  for (const c of cards) {
+    const issue = flowCardIssue(c);
+    const pr = flowCardPR(c);
+    const tag = String((c.release && c.release.tag) || "").trim();
+    const merged = !!(pr && pr.merged);
+    const prOpen = !!(pr && !merged && String(pr.state || "open") !== "closed");
+    const issueOpen = !!(issue && !merged && String(issue.state || "open") !== "closed");
+    const epoch = (merged && tag && epochIdxByTag.has(tag)) ? epochIdxByTag.get(tag) : -1;
+    const outsideWindow = !!(merged && tag && !epochIdxByTag.has(tag));
+    // Outside the selected window: history the user collapsed away — skip.
+    if (outsideWindow) continue;
+    if (!issue && !pr) continue;
+    const where = epoch >= 0 ? { epoch, stage: "" } : { epoch: -1, stage: "" };
+    let issueNode = null;
+    if (issue && (merged || issueOpen)) {
+      const id = `issue:${issue.number}`;
+      issueNode = issueNodes.get(id) || null;
+      if (!issueNode) {
+        issueNode = addNode({
+          id, kind: "issue", epoch: where.epoch, stage: "issues", depth: 0,
+          label: `#${issue.number}`,
+          title: String(issue.title || "").trim() || `Issue #${issue.number}`,
+          status: merged ? "merged" : "open",
+          timestamp: String(issue.updated_at || issue.closed_at || "").trim(),
+          cardKey: cardKey(c), sessionId: null, url: String(issue.html_url || "").trim(),
+          badge: flowRunsBadge(c), _num: Number(issue.number) || 0,
+        });
+        issueNodes.set(id, issueNode);
       }
-      frontier = next;
     }
-    return order;
+    if (pr && (merged || prOpen)) {
+      const id = `pr:${pr.number}`;
+      if (!prNodes.has(id)) {
+        addNode({
+          id, kind: "pr", epoch: where.epoch, stage: "prs", depth: 0,
+          label: `PR #${pr.number}`,
+          title: String(pr.title || "").trim() || `Pull request #${pr.number}`,
+          status: merged ? "merged" : "open",
+          timestamp: String(pr.merged_at || "").trim(),
+          cardKey: cardKey(c), sessionId: null, url: String(pr.html_url || "").trim(),
+          badge: flowRunsBadge(c), _num: Number(pr.number) || 0,
+        });
+        prNodes.set(id, true);
+      }
+    }
+    if (issueNode && pr && (merged || prOpen)) addEdge(issueNode.id, `pr:${pr.number}`, "issue_to_pr");
+  }
+
+  // ── depends_on edges + topological depths for the Unreleased open wave
+  // (Kahn peel; cycle members take lastPeeled + 1 — finite, never hangs). ──
+  const depsByIssue = new Map(); // downstream issue id → [upstream issue ids]
+  for (const c of cards) {
+    const issue = flowCardIssue(c);
+    if (!issue) continue;
+    const down = issueNodes.get(`issue:${issue.number}`);
+    if (!down || down.epoch !== -1) continue;
+    const ups = [];
+    for (const d of boardBlockedByNumbers(c)) {
+      const up = issueNodes.get(`issue:${d}`);
+      if (up && up.epoch === -1 && up.id !== down.id) {
+        ups.push(up.id);
+        addEdge(up.id, down.id, "depends_on");
+      }
+    }
+    depsByIssue.set(down.id, ups);
+  }
+  {
+    const ids = [...depsByIssue.keys()];
+    const inDeg = new Map(ids.map((id) => [id, depsByIssue.get(id).length]));
+    const dependents = new Map(ids.map((id) => [id, []]));
+    for (const [id, ups] of depsByIssue) for (const u of ups) dependents.get(u).push(id);
+    let ready = ids.filter((id) => inDeg.get(id) === 0).sort((a, b) => (Number(a.slice(6)) || 0) - (Number(b.slice(6)) || 0));
+    let maxPeeled = -1;
+    for (const id of ready) nodeById.get(id).depth = 0;
+    while (ready.length) {
+      const next = [];
+      for (const id of ready) {
+        const n = nodeById.get(id);
+        let d = 0;
+        for (const u of depsByIssue.get(id)) d = Math.max(d, nodeById.get(u).depth + 1);
+        n.depth = d;
+        if (d > maxPeeled) maxPeeled = d;
+        for (const m of dependents.get(id)) {
+          const left = inDeg.get(m) - 1;
+          inDeg.set(m, left);
+          if (!left) next.push(m);
+        }
+      }
+      ready = next.sort((a, b) => (Number(a.slice(6)) || 0) - (Number(b.slice(6)) || 0));
+    }
+    for (const id of ids) if (nodeById.get(id).depth === 0 && inDeg.get(id) > 0) nodeById.get(id).depth = maxPeeled + 1;
+  }
+
+  // ── pass 2: planner sessions (spawned issues or active drafts), audit
+  // sessions, release nodes, release-draft sessions. ──
+  const auditSessions = [];
+  const plannerSessions = [];
+  const draftSessions = [];
+  for (const c of cards) {
+    for (const s of Array.isArray(c.sessions) ? c.sessions : []) {
+      if (!s || s.session_kind !== "planner") continue;
+      if (String(s.session_name || "").startsWith("Pre-release audit")) auditSessions.push({ s, c });
+      else plannerSessions.push({ s, c });
+    }
+    for (const s of Array.isArray(c.sessions) ? c.sessions : []) {
+      if (s && s.session_kind === "release-draft") draftSessions.push({ s, c });
+    }
+  }
+
+  for (const { s, c } of plannerSessions) {
+    const sid = String(s.session_id || "").trim();
+    if (!sid || nodeById.has(`planner:${sid}`)) continue;
+    const nums = new Set();
+    for (const n of Array.isArray(s.issue_numbers) ? s.issue_numbers : []) if (Number(n) > 0) nums.add(Number(n));
+    if (Number(s.issue_number) > 0) nums.add(Number(s.issue_number));
+    const kept = [...nums].filter((n) => issueNodes.has(`issue:${n}`)).sort((a, b) => a - b);
+    if (!kept.length) {
+      // No linked issue in the graph: only a live (active/paused) session
+      // with an unsubmitted draft earns an Unreleased node. Closed standalone
+      // planner sessions are dropped — the ghost-pill fix.
+      const st = String(s.status || "");
+      if (st !== "active" && st !== "paused" && st !== "needs-attention") continue;
+      addNode({
+        id: `planner:${sid}`, kind: "planner", epoch: -1, stage: "drafts", depth: 0,
+        label: oneLine(String(s.session_name || "").trim() || "planner draft", 28),
+        title: String(s.session_name || "").trim() || "Planner session (unsubmitted draft)",
+        status: st, timestamp: String(s.updated_at || s.started_at || "").trim(),
+        cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
+      });
+      continue;
+    }
+    // Place the planner at the earliest epoch its issues live in; issues that
+    // are all Unreleased put the planner on the open wave's far left.
+    let epoch = Infinity;
+    for (const n of kept) epoch = Math.min(epoch, issueNodes.get(`issue:${n}`).epoch);
+    const node = addNode({
+      id: `planner:${sid}`, kind: "planner",
+      epoch: epoch === -1 ? -1 : epoch, stage: epoch === -1 ? "drafts" : "planner", depth: 0,
+      label: oneLine(String(s.session_name || "").trim() || "planner plan", 28),
+      title: String(s.session_name || "").trim() || "Planner session",
+      status: String(s.status || ""), timestamp: String(s.updated_at || s.started_at || "").trim(),
+      cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
+    });
+    for (const n of kept) addEdge(node.id, `issue:${n}`, "planner_to_issue");
+  }
+
+  // Audits: match "Pre-release audit (prevTag..HEAD)" to the release whose
+  // immediately preceding tag is prevTag; an audit whose target release
+  // collapsed out of the window is dropped with it. Without a usable title
+  // range, fall back to the audit timestamp falling between the tag
+  // immediately preceding a shown release and that release (only when the
+  // hub published dates for both); otherwise the audit is Unreleased.
+  const addAuditNode = (s, c, epoch) => {
+    const sid = String(s.session_id || "").trim();
+    const name = String(s.session_name || "").trim();
+    addNode({
+      id: `audit:${sid}`, kind: "audit", epoch, stage: "audit", depth: 0,
+      label: oneLine(name || "Pre-release audit", 28),
+      title: name || "Pre-release audit session",
+      status: String(s.status || ""), timestamp: String(s.started_at || s.updated_at || "").trim(),
+      cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
+    });
   };
-  const up = walk(key, rev);
-  const down = walk(key, fwd);
-  const comp = walk(key, both);
-  const acyclicUp = up.filter((k) => !down.includes(k));
-  const downstream = comp.filter((k) => k !== key && !acyclicUp.includes(k));
-  return { upstream: up, downstream, edgeIds: [...edgeIds] };
+  for (const { s, c } of auditSessions) {
+    const sid = String(s.session_id || "").trim();
+    if (!sid || nodeById.has(`audit:${sid}`)) continue;
+    const prevTag = flowAuditPrevTag(s);
+    if (prevTag && tagIdxNewestFirst.has(prevTag)) {
+      const newerIdx = tagIdxNewestFirst.get(prevTag) - 1; // tag immediately newer than prevTag
+      if (newerIdx >= 0) {
+        const newer = tagOrder[newerIdx];
+        if (epochIdxByTag.has(newer.tag)) addAuditNode(s, c, epochIdxByTag.get(newer.tag));
+        continue; // windowed-out target: drop the audit with its release
+      }
+    }
+    const ts = String(s.started_at || s.updated_at || "").trim();
+    let epoch = -1;
+    if (ts) {
+      for (let k = 0; k < epochList.length; k++) {
+        const fullIdx = tagIdxNewestFirst.get(epochList[k].tag);
+        const prevFull = fullIdx + 1 < tagOrder.length ? tagOrder[fullIdx + 1] : null;
+        if (epochList[k].publishedAt && prevFull && prevFull.publishedAt && ts >= prevFull.publishedAt && ts < epochList[k].publishedAt) {
+          epoch = k;
+          break;
+        }
+      }
+    }
+    addAuditNode(s, c, epoch);
+  }
+
+  // Release nodes: one per tag in the window (empty gates included — they are
+  // the history spine), plus a compact release_draft node after each release
+  // whose tag a release-draft session carries.
+  const releaseNodeByTag = new Map();
+  for (let k = 0; k < epochList.length; k++) {
+    const rel = epochList[k];
+    const node = addNode({
+      id: `release:${rel.tag}`, kind: "release", epoch: k, stage: "release", depth: 0,
+      label: rel.tag,
+      title: `Release ${rel.tag}`,
+      status: "released", timestamp: rel.publishedAt,
+      cardKey: null, sessionId: null,
+      url: rel.url || `https://github.com/${repoName}/releases/tag/${encodeURIComponent(rel.tag)}`,
+      badge: "", _num: k,
+    });
+    releaseNodeByTag.set(rel.tag, node);
+    addEdge(`release:${epochList[k - 1] ? epochList[k - 1].tag : ""}`, node.id, "release_spine");
+  }
+  const draftByTag = new Map();
+  for (const { s, c } of draftSessions) {
+    const tag = String(s.tag || "").trim();
+    if (!tag || !releaseNodeByTag.has(tag)) continue;
+    const ts = String(s.started_at || s.updated_at || "").trim();
+    const prev = draftByTag.get(tag);
+    if (prev && String(prev.s.started_at || prev.s.updated_at || "").trim() > ts) continue;
+    draftByTag.set(tag, { s, c });
+  }
+  for (const [tag, { s, c }] of draftByTag) {
+    const sid = String(s.session_id || "").trim();
+    const k = epochIdxByTag.get(tag);
+    const node = addNode({
+      id: `release_draft:${sid || tag}`, kind: "release_draft", epoch: k, stage: "draft", depth: 0,
+      label: oneLine(String(s.session_name || "").trim() || `notes ${tag}`, 28),
+      title: String(s.session_name || "").trim() || `Release notes for ${tag}`,
+      status: String(s.status || ""), timestamp: String(s.started_at || s.updated_at || "").trim(),
+      cardKey: cardKey(c), sessionId: sid || null, url: "", badge: "", _num: k,
+    });
+    addEdge(releaseNodeByTag.get(tag).id, node.id, "release_to_notes");
+  }
+
+  // Merged PRs fan into their epoch's audit node when one exists, else
+  // straight into the release node; audits link to their release.
+  for (const c of cards) {
+    const pr = flowCardPR(c);
+    if (!pr || !pr.merged) continue;
+    const tag = String((c.release && c.release.tag) || "").trim();
+    if (!tag || !epochIdxByTag.has(tag)) continue;
+    const k = epochIdxByTag.get(tag);
+    const audit = nodes.find((n) => n.kind === "audit" && n.epoch === k);
+    addEdge(`pr:${pr.number}`, audit ? audit.id : `release:${tag}`, audit ? "pr_to_audit" : "pr_to_release");
+  }
+  for (const n of nodes) {
+    if (n.kind !== "audit" || n.epoch < 0) continue;
+    addEdge(n.id, `release:${epochList[n.epoch].tag}`, "audit_to_release");
+  }
+
+  // ── layered layout ──
+  // One rank per non-empty stage: [planner] [issues] [PRs] [audit] [release]
+  // [draft] per epoch, then the Unreleased region (drafts → open-issue topo
+  // depths → PRs → audits).
+  const ranks = [];
+  const pushRank = (stageNodes, tag, unreleased) => {
+    if (stageNodes.length) ranks.push({ nodes: stageNodes, tag, unreleased: !!unreleased });
+  };
+  const at = (epoch, stage) => nodes.filter((n) => n.epoch === epoch && n.stage === stage)
+    .sort((a, b) => (a._num - b._num) || (a.timestamp < b.timestamp ? -1 : 1) || (a.id < b.id ? -1 : 1));
+  epochList.forEach((_rel, k) => {
+    pushRank(at(k, "planner"), _rel.tag, false);
+    pushRank(at(k, "issues"), _rel.tag, false);
+    pushRank(at(k, "prs"), _rel.tag, false);
+    pushRank(at(k, "audit"), _rel.tag, false);
+    pushRank(at(k, "release"), _rel.tag, false);
+    pushRank(at(k, "draft"), _rel.tag, false);
+  });
+  pushRank(at(-1, "drafts"), "Unreleased", true);
+  const unIssues = at(-1, "issues");
+  const depths = [...new Set(unIssues.map((n) => n.depth || 0))].sort((a, b) => a - b);
+  for (const d of depths) pushRank(unIssues.filter((n) => (n.depth || 0) === d), "Unreleased", true);
+  pushRank(at(-1, "prs"), "Unreleased", true);
+  pushRank(at(-1, "audits"), "Unreleased", true);
+
+  // Horizontal: consecutive ranks, x accumulates by rank width + gutter.
+  let x = FLOW_PAD;
+  ranks.forEach((r, i) => {
+    r.i = i;
+    r.w = r.nodes.reduce((m, n) => Math.max(m, n.w), 0);
+    r.x = x;
+    x += r.w + FLOW_RANK_GAP;
+  });
+  ranks.forEach((r) => r.nodes.forEach((n, i) => { n._ord = i; n.rank = r.i; }));
+
+  // Vertical: 2-pass barycenter sweep (average neighbor order index across
+  // the adjacent rank) so planner→issue→PR rows align with minimal crossings.
+  for (let pass = 0; pass < 2; pass++) {
+    const order = pass === 0 ? ranks : [...ranks].reverse();
+    for (const r of order) {
+      const adj = pass === 0 ? ranks[r.i - 1] : ranks[r.i + 1];
+      if (!adj) continue;
+      const idx = new Map(adj.nodes.map((n, i) => [n.id, i]));
+      for (const n of r.nodes) {
+        let sum = 0, cnt = 0;
+        for (const e of edges) {
+          const other = e.from === n.id ? e.to : (e.to === n.id ? e.from : null);
+          if (other != null && idx.has(other)) { sum += idx.get(other); cnt++; }
+        }
+        n._bary = cnt ? sum / cnt : null;
+      }
+      r.nodes.sort((a, b) => {
+        if (a._bary != null && b._bary != null && a._bary !== b._bary) return a._bary - b._bary;
+        if (a._bary != null && b._bary == null) return -1;
+        if (a._bary == null && b._bary != null) return 1;
+        return a._ord - b._ord;
+      });
+    }
+  }
+
+  // Y assignment, left→right: audit and release nodes center on the midpoint
+  // of the PRs fanning into them; other nodes stack on a running cursor.
+  // max(desired, cursor) keeps ranks ordered and overlap-free.
+  for (const r of ranks) {
+    let cursor = FLOW_TOP;
+    for (const n of r.nodes) {
+      let desired = cursor;
+      if (n.kind === "audit" || n.kind === "release") {
+        const centers = [];
+        for (const e of edges) {
+          if (e.to !== n.id || (e.kind !== "pr_to_audit" && e.kind !== "pr_to_release")) continue;
+          const src = nodeById.get(e.from);
+          if (src) centers.push(src.y + src.h / 2);
+        }
+        if (centers.length) desired = centers.reduce((a, b) => a + b, 0) / centers.length - n.h / 2;
+      }
+      n.y = Math.max(FLOW_TOP, desired, cursor);
+      cursor = n.y + n.h + FLOW_LANE_GAP;
+      n.x = r.x;
+      n.lane = r.nodes.indexOf(n);
+    }
+  }
+
+  // Edge geometry: right edge of source → left edge of target, horizontal
+  // cubic bézier (the renderer builds the path from these endpoints).
+  for (const e of edges) {
+    const a = nodeById.get(e.from), b = nodeById.get(e.to);
+    e.x1 = a.x + a.w; e.y1 = a.y + a.h / 2;
+    e.x2 = b.x; e.y2 = b.y + b.h / 2;
+  }
+
+  // Epoch header labels along the top: one per contiguous rank group.
+  const epochs = [];
+  for (const r of ranks) {
+    const label = r.unreleased ? "Unreleased" : r.tag;
+    const last = epochs[epochs.length - 1];
+    if (last && last.label === label && last.unreleased === r.unreleased) {
+      last.w = r.x + r.w - last.x;
+    } else {
+      epochs.push({ label, unreleased: r.unreleased, x: r.x, w: r.w });
+    }
+  }
+
+  let width = 0, height = 0;
+  for (const n of nodes) {
+    if (n.x + n.w > width) width = n.x + n.w;
+    if (n.y + n.h > height) height = n.y + n.h;
+  }
+  if (nodes.length) { width += FLOW_PAD; height += FLOW_PAD; }
+  for (const n of nodes) { delete n._num; delete n._ord; delete n._bary; }
+  return { nodes, edges, width, height, epochs };
 }
 
-// Flow view state (store wrapper): { repo: "all" | "owner/repo" }.
-const flowState = { repo: (() => {
+// ── render side ──
+
+// Flow view state (store wrapper): { repo, win }. win: "5" | "10" | "All".
+const flowState = { repo: "all", win: "5", ...( (() => {
   const raw = store.get("flowState", null) || {};
-  return raw && typeof raw.repo === "string" ? raw.repo : "all";
-})() };
+  return raw && typeof raw === "object" ? raw : {};
+})() ) };
+if (typeof flowState.win !== "string" || !["5", "10", "All"].includes(flowState.win)) flowState.win = "5";
+if (typeof flowState.repo !== "string") flowState.repo = "all";
+
+const flowWinLimit = (win) => (win === "All" ? Infinity : Number(win) || FLOW_DEFAULT_WINDOW);
 
 // The effective repo: the selected one, or when "all", the most recently
 // active (max boardUpdatedAt, repo name asc tie-break).
@@ -306,163 +517,93 @@ function flowResolveRepo(allCards, selected) {
   return best ? best.r : "";
 }
 
-// Status dot: merged → pass, failing checks → fail, needs-human → warn, active → active, planned → dim.
-function flowDotClass(card, state) {
-  if (state === "released" || state === "unreleased") return "pass";
-  const checks = Array.isArray(card && card.checks) ? card.checks : [];
-  if (checks.some((c) => classifyCheckOutcome(c) === "fail")) return "fail";
-  if (cardNeedsHuman(card)) return "warn";
-  return state === "active" ? "active" : "dim";
+// Status dot class from a node's status string.
+function flowDotClass(n) {
+  if (n.status === "merged" || n.status === "released") return "pass";
+  if (n.status === "open" || n.status === "active" || n.status === "needs-attention") return "active";
+  if (n.status === "paused") return "warn";
+  return "dim";
 }
 
-// One capsule: #issue · PR #N · short title · status dot — no session lists, metrics, or action buttons. Click opens Card Detail.
-function flowPill(card, state) {
-  const pill = el("div", "flow-pill");
-  pill.setAttribute("data-card-key", cardKey(card));
-  pill.onclick = () => openCardDetail(card);
-  const issue = card && card.issue;
-  const issueN = (issue && issue.number) || card.issue_number || 0;
-  const prN = boardPRNumber(card);
-  const title = oneLine((issue && issue.title) || (card && card.pr && card.pr.title) || "", 40);
-  const label = [issueN ? `#${issueN}` : "", prN ? `PR #${prN}` : "", title].filter(Boolean).join(" · ");
-  pill.append(el("span", "flow-pill-label", label), el("span", "flow-dot " + flowDotClass(card, state), ""));
-  return pill;
+// One absolutely positioned node card: line 1 = ID/kind badge + status dot +
+// optional run badge, line 2 = truncated title. Native title tooltip carries
+// the full title + timestamp. Clicks: issue/pr → Card Detail; planner/audit/
+// release_draft → the session in the sessions view; release → GitHub.
+function flowNodeEl(n, byKey) {
+  const node = el("div", `flow-node flow-node-${n.kind}`);
+  node.style.left = `${n.x}px`;
+  node.style.top = `${n.y}px`;
+  node.style.width = `${n.w}px`;
+  node.setAttribute("data-node-id", n.id);
+  node.setAttribute("data-node-kind", n.kind);
+  if (n.cardKey) node.setAttribute("data-card-key", n.cardKey);
+  const top = el("div", "flow-node-top");
+  top.append(el("span", "flow-node-label", n.label), el("span", "flow-dot " + flowDotClass(n), ""));
+  if (n.badge) top.append(el("span", "flow-node-badge", n.badge));
+  node.append(top, el("div", "flow-node-title", n.title));
+  node.title = `${n.title}${n.timestamp ? " · " + n.timestamp : ""}`;
+  node.onclick = () => {
+    if ((n.kind === "issue" || n.kind === "pr") && n.cardKey) {
+      const card = byKey.get(n.cardKey);
+      if (card) openCardDetail(card);
+    } else if (n.kind === "release") {
+      if (n.url && typeof window !== "undefined" && typeof window.open === "function") window.open(n.url, "_blank");
+    } else if (n.sessionId) {
+      setView(VIEWS.SESSIONS);
+      selectSession(n.sessionId, true);
+    }
+  };
+  return node;
 }
 
-function flowReleaseRail(rel) {
-  const rail = el("div", "flow-rail");
-  rail.setAttribute("data-flow-gate", "release");
-  rail.append(el("div", "flow-rail-tag", rel.tag));
-  for (const c of rel.cards) rail.append(flowPill(c, "released"));
-  return rail;
+// flowEdgePathD: horizontal cubic bézier from the source's right edge to the
+// target's left edge (M x1 y1 C mx y1, mx y2, x2 y2), endpoints precomputed
+// by buildFlowDAG — deterministic, never measured from the DOM.
+function flowEdgePathD(e) {
+  const mx = (e.x1 + e.x2) / 2;
+  return `M ${e.x1} ${e.y1} C ${mx} ${e.y1}, ${mx} ${e.y2}, ${e.x2} ${e.y2}`;
 }
 
-function flowWaveColumn(wave) {
-  const col = el("div", "flow-col");
-  col.setAttribute("data-flow-region", "wave");
-  col.append(el("div", "flow-col-head", `Wave ${wave.depth}${wave.cyclic ? " ⚠" : ""}`));
-  const maxTrack = wave.nodes.reduce((m, n) => Math.max(m, n.track || 0), 0);
-  for (let t = 0; t <= maxTrack; t++) {
-    const row = el("div", "flow-row");
-    for (const n of wave.nodes) if ((n.track || 0) === t) row.append(flowPill(n.card, n.state));
-    col.append(row);
-  }
-  return col;
-}
-
-// flowEdgePathD: SVG path data for one connector. Dep edges are smooth cubic
-// béziers from the source column's right edge to the target column's left
-// edge; epic brackets are simple polylines on the wave column's outer edge.
-function flowEdgePathD(e, layout) {
-  const x1 = layout.colLeft[e.from.col] + layout.cols[e.from.col].width;
-  const y1 = flowRowY(e.from.row);
-  if (e.kind === "epic") {
-    const x = x1 + 2;
-    const y2 = flowRowY(e.to.row);
-    return `M ${x} ${y1} L ${x + 7} ${y1} L ${x + 7} ${y2} L ${x} ${y2}`;
-  }
-  const x2 = layout.colLeft[e.to.col];
-  const y2 = flowRowY(e.to.row);
-  const dx = Math.max(30, (x2 - x1) / 2);
-  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-}
-
-// flowEdgesSvg: inline <svg class="flow-edges"> overlay sized to the grid —
-// one <path data-edge-id> per flowEdges entry, pointer-events: none via CSS.
-function flowEdgesSvg(graph) {
-  const layout = flowLayout(graph);
+// flowEdgesSvg: the connector layer — one <path data-edge-id> per edge plus
+// a subtle arrowhead marker; pointer-events: none via CSS.
+function flowEdgesSvg(dag) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("class", "flow-edges");
-  svg.setAttribute("width", layout.width);
-  svg.setAttribute("height", layout.height);
-  svg.setAttribute("viewBox", `0 0 ${Math.max(layout.width, 1)} ${Math.max(layout.height, 1)}`);
-  for (const e of flowEdges(graph)) {
+  svg.setAttribute("width", Math.max(dag.width, 1));
+  svg.setAttribute("height", Math.max(dag.height, 1));
+  svg.setAttribute("viewBox", `0 0 ${Math.max(dag.width, 1)} ${Math.max(dag.height, 1)}`);
+  const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+  const marker = document.createElementNS("http://www.w3.org/2000/svg", "marker");
+  marker.setAttribute("id", "flow-arrow");
+  marker.setAttribute("viewBox", "0 0 10 10");
+  marker.setAttribute("refX", "9");
+  marker.setAttribute("refY", "5");
+  marker.setAttribute("markerWidth", "6");
+  marker.setAttribute("markerHeight", "6");
+  marker.setAttribute("orient", "auto-start-reverse");
+  const head = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  head.setAttribute("d", "M 0 0 L 10 5 L 0 10 z");
+  head.setAttribute("class", "flow-arrow-head");
+  marker.append(head);
+  defs.append(marker);
+  svg.append(defs);
+  for (const e of dag.edges) {
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
     path.setAttribute("data-edge-id", e.id);
-    path.setAttribute("class", e.kind === "epic" ? "flow-epic" : "flow-dep");
-    path.setAttribute("d", flowEdgePathD(e, layout));
+    path.setAttribute("class", `flow-edge flow-edge-${e.kind}`);
+    path.setAttribute("d", flowEdgePathD(e));
+    path.setAttribute("marker-end", "url(#flow-arrow)");
     svg.append(path);
   }
   return svg;
 }
 
-// flowTreeWalk: depth-first walk over element children (skips text nodes in
-// the node:test fake DOM).
-function flowTreeWalk(node, fn) {
-  fn(node);
-  for (const c of Array.from(node.children || [])) if (c && c.tagName) flowTreeWalk(c, fn);
-}
-
-// flowWireHover: hover lineage as class toggles only — no state, no re-render.
-// Pill mouseenter highlights its flowLineage pills + edge paths and adds
-// flow-hover to #flow-view (CSS dims everything else); rail gates highlight
-// the region they gate (release rail → unreleased column + Next release rail;
-// Next release rail → wave columns). mouseleave clears everything, so cycles
-// (visited-set walks) can never strand highlight classes.
-function flowWireHover(box, graph, canvas) {
-  const pills = new Map();
-  const regions = new Map();
-  flowTreeWalk(canvas, (n) => {
-    if (!n.classList || !n.getAttribute) return;
-    if (n.classList.contains("flow-pill")) {
-      const key = n.getAttribute("data-card-key");
-      if (key != null) pills.set(key, n);
-    }
-    const region = n.getAttribute("data-flow-region");
-    if (region != null) {
-      const list = [];
-      flowTreeWalk(n, (m) => { if (m.classList && m.classList.contains("flow-pill")) list.push(m); });
-      // Append, don't overwrite: several columns share a region name (every
-      // wave column is "wave"), and a Map.set would keep only the last one.
-      regions.set(region, (regions.get(region) || []).concat(list));
-    }
-  });
-  const highlight = (keys, edgeIds) => {
-    box.classList.add("flow-hover");
-    for (const k of keys) { const p = pills.get(k); if (p) p.classList.add("flow-hl"); }
-    if (edgeIds && edgeIds.length) flowTreeWalk(canvas, (n) => {
-      const id = n.getAttribute && n.getAttribute("data-edge-id");
-      if (id != null && edgeIds.includes(id)) n.classList.add("flow-hl");
-    });
-  };
-  const clear = () => {
-    box.classList.remove("flow-hover");
-    flowTreeWalk(box, (n) => { if (n.classList && n.classList.contains("flow-hl")) n.classList.remove("flow-hl"); });
-  };
-  flowTreeWalk(canvas, (n) => {
-    if (!n.classList || !n.getAttribute) return;
-    if (n.classList.contains("flow-pill")) {
-      n.addEventListener("mouseenter", () => {
-        const key = n.getAttribute("data-card-key");
-        const lin = flowLineage(graph, key);
-        highlight([key, ...lin.upstream, ...lin.downstream], lin.edgeIds);
-      });
-      n.addEventListener("mouseleave", clear);
-    } else if (n.classList.contains("flow-rail")) {
-      const targets = n.getAttribute("data-flow-gate") === "next" ? ["wave"] : ["unreleased", "next"];
-      n.addEventListener("mouseenter", () => {
-        const keys = [];
-        for (const [region, list] of regions) if (targets.includes(region)) {
-          for (const p of list) keys.push(p.getAttribute("data-card-key"));
-        }
-        highlight(keys, []);
-      });
-      n.addEventListener("mouseleave", clear);
-    }
-  });
-}
-
 // renderFlow: single render entry for the flow view (called by the family
 // loadBoard()). Mirrors renderBoard's Card Detail path; otherwise renders
-// toolbar + causal canvas into #flow-view.
+// toolbar + layered-DAG canvas into #flow-view.
 function renderFlow(data) {
   lastBoardData = data || null;
   const box = $("#flow-view");
-  // Clear hover state on every rebuild: a loadBoard refresh (SSE/poll/auth)
-  // can land mid-hover, destroying the hovered pill before mouseleave fires.
-  // Leaving flow-hover on #flow-view would dim the whole view with no
-  // recovery path (CSS: #flow-view.flow-hover dims non-.flow-hl pills).
-  box.classList.remove("flow-hover");
   if (boardDetailOpen) {
     const card = findBoardCardByHash(boardDetailKey);
     if (!card) {
@@ -476,8 +617,9 @@ function renderFlow(data) {
   box.textContent = "";
   const allCards = data && Array.isArray(data.cards) ? data.cards : [];
 
-  // Toolbar: one repo select (board filter classes). "all" resolves to the
-  // most recently active repo; changing it re-renders without a refetch.
+  // Toolbar: repo select + release-window select (board filter classes).
+  // "all" resolves to the most recently active repo; changing either
+  // re-renders without a refetch.
   const head = el("div", "board-head");
   head.append(el("span", "board-title", "flow"));
   const filters = el("div", "board-filters");
@@ -492,11 +634,24 @@ function renderFlow(data) {
   repoSel.value = repos.includes(repo) ? repo : (repos.length ? repos[0] : "all");
   repoSel.onchange = () => {
     flowState.repo = repoSel.value;
-    store.set("flowState", { repo: flowState.repo });
+    store.set("flowState", { repo: flowState.repo, win: flowState.win });
     renderFlow(lastBoardData);
   };
   repoWrap.append(repoSel);
-  filters.append(repoWrap);
+  const winWrap = el("label", "board-filter-item");
+  winWrap.append(el("span", "board-filter-label", "Releases"));
+  const winSel = el("select", "board-filter-window");
+  for (const [value, label] of [["5", "Last 5"], ["10", "Last 10"], ["All", "All"]]) {
+    const o = el("option", null, label); o.value = value; winSel.append(o);
+  }
+  winSel.value = flowState.win;
+  winSel.onchange = () => {
+    flowState.win = winSel.value;
+    store.set("flowState", { repo: flowState.repo, win: flowState.win });
+    renderFlow(lastBoardData);
+  };
+  winWrap.append(winSel);
+  filters.append(repoWrap, winWrap);
   head.append(filters);
   box.append(head);
 
@@ -504,31 +659,26 @@ function renderFlow(data) {
     box.append(el("div", "board-empty", "No board cards yet."));
     return;
   }
-  const graph = buildFlowGraph(data, repo);
-  if (!graph.releases.length && !graph.unreleased.count && !graph.waves.length) {
+  const dag = buildFlowDAG(data, repo, { releaseWindow: flowWinLimit(flowState.win) });
+  if (!dag.nodes.length) {
     box.append(el("div", "board-empty", `No flow cards for ${repo || "(repo unknown)"}.`));
     return;
   }
-
+  const byKey = new Map(allCards.map((c) => [cardKey(c), c]));
   const canvas = el("div", "flow-canvas");
-  for (const rel of graph.releases) if (rel.expanded) canvas.append(flowReleaseRail(rel));
-  if (graph.unreleased.count > 0) {
-    const col = el("div", "flow-col");
-    col.setAttribute("data-flow-region", "unreleased");
-    col.append(el("div", "flow-col-head", graph.latestTag ? `Unreleased (since ${graph.latestTag})` : "Unreleased"));
-    for (const c of graph.unreleased.cards) col.append(flowPill(c, "unreleased"));
-    canvas.append(col);
+  const stage = el("div", "flow-stage");
+  stage.style.width = `${dag.width}px`;
+  stage.style.height = `${dag.height}px`;
+  stage.append(flowEdgesSvg(dag));
+  for (const h of dag.epochs) {
+    const s = el("span", "flow-epoch" + (h.unreleased ? " flow-epoch-unreleased" : ""), h.label);
+    s.style.left = `${h.x}px`;
+    s.style.width = `${Math.max(h.w, 24)}px`;
+    stage.append(s);
   }
-  const nextRail = el("div", "flow-rail");
-  nextRail.setAttribute("data-flow-gate", "next");
-  nextRail.setAttribute("data-flow-region", "next");
-  nextRail.append(el("div", "flow-rail-tag", "Next release"), el("div", "flow-col-head", `${graph.unreleased.count} unreleased`));
-  if (graph.nextRelease.auditRef) nextRail.append(el("div", "flow-badge", oneLine(graph.nextRelease.auditRef.session_name, 40)));
-  canvas.append(nextRail);
-  for (const w of graph.waves) canvas.append(flowWaveColumn(w));
-  canvas.append(flowEdgesSvg(graph));
+  for (const n of dag.nodes) stage.append(flowNodeEl(n, byKey));
+  canvas.append(stage);
   box.append(canvas);
-  flowWireHover(box, graph, canvas);
 }
 
 // Like renderBoardError: a transient /api/board failure must never clobber
@@ -536,7 +686,6 @@ function renderFlow(data) {
 function renderFlowError(e) {
   if (boardDetailOpen) return;
   const box = $("#flow-view");
-  box.classList.remove("flow-hover");
   box.textContent = "";
   box.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}.`));
 }
