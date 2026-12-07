@@ -8221,3 +8221,34 @@ test("returning from the factory view to a live session re-derives the editor an
   // working indicator would stay dead until the user re-selects the session.
   await waitFor(() => env.eventSources.some((e) => e.url === "/s/sess_1/api/events"), { what: "deferred session EventSource attached on return" });
 });
+
+test("automated session selected while starting clears the provision banner when it flips to active", async () => {
+  // Issue #350 review regression: the automated branch of the session_updated
+  // handler must not leave the provision banner (and its 500ms elapsed
+  // interval) stuck when an ARC session selected while 'starting' settles
+  // into active.
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "starting", running: false, started_at: new Date(Date.now() - 200).toISOString() },
+    transcriptResponses: [
+      { messages: [userMsg("turn one")] },
+      { messages: [userMsg("turn one"), { role: "assistant", content: [{ type: "text", text: "turn two" }] }] },
+    ],
+  });
+  assert.equal(env.element("#provision-banner").hidden, false, "banner up while the automated session is starting");
+  assert.equal(env.element("#editor").hidden, true, "editor hidden while starting");
+  await waitFor(() => env.element("#provision-elapsed").textContent !== "0s", { timeoutMs: 3000, what: "elapsed tick" });
+  env.fireHubEvent({ type: "session_updated", session: { ...automatedMeta, status: "active", running: true, updated_at: "2025-01-01T00:00:05Z" } });
+  await waitFor(() => env.element("#provision-banner").hidden === true, { what: "provision banner cleared on active" });
+  await waitFor(() => env.calls.some((c) => c.url.endsWith("/transcript")), { what: "transcript re-fetched for the active automated run" });
+  assert.equal(env.element("#editor").hidden, true, "editor stays hidden for the automated session");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no interactive session EventSource for the automated session");
+  // The banner timer must be torn down with the banner: no more repaints.
+  const msg = env.element("#provision-msg");
+  let writes = 0;
+  Object.defineProperty(msg, "textContent", {
+    get() { return msg._text; },
+    set(v) { writes++; msg._text = typeof v === "string" ? v : String(v ?? ""); msg.children = []; },
+  });
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(writes, 0, "no provisioning repaints after the banner cleared");
+});

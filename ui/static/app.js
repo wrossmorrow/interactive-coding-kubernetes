@@ -1658,6 +1658,15 @@ function connectHubEvents() {
             paintTopbar(ev.session);
             if (isAutomatedSession(ev.session)) {
               const wasActive = prevMeta && prevMeta.status === "active";
+              // Automated ARC sessions also pass through 'starting' (issue
+              // #350): a session selected while provisioning shows the
+              // provision banner, so drop it once the status settles into
+              // anything else — refreshAutomatedTranscript above re-renders
+              // the transcript for a now-active run, and the interactive
+              // editor/banner handling never applies to automated kinds.
+              if (prevMeta && prevMeta.status === "starting" && ev.session.status !== "starting") {
+                hideProvisionBanner();
+              }
               refreshAutomatedTranscript();
               // Paint the summary-backed metrics chip from the new meta; the
               // 5s live poller never runs for automated sessions, so SSE-driven
