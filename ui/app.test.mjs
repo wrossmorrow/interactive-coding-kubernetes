@@ -8144,6 +8144,44 @@ test("staged Pre-release Audit prompt survives reload, is not auto-sent, and cle
   assert.equal(env2.sessionStorage.has(stagedKey), false, "staged prompt cleared once sent");
 });
 
+test("starting session settling to paused without an error hides the banner and re-selects the session", async () => {
+  const env = await bootApp(startingOpts());
+  assert.equal(env.element("#provision-banner").hidden, false, "banner up while starting");
+  // An external actor (other tab, CLI, hub reconcile) paused the session
+  // without the (paused + error) failed shape: the generic path must still
+  // drop the banner and re-derive state via re-selection. Fire the event
+  // first (the handler reads the still-starting H.currentMeta), then flip
+  // the stub's mutable meta so the re-selection refetch reports paused.
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "paused", running: false, updated_at: "2025-01-01T00:00:05Z" } });
+  Object.assign(env.meta, { status: "paused", running: false });
+  await waitFor(() => env.element("#provision-banner").hidden === true, { what: "provision banner hidden" });
+  await waitFor(() => env.element("#archive-banner").hidden === false, { what: "archive banner after re-selection" });
+  assert.equal(env.element("#editor").hidden, true, "editor hidden for a paused session");
+  assert.equal(env.eventSources.filter((e) => e.url.startsWith("/s/")).length, 0, "no session EventSource for a paused session");
+});
+
+test("leaving the sessions view while starting stops the provisioning banner timer", async () => {
+  const env = await bootApp(startingOpts());
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner" });
+  await waitFor(() => env.element("#provision-elapsed").textContent !== "0s", { timeoutMs: 3000, what: "elapsed tick" });
+  // Count repaints of the banner message to prove the 500ms interval stops.
+  const msg = env.element("#provision-msg");
+  let writes = 0;
+  Object.defineProperty(msg, "textContent", {
+    get() { return msg._text; },
+    set(v) { writes++; msg._text = typeof v === "string" ? v : String(v ?? ""); msg.children = []; },
+  });
+  env.element("#view-menu-factory").click();
+  assert.equal(env.element("#provision-banner").hidden, true, "banner hidden in the factory view");
+  writes = 0;
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(writes, 0, "no provisioning repaints while the read-only view is open");
+  // Returning to the sessions view restores the banner (and its timer) for a
+  // still-starting session.
+  env.element("#view-menu-sessions").click();
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "banner restored in sessions view" });
+});
+
 test("spawn failure (starting→paused+error) flips the banner to failed with a Retry that rejoins", async () => {
   const env = await bootApp(startingOpts());
   env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "paused", running: false, error: "image pull timed out" } });

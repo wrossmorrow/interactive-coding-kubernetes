@@ -599,7 +599,10 @@ function applyView(view) {
     $("#conn").hidden = true;
     $("#archive-banner").hidden = true;
     $("#busy-banner").hidden = true;
-    $("#provision-banner").hidden = true;
+    // hideProvisionBanner (not just hidden=true) so the 500ms elapsed
+    // repaint interval and any failed-state class/actions are cleaned up
+    // when leaving the sessions view while a session is still starting.
+    hideProvisionBanner();
     // The active tab in the view switcher already labels the view; keep the
     // topbar title empty so no redundant text competes with it.
     $("#tb-title").textContent = "";
@@ -1670,6 +1673,13 @@ function connectHubEvents() {
                 const retry = el("button", "btn", "Retry");
                 retry.onclick = () => rejoinSession(H.currentId);
                 acts.append(retry);
+              } else if (wasStarting) {
+                // Provisioning settled into some other state (e.g. paused or
+                // closed by an external actor, or paused without an Error):
+                // drop the banner and re-derive banner/editor/EventSource
+                // state by re-selecting the session.
+                hideProvisionBanner();
+                selectSession(H.currentId, true);
               } else {
                 const wasLive = isLiveSession(prevMeta);
                 if (wasLive && !nowLive) {
