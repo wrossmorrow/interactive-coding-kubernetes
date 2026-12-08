@@ -980,14 +980,20 @@ function renderFlow(data) {
   lastBoardData = data || null;
   const box = $("#flow-view");
   if (boardDetailOpen) {
-    const card = findBoardCardByHash(boardDetailKey);
+    const cards = data && Array.isArray(data.cards) ? data.cards : [];
+    // Issue #357 transient-empty guard (mirrors renderBoard): an empty card
+    // set is the hub board cache rebuilding, not the card vanishing — keep
+    // the detail open and repaint it from the remembered card. Only a
+    // non-empty payload lacking the open card falls back to the canvas.
+    const card = findBoardCardByHash(boardDetailKey) || (cards.length === 0 ? boardDetailCard : null);
     if (!card) {
       // The open card no longer exists in the payload: fall back to canvas.
-      boardDetailOpen = false; boardDetailKey = null;
+      boardDetailOpen = false; boardDetailKey = null; boardDetailCard = null;
       if ((location.hash || "").startsWith("#task/")) location.hash = "";
     } else {
       // The detail replaces the whole pane: drop the mounted chrome so it
       // remounts cleanly when the detail closes (mirrors renderBoard).
+      boardDetailCard = card;
       const scrollTop = box.scrollTop;
       dropFlowChrome();
       renderCardDetail(card);
