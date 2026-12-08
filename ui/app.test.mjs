@@ -7826,6 +7826,30 @@ test("flow view boots into the layered canvas; 'all' resolves to the most recent
   assert.ok(env2.element("#view-flow").classList.contains("active"));
 });
 
+test("flow view draws a grey divider in the gutter between adjacent bands, never for a single band (issue #359)", async () => {
+  const stageOf = (env) => findChildrenByClass(env.element("#flow-view"), "flow-stage")[0];
+  const dividersOf = (stage) => (stage.children || []).filter((c) => c.classList && c.classList.contains("flow-band-divider"));
+  // Single-band view: flowBoardFixture's default repo (beta/repo) has only
+  // untagged cards, so it renders one band (Unreleased) and no divider.
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "flow-epoch").length, 1, "one band label for beta/repo");
+  assert.equal(dividersOf(stageOf(env)).length, 0, "no divider in a single-band view");
+  // Two-band view: same fixture plus a beta card merged under v2.0.0, so the
+  // repo renders v2.0.0 + Unreleased — exactly one divider, centered in the
+  // 48px FLOW_BAND_GAP (i.e. 24px above the lower band's top edge).
+  const twoBand = flowBoardFixture();
+  twoBand.cards.push({ ...flowMerged(9, "2025-01-20T00:00:00Z", "v2.0.0"), repo: "beta/repo" });
+  const env2 = await bootApp({ storedView: "flow", boardResponse: twoBand });
+  await waitFor(() => flowNodeEls(env2).length >= 2, { what: "flow nodes" });
+  await waitFor(() => dividersOf(stageOf(env2)).length === 1, { what: "band divider" });
+  const epochs = findChildrenByClass(env2.element("#flow-view"), "flow-epoch");
+  assert.equal(epochs.length, 2, "two band labels (v2.0.0 + Unreleased)");
+  const lowerTop = parseFloat(epochs[1].style.top);
+  assert.ok(Number.isFinite(lowerTop), "lower band label positioned");
+  assert.equal(parseFloat(dividersOf(stageOf(env2))[0].style.top), lowerTop - 24, "divider centered in the 48px gutter");
+});
+
 test("flow node click opens Card Detail in #flow-view and back returns to the canvas", async () => {
   const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
   await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
