@@ -945,6 +945,12 @@ function renderBoardError(e) {
 let boardDetailOpen = false;
 let boardDetailKey = null; // the #task/<repo>/<anchor> hash currently shown
 let boardDetailScroll = 0; // #board scrollTop captured when the detail opened
+// The last successfully rendered open card (issue #357): renderBoard/
+// renderFlow overwrite lastBoardData BEFORE looking the open card up, so the
+// transient-empty guard in both detail branches needs its own memory — an
+// empty /api/board card set (hub board-cache rebuild) repaints the detail
+// from this card instead of closing it. Cleared whenever the detail closes.
+let boardDetailCard = null;
 
 // boardDetailBox / renderActiveBoardView: active board-family view's container + list renderer (#321).
 function boardDetailBox() {
@@ -997,6 +1003,7 @@ function closeCardDetail() {
   const scrollTop = boardDetailScroll;
   boardDetailOpen = false;
   boardDetailKey = null;
+  boardDetailCard = null;
   if ((location.hash || "").startsWith("#task/")) location.hash = "";
   renderActiveBoardView(lastBoardData);
   const box = boardDetailBox();
@@ -1012,6 +1019,7 @@ function applyBoardTaskHash() {
     if (!boardDetailOpen) return;
     boardDetailOpen = false;
     boardDetailKey = null;
+    boardDetailCard = null;
     renderActiveBoardView(lastBoardData);
     const box = boardDetailBox();
     if (box) box.scrollTop = boardDetailScroll;
@@ -1022,6 +1030,7 @@ function applyBoardTaskHash() {
     if (boardDetailOpen) {
       boardDetailOpen = false;
       boardDetailKey = null;
+      boardDetailCard = null;
       renderActiveBoardView(lastBoardData);
     }
     return;
@@ -1033,6 +1042,7 @@ function applyBoardTaskHash() {
   cardDiffView = "unified";
   cardDiffExpanded.clear(); // fresh open also resets expanded diff files (issue #302)
   boardDetailKey = h;
+  boardDetailCard = card;
   boardDetailOpen = true;
   renderActiveBoardView(lastBoardData);
 }
@@ -1262,6 +1272,15 @@ const cardDiffExpanded = new Set();
 // the Refresh button busts the entry.
 const prDiffCache = new Map();
 
+// prDiffKey ("repo|pr") → the SETTLED /api/board/pr-diff result (issue
+// #357). Caching the settled outcome next to the promise cache lets the
+// detail re-render paint the file list synchronously: a hub-event repaint
+// never clears the rows to "Loading diff…", so the pane's content height —
+// and the detail branches' synchronous scrollTop restore — stay stable.
+// Busts (Refresh/Retry) clear both entries; an in-flight fetch settles into
+// the map only if it is still the cache's current promise.
+const prDiffSettled = new Map();
+
 function prDiffKey(repo, pr) { return `${repo}|${pr}`; }
 
 // Fetches /api/board/pr-diff for a card's PR, memoized in prDiffCache. Never
@@ -1285,6 +1304,9 @@ function fetchPrDiff(repo, pr) {
     }
   })();
   prDiffCache.set(key, promise);
+  void promise.then((res) => {
+    if (prDiffCache.get(key) === promise) prDiffSettled.set(key, res);
+  });
   return promise;
 }
 
@@ -1405,6 +1427,7 @@ function renderDiffFile(f, key) {
   const status = DIFF_STATUS_CHIP[f && f.status] || { text: String((f && f.status) || "changed"), cls: "dim" };
   const header = el("button", "card-diff-file-head");
   header.type = "button";
+  header.setAttribute("data-cd-focus", `diff-file:${key}`); // stable focus identity (issue #357)
   const name = f && f.previous_filename ? `${f.previous_filename} → ${f.filename}` : (f && f.filename) || "(unknown file)";
   header.append(el("span", "card-diff-file-name", name));
   header.append(el("span", "bchip " + status.cls, status.text));
@@ -1481,9 +1504,11 @@ function renderPrDiffPanel(card, prN) {
   const toggle = el("button", "bact card-diff-viewtoggle", cardDiffView === "split" ? "Unified view" : "Split view");
   toggle.type = "button";
   toggle.title = "Toggle the GitHub-like side-by-side (split) view";
+  toggle.setAttribute("data-cd-focus", "diff-viewtoggle"); // stable focus identity (issue #357)
   const refresh = el("button", "bact card-diff-refresh", "Refresh");
   refresh.type = "button";
   refresh.title = "Refetch the diff from GitHub";
+  refresh.setAttribute("data-cd-focus", "diff-refresh"); // stable focus identity (issue #357)
   head.append(toggle, refresh);
   const files = el("div", "card-diff-files");
   panel.append(head, files);
@@ -1518,7 +1543,10 @@ function renderPrDiffPanel(card, prN) {
     for (const f of fileList) files.append(renderDiffFile(f, diffFileKey(prN, f)));
   };
   const loadDiff = (bust) => {
-    if (bust) prDiffCache.delete(prDiffKey(card.repo, prN));
+    if (bust) {
+      prDiffCache.delete(prDiffKey(card.repo, prN));
+      prDiffSettled.delete(prDiffKey(card.repo, prN));
+    }
     files.textContent = "";
     files.append(el("div", "card-diff-loading", "Loading diff…"));
     toggle.disabled = true;
@@ -1535,7 +1563,13 @@ function renderPrDiffPanel(card, prN) {
     if (result && !result.error && !result.notConfigured) fill(result);
   };
   refresh.onclick = () => loadDiff(true);
-  loadDiff(false);
+  // A settled result renders synchronously (issue #357): SSE-driven repaints
+  // keep the file list — and the pane height the scrollTop restore clamps
+  // against — without a loading frame or an extra fetch. Only a fresh open
+  // (or after a Refresh/Retry bust) shows "Loading diff…" and fetches.
+  const settled = prDiffSettled.get(prDiffKey(card.repo, prN));
+  if (settled) fill(settled);
+  else loadDiff(false);
   return panel;
 }
 
@@ -1610,6 +1644,7 @@ function renderPrActions(card, prN) {
   const wireButton = (label, title, onClick) => {
     const b = el("button", "bact", label);
     b.type = "button";
+    b.setAttribute("data-cd-focus", `pr-action:${label}`); // stable focus identity (issue #357)
     if (title) b.title = title;
     b.onclick = () => { void onClick(); };
     buttons.push(b);
@@ -1676,16 +1711,51 @@ function renderDiffReviewTab(card) {
   return wrap;
 }
 
+// Focus preservation across pane rebuilds (issue #357): every focusable
+// control the pane builds carries a stable data-cd-focus identity. Before a
+// rebuild tears the pane down, capture the focused control's identity (when
+// document.activeElement is inside the pane); after the rebuild, re-focus the
+// rebuilt element carrying the same identity — a hub-event repaint never
+// strands focus on <body>.
+function cardDetailFocusIdWithin(root) {
+  const active = typeof document !== "undefined" && document.activeElement ? document.activeElement : null;
+  if (!active || !active.parentNode) return null; // <body> or a detached node
+  let inside = false;
+  for (let n = active; n; n = n.parentNode) {
+    if (n === root) { inside = true; break; }
+  }
+  if (!inside) return null;
+  for (let n = active; n && n !== root; n = n.parentNode) {
+    const id = n.getAttribute ? n.getAttribute("data-cd-focus") : null;
+    if (id) return id;
+  }
+  const rootId = root.getAttribute ? root.getAttribute("data-cd-focus") : null;
+  return rootId || null;
+}
+
+function cardDetailFocusRestore(box, id) {
+  if (!id || !box) return;
+  const stack = [...(box.children || [])];
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n || typeof n.getAttribute !== "function") continue;
+    if (n.getAttribute("data-cd-focus") === id) { n.focus(); return; }
+    for (const c of n.children || []) stack.push(c);
+  }
+}
+
 // renderCardDetail paints the full-pane detail into #board (the board chrome
 // is unmounted while it is open; renderBoard remounts it on close).
 function renderCardDetail(card) {
   const box = boardDetailBox();
+  const focusId = cardDetailFocusIdWithin(box);
   box.textContent = "";
   const detail = el("div", "card-detail");
 
   const head = el("div", "card-detail-head");
   const back = el("button", "bact card-detail-back", currentView() === VIEWS.FLOW ? "← Back to flow" : "← Back to factory");
   back.type = "button";
+  back.setAttribute("data-cd-focus", "back"); // stable focus identity (issue #357)
   back.onclick = () => closeCardDetail();
   head.append(back);
 
@@ -1746,6 +1816,7 @@ function renderCardDetail(card) {
   const mkTab = (id, label) => {
     const t = el("button", "card-detail-tab" + (cardDetailTab === id ? " active" : ""), label);
     t.type = "button";
+    t.setAttribute("data-cd-focus", `tab:${id}`); // stable focus identity (issue #357)
     t.onclick = () => {
       if (cardDetailTab === id) return;
       cardDetailTab = id;
@@ -1767,6 +1838,7 @@ function renderCardDetail(card) {
     detail.append(body);
   }
   box.append(detail);
+  if (focusId) cardDetailFocusRestore(box, focusId);
 }
 
 // ──────────────────────────────────────────────── planner draft → issue
@@ -2312,16 +2384,25 @@ function renderBoard(data) {
   lastBoardData = data || null;
   const box = $("#board");
   if (boardDetailOpen) {
-    const card = findBoardCardByHash(boardDetailKey);
+    const cards = data && Array.isArray(data.cards) ? data.cards : [];
+    // Issue #357 transient-empty guard (mirrors the repo-drop guards in
+    // updateBoardChrome/syncFlowChrome): /api/board can transiently return an
+    // empty card set while the hub board cache rebuilds — closing the open
+    // detail on that would flash the list and clear the #task/ hash. Only a
+    // NON-EMPTY payload lacking the open card is a real vanish; an empty
+    // payload repaints from the remembered card.
+    const card = findBoardCardByHash(boardDetailKey) || (cards.length === 0 ? boardDetailCard : null);
     if (!card) {
       // The open card no longer exists in the payload: fall back to the list.
       boardDetailOpen = false;
       boardDetailKey = null;
+      boardDetailCard = null;
       if ((location.hash || "").startsWith("#task/")) location.hash = "";
     } else {
       // In-place detail re-render (SSE-driven refresh): keep the scroll
       // position and drop the mounted chrome refs so the board list remounts
       // cleanly when the detail closes.
+      boardDetailCard = card;
       const scrollTop = box.scrollTop;
       boardCardsContainer = null;
       boardRepoOptionsKey = null;

@@ -59,6 +59,12 @@ function fakeElMatches(el, selector) {
   });
 }
 
+// Harness focus simulation (issue #357): the fake document tracks
+// activeElement; FakeElement.focus() sets it so Card Detail repaint tests can
+// assert focus restoration in node. Tests run sequentially, so one module-
+// level pointer to the current fake document is enough.
+let fakeActiveDocument = null;
+
 class FakeElement {
   constructor(tag = "div") {
     this.tagName = tag.toUpperCase();
@@ -114,7 +120,7 @@ class FakeElement {
     if (typeof this.onclick === "function") this.onclick({ target: this, currentTarget: this });
     this._fire("click", { target: this, currentTarget: this });
   }
-  focus() {}
+  focus() { if (fakeActiveDocument) fakeActiveDocument.activeElement = this; }
   getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
   // Walks self + ancestors (via append() parent tracking) so handlers can
   // guard inner-control clicks with e.target.closest("button, a, ...") (issue #280).
@@ -234,6 +240,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     },
     _fire(type, evt) { for (const fn of [...(this.listeners.get(type) || [])]) fn(evt); },
   };
+  // activeElement starts on <body>, like a real document before any focus
+  // (issue #357 focus-restoration tests).
+  document.activeElement = document.body;
+  fakeActiveDocument = document;
 
   const fakeWindow = {
     marked: undefined,
@@ -5672,11 +5682,26 @@ test("Card Detail survives SSE board refreshes and falls back when the card vani
   await waitFor(() => findChildrenByClass(env.element("#board"), "card-run").length === runsBefore + 1, { what: "detail re-rendered in place" });
   assert.ok(textTree(env.element("#board")).includes("late-run"), "new session appears in the timeline");
   assert.equal(env.location.hash, CARD_DETAIL_HASH, "open card survives the refresh");
-  // The card disappears from the payload → fall back to the board list.
+  // Issue #357 transient-empty guard: the hub board cache can transiently
+  // return an EMPTY card set — that must not close the open detail. The
+  // detail stays open (hash kept) and repaints from the remembered card.
   board.cards = [];
+  const calls = env.boardCalls();
   env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:02Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "empty-payload refetch" });
+  await new Promise((r) => setTimeout(r, 30)); // let the repaint land
+  assert.equal(findChildrenByClass(env.element("#board"), "card-detail").length, 1, "detail stays open on a transient empty payload");
+  assert.equal(env.location.hash, CARD_DETAIL_HASH, "#task hash kept through the transient empty payload");
+  assert.ok(textTree(env.element("#board")).includes("late-run"), "timeline still rendered from the remembered card");
+  // A NON-EMPTY payload that still lacks the open card is the real vanish:
+  // fall back to the board list and clear the stale hash (as before #357).
+  board.cards = cardDetailBoard().cards;
+  board.cards[0].pr_number = 888;
+  board.cards[0].pr.number = 888; // anchor pr:77 → pr:888: the card is gone
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:03Z" });
   await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 0, { what: "fallback to the list" });
   assert.equal(env.location.hash, "", "stale #task hash cleared on fallback");
+  assert.equal(boardCardEls(env).length, 1, "board list returns for a vanished card");
 });
 
 // ── Card Detail "Diff & Review" tab (issue #286) ──
@@ -6078,6 +6103,113 @@ test("Diff & Review file expansion survives SSE re-renders and resets on fresh o
     assert.equal(f.children[1].hidden, true, "bodies collapsed again on fresh open");
   }
   assert.equal(env.prDiffCalls().length, 1, "cached diff reused on reopen");
+});
+
+// ── Card Detail in-place repaint fidelity (issue #357) ──
+// Fourth of the "SSE repaint jumps a board-family view" fixes: hub-event
+// repaints of the open Card Detail must keep keyboard focus, the settled
+// pr-diff content (synchronous render — no loading frame, no refetch), and
+// survive transient empty payloads (empty-payload guard tested with the
+// #280 fallback test above and the flow-view mirror below).
+
+test("card detail repaint restores focus to the rebuilt control (issue #357)", async () => {
+  const env = await bootDiffTab({}, { prDiffBody: prDiffFixture });
+  const board = env.element("#board");
+  await waitFor(() => findChildrenByClass(board, "card-diff-file").length === 3, { what: "file rows" });
+  // Focus a diff-file expander, then let a board_updated SSE repaint the
+  // pane: the rebuilt control with the same data-cd-focus identity must be
+  // activeElement again — focus never strands on <body>.
+  const header = findChildrenByClass(board, "card-diff-file")[0].children[0];
+  header.focus();
+  assert.equal(env.document.activeElement, header, "focus lands on the expander");
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:01Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "board refetch" });
+  await new Promise((r) => setTimeout(r, 30)); // let the in-place repaint land
+  const header2 = findChildrenByClass(board, "card-diff-file")[0].children[0];
+  assert.notEqual(header2, header, "the pane was rebuilt in place");
+  assert.equal(header2.getAttribute("data-cd-focus"), "diff-file:77:ui/static/board.js", "stable focus identity on the rebuilt expander");
+  assert.equal(env.document.activeElement, header2, "focus restored to the rebuilt control, not <body>");
+  // Tab buttons carry stable identities too: focus one, repaint, expect it
+  // back on the same tab.
+  const diffTab = findButtonByText(board, "Diff & Review");
+  diffTab.focus();
+  assert.equal(env.document.activeElement, diffTab);
+  const calls2 = env.boardCalls();
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-05T03:00:05Z" } });
+  await waitFor(() => env.boardCalls() > calls2, { what: "session_updated refetch" });
+  await new Promise((r) => setTimeout(r, 30));
+  const diffTab2 = findChildrenByClass(board, "card-detail-tab").find((t) => t.getAttribute("data-cd-focus") === "tab:diff");
+  assert.ok(diffTab2 && diffTab2 !== diffTab, "tab bar rebuilt in place");
+  assert.equal(env.document.activeElement, diffTab2, "focus restored on the rebuilt tab");
+  // Unrelated focus (e.g. the back button) round-trips as well.
+  const back = findButtonByText(board, "← Back to factory");
+  back.focus();
+  const calls3 = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:06Z" });
+  await waitFor(() => env.boardCalls() > calls3, { what: "board refetch 2" });
+  await new Promise((r) => setTimeout(r, 30));
+  const back2 = findButtonByText(board, "← Back to factory");
+  assert.ok(back2 && back2 !== back, "back button rebuilt");
+  assert.equal(env.document.activeElement, back2, "focus restored on the rebuilt back button");
+});
+
+test("settled pr-diff renders synchronously on SSE repaints (issue #357)", async () => {
+  const env = await bootDiffTab({}, { prDiffBody: prDiffFixture });
+  const board = env.element("#board");
+  await waitFor(() => findChildrenByClass(board, "card-diff-file").length === 3, { what: "file rows" });
+  assert.equal(env.prDiffCalls().length, 1, "one fetch on the fresh open");
+  // board_updated repaint: the settled diff must render SYNCHRONOUSLY — no
+  // "Loading diff…" frame, no zero-row gap, no extra pr-diff call — so the
+  // pane height is already stable when the branch restores scrollTop.
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:01Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "board refetch" });
+  assert.equal(findChildrenByClass(board, "card-diff-loading").length, 0, "no loading state on the repaint");
+  assert.equal(findChildrenByClass(board, "card-diff-file").length, 3, "file rows present immediately");
+  assert.equal(env.prDiffCalls().length, 1, "no pr-diff refetch on the SSE-driven re-render");
+  // The settled state persists across further repaints; Refresh still busts.
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(findChildrenByClass(board, "card-diff-file").length, 3, "rows still present after settling");
+  assert.equal(findChildrenByClass(board, "card-diff-loading").length, 0, "still no loading state");
+  assert.equal(env.prDiffCalls().length, 1, "still a single pr-diff call");
+  findButtonByText(board, "Refresh").click();
+  await waitFor(() => env.prDiffCalls().length === 2, { what: "refresh busts the cache" });
+  await waitFor(() => findChildrenByClass(board, "card-diff-file").length === 3, { what: "rows after bust + refetch" });
+  assert.equal(findChildrenByClass(board, "card-diff-loading").length, 0, "loading resolves");
+});
+
+test("flow detail keeps open on a transient empty payload and falls back on a non-empty miss (issue #357)", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture() });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  await waitFor(() => env.boardCalls() >= 2, { what: "auth-resolution repaint settled" });
+  // Open the beta issue:8 card detail from its flow node into #flow-view.
+  const node = flowNodeEls(env).find((n) => n.getAttribute("data-node-id") === "issue:8");
+  assert.ok(node, "beta issue:8 flow node rendered");
+  node.click();
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "card-detail").length === 1, { what: "card detail in flow pane" });
+  const detailHash = env.location.hash;
+  assert.match(detailHash, /^#task\/beta\/repo\/issue:8$/, "node click sets the beta #task hash");
+  // Transient EMPTY payload (hub board cache rebuild): the flow detail keeps
+  // its place — hash kept, timeline still rendered — instead of flashing the
+  // canvas into view.
+  env.setBoardResponse({ generated_at: "2025-01-04T00:00:00Z", github_configured: true, cards: [] });
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-04T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "empty-payload refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "card-detail").length, 1, "detail stays open on a transient empty payload");
+  assert.equal(env.location.hash, detailHash, "#task hash kept through the transient empty payload");
+  assert.ok(!flowCanvas(env).length, "canvas stays unmounted while the detail is open");
+  // A NON-EMPTY payload that still lacks issue:8: fall back to the canvas.
+  const fx = flowBoardFixture();
+  fx.cards = fx.cards.filter((c) => !(c.repo === "beta/repo" && c.issue_number === 8));
+  env.setBoardResponse(fx);
+  const calls2 = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-04T00:00:15Z" });
+  await waitFor(() => flowCanvas(env).length === 1 && findChildrenByClass(env.element("#flow-view"), "card-detail").length === 0, { what: "canvas restored" });
+  assert.equal(env.location.hash, "", "stale #task hash cleared on the flow fallback");
+  assert.ok(flowNodeEls(env).length >= 1, "flow nodes back after the fallback");
 });
 
 // ────────────────────────────────────────── resource metrics (issue #89)
