@@ -1038,6 +1038,16 @@ function renderFlow(data) {
   const stage = el("div", "flow-stage");
   stage.style.width = `${dag.width}px`;
   stage.style.height = `${dag.height}px`;
+  // Thin grey divider in the gutter between each pair of adjacent bands
+  // (issue #359): centered in the FLOW_BAND_GAP between consecutive epochs.
+  // Appended before the edge SVG so release_spine connectors and node cards
+  // stay painted above the line.
+  for (let i = 0; i + 1 < dag.epochs.length; i++) {
+    const a = dag.epochs[i], b = dag.epochs[i + 1];
+    const divider = el("div", "flow-band-divider");
+    divider.style.top = `${a.y + a.h + (b.y - (a.y + a.h)) / 2}px`;
+    stage.append(divider);
+  }
   const { svg: edgeSvg, paths: edgePaths } = flowEdgesSvg(dag);
   stage.append(edgeSvg);
   for (const h of dag.epochs) {
