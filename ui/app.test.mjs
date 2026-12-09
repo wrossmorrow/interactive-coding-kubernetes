@@ -8859,3 +8859,57 @@ test("stale in-flight background egress fetch resolving after post-decision pane
   const card = findChildrenByClass(env.element("#session-list"), "sb-item").find((b) => textTree(b).includes("race-sess"));
   assert.equal(findChildrenByClass(card, "egress-request").length, 0, "stale background snapshot must not resurrect card badge");
 });
+
+test("pre-approve background fetch resolving FIRST while post-decision panel refresh is in-flight does not win over newer fetch", async () => {
+  const sid = "sess_reverse_race";
+  const pending = {
+    namespace: "interactive-sessions",
+    name: "eg-rev-1",
+    hosts: ["api.nuget.org"],
+    requestedBy: "pi-sess-sessreverserace",
+    reason: `pod pi-sess-${sid}`,
+    state: "pending",
+    createdAt: "2026-12-09T16:25:00Z",
+  };
+  let callIndex = 0;
+  let releaseBgFirst = null;
+  let releasePanelSecond = null;
+  const env = await bootApp({
+    metaOverride: { session_id: sid, session_name: "rev-race-sess" },
+    egressGrants: () => {
+      callIndex++;
+      if (callIndex <= 2) return { enabled: true, grants: [pending] }; // boot + openEgressPanel
+      if (callIndex === 3) {
+        return new Promise((resolve) => {
+          releaseBgFirst = () => resolve({ enabled: true, grants: [pending] });
+        });
+      }
+      return new Promise((resolve) => {
+        releasePanelSecond = () => resolve({ enabled: true, grants: [{ ...pending, state: "approved", approvedBy: "alice" }] });
+      });
+    },
+  });
+
+  await waitFor(() => env.element("#tb-egress").textContent === "egress (1)", { what: "boot pending count ready" });
+  vm.runInContext("openEgressPanel()", env.context);
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant-approve").length === 1, { what: "panel Approve rendered" });
+
+  // 1. Start pre-approve background fetch B (captures earlier fetch-start token).
+  const bgPromise = vm.runInContext("refreshEgressSummary()", env.context);
+  await waitFor(() => releaseBgFirst !== null, { what: "background fetch B in-flight" });
+
+  // 2. Click Approve; wait until post-decision panel fetch P is in-flight (newer fetch-start token).
+  findChildrenByClass(env.element("#egress-modal-body"), "egress-grant-approve")[0].click();
+  await waitFor(() => releasePanelSecond !== null, { what: "post-decision panel fetch P in-flight" });
+
+  // 3. Stale background fetch B resolves FIRST while P is still in-flight: must be ignored!
+  releaseBgFirst();
+  await bgPromise;
+
+  // 4. Newer post-decision panel fetch P resolves SECOND and MUST apply its approved state.
+  releasePanelSecond();
+  await waitFor(() => env.element("#tb-egress").textContent === "egress", { what: "post-decision panel fetch P applies cleanly" });
+  assert.equal(env.element("#tb-egress").classList.contains("has-pending"), false);
+  const card = findChildrenByClass(env.element("#session-list"), "sb-item").find((b) => textTree(b).includes("rev-race-sess"));
+  assert.equal(findChildrenByClass(card, "egress-request").length, 0, "post-decision panel state wins on card badge");
+});
