@@ -1664,15 +1664,17 @@ function paintSidebar() {
     else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
     // Issue #362: hub-flagged egress-denial observation badge (no action).
     if (s.egress_denied) row.append(el("span", "badge egress-denied", "egress denied"));
-    // Issue #363: inline cross-link — the denial's escalation header carried
-    // a pending EgressGrant ref; clicking opens the egress panel scoped to
-    // that grant (approve action lives there, hub-auth attributed).
-    if (s.egress_escalation_ref) {
+    // Issue #363 + #367: inline cross-link — either the transcript denial's
+    // escalation header or reason-based correlation against /api/egress-grants
+    // identified a pending EgressGrant ref; clicking opens the egress panel
+    // scoped to that grant (approve action lives there, hub-auth attributed).
+    const pendingGrantRef = s.egress_escalation_ref || (typeof pendingEgressGrantRefForSession === "function" ? pendingEgressGrantRefForSession(s.session_id) : "");
+    if (pendingGrantRef) {
       const reqBadge = el("span", "badge egress-request", "egress request");
-      reqBadge.title = "pending egress grant " + s.egress_escalation_ref;
+      reqBadge.title = "pending egress grant " + pendingGrantRef;
       reqBadge.onclick = (ev) => {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
-        if (typeof openEgressPanel === "function") openEgressPanel(s.egress_escalation_ref);
+        if (typeof openEgressPanel === "function") openEgressPanel(pendingGrantRef);
       };
       row.append(reqBadge);
     }
@@ -1680,7 +1682,7 @@ function paintSidebar() {
     const subParts = [kindTag, s.repo || (s.session_kind === "analyst" ? "archive" : "local"), s.branch, s.verdict, s.model_config?.modelId].filter(Boolean);
     if (s.archived) subParts.unshift("archived");
     if (s.egress_denied) subParts.unshift(s.egress_denied_host ? "egress denied: " + s.egress_denied_host : "egress denied");
-    if (s.egress_escalation_ref) subParts.unshift("pending grant: " + s.egress_escalation_ref);
+    if (pendingGrantRef) subParts.unshift("pending grant: " + pendingGrantRef);
     if (out) subParts.push(out.short);
     const sub = el("div", "sb-sub", subParts.join(" · "));
     btn.append(row, sub);
@@ -1701,9 +1703,12 @@ function connectHubEvents() {
       if (ev.type === "board_updated") {
         scheduleBoardUpdateRefresh();
         scheduleMetricsRefresh();
+      } else if (ev.type === "egress_denied") {
+        if (typeof scheduleEgressSummaryRefresh === "function") scheduleEgressSummaryRefresh();
       } else if (ev.type === "session_updated" && ev.session) {
         scheduleBoardRefresh();
         scheduleMetricsRefresh();
+        if (typeof scheduleEgressSummaryRefresh === "function") scheduleEgressSummaryRefresh();
         H.sessions.set(ev.session.session_id, ev.session);
         paintSidebar();
         // In the read-only factory/metrics views the session-side repaint is
@@ -2700,6 +2705,8 @@ async function boot() {
   void loadRepos();
   // Fire-and-forget: the signed-in user/sign-out link fills in independently.
   void loadAuthInfo();
+  // Fire-and-forget: populate #tb-egress count + reason-based grant links.
+  if (typeof refreshEgressSummary === "function") void refreshEgressSummary();
   connectHubEvents();
   if (isBoardFamilyView()) {
     await loadBoard();

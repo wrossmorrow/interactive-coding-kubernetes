@@ -224,7 +224,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
     "#board", "#flow-view", "#policy-modal", "#release-modal", "#cut-release-modal",
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
-    "#view-menu", "#egress-modal",
+    "#view-menu", "#egress-modal", "#tb-egress",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -291,9 +291,13 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ sessionId: meta.session_id, samples: archivedMetricsSamples || [] });
     }
     if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
-    // Issue #363: EgressGrant escalation surface (GET list + approve/deny).
+    // Issue #363/#367: EgressGrant escalation surface (GET list + approve/deny).
     if (url === "/api/egress-grants" && method === "GET") {
-      return ok(egressGrants === null ? { enabled: false, grants: [] } : egressGrants);
+      const payload = typeof egressGrants === "function" ? egressGrants() : egressGrants;
+      if (payload && payload._failStatus) {
+        return { ok: false, status: payload._failStatus, statusText: "Bad Gateway", json: async () => ({ success: false, error: "egress grants failed" }) };
+      }
+      return ok(payload === null ? { enabled: false, grants: [] } : payload);
     }
     if (/^\/api\/egress-grants\/[^/]+\/[^/]+\/(approve|deny)$/.test(url) && method === "POST") {
       const parts = url.split("/");
@@ -8649,4 +8653,121 @@ test("egress panel surfaces per-namespace errors when part of the fan-out fails"
   assert.ok(warns[0].textContent.includes("actions-runners"), "notice names the failing namespace");
   assert.ok(textTree(body).includes("escalation-1"), "healthy namespace's grant still actionable");
   assert.equal(findChildrenByClass(body, "egress-grant-approve").length, 1, "approve action available despite the failing namespace");
+});
+
+// ── issue #367: top-level header egress control + reason-based session correlation ──
+
+test("header egress control is hidden when disabled or failing and displays pending count when enabled", async () => {
+  const disabledEnv = await bootApp(); // egressGrants: null -> enabled=false
+  await waitFor(() => disabledEnv.calls.some((c) => c.url === "/api/egress-grants"), { what: "boot egress check (disabled)" });
+  assert.equal(disabledEnv.element("#tb-egress").hidden, true, "#tb-egress stays hidden when egress stack disabled");
+
+  const failEnv = await bootApp({ egressGrants: () => ({ _failStatus: 502 }) });
+  await waitFor(() => failEnv.calls.some((c) => c.url === "/api/egress-grants"), { what: "boot egress check (error)" });
+  assert.equal(failEnv.element("#tb-egress").hidden, true, "#tb-egress stays hidden when fetch fails");
+  assert.equal(findChildrenByClass(failEnv.element("#toasts"), "toast").length, 0, "background egress check failure surfaces no error toast");
+
+  const zeroEnv = await bootApp({ egressGrants: { enabled: true, grants: [{ ...pendingEgressGrant, state: "approved" }] } });
+  await waitFor(() => zeroEnv.element("#tb-egress").hidden === false, { what: "header control shown for enabled 0-pending" });
+  assert.equal(zeroEnv.element("#tb-egress").textContent, "egress", "zero pending shows plain label");
+  assert.equal(zeroEnv.element("#tb-egress").classList.contains("has-pending"), false, "zero pending drops has-pending highlight");
+
+  const pendingEnv = await bootApp({
+    egressGrants: {
+      enabled: true,
+      grants: [
+        pendingEgressGrant,
+        { ...pendingEgressGrant, name: "escalation-2" },
+        { ...pendingEgressGrant, name: "escalation-3", state: "denied" },
+      ],
+    },
+  });
+  await waitFor(() => pendingEnv.element("#tb-egress").textContent === "egress (2)", { what: "header control shows pending count" });
+  assert.equal(pendingEnv.element("#tb-egress").hidden, false);
+  assert.equal(pendingEnv.element("#tb-egress").classList.contains("has-pending"), true, "pending count arms has-pending styling");
+});
+
+test("clicking header egress control opens unscoped egress modal even with zero transcript refs", async () => {
+  const env = await bootApp({
+    metaOverride: { session_id: "sess-no-ref", session_name: "clean-sess" },
+    egressGrants: { enabled: true, grants: [pendingEgressGrant] },
+  });
+  await waitFor(() => env.element("#tb-egress").hidden === false, { what: "#tb-egress visible" });
+
+  env.element("#tb-egress").click();
+  await waitFor(() => env.element("#egress-modal").hidden === false, { what: "modal opened from #tb-egress" });
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant").length === 1, { what: "grant listed inside modal" });
+  assert.ok(textTree(env.element("#egress-modal-body")).includes("agentrun/escalation-1"), "unscoped panel lists pending grant");
+});
+
+test("reason-based pod correlation attaches egress-request badge to session card without egress_escalation_ref and updates on decision", async () => {
+  const sid = "01a25227-ea51-7639-92d5-b492381c3704";
+  const other = "01a25229-dfa9-703e-b12d-6316ed83bed8";
+  const grantState = {
+    enabled: true,
+    grants: [{
+      namespace: "interactive-sessions",
+      name: "eg-abc-123",
+      hosts: ["api.nuget.org"],
+      requestedBy: "envoy-decision-point",
+      reason: `pod pi-sess-${sid} requested CONNECT to api.nuget.org:443`,
+      state: "pending",
+      ttl: "48h",
+      createdAt: "2026-12-09T16:00:00Z",
+    }],
+  };
+  const env = await bootApp({
+    metaOverride: { session_id: sid, session_name: "needs-egress" },
+    sessionsList: [
+      { ...baseMeta, session_id: sid, session_name: "needs-egress" },
+      { ...baseMeta, session_id: other, session_name: "unrelated-sess" },
+    ],
+    egressGrants: () => grantState,
+  });
+
+  const items = () => findChildrenByClass(env.element("#session-list"), "sb-item");
+  const card = () => items().find((b) => textTree(b).includes("needs-egress"));
+  await waitFor(() => card() && findChildrenByClass(card(), "egress-request").length === 1, { what: "reason-correlated badge painted" });
+  assert.ok(textTree(card()).includes("pending grant: interactive-sessions/eg-abc-123"), "sub-row shows correlated pending grant ref");
+
+  const unrelated = items().find((b) => textTree(b).includes("unrelated-sess"));
+  assert.equal(findChildrenByClass(unrelated, "egress-request").length, 0, "unrelated session gets no badge");
+
+  // Clicking the correlated card badge opens #egress-modal scoped to that grant.
+  findChildrenByClass(card(), "egress-request")[0].click();
+  await waitFor(() => env.element("#egress-modal").hidden === false, { what: "modal opened from correlated badge" });
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant").length === 1, { what: "scoped grant row painted" });
+  assert.ok(textTree(env.element("#egress-modal-body")).includes("interactive-sessions/eg-abc-123"), "modal scoped to correlated grant");
+
+  // Approving transitions the grant and clears both the card badge and header pending count.
+  grantState.grants = [{ ...grantState.grants[0], state: "approved", approvedBy: "alice" }];
+  findChildrenByClass(env.element("#egress-modal-body"), "egress-grant-approve")[0].click();
+  await waitFor(() => env.element("#tb-egress").textContent === "egress", { what: "header count clears after approve" });
+  await waitFor(() => findChildrenByClass(card(), "egress-request").length === 0, { what: "card badge clears after approve" });
+});
+
+test("egress_denied hub SSE event triggers background refresh of header egress badge", async () => {
+  const sid = "sess_sse_egress";
+  const grantState = { enabled: true, grants: [] };
+  const env = await bootApp({
+    metaOverride: { session_id: sid, session_name: "sse-sess" },
+    egressGrants: () => grantState,
+  });
+  await waitFor(() => env.element("#tb-egress").textContent === "egress", { what: "initial header state ready" });
+
+  grantState.grants = [{
+    namespace: "interactive-sessions",
+    name: "eg-sse-1",
+    hosts: ["crates.io"],
+    requestedBy: "pi-sess-sesssseegress",
+    reason: "blocked crates.io",
+    state: "pending",
+    createdAt: "2026-12-09T16:10:00Z",
+  }];
+  const hubEs = env.eventSources.find((es) => es.url === "/api/hub/events");
+  hubEs.onmessage({ data: JSON.stringify({ type: "egress_denied", session_id: sid }) });
+
+  await waitFor(() => env.element("#tb-egress").textContent === "egress (1)", { what: "header updated on egress_denied SSE" });
+  const card = findChildrenByClass(env.element("#session-list"), "sb-item").find((b) => textTree(b).includes("sse-sess"));
+  assert.equal(findChildrenByClass(card, "egress-request").length, 1, "requestedBy pod fallback correlates card badge");
 });

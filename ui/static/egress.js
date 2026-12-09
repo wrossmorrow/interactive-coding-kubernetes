@@ -17,6 +17,110 @@ if (typeof MODAL_PANEL_IDS !== "undefined" && !MODAL_PANEL_IDS.includes("egress-
 
 const egressGrantRef = (g) => `${g.namespace}/${g.name}`;
 
+// Shared read-side summary for #tb-egress and sidebar card correlation (issue #367).
+const egressSummary = {
+  checked: false,
+  enabled: false,
+  pendingCount: 0,
+  pendingByPodSuffix: new Map(),
+};
+let egressSummaryInFlight = null;
+
+// sanitizeSessionPodSuffix mirrors pkg/k8s/render.go:PodName so grant reason
+// correlation matches the pod name created for a session ID.
+function sanitizeSessionPodSuffix(sessionId) {
+  let s = String(sessionId || "").toLowerCase().replace(/[^a-z0-9-]/g, "").replace(/^-+|-+$/g, "");
+  if (s.length > 48) s = s.slice(0, 48);
+  return s;
+}
+
+// extractPodSuffixFromGrant searches reason, requestedBy, then source for
+// a sandbox pod name `pi-sess-<sanitized-id>`.
+function extractPodSuffixFromGrant(g) {
+  if (!g) return "";
+  for (const field of [g.reason, g.requestedBy, g.source]) {
+    const m = /pi-sess-([a-z0-9][a-z0-9-]*)/i.exec(String(field || ""));
+    if (m) {
+      let suffix = m[1].toLowerCase().replace(/-+$/g, "");
+      if (suffix.length > 48) suffix = suffix.slice(0, 48);
+      if (suffix) return suffix;
+    }
+  }
+  return "";
+}
+
+// pendingEgressGrantRefForSession returns "<namespace>/<name>" if a fetched
+// pending EgressGrant correlates to sessionId via its pod name.
+function pendingEgressGrantRefForSession(sessionId) {
+  const suffix = sanitizeSessionPodSuffix(sessionId);
+  if (!suffix) return "";
+  return egressSummary.pendingByPodSuffix.get(suffix) || "";
+}
+
+function paintEgressHeader() {
+  const btn = $("#tb-egress");
+  if (!btn) return;
+  if (!egressSummary.enabled) {
+    btn.hidden = true;
+    btn.classList.remove("has-pending");
+    return;
+  }
+  btn.hidden = false;
+  btn.textContent = egressSummary.pendingCount > 0 ? `egress (${egressSummary.pendingCount})` : "egress";
+  btn.classList.toggle("has-pending", egressSummary.pendingCount > 0);
+  btn.title = egressSummary.pendingCount > 0
+    ? `${egressSummary.pendingCount} pending egress grant escalation(s)`
+    : "Egress grant escalations (none pending)";
+}
+
+function applyEgressGrantsState(data) {
+  egressSummary.checked = true;
+  egressSummary.enabled = Boolean(data && data.enabled);
+  const bySuffix = new Map();
+  let pendingCount = 0;
+  if (egressSummary.enabled && data && Array.isArray(data.grants)) {
+    for (const g of data.grants) {
+      if (!g || (g.state || "pending") !== "pending") continue;
+      pendingCount++;
+      const suffix = extractPodSuffixFromGrant(g);
+      if (suffix && !bySuffix.has(suffix)) {
+        bySuffix.set(suffix, egressGrantRef(g));
+      }
+    }
+  }
+  egressSummary.pendingCount = pendingCount;
+  egressSummary.pendingByPodSuffix = bySuffix;
+  paintEgressHeader();
+  if (typeof paintSidebar === "function") paintSidebar();
+}
+
+// refreshEgressSummary refreshes the header count and sidebar correlation in
+// the background without surfacing fetch failures as toasts.
+async function refreshEgressSummary() {
+  if (egressSummaryInFlight) return egressSummaryInFlight;
+  egressSummaryInFlight = (async () => {
+    try {
+      const data = await loadEgressGrants();
+      applyEgressGrantsState(data);
+    } catch {
+      egressSummary.checked = true;
+      egressSummary.enabled = false;
+      egressSummary.pendingCount = 0;
+      egressSummary.pendingByPodSuffix = new Map();
+      paintEgressHeader();
+      if (typeof paintSidebar === "function") paintSidebar();
+    } finally {
+      egressSummaryInFlight = null;
+    }
+  })();
+  return egressSummaryInFlight;
+}
+
+function scheduleEgressSummaryRefresh() {
+  if (egressSummary.checked && !egressSummary.enabled) return;
+  void refreshEgressSummary();
+}
+
 // loadEgressGrants fetches the current grant list (live from the API; the
 // panel refreshes on open and after every decision).
 async function loadEgressGrants() {
@@ -98,6 +202,7 @@ async function refreshEgressPanel(focusRef) {
   body.append(el("div", "dim", "loading…"));
   try {
     const data = await loadEgressGrants();
+    applyEgressGrantsState(data);
     body.replaceChildren();
     if (!data.enabled) {
       body.append(el("div", "dim", "Egress escalations are not enabled on this hub (no envoy egress stack wired)."));
@@ -136,6 +241,9 @@ function openEgressPanel(focusRef) {
   showOnlyModal("egress-modal");
   refreshEgressPanel(focusRef || null);
 }
+
+const egressHeaderBtn = $("#tb-egress");
+if (egressHeaderBtn) egressHeaderBtn.onclick = () => openEgressPanel();
 
 const egressCloseBtn = $("#egress-modal-close");
 if (egressCloseBtn) egressCloseBtn.onclick = () => dismissModal();
