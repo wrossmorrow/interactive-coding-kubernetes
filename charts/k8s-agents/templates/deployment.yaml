@@ -45,6 +45,12 @@ spec:
             - --spawner=k8s
             - --model-catalog=/etc/session-hub/models.json
             - --k8s-namespace={{ .Values.sandboxNamespace }}
+            {{- /* EgressGrant escalation surface (issue #369): wire the
+                   multi-namespace list only when set; the hub defaults to
+                   --k8s-namespace when the flag is absent. */}}
+            {{- with .Values.egressGrantNamespaces }}
+            - --k8s-egress-grant-namespaces={{ join "," . }}
+            {{- end }}
             - --k8s-image-repo={{ .Values.sandbox.imageRepository }}
             - --k8s-image-tag={{ .Values.sandbox.imageTag }}
             - --k8s-gateway-url={{ .Values.sandbox.gatewayEndpoint }}

@@ -8632,3 +8632,21 @@ test("egress panel reports a disabled surface when the hub has no egress stack w
   await waitFor(() => textTree(env.element("#egress-modal-body")).includes("not enabled"), { what: "disabled notice painted" });
   assert.equal(findChildrenByClass(env.element("#egress-modal-body"), "egress-grant").length, 0, "no grant rows on a disabled surface");
 });
+
+test("egress panel surfaces per-namespace errors when part of the fan-out fails", async () => {
+  const env = await bootApp({
+    egressGrants: {
+      enabled: true,
+      grants: [pendingEgressGrant],
+      namespaceErrors: ["actions-runners: namespaces \"actions-runners\" is forbidden"],
+    },
+  });
+  vm.runInContext("openEgressPanel()", env.context);
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant").length === 1, { what: "healthy-namespace grant row painted" });
+  const body = env.element("#egress-modal-body");
+  const warns = findChildrenByClass(body, "egress-grant-error");
+  assert.equal(warns.length, 1, "one partial-failure notice");
+  assert.ok(warns[0].textContent.includes("actions-runners"), "notice names the failing namespace");
+  assert.ok(textTree(body).includes("escalation-1"), "healthy namespace's grant still actionable");
+  assert.equal(findChildrenByClass(body, "egress-grant-approve").length, 1, "approve action available despite the failing namespace");
+});

@@ -345,3 +345,109 @@ func TestGitHubWebhookCustomSecretKey(t *testing.T) {
 		t.Errorf("githubWebhook custom-key render missing %q, got:\n%s", "key: mac", out)
 	}
 }
+
+// TestEgressGrantRBACMultiNamespace proves the dedicated egressgrants-only
+// Role/RoleBinding is rendered for each namespace in egressGrantNamespaces
+// (issue #369), bound to the hub ServiceAccount, and that the hub is wired
+// with the multi-namespace list flag.
+func TestEgressGrantRBACMultiNamespace(t *testing.T) {
+	out := renderChart(t,
+		"--set", "egressGrantNamespaces={interactive-sessions,actions-runners}",
+	)
+	// Split into documents and locate the egress-grants Role/RoleBindings by namespace.
+	roles := map[string]bool{}
+	bindings := map[string]bool{}
+	for _, doc := range strings.Split(out, "---") {
+		if !strings.Contains(doc, "name: k8s-agents-egress-grants") {
+			continue
+		}
+		switch {
+		case strings.Contains(doc, "kind: RoleBinding"):
+			if !strings.Contains(doc, "namespace: session-system") {
+				t.Errorf("egress-grants RoleBinding must bind the hub SA in the release namespace, got:\n%s", doc)
+			}
+			for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+				if strings.Contains(doc, "namespace: "+ns) {
+					bindings[ns] = true
+				}
+			}
+		case strings.Contains(doc, "kind: Role"):
+			for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+				if strings.Contains(doc, "namespace: "+ns) {
+					roles[ns] = true
+				}
+			}
+			if !strings.Contains(doc, `verbs: ["get", "list", "watch", "patch"]`) {
+				t.Errorf("egress-grants Role must grant only get/list/watch/patch, got:\n%s", doc)
+			}
+		}
+	}
+	for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+		if !roles[ns] {
+			t.Errorf("expected egress-grants Role in namespace %s, got:\n%s", ns, out)
+		}
+		if !bindings[ns] {
+			t.Errorf("expected egress-grants RoleBinding in namespace %s, got:\n%s", ns, out)
+		}
+	}
+	if !strings.Contains(out, "--k8s-egress-grant-namespaces=interactive-sessions,actions-runners") {
+		t.Errorf("hub args missing --k8s-egress-grant-namespaces, got:\n%s", out)
+	}
+}
+
+// TestEgressGrantRBACDedupesNamespaces proves duplicate entries in
+// egressGrantNamespaces render exactly one egress-grants Role/RoleBinding
+// per namespace (some helm versions reject duplicate rendered manifests;
+// the hub side already dedupes via normalizeEgressGrantNamespaces).
+func TestEgressGrantRBACDedupesNamespaces(t *testing.T) {
+	out := renderChart(t,
+		"--set", "egressGrantNamespaces={interactive-sessions,interactive-sessions,actions-runners}",
+	)
+	roles := map[string]int{}
+	bindings := map[string]int{}
+	for _, doc := range strings.Split(out, "---") {
+		if !strings.Contains(doc, "name: k8s-agents-egress-grants") {
+			continue
+		}
+		for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+			if !strings.Contains(doc, "namespace: "+ns) {
+				continue
+			}
+			if strings.Contains(doc, "kind: RoleBinding") {
+				bindings[ns]++
+			} else if strings.Contains(doc, "kind: Role\n") {
+				roles[ns]++
+			}
+		}
+	}
+	for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+		if roles[ns] != 1 {
+			t.Errorf("expected exactly 1 egress-grants Role in namespace %s, got %d:\n%s", ns, roles[ns], out)
+		}
+		if bindings[ns] != 1 {
+			t.Errorf("expected exactly 1 egress-grants RoleBinding in namespace %s, got %d:\n%s", ns, bindings[ns], out)
+		}
+	}
+}
+
+// TestEgressGrantRBACDefaultSingleNamespace proves the default render grants
+// the egressgrants surface only in the sandbox namespace (no extra bindings,
+// output otherwise unchanged from the pre-#369 chart).
+func TestEgressGrantRBACDefaultSingleNamespace(t *testing.T) {
+	out := renderChart(t)
+	count := 0
+	for _, doc := range strings.Split(out, "---") {
+		if strings.Contains(doc, "kind: RoleBinding") && strings.Contains(doc, "name: k8s-agents-egress-grants") {
+			if !strings.Contains(doc, "namespace: interactive-sessions") {
+				t.Errorf("default egress-grants RoleBinding must target the sandbox namespace, got:\n%s", doc)
+			}
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("default render should have exactly 1 egress-grants RoleBinding, got %d:\n%s", count, out)
+	}
+	if strings.Contains(out, "actions-runners") {
+		t.Errorf("default render must not mention actions-runners, got:\n%s", out)
+	}
+}

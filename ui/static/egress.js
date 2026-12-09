@@ -103,6 +103,13 @@ async function refreshEgressPanel(focusRef) {
       body.append(el("div", "dim", "Egress escalations are not enabled on this hub (no envoy egress stack wired)."));
       return;
     }
+    // Partial-failure indicator (issue #369): the hub answers 200 with the
+    // grants it could list plus per-namespace errors for the ones it could
+    // not, so a failing namespace never hides the healthy ones.
+    const nsErrs = data.namespaceErrors || [];
+    if (nsErrs.length) {
+      body.append(el("div", "egress-grant-error", `some namespaces could not be listed: ${nsErrs.join("; ")}`));
+    }
     let grants = data.grants || [];
     if (focusRef) grants = grants.filter((g) => egressGrantRef(g) === focusRef);
     if (!grants.length) {

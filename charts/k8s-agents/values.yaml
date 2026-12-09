@@ -145,6 +145,12 @@ sandbox:
     appId: ""
     installationId: ""
 
+# EgressGrant escalation surface (issue #369): namespaces the hub lists
+# and decides egress.agentrunner.dev EgressGrant CRs in (e.g. sandbox
+# namespace + ARC CI-runner namespace). Empty defaults to
+# [ .Values.sandboxNamespace ] to keep existing installs unchanged.
+egressGrantNamespaces: []
+
 # Model catalog rendered as models.json into both the release namespace and sandboxNamespace.
 modelCatalog:
   gatewayEndpoint: http://agent-router.ai-gateway.svc.cluster.local:8080/v1

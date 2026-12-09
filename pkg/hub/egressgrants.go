@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -124,31 +125,68 @@ func parseEgressGrant(u unstructured.Unstructured) (EgressGrant, error) {
 // merge patch. It never creates, extends, or deletes grants — upstream owns
 // the grant lifecycle; the hub only transitions pending -> approved/denied.
 type egressGrantStore struct {
-	dyn       dynamic.Interface
-	namespace string // namespace listed by ListEgressGrants (sandbox namespace)
+	dyn        dynamic.Interface
+	namespaces []string // namespaces listed by ListEgressGrants (issue #369: multiple, trimmed + deduped)
 }
 
-func newEgressGrantStore(dyn dynamic.Interface, namespace string) *egressGrantStore {
-	return &egressGrantStore{dyn: dyn, namespace: strings.TrimSpace(namespace)}
-}
-
-// ListEgressGrants lists the EgressGrant CRs in the configured namespace,
-// oldest first. Called live per request (no informer cache): the hub is the
-// control plane and the panel refreshes on demand, so a stale per-replica
-// cache would only add failure modes.
-func (st *egressGrantStore) ListEgressGrants(ctx context.Context) ([]EgressGrant, error) {
-	list, err := st.dyn.Resource(egressGrantGVR).Namespace(st.namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("list egressgrants: %w", err)
-	}
-	var out []EgressGrant
-	for _, item := range list.Items {
-		g, perr := parseEgressGrant(*item.DeepCopy())
-		if perr != nil {
-			log.Printf("egressgrants: skipping malformed grant %s/%s: %v", g.Namespace, g.Name, perr)
+// normalizeEgressGrantNamespaces trims each entry, drops empties, and
+// dedupes while preserving order.
+func normalizeEgressGrantNamespaces(list []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(list))
+	for _, ns := range list {
+		ns = strings.TrimSpace(ns)
+		if ns == "" || seen[ns] {
 			continue
 		}
-		out = append(out, g)
+		seen[ns] = true
+		out = append(out, ns)
+	}
+	return out
+}
+
+func newEgressGrantStore(dyn dynamic.Interface, namespaces []string) *egressGrantStore {
+	return &egressGrantStore{dyn: dyn, namespaces: normalizeEgressGrantNamespaces(namespaces)}
+}
+
+// ListEgressGrants lists the EgressGrant CRs across every configured
+// namespace (one List call per namespace, merged), oldest first. Called live
+// per request (no informer cache): the hub is the control plane and the
+// panel refreshes on demand, so a stale per-replica cache would only add
+// failure modes.
+//
+// Fan-out is partial-tolerant (issue #369 review): a single unreachable or
+// Forbidden namespace (RBAC not yet propagated, a deleted-but-still-
+// configured namespace, a transient API error) must not hide pending
+// escalations in the healthy namespaces — that failure is collected into
+// errs ("ns: message") for the caller to surface, and the remaining
+// namespaces are still listed. The decision endpoint's namespace pinning is
+// unaffected: it pins to the configured set, not to listability.
+//
+// An error is returned only when every configured namespace fails, since
+// then there is nothing to show and a clean 502 is the honest answer.
+func (st *egressGrantStore) ListEgressGrants(ctx context.Context) (grants []EgressGrant, errs []string, err error) {
+	var out []EgressGrant
+	failed := 0
+	for _, ns := range st.namespaces {
+		list, lerr := st.dyn.Resource(egressGrantGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+		if lerr != nil {
+			failed++
+			log.Printf("egressgrants: listing namespace %s: %v", ns, lerr)
+			errs = append(errs, fmt.Sprintf("%s: %v", ns, lerr))
+			continue
+		}
+		for _, item := range list.Items {
+			g, perr := parseEgressGrant(*item.DeepCopy())
+			if perr != nil {
+				log.Printf("egressgrants: skipping malformed grant %s/%s: %v", g.Namespace, g.Name, perr)
+				continue
+			}
+			out = append(out, g)
+		}
+	}
+	if failed == len(st.namespaces) {
+		return nil, errs, fmt.Errorf("list egressgrants: all %d configured namespaces failed (%s)", len(st.namespaces), strings.Join(errs, "; "))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt != out[j].CreatedAt {
@@ -159,7 +197,7 @@ func (st *egressGrantStore) ListEgressGrants(ctx context.Context) ([]EgressGrant
 		}
 		return out[i].Name < out[j].Name
 	})
-	return out, nil
+	return out, errs, nil
 }
 
 // jsonPatchOp is one RFC 6902 JSON Patch operation (the optimistic-
@@ -251,7 +289,7 @@ func (s *Server) handleListEgressGrants(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "grants": []EgressGrant{}})
 		return
 	}
-	grants, err := s.egressGrants.ListEgressGrants(r.Context())
+	grants, nsErrs, err := s.egressGrants.ListEgressGrants(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -259,7 +297,14 @@ func (s *Server) handleListEgressGrants(w http.ResponseWriter, r *http.Request) 
 	if grants == nil {
 		grants = []EgressGrant{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "grants": grants})
+	resp := map[string]any{"enabled": true, "grants": grants}
+	// Partial failure indicator: which configured namespaces could not be
+	// listed this round. The UI surfaces it so operators know the panel may
+	// be missing escalations even though healthy namespaces rendered.
+	if len(nsErrs) > 0 {
+		resp["namespaceErrors"] = nsErrs
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleEgressGrantDecision returns the POST handler for one decision
@@ -279,10 +324,10 @@ func (s *Server) handleEgressGrantDecision(decision string) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "missing grant namespace or name"})
 			return
 		}
-		// Pin the decision surface to the configured namespace: the list
-		// endpoint (and the UI) only expose EgressGrantNamespace, so the API
-		// surface must match even if the hub's Role is ever widened.
-		if ns != s.egressGrants.namespace {
+		// Pin the decision surface to the configured namespaces: the list
+		// endpoint (and the UI) only expose EgressGrantNamespaces, so the
+		// API surface must match even if the hub's Role is ever widened.
+		if !slices.Contains(s.egressGrants.namespaces, ns) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "grant namespace is not managed by this hub"})
 			return
 		}
