@@ -8771,3 +8771,37 @@ test("egress_denied hub SSE event triggers background refresh of header egress b
   const card = findChildrenByClass(env.element("#session-list"), "sb-item").find((b) => textTree(b).includes("sse-sess"));
   assert.equal(findChildrenByClass(card, "egress-request").length, 1, "requestedBy pod fallback correlates card badge");
 });
+
+test("transient egress fetch failure on boot does not latch disabled across subsequent SSE events", async () => {
+  let grantResp = { _failStatus: 502 };
+  const env = await bootApp({ egressGrants: () => grantResp });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/egress-grants"), { what: "initial failed boot egress fetch" });
+  assert.equal(env.element("#tb-egress").hidden, true, "#tb-egress hidden after transient error");
+  assert.equal(findChildrenByClass(env.element("#toasts"), "toast").length, 0, "no error toast on transient background failure");
+
+  grantResp = { enabled: true, grants: [pendingEgressGrant] };
+  const hubEs = env.eventSources.find((es) => es.url === "/api/hub/events");
+  hubEs.onmessage({ data: JSON.stringify({ type: "egress_denied", session_id: baseMeta.session_id }) });
+
+  await waitFor(() => env.element("#tb-egress").textContent === "egress (1)", { what: "header recovers after SSE retry" });
+  assert.equal(env.element("#tb-egress").hidden, false);
+});
+
+test("rapid session_updated SSE bursts coalesce into a single debounced /api/egress-grants fetch", async () => {
+  const env = await bootApp({
+    egressGrants: { enabled: true, grants: [] },
+    refreshDebounceMs: 30,
+  });
+  await waitFor(() => env.element("#tb-egress").textContent === "egress", { what: "boot egress check complete" });
+  const countEgressGets = () => env.calls.filter((c) => c.url === "/api/egress-grants" && c.method === "GET").length;
+  const before = countEgressGets();
+
+  const hubEs = env.eventSources.find((es) => es.url === "/api/hub/events");
+  for (let i = 0; i < 5; i++) {
+    hubEs.onmessage({ data: JSON.stringify({ type: "session_updated", session: { ...baseMeta, turns: i + 1 } }) });
+  }
+
+  await waitFor(() => countEgressGets() === before + 1, { what: "coalesced single debounced egress fetch" });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(countEgressGets(), before + 1, "burst of 5 session_updated events must yield only 1 /api/egress-grants fetch");
+});
