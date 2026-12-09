@@ -2,7 +2,9 @@ package hub_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -67,18 +70,19 @@ func newGrantFakeClient(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 	)
 }
 
-func newGrantTestServer(t *testing.T, dyn dynamic.Interface, auth hub.AuthConfig) *hub.Server {
+func newGrantTestServer(t *testing.T, dyn dynamic.Interface, auth hub.AuthConfig) (*hub.Server, sessions.Store) {
 	t.Helper()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return hub.NewServer(hub.Config{
+	srv := hub.NewServer(hub.Config{
 		Store:                store,
 		Auth:                 auth,
 		EgressGrantClient:    dyn,
 		EgressGrantNamespace: "agentrun",
 	})
+	return srv, store
 }
 
 func grantGet(t *testing.T, h http.Handler, target string, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
@@ -130,7 +134,7 @@ func TestEgressGrantListSurfacesPending(t *testing.T) {
 			}
 		}, nil),
 	)
-	srv := newGrantTestServer(t, dyn, hub.AuthConfig{})
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{})
 	h := srv.Routes()
 
 	rec, body := grantGet(t, h, "/api/egress-grants", nil)
@@ -176,8 +180,10 @@ func TestEgressGrantListSurfacesPending(t *testing.T) {
 // records the authenticated user as the approver.
 func TestEgressGrantApproveAttribution(t *testing.T) {
 	t.Parallel()
-	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
-	srv := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", func(spec map[string]any) {
+		spec["state"] = "pending" // stored default on real clusters
+	}, nil))
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
 	h := srv.Routes()
 
 	rec, body := grantPost(t, h, "/api/egress-grants/agentrun/escalation-1/approve", map[string]string{
@@ -198,7 +204,9 @@ func TestEgressGrantApproveAttribution(t *testing.T) {
 	}
 
 	// The hub is not the grant writer: the only mutations issued against the
-	// API are merge patches; never create/update of a grant.
+	// API are RFC 6902 JSON patches; never create/update of a grant. The
+	// patch must open with a test precondition on /spec/state == "pending"
+	// so a concurrent decision fails atomically instead of overwriting.
 	var sawPatch bool
 	for _, a := range dyn.Actions() {
 		switch a.GetVerb() {
@@ -209,14 +217,33 @@ func TestEgressGrantApproveAttribution(t *testing.T) {
 			if !ok {
 				continue
 			}
+			if pa.GetPatchType() != types.JSONPatchType {
+				t.Fatalf("patch type = %q, want application/json-patch+json", pa.GetPatchType())
+			}
 			sawPatch = true
-			var patch map[string]any
-			if err := json.Unmarshal(pa.GetPatch(), &patch); err != nil {
+			var ops []struct {
+				Op    string `json:"op"`
+				Path  string `json:"path"`
+				Value any    `json:"value"`
+			}
+			if err := json.Unmarshal(pa.GetPatch(), &ops); err != nil {
 				t.Fatalf("patch body %q: %v", pa.GetPatch(), err)
 			}
-			spec, _ := patch["spec"].(map[string]any)
-			if spec["approvedBy"] != "alice" || spec["state"] != "approved" || spec["approvedAt"] == nil {
-				t.Fatalf("patch spec = %v, want approvedBy=alice + state=approved + approvedAt", spec)
+			if len(ops) == 0 || ops[0].Op != "test" || ops[0].Path != "/spec/state" || ops[0].Value != "pending" {
+				t.Fatalf("patch must open with a pending test precondition: %s", pa.GetPatch())
+			}
+			vals := map[string]any{}
+			for _, op := range ops {
+				if op.Path == "/spec/state" {
+					vals["state"] = op.Value
+				} else if op.Path == "/spec/approvedBy" {
+					vals["approvedBy"] = op.Value
+				} else if op.Path == "/spec/approvedAt" {
+					vals["approvedAt"] = op.Value
+				}
+			}
+			if vals["state"] != "approved" || vals["approvedBy"] != "alice" || vals["approvedAt"] == nil {
+				t.Fatalf("patch spec = %v, want approvedBy=alice + state=approved + approvedAt", vals)
 			}
 		}
 	}
@@ -230,7 +257,7 @@ func TestEgressGrantApproveAttribution(t *testing.T) {
 func TestEgressGrantDenyPatchesStateOnly(t *testing.T) {
 	t.Parallel()
 	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
-	srv := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
 	h := srv.Routes()
 
 	rec, body := grantPost(t, h, "/api/egress-grants/agentrun/escalation-1/deny", map[string]string{
@@ -269,7 +296,7 @@ func TestEgressGrantDecisionRequiresPending(t *testing.T) {
 			spec["state"] = "denied"
 		}, nil),
 	)
-	srv := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
 	h := srv.Routes()
 
 	for _, target := range []string{
@@ -292,7 +319,7 @@ func TestEgressGrantDecisionRequiresPending(t *testing.T) {
 func TestEgressGrantActionsRequireIdentity(t *testing.T) {
 	t.Parallel()
 	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
-	srv := newGrantTestServer(t, dyn, hub.AuthConfig{}) // auth none: no identity
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{}) // auth none: no identity
 	h := srv.Routes()
 
 	for _, target := range []string{
@@ -309,7 +336,7 @@ func TestEgressGrantActionsRequireIdentity(t *testing.T) {
 	}
 	// proxy-headers with a missing identity header is rejected by the auth
 	// middleware before the handler (401).
-	srv2 := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
+	srv2, _ := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
 	rec, _ := grantPost(t, srv2.Routes(), "/api/egress-grants/agentrun/escalation-1/approve", nil)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated approve status = %d, want 401", rec.Code)
@@ -321,7 +348,7 @@ func TestEgressGrantActionsRequireIdentity(t *testing.T) {
 // enabled=false, decisions answer 404.
 func TestEgressGrantSurfaceDisabledWithoutClient(t *testing.T) {
 	t.Parallel()
-	srv := newGrantTestServer(t, nil, hub.AuthConfig{})
+	srv, _ := newGrantTestServer(t, nil, hub.AuthConfig{})
 	h := srv.Routes()
 
 	rec, body := grantGet(t, h, "/api/egress-grants", nil)
@@ -339,7 +366,7 @@ func TestEgressGrantSurfaceDisabledWithoutClient(t *testing.T) {
 func TestEgressGrantApproveNotFound(t *testing.T) {
 	t.Parallel()
 	dyn := newGrantFakeClient()
-	srv := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
 	h := srv.Routes()
 
 	rec, _ := grantPost(t, h, "/api/egress-grants/agentrun/ghost/approve", map[string]string{"X-Forwarded-User": "alice"})
@@ -365,7 +392,7 @@ func TestParseEgressGrantApprovedExpiry(t *testing.T) {
 		spec["approvedAt"] = "2026-12-09T12:00:00Z"
 		spec["ttl"] = "1h"
 	}, nil))
-	srv := newGrantTestServer(t, dyn, hub.AuthConfig{})
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{})
 
 	rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
 	if rec.Code != http.StatusOK {
@@ -381,5 +408,128 @@ func TestParseEgressGrantApprovedExpiry(t *testing.T) {
 	}
 	if g["expiresAt"] != "2026-12-09T13:00:00Z" {
 		t.Fatalf("expiresAt = %v, want 2026-12-09T13:00:00Z (approvedAt + ttl)", g["expiresAt"])
+	}
+}
+
+// TestEgressGrantDecisionNamespacePinned proves the decision endpoint
+// refuses grants outside the hub's configured EgressGrantNamespace, so the
+// decision surface matches what the list endpoint exposes even if the
+// hub's Role is ever widened.
+func TestEgressGrantDecisionNamespacePinned(t *testing.T) {
+	t.Parallel()
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
+	h := srv.Routes()
+
+	rec, body := grantPost(t, h, "/api/egress-grants/elsewhere/escalation-1/approve", map[string]string{
+		"X-Forwarded-User": "alice",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("foreign-namespace approve status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if body["success"] != false {
+		t.Fatalf("foreign-namespace approve body = %v, want success:false", body)
+	}
+	// The refusal happens before any API traffic: the hub must not even
+	// patch (or otherwise touch) a grant outside its namespace.
+	for _, a := range dyn.Actions() {
+		if a.GetNamespace() == "elsewhere" {
+			t.Fatalf("hub issued %+v against a foreign namespace", a)
+		}
+	}
+}
+
+// TestEgressGrantDecisionConcurrentLoserGetsConflict proves the
+// optimistic-concurrency patch: when a concurrent decision flips the grant
+// between the hub's Get and its patch, the pending test precondition fails
+// atomically and the loser gets a clean 409 (not a raw CEL/validation 502),
+// while the winner's decision survives untouched.
+func TestEgressGrantDecisionConcurrentLoserGetsConflict(t *testing.T) {
+	t.Parallel()
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", func(spec map[string]any) {
+		spec["state"] = "pending"
+	}, nil))
+	// Simulate the race: a concurrent decision flips the grant between the
+	// hub's Get and its patch, so the loser's pending-precondition patch is
+	// atomically rejected by the API server. The hub's re-read afterwards
+	// must observe the winner's terminal state.
+	var decided bool
+	dyn.PrependReactor("patch", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		decided = true
+		return true, nil, errors.New(`EgressGrant.egress.agentrunner.dev "escalation-1" is invalid: spec.state: concurrent decision; patch test precondition failed`)
+	})
+	dyn.PrependReactor("get", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		if !decided {
+			return false, nil, nil // the hub's first read: still pending
+		}
+		// The hub's post-failure re-read: the winner decided the grant.
+		return true, grantObj("agentrun", "escalation-1", func(spec map[string]any) {
+			spec["state"] = "approved"
+			spec["approvedBy"] = "bob"
+			spec["approvedAt"] = "2026-12-09T10:00:00Z"
+		}, nil), nil
+	})
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
+	h := srv.Routes()
+
+	rec, body := grantPost(t, h, "/api/egress-grants/agentrun/escalation-1/approve", map[string]string{
+		"X-Forwarded-User": "alice",
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("losing concurrent approve status = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if body["success"] != false {
+		t.Fatalf("losing concurrent approve body = %v, want success:false", body)
+	}
+}
+
+// TestEgressGrantDecisionClearsSessionEscalationRef proves the sticky
+// egress_escalation_ref cross-link is retired once the grant is decided, so
+// the session card never asserts a stale pending state. Refs pointing at
+// other grants are untouched.
+func TestEgressGrantDecisionClearsSessionEscalationRef(t *testing.T) {
+	t.Parallel()
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+	srv, store := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
+
+	seed := func(id, ref string) {
+		b, err := json.Marshal(sessions.Metadata{
+			SessionID:           id,
+			Status:              sessions.StatusActive,
+			EgressEscalationRef: ref,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(context.Background(), sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("sess-decided", "agentrun/escalation-1")
+	seed("sess-other", "agentrun/other-grant")
+
+	rec, _ := grantPost(t, srv.Routes(), "/api/egress-grants/agentrun/escalation-1/approve", map[string]string{
+		"X-Forwarded-User": "alice",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve status = %d (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	refOf := func(id string) string {
+		b, err := store.Get(context.Background(), sessions.MetadataKey(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m sessions.Metadata
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m.EgressEscalationRef
+	}
+	if got := refOf("sess-decided"); got != "" {
+		t.Fatalf("decided session keeps egress_escalation_ref = %q, want cleared", got)
+	}
+	if got := refOf("sess-other"); got != "agentrun/other-grant" {
+		t.Fatalf("unrelated session ref = %q, want untouched", got)
 	}
 }

@@ -17,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // EgressGrant CR coordinates (agentrunner-envoyegress
@@ -160,13 +162,30 @@ func (st *egressGrantStore) ListEgressGrants(ctx context.Context) ([]EgressGrant
 	return out, nil
 }
 
-// DecideEgressGrant transitions one pending grant to approved/denied with a
-// merge patch and returns the updated grant view. Approved patches set
-// spec.state=approved + spec.approvedBy + spec.approvedAt (all three are
+// jsonPatchOp is one RFC 6902 JSON Patch operation (the optimistic-
+// concurrency primitive for decisions: a `test` op on /spec/state makes the
+// pending check atomic with the transition instead of a Get→Patch TOCTOU).
+type jsonPatchOp struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	Value any    `json:"value,omitempty"`
+}
+
+// DecideEgressGrant transitions one pending grant to approved/denied with an
+// RFC 6902 JSON Patch and returns the updated grant view. Approved patches
+// set spec.state=approved + spec.approvedBy + spec.approvedAt (all three are
 // required together by the CRD's CEL rules when approved); denied patches
 // set spec.state=denied only (approvedBy is CEL-forbidden on denied grants,
 // so the actor is recorded in the hub log instead). Only ever patches —
 // the hub must never create a grant.
+//
+// Concurrency: when the stored object carries spec.state (real clusters
+// default it to "pending"), the patch opens with
+// {"op":"test","path":"/spec/state","value":"pending"} so two concurrent
+// reviewers can neither both transition the grant nor silently overwrite
+// each other — the loser's patch fails atomically and is reported as a
+// clean terminal-state (409) error. When spec.state is absent the `add` is
+// itself the first pending→decided transition, so no precondition applies.
 func (st *egressGrantStore) DecideEgressGrant(ctx context.Context, namespace, name, decision, actor string) (EgressGrant, error) {
 	cur, err := st.dyn.Resource(egressGrantGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -179,25 +198,40 @@ func (st *egressGrantStore) DecideEgressGrant(ctx context.Context, namespace, na
 	if grant.State != "pending" {
 		return grant, fmt.Errorf("%w: %s/%s state is %q", errEgressGrantTerminal, namespace, name, grant.State)
 	}
-	var patch map[string]any
+	rawState, hasState, _ := unstructured.NestedString(cur.Object, "spec", "state")
+	ops := make([]jsonPatchOp, 0, 4)
+	stateOp := "add" // absent state: the add is the first transition
+	if hasState && strings.TrimSpace(rawState) == "pending" {
+		ops = append(ops, jsonPatchOp{Op: "test", Path: "/spec/state", Value: "pending"})
+		stateOp = "replace"
+	}
 	switch decision {
 	case "approve":
-		patch = map[string]any{"spec": map[string]any{
-			"state":      "approved",
-			"approvedBy": actor,
-			"approvedAt": time.Now().UTC().Format(time.RFC3339),
-		}}
+		ops = append(ops,
+			jsonPatchOp{Op: stateOp, Path: "/spec/state", Value: "approved"},
+			jsonPatchOp{Op: "add", Path: "/spec/approvedBy", Value: actor},
+			jsonPatchOp{Op: "add", Path: "/spec/approvedAt", Value: time.Now().UTC().Format(time.RFC3339)},
+		)
 	case "deny":
-		patch = map[string]any{"spec": map[string]any{"state": "denied"}}
+		ops = append(ops, jsonPatchOp{Op: stateOp, Path: "/spec/state", Value: "denied"})
 	default:
 		return EgressGrant{}, fmt.Errorf("unknown egress grant decision %q", decision)
 	}
-	body, merr := json.Marshal(patch)
+	body, merr := json.Marshal(ops)
 	if merr != nil {
 		return EgressGrant{}, merr
 	}
-	patched, err := st.dyn.Resource(egressGrantGVR).Namespace(namespace).Patch(ctx, name, types.MergePatchType, body, metav1.PatchOptions{})
+	patched, err := st.dyn.Resource(egressGrantGVR).Namespace(namespace).Patch(ctx, name, types.JSONPatchType, body, metav1.PatchOptions{})
 	if err != nil {
+		// Lost the race (or the upstream rejected the transition): re-read so a
+		// grant that left pending between the Get and this patch reports a
+		// clean terminal-state error (409) instead of a raw validation/CEL
+		// failure surfaced as 502.
+		if latest, gerr := st.dyn.Resource(egressGrantGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{}); gerr == nil {
+			if lg, perr := parseEgressGrant(*latest.DeepCopy()); perr == nil && lg.State != "pending" {
+				return lg, fmt.Errorf("%w: %s/%s state is %q", errEgressGrantTerminal, namespace, name, lg.State)
+			}
+		}
 		return EgressGrant{}, err
 	}
 	out, perr := parseEgressGrant(*patched.DeepCopy())
@@ -245,6 +279,13 @@ func (s *Server) handleEgressGrantDecision(decision string) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "missing grant namespace or name"})
 			return
 		}
+		// Pin the decision surface to the configured namespace: the list
+		// endpoint (and the UI) only expose EgressGrantNamespace, so the API
+		// surface must match even if the hub's Role is ever widened.
+		if ns != s.egressGrants.namespace {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "grant namespace is not managed by this hub"})
+			return
+		}
 		actor := ""
 		if id, ok := IdentityFromContext(r.Context()); ok {
 			actor = strings.TrimSpace(id.User)
@@ -259,6 +300,9 @@ func (s *Server) handleEgressGrantDecision(decision string) http.HandlerFunc {
 		grant, err := s.egressGrants.DecideEgressGrant(r.Context(), ns, name, decision, actor)
 		switch {
 		case err == nil:
+			// Retire the sticky cross-link on session cards so they stop
+			// asserting a pending state for a decided grant.
+			s.clearEgressEscalationRef(r.Context(), ns+"/"+name)
 			writeJSON(w, http.StatusOK, map[string]any{"success": true, "grant": grant})
 		case errors.Is(err, errEgressGrantTerminal):
 			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": err.Error()})
@@ -266,6 +310,41 @@ func (s *Server) handleEgressGrantDecision(decision string) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": fmt.Sprintf("egressgrant %s/%s not found", ns, name)})
 		default:
 			writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
+		}
+	}
+}
+
+// clearEgressEscalationRef clears the hub-owned sticky
+// EgressEscalationRef ("namespace/name") on every session that points at
+// the decided grant, so the session-card "pending grant" badge does not
+// outlive the grant's pending state. Best-effort reconciliation: a failure
+// here never fails an already-committed decision.
+func (s *Server) clearEgressEscalationRef(ctx context.Context, ref string) {
+	if s.state == nil || ref == "" {
+		return
+	}
+	metas, err := s.state.List(ctx)
+	if err != nil {
+		log.Printf("egressgrants: listing sessions to clear ref %s: %v", ref, err)
+		return
+	}
+	for _, m := range metas {
+		if m.EgressEscalationRef != ref {
+			continue
+		}
+		updated, uerr := s.state.Update(ctx, m.SessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil || existing.EgressEscalationRef == "" {
+				return nil, nil
+			}
+			existing.EgressEscalationRef = ""
+			return existing, nil
+		})
+		if uerr != nil {
+			log.Printf("egressgrants: clearing ref %s on session %s: %v", ref, m.SessionID, uerr)
+			continue
+		}
+		if updated != nil {
+			s.broadcastSessionUpdate(updated)
 		}
 	}
 }
