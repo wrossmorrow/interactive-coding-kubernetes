@@ -395,6 +395,41 @@ func TestEgressGrantRBACMultiNamespace(t *testing.T) {
 	}
 }
 
+// TestEgressGrantRBACDedupesNamespaces proves duplicate entries in
+// egressGrantNamespaces render exactly one egress-grants Role/RoleBinding
+// per namespace (some helm versions reject duplicate rendered manifests;
+// the hub side already dedupes via normalizeEgressGrantNamespaces).
+func TestEgressGrantRBACDedupesNamespaces(t *testing.T) {
+	out := renderChart(t,
+		"--set", "egressGrantNamespaces={interactive-sessions,interactive-sessions,actions-runners}",
+	)
+	roles := map[string]int{}
+	bindings := map[string]int{}
+	for _, doc := range strings.Split(out, "---") {
+		if !strings.Contains(doc, "name: k8s-agents-egress-grants") {
+			continue
+		}
+		for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+			if !strings.Contains(doc, "namespace: "+ns) {
+				continue
+			}
+			if strings.Contains(doc, "kind: RoleBinding") {
+				bindings[ns]++
+			} else if strings.Contains(doc, "kind: Role\n") {
+				roles[ns]++
+			}
+		}
+	}
+	for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+		if roles[ns] != 1 {
+			t.Errorf("expected exactly 1 egress-grants Role in namespace %s, got %d:\n%s", ns, roles[ns], out)
+		}
+		if bindings[ns] != 1 {
+			t.Errorf("expected exactly 1 egress-grants RoleBinding in namespace %s, got %d:\n%s", ns, bindings[ns], out)
+		}
+	}
+}
+
 // TestEgressGrantRBACDefaultSingleNamespace proves the default render grants
 // the egressgrants surface only in the sandbox namespace (no extra bindings,
 // output otherwise unchanged from the pre-#369 chart).

@@ -154,13 +154,27 @@ func newEgressGrantStore(dyn dynamic.Interface, namespaces []string) *egressGran
 // per request (no informer cache): the hub is the control plane and the
 // panel refreshes on demand, so a stale per-replica cache would only add
 // failure modes.
-func (st *egressGrantStore) ListEgressGrants(ctx context.Context) ([]EgressGrant, error) {
+//
+// Fan-out is partial-tolerant (issue #369 review): a single unreachable or
+// Forbidden namespace (RBAC not yet propagated, a deleted-but-still-
+// configured namespace, a transient API error) must not hide pending
+// escalations in the healthy namespaces — that failure is collected into
+// errs ("ns: message") for the caller to surface, and the remaining
+// namespaces are still listed. The decision endpoint's namespace pinning is
+// unaffected: it pins to the configured set, not to listability.
+//
+// An error is returned only when every configured namespace fails, since
+// then there is nothing to show and a clean 502 is the honest answer.
+func (st *egressGrantStore) ListEgressGrants(ctx context.Context) (grants []EgressGrant, errs []string, err error) {
 	var out []EgressGrant
+	failed := 0
 	for _, ns := range st.namespaces {
-		list, err := st.dyn.Resource(egressGrantGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			log.Printf("egressgrants: listing namespace %s: %v", ns, err)
-			return nil, fmt.Errorf("list egressgrants in %s: %w", ns, err)
+		list, lerr := st.dyn.Resource(egressGrantGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+		if lerr != nil {
+			failed++
+			log.Printf("egressgrants: listing namespace %s: %v", ns, lerr)
+			errs = append(errs, fmt.Sprintf("%s: %v", ns, lerr))
+			continue
 		}
 		for _, item := range list.Items {
 			g, perr := parseEgressGrant(*item.DeepCopy())
@@ -171,6 +185,9 @@ func (st *egressGrantStore) ListEgressGrants(ctx context.Context) ([]EgressGrant
 			out = append(out, g)
 		}
 	}
+	if failed == len(st.namespaces) {
+		return nil, errs, fmt.Errorf("list egressgrants: all %d configured namespaces failed (%s)", len(st.namespaces), strings.Join(errs, "; "))
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt != out[j].CreatedAt {
 			return out[i].CreatedAt < out[j].CreatedAt
@@ -180,7 +197,7 @@ func (st *egressGrantStore) ListEgressGrants(ctx context.Context) ([]EgressGrant
 		}
 		return out[i].Name < out[j].Name
 	})
-	return out, nil
+	return out, errs, nil
 }
 
 // jsonPatchOp is one RFC 6902 JSON Patch operation (the optimistic-
@@ -272,7 +289,7 @@ func (s *Server) handleListEgressGrants(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "grants": []EgressGrant{}})
 		return
 	}
-	grants, err := s.egressGrants.ListEgressGrants(r.Context())
+	grants, nsErrs, err := s.egressGrants.ListEgressGrants(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -280,7 +297,14 @@ func (s *Server) handleListEgressGrants(w http.ResponseWriter, r *http.Request) 
 	if grants == nil {
 		grants = []EgressGrant{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "grants": grants})
+	resp := map[string]any{"enabled": true, "grants": grants}
+	// Partial failure indicator: which configured namespaces could not be
+	// listed this round. The UI surfaces it so operators know the panel may
+	// be missing escalations even though healthy namespaces rendered.
+	if len(nsErrs) > 0 {
+		resp["namespaceErrors"] = nsErrs
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleEgressGrantDecision returns the POST handler for one decision

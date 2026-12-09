@@ -523,6 +523,71 @@ func TestEgressGrantListSpansNamespaces(t *testing.T) {
 	}
 }
 
+// TestEgressGrantListToleratesFailedNamespace proves the multi-namespace
+// fan-out is partial-tolerant (issue #369 review): one failing namespace
+// (unreachable/Forbidden/transient API error) surfaces as a per-namespace
+// error indicator while grants from the healthy namespace still render,
+// instead of 502-ing the whole panel. Only when every configured namespace
+// fails does the list answer 502.
+func TestEgressGrantListToleratesFailedNamespace(t *testing.T) {
+	t.Parallel()
+	brokenNs := "actions-runners"
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+	dyn.PrependReactor("list", "egressgrants", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() == brokenNs {
+			return true, nil, errors.New("namespaces \"actions-runners\" is forbidden")
+		}
+		return false, nil, nil
+	})
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                 store,
+		Auth:                  hub.AuthConfig{},
+		EgressGrantClient:     dyn,
+		EgressGrantNamespaces: []string{"agentrun", brokenNs},
+	})
+
+	rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d, want 200 with partial results (body=%s)", rec.Code, rec.Body.String())
+	}
+	grants, _ := body["grants"].([]any)
+	if len(grants) != 1 {
+		t.Fatalf("grants = %d, want the healthy namespace's grant (%v)", len(grants), body["grants"])
+	}
+	if g := grants[0].(map[string]any); g["namespace"] != "agentrun" || g["name"] != "escalation-1" {
+		t.Fatalf("grant = %v, want agentrun/escalation-1", g)
+	}
+	nsErrs, _ := body["namespaceErrors"].([]any)
+	if len(nsErrs) != 1 || !strings.Contains(nsErrs[0].(string), brokenNs) {
+		t.Fatalf("namespaceErrors = %v, want one entry naming %s", body["namespaceErrors"], brokenNs)
+	}
+}
+
+// TestEgressGrantListAllNamespacesFailedIsBadGateway proves the list stays
+// fail-closed at the whole-panel granularity when no configured namespace
+// can be listed: there is nothing to show, so a clean 502 is the honest
+// answer (and namespaceErrors is never emitted on the error path).
+func TestEgressGrantListAllNamespacesFailedIsBadGateway(t *testing.T) {
+	t.Parallel()
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+	dyn.PrependReactor("list", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("transient api error")
+	})
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{})
+
+	rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("list status = %d, want 502 when all namespaces fail (body=%s)", rec.Code, rec.Body.String())
+	}
+	if body["success"] != false {
+		t.Fatalf("list body = %v, want success:false", body)
+	}
+}
+
 // TestEgressGrantSurfaceDisabledWithEmptyNamespaces proves an empty
 // EgressGrantNamespaces list disables the surface even when a dynamic client
 // is wired (issue #369: parity with a nil client).

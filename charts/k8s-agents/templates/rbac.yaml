@@ -40,7 +40,7 @@ roleRef:
        namespaces receive only the grant surface — never the sandbox-manager
        Role's pods/secrets/configmaps/networkpolicies. Default: the sandbox
        namespace only, matching prior behavior. */}}
-{{- range (.Values.egressGrantNamespaces | default (list .Values.sandboxNamespace)) }}
+{{- range (.Values.egressGrantNamespaces | default (list .Values.sandboxNamespace) | uniq) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
