@@ -358,7 +358,7 @@ func TestEgressGrantRBACMultiNamespace(t *testing.T) {
 	roles := map[string]bool{}
 	bindings := map[string]bool{}
 	for _, doc := range strings.Split(out, "---") {
-		if !strings.Contains(doc, "name: k8s-agents-egress-grants") {
+		if !strings.Contains(doc, "name: session-hub-egress-grants") {
 			continue
 		}
 		switch {
@@ -406,7 +406,7 @@ func TestEgressGrantRBACDedupesNamespaces(t *testing.T) {
 	roles := map[string]int{}
 	bindings := map[string]int{}
 	for _, doc := range strings.Split(out, "---") {
-		if !strings.Contains(doc, "name: k8s-agents-egress-grants") {
+		if !strings.Contains(doc, "name: session-hub-egress-grants") {
 			continue
 		}
 		for _, ns := range []string{"interactive-sessions", "actions-runners"} {
@@ -509,7 +509,7 @@ func TestEgressGrantRBACDefaultSingleNamespace(t *testing.T) {
 	out := renderChart(t)
 	count := 0
 	for _, doc := range strings.Split(out, "---") {
-		if strings.Contains(doc, "kind: RoleBinding") && strings.Contains(doc, "name: k8s-agents-egress-grants") {
+		if strings.Contains(doc, "kind: RoleBinding") && strings.Contains(doc, "name: session-hub-egress-grants") {
 			if !strings.Contains(doc, "namespace: interactive-sessions") {
 				t.Errorf("default egress-grants RoleBinding must target the sandbox namespace, got:\n%s", doc)
 			}
