@@ -3938,6 +3938,16 @@ test("app.css: #cr-also-release-wrap uses row layout with inline checkbox (issue
   assert.match(css, /#cut-release-modal #cr-dry-run-wrap input, #cut-release-modal #cr-force-tag-wrap input, #cut-release-modal #cr-also-release-wrap input \{ width: auto; \}/);
 });
 
+// Issue #373: the egress-requests modal renders inside #modal-backdrop like
+// the other panels; it must carry the standard opaque panel styling (like
+// #release-modal), not transparent content on the backdrop. Layout is only
+// verifiable from app.css directly (the fake-DOM harness is ID-based).
+test("app.css: #egress-modal has the standard modal panel styling (issue #373)", () => {
+  const css = readUI("app.css");
+  assert.match(css, /#egress-modal \{[^}]*background: var\(--bgElevated\); border: 1px solid var\(--borderAccent\);[^}]*padding: 16px; width: 460px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px;[^}]*\}/);
+  assert.match(css, /#egress-modal\[hidden\] \{ display: none; \}/);
+});
+
 test("Pre-release Audit pins the Repo field and hints the pin", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
   await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
