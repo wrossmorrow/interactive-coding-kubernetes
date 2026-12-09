@@ -5,8 +5,10 @@
 //
 //   - the envoy backend contract (agentrunner-envoyegress docs/ARCHITECTURE.md
 //     "Egress denial convention"): the x-agentrunner-egress-reason/-host/
-//     -guidance response headers and a DenyBody line of the form
-//     "REASON: <EGRESS_* code>: <host>. <guidance>";
+//     -escalation/-guidance response headers and a DenyBody line of the form
+//     "REASON: <EGRESS_* code>: <host>. <guidance>"; the escalation header
+//     carries the pending EgressGrant CR ref (namespace/name) when the
+//     decision point recorded an escalation for the denial;
 //   - today's Squid sidecar: CONNECT 403 / "Access Denied" / "Forbidden"
 //     proxy responses. Best-effort and marker-based only.
 //
@@ -39,6 +41,11 @@ type Denial struct {
 	ReasonCode string // EGRESS_* code (envoy contract only; empty when unknown)
 	Guidance   string // envoy guidance text (may be empty)
 	Tool       string // toolName of the transcript line carrying the denial (may be empty)
+	// EscalationRef is the x-agentrunner-egress-escalation header value: the
+	// pending EgressGrant CR ref ("namespace/name") the decision point
+	// recorded for this denial. Empty on plain (non-escalated) denials and
+	// on Squid detections.
+	EscalationRef string
 }
 
 var (
@@ -47,6 +54,7 @@ var (
 	envoyDenyBodyRE = regexp.MustCompile(`(?i)REASON:\s*(EGRESS_[A-Z0-9_]+):\s*([A-Za-z0-9][A-Za-z0-9._-]*)\.\s*(.*)$`)
 	reasonHdrRE     = regexp.MustCompile(`(?i)x-agentrunner-egress-reason:\s*"?([A-Z][A-Z0-9_]*)`)
 	hostHdrRE       = regexp.MustCompile(`(?i)x-agentrunner-egress-host:\s*"?([A-Za-z0-9][A-Za-z0-9._-]*)`)
+	escalationHdrRE = regexp.MustCompile(`(?i)x-agentrunner-egress-escalation:\s*"?([a-z0-9]([-a-z0-9.]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?)`)
 	guidanceHdrRE   = regexp.MustCompile(`(?i)x-agentrunner-egress-guidance:\s*(.*)$`)
 	connectRE       = regexp.MustCompile(`(?i)connect\s+([A-Za-z0-9][A-Za-z0-9._-]*):[0-9]{1,5}\b`)
 	schemeRE        = regexp.MustCompile(`https?://([A-Za-z0-9][A-Za-z0-9._-]*)`)
@@ -123,6 +131,10 @@ func envoyHeaderSuite(text string) (Denial, bool) {
 	}
 	if m := guidanceHdrRE.FindStringSubmatch(text); m != nil {
 		d.Guidance = strings.Trim(m[1], "\"} \r\n")
+		found = true
+	}
+	if m := escalationHdrRE.FindStringSubmatch(text); m != nil {
+		d.EscalationRef = m[1]
 		found = true
 	}
 	return d, found

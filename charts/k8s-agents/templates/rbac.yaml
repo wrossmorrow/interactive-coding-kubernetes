@@ -19,6 +19,13 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "create", "update"]
+  # EgressGrant escalation surface (issue #363): the hub lists pending
+  # egress.agentrunner.dev escalations and patches the approval fields
+  # (spec.state/approvedBy/approvedAt) for the one-click approve action.
+  # The hub never creates, extends, or deletes grants.
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["get", "list", "watch", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

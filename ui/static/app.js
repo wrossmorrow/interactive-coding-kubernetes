@@ -1664,10 +1664,23 @@ function paintSidebar() {
     else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
     // Issue #362: hub-flagged egress-denial observation badge (no action).
     if (s.egress_denied) row.append(el("span", "badge egress-denied", "egress denied"));
+    // Issue #363: inline cross-link — the denial's escalation header carried
+    // a pending EgressGrant ref; clicking opens the egress panel scoped to
+    // that grant (approve action lives there, hub-auth attributed).
+    if (s.egress_escalation_ref) {
+      const reqBadge = el("span", "badge egress-request", "egress request");
+      reqBadge.title = "pending egress grant " + s.egress_escalation_ref;
+      reqBadge.onclick = (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (typeof openEgressPanel === "function") openEgressPanel(s.egress_escalation_ref);
+      };
+      row.append(reqBadge);
+    }
     const kindTag = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}]` : "";
     const subParts = [kindTag, s.repo || (s.session_kind === "analyst" ? "archive" : "local"), s.branch, s.verdict, s.model_config?.modelId].filter(Boolean);
     if (s.archived) subParts.unshift("archived");
     if (s.egress_denied) subParts.unshift(s.egress_denied_host ? "egress denied: " + s.egress_denied_host : "egress denied");
+    if (s.egress_escalation_ref) subParts.unshift("pending grant: " + s.egress_escalation_ref);
     if (out) subParts.push(out.short);
     const sub = el("div", "sb-sub", subParts.join(" · "));
     btn.append(row, sub);

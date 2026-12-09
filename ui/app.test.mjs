@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const UI_SCRIPTS = ["app.js", "board.js", "flow.js", "metrics.js"];
+const UI_SCRIPTS = ["app.js", "egress.js", "board.js", "flow.js", "metrics.js"];
 const readUI = (f) => readFileSync(path.join(__dirname, "static", f), "utf8");
 
 const baseMeta = {
@@ -101,6 +101,10 @@ class FakeElement {
     }
   }
   remove() {}
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.append(...nodes);
+  }
   setAttribute(k, v) { this.attrs[k] = String(v); if (k === "class") this.className = String(v); }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
   removeAttribute(k) { delete this.attrs[k]; if (k === "class") this.className = ""; }
@@ -141,7 +145,8 @@ class FakeElement {
 function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardActionFailWhen = null, boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
-  workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null } = {}) {
+  workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
+  egressGrants = null, egressDecisionFail = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -219,7 +224,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
     "#board", "#flow-view", "#policy-modal", "#release-modal", "#cut-release-modal",
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
-    "#view-menu",
+    "#view-menu", "#egress-modal",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -286,6 +291,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ sessionId: meta.session_id, samples: archivedMetricsSamples || [] });
     }
     if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
+    // Issue #363: EgressGrant escalation surface (GET list + approve/deny).
+    if (url === "/api/egress-grants" && method === "GET") {
+      return ok(egressGrants === null ? { enabled: false, grants: [] } : egressGrants);
+    }
+    if (/^\/api\/egress-grants\/[^/]+\/[^/]+\/(approve|deny)$/.test(url) && method === "POST") {
+      const parts = url.split("/");
+      const decision = parts[parts.length - 1];
+      if (egressDecisionFail) {
+        return { ok: false, status: egressDecisionFail, statusText: "Forbidden", json: async () => ({ success: false, error: "egress grant actions require an authenticated identity" }) };
+      }
+      return ok({ success: true, grant: { namespace: parts[3], name: parts[4], state: decision === "approve" ? "approved" : "denied" } });
+    }
     if (url === `/api/sessions/${meta.session_id}/settings` && method === "POST") {
         return ok({ ...meta, ...(body || {}) });
     }
@@ -8520,4 +8537,98 @@ test("transcript highlights egress-denied tool output with host/reason and leave
     const n = findChildrenByClass(t, "egress-note")[0];
     assert.ok(!n || n.hidden, "plain 403 tool call shows no egress note");
   }
+});
+
+// ── issue #363: EgressGrant escalation panel + session cross-link ──
+
+const pendingEgressGrant = {
+  namespace: "agentrun", name: "escalation-1",
+  hosts: ["registry.npmjs.org"], requestedBy: "sandbox-ci",
+  reason: "npm install needs registry access", state: "pending",
+  ttl: "48h", expiresAt: "2026-12-11T10:00:00Z",
+  scopeServiceAccount: "sandbox-sess-1", createdAt: "2026-12-09T10:00:00Z",
+};
+
+test("egress panel lists pending grants with host/requester/reason/expiry and approve/deny actions", async () => {
+  const approvedGrant = {
+    namespace: "agentrun", name: "escalation-2", adminOnlyHosts: ["gcr.io"],
+    requestedBy: "ci", reason: "pull base image", state: "approved",
+    approvedBy: "alice", createdAt: "2026-12-09T11:00:00Z",
+  };
+  const env = await bootApp({ egressGrants: { enabled: true, grants: [approvedGrant, pendingEgressGrant] } });
+  vm.runInContext("openEgressPanel()", env.context);
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant").length === 2, { what: "grant rows painted" });
+  assert.equal(env.element("#egress-modal").hidden, false, "panel opened");
+
+  const rows = findChildrenByClass(env.element("#egress-modal-body"), "egress-grant");
+  const pending = rows.find((r) => textTree(r).includes("escalation-1"));
+  assert.ok(pending, "pending grant row rendered");
+  const text = textTree(pending);
+  assert.ok(text.includes("registry.npmjs.org"), "row names the requested host");
+  assert.ok(text.includes("sandbox-ci"), "row names the requester");
+  assert.ok(text.includes("npm install needs registry access"), "row names the reason");
+  assert.ok(text.includes("2026-12-11T10:00:00Z"), "row shows the expiry");
+  assert.ok(text.includes("sandbox-sess-1"), "row shows the scope narrowing");
+  assert.equal(findChildrenByClass(pending, "egress-grant-approve").length, 1, "pending grant has Approve");
+  assert.equal(findChildrenByClass(pending, "egress-grant-deny").length, 1, "pending grant has Deny");
+
+  const done = rows.find((r) => textTree(r).includes("escalation-2"));
+  assert.equal(findChildrenByClass(done, "egress-grant-approve").length, 0, "terminal grants carry no actions");
+  assert.ok(textTree(done).includes("alice"), "approved-by attribution surfaced");
+  // Pending rows sort ahead of terminal ones.
+  assert.ok(rows.indexOf(pending) < rows.indexOf(done), "pending grant listed first");
+});
+
+test("egress panel approve button POSTs the decision for the grant and refreshes the list", async () => {
+  const env = await bootApp({ egressGrants: { enabled: true, grants: [pendingEgressGrant] } });
+  vm.runInContext("openEgressPanel()", env.context);
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant").length === 1, { what: "grant row painted" });
+
+  findChildrenByClass(env.element("#egress-modal-body"), "egress-grant-approve")[0].click();
+  await waitFor(() => env.calls.some((c) => c.method === "POST" && c.url === "/api/egress-grants/agentrun/escalation-1/approve"), { what: "approve POST" });
+  // After the decision the panel repaints from a fresh list fetch.
+  await waitFor(() => env.calls.filter((c) => c.url === "/api/egress-grants" && c.method === "GET").length >= 2, { what: "post-decision refresh" });
+});
+
+test("egress panel deny failure re-enables the button and surfaces the error", async () => {
+  const env = await bootApp({
+    egressGrants: { enabled: true, grants: [pendingEgressGrant] },
+    egressDecisionFail: 403,
+  });
+  vm.runInContext("openEgressPanel()", env.context);
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant-deny").length === 1, { what: "deny button painted" });
+
+  findChildrenByClass(env.element("#egress-modal-body"), "egress-grant-deny")[0].click();
+  await waitFor(() => env.calls.some((c) => c.method === "POST" && c.url === "/api/egress-grants/agentrun/escalation-1/deny"), { what: "deny POST" });
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant-deny")[0].disabled === false, { what: "deny button re-armed" });
+});
+
+test("session card cross-links the pending egress grant and opens the panel scoped to it", async () => {
+  const flagged = { ...baseMeta, session_id: "sess_egress_grant", session_name: "egress-grant-sess", egress_denied: true, egress_denied_host: "registry.npmjs.org", egress_escalation_ref: "agentrun/escalation-1" };
+  const env = await bootApp({
+    sessionsList: [baseMeta, flagged],
+    egressGrants: { enabled: true, grants: [pendingEgressGrant] },
+  });
+  const items = () => findChildrenByClass(env.element("#session-list"), "sb-item");
+  await waitFor(() => items().length === 2, { what: "sidebar list painted" });
+
+  const card = items().find((b) => textTree(b).includes("egress-grant-sess"));
+  assert.ok(card, "flagged session listed");
+  const badge = findChildrenByClass(card, "egress-request");
+  assert.equal(badge.length, 1, "egress-request cross-link badge on the flagged card");
+  assert.ok(textTree(card).includes("pending grant: agentrun/escalation-1"), "sub-row names the pending grant ref");
+  const clean = items().find((b) => textTree(b).includes("test-session"));
+  assert.equal(findChildrenByClass(clean, "egress-request").length, 0, "clean session carries no cross-link");
+
+  badge[0].click();
+  await waitFor(() => env.element("#egress-modal").hidden === false, { what: "panel opened from card" });
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant").length === 1, { what: "scoped grant row painted" });
+  assert.ok(textTree(env.element("#egress-modal-body")).includes("escalation-1"), "panel scoped to the cross-linked grant");
+});
+
+test("egress panel reports a disabled surface when the hub has no egress stack wired", async () => {
+  const env = await bootApp(); // egressGrants: null → enabled=false
+  vm.runInContext("openEgressPanel()", env.context);
+  await waitFor(() => textTree(env.element("#egress-modal-body")).includes("not enabled"), { what: "disabled notice painted" });
+  assert.equal(findChildrenByClass(env.element("#egress-modal-body"), "egress-grant").length, 0, "no grant rows on a disabled surface");
 });
