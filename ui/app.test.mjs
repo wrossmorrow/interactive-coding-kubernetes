@@ -8468,3 +8468,56 @@ test("failed provision banner re-arms when the session transitions paused+error 
   await waitFor(() => env.element("#provision-banner").hidden === true, { what: "banner cleared once active again" });
   assert.equal(env.element("#editor").hidden, false, "editor shown once active again");
 });
+
+// ── issue #362: egress-denial observation badge + transcript highlight ──
+
+test("sessions sidebar shows the egress-denied badge only for hub-flagged sessions", async () => {
+  const blocked = { ...baseMeta, session_id: "sess_egress", session_name: "egress-sess", egress_denied: true, egress_denied_host: "raw.githubusercontent.com" };
+  const env = await bootApp({ sessionsList: [baseMeta, blocked] });
+  const items = () => findChildrenByClass(env.element("#session-list"), "sb-item");
+  await waitFor(() => items().length === 2, { what: "sidebar list painted" });
+
+  const flagged = items().find((b) => textTree(b).includes("egress-sess"));
+  assert.ok(flagged, "flagged session listed");
+  const badge = findChildrenByClass(flagged, "egress-denied");
+  assert.equal(badge.length, 1, "exactly one egress-denied badge on the flagged session card");
+  assert.equal(badge[0].textContent, "egress denied");
+  assert.ok(textTree(flagged).includes("egress denied: raw.githubusercontent.com"), "sub-row names the denied host");
+
+  const clean = items().find((b) => textTree(b).includes("test-session"));
+  assert.equal(findChildrenByClass(clean, "egress-denied").length, 0, "clean session carries no badge");
+});
+
+test("transcript highlights egress-denied tool output with host/reason and leaves a plain 403 alone", async () => {
+  const denialMessages = [
+    { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "curl -s https://raw.githubusercontent.com/x" } }] },
+    { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "curl: (22) REASON: EGRESS_HOST_NOT_ALLOWLISTED: raw.githubusercontent.com. Ask a maintainer to allowlist the host." }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "curl -s https://api.github.com" } }] },
+    { role: "toolResult", toolCallId: "c2", content: [{ type: "text", text: "curl: (22) The requested URL returned error: 403" }] },
+  ];
+  const env = await bootApp({
+    // Closed session: the archive transcript load (loadArchivedTranscript)
+    // renders the stored messages at boot, no EventSource resync needed.
+    metaOverride: { ...baseMeta, running: false, status: "closed", started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:12:34Z" },
+    transcriptResponses: [{ messages: denialMessages }],
+  });
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "egress").length > 0, { what: "egress highlight painted" });
+
+  const denied = findChildrenByClass(env.element("#transcript"), "egress")[0];
+  const note = findChildrenByClass(denied, "egress-note")[0];
+  assert.ok(note, "denied tool call carries an egress-note");
+  assert.ok(note.textContent.includes("egress denied"), "note says egress denied");
+  assert.ok(note.textContent.includes("raw.githubusercontent.com"), "note names the denied host");
+  assert.ok(note.textContent.includes("EGRESS_HOST_NOT_ALLOWLISTED"), "note names the reason code");
+  assert.equal(note.hidden, false);
+
+  // The plain 403 tool result (allowed origin) must NOT be highlighted.
+  const tools = findChildrenByClass(env.element("#transcript"), "tool");
+  const clean = tools.filter((t) => textTree(t).includes("returned error: 403"));
+  assert.ok(clean.length >= 1, "plain 403 tool call rendered");
+  for (const t of clean) {
+    assert.ok(!t.className.split(" ").includes("egress"), "plain 403 tool call is not marked egress");
+    const n = findChildrenByClass(t, "egress-note")[0];
+    assert.ok(!n || n.hidden, "plain 403 tool call shows no egress note");
+  }
+});

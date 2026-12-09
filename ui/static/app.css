@@ -247,6 +247,8 @@ button, input, select { font: inherit; color: inherit; }
 .badge.closed { color: var(--dim); border-color: var(--borderMuted); }
 .badge.starting { color: var(--accent); border-color: var(--accent); }
 .badge.fail { color: var(--error); border-color: var(--error); }
+/* Issue #362: egress-denial observation badge (session list). */
+.badge.egress-denied { color: var(--warning); border-color: var(--warning); font-weight: 600; }
 .badge.wip-badge {
   display: inline-flex; align-items: center; gap: 4px;
   color: var(--accent); border-color: var(--accent);
@@ -363,6 +365,9 @@ button, input, select { font: inherit; color: inherit; }
 .tool.err .tool-glyph { color: var(--error); }
 .tool.run .tool-glyph { color: var(--accent); }
 .tool-name { flex: none; color: var(--toolTitle); font-weight: 700; }
+/* Issue #362: egress-denied tool call highlighting (observation only). */
+.tool.egress .tool-head { background: color-mix(in srgb, var(--warning) 12%, transparent); }
+.egress-note { flex: none; color: var(--warning); font-weight: 600; white-space: nowrap; }
 .tool.bashx .tool-name { color: var(--bashMode); }
 .tool-sum { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tool-meta { flex: none; color: var(--dim); font-size: 12px; }

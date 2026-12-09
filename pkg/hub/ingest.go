@@ -104,6 +104,14 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
+	if strings.HasPrefix(rel, "parts/") && strings.HasSuffix(rel, ".jsonl.gz") {
+		// Issue #362: egress-denial detection on daemon-uploaded transcript
+		// parts. Fail-open: an oversized or non-gunzip-able part is simply not
+		// scanned, and a detection never affects the upload result.
+		if text, gerr := sessions.GunzipBytes(body, maxPartScanDecompressed); gerr == nil {
+			s.recordEgressDenials(r.Context(), id, string(text))
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "key": key})
 }
 

@@ -3,6 +3,7 @@ package hub
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/egressdetect"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -26,6 +29,11 @@ const maxEventsRequestBytes = 8 << 20
 // /internal/archive transcript-part cap so the 413 -> full archive resync
 // fallback is always feasible near the cap.
 const DefaultEventsMaxTranscriptBytes = int64(60) << 20
+
+// maxPartScanDecompressed caps the transcript part the hub will egress-scan
+// after gunzip (daemon part uploads). Parts above the cap are simply not
+// scanned (fail-open); the egress-detection pass never gates an upload.
+const maxPartScanDecompressed = int64(8) << 20
 
 // DefaultEventsCompactPartEvery bounds the /events part-stream growth for
 // active CI sessions: once the sequential part count reaches a multiple of
@@ -144,6 +152,7 @@ func (s *Server) handleInternalSessionEvents(w http.ResponseWriter, r *http.Requ
 		gapExpected int64
 		badChunk    bool
 		full        bool
+		appended    bool
 		respOffset  int64
 	)
 	meta, uerr := s.state.Update(r.Context(), sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
@@ -211,6 +220,7 @@ func (s *Server) handleInternalSessionEvents(w http.ResponseWriter, r *http.Requ
 		}
 		existing.LastOffset += int64(len(chunk))
 		existing.PartCount++
+		appended = true
 		if every := s.eventsCompactPartEvery; every > 0 && existing.PartCount%int64(every) == 0 {
 			// Size-triggered active compaction: fold the whole part stream into
 			// one new base part and delete the consumed parts, so an active CI
@@ -253,5 +263,66 @@ func (s *Server) handleInternalSessionEvents(w http.ResponseWriter, r *http.Requ
 	if meta != nil {
 		s.broadcastSessionUpdate(meta)
 	}
+	if appended {
+		// Issue #362: egress-denial detection on the freshly appended chunk
+		// (scan on ingest, fail-open; never affects the offset contract).
+		s.recordEgressDenials(r.Context(), sessionID, req.Chunk)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"next_offset": respOffset})
+}
+
+// recordEgressDenials runs the egress-detection pass (pkg/hub/egressdetect)
+// over transcript text and, for each denial, publishes a structured
+// "egress_denied" hub event (the SSE / event-log plumbing shared with
+// session_updated) and flags the session metadata (hub-owned
+// EgressDenied/EgressDeniedHost) so the UI badge survives reloads and daemon
+// flushes. Observation only — no approve/request action. Fail-open: a
+// detection never blocks or alters the ingest path.
+func (s *Server) recordEgressDenials(ctx context.Context, sessionID, text string) {
+	if text == "" {
+		return
+	}
+	denials := egressdetect.Detect(text)
+	if len(denials) == 0 {
+		return
+	}
+	meta, uerr := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, nil
+		}
+		if !existing.EgressDenied {
+			existing.EgressDenied = true
+			for _, d := range denials {
+				if d.Host != "" {
+					existing.EgressDeniedHost = d.Host
+					break
+				}
+			}
+		}
+		return existing, nil
+	})
+	if uerr == nil && meta != nil {
+		s.broadcastSessionUpdate(meta)
+	}
+	repo := ""
+	if meta != nil {
+		repo = meta.Repo
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, d := range denials {
+		b, err := json.Marshal(map[string]any{
+			"type":        "egress_denied",
+			"session_id":  sessionID,
+			"host":        d.Host,
+			"reason_code": d.ReasonCode,
+			"guidance":    d.Guidance,
+			"tool":        d.Tool,
+			"source":      d.Source,
+			"timestamp":   now,
+		})
+		if err != nil {
+			continue
+		}
+		s.publishEvent(events.Event{Type: "egress_denied", Repo: repo, SessionID: sessionID, Payload: json.RawMessage(b)})
+	}
 }

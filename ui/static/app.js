@@ -317,6 +317,32 @@ function argSummary(name, a) {
   }
 }
 
+// egressDenialIn mirrors pkg/hub/egressdetect (issue #362): best-effort
+// client-side scan of tool output for the envoy DENY contract
+// ("REASON: <EGRESS_* code>: <host>. <guidance>" bodies and the
+// x-agentrunner-egress-* header suite) plus Squid proxy 403 markers.
+// Observation-only highlighting; a plain 403 from an allowed origin must
+// not match.
+function egressDenialIn(text) {
+  if (!text) return null;
+  const low = String(text).toLowerCase();
+  let host = "", reason = "";
+  const body = /reason:\s*(EGRESS_[A-Z0-9_]+):\s*([a-z0-9][a-z0-9._-]*)\./i.exec(text);
+  if (body) { reason = body[1]; host = body[2]; }
+  if (!reason) {
+    const h = /x-agentrunner-egress-reason:\s*"?([A-Z][A-Z0-9_]*)/i.exec(text);
+    if (h) reason = h[1];
+  }
+  if (!host) {
+    const h = /x-agentrunner-egress-host:\s*"?([a-z0-9][a-z0-9._-]*)/i.exec(text);
+    if (h) host = h[1];
+  }
+  const squid = low.includes("tunnel connection failed") || low.includes("err_access_denied") ||
+    (low.includes("access denied") && (low.includes("403") || low.includes("squid") || low.includes("proxy")));
+  if (!reason && !host && !squid) return null;
+  return { host, reason };
+}
+
 function toolView(id, name, args, opts = {}) {
   const t = {
     kind: "tool", id, name, args: args || {}, status: "pending", output: "", details: null,
@@ -327,7 +353,9 @@ function toolView(id, name, args, opts = {}) {
   const tname = el("span", "tool-name", name);
   const sum = el("span", "tool-sum");
   const meta = el("span", "tool-meta");
-  head.append(glyph, tname, sum, meta);
+  const egNote = el("span", "egress-note");
+  egNote.hidden = true;
+  head.append(glyph, tname, sum, meta, egNote);
   const tail = el("div", "tool-tail");
   const body = el("div", "tool-body");
   t.el.append(head, tail, body);
@@ -344,6 +372,15 @@ function toolView(id, name, args, opts = {}) {
     const lines = t.output ? t.output.replace(/\n$/, "").split("\n") : [];
     tail.textContent = lines.length ? lines.slice(-2).join("\n") : "";
     tail.hidden = !tail.textContent;
+    // Issue #362: highlight egress-denied tool output (observation only).
+    const eg = egressDenialIn(t.output);
+    t.el.classList.toggle("egress", !!eg);
+    if (eg) {
+      egNote.textContent = "⛔ egress denied" + (eg.host ? ": " + eg.host : "") + (eg.reason ? " (" + eg.reason + ")" : "");
+      egNote.hidden = false;
+    } else {
+      egNote.hidden = true;
+    }
     body.textContent = "";
     if (t.output) body.append(el("pre", "", t.output));
   };
@@ -1625,9 +1662,12 @@ function paintSidebar() {
     row.append(el("span", "sb-name", s.session_name || s.session_id.slice(0, 8)));
     if (out) row.append(el("span", "badge fail", "error"));
     else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
+    // Issue #362: hub-flagged egress-denial observation badge (no action).
+    if (s.egress_denied) row.append(el("span", "badge egress-denied", "egress denied"));
     const kindTag = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}]` : "";
     const subParts = [kindTag, s.repo || (s.session_kind === "analyst" ? "archive" : "local"), s.branch, s.verdict, s.model_config?.modelId].filter(Boolean);
     if (s.archived) subParts.unshift("archived");
+    if (s.egress_denied) subParts.unshift(s.egress_denied_host ? "egress denied: " + s.egress_denied_host : "egress denied");
     if (out) subParts.push(out.short);
     const sub = el("div", "sb-sub", subParts.join(" · "));
     btn.append(row, sub);
