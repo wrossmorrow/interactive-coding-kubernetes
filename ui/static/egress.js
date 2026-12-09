@@ -26,6 +26,7 @@ const egressSummary = {
 };
 let egressSummaryInFlight = null;
 let egressSummaryTimer = 0;
+let egressApplySeq = 0;
 
 // sanitizeSessionPodSuffix mirrors pkg/k8s/render.go:PodName so grant reason
 // correlation matches the pod name created for a session ID.
@@ -75,6 +76,7 @@ function paintEgressHeader() {
 }
 
 function applyEgressGrantsState(data) {
+  egressApplySeq++;
   clearTimeout(egressSummaryTimer);
   egressSummaryTimer = 0;
   egressSummary.checked = true;
@@ -104,10 +106,13 @@ async function refreshEgressSummary() {
   egressSummaryTimer = 0;
   if (egressSummaryInFlight) return egressSummaryInFlight;
   egressSummaryInFlight = (async () => {
+    const seq = egressApplySeq;
     try {
       const data = await loadEgressGrants();
+      if (seq !== egressApplySeq) return;
       applyEgressGrantsState(data);
     } catch {
+      if (seq !== egressApplySeq) return;
       // Transient failure: preserve last-known state and leave `checked` false
       // so subsequent SSE events retry instead of latching #tb-egress hidden
       // for the page lifetime.
@@ -211,9 +216,10 @@ async function refreshEgressPanel(focusRef) {
   if (!body) return;
   body.replaceChildren();
   body.append(el("div", "dim", "loading…"));
+  const seq = egressApplySeq;
   try {
     const data = await loadEgressGrants();
-    applyEgressGrantsState(data);
+    if (seq === egressApplySeq) applyEgressGrantsState(data);
     body.replaceChildren();
     if (!data.enabled) {
       body.append(el("div", "dim", "Egress escalations are not enabled on this hub (no envoy egress stack wired)."));
