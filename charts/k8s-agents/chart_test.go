@@ -441,8 +441,7 @@ func TestEnvoyBackendNamespacesDecisionPointResources(t *testing.T) {
 		t.Skip("helm not found on PATH; skipping chart render test")
 	}
 	renderFor := func(releaseName string) string {
-		cmd := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
-			"--release-name", releaseName,
+		cmd := exec.Command(helm, "template", releaseName, ".", "--namespace", "session-system",
 			"--set", "sandbox.egress.backend=envoy")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
