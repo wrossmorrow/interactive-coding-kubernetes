@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
@@ -673,6 +674,52 @@ func TestSessionEventsEgressDenialDetection(t *testing.T) {
 	}
 }
 
+// TestSessionEventsEgressEscalationRef covers the issue #363 cross-link: a
+// denial carrying the x-agentrunner-egress-escalation header records the
+// pending EgressGrant ref (namespace/name) on the session metadata (sticky,
+// hub-owned) and in the event payload.
+func TestSessionEventsEgressEscalationRef(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, ArchiveSinkToken: eventsToken})
+	h := srv.Routes()
+
+	const sid = "ev-egress-esc-1"
+	seedEventsSession(t, store, sid, sessions.StatusActive)
+
+	escalated := "HTTP/1.1 403 Forbidden\r\n" +
+		"x-agentrunner-egress-reason: EGRESS_HOST_NOT_ALLOWLISTED\r\n" +
+		"x-agentrunner-egress-host: registry.npmjs.org\r\n" +
+		"x-agentrunner-egress-escalation: agentrun/escalation-7\r\n"
+	// eventsLine interpolates raw text into a JSONL line, so escape the
+	// CRLFs for the wire; the decoded transcript text keeps them.
+	escaped := strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace(escalated)
+	w := postEvents(t, h, eventsToken, sid, map[string]any{"offset": 0, "chunk": eventsLine(escaped)})
+	expectNext(t, w, int64(len(eventsLine(escaped))))
+
+	meta := storedMeta(t, store, sid)
+	if meta.EgressEscalationRef != "agentrun/escalation-7" {
+		t.Fatalf("metadata EgressEscalationRef = %q, want agentrun/escalation-7", meta.EgressEscalationRef)
+	}
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "egress_denied", SessionID: sid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("egress_denied events = %d, want 1", len(evs))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(evs[0].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["escalation_ref"] != "agentrun/escalation-7" {
+		t.Fatalf("egress_denied payload escalation_ref = %v, want agentrun/escalation-7", payload["escalation_ref"])
+	}
+}
+
 // TestDaemonPartUploadEgressDenialDetection covers the pi-sessiond object
 // upload path: a gzipped transcript part carrying a Squid CONNECT 403 is
 // scanned on upload and flags the session metadata.
@@ -742,13 +789,14 @@ func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedSessionMeta(t, store, sessions.Metadata{
-		SessionID:        sid,
-		SessionKind:      sessions.KindInteractive,
-		Status:           sessions.StatusActive,
-		Repo:             "wrossmorrow/k8s-agents",
-		Branch:           "feat/egress-flush",
-		EgressDenied:     true,
-		EgressDeniedHost: "raw.githubusercontent.com",
+		SessionID:           sid,
+		SessionKind:         sessions.KindInteractive,
+		Status:              sessions.StatusActive,
+		Repo:                "wrossmorrow/k8s-agents",
+		Branch:              "feat/egress-flush",
+		EgressDenied:        true,
+		EgressDeniedHost:    "raw.githubusercontent.com",
+		EgressEscalationRef: "agentrun/escalation-1",
 	})
 	srv := hub.NewServer(hub.Config{
 		Store: store,
@@ -785,5 +833,8 @@ func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
 	got := storedMeta(t, store, sid)
 	if !got.EgressDenied || got.EgressDeniedHost != "raw.githubusercontent.com" {
 		t.Fatalf("after daemon flush: EgressDenied=%v EgressDeniedHost=%q; want true/raw.githubusercontent.com", got.EgressDenied, got.EgressDeniedHost)
+	}
+	if got.EgressEscalationRef != "agentrun/escalation-1" {
+		t.Fatalf("after daemon flush: EgressEscalationRef=%q; want agentrun/escalation-1", got.EgressEscalationRef)
 	}
 }

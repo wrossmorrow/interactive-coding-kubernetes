@@ -177,6 +177,12 @@ type Metadata struct {
 	// them sticky.
 	EgressDenied     bool   `json:"egress_denied,omitempty"`
 	EgressDeniedHost string `json:"egress_denied_host,omitempty"`
+	// EgressEscalationRef records the first pending EgressGrant CR ref
+	// ("namespace/name", from the x-agentrunner-egress-escalation header)
+	// seen for this session (issue #363 cross-link): the UI surfaces the
+	// matching pending grant inline on flagged session cards. Hub-owned and
+	// sticky like the flags above; daemon flushes never carry it.
+	EgressEscalationRef string `json:"egress_escalation_ref,omitempty"`
 	// Archived marks a hub-owned flag that hides the session/board card from
 	// the default dashboard view. Purely presentational: it never deletes or
 	// mutates any stored objects. Set/cleared by the hub's archive endpoints;

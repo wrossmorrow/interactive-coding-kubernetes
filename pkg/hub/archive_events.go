@@ -299,6 +299,17 @@ func (s *Server) recordEgressDenials(ctx context.Context, sessionID, text string
 				}
 			}
 		}
+		// Issue #363 cross-link: keep the first EgressGrant escalation ref
+		// (x-agentrunner-egress-escalation, "namespace/name") seen so the
+		// hub's egress panel can match the pending grant to this session.
+		if existing.EgressEscalationRef == "" {
+			for _, d := range denials {
+				if d.EscalationRef != "" {
+					existing.EgressEscalationRef = d.EscalationRef
+					break
+				}
+			}
+		}
 		return existing, nil
 	})
 	if uerr == nil && meta != nil {
@@ -311,14 +322,15 @@ func (s *Server) recordEgressDenials(ctx context.Context, sessionID, text string
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, d := range denials {
 		b, err := json.Marshal(map[string]any{
-			"type":        "egress_denied",
-			"session_id":  sessionID,
-			"host":        d.Host,
-			"reason_code": d.ReasonCode,
-			"guidance":    d.Guidance,
-			"tool":        d.Tool,
-			"source":      d.Source,
-			"timestamp":   now,
+			"type":           "egress_denied",
+			"session_id":     sessionID,
+			"host":           d.Host,
+			"reason_code":    d.ReasonCode,
+			"guidance":       d.Guidance,
+			"escalation_ref": d.EscalationRef,
+			"tool":           d.Tool,
+			"source":         d.Source,
+			"timestamp":      now,
 		})
 		if err != nil {
 			continue

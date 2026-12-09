@@ -20,6 +20,8 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/client-go/dynamic"
+
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
@@ -51,7 +53,13 @@ type Config struct {
 	EventLog                 events.EventLog         // optional hub event log behind GET /api/hub/events SSE; nil = in-memory ring buffer
 	GitHubWebhookSecret      string                  // HMAC-SHA256 secret (raw bytes, no decoding) for POST /webhooks/github; empty = receiver disabled (route answers 404)
 	GitHubWebhookHandler     GitHubWebhookHandler    // optional hook invoked for verified/parsed webhook events; nil = no-op
-	ProvisionTimeout         time.Duration           // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
+	// EgressGrantClient is the optional dynamic client over
+	// egress.agentrunner.dev/v1alpha1 EgressGrant CRs backing the
+	// /api/egress-grants read/approve surface (issue #363); nil disables the
+	// surface. EgressGrantNamespace scopes the list (sandbox namespace).
+	EgressGrantClient    dynamic.Interface
+	EgressGrantNamespace string
+	ProvisionTimeout     time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
 }
 
 // Server is the session-hub HTTP control plane.
@@ -97,6 +105,10 @@ type Server struct {
 	// disabled (404); handler nil = no-op.
 	githubWebhookSecret  string
 	githubWebhookHandler GitHubWebhookHandler
+
+	// egressGrants is the EgressGrant escalation read/approve surface
+	// (issue #363); nil = disabled (no envoy egress stack wired).
+	egressGrants *egressGrantStore
 }
 
 // NewServer creates a session-hub Server.
@@ -173,7 +185,7 @@ func NewServer(cfg Config) *Server {
 	if provisionTimeout <= 0 {
 		provisionTimeout = defaultProvisionTimeout
 	}
-	return &Server{
+	srv := &Server{
 		store:                    cfg.Store,
 		auth:                     normalizeAuthConfig(cfg.Auth),
 		spawner:                  cfg.Spawner,
@@ -197,6 +209,10 @@ func NewServer(cfg Config) *Server {
 		githubWebhookSecret:      strings.TrimSpace(cfg.GitHubWebhookSecret),
 		githubWebhookHandler:     cfg.GitHubWebhookHandler,
 	}
+	if cfg.EgressGrantClient != nil {
+		srv.egressGrants = newEgressGrantStore(cfg.EgressGrantClient, cfg.EgressGrantNamespace)
+	}
+	return srv
 }
 
 // EventLog returns the hub's event log (tests publish/inspect directly).
@@ -370,6 +386,12 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("POST /api/sessions/{id}/settings", s.handleUpdateSettings)
 	pub.HandleFunc("POST /api/sessions/{id}/archive", s.handleSetArchived(true))
 	pub.HandleFunc("POST /api/sessions/{id}/unarchive", s.handleSetArchived(false))
+
+	// EgressGrant escalation surface (issue #363): list pending envoy
+	// egress escalations and approve/deny them attributably.
+	pub.HandleFunc("GET /api/egress-grants", s.handleListEgressGrants)
+	pub.HandleFunc("POST /api/egress-grants/{ns}/{name}/approve", s.handleEgressGrantDecision("approve"))
+	pub.HandleFunc("POST /api/egress-grants/{ns}/{name}/deny", s.handleEgressGrantDecision("deny"))
 
 	// Live session proxy to active pi-sessiond.
 	pub.HandleFunc("GET /s/{id}/{rest...}", s.handleSessionProxy)

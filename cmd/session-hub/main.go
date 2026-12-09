@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -195,6 +196,8 @@ func main() {
 		spawner            hub.Spawner
 		tokenLookup        func(string) (string, bool)
 		analystTokenLookup func(string) (string, bool)
+		egressGrantClient  dynamic.Interface
+		egressGrantNS      string
 	)
 	onExit := func(id string) {
 		if srv != nil {
@@ -217,10 +220,23 @@ func main() {
 			OnExit:              onExit,
 		})
 	case "k8s":
-		clientset, err := buildKubeClient()
-		if err != nil {
-			log.Fatalf("init kubernetes client: %v", err)
+		restCfg, rerr := buildKubeRESTConfig()
+		if rerr != nil {
+			log.Fatalf("init kubernetes client: %v", rerr)
 		}
+		clientset, cerr := kubernetes.NewForConfig(restCfg)
+		if cerr != nil {
+			log.Fatalf("init kubernetes client: %v", cerr)
+		}
+		// EgressGrant escalation surface (issue #363): same rest config as
+		// the typed clientset the PodSpawner uses; the CRs are decoded as
+		// unstructured in pkg/hub.
+		dyn, derr := dynamic.NewForConfig(restCfg)
+		if derr != nil {
+			log.Fatalf("init kubernetes dynamic client: %v", derr)
+		}
+		egressGrantClient = dyn
+		egressGrantNS = *k8sNamespace
 		var apiCIDRs []string
 		for _, c := range strings.Split(*k8sAPIEgressCIDRs, ",") {
 			if trimmed := strings.TrimSpace(c); trimmed != "" {
@@ -339,6 +355,8 @@ func main() {
 		GitHubAppTokenProvider:   githubAppTokenProvider,
 		RepoListCacheTTL:         repoCacheTTL,
 		GitHubWebhookSecret:      *githubWebhookSecret,
+		EgressGrantClient:        egressGrantClient,
+		EgressGrantNamespace:     egressGrantNS,
 	})
 	if strings.TrimSpace(*githubWebhookSecret) != "" {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")
@@ -682,7 +700,10 @@ func envDuration(key string, def time.Duration) time.Duration {
 	return d
 }
 
-func buildKubeClient() (kubernetes.Interface, error) {
+// buildKubeRESTConfig resolves the in-cluster (or kubeconfig fallback) rest
+// config shared by the typed clientset and the EgressGrant dynamic client
+// (issue #363).
+func buildKubeRESTConfig() (*rest.Config, error) {
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		rules := clientcmd.NewDefaultClientConfigLoadingRules()
@@ -691,7 +712,7 @@ func buildKubeClient() (kubernetes.Interface, error) {
 			return nil, err
 		}
 	}
-	return kubernetes.NewForConfig(cfg)
+	return cfg, nil
 }
 
 func envOr(key, fallback string) string {

@@ -45,6 +45,30 @@ func TestDetectEnvoyHeaders(t *testing.T) {
 	}
 }
 
+// Issue #363 cross-link: the x-agentrunner-egress-escalation header carries
+// the pending EgressGrant CR ref (namespace/name) for escalated denials.
+func TestDetectEnvoyEscalationHeader(t *testing.T) {
+	t.Parallel()
+	text := "HTTP/1.1 403 Forbidden\r\n" +
+		"x-agentrunner-egress-reason: EGRESS_HOST_NOT_ALLOWLISTED\r\n" +
+		"x-agentrunner-egress-host: registry.npmjs.org\r\n" +
+		"x-agentrunner-egress-escalation: agentrun/escalation-1\r\n" +
+		"x-agentrunner-egress-guidance: Retry with backoff; escalation recorded.\r\n"
+	got := Detect(text)
+	if len(got) != 1 {
+		t.Fatalf("denials = %d, want 1 (%+v)", len(got), got)
+	}
+	if got[0].EscalationRef != "agentrun/escalation-1" {
+		t.Fatalf("escalation_ref = %q, want agentrun/escalation-1", got[0].EscalationRef)
+	}
+
+	// Plain (non-escalated) denials never carry the header: empty ref.
+	plain := Detect("HTTP/1.1 403 Forbidden\r\nx-agentrunner-egress-reason: EGRESS_HOST_NOT_ALLOWLISTED\r\nx-agentrunner-egress-host: example.com\r\n")
+	if len(plain) != 1 || plain[0].EscalationRef != "" {
+		t.Fatalf("plain denial = %+v, want empty escalation_ref", plain)
+	}
+}
+
 // Today's Squid sidecar: a CONNECT 403 denial page. The error page spans
 // several lines; attribution comes from the denial/CONNECT lines.
 func TestDetectSquid403(t *testing.T) {
