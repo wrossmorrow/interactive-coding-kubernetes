@@ -76,15 +76,20 @@ func main() {
 		githubWebhookSecret      = flag.String("github-webhook-secret", envOr("GITHUB_WEBHOOK_SECRET", ""), "optional HMAC-SHA256 secret (raw bytes, no decoding) for the GitHub webhook receiver at POST /webhooks/github; empty disables the receiver (route answers 404)")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
-		k8sNamespace      = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
-		k8sImageRepo      = flag.String("k8s-image-repo", envOr("K8S_SANDBOX_IMAGE_REPO", "ghcr.io/wrossmorrow"), "container registry/repo for sandbox images")
-		k8sImageTag       = flag.String("k8s-image-tag", envOr("K8S_SANDBOX_IMAGE_TAG", "latest"), "image tag for sandbox images")
-		k8sGatewayURL     = flag.String("k8s-gateway-url", envOr("AGENT_GATEWAY_URL", "http://agent-router.ai-gateway.svc.cluster.local:8080/v1"), "Agent Router OpenAI-compatible base URL")
-		k8sGatewaySecret  = flag.String("k8s-gateway-secret", os.Getenv("K8S_GATEWAY_SECRET"), "Secret name holding AGENT_GATEWAY_TOKEN in sandbox namespace")
-		k8sGitHubSecret   = flag.String("k8s-github-app-secret", os.Getenv("K8S_GITHUB_APP_SECRET"), "Secret name holding interactive author GitHub App PEM")
-		k8sGitHubCM       = flag.String("k8s-github-app-configmap", os.Getenv("K8S_GITHUB_APP_CONFIGMAP"), "ConfigMap name holding interactive GitHub App ID and installation ID")
-		k8sModelCatalogCM = flag.String("k8s-model-catalog-configmap", envOr("K8S_MODEL_CATALOG_CONFIGMAP", "session-model-catalog"), "ConfigMap name holding models.json catalog in sandbox namespace")
-		k8sIdlePauseSec   = flag.Int("k8s-idle-pause-seconds", k8s.DefaultIdlePauseSeconds, "idle auto-pause timeout (seconds) for sandbox Pods")
+		k8sNamespace          = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
+		k8sImageRepo          = flag.String("k8s-image-repo", envOr("K8S_SANDBOX_IMAGE_REPO", "ghcr.io/wrossmorrow"), "container registry/repo for sandbox images")
+		k8sImageTag           = flag.String("k8s-image-tag", envOr("K8S_SANDBOX_IMAGE_TAG", "latest"), "image tag for sandbox images")
+		k8sGatewayURL         = flag.String("k8s-gateway-url", envOr("AGENT_GATEWAY_URL", "http://agent-router.ai-gateway.svc.cluster.local:8080/v1"), "Agent Router OpenAI-compatible base URL")
+		k8sGatewaySecret      = flag.String("k8s-gateway-secret", os.Getenv("K8S_GATEWAY_SECRET"), "Secret name holding AGENT_GATEWAY_TOKEN in sandbox namespace")
+		k8sGitHubSecret       = flag.String("k8s-github-app-secret", os.Getenv("K8S_GITHUB_APP_SECRET"), "Secret name holding interactive author GitHub App PEM")
+		k8sGitHubCM           = flag.String("k8s-github-app-configmap", os.Getenv("K8S_GITHUB_APP_CONFIGMAP"), "ConfigMap name holding interactive GitHub App ID and installation ID")
+		k8sModelCatalogCM     = flag.String("k8s-model-catalog-configmap", envOr("K8S_MODEL_CATALOG_CONFIGMAP", "session-model-catalog"), "ConfigMap name holding models.json catalog in sandbox namespace")
+		k8sIdlePauseSec       = flag.Int("k8s-idle-pause-seconds", k8s.DefaultIdlePauseSeconds, "idle auto-pause timeout (seconds) for sandbox Pods")
+		k8sEgressBackend      = flag.String("k8s-egress-backend", envOr("K8S_EGRESS_BACKEND", k8s.EgressBackendSquid), "sandbox egress proxy backend: squid (default) or envoy")
+		k8sEnvoyImage         = flag.String("k8s-envoy-image", envOr("K8S_ENVOY_IMAGE", k8s.DefaultEnvoyImage), "Envoy sidecar image when --k8s-egress-backend=envoy")
+		k8sDecisionPointImage = flag.String("k8s-decision-point-image", envOr("K8S_DECISION_POINT_IMAGE", k8s.DefaultDecisionPointImage), "decision-point ext_proc sidecar image when --k8s-egress-backend=envoy")
+		k8sEgressProctorAddr  = flag.String("k8s-egress-proctor-address", envOr("K8S_EGRESS_PROCTOR_ADDRESS", k8s.DefaultEgressProctorAddress), "central proctor escalation gRPC host:port when --k8s-egress-backend=envoy")
+		k8sAPIEgressCIDRs     = flag.String("k8s-api-egress-cidrs", os.Getenv("K8S_API_EGRESS_CIDRS"), "comma-separated private/RFC1918 Kubernetes API server CIDRs allowed for decision-point grant watches when --k8s-egress-backend=envoy (empty uses unroutable 192.0.2.1/32 placeholder for private API endpoints; public API IPs use the external 443 rule)")
 	)
 	flag.Parse()
 
@@ -216,18 +221,33 @@ func main() {
 		if err != nil {
 			log.Fatalf("init kubernetes client: %v", err)
 		}
-		k8sSpawner := k8s.NewPodSpawner(clientset, k8s.PodConfig{
-			Namespace:              *k8sNamespace,
-			ImageRepository:        *k8sImageRepo,
-			ImageTag:               *k8sImageTag,
-			GatewayEndpoint:        *k8sGatewayURL,
-			GatewaySecretName:      *k8sGatewaySecret,
-			GitHubAppSecretName:    *k8sGitHubSecret,
-			GitHubAppConfigMapName: *k8sGitHubCM,
-			ModelCatalogConfigMap:  *k8sModelCatalogCM,
-			IdlePauseSeconds:       *k8sIdlePauseSec,
-			FlushIntervalSeconds:   *flushIntervalSec,
-		}, onExit)
+		var apiCIDRs []string
+		for _, c := range strings.Split(*k8sAPIEgressCIDRs, ",") {
+			if trimmed := strings.TrimSpace(c); trimmed != "" {
+				apiCIDRs = append(apiCIDRs, trimmed)
+			}
+		}
+		podCfg := k8s.PodConfig{
+			Namespace:                *k8sNamespace,
+			ImageRepository:          *k8sImageRepo,
+			ImageTag:                 *k8sImageTag,
+			EgressBackend:            *k8sEgressBackend,
+			EnvoyImage:               *k8sEnvoyImage,
+			DecisionPointImage:       *k8sDecisionPointImage,
+			EgressProctorAddress:     *k8sEgressProctorAddr,
+			KubernetesAPIEgressCIDRs: apiCIDRs,
+			GatewayEndpoint:          *k8sGatewayURL,
+			GatewaySecretName:        *k8sGatewaySecret,
+			GitHubAppSecretName:      *k8sGitHubSecret,
+			GitHubAppConfigMapName:   *k8sGitHubCM,
+			ModelCatalogConfigMap:    *k8sModelCatalogCM,
+			IdlePauseSeconds:         *k8sIdlePauseSec,
+			FlushIntervalSeconds:     *flushIntervalSec,
+		}
+		if err := podCfg.Validate(); err != nil {
+			log.Fatalf("invalid k8s pod config: %v", err)
+		}
+		k8sSpawner := k8s.NewPodSpawner(clientset, podCfg, onExit)
 		spawner = k8sSpawner
 		tokenLookup = k8sSpawner.LookupToken
 		analystTokenLookup = k8sSpawner.LookupAnalystToken

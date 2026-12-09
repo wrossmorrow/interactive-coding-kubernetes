@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1724,4 +1725,233 @@ func TestPodSpawnerHandlesTerminatedAgentWithLiveSidecar(t *testing.T) {
 	if ep != "http://10.42.0.100:8787" {
 		t.Fatalf("endpoint = %q, want http://10.42.0.100:8787", ep)
 	}
+}
+
+func TestEgressBackendRenderAndValidation(t *testing.T) {
+	spec := hub.SpawnSpec{
+		SessionID:   "019dbbc7-1111-2222-3333-444455557777",
+		SessionName: "envoy-check",
+		SessionKind: sessions.KindInteractive,
+		Repo:        "wrossmorrow/k8s-agents",
+		Toolchain:   "golang",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8788",
+		HubToken:    "tok",
+	}
+
+	t.Run("default unset backend matches explicit squid byte-for-byte", func(t *testing.T) {
+		unsetCfg := PodConfig{GatewaySecretName: "gw-sec", GitHubAppSecretName: "gh-sec"}
+		squidCfg := PodConfig{EgressBackend: EgressBackendSquid, GatewaySecretName: "gw-sec", GitHubAppSecretName: "gh-sec"}
+
+		podA, _ := json.Marshal(BuildSandboxPod(unsetCfg, spec))
+		podB, _ := json.Marshal(BuildSandboxPod(squidCfg, spec))
+		if string(podA) != string(podB) {
+			t.Fatalf("unset backend Pod differs from explicit squid Pod:\nunset=%s\nsquid=%s", podA, podB)
+		}
+		cmA, _ := json.Marshal(BuildEgressConfigMap(unsetCfg, spec.HubURL))
+		cmB, _ := json.Marshal(BuildEgressConfigMap(squidCfg, spec.HubURL))
+		if string(cmA) != string(cmB) {
+			t.Fatalf("unset backend ConfigMap differs from explicit squid ConfigMap")
+		}
+		npA, _ := json.Marshal(BuildSandboxNetworkPolicy(unsetCfg, 8788))
+		npB, _ := json.Marshal(BuildSandboxNetworkPolicy(squidCfg, 8788))
+		if string(npA) != string(npB) {
+			t.Fatalf("unset backend NetworkPolicy differs from explicit squid NetworkPolicy")
+		}
+	})
+
+	t.Run("envoy backend renders 2-sidecar pod, bootstrap/options ConfigMaps, and NetworkPolicy", func(t *testing.T) {
+		cfg := PodConfig{
+			EgressBackend:            EgressBackendEnvoy,
+			GatewaySecretName:        "gw-sec",
+			GitHubAppSecretName:      "gh-sec",
+			KubernetesAPIEgressCIDRs: []string{"10.96.0.1/32"},
+		}.WithDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+
+		pod := BuildSandboxPod(cfg, spec)
+		if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+			t.Fatal("AutomountServiceAccountToken must be false")
+		}
+		if pod.Spec.ServiceAccountName != DecisionPointServiceAccountName {
+			t.Errorf("ServiceAccountName = %q, want %q", pod.Spec.ServiceAccountName, DecisionPointServiceAccountName)
+		}
+		if len(pod.Spec.InitContainers) != 3 {
+			t.Fatalf("expected 3 initContainers (decision-point, envoy, github-auth), got %d", len(pod.Spec.InitContainers))
+		}
+		dp := pod.Spec.InitContainers[0]
+		env := pod.Spec.InitContainers[1]
+		gh := pod.Spec.InitContainers[2]
+		if dp.Name != "decision-point" || env.Name != "envoy" || gh.Name != "github-auth" {
+			t.Fatalf("unexpected sidecar order: %s, %s, %s", dp.Name, env.Name, gh.Name)
+		}
+
+		// Verify decision-point sidecar hardening, probes, downward API envs, and wildcard translation.
+		if dp.SecurityContext == nil || dp.SecurityContext.RunAsUser == nil || *dp.SecurityContext.RunAsUser != DecisionPointSidecarUID {
+			t.Errorf("decision-point UID mismatch: %+v", dp.SecurityContext)
+		}
+		if dp.StartupProbe == nil || dp.StartupProbe.TCPSocket == nil {
+			t.Errorf("decision-point StartupProbe must check tcpSocket grpc-extproc, got %+v", dp.StartupProbe)
+		}
+		dpEnv := map[string]string{}
+		for _, e := range dp.Env {
+			if e.ValueFrom != nil && e.ValueFrom.FieldRef != nil {
+				dpEnv[e.Name] = e.ValueFrom.FieldRef.FieldPath
+			}
+		}
+		for k, want := range map[string]string{
+			"EGRESS_NAMESPACE":       "metadata.namespace",
+			"EGRESS_SERVICE_ACCOUNT": "spec.serviceAccountName",
+			"EGRESS_INSTANCE_ID":     "metadata.name",
+		} {
+			if dpEnv[k] != want {
+				t.Errorf("decision-point env %s FieldPath = %q, want %q", k, dpEnv[k], want)
+			}
+		}
+		if !slices.Contains(dp.Args, "--allow=*.github.com") {
+			t.Errorf("decision-point args %v missing translated wildcard --allow=*.github.com", dp.Args)
+		}
+		if !slices.Contains(dp.Args, "--proctor-address="+DefaultEgressProctorAddress) {
+			t.Errorf("decision-point args %v missing --proctor-address", dp.Args)
+		}
+
+		// Verify envoy sidecar uses UID 101 and loopback exec probe on 10000.
+		if env.Image != DefaultEnvoyImage {
+			t.Errorf("envoy image = %q, want %q", env.Image, DefaultEnvoyImage)
+		}
+		if env.SecurityContext == nil || env.SecurityContext.RunAsUser == nil || *env.SecurityContext.RunAsUser != EnvoySidecarUID {
+			t.Errorf("envoy UID mismatch: %+v", env.SecurityContext)
+		}
+		if env.StartupProbe == nil || env.StartupProbe.Exec == nil || len(env.StartupProbe.Exec.Command) != 3 ||
+			env.StartupProbe.Exec.Command[2] != "exec 3<>/dev/tcp/127.0.0.1/10000" {
+			t.Errorf("envoy StartupProbe mismatch: %+v", env.StartupProbe)
+		}
+
+		// kube-api-token must be mounted ONLY in decision-point.
+		tokenMounts := 0
+		for _, c := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+			for _, m := range c.VolumeMounts {
+				if m.Name == "kube-api-token" {
+					tokenMounts++
+					if c.Name != "decision-point" {
+						t.Errorf("kube-api-token mounted in %q; must ONLY mount in decision-point", c.Name)
+					}
+				}
+			}
+		}
+		if tokenMounts != 1 {
+			t.Errorf("kube-api-token mount count = %d, want 1", tokenMounts)
+		}
+
+		// Agent container proxy env must point at 127.0.0.1:10000.
+		agent := pod.Spec.Containers[0]
+		agentEnv := map[string]string{}
+		for _, e := range agent.Env {
+			agentEnv[e.Name] = e.Value
+		}
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			if agentEnv[key] != "http://127.0.0.1:10000" {
+				t.Errorf("agent %s = %q, want http://127.0.0.1:10000", key, agentEnv[key])
+			}
+		}
+
+		// Embedded ConfigMaps match upstream contract.
+		bsCM := BuildEnvoyBootstrapConfigMap(cfg)
+		for _, want := range []string{"127.0.0.1", "port_value: 10000", "port_value: 8443", "dynamic_forward_proxy_cluster", "failure_mode_allow: false"} {
+			if !strings.Contains(bsCM.Data["envoy.yaml"], want) {
+				t.Errorf("envoy bootstrap missing %q", want)
+			}
+		}
+		optsCM := BuildDecisionPointServerOptionsConfigMap(cfg)
+		if !strings.Contains(optsCM.Data["options.yaml"], "extproc_port: 8443") {
+			t.Errorf("decision-point options missing extproc_port: 8443")
+		}
+
+		// NetworkPolicy includes proctor :8443 rule and configured API CIDR :443 rule.
+		np := BuildSandboxNetworkPolicy(cfg, 8788)
+		hasProctor8443 := false
+		hasAPICIDR := false
+		for _, r := range np.Spec.Egress {
+			for _, p := range r.Ports {
+				if p.Port != nil && p.Port.IntVal == 8443 {
+					for _, to := range r.To {
+						if to.NamespaceSelector != nil && to.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] == "agentrunner-egress" {
+							hasProctor8443 = true
+						}
+					}
+				}
+				if p.Port != nil && p.Port.IntVal == 443 {
+					for _, to := range r.To {
+						if to.IPBlock != nil && to.IPBlock.CIDR == "10.96.0.1/32" {
+							hasAPICIDR = true
+						}
+					}
+				}
+			}
+		}
+		if !hasProctor8443 {
+			t.Error("envoy NetworkPolicy missing TCP 8443 egress rule to agentrunner-egress")
+		}
+		if !hasAPICIDR {
+			t.Error("envoy NetworkPolicy missing TCP 443 egress rule to 10.96.0.1/32")
+		}
+	})
+
+	t.Run("envoy NetworkPolicy uses fail-closed 192.0.2.1/32 when API CIDRs unset", func(t *testing.T) {
+		np := BuildSandboxNetworkPolicy(PodConfig{EgressBackend: EgressBackendEnvoy}, 8788)
+		hasPlaceholder := false
+		for _, r := range np.Spec.Egress {
+			for _, to := range r.To {
+				if to.IPBlock != nil && to.IPBlock.CIDR == failClosedKubernetesAPIPlaceholderCIDR {
+					hasPlaceholder = true
+				}
+			}
+		}
+		if !hasPlaceholder {
+			t.Fatalf("expected fail-closed %s placeholder when KubernetesAPIEgressCIDRs empty", failClosedKubernetesAPIPlaceholderCIDR)
+		}
+	})
+
+	t.Run("PodConfig.Validate rejects invalid envoy configs", func(t *testing.T) {
+		cases := []struct {
+			name string
+			cfg  PodConfig
+		}{
+			{"unknown backend", PodConfig{EgressBackend: "iptables"}},
+			{"envoy with custom proxy port", PodConfig{EgressBackend: EgressBackendEnvoy, ProxyPort: 3129}},
+			{"invalid API CIDR", PodConfig{EgressBackend: EgressBackendEnvoy, KubernetesAPIEgressCIDRs: []string{"not-a-cidr"}}},
+			{"invalid proctor address", PodConfig{EgressBackend: EgressBackendEnvoy, EgressProctorAddress: "no-port"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := tc.cfg.Validate(); err == nil {
+					t.Fatal("expected Validate error, got nil")
+				}
+			})
+		}
+	})
+
+	t.Run("PodSpawner envoy mode creates bootstrap and options ConfigMaps instead of squid.conf", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		cfg := PodConfig{
+			Namespace:                "interactive-sessions",
+			EgressBackend:            EgressBackendEnvoy,
+			KubernetesAPIEgressCIDRs: []string{"10.96.0.1/32"},
+		}.WithDefaults()
+		spawner := NewPodSpawner(cs, cfg, nil)
+		spawner.skipHealthCheck = true
+		if err := spawner.ensureNamespacePolicies(context.Background(), spec.HubURL); err != nil {
+			t.Fatalf("ensureNamespacePolicies: %v", err)
+		}
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), EnvoyBootstrapConfigMapName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("missing envoy bootstrap ConfigMap: %v", err)
+		}
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), DecisionPointServerOptionsConfigMapName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("missing decision-point options ConfigMap: %v", err)
+		}
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), EgressConfigMapName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("squid ConfigMap should not exist in envoy mode, got err=%v", err)
+		}
+	})
 }

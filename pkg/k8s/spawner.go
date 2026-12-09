@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -63,15 +64,19 @@ func NewPodSpawner(client kubernetes.Interface, cfg PodConfig, onExit func(sessi
 }
 
 func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, hubURL string) error {
-	cm := BuildEgressConfigMap(p.cfg, hubURL)
-	if existing, err := p.client.CoreV1().ConfigMaps(p.cfg.Namespace).Get(ctx, cm.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
-		if _, cerr := p.client.CoreV1().ConfigMaps(p.cfg.Namespace).Create(ctx, cm, metav1.CreateOptions{}); cerr != nil && !apierrors.IsAlreadyExists(cerr) {
-			return fmt.Errorf("create egress configmap: %w", cerr)
+	if err := p.cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid k8s pod config: %w", err)
+	}
+	if p.cfg.EgressBackend == EgressBackendEnvoy {
+		if err := p.ensureConfigMap(ctx, BuildEnvoyBootstrapConfigMap(p.cfg)); err != nil {
+			return err
 		}
-	} else if err == nil && existing.Data["squid.conf"] != cm.Data["squid.conf"] {
-		existing.Data = cm.Data
-		if _, uerr := p.client.CoreV1().ConfigMaps(p.cfg.Namespace).Update(ctx, existing, metav1.UpdateOptions{}); uerr != nil {
-			return fmt.Errorf("update egress configmap: %w", uerr)
+		if err := p.ensureConfigMap(ctx, BuildDecisionPointServerOptionsConfigMap(p.cfg)); err != nil {
+			return err
+		}
+	} else {
+		if err := p.ensureConfigMap(ctx, BuildEgressConfigMap(p.cfg, hubURL)); err != nil {
+			return err
 		}
 	}
 
@@ -100,6 +105,26 @@ func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, hubURL string)
 			if _, uerr := p.client.NetworkingV1().NetworkPolicies(p.cfg.Namespace).Update(ctx, existing, metav1.UpdateOptions{}); uerr != nil {
 				return fmt.Errorf("update sandbox networkpolicy: %w", uerr)
 			}
+		}
+	}
+	return nil
+}
+
+func (p *PodSpawner) ensureConfigMap(ctx context.Context, cm *corev1.ConfigMap) error {
+	existing, err := p.client.CoreV1().ConfigMaps(p.cfg.Namespace).Get(ctx, cm.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		if _, cerr := p.client.CoreV1().ConfigMaps(p.cfg.Namespace).Create(ctx, cm, metav1.CreateOptions{}); cerr != nil && !apierrors.IsAlreadyExists(cerr) {
+			return fmt.Errorf("create configmap %s: %w", cm.Name, cerr)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get configmap %s: %w", cm.Name, err)
+	}
+	if !maps.Equal(existing.Data, cm.Data) {
+		existing.Data = cm.Data
+		if _, uerr := p.client.CoreV1().ConfigMaps(p.cfg.Namespace).Update(ctx, existing, metav1.UpdateOptions{}); uerr != nil {
+			return fmt.Errorf("update configmap %s: %w", cm.Name, uerr)
 		}
 	}
 	return nil
