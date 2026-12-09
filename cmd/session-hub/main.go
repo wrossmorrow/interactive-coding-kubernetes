@@ -89,7 +89,7 @@ func main() {
 		k8sEnvoyImage         = flag.String("k8s-envoy-image", envOr("K8S_ENVOY_IMAGE", k8s.DefaultEnvoyImage), "Envoy sidecar image when --k8s-egress-backend=envoy")
 		k8sDecisionPointImage = flag.String("k8s-decision-point-image", envOr("K8S_DECISION_POINT_IMAGE", k8s.DefaultDecisionPointImage), "decision-point ext_proc sidecar image when --k8s-egress-backend=envoy")
 		k8sEgressProctorAddr  = flag.String("k8s-egress-proctor-address", envOr("K8S_EGRESS_PROCTOR_ADDRESS", k8s.DefaultEgressProctorAddress), "central proctor escalation gRPC host:port when --k8s-egress-backend=envoy")
-		k8sAPIEgressCIDRs     = flag.String("k8s-api-egress-cidrs", os.Getenv("K8S_API_EGRESS_CIDRS"), "comma-separated Kubernetes API server CIDRs allowed for decision-point grant watches when --k8s-egress-backend=envoy (empty uses fail-closed 192.0.2.1/32 placeholder)")
+		k8sAPIEgressCIDRs     = flag.String("k8s-api-egress-cidrs", os.Getenv("K8S_API_EGRESS_CIDRS"), "comma-separated private/RFC1918 Kubernetes API server CIDRs allowed for decision-point grant watches when --k8s-egress-backend=envoy (empty uses unroutable 192.0.2.1/32 placeholder for private API endpoints; public API IPs use the external 443 rule)")
 	)
 	flag.Parse()
 

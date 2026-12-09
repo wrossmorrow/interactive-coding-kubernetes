@@ -129,9 +129,13 @@ sandbox:
     envoyImage: envoyproxy/envoy:v1.40-latest
     decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest
     proctorAddress: agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
-    # Required for live EgressGrant watches when backend=envoy (cluster API
-    # server /32 CIDR(s), e.g. from `kubectl get endpoints kubernetes`). Empty
-    # renders the fail-closed 192.0.2.1/32 placeholder in sandbox-isolation.
+    # Required for live EgressGrant watches on private/RFC1918 Kubernetes API
+    # endpoints when backend=envoy (cluster API /32 CIDR(s), e.g. from
+    # `kubectl get endpoints kubernetes`). Empty renders the unroutable
+    # 192.0.2.1/32 placeholder so private RFC1918 API endpoints stay blocked
+    # until explicitly configured; public-IP API endpoints (such as default
+    # GKE Autopilot public control planes) remain reachable via the existing
+    # external TCP 443 rule.
     kubernetesApiCidrs: []
   githubApp:
     enabled: false

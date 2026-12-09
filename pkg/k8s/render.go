@@ -391,7 +391,10 @@ func BuildDecisionPointServerOptionsConfigMap(cfg PodConfig) *corev1.ConfigMap {
 
 // decisionPointAllowlist returns sorted, deduped allowlist patterns formatted
 // for decision-point --allow flags, converting Squid's leading-dot wildcards
-// (".github.com") to policy.NewPolicy wildcards ("*.github.com").
+// (".github.com") to policy.NewPolicy wildcards ("*.github.com"). Upstream
+// agentrunner-envoyegress/internal/policy.NewPolicy adds both the bare apex
+// domain ("github.com") and subdomains (".github.com") for "*.github.com",
+// preserving exact parity with Squid dstdomain ".github.com" matching.
 func decisionPointAllowlist(cfg PodConfig) []string {
 	cfg = cfg.WithDefaults()
 	seen := map[string]struct{}{}
@@ -583,6 +586,10 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 					// Envoy mode runs a per-pod decision-point sidecar that watches
 					// EgressGrant CRs in its own namespace (Kubernetes API :443) and
 					// escalates denials to the central proctor Service (:8443).
+					// When KubernetesAPIEgressCIDRs is empty, emit the unroutable
+					// 192.0.2.1/32 placeholder so private/RFC1918 API endpoints stay
+					// blocked until configured (public-IP control-plane endpoints
+					// are already admitted by the 0.0.0.0/0:443 rule above).
 					var apiPeers []networkingv1.NetworkPolicyPeer
 					for _, c := range cfg.KubernetesAPIEgressCIDRs {
 						if trimmed := strings.TrimSpace(c); trimmed != "" {
