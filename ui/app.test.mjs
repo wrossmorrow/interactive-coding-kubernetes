@@ -293,7 +293,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
     // Issue #363/#367: EgressGrant escalation surface (GET list + approve/deny).
     if (url === "/api/egress-grants" && method === "GET") {
-      const payload = typeof egressGrants === "function" ? egressGrants() : egressGrants;
+      const payload = await (typeof egressGrants === "function" ? egressGrants() : egressGrants);
       if (payload && payload._failStatus) {
         return { ok: false, status: payload._failStatus, statusText: "Bad Gateway", json: async () => ({ success: false, error: "egress grants failed" }) };
       }
@@ -8804,4 +8804,58 @@ test("rapid session_updated SSE bursts coalesce into a single debounced /api/egr
   await waitFor(() => countEgressGets() === before + 1, { what: "coalesced single debounced egress fetch" });
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(countEgressGets(), before + 1, "burst of 5 session_updated events must yield only 1 /api/egress-grants fetch");
+});
+
+test("stale in-flight background egress fetch resolving after post-decision panel refresh is discarded", async () => {
+  const sid = "sess_stale_race";
+  const pending = {
+    namespace: "interactive-sessions",
+    name: "eg-race-1",
+    hosts: ["api.nuget.org"],
+    requestedBy: `pi-sess-${sanitizeTestId(sid)}`,
+    reason: `pod pi-sess-${sid}`,
+    state: "pending",
+    createdAt: "2026-12-09T16:20:00Z",
+  };
+  let callIndex = 0;
+  let releaseStaleBg = null;
+  const env = await bootApp({
+    metaOverride: { session_id: sid, session_name: "race-sess" },
+    egressGrants: () => {
+      callIndex++;
+      if (callIndex === 1) return { enabled: true, grants: [pending] }; // boot
+      if (callIndex === 2) return { enabled: true, grants: [pending] }; // openEgressPanel
+      if (callIndex === 3) {
+        // Delayed background refresh started before approve completes:
+        return new Promise((resolve) => {
+          releaseStaleBg = () => resolve({ enabled: true, grants: [pending] });
+        });
+      }
+      // callIndex >= 4: post-decision panel refresh:
+      return { enabled: true, grants: [{ ...pending, state: "approved", approvedBy: "alice" }] };
+    },
+  });
+  function sanitizeTestId(id) {
+    return id.toLowerCase().replace(/[^a-z0-9-]/g, "");
+  }
+
+  await waitFor(() => env.element("#tb-egress").textContent === "egress (1)", { what: "boot pending count ready" });
+  vm.runInContext("openEgressPanel()", env.context);
+  await waitFor(() => findChildrenByClass(env.element("#egress-modal-body"), "egress-grant-approve").length === 1, { what: "panel Approve rendered" });
+
+  // Kick off background refresh (callIndex=3) and block it mid-flight.
+  const bgPromise = vm.runInContext("refreshEgressSummary()", env.context);
+  await waitFor(() => releaseStaleBg !== null, { what: "stale background fetch in-flight" });
+
+  // Approve and let the panel refresh apply the post-decision state (callIndex=4).
+  findChildrenByClass(env.element("#egress-modal-body"), "egress-grant-approve")[0].click();
+  await waitFor(() => env.element("#tb-egress").textContent === "egress", { what: "post-decision header count cleared" });
+
+  // Now resolve the earlier stale background fetch and confirm it does not resurrect the pending state.
+  releaseStaleBg();
+  await bgPromise;
+  assert.equal(env.element("#tb-egress").textContent, "egress", "stale background snapshot must not resurrect pending count");
+  assert.equal(env.element("#tb-egress").classList.contains("has-pending"), false);
+  const card = findChildrenByClass(env.element("#session-list"), "sb-item").find((b) => textTree(b).includes("race-sess"));
+  assert.equal(findChildrenByClass(card, "egress-request").length, 0, "stale background snapshot must not resurrect card badge");
 });
