@@ -105,11 +105,18 @@ type PodConfig struct {
 	GitHubAppConfigMapName   string
 	ModelCatalogConfigMap    string
 	EgressAllowlist          []string
-	SessiondPort             int32
-	ProxyPort                int32
-	IdlePauseSeconds         int
-	FlushIntervalSeconds     int
-	ServiceAccountName       string
+	// Envoy-backend object names in Namespace (issue #368). Defaults keep the
+	// conventional unprefixed names; set them (e.g. to release-prefixed names)
+	// so multiple k8s-agents releases sharing one sandbox namespace do not
+	// collide on these objects.
+	EnvoyBootstrapConfigMapName             string
+	DecisionPointServerOptionsConfigMapName string
+	DecisionPointServiceAccountName         string
+	SessiondPort                            int32
+	ProxyPort                               int32
+	IdlePauseSeconds                        int
+	FlushIntervalSeconds                    int
+	ServiceAccountName                      string
 }
 
 // WithDefaults fills unset fields with hardened GKE Autopilot defaults.
@@ -178,6 +185,15 @@ func (c PodConfig) WithDefaults() PodConfig {
 	}
 	if len(c.EgressAllowlist) == 0 {
 		c.EgressAllowlist = append([]string(nil), DefaultEgressAllowlist...)
+	}
+	if c.EnvoyBootstrapConfigMapName == "" {
+		c.EnvoyBootstrapConfigMapName = EnvoyBootstrapConfigMapName
+	}
+	if c.DecisionPointServerOptionsConfigMapName == "" {
+		c.DecisionPointServerOptionsConfigMapName = DecisionPointServerOptionsConfigMapName
+	}
+	if c.DecisionPointServiceAccountName == "" {
+		c.DecisionPointServiceAccountName = DecisionPointServiceAccountName
 	}
 	return c
 }
@@ -357,7 +373,7 @@ func BuildEnvoyBootstrapConfigMap(cfg PodConfig) *corev1.ConfigMap {
 	cfg = cfg.WithDefaults()
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      EnvoyBootstrapConfigMapName,
+			Name:      cfg.EnvoyBootstrapConfigMapName,
 			Namespace: cfg.Namespace,
 			Labels: map[string]string{
 				LabelApp:       "pi-sessiond",
@@ -376,7 +392,7 @@ func BuildDecisionPointServerOptionsConfigMap(cfg PodConfig) *corev1.ConfigMap {
 	cfg = cfg.WithDefaults()
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      DecisionPointServerOptionsConfigMapName,
+			Name:      cfg.DecisionPointServerOptionsConfigMapName,
 			Namespace: cfg.Namespace,
 			Labels: map[string]string{
 				LabelApp:       "pi-sessiond",
@@ -746,7 +762,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 				Name: "server-options",
 				VolumeSource: corev1.VolumeSource{
 					ConfigMap: &corev1.ConfigMapVolumeSource{
-						LocalObjectReference: corev1.LocalObjectReference{Name: DecisionPointServerOptionsConfigMapName},
+						LocalObjectReference: corev1.LocalObjectReference{Name: cfg.DecisionPointServerOptionsConfigMapName},
 					},
 				},
 			},
@@ -754,7 +770,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 				Name: "envoy-bootstrap",
 				VolumeSource: corev1.VolumeSource{
 					ConfigMap: &corev1.ConfigMapVolumeSource{
-						LocalObjectReference: corev1.LocalObjectReference{Name: EnvoyBootstrapConfigMapName},
+						LocalObjectReference: corev1.LocalObjectReference{Name: cfg.EnvoyBootstrapConfigMapName},
 						Items: []corev1.KeyToPath{
 							{Key: "envoy.yaml", Path: "bootstrap.yaml"},
 						},
@@ -948,7 +964,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 
 	serviceAccountName := cfg.ServiceAccountName
 	if envoyBackend && strings.TrimSpace(serviceAccountName) == "" {
-		serviceAccountName = DecisionPointServiceAccountName
+		serviceAccountName = cfg.DecisionPointServiceAccountName
 	}
 
 	automount := false

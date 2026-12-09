@@ -92,6 +92,9 @@ func main() {
 		k8sDecisionPointImage = flag.String("k8s-decision-point-image", envOr("K8S_DECISION_POINT_IMAGE", k8s.DefaultDecisionPointImage), "decision-point ext_proc sidecar image when --k8s-egress-backend=envoy")
 		k8sEgressProctorAddr  = flag.String("k8s-egress-proctor-address", envOr("K8S_EGRESS_PROCTOR_ADDRESS", k8s.DefaultEgressProctorAddress), "central proctor escalation gRPC host:port when --k8s-egress-backend=envoy")
 		k8sAPIEgressCIDRs     = flag.String("k8s-api-egress-cidrs", os.Getenv("K8S_API_EGRESS_CIDRS"), "comma-separated private/RFC1918 Kubernetes API server CIDRs allowed for decision-point grant watches when --k8s-egress-backend=envoy (empty uses unroutable 192.0.2.1/32 placeholder for private API endpoints; public API IPs use the external 443 rule)")
+		k8sEnvoyBootstrapCM   = flag.String("k8s-envoy-bootstrap-configmap", envOr("K8S_ENVOY_BOOTSTRAP_CONFIGMAP", k8s.EnvoyBootstrapConfigMapName), "ConfigMap name for the Envoy sidecar bootstrap in the sandbox namespace (override to avoid cross-release name collisions)")
+		k8sDPOptionsCM        = flag.String("k8s-decision-point-server-options-configmap", envOr("K8S_DECISION_POINT_SERVER_OPTIONS_CONFIGMAP", k8s.DecisionPointServerOptionsConfigMapName), "ConfigMap name for the decision-point ext_proc server options in the sandbox namespace (override to avoid cross-release name collisions)")
+		k8sDPSA               = flag.String("k8s-decision-point-serviceaccount", envOr("K8S_DECISION_POINT_SERVICEACCOUNT", k8s.DecisionPointServiceAccountName), "ServiceAccount name sandbox pods run under in envoy mode (created by the chart; override to avoid cross-release name collisions)")
 	)
 	flag.Parse()
 
@@ -252,21 +255,24 @@ func main() {
 			}
 		}
 		podCfg := k8s.PodConfig{
-			Namespace:                *k8sNamespace,
-			ImageRepository:          *k8sImageRepo,
-			ImageTag:                 *k8sImageTag,
-			EgressBackend:            *k8sEgressBackend,
-			EnvoyImage:               *k8sEnvoyImage,
-			DecisionPointImage:       *k8sDecisionPointImage,
-			EgressProctorAddress:     *k8sEgressProctorAddr,
-			KubernetesAPIEgressCIDRs: apiCIDRs,
-			GatewayEndpoint:          *k8sGatewayURL,
-			GatewaySecretName:        *k8sGatewaySecret,
-			GitHubAppSecretName:      *k8sGitHubSecret,
-			GitHubAppConfigMapName:   *k8sGitHubCM,
-			ModelCatalogConfigMap:    *k8sModelCatalogCM,
-			IdlePauseSeconds:         *k8sIdlePauseSec,
-			FlushIntervalSeconds:     *flushIntervalSec,
+			Namespace:                               *k8sNamespace,
+			ImageRepository:                         *k8sImageRepo,
+			ImageTag:                                *k8sImageTag,
+			EgressBackend:                           *k8sEgressBackend,
+			EnvoyImage:                              *k8sEnvoyImage,
+			DecisionPointImage:                      *k8sDecisionPointImage,
+			EgressProctorAddress:                    *k8sEgressProctorAddr,
+			KubernetesAPIEgressCIDRs:                apiCIDRs,
+			GatewayEndpoint:                         *k8sGatewayURL,
+			GatewaySecretName:                       *k8sGatewaySecret,
+			GitHubAppSecretName:                     *k8sGitHubSecret,
+			GitHubAppConfigMapName:                  *k8sGitHubCM,
+			ModelCatalogConfigMap:                   *k8sModelCatalogCM,
+			IdlePauseSeconds:                        *k8sIdlePauseSec,
+			FlushIntervalSeconds:                    *flushIntervalSec,
+			EnvoyBootstrapConfigMapName:             *k8sEnvoyBootstrapCM,
+			DecisionPointServerOptionsConfigMapName: *k8sDPOptionsCM,
+			DecisionPointServiceAccountName:         *k8sDPSA,
 		}
 		if err := podCfg.Validate(); err != nil {
 			log.Fatalf("invalid k8s pod config: %v", err)
