@@ -25,6 +25,7 @@ const egressSummary = {
   pendingByPodSuffix: new Map(),
 };
 let egressSummaryInFlight = null;
+let egressSummaryTimer = 0;
 
 // sanitizeSessionPodSuffix mirrors pkg/k8s/render.go:PodName so grant reason
 // correlation matches the pod name created for a session ID.
@@ -74,6 +75,8 @@ function paintEgressHeader() {
 }
 
 function applyEgressGrantsState(data) {
+  clearTimeout(egressSummaryTimer);
+  egressSummaryTimer = 0;
   egressSummary.checked = true;
   egressSummary.enabled = Boolean(data && data.enabled);
   const bySuffix = new Map();
@@ -97,18 +100,19 @@ function applyEgressGrantsState(data) {
 // refreshEgressSummary refreshes the header count and sidebar correlation in
 // the background without surfacing fetch failures as toasts.
 async function refreshEgressSummary() {
+  clearTimeout(egressSummaryTimer);
+  egressSummaryTimer = 0;
   if (egressSummaryInFlight) return egressSummaryInFlight;
   egressSummaryInFlight = (async () => {
     try {
       const data = await loadEgressGrants();
       applyEgressGrantsState(data);
     } catch {
-      egressSummary.checked = true;
-      egressSummary.enabled = false;
-      egressSummary.pendingCount = 0;
-      egressSummary.pendingByPodSuffix = new Map();
+      // Transient failure: preserve last-known state and leave `checked` false
+      // so subsequent SSE events retry instead of latching #tb-egress hidden
+      // for the page lifetime.
+      egressSummary.checked = false;
       paintEgressHeader();
-      if (typeof paintSidebar === "function") paintSidebar();
     } finally {
       egressSummaryInFlight = null;
     }
@@ -118,7 +122,14 @@ async function refreshEgressSummary() {
 
 function scheduleEgressSummaryRefresh() {
   if (egressSummary.checked && !egressSummary.enabled) return;
-  void refreshEgressSummary();
+  clearTimeout(egressSummaryTimer);
+  const delay = (typeof window !== "undefined" && window.REFRESH_DEBOUNCE_MS > 0)
+    ? window.REFRESH_DEBOUNCE_MS
+    : 3000;
+  egressSummaryTimer = setTimeout(() => {
+    egressSummaryTimer = 0;
+    void refreshEgressSummary();
+  }, delay);
 }
 
 // loadEgressGrants fetches the current grant list (live from the API; the
