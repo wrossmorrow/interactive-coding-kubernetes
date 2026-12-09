@@ -121,6 +121,18 @@ sandbox:
   gatewaySecretName: agent-gateway-token
   idlePauseSeconds: 1200
   modelCatalogConfigMap: session-model-catalog
+  # Sandbox egress backend ("squid" default, or "envoy" for agentrunner-envoyegress
+  # 2-sidecar enforcement: per-pod decision-point ext_proc + Envoy forward proxy).
+  # Requires the EgressGrant CRD + central proctor deployed in the cluster.
+  egress:
+    backend: squid
+    envoyImage: envoyproxy/envoy:v1.40-latest
+    decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest
+    proctorAddress: agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
+    # Required for live EgressGrant watches when backend=envoy (cluster API
+    # server /32 CIDR(s), e.g. from `kubectl get endpoints kubernetes`). Empty
+    # renders the fail-closed 192.0.2.1/32 placeholder in sandbox-isolation.
+    kubernetesApiCidrs: []
   githubApp:
     enabled: false
     secretName: interactive-github-app

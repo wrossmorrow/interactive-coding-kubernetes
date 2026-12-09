@@ -4,6 +4,10 @@
 {{- if and .Values.replicaCount (ne (int .Values.replicaCount) 1) }}
 {{ fail "top-level replicaCount is deprecated; set hub.replicas instead" }}
 {{- end }}
+{{- $egressBackend := ((.Values.sandbox.egress).backend | default "squid") -}}
+{{- if and (ne $egressBackend "squid") (ne $egressBackend "envoy") }}
+{{ fail (printf "sandbox.egress.backend must be \"squid\" or \"envoy\", got %q" $egressBackend) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -46,6 +50,21 @@ spec:
             - --k8s-gateway-url={{ .Values.sandbox.gatewayEndpoint }}
             - --k8s-model-catalog-configmap={{ .Values.sandbox.modelCatalogConfigMap }}
             - --k8s-idle-pause-seconds={{ .Values.sandbox.idlePauseSeconds }}
+            - --k8s-egress-backend={{ $egressBackend }}
+            {{- if eq $egressBackend "envoy" }}
+            {{- with ((.Values.sandbox.egress).envoyImage) }}
+            - --k8s-envoy-image={{ . }}
+            {{- end }}
+            {{- with ((.Values.sandbox.egress).decisionPointImage) }}
+            - --k8s-decision-point-image={{ . }}
+            {{- end }}
+            {{- with ((.Values.sandbox.egress).proctorAddress) }}
+            - --k8s-egress-proctor-address={{ . }}
+            {{- end }}
+            {{- if ((.Values.sandbox.egress).kubernetesApiCidrs) }}
+            - --k8s-api-egress-cidrs={{ .Values.sandbox.egress.kubernetesApiCidrs | join "," }}
+            {{- end }}
+            {{- end }}
             - --wakeup-interval={{ .Values.wakeup.intervalSeconds | default 0 }}
           env:
             {{- if .Values.service.internalPort }}

@@ -1,0 +1,8 @@
+# ext_proc port pinned to the settled 8443 contract; remaining values
+# mirror the SDK defaults (ServerOptions replaces defaults wholesale,
+# so every field must be spelled out).
+extproc_port: 8443
+metrics_http_port: 9090
+max_concurrent_streams: 1000
+unready_propagation_delay_seconds: 5
+termination_grace_period_seconds: 10
