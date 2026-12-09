@@ -21,6 +21,15 @@ app.kubernetes.io/part-of: k8s-agents
 app.kubernetes.io/name: {{ include "k8s-agents.name" . }}
 {{- end -}}
 
+{{- /* Unique prefix for envoy-backend resources in sandboxNamespace (issue
+     #368): combines .Release.Name with the release fullname so two
+     default-value k8s-agents releases sharing one sandbox namespace do not
+     collide on decision-point ServiceAccount/Role/RoleBinding/ConfigMap
+     names. */}}
+{{- define "k8s-agents.envoySandboxPrefix" -}}
+{{- printf "%s-%s" .Release.Name (include "k8s-agents.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- define "k8s-agents.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
 {{- default (include "k8s-agents.fullname" .) .Values.serviceAccount.name -}}
