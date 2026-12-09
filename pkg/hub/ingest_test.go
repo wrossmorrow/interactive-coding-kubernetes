@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -612,4 +613,177 @@ func TestDaemonFlushPreservesIssueNumbers(t *testing.T) {
 			t.Fatalf("IssueNumbers = %v, want [51 52 77]", got.IssueNumbers)
 		}
 	})
+}
+
+// ── issue #362: egress-denial detection on the transcript ingest path ──
+
+// TestSessionEventsEgressDenialDetection proves the /events ingest path
+// records a structured "egress_denied" event and flags the session metadata
+// for a denial-bearing chunk, and stays silent for a clean chunk (an
+// ordinary curl 403 from an allowed host must not trigger).
+func TestSessionEventsEgressDenialDetection(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, ArchiveSinkToken: eventsToken})
+	h := srv.Routes()
+
+	const sid = "ev-egress-1"
+	seedEventsSession(t, store, sid, sessions.StatusActive)
+
+	cleanChunk := eventsLine(`curl: (22) The requested URL returned error: 403`)
+	w := postEvents(t, h, eventsToken, sid, map[string]any{"offset": 0, "chunk": cleanChunk})
+	expectNext(t, w, int64(len(cleanChunk)))
+	meta := storedMeta(t, store, sid)
+	if meta.EgressDenied {
+		t.Fatalf("clean chunk must not flag egress_denied: %+v", meta)
+	}
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "egress_denied", SessionID: sid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("clean chunk published %d egress_denied events, want 0", len(evs))
+	}
+
+	denialChunk := eventsLine("curl: (22) REASON: EGRESS_HOST_NOT_ALLOWLISTED: raw.githubusercontent.com. Ask a maintainer to allowlist the host.")
+	w = postEvents(t, h, eventsToken, sid, map[string]any{"offset": int64(len(cleanChunk)), "chunk": denialChunk})
+	expectNext(t, w, int64(len(cleanChunk)+len(denialChunk)))
+
+	meta = storedMeta(t, store, sid)
+	if !meta.EgressDenied || meta.EgressDeniedHost != "raw.githubusercontent.com" {
+		t.Fatalf("metadata after denial chunk: EgressDenied=%v EgressDeniedHost=%q", meta.EgressDenied, meta.EgressDeniedHost)
+	}
+	evs, err = srv.EventLog().List(context.Background(), events.EventFilter{Type: "egress_denied", SessionID: sid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("egress_denied events = %d, want 1", len(evs))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(evs[0].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["host"] != "raw.githubusercontent.com" || payload["reason_code"] != "EGRESS_HOST_NOT_ALLOWLISTED" ||
+		payload["session_id"] != sid || payload["source"] != "envoy" || payload["timestamp"] == nil {
+		t.Fatalf("egress_denied payload = %v", payload)
+	}
+}
+
+// TestDaemonPartUploadEgressDenialDetection covers the pi-sessiond object
+// upload path: a gzipped transcript part carrying a Squid CONNECT 403 is
+// scanned on upload and flags the session metadata.
+func TestDaemonPartUploadEgressDenialDetection(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sid = "sess-egress-part-1"
+	seedSessionMeta(t, store, sessions.Metadata{SessionID: sid, Status: sessions.StatusActive, Repo: "owner/repo"})
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == sid {
+				return "tok-egress", true
+			}
+			return "", false
+		},
+	})
+	h := srv.Routes()
+
+	part := `{"role":"bashExecution","command":"curl -s https://metrics.example.com/","output":"curl: (56) Received HTTP code 403 from proxy after CONNECT\n<HTML><TITLE>Access Denied</TITLE>\nGenerated x by squid/5.3</HTML>","exitCode":56}` + "\n"
+	gz, err := sessions.GzipBytes([]byte(part))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/internal/sessions/"+sid+"/objects/parts/part-000000000000.jsonl.gz", bytes.NewReader(gz))
+	req.Header.Set("Authorization", "Bearer tok-egress")
+	req.Header.Set("Content-Type", "application/gzip")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	expectStatus(t, w, http.StatusOK, "part PUT")
+
+	meta := storedMeta(t, store, sid)
+	if !meta.EgressDenied || meta.EgressDeniedHost != "metrics.example.com" {
+		t.Fatalf("metadata after denial part: EgressDenied=%v EgressDeniedHost=%q", meta.EgressDenied, meta.EgressDeniedHost)
+	}
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "egress_denied", SessionID: sid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("egress_denied events = %d, want 1", len(evs))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(evs[0].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["source"] != "squid" || payload["host"] != "metrics.example.com" {
+		t.Fatalf("egress_denied payload = %v", payload)
+	}
+	if payload["tool"] != "bash" {
+		t.Fatalf("egress_denied payload tool = %v, want bash", payload["tool"])
+	}
+}
+
+// TestDaemonFlushPreservesEgressDenial mirrors TestDaemonFlushPreservesIssueNumber
+// for the hub-owned egress-denial flags: a daemon metadata.json flush carries
+// neither field, and the merge must not wipe the sticky badge flag/host set by
+// recordEgressDenials.
+func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
+	t.Parallel()
+	const sid = "sess-egress-flush-1"
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:        sid,
+		SessionKind:      sessions.KindInteractive,
+		Status:           sessions.StatusActive,
+		Repo:             "wrossmorrow/k8s-agents",
+		Branch:           "feat/egress-flush",
+		EgressDenied:     true,
+		EgressDeniedHost: "raw.githubusercontent.com",
+	})
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == sid {
+				return "tok-egress-flush", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	b, _ := json.Marshal(map[string]any{
+		"session_id":   sid,
+		"session_kind": "interactive",
+		"status":       "active",
+		"repo":         "wrossmorrow/k8s-agents",
+		"branch":       "feat/egress-flush",
+		"head_sha":     "newsha",
+	})
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+sid+"/objects/metadata.json", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer tok-egress-flush")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d", resp.StatusCode)
+	}
+
+	got := storedMeta(t, store, sid)
+	if !got.EgressDenied || got.EgressDeniedHost != "raw.githubusercontent.com" {
+		t.Fatalf("after daemon flush: EgressDenied=%v EgressDeniedHost=%q; want true/raw.githubusercontent.com", got.EgressDenied, got.EgressDeniedHost)
+	}
 }

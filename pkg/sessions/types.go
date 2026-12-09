@@ -168,6 +168,15 @@ type Metadata struct {
 	// WipPatchBaseSHA is the base SHA recorded by agentrunner for the wip
 	// patch (recorded in metadata.json when the patch is attached).
 	WipPatchBaseSHA string `json:"wip_patch_base_sha,omitempty"`
+	// EgressDenied is a hub-owned observation flag (issue #362): set when the
+	// hub's transcript-ingest egress detector (pkg/hub/egressdetect) sees a
+	// sandbox egress denial (envoy DENY contract or Squid proxy 403) in a
+	// streamed transcript part. Observation only: no approve/request action.
+	// EgressDeniedHost records the first denied host for the session-list
+	// badge. Daemon flushes never carry these fields; the hub merge keeps
+	// them sticky.
+	EgressDenied     bool   `json:"egress_denied,omitempty"`
+	EgressDeniedHost string `json:"egress_denied_host,omitempty"`
 	// Archived marks a hub-owned flag that hides the session/board card from
 	// the default dashboard view. Purely presentational: it never deletes or
 	// mutates any stored objects. Set/cleared by the hub's archive endpoints;
