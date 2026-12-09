@@ -729,3 +729,61 @@ func TestDaemonPartUploadEgressDenialDetection(t *testing.T) {
 		t.Fatalf("egress_denied payload tool = %v, want bash", payload["tool"])
 	}
 }
+
+// TestDaemonFlushPreservesEgressDenial mirrors TestDaemonFlushPreservesIssueNumber
+// for the hub-owned egress-denial flags: a daemon metadata.json flush carries
+// neither field, and the merge must not wipe the sticky badge flag/host set by
+// recordEgressDenials.
+func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
+	t.Parallel()
+	const sid = "sess-egress-flush-1"
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:        sid,
+		SessionKind:      sessions.KindInteractive,
+		Status:           sessions.StatusActive,
+		Repo:             "wrossmorrow/k8s-agents",
+		Branch:           "feat/egress-flush",
+		EgressDenied:     true,
+		EgressDeniedHost: "raw.githubusercontent.com",
+	})
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == sid {
+				return "tok-egress-flush", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	b, _ := json.Marshal(map[string]any{
+		"session_id":   sid,
+		"session_kind": "interactive",
+		"status":       "active",
+		"repo":         "wrossmorrow/k8s-agents",
+		"branch":       "feat/egress-flush",
+		"head_sha":     "newsha",
+	})
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+sid+"/objects/metadata.json", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer tok-egress-flush")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d", resp.StatusCode)
+	}
+
+	got := storedMeta(t, store, sid)
+	if !got.EgressDenied || got.EgressDeniedHost != "raw.githubusercontent.com" {
+		t.Fatalf("after daemon flush: EgressDenied=%v EgressDeniedHost=%q; want true/raw.githubusercontent.com", got.EgressDenied, got.EgressDeniedHost)
+	}
+}

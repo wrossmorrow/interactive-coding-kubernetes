@@ -203,6 +203,11 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if incoming.ExitCode == 0 && existing.ExitCode != 0 {
 		incoming.ExitCode = existing.ExitCode
 	}
+	// Hub-owned egress-denial flags (issue #362) are authoritative: daemon
+	// metadata.json flushes never carry them, so empty incoming values must
+	// never wipe the sticky badge flag/host set by recordEgressDenials.
+	incoming.EgressDenied = existing.EgressDenied
+	incoming.EgressDeniedHost = existing.EgressDeniedHost
 	// Hub-owned archive flag is authoritative: daemon flushes never carry it.
 	incoming.Archived = existing.Archived
 	incoming.ArchivedAt = existing.ArchivedAt
