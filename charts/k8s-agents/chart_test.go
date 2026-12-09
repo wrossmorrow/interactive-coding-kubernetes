@@ -430,6 +430,71 @@ func TestEgressGrantRBACDedupesNamespaces(t *testing.T) {
 	}
 }
 
+// TestEnvoyBackendNamespacesDecisionPointResources asserts (issue #368) that
+// with sandbox.egress.backend=envoy the sandboxNamespace decision-point
+// ServiceAccount/Role/RoleBinding are prefixed with the release fullname and
+// the hub Deployment is told the matching (prefixed) names, so two releases
+// sharing one sandbox namespace do not collide on conventional names.
+func TestEnvoyBackendNamespacesDecisionPointResources(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	renderFor := func(releaseName string) string {
+		cmd := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+			"--release-name", releaseName,
+			"--set", "sandbox.egress.backend=envoy")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm template failed for release %q: %v\n%s", releaseName, err, out)
+		}
+		return string(out)
+	}
+
+	for _, releaseName := range []string{"rel-a", "rel-b"} {
+		out := renderFor(releaseName)
+		prefix := "session-hub" // k8s-agents.fullname default (nameOverride unset)
+		for _, want := range []string{
+			"name: " + prefix + "-decision-point",                         // ServiceAccount + RoleBinding subject
+			"name: " + prefix + "-agentrunner-envoyegress-decision-point", // Role + RoleBinding
+			"--k8s-decision-point-serviceaccount=" + prefix + "-decision-point",
+			"--k8s-envoy-bootstrap-configmap=" + prefix + "-sandbox-envoy-bootstrap",
+			"--k8s-decision-point-server-options-configmap=" + prefix + "-decision-point-server-options",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("release %q render missing %q", releaseName, want)
+			}
+		}
+		// No unprefixed conventional names may remain (issue #368).
+		for _, forbidden := range []string{
+			"name: decision-point\n",                         // unprefixed ServiceAccount/subject
+			"name: agentrunner-envoyegress-decision-point\n", // unprefixed Role/RoleBinding
+		} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("release %q render contains unprefixed %q", releaseName, strings.TrimSpace(forbidden))
+			}
+		}
+	}
+
+	// Custom nameOverride propagates to both the RBAC objects and hub args.
+	cmd := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "nameOverride=myrelease")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template failed with nameOverride: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"name: myrelease-decision-point",
+		"name: myrelease-agentrunner-envoyegress-decision-point",
+		"--k8s-decision-point-serviceaccount=myrelease-decision-point",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("nameOverride render missing %q", want)
+		}
+	}
+}
+
 // TestEgressGrantRBACDefaultSingleNamespace proves the default render grants
 // the egressgrants surface only in the sandbox namespace (no extra bindings,
 // output otherwise unchanged from the pre-#369 chart).
@@ -449,5 +514,12 @@ func TestEgressGrantRBACDefaultSingleNamespace(t *testing.T) {
 	}
 	if strings.Contains(out, "actions-runners") {
 		t.Errorf("default render must not mention actions-runners, got:\n%s", out)
+	}
+}
+
+func TestEnvoyBackendResourcesAbsentForSquid(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "decision-point") {
+		t.Errorf("default squid render must not emit decision-point resources, got:\n%s", out)
 	}
 }

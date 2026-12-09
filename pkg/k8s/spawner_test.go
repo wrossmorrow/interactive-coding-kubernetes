@@ -1774,8 +1774,8 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
 			t.Fatal("AutomountServiceAccountToken must be false")
 		}
-		if pod.Spec.ServiceAccountName != DecisionPointServiceAccountName {
-			t.Errorf("ServiceAccountName = %q, want %q", pod.Spec.ServiceAccountName, DecisionPointServiceAccountName)
+		if pod.Spec.ServiceAccountName != cfg.DecisionPointServiceAccountName {
+			t.Errorf("ServiceAccountName = %q, want %q", pod.Spec.ServiceAccountName, cfg.DecisionPointServiceAccountName)
 		}
 		if len(pod.Spec.InitContainers) != 3 {
 			t.Fatalf("expected 3 initContainers (decision-point, envoy, github-auth), got %d", len(pod.Spec.InitContainers))
@@ -1944,14 +1944,65 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		if err := spawner.ensureNamespacePolicies(context.Background(), spec.HubURL); err != nil {
 			t.Fatalf("ensureNamespacePolicies: %v", err)
 		}
-		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), EnvoyBootstrapConfigMapName, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), cfg.EnvoyBootstrapConfigMapName, metav1.GetOptions{}); err != nil {
 			t.Fatalf("missing envoy bootstrap ConfigMap: %v", err)
 		}
-		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), DecisionPointServerOptionsConfigMapName, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), cfg.DecisionPointServerOptionsConfigMapName, metav1.GetOptions{}); err != nil {
 			t.Fatalf("missing decision-point options ConfigMap: %v", err)
 		}
 		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), EgressConfigMapName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("squid ConfigMap should not exist in envoy mode, got err=%v", err)
+		}
+	})
+
+	t.Run("custom envoy object names flow through render and ensureNamespacePolicies (issue #368)", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		cfg := PodConfig{
+			Namespace:                               "interactive-sessions",
+			EgressBackend:                           EgressBackendEnvoy,
+			KubernetesAPIEgressCIDRs:                []string{"10.96.0.1/32"},
+			EnvoyBootstrapConfigMapName:             "rel-a-sandbox-envoy-bootstrap",
+			DecisionPointServerOptionsConfigMapName: "rel-a-decision-point-server-options",
+			DecisionPointServiceAccountName:         "rel-a-decision-point",
+		}.WithDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+
+		pod := BuildSandboxPod(cfg, spec)
+		if pod.Spec.ServiceAccountName != "rel-a-decision-point" {
+			t.Errorf("ServiceAccountName = %q, want custom %q", pod.Spec.ServiceAccountName, "rel-a-decision-point")
+		}
+		vols := map[string]*corev1.Volume{}
+		for i := range pod.Spec.Volumes {
+			vols[pod.Spec.Volumes[i].Name] = &pod.Spec.Volumes[i]
+		}
+		opts, ok := vols["server-options"]
+		if !ok || opts.ConfigMap == nil || opts.ConfigMap.LocalObjectReference.Name != "rel-a-decision-point-server-options" {
+			t.Errorf("server-options volume should reference custom options ConfigMap, got %+v", opts)
+		}
+		bs, ok := vols["envoy-bootstrap"]
+		if !ok || bs.ConfigMap == nil || bs.ConfigMap.LocalObjectReference.Name != "rel-a-sandbox-envoy-bootstrap" {
+			t.Errorf("envoy-bootstrap volume should reference custom bootstrap ConfigMap, got %+v", bs)
+		}
+
+		spawner := NewPodSpawner(cs, cfg, nil)
+		spawner.skipHealthCheck = true
+		if err := spawner.ensureNamespacePolicies(context.Background(), spec.HubURL); err != nil {
+			t.Fatalf("ensureNamespacePolicies: %v", err)
+		}
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), "rel-a-sandbox-envoy-bootstrap", metav1.GetOptions{}); err != nil {
+			t.Fatalf("missing custom-named envoy bootstrap ConfigMap: %v", err)
+		}
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), "rel-a-decision-point-server-options", metav1.GetOptions{}); err != nil {
+			t.Fatalf("missing custom-named decision-point options ConfigMap: %v", err)
+		}
+		// Default-named ConfigMaps must not be created when custom names are set.
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), EnvoyBootstrapConfigMapName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Errorf("default-named bootstrap ConfigMap must not exist with custom names, got err=%v", err)
+		}
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), DecisionPointServerOptionsConfigMapName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Errorf("default-named options ConfigMap must not exist with custom names, got err=%v", err)
 		}
 	})
 }

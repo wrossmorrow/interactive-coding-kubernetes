@@ -58,6 +58,9 @@ spec:
             - --k8s-idle-pause-seconds={{ .Values.sandbox.idlePauseSeconds }}
             - --k8s-egress-backend={{ $egressBackend }}
             {{- if eq $egressBackend "envoy" }}
+            - --k8s-envoy-bootstrap-configmap={{ include "k8s-agents.fullname" . }}-sandbox-envoy-bootstrap
+            - --k8s-decision-point-server-options-configmap={{ include "k8s-agents.fullname" . }}-decision-point-server-options
+            - --k8s-decision-point-serviceaccount={{ include "k8s-agents.fullname" . }}-decision-point
             {{- with ((.Values.sandbox.egress).envoyImage) }}
             - --k8s-envoy-image={{ . }}
             {{- end }}
