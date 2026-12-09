@@ -78,6 +78,7 @@ func main() {
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace          = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
+		k8sEgressGrantNS      = flag.String("k8s-egress-grant-namespaces", envOr("K8S_EGRESS_GRANT_NAMESPACES", ""), "comma-separated namespaces the hub lists/decides EgressGrant CRs in (issue #369); defaults to --k8s-namespace")
 		k8sImageRepo          = flag.String("k8s-image-repo", envOr("K8S_SANDBOX_IMAGE_REPO", "ghcr.io/wrossmorrow"), "container registry/repo for sandbox images")
 		k8sImageTag           = flag.String("k8s-image-tag", envOr("K8S_SANDBOX_IMAGE_TAG", "latest"), "image tag for sandbox images")
 		k8sGatewayURL         = flag.String("k8s-gateway-url", envOr("AGENT_GATEWAY_URL", "http://agent-router.ai-gateway.svc.cluster.local:8080/v1"), "Agent Router OpenAI-compatible base URL")
@@ -197,7 +198,7 @@ func main() {
 		tokenLookup        func(string) (string, bool)
 		analystTokenLookup func(string) (string, bool)
 		egressGrantClient  dynamic.Interface
-		egressGrantNS      string
+		egressGrantNSs     []string
 	)
 	onExit := func(id string) {
 		if srv != nil {
@@ -236,7 +237,14 @@ func main() {
 			log.Fatalf("init kubernetes dynamic client: %v", derr)
 		}
 		egressGrantClient = dyn
-		egressGrantNS = *k8sNamespace
+		for _, ns := range strings.Split(*k8sEgressGrantNS, ",") {
+			if trimmed := strings.TrimSpace(ns); trimmed != "" {
+				egressGrantNSs = append(egressGrantNSs, trimmed)
+			}
+		}
+		if len(egressGrantNSs) == 0 {
+			egressGrantNSs = []string{*k8sNamespace} // default: the sandbox namespace, as before
+		}
 		var apiCIDRs []string
 		for _, c := range strings.Split(*k8sAPIEgressCIDRs, ",") {
 			if trimmed := strings.TrimSpace(c); trimmed != "" {
@@ -356,7 +364,7 @@ func main() {
 		RepoListCacheTTL:         repoCacheTTL,
 		GitHubWebhookSecret:      *githubWebhookSecret,
 		EgressGrantClient:        egressGrantClient,
-		EgressGrantNamespace:     egressGrantNS,
+		EgressGrantNamespaces:    egressGrantNSs,
 	})
 	if strings.TrimSpace(*githubWebhookSecret) != "" {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")

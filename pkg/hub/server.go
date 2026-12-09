@@ -56,10 +56,12 @@ type Config struct {
 	// EgressGrantClient is the optional dynamic client over
 	// egress.agentrunner.dev/v1alpha1 EgressGrant CRs backing the
 	// /api/egress-grants read/approve surface (issue #363); nil disables the
-	// surface. EgressGrantNamespace scopes the list (sandbox namespace).
-	EgressGrantClient    dynamic.Interface
-	EgressGrantNamespace string
-	ProvisionTimeout     time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
+	// surface. EgressGrantNamespaces scopes the list/decision surface to the
+	// given namespaces (issue #369: multiple, e.g. sandbox + CI-runner
+	// namespaces); an empty list disables the surface like a nil client.
+	EgressGrantClient     dynamic.Interface
+	EgressGrantNamespaces []string
+	ProvisionTimeout      time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
 }
 
 // Server is the session-hub HTTP control plane.
@@ -210,7 +212,9 @@ func NewServer(cfg Config) *Server {
 		githubWebhookHandler:     cfg.GitHubWebhookHandler,
 	}
 	if cfg.EgressGrantClient != nil {
-		srv.egressGrants = newEgressGrantStore(cfg.EgressGrantClient, cfg.EgressGrantNamespace)
+		if st := newEgressGrantStore(cfg.EgressGrantClient, cfg.EgressGrantNamespaces); len(st.namespaces) > 0 {
+			srv.egressGrants = st
+		}
 	}
 	return srv
 }

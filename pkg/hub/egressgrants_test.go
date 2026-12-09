@@ -77,10 +77,10 @@ func newGrantTestServer(t *testing.T, dyn dynamic.Interface, auth hub.AuthConfig
 		t.Fatal(err)
 	}
 	srv := hub.NewServer(hub.Config{
-		Store:                store,
-		Auth:                 auth,
-		EgressGrantClient:    dyn,
-		EgressGrantNamespace: "agentrun",
+		Store:                 store,
+		Auth:                  auth,
+		EgressGrantClient:     dyn,
+		EgressGrantNamespaces: []string{"agentrun"},
 	})
 	return srv, store
 }
@@ -412,15 +412,29 @@ func TestParseEgressGrantApprovedExpiry(t *testing.T) {
 }
 
 // TestEgressGrantDecisionNamespacePinned proves the decision endpoint
-// refuses grants outside the hub's configured EgressGrantNamespace, so the
+// refuses grants outside the hub's configured EgressGrantNamespaces, so the
 // decision surface matches what the list endpoint exposes even if the
-// hub's Role is ever widened.
+// hub's Role is ever widened, while a grant in a managed namespace still
+// succeeds (issue #369: multiple managed namespaces).
 func TestEgressGrantDecisionNamespacePinned(t *testing.T) {
 	t.Parallel()
-	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
-	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{Mode: "proxy-headers"})
+	dyn := newGrantFakeClient(
+		grantObj("agentrun", "escalation-1", nil, nil),
+		grantObj("actions-runners", "escalation-2", nil, nil),
+	)
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                 store,
+		Auth:                  hub.AuthConfig{Mode: "proxy-headers"},
+		EgressGrantClient:     dyn,
+		EgressGrantNamespaces: []string{"agentrun", "actions-runners"},
+	})
 	h := srv.Routes()
 
+	// Unmanaged namespace: refused with 400 before any API traffic.
 	rec, body := grantPost(t, h, "/api/egress-grants/elsewhere/escalation-1/approve", map[string]string{
 		"X-Forwarded-User": "alice",
 	})
@@ -430,12 +444,109 @@ func TestEgressGrantDecisionNamespacePinned(t *testing.T) {
 	if body["success"] != false {
 		t.Fatalf("foreign-namespace approve body = %v, want success:false", body)
 	}
-	// The refusal happens before any API traffic: the hub must not even
-	// patch (or otherwise touch) a grant outside its namespace.
 	for _, a := range dyn.Actions() {
 		if a.GetNamespace() == "elsewhere" {
 			t.Fatalf("hub issued %+v against a foreign namespace", a)
 		}
+	}
+
+	// A second managed namespace: decision succeeds with attribution.
+	rec, body = grantPost(t, h, "/api/egress-grants/actions-runners/escalation-2/approve", map[string]string{
+		"X-Forwarded-User": "bob",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("managed-namespace approve status = %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	grant, _ := body["grant"].(map[string]any)
+	if grant["state"] != "approved" || grant["approvedBy"] != "bob" || grant["namespace"] != "actions-runners" {
+		t.Fatalf("approved grant = %v", grant)
+	}
+}
+
+// TestEgressGrantListSpansNamespaces proves ListEgressGrants merges grants
+// across every configured namespace (issue #369), sorted by createdAt then
+// namespace, and that each namespace is listed independently.
+func TestEgressGrantListSpansNamespaces(t *testing.T) {
+	t.Parallel()
+	older := func(meta map[string]any) {
+		meta["creationTimestamp"] = "2026-12-09T09:00:00Z"
+	}
+	dyn := newGrantFakeClient(
+		// Same timestamp in both namespaces: sort must tie-break on namespace.
+		grantObj("actions-runners", "runner-grant", nil, older),
+		grantObj("agentrun", "sandbox-grant", nil, older),
+		grantObj("actions-runners", "older-runner-grant", nil, func(meta map[string]any) {
+			meta["creationTimestamp"] = "2026-12-09T08:00:00Z"
+		}),
+	)
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                 store,
+		Auth:                  hub.AuthConfig{},
+		EgressGrantClient:     dyn,
+		EgressGrantNamespaces: []string{"agentrun", "actions-runners"},
+	})
+
+	rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	grants, _ := body["grants"].([]any)
+	if len(grants) != 3 {
+		t.Fatalf("grants = %d, want 3 (%v)", len(grants), body["grants"])
+	}
+	type ref struct{ ns, name string }
+	got := make([]ref, 0, len(grants))
+	for _, g := range grants {
+		m := g.(map[string]any)
+		got = append(got, ref{m["namespace"].(string), m["name"].(string)})
+	}
+	// createdAt 08:00 wins first, then the 09:00 pair sorted by namespace.
+	if got[0] != (ref{"actions-runners", "older-runner-grant"}) {
+		t.Fatalf("first grant = %+v, want actions-runners/older-runner-grant", got[0])
+	}
+	if got[1] != (ref{"actions-runners", "runner-grant"}) || got[2] != (ref{"agentrun", "sandbox-grant"}) {
+		t.Fatalf("same-timestamp grants not sorted by namespace: %+v", got[1:])
+	}
+	// One independent List call per configured namespace.
+	listed := map[string]int{}
+	for _, a := range dyn.Actions() {
+		if a.GetVerb() == "list" {
+			listed[a.GetNamespace()]++
+		}
+	}
+	if listed["agentrun"] != 1 || listed["actions-runners"] != 1 {
+		t.Fatalf("list actions per namespace = %v, want 1 each", listed)
+	}
+}
+
+// TestEgressGrantSurfaceDisabledWithEmptyNamespaces proves an empty
+// EgressGrantNamespaces list disables the surface even when a dynamic client
+// is wired (issue #369: parity with a nil client).
+func TestEgressGrantSurfaceDisabledWithEmptyNamespaces(t *testing.T) {
+	t.Parallel()
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                 store,
+		Auth:                  hub.AuthConfig{},
+		EgressGrantClient:     dyn,
+		EgressGrantNamespaces: []string{"  ", ""}, // all-empty after trim: disabled
+	})
+
+	rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
+	if rec.Code != http.StatusOK || body["enabled"] != false {
+		t.Fatalf("disabled list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec, _ = grantPost(t, srv.Routes(), "/api/egress-grants/agentrun/escalation-1/approve", map[string]string{"X-Forwarded-User": "alice"})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("disabled approve status = %d, want 404", rec.Code)
 	}
 }
 

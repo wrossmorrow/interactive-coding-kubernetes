@@ -19,13 +19,6 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "create", "update"]
-  # EgressGrant escalation surface (issue #363): the hub lists pending
-  # egress.agentrunner.dev escalations and patches the approval fields
-  # (spec.state/approvedBy/approvedAt) for the one-click approve action.
-  # The hub never creates, extends, or deletes grants.
-  - apiGroups: ["egress.agentrunner.dev"]
-    resources: ["egressgrants"]
-    verbs: ["get", "list", "watch", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -42,6 +35,44 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "k8s-agents.fullname" . }}-sandbox-manager
+{{- /* EgressGrant escalation surface (issues #363/#369): a dedicated
+       egressgrants-only Role + RoleBinding per namespace so CI-runner
+       namespaces receive only the grant surface — never the sandbox-manager
+       Role's pods/secrets/configmaps/networkpolicies. Default: the sandbox
+       namespace only, matching prior behavior. */}}
+{{- range (.Values.egressGrantNamespaces | default (list .Values.sandboxNamespace)) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "k8s-agents.fullname" $ }}-egress-grants
+  namespace: {{ . }}
+  labels:
+    {{- include "k8s-agents.labels" $ | nindent 4 }}
+rules:
+  # The hub lists pending egress.agentrunner.dev escalations and patches the
+  # approval fields (spec.state/approvedBy/approvedAt) for the one-click
+  # approve action. The hub never creates, extends, or deletes grants.
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["get", "list", "watch", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "k8s-agents.fullname" $ }}-egress-grants
+  namespace: {{ . }}
+  labels:
+    {{- include "k8s-agents.labels" $ | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "k8s-agents.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "k8s-agents.fullname" $ }}-egress-grants
+{{- end }}
 {{- if eq ((.Values.sandbox.egress).backend | default "squid") "envoy" }}
 ---
 apiVersion: v1
