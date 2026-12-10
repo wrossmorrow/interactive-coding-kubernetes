@@ -202,6 +202,19 @@ const statsExpandedKeys = new Set();
 // with its text. Entries are deleted on Cancel or successful dispatch/link.
 const openGuidanceByKey = new Map();
 
+// Repaint-safe failure restore for the guidance panels (PR #380 review): if
+// an SSE repaint lands while a dispatch/link POST is in flight, the captured
+// guidance/feedback elements are detached and re-opening them would mutate an
+// off-DOM subtree the user never sees. In that case persist the failure on
+// the openGuidanceByKey entry (keeping the typed text, clearing pending) and
+// refetch the board, so addBoardActions' re-apply block re-opens the panel
+// with the error visible on the live card.
+function restoreGuidanceAfterRepaint(key, entry, errText) {
+  const cur = openGuidanceByKey.get(key) || entry;
+  openGuidanceByKey.set(key, { ...cur, pending: false, err: errText });
+  void loadBoard();
+}
+
 // Standalone toggle state and last board payload (for in-place re-renders).
 let showStandaloneCards = false;
 let lastBoardData = null;
@@ -643,6 +656,9 @@ function addBoardActions(wrap, card) {
   const showLinkIssueGuidance = () => {
     const key = cardKey(card);
     const prev = openGuidanceByKey.get(key);
+    // Carry a failure persisted by the repaint-detached catch path across
+    // the entry replacement so it can be surfaced below.
+    const carriedErr = prev && prev.err;
     openGuidanceByKey.set(key, { mode: "link", prNumber: 0, text: prev && prev.mode === "link" ? prev.text : "" });
     const open = openGuidanceByKey.get(key);
     guidance.hidden = false;
@@ -687,10 +703,17 @@ function addBoardActions(wrap, card) {
         setCardFeedback(feedback, n > 0 ? `✓ linked issue #${n}` : "✓ issue unlinked", "ok");
         void loadBoard();
       } catch (e) {
-        // Re-open the panel with the typed text intact so a failure never
-        // strands the user in an idle UI with no visible form.
-        showLinkIssueGuidance();
-        setCardFeedback(feedback, e && e.message ? e.message : "link failed", "err");
+        const errText = e && e.message ? e.message : "link failed";
+        if (guidance.isConnected) {
+          // Re-open the panel with the typed text intact so a failure never
+          // strands the user in an idle UI with no visible form.
+          showLinkIssueGuidance();
+          setCardFeedback(feedback, errText, "err");
+        } else {
+          // A repaint detached this card mid-POST: surface the failure on
+          // the fresh card instead of the off-DOM subtree below.
+          restoreGuidanceAfterRepaint(key, open, errText);
+        }
       } finally {
         setBusy(false);
       }
@@ -701,11 +724,20 @@ function addBoardActions(wrap, card) {
     const inputRow = el("div", "guidance-link-row");
     inputRow.append(label, issueInput);
     guidance.append(inputRow, acts);
+    // Surface a failure persisted by the repaint-detached catch path, if any.
+    if (carriedErr) {
+      const cur = openGuidanceByKey.get(key);
+      if (cur) delete cur.err;
+      setCardFeedback(feedback, carriedErr, "err");
+    }
   };
 
   const showGuidance = (mode, prNumberArg) => {
     const key = cardKey(card);
     const prev = openGuidanceByKey.get(key);
+    // Carry a failure persisted by the repaint-detached catch path across
+    // the entry replacement so it can be surfaced below.
+    const carriedErr = prev && prev.err;
     openGuidanceByKey.set(key, { mode, prNumber: prNumberArg || 0, text: prev && prev.mode === mode ? prev.text : "" });
     const open = openGuidanceByKey.get(key);
     guidance.hidden = false;
@@ -739,10 +771,17 @@ function addBoardActions(wrap, card) {
         setCardFeedback(feedback, mode === "solve" ? "✓ /solve dispatched" : "✓ /fix dispatched", "ok");
         void loadBoard();
       } catch (e) {
-        // Re-open the panel with the typed instructions intact so a failure
-        // never strands the user in an idle UI with no visible form.
-        showGuidance(mode, prNumberArg);
-        setCardFeedback(feedback, e && e.message ? e.message : "action failed", "err");
+        const errText = e && e.message ? e.message : "action failed";
+        if (guidance.isConnected) {
+          // Re-open the panel with the typed instructions intact so a
+          // failure never strands the user in an idle UI with no visible form.
+          showGuidance(mode, prNumberArg);
+          setCardFeedback(feedback, errText, "err");
+        } else {
+          // A repaint detached this card mid-POST: surface the failure on
+          // the fresh card instead of the off-DOM subtree below.
+          restoreGuidanceAfterRepaint(key, open, errText);
+        }
       } finally {
         setBusy(false);
       }
@@ -751,6 +790,12 @@ function addBoardActions(wrap, card) {
     cancel.onclick = () => { openGuidanceByKey.delete(key); guidance.hidden = true; guidance.textContent = ""; };
     acts.append(go, cancel);
     guidance.append(ta, acts);
+    // Surface a failure persisted by the repaint-detached catch path, if any.
+    if (carriedErr) {
+      const cur = openGuidanceByKey.get(key);
+      if (cur) delete cur.err;
+      setCardFeedback(feedback, carriedErr, "err");
+    }
   };
 
   const wireButton = (label, onClick, disabledAlways = false) => {

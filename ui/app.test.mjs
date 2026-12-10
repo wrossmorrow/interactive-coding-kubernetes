@@ -91,17 +91,36 @@ class FakeElement {
     this.onsubmit = null;
   }
   get textContent() { return this._text; }
-  set textContent(v) { this._text = typeof v === "string" ? v : String(v ?? ""); this.children = []; }
+  set textContent(v) {
+    this._text = typeof v === "string" ? v : String(v ?? "");
+    // Clearing content detaches children (like the real DOM); mark them so
+    // isConnected() on a stale card subtree reports false.
+    for (const c of this.children) if (c instanceof FakeElement) c._detached = true;
+    this.children = [];
+  }
+  // Fake-DOM equivalent of the real isConnected: an element is connected
+  // unless its ancestor chain (via append() parent tracking) passes through
+  // a cleared/detached element.
+  get isConnected() {
+    let n = this;
+    while (n instanceof FakeElement) {
+      if (n._detached) return false;
+      if (!(n.parentNode instanceof FakeElement)) return true;
+      n = n.parentNode;
+    }
+    return false;
+  }
   get childElementCount() { return this.children.length; }
   append(...nodes) {
     for (const n of nodes) {
       if (n == null) continue;
-      if (n instanceof FakeElement) n.parentNode = this;
+      if (n instanceof FakeElement) { n.parentNode = this; n._detached = false; }
       this.children.push(n instanceof FakeElement ? n : { text: String(n) });
     }
   }
   remove() {}
   replaceChildren(...nodes) {
+    for (const c of this.children) if (c instanceof FakeElement) c._detached = true;
     this.children = [];
     this.append(...nodes);
   }
@@ -146,7 +165,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
-  egressGrants = null, egressDecisionFail = null } = {}) {
+  egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -200,6 +219,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // releaseIssues() resolves it (used to mutate modal state while an issue
   // submit is in flight, issue #269 review).
   let issuesGate = null;
+  // When armed, POST /api/sessions/{id}/settings awaits its gate until
+  // releaseSettings() resolves it (issue #380 review: hold a Link Issue #
+  // POST in flight across an SSE board repaint).
+  let settingsGate = null;
   // When armed, POST /s/{id}/api/flush awaits its gate until releaseFlush()
   // resolves it (issue #317 modal-race regression test: hold the submit-issue
   // draft fetch in flight while a newer modal opens).
@@ -308,6 +331,8 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ success: true, grant: { namespace: parts[3], name: parts[4], state: decision === "approve" ? "approved" : "denied" } });
     }
     if (url === `/api/sessions/${meta.session_id}/settings` && method === "POST") {
+        if (settingsGate) await settingsGate.promise;
+        if (settingsActionFailMsg) return { ok: false, status: 403, statusText: "Forbidden", json: async () => ({ success: false, error: settingsActionFailMsg }) };
         return ok({ ...meta, ...(body || {}) });
     }
     if (/^\/api\/sessions\/[^/]+\/(archive|unarchive)$/.test(url) && method === "POST") {
@@ -585,6 +610,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!issuesGate) return;
       const g = issuesGate;
       issuesGate = null;
+      g.resolve();
+    },
+    holdSettings() {
+      if (settingsGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      settingsGate = { promise, resolve };
+    },
+    releaseSettings() {
+      if (!settingsGate) return;
+      const g = settingsGate;
+      settingsGate = null;
       g.resolve();
     },
     holdFlush() {
@@ -3218,6 +3255,82 @@ test("an SSE repaint during an in-flight dispatch does not re-open the guidance 
     return g3 && g3.hidden === true;
   }, { timeoutMs: 3000, what: "panel stays closed after the pending dispatch resolves" });
   assert.equal(env.boardActionCalls().filter((c) => c.url === "/api/board/solve").length, 1, "still exactly one solve POST overall");
+});
+
+test("a dispatch failure after an SSE repaint detached the card restores the panel and error on the fresh card (issue #380 review)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardActionFail: 403, boardResponse: issueBoardResponse() });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  env.holdIssues(); // keep POST /api/board/solve in flight across the repaint
+  const { guidance, ta } = openSolveGuidance(env);
+  ta.value = "survive the repaint";
+  ta._fire("input");
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve"), { what: "in-flight Solve POST" });
+
+  // Repaint while the POST is pending: the stale card (and its guidance /
+  // feedback elements) is detached; the pending entry keeps the panel closed.
+  const before = env.boardCalls();
+  const staleCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch" });
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    return card && card !== staleCard;
+  }, { timeoutMs: 3000, what: "board repaint mid-dispatch" });
+
+  // Release the POST with a 403: the catch must notice the captured guidance
+  // is detached and repaint instead of mutating the off-DOM subtree, so the
+  // re-apply path re-opens the panel with the error on the live card.
+  env.releaseIssues();
+  await waitFor(() => {
+    const { guidance: g3, ta: ta3 } = currentGuidanceState(env);
+    return g3 && g3.hidden === false && ta3 && ta3.value === "survive the repaint";
+  }, { timeoutMs: 3000, what: "panel restored on the live card after the failure" });
+  const fb = findElement(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, (e) => (e.className || "").includes("board-action-feedback"));
+  assert.ok(fb && !fb.hidden, "failure feedback is shown on the fresh card");
+  assert.ok(fb.textContent.includes("forbidden"), "the failed POST's error message is visible");
+});
+
+test("a Link Issue # failure after an SSE repaint detached the card restores the panel and error on the fresh card (issue #380 review)", async () => {
+  const env = await bootApp({
+    meResponse: writeMe,
+    settingsActionFailMsg: "forbidden: github actions require proxy-headers auth",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [plannerCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Link Issue #"), { what: "card Link Issue #" });
+  env.holdSettings(); // keep the settings POST in flight across the repaint
+  findButtonByText(env.element("#board"), "Link Issue #").click();
+  const issueInput = walkElements(env.element("#board")).find((e) => e.tagName === "INPUT" && (e.className || "").includes("board-link-issue-input"));
+  assert.ok(issueInput, "issue number input shown");
+  issueInput.value = "74";
+  issueInput._fire("input"); // persist the typed number into the open entry
+  const linkButton = walkElements(env.element("#board")).find((e) => e.tagName === "BUTTON" && e.textContent === "Link");
+  assert.ok(linkButton, "Link button shown");
+  linkButton.click();
+  await waitFor(() => env.settingsCalls().length > 0, { what: "in-flight settings POST" });
+
+  // Repaint while the POST is pending: the stale card is detached; the
+  // pending entry keeps the panel closed on the fresh card.
+  const before = env.boardCalls();
+  const staleCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch" });
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    return card && card !== staleCard;
+  }, { timeoutMs: 3000, what: "board repaint mid-link" });
+
+  // Release the POST with a failure: the link panel must re-appear on the
+  // live card with the typed issue number and the error visible.
+  env.releaseSettings();
+  await waitFor(() => {
+    const input = walkElements(env.element("#board")).find((e) => e.tagName === "INPUT" && (e.className || "").includes("board-link-issue-input"));
+    return input && input.value === "74";
+  }, { timeoutMs: 3000, what: "link panel restored on the live card after the failure" });
+  const fb = findElement(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, (e) => (e.className || "").includes("board-action-feedback"));
+  assert.ok(fb && !fb.hidden, "failure feedback is shown on the fresh card");
+  assert.ok(fb.textContent.includes("forbidden"), "the failed POST's error message is visible");
 });
 
 test("upstream 403 renders inline feedback on the card and keeps board + sessions view usable", async () => {
