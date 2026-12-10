@@ -3605,6 +3605,88 @@ test("a successful Link Issue # landing just before an in-flight repaint surface
   assert.equal(env.settingsCalls().length, 1, "still exactly one settings POST");
 });
 
+test("a re-keyed ✓ marker never clobbers the host card's own open guidance entry (issue #380 review)", async () => {
+  // Two visible cards: an issue:74 card (host) and a standalone planner card.
+  // Open the Solve panel on the host card with typed text, then link the
+  // planner session to issue 74 so the standalone card re-keys onto the host.
+  // The re-homed ✓ must not overwrite the host's open entry: doing so would
+  // discard the typed instructions (or a pending dispatch marker).
+  const boardResponse = {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [
+      {
+        repo: "owner/repo",
+        issue_number: 74,
+        issue: { number: 74, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/74" },
+        pr_number: 0,
+        pr: null,
+        checks: [],
+        main_build: null,
+        policy: null,
+        sessions: [],
+        stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+      },
+      JSON.parse(JSON.stringify(plannerCard)),
+    ],
+  };
+  const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 2, { what: "issue + planner cards" });
+
+  // Open the Solve panel on the host (issue:74) card and type instructions.
+  const hostCard = findChildrenByClass(env.element("#board"), "board-card")
+    .find((c) => !!findButtonByText(c, "Solve"));
+  assert.ok(hostCard, "issue card present");
+  findButtonByText(hostCard, "Solve").click();
+  const hostTa = walkElements(findElement(hostCard, (e) => (e.className || "").includes("board-guidance")))
+    .find((e) => e.tagName === "TEXTAREA");
+  assert.ok(hostTa, "host guidance textarea present");
+  hostTa.value = "keep the host entry";
+  hostTa._fire("input");
+
+  // Link the standalone planner session to issue 74: the POST succeeds and
+  // the ✓ marker persists on the standalone entry with the planner session id.
+  const plannerCardEl = findChildrenByClass(env.element("#board"), "board-card")
+    .find((c) => !!findButtonByText(c, "Link Issue #"));
+  assert.ok(plannerCardEl, "planner card present");
+  findButtonByText(plannerCardEl, "Link Issue #").click();
+  const issueInput = walkElements(plannerCardEl).find((e) => e.tagName === "INPUT" && (e.className || "").includes("board-link-issue-input"));
+  assert.ok(issueInput, "issue number input shown");
+  issueInput.value = "74";
+  issueInput._fire("input");
+  const linkButton = walkElements(plannerCardEl).find((e) => e.tagName === "BUTTON" && e.textContent === "Link");
+  assert.ok(linkButton, "Link button shown");
+  linkButton.click();
+  await waitFor(() => env.settingsCalls().length > 0, { what: "in-flight settings POST" });
+  await waitFor(() => {
+    const fb = findElement(plannerCardEl, (e) => (e.className || "").includes("board-action-feedback"));
+    return fb && !fb.hidden && /linked issue #74/.test(fb.textContent);
+  }, { timeoutMs: 3000, what: "link resolved with the ✓ confirmation" });
+
+  // Simulate the hub's post-link payload: the planner session lands on the
+  // issue:74 card (closed, carrying the issue number) and the standalone
+  // card leaves the payload — so the standalone key vanishes on the repaint
+  // and the re-home path kicks in.
+  boardResponse.cards[0].sessions = [
+    { session_id: "sess_1", session_name: "plan-issue", session_kind: "planner", status: "closed", issue_number: 74, updated_at: "2025-01-02T00:00:00Z" },
+  ];
+  boardResponse.cards = [boardResponse.cards[0]];
+
+  const before = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { timeoutMs: 3000, what: "standalone card gone after the re-key" });
+
+  // The host card's open Solve panel must survive the re-key repaint with
+  // its typed text intact: the re-homed ✓ adds nothing the host needs, so
+  // the host's own entry must win over the clobber.
+  await waitFor(() => {
+    const { guidance, ta: freshTa } = currentGuidanceState(env);
+    return guidance && guidance.hidden === false && freshTa && freshTa.value === "keep the host entry";
+  }, { timeoutMs: 3000, what: "host panel and typed text survive the re-key repaint" });
+  assert.equal(env.settingsCalls().length, 1, "still exactly one settings POST");
+});
+
 test("upstream 403 renders inline feedback on the card and keeps board + sessions view usable", async () => {
   const env = await bootApp({ meResponse: wipMe, boardActionFail: 403, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardIssueOnlyCard] } });
   env.element("#view-factory").click();

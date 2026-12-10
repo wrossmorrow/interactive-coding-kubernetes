@@ -2374,13 +2374,17 @@ function populateBoardCards(container) {
     // linking a planner session to an issue re-keys the card (standalone →
     // issue:N), so drop-in deletion would orphan the confirmation. Re-home
     // it onto the present card carrying the same sessions so the re-apply
-    // block still paints it there.
+    // block still paints it there — but only when the host card has no entry
+    // of its own: clobbering an entry the host already holds (e.g. an open
+    // panel's typed text or a pending dispatch marker) would silently
+    // discard it and re-enable a duplicate-submit button, while a pending
+    // dispatch persists its own ok marker when it resolves.
     if (e && e.ok && Array.isArray(e.sessions) && e.sessions.length) {
       const host = allCards.find((c) => {
         const ids = new Set(liveCardSessions(c).map((s) => s && s.session_id));
         return e.sessions.some((id) => ids.has(id));
       });
-      if (host) openGuidanceByKey.set(cardKey(host), { ...e });
+      if (host && !openGuidanceByKey.has(cardKey(host))) openGuidanceByKey.set(cardKey(host), { ...e });
     }
   }
   const base = showStandaloneCards ? allCards : allCards.filter(isPipelineCard);
