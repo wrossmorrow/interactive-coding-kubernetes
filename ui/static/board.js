@@ -1854,7 +1854,17 @@ function extractIssueDraft(text) {
   const title = titleMatch ? titleMatch[1].trim() : (headingMatch ? headingMatch[1].trim() : "");
   const problemMatch = /^##\s+Problem\s*$/m.exec(raw);
   if (problemMatch) {
-    return { title, body: raw.slice(problemMatch.index).trim() };
+    // Keep draft-level metadata between the Title line and ## Problem (e.g.
+    // "Depends on: <earlier draft title>") so dependency resolution at submit
+    // time still sees it (issue #375).
+    let head = "";
+    const titleLine = titleMatch || headingMatch;
+    if (titleLine) {
+      const afterTitle = titleLine.index + titleLine[0].length;
+      if (afterTitle < problemMatch.index) head = raw.slice(afterTitle, problemMatch.index).trim();
+    }
+    const problemBody = raw.slice(problemMatch.index).trim();
+    return { title, body: head ? head + "\n" + problemBody : problemBody };
   }
   let body = raw;
   if (titleMatch) {
