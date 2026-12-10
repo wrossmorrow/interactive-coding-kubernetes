@@ -3342,6 +3342,82 @@ test("a Link Issue # failure after an SSE repaint detached the card restores the
   assert.ok(fb.textContent.includes("forbidden"), "the failed POST's error message is visible");
 });
 
+test("a successful dispatch after an SSE repaint detached the card paints the confirmation on the fresh card (issue #380 review)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: issueBoardResponse() });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  env.holdIssues(); // keep POST /api/board/solve in flight across the repaint
+  const { guidance, ta } = openSolveGuidance(env);
+  ta.value = "confirm across the repaint";
+  ta._fire("input");
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve"), { what: "in-flight Solve POST" });
+
+  // Repaint while the POST is pending: the stale card (and its feedback
+  // element) is detached; the pending entry keeps the panel closed.
+  const before = env.boardCalls();
+  const staleCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch" });
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    return card && card !== staleCard;
+  }, { timeoutMs: 3000, what: "board repaint mid-dispatch" });
+
+  // Release the POST with success: the ✓ confirmation must land on the
+  // fresh card's feedback (persisted ok marker) instead of being painted
+  // onto the detached element where the user never sees it.
+  env.releaseIssues();
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    const fbe = card && findElement(card, (e) => (e.className || "").includes("board-action-feedback"));
+    return fbe && fbe.hidden === false && fbe.textContent.includes("/solve dispatched");
+  }, { timeoutMs: 3000, what: "success confirmation on the fresh card" });
+  const { guidance: g3 } = currentGuidanceState(env);
+  assert.ok(g3 && g3.hidden === true, "guidance panel stays closed after the successful dispatch");
+  assert.equal(env.boardActionCalls().filter((c) => c.url === "/api/board/solve").length, 1, "still exactly one solve POST");
+});
+
+test("a successful Link Issue # after an SSE repaint detached the card paints the confirmation on the fresh card (issue #380 review)", async () => {
+  const env = await bootApp({
+    meResponse: writeMe,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [plannerCard] },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findButtonByText(env.element("#board"), "Link Issue #"), { what: "card Link Issue #" });
+  env.holdSettings(); // keep the settings POST in flight across the repaint
+  findButtonByText(env.element("#board"), "Link Issue #").click();
+  const issueInput = walkElements(env.element("#board")).find((e) => e.tagName === "INPUT" && (e.className || "").includes("board-link-issue-input"));
+  assert.ok(issueInput, "issue number input shown");
+  issueInput.value = "74";
+  issueInput._fire("input");
+  const linkButton = walkElements(env.element("#board")).find((e) => e.tagName === "BUTTON" && e.textContent === "Link");
+  assert.ok(linkButton, "Link button shown");
+  linkButton.click();
+  await waitFor(() => env.settingsCalls().length > 0, { what: "in-flight settings POST" });
+
+  // Repaint while the POST is pending: the stale card is detached.
+  const before = env.boardCalls();
+  const staleCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch" });
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    return card && card !== staleCard;
+  }, { timeoutMs: 3000, what: "board repaint mid-link" });
+
+  // Release the POST with success: the ✓ confirmation must appear on the
+  // fresh card's feedback and the link panel must stay closed.
+  env.releaseSettings();
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    const fbe = card && findElement(card, (e) => (e.className || "").includes("board-action-feedback"));
+    return fbe && fbe.hidden === false && fbe.textContent.includes("linked issue #74");
+  }, { timeoutMs: 3000, what: "success confirmation on the fresh card" });
+  const guidance = findElement(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, (e) => (e.className || "").includes("board-guidance"));
+  assert.ok(guidance && guidance.hidden === true, "link panel stays closed after the successful link");
+  assert.equal(env.settingsCalls().length, 1, "still exactly one settings POST");
+});
+
 test("a dispatch failure landing just before an in-flight repaint still surfaces the error after the repaint (issue #380 review)", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardActionFail: 403, boardResponse: issueBoardResponse() });
   await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
