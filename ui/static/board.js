@@ -672,6 +672,9 @@ function addBoardActions(wrap, card) {
       guidance.textContent = "";
       setBusy(true);
       hideCardFeedback(feedback);
+      // Mark the persisted entry pending while the POST is in flight so an
+      // SSE repaint cannot re-apply (and re-enable) the panel mid-dispatch.
+      openGuidanceByKey.set(key, { ...open, pending: true });
       try {
         const r = await fetch(`/api/sessions/${encodeURIComponent(plannerSession.session_id)}/settings`, {
           method: "POST",
@@ -684,6 +687,9 @@ function addBoardActions(wrap, card) {
         setCardFeedback(feedback, n > 0 ? `✓ linked issue #${n}` : "✓ issue unlinked", "ok");
         void loadBoard();
       } catch (e) {
+        // Re-open the panel with the typed text intact so a failure never
+        // strands the user in an idle UI with no visible form.
+        showLinkIssueGuidance();
         setCardFeedback(feedback, e && e.message ? e.message : "link failed", "err");
       } finally {
         setBusy(false);
@@ -720,6 +726,9 @@ function addBoardActions(wrap, card) {
       guidance.textContent = "";
       setBusy(true);
       hideCardFeedback(feedback);
+      // Mark the persisted entry pending while the POST is in flight so an
+      // SSE repaint cannot re-apply (and re-enable) the panel mid-dispatch.
+      openGuidanceByKey.set(key, { ...open, pending: true });
       try {
         if (mode === "solve") {
           await postBoardAction("/api/board/solve", { repo: card.repo, issue_number: issueN, extra_instructions: instructions });
@@ -730,6 +739,9 @@ function addBoardActions(wrap, card) {
         setCardFeedback(feedback, mode === "solve" ? "✓ /solve dispatched" : "✓ /fix dispatched", "ok");
         void loadBoard();
       } catch (e) {
+        // Re-open the panel with the typed instructions intact so a failure
+        // never strands the user in an idle UI with no visible form.
+        showGuidance(mode, prNumberArg);
         setCardFeedback(feedback, e && e.message ? e.message : "action failed", "err");
       } finally {
         setBusy(false);
@@ -788,7 +800,10 @@ function addBoardActions(wrap, card) {
   // events rebuild the card region, so re-open whatever the user had open
   // (with its typed text) instead of collapsing the panel to hidden.
   const openEntry = openGuidanceByKey.get(cardKey(card));
-  if (openEntry) {
+  // Skip while a dispatch/link POST for this card is in flight: re-opening
+  // the panel now would hand the user freshly enabled buttons for an action
+  // that is already being submitted.
+  if (openEntry && !openEntry.pending) {
     if (openEntry.mode === "link" && wantLinkIssue) {
       showLinkIssueGuidance();
     } else if ((openEntry.mode === "solve" && wantSolve) || (openEntry.mode === "fix" && wantFix)) {

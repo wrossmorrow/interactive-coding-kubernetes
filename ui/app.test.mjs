@@ -3165,6 +3165,61 @@ test("a failed dispatch keeps the guidance state so repaints restore the typed i
   }, { timeoutMs: 3000, what: "guidance restored with text after failed dispatch" });
 });
 
+test("a failed dispatch re-opens the guidance panel with its text even without any SSE repaint (issue #377 review)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardActionFail: 403, boardResponse: issueBoardResponse() });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  const { guidance, ta } = openSolveGuidance(env);
+  ta.value = "restore me on failure";
+  ta._fire("input");
+  const boardCallsBefore = env.boardCalls();
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve"), { what: "failing Solve POST" });
+
+  // No SSE event is fired: the catch path itself must re-open the panel on
+  // the same card so the typed instructions never appear lost in an idle UI.
+  await waitFor(() => {
+    return guidance.hidden === false && ta.value === "restore me on failure";
+  }, { timeoutMs: 3000, what: "panel re-opened with text right after the failure" });
+  const fb = findElement(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, (e) => (e.className || "").includes("board-action-feedback"));
+  assert.ok(fb && !fb.hidden, "failure feedback is shown alongside the restored panel");
+  assert.equal(env.boardCalls(), boardCallsBefore, "no extra board reload was needed to restore the panel");
+});
+
+test("an SSE repaint during an in-flight dispatch does not re-open the guidance panel for a duplicate submit (issue #377 review)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: issueBoardResponse() });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  env.holdIssues(); // keep POST /api/board/solve in flight past the repaint
+  const { guidance, ta } = openSolveGuidance(env);
+  ta.value = "only dispatch once";
+  ta._fire("input");
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve"), { what: "in-flight Solve POST" });
+
+  // Repaint while the dispatch is in flight: the persisted entry is pending,
+  // so the re-apply block must NOT re-open a fresh, re-enabled panel.
+  const before = env.boardCalls();
+  const staleCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch" });
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    return card && card !== staleCard;
+  }, { timeoutMs: 3000, what: "board repaint mid-dispatch" });
+  const { guidance: g2 } = currentGuidanceState(env);
+  assert.ok(g2, "guidance element exists on the fresh card");
+  assert.equal(g2.hidden, true, "panel stays closed while its dispatch is in flight");
+  assert.equal(env.boardActionCalls().filter((c) => c.url === "/api/board/solve").length, 1, "no duplicate solve POST while pending");
+
+  // Releasing the gate lets the dispatch succeed; the entry is cleared and
+  // the panel stays closed on the resulting refresh.
+  env.releaseIssues();
+  await waitFor(() => {
+    const { guidance: g3 } = currentGuidanceState(env);
+    return g3 && g3.hidden === true;
+  }, { timeoutMs: 3000, what: "panel stays closed after the pending dispatch resolves" });
+  assert.equal(env.boardActionCalls().filter((c) => c.url === "/api/board/solve").length, 1, "still exactly one solve POST overall");
+});
+
 test("upstream 403 renders inline feedback on the card and keeps board + sessions view usable", async () => {
   const env = await bootApp({ meResponse: wipMe, boardActionFail: 403, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardIssueOnlyCard] } });
   env.element("#view-factory").click();
