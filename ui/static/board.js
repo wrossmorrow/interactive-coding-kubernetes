@@ -708,6 +708,12 @@ function addBoardActions(wrap, card) {
           // Re-open the panel with the typed text intact so a failure never
           // strands the user in an idle UI with no visible form.
           showLinkIssueGuidance();
+          // Also persist the failure on the entry: an already-queued repaint
+          // can render right after this point (detaching these elements), and
+          // the re-apply path then carries the error across instead of
+          // silently dropping it. showLinkIssueGuidance consumes cur.err.
+          const cur = openGuidanceByKey.get(key);
+          if (cur) cur.err = errText;
           setCardFeedback(feedback, errText, "err");
         } else {
           // A repaint detached this card mid-POST: surface the failure on
@@ -776,6 +782,12 @@ function addBoardActions(wrap, card) {
           // Re-open the panel with the typed instructions intact so a
           // failure never strands the user in an idle UI with no visible form.
           showGuidance(mode, prNumberArg);
+          // Also persist the failure on the entry: an already-queued repaint
+          // can render right after this point (detaching these elements), and
+          // the re-apply path then carries the error across instead of
+          // silently dropping it. showGuidance consumes cur.err.
+          const cur = openGuidanceByKey.get(key);
+          if (cur) cur.err = errText;
           setCardFeedback(feedback, errText, "err");
         } else {
           // A repaint detached this card mid-POST: surface the failure on
@@ -808,20 +820,28 @@ function addBoardActions(wrap, card) {
     return b;
   };
 
+  // A board POST (solve/fix/link) in flight for this card: when an SSE
+  // repaint detaches the original card mid-dispatch, the repainted card must
+  // not offer a fresh entry point into the same action — clicking Solve and
+  // re-dispatching would overwrite the pending entry and post a duplicate.
+  // Treat the persisted pending entry like inFlight for the matching button.
+  const pendingPostEntry = openGuidanceByKey.get(cardKey(card));
+  const pendingPostMode = pendingPostEntry && pendingPostEntry.pending ? pendingPostEntry.mode : null;
+
   if (wantPlannerSubmit) {
     wireButton("Submit as Issue", () => openSubmitIssueModal(plannerSession.session_id, card.repo));
   }
-  if (wantLinkIssue) wireButton("Link Issue #", () => showLinkIssueGuidance());
+  if (wantLinkIssue) wireButton("Link Issue #", () => showLinkIssueGuidance(), pendingPostMode === "link");
   if (wantSolve) {
     const solveBlocked = blockedBy.length > 0;
-    const solveBtn = wireButton(inFlight ? "Solving…" : "Solve", () => showGuidance("solve"), inFlight || solveBlocked);
+    const solveBtn = wireButton(inFlight ? "Solving…" : "Solve", () => showGuidance("solve"), inFlight || solveBlocked || pendingPostMode === "solve");
     if (solveBlocked) {
       solveBtn.disabled = true;
       solveBtn.onclick = null; // clicks while blocked never post /api/board/solve
       solveBtn.title = solveBlockedTooltip(blockedBy, card);
     }
   }
-  if (wantFix) wireButton(inFlight ? "Fixing…" : "Fix", () => showGuidance("fix", prNum), inFlight);
+  if (wantFix) wireButton(inFlight ? "Fixing…" : "Fix", () => showGuidance("fix", prNum), inFlight || pendingPostMode === "fix");
   if (wantResume) wireButton(inFlight ? "Resuming…" : "Resume WIP", async () => {
     setBusy(true);
     hideCardFeedback(feedback);
