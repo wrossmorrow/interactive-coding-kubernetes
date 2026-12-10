@@ -4333,6 +4333,21 @@ test("extractIssueDraft keeps draft metadata (Depends on:) between Title: and ##
   assert.ok(!/^Title:/m.test(draft.body), "Title: line itself is not kept in the body");
 });
 
+test("extractIssueDraft keeps draft metadata (Depends on:) between # Heading and ## Problem", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const draft = env.context.extractIssueDraft(
+    "# Second draft\nDepends on: First draft\n\n## Problem\nSecond problem.",
+  );
+  assert.equal(draft.title, "Second draft");
+  assert.ok(
+    draft.body.startsWith("Depends on: First draft"),
+    "dependency line between heading and ## Problem survives extraction",
+  );
+  assert.ok(draft.body.includes("## Problem"), "problem section still included");
+  assert.ok(draft.body.includes("Second problem."));
+  assert.ok(!/^# /.test(draft.body), "heading line itself is not kept in the body");
+});
+
 test("extractIssueDraft without a Title: line keeps the ## Problem-slice behavior", async () => {
   const env = await bootApp({ meResponse: writeMe });
   const draft = env.context.extractIssueDraft("## Problem\nJust the problem.");

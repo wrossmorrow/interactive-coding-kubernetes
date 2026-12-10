@@ -1858,8 +1858,9 @@ function extractIssueDraft(text) {
     // "Depends on: <earlier draft title>") so dependency resolution at submit
     // time still sees it (issue #375).
     let head = "";
-    if (titleMatch) {
-      const afterTitle = titleMatch.index + titleMatch[0].length;
+    const titleLine = titleMatch || headingMatch;
+    if (titleLine) {
+      const afterTitle = titleLine.index + titleLine[0].length;
       if (afterTitle < problemMatch.index) head = raw.slice(afterTitle, problemMatch.index).trim();
     }
     const problemBody = raw.slice(problemMatch.index).trim();
