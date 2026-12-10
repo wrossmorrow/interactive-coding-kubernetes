@@ -236,7 +236,9 @@ function persistGuidanceSuccessAfterRepaint(key, entry, okText, card) {
   const sessIds = card
     ? liveCardSessions(card).map((s) => s && s.session_id).filter(Boolean)
     : [];
-  openGuidanceByKey.set(key, { ...cur, pending: false, ok: okText, sessions: sessIds });
+  const next = { ...cur, pending: false, ok: okText, sessions: sessIds };
+  delete next.err;
+  openGuidanceByKey.set(key, next);
   void loadBoard();
 }
 
@@ -593,9 +595,7 @@ function setCardFeedback(feedback, text, kind) {
   if (markerKey) {
     const e = openGuidanceByKey.get(markerKey);
     if (e && e.ok && e.ok !== text) {
-      const next = { ...e };
-      delete next.ok;
-      openGuidanceByKey.set(markerKey, next);
+      openGuidanceByKey.delete(markerKey);
     }
   }
   feedback.hidden = false;

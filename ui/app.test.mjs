@@ -3728,8 +3728,53 @@ test("newer card feedback retires the persisted ✓ marker so a stale confirmati
   assert.ok(fresh, "fresh card rendered after the post-resume refresh");
   assert.ok(!textTree(fresh).includes("/solve dispatched"), `stale /solve ✓ must not be repainted over newer feedback, got: ${textTree(fresh)}`);
   // The marker retirement must not clobber the card's own guidance entry:
-  // Solve stays available for a fresh dispatch.
+  // Solve stays available for a fresh dispatch, AND retiring the marker must
+  // remove the whole entry rather than leaving a zombie that re-opens the panel
+  // with stale typed text on the next repaint (PR #380 review).
   assert.ok(findButtonByText(fresh, "Solve"), "Solve button still renders on the fresh card");
+  const guidanceAfterRetire = findElement(fresh, (e) => (e.className || "").includes("board-guidance"));
+  assert.equal(guidanceAfterRetire.hidden, true, "retiring ✓ marker must not re-open guidance panel");
+  assert.ok(!textTree(guidanceAfterRetire).includes("stale-marker scenario"), "stale typed text must not reappear after marker retirement");
+});
+
+test("fail then retry succeed clears carried err so re-opening guidance does not replay stale error (PR #380 review)", async () => {
+  let shouldFail = true;
+  const env = await bootApp({
+    storedView: "factory",
+    meResponse: wipMe,
+    boardActionFail: 403,
+    boardActionFailMsg: "forbidden: temporary error",
+    boardActionFailWhen: () => shouldFail,
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [JSON.parse(JSON.stringify(boardIssueOnlyCard))] },
+  });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+
+  // 1. First Dispatch fails -> error persisted/shown on re-opened panel.
+  const { guidance, ta } = openSolveGuidance(env);
+  ta.value = "retry me";
+  ta._fire("input");
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    const fb = card && findElement(card, (e) => (e.className || "").includes("board-action-feedback"));
+    return fb && !fb.hidden && fb.textContent.includes("forbidden: temporary error");
+  }, { what: "initial failure surfaced" });
+
+  // 2. Retry succeeds -> persistGuidanceSuccessAfterRepaint must clear stale err.
+  shouldFail = false;
+  const gRetry = findElement(findChildrenByClass(env.element("#board"), "board-card")[0], (e) => (e.className || "").includes("board-guidance"));
+  findButtonByText(gRetry, "Dispatch").click();
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    const fb = card && findElement(card, (e) => (e.className || "").includes("board-action-feedback"));
+    return fb && !fb.hidden && /\/solve dispatched/.test(fb.textContent);
+  }, { timeoutMs: 3000, what: "retry success confirmation painted" });
+
+  // 3. Re-opening Solve must NOT replay the old "forbidden: temporary error".
+  const { card: cardAfter } = openSolveGuidance(env);
+  const fbAfter = findElement(cardAfter, (e) => (e.className || "").includes("board-action-feedback"));
+  assert.ok(!fbAfter || fbAfter.hidden || !fbAfter.textContent.includes("forbidden: temporary error"),
+    `re-opened guidance must not replay old failure, got: ${fbAfter && fbAfter.textContent}`);
 });
 
 test("upstream 403 renders inline feedback on the card and keeps board + sessions view usable", async () => {
