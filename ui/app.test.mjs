@@ -3687,6 +3687,51 @@ test("a re-keyed ✓ marker never clobbers the host card's own open guidance ent
   assert.equal(env.settingsCalls().length, 1, "still exactly one settings POST");
 });
 
+test("newer card feedback retires the persisted ✓ marker so a stale confirmation never wins the last repaint (issue #380 review)", async () => {
+  // Issue #380 review sequence: dispatch /solve succeeds (✓ marker persisted),
+  // then the user clicks Resume WIP on the same card and its "✓ resume
+  // dispatched" is painted — a later session_updated/board_updated repaint
+  // must not replace it with the stale /solve confirmation re-painted by the
+  // re-apply block.
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [JSON.parse(JSON.stringify(boardWipIssueOnlyCard))] } });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+
+  // Dispatch /solve successfully: the ✓ marker persists and is painted.
+  const { guidance, ta } = openSolveGuidance(env);
+  ta.value = "stale-marker scenario";
+  ta._fire("input");
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve" && !c.body.resume_run_id), { what: "Solve POST" });
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    const fb = card && findElement(card, (e) => (e.className || "").includes("board-action-feedback"));
+    return fb && !fb.hidden && /\/solve dispatched/.test(fb.textContent);
+  }, { timeoutMs: 3000, what: "✓ marker painted after the dispatch" });
+
+  // Resume WIP is still offered on the same card and paints newer feedback
+  // ("✓ resume dispatched") on success — painting it must retire the
+  // persisted ✓ marker so the stale /solve confirmation cannot win the
+  // repaint that follows.
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const resume = findButtonByText(card, "Resume WIP");
+  assert.ok(resume, "Resume WIP is offered on the same card");
+  assert.equal(resume.disabled, false, "Resume WIP is enabled while the marker is up");
+  const boardCallsBeforeResume = env.boardCalls();
+  resume.click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.body && c.body.resume_run_id === "777"), { what: "Resume WIP POST" });
+  // The resume success triggers its own loadBoard() refresh; let it (and any
+  // in-flight earlier refresh) settle, then the fresh card must not carry the
+  // stale /solve ✓ (pre-fix the re-apply block re-painted it indefinitely).
+  await waitFor(() => env.boardCalls() > boardCallsBeforeResume, { timeoutMs: 3000, what: "post-resume board refresh" });
+  await new Promise((r) => setTimeout(r, 50));
+  const fresh = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.ok(fresh, "fresh card rendered after the post-resume refresh");
+  assert.ok(!textTree(fresh).includes("/solve dispatched"), `stale /solve ✓ must not be repainted over newer feedback, got: ${textTree(fresh)}`);
+  // The marker retirement must not clobber the card's own guidance entry:
+  // Solve stays available for a fresh dispatch.
+  assert.ok(findButtonByText(fresh, "Solve"), "Solve button still renders on the fresh card");
+});
+
 test("upstream 403 renders inline feedback on the card and keeps board + sessions view usable", async () => {
   const env = await bootApp({ meResponse: wipMe, boardActionFail: 403, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardIssueOnlyCard] } });
   env.element("#view-factory").click();

@@ -580,6 +580,24 @@ async function postBoardAction(url, payload) {
 
 function setCardFeedback(feedback, text, kind) {
   if (!feedback) return;
+  // A persisted ✓ guidance marker (persistGuidanceSuccessAfterRepaint) is
+  // re-painted on every repaint of its card, so it would otherwise overwrite
+  // any newer feedback painted on the same card (issue #380 review): e.g.
+  // dispatch /solve succeeds, the user then clicks Resume WIP and its
+  // "✓ resume dispatched" is replaced by the stale /solve confirmation on the
+  // next session_updated repaint. Card feedback elements are tagged with the
+  // card key (tagCardFeedback); retire the marker here whenever feedback with
+  // different content is painted on that card, so the fresh confirmation is
+  // the last one standing.
+  const markerKey = feedback._guidanceMarkerKey;
+  if (markerKey) {
+    const e = openGuidanceByKey.get(markerKey);
+    if (e && e.ok && e.ok !== text) {
+      const next = { ...e };
+      delete next.ok;
+      openGuidanceByKey.set(markerKey, next);
+    }
+  }
   feedback.hidden = false;
   feedback.textContent = text;
   feedback.className = "board-action-feedback " + kind;
@@ -589,6 +607,14 @@ function hideCardFeedback(feedback) {
   if (!feedback) return;
   feedback.hidden = true;
   feedback.textContent = "";
+}
+
+// Tag a card's feedback element with the card key so setCardFeedback can
+// retire a persisted ✓ guidance marker when newer feedback is painted on the
+// same card (issue #380 review). Elements without the tag behave as before.
+function tagCardFeedback(feedback, card) {
+  feedback._guidanceMarkerKey = cardKey(card);
+  return feedback;
 }
 
 // ── board archive controls (issue #114) ─────────────
@@ -619,6 +645,7 @@ function addArchiveActions(wrap, card) {
   const row = el("div", "board-actions");
   const feedback = el("div", "board-action-feedback");
   feedback.hidden = true;
+  tagCardFeedback(feedback, card);
   const b = el("button", "bact archive", viewArchived ? "Unarchive" : "Archive");
   b.type = "button";
   b.title = viewArchived
@@ -678,6 +705,7 @@ function addBoardActions(wrap, card) {
     const e = openGuidanceByKey.get(cardKey(card));
     if (e && e.ok) {
       const fb = el("div", "board-action-feedback");
+      tagCardFeedback(fb, card);
       setCardFeedback(fb, e.ok, "ok");
       wrap.append(fb);
     }
@@ -689,6 +717,7 @@ function addBoardActions(wrap, card) {
   guidance.hidden = true;
   const feedback = el("div", "board-action-feedback");
   feedback.hidden = true;
+  tagCardFeedback(feedback, card);
   const buttons = [];
   const setBusy = (busy) => { for (const entry of buttons) entry.b.disabled = entry.disabledAlways || busy; };
 
@@ -923,9 +952,10 @@ function addBoardActions(wrap, card) {
     // was detached): paint the persisted ✓ marker here. The marker stays on
     // the entry so a repaint queued right after the POST resolved re-paints
     // it instead of silently wiping the confirmation (ordering-B); it is
-    // dropped when the user next opens or cancels a panel on this card, or
-    // when the card leaves the payload. The panel itself stays closed — the
-    // action already completed.
+    // dropped when the user next opens or cancels a panel on this card, when
+    // newer feedback is painted on the card (setCardFeedback retires it via
+    // the element's card-key tag), or when the card leaves the payload. The
+    // panel itself stays closed — the action already completed.
     setCardFeedback(feedback, openEntry.ok, "ok");
   } else if (openEntry && !openEntry.pending) {
     // Skip re-opening while a dispatch/link POST is in flight: re-opening
@@ -1815,6 +1845,7 @@ function renderPrActions(card, prN) {
   const row = el("div", "card-pr-actions-row");
   const feedback = el("div", "board-action-feedback");
   feedback.hidden = true;
+  tagCardFeedback(feedback, card);
   const buttons = [];
   const setBusy = (busy) => { for (const b of buttons) b.disabled = busy; };
 
