@@ -2537,6 +2537,31 @@ test("sessions sidebar hides archived sessions by default; show-archived reveals
   assert.ok(!hasArchived(), "archived session hidden again after clear filters");
 });
 
+// ── issue #378: sidebar sorts by started_at desc so live flushes don't reshuffle ──
+
+test("sidebar orders by started_at desc, not updated_at, and stays put across session_updated flushes", async () => {
+  // sess_1 (boot meta): OLDER started_at but NEWER updated_at than sess_2.
+  const metaA = { ...baseMeta, session_id: "sess_a", status: "active", started_at: "2025-01-01T00:00:00Z", updated_at: "2025-01-05T00:00:00Z" };
+  // sess_2: NEWER started_at but OLDER updated_at than sess_a.
+  const metaB = { ...baseMeta, session_id: "sess_b", session_name: "fresher-start", running: false, status: "active", session_kind: "review", started_at: "2025-01-03T00:00:00Z", updated_at: "2025-01-04T00:00:00Z" };
+  const env = await bootApp({
+    metaOverride: { session_id: "sess_a", started_at: "2025-01-01T00:00:00Z", updated_at: "2025-01-05T00:00:00Z" },
+    secondMeta: metaB,
+    sessionsList: [metaA, metaB],
+  });
+  const items = () => findChildrenByClass(env.element("#session-list"), "sb-item");
+  const order = () => items().map((b) => (textTree(b).includes("fresher-start") ? "B" : textTree(b).includes(baseMeta.session_name) ? "A" : "?"));
+  await waitFor(() => items().length === 2, { what: "sidebar list painted" });
+
+  // started_at desc wins: B (newer start) sorts above A despite A's newer updated_at.
+  assert.deepEqual(order(), ["B", "A"], "started_at desc governs order, not updated_at");
+
+  // A daemon flush bumps A's updated_at again — order must not change.
+  env.fireHubEvent({ type: "session_updated", session: { ...metaA, updated_at: "2025-01-09T00:00:00Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(order(), ["B", "A"], "session_updated flush does not reshuffle the sidebar");
+});
+
 test("switching to the sessions view with no pending explicit selection still restores the hash session", async () => {
   const env = await bootApp({
     storedView: "factory",
