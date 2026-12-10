@@ -1640,7 +1640,14 @@ $("#sb-clear").addEventListener("click", () => {
 function paintSidebar() {
   const list = $("#session-list");
   list.textContent = "";
-  const all = [...H.sessions.values()].sort((a, b) => (b.updated_at || b.started_at || "").localeCompare(a.updated_at || a.started_at || ""));
+  // Issue #378: order by started_at desc so rows keep their position while
+  // active sessions flush updated_at; deterministic tie-break on session_id.
+  const all = [...H.sessions.values()].sort((a, b) => {
+    const sa = a.started_at || a.updated_at || "";
+    const sb = b.started_at || b.updated_at || "";
+    const c = sb.localeCompare(sa);
+    return c !== 0 ? c : a.session_id.localeCompare(b.session_id);
+  });
   const active = sidebarFiltersActive();
   // Always run the filter: archived sessions are hidden even when no other
   // filter is active (sessionMatches short-circuits to true otherwise).
