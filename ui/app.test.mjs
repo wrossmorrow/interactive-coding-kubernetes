@@ -4318,6 +4318,28 @@ test("extractIssueDrafts falls back to single-draft extractIssueDraft when no ma
   assert.equal(drafts[0].title, "Just one");
 });
 
+test("extractIssueDraft keeps draft metadata (Depends on:) between Title: and ## Problem", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const draft = env.context.extractIssueDraft(
+    "Title: Second draft\nDepends on: First draft\n\n## Problem\nSecond problem.",
+  );
+  assert.equal(draft.title, "Second draft");
+  assert.ok(
+    draft.body.startsWith("Depends on: First draft"),
+    "dependency line between Title: and ## Problem survives extraction",
+  );
+  assert.ok(draft.body.includes("## Problem"), "problem section still included");
+  assert.ok(draft.body.includes("Second problem."));
+  assert.ok(!/^Title:/m.test(draft.body), "Title: line itself is not kept in the body");
+});
+
+test("extractIssueDraft without a Title: line keeps the ## Problem-slice behavior", async () => {
+  const env = await bootApp({ meResponse: writeMe });
+  const draft = env.context.extractIssueDraft("## Problem\nJust the problem.");
+  assert.equal(draft.title, "");
+  assert.equal(draft.body, "## Problem\nJust the problem.");
+});
+
 // ── intra-batch draft dependencies (issue #214) ──
 
 test("resolveDraftDependencies rewrites a single Depends on: <title> line to Depends on #N", async () => {
@@ -4370,7 +4392,7 @@ test("submitting a planner batch resolves Depends on: <title> to the created iss
   const env = await bootApp({ meResponse: writeMe });
   const drafts = [
     { title: "First draft", body: "## Problem\nFirst problem." },
-    { title: "Second draft", body: "## Problem\nDepends on: First draft\nSecond problem." },
+    { title: "Second draft", body: "Depends on: First draft\n## Problem\nSecond problem." },
   ];
   env.context.showIssueModal({ repo: "owner/repo", title: drafts[0].title, body: drafts[0].body, sessionId: "sess_1", drafts });
   env.element("#issue-modal")._fire("submit", { preventDefault() {} });
@@ -4385,7 +4407,10 @@ test("submitting a planner batch resolves Depends on: <title> to the created iss
   assert.ok(rows[0].classList.contains("submitted"), "row 0 marked submitted");
   assert.ok(textTree(rows[0]).includes("✓ #42"), "row 0 chip references the created issue number");
   assert.ok(rows[1].classList.contains("active"), "row 1 advanced to active");
-  assert.ok(env.element("#im-body").value.includes("Depends on: First draft"), "second draft body pre-filled");
+  assert.ok(
+    env.element("#im-body").value.includes("Depends on: First draft"),
+    "second draft body (dep line above ## Problem) pre-filled",
+  );
 
   env.element("#issue-modal")._fire("submit", { preventDefault() {} });
   await waitFor(() => env.boardActionCalls().length === 2, { what: "second issue POST" });
