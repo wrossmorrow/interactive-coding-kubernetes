@@ -199,10 +199,11 @@ const statsExpandedKeys = new Set();
 // they survive SSE-driven board repaints (issue #377): every hub event
 // rebuilds the whole card region, so the open mode, PR number and typed
 // instructions live here and addBoardActions() re-opens the matching panel
-// with its text. Entries are deleted on Cancel or successful dispatch/link —
-// except a success landing while a repaint detached the card, which persists
-// an `ok` marker (see restoreGuidanceAfterRepaint) for the re-apply block to
-// consume as the confirmation.
+// with its text. Entries are deleted on Cancel and replaced when a new panel
+// opens. A successful dispatch/link persists an `ok` marker (see
+// persistGuidanceSuccessAfterRepaint) that the re-apply block repaints on the
+// live card — the marker outlives repaints queued around the POST so the ✓
+// confirmation is never silently wiped.
 const openGuidanceByKey = new Map();
 
 // Repaint-safe failure restore for the guidance panels (PR #380 review): if
@@ -219,15 +220,23 @@ function restoreGuidanceAfterRepaint(key, entry, errText) {
 }
 
 // Repaint-safe success persist for the guidance panels (PR #380 review):
-// symmetric to restoreGuidanceAfterRepaint but for the ✓ confirmation. When
-// an SSE repaint detaches the card while a dispatch/link POST is in flight,
-// painting the confirmation would mutate the off-DOM subtree the user never
-// sees, so persist it as an `ok` marker on the openGuidanceByKey entry and
-// refetch; addBoardActions' re-apply block consumes the marker and paints the
-// confirmation on the fresh card (the panel itself stays closed).
-function persistGuidanceSuccessAfterRepaint(key, entry, okText) {
+// symmetric to restoreGuidanceAfterRepaint but for the ✓ confirmation. The
+// marker is persisted on the openGuidanceByKey entry rather than only painted
+// on the captured feedback element, because an already-queued repaint can
+// render right after the POST resolved (ordering-B — exactly the interleaving
+// the catch path guards against) and detach the card, wiping a confirmation
+// painted only on the old card. addBoardActions' re-apply block repaints the
+// marker on the live card (the panel itself stays closed); the loadBoard()
+// refetch here guarantees a repaint that consumes it. The card's session ids
+// are snapshotted on the marker so populateBoardCards can re-home it onto the
+// same card after a re-key (linking a planner session to an issue moves the
+// card from its standalone key to issue:N).
+function persistGuidanceSuccessAfterRepaint(key, entry, okText, card) {
   const cur = openGuidanceByKey.get(key) || entry;
-  openGuidanceByKey.set(key, { ...cur, pending: false, ok: okText });
+  const sessIds = card
+    ? liveCardSessions(card).map((s) => s && s.session_id).filter(Boolean)
+    : [];
+  openGuidanceByKey.set(key, { ...cur, pending: false, ok: okText, sessions: sessIds });
   void loadBoard();
 }
 
@@ -660,10 +669,18 @@ function addBoardActions(wrap, card) {
   // An in-flight write-branch run on this card must never be double-triggered.
   const inFlight = liveCardSessions(card).some((s) => s && s.session_kind === "write-branch" && (s.status === "active" || s.status === "needs-attention"));
   if (!wantPlannerSubmit && !wantLinkIssue && !wantSolve && !wantFix && !wantResume) {
-    // No action area to hang feedback on: drop any success marker persisted
-    // across a repaint so it cannot resurface later on this card.
+    // No action area to hang feedback on. A ✓ marker persisted across a
+    // repaint must not be silently swallowed here (e.g. a linked card whose
+    // planner session is already closed with the issue), so paint it on a
+    // bare feedback element. The marker stays on the entry — same lifetime
+    // as the re-apply path's repaint-safe confirmation — and is dropped when
+    // the card leaves the payload.
     const e = openGuidanceByKey.get(cardKey(card));
-    if (e && e.ok) openGuidanceByKey.delete(cardKey(card));
+    if (e && e.ok) {
+      const fb = el("div", "board-action-feedback");
+      setCardFeedback(fb, e.ok, "ok");
+      wrap.append(fb);
+    }
     return;
   }
 
@@ -722,16 +739,15 @@ function addBoardActions(wrap, card) {
         const data = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
         const okText = n > 0 ? `✓ linked issue #${n}` : "✓ issue unlinked";
-        if (feedback.isConnected) {
-          openGuidanceByKey.delete(key);
-          setCardFeedback(feedback, okText, "ok");
-          void loadBoard();
-        } else {
-          // A repaint detached this card mid-POST: carry the confirmation
-          // onto the fresh card instead of painting it off-DOM (symmetric to
-          // the catch path's restoreGuidanceAfterRepaint).
-          persistGuidanceSuccessAfterRepaint(key, open, okText);
-        }
+        // Persist the ✓ marker on the entry and refetch (symmetric to the
+        // catch path): a repaint queued just before this point can render
+        // right after it and detach the card (ordering-B), wiping a
+        // confirmation painted only on the old card. The re-apply block
+        // repaints the marker on the live card. Also paint it immediately
+        // when the card is still connected so the confirmation is visible
+        // in the meantime.
+        persistGuidanceSuccessAfterRepaint(key, open, okText, card);
+        if (feedback.isConnected) setCardFeedback(feedback, okText, "ok");
       } catch (e) {
         const errText = e && e.message ? e.message : "link failed";
         if (guidance.isConnected) {
@@ -804,16 +820,15 @@ function addBoardActions(wrap, card) {
           await postBoardAction("/api/board/fix", { repo: card.repo, pr_number: prNumberArg, extra_instructions: instructions });
         }
         const okText = mode === "solve" ? "✓ /solve dispatched" : "✓ /fix dispatched";
-        if (feedback.isConnected) {
-          openGuidanceByKey.delete(key);
-          setCardFeedback(feedback, okText, "ok");
-          void loadBoard();
-        } else {
-          // A repaint detached this card mid-POST: carry the confirmation
-          // onto the fresh card instead of painting it off-DOM (symmetric to
-          // the catch path's restoreGuidanceAfterRepaint).
-          persistGuidanceSuccessAfterRepaint(key, open, okText);
-        }
+        // Persist the ✓ marker on the entry and refetch (symmetric to the
+        // catch path): a repaint queued just before this point can render
+        // right after it and detach the card (ordering-B), wiping a
+        // confirmation painted only on the old card. The re-apply block
+        // repaints the marker on the live card. Also paint it immediately
+        // when the card is still connected so the confirmation is visible
+        // in the meantime.
+        persistGuidanceSuccessAfterRepaint(key, open, okText, card);
+        if (feedback.isConnected) setCardFeedback(feedback, okText, "ok");
       } catch (e) {
         const errText = e && e.message ? e.message : "action failed";
         if (guidance.isConnected) {
@@ -904,10 +919,13 @@ function addBoardActions(wrap, card) {
   // (with its typed text) instead of collapsing the panel to hidden.
   const openEntry = openGuidanceByKey.get(cardKey(card));
   if (openEntry && openEntry.ok) {
-    // A dispatch/link succeeded while the previous card was detached by a
-    // repaint: consume the persisted ✓ marker and paint it on this fresh
-    // card. The panel itself stays closed — the action already completed.
-    openGuidanceByKey.delete(cardKey(card));
+    // A dispatch/link succeeded around a repaint (possibly while this card
+    // was detached): paint the persisted ✓ marker here. The marker stays on
+    // the entry so a repaint queued right after the POST resolved re-paints
+    // it instead of silently wiping the confirmation (ordering-B); it is
+    // dropped when the user next opens or cancels a panel on this card, or
+    // when the card leaves the payload. The panel itself stays closed — the
+    // action already completed.
     setCardFeedback(feedback, openEntry.ok, "ok");
   } else if (openEntry && !openEntry.pending) {
     // Skip re-opening while a dispatch/link POST is in flight: re-opening
@@ -2349,7 +2367,21 @@ function populateBoardCards(container) {
   // (issue #377) so stale keys never leak.
   const presentKeys = new Set(allCards.map((c) => cardKey(c)));
   for (const key of Array.from(openGuidanceByKey.keys())) {
-    if (!presentKeys.has(key)) openGuidanceByKey.delete(key);
+    if (presentKeys.has(key)) continue;
+    const e = openGuidanceByKey.get(key);
+    openGuidanceByKey.delete(key);
+    // A ✓ success marker can outlive the card key it was persisted under:
+    // linking a planner session to an issue re-keys the card (standalone →
+    // issue:N), so drop-in deletion would orphan the confirmation. Re-home
+    // it onto the present card carrying the same sessions so the re-apply
+    // block still paints it there.
+    if (e && e.ok && Array.isArray(e.sessions) && e.sessions.length) {
+      const host = allCards.find((c) => {
+        const ids = new Set(liveCardSessions(c).map((s) => s && s.session_id));
+        return e.sessions.some((id) => ids.has(id));
+      });
+      if (host) openGuidanceByKey.set(cardKey(host), { ...e });
+    }
   }
   const base = showStandaloneCards ? allCards : allCards.filter(isPipelineCard);
   const filtered = base.filter(matchBoardFilters);
