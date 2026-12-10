@@ -195,6 +195,13 @@ const expandedBoardKeys = new Set();
 // "≡ stats" chip (narrow viewports hide the stats line by default, issue #243).
 const statsExpandedKeys = new Set();
 
+// Open guidance panels (Solve / Fix / Link Issue #) keyed by cardKey(card) so
+// they survive SSE-driven board repaints (issue #377): every hub event
+// rebuilds the whole card region, so the open mode, PR number and typed
+// instructions live here and addBoardActions() re-opens the matching panel
+// with its text. Entries are deleted on Cancel or successful dispatch/link.
+const openGuidanceByKey = new Map();
+
 // Standalone toggle state and last board payload (for in-place re-renders).
 let showStandaloneCards = false;
 let lastBoardData = null;
@@ -634,6 +641,10 @@ function addBoardActions(wrap, card) {
   const setBusy = (busy) => { for (const entry of buttons) entry.b.disabled = entry.disabledAlways || busy; };
 
   const showLinkIssueGuidance = () => {
+    const key = cardKey(card);
+    const prev = openGuidanceByKey.get(key);
+    openGuidanceByKey.set(key, { mode: "link", prNumber: 0, text: prev && prev.mode === "link" ? prev.text : "" });
+    const open = openGuidanceByKey.get(key);
     guidance.hidden = false;
     guidance.textContent = "";
     const label = el("span", "board-guidance-label", "Link issue #");
@@ -643,6 +654,8 @@ function addBoardActions(wrap, card) {
     issueInput.step = "1";
     issueInput.placeholder = "e.g. 74 (0 to unlink)";
     issueInput.title = "GitHub issue number to link this planner session to";
+    if (open.text) issueInput.value = open.text;
+    issueInput.addEventListener("input", () => { open.text = String(issueInput.value == null ? "" : issueInput.value); });
     const acts = el("div", "guidance-actions");
     const go = el("button", "bact primary", "Link");
     go.type = "button";
@@ -667,6 +680,7 @@ function addBoardActions(wrap, card) {
         });
         const data = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+        openGuidanceByKey.delete(key);
         setCardFeedback(feedback, n > 0 ? `✓ linked issue #${n}` : "✓ issue unlinked", "ok");
         void loadBoard();
       } catch (e) {
@@ -676,7 +690,7 @@ function addBoardActions(wrap, card) {
       }
     };
     go.onclick = () => { void submit(); };
-    cancel.onclick = () => { guidance.hidden = true; guidance.textContent = ""; };
+    cancel.onclick = () => { openGuidanceByKey.delete(key); guidance.hidden = true; guidance.textContent = ""; };
     acts.append(go, cancel);
     const inputRow = el("div", "guidance-link-row");
     inputRow.append(label, issueInput);
@@ -684,11 +698,17 @@ function addBoardActions(wrap, card) {
   };
 
   const showGuidance = (mode, prNumberArg) => {
+    const key = cardKey(card);
+    const prev = openGuidanceByKey.get(key);
+    openGuidanceByKey.set(key, { mode, prNumber: prNumberArg || 0, text: prev && prev.mode === mode ? prev.text : "" });
+    const open = openGuidanceByKey.get(key);
     guidance.hidden = false;
     guidance.textContent = "";
     const ta = document.createElement("textarea");
     ta.rows = 2;
     ta.placeholder = mode === "solve" ? "Optional extra instructions for /solve…" : "Optional extra instructions for /fix…";
+    if (open.text) ta.value = open.text;
+    ta.addEventListener("input", () => { open.text = ta.value; });
     const acts = el("div", "guidance-actions");
     const go = el("button", "bact primary", "Dispatch");
     go.type = "button";
@@ -706,6 +726,7 @@ function addBoardActions(wrap, card) {
         } else {
           await postBoardAction("/api/board/fix", { repo: card.repo, pr_number: prNumberArg, extra_instructions: instructions });
         }
+        openGuidanceByKey.delete(key);
         setCardFeedback(feedback, mode === "solve" ? "✓ /solve dispatched" : "✓ /fix dispatched", "ok");
         void loadBoard();
       } catch (e) {
@@ -715,7 +736,7 @@ function addBoardActions(wrap, card) {
       }
     };
     go.onclick = () => { void dispatch(); };
-    cancel.onclick = () => { guidance.hidden = true; guidance.textContent = ""; };
+    cancel.onclick = () => { openGuidanceByKey.delete(key); guidance.hidden = true; guidance.textContent = ""; };
     acts.append(go, cancel);
     guidance.append(ta, acts);
   };
@@ -762,6 +783,20 @@ function addBoardActions(wrap, card) {
       setBusy(false);
     }
   }, inFlight);
+
+  // Re-apply an open guidance panel across repaints (issue #377): hub SSE
+  // events rebuild the card region, so re-open whatever the user had open
+  // (with its typed text) instead of collapsing the panel to hidden.
+  const openEntry = openGuidanceByKey.get(cardKey(card));
+  if (openEntry) {
+    if (openEntry.mode === "link" && wantLinkIssue) {
+      showLinkIssueGuidance();
+    } else if ((openEntry.mode === "solve" && wantSolve) || (openEntry.mode === "fix" && wantFix)) {
+      showGuidance(openEntry.mode, openEntry.prNumber);
+    } else {
+      openGuidanceByKey.delete(cardKey(card));
+    }
+  }
 
   wrap.append(row, guidance, feedback);
 }
@@ -2186,6 +2221,12 @@ function boardEmptyMessage() {
 
 function populateBoardCards(container) {
   const allCards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+  // Drop open-guidance state for cards that vanished from the latest payload
+  // (issue #377) so stale keys never leak.
+  const presentKeys = new Set(allCards.map((c) => cardKey(c)));
+  for (const key of Array.from(openGuidanceByKey.keys())) {
+    if (!presentKeys.has(key)) openGuidanceByKey.delete(key);
+  }
   const base = showStandaloneCards ? allCards : allCards.filter(isPipelineCard);
   const filtered = base.filter(matchBoardFilters);
   const sorted = sortBoardCardsList(filtered, boardFilters.sort);

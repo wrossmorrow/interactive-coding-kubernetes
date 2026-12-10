@@ -3039,6 +3039,132 @@ test("Solve guidance is optional: empty instructions dispatch with an empty stri
   assert.equal(call.body.extra_instructions, "");
 });
 
+// Open guidance panels survive SSE-driven board repaints (issue #377): the
+// card region is rebuilt on every hub event, but the panel stays open with
+// its typed instructions until Cancel or a successful dispatch/link.
+const issueBoardResponse = () => ({ generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardIssueOnlyCard] });
+
+function openSolveGuidance(env) {
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.ok(card, "board card present");
+  findButtonByText(card, "Solve").click();
+  const guidance = findElement(card, (e) => (e.className || "").includes("board-guidance"));
+  assert.ok(guidance, "guidance form appears");
+  assert.equal(guidance.hidden, false);
+  const ta = walkElements(guidance).find((e) => e.tagName === "TEXTAREA");
+  assert.ok(ta, "guidance textarea present");
+  return { card, guidance, ta };
+}
+
+function currentGuidanceState(env) {
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const guidance = card ? findElement(card, (e) => (e.className || "").includes("board-guidance")) : null;
+  const ta = guidance ? walkElements(guidance).find((e) => e.tagName === "TEXTAREA") : null;
+  return { guidance, ta };
+}
+
+test("open Solve guidance survives a board_updated hub repaint with its typed text (issue #377)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: issueBoardResponse() });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  const { ta } = openSolveGuidance(env);
+  ta.value = "keep retrying with backoff";
+  ta._fire("input");
+
+  const before = env.boardCalls();
+  const staleCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch" });
+  // The repaint rebuilds every card: wait for a fresh card element, then the
+  // guidance panel must be visible again with the typed text intact.
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    if (!card || card === staleCard) return false;
+    const { guidance, ta: freshTa } = currentGuidanceState(env);
+    return guidance && guidance.hidden === false && freshTa && freshTa.value === "keep retrying with backoff";
+  }, { timeoutMs: 3000, what: "guidance restored with text after board_updated repaint" });
+});
+
+test("open Fix guidance survives a session_updated hub repaint with its typed text (issue #377)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: issueBoardResponse() });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  const { ta } = openSolveGuidance(env);
+  ta.value = "scope to the handler only";
+  ta._fire("input");
+
+  const before = env.boardCalls();
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:05Z" } });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch on session_updated" });
+  await waitFor(() => {
+    const { guidance, ta: freshTa } = currentGuidanceState(env);
+    return guidance && guidance.hidden === false && freshTa && freshTa.value === "scope to the handler only";
+  }, { timeoutMs: 3000, what: "guidance restored with text after session_updated repaint" });
+});
+
+test("Cancel clears the persisted guidance state so repaints leave the panel closed (issue #377)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: issueBoardResponse() });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  const { guidance, ta } = openSolveGuidance(env);
+  ta.value = "instructions to discard";
+  ta._fire("input");
+  findButtonByText(guidance, "Cancel").click();
+  assert.equal(guidance.hidden, true, "Cancel closes the panel");
+
+  const before = env.boardCalls();
+  const staleCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch" });
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    return card && card !== staleCard;
+  }, { timeoutMs: 3000, what: "board repaint after cancel" });
+  const { guidance: g2, ta: ta2 } = currentGuidanceState(env);
+  assert.ok(g2, "guidance element exists on the fresh card");
+  assert.equal(g2.hidden, true, "guidance stays closed after Cancel across repaints");
+  assert.ok(!ta2 || ta2.value === "", "no instructions leak back in after Cancel");
+});
+
+test("a successful Dispatch clears the guidance state so the panel stays closed after refresh (issue #377)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardResponse: issueBoardResponse() });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  const { guidance, ta } = openSolveGuidance(env);
+  ta.value = "dispatch me";
+  ta._fire("input");
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve"), { what: "Solve POST" });
+
+  // Dispatch success triggers its own loadBoard(); wait for that refresh and
+  // assert the fresh card renders with the guidance panel closed.
+  const before = env.boardCalls();
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "post-dispatch board refresh" });
+  await waitFor(() => {
+    const { guidance: g, ta: ta2 } = currentGuidanceState(env);
+    return g && g.hidden === true && (!ta2 || ta2.value === "");
+  }, { timeoutMs: 3000, what: "guidance stays closed after a successful dispatch" });
+});
+
+test("a failed dispatch keeps the guidance state so repaints restore the typed instructions (issue #377)", async () => {
+  const env = await bootApp({ storedView: "factory", meResponse: wipMe, boardActionFail: 403, boardResponse: issueBoardResponse() });
+  await waitFor(() => findButtonByText(findChildrenByClass(env.element("#board"), "board-card")[0] || {}, "Solve"), { what: "Solve button" });
+  const { guidance, ta } = openSolveGuidance(env);
+  ta.value = "do not lose these";
+  ta._fire("input");
+  findButtonByText(guidance, "Dispatch").click();
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/solve"), { what: "failing Solve POST" });
+
+  // The dispatch failed: the next repaint must re-open the panel with the
+  // typed instructions intact instead of dropping them.
+  const before = env.boardCalls();
+  const staleCard = findChildrenByClass(env.element("#board"), "board-card")[0];
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced board refetch" });
+  await waitFor(() => {
+    const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+    if (!card || card === staleCard) return false;
+    const { guidance: g, ta: freshTa } = currentGuidanceState(env);
+    return g && g.hidden === false && freshTa && freshTa.value === "do not lose these";
+  }, { timeoutMs: 3000, what: "guidance restored with text after failed dispatch" });
+});
+
 test("upstream 403 renders inline feedback on the card and keeps board + sessions view usable", async () => {
   const env = await bootApp({ meResponse: wipMe, boardActionFail: 403, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardIssueOnlyCard] } });
   env.element("#view-factory").click();
