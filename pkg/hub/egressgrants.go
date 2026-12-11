@@ -10,9 +10,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -45,6 +47,14 @@ var egressGrantGVR = schema.GroupVersionResource{
 // whose spec.state is already approved or denied: terminal states are only
 // exited by delete (upstream CEL state machine), so the hub refuses with 409.
 var errEgressGrantTerminal = errors.New("egress grant is no longer pending")
+
+// errEgressGrantCRDNotFound reports that every configured namespace failed
+// to list EgressGrant CRs with a NotFound/NoMatch error — the shape the
+// API server returns when the EgressGrant CRD is not installed at all
+// (default squid clusters). The handler soft-disables the surface (200 with
+// enabled=false) instead of 502-ing, so the UI cleanly latches the panel
+// closed rather than retrying every event against a persistent 502.
+var errEgressGrantCRDNotFound = errors.New("egressgrant CRD is not installed on this cluster")
 
 // EgressGrant is the hub-facing view of one EgressGrant CR. Spec fields are
 // the committed grant state (status is observation only per the CRD).
@@ -127,6 +137,8 @@ func parseEgressGrant(u unstructured.Unstructured) (EgressGrant, error) {
 type egressGrantStore struct {
 	dyn        dynamic.Interface
 	namespaces []string // namespaces listed by ListEgressGrants (issue #369: multiple, trimmed + deduped)
+
+	crdMissingOnce sync.Once // logs the missing-CRD diagnostic at most once per store
 }
 
 // normalizeEgressGrantNamespaces trims each entry, drops empties, and
@@ -164,15 +176,30 @@ func newEgressGrantStore(dyn dynamic.Interface, namespaces []string) *egressGran
 // unaffected: it pins to the configured set, not to listability.
 //
 // An error is returned only when every configured namespace fails, since
-// then there is nothing to show and a clean 502 is the honest answer.
+// then there is nothing to show and a clean 502 is the honest answer —
+// unless every failure is a NotFound/NoMatch, in which case the EgressGrant
+// CRD itself is absent (issue #381) and the error wraps
+// errEgressGrantCRDNotFound so the handler soft-disables the surface.
 func (st *egressGrantStore) ListEgressGrants(ctx context.Context) (grants []EgressGrant, errs []string, err error) {
 	var out []EgressGrant
 	failed := 0
+	missingCRD := 0
+	var firstNotFound error
 	for _, ns := range st.namespaces {
 		list, lerr := st.dyn.Resource(egressGrantGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
 		if lerr != nil {
 			failed++
-			log.Printf("egressgrants: listing namespace %s: %v", ns, lerr)
+			if apierrors.IsNotFound(lerr) || meta.IsNoMatchError(lerr) {
+				// Missing-CRD shape: hold the log line until we know this is
+				// an all-namespaces case (or a partial one) so a cluster without
+				// the CRD does not log the error on every poll (issue #381).
+				missingCRD++
+				if firstNotFound == nil {
+					firstNotFound = lerr
+				}
+			} else {
+				log.Printf("egressgrants: listing namespace %s: %v", ns, lerr)
+			}
 			errs = append(errs, fmt.Sprintf("%s: %v", ns, lerr))
 			continue
 		}
@@ -186,6 +213,15 @@ func (st *egressGrantStore) ListEgressGrants(ctx context.Context) (grants []Egre
 		}
 	}
 	if failed == len(st.namespaces) {
+		if missingCRD == failed {
+			// All namespaces report NotFound/NoMatch: the CRD is not installed.
+			// Log the diagnostic at most once per store, then signal the
+			// sentinel so the handler answers 200 enabled=false.
+			st.crdMissingOnce.Do(func() {
+				log.Printf("egressgrants: %s.%s/%s not found on the cluster (CRD not installed); egress grants disabled: %v", EgressGrantAPIGroup, EgressGrantAPIVersion, EgressGrantResource, firstNotFound)
+			})
+			return nil, errs, fmt.Errorf("%w (%s): %w", errEgressGrantCRDNotFound, strings.Join(errs, "; "), firstNotFound)
+		}
 		return nil, errs, fmt.Errorf("list egressgrants: all %d configured namespaces failed (%s)", len(st.namespaces), strings.Join(errs, "; "))
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -290,6 +326,12 @@ func (s *Server) handleListEgressGrants(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	grants, nsErrs, err := s.egressGrants.ListEgressGrants(r.Context())
+	if errors.Is(err, errEgressGrantCRDNotFound) {
+		// CRD not installed (issue #381): soft-disable exactly like the
+		// nil-client path so the UI hides the panel and stops polling.
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "grants": []EgressGrant{}})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
 		return

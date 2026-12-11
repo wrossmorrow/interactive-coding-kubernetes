@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -553,6 +555,157 @@ func TestEgressGrantListToleratesFailedNamespace(t *testing.T) {
 	rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("list status = %d, want 200 with partial results (body=%s)", rec.Code, rec.Body.String())
+	}
+	grants, _ := body["grants"].([]any)
+	if len(grants) != 1 {
+		t.Fatalf("grants = %d, want the healthy namespace's grant (%v)", len(grants), body["grants"])
+	}
+	if g := grants[0].(map[string]any); g["namespace"] != "agentrun" || g["name"] != "escalation-1" {
+		t.Fatalf("grant = %v, want agentrun/escalation-1", g)
+	}
+	nsErrs, _ := body["namespaceErrors"].([]any)
+	if len(nsErrs) != 1 || !strings.Contains(nsErrs[0].(string), brokenNs) {
+		t.Fatalf("namespaceErrors = %v, want one entry naming %s", body["namespaceErrors"], brokenNs)
+	}
+}
+
+// TestEgressGrantListMissingCRDDisablesSurface proves the missing-CRD
+// soft-disable (issue #381): when every configured namespace lists with the
+// API server's NotFound shape for an uninstalled CRD, GET /api/egress-grants
+// answers 200 enabled=false with empty grants — exactly like the nil-client
+// disabled path — so the UI latches the panel closed instead of retrying
+// against persistent 502s.
+func TestEgressGrantListMissingCRDDisablesSurface(t *testing.T) {
+	t.Parallel()
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+	dyn.PrependReactor("list", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(
+			schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, "egressgrants")
+	})
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{})
+
+	rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d, want 200 when the CRD is missing (body=%s)", rec.Code, rec.Body.String())
+	}
+	if body["enabled"] != false {
+		t.Fatalf("enabled = %v, want false (body=%s)", body["enabled"], rec.Body.String())
+	}
+	if grants, _ := body["grants"].([]any); grants == nil || len(grants) != 0 {
+		t.Fatalf("grants = %v, want []", body["grants"])
+	}
+}
+
+// TestEgressGrantListNoMatchErrorDisablesSurface covers the sibling shape of
+// the missing-CRD detection: a NoMatch error (RESTMapper reports the resource
+// as unknown) also soft-disables instead of 502-ing.
+func TestEgressGrantListNoMatchErrorDisablesSurface(t *testing.T) {
+	t.Parallel()
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+	dyn.PrependReactor("list", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, &meta.NoResourceMatchError{PartialResource: schema.GroupVersionResource{
+			Group: "egress.agentrunner.dev", Version: "v1alpha1", Resource: "egressgrants",
+		}}
+	})
+	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{})
+
+	rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
+	if rec.Code != http.StatusOK || body["enabled"] != false {
+		t.Fatalf("list status=%d body=%s, want 200 enabled=false", rec.Code, rec.Body.String())
+	}
+}
+
+// TestEgressGrantListAllNamespacesForbiddenIsBadGateway proves the
+// missing-CRD soft-disable does not swallow real RBAC failures: if every
+// namespace fails with Forbidden (or a Forbidden/NotFound mix), the list stays
+// fail-closed with 502 so transient RBAC/apiserver errors are not latched as
+// "disabled" in the UI.
+func TestEgressGrantListAllNamespacesForbiddenIsBadGateway(t *testing.T) {
+	t.Parallel()
+	for name, reactor := range map[string]func() *dynamicfake.FakeDynamicClient{
+		"all-forbidden": func() *dynamicfake.FakeDynamicClient {
+			dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+			dyn.PrependReactor("list", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewForbidden(
+					schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"},
+					"", errors.New("forbidden by RBAC"))
+			})
+			return dyn
+		},
+		"forbidden-plus-notfound-mix": func() *dynamicfake.FakeDynamicClient {
+			dyn := newGrantFakeClient(
+				grantObj("agentrun", "escalation-1", nil, nil),
+				grantObj("actions-runners", "escalation-2", nil, nil),
+			)
+			dyn.PrependReactor("list", "egressgrants", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if a.GetNamespace() == "agentrun" {
+					return true, nil, apierrors.NewForbidden(
+						schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"},
+						"", errors.New("forbidden by RBAC"))
+				}
+				return true, nil, apierrors.NewNotFound(
+					schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, "egressgrants")
+			})
+			return dyn
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dyn := reactor()
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := hub.NewServer(hub.Config{
+				Store:                 store,
+				Auth:                  hub.AuthConfig{},
+				EgressGrantClient:     dyn,
+				EgressGrantNamespaces: []string{"agentrun", "actions-runners"},
+			})
+			rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("list status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if body["success"] != false {
+				t.Fatalf("list body = %v, want success:false", body)
+			}
+		})
+	}
+}
+
+// TestEgressGrantListNotFoundNamespacePartialSuccess proves a NotFound on one
+// namespace (e.g. a deleted-but-still-configured namespace) is still a
+// partial failure — unlike the all-NotFound missing-CRD case: the healthy
+// namespace's grants render with enabled=true and the failing namespace is
+// reported via namespaceErrors instead of disabling the whole surface.
+func TestEgressGrantListNotFoundNamespacePartialSuccess(t *testing.T) {
+	t.Parallel()
+	brokenNs := "actions-runners"
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+	dyn.PrependReactor("list", "egressgrants", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() == brokenNs {
+			return true, nil, apierrors.NewNotFound(
+				schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, "egressgrants")
+		}
+		return false, nil, nil
+	})
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                 store,
+		Auth:                  hub.AuthConfig{},
+		EgressGrantClient:     dyn,
+		EgressGrantNamespaces: []string{"agentrun", brokenNs},
+	})
+
+	rec, body := grantGet(t, srv.Routes(), "/api/egress-grants", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d, want 200 with partial results (body=%s)", rec.Code, rec.Body.String())
+	}
+	if body["enabled"] != true {
+		t.Fatalf("enabled = %v, want true", body["enabled"])
 	}
 	grants, _ := body["grants"].([]any)
 	if len(grants) != 1 {
