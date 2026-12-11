@@ -1791,8 +1791,18 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		if dp.SecurityContext == nil || dp.SecurityContext.RunAsUser == nil || *dp.SecurityContext.RunAsUser != DecisionPointSidecarUID {
 			t.Errorf("decision-point UID mismatch: %+v", dp.SecurityContext)
 		}
-		if dp.StartupProbe == nil || dp.StartupProbe.TCPSocket == nil {
-			t.Errorf("decision-point StartupProbe must check tcpSocket grpc-extproc, got %+v", dp.StartupProbe)
+		// v0.2.0 UDS ext_proc contract (issue #386): the startup gate is
+		// httpGet /healthz (in UDS mode a green healthz implies the socket
+		// is bound), and there is no TCP grpc-extproc port.
+		if dp.StartupProbe == nil || dp.StartupProbe.HTTPGet == nil ||
+			dp.StartupProbe.HTTPGet.Path != "/healthz" || dp.StartupProbe.HTTPGet.Port.String() != "health" ||
+			dp.StartupProbe.TCPSocket != nil {
+			t.Errorf("decision-point StartupProbe must check httpGet /healthz on port health, got %+v", dp.StartupProbe)
+		}
+		for _, p := range dp.Ports {
+			if p.Name == "grpc-extproc" {
+				t.Errorf("decision-point must not declare a grpc-extproc port in UDS mode: %+v", dp.Ports)
+			}
 		}
 		dpEnv := map[string]string{}
 		for _, e := range dp.Env {
@@ -1823,6 +1833,14 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		if !slices.Contains(dp.Args, "--proctor-token=/var/run/secrets/agentrunner/proctor-token/token") {
 			t.Errorf("decision-point args %v missing --proctor-token", dp.Args)
 		}
+		if !slices.Contains(dp.Args, "--extproc-unix-socket="+DecisionPointExtProcSocketPath) {
+			t.Errorf("decision-point args %v missing --extproc-unix-socket", dp.Args)
+		}
+		// The default decision-point image must be pinned (issue #386):
+		// :latest now resolves to the breaking v0.2.0 binary.
+		if dp.Image != "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0" {
+			t.Errorf("decision-point default image = %q, want pinned :0.2.0 tag", dp.Image)
+		}
 
 		// proctor-ca (ConfigMap, ca.crt) and proctor-token (projected
 		// serviceAccountToken) volumes must exist with the documented shape.
@@ -1845,6 +1863,32 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		if sat == nil || sat.Audience != DefaultEgressProctorTokenAudience ||
 			sat.ExpirationSeconds == nil || *sat.ExpirationSeconds != 3600 || sat.Path != "token" {
 			t.Errorf("proctor-token serviceAccountToken mismatch: %+v", sat)
+		}
+
+		// decision-point-extproc emptyDir volume must exist, be mounted
+		// writable in decision-point at the socket dir, read-only in envoy,
+		// and never in the agent container (issue #386).
+		if v, ok := vols["decision-point-extproc"]; !ok || v.EmptyDir == nil {
+			t.Errorf("decision-point-extproc volume missing or not emptyDir: %+v", v)
+		}
+		socketDirMounts := map[string]corev1.VolumeMount{}
+		for _, c := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+			for _, m := range c.VolumeMounts {
+				if m.Name == "decision-point-extproc" {
+					socketDirMounts[c.Name] = m
+				}
+			}
+		}
+		dpMount, ok := socketDirMounts["decision-point"]
+		if !ok || dpMount.MountPath != "/var/run/decision-point" || dpMount.ReadOnly {
+			t.Errorf("decision-point-extproc must mount writable at /var/run/decision-point in decision-point, got %+v", dpMount)
+		}
+		envoyMount, ok := socketDirMounts["envoy"]
+		if !ok || envoyMount.MountPath != "/var/run/decision-point" || !envoyMount.ReadOnly {
+			t.Errorf("decision-point-extproc must mount read-only at /var/run/decision-point in envoy, got %+v", envoyMount)
+		}
+		if _, ok := socketDirMounts["agent"]; ok {
+			t.Error("decision-point-extproc must not be mounted in the agent container")
 		}
 
 		// Verify envoy sidecar uses UID 101 and loopback exec probe on 10000.
@@ -1912,14 +1956,20 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 
 		// Embedded ConfigMaps match upstream contract.
 		bsCM := BuildEnvoyBootstrapConfigMap(cfg)
-		for _, want := range []string{"127.0.0.1", "port_value: 10000", "port_value: 8443", "dynamic_forward_proxy_cluster", "failure_mode_allow: false"} {
+		for _, want := range []string{"127.0.0.1", "port_value: 10000", "pipe:", "/var/run/decision-point/extproc.sock", "dynamic_forward_proxy_cluster", "failure_mode_allow: false"} {
 			if !strings.Contains(bsCM.Data["envoy.yaml"], want) {
 				t.Errorf("envoy bootstrap missing %q", want)
 			}
 		}
+		if strings.Contains(bsCM.Data["envoy.yaml"], "port_value: 8443") {
+			t.Errorf("envoy bootstrap must not dial a TCP ext_proc port anymore")
+		}
 		optsCM := BuildDecisionPointServerOptionsConfigMap(cfg)
-		if !strings.Contains(optsCM.Data["options.yaml"], "extproc_port: 8443") {
-			t.Errorf("decision-point options missing extproc_port: 8443")
+		if strings.Contains(optsCM.Data["options.yaml"], "extproc_port") {
+			t.Errorf("decision-point options must not pin extproc_port in UDS mode")
+		}
+		if !strings.Contains(optsCM.Data["options.yaml"], "metrics_http_port: 9090") {
+			t.Errorf("decision-point options missing metrics_http_port: 9090")
 		}
 
 		// NetworkPolicy includes proctor :8443 rule and configured API CIDR :443 rule.

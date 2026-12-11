@@ -1,7 +1,8 @@
-# ext_proc port pinned to the settled 8443 contract; remaining values
-# mirror the SDK defaults (ServerOptions replaces defaults wholesale,
+# UDS ext_proc mode (decision-point v0.2.0, issue #386): the binary serves
+# ext_proc on /var/run/decision-point/extproc.sock via --extproc-unix-socket
+# and ignores the TCP ext-proc port option, so none is pinned here. Remaining
+# values mirror the SDK defaults (ServerOptions replaces defaults wholesale,
 # so every field must be spelled out).
-extproc_port: 8443
 metrics_http_port: 9090
 max_concurrent_streams: 1000
 unready_propagation_delay_seconds: 5
