@@ -91,6 +91,8 @@ func main() {
 		k8sEnvoyImage         = flag.String("k8s-envoy-image", envOr("K8S_ENVOY_IMAGE", k8s.DefaultEnvoyImage), "Envoy sidecar image when --k8s-egress-backend=envoy")
 		k8sDecisionPointImage = flag.String("k8s-decision-point-image", envOr("K8S_DECISION_POINT_IMAGE", k8s.DefaultDecisionPointImage), "decision-point ext_proc sidecar image when --k8s-egress-backend=envoy")
 		k8sEgressProctorAddr  = flag.String("k8s-egress-proctor-address", envOr("K8S_EGRESS_PROCTOR_ADDRESS", k8s.DefaultEgressProctorAddress), "central proctor escalation gRPC host:port when --k8s-egress-backend=envoy")
+		k8sEgressProctorCA    = flag.String("k8s-egress-proctor-ca-configmap", envOr("K8S_EGRESS_PROCTOR_CA_CONFIGMAP", k8s.DefaultEgressProctorCAConfigMap), "ConfigMap name (sandbox namespace) holding the proctor TLS CA (ca.crt) for the mandatory decision-point v0.2.0 proctor channel (cluster-distributed; not release-prefixed)")
+		k8sEgressProctorAud   = flag.String("k8s-egress-proctor-token-audience", envOr("K8S_EGRESS_PROCTOR_TOKEN_AUDIENCE", k8s.DefaultEgressProctorTokenAudience), "audience for the projected decision-point proctor token verified by the proctor's TokenReview when --k8s-egress-backend=envoy")
 		k8sAPIEgressCIDRs     = flag.String("k8s-api-egress-cidrs", os.Getenv("K8S_API_EGRESS_CIDRS"), "comma-separated private/RFC1918 Kubernetes API server CIDRs allowed for decision-point grant watches when --k8s-egress-backend=envoy (empty uses unroutable 192.0.2.1/32 placeholder for private API endpoints; public API IPs use the external 443 rule)")
 		k8sEnvoyBootstrapCM   = flag.String("k8s-envoy-bootstrap-configmap", envOr("K8S_ENVOY_BOOTSTRAP_CONFIGMAP", k8s.EnvoyBootstrapConfigMapName), "ConfigMap name for the Envoy sidecar bootstrap in the sandbox namespace (override to avoid cross-release name collisions)")
 		k8sDPOptionsCM        = flag.String("k8s-decision-point-server-options-configmap", envOr("K8S_DECISION_POINT_SERVER_OPTIONS_CONFIGMAP", k8s.DecisionPointServerOptionsConfigMapName), "ConfigMap name for the decision-point ext_proc server options in the sandbox namespace (override to avoid cross-release name collisions)")
@@ -262,6 +264,8 @@ func main() {
 			EnvoyImage:                              *k8sEnvoyImage,
 			DecisionPointImage:                      *k8sDecisionPointImage,
 			EgressProctorAddress:                    *k8sEgressProctorAddr,
+			EgressProctorCAConfigMap:                *k8sEgressProctorCA,
+			EgressProctorTokenAudience:              *k8sEgressProctorAud,
 			KubernetesAPIEgressCIDRs:                apiCIDRs,
 			GatewayEndpoint:                         *k8sGatewayURL,
 			GatewaySecretName:                       *k8sGatewaySecret,

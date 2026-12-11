@@ -129,6 +129,16 @@ sandbox:
     envoyImage: envoyproxy/envoy:v1.40-latest
     decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest
     proctorAddress: agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
+    # Mandatory decision-point v0.2.0 proctor TLS channel: name of the
+    # cluster-distributed proctor CA ConfigMap (ca.crt) in the sandbox
+    # namespace, distributed by the proctor install (cert-manager /
+    # trust-manager Bundle). Deliberately NOT release-prefixed: one
+    # cluster-shared ConfigMap serves all consumers.
+    proctorCAConfigMap: proctor-ca
+    # Audience of the projected decision-point proctor token, verified by the
+    # proctor's TokenReview (--auth-mode=required, audience
+    # agentrunner-egress-proctor).
+    proctorTokenAudience: agentrunner-egress-proctor
     # Required for live EgressGrant watches on private/RFC1918 Kubernetes API
     # endpoints when backend=envoy (cluster API /32 CIDR(s), e.g. from
     # `kubectl get endpoints kubernetes`). Empty renders the unroutable

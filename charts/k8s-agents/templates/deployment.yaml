@@ -70,6 +70,12 @@ spec:
             {{- with ((.Values.sandbox.egress).proctorAddress) }}
             - --k8s-egress-proctor-address={{ . }}
             {{- end }}
+            {{- with ((.Values.sandbox.egress).proctorCAConfigMap) }}
+            - --k8s-egress-proctor-ca-configmap={{ . }}
+            {{- end }}
+            {{- with ((.Values.sandbox.egress).proctorTokenAudience) }}
+            - --k8s-egress-proctor-token-audience={{ . }}
+            {{- end }}
             {{- if ((.Values.sandbox.egress).kubernetesApiCidrs) }}
             - --k8s-api-egress-cidrs={{ .Values.sandbox.egress.kubernetesApiCidrs | join "," }}
             {{- end }}

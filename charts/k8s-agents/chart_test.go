@@ -502,6 +502,63 @@ func TestEnvoyBackendNamespacesDecisionPointResources(t *testing.T) {
 	}
 }
 
+// TestEnvoyBackendProctorTLSHubArgs asserts (issue #385) that with
+// sandbox.egress.backend=envoy the hub deployment renders the mandatory
+// decision-point proctor TLS flags. proctorCAConfigMap / proctorTokenAudience
+// are cluster-shared names and must NOT be release-prefixed.
+func TestEnvoyBackendProctorTLSHubArgs(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	render := func(setArgs ...string) string {
+		args := append([]string{"template", "rel", ".", "--namespace", "session-system",
+			"--set", "sandbox.egress.backend=envoy"}, setArgs...)
+		out, err := exec.Command(helm, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm template failed: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+
+	out := render()
+	for _, want := range []string{
+		"--k8s-egress-proctor-ca-configmap=proctor-ca",
+		"--k8s-egress-proctor-token-audience=agentrunner-egress-proctor",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("default envoy render missing %q", want)
+		}
+	}
+	// Custom values are honored verbatim (unprefixed: cluster-shared names).
+	out = render("--set", "sandbox.egress.proctorCAConfigMap=custom-proctor-ca",
+		"--set", "sandbox.egress.proctorTokenAudience=custom-proctor-audience")
+	for _, want := range []string{
+		"--k8s-egress-proctor-ca-configmap=custom-proctor-ca",
+		"--k8s-egress-proctor-token-audience=custom-proctor-audience",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("custom envoy render missing %q", want)
+		}
+	}
+	// Squid backend must not emit the envoy-only proctor TLS flags.
+	out = renderNoEgressEnvoy(t, helm)
+	if strings.Contains(out, "--k8s-egress-proctor-ca-configmap") ||
+		strings.Contains(out, "--k8s-egress-proctor-token-audience") {
+		t.Errorf("default squid render must not emit proctor TLS flags:\n%s", out)
+	}
+}
+
+// renderNoEgressEnvoy renders the chart with default values (squid backend).
+func renderNoEgressEnvoy(t *testing.T, helm string) string {
+	t.Helper()
+	out, err := exec.Command(helm, "template", "rel", ".", "--namespace", "session-system").CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template failed: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
 // TestEgressGrantRBACDefaultSingleNamespace proves the default render grants
 // the egressgrants surface only in the sandbox namespace (no extra bindings,
 // output otherwise unchanged from the pre-#369 chart).
