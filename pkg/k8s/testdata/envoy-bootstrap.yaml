@@ -2,13 +2,15 @@
 static_resources:
   clusters:
     # The decision-point runs as a local sidecar in the same runner pod,
-    # so ext_proc targets the loopback address on the settled port 8443
-    # (same contract as deploy/decision-point.yaml and
-    # deploy/proctor-service.yaml). STATIC, not STRICT_DNS: the endpoint
-    # is the fixed loopback literal 127.0.0.1 in load_assignment below,
-    # so there is no DNS name to resolve and no re-resolution to fail —
-    # a DNS-backed cluster could drop all hosts on a resolver hiccup and
-    # 504 every ext_proc call (fail-closed, but on a healthy sidecar).
+    # so ext_proc targets its pod-private Unix domain socket via the pipe:
+    # transport (v0.2.0 contract: deploy/decision-point.yaml and
+    # deploy/envoy/proctor-bootstrap.yaml at tag v0.2.0 — the socket is
+    # served at /var/run/decision-point/extproc.sock via
+    # --extproc-unix-socket; there is no TCP ext_proc port). STATIC, not
+    # STRICT_DNS: a pipe cluster has no DNS name to resolve and no
+    # re-resolution to fail — a DNS-backed cluster could drop all hosts on
+    # a resolver hiccup and 504 every ext_proc call (fail-closed, but on a
+    # healthy sidecar).
     # HTTP/2 is required: ext_proc speaks gRPC over this cluster.
     - name: decision-point
       type: STATIC
@@ -16,7 +18,7 @@ static_resources:
       # gRPC requires an HTTP/2-capable upstream: without these options
       # the cluster defaults to HTTP/1.1 and every ext_proc stream the
       # filter opens against it fails (issue #34). The decision-point
-      # serves plain-text gRPC on loopback, so empty http2 options
+      # serves plain-text gRPC over the UDS, so empty http2 options
       # enable h2c (HTTP/2 without TLS) for this cluster only. Spelled
       # via typed_extension_protocol_options (the non-deprecated form —
       # the direct http2_protocol_options field is deprecated and must
@@ -32,9 +34,8 @@ static_resources:
           - lb_endpoints:
               - endpoint:
                   address:
-                    socket_address:
-                      address: 127.0.0.1
-                      port_value: 8443
+                    pipe:
+                      path: /var/run/decision-point/extproc.sock
     # Upstream cluster for both plain-HTTP and CONNECT traffic. Its
     # dns_cache_config.name MUST equal the name in the
     # envoy.filters.http.dynamic_forward_proxy filter config below:

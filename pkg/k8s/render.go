@@ -28,22 +28,26 @@ const (
 	LabelKind      = "k8s-agents.io/session-kind"
 	LabelToolchain = "k8s-agents.io/toolchain"
 
-	DefaultNamespace            = "interactive-sessions"
-	DefaultSessionHubNamespace  = "session-system"
-	DefaultAIGatewayNamespace   = "ai-gateway"
-	DefaultSessiondPort         = 8787
-	DefaultProxyPort            = 3128
-	DefaultEnvoyProxyPort       = 10000
-	EnvoyExtProcPort            = 8443
-	EnvoyHealthPort             = 8080
-	EnvoySidecarUID             = int64(101)
-	DecisionPointSidecarUID     = int64(65532)
-	DefaultIdlePauseSeconds     = 1200 // 20 minutes
-	EgressBackendSquid          = "squid"
-	EgressBackendEnvoy          = "envoy"
-	DefaultEnvoyImage           = "envoyproxy/envoy:v1.40-latest"
-	DefaultDecisionPointImage   = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest"
-	DefaultEgressProctorAddress = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
+	DefaultNamespace           = "interactive-sessions"
+	DefaultSessionHubNamespace = "session-system"
+	DefaultAIGatewayNamespace  = "ai-gateway"
+	DefaultSessiondPort        = 8787
+	DefaultProxyPort           = 3128
+	DefaultEnvoyProxyPort      = 10000
+	EnvoyHealthPort            = 8080
+	EnvoySidecarUID            = int64(101)
+	DecisionPointSidecarUID    = int64(65532)
+	DefaultIdlePauseSeconds    = 1200 // 20 minutes
+	EgressBackendSquid         = "squid"
+	EgressBackendEnvoy         = "envoy"
+	DefaultEnvoyImage          = "envoyproxy/envoy:v1.40-latest"
+	DefaultDecisionPointImage  = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0"
+	// decision-point v0.2.0 serves ext_proc on a pod-private Unix domain
+	// socket (deploy/decision-point.yaml at tag v0.2.0): envoy connects via
+	// the pipe: transport cluster; there is no TCP ext_proc port.
+	DecisionPointExtProcSocketPath = "/var/run/decision-point/extproc.sock"
+	DecisionPointExtProcSocketDir  = "/var/run/decision-point"
+	DefaultEgressProctorAddress    = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
 	// decision-point v0.2.0 requires --proctor-ca + --proctor-token (TLS +
 	// TokenReview auth against the proctor). The proctor-ca ConfigMap is
 	// cluster-distributed by the proctor install and is deliberately NOT
@@ -405,7 +409,10 @@ func BuildEnvoyBootstrapConfigMap(cfg PodConfig) *corev1.ConfigMap {
 }
 
 // BuildDecisionPointServerOptionsConfigMap returns the ConfigMap pinning the
-// decision-point ext_proc server port to 8443.
+// decision-point server options. UDS ext_proc mode (v0.2.0) disables the TCP
+// SDK path, so the file pins no extproc_port; the remaining values mirror the
+// SDK defaults (ServerOptions replaces defaults wholesale, so every field
+// must be spelled out).
 func BuildDecisionPointServerOptionsConfigMap(cfg PodConfig) *corev1.ConfigMap {
 	cfg = cfg.WithDefaults()
 	return &corev1.ConfigMap{
@@ -795,6 +802,15 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 					},
 				},
 			},
+			// decision-point v0.2.0 serves ext_proc on a pod-private UDS at
+			// /var/run/decision-point/extproc.sock (issue #386). The emptyDir
+			// is mounted writable into decision-point (readOnlyRootFilesystem
+			// blocks a filesystem socket path) and read-only into envoy; the
+			// agent container never sees it.
+			corev1.Volume{
+				Name:         "decision-point-extproc",
+				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			},
 			corev1.Volume{
 				Name: "kube-api-token",
 				VolumeSource: corev1.VolumeSource{
@@ -1116,6 +1132,11 @@ func buildEnvoySidecars(cfg PodConfig, always corev1.ContainerRestartPolicy) []c
 	args = append(args,
 		"--health-addr="+fmt.Sprintf(":%d", EnvoyHealthPort),
 		"--server-options=/etc/envoyegress/options.yaml",
+		// v0.2.0 UDS ext_proc contract (issue #386): serve ext_proc on the
+		// pod-private socket envoy dials via its pipe: cluster. No TCP
+		// ext_proc port is declared; socket mode stays at the binary's 0666
+		// default so envoy (uid 101) can connect without fsGroup.
+		"--extproc-unix-socket="+DecisionPointExtProcSocketPath,
 		"--proctor-address="+cfg.EgressProctorAddress,
 		// Mandatory TLS + TokenReview proctor auth (decision-point v0.2.0;
 		// the binary fails at startup without both args, issue #385).
@@ -1136,7 +1157,6 @@ func buildEnvoySidecars(cfg PodConfig, always corev1.ContainerRestartPolicy) []c
 		RestartPolicy:   &always,
 		Args:            args,
 		Ports: []corev1.ContainerPort{
-			{Name: "grpc-extproc", ContainerPort: EnvoyExtProcPort, Protocol: corev1.ProtocolTCP},
 			{Name: "health", ContainerPort: EnvoyHealthPort, Protocol: corev1.ProtocolTCP},
 		},
 		Env: []corev1.EnvVar{
@@ -1169,7 +1189,10 @@ func buildEnvoySidecars(cfg PodConfig, always corev1.ContainerRestartPolicy) []c
 		},
 		StartupProbe: &corev1.Probe{
 			ProbeHandler: corev1.ProbeHandler{
-				TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromString("grpc-extproc")},
+				// In UDS mode a green /healthz implies the ext_proc socket is
+				// bound, so this remains a valid cold-start gate for envoy
+				// (issue #386; the TCP grpc-extproc probe is gone).
+				HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromString("health")},
 			},
 			PeriodSeconds:    2,
 			FailureThreshold: 15,
@@ -1193,6 +1216,9 @@ func buildEnvoySidecars(cfg PodConfig, always corev1.ContainerRestartPolicy) []c
 			{Name: "proctor-ca", MountPath: "/etc/envoyegress/proctor-ca", ReadOnly: true},
 			{Name: "proctor-token", MountPath: "/var/run/secrets/agentrunner/proctor-token", ReadOnly: true},
 			{Name: "kube-api-token", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true},
+			// Writable: the binary binds its ext_proc UDS under this directory
+			// (readOnlyRootFilesystem would block the socket file).
+			{Name: "decision-point-extproc", MountPath: DecisionPointExtProcSocketDir},
 		},
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
@@ -1229,6 +1255,9 @@ func buildEnvoySidecars(cfg PodConfig, always corev1.ContainerRestartPolicy) []c
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "envoy-bootstrap", MountPath: "/etc/envoy", ReadOnly: true},
+			// Read-only: envoy only dials the decision-point ext_proc UDS
+			// (pipe: transport); the agent container never mounts this volume.
+			{Name: "decision-point-extproc", MountPath: DecisionPointExtProcSocketDir, ReadOnly: true},
 		},
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{

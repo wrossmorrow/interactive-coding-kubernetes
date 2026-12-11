@@ -127,7 +127,7 @@ sandbox:
   egress:
     backend: squid
     envoyImage: envoyproxy/envoy:v1.40-latest
-    decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest
+    decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0
     proctorAddress: agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
     # Mandatory decision-point v0.2.0 proctor TLS channel: name of the
     # cluster-distributed proctor CA ConfigMap (ca.crt) in the sandbox

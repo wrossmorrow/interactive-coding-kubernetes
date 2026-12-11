@@ -463,6 +463,9 @@ func TestEnvoyBackendNamespacesDecisionPointResources(t *testing.T) {
 			"--k8s-decision-point-serviceaccount=" + prefix + "-decision-point",
 			"--k8s-envoy-bootstrap-configmap=" + prefix + "-sandbox-envoy-bootstrap",
 			"--k8s-decision-point-server-options-configmap=" + prefix + "-decision-point-server-options",
+			// Pinned decision-point image default (issue #386): clusters must
+			// not silently track :latest.
+			"--k8s-decision-point-image=ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("release %q render missing %q", releaseName, want)
