@@ -61,7 +61,21 @@ type Config struct {
 	// namespaces); an empty list disables the surface like a nil client.
 	EgressGrantClient     dynamic.Interface
 	EgressGrantNamespaces []string
-	ProvisionTimeout      time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
+	// EgressGrantDecisionMode selects how approve/deny decisions are applied
+	// (issue #389): "patch" (default) JSON-patches the EgressGrant CR
+	// directly; "rpc" routes the decision through the central proctor's
+	// EgressService Approve/Deny via agentrunner-envoyegress pkg/proctorclient.
+	// Unknown values fall back to the patch path.
+	EgressGrantDecisionMode string
+	// EgressProctorAddress/EgressProctorCAFile/EgressProctorTokenFile are the
+	// TLS-only proctor channel coordinates for the rpc decision path (issue
+	// #389); EgressGrantTTL is the approval TTL applied by that path
+	// (1s–proctorclient.MaxTTL, validated by the caller; zero = default 24h).
+	EgressProctorAddress   string
+	EgressProctorCAFile    string
+	EgressProctorTokenFile string
+	EgressGrantTTL         time.Duration
+	ProvisionTimeout       time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
 }
 
 // Server is the session-hub HTTP control plane.
@@ -213,6 +227,14 @@ func NewServer(cfg Config) *Server {
 	}
 	if cfg.EgressGrantClient != nil {
 		if st := newEgressGrantStore(cfg.EgressGrantClient, cfg.EgressGrantNamespaces); len(st.namespaces) > 0 {
+			if strings.EqualFold(strings.TrimSpace(cfg.EgressGrantDecisionMode), "rpc") {
+				ttl := cfg.EgressGrantTTL
+				if ttl <= 0 {
+					ttl = 24 * time.Hour
+				}
+				st.decider = newRPCProctorDecider(cfg.EgressProctorAddress, cfg.EgressProctorCAFile, cfg.EgressProctorTokenFile, ttl, st.getEgressGrant)
+				log.Printf("egress grants: approve/deny decisions routed through the proctor EgressService RPC path (%s)", cfg.EgressProctorAddress)
+			}
 			srv.egressGrants = st
 		}
 	}

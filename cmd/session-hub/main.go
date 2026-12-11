@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/proctorclient"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
@@ -93,6 +94,10 @@ func main() {
 		k8sEgressProctorAddr  = flag.String("k8s-egress-proctor-address", envOr("K8S_EGRESS_PROCTOR_ADDRESS", k8s.DefaultEgressProctorAddress), "central proctor escalation gRPC host:port when --k8s-egress-backend=envoy")
 		k8sEgressProctorCA    = flag.String("k8s-egress-proctor-ca-configmap", envOr("K8S_EGRESS_PROCTOR_CA_CONFIGMAP", k8s.DefaultEgressProctorCAConfigMap), "ConfigMap name (sandbox namespace) holding the proctor TLS CA (ca.crt) for the mandatory decision-point v0.2.0 proctor channel (cluster-distributed; not release-prefixed)")
 		k8sEgressProctorAud   = flag.String("k8s-egress-proctor-token-audience", envOr("K8S_EGRESS_PROCTOR_TOKEN_AUDIENCE", k8s.DefaultEgressProctorTokenAudience), "audience for the projected decision-point proctor token verified by the proctor's TokenReview when --k8s-egress-backend=envoy")
+		k8sEgressApprovals    = flag.String("k8s-egress-proctor-approvals", envOr("K8S_EGRESS_PROCTOR_APPROVALS", "patch"), "how the hub applies EgressGrant approve/deny decisions (issue #389): patch (default) JSON-patches the EgressGrant CR directly; rpc routes through the central proctor's EgressService Approve/Deny via pkg/proctorclient")
+		k8sEgressProctorCAFi  = flag.String("k8s-egress-proctor-ca-file", envOr("K8S_EGRESS_PROCTOR_CA_FILE", "/etc/proctor-ca/ca.crt"), "PEM CA bundle verifying the proctor's serving certificate for --k8s-egress-proctor-approvals=rpc (TLS-only; bearer tokens never ride plaintext)")
+		k8sEgressProctorTFi   = flag.String("k8s-egress-proctor-token-file", envOr("K8S_EGRESS_PROCTOR_TOKEN_FILE", "/var/run/secrets/agentrunner/proctor-token/token"), "projected ServiceAccount token file (agentrunner-egress-proctor audience) for the hub's proctor RPC decisions; re-read on every RPC so kubelet rotation applies without restart")
+		k8sEgressGrantTTLDur  = flag.Duration("k8s-egress-grant-ttl", envDuration("K8S_EGRESS_GRANT_TTL", 24*time.Hour), "TTL applied to egress grant approvals routed through the proctor rpc decision path (1s-168h per proctorclient.MaxTTL)")
 		k8sAPIEgressCIDRs     = flag.String("k8s-api-egress-cidrs", os.Getenv("K8S_API_EGRESS_CIDRS"), "comma-separated private/RFC1918 Kubernetes API server CIDRs allowed for decision-point grant watches when --k8s-egress-backend=envoy (empty uses unroutable 192.0.2.1/32 placeholder for private API endpoints; public API IPs use the external 443 rule)")
 		k8sEnvoyBootstrapCM   = flag.String("k8s-envoy-bootstrap-configmap", envOr("K8S_ENVOY_BOOTSTRAP_CONFIGMAP", k8s.EnvoyBootstrapConfigMapName), "ConfigMap name for the Envoy sidecar bootstrap in the sandbox namespace (override to avoid cross-release name collisions)")
 		k8sDPOptionsCM        = flag.String("k8s-decision-point-server-options-configmap", envOr("K8S_DECISION_POINT_SERVER_OPTIONS_CONFIGMAP", k8s.DecisionPointServerOptionsConfigMapName), "ConfigMap name for the decision-point ext_proc server options in the sandbox namespace (override to avoid cross-release name collisions)")
@@ -108,6 +113,17 @@ func main() {
 		if err != nil || u.Scheme == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			log.Fatalf("invalid --public-url=%q (want an absolute http(s) URL like https://agents.example.com)", *publicURL)
 		}
+	}
+	// EgressGrant decision path (issue #389): mode + proctor-channel TTL are
+	// validated up front so a misconfigured install fails at startup rather
+	// than at the first approval. The patch default keeps today's behavior;
+	// rpc additionally dials the proctor lazily per hub.Config.
+	egressApprovals := strings.ToLower(strings.TrimSpace(*k8sEgressApprovals))
+	if egressApprovals != "patch" && egressApprovals != "rpc" {
+		log.Fatalf("invalid --k8s-egress-proctor-approvals=%q (want patch or rpc)", *k8sEgressApprovals)
+	}
+	if *k8sEgressGrantTTLDur < time.Second || *k8sEgressGrantTTLDur > proctorclient.MaxTTL {
+		log.Fatalf("invalid --k8s-egress-grant-ttl=%s (want 1s-%s per proctorclient.MaxTTL)", *k8sEgressGrantTTLDur, proctorclient.MaxTTL)
 	}
 	// Startup validation for the optional stateless token signing key: the
 	// raw bytes are used as-is (no decoding); non-empty but too short is a
@@ -375,6 +391,11 @@ func main() {
 		GitHubWebhookSecret:      *githubWebhookSecret,
 		EgressGrantClient:        egressGrantClient,
 		EgressGrantNamespaces:    egressGrantNSs,
+		EgressGrantDecisionMode:  egressApprovals,
+		EgressProctorAddress:     *k8sEgressProctorAddr,
+		EgressProctorCAFile:      *k8sEgressProctorCAFi,
+		EgressProctorTokenFile:   *k8sEgressProctorTFi,
+		EgressGrantTTL:           *k8sEgressGrantTTLDur,
 	})
 	if strings.TrimSpace(*githubWebhookSecret) != "" {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")

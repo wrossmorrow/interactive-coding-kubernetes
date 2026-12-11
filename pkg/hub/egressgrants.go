@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +21,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+
+	egressv1 "github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
+	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/proctorclient"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -55,6 +59,29 @@ var errEgressGrantTerminal = errors.New("egress grant is no longer pending")
 // enabled=false) instead of 502-ing, so the UI cleanly latches the panel
 // closed rather than retrying every event against a persistent 502.
 var errEgressGrantCRDNotFound = errors.New("egressgrant CRD is not installed on this cluster")
+
+// errEgressGrantRBAC reports that the proctor's per-RPC
+// SubjectAccessReview refused the hub's ServiceAccount for the approve/deny
+// verb: the handler answers 403 naming the missing verb (issue #389).
+var errEgressGrantRBAC = errors.New("egress grant decision not permitted")
+
+// errEgressGrantProctorAuth reports that the proctor rejected the hub's
+// projected ServiceAccount token (gRPC Unauthenticated). The token file is
+// re-read on every RPC, so kubelet's rotation heals this on retry; the
+// handler surfaces it as 502 with a retry hint (issue #389).
+var errEgressGrantProctorAuth = errors.New("proctor rejected the hub's credentials")
+
+// egressGrantDecider is the decision seam (issue #389) behind
+// handleEgressGrantDecision: today's RFC 6902 JSON-patch path
+// (*egressGrantStore.DecideEgressGrant) implements it, and the proctor RPC
+// adapter (rpcEgressDecider) is the alternative wired by
+// --k8s-egress-proctor-approvals=rpc. Every implementation must treat
+// failures as "not decided": never return a success alongside an error.
+type egressGrantDecider interface {
+	DecideEgressGrant(ctx context.Context, namespace, name, decision, actor string) (EgressGrant, error)
+}
+
+var _ egressGrantDecider = (*egressGrantStore)(nil)
 
 // EgressGrant is the hub-facing view of one EgressGrant CR. Spec fields are
 // the committed grant state (status is observation only per the CRD).
@@ -138,7 +165,32 @@ type egressGrantStore struct {
 	dyn        dynamic.Interface
 	namespaces []string // namespaces listed by ListEgressGrants (issue #369: multiple, trimmed + deduped)
 
+	// decider is the decision seam (issue #389): nil means the store's own
+	// DecideEgressGrant JSON-patch path; --k8s-egress-proctor-approvals=rpc
+	// replaces it with the proctorclient adapter.
+	decider egressGrantDecider
+
 	crdMissingOnce sync.Once // logs the missing-CRD diagnostic at most once per store
+}
+
+// decideEgressGrant routes one decision through the configured decider
+// (issue #389), defaulting to the store's JSON-patch path.
+func (st *egressGrantStore) decideEgressGrant(ctx context.Context, namespace, name, decision, actor string) (EgressGrant, error) {
+	if st.decider != nil {
+		return st.decider.DecideEgressGrant(ctx, namespace, name, decision, actor)
+	}
+	return st.DecideEgressGrant(ctx, namespace, name, decision, actor)
+}
+
+// getEgressGrant re-reads one grant CR (issue #389: the RPC path uses it to
+// turn a FailedPrecondition on a decided/lapsed target into the terminal
+// 409 view and to render the post-decision grant).
+func (st *egressGrantStore) getEgressGrant(ctx context.Context, namespace, name string) (EgressGrant, error) {
+	cur, err := st.dyn.Resource(egressGrantGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return EgressGrant{}, err
+	}
+	return parseEgressGrant(*cur.DeepCopy())
 }
 
 // normalizeEgressGrantNamespaces trims each entry, drops empties, and
@@ -349,6 +401,184 @@ func (s *Server) handleListEgressGrants(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// proctorClient is the pkg/proctorclient surface the RPC decider needs
+// (*proctorclient.Client satisfies it); the seam lets unit tests stub the
+// proctor without a live server (issue #389).
+type proctorClient interface {
+	Approve(ctx context.Context, p proctorclient.ApproveParams) (*egressv1.ApproveResponse, error)
+	Deny(ctx context.Context, p proctorclient.DenyParams) (*egressv1.DenyResponse, error)
+}
+
+// rpcEgressDecider applies decisions through the central proctor's
+// EgressService Approve/Deny RPCs (agentrunner-envoyegress v0.2.0
+// pkg/proctorclient) instead of JSON-patching the CR directly
+// (--k8s-egress-proctor-approvals=rpc, issue #389). The TLS channel is
+// dialed lazily on the first decision and reused after that; a failed dial
+// is never cached, so a proctor that comes up later heals on retry.
+//
+// Fail-closed: every client error is reported as "not decided" and mapped
+// onto the existing HTTP contract —
+//
+//   - repeat Approve (ApproveResponse.AlreadyApproved) / repeat Deny
+//     (idempotent OK) → success;
+//   - FailedPrecondition on a decided/lapsed target → re-read; a terminal
+//     state becomes errEgressGrantTerminal (409);
+//   - PermissionDenied → errEgressGrantRBAC (403, naming the verb);
+//   - Unauthenticated → errEgressGrantProctorAuth (502, token-retry hint).
+//
+// Successes re-read the grant so the HTTP contract still answers with the
+// grant view; a failed re-read only degrades the view (the decision is
+// already committed), never the outcome.
+type rpcEgressDecider struct {
+	addr      string
+	caFile    string
+	tokenFile string
+	ttl       time.Duration
+	read      func(ctx context.Context, namespace, name string) (EgressGrant, error)
+	dial      func(ctx context.Context) (proctorClient, error)
+
+	mu     sync.Mutex
+	client proctorClient
+}
+
+var _ egressGrantDecider = (*rpcEgressDecider)(nil)
+
+// newRPCProctorDecider builds the adapter; dial defaults to a real
+// proctorclient.Dial against (addr, caFile, tokenFile).
+func newRPCProctorDecider(addr, caFile, tokenFile string, ttl time.Duration, read func(ctx context.Context, namespace, name string) (EgressGrant, error)) *rpcEgressDecider {
+	return &rpcEgressDecider{
+		addr:      addr,
+		caFile:    caFile,
+		tokenFile: tokenFile,
+		ttl:       ttl,
+		read:      read,
+		dial: func(ctx context.Context) (proctorClient, error) {
+			c, err := proctorclient.Dial(ctx, addr, caFile, tokenFile)
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
+		},
+	}
+}
+
+// clientFor returns the cached proctor client, dialing once on first use.
+func (d *rpcEgressDecider) clientFor(ctx context.Context) (proctorClient, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.client != nil {
+		return d.client, nil
+	}
+	c, err := d.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d.client = c
+	return c, nil
+}
+
+// DecideEgressGrant routes one decision through the proctor RPCs. The
+// approval TTL is validated up front (whole seconds, proctorclient's
+// 1s–MaxTTL bound) so a misconfigured hub fails locally before burning an
+// RPC; the dial itself fails the decision (502) when no proctor is
+// reachable — never a phantom success.
+func (d *rpcEgressDecider) DecideEgressGrant(ctx context.Context, namespace, name, decision, actor string) (EgressGrant, error) {
+	if d.ttl < time.Second || d.ttl > proctorclient.MaxTTL {
+		return EgressGrant{}, fmt.Errorf("egress grant TTL %s out of range (want 1s..%s)", d.ttl, proctorclient.MaxTTL)
+	}
+	if decision != "approve" && decision != "deny" {
+		return EgressGrant{}, fmt.Errorf("unknown egress grant decision %q", decision)
+	}
+	client, err := d.clientFor(ctx)
+	if err != nil {
+		return EgressGrant{}, fmt.Errorf("egress grant proctor channel unavailable (grant not decided): %w", err)
+	}
+	ref := namespace + "/" + name
+	switch decision {
+	case "approve":
+		resp, err := client.Approve(ctx, proctorclient.ApproveParams{
+			EscalationRef: ref,
+			ApprovedBy:    actor,
+			TTL:           d.ttl,
+			Source:        "hub:" + actor,
+		})
+		if err != nil {
+			return d.mapProctorError(ctx, err, namespace, name, decision, ref)
+		}
+		if resp != nil && resp.AlreadyApproved {
+			// Idempotent repeat approve: another reviewer won the race, but
+			// the outcome this user asked for holds — 200 with the grant view.
+			log.Printf("egress grant %s approve already recorded; proctor reports idempotent success", ref)
+			return d.postDecisionView(ctx, namespace, name, "approved", actor)
+		}
+		log.Printf("egress grant %s approved via proctor RPC by %q", ref, actor)
+		return d.postDecisionView(ctx, namespace, name, "approved", actor)
+	default: // "deny"
+		if _, err := client.Deny(ctx, proctorclient.DenyParams{
+			EscalationRef: ref,
+			DeniedBy:      actor,
+			Reason:        "hub:" + actor,
+		}); err != nil {
+			return d.mapProctorError(ctx, err, namespace, name, decision, ref)
+		}
+		// Repeat denies are idempotent OK per proctorclient; the fallthrough
+		// 200 covers both fresh and repeat denials.
+		log.Printf("egress grant %s denied via proctor RPC by %q", ref, actor)
+		return d.postDecisionView(ctx, namespace, name, "denied", actor)
+	}
+}
+
+// postDecisionView re-reads the committed grant for the 200 response. A
+// failed re-read only degrades the view to the state this call committed
+// (the decision is already durable server-side); it never fails the
+// decision.
+func (d *rpcEgressDecider) postDecisionView(ctx context.Context, namespace, name, state, actor string) (EgressGrant, error) {
+	if d.read != nil {
+		if g, err := d.read(ctx, namespace, name); err == nil {
+			return g, nil
+		} else {
+			log.Printf("egressgrants: post-decision re-read of %s/%s failed (%v); answering with the committed state", namespace, name, err)
+		}
+	}
+	g := EgressGrant{Namespace: namespace, Name: name, State: state}
+	if state == "approved" {
+		g.ApprovedBy = actor
+	}
+	return g, nil
+}
+
+// mapProctorError classifies a proctorclient error via proctorclient.Code
+// and maps it onto the hub's HTTP contract (issue #389). FailedPrecondition
+// on a decided/lapsed target re-reads the CR so the clean terminal state
+// becomes the 409 sentinel instead of a generic 502; PermissionDenied names
+// the missing approve/deny verb; Unauthenticated carries the token-retry
+// hint. Anything else (InvalidArgument, Internal, a dial/credential error)
+// passes through untouched and answers 502.
+func (d *rpcEgressDecider) mapProctorError(ctx context.Context, err error, namespace, name, decision, ref string) (EgressGrant, error) {
+	verb := "deny"
+	if decision == "approve" {
+		verb = "approve"
+	}
+	switch proctorclient.Code(err) {
+	case codes.FailedPrecondition:
+		// The proctor refused the transition: the target is decided/lapsed
+		// (or covered by a covering denial). Re-read so a terminal state
+		// reports the clean 409 shape the patch path already uses.
+		if d.read != nil {
+			if g, rerr := d.read(ctx, namespace, name); rerr == nil && g.State != "pending" {
+				return g, fmt.Errorf("%w: %s state is %q", errEgressGrantTerminal, ref, g.State)
+			}
+		}
+		return EgressGrant{}, err
+	case codes.PermissionDenied:
+		return EgressGrant{}, fmt.Errorf("%w: hub service account needs the %q verb on egress.agentrunner.dev egressgrants: %w", errEgressGrantRBAC, verb, err)
+	case codes.Unauthenticated:
+		return EgressGrant{}, fmt.Errorf("%w: the projected proctor token was rejected; the hub re-reads the token file on every RPC, so retrying picks up kubelet's rotation: %w", errEgressGrantProctorAuth, err)
+	default:
+		return EgressGrant{}, err
+	}
+}
+
 // handleEgressGrantDecision returns the POST handler for one decision
 // ("approve" | "deny") on /api/egress-grants/{ns}/{name}/{decision}. The
 // route rides the public (auth-gated) mux; an authenticated Identity is
@@ -384,7 +614,7 @@ func (s *Server) handleEgressGrantDecision(decision string) http.HandlerFunc {
 			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "egress grant actions require an authenticated identity"})
 			return
 		}
-		grant, err := s.egressGrants.DecideEgressGrant(r.Context(), ns, name, decision, actor)
+		grant, err := s.egressGrants.decideEgressGrant(r.Context(), ns, name, decision, actor)
 		switch {
 		case err == nil:
 			// Retire the sticky cross-link on session cards so they stop
@@ -393,6 +623,8 @@ func (s *Server) handleEgressGrantDecision(decision string) http.HandlerFunc {
 			writeJSON(w, http.StatusOK, map[string]any{"success": true, "grant": grant})
 		case errors.Is(err, errEgressGrantTerminal):
 			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": err.Error()})
+		case errors.Is(err, errEgressGrantRBAC):
+			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": err.Error()})
 		case apierrors.IsNotFound(err):
 			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": fmt.Sprintf("egressgrant %s/%s not found", ns, name)})
 		default:
