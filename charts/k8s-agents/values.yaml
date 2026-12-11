@@ -139,6 +139,25 @@ sandbox:
     # proctor's TokenReview (--auth-mode=required, audience
     # agentrunner-egress-proctor).
     proctorTokenAudience: agentrunner-egress-proctor
+    # How the hub applies EgressGrant approve/deny decisions (issue #390):
+    # "patch" (default) JSON-patches the EgressGrant CR directly; "rpc"
+    # routes decisions through the central proctor's EgressService
+    # Approve/Deny (--k8s-egress-proctor-approvals=rpc). rpc mode requires
+    # (backend=envoy only; patch mode renders no extra volumes/args/verbs):
+    #   - the hub's namespace in the proctor install's
+    #     TLS_DISTRIBUTION_NAMESPACES so ConfigMap/proctor-ca is distributed
+    #     into session-system;
+    #   - network reachability from the hub pod to the proctor's :8443;
+    #   - nothing else: the chart auto-renders the projected proctor token,
+    #     the proctor-ca mount, and the approve/deny verbs on the
+    #     per-namespace -egress-grants Role. (Alternative: bind upstream's
+    #     unbound agentrunner-envoyegress-approver ClusterRole to the hub SA
+    #     as a cluster-level manual step instead — the chart picks the
+    #     namespace-scoped verbs by default.)
+    approvals: patch
+    # TTL applied to approvals routed through the proctor rpc decision path
+    # (1s-168h per proctorclient.MaxTTL; only used when approvals=rpc).
+    grantTTL: 24h
     # Required for live EgressGrant watches on private/RFC1918 Kubernetes API
     # endpoints when backend=envoy (cluster API /32 CIDR(s), e.g. from
     # `kubectl get endpoints kubernetes`). Empty renders the unroutable
