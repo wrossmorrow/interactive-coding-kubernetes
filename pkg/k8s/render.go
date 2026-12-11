@@ -44,6 +44,12 @@ const (
 	DefaultEnvoyImage           = "envoyproxy/envoy:v1.40-latest"
 	DefaultDecisionPointImage   = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest"
 	DefaultEgressProctorAddress = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
+	// decision-point v0.2.0 requires --proctor-ca + --proctor-token (TLS +
+	// TokenReview auth against the proctor). The proctor-ca ConfigMap is
+	// cluster-distributed by the proctor install and is deliberately NOT
+	// release-prefixed (issue #385).
+	DefaultEgressProctorCAConfigMap   = "proctor-ca"
+	DefaultEgressProctorTokenAudience = "agentrunner-egress-proctor"
 
 	EgressConfigMapName                     = "sandbox-egress-config"
 	EnvoyBootstrapConfigMapName             = "sandbox-envoy-bootstrap"
@@ -84,27 +90,33 @@ var DefaultEgressAllowlist = []string{
 
 // PodConfig holds cluster-wide settings for rendered interactive sandbox Pods.
 type PodConfig struct {
-	Namespace                string
-	SessionHubNamespace      string
-	AIGatewayNamespace       string
-	ImageRepository          string
-	ImagePrefix              string
-	ImageTag                 string
-	ImagePullPolicy          corev1.PullPolicy
-	ProxyImage               string
-	EgressBackend            string
-	EnvoyImage               string
-	DecisionPointImage       string
-	EgressProctorAddress     string
-	KubernetesAPIEgressCIDRs []string
-	GitHubAuthImage          string
-	GatewayEndpoint          string
-	GatewaySecretName        string
-	GatewaySecretKey         string
-	GitHubAppSecretName      string
-	GitHubAppConfigMapName   string
-	ModelCatalogConfigMap    string
-	EgressAllowlist          []string
+	Namespace            string
+	SessionHubNamespace  string
+	AIGatewayNamespace   string
+	ImageRepository      string
+	ImagePrefix          string
+	ImageTag             string
+	ImagePullPolicy      corev1.PullPolicy
+	ProxyImage           string
+	EgressBackend        string
+	EnvoyImage           string
+	DecisionPointImage   string
+	EgressProctorAddress string
+	// EgressProctorCAConfigMap / EgressProctorTokenAudience name the proctor
+	// CA ConfigMap (ca.crt) and the projected token audience decision-point
+	// v0.2.0+ uses for the mandatory TLS + TokenReview proctor channel
+	// (issue #385).
+	EgressProctorCAConfigMap   string
+	EgressProctorTokenAudience string
+	KubernetesAPIEgressCIDRs   []string
+	GitHubAuthImage            string
+	GatewayEndpoint            string
+	GatewaySecretName          string
+	GatewaySecretKey           string
+	GitHubAppSecretName        string
+	GitHubAppConfigMapName     string
+	ModelCatalogConfigMap      string
+	EgressAllowlist            []string
 	// Envoy-backend object names in Namespace (issue #368). Defaults keep the
 	// conventional unprefixed names; set them (e.g. to release-prefixed names)
 	// so multiple k8s-agents releases sharing one sandbox namespace do not
@@ -157,6 +169,12 @@ func (c PodConfig) WithDefaults() PodConfig {
 	}
 	if strings.TrimSpace(c.EgressProctorAddress) == "" {
 		c.EgressProctorAddress = DefaultEgressProctorAddress
+	}
+	if strings.TrimSpace(c.EgressProctorCAConfigMap) == "" {
+		c.EgressProctorCAConfigMap = DefaultEgressProctorCAConfigMap
+	}
+	if strings.TrimSpace(c.EgressProctorTokenAudience) == "" {
+		c.EgressProctorTokenAudience = DefaultEgressProctorTokenAudience
 	}
 	if c.GitHubAuthImage == "" {
 		c.GitHubAuthImage = "ghcr.io/wrossmorrow/agentrunner-github-auth:latest"
@@ -812,6 +830,37 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 					},
 				},
 			},
+			// proctor CA + dedicated projected proctor token for the mandatory
+			// decision-point v0.2.0 TLS channel (issue #385). The projected token
+			// is deliberately separate from kube-api-token so a leaked proctor
+			// token cannot authenticate to the Kubernetes API and vice versa.
+			corev1.Volume{
+				Name: "proctor-ca",
+				VolumeSource: corev1.VolumeSource{
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: cfg.EgressProctorCAConfigMap},
+						Items: []corev1.KeyToPath{
+							{Key: "ca.crt", Path: "ca.crt"},
+						},
+					},
+				},
+			},
+			corev1.Volume{
+				Name: "proctor-token",
+				VolumeSource: corev1.VolumeSource{
+					Projected: &corev1.ProjectedVolumeSource{
+						Sources: []corev1.VolumeProjection{
+							{
+								ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+									Audience:          cfg.EgressProctorTokenAudience,
+									ExpirationSeconds: &tokenExpiration,
+									Path:              "token",
+								},
+							},
+						},
+					},
+				},
+			},
 		)
 	} else {
 		volumes = append(volumes,
@@ -1060,7 +1109,7 @@ func urlHost(raw string) string {
 
 func buildEnvoySidecars(cfg PodConfig, always corev1.ContainerRestartPolicy) []corev1.Container {
 	allowlist := decisionPointAllowlist(cfg)
-	args := make([]string, 0, len(allowlist)+3)
+	args := make([]string, 0, len(allowlist)+5)
 	for _, h := range allowlist {
 		args = append(args, "--allow="+h)
 	}
@@ -1068,6 +1117,10 @@ func buildEnvoySidecars(cfg PodConfig, always corev1.ContainerRestartPolicy) []c
 		"--health-addr="+fmt.Sprintf(":%d", EnvoyHealthPort),
 		"--server-options=/etc/envoyegress/options.yaml",
 		"--proctor-address="+cfg.EgressProctorAddress,
+		// Mandatory TLS + TokenReview proctor auth (decision-point v0.2.0;
+		// the binary fails at startup without both args, issue #385).
+		"--proctor-ca=/etc/envoyegress/proctor-ca/ca.crt",
+		"--proctor-token=/var/run/secrets/agentrunner/proctor-token/token",
 	)
 
 	nonRoot := true
@@ -1137,6 +1190,8 @@ func buildEnvoySidecars(cfg PodConfig, always corev1.ContainerRestartPolicy) []c
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "server-options", MountPath: "/etc/envoyegress", ReadOnly: true},
+			{Name: "proctor-ca", MountPath: "/etc/envoyegress/proctor-ca", ReadOnly: true},
+			{Name: "proctor-token", MountPath: "/var/run/secrets/agentrunner/proctor-token", ReadOnly: true},
 			{Name: "kube-api-token", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true},
 		},
 		Resources: corev1.ResourceRequirements{

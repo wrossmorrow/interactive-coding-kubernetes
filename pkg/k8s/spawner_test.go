@@ -1815,6 +1815,37 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		if !slices.Contains(dp.Args, "--proctor-address="+DefaultEgressProctorAddress) {
 			t.Errorf("decision-point args %v missing --proctor-address", dp.Args)
 		}
+		// decision-point v0.2.0 requires the mandatory proctor TLS args
+		// (issue #385): --proctor-ca + --proctor-token.
+		if !slices.Contains(dp.Args, "--proctor-ca=/etc/envoyegress/proctor-ca/ca.crt") {
+			t.Errorf("decision-point args %v missing --proctor-ca", dp.Args)
+		}
+		if !slices.Contains(dp.Args, "--proctor-token=/var/run/secrets/agentrunner/proctor-token/token") {
+			t.Errorf("decision-point args %v missing --proctor-token", dp.Args)
+		}
+
+		// proctor-ca (ConfigMap, ca.crt) and proctor-token (projected
+		// serviceAccountToken) volumes must exist with the documented shape.
+		vols := map[string]*corev1.Volume{}
+		for i := range pod.Spec.Volumes {
+			vols[pod.Spec.Volumes[i].Name] = &pod.Spec.Volumes[i]
+		}
+		caVol, ok := vols["proctor-ca"]
+		if !ok || caVol.ConfigMap == nil ||
+			caVol.ConfigMap.LocalObjectReference.Name != DefaultEgressProctorCAConfigMap ||
+			len(caVol.ConfigMap.Items) != 1 ||
+			caVol.ConfigMap.Items[0].Key != "ca.crt" || caVol.ConfigMap.Items[0].Path != "ca.crt" {
+			t.Errorf("proctor-ca volume mismatch: %+v", caVol)
+		}
+		tokVol, ok := vols["proctor-token"]
+		if !ok || tokVol.Projected == nil || len(tokVol.Projected.Sources) != 1 {
+			t.Fatalf("proctor-token projected volume missing: %+v", tokVol)
+		}
+		sat := tokVol.Projected.Sources[0].ServiceAccountToken
+		if sat == nil || sat.Audience != DefaultEgressProctorTokenAudience ||
+			sat.ExpirationSeconds == nil || *sat.ExpirationSeconds != 3600 || sat.Path != "token" {
+			t.Errorf("proctor-token serviceAccountToken mismatch: %+v", sat)
+		}
 
 		// Verify envoy sidecar uses UID 101 and loopback exec probe on 10000.
 		if env.Image != DefaultEnvoyImage {
@@ -1828,20 +1859,43 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 			t.Errorf("envoy StartupProbe mismatch: %+v", env.StartupProbe)
 		}
 
-		// kube-api-token must be mounted ONLY in decision-point.
+		// kube-api-token, proctor-ca, and proctor-token must be mounted ONLY in
+		// decision-point (read-only, at the documented paths).
 		tokenMounts := 0
+		caMounts, proctorTokenMounts := 0, 0
 		for _, c := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
 			for _, m := range c.VolumeMounts {
-				if m.Name == "kube-api-token" {
+				switch m.Name {
+				case "kube-api-token":
 					tokenMounts++
 					if c.Name != "decision-point" {
 						t.Errorf("kube-api-token mounted in %q; must ONLY mount in decision-point", c.Name)
+					}
+				case "proctor-ca":
+					caMounts++
+					if c.Name != "decision-point" {
+						t.Errorf("proctor-ca mounted in %q; must ONLY mount in decision-point", c.Name)
+					} else if !m.ReadOnly || m.MountPath != "/etc/envoyegress/proctor-ca" {
+						t.Errorf("proctor-ca mount = %+v; want read-only at /etc/envoyegress/proctor-ca", m)
+					}
+				case "proctor-token":
+					proctorTokenMounts++
+					if c.Name != "decision-point" {
+						t.Errorf("proctor-token mounted in %q; must ONLY mount in decision-point", c.Name)
+					} else if !m.ReadOnly || m.MountPath != "/var/run/secrets/agentrunner/proctor-token" {
+						t.Errorf("proctor-token mount = %+v; want read-only at /var/run/secrets/agentrunner/proctor-token", m)
 					}
 				}
 			}
 		}
 		if tokenMounts != 1 {
 			t.Errorf("kube-api-token mount count = %d, want 1", tokenMounts)
+		}
+		if caMounts != 1 {
+			t.Errorf("proctor-ca mount count = %d, want 1", caMounts)
+		}
+		if proctorTokenMounts != 1 {
+			t.Errorf("proctor-token mount count = %d, want 1", proctorTokenMounts)
 		}
 
 		// Agent container proxy env must point at 127.0.0.1:10000.
@@ -1964,6 +2018,8 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 			EnvoyBootstrapConfigMapName:             "rel-a-sandbox-envoy-bootstrap",
 			DecisionPointServerOptionsConfigMapName: "rel-a-decision-point-server-options",
 			DecisionPointServiceAccountName:         "rel-a-decision-point",
+			EgressProctorCAConfigMap:                "rel-a-proctor-ca",
+			EgressProctorTokenAudience:              "rel-a-egress-proctor",
 		}.WithDefaults()
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("Validate: %v", err)
@@ -1984,6 +2040,16 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		bs, ok := vols["envoy-bootstrap"]
 		if !ok || bs.ConfigMap == nil || bs.ConfigMap.LocalObjectReference.Name != "rel-a-sandbox-envoy-bootstrap" {
 			t.Errorf("envoy-bootstrap volume should reference custom bootstrap ConfigMap, got %+v", bs)
+		}
+		ca, ok := vols["proctor-ca"]
+		if !ok || ca.ConfigMap == nil || ca.ConfigMap.LocalObjectReference.Name != "rel-a-proctor-ca" {
+			t.Errorf("proctor-ca volume should reference custom proctor CA ConfigMap, got %+v", ca)
+		}
+		pt, ok := vols["proctor-token"]
+		if !ok || pt.Projected == nil || len(pt.Projected.Sources) != 1 ||
+			pt.Projected.Sources[0].ServiceAccountToken == nil ||
+			pt.Projected.Sources[0].ServiceAccountToken.Audience != "rel-a-egress-proctor" {
+			t.Errorf("proctor-token volume should carry custom audience rel-a-egress-proctor, got %+v", pt)
 		}
 
 		spawner := NewPodSpawner(cs, cfg, nil)
