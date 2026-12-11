@@ -430,16 +430,26 @@ type proctorClient interface {
 // grant view; a failed re-read only degrades the view (the decision is
 // already committed), never the outcome.
 type rpcEgressDecider struct {
-	addr      string
-	caFile    string
-	tokenFile string
-	ttl       time.Duration
-	read      func(ctx context.Context, namespace, name string) (EgressGrant, error)
-	dial      func(ctx context.Context) (proctorClient, error)
+	addr       string
+	caFile     string
+	tokenFile  string
+	ttl        time.Duration
+	rpcTimeout time.Duration
+	read       func(ctx context.Context, namespace, name string) (EgressGrant, error)
+	dial       func(ctx context.Context) (proctorClient, error)
 
 	mu     sync.Mutex
 	client proctorClient
 }
+
+// egressRPCDecisionTimeout bounds one proctor decision round trip (dial +
+// RPC + re-read). The HTTP handler's request context has no deadline (no
+// server timeouts are configured), and clientFor holds the dial mutex
+// across the blocking dial: a blackholed proctor (NetworkPolicy drops
+// instead of rejects) would otherwise wedge every decision goroutine for
+// TCP-retransmit minutes and serialize all concurrent decisions behind the
+// mutex. Bounding the context makes that failure mode a clean, fast 502.
+const egressRPCDecisionTimeout = 15 * time.Second
 
 var _ egressGrantDecider = (*rpcEgressDecider)(nil)
 
@@ -447,11 +457,12 @@ var _ egressGrantDecider = (*rpcEgressDecider)(nil)
 // proctorclient.Dial against (addr, caFile, tokenFile).
 func newRPCProctorDecider(addr, caFile, tokenFile string, ttl time.Duration, read func(ctx context.Context, namespace, name string) (EgressGrant, error)) *rpcEgressDecider {
 	return &rpcEgressDecider{
-		addr:      addr,
-		caFile:    caFile,
-		tokenFile: tokenFile,
-		ttl:       ttl,
-		read:      read,
+		addr:       addr,
+		caFile:     caFile,
+		tokenFile:  tokenFile,
+		ttl:        ttl,
+		rpcTimeout: egressRPCDecisionTimeout,
+		read:       read,
 		dial: func(ctx context.Context) (proctorClient, error) {
 			c, err := proctorclient.Dial(ctx, addr, caFile, tokenFile)
 			if err != nil {
@@ -483,6 +494,15 @@ func (d *rpcEgressDecider) clientFor(ctx context.Context) (proctorClient, error)
 // RPC; the dial itself fails the decision (502) when no proctor is
 // reachable — never a phantom success.
 func (d *rpcEgressDecider) DecideEgressGrant(ctx context.Context, namespace, name, decision, actor string) (EgressGrant, error) {
+	// Bound the proctor round trip: a wedged dial or RPC fails the decision
+	// as a clean 502 instead of hanging the handler (and every decision
+	// queued behind the dial mutex) until TCP gives up.
+	timeout := d.rpcTimeout
+	if timeout <= 0 {
+		timeout = egressRPCDecisionTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	if d.ttl < time.Second || d.ttl > proctorclient.MaxTTL {
 		return EgressGrant{}, fmt.Errorf("egress grant TTL %s out of range (want 1s..%s)", d.ttl, proctorclient.MaxTTL)
 	}

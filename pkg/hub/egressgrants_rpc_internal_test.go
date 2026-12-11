@@ -399,6 +399,73 @@ func TestEgressGrantRPCTTLBounds(t *testing.T) {
 	}
 }
 
+// TestEgressGrantRPCDecisionContextBounded proves every proctor RPC runs on
+// a context carrying a deadline (issue #389 review): the hub's request
+// context has no timeout, so a wedged proctor must not be able to hang a
+// decision goroutine until TCP retransmit gives up.
+func TestEgressGrantRPCDecisionContextBounded(t *testing.T) {
+	t.Parallel()
+	fc := &fakeProctorClient{approveResp: &egressv1.ApproveResponse{}}
+	d := newRPCProctorDecider("proctor.invalid:8443", "/ca.crt", "/token", 24*time.Hour, nil)
+	var gotRemaining time.Duration
+	var sawDeadline bool
+	d.dial = func(context.Context) (proctorClient, error) {
+		return deadlineCapturingProctorClient{proctorClient: fc,
+			sawDeadline: &sawDeadline, remaining: &gotRemaining}, nil
+	}
+	if _, err := d.DecideEgressGrant(context.Background(), "agentrun", "escalation-1", "approve", "alice"); err != nil {
+		t.Fatalf("approve: unexpected error %v", err)
+	}
+	if !sawDeadline {
+		t.Fatal("proctor RPC must run on a context with a deadline")
+	}
+	if gotRemaining <= 0 || gotRemaining > egressRPCDecisionTimeout {
+		t.Fatalf("RPC deadline remaining = %s, want within (0, %s]", gotRemaining, egressRPCDecisionTimeout)
+	}
+}
+
+// deadlineCapturingProctorClient records the deadline of the context its
+// RPCs are invoked with.
+type deadlineCapturingProctorClient struct {
+	proctorClient
+	sawDeadline *bool
+	remaining   *time.Duration
+}
+
+func (c deadlineCapturingProctorClient) Approve(ctx context.Context, p proctorclient.ApproveParams) (*egressv1.ApproveResponse, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		*c.sawDeadline = true
+		*c.remaining = time.Until(dl)
+	}
+	return c.proctorClient.Approve(ctx, p)
+}
+
+// TestEgressGrantRPCWedgedDialIsBounded proves a blackholed proctor (the
+// blocking dial never completes) fails the decision as a fast, clean 502 —
+// "not decided", DeadlineExceeded underneath — instead of wedging the
+// handler and every concurrent decision queued behind the dial mutex.
+func TestEgressGrantRPCWedgedDialIsBounded(t *testing.T) {
+	t.Parallel()
+	srv := newRPCTestServer(t, &fakeProctorClient{}, 24*time.Hour, rpcGrantObj("agentrun", "escalation-1", "pending"))
+	d := srv.egressGrants.decider.(*rpcEgressDecider)
+	d.rpcTimeout = 50 * time.Millisecond // shorten the default 15s bound for the test
+	d.dial = func(ctx context.Context) (proctorClient, error) {
+		<-ctx.Done() // simulate a blackholed proctor: dial blocks past any liveness
+		return nil, ctx.Err()
+	}
+	start := time.Now()
+	_, err := d.DecideEgressGrant(context.Background(), "agentrun", "escalation-1", "approve", "alice")
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("wedged dial took %s; decision must fail fast on the bounded context", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wedged dial error = %v, want context.DeadlineExceeded underneath", err)
+	}
+	if !strings.Contains(err.Error(), "not decided") {
+		t.Fatalf("wedged dial error %q must state the grant was not decided", err)
+	}
+}
+
 // TestEgressGrantRPCUnknownDecisionRejected proves the adapter refuses
 // decisions other than approve/deny without dialing the proctor.
 func TestEgressGrantRPCUnknownDecisionRejected(t *testing.T) {
