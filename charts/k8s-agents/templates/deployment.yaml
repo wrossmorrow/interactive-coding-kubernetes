@@ -18,6 +18,14 @@
        approvals=rpc under it would be a lie the operator never sees. */}}
 {{ fail "sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy; with backend=squid the hub applies decisions via direct CR patch and no proctor channel is rendered" }}
 {{- end }}
+{{- $egressGateSet := or ((.Values.sandbox.egress).gateAddress) ((.Values.sandbox.egress).gateCAConfigMap) ((.Values.sandbox.egress).gateAudience) ((.Values.sandbox.egress).gateDNSServers) }}
+{{- if and $egressGateSet (ne $egressBackend "envoy") }}
+{{- /* Same fail-closed posture as the hub: gate knobs (EGR-01) only exist
+       on the envoy backend; rendering them under squid would silently
+       leave the gate off (PodConfig.Validate rejects gate knobs there
+       too), so refuse the render instead. */}}
+{{ fail "sandbox.egress.gate* knobs require sandbox.egress.backend=envoy; with backend=squid no egress-gate wiring is rendered and the hub rejects gate flags at startup" }}
+{{- end }}
 {{- /* EgressGrant RPC approval mode (issue #390): rpc-mode artifacts (hub
        RPC args, projected proctor token, proctor-ca mount, approve/deny RBAC
        verbs) render ONLY with backend=envoy + approvals=rpc, so the patch
@@ -99,6 +107,22 @@ spec:
             - --k8s-egress-grant-ttl={{ .Values.sandbox.egress.grantTTL | default "24h" }}
             - --k8s-egress-proctor-ca-file={{ $egressProctorCAFile }}
             - --k8s-egress-proctor-token-file={{ $egressProctorTokenFile }}
+            {{- end }}
+            {{- /* Egress-gate (EGR-01) knobs (issue #394): rendered only
+                   when set — gate-off keeps the pre-#394 arg list
+                   byte-identical. Empty values fall back to the hub flag
+                   defaults (egress-gate-ca / agentrunner-egress-gate). */}}
+            {{- with ((.Values.sandbox.egress).gateAddress) }}
+            - --k8s-egress-gate-address={{ . }}
+            {{- end }}
+            {{- with ((.Values.sandbox.egress).gateCAConfigMap) }}
+            - --k8s-egress-gate-ca-configmap={{ . }}
+            {{- end }}
+            {{- with ((.Values.sandbox.egress).gateAudience) }}
+            - --k8s-egress-gate-audience={{ . }}
+            {{- end }}
+            {{- with ((.Values.sandbox.egress).gateDNSServers) }}
+            - --k8s-egress-gate-dns-servers={{ join "," . }}
             {{- end }}
             {{- if ((.Values.sandbox.egress).kubernetesApiCidrs) }}
             - --k8s-api-egress-cidrs={{ .Values.sandbox.egress.kubernetesApiCidrs | join "," }}

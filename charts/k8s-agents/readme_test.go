@@ -148,3 +148,40 @@ func keysSorted(keys map[string]bool) []string {
 	}
 	return sorted
 }
+
+// TestReadmeEgressGateDocs asserts the README documents the issue-#394
+// egress-gate value family and its rollout prerequisites (the way the
+// proctorCAConfigMap prerequisites are documented).
+func TestReadmeEgressGateDocs(t *testing.T) {
+	readmeData, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatalf("read README.md: %v", err)
+	}
+	readme := string(readmeData)
+	for _, want := range []string{
+		"gateAddress",      // the address value that flips gating on
+		"gateCAConfigMap",  // the gate CA ConfigMap value
+		"gateAudience",     // the gate token audience value
+		"gateDNSServers",   // the pinned resolver value
+		"egress-gate-ca",   // the documented CA ConfigMap default
+		"K8S_EGRESS_GATE_", // the hub flag/env family is discoverable
+		"dnsPolicy",        // the resolver-pinning prerequisite
+		"TokenReview",      // the audience must match the gate's TokenReview
+	} {
+		if !strings.Contains(readme, want) {
+			t.Errorf("README.md egress-gate docs missing %q", want)
+		}
+	}
+	// The gate values must also be listed in the chart values table row.
+	valuesData, err := os.ReadFile("values.yaml")
+	if err != nil {
+		t.Fatalf("read values.yaml: %v", err)
+	}
+	for _, want := range []string{
+		"gateAddress:", "gateCAConfigMap:", "gateAudience:", "gateDNSServers:",
+	} {
+		if !strings.Contains(string(valuesData), want) {
+			t.Errorf("values.yaml missing egress-gate key %q", want)
+		}
+	}
+}

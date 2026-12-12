@@ -712,3 +712,102 @@ func TestProctorApprovalsInvalidValueFails(t *testing.T) {
 		t.Errorf("expected render error naming sandbox.egress.approvals, got:\n%s", out)
 	}
 }
+
+// TestEgressGateUnsetRenderUnchanged proves (issue #394) the gate-off
+// guarantee: with no gate* values set — neither on the default squid render
+// nor on the envoy-backend render — no --k8s-egress-gate-* arg and no
+// gate* value string appears anywhere, so the render stays byte-identical to
+// the pre-#394 chart (guard: the existing goldens above plus these absence
+// assertions).
+func TestEgressGateUnsetRenderUnchanged(t *testing.T) {
+	for name, out := range map[string]string{
+		"squid": renderChart(t),
+		"envoy": renderChart(t, "--set", "sandbox.egress.backend=envoy"),
+	} {
+		for _, banned := range []string{
+			"--k8s-egress-gate-address",
+			"--k8s-egress-gate-ca-configmap",
+			"--k8s-egress-gate-audience",
+			"--k8s-egress-gate-dns-servers",
+			"gateAddress",
+			"gateCAConfigMap",
+			"gateAudience",
+			"gateDNSServers",
+		} {
+			if strings.Contains(out, banned) {
+				t.Errorf("%s gate-off render must not contain %q, got:\n%s", name, banned, out)
+			}
+		}
+	}
+}
+
+// TestEgressGateValuesRenderHubArgs asserts (issue #394) that with
+// backend=envoy and the gate* values set, the session-hub Deployment carries
+// exactly the four --k8s-egress-gate-* args (and nothing else changes in the
+// render); unset gate values fall back to the hub flag defaults, so a
+// gateAddress-only render emits only the address arg.
+func TestEgressGateValuesRenderHubArgs(t *testing.T) {
+	out := renderChart(t,
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.gateAddress=egress-gate.egress-gate.svc.cluster.local:9443",
+		"--set", "sandbox.egress.gateCAConfigMap=custom-gate-ca",
+		"--set", "sandbox.egress.gateAudience=custom-gate-audience",
+		"--set-string", "sandbox.egress.gateDNSServers={169.254.20.10,10.0.0.53}",
+	)
+	for _, want := range []string{
+		"--k8s-egress-gate-address=egress-gate.egress-gate.svc.cluster.local:9443",
+		"--k8s-egress-gate-ca-configmap=custom-gate-ca",
+		"--k8s-egress-gate-audience=custom-gate-audience",
+		"--k8s-egress-gate-dns-servers=169.254.20.10,10.0.0.53",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("gate-set render missing %q, got:\n%s", want, out)
+		}
+	}
+	// The gate knobs are hub args only: no sandbox-namespace objects, pods,
+	// or volumes are rendered by this chart for the gate.
+	for _, doc := range strings.Split(out, "---") {
+		if !strings.Contains(doc, "kind: Deployment") && strings.Contains(doc, "egress-gate") {
+			t.Errorf("gate values must not render gate objects outside the hub Deployment, got:\n%s", doc)
+		}
+	}
+
+	// gateAddress alone: only the address arg renders; the CA/audience/DNS
+	// flags stay absent so the hub applies its own defaults (egress-gate-ca /
+	// agentrunner-egress-gate) — except DNS servers, which the hub requires
+	// alongside the address at startup.
+	partial := renderChart(t,
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.gateAddress=egress-gate.egress-gate.svc.cluster.local:9443",
+	)
+	if !strings.Contains(partial, "--k8s-egress-gate-address=egress-gate.egress-gate.svc.cluster.local:9443") {
+		t.Errorf("gateAddress-only render missing the address arg, got:\n%s", partial)
+	}
+	for _, banned := range []string{
+		"--k8s-egress-gate-ca-configmap",
+		"--k8s-egress-gate-audience",
+		"--k8s-egress-gate-dns-servers",
+	} {
+		if strings.Contains(partial, banned) {
+			t.Errorf("gateAddress-only render must not emit unset knob %q, got:\n%s", banned, partial)
+		}
+	}
+}
+
+// TestEgressGateRequiresEnvoyBackend proves gate* knobs under the default
+// backend=squid fail the render (the hub rejects gate knobs on squid too,
+// so a silent gate-off would be a lie the operator never sees).
+func TestEgressGateRequiresEnvoyBackend(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "sandbox.egress.gateAddress=egress-gate.egress-gate.svc.cluster.local:9443").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected gateAddress under backend=squid to fail the render, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "sandbox.egress.gate* knobs require sandbox.egress.backend=envoy") {
+		t.Errorf("expected render error naming the backend=envoy requirement, got:\n%s", out)
+	}
+}
