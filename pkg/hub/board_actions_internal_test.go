@@ -3,10 +3,135 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
+
+// linkIssueToSession records repo-qualified IssueRefs for every submission
+// (deduped by repo+number), heals the home repo on the first link only, and
+// appends cross-repo issue numbers neither to IssueNumbers nor to
+// IssueNumber (issue #399).
+func TestLinkIssueToSessionCrossRepoRefs(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := sessions.Metadata{
+		SessionID:   "sess-xrepo",
+		SessionName: "plan-epic",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "planner/repo",
+		UpdatedAt:   "2025-01-03T00:00:00Z",
+	}
+	raw, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey(seed.SessionID), raw, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Config{Store: store})
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 10, "planner/repo")
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 20, "planner/repo")
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 305, "other/repo")
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 305, "other/repo") // dedup
+
+	gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(gotBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Repo != "planner/repo" {
+		t.Fatalf("Repo = %q, want %q (cross-repo submission must not re-key the session)", meta.Repo, "planner/repo")
+	}
+	if meta.IssueNumber != 10 {
+		t.Fatalf("IssueNumber = %d, want 10 (first submission wins; foreign numbers never overwrite)", meta.IssueNumber)
+	}
+	if len(meta.IssueNumbers) != 2 || meta.IssueNumbers[0] != 10 || meta.IssueNumbers[1] != 20 {
+		t.Fatalf("IssueNumbers = %v, want [10 20] (cross-repo 305 must not pollute the flat list)", meta.IssueNumbers)
+	}
+	want := []sessions.IssueRef{{Repo: "planner/repo", Number: 10}, {Repo: "planner/repo", Number: 20}, {Repo: "other/repo", Number: 305}}
+	if len(meta.IssueRefs) != len(want) {
+		t.Fatalf("IssueRefs = %+v, want %+v", meta.IssueRefs, want)
+	}
+	for i, w := range want {
+		if meta.IssueRefs[i] != w {
+			t.Fatalf("IssueRefs[%d] = %+v, want %+v", i, meta.IssueRefs[i], w)
+		}
+	}
+
+	// A subsequent cross-repo submission must not overwrite the healed home
+	// repo either.
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 306, "yet/other")
+	gotBytes, err = store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta = sessions.Metadata{}
+	if err := json.Unmarshal(gotBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Repo != "planner/repo" {
+		t.Fatalf("Repo = %q after second cross-repo link, want %q", meta.Repo, "planner/repo")
+	}
+	if len(meta.IssueRefs) != 4 || meta.IssueRefs[3] != (sessions.IssueRef{Repo: "yet/other", Number: 306}) {
+		t.Fatalf("IssueRefs = %+v, want a fourth entry {yet/other 306}", meta.IssueRefs)
+	}
+}
+
+// linkIssueToSession heals a typo'd/stale repo on the FIRST link even for a
+// session with no prior links, and the first submission still lands in the
+// legacy IssueNumbers list (the heal runs before the legacy gate).
+func TestLinkIssueToSessionFirstLinkHealsRepoAndAppends(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := sessions.Metadata{
+		SessionID:   "sess-typo-first",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "ownr/nmae",
+		UpdatedAt:   "2025-01-03T00:00:00Z",
+	}
+	raw, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey(seed.SessionID), raw, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Config{Store: store})
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 42, "owner/name")
+
+	gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(gotBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Repo != "owner/name" {
+		t.Fatalf("Repo = %q, want %q (first submission must heal the typo'd seed)", meta.Repo, "owner/name")
+	}
+	if meta.IssueNumber != 42 || len(meta.IssueNumbers) != 1 || meta.IssueNumbers[0] != 42 {
+		t.Fatalf("IssueNumber = %d, IssueNumbers = %v, want 42 and [42]", meta.IssueNumber, meta.IssueNumbers)
+	}
+	if len(meta.IssueRefs) != 1 || meta.IssueRefs[0] != (sessions.IssueRef{Repo: "owner/name", Number: 42}) {
+		t.Fatalf("IssueRefs = %+v, want [{owner/name 42}]", meta.IssueRefs)
+	}
+}
 
 // When the submitted repo is empty, linkIssueToSession must leave the
 // session's stored repo unchanged (issue #97: empty-repo-at-planner-creation
@@ -195,6 +320,120 @@ func hasSession(c *taskCard, id string) bool {
 		}
 	}
 	return false
+}
+
+func countSessions(c *taskCard, id string) int {
+	n := 0
+	for _, s := range c.sessions {
+		if s.SessionID == id {
+			n++
+		}
+	}
+	return n
+}
+
+// buildCards fans a planner's repo-qualified IssueRefs out onto each ref's
+// OWN repo's card (issue #399): a cross-repo draft never creates a phantom
+// card on the wrong repo.
+func TestBuildCardsPlannerIssueRefsFanOutPerRepo(t *testing.T) {
+	t.Parallel()
+	planner := sessions.Metadata{
+		SessionID:   "planner-refs",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "o/a",
+		IssueNumber: 1,
+		IssueRefs: []sessions.IssueRef{
+			{Repo: "o/a", Number: 1},
+			{Repo: "o/b", Number: 305},
+		},
+		UpdatedAt: "2025-01-03T00:00:00Z",
+	}
+	worker := sessions.Metadata{
+		SessionID:   "worker-1",
+		Repo:        "o/a",
+		IssueNumber: 1,
+		Status:      sessions.StatusActive,
+		UpdatedAt:   "2025-01-03T00:00:00Z",
+	}
+	cards := buildCards([]sessions.Metadata{planner, worker}, nil)
+	if len(cards) != 2 {
+		t.Fatalf("cards = %d, want 2 (o/a|1 and o/b|305 only): %v", len(cards), cardKeys(cards))
+	}
+	byKey := map[string]*taskCard{}
+	for _, c := range cards {
+		byKey[fmt.Sprintf("%s|%d", c.repo, c.issueNumber)] = c
+	}
+	a1 := byKey["o/a|1"]
+	b305 := byKey["o/b|305"]
+	if a1 == nil || b305 == nil {
+		t.Fatalf("expected cards o/a|1 and o/b|305, got %v", cardKeys(cards))
+	}
+	if _, phantom := byKey["o/b|1"]; phantom {
+		t.Fatal("phantom card o/b|1 synthesized on the cross-repo side")
+	}
+	if countSessions(a1, "planner-refs") != 1 || !hasSession(a1, "worker-1") {
+		t.Fatalf("o/a|1 sessions = %v, want planner-refs once + worker-1", sessionIDs(a1))
+	}
+	if countSessions(b305, "planner-refs") != 1 || countSessions(b305, "worker-1") != 0 {
+		t.Fatalf("o/b|305 sessions = %v, want planner-refs exactly once", sessionIDs(b305))
+	}
+}
+
+// buildCards keeps the legacy IssueNumbers fan-out (paired with the session's
+// home repo) for pre-IssueRefs planner sessions, and dedupes cleanly when the
+// same (repo, number) pair appears in both lists (issue #399).
+func TestBuildCardsPlannerLegacyFallbackAndDedup(t *testing.T) {
+	t.Parallel()
+	legacy := sessions.Metadata{
+		SessionID:    "planner-legacy",
+		SessionKind:  sessions.KindPlanner,
+		Status:       sessions.StatusActive,
+		Repo:         "o/r",
+		IssueNumber:  51,
+		IssueNumbers: []int{51, 52},
+		UpdatedAt:    "2025-01-03T00:00:00Z",
+	}
+	legacyCards := buildCards([]sessions.Metadata{legacy}, nil)
+	if len(legacyCards) != 2 {
+		t.Fatalf("legacy cards = %d, want 2 (o/r|51, o/r|52): %v", len(legacyCards), cardKeys(legacyCards))
+	}
+	for _, c := range legacyCards {
+		if countSessions(c, "planner-legacy") != 1 {
+			t.Fatalf("card %s sessions = %v, want planner-legacy attached exactly once", fmt.Sprintf("%s|%d", c.repo, c.issueNumber), sessionIDs(c))
+		}
+	}
+
+	dup := sessions.Metadata{
+		SessionID:    "planner-dup",
+		SessionKind:  sessions.KindPlanner,
+		Status:       sessions.StatusActive,
+		Repo:         "o/r",
+		IssueNumber:  51,
+		IssueNumbers: []int{51, 52, 53},
+		IssueRefs: []sessions.IssueRef{
+			{Repo: "o/r", Number: 51},
+			{Repo: "o/r", Number: 52},
+		},
+		UpdatedAt: "2025-01-03T00:00:00Z",
+	}
+	dupCards := buildCards([]sessions.Metadata{dup}, nil)
+	if len(dupCards) != 3 {
+		t.Fatalf("dedup cards = %d, want 3 (o/r|51, o/r|52, o/r|53): %v", len(dupCards), cardKeys(dupCards))
+	}
+	for _, c := range dupCards {
+		if countSessions(c, "planner-dup") != 1 {
+			t.Fatalf("card %s sessions = %v, want planner-dup attached exactly once", fmt.Sprintf("%s|%d", c.repo, c.issueNumber), sessionIDs(c))
+		}
+	}
+}
+
+func cardKeys(cards []*taskCard) []string {
+	out := []string{}
+	for _, c := range cards {
+		out = append(out, fmt.Sprintf("%s|%d", c.repo, c.issueNumber))
+	}
+	return out
 }
 
 func sessionIDs(c *taskCard) []string {

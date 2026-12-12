@@ -324,8 +324,23 @@ function buildFlowDAG(boardData, repo, opts) {
     const sid = String(s.session_id || "").trim();
     if (!sid || nodeById.has(`planner:${sid}`)) continue;
     const nums = new Set();
-    for (const n of Array.isArray(s.issue_numbers) ? s.issue_numbers : []) if (Number(n) > 0) nums.add(Number(n));
-    if (Number(s.issue_number) > 0) nums.add(Number(s.issue_number));
+    // Issue #399: prefer the repo-qualified issue_refs — a number that is a
+    // *different* issue in the rendered repo must not be mis-linked via a
+    // cross-repo ref. Legacy sessions without issue_refs fall back to
+    // issue_numbers/issue_number, but only when the session's own repo
+    // matches the rendered repo (a missing repo field means pre-scoping
+    // data and is treated as a match).
+    const refs = Array.isArray(s.issue_refs) ? s.issue_refs : null;
+    const selRepo = repoName.toLowerCase();
+    const sessRepo = String(s.repo || "").trim().toLowerCase();
+    if (refs && refs.length) {
+      for (const r of refs) {
+        if (Number(r && r.number) > 0 && String((r && r.repo) || "").trim().toLowerCase() === selRepo) nums.add(Number(r.number));
+      }
+    } else if (!sessRepo || sessRepo === selRepo) {
+      for (const n of Array.isArray(s.issue_numbers) ? s.issue_numbers : []) if (Number(n) > 0) nums.add(Number(n));
+      if (Number(s.issue_number) > 0) nums.add(Number(s.issue_number));
+    }
     const kept = [...nums].filter((n) => issueNodes.has(`issue:${n}`)).sort((a, b) => a - b);
     if (!kept.length) {
       // No linked issue in the graph: only a live (active/paused) session

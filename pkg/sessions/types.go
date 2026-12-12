@@ -94,6 +94,14 @@ const (
 	BundleContentType     = "application/gzip"
 )
 
+// IssueRef is a repo-qualified link between a session (typically a planner)
+// and a GitHub issue, so cards/flow views can attribute an issue number to
+// the repo it was actually created on (issue #399).
+type IssueRef struct {
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+}
+
 // Metadata is persisted at sessions/<id>/metadata.json and indexed by session-hub.
 type Metadata struct {
 	SessionID              string         `json:"session_id"`
@@ -109,6 +117,7 @@ type Metadata struct {
 	PRExplicitlyUnlinked   bool           `json:"pr_explicitly_unlinked,omitempty"` // PRExplicitlyUnlinked records an explicit user unlink (Settings pr_number:0); sticky until the user explicitly links a PR again
 	IssueNumber            int            `json:"issue_number,omitempty"`
 	IssueNumbers           []int          `json:"issue_numbers,omitempty"`
+	IssueRefs              []IssueRef     `json:"issue_refs,omitempty"` // repo-qualified issue links (issue #399): IssueNumbers is repo-less and assumes Repo; cross-repo drafts must not pollute it
 	RunID                  string         `json:"run_id,omitempty"`
 	Tag                    string         `json:"tag,omitempty"`
 	Mode                   string         `json:"mode,omitempty"`

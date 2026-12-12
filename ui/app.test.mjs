@@ -8283,6 +8283,39 @@ test("buildFlowDAG emits no ghost nodes for closed standalone planner sessions",
   }
 });
 
+test("buildFlowDAG scopes planner issue links by issue_refs repo (issue #399)", async () => {
+  const env = await flowModelEnv();
+  // A planner on alpha/repo drafted issues in both repos: 11 in alpha/repo
+  // and 305 in beta/repo. alpha/repo happens to have its OWN unrelated
+  // issue #305 in the graph — a cross-repo ref must never link it.
+  const planner = {
+    session_id: "s_xr", session_kind: "planner", session_name: "plan epic", status: "closed", archived: false,
+    repo: "alpha/repo", issue_refs: [{ repo: "alpha/repo", number: 11 }, { repo: "beta/repo", number: 305 }],
+  };
+  const board = {
+    cards: [
+      flowCard({ issue: 11, sessions: [planner] }),
+      flowCard({ issue: 305, title: "alpha's own 305", sessions: [] }),
+    ],
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const edges = flowEdgesOf(d, "planner_to_issue").map((e) => e.to).sort();
+  assert.deepEqual([...edges], ["issue:11"], "planner links only to the issue whose ref repo matches the rendered repo");
+  assert.ok(!d.nodes.some((n) => n.id === "issue:305" && n.title.includes("plan epic")), "cross-repo ref does not drag nodes across repos");
+  // Same check case-insensitively: a differently-cased ref repo still matches.
+  const dMixed = flowDAG(env, { cards: [flowCard({ issue: 11, sessions: [{ ...planner, issue_refs: [{ repo: "ALPHA/Repo", number: 11 }, { repo: "beta/repo", number: 305 }] }] })] }, "alpha/repo");
+  assert.deepEqual([...flowEdgesOf(dMixed, "planner_to_issue").map((e) => e.to)], ["issue:11"], "ref repo match is case-insensitive");
+  // Legacy fallback: a pre-issue_refs session still links via issue_numbers
+  // when its own repo matches the rendered repo…
+  const legacy = { session_id: "s_leg", session_kind: "planner", session_name: "plan legacy", status: "closed", archived: false, repo: "alpha/repo", issue_numbers: [11, 305] };
+  const dLeg = flowDAG(env, { cards: [flowCard({ issue: 11, sessions: [legacy] }), flowCard({ issue: 305, sessions: [] })] }, "alpha/repo");
+  assert.deepEqual([...flowEdgesOf(dLeg, "planner_to_issue").map((e) => e.to)].sort(), ["issue:11", "issue:305"], "legacy issue_numbers still link when s.repo matches");
+  // …but not when the legacy session's repo is a different repo.
+  const foreign = { ...legacy, repo: "beta/repo", issue_numbers: [305] };
+  const dFor = flowDAG(env, { cards: [flowCard({ issue: 305, sessions: [foreign] })] }, "alpha/repo");
+  assert.equal(flowEdgesOf(dFor, "planner_to_issue").length, 0, "legacy issue_numbers do not link when s.repo mismatches the rendered repo");
+});
+
 test("buildFlowDAG links planner → issue → pr nodes with correctly typed edges", async () => {
   const env = await flowModelEnv();
   const planner = { session_id: "s_p", session_kind: "planner", session_name: "plan two", status: "closed", archived: false, issue_numbers: [11, 12] };
