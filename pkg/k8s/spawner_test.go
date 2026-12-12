@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	fstesting "k8s.io/client-go/testing"
 
+	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -1954,8 +1955,11 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 			}
 		}
 
-		// Embedded ConfigMaps match upstream contract.
-		bsCM := BuildEnvoyBootstrapConfigMap(cfg)
+		// Rendered ConfigMaps match the pkg/egresswire upstream contract.
+		bsCM, err := BuildEnvoyBootstrapConfigMap(cfg)
+		if err != nil {
+			t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+		}
 		for _, want := range []string{"127.0.0.1", "port_value: 10000", "pipe:", "/var/run/decision-point/extproc.sock", "dynamic_forward_proxy_cluster", "failure_mode_allow: false"} {
 			if !strings.Contains(bsCM.Data["envoy.yaml"], want) {
 				t.Errorf("envoy bootstrap missing %q", want)
@@ -1965,8 +1969,13 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 			t.Errorf("envoy bootstrap must not dial a TCP ext_proc port anymore")
 		}
 		optsCM := BuildDecisionPointServerOptionsConfigMap(cfg)
-		if strings.Contains(optsCM.Data["options.yaml"], "extproc_port") {
-			t.Errorf("decision-point options must not pin extproc_port in UDS mode")
+		// The upstream payload mentions extproc_port only in comments; the
+		// YAML key itself must never be set in UDS mode (upstream guards the
+		// same invariant in egresswire's hasServerOptionsFields).
+		for _, line := range strings.Split(optsCM.Data["options.yaml"], "\n") {
+			if strings.HasPrefix(line, "extproc_port") {
+				t.Errorf("decision-point options must not pin extproc_port in UDS mode: %q", line)
+			}
 		}
 		if !strings.Contains(optsCM.Data["options.yaml"], "metrics_http_port: 9090") {
 			t.Errorf("decision-point options missing metrics_http_port: 9090")
@@ -2007,13 +2016,13 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		hasPlaceholder := false
 		for _, r := range np.Spec.Egress {
 			for _, to := range r.To {
-				if to.IPBlock != nil && to.IPBlock.CIDR == failClosedKubernetesAPIPlaceholderCIDR {
+				if to.IPBlock != nil && to.IPBlock.CIDR == egresswire.FailClosedKubernetesAPIPlaceholderCIDR {
 					hasPlaceholder = true
 				}
 			}
 		}
 		if !hasPlaceholder {
-			t.Fatalf("expected fail-closed %s placeholder when KubernetesAPIEgressCIDRs empty", failClosedKubernetesAPIPlaceholderCIDR)
+			t.Fatalf("expected fail-closed %s placeholder when KubernetesAPIEgressCIDRs empty", egresswire.FailClosedKubernetesAPIPlaceholderCIDR)
 		}
 	})
 

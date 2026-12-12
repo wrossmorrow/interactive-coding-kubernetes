@@ -140,8 +140,8 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/wrossmorrow/agentrunner-envoyegress v0.2.0 h1:d7s6XP0sUpG7BWFuGLCTGheFLNMNzxBl9E0JFD5StXE=
-github.com/wrossmorrow/agentrunner-envoyegress v0.2.0/go.mod h1:BhbMZZ0Z0aGnV9wvL8+q50NzgfUbALGOXNPKrgOQdx8=
+github.com/wrossmorrow/agentrunner-envoyegress v0.2.1 h1:ghq5cQ/x6vIo4SHXp8v6sikM/wNvQLnjzNVbvG7yhSQ=
+github.com/wrossmorrow/agentrunner-envoyegress v0.2.1/go.mod h1:BhbMZZ0Z0aGnV9wvL8+q50NzgfUbALGOXNPKrgOQdx8=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
 github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=

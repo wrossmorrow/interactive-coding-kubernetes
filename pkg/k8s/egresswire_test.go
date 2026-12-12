@@ -1,0 +1,382 @@
+package k8s
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+
+	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// TestSandboxBootstrapSNIRetchekHop pins the core behavioral delta of the
+// pkg/egresswire migration (issue #393): the rendered bootstrap must carry
+// the tls_inspect / sni_ext_proc SNI re-check hop. CONNECT tunnels route
+// through the tls_inspect internal listener (policy-checked on the real TLS
+// SNI) before any upstream dial, and the ext_proc hop is enforced over the
+// pod-private decision-point UDS.
+func TestSandboxBootstrapSNIRetchekHop(t *testing.T) {
+	cfg := PodConfig{EgressBackend: EgressBackendEnvoy}
+	cm, err := BuildEnvoyBootstrapConfigMap(cfg)
+	if err != nil {
+		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+	}
+	bootstrap := cm.Data["envoy.yaml"]
+	for _, want := range []string{
+		"bootstrap_extensions",
+		"envoy.filters.listener.tls_inspector",
+		"name: tls_inspect",
+		"name: sni_ext_proc",
+		"tls_inspect_cluster",
+		"sni_ext_proc_cluster",
+		"envoy.filters.http.ext_proc",
+		"failure_mode_allow: false",
+		"pipe:",
+		egresswire.DecisionPointExtProcUDSPath,
+	} {
+		if !strings.Contains(bootstrap, want) {
+			t.Errorf("envoy bootstrap missing SNI re-check hop marker %q", want)
+		}
+	}
+	// The external egress route must hop through tls_inspect, never dial the
+	// dynamic-forward-proxy cluster directly.
+	if !strings.Contains(bootstrap, "cluster: tls_inspect_cluster") {
+		t.Errorf("envoy bootstrap must route CONNECT tunnels through tls_inspect_cluster")
+	}
+	// The sni_ext_proc hop ext_procs the tunnel before it reaches the gate/upstream path.
+	if !strings.Contains(bootstrap, "cluster: dynamic_forward_proxy_cluster") &&
+		!strings.Contains(bootstrap, "cluster: egress_gate_cluster") {
+		t.Errorf("envoy bootstrap must retain a post-SNI-check upstream path")
+	}
+	// tcp_proxy stat_prefix tls_inspect with hostname tunneling.
+	if !strings.Contains(bootstrap, "stat_prefix: tls_inspect") {
+		t.Errorf("envoy bootstrap missing tls_inspect tcp_proxy stat_prefix")
+	}
+}
+
+// TestSandboxBootstrapEnvoyValidate optionally validates the rendered
+// bootstrap with a real envoy binary:
+//
+//	ENVOY_BIN=/path/to/envoy go test ./pkg/k8s/ -run Bootstrap -v
+//
+// It skips cleanly when ENVOY_BIN is unset or the binary is missing.
+func TestSandboxBootstrapEnvoyValidate(t *testing.T) {
+	bin := strings.TrimSpace(os.Getenv("ENVOY_BIN"))
+	if bin == "" {
+		t.Skip("ENVOY_BIN not set; skipping envoy bootstrap validation")
+	}
+	if _, err := os.Stat(bin); err != nil {
+		t.Skipf("ENVOY_BIN %q not usable: %v", bin, err)
+	}
+	cm, err := BuildEnvoyBootstrapConfigMap(PodConfig{EgressBackend: EgressBackendEnvoy})
+	if err != nil {
+		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "bootstrap.yaml")
+	if err := os.WriteFile(path, []byte(cm.Data["envoy.yaml"]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(bin, "--mode", "validate", "-c", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("envoy --mode validate failed: %v\n%s", err, out)
+	}
+}
+
+func egressGateTestSpec() hub.SpawnSpec {
+	return hub.SpawnSpec{
+		SessionID:   "019dbbc7-3333-4444-5555-666677778888",
+		SessionName: "gate-render",
+		SessionKind: sessions.KindPlanner,
+		Repo:        "wrossmorrow/k8s-agents",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+	}
+}
+
+func gatedEgressTestCfg() PodConfig {
+	cfg := PodConfig{EgressBackend: EgressBackendEnvoy}
+	cfg.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
+	cfg.EgressGateCAConfigMap = "egress-gate-ca"
+	cfg.EgressGateTokenAudience = "agentrunner-egress-gate"
+	cfg.EgressGateDNSServers = []string{"169.254.20.10"}
+	return cfg
+}
+
+func findVolume(vols []corev1.Volume, name string) *corev1.Volume {
+	for i := range vols {
+		if vols[i].Name == name {
+			return &vols[i]
+		}
+	}
+	return nil
+}
+
+// TestEgressGatePodAndPolicyRender pins the EGR-01 render path when the
+// gate is configured: gate volumes present and mounted ONLY in envoy, gated
+// bootstrap with the SDS document, gate netpol rule replacing the
+// internet-wide rule, DNS lockdown, and the mount-discipline invariants.
+func TestEgressGatePodAndPolicyRender(t *testing.T) {
+	cfg := gatedEgressTestCfg().WithDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	pod := BuildSandboxPod(cfg, egressGateTestSpec())
+	all := append(slices.Clone(pod.Spec.InitContainers), pod.Spec.Containers...)
+
+	// Gate volumes exist with the shared names.
+	tokVol := findVolume(pod.Spec.Volumes, egresswire.VolumeNameEgressGateToken)
+	if tokVol == nil || tokVol.Projected == nil {
+		t.Fatalf("egress-gate-token projected volume missing: %+v", tokVol)
+	}
+	aud := ""
+	hasSDS := false
+	for _, src := range tokVol.Projected.Sources {
+		if src.ServiceAccountToken != nil {
+			aud = src.ServiceAccountToken.Audience
+		}
+		if src.ConfigMap != nil && slices.ContainsFunc(src.ConfigMap.Items, func(k corev1.KeyToPath) bool {
+			return k.Key == egresswire.EgressGateSDSFile
+		}) {
+			hasSDS = true
+		}
+	}
+	if aud != cfg.EgressGateTokenAudience {
+		t.Errorf("gate token audience = %q, want %q", aud, cfg.EgressGateTokenAudience)
+	}
+	if !hasSDS {
+		t.Errorf("egress-gate-token volume must project the %s SDS document from the bootstrap ConfigMap", egresswire.EgressGateSDSFile)
+	}
+	caVol := findVolume(pod.Spec.Volumes, egresswire.VolumeNameEgressGateCA)
+	if caVol == nil || caVol.ConfigMap == nil || caVol.ConfigMap.Name != cfg.EgressGateCAConfigMap {
+		t.Fatalf("egress-gate-ca volume mismatch: %+v", caVol)
+	}
+
+	// Gate volumes mount ONLY in envoy; decision-point-extproc never mounts
+	// into the agent container; proctor credentials stay in decision-point.
+	for _, c := range all {
+		for _, m := range c.VolumeMounts {
+			switch m.Name {
+			case egresswire.VolumeNameEgressGateToken, egresswire.VolumeNameEgressGateCA:
+				if c.Name != "envoy" {
+					t.Errorf("%s mounted in %q; gate volumes must ONLY mount in envoy", m.Name, c.Name)
+				}
+			case egresswire.VolumeNameDecisionPointExtProc:
+				if c.Name == "agent" {
+					t.Errorf("decision-point-extproc must never mount into the agent container")
+				}
+			case egresswire.VolumeNameProctorToken, egresswire.VolumeNameProctorCA:
+				if c.Name != "decision-point" {
+					t.Errorf("%s mounted in %q; must ONLY mount in decision-point", m.Name, c.Name)
+				}
+			}
+		}
+	}
+
+	// DNS lockdown (EGR-03): dnsPolicy None + the pinned resolver IPs.
+	if pod.Spec.DNSPolicy != corev1.DNSNone {
+		t.Errorf("pod dnsPolicy = %q, want None when the gate is enabled", pod.Spec.DNSPolicy)
+	}
+	if pod.Spec.DNSConfig == nil || !slices.Contains(pod.Spec.DNSConfig.Nameservers, "169.254.20.10") {
+		t.Errorf("pod dnsConfig nameservers must include the pinned gate DNS server: %+v", pod.Spec.DNSConfig)
+	}
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Errorf("automountServiceAccountToken must be false")
+	}
+
+	// Native sidecars: decision-point-first, both restartPolicy Always.
+	if len(pod.Spec.InitContainers) < 2 ||
+		pod.Spec.InitContainers[0].Name != "decision-point" ||
+		pod.Spec.InitContainers[1].Name != "envoy" {
+		t.Fatalf("expected decision-point-first native sidecar pair, got %v", pod.Spec.InitContainers)
+	}
+	for i, ic := range pod.Spec.InitContainers {
+		if ic.RestartPolicy == nil || *ic.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+			t.Errorf("init container %d (%s) must be a native sidecar with restartPolicy: Always", i, ic.Name)
+		}
+	}
+
+	// Gated bootstrap: gate cluster + SDS document alongside the SNI hop.
+	cm, err := BuildEnvoyBootstrapConfigMap(cfg)
+	if err != nil {
+		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+	}
+	for _, want := range []string{"name: egress_gate", "credential_injector", "Proxy-Authorization"} {
+		if !strings.Contains(cm.Data["envoy.yaml"], want) {
+			t.Errorf("gated bootstrap missing %q", want)
+		}
+	}
+	sds := cm.Data[egresswire.EgressGateSDSFile]
+	if !strings.Contains(sds, "generic_secret") || !strings.Contains(sds, egresswire.EgressGateTokenFile) {
+		t.Errorf("gated bootstrap ConfigMap must carry the %s SDS document, got %q", egresswire.EgressGateSDSFile, sds)
+	}
+
+	// NetworkPolicy: gate rule replaces the internet-wide :443 rule; scoped
+	// DNS; API :443 rule (placeholder when unconfigured); proctor rule with
+	// the gate/proctor pod selectors untouched.
+	np := BuildSandboxNetworkPolicy(cfg, 8788)
+	hasGateRule, hasInternetRule := false, false
+	for _, r := range np.Spec.Egress {
+		for _, to := range r.To {
+			if to.IPBlock != nil && to.IPBlock.CIDR == "0.0.0.0/0" {
+				hasInternetRule = true
+			}
+			if to.PodSelector != nil &&
+				to.PodSelector.MatchLabels["app.kubernetes.io/name"] == "egress-gate" {
+				hasGateRule = true
+			}
+		}
+	}
+	if !hasGateRule {
+		t.Errorf("NetworkPolicy missing the egress-gate rule when the gate is enabled")
+	}
+	if hasInternetRule {
+		t.Errorf("NetworkPolicy must not retain the internet-wide :443 rule when the gate is enabled")
+	}
+	first := np.Spec.Egress[0]
+	if len(first.To) == 0 {
+		t.Errorf("scoped DNS rule must carry To peers, got %+v", first)
+	}
+	if !slices.ContainsFunc(np.Spec.Egress, func(r networkingv1.NetworkPolicyEgressRule) bool {
+		return slices.ContainsFunc(r.Ports, func(p networkingv1.NetworkPolicyPort) bool {
+			return p.Port != nil && p.Port.IntVal == 9443
+		})
+	}) {
+		t.Errorf("egress-gate rule must allow TCP :9443 to the gate pods")
+	}
+}
+
+// TestEgressGateUnchangedWhenUnset pins the negative half of the gate-knob
+// contract: with the gate unset the render is byte-identical to the plain
+// shared bootstrap template, no gate volumes exist, no DNS lockdown is
+// applied, and the internet-wide rule stays.
+func TestEgressGateUnchangedWhenUnset(t *testing.T) {
+	cfg := PodConfig{EgressBackend: EgressBackendEnvoy}.WithDefaults()
+	pod := BuildSandboxPod(cfg, egressGateTestSpec())
+	if findVolume(pod.Spec.Volumes, egresswire.VolumeNameEgressGateToken) != nil ||
+		findVolume(pod.Spec.Volumes, egresswire.VolumeNameEgressGateCA) != nil {
+		t.Errorf("no gate volumes may exist when the gate is unset")
+	}
+	if pod.Spec.DNSPolicy != "" || pod.Spec.DNSConfig != nil {
+		t.Errorf("no DNS lockdown may be applied when the gate is unset: %+v / %+v", pod.Spec.DNSPolicy, pod.Spec.DNSConfig)
+	}
+	cm, err := BuildEnvoyBootstrapConfigMap(cfg)
+	if err != nil {
+		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+	}
+	if cm.Data["envoy.yaml"] != egresswire.DynamicBootstrapTemplate() {
+		t.Errorf("ungated bootstrap must equal the shared pkg/egresswire template byte-for-byte")
+	}
+	if _, ok := cm.Data[egresswire.EgressGateSDSFile]; ok {
+		t.Errorf("ungated bootstrap ConfigMap must not carry the %s SDS document", egresswire.EgressGateSDSFile)
+	}
+	np := BuildSandboxNetworkPolicy(cfg, 8788)
+	var hasInternetRule bool
+	for _, r := range np.Spec.Egress {
+		for _, to := range r.To {
+			if to.IPBlock != nil && to.IPBlock.CIDR == "0.0.0.0/0" {
+				hasInternetRule = true
+			}
+			if to.PodSelector != nil &&
+				to.PodSelector.MatchLabels["app.kubernetes.io/name"] == "egress-gate" {
+				t.Errorf("no egress-gate rule may exist when the gate is unset")
+			}
+		}
+	}
+	if !hasInternetRule {
+		t.Errorf("internet-wide :443 rule must stay when the gate is unset")
+	}
+}
+
+// TestEgressGateValidation pins the gate-knob validation contract: an
+// enabled gate needs the CA ConfigMap and at least one IP-literal DNS
+// server (dnsPolicy None never falls back to the node resolver), and the
+// gate requires the envoy backend.
+func TestEgressGateValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*PodConfig)
+		wantErr bool
+	}{
+		{
+			name: "gate without CA ConfigMap",
+			mutate: func(c *PodConfig) {
+				c.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
+				c.EgressGateDNSServers = []string{"169.254.20.10"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "gate without DNS servers",
+			mutate: func(c *PodConfig) {
+				c.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
+				c.EgressGateCAConfigMap = "egress-gate-ca"
+			},
+			wantErr: true,
+		},
+		{
+			name: "gate with hostname DNS server",
+			mutate: func(c *PodConfig) {
+				c.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
+				c.EgressGateCAConfigMap = "egress-gate-ca"
+				c.EgressGateDNSServers = []string{"kube-dns.kube-system.svc"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "gate with IPv6 DNS server",
+			mutate: func(c *PodConfig) {
+				c.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
+				c.EgressGateCAConfigMap = "egress-gate-ca"
+				c.EgressGateDNSServers = []string{"fd00::10"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "partial gate config without address on envoy",
+			mutate: func(c *PodConfig) {
+				c.EgressGateCAConfigMap = "egress-gate-ca"
+				c.EgressGateDNSServers = []string{"169.254.20.10"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "gate on squid backend",
+			mutate: func(c *PodConfig) {
+				c.EgressBackend = EgressBackendSquid
+				c.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
+				c.EgressGateCAConfigMap = "egress-gate-ca"
+				c.EgressGateDNSServers = []string{"169.254.20.10"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "fully configured gate",
+			mutate: func(c *PodConfig) {
+				c.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
+				c.EgressGateCAConfigMap = "egress-gate-ca"
+				c.EgressGateTokenAudience = "agentrunner-egress-gate"
+				c.EgressGateDNSServers = []string{"169.254.20.10"}
+			},
+			wantErr: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := PodConfig{EgressBackend: EgressBackendEnvoy}.WithDefaults()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatalf("Validate() = nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}

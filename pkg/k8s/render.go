@@ -3,7 +3,6 @@
 package k8s
 
 import (
-	_ "embed"
 	"fmt"
 	"net"
 	"net/url"
@@ -17,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
+	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -33,27 +33,29 @@ const (
 	DefaultAIGatewayNamespace  = "ai-gateway"
 	DefaultSessiondPort        = 8787
 	DefaultProxyPort           = 3128
-	DefaultEnvoyProxyPort      = 10000
-	EnvoyHealthPort            = 8080
-	EnvoySidecarUID            = int64(101)
-	DecisionPointSidecarUID    = int64(65532)
-	DefaultIdlePauseSeconds    = 1200 // 20 minutes
-	EgressBackendSquid         = "squid"
-	EgressBackendEnvoy         = "envoy"
-	DefaultEnvoyImage          = "envoyproxy/envoy:v1.40-latest"
-	DefaultDecisionPointImage  = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0"
+	// Envoy egress topology constants are pinned to the shared pkg/egresswire
+	// contract so the render and the sidecar builders can never disagree.
+	DefaultEnvoyProxyPort     = egresswire.DefaultEgressProxyPort
+	EnvoyHealthPort           = egresswire.DecisionPointHealthPort
+	EnvoySidecarUID           = int64(egresswire.EnvoySidecarUID)
+	DecisionPointSidecarUID   = int64(egresswire.DecisionPointSidecarUID)
+	DefaultIdlePauseSeconds   = 1200 // 20 minutes
+	EgressBackendSquid        = "squid"
+	EgressBackendEnvoy        = "envoy"
+	DefaultEnvoyImage         = "envoyproxy/envoy:v1.40-latest"
+	DefaultDecisionPointImage = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0"
 	// decision-point v0.2.0 serves ext_proc on a pod-private Unix domain
 	// socket (deploy/decision-point.yaml at tag v0.2.0): envoy connects via
 	// the pipe: transport cluster; there is no TCP ext_proc port.
-	DecisionPointExtProcSocketPath = "/var/run/decision-point/extproc.sock"
-	DecisionPointExtProcSocketDir  = "/var/run/decision-point"
+	DecisionPointExtProcSocketPath = egresswire.DecisionPointExtProcUDSPath
+	DecisionPointExtProcSocketDir  = egresswire.DecisionPointExtProcUDSDir
 	DefaultEgressProctorAddress    = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
 	// decision-point v0.2.0 requires --proctor-ca + --proctor-token (TLS +
 	// TokenReview auth against the proctor). The proctor-ca ConfigMap is
 	// cluster-distributed by the proctor install and is deliberately NOT
 	// release-prefixed (issue #385).
-	DefaultEgressProctorCAConfigMap   = "proctor-ca"
-	DefaultEgressProctorTokenAudience = "agentrunner-egress-proctor"
+	DefaultEgressProctorCAConfigMap   = egresswire.DefaultProctorCAConfigMapName
+	DefaultEgressProctorTokenAudience = egresswire.DefaultProctorTokenAudience
 
 	EgressConfigMapName                     = "sandbox-egress-config"
 	EnvoyBootstrapConfigMapName             = "sandbox-envoy-bootstrap"
@@ -61,15 +63,8 @@ const (
 	DecisionPointServiceAccountName         = "decision-point"
 	DecisionPointRoleName                   = "agentrunner-envoyegress-decision-point"
 	egressGrantAPIGroup                     = "egress.agentrunner.dev"
-	failClosedKubernetesAPIPlaceholderCIDR  = "192.0.2.1/32"
 	NetworkPolicyName                       = "sandbox-isolation"
 )
-
-//go:embed testdata/envoy-bootstrap.yaml
-var envoyBootstrapYAML string
-
-//go:embed testdata/decision-point-server-options.yaml
-var decisionPointServerOptionsYAML string
 
 // DefaultEgressAllowlist covers GitHub and standard language package registries.
 // Note: Squid 5.x rejects overlapping dstdomain entries (e.g. both "github.com"
@@ -128,11 +123,26 @@ type PodConfig struct {
 	EnvoyBootstrapConfigMapName             string
 	DecisionPointServerOptionsConfigMapName string
 	DecisionPointServiceAccountName         string
-	SessiondPort                            int32
-	ProxyPort                               int32
-	IdlePauseSeconds                        int
-	FlushIntervalSeconds                    int
-	ServiceAccountName                      string
+	// Egress-gate (EGR-01) knobs: when EgressGateAddress is set (envoy
+	// backend only), SNI-validated CONNECT tunnels hop through the in-pod
+	// Envoy credential-injector hop to the cluster egress-gate Service
+	// instead of dialing upstream directly. Empty Address disables gating.
+	// Namespace/token-audience/selector defaults come from pkg/egresswire.
+	// The chart values and --k8s-egress-gate-* CLI flags land in the
+	// follow-up issue; until then these are settable via PodConfig only.
+	EgressGateAddress       string
+	EgressGateCAConfigMap   string
+	EgressGateTokenAudience string
+	// EgressGateDNSServers are the cluster resolver IPs pinned in the pod
+	// dnsConfig when gating is enabled (EGR-03 DNS lockdown: dnsPolicy None
+	// never falls back to the node resolver, so the list must be
+	// non-empty; Validate enforces IP literals).
+	EgressGateDNSServers []string
+	SessiondPort         int32
+	ProxyPort            int32
+	IdlePauseSeconds     int
+	FlushIntervalSeconds int
+	ServiceAccountName   string
 }
 
 // WithDefaults fills unset fields with hardened GKE Autopilot defaults.
@@ -230,6 +240,9 @@ func (c PodConfig) Validate() error {
 	}
 	switch backend {
 	case EgressBackendSquid:
+		if c.hasEgressGateKnobs() {
+			return fmt.Errorf("egress-gate knobs require egress backend %q (got %q)", EgressBackendEnvoy, c.EgressBackend)
+		}
 		return nil
 	case EgressBackendEnvoy:
 		if c.ProxyPort != 0 && c.ProxyPort != DefaultEnvoyProxyPort {
@@ -255,9 +268,77 @@ func (c PodConfig) Validate() error {
 				return fmt.Errorf("invalid kubernetes API egress CIDR %q: %w", cidr, err)
 			}
 		}
+		// Egress-gate (EGR-01) knobs: partial gate configuration is
+		// rejected (mirroring the squid branch's fail-closed posture) so
+		// an operator cannot silently render an ungated pod; an enabled
+		// gate must carry the CA ConfigMap (ParseTarget enforces) and at
+		// least one DNS server IPv4 literal (dnsPolicy None with an empty
+		// nameservers list would leave the pod with no resolver at all;
+		// the scoped DNS rule only admits IPv4 /32s, so an IPv6 literal
+		// would pin an unreachable resolver).
+		if !c.egressGateOptions().Enabled() && c.hasEgressGateKnobs() {
+			return fmt.Errorf("egress-gate knobs are set but EgressGateAddress is empty: refusing to render an ungated pod on the envoy backend")
+		}
+		if gate := c.egressGateOptions(); gate.Enabled() {
+			if _, _, err := gate.ParseTarget(); err != nil {
+				return fmt.Errorf("invalid egress-gate config: %w", err)
+			}
+			servers := 0
+			for _, s := range c.EgressGateDNSServers {
+				if strings.TrimSpace(s) == "" {
+					continue
+				}
+				ip := net.ParseIP(strings.TrimSpace(s))
+				if ip == nil || ip.To4() == nil {
+					return fmt.Errorf("invalid egress-gate DNS server %q: want IPv4 literal (the scoped DNS rule only admits IPv4 /32s)", s)
+				}
+				servers++
+			}
+			if servers == 0 {
+				return fmt.Errorf("egress gate requires at least one EgressGateDNSServers entry (dnsPolicy None pins the resolver; an empty dnsConfig.nameservers leaves the pod with none)")
+			}
+		}
 		return nil
 	default:
 		return fmt.Errorf("unsupported egress backend %q (want %q or %q)", c.EgressBackend, EgressBackendSquid, EgressBackendEnvoy)
+	}
+}
+
+// egressGateOptions returns the EGR-01 gate options for the render path.
+// An empty EgressGateAddress yields the zero value (gating disabled); the
+// namespace and token-audience defaults come from pkg/egresswire.
+func (c PodConfig) egressGateOptions() egresswire.GateOptions {
+	return egresswire.GateOptions{
+		Address:     strings.TrimSpace(c.EgressGateAddress),
+		CAConfigMap: strings.TrimSpace(c.EgressGateCAConfigMap),
+		Audience:    strings.TrimSpace(c.EgressGateTokenAudience),
+	}
+}
+
+// hasEgressGateKnobs reports whether any egress-gate field is set (used to
+// reject gate configuration on non-envoy backends).
+func (c PodConfig) hasEgressGateKnobs() bool {
+	return strings.TrimSpace(c.EgressGateAddress) != "" ||
+		strings.TrimSpace(c.EgressGateCAConfigMap) != "" ||
+		strings.TrimSpace(c.EgressGateTokenAudience) != "" ||
+		len(c.EgressGateDNSServers) > 0
+}
+
+// envoySidecarOptions returns the shared pkg/egresswire sidecar options for
+// this PodConfig (dynamic/UDS mode: no ExtProcTCP opt-out, no allow-hosts
+// on the envoy container — the decision-point carries the allowlist).
+func (c PodConfig) envoySidecarOptions() egresswire.SidecarOptions {
+	c = c.WithDefaults()
+	return egresswire.SidecarOptions{
+		DecisionPointImage:         c.DecisionPointImage,
+		EnvoyImage:                 c.EnvoyImage,
+		ImagePullPolicy:            c.ImagePullPolicy,
+		AllowHosts:                 decisionPointAllowlist(c),
+		ProctorAddress:             c.EgressProctorAddress,
+		BootstrapConfigMapName:     c.EnvoyBootstrapConfigMapName,
+		ServerOptionsConfigMapName: c.DecisionPointServerOptionsConfigMapName,
+		ProctorCAConfigMapName:     c.EgressProctorCAConfigMap,
+		Gate:                       c.egressGateOptions(),
 	}
 }
 
@@ -389,10 +470,27 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 	}
 }
 
-// BuildEnvoyBootstrapConfigMap returns the ConfigMap carrying the vendored
-// static Envoy forward-proxy bootstrap (from agentrunner-envoyegress).
-func BuildEnvoyBootstrapConfigMap(cfg PodConfig) *corev1.ConfigMap {
+// BuildEnvoyBootstrapConfigMap returns the ConfigMap carrying the dynamic-mode
+// Envoy forward-proxy bootstrap rendered by pkg/egresswire — the single source
+// of truth shared with agentrunner-envoyegress deployments (issue #393). The
+// rendered bootstrap carries the tls_inspect/sni_ext_proc SNI re-check hop:
+// CONNECT tunnels are policy-checked on the real TLS SNI before any upstream
+// dial. When the egress gate (EGR-01) is configured, the gated bootstrap is
+// rendered and the filesystem-SDS document (GateSDSDocument) is added under
+// the EgressGateSDSFile key the egress-gate-token volume projects.
+func BuildEnvoyBootstrapConfigMap(cfg PodConfig) (*corev1.ConfigMap, error) {
 	cfg = cfg.WithDefaults()
+	gate := cfg.egressGateOptions()
+	bootstrap, err := egresswire.RenderDynamicBootstrap(egresswire.DynamicOptions{Gate: gate})
+	if err != nil {
+		return nil, fmt.Errorf("render sandbox envoy bootstrap: %w", err)
+	}
+	data := map[string]string{
+		"envoy.yaml": bootstrap,
+	}
+	if gate.Enabled() {
+		data[egresswire.EgressGateSDSFile] = egresswire.GateSDSDocument()
+	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      cfg.EnvoyBootstrapConfigMapName,
@@ -402,17 +500,15 @@ func BuildEnvoyBootstrapConfigMap(cfg PodConfig) *corev1.ConfigMap {
 				LabelComponent: "sandbox-egress",
 			},
 		},
-		Data: map[string]string{
-			"envoy.yaml": envoyBootstrapYAML,
-		},
-	}
+		Data: data,
+	}, nil
 }
 
 // BuildDecisionPointServerOptionsConfigMap returns the ConfigMap pinning the
-// decision-point server options. UDS ext_proc mode (v0.2.0) disables the TCP
-// SDK path, so the file pins no extproc_port; the remaining values mirror the
-// SDK defaults (ServerOptions replaces defaults wholesale, so every field
-// must be spelled out).
+// decision-point server options from the canonical pkg/egresswire payload.
+// UDS ext_proc mode (v0.2.0) disables the TCP SDK path, so the file pins no
+// extproc_port; the remaining values mirror the SDK defaults (ServerOptions
+// replaces defaults wholesale, so every field must be spelled out).
 func BuildDecisionPointServerOptionsConfigMap(cfg PodConfig) *corev1.ConfigMap {
 	cfg = cfg.WithDefaults()
 	return &corev1.ConfigMap{
@@ -425,7 +521,7 @@ func BuildDecisionPointServerOptionsConfigMap(cfg PodConfig) *corev1.ConfigMap {
 			},
 		},
 		Data: map[string]string{
-			"options.yaml": decisionPointServerOptionsYAML,
+			"options.yaml": egresswire.DecisionPointServerOptions(),
 		},
 	}
 }
@@ -456,22 +552,6 @@ func decisionPointAllowlist(cfg PodConfig) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func egressProctorHostPort(addr string) (namespace string, port int32) {
-	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
-	if err != nil {
-		return "", 0
-	}
-	p, err := strconv.Atoi(portStr)
-	if err != nil || p < 1 || p > 65535 {
-		return "", 0
-	}
-	parts := strings.Split(host, ".")
-	if len(parts) >= 4 && parts[len(parts)-3] == "svc" {
-		namespace = parts[len(parts)-4]
-	}
-	return namespace, int32(p)
 }
 
 // HubPortFromURL derives the TCP port sandbox pods should reach the session-hub
@@ -522,6 +602,8 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 	port8080 := intstr.FromInt32(8080)
 	portHub := intstr.FromInt32(hubPort)
 	portSessiond := intstr.FromInt32(cfg.SessiondPort)
+	envoyBackend := cfg.EgressBackend == EgressBackendEnvoy
+	gate := cfg.egressGateOptions()
 
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -564,13 +646,29 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 				},
 			},
 			Egress: func() []networkingv1.NetworkPolicyEgressRule {
-				rules := []networkingv1.NetworkPolicyEgressRule{
-					{
-						Ports: []networkingv1.NetworkPolicyPort{
-							{Protocol: &udp, Port: &port53},
-							{Protocol: &tcp, Port: &port53},
-						},
+				dnsRule := networkingv1.NetworkPolicyEgressRule{
+					Ports: []networkingv1.NetworkPolicyPort{
+						{Protocol: &udp, Port: &port53},
+						{Protocol: &tcp, Port: &port53},
 					},
+				}
+				if envoyBackend {
+					// EGR-02: scope DNS to the cluster resolvers the scoped
+					// rule polices (kube-dns / node-local-dns pods plus the
+					// GKE NodeLocal DNSCache link-local address), plus any
+					// gate DNS servers pinned in the pod dnsConfig — raw
+					// :53 sockets must not reach external attacker-controlled
+					// nameservers as an exfiltration/C2 channel.
+					var dnsExtras []string
+					for _, s := range cfg.EgressGateDNSServers {
+						if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && ip.To4() != nil {
+							dnsExtras = append(dnsExtras, ip.String()+"/32")
+						}
+					}
+					dnsRule = egresswire.ScopedDNSRule(dnsExtras)
+				}
+				rules := []networkingv1.NetworkPolicyEgressRule{
+					dnsRule,
 					{
 						To: []networkingv1.NetworkPolicyPeer{
 							{
@@ -604,7 +702,18 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 							{Protocol: &tcp, Port: &portHub},
 						},
 					},
-					{
+				}
+				if envoyBackend && gate.Enabled() {
+					// EGR-01: with the egress gate configured, every
+					// internet-facing dial rides the in-pod Envoy ->
+					// egress-gate tunnel, so the internet-wide :443 rule is
+					// REPLACED by the gate rule (not merely joined) and no
+					// 0.0.0.0/0 remains anywhere in the pod policy.
+					if r, ok := egresswire.EgressGateRule(gate); ok {
+						rules = append(rules, r)
+					}
+				} else {
+					rules = append(rules, networkingv1.NetworkPolicyEgressRule{
 						To: []networkingv1.NetworkPolicyPeer{
 							{
 								IPBlock: &networkingv1.IPBlock{
@@ -621,47 +730,27 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 						Ports: []networkingv1.NetworkPolicyPort{
 							{Protocol: &tcp, Port: &port443},
 						},
-					},
-				}
-				if cfg.EgressBackend == EgressBackendEnvoy {
-					// Envoy mode runs a per-pod decision-point sidecar that watches
-					// EgressGrant CRs in its own namespace (Kubernetes API :443) and
-					// escalates denials to the central proctor Service (:8443).
-					// When KubernetesAPIEgressCIDRs is empty, emit the unroutable
-					// 192.0.2.1/32 placeholder so private/RFC1918 API endpoints stay
-					// blocked until configured (public-IP control-plane endpoints
-					// are already admitted by the 0.0.0.0/0:443 rule above).
-					var apiPeers []networkingv1.NetworkPolicyPeer
-					for _, c := range cfg.KubernetesAPIEgressCIDRs {
-						if trimmed := strings.TrimSpace(c); trimmed != "" {
-							apiPeers = append(apiPeers, networkingv1.NetworkPolicyPeer{
-								IPBlock: &networkingv1.IPBlock{CIDR: trimmed},
-							})
-						}
-					}
-					if len(apiPeers) == 0 {
-						apiPeers = []networkingv1.NetworkPolicyPeer{
-							{IPBlock: &networkingv1.IPBlock{CIDR: failClosedKubernetesAPIPlaceholderCIDR}},
-						}
-					}
-					rules = append(rules, networkingv1.NetworkPolicyEgressRule{
-						To:    apiPeers,
-						Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &port443}},
 					})
-					if pns, pp := egressProctorHostPort(cfg.EgressProctorAddress); pns != "" && pp > 0 {
-						portProctor := intstr.FromInt32(pp)
-						rules = append(rules, networkingv1.NetworkPolicyEgressRule{
-							To: []networkingv1.NetworkPolicyPeer{
-								{
-									NamespaceSelector: &metav1.LabelSelector{
-										MatchLabels: map[string]string{
-											"kubernetes.io/metadata.name": pns,
-										},
-									},
-								},
-							},
-							Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &portProctor}},
-						})
+				}
+				if envoyBackend {
+					// Envoy mode runs a per-pod decision-point sidecar that
+					// watches EgressGrant CRs in its own namespace
+					// (Kubernetes API :443) and escalates denials to the
+					// central proctor Service (:8443). When
+					// KubernetesAPIEgressCIDRs is empty,
+					// egresswire.KubernetesAPIEgressRule emits the unroutable
+					// 192.0.2.1/32 placeholder so private/RFC1918 API
+					// endpoints stay blocked until configured; note the
+					// egress gate removes the 0.0.0.0/0:443 rule, so
+					// public-IP control-plane endpoints require
+					// KubernetesAPIEgressCIDRs to be set explicitly.
+					rules = append(rules, egresswire.KubernetesAPIEgressRule(cfg.KubernetesAPIEgressCIDRs))
+					// The proctor escalation rule carries the namespace
+					// AND pod selectors for the proctor pods; the
+					// authenticated decision-point -> proctor TLS dial
+					// (--proctor-ca/--proctor-token) rides this same rule.
+					if r, ok := egresswire.ProctorEgressRule(cfg.EgressProctorAddress); ok {
+						rules = append(rules, r)
 					}
 				}
 				return rules
@@ -704,21 +793,18 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	noProxy := strings.Join(noProxyHosts, ",")
 
 	tokenSecret := TokenSecretName(spec.SessionID)
-	agentEnv := []corev1.EnvVar{
-		{Name: "HTTP_PROXY", Value: proxyAddr},
-		{Name: "HTTPS_PROXY", Value: proxyAddr},
-		{Name: "NO_PROXY", Value: noProxy},
-		{Name: "http_proxy", Value: proxyAddr},
-		{Name: "https_proxy", Value: proxyAddr},
-		{Name: "no_proxy", Value: noProxy},
-		{Name: "SESSION_ID", Value: spec.SessionID},
-		{Name: "SESSION_NAME", Value: spec.SessionName},
-		{Name: "SESSION_KIND", Value: string(kind)},
-		{Name: "TOOLCHAIN", Value: tc},
-		{Name: "GITHUB_REPO", Value: spec.Repo},
-		{Name: "GITHUB_BRANCH", Value: spec.Branch},
-		{Name: "SESSION_HUB_URL", Value: spec.HubURL},
-		{
+	// The proxy env block (HTTP(S)_PROXY in both casings plus
+	// NO_PROXY/no_proxy, pointing in-pod clients at the loopback egress
+	// listener) is owned by pkg/egresswire.
+	agentEnv := append(egresswire.ProxyEnv(proxyAddr, noProxy),
+		corev1.EnvVar{Name: "SESSION_ID", Value: spec.SessionID},
+		corev1.EnvVar{Name: "SESSION_NAME", Value: spec.SessionName},
+		corev1.EnvVar{Name: "SESSION_KIND", Value: string(kind)},
+		corev1.EnvVar{Name: "TOOLCHAIN", Value: tc},
+		corev1.EnvVar{Name: "GITHUB_REPO", Value: spec.Repo},
+		corev1.EnvVar{Name: "GITHUB_BRANCH", Value: spec.Branch},
+		corev1.EnvVar{Name: "SESSION_HUB_URL", Value: spec.HubURL},
+		corev1.EnvVar{
 			Name: "SESSION_HUB_TOKEN",
 			ValueFrom: &corev1.EnvVarSource{
 				SecretKeyRef: &corev1.SecretKeySelector{
@@ -727,12 +813,12 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 				},
 			},
 		},
-		{Name: "PI_SESSIOND_ADDR", Value: fmt.Sprintf("0.0.0.0:%d", cfg.SessiondPort)},
-		{Name: "PI_WORK_DIR", Value: "/work/repo"},
-		{Name: "AGENT_GATEWAY_URL", Value: cfg.GatewayEndpoint},
-		{Name: "PI_IDLE_PAUSE_SECONDS", Value: fmt.Sprintf("%d", cfg.IdlePauseSeconds)},
-		{Name: "PI_FLUSH_INTERVAL_SECONDS", Value: fmt.Sprintf("%d", cfg.FlushIntervalSeconds)},
-	}
+		corev1.EnvVar{Name: "PI_SESSIOND_ADDR", Value: fmt.Sprintf("0.0.0.0:%d", cfg.SessiondPort)},
+		corev1.EnvVar{Name: "PI_WORK_DIR", Value: "/work/repo"},
+		corev1.EnvVar{Name: "AGENT_GATEWAY_URL", Value: cfg.GatewayEndpoint},
+		corev1.EnvVar{Name: "PI_IDLE_PAUSE_SECONDS", Value: fmt.Sprintf("%d", cfg.IdlePauseSeconds)},
+		corev1.EnvVar{Name: "PI_FLUSH_INTERVAL_SECONDS", Value: fmt.Sprintf("%d", cfg.FlushIntervalSeconds)},
+	)
 	if kind == sessions.KindPlanner {
 		// Planner sessions run the issue-drafter instructions. They omit the
 		// github-auth sidecar (no repo write access) and require no analyst token.
@@ -781,103 +867,17 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		{Name: "gh-token", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
 	}
 	if envoyBackend {
-		tokenExpiration := int64(3600)
-		volumes = append(volumes,
-			corev1.Volume{
-				Name: "server-options",
-				VolumeSource: corev1.VolumeSource{
-					ConfigMap: &corev1.ConfigMapVolumeSource{
-						LocalObjectReference: corev1.LocalObjectReference{Name: cfg.DecisionPointServerOptionsConfigMapName},
-					},
-				},
-			},
-			corev1.Volume{
-				Name: "envoy-bootstrap",
-				VolumeSource: corev1.VolumeSource{
-					ConfigMap: &corev1.ConfigMapVolumeSource{
-						LocalObjectReference: corev1.LocalObjectReference{Name: cfg.EnvoyBootstrapConfigMapName},
-						Items: []corev1.KeyToPath{
-							{Key: "envoy.yaml", Path: "bootstrap.yaml"},
-						},
-					},
-				},
-			},
-			// decision-point v0.2.0 serves ext_proc on a pod-private UDS at
-			// /var/run/decision-point/extproc.sock (issue #386). The emptyDir
-			// is mounted writable into decision-point (readOnlyRootFilesystem
-			// blocks a filesystem socket path) and read-only into envoy; the
-			// agent container never sees it.
-			corev1.Volume{
-				Name:         "decision-point-extproc",
-				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-			},
-			corev1.Volume{
-				Name: "kube-api-token",
-				VolumeSource: corev1.VolumeSource{
-					Projected: &corev1.ProjectedVolumeSource{
-						Sources: []corev1.VolumeProjection{
-							{
-								ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
-									ExpirationSeconds: &tokenExpiration,
-									Path:              "token",
-								},
-							},
-							{
-								ConfigMap: &corev1.ConfigMapProjection{
-									LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
-									Items: []corev1.KeyToPath{
-										{Key: "ca.crt", Path: "ca.crt"},
-									},
-								},
-							},
-							{
-								DownwardAPI: &corev1.DownwardAPIProjection{
-									Items: []corev1.DownwardAPIVolumeFile{
-										{
-											Path: "namespace",
-											FieldRef: &corev1.ObjectFieldSelector{
-												FieldPath: "metadata.namespace",
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			// proctor CA + dedicated projected proctor token for the mandatory
-			// decision-point v0.2.0 TLS channel (issue #385). The projected token
-			// is deliberately separate from kube-api-token so a leaked proctor
-			// token cannot authenticate to the Kubernetes API and vice versa.
-			corev1.Volume{
-				Name: "proctor-ca",
-				VolumeSource: corev1.VolumeSource{
-					ConfigMap: &corev1.ConfigMapVolumeSource{
-						LocalObjectReference: corev1.LocalObjectReference{Name: cfg.EgressProctorCAConfigMap},
-						Items: []corev1.KeyToPath{
-							{Key: "ca.crt", Path: "ca.crt"},
-						},
-					},
-				},
-			},
-			corev1.Volume{
-				Name: "proctor-token",
-				VolumeSource: corev1.VolumeSource{
-					Projected: &corev1.ProjectedVolumeSource{
-						Sources: []corev1.VolumeProjection{
-							{
-								ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
-									Audience:          cfg.EgressProctorTokenAudience,
-									ExpirationSeconds: &tokenExpiration,
-									Path:              "token",
-								},
-							},
-						},
-					},
-				},
-			},
-		)
+		// The decision-point + envoy native-sidecar volume set is owned by
+		// pkg/egresswire: server-options, the pod-private ext_proc UDS
+		// emptyDir (writable in decision-point, read-only in envoy, never
+		// in the agent container), the envoy-bootstrap ConfigMap (envoy.yaml
+		// -> bootstrap.yaml remap), the projected kube-api-token trio, and
+		// the proctor CA + dedicated proctor token (token separation from
+		// kube-api-token, issues #385/#386). When the egress gate (EGR-01)
+		// is configured, the egress-gate-token (projected SA token +
+		// filesystem-SDS document from the bootstrap ConfigMap) and
+		// egress-gate-ca volumes are added and mounted ONLY in envoy.
+		volumes = append(volumes, envoySidecarVolumes(cfg)...)
 	} else {
 		volumes = append(volumes,
 			corev1.Volume{Name: "egress-config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: EgressConfigMapName}}}},
@@ -907,7 +907,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	always := corev1.ContainerRestartPolicyAlways
 	var initContainers []corev1.Container
 	if envoyBackend {
-		initContainers = buildEnvoySidecars(cfg, always)
+		initContainers = buildEnvoySidecars(cfg)
 	} else {
 		initContainers = []corev1.Container{
 			{
@@ -1078,6 +1078,15 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 			Volumes: volumes,
 		},
 	}
+	// EGR-03: with egress gating enabled, pin the pod resolver to the
+	// operator-supplied cluster DNS servers (dnsPolicy None never falls
+	// back to the node resolver; Validate requires a non-empty IP list).
+	if envoyBackend && cfg.egressGateOptions().Enabled() {
+		dnsPolicy, dnsConfig := egresswire.EgressGateDNSLockdown(cfg.Namespace, cfg.EgressGateDNSServers)
+		pod.Spec.DNSPolicy = corev1.DNSPolicy(dnsPolicy)
+		pod.Spec.DNSConfig = &dnsConfig
+	}
+
 	return pod
 }
 
@@ -1123,149 +1132,45 @@ func urlHost(raw string) string {
 	return strings.ToLower(strings.TrimSpace(u.Hostname()))
 }
 
-func buildEnvoySidecars(cfg PodConfig, always corev1.ContainerRestartPolicy) []corev1.Container {
-	allowlist := decisionPointAllowlist(cfg)
-	args := make([]string, 0, len(allowlist)+5)
-	for _, h := range allowlist {
-		args = append(args, "--allow="+h)
+// buildEnvoySidecars renders the decision-point-first native-sidecar pair
+// (decision-point, then envoy) from the shared pkg/egresswire builders
+// (issue #393): both are init Containers with restartPolicy: Always, the
+// decision-point's startupProbe gates envoy's start, and the mount-discipline
+// invariants (proctor credentials only in decision-point, gate volumes only
+// in envoy, ext_proc UDS dir writable in decision-point / read-only in envoy)
+// are enforced there. The --proctor-ca/--proctor-token pair and the
+// EGRESS_NAMESPACE/EGRESS_SERVICE_ACCOUNT/EGRESS_INSTANCE_ID downward-API env
+// come from the shared contract unchanged.
+func buildEnvoySidecars(cfg PodConfig) []corev1.Container {
+	opts := cfg.envoySidecarOptions()
+	return []corev1.Container{
+		egresswire.DecisionPointContainer(opts),
+		egresswire.EnvoyContainer(opts),
 	}
-	args = append(args,
-		"--health-addr="+fmt.Sprintf(":%d", EnvoyHealthPort),
-		"--server-options=/etc/envoyegress/options.yaml",
-		// v0.2.0 UDS ext_proc contract (issue #386): serve ext_proc on the
-		// pod-private socket envoy dials via its pipe: cluster. No TCP
-		// ext_proc port is declared; socket mode stays at the binary's 0666
-		// default so envoy (uid 101) can connect without fsGroup.
-		"--extproc-unix-socket="+DecisionPointExtProcSocketPath,
-		"--proctor-address="+cfg.EgressProctorAddress,
-		// Mandatory TLS + TokenReview proctor auth (decision-point v0.2.0;
-		// the binary fails at startup without both args, issue #385).
-		"--proctor-ca=/etc/envoyegress/proctor-ca/ca.crt",
-		"--proctor-token=/var/run/secrets/agentrunner/proctor-token/token",
-	)
+}
 
-	nonRoot := true
-	allowPrivEsc := false
-	readOnlyRoot := true
-	dpUID := DecisionPointSidecarUID
-	envoyUID := EnvoySidecarUID
-
-	decisionPoint := corev1.Container{
-		Name:            "decision-point",
-		Image:           cfg.DecisionPointImage,
-		ImagePullPolicy: cfg.ImagePullPolicy,
-		RestartPolicy:   &always,
-		Args:            args,
-		Ports: []corev1.ContainerPort{
-			{Name: "health", ContainerPort: EnvoyHealthPort, Protocol: corev1.ProtocolTCP},
-		},
-		Env: []corev1.EnvVar{
-			{
-				Name: "EGRESS_NAMESPACE",
-				ValueFrom: &corev1.EnvVarSource{
-					FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
-				},
-			},
-			{
-				Name: "EGRESS_SERVICE_ACCOUNT",
-				ValueFrom: &corev1.EnvVarSource{
-					FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.serviceAccountName"},
-				},
-			},
-			{
-				Name: "EGRESS_INSTANCE_ID",
-				ValueFrom: &corev1.EnvVarSource{
-					FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
-				},
-			},
-		},
-		SecurityContext: &corev1.SecurityContext{
-			RunAsUser:                &dpUID,
-			RunAsGroup:               &dpUID,
-			RunAsNonRoot:             &nonRoot,
-			AllowPrivilegeEscalation: &allowPrivEsc,
-			ReadOnlyRootFilesystem:   &readOnlyRoot,
-			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-		},
-		StartupProbe: &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				// In UDS mode a green /healthz implies the ext_proc socket is
-				// bound, so this remains a valid cold-start gate for envoy
-				// (issue #386; the TCP grpc-extproc probe is gone).
-				HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromString("health")},
-			},
-			PeriodSeconds:    2,
-			FailureThreshold: 15,
-		},
-		ReadinessProbe: &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromString("health")},
-			},
-			InitialDelaySeconds: 2,
-			PeriodSeconds:       10,
-		},
-		LivenessProbe: &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromString("health")},
-			},
-			InitialDelaySeconds: 10,
-			PeriodSeconds:       20,
-		},
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "server-options", MountPath: "/etc/envoyegress", ReadOnly: true},
-			{Name: "proctor-ca", MountPath: "/etc/envoyegress/proctor-ca", ReadOnly: true},
-			{Name: "proctor-token", MountPath: "/var/run/secrets/agentrunner/proctor-token", ReadOnly: true},
-			{Name: "kube-api-token", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true},
-			// Writable: the binary binds its ext_proc UDS under this directory
-			// (readOnlyRootFilesystem would block the socket file).
-			{Name: "decision-point-extproc", MountPath: DecisionPointExtProcSocketDir},
-		},
-		Resources: corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("50m"),
-				corev1.ResourceMemory: resource.MustParse("64Mi"),
-			},
-		},
+// envoySidecarVolumes returns the decision-point + envoy shared volume set
+// (pkg/egresswire.SidecarVolumes) with the repo-specific proctor token
+// audience applied: the shared builder projects the default audience, so a
+// non-default EgressProctorTokenAudience (issue #368 release-prefixing)
+// overrides it on the proctor-token volume's projected source.
+func envoySidecarVolumes(cfg PodConfig) []corev1.Volume {
+	cfg = cfg.WithDefaults()
+	volumes := egresswire.SidecarVolumes(cfg.envoySidecarOptions())
+	audience := cfg.EgressProctorTokenAudience
+	if audience == egresswire.DefaultProctorTokenAudience {
+		return volumes
 	}
-
-	envoy := corev1.Container{
-		Name:            "envoy",
-		Image:           cfg.EnvoyImage,
-		ImagePullPolicy: cfg.ImagePullPolicy,
-		RestartPolicy:   &always,
-		Command:         []string{"envoy"},
-		Args:            []string{"-c", "/etc/envoy/bootstrap.yaml"},
-		SecurityContext: &corev1.SecurityContext{
-			RunAsUser:                &envoyUID,
-			RunAsGroup:               &envoyUID,
-			RunAsNonRoot:             &nonRoot,
-			AllowPrivilegeEscalation: &allowPrivEsc,
-			ReadOnlyRootFilesystem:   &readOnlyRoot,
-			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-		},
-		StartupProbe: &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				Exec: &corev1.ExecAction{
-					Command: []string{"/usr/bin/bash", "-c", fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d", DefaultEnvoyProxyPort)},
-				},
-			},
-			InitialDelaySeconds: 1,
-			PeriodSeconds:       2,
-			FailureThreshold:    30,
-		},
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "envoy-bootstrap", MountPath: "/etc/envoy", ReadOnly: true},
-			// Read-only: envoy only dials the decision-point ext_proc UDS
-			// (pipe: transport); the agent container never mounts this volume.
-			{Name: "decision-point-extproc", MountPath: DecisionPointExtProcSocketDir, ReadOnly: true},
-		},
-		Resources: corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("100m"),
-				corev1.ResourceMemory: resource.MustParse("128Mi"),
-			},
-		},
+	for i := range volumes {
+		v := &volumes[i]
+		if v.Name != egresswire.VolumeNameProctorToken || v.Projected == nil {
+			continue
+		}
+		for j := range v.Projected.Sources {
+			if sat := v.Projected.Sources[j].ServiceAccountToken; sat != nil {
+				sat.Audience = audience
+			}
+		}
 	}
-
-	return []corev1.Container{decisionPoint, envoy}
+	return volumes
 }

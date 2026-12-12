@@ -68,7 +68,11 @@ func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, hubURL string)
 		return fmt.Errorf("invalid k8s pod config: %w", err)
 	}
 	if p.cfg.EgressBackend == EgressBackendEnvoy {
-		if err := p.ensureConfigMap(ctx, BuildEnvoyBootstrapConfigMap(p.cfg)); err != nil {
+		bsCM, err := BuildEnvoyBootstrapConfigMap(p.cfg)
+		if err != nil {
+			return fmt.Errorf("render envoy bootstrap ConfigMap: %w", err)
+		}
+		if err := p.ensureConfigMap(ctx, bsCM); err != nil {
 			return err
 		}
 		if err := p.ensureConfigMap(ctx, BuildDecisionPointServerOptionsConfigMap(p.cfg)); err != nil {
