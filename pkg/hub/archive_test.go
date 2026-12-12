@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"strings"
 	"testing"
 	"time"
 
@@ -291,6 +292,81 @@ func TestAgentrunnerArchivePreservesIssueRefs(t *testing.T) {
 	}
 	if sess.IssueNumber != 51 {
 		t.Fatalf("issue_number = %d, want 51", sess.IssueNumber)
+	}
+}
+
+// TestAgentrunnerArchiveMintsHomeRepoRefForBareIssueNumber verifies the issue
+// -#399 gate parity fix on the archive path: a planner archive that carries a
+// bare issue_number without a matching home-repo IssueRef (e.g. the session
+// only had cross-repo refs before the archive) would have its IssueNumber
+// zeroed by the board's refs-confirmation gate, detaching the planner from
+// its card/flow edge. Ingest must append the {meta.Repo, issue_number} ref so
+// the gate confirms the link (mirror the settings "Link Issue" fix).
+func TestAgentrunnerArchiveMintsHomeRepoRefForBareIssueNumber(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "ar-planner-1234",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        "o/a",
+		IssueRefs: []sessions.IssueRef{
+			{Repo: "o/b", Number: 305},
+		},
+	})
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", map[string]any{
+		"session_id":   "ar-planner-1234",
+		"session_kind": "planner",
+		"repo":         "o/a",
+		"pr_number":    0,
+		"issue_number": 51,
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-planner-1234", nil)
+	rGet.Host = "localhost"
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, rGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET session status = %d (%s)", wGet.Code, wGet.Body.String())
+	}
+	var sess sessions.Metadata
+	if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if sess.IssueNumber != 51 {
+		t.Fatalf("issue_number = %d, want 51", sess.IssueNumber)
+	}
+	hasHomeRef := false
+	for _, ref := range sess.IssueRefs {
+		if ref.Number == 51 && strings.EqualFold(strings.TrimSpace(ref.Repo), "o/a") {
+			hasHomeRef = true
+		}
+	}
+	if !hasHomeRef {
+		t.Fatalf("issue_refs = %+v, want a {o/a 51} home-repo ref confirming the bare issue_number", sess.IssueRefs)
+	}
+	// The cross-repo ref must survive too.
+	hasCrossRef := false
+	for _, ref := range sess.IssueRefs {
+		if ref.Number == 305 && ref.Repo == "o/b" {
+			hasCrossRef = true
+		}
+	}
+	if !hasCrossRef {
+		t.Fatalf("issue_refs = %+v, want the pre-existing {o/b 305} cross-repo ref preserved", sess.IssueRefs)
 	}
 }
 
