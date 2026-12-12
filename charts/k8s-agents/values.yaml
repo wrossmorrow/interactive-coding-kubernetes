@@ -188,11 +188,11 @@ sandbox:
     #     None, so an empty list leaves pods with no resolver.
     gateAddress: ""
     # Name of the gate CA ConfigMap (ca.crt) in the sandbox namespace.
-    # Hub flag default: egress-gate-ca.
+    # Empty = hub default egress-gate-ca (applied when gateAddress is set).
     gateCAConfigMap: ""
     # Audience of the projected sandbox gate token, verified by the
     # gate's TokenReview; must match the egress-gate install's audience
-    # (hub flag default: agentrunner-egress-gate).
+    # (defaults to agentrunner-egress-gate when gating is on).
     gateAudience: ""
     # Comma-separated cluster resolver IPv4 literals pinned in sandbox
     # dnsConfig when gating is on (required with gateAddress).

@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
+	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 )
 
 func TestDefaultHubBaseURL(t *testing.T) {
@@ -221,33 +224,62 @@ func TestStartInternalWatcherCleanShutdownSendsNoError(t *testing.T) {
 }
 
 // TestParseEgressGateFlags covers the issue-#394 startup validation of the
-// --k8s-egress-gate-* flag family: gate off when the address is empty;
-// fail-fast when the address is set but the CA ConfigMap or the DNS-server
-// list is missing; the parsed resolver list is returned verbatim (trimmed)
+// --k8s-egress-gate-* flag family: gate off when the address is empty (and
+// every knob is empty); fail-fast when a knob is set without an address or
+// when the address is set without the DNS-server list; the documented
+// CA ConfigMap / audience defaults apply when the address is set and those
+// knobs are empty; the parsed resolver list is returned verbatim (trimmed)
 // when the gate is fully configured.
 func TestParseEgressGateFlags(t *testing.T) {
-	t.Run("gate off", func(t *testing.T) {
-		dns, err := parseEgressGateFlags("", "egress-gate-ca", "")
-		if err != nil || dns != nil {
-			t.Fatalf("empty address must leave the gate off, got dns=%v err=%v", dns, err)
+	t.Run("gate off with all knobs empty", func(t *testing.T) {
+		dns, ca, aud, err := parseEgressGateFlags("", "", "", "")
+		if err != nil || dns != nil || ca != "" || aud != "" {
+			t.Fatalf("empty address and knobs must leave the gate off, got dns=%v ca=%q aud=%q err=%v", dns, ca, aud, err)
+		}
+	})
+	t.Run("gate off with stray knobs rejected", func(t *testing.T) {
+		for _, tc := range []struct{ name, addr, ca, aud, dns string }{
+			{"dns servers without address", "", "", "", "169.254.20.10"},
+			{"ca configmap without address", "", "egress-gate-ca", "", ""},
+			{"audience without address", "", "", "some-audience", ""},
+			{"whitespace address with stray knobs", "  ", "", "", "169.254.20.10"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, _, err := parseEgressGateFlags(tc.addr, tc.ca, tc.aud, tc.dns)
+				if err == nil || !strings.Contains(err.Error(), "--k8s-egress-gate-address is empty") {
+					t.Fatalf("stray gate knobs without address must fail fast, got err=%v", err)
+				}
+			})
 		}
 	})
 	t.Run("address without dns servers rejected", func(t *testing.T) {
-		_, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "egress-gate-ca", "")
+		_, _, _, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "egress-gate-ca", "", "")
 		if err == nil || !strings.Contains(err.Error(), "--k8s-egress-gate-dns-servers") {
 			t.Fatalf("address without dns servers must fail, got err=%v", err)
 		}
 	})
-	t.Run("address without ca configmap rejected", func(t *testing.T) {
-		_, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "  ", "169.254.20.10")
-		if err == nil || !strings.Contains(err.Error(), "--k8s-egress-gate-ca-configmap") {
-			t.Fatalf("address without CA ConfigMap must fail, got err=%v", err)
+	t.Run("address applies ca and audience defaults", func(t *testing.T) {
+		dns, ca, aud, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "", "", "169.254.20.10")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ca != defaultEgressGateCAConfigMap {
+			t.Errorf("empty CA knob must default to %q, got %q", defaultEgressGateCAConfigMap, ca)
+		}
+		if aud != egresswire.DefaultEgressGateAudience {
+			t.Errorf("empty audience knob must default to %q, got %q", egresswire.DefaultEgressGateAudience, aud)
+		}
+		if len(dns) != 1 || dns[0] != "169.254.20.10" {
+			t.Errorf("want dns=[169.254.20.10], got %v", dns)
 		}
 	})
 	t.Run("fully configured", func(t *testing.T) {
-		dns, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "egress-gate-ca", " 169.254.20.10 , 10.0.0.53 , ,169.254.20.11 ")
+		dns, ca, aud, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "egress-gate-ca", "my-audience", " 169.254.20.10 , 10.0.0.53 , ,169.254.20.11 ")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if ca != "egress-gate-ca" || aud != "my-audience" {
+			t.Fatalf("want ca=egress-gate-ca aud=my-audience, got ca=%q aud=%q", ca, aud)
 		}
 		want := []string{"169.254.20.10", "10.0.0.53", "169.254.20.11"}
 		if len(dns) != len(want) {
@@ -257,6 +289,58 @@ func TestParseEgressGateFlags(t *testing.T) {
 			if dns[i] != want[i] {
 				t.Fatalf("want %v, got %v", want, dns)
 			}
+		}
+	})
+}
+
+// TestEgressGateFlagDefaultsValidate guards the review finding on PR #396:
+// a k8s-spawner hub started with the gate flags at their defaults (gate off)
+// must build a PodConfig that Validate() accepts on both egress backends.
+// The gate flags themselves default to "" precisely so the gate-off knobs
+// never trip hasEgressGateKnobs, and the documented CA/audience defaults are
+// applied only when the gate address is set.
+func TestEgressGateFlagDefaultsValidate(t *testing.T) {
+	t.Run("gate-off defaults validate on both backends", func(t *testing.T) {
+		// Mirror main.go's wiring with every --k8s-egress-gate-* flag left
+		// at its default (empty).
+		dns, ca, aud, err := parseEgressGateFlags("", "", "", "")
+		if err != nil {
+			t.Fatalf("gate-off defaults must parse cleanly: %v", err)
+		}
+		for _, backend := range []string{"squid", "envoy"} {
+			podCfg := k8s.PodConfig{
+				Namespace:               "interactive-sessions",
+				ImageRepository:         "registry.example.com/k8s-agents-sandbox-go",
+				EgressBackend:           backend,
+				EgressGateAddress:       "",
+				EgressGateCAConfigMap:   ca,
+				EgressGateTokenAudience: aud,
+				EgressGateDNSServers:    dns,
+			}
+			if err := podCfg.Validate(); err != nil {
+				t.Errorf("gate-off PodConfig with backend=%s must validate, got %v", backend, err)
+			}
+		}
+	})
+	t.Run("gate-on defaults validate on envoy", func(t *testing.T) {
+		// Chart deploy with only sandbox.egress.gateAddress + gateDNSServers
+		// set: the hub resolves the documented CA/audience defaults, and the
+		// resulting PodConfig must validate.
+		dns, ca, aud, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "", "", "169.254.20.10")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		podCfg := k8s.PodConfig{
+			Namespace:               "interactive-sessions",
+			ImageRepository:         "registry.example.com/k8s-agents-sandbox-go",
+			EgressBackend:           "envoy",
+			EgressGateAddress:       "egress-gate.egress-gate.svc:8443",
+			EgressGateCAConfigMap:   ca,
+			EgressGateTokenAudience: aud,
+			EgressGateDNSServers:    dns,
+		}
+		if err := podCfg.Validate(); err != nil {
+			t.Fatalf("gate-on PodConfig with default CA/audience must validate: %v", err)
 		}
 	})
 }
