@@ -7,7 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/wrossmorrow/agentrunner-envoyegress v0.2.2
-	github.com/wrossmorrow/github-agent-runner/pkg/egresswire v0.5.0
+	github.com/wrossmorrow/github-agent-runner/pkg/egresswire v0.5.1
 	google.golang.org/api v0.317.0
 	google.golang.org/grpc v1.85.0
 	k8s.io/api v0.37.2

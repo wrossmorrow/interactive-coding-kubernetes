@@ -69,17 +69,36 @@ func TestGatewayCredentialProxyRender(t *testing.T) {
 		"path: /gateway",
 		"host_rewrite_literal: agent-router.ai-gateway.svc.cluster.local:8080",
 		"prefix_rewrite: /v1",
-		egresswire.DefaultCredentialSDSDir + "/sds.yaml",
+		egresswire.DefaultCredentialSDSDir + "/" + egresswire.CredentialSDSFileForSlug(gatewayCredentialSlug),
 	} {
 		if !strings.Contains(bootstrap, want) {
 			t.Errorf("credential-proxied bootstrap missing %q", want)
 		}
 	}
-	sds, ok := cm.Data[egresswire.DefaultCredentialSDSConfigMapKey]
-	if !ok {
-		t.Fatalf("bootstrap ConfigMap missing the %s SDS document key", egresswire.DefaultCredentialSDSConfigMapKey)
+	// v0.5.1 (upstream #347): exactly one one-resource DiscoveryResponse per
+	// credentialed endpoint, keyed by sds-<slug>.yaml — never the old shared
+	// multi-resource sds.yaml.
+	gatewaySDSFile := egresswire.CredentialSDSFileForSlug(gatewayCredentialSlug)
+	if _, ok := cm.Data["sds.yaml"]; ok {
+		t.Errorf("bootstrap ConfigMap must not carry the legacy shared sds.yaml key (v0.5.1 per-endpoint layout)")
 	}
-	for _, want := range []string{"generic_secret", "agent-gateway-token", egresswire.DefaultCredentialSDSDir + "/token"} {
+	var sdsKeys []string
+	for k := range cm.Data {
+		if strings.HasPrefix(k, "sds-") {
+			sdsKeys = append(sdsKeys, k)
+		}
+	}
+	if len(sdsKeys) != 1 || sdsKeys[0] != gatewaySDSFile {
+		t.Fatalf("credential SDS keys = %v, want exactly [%s]", sdsKeys, gatewaySDSFile)
+	}
+	sds, ok := cm.Data[gatewaySDSFile]
+	if !ok {
+		t.Fatalf("bootstrap ConfigMap missing the %s SDS document key", gatewaySDSFile)
+	}
+	if n := strings.Count(sds, "generic_secret"); n != 1 {
+		t.Errorf("%s must hold a single-resource DiscoveryResponse (1 generic_secret), got %d:\n%s", gatewaySDSFile, n, sds)
+	}
+	for _, want := range []string{"resources:", "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret", "generic_secret", "agent-gateway-token", egresswire.DefaultCredentialSDSDir + "/token"} {
 		if !strings.Contains(sds, want) {
 			t.Errorf("credential SDS document missing %q: %q", want, sds)
 		}
@@ -105,14 +124,14 @@ func TestGatewayCredentialProxyRender(t *testing.T) {
 			cmSrc = true
 			if src.ConfigMap.Name != cfg.EnvoyBootstrapConfigMapName ||
 				len(src.ConfigMap.Items) != 1 ||
-				src.ConfigMap.Items[0].Key != egresswire.DefaultCredentialSDSConfigMapKey ||
-				src.ConfigMap.Items[0].Path != egresswire.CredentialSDSFile {
+				src.ConfigMap.Items[0].Key != egresswire.CredentialSDSFileForSlug(gatewayCredentialSlug) ||
+				src.ConfigMap.Items[0].Path != egresswire.CredentialSDSFileForSlug(gatewayCredentialSlug) {
 				t.Errorf("egress-creds ConfigMap projection mismatch: %+v", src.ConfigMap)
 			}
 		}
 	}
 	if !secretSrc || !cmSrc {
-		t.Errorf("egress-creds volume must carry both the gateway Secret key and the credential-sds.yaml document")
+		t.Errorf("egress-creds volume must carry both the gateway Secret key and the per-endpoint sds-<slug>.yaml document")
 	}
 	mounts := 0
 	for _, c := range append(slices.Clone(pod.Spec.InitContainers), pod.Spec.Containers...) {
@@ -174,8 +193,13 @@ func TestGatewayCredentialProxyStrictNoOpWithoutSecret(t *testing.T) {
 	if cm.Data["envoy.yaml"] != egresswire.DynamicBootstrapTemplate() {
 		t.Errorf("tokenless envoy bootstrap must equal the shared template byte-for-byte (strict no-op)")
 	}
-	if _, ok := cm.Data[egresswire.DefaultCredentialSDSConfigMapKey]; ok {
-		t.Errorf("tokenless bootstrap ConfigMap must not carry the %s SDS document", egresswire.DefaultCredentialSDSConfigMapKey)
+	if _, ok := cm.Data[egresswire.CredentialSDSFileForSlug(gatewayCredentialSlug)]; ok {
+		t.Errorf("tokenless bootstrap ConfigMap must not carry the %s SDS document", egresswire.CredentialSDSFileForSlug(gatewayCredentialSlug))
+	}
+	for k := range cm.Data {
+		if strings.HasPrefix(k, "sds-") {
+			t.Errorf("tokenless bootstrap ConfigMap must not carry any credential SDS document (found %s)", k)
+		}
 	}
 	pod := BuildSandboxPod(cfg, credProxyTestSpec())
 	if findVolume(pod.Spec.Volumes, credentialVolumeName) != nil {
