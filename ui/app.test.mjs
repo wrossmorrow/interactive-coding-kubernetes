@@ -9507,6 +9507,55 @@ test("live SSE tool_execution_start/end still renders a duration", async () => {
   assert.ok(/\d+ms|\d+\.\d+s/.test(meta.textContent), `live duration rendered (got ${JSON.stringify(meta.textContent)})`);
 });
 
+test("running tool header ticks elapsed time with ~ prefix; end clears the tick timer", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "tool_execution_start", toolCallId: "tick1", toolName: "bash", args: { command: "sleep 300" } });
+  const metaOf = () => {
+    const tools = findChildrenByClass(env.element("#transcript"), "tool");
+    const meta = findChildrenByClass(tools[tools.length - 1], "tool-meta")[0];
+    assert.ok(meta, "tool-meta span rendered");
+    return meta;
+  };
+  // The first paint while running already carries the "~" running prefix.
+  await waitFor(() => metaOf().textContent.startsWith("~"), { what: "running elapsed prefix" });
+  assert.equal(vm.runInContext("runningTickTimer !== 0", env.context), true, "tick timer armed while a tool runs");
+  // A tick repaint advances the elapsed value off the initial "~0ms".
+  await waitFor(
+    () => metaOf().textContent.startsWith("~") && metaOf().textContent !== "~0ms",
+    { timeoutMs: 3000, what: "elapsed tick advances" },
+  );
+  env.fireSessionEvent({ type: "tool_execution_end", toolCallId: "tick1", result: "ok\n" });
+  const meta = metaOf();
+  assert.ok(!meta.textContent.startsWith("~"), `no running prefix after end (got ${JSON.stringify(meta.textContent)})`);
+  assert.ok(/\d+ms|\d+\.\d+s/.test(meta.textContent), `final duration rendered (got ${JSON.stringify(meta.textContent)})`);
+  assert.equal(vm.runInContext("runningTickTimer", env.context), 0, "tick timer cleared once no tool is running");
+});
+
+test("running tick refreshes only the meta span, not the tool body DOM", async () => {
+  // Regression guard for PR #404 review: the 500ms tick must NOT rebuild the
+  // .tool-body pre (that reset scrollTop and destroyed text selection while
+  // a long-running tool's output was being read). It only updates meta.
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "tool_execution_start", toolCallId: "tick2", toolName: "bash", args: { command: "make build" } });
+  env.fireSessionEvent({ type: "tool_execution_update", toolCallId: "tick2", partialResult: "compiling...\nlinking...\n" });
+  await waitFor(() => {
+    const tool = findChildrenByClass(env.element("#transcript"), "tool").pop();
+    return tool && findChildrenByClass(tool, "tool-body").some((b) => b.children.length);
+  }, { what: "running tool body rendered" });
+  const t = vm.runInContext('T.tools.get("tick2")', env.context);
+  const body = findChildrenByClass(t.el, "tool-body")[0];
+  const pre = body.children[0];
+  assert.equal(pre.tagName, "PRE", "tool body pre rendered");
+  pre.scrollTop = 42; // simulate a reader scrolled through long output
+  await waitFor(
+    () => { const m = findChildrenByClass(t.el, "tool-meta")[0]; return m && /~[1-9]/.test(m.textContent); },
+    { timeoutMs: 3000, what: "elapsed tick advanced" },
+  );
+  assert.equal(body.children[0], pre, "tick did not rebuild the body pre element");
+  assert.equal(pre.scrollTop, 42, "tick preserved the body pre scrollTop");
+  assert.ok(t.paintMeta, "tool exposes a lightweight paintMeta update path");
+});
+
 // ── issue #363: EgressGrant escalation panel + session cross-link ──
 
 const pendingEgressGrant = {
