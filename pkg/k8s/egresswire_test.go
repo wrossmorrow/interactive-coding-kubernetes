@@ -329,6 +329,23 @@ func TestEgressGateValidation(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "gate with IPv6 DNS server",
+			mutate: func(c *PodConfig) {
+				c.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
+				c.EgressGateCAConfigMap = "egress-gate-ca"
+				c.EgressGateDNSServers = []string{"fd00::10"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "partial gate config without address on envoy",
+			mutate: func(c *PodConfig) {
+				c.EgressGateCAConfigMap = "egress-gate-ca"
+				c.EgressGateDNSServers = []string{"169.254.20.10"}
+			},
+			wantErr: true,
+		},
+		{
 			name: "gate on squid backend",
 			mutate: func(c *PodConfig) {
 				c.EgressBackend = EgressBackendSquid

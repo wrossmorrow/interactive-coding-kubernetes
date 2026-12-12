@@ -268,10 +268,17 @@ func (c PodConfig) Validate() error {
 				return fmt.Errorf("invalid kubernetes API egress CIDR %q: %w", cidr, err)
 			}
 		}
-		// Egress-gate (EGR-01) knobs: an enabled gate must carry the CA
-		// ConfigMap (ParseTarget enforces) and at least one DNS server IP
-		// (dnsPolicy None with an empty nameservers list would leave the
-		// pod with no resolver at all).
+		// Egress-gate (EGR-01) knobs: partial gate configuration is
+		// rejected (mirroring the squid branch's fail-closed posture) so
+		// an operator cannot silently render an ungated pod; an enabled
+		// gate must carry the CA ConfigMap (ParseTarget enforces) and at
+		// least one DNS server IPv4 literal (dnsPolicy None with an empty
+		// nameservers list would leave the pod with no resolver at all;
+		// the scoped DNS rule only admits IPv4 /32s, so an IPv6 literal
+		// would pin an unreachable resolver).
+		if !c.egressGateOptions().Enabled() && c.hasEgressGateKnobs() {
+			return fmt.Errorf("egress-gate knobs are set but EgressGateAddress is empty: refusing to render an ungated pod on the envoy backend")
+		}
 		if gate := c.egressGateOptions(); gate.Enabled() {
 			if _, _, err := gate.ParseTarget(); err != nil {
 				return fmt.Errorf("invalid egress-gate config: %w", err)
@@ -281,8 +288,9 @@ func (c PodConfig) Validate() error {
 				if strings.TrimSpace(s) == "" {
 					continue
 				}
-				if net.ParseIP(strings.TrimSpace(s)) == nil {
-					return fmt.Errorf("invalid egress-gate DNS server %q: want IP literal", s)
+				ip := net.ParseIP(strings.TrimSpace(s))
+				if ip == nil || ip.To4() == nil {
+					return fmt.Errorf("invalid egress-gate DNS server %q: want IPv4 literal (the scoped DNS rule only admits IPv4 /32s)", s)
 				}
 				servers++
 			}
@@ -732,9 +740,10 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 					// KubernetesAPIEgressCIDRs is empty,
 					// egresswire.KubernetesAPIEgressRule emits the unroutable
 					// 192.0.2.1/32 placeholder so private/RFC1918 API
-					// endpoints stay blocked until configured (public-IP
-					// control-plane endpoints are already admitted by the
-					// 0.0.0.0/0:443 rule above).
+					// endpoints stay blocked until configured; note the
+					// egress gate removes the 0.0.0.0/0:443 rule, so
+					// public-IP control-plane endpoints require
+					// KubernetesAPIEgressCIDRs to be set explicitly.
 					rules = append(rules, egresswire.KubernetesAPIEgressRule(cfg.KubernetesAPIEgressCIDRs))
 					// The proctor escalation rule carries the namespace
 					// AND pod selectors for the proctor pods; the
