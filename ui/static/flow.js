@@ -326,10 +326,10 @@ function buildFlowDAG(boardData, repo, opts) {
     const nums = new Set();
     // Issue #399: prefer the repo-qualified issue_refs — a number that is a
     // *different* issue in the rendered repo must not be mis-linked via a
-    // cross-repo ref. Legacy sessions without issue_refs fall back to
-    // issue_numbers/issue_number, but only when the session's own repo
-    // matches the rendered repo (a missing repo field means pre-scoping
-    // data and is treated as a match).
+    // cross-repo ref. The legacy issue_numbers/issue_number list is unioned
+    // in (matching the Go board's buildCards, which dedupes by repo+number),
+    // but only when the session's own repo matches the rendered repo (a
+    // missing repo field means pre-scoping data and is treated as a match).
     const refs = Array.isArray(s.issue_refs) ? s.issue_refs : null;
     const selRepo = repoName.toLowerCase();
     const sessRepo = String(s.repo || "").trim().toLowerCase();
@@ -337,7 +337,8 @@ function buildFlowDAG(boardData, repo, opts) {
       for (const r of refs) {
         if (Number(r && r.number) > 0 && String((r && r.repo) || "").trim().toLowerCase() === selRepo) nums.add(Number(r.number));
       }
-    } else if (!sessRepo || sessRepo === selRepo) {
+    }
+    if (!sessRepo || sessRepo === selRepo) {
       for (const n of Array.isArray(s.issue_numbers) ? s.issue_numbers : []) if (Number(n) > 0) nums.add(Number(n));
       if (Number(s.issue_number) > 0) nums.add(Number(s.issue_number));
     }

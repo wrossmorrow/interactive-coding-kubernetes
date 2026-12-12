@@ -8314,6 +8314,21 @@ test("buildFlowDAG scopes planner issue links by issue_refs repo (issue #399)", 
   const foreign = { ...legacy, repo: "beta/repo", issue_numbers: [305] };
   const dFor = flowDAG(env, { cards: [flowCard({ issue: 305, sessions: [foreign] })] }, "alpha/repo");
   assert.equal(flowEdgesOf(dFor, "planner_to_issue").length, 0, "legacy issue_numbers do not link when s.repo mismatches the rendered repo");
+  // Union, not exclusivity: once any issue_ref exists (e.g. appended by a
+  // later settings "Link Issue"), pre-existing legacy issue_numbers must still
+  // link when s.repo matches the rendered repo — matching the Go board's
+  // buildCards, which unions refs and IssueNumbers deduped by (repo, number).
+  const mixed = {
+    session_id: "s_mix", session_kind: "planner", session_name: "plan mixed", status: "closed", archived: false,
+    repo: "alpha/repo", issue_refs: [{ repo: "alpha/repo", number: 12 }], issue_numbers: [11], issue_number: 0,
+  };
+  const dMix = flowDAG(env, { cards: [flowCard({ issue: 11, sessions: [mixed] }), flowCard({ issue: 12, sessions: [mixed] })] }, "alpha/repo");
+  assert.deepEqual([...flowEdgesOf(dMix, "planner_to_issue").map((e) => e.to)].sort(), ["issue:11", "issue:12"], "legacy issue_numbers union with issue_refs when s.repo matches");
+  // A legacy number is still repo-scoped even with refs present: a session
+  // whose s.repo is foreign must not gain home-repo edges from its legacy list.
+  const mixedForeign = { ...mixed, repo: "beta/repo", issue_numbers: [11] };
+  const dMixF = flowDAG(env, { cards: [flowCard({ issue: 11, sessions: [mixedForeign] }), flowCard({ issue: 12, sessions: [mixedForeign] })] }, "alpha/repo");
+  assert.deepEqual([...flowEdgesOf(dMixF, "planner_to_issue").map((e) => e.to)], ["issue:12"], "legacy list stays repo-scoped when refs exist");
 });
 
 test("buildFlowDAG links planner → issue → pr nodes with correctly typed edges", async () => {

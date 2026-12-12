@@ -359,6 +359,25 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		if len(meta.IssueRefs) == 0 && existing != nil && len(existing.IssueRefs) > 0 {
 			meta.IssueRefs = existing.IssueRefs
 		}
+		// A planner archive carrying a bare issue_number must also carry the
+		// home-repo ref the board's refs-confirmation gate requires (issue
+		// #399): once a session has any IssueRefs, an unconfirmed IssueNumber
+		// is zeroed and the planner loses its card/flow edge. Mirrors the
+		// settings "Link Issue" fix — append {meta.Repo, meta.IssueNumber}
+		// when no matching ref exists (only with a non-empty repo).
+		if kind == sessions.KindPlanner && meta.IssueNumber > 0 && strings.TrimSpace(meta.Repo) != "" {
+			homeRepo := strings.TrimSpace(meta.Repo)
+			dup := false
+			for _, ref := range meta.IssueRefs {
+				if ref.Number == meta.IssueNumber && strings.EqualFold(strings.TrimSpace(ref.Repo), homeRepo) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				meta.IssueRefs = append(meta.IssueRefs, sessions.IssueRef{Repo: homeRepo, Number: meta.IssueNumber})
+			}
+		}
 		// Fork lineage is hub-owned and must survive archive updates that omit
 		// it (the agentrunner metadata shape carries no forked_from; mirror
 		// mergeHubMetadata and the IssueNumber preservation above). Without this
