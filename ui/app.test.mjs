@@ -9531,6 +9531,31 @@ test("running tool header ticks elapsed time with ~ prefix; end clears the tick 
   assert.equal(vm.runInContext("runningTickTimer", env.context), 0, "tick timer cleared once no tool is running");
 });
 
+test("running tick refreshes only the meta span, not the tool body DOM", async () => {
+  // Regression guard for PR #404 review: the 500ms tick must NOT rebuild the
+  // .tool-body pre (that reset scrollTop and destroyed text selection while
+  // a long-running tool's output was being read). It only updates meta.
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "tool_execution_start", toolCallId: "tick2", toolName: "bash", args: { command: "make build" } });
+  env.fireSessionEvent({ type: "tool_execution_update", toolCallId: "tick2", partialResult: "compiling...\nlinking...\n" });
+  await waitFor(() => {
+    const tool = findChildrenByClass(env.element("#transcript"), "tool").pop();
+    return tool && findChildrenByClass(tool, "tool-body").some((b) => b.children.length);
+  }, { what: "running tool body rendered" });
+  const t = vm.runInContext('T.tools.get("tick2")', env.context);
+  const body = findChildrenByClass(t.el, "tool-body")[0];
+  const pre = body.children[0];
+  assert.equal(pre.tagName, "PRE", "tool body pre rendered");
+  pre.scrollTop = 42; // simulate a reader scrolled through long output
+  await waitFor(
+    () => { const m = findChildrenByClass(t.el, "tool-meta")[0]; return m && /~[1-9]/.test(m.textContent); },
+    { timeoutMs: 3000, what: "elapsed tick advanced" },
+  );
+  assert.equal(body.children[0], pre, "tick did not rebuild the body pre element");
+  assert.equal(pre.scrollTop, 42, "tick preserved the body pre scrollTop");
+  assert.ok(t.paintMeta, "tool exposes a lightweight paintMeta update path");
+});
+
 // ── issue #363: EgressGrant escalation panel + session cross-link ──
 
 const pendingEgressGrant = {

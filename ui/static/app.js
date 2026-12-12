@@ -369,19 +369,26 @@ function toolView(id, name, args, opts = {}) {
   const body = el("div", "tool-body");
   t.el.append(head, tail, body);
   head.addEventListener("click", () => t.el.classList.toggle("open"));
+  // Issue #402: refresh only the meta span. The 500ms running tick uses this
+  // instead of full paint(): rebuilding the body DOM twice a second would
+  // reset .tool-body pre scrollTop and destroy text selection while a tool's
+  // output is being read.
+  t.paintMeta = () => {
+    // While a tool is still running, tick its elapsed time as a "~"-prefixed
+    // duration so a 5s and a 5min tool are distinguishable.
+    const dur = t.started && t.ended ? fmtDur(t.ended - t.started)
+      : t.status === "running" && t.started ? "~" + fmtDur(Date.now() - t.started)
+      : "";
+    const n = lineCount(t.output);
+    meta.textContent = [n ? n + "L" : "", dur].filter(Boolean).join(" · ");
+  };
   t.paint = () => {
     t.el.classList.toggle("ok", t.status === "done");
     t.el.classList.toggle("err", t.status === "error");
     t.el.classList.toggle("run", t.status === "running");
     glyph.textContent = t.status === "done" ? "✓" : t.status === "error" ? "✕" : t.status === "running" ? "●" : "·";
     sum.textContent = argSummary(t.name, t.args);
-    // Issue #402: while a tool is still running, tick its elapsed time as a
-    // "~"-prefixed duration so a 5s and a 5min tool are distinguishable.
-    const dur = t.started && t.ended ? fmtDur(t.ended - t.started)
-      : t.status === "running" && t.started ? "~" + fmtDur(Date.now() - t.started)
-      : "";
-    const n = lineCount(t.output);
-    meta.textContent = [n ? n + "L" : "", dur].filter(Boolean).join(" · ");
+    t.paintMeta();
     const lines = t.output ? t.output.replace(/\n$/, "").split("\n") : [];
     tail.textContent = lines.length ? lines.slice(-2).join("\n") : "";
     tail.hidden = !tail.textContent;
@@ -479,7 +486,7 @@ function ensureRunningTick() {
   runningTickTimer = setInterval(() => {
     let any = false;
     for (const t of T.tools.values()) {
-      if (t.status === "running" && t.started && !t.ended) { any = true; t.paint(); }
+      if (t.status === "running" && t.started && !t.ended) { any = true; t.paintMeta(); }
     }
     if (!any) { clearInterval(runningTickTimer); runningTickTimer = 0; }
   }, 500);
