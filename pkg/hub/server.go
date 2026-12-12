@@ -1156,6 +1156,30 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			// An explicit user link on a planner session also records a
+			// home-repo IssueRef (issue #399): the board's refs-confirmation
+			// gate zeroes a planner's bare IssueNumber once it carries any
+			// IssueRefs, so without this the settings "Link Issue" button
+			// would silently detach the session from the linked issue's card
+			// and flow edge. Unlinking (0) leaves refs untouched: fan-out
+			// attachment via IssueRefs/IssueNumbers is deliberate, matching
+			// pre-#399 behavior where unlinking IssueNumber never touched
+			// those lists. Evaluated after the repo fix-up above so a combined
+			// repo+issue link records the ref against the corrected repo.
+			if req.IssueNumber != nil && *req.IssueNumber > 0 &&
+				meta.SessionKind == sessions.KindPlanner && strings.TrimSpace(meta.Repo) != "" {
+				homeRepo := strings.TrimSpace(meta.Repo)
+				dup := false
+				for _, ref := range meta.IssueRefs {
+					if ref.Number == *req.IssueNumber && strings.EqualFold(strings.TrimSpace(ref.Repo), homeRepo) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					meta.IssueRefs = append(meta.IssueRefs, sessions.IssueRef{Repo: homeRepo, Number: *req.IssueNumber})
+				}
+			}
 			meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 			return meta, nil
 		}

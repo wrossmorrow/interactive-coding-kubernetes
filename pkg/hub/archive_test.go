@@ -240,6 +240,60 @@ func TestAgentrunnerArchivePreservesExistingIssueNumber(t *testing.T) {
 	}
 }
 
+// TestAgentrunnerArchivePreservesIssueRefs verifies that the archive-ingest
+// path preserves a planner's repo-qualified issue links across an archive
+// update that carries none (the agentrunner metadata shape has no
+// issue_refs). Without this, a submitted planner loses its cross-repo draft
+// cards the moment its session archives, defeating the IssueRefs fan-out
+// (mirror mergeHubMetadata and the IssueNumbers preservation; issue #399).
+func TestAgentrunnerArchivePreservesIssueRefs(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "ar-review-1234",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        "o/a",
+		IssueNumber: 51,
+		IssueRefs: []sessions.IssueRef{
+			{Repo: "o/a", Number: 51},
+			{Repo: "o/b", Number: 305},
+		},
+	})
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-review-1234", nil)
+	rGet.Host = "localhost"
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, rGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET session status = %d (%s)", wGet.Code, wGet.Body.String())
+	}
+	var sess sessions.Metadata
+	if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.IssueRefs) != 2 || sess.IssueRefs[0] != (sessions.IssueRef{Repo: "o/a", Number: 51}) || sess.IssueRefs[1] != (sessions.IssueRef{Repo: "o/b", Number: 305}) {
+		t.Fatalf("issue_refs = %+v, want [{o/a 51} {o/b 305}] (cross-repo refs must survive the archive update)", sess.IssueRefs)
+	}
+	if sess.IssueNumber != 51 {
+		t.Fatalf("issue_number = %d, want 51", sess.IssueNumber)
+	}
+}
+
 // TestAgentrunnerArchivePreservesForkedFrom verifies that fork lineage
 // survives an archive update that omits forked_from (the agentrunner metadata
 // shape carries no forked_from). Without this, a resumed fork's lineage is

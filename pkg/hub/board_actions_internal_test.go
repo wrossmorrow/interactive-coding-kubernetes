@@ -428,6 +428,42 @@ func TestBuildCardsPlannerLegacyFallbackAndDedup(t *testing.T) {
 	}
 }
 
+// A planner whose manually linked issue was recorded as a home-repo
+// IssueRef by the settings link path (see TestIssueLinkSettingsRecordsHome-
+// RepoIssueRef) keeps its attachment to that issue's card: the phase-1
+// refs-confirmation gate confirms the number and the refs fan-out covers it
+// (issue #399 review follow-up).
+func TestBuildCardsPlannerManualLinkRefConfirmsCard(t *testing.T) {
+	t.Parallel()
+	planner := sessions.Metadata{
+		SessionID:   "planner-manual",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "o/a",
+		IssueNumber: 74,
+		IssueRefs: []sessions.IssueRef{
+			{Repo: "o/b", Number: 305}, // cross-repo draft submitted through the board
+			{Repo: "o/a", Number: 74},  // home-repo ref recorded by the settings link path
+		},
+		UpdatedAt: "2025-01-03T00:00:00Z",
+	}
+	cards := buildCards([]sessions.Metadata{planner}, nil)
+	if len(cards) != 2 {
+		t.Fatalf("cards = %d, want 2 (o/a|74 and o/b|305): %v", len(cards), cardKeys(cards))
+	}
+	byKey := map[string]*taskCard{}
+	for _, c := range cards {
+		byKey[fmt.Sprintf("%s|%d", c.repo, c.issueNumber)] = c
+	}
+	a74 := byKey["o/a|74"]
+	if a74 == nil || countSessions(a74, "planner-manual") != 1 {
+		t.Fatalf("o/a|74 sessions = %v, want planner-manual attached once", sessionIDs(a74))
+	}
+	if b305 := byKey["o/b|305"]; b305 == nil || countSessions(b305, "planner-manual") != 1 {
+		t.Fatalf("o/b|305 sessions = %v, want planner-manual attached once", sessionIDs(b305))
+	}
+}
+
 func cardKeys(cards []*taskCard) []string {
 	out := []string{}
 	for _, c := range cards {
