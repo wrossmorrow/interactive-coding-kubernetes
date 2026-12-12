@@ -8329,6 +8329,15 @@ test("buildFlowDAG scopes planner issue links by issue_refs repo (issue #399)", 
   const mixedForeign = { ...mixed, repo: "beta/repo", issue_numbers: [11] };
   const dMixF = flowDAG(env, { cards: [flowCard({ issue: 11, sessions: [mixedForeign] }), flowCard({ issue: 12, sessions: [mixedForeign] })] }, "alpha/repo");
   assert.deepEqual([...flowEdgesOf(dMixF, "planner_to_issue").map((e) => e.to)], ["issue:12"], "legacy list stays repo-scoped when refs exist");
+  // Match buildCards' refs-confirmation gate for bare s.issue_number (PR #400 review):
+  // when issue_refs exists and none confirms (repo, issue_number), bare issue_number
+  // must not draw a planner_to_issue edge; when issue_refs is absent/empty it still links.
+  const unconfirmedBare = { session_id: "s_bare_unconf", session_kind: "planner", session_name: "plan bare", status: "closed", archived: false, repo: "alpha/repo", issue_number: 51, issue_refs: [{ repo: "beta/repo", number: 305 }] };
+  const dBareUnconf = flowDAG(env, { cards: [flowCard({ issue: 51, sessions: [unconfirmedBare] })] }, "alpha/repo");
+  assert.equal(flowEdgesOf(dBareUnconf, "planner_to_issue").length, 0, "unconfirmed bare issue_number does not draw planner_to_issue when refs exist");
+  const legacyBare = { session_id: "s_bare_leg", session_kind: "planner", session_name: "plan bare leg", status: "closed", archived: false, repo: "alpha/repo", issue_number: 51 };
+  const dBareLeg = flowDAG(env, { cards: [flowCard({ issue: 51, sessions: [legacyBare] })] }, "alpha/repo");
+  assert.deepEqual([...flowEdgesOf(dBareLeg, "planner_to_issue").map((e) => e.to)], ["issue:51"], "bare issue_number still links when issue_refs is absent");
 });
 
 test("buildFlowDAG links planner → issue → pr nodes with correctly typed edges", async () => {
