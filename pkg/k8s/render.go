@@ -298,6 +298,13 @@ func (c PodConfig) Validate() error {
 				return fmt.Errorf("egress gate requires at least one EgressGateDNSServers entry (dnsPolicy None pins the resolver; an empty dnsConfig.nameservers leaves the pod with none)")
 			}
 		}
+		// EGR-14a (issue #406): fail-closed guards for the gateway bearer — a
+		// credential-proxy Secret needs a usable gateway endpoint, and gated
+		// egress can only reach a loopback or gateway-namespace :8080 host
+		// (exactly what the rendered NetworkPolicy permits).
+		if err := validateGatewayEgress(c); err != nil {
+			return err
+		}
 		return nil
 	default:
 		return fmt.Errorf("unsupported egress backend %q (want %q or %q)", c.EgressBackend, EgressBackendSquid, EgressBackendEnvoy)
@@ -477,7 +484,14 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 // CONNECT tunnels are policy-checked on the real TLS SNI before any upstream
 // dial. When the egress gate (EGR-01) is configured, the gated bootstrap is
 // rendered and the filesystem-SDS document (GateSDSDocument) is added under
-// the EgressGateSDSFile key the egress-gate-token volume projects.
+// the EgressGateSDSFile key the egress-gate-token volume projects. When the
+// gateway credential proxy (EGR-14a, issue #406) is active — the envoy
+// backend with a gateway Secret — the bootstrap is additionally run through
+// egresswire.InjectCredentialProxy (loopback :10001 credential_proxy
+// listener + /gateway credential_injector hop) and the credential-SDS
+// DiscoveryResponse is added under the DefaultCredentialSDSConfigMapKey the
+// egress-creds volume projects. With no gateway Secret the injection is a
+// strict no-op and the payload stays byte-identical.
 func BuildEnvoyBootstrapConfigMap(cfg PodConfig) (*corev1.ConfigMap, error) {
 	cfg = cfg.WithDefaults()
 	gate := cfg.egressGateOptions()
@@ -485,11 +499,32 @@ func BuildEnvoyBootstrapConfigMap(cfg PodConfig) (*corev1.ConfigMap, error) {
 	if err != nil {
 		return nil, fmt.Errorf("render sandbox envoy bootstrap: %w", err)
 	}
+	// EGR-14a (issue #406): with the gateway credential proxy active, add the
+	// loopback :10001 credential_proxy listener + /gateway
+	// credential_injector hop after the gate-aware render (strict no-op —
+	// byte-identical payload — when no gateway Secret is configured).
+	credOpts, err := cfg.credentialProxyOptions()
+	if err != nil {
+		return nil, fmt.Errorf("resolve gateway credential proxy: %w", err)
+	}
+	if credOpts.Enabled() {
+		bootstrap, err = egresswire.InjectCredentialProxy(bootstrap, credOpts)
+		if err != nil {
+			return nil, fmt.Errorf("inject gateway credential proxy: %w", err)
+		}
+	}
 	data := map[string]string{
 		"envoy.yaml": bootstrap,
 	}
 	if gate.Enabled() {
 		data[egresswire.EgressGateSDSFile] = egresswire.GateSDSDocument()
+	}
+	if credOpts.Enabled() {
+		sds, err := egresswire.CredentialSDSDocument(credOpts)
+		if err != nil {
+			return nil, fmt.Errorf("render gateway credential SDS document: %w", err)
+		}
+		data[egresswire.DefaultCredentialSDSConfigMapKey] = sds
 	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -779,13 +814,27 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	}
 
 	envoyBackend := cfg.EgressBackend == EgressBackendEnvoy
+	// EGR-14a (issue #406): when the gateway credential proxy is active the
+	// bearer never rides this container — AGENT_GATEWAY_TOKEN is dropped and
+	// AGENT_GATEWAY_URL is rewritten to the loopback :10001 proxy prefix.
+	// The gateway host leaves NO_PROXY only in that proxied case (loopback is
+	// already in the proxy env's bypass set).
+	credEp, credActive := cfg.credentialProxyActive()
+	gatewayURL := cfg.GatewayEndpoint
+	if credActive {
+		gatewayURL = gatewayCredentialURL(credEp)
+	}
 	proxyPort := cfg.ProxyPort
 	if envoyBackend {
 		proxyPort = DefaultEnvoyProxyPort
 	}
 	proxyAddr := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 	noProxyHosts := []string{"localhost", "127.0.0.1", "::1"}
-	for _, raw := range []string{cfg.GatewayEndpoint, spec.HubURL} {
+	noProxyTargets := []string{cfg.GatewayEndpoint, spec.HubURL}
+	if credActive {
+		noProxyTargets = []string{spec.HubURL}
+	}
+	for _, raw := range noProxyTargets {
 		if h := urlHost(raw); h != "" {
 			noProxyHosts = append(noProxyHosts, h)
 		}
@@ -815,7 +864,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		},
 		corev1.EnvVar{Name: "PI_SESSIOND_ADDR", Value: fmt.Sprintf("0.0.0.0:%d", cfg.SessiondPort)},
 		corev1.EnvVar{Name: "PI_WORK_DIR", Value: "/work/repo"},
-		corev1.EnvVar{Name: "AGENT_GATEWAY_URL", Value: cfg.GatewayEndpoint},
+		corev1.EnvVar{Name: "AGENT_GATEWAY_URL", Value: gatewayURL},
 		corev1.EnvVar{Name: "PI_IDLE_PAUSE_SECONDS", Value: fmt.Sprintf("%d", cfg.IdlePauseSeconds)},
 		corev1.EnvVar{Name: "PI_FLUSH_INTERVAL_SECONDS", Value: fmt.Sprintf("%d", cfg.FlushIntervalSeconds)},
 	)
@@ -850,7 +899,9 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	if spec.ThinkingLevel != "" {
 		agentEnv = append(agentEnv, corev1.EnvVar{Name: "PI_THINKING_LEVEL", Value: spec.ThinkingLevel})
 	}
-	if cfg.GatewaySecretName != "" {
+	if cfg.GatewaySecretName != "" && !credActive {
+		// EGR-14a: with the credential proxy active the bearer rides the
+		// envoy sidecar's egress-creds volume instead of this env var.
 		agentEnv = append(agentEnv, corev1.EnvVar{
 			Name: "AGENT_GATEWAY_TOKEN",
 			ValueFrom: &corev1.EnvVarSource{
@@ -877,7 +928,14 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		// is configured, the egress-gate-token (projected SA token +
 		// filesystem-SDS document from the bootstrap ConfigMap) and
 		// egress-gate-ca volumes are added and mounted ONLY in envoy.
+		// EGR-14a (issue #406): the gateway credential proxy adds the
+		// egress-creds projected volume (gateway Secret key +
+		// credential-sds.yaml, same-directory rotation invariant), also
+		// mounted ONLY in envoy.
 		volumes = append(volumes, envoySidecarVolumes(cfg)...)
+		if credActive {
+			volumes = append(volumes, gatewayCredentialVolume(cfg))
+		}
 	} else {
 		volumes = append(volumes,
 			corev1.Volume{Name: "egress-config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: EgressConfigMapName}}}},
@@ -1143,10 +1201,20 @@ func urlHost(raw string) string {
 // come from the shared contract unchanged.
 func buildEnvoySidecars(cfg PodConfig) []corev1.Container {
 	opts := cfg.envoySidecarOptions()
-	return []corev1.Container{
+	containers := []corev1.Container{
 		egresswire.DecisionPointContainer(opts),
 		egresswire.EnvoyContainer(opts),
 	}
+	// EGR-14a (issue #406): the egress-creds volume mounts read-only in
+	// envoy ONLY (never into decision-point, github-auth, or agent).
+	if _, ok := cfg.credentialProxyActive(); ok {
+		for i := range containers {
+			if containers[i].Name == "envoy" {
+				containers[i].VolumeMounts = append(containers[i].VolumeMounts, gatewayCredentialVolumeMount())
+			}
+		}
+	}
+	return containers
 }
 
 // envoySidecarVolumes returns the decision-point + envoy shared volume set

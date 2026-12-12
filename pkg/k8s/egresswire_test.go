@@ -162,7 +162,7 @@ func TestEgressGatePodAndPolicyRender(t *testing.T) {
 	for _, c := range all {
 		for _, m := range c.VolumeMounts {
 			switch m.Name {
-			case egresswire.VolumeNameEgressGateToken, egresswire.VolumeNameEgressGateCA:
+			case egresswire.VolumeNameEgressGateToken, egresswire.VolumeNameEgressGateCA, credentialVolumeName:
 				if c.Name != "envoy" {
 					t.Errorf("%s mounted in %q; gate volumes must ONLY mount in envoy", m.Name, c.Name)
 				}
