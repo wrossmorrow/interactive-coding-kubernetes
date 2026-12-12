@@ -340,7 +340,9 @@ function buildFlowDAG(boardData, repo, opts) {
     }
     if (!sessRepo || sessRepo === selRepo) {
       for (const n of Array.isArray(s.issue_numbers) ? s.issue_numbers : []) if (Number(n) > 0) nums.add(Number(n));
-      if (Number(s.issue_number) > 0) nums.add(Number(s.issue_number));
+      const bare = Number(s.issue_number);
+      const bareConfirmed = !refs || !refs.length || refs.some((r) => Number(r && r.number) === bare && String((r && r.repo) || "").trim().toLowerCase() === selRepo);
+      if (bare > 0 && bareConfirmed) nums.add(bare);
     }
     const kept = [...nums].filter((n) => issueNodes.has(`issue:${n}`)).sort((a, b) => a - b);
     if (!kept.length) {
