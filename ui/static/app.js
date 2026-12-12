@@ -407,6 +407,13 @@ function finalizeAssistant(v, m) {
     } else if (c.type === "toolCall") {
       b = T.tools.get(c.id) || toolView(c.id, c.name, c.arguments);
       b.args = c.arguments || b.args;
+      // Issue #401: archived/CI transcripts have no tool_execution_start SSE
+      // event, so anchor the duration start on the assistant message timestamp
+      // (a live SSE-started tool keeps its own Date.now() anchor).
+      if (!b.started) {
+        const ts = m.timestamp ? Date.parse(m.timestamp) : NaN;
+        if (!isNaN(ts)) b.started = ts;
+      }
       v.el.append(b.el);
       b.paint();
     }
@@ -417,11 +424,29 @@ function finalizeAssistant(v, m) {
   afterContent();
 }
 
-function finishTool(t, content, isError, details) {
+function finishTool(t, content, isError, details, endedAt) {
   t.output = resultText(content);
   t.details = details || t.details;
   t.status = isError ? "error" : "done";
-  t.ended = Date.now();
+  // Issue #401: archived/CI transcripts pass the toolResult message timestamp
+  // (endedAt); the live SSE path omits it and keeps Date.now().
+  const endTs = endedAt == null ? NaN : Date.parse(endedAt);
+  if (!isNaN(endTs)) {
+    t.ended = endTs;
+  } else if (t.started) {
+    t.ended = Date.now();
+  } else {
+    // No usable timestamps at all: best-effort fallback for CI tool results
+    // that embed a wall_time_seconds marker in their output.
+    const wm = /wall_time_seconds:\s*([0-9]+(?:\.[0-9]+)?)/.exec(t.output);
+    if (wm) {
+      t.ended = Date.now();
+      t.started = t.ended - Math.round(parseFloat(wm[1]) * 1000);
+    }
+    // else: leave started/ended unset so the duration stays hidden.
+  }
+  // Never render a negative duration (e.g. clock skew between anchors).
+  if (t.started && t.ended < t.started) t.ended = 0;
   t.paint();
   afterContent();
 }
@@ -432,7 +457,7 @@ function historyMessage(m) {
     case "assistant": finalizeAssistant(assistantEntry(), m); break;
     case "toolResult": {
       const t = T.tools.get(m.toolCallId);
-      if (t) finishTool(t, m.content, m.isError, m.details);
+      if (t) finishTool(t, m.content, m.isError, m.details, m.timestamp);
       break;
     }
     case "bashExecution": {
