@@ -61,6 +61,56 @@ func TestWriteConfigDirWritesModelsAndAgents(t *testing.T) {
 	}
 }
 
+// TestWriteConfigDirTokenlessGatewayShape pins the EGR-14a (issue #406)
+// fallback: with the gateway bearer moved to the in-pod Envoy credential
+// proxy, AGENT_GATEWAY_TOKEN is unset and WriteConfigDir must write the
+// tokenless shape — apiKey "local", no Authorization header — while
+// attribution headers ride unchanged (the credential_injector hop adds the
+// real bearer upstream).
+func TestWriteConfigDirTokenlessGatewayShape(t *testing.T) {
+	dir := t.TempDir()
+	cat := DefaultCatalog()
+	err := WriteConfigDir(dir, WriteOptions{
+		Catalog:      cat,
+		GatewayToken: "",
+		Attribution: Attribution{
+			SessionID:   "sess-123",
+			SessionKind: "interactive",
+			GitHubRepo:  "org/repo",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc piModelsFile
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	p, ok := doc.Providers["gateway"]
+	if !ok {
+		t.Fatalf("missing gateway provider: %+v", doc.Providers)
+	}
+	if p.APIKey != "local" {
+		t.Errorf("apiKey = %q, want %q (tokenless shape)", p.APIKey, "local")
+	}
+	if p.AuthHeader {
+		t.Errorf("authHeader must be false in the tokenless shape")
+	}
+	if _, has := p.Headers["Authorization"]; has {
+		t.Errorf("tokenless shape must not carry an Authorization header: %+v", p.Headers)
+	}
+	if p.Headers["x-session-id"] != "sess-123" || p.Headers["x-github-repo"] != "org/repo" {
+		t.Errorf("attribution headers must ride unchanged: %+v", p.Headers)
+	}
+	if strings.Contains(string(raw), "Bearer") {
+		t.Errorf("tokenless models.json must not mention any bearer token: %s", raw)
+	}
+}
+
 func TestScrubEnvRemovesSecrets(t *testing.T) {
 	in := []string{
 		"PATH=/usr/bin",
