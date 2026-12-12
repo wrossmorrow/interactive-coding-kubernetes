@@ -162,6 +162,7 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 
 	// Phase 1: group sessions.
 	for _, m := range metas {
+		m.Repo = strings.TrimSpace(m.Repo)
 		// A session whose issue_number equals its pr_number is always bogus
 		// (a PR can never be its own linked issue); drop the issue id and
 		// route the session down the PR-only path so it merges onto the real
@@ -328,6 +329,7 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 	// session's home repo) fills in for pre-IssueRefs sessions, deduped by
 	// (repo, number) when both lists are present.
 	for _, m := range metas {
+		m.Repo = strings.TrimSpace(m.Repo)
 		if m.SessionKind != sessions.KindPlanner || (len(m.IssueRefs) == 0 && len(m.IssueNumbers) == 0) {
 			continue
 		}
