@@ -343,6 +343,15 @@ function egressDenialIn(text) {
   return { host, reason };
 }
 
+// Pi session JSONL stores message timestamps as epoch-millisecond numbers
+// (Date.now()); keep Date.parse for ISO-string compatibility (legacy/foreign
+// transcripts). Returns NaN for anything unusable.
+function toEpochMs(ts) {
+  if (typeof ts === "number") return ts;
+  if (typeof ts === "string") return Date.parse(ts);
+  return NaN;
+}
+
 function toolView(id, name, args, opts = {}) {
   const t = {
     kind: "tool", id, name, args: args || {}, status: "pending", output: "", details: null,
@@ -407,6 +416,13 @@ function finalizeAssistant(v, m) {
     } else if (c.type === "toolCall") {
       b = T.tools.get(c.id) || toolView(c.id, c.name, c.arguments);
       b.args = c.arguments || b.args;
+      // Issue #401: archived/CI transcripts have no tool_execution_start SSE
+      // event, so anchor the duration start on the assistant message timestamp
+      // (a live SSE-started tool keeps its own Date.now() anchor).
+      if (!b.started) {
+        const ts = toEpochMs(m.timestamp);
+        if (!isNaN(ts)) b.started = ts;
+      }
       v.el.append(b.el);
       b.paint();
     }
@@ -417,11 +433,32 @@ function finalizeAssistant(v, m) {
   afterContent();
 }
 
-function finishTool(t, content, isError, details) {
+function finishTool(t, content, isError, details, endedAt) {
   t.output = resultText(content);
   t.details = details || t.details;
   t.status = isError ? "error" : "done";
-  t.ended = Date.now();
+  // Issue #401: archived/CI transcripts pass the toolResult message timestamp
+  // (endedAt, an epoch-ms number from pi's JSONL); the live SSE path omits it
+  // (undefined) and keeps Date.now(). An explicit null means archived with no
+  // usable timestamp: leave ended unset rather than fabricating Date.now()
+  // against the archived anchor (which would render a bogus duration).
+  const endTs = toEpochMs(endedAt);
+  if (!isNaN(endTs)) {
+    t.ended = endTs;
+  } else if (t.started) {
+    if (endedAt === undefined) t.ended = Date.now();
+  } else {
+    // No usable timestamps at all: best-effort fallback for CI tool results
+    // that embed a wall_time_seconds marker in their output.
+    const wm = /wall_time_seconds:\s*([0-9]+(?:\.[0-9]+)?)/.exec(t.output);
+    if (wm) {
+      t.ended = Date.now();
+      t.started = t.ended - Math.round(parseFloat(wm[1]) * 1000);
+    }
+    // else: leave started/ended unset so the duration stays hidden.
+  }
+  // Never render a negative duration (e.g. clock skew between anchors).
+  if (t.started && t.ended < t.started) t.ended = 0;
   t.paint();
   afterContent();
 }
@@ -432,7 +469,9 @@ function historyMessage(m) {
     case "assistant": finalizeAssistant(assistantEntry(), m); break;
     case "toolResult": {
       const t = T.tools.get(m.toolCallId);
-      if (t) finishTool(t, m.content, m.isError, m.details);
+      // Pass null (not undefined) when the archived toolResult has no
+      // timestamp: finishTool uses undefined to mean "live SSE".
+      if (t) finishTool(t, m.content, m.isError, m.details, m.timestamp ?? null);
       break;
     }
     case "bashExecution": {

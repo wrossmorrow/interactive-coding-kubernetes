@@ -9413,6 +9413,100 @@ test("transcript highlights egress-denied tool output with host/reason and leave
   }
 });
 
+// ── issue #401: tool call durations in archived/CI transcripts ──
+
+test("archived transcript tool duration comes from assistant/toolResult timestamps", async () => {
+  // pi writes message timestamps as epoch-ms numbers (Date.now()), so the
+  // numeric case is the real archived/CI data format; the ISO string keeps
+  // legacy/foreign-transcript compatibility.
+  const durationMessages = [
+    { role: "assistant", timestamp: 1735689601000, content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "go test ./..." } }] },
+    { role: "toolResult", toolCallId: "c1", timestamp: 1735689601229, content: [{ type: "text", text: "ok  	pkg/test  0.2s" }] },
+    { role: "assistant", timestamp: "2025-01-01T00:00:03.000Z", content: [{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "go vet ./..." } }] },
+    { role: "toolResult", toolCallId: "c2", timestamp: "2025-01-01T00:00:03.229Z", content: [{ type: "text", text: "vet ok" }] },
+  ];
+  const env = await bootApp({
+    metaOverride: { ...baseMeta, running: false, status: "closed" },
+    transcriptResponses: [{ messages: durationMessages }],
+  });
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 2, { what: "tool views painted" });
+  const tools = findChildrenByClass(env.element("#transcript"), "tool");
+  for (const tool of tools) {
+    const meta = findChildrenByClass(tool, "tool-meta")[0];
+    assert.ok(meta, "tool-meta span rendered");
+    assert.ok(meta.textContent.includes("229ms"), `duration from timestamps (got ${JSON.stringify(meta.textContent)})`);
+  }
+});
+
+test("archived toolResult without a timestamp does not fabricate a duration against the assistant anchor", async () => {
+  // The assistant anchor is a valid number, but the toolResult lacks one
+  // (legacy message). The archived path must leave the duration hidden
+  // instead of ending at Date.now() and rendering a bogus elapsed time.
+  const mixed = [
+    { role: "assistant", timestamp: Date.now() - 10 * 60 * 60 * 1000, content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "make check" } }] },
+    { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "all good" }] },
+  ];
+  const env = await bootApp({
+    metaOverride: { ...baseMeta, running: false, status: "closed" },
+    transcriptResponses: [{ messages: mixed }],
+  });
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 1, { what: "tool view painted" });
+  const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
+  const meta = findChildrenByClass(tool, "tool-meta")[0];
+  assert.ok(meta, "tool-meta span rendered");
+  assert.ok(!/\dms|\d+s\b/.test(meta.textContent.replace(/\d+L/, "")), `no fabricated duration (got ${JSON.stringify(meta.textContent)})`);
+});
+
+test("archived tool result without timestamps or wall_time marker renders no duration", async () => {
+  const noTimestamps = [
+    { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "make check" } }] },
+    { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "all good" }] },
+    { role: "assistant", timestamp: "not-a-date", content: [{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "go vet ./..." } }] },
+    { role: "toolResult", toolCallId: "c2", timestamp: "garbage", content: [{ type: "text", text: "vet ok" }] },
+  ];
+  const env = await bootApp({
+    metaOverride: { ...baseMeta, running: false, status: "closed" },
+    transcriptResponses: [{ messages: noTimestamps }],
+  });
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 2, { what: "both tool views painted" });
+  const tools = findChildrenByClass(env.element("#transcript"), "tool");
+  assert.equal(tools.length, 2, "two tool views rendered");
+  for (const tool of tools) {
+    const meta = findChildrenByClass(tool, "tool-meta")[0];
+    assert.ok(meta, "tool-meta span rendered");
+    assert.ok(!/\dms/.test(meta.textContent), `no duration for missing/invalid timestamps (got ${JSON.stringify(meta.textContent)})`);
+    assert.ok(!meta.textContent.includes("NaN"), "no NaN duration");
+  }
+});
+
+test("archived tool result falls back to wall_time_seconds marker without timestamps", async () => {
+  const wallTime = [
+    { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "go test -race ./..." } }] },
+    { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "ok  pkg/test\nwall_time_seconds: 3.5" }] },
+  ];
+  const env = await bootApp({
+    metaOverride: { ...baseMeta, running: false, status: "closed" },
+    transcriptResponses: [{ messages: wallTime }],
+  });
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length > 0, { what: "tool view painted" });
+  const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
+  const meta = findChildrenByClass(tool, "tool-meta")[0];
+  assert.ok(meta.textContent.includes("3.5s"), `wall_time_seconds fallback duration (got ${JSON.stringify(meta.textContent)})`);
+});
+
+test("live SSE tool_execution_start/end still renders a duration", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "tool_execution_start", toolCallId: "live1", toolName: "bash", args: { command: "ls" } });
+  await new Promise((r) => setTimeout(r, 20));
+  env.fireSessionEvent({ type: "tool_execution_end", toolCallId: "live1", result: "file.txt\n" });
+  const tools = findChildrenByClass(env.element("#transcript"), "tool");
+  assert.ok(tools.length >= 1, "live tool view rendered");
+  const tool = tools[tools.length - 1];
+  const meta = findChildrenByClass(tool, "tool-meta")[0];
+  assert.ok(meta, "tool-meta span rendered");
+  assert.ok(/\d+ms|\d+\.\d+s/.test(meta.textContent), `live duration rendered (got ${JSON.stringify(meta.textContent)})`);
+});
+
 // ── issue #363: EgressGrant escalation panel + session cross-link ──
 
 const pendingEgressGrant = {
