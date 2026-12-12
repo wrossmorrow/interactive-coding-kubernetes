@@ -226,6 +226,113 @@ func TestIssueNumberSettingsOnPlannerAndInteractive(t *testing.T) {
 	}
 }
 
+// TestIssueLinkSettingsRecordsHomeRepoIssueRef verifies the issue-#399
+// follow-up: a manual "Link Issue" settings PATCH on a planner session that
+// already carries cross-repo IssueRefs also records a home-repo IssueRef for
+// the linked number. Without it, the board's refs-confirmation gate silently
+// detaches the session from the manually linked issue's card and flow edge.
+func TestIssueLinkSettingsRecordsHomeRepoIssueRef(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	h := srv.Routes()
+
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-manual-link-planner",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusPaused,
+		Repo:        "o/a",
+		IssueRefs: []sessions.IssueRef{
+			{Repo: "o/b", Number: 305},
+		},
+	})
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-manual-link-interactive",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "o/a",
+	})
+
+	postSettings := func(id, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+id+"/settings", strings.NewReader(body))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	getStored := func(id string) sessions.Metadata {
+		t.Helper()
+		b, err := store.Get(context.Background(), sessions.MetadataKey(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta sessions.Metadata
+		if err := json.Unmarshal(b, &meta); err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+
+	// Linking issue 74 on the planner records a home-repo ref alongside the
+	// existing cross-repo ref.
+	w := postSettings("sess-manual-link-planner", `{"issue_number":74}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("planner link status = %d: %s", w.Code, w.Body.String())
+	}
+	meta := getStored("sess-manual-link-planner")
+	if meta.IssueNumber != 74 {
+		t.Fatalf("issue_number = %d, want 74", meta.IssueNumber)
+	}
+	want := []sessions.IssueRef{{Repo: "o/b", Number: 305}, {Repo: "o/a", Number: 74}}
+	if len(meta.IssueRefs) != len(want) || meta.IssueRefs[0] != want[0] || meta.IssueRefs[1] != want[1] {
+		t.Fatalf("issue_refs = %+v, want %+v", meta.IssueRefs, want)
+	}
+
+	// Re-linking the same issue does not duplicate the ref.
+	w = postSettings("sess-manual-link-planner", `{"issue_number":74}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("planner re-link status = %d: %s", w.Code, w.Body.String())
+	}
+	meta = getStored("sess-manual-link-planner")
+	if len(meta.IssueRefs) != 2 {
+		t.Fatalf("issue_refs = %+v, want no duplicate of {o/a 74}", meta.IssueRefs)
+	}
+
+	// Unlinking (0) persists issue_number 0 and leaves refs untouched
+	// (pre-#399, unlinking IssueNumber never touched the fan-out lists).
+	w = postSettings("sess-manual-link-planner", `{"issue_number":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("planner unlink status = %d: %s", w.Code, w.Body.String())
+	}
+	meta = getStored("sess-manual-link-planner")
+	if meta.IssueNumber != 0 {
+		t.Fatalf("issue_number = %d, want 0", meta.IssueNumber)
+	}
+	if len(meta.IssueRefs) != 2 || meta.IssueRefs[1] != (sessions.IssueRef{Repo: "o/a", Number: 74}) {
+		t.Fatalf("issue_refs = %+v, want unchanged %+v", meta.IssueRefs, want)
+	}
+
+	// Interactive sessions never gain refs from the link path (the board's
+	// refs gate only applies to planners).
+	w = postSettings("sess-manual-link-interactive", `{"issue_number":74}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("interactive link status = %d: %s", w.Code, w.Body.String())
+	}
+	imeta := getStored("sess-manual-link-interactive")
+	if imeta.IssueNumber != 74 {
+		t.Fatalf("interactive issue_number = %d, want 74", imeta.IssueNumber)
+	}
+	if len(imeta.IssueRefs) != 0 {
+		t.Fatalf("interactive issue_refs = %+v, want none", imeta.IssueRefs)
+	}
+}
+
 // ── repo linkage settings (issue #165) ──
 
 func TestRepoSettingsOnClosedAndPlannerSessions(t *testing.T) {

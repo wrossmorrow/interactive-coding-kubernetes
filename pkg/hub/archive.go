@@ -352,6 +352,13 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		if len(meta.IssueNumbers) == 0 && existing != nil && len(existing.IssueNumbers) > 0 {
 			meta.IssueNumbers = existing.IssueNumbers
 		}
+		// Same invariant for the repo-qualified issue_refs list (issue #399):
+		// the agentrunner archive shape carries no issue_refs, so an archiving
+		// planner must not lose its cross-repo draft cards (mirror
+		// mergeHubMetadata and the IssueNumbers preservation above).
+		if len(meta.IssueRefs) == 0 && existing != nil && len(existing.IssueRefs) > 0 {
+			meta.IssueRefs = existing.IssueRefs
+		}
 		// Fork lineage is hub-owned and must survive archive updates that omit
 		// it (the agentrunner metadata shape carries no forked_from; mirror
 		// mergeHubMetadata and the IssueNumber preservation above). Without this
