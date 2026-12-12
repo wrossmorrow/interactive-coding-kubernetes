@@ -206,27 +206,38 @@ func gatewayCredentialVolumeMount() corev1.VolumeMount {
 	}
 }
 
+// gatewayPolicyEgressPort is the only non-loopback in-cluster egress port
+// the rendered sandbox NetworkPolicy carries (the AIGatewayNamespace rule),
+// and is what a gateway endpoint must target to survive EGR-01 gating.
+const gatewayPolicyEgressPort = 8080
+
 // credentialProxyGatedReachable reports whether the credential-proxy upstream
-// dial to gatewayHost has a NetworkPolicy egress path when EGR-01 gating is
-// enabled:
+// dial to gatewayHost:gatewayPort has a NetworkPolicy egress path when EGR-01
+// gating is enabled. The rendered sandbox policy (BuildSandboxNetworkPolicy)
+// carries exactly two in-cluster egress paths besides loopback: tcp/8080 to
+// services in gatewayNamespace, so the guard accepts only what the policy
+// permits:
 //
 //   - loopback IP literals — traffic never leaves the pod netns, so the
 //     NetworkPolicy never applies to it;
-//   - cluster-service DNS names (<svc>.<ns>.svc[.cluster.local]) — the
-//     rendered sandbox policy already carries the ai-gateway namespace
-//     :8080 rule shape for in-cluster gateway services.
+//   - <svc>.<gatewayNamespace>.svc[.cluster.local] on tcp/8080 — the only
+//     namespace/port rule the policy carries for gateway traffic.
 //
 // Gated egress carries only raw CONNECT tunnels: it cannot carry the
-// credential proxy's per-request Authorization injection, so any other host
-// (external DNS name, private/RFC1918 VIP, single-label name) must fail
-// closed at Validate rather than render a dial that blackholes.
-func credentialProxyGatedReachable(gatewayHost string) bool {
+// credential proxy's per-request Authorization injection, so anything else
+// (external DNS name, other namespace, other port, private/RFC1918 VIP,
+// single-label name) must fail closed at Validate rather than render a dial
+// that blackholes until the upstream connect timeout.
+func credentialProxyGatedReachable(gatewayHost string, gatewayPort int, gatewayNamespace string) bool {
 	if ip := net.ParseIP(gatewayHost); ip != nil {
 		return ip.IsLoopback()
 	}
+	if gatewayPort != gatewayPolicyEgressPort {
+		return false
+	}
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(gatewayHost), "."))
 	parts := strings.Split(h, ".")
-	if len(parts) < 3 || len(parts) > 5 || parts[2] != "svc" {
+	if len(parts) < 3 || len(parts) > 5 || parts[2] != "svc" || parts[1] != strings.ToLower(strings.TrimSpace(gatewayNamespace)) {
 		return false
 	}
 	if len(parts) > 3 && strings.Join(parts[3:], ".") != "cluster.local" {
@@ -243,8 +254,9 @@ func credentialProxyGatedReachable(gatewayHost string) bool {
 // validateGatewayEgress applies the EGR-14a fail-closed guards to the envoy
 // backend: a configured gateway Secret needs a parseable http(s) gateway
 // endpoint (the bearer would otherwise be silently dropped from both the
-// env and the proxy), and with EGR-01 gating enabled the gateway host must
-// be loopback or a cluster-service DNS name.
+// env and the proxy), and with EGR-01 gating enabled the gateway target must
+// match what the rendered NetworkPolicy actually permits: loopback, or a
+// service in the gateway namespace on tcp/8080.
 func validateGatewayEgress(cfg PodConfig) error {
 	// Check the effective config: an unset GatewayEndpoint is the shared
 	// cluster-service default (a raw PodConfig reaching Validate without
@@ -257,12 +269,14 @@ func validateGatewayEgress(cfg PodConfig) error {
 		}
 	}
 	if gate.Enabled() {
-		u, err := url.Parse(strings.TrimSpace(cfg.GatewayEndpoint))
-		if err != nil || u.Hostname() == "" {
+		// Resolve the effective upstream target (host + scheme-default
+		// port) so the port is checked, not just the hostname shape.
+		ep, err := gatewayCredentialEndpoint(cfg)
+		if err != nil {
 			return fmt.Errorf("invalid gateway endpoint %q: cannot verify gateway reachability with egress gating enabled", cfg.GatewayEndpoint)
 		}
-		if !credentialProxyGatedReachable(u.Hostname()) {
-			return fmt.Errorf("egress gate (EGR-01) is enabled but gateway endpoint host %q is neither loopback nor a cluster-service DNS name (<svc>.<ns>.svc[.cluster.local]): gated egress carries only raw CONNECT tunnels and cannot carry the credential proxy's per-request Authorization injection; use an in-cluster gateway or disable gating", u.Hostname())
+		if !credentialProxyGatedReachable(ep.Address, ep.Port, cfg.AIGatewayNamespace) {
+			return fmt.Errorf("egress gate (EGR-01) is enabled but gateway endpoint %q is not reachable through the sandbox NetworkPolicy: the policy permits only loopback or <svc>.%s.svc[.cluster.local]:%d (gated egress carries only raw CONNECT tunnels and cannot carry the credential proxy's per-request Authorization injection); point the gateway at that namespace on port %d, a loopback address, or disable gating", cfg.GatewayEndpoint, cfg.AIGatewayNamespace, gatewayPolicyEgressPort, gatewayPolicyEgressPort)
 		}
 	}
 	return nil

@@ -240,7 +240,8 @@ func TestGatewayCredentialProxyBasePathPreserved(t *testing.T) {
 
 // TestGatewayCredentialValidation pins the fail-closed guards: a credential
 // Secret needs a usable http(s) gateway endpoint, and with EGR-01 gating
-// enabled the gateway host must be loopback or a cluster-service DNS name
+// enabled the gateway target must match what the rendered NetworkPolicy
+// permits — loopback, or <svc>.<AIGatewayNamespace>.svc[.cluster.local]:8080
 // (gated egress carries only raw CONNECT tunnels and cannot carry the
 // per-request Authorization injection).
 func TestGatewayCredentialValidation(t *testing.T) {
@@ -262,9 +263,17 @@ func TestGatewayCredentialValidation(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "cluster-service gateway without cluster.local suffix passes",
+			name: "gateway-namespace gateway without cluster.local suffix passes",
 			mutate: func(c *PodConfig) {
 				c.GatewayEndpoint = "http://agent-router.ai-gateway.svc:8080/v1"
+			},
+			wantErr: false,
+		},
+		{
+			name: "custom gateway namespace passes",
+			mutate: func(c *PodConfig) {
+				c.AIGatewayNamespace = "llm-system"
+				c.GatewayEndpoint = "http://agent-router.llm-system.svc.cluster.local:8080/v1"
 			},
 			wantErr: false,
 		},
@@ -286,6 +295,35 @@ func TestGatewayCredentialValidation(t *testing.T) {
 			name: "RFC1918 gateway IP fails with gating",
 			mutate: func(c *PodConfig) {
 				c.GatewayEndpoint = "http://10.0.5.7:8080/v1"
+			},
+			wantErr: true,
+		},
+		{
+			name: "gateway-namespace host on port 443 fails (policy carries no :443 route)",
+			mutate: func(c *PodConfig) {
+				c.GatewayEndpoint = "https://agent-router.ai-gateway.svc.cluster.local:443/v1"
+			},
+			wantErr: true,
+		},
+		{
+			name: "gateway-namespace host on implicit :80 fails (policy carries no :80 route)",
+			mutate: func(c *PodConfig) {
+				c.GatewayEndpoint = "http://agent-router.ai-gateway.svc.cluster.local/v1"
+			},
+			wantErr: true,
+		},
+		{
+			name: "gateway in another namespace fails (policy scopes :8080 to AIGatewayNamespace)",
+			mutate: func(c *PodConfig) {
+				c.GatewayEndpoint = "http://gw.other-ns.svc.cluster.local:8080/v1"
+			},
+			wantErr: true,
+		},
+		{
+			name: "gateway-namespace host fails when AIGatewayNamespace is customized",
+			mutate: func(c *PodConfig) {
+				c.AIGatewayNamespace = "llm-system"
+				c.GatewayEndpoint = "http://agent-router.ai-gateway.svc.cluster.local:8080/v1"
 			},
 			wantErr: true,
 		},
@@ -319,5 +357,43 @@ func TestGatewayCredentialValidation(t *testing.T) {
 				t.Fatalf("Validate() = %v, want nil", err)
 			}
 		})
+	}
+}
+
+// TestCredentialProxyGatedReachable pins the guard against the exact shape
+// BuildSandboxNetworkPolicy permits for in-cluster gateway traffic: loopback
+// on any port, or <svc>.<gatewayNamespace>.svc[.cluster.local] on tcp/8080
+// only.
+func TestCredentialProxyGatedReachable(t *testing.T) {
+	cases := []struct {
+		host string
+		port int
+		ns   string
+		want bool
+	}{
+		{"127.0.0.1", 443, "ai-gateway", true},
+		{"127.0.0.1", 9000, "ai-gateway", true},
+		{"10.0.0.5", 8080, "ai-gateway", false},
+		{"agent-router.ai-gateway.svc.cluster.local", 8080, "ai-gateway", true},
+		{"agent-router.ai-gateway.svc", 8080, "ai-gateway", true},
+		{"agent-router.ai-gateway.svc.cluster.local.", 8080, "ai-gateway", true},
+		// Ports the NetworkPolicy does not route.
+		{"agent-router.ai-gateway.svc.cluster.local", 443, "ai-gateway", false},
+		{"agent-router.ai-gateway.svc.cluster.local", 80, "ai-gateway", false},
+		{"agent-router.ai-gateway.svc.cluster.local", 0, "ai-gateway", false},
+		// Other namespaces.
+		{"gw.other-ns.svc.cluster.local", 8080, "ai-gateway", false},
+		{"agent-router.ai-gateway.svc.cluster.local", 8080, "llm-system", false},
+		{"agent-router.llm-system.svc.cluster.local", 8080, "llm-system", true},
+		// Non cluster-service shapes.
+		{"api.openai.com", 443, "ai-gateway", false},
+		{"gateway.internal", 8080, "ai-gateway", false},
+		{"ai-gateway.svc.cluster.local", 8080, "ai-gateway", false},
+		{"agent-router.ai-gateway.svc.cluster.local.evil.example", 8080, "ai-gateway", false},
+	}
+	for _, tc := range cases {
+		if got := credentialProxyGatedReachable(tc.host, tc.port, tc.ns); got != tc.want {
+			t.Errorf("credentialProxyGatedReachable(%q, %d, %q) = %v, want %v", tc.host, tc.port, tc.ns, got, tc.want)
+		}
 	}
 }

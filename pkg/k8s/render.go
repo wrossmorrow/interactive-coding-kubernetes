@@ -300,7 +300,8 @@ func (c PodConfig) Validate() error {
 		}
 		// EGR-14a (issue #406): fail-closed guards for the gateway bearer — a
 		// credential-proxy Secret needs a usable gateway endpoint, and gated
-		// egress can only reach a loopback / cluster-service gateway host.
+		// egress can only reach a loopback or gateway-namespace :8080 host
+		// (exactly what the rendered NetworkPolicy permits).
 		if err := validateGatewayEgress(c); err != nil {
 			return err
 		}
