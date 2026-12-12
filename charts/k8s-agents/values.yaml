@@ -143,7 +143,9 @@ sandbox:
     # "patch" (default) JSON-patches the EgressGrant CR directly; "rpc"
     # routes decisions through the central proctor's EgressService
     # Approve/Deny (--k8s-egress-proctor-approvals=rpc). rpc mode requires
-    # (backend=envoy only; patch mode renders no extra volumes/args/verbs):
+    # backend=envoy — the render FAILS on approvals=rpc with backend=squid
+    # rather than silently downgrading to patch mode (patch mode renders no
+    # extra volumes/args/verbs). rpc mode also requires:
     #   - the hub's namespace in the proctor install's
     #     TLS_DISTRIBUTION_NAMESPACES so ConfigMap/proctor-ca is distributed
     #     into session-system;

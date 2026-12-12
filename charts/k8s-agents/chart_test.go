@@ -676,20 +676,22 @@ func TestProctorApprovalsRPCOverrides(t *testing.T) {
 	}
 }
 
-// TestProctorApprovalsRPCGatedOnEnvoyBackend proves approvals=rpc alone does
-// not render RPC-mode artifacts; the artifacts require backend=envoy (the
-// hub only wires proctor args under the envoy backend).
-func TestProctorApprovalsRPCGatedOnEnvoyBackend(t *testing.T) {
-	out := renderChart(t, "--set", "sandbox.egress.approvals=rpc")
-	for _, banned := range []string{
-		"projected:",
-		"--k8s-egress-proctor-approvals",
-		"--k8s-egress-grant-ttl",
-		`verbs: ["approve"`,
-	} {
-		if strings.Contains(out, banned) {
-			t.Errorf("squid backend with approvals=rpc must not emit %q, got:\n%s", banned, out)
-		}
+// TestProctorApprovalsRPCRequiresEnvoyBackend proves approvals=rpc under the
+// default backend=squid fails the render instead of silently downgrading to
+// patch mode (the hub would apply decisions via direct CR patch with no
+// proctor channel wired).
+func TestProctorApprovalsRPCRequiresEnvoyBackend(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "sandbox.egress.approvals=rpc").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected approvals=rpc under backend=squid to fail the render, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), `sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy`) {
+		t.Errorf("expected render error naming the backend=envoy requirement, got:\n%s", out)
 	}
 }
 

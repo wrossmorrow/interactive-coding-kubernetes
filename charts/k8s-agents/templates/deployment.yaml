@@ -12,6 +12,12 @@
 {{- if and (ne $egressApprovals "patch") (ne $egressApprovals "rpc") }}
 {{ fail (printf "sandbox.egress.approvals must be \"patch\" or \"rpc\", got %q" $egressApprovals) }}
 {{- end }}
+{{- if and (eq $egressApprovals "rpc") (ne $egressBackend "envoy") }}
+{{- /* Fail fast instead of silently downgrading: the squid backend applies
+       decisions by direct CR patch and renders no proctor artifacts, so
+       approvals=rpc under it would be a lie the operator never sees. */}}
+{{ fail "sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy; with backend=squid the hub applies decisions via direct CR patch and no proctor channel is rendered" }}
+{{- end }}
 {{- /* EgressGrant RPC approval mode (issue #390): rpc-mode artifacts (hub
        RPC args, projected proctor token, proctor-ca mount, approve/deny RBAC
        verbs) render ONLY with backend=envoy + approvals=rpc, so the patch
