@@ -370,6 +370,71 @@ func TestAgentrunnerArchiveMintsHomeRepoRefForBareIssueNumber(t *testing.T) {
 	}
 }
 
+// TestAgentrunnerArchiveMintsHomeRepoRefFallsBackToExistingRepo covers the
+// issue-#97 empty/typo'd-seed case the #399 heal targets: the archive
+// payload carries the bare issue_number but NO repo, while the stored record
+// knows the home repo. The mint must fall back to existing.Repo (matching the
+// IssueNumber/IssueNumbers/IssueRefs preservation right above it), or the
+// restored refs fail the board's refs-confirmation gate and detach the
+// planner from its card.
+func TestAgentrunnerArchiveMintsHomeRepoRefFallsBackToExistingRepo(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   "ar-planner-norepo",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        "o/a",
+		IssueRefs: []sessions.IssueRef{
+			{Repo: "o/b", Number: 305},
+		},
+	})
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", map[string]any{
+		"session_id":   "ar-planner-norepo",
+		"session_kind": "planner",
+		"repo":         "",
+		"pr_number":    0,
+		"issue_number": 51,
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/ar-planner-norepo", nil)
+	rGet.Host = "localhost"
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, rGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET session status = %d (%s)", wGet.Code, wGet.Body.String())
+	}
+	var sess sessions.Metadata
+	if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if sess.IssueNumber != 51 {
+		t.Fatalf("issue_number = %d, want 51", sess.IssueNumber)
+	}
+	hasHomeRef := false
+	for _, ref := range sess.IssueRefs {
+		if ref.Number == 51 && strings.EqualFold(strings.TrimSpace(ref.Repo), "o/a") {
+			hasHomeRef = true
+		}
+	}
+	if !hasHomeRef {
+		t.Fatalf("issue_refs = %+v, want a minted {o/a 51} ref falling back to the stored repo when the archive carries none", sess.IssueRefs)
+	}
+}
+
 // TestAgentrunnerArchivePreservesForkedFrom verifies that fork lineage
 // survives an archive update that omits forked_from (the agentrunner metadata
 // shape carries no forked_from). Without this, a resumed fork's lineage is

@@ -262,6 +262,11 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 //   - IssueNumber/IssueNumbers: legacy flat bookkeeping, kept for pre-IssueRefs
 //     consumers and appended only for same-repo (or repo-less) submissions.
 //
+// A planner carrying a bare, pre-#399 IssueNumber (settings "Link Issue" set
+// it without any ref) also gets its home-repo ref minted on every link, so
+// the board's refs-confirmation gate never detaches it once a cross-repo ref
+// lands.
+//
 // The session's home Repo is stamped on its FIRST link only (healing a stale
 // or typo'd repo, issue #97); once any issue is linked, Repo is sticky so a
 // later cross-repo submission never re-keys the session.
@@ -295,6 +300,28 @@ func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issue
 			}
 			if !dup {
 				existing.IssueRefs = append(existing.IssueRefs, sessions.IssueRef{Repo: targetRepo, Number: issueNumber})
+			}
+		}
+		// A planner carrying a bare, pre-#399 IssueNumber (the old settings
+		// "Link Issue" flow set it without appending to IssueNumbers or any
+		// ref) must also get its home-repo ref here: once ANY ref exists on
+		// the session, buildCards' refs-confirmation gate zeroes the
+		// unconfirmed IssueNumber and the planner silently detaches from the
+		// card for its manually linked issue. Mint {existing.Repo,
+		// existing.IssueNumber} when no matching ref exists (same dedup
+		// pattern as the settings/archive mints). Evaluated after the repo
+		// heal so the ref is minted against the corrected home repo.
+		if existing.SessionKind == sessions.KindPlanner && existing.IssueNumber > 0 && strings.TrimSpace(existing.Repo) != "" {
+			homeRepo := strings.TrimSpace(existing.Repo)
+			haveHomeRef := false
+			for _, r := range existing.IssueRefs {
+				if r.Number == existing.IssueNumber && strings.EqualFold(strings.TrimSpace(r.Repo), homeRepo) {
+					haveHomeRef = true
+					break
+				}
+			}
+			if !haveHomeRef {
+				existing.IssueRefs = append(existing.IssueRefs, sessions.IssueRef{Repo: homeRepo, Number: existing.IssueNumber})
 			}
 		}
 		// Legacy flat bookkeeping, evaluated after the heal: same-repo (or

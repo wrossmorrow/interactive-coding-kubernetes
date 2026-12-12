@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -84,6 +85,88 @@ func TestLinkIssueToSessionCrossRepoRefs(t *testing.T) {
 	}
 	if len(meta.IssueRefs) != 4 || meta.IssueRefs[3] != (sessions.IssueRef{Repo: "yet/other", Number: 306}) {
 		t.Fatalf("IssueRefs = %+v, want a fourth entry {yet/other 306}", meta.IssueRefs)
+	}
+}
+
+// A planner linked pre-#399 via the settings "Link Issue" flow carries a
+// bare IssueNumber with no IssueNumbers and no refs. The first board
+// submission that appends a ref must also mint the home-repo ref for that
+// bare number, or the board's refs-confirmation gate zeroes the IssueNumber
+// and the planner silently detaches from its card (review finding, #399).
+func TestLinkIssueToSessionMintsHomeRepoRefForBareIssueNumber(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := sessions.Metadata{
+		SessionID:   "sess-bare-link",
+		SessionName: "plan-epic",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "home/repo",
+		IssueNumber: 77,
+		UpdatedAt:   "2025-01-03T00:00:00Z",
+	}
+	raw, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey(seed.SessionID), raw, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Config{Store: store})
+	// First cross-repo submission lands a {other/repo,305} ref on a session
+	// whose only issue linkage is the bare, pre-#399 IssueNumber 77.
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 305, "other/repo")
+
+	gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(gotBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.IssueNumber != 77 {
+		t.Fatalf("IssueNumber = %d, want 77 (a cross-repo submission must not touch the bare number)", meta.IssueNumber)
+	}
+	hasSubmitted := false
+	hasHomeRef := false
+	for _, ref := range meta.IssueRefs {
+		if ref == (sessions.IssueRef{Repo: "other/repo", Number: 305}) {
+			hasSubmitted = true
+		}
+		if ref.Number == 77 && strings.EqualFold(strings.TrimSpace(ref.Repo), "home/repo") {
+			hasHomeRef = true
+		}
+	}
+	if !hasSubmitted {
+		t.Fatalf("IssueRefs = %+v, want the submitted {other/repo 305} ref", meta.IssueRefs)
+	}
+	if !hasHomeRef {
+		t.Fatalf("IssueRefs = %+v, want a minted {home/repo 77} ref confirming the bare pre-#399 IssueNumber", meta.IssueRefs)
+	}
+
+	// A second submission must not duplicate the minted home-repo ref.
+	srv.linkIssueToSession(context.Background(), seed.SessionID, 306, "yet/other")
+	gotBytes, err = store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta = sessions.Metadata{}
+	if err := json.Unmarshal(gotBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	homeRefCount := 0
+	for _, ref := range meta.IssueRefs {
+		if ref.Number == 77 && strings.EqualFold(strings.TrimSpace(ref.Repo), "home/repo") {
+			homeRefCount++
+		}
+	}
+	if homeRefCount != 1 {
+		t.Fatalf("home-repo refs = %d (%+v), want exactly 1 after a second submission", homeRefCount, meta.IssueRefs)
 	}
 }
 
