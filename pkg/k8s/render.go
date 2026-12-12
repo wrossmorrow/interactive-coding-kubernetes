@@ -488,9 +488,10 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 // gateway credential proxy (EGR-14a, issue #406) is active — the envoy
 // backend with a gateway Secret — the bootstrap is additionally run through
 // egresswire.InjectCredentialProxy (loopback :10001 credential_proxy
-// listener + /gateway credential_injector hop) and the credential-SDS
-// DiscoveryResponse is added under the DefaultCredentialSDSConfigMapKey the
-// egress-creds volume projects. With no gateway Secret the injection is a
+// listener + /gateway credential_injector hop) and one per-endpoint
+// credential SDS DiscoveryResponse (sds-<slug>.yaml, egresswire v0.5.1)
+// is stored under its own key for the egress-creds volume to project. With
+// no gateway Secret the injection is a
 // strict no-op and the payload stays byte-identical.
 func BuildEnvoyBootstrapConfigMap(cfg PodConfig) (*corev1.ConfigMap, error) {
 	cfg = cfg.WithDefaults()
@@ -520,11 +521,13 @@ func BuildEnvoyBootstrapConfigMap(cfg PodConfig) (*corev1.ConfigMap, error) {
 		data[egresswire.EgressGateSDSFile] = egresswire.GateSDSDocument()
 	}
 	if credOpts.Enabled() {
-		sds, err := egresswire.CredentialSDSDocument(credOpts)
+		sdsDocs, err := egresswire.CredentialSDSDocuments(credOpts)
 		if err != nil {
-			return nil, fmt.Errorf("render gateway credential SDS document: %w", err)
+			return nil, fmt.Errorf("render gateway credential SDS documents: %w", err)
 		}
-		data[egresswire.DefaultCredentialSDSConfigMapKey] = sds
+		for filename, doc := range sdsDocs {
+			data[filename] = doc
+		}
 	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -930,7 +933,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		// egress-gate-ca volumes are added and mounted ONLY in envoy.
 		// EGR-14a (issue #406): the gateway credential proxy adds the
 		// egress-creds projected volume (gateway Secret key +
-		// credential-sds.yaml, same-directory rotation invariant), also
+		// per-endpoint sds-<slug>.yaml, same-directory rotation invariant), also
 		// mounted ONLY in envoy.
 		volumes = append(volumes, envoySidecarVolumes(cfg)...)
 		if credActive {

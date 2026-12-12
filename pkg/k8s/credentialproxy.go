@@ -1,10 +1,11 @@
 // EGR-14a (issue #406): the gateway bearer token (sandbox.gatewaySecretName)
 // never rides the `agent` container on the envoy backend. Instead the render
 // routes the gateway through the in-pod Envoy credential-injection reverse
-// proxy (pkg/egresswire v0.5.0): a loopback 127.0.0.1:10001 credential_proxy
+// proxy (pkg/egresswire v0.5.1): a loopback 127.0.0.1:10001 credential_proxy
 // listener with a per-endpoint envoy.filters.http.credential_injector hop
 // over filesystem SDS, a projected `egress-creds` volume mounted ONLY in
-// envoy (same-directory token + sds.yaml rotation invariant, EGR-01), and
+// envoy (same-directory token + per-endpoint sds-<slug>.yaml rotation
+// invariant, EGR-01), and
 // AGENT_GATEWAY_URL rewritten to the loopback proxy while AGENT_GATEWAY_TOKEN
 // is dropped from the agent env. With no gateway secret the injection is a
 // strict no-op: the bootstrap stays byte-identical and the token keeps its
@@ -25,7 +26,8 @@ import (
 
 const (
 	// credentialVolumeName is the projected volume carrying the gateway
-	// bearer token file + the credential-SDS DiscoveryResponse, mounted
+	// bearer token file + the per-endpoint credential-SDS DiscoveryResponse
+	// (sds-<slug>.yaml), mounted
 	// read-only in the envoy container ONLY (never into agent, decision-point,
 	// or github-auth).
 	credentialVolumeName = "egress-creds"
@@ -167,6 +169,9 @@ func gatewayCredentialURL(ep egresswire.CredentialProxyEndpoint) string {
 // watched_directory SDS reload stay in lockstep — the same-directory rotation
 // invariant of the EGR-01 egress-gate-token volume.
 func gatewayCredentialVolume(cfg PodConfig) corev1.Volume {
+	// v0.5.1 (upstream #347): one one-resource DiscoveryResponse per endpoint
+	// keyed by sds-<slug>.yaml instead of the shared multi-resource sds.yaml.
+	sdsFile := egresswire.CredentialSDSFileForSlug(gatewayCredentialSlug)
 	// Files land world-readable (kubelet's default Secret-projection mode):
 	// envoy runs as uid 101, which is neither the projected file owner's UID
 	// nor the pod fsGroup, so read must not depend on owner/group bits.
@@ -185,8 +190,8 @@ func gatewayCredentialVolume(cfg PodConfig) corev1.Volume {
 						ConfigMap: &corev1.ConfigMapProjection{
 							LocalObjectReference: corev1.LocalObjectReference{Name: cfg.EnvoyBootstrapConfigMapName},
 							Items: []corev1.KeyToPath{{
-								Key:  egresswire.DefaultCredentialSDSConfigMapKey,
-								Path: egresswire.CredentialSDSFile,
+								Key:  sdsFile,
+								Path: sdsFile,
 							}},
 						},
 					},
