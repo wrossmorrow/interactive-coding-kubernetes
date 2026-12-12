@@ -21,7 +21,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	fstesting "k8s.io/client-go/testing"
 
-	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
+	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
