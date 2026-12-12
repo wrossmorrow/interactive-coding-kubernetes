@@ -9416,19 +9416,45 @@ test("transcript highlights egress-denied tool output with host/reason and leave
 // ── issue #401: tool call durations in archived/CI transcripts ──
 
 test("archived transcript tool duration comes from assistant/toolResult timestamps", async () => {
+  // pi writes message timestamps as epoch-ms numbers (Date.now()), so the
+  // numeric case is the real archived/CI data format; the ISO string keeps
+  // legacy/foreign-transcript compatibility.
   const durationMessages = [
-    { role: "assistant", timestamp: "2025-01-01T00:00:01.000Z", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "go test ./..." } }] },
-    { role: "toolResult", toolCallId: "c1", timestamp: "2025-01-01T00:00:01.229Z", content: [{ type: "text", text: "ok  	pkg/test  0.2s" }] },
+    { role: "assistant", timestamp: 1735689601000, content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "go test ./..." } }] },
+    { role: "toolResult", toolCallId: "c1", timestamp: 1735689601229, content: [{ type: "text", text: "ok  	pkg/test  0.2s" }] },
+    { role: "assistant", timestamp: "2025-01-01T00:00:03.000Z", content: [{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "go vet ./..." } }] },
+    { role: "toolResult", toolCallId: "c2", timestamp: "2025-01-01T00:00:03.229Z", content: [{ type: "text", text: "vet ok" }] },
   ];
   const env = await bootApp({
     metaOverride: { ...baseMeta, running: false, status: "closed" },
     transcriptResponses: [{ messages: durationMessages }],
   });
-  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length > 0, { what: "tool view painted" });
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 2, { what: "tool views painted" });
+  const tools = findChildrenByClass(env.element("#transcript"), "tool");
+  for (const tool of tools) {
+    const meta = findChildrenByClass(tool, "tool-meta")[0];
+    assert.ok(meta, "tool-meta span rendered");
+    assert.ok(meta.textContent.includes("229ms"), `duration from timestamps (got ${JSON.stringify(meta.textContent)})`);
+  }
+});
+
+test("archived toolResult without a timestamp does not fabricate a duration against the assistant anchor", async () => {
+  // The assistant anchor is a valid number, but the toolResult lacks one
+  // (legacy message). The archived path must leave the duration hidden
+  // instead of ending at Date.now() and rendering a bogus elapsed time.
+  const mixed = [
+    { role: "assistant", timestamp: Date.now() - 10 * 60 * 60 * 1000, content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "make check" } }] },
+    { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "all good" }] },
+  ];
+  const env = await bootApp({
+    metaOverride: { ...baseMeta, running: false, status: "closed" },
+    transcriptResponses: [{ messages: mixed }],
+  });
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 1, { what: "tool view painted" });
   const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
   const meta = findChildrenByClass(tool, "tool-meta")[0];
   assert.ok(meta, "tool-meta span rendered");
-  assert.ok(meta.textContent.includes("229ms"), `duration from timestamps (got ${JSON.stringify(meta.textContent)})`);
+  assert.ok(!/\dms|\d+s\b/.test(meta.textContent.replace(/\d+L/, "")), `no fabricated duration (got ${JSON.stringify(meta.textContent)})`);
 });
 
 test("archived tool result without timestamps or wall_time marker renders no duration", async () => {

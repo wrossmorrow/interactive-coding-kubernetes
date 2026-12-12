@@ -343,6 +343,15 @@ function egressDenialIn(text) {
   return { host, reason };
 }
 
+// Pi session JSONL stores message timestamps as epoch-millisecond numbers
+// (Date.now()); keep Date.parse for ISO-string compatibility (legacy/foreign
+// transcripts). Returns NaN for anything unusable.
+function toEpochMs(ts) {
+  if (typeof ts === "number") return ts;
+  if (typeof ts === "string") return Date.parse(ts);
+  return NaN;
+}
+
 function toolView(id, name, args, opts = {}) {
   const t = {
     kind: "tool", id, name, args: args || {}, status: "pending", output: "", details: null,
@@ -411,7 +420,7 @@ function finalizeAssistant(v, m) {
       // event, so anchor the duration start on the assistant message timestamp
       // (a live SSE-started tool keeps its own Date.now() anchor).
       if (!b.started) {
-        const ts = m.timestamp ? Date.parse(m.timestamp) : NaN;
+        const ts = toEpochMs(m.timestamp);
         if (!isNaN(ts)) b.started = ts;
       }
       v.el.append(b.el);
@@ -429,12 +438,15 @@ function finishTool(t, content, isError, details, endedAt) {
   t.details = details || t.details;
   t.status = isError ? "error" : "done";
   // Issue #401: archived/CI transcripts pass the toolResult message timestamp
-  // (endedAt); the live SSE path omits it and keeps Date.now().
-  const endTs = endedAt == null ? NaN : Date.parse(endedAt);
+  // (endedAt, an epoch-ms number from pi's JSONL); the live SSE path omits it
+  // (undefined) and keeps Date.now(). An explicit null means archived with no
+  // usable timestamp: leave ended unset rather than fabricating Date.now()
+  // against the archived anchor (which would render a bogus duration).
+  const endTs = toEpochMs(endedAt);
   if (!isNaN(endTs)) {
     t.ended = endTs;
   } else if (t.started) {
-    t.ended = Date.now();
+    if (endedAt === undefined) t.ended = Date.now();
   } else {
     // No usable timestamps at all: best-effort fallback for CI tool results
     // that embed a wall_time_seconds marker in their output.
@@ -457,7 +469,9 @@ function historyMessage(m) {
     case "assistant": finalizeAssistant(assistantEntry(), m); break;
     case "toolResult": {
       const t = T.tools.get(m.toolCallId);
-      if (t) finishTool(t, m.content, m.isError, m.details, m.timestamp);
+      // Pass null (not undefined) when the archived toolResult has no
+      // timestamp: finishTool uses undefined to mean "live SSE".
+      if (t) finishTool(t, m.content, m.isError, m.details, m.timestamp ?? null);
       break;
     }
     case "bashExecution": {
