@@ -547,6 +547,38 @@ func TestBuildCardsPlannerManualLinkRefConfirmsCard(t *testing.T) {
 	}
 }
 
+// TestBuildCardsPlannerUntrimmedRepoConfirmedByRef verifies that a planner
+// storing stray whitespace on m.Repo (e.g. "o/a " from create/archive) is
+// still confirmed by its matching trimmed IssueRef and attached to its home
+// card rather than silently detached (PR #400 review).
+func TestBuildCardsPlannerUntrimmedRepoConfirmedByRef(t *testing.T) {
+	t.Parallel()
+	planner := sessions.Metadata{
+		SessionID:   "planner-ws",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "o/a ",
+		IssueNumber: 51,
+		PRNumber:    88,
+		IssueRefs:   []sessions.IssueRef{{Repo: "o/a", Number: 51}},
+		UpdatedAt:   "2025-01-03T00:00:00Z",
+	}
+	cards := buildCards([]sessions.Metadata{planner}, nil)
+	if len(cards) == 0 {
+		t.Fatal("cards empty, want o/a|51 card")
+	}
+	var found *taskCard
+	for _, c := range cards {
+		if c.issueNumber == 51 && strings.TrimSpace(c.repo) == "o/a" {
+			found = c
+			break
+		}
+	}
+	if found == nil || countSessions(found, "planner-ws") != 1 || found.prNumber != 88 {
+		t.Fatalf("cards = %+v, want planner-ws with issue 51 and PR 88 confirmed", cardKeys(cards))
+	}
+}
+
 func cardKeys(cards []*taskCard) []string {
 	out := []string{}
 	for _, c := range cards {

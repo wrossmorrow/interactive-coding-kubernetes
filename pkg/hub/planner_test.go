@@ -304,8 +304,9 @@ func TestIssueLinkSettingsRecordsHomeRepoIssueRef(t *testing.T) {
 		t.Fatalf("issue_refs = %+v, want no duplicate of {o/a 74}", meta.IssueRefs)
 	}
 
-	// Unlinking (0) persists issue_number 0 and leaves refs untouched
-	// (pre-#399, unlinking IssueNumber never touched the fan-out lists).
+	// Unlinking (0) persists issue_number 0 and drops the matching home-repo
+	// ref ({o/a 74}) so the planner actually detaches from that card and flow
+	// edge, while leaving unrelated/cross-repo refs ({o/b 305}) intact.
 	w = postSettings("sess-manual-link-planner", `{"issue_number":0}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("planner unlink status = %d: %s", w.Code, w.Body.String())
@@ -314,8 +315,8 @@ func TestIssueLinkSettingsRecordsHomeRepoIssueRef(t *testing.T) {
 	if meta.IssueNumber != 0 {
 		t.Fatalf("issue_number = %d, want 0", meta.IssueNumber)
 	}
-	if len(meta.IssueRefs) != 2 || meta.IssueRefs[1] != (sessions.IssueRef{Repo: "o/a", Number: 74}) {
-		t.Fatalf("issue_refs = %+v, want unchanged %+v", meta.IssueRefs, want)
+	if len(meta.IssueRefs) != 1 || meta.IssueRefs[0] != (sessions.IssueRef{Repo: "o/b", Number: 305}) {
+		t.Fatalf("issue_refs = %+v, want [{o/b 305}] after unlinking home issue 74", meta.IssueRefs)
 	}
 
 	// Interactive sessions never gain refs from the link path (the board's
