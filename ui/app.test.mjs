@@ -9507,6 +9507,30 @@ test("live SSE tool_execution_start/end still renders a duration", async () => {
   assert.ok(/\d+ms|\d+\.\d+s/.test(meta.textContent), `live duration rendered (got ${JSON.stringify(meta.textContent)})`);
 });
 
+test("running tool header ticks elapsed time with ~ prefix; end clears the tick timer", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "tool_execution_start", toolCallId: "tick1", toolName: "bash", args: { command: "sleep 300" } });
+  const metaOf = () => {
+    const tools = findChildrenByClass(env.element("#transcript"), "tool");
+    const meta = findChildrenByClass(tools[tools.length - 1], "tool-meta")[0];
+    assert.ok(meta, "tool-meta span rendered");
+    return meta;
+  };
+  // The first paint while running already carries the "~" running prefix.
+  await waitFor(() => metaOf().textContent.startsWith("~"), { what: "running elapsed prefix" });
+  assert.equal(vm.runInContext("runningTickTimer !== 0", env.context), true, "tick timer armed while a tool runs");
+  // A tick repaint advances the elapsed value off the initial "~0ms".
+  await waitFor(
+    () => metaOf().textContent.startsWith("~") && metaOf().textContent !== "~0ms",
+    { timeoutMs: 3000, what: "elapsed tick advances" },
+  );
+  env.fireSessionEvent({ type: "tool_execution_end", toolCallId: "tick1", result: "ok\n" });
+  const meta = metaOf();
+  assert.ok(!meta.textContent.startsWith("~"), `no running prefix after end (got ${JSON.stringify(meta.textContent)})`);
+  assert.ok(/\d+ms|\d+\.\d+s/.test(meta.textContent), `final duration rendered (got ${JSON.stringify(meta.textContent)})`);
+  assert.equal(vm.runInContext("runningTickTimer", env.context), 0, "tick timer cleared once no tool is running");
+});
+
 // ── issue #363: EgressGrant escalation panel + session cross-link ──
 
 const pendingEgressGrant = {

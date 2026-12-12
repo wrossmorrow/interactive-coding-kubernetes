@@ -375,7 +375,11 @@ function toolView(id, name, args, opts = {}) {
     t.el.classList.toggle("run", t.status === "running");
     glyph.textContent = t.status === "done" ? "✓" : t.status === "error" ? "✕" : t.status === "running" ? "●" : "·";
     sum.textContent = argSummary(t.name, t.args);
-    const dur = t.started && t.ended ? fmtDur(t.ended - t.started) : "";
+    // Issue #402: while a tool is still running, tick its elapsed time as a
+    // "~"-prefixed duration so a 5s and a 5min tool are distinguishable.
+    const dur = t.started && t.ended ? fmtDur(t.ended - t.started)
+      : t.status === "running" && t.started ? "~" + fmtDur(Date.now() - t.started)
+      : "";
     const n = lineCount(t.output);
     meta.textContent = [n ? n + "L" : "", dur].filter(Boolean).join(" · ");
     const lines = t.output ? t.output.replace(/\n$/, "").split("\n") : [];
@@ -460,7 +464,34 @@ function finishTool(t, content, isError, details, endedAt) {
   // Never render a negative duration (e.g. clock skew between anchors).
   if (t.started && t.ended < t.started) t.ended = 0;
   t.paint();
+  stopRunningTickIfIdle();
   afterContent();
+}
+
+// Issue #402: shared elapsed-time tick for in-flight tool calls. Follows the
+// busyTimer/provisionTimer pattern: a module-level interval repaints every
+// running tool so its header shows ticking elapsed time; it arms when the
+// first tool transitions to "running" and self-clears once none is running.
+let runningTickTimer = 0;
+
+function ensureRunningTick() {
+  if (runningTickTimer) return;
+  runningTickTimer = setInterval(() => {
+    let any = false;
+    for (const t of T.tools.values()) {
+      if (t.status === "running" && t.started && !t.ended) { any = true; t.paint(); }
+    }
+    if (!any) { clearInterval(runningTickTimer); runningTickTimer = 0; }
+  }, 500);
+  // node:test env: never hold the test event loop open for a pending tick.
+  if (runningTickTimer && typeof runningTickTimer.unref === "function") runningTickTimer.unref();
+}
+
+function stopRunningTickIfIdle() {
+  if (!runningTickTimer) return;
+  for (const t of T.tools.values()) if (t.status === "running") return;
+  clearInterval(runningTickTimer);
+  runningTickTimer = 0;
 }
 
 function historyMessage(m) {
@@ -571,6 +602,7 @@ function apply(ev, known) {
       const t = T.tools.get(ev.toolCallId) || toolView(ev.toolCallId, ev.toolName, ev.args);
       if (!t.el.parentElement) append(el("div", "entry")).append(t.el);
       t.status = "running"; t.started = Date.now(); t.paint();
+      ensureRunningTick();
       break;
     }
     case "tool_execution_update": {
@@ -2531,6 +2563,7 @@ async function submit(mode) {
     const t = toolView("bash-" + ++bashSeq, "!", { command }, { bash: true });
     append(el("div", "entry")).append(t.el);
     t.status = "running"; t.started = Date.now(); t.paint();
+    ensureRunningTick();
     const r = await cmd("bash", { command });
     const d = r.data || {};
     finishTool(t, d.output ?? r.error ?? "", !r.success || d.exitCode !== 0);
