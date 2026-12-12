@@ -248,34 +248,65 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusCreated, respBody)
 }
 
-// linkIssueToSession records the created GitHub issue number on the
-// referenced session's metadata and broadcasts the update so the factory
-// card stitches to the issue immediately. It is strictly best-effort: an
-// unknown/missing session or a store failure is logged and swallowed so the
-// issue creation response is unaffected. When repo is non-empty it is also
-// stamped onto the metadata so the board card key ("repo|issue") matches the
-// repo the issue was actually created on, even if the session started with a
-// stale or typo'd repo. The first submission also sets IssueNumber (as today);
-// every submission appends the issue number to the session's IssueNumbers so
-// the planner session fans out onto every derived card.
+// linkIssueToSession records the created GitHub issue on the referenced
+// session's metadata and broadcasts the update so the factory card stitches
+// to the issue immediately. It is strictly best-effort: an unknown/missing
+// session or a store failure is logged and swallowed so the issue creation
+// response is unaffected.
+//
+// Issue links are recorded two ways (issue #399):
+//   - IssueRefs: the authoritative, repo-qualified list. Every submission
+//     appends {targetRepo, issueNumber} (deduped by repo+number), so a
+//     planner's cross-repo drafts never pollute the flat, repo-less
+//     IssueNumbers list.
+//   - IssueNumber/IssueNumbers: legacy flat bookkeeping, kept for pre-IssueRefs
+//     consumers and appended only for same-repo (or repo-less) submissions.
+//
+// The session's home Repo is stamped on its FIRST link only (healing a stale
+// or typo'd repo, issue #97); once any issue is linked, Repo is sticky so a
+// later cross-repo submission never re-keys the session.
 func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issueNumber int, repo string) {
 	if sessionID == "" || issueNumber <= 0 {
 		return
 	}
+	targetRepo := strings.TrimSpace(repo)
 	var notFound bool
 	meta, err := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil {
 			notFound = true
 			return nil, sessions.ErrNotFound
 		}
-		if existing.IssueNumber == 0 {
-			existing.IssueNumber = issueNumber
+		// Heal the home repo on the session's first link only: an empty or
+		// typo'd seed repo is re-keyed to the submitted repo, but once any
+		// issue is linked the repo is sticky — cross-repo drafts must not
+		// re-key the session (issue #399). Evaluated BEFORE the ref append so
+		// the ref being recorded here does not mask the first-link state.
+		firstLink := existing.IssueNumber == 0 && len(existing.IssueNumbers) == 0 && len(existing.IssueRefs) == 0
+		if targetRepo != "" && (existing.Repo == "" || firstLink) {
+			existing.Repo = targetRepo
 		}
-		if !slices.Contains(existing.IssueNumbers, issueNumber) {
-			existing.IssueNumbers = append(existing.IssueNumbers, issueNumber)
+		if targetRepo != "" {
+			dup := false
+			for _, r := range existing.IssueRefs {
+				if strings.EqualFold(r.Repo, targetRepo) && r.Number == issueNumber {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				existing.IssueRefs = append(existing.IssueRefs, sessions.IssueRef{Repo: targetRepo, Number: issueNumber})
+			}
 		}
-		if strings.TrimSpace(repo) != "" {
-			existing.Repo = strings.TrimSpace(repo)
+		// Legacy flat bookkeeping, evaluated after the heal: same-repo (or
+		// repo-less) submissions behave exactly as before; cross-repo
+		// submissions no longer append to IssueNumbers nor touch IssueNumber.
+		if targetRepo == "" || strings.EqualFold(targetRepo, existing.Repo) {
+			if existing.IssueNumber == 0 {
+				existing.IssueNumber = issueNumber
+			}
+			if !slices.Contains(existing.IssueNumbers, issueNumber) {
+				existing.IssueNumbers = append(existing.IssueNumbers, issueNumber)
+			}
 		}
 		existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		return existing, nil

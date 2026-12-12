@@ -151,6 +151,12 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if len(incoming.IssueNumbers) == 0 && len(existing.IssueNumbers) > 0 {
 		incoming.IssueNumbers = existing.IssueNumbers
 	}
+	// Same invariant for the repo-qualified issue_refs list (issue #399): a
+	// daemon flush carries none, so an empty incoming value must not detach
+	// the cross-repo draft cards a planner session fans out to.
+	if len(incoming.IssueRefs) == 0 && len(existing.IssueRefs) > 0 {
+		incoming.IssueRefs = existing.IssueRefs
+	}
 	if existing.WakePolicy != "" {
 		incoming.WakePolicy = existing.WakePolicy
 	}

@@ -170,6 +170,23 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 		if issue > 0 && issue == m.PRNumber {
 			issue = 0
 		}
+		// A planner session's bare IssueNumber is only used for its home repo
+		// (issue #399): when it carries repo-qualified IssueRefs, the refs must
+		// confirm that number belongs to the home repo — otherwise the
+		// refs-aware fan-out below owns the attachment and the single-number
+		// path must not key a card for it.
+		if issue > 0 && m.SessionKind == sessions.KindPlanner && len(m.IssueRefs) > 0 {
+			confirmed := false
+			for _, ref := range m.IssueRefs {
+				if ref.Number == issue && strings.EqualFold(strings.TrimSpace(ref.Repo), m.Repo) {
+					confirmed = true
+					break
+				}
+			}
+			if !confirmed {
+				issue = 0
+			}
+		}
 		// Sessions carrying both IDs are the strongest signal: one merged
 		// card keyed on the issue, with the PR number recorded.
 		if issue > 0 && m.PRNumber > 0 {
@@ -301,21 +318,32 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 	// via the per-session endpoints.
 
 	// Planner sessions fan out: a submitted planner session is attached to
-	// every derived card — one per issue in its issue_numbers list, created on
-	// demand for issues no other session references — so the derived issues
-	// each operate like any issue card (own /solve, own PR stitching, own
-	// policy) with the planning context visible on each.
+	// every derived card — one per linked issue, created on demand for issues
+	// no other session references — so the derived issues each operate like
+	// any issue card (own /solve, own PR stitching, own policy) with the
+	// planning context visible on each. The repo-qualified IssueRefs list is
+	// authoritative when present (issue #399): each ref fans out onto its own
+	// ref.Repo's card, so cross-repo drafts never create phantom cards on the
+	// planner's home repo. The legacy IssueNumbers list (paired with the
+	// session's home repo) fills in for pre-IssueRefs sessions, deduped by
+	// (repo, number) when both lists are present.
 	for _, m := range metas {
-		if m.SessionKind != sessions.KindPlanner || len(m.IssueNumbers) == 0 {
+		if m.SessionKind != sessions.KindPlanner || (len(m.IssueRefs) == 0 && len(m.IssueNumbers) == 0) {
 			continue
 		}
-		for _, issueN := range m.IssueNumbers {
+		attached := map[string]bool{}
+		attach := func(repo string, issueN int) {
 			if issueN <= 0 {
-				continue
+				return
 			}
-			c := findIssue(m.Repo, issueN)
+			key := fmt.Sprintf("%s|%d", repo, issueN)
+			if attached[key] {
+				return
+			}
+			attached[key] = true
+			c := findIssue(repo, issueN)
 			if c == nil {
-				c = newIssueCard(m.Repo, issueN)
+				c = newIssueCard(repo, issueN)
 			}
 			found := false
 			for _, s := range c.sessions {
@@ -327,6 +355,12 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 			if !found {
 				c.sessions = append(c.sessions, m)
 			}
+		}
+		for _, ref := range m.IssueRefs {
+			attach(strings.TrimSpace(ref.Repo), ref.Number)
+		}
+		for _, issueN := range m.IssueNumbers {
+			attach(m.Repo, issueN)
 		}
 	}
 

@@ -616,6 +616,84 @@ func TestDaemonFlushPreservesIssueNumbers(t *testing.T) {
 	})
 }
 
+// TestDaemonFlushPreservesIssueRefs verifies the hub-side merge keeps the
+// repo-qualified issue_refs list across daemon flushes that carry none, so
+// cross-repo planner drafts are never detached by an idle flush (issue #399).
+func TestDaemonFlushPreservesIssueRefs(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := sessions.Metadata{
+		SessionID:    "sess-issue-refs",
+		SessionKind:  sessions.KindPlanner,
+		Status:       sessions.StatusActive,
+		Repo:         "owner/name",
+		HeadSHA:      "oldsha",
+		IssueNumber:  51,
+		IssueNumbers: []int{51},
+		IssueRefs: []sessions.IssueRef{
+			{Repo: "owner/name", Number: 51},
+			{Repo: "other/repo", Number: 305},
+		},
+	}
+	seedSessionMeta(t, store, seed)
+
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == seed.SessionID {
+				return "tok-issue-refs", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	body := map[string]any{
+		"session_id":   seed.SessionID,
+		"session_kind": "planner",
+		"status":       "active",
+		"repo":         "owner/name",
+		"head_sha":     "newsha",
+	}
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+seed.SessionID+"/objects/metadata.json", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer tok-issue-refs")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d", resp.StatusCode)
+	}
+
+	gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got sessions.Metadata
+	if err := json.Unmarshal(gotBytes, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []sessions.IssueRef{{Repo: "owner/name", Number: 51}, {Repo: "other/repo", Number: 305}}
+	if len(got.IssueRefs) != 2 {
+		t.Fatalf("IssueRefs = %+v, want %+v (empty incoming must not detach refs)", got.IssueRefs, want)
+	}
+	for i, w := range want {
+		if got.IssueRefs[i] != w {
+			t.Fatalf("IssueRefs[%d] = %+v, want %+v", i, got.IssueRefs[i], w)
+		}
+	}
+	if got.HeadSHA != "newsha" {
+		t.Fatalf("HeadSHA = %q, want newsha (unrelated flush fields still merge)", got.HeadSHA)
+	}
+}
+
 // ── issue #362: egress-denial detection on the transcript ingest path ──
 
 // TestSessionEventsEgressDenialDetection proves the /events ingest path
