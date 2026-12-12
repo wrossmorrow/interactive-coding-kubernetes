@@ -563,19 +563,21 @@ func TestBuildCardsPlannerUntrimmedRepoConfirmedByRef(t *testing.T) {
 		IssueRefs:   []sessions.IssueRef{{Repo: "o/a", Number: 51}},
 		UpdatedAt:   "2025-01-03T00:00:00Z",
 	}
-	cards := buildCards([]sessions.Metadata{planner}, nil)
-	if len(cards) == 0 {
-		t.Fatal("cards empty, want o/a|51 card")
+	worker := sessions.Metadata{
+		SessionID:   "worker-trimmed",
+		SessionKind: sessions.KindWriteBranch,
+		Status:      sessions.StatusClosed,
+		Repo:        "o/a",
+		IssueNumber: 51,
+		UpdatedAt:   "2025-01-03T00:01:00Z",
 	}
-	var found *taskCard
-	for _, c := range cards {
-		if c.issueNumber == 51 && strings.TrimSpace(c.repo) == "o/a" {
-			found = c
-			break
-		}
+	cards := buildCards([]sessions.Metadata{planner, worker}, nil)
+	if len(cards) != 1 {
+		t.Fatalf("cards = %d (%v), want single merged card o/a|51", len(cards), cardKeys(cards))
 	}
-	if found == nil || countSessions(found, "planner-ws") != 1 || found.prNumber != 88 {
-		t.Fatalf("cards = %+v, want planner-ws with issue 51 and PR 88 confirmed", cardKeys(cards))
+	c := cards[0]
+	if c.repo != "o/a" || c.issueNumber != 51 || c.prNumber != 88 || countSessions(c, "planner-ws") != 1 || countSessions(c, "worker-trimmed") != 1 {
+		t.Fatalf("card = %+v (sessions=%v), want single card o/a|51 pr=88 with planner-ws and worker-trimmed", c, sessionIDs(c))
 	}
 }
 
