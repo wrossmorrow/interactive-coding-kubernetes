@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
 	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/proctorclient"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
@@ -98,6 +99,10 @@ func main() {
 		k8sEgressProctorCAFi  = flag.String("k8s-egress-proctor-ca-file", envOr("K8S_EGRESS_PROCTOR_CA_FILE", "/etc/proctor-ca/ca.crt"), "PEM CA bundle verifying the proctor's serving certificate for --k8s-egress-proctor-approvals=rpc (TLS-only; bearer tokens never ride plaintext)")
 		k8sEgressProctorTFi   = flag.String("k8s-egress-proctor-token-file", envOr("K8S_EGRESS_PROCTOR_TOKEN_FILE", "/var/run/secrets/agentrunner/proctor-token/token"), "projected ServiceAccount token file (agentrunner-egress-proctor audience) for the hub's proctor RPC decisions; re-read on every RPC so kubelet rotation applies without restart")
 		k8sEgressGrantTTLDur  = flag.Duration("k8s-egress-grant-ttl", envDuration("K8S_EGRESS_GRANT_TTL", 24*time.Hour), "TTL applied to egress grant approvals routed through the proctor rpc decision path (1s-168h per proctorclient.MaxTTL)")
+		k8sEgressGateAddr     = flag.String("k8s-egress-gate-address", envOr("K8S_EGRESS_GATE_ADDRESS", ""), "host:port of the cluster egress-gate Service for EGR-01 outer-tunnel gating (envoy backend only; empty = gate off). Must carry --k8s-egress-gate-ca-configmap and --k8s-egress-gate-dns-servers")
+		k8sEgressGateCA       = flag.String("k8s-egress-gate-ca-configmap", envOr("K8S_EGRESS_GATE_CA_CONFIGMAP", "egress-gate-ca"), "ConfigMap name (sandbox namespace) holding the egress-gate TLS CA (ca.crt) in-pod Envoy trusts when dialing the gate (cluster-distributed; not release-prefixed)")
+		k8sEgressGateAud      = flag.String("k8s-egress-gate-audience", envOr("K8S_EGRESS_GATE_AUDIENCE", egresswire.DefaultEgressGateAudience), "audience for the projected sandbox gate token verified by the egress-gate's TokenReview; must match the gate install's TokenReview audience")
+		k8sEgressGateDNS      = flag.String("k8s-egress-gate-dns-servers", os.Getenv("K8S_EGRESS_GATE_DNS_SERVERS"), "comma-separated cluster resolver IPv4 literals pinned in sandbox dnsConfig when egress gating is on (dnsPolicy None never falls back to the node resolver, so this is required with --k8s-egress-gate-address)")
 		k8sAPIEgressCIDRs     = flag.String("k8s-api-egress-cidrs", os.Getenv("K8S_API_EGRESS_CIDRS"), "comma-separated private/RFC1918 Kubernetes API server CIDRs allowed for decision-point grant watches when --k8s-egress-backend=envoy (empty uses unroutable 192.0.2.1/32 placeholder for private API endpoints; public API IPs use the external 443 rule)")
 		k8sEnvoyBootstrapCM   = flag.String("k8s-envoy-bootstrap-configmap", envOr("K8S_ENVOY_BOOTSTRAP_CONFIGMAP", k8s.EnvoyBootstrapConfigMapName), "ConfigMap name for the Envoy sidecar bootstrap in the sandbox namespace (override to avoid cross-release name collisions)")
 		k8sDPOptionsCM        = flag.String("k8s-decision-point-server-options-configmap", envOr("K8S_DECISION_POINT_SERVER_OPTIONS_CONFIGMAP", k8s.DecisionPointServerOptionsConfigMapName), "ConfigMap name for the decision-point ext_proc server options in the sandbox namespace (override to avoid cross-release name collisions)")
@@ -272,6 +277,13 @@ func main() {
 				apiCIDRs = append(apiCIDRs, trimmed)
 			}
 		}
+		// Egress-gate (EGR-01) flags (issue #394): fail fast on partial gate
+		// configuration at startup (PodConfig.Validate below re-checks the
+		// host:port / IPv4-literal shapes for non-chart deploys).
+		gateDNSServers, gerr := parseEgressGateFlags(*k8sEgressGateAddr, *k8sEgressGateCA, *k8sEgressGateDNS)
+		if gerr != nil {
+			log.Fatalf("invalid egress-gate flags: %v", gerr)
+		}
 		podCfg := k8s.PodConfig{
 			Namespace:                               *k8sNamespace,
 			ImageRepository:                         *k8sImageRepo,
@@ -283,6 +295,10 @@ func main() {
 			EgressProctorCAConfigMap:                *k8sEgressProctorCA,
 			EgressProctorTokenAudience:              *k8sEgressProctorAud,
 			KubernetesAPIEgressCIDRs:                apiCIDRs,
+			EgressGateAddress:                       *k8sEgressGateAddr,
+			EgressGateCAConfigMap:                   *k8sEgressGateCA,
+			EgressGateTokenAudience:                 *k8sEgressGateAud,
+			EgressGateDNSServers:                    gateDNSServers,
 			GatewayEndpoint:                         *k8sGatewayURL,
 			GatewaySecretName:                       *k8sGatewaySecret,
 			GitHubAppSecretName:                     *k8sGitHubSecret,
@@ -642,6 +658,32 @@ func validateInternalHubURL(hubBaseURL, internalAddr string) error {
 		return fmt.Errorf("--hub-url (%s) must point at the internal listener in split mode (port %s); got port %s", hubBaseURL, internalPort, port)
 	}
 	return nil
+}
+
+// parseEgressGateFlags parses the --k8s-egress-gate-* flag family (issue
+// #394) and enforces the all-or-nothing gate contract: an empty address
+// leaves gating off (all knobs ignored); a set address requires the gate CA
+// ConfigMap and at least one cluster resolver IP so the hub never renders a
+// partially gated sandbox (dnsPolicy None with an empty dnsConfig.nameservers
+// would leave pods with no resolver at all). Host:port and IPv4-literal
+// shapes are re-validated by k8s.PodConfig.Validate on the pod config.
+func parseEgressGateFlags(address, caConfigMap, dnsServersRaw string) ([]string, error) {
+	var dnsServers []string
+	for _, s := range strings.Split(dnsServersRaw, ",") {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			dnsServers = append(dnsServers, trimmed)
+		}
+	}
+	if strings.TrimSpace(address) == "" {
+		return nil, nil // gate off: the render path ignores the remaining knobs
+	}
+	if strings.TrimSpace(caConfigMap) == "" {
+		return nil, fmt.Errorf("--k8s-egress-gate-address is set but --k8s-egress-gate-ca-configmap is empty: the gate TLS channel requires the gate CA ConfigMap (ca.crt)")
+	}
+	if len(dnsServers) == 0 {
+		return nil, fmt.Errorf("--k8s-egress-gate-address is set but --k8s-egress-gate-dns-servers is empty: gating pins the pod resolver (dnsPolicy None), so at least one cluster resolver IPv4 literal is required")
+	}
+	return dnsServers, nil
 }
 
 // addrPort extracts the port from a listen address ("host:port", ":port",

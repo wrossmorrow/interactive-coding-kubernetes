@@ -168,6 +168,35 @@ sandbox:
     # GKE Autopilot public control planes) remain reachable via the existing
     # external TCP 443 rule.
     kubernetesApiCidrs: []
+    # Egress-gate (EGR-01) outer-tunnel gating (issue #394; envoy backend
+    # only): SNI-validated CONNECT tunnels hop through the in-pod Envoy
+    # credential-injector to the cluster egress-gate Service instead of
+    # dialing upstream directly. All four values empty/unset = gate off
+    # (byte-identical render to the pre-#394 chart). Any gate value set
+    # requires backend=envoy — the render fails fast otherwise (the hub
+    # rejects gate knobs under squid too). Rollout prerequisites, mirroring
+    # the proctorCAConfigMap contract above:
+    #   - the gate CA ConfigMap (ca.crt) must be distributed into the
+    #     sandbox namespace before sandbox pods roll (gate CA ConfigMap,
+    #     cluster-distributed, not release-prefixed; default name
+    #     egress-gate-ca via the hub's --k8s-egress-gate-ca-configmap);
+    #   - the gate Service must be reachable from sandboxes on its port
+    #     (the sandbox NetworkPolicy renders a dedicated egress-gate rule
+    #     from the hub-rendered policy, not this chart);
+    #   - gateDNSServers must list the cluster resolver IPv4 literals the
+    #     gate's scoped DNS rule admits (/32s) — gating pins dnsPolicy
+    #     None, so an empty list leaves pods with no resolver.
+    gateAddress: ""
+    # Name of the gate CA ConfigMap (ca.crt) in the sandbox namespace.
+    # Hub flag default: egress-gate-ca.
+    gateCAConfigMap: ""
+    # Audience of the projected sandbox gate token, verified by the
+    # gate's TokenReview; must match the egress-gate install's audience
+    # (hub flag default: agentrunner-egress-gate).
+    gateAudience: ""
+    # Comma-separated cluster resolver IPv4 literals pinned in sandbox
+    # dnsConfig when gating is on (required with gateAddress).
+    gateDNSServers: []
   githubApp:
     enabled: false
     secretName: interactive-github-app

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -217,4 +218,45 @@ func TestStartInternalWatcherCleanShutdownSendsNoError(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		// no error: the main goroutine takes the clean-exit path
 	}
+}
+
+// TestParseEgressGateFlags covers the issue-#394 startup validation of the
+// --k8s-egress-gate-* flag family: gate off when the address is empty;
+// fail-fast when the address is set but the CA ConfigMap or the DNS-server
+// list is missing; the parsed resolver list is returned verbatim (trimmed)
+// when the gate is fully configured.
+func TestParseEgressGateFlags(t *testing.T) {
+	t.Run("gate off", func(t *testing.T) {
+		dns, err := parseEgressGateFlags("", "egress-gate-ca", "")
+		if err != nil || dns != nil {
+			t.Fatalf("empty address must leave the gate off, got dns=%v err=%v", dns, err)
+		}
+	})
+	t.Run("address without dns servers rejected", func(t *testing.T) {
+		_, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "egress-gate-ca", "")
+		if err == nil || !strings.Contains(err.Error(), "--k8s-egress-gate-dns-servers") {
+			t.Fatalf("address without dns servers must fail, got err=%v", err)
+		}
+	})
+	t.Run("address without ca configmap rejected", func(t *testing.T) {
+		_, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "  ", "169.254.20.10")
+		if err == nil || !strings.Contains(err.Error(), "--k8s-egress-gate-ca-configmap") {
+			t.Fatalf("address without CA ConfigMap must fail, got err=%v", err)
+		}
+	})
+	t.Run("fully configured", func(t *testing.T) {
+		dns, err := parseEgressGateFlags("egress-gate.egress-gate.svc:8443", "egress-gate-ca", " 169.254.20.10 , 10.0.0.53 , ,169.254.20.11 ")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"169.254.20.10", "10.0.0.53", "169.254.20.11"}
+		if len(dns) != len(want) {
+			t.Fatalf("want %v, got %v", want, dns)
+		}
+		for i := range want {
+			if dns[i] != want[i] {
+				t.Fatalf("want %v, got %v", want, dns)
+			}
+		}
+	})
 }
