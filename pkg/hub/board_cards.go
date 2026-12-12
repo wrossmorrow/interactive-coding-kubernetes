@@ -178,7 +178,7 @@ func buildCards(metas []sessions.Metadata, prLookup func(repo string, pr int) *P
 		if issue > 0 && m.SessionKind == sessions.KindPlanner && len(m.IssueRefs) > 0 {
 			confirmed := false
 			for _, ref := range m.IssueRefs {
-				if ref.Number == issue && strings.EqualFold(strings.TrimSpace(ref.Repo), m.Repo) {
+				if ref.Number == issue && strings.EqualFold(strings.TrimSpace(ref.Repo), strings.TrimSpace(m.Repo)) {
 					confirmed = true
 					break
 				}

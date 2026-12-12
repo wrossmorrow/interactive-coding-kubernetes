@@ -1131,6 +1131,8 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			if meta.SessionKind != "" && meta.SessionKind != sessions.KindInteractive && meta.SessionKind != sessions.KindPlanner {
 				return nil, &metaUpdateError{status: http.StatusConflict, msg: "issue/repo linking is only supported on interactive or planner sessions"}
 			}
+			oldIssueNumber := meta.IssueNumber
+			oldHomeRepo := strings.TrimSpace(meta.Repo)
 			if req.IssueNumber != nil {
 				meta.IssueNumber = *req.IssueNumber
 			}
@@ -1161,23 +1163,38 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			// gate zeroes a planner's bare IssueNumber once it carries any
 			// IssueRefs, so without this the settings "Link Issue" button
 			// would silently detach the session from the linked issue's card
-			// and flow edge. Unlinking (0) leaves refs untouched: fan-out
-			// attachment via IssueRefs/IssueNumbers is deliberate, matching
-			// pre-#399 behavior where unlinking IssueNumber never touched
-			// those lists. Evaluated after the repo fix-up above so a combined
-			// repo+issue link records the ref against the corrected repo.
-			if req.IssueNumber != nil && *req.IssueNumber > 0 &&
-				meta.SessionKind == sessions.KindPlanner && strings.TrimSpace(meta.Repo) != "" {
-				homeRepo := strings.TrimSpace(meta.Repo)
-				dup := false
-				for _, ref := range meta.IssueRefs {
-					if ref.Number == *req.IssueNumber && strings.EqualFold(strings.TrimSpace(ref.Repo), homeRepo) {
-						dup = true
-						break
+			// and flow edge. Conversely, unlinking (0) drops the matching
+			// home-repo ref (oldHomeRepo, oldIssueNumber) so "0 to unlink"
+			// still detaches the planner from that card while preserving any
+			// cross-repo or other home-repo refs. Evaluated after the repo
+			// fix-up above so a combined repo+issue link records the ref
+			// against the corrected repo.
+			if req.IssueNumber != nil && meta.SessionKind == sessions.KindPlanner {
+				if *req.IssueNumber > 0 && strings.TrimSpace(meta.Repo) != "" {
+					homeRepo := strings.TrimSpace(meta.Repo)
+					dup := false
+					for _, ref := range meta.IssueRefs {
+						if ref.Number == *req.IssueNumber && strings.EqualFold(strings.TrimSpace(ref.Repo), homeRepo) {
+							dup = true
+							break
+						}
 					}
-				}
-				if !dup {
-					meta.IssueRefs = append(meta.IssueRefs, sessions.IssueRef{Repo: homeRepo, Number: *req.IssueNumber})
+					if !dup {
+						meta.IssueRefs = append(meta.IssueRefs, sessions.IssueRef{Repo: homeRepo, Number: *req.IssueNumber})
+					}
+				} else if *req.IssueNumber == 0 && oldIssueNumber > 0 && oldHomeRepo != "" && len(meta.IssueRefs) > 0 {
+					kept := meta.IssueRefs[:0]
+					for _, ref := range meta.IssueRefs {
+						if ref.Number == oldIssueNumber && strings.EqualFold(strings.TrimSpace(ref.Repo), oldHomeRepo) {
+							continue
+						}
+						kept = append(kept, ref)
+					}
+					if len(kept) == 0 {
+						meta.IssueRefs = nil
+					} else {
+						meta.IssueRefs = kept
+					}
 				}
 			}
 			meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
