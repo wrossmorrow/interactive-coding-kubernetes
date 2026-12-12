@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
+	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 )
 
