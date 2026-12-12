@@ -1,3 +1,8 @@
+{{- /* EgressGrant RPC approval mode (issue #390): with backend=envoy +
+       approvals=rpc the per-namespace egress-grants Role also carries the
+       approve/deny custom verbs so the hub SA passes the proctor's per-RPC
+       SubjectAccessReview. patch mode (default) keeps the verbs unchanged. */}}
+{{- $egressApprovalsRPC := and (eq (((.Values.sandbox.egress).backend) | default "squid") "envoy") (eq (((.Values.sandbox.egress).approvals) | default "patch") "rpc") -}}
 {{- if .Values.rbac.create }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -53,9 +58,13 @@ rules:
   # The hub lists pending egress.agentrunner.dev escalations and patches the
   # approval fields (spec.state/approvedBy/approvedAt) for the one-click
   # approve action. The hub never creates, extends, or deletes grants.
+  # approvals=rpc additionally grants the approve/deny custom verbs the
+  # central proctor's per-RPC SubjectAccessReview checks (issue #390); the
+  # hub issues the decision via the proctor RPC, but the proctor still
+  # verifies the caller is allowed to approve/deny in each namespace.
   - apiGroups: ["egress.agentrunner.dev"]
     resources: ["egressgrants"]
-    verbs: ["get", "list", "watch", "patch"]
+    verbs: [{{- if $egressApprovalsRPC }}"approve", "deny", {{ end }}"get", "list", "watch", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

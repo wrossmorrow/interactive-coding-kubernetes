@@ -8,6 +8,24 @@
 {{- if and (ne $egressBackend "squid") (ne $egressBackend "envoy") }}
 {{ fail (printf "sandbox.egress.backend must be \"squid\" or \"envoy\", got %q" $egressBackend) }}
 {{- end }}
+{{- $egressApprovals := ((.Values.sandbox.egress).approvals | default "patch") -}}
+{{- if and (ne $egressApprovals "patch") (ne $egressApprovals "rpc") }}
+{{ fail (printf "sandbox.egress.approvals must be \"patch\" or \"rpc\", got %q" $egressApprovals) }}
+{{- end }}
+{{- if and (eq $egressApprovals "rpc") (ne $egressBackend "envoy") }}
+{{- /* Fail fast instead of silently downgrading: the squid backend applies
+       decisions by direct CR patch and renders no proctor artifacts, so
+       approvals=rpc under it would be a lie the operator never sees. */}}
+{{ fail "sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy; with backend=squid the hub applies decisions via direct CR patch and no proctor channel is rendered" }}
+{{- end }}
+{{- /* EgressGrant RPC approval mode (issue #390): rpc-mode artifacts (hub
+       RPC args, projected proctor token, proctor-ca mount, approve/deny RBAC
+       verbs) render ONLY with backend=envoy + approvals=rpc, so the patch
+       default keeps the pre-#390 render byte-stable. Paths mirror the hub
+       flag defaults (cmd/session-hub --k8s-egress-proctor-{ca,token}-file). */}}
+{{- $egressApprovalsRPC := and (eq $egressBackend "envoy") (eq $egressApprovals "rpc") -}}
+{{- $egressProctorCAFile := "/etc/proctor-ca/ca.crt" -}}
+{{- $egressProctorTokenFile := "/var/run/secrets/agentrunner/proctor-token/token" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -75,6 +93,12 @@ spec:
             {{- end }}
             {{- with ((.Values.sandbox.egress).proctorTokenAudience) }}
             - --k8s-egress-proctor-token-audience={{ . }}
+            {{- end }}
+            {{- if $egressApprovalsRPC }}
+            - --k8s-egress-proctor-approvals={{ $egressApprovals }}
+            - --k8s-egress-grant-ttl={{ .Values.sandbox.egress.grantTTL | default "24h" }}
+            - --k8s-egress-proctor-ca-file={{ $egressProctorCAFile }}
+            - --k8s-egress-proctor-token-file={{ $egressProctorTokenFile }}
             {{- end }}
             {{- if ((.Values.sandbox.egress).kubernetesApiCidrs) }}
             - --k8s-api-egress-cidrs={{ .Values.sandbox.egress.kubernetesApiCidrs | join "," }}
@@ -206,6 +230,14 @@ spec:
               mountPath: /etc/session-hub-mcp
               readOnly: true
             {{- end }}
+            {{- if $egressApprovalsRPC }}
+            - name: proctor-ca
+              mountPath: {{ $egressProctorCAFile | dir }}
+              readOnly: true
+            - name: proctor-token
+              mountPath: {{ $egressProctorTokenFile | dir }}
+              readOnly: true
+            {{- end }}
           {{- if .Values.hub.startupProbe.enabled }}
           startupProbe:
             httpGet:
@@ -269,6 +301,18 @@ spec:
             items:
               - key: {{ .Values.mcp.tokensSecretKey | default "mcp-tokens.json" }}
                 path: {{ .Values.mcp.tokensSecretKey | default "mcp-tokens.json" }}
+        {{- end }}
+        {{- if $egressApprovalsRPC }}
+        - name: proctor-ca
+          configMap:
+            name: {{ .Values.sandbox.egress.proctorCAConfigMap | default "proctor-ca" }}
+        - name: proctor-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.sandbox.egress.proctorTokenAudience | default "agentrunner-egress-proctor" }}
+                  expirationSeconds: 3600
+                  path: token
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

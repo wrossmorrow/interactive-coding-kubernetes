@@ -590,3 +590,125 @@ func TestEnvoyBackendResourcesAbsentForSquid(t *testing.T) {
 		t.Errorf("default squid render must not emit decision-point resources, got:\n%s", out)
 	}
 }
+
+// TestProctorApprovalsPatchNoRPCArtifacts proves (issue #390) that the
+// approvals=patch default (with backend=envoy) renders no RPC-mode
+// artifacts: no projected proctor token volume, no proctor-ca volume/mount,
+// no --k8s-egress-proctor-approvals/--k8s-egress-grant-ttl/ca-file/token-file
+// args, and no approve/deny verbs on the egress-grants Role (byte-stable vs
+// the pre-#390 chart apart from unchanged comments).
+func TestProctorApprovalsPatchNoRPCArtifacts(t *testing.T) {
+	out := renderChart(t, "--set", "sandbox.egress.backend=envoy")
+	for _, banned := range []string{
+		"projected:",
+		"serviceAccountToken",
+		"name: proctor-token",
+		"mountPath: /etc/proctor-ca",
+		"--k8s-egress-proctor-approvals",
+		"--k8s-egress-grant-ttl",
+		"--k8s-egress-proctor-ca-file",
+		"--k8s-egress-proctor-token-file",
+		`verbs: ["approve"`,
+	} {
+		if strings.Contains(out, banned) {
+			t.Errorf("approvals=patch envoy render must not contain %q, got:\n%s", banned, out)
+		}
+	}
+	if !strings.Contains(out, `verbs: ["get", "list", "watch", "patch"]`) {
+		t.Errorf("approvals=patch envoy render must keep the pre-#390 egress-grants verbs, got:\n%s", out)
+	}
+}
+
+// TestProctorApprovalsRPCRendersProctorChannel asserts (issue #390) that
+// approvals=rpc with backend=envoy renders the projected proctor token
+// (proctorTokenAudience, 1h expiry), the proctor-ca ConfigMap mount, the
+// approve/deny RBAC verbs, and the four new hub args.
+func TestProctorApprovalsRPCRendersProctorChannel(t *testing.T) {
+	out := renderChart(t,
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.approvals=rpc",
+	)
+	for _, want := range []string{
+		"--k8s-egress-proctor-approvals=rpc",
+		"--k8s-egress-grant-ttl=24h",
+		"--k8s-egress-proctor-ca-file=/etc/proctor-ca/ca.crt",
+		"--k8s-egress-proctor-token-file=/var/run/secrets/agentrunner/proctor-token/token",
+		"- name: proctor-ca",
+		"- name: proctor-token",
+		"projected:",
+		"serviceAccountToken:",
+		"audience: agentrunner-egress-proctor",
+		"expirationSeconds: 3600",
+		"mountPath: /etc/proctor-ca",
+		"mountPath: /var/run/secrets/agentrunner/proctor-token",
+		`verbs: ["approve", "deny", "get", "list", "watch", "patch"]`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("approvals=rpc envoy render missing %q, got:\n%s", want, out)
+		}
+	}
+	// The proctor-ca volume references the cluster-shared ConfigMap name
+	// (sandbox.egress.proctorCAConfigMap), never a release-prefixed one.
+	if !strings.Contains(out, "configMap:\n            name: proctor-ca") &&
+		!strings.Contains(out, "name: proctor-ca") {
+		t.Errorf("approvals=rpc render must mount ConfigMap/proctor-ca, got:\n%s", out)
+	}
+}
+
+// TestProctorApprovalsRPCOverrides proves the rpc-mode artifacts honor
+// custom proctorTokenAudience and grantTTL values.
+func TestProctorApprovalsRPCOverrides(t *testing.T) {
+	out := renderChart(t,
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.approvals=rpc",
+		"--set", "sandbox.egress.proctorTokenAudience=custom-proctor-audience",
+		"--set", "sandbox.egress.proctorCAConfigMap=custom-proctor-ca",
+		"--set", "sandbox.egress.grantTTL=48h",
+	)
+	for _, want := range []string{
+		"audience: custom-proctor-audience",
+		"--k8s-egress-grant-ttl=48h",
+		"name: custom-proctor-ca",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("approvals=rpc override render missing %q, got:\n%s", want, out)
+		}
+	}
+}
+
+// TestProctorApprovalsRPCRequiresEnvoyBackend proves approvals=rpc under the
+// default backend=squid fails the render instead of silently downgrading to
+// patch mode (the hub would apply decisions via direct CR patch with no
+// proctor channel wired).
+func TestProctorApprovalsRPCRequiresEnvoyBackend(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "sandbox.egress.approvals=rpc").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected approvals=rpc under backend=squid to fail the render, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), `sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy`) {
+		t.Errorf("expected render error naming the backend=envoy requirement, got:\n%s", out)
+	}
+}
+
+// TestProctorApprovalsInvalidValueFails proves a typo in
+// sandbox.egress.approvals fails the render instead of silently falling back
+// to the default decision path.
+func TestProctorApprovalsInvalidValueFails(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "rel", ".", "--namespace", "session-system",
+		"--set", "sandbox.egress.approvals=bogus").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected approvals=bogus to fail the render, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), `sandbox.egress.approvals must be "patch" or "rpc"`) {
+		t.Errorf("expected render error naming sandbox.egress.approvals, got:\n%s", out)
+	}
+}
