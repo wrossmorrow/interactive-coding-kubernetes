@@ -363,10 +363,17 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// home-repo ref the board's refs-confirmation gate requires (issue
 		// #399): once a session has any IssueRefs, an unconfirmed IssueNumber
 		// is zeroed and the planner loses its card/flow edge. Mirrors the
-		// settings "Link Issue" fix — append {meta.Repo, meta.IssueNumber}
-		// when no matching ref exists (only with a non-empty repo).
-		if kind == sessions.KindPlanner && meta.IssueNumber > 0 && strings.TrimSpace(meta.Repo) != "" {
-			homeRepo := strings.TrimSpace(meta.Repo)
+		// settings "Link Issue" fix — append {homeRepo, meta.IssueNumber} when
+		// no matching ref exists (only with a non-empty repo). The home repo
+		// comes from the archive payload but falls back to the stored record,
+		// matching the preservation logic above (the issue-#97 empty/typo'd
+		// seed case can leave meta.Repo empty while existing.Repo is known).
+		archiveRepo := strings.TrimSpace(meta.Repo)
+		if archiveRepo == "" && existing != nil {
+			archiveRepo = strings.TrimSpace(existing.Repo)
+		}
+		if kind == sessions.KindPlanner && meta.IssueNumber > 0 && archiveRepo != "" {
+			homeRepo := archiveRepo
 			dup := false
 			for _, ref := range meta.IssueRefs {
 				if ref.Number == meta.IssueNumber && strings.EqualFold(strings.TrimSpace(ref.Repo), homeRepo) {
