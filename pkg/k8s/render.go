@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,12 +68,17 @@ const (
 )
 
 // DefaultEgressAllowlist covers GitHub and standard language package registries.
-// Wildcard entries use the "*.example.com" spelling (Squid dstdomain and the
-// static-Envoy bootstrap accept it; Validate rejects legacy leading-dot
-// entries like ".example.com"). Note: Squid 5.x rejects overlapping dstdomain
-// entries (e.g. both "github.com" and "*.github.com"), so wildcard entries
-// must not be paired with their apex or subdomains.
+// Wildcard entries use the "*.example.com" spelling (Validate rejects legacy
+// leading-dot entries like ".example.com"; BuildEgressConfigMap translates the
+// wildcard to the leading-dot ".example.com" form Squid dstdomain requires —
+// Squid does not treat "*" as a wildcard — and suppresses the now-redundant
+// bare apex "example.com", since Squid 5.x rejects overlapping dstdomain
+// entries). The static-Envoy bootstrap likewise never matches the bare apex
+// with "*.example.com" (egresswire expands it to one-or-more subdomain
+// labels), so apex domains need their own "example.com" entry: without it,
+// plain https://github.com/... clones and pushes would 403 in static mode.
 var DefaultEgressAllowlist = []string{
+	"github.com",
 	"*.github.com",
 	"*.githubusercontent.com",
 	"proxy.golang.org",
@@ -239,6 +245,38 @@ func (c PodConfig) WithDefaults() PodConfig {
 	return c
 }
 
+// staticEgressHostLabelPattern matches one DNS label: alphanumeric at both
+// ends, hyphens only inside the label. It mirrors egresswire's internal
+// validateAllowlistHost rule for the static bootstrap render.
+var staticEgressHostLabelPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
+
+// validateStaticEgressHost validates one egress allowlist entry with the same
+// rules egresswire.RenderStaticBootstrap applies to its Domains input (an
+// optional "*." prefix followed by hostname labels each matching
+// [A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?, total length <= 253). PodConfig.Validate
+// uses it in static Envoy mode so a malformed allowlist fails at hub startup
+// instead of wedging every Spawn at render time. The leading-dot wildcard
+// spelling is rejected here too (a leading empty label cannot match the
+// label pattern).
+func validateStaticEgressHost(host string) error {
+	if len(host) == 0 {
+		return fmt.Errorf("host must not be empty")
+	}
+	if len(host) > 253 {
+		return fmt.Errorf("host %q exceeds 253 characters", host)
+	}
+	rest, isWildcard := strings.CutPrefix(host, "*.")
+	if isWildcard && rest == "" {
+		return fmt.Errorf("wildcard host %q has no domain after %q", host, "*.")
+	}
+	for _, label := range strings.Split(rest, ".") {
+		if !staticEgressHostLabelPattern.MatchString(label) {
+			return fmt.Errorf("host %q has invalid label %q (labels must match [A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)", host, label)
+		}
+	}
+	return nil
+}
+
 // Validate checks PodConfig fields (egress backend selection, Envoy port
 // constraint, proctor address, and Kubernetes API CIDRs) before rendering or
 // spawning pods.
@@ -268,24 +306,41 @@ func (c PodConfig) Validate() error {
 		if c.ProxyPort != 0 && c.ProxyPort != DefaultEnvoyProxyPort {
 			return fmt.Errorf("custom proxy port %d is unsupported for egress backend %q (vendored bootstrap listens on 127.0.0.1:%d)", c.ProxyPort, backend, DefaultEnvoyProxyPort)
 		}
-		proctorAddr := strings.TrimSpace(c.EgressProctorAddress)
-		if proctorAddr == "" {
-			proctorAddr = DefaultEgressProctorAddress
-		}
-		host, portStr, err := net.SplitHostPort(proctorAddr)
-		if err != nil || strings.TrimSpace(host) == "" {
-			return fmt.Errorf("invalid egress proctor address %q: want host:port", proctorAddr)
-		}
-		if p, err := strconv.Atoi(portStr); err != nil || p < 1 || p > 65535 {
-			return fmt.Errorf("invalid egress proctor address port %q", proctorAddr)
-		}
-		for _, cidr := range c.KubernetesAPIEgressCIDRs {
-			trimmed := strings.TrimSpace(cidr)
-			if trimmed == "" {
-				continue
+		if c.DynamicGrants {
+			// Dynamic mode needs a usable proctor and (possibly) the
+			// Kubernetes API CIDRs; static mode never consumes either, so
+			// their validation is gated on the grants model instead of
+			// rejecting inert fields.
+			proctorAddr := strings.TrimSpace(c.EgressProctorAddress)
+			if proctorAddr == "" {
+				proctorAddr = DefaultEgressProctorAddress
 			}
-			if _, _, err := net.ParseCIDR(trimmed); err != nil {
-				return fmt.Errorf("invalid kubernetes API egress CIDR %q: %w", cidr, err)
+			host, portStr, err := net.SplitHostPort(proctorAddr)
+			if err != nil || strings.TrimSpace(host) == "" {
+				return fmt.Errorf("invalid egress proctor address %q: want host:port", proctorAddr)
+			}
+			if p, err := strconv.Atoi(portStr); err != nil || p < 1 || p > 65535 {
+				return fmt.Errorf("invalid egress proctor address port %q", proctorAddr)
+			}
+			for _, cidr := range c.KubernetesAPIEgressCIDRs {
+				trimmed := strings.TrimSpace(cidr)
+				if trimmed == "" {
+					continue
+				}
+				if _, _, err := net.ParseCIDR(trimmed); err != nil {
+					return fmt.Errorf("invalid kubernetes API egress CIDR %q: %w", cidr, err)
+				}
+			}
+		} else {
+			// Static mode (EGR-00) enforces the allowlist inside the rendered
+			// bootstrap itself; validate its entries up front with the same
+			// host rules egresswire.RenderStaticBootstrap applies, so a bad
+			// allowlist fails at hub startup instead of wedging every spawn at
+			// render time.
+			for _, raw := range c.EgressAllowlist {
+				if err := validateStaticEgressHost(strings.ToLower(strings.TrimSpace(raw))); err != nil {
+					return fmt.Errorf("invalid egress allowlist entry %q: %w", raw, err)
+				}
 			}
 		}
 		// Egress-gate (EGR-01) knobs: partial gate configuration is
@@ -474,25 +529,37 @@ func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, rp
 // BuildEgressConfigMap renders squid.conf for the per-pod egress-proxy sidecar.
 func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 	cfg = cfg.WithDefaults()
-	seen := map[string]struct{}{}
-	var domains []string
+	// Squid dstdomain does not treat "*" as a wildcard (entries match
+	// literally; wildcards need the leading-dot ".example.com" spelling), so
+	// translate the canonical "*.example.com" allowlist spelling — then drop
+	// any bare apex "example.com" shadowed by ".example.com", since Squid
+	// 5.x rejects overlapping dstdomain entries.
+	squidDomains := make(map[string]struct{}, len(cfg.EgressAllowlist)+2)
 	addHost := func(h string) {
 		h = strings.ToLower(strings.TrimSpace(h))
 		if h == "" {
 			return
 		}
-		if _, ok := seen[h]; ok {
-			return
+		if rest, ok := strings.CutPrefix(h, "*."); ok && rest != "" {
+			h = "." + rest
 		}
-		seen[h] = struct{}{}
-		domains = append(domains, h)
+		squidDomains[h] = struct{}{}
 	}
 	for _, d := range cfg.EgressAllowlist {
 		addHost(d)
 	}
 	addHost(urlHost(cfg.GatewayEndpoint))
 	addHost(urlHost(hubURL))
-	sort.Strings(domains)
+	var domainList []string
+	for h := range squidDomains {
+		if !strings.HasPrefix(h, ".") {
+			if _, covered := squidDomains["."+h]; covered {
+				continue
+			}
+		}
+		domainList = append(domainList, h)
+	}
+	sort.Strings(domainList)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "http_port 127.0.0.1:%d\n", cfg.ProxyPort)
@@ -501,7 +568,7 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 	b.WriteString("access_log stdio:/var/log/squid/access.log\n")
 	b.WriteString("cache_log /var/log/squid/cache.log\n")
 	b.WriteString("cache deny all\n")
-	for _, d := range domains {
+	for _, d := range domainList {
 		fmt.Fprintf(&b, "acl allowed_domains dstdomain %s\n", d)
 	}
 	b.WriteString("http_access allow allowed_domains\n")

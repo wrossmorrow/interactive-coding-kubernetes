@@ -474,6 +474,13 @@ func TestStaticEnvoyModeRenderOmitsDecisionPointAndProctor(t *testing.T) {
 			t.Errorf("static bootstrap missing %q", wantSub)
 		}
 	}
+	// Finding #1 (issue #417): egresswire expands "*.github.com" to
+	// one-or-more subdomain labels and NEVER matches the bare apex, so the
+	// default allowlist must carry its own "github.com" entry — otherwise
+	// `git clone https://github.com/...` 403s in every static-Envoy sandbox.
+	if !strings.Contains(bootstrap, "name: allow-github.com\n") {
+		t.Errorf("static bootstrap must allowlist the bare apex github.com (not only *.github.com)")
+	}
 
 	// NetworkPolicy: scoped DNS + gateway/hub + internet-wide rules; no
 	// Kubernetes-API placeholder rule and no proctor :8443 rule.
@@ -553,9 +560,11 @@ func TestStaticEnvoyGateWorks(t *testing.T) {
 }
 
 // TestValidateRejectsLeadingDotAllowlist pins the spelling guard of issue
-// #415: Squid-style leading-dot wildcard entries are rejected on every
-// backend (the static-Envoy render would otherwise fail at render time and
-// wedge every spawn).
+// #415: the canonical "*.example.com" spelling is accepted everywhere, and
+// the legacy leading-dot ".example.com" spelling is rejected (envoy backends
+// fail closed in Validate; the squid backend would otherwise emit a literal
+// "*.example.com" dstdomain entry, which Squid matches literally rather than
+// as a wildcard).
 func TestValidateRejectsLeadingDotAllowlist(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -581,4 +590,102 @@ func TestValidateRejectsLeadingDotAllowlist(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBuildEgressConfigMapSquidDstdomainTranslation pins finding #2 (issue
+// #417): Squid dstdomain does not treat "*" as a wildcard, so BuildEgressConfigMap
+// must translate "*.example.com" to the leading-dot ".example.com" spelling and
+// suppress a bare apex "example.com" shadowed by ".example.com" (Squid 5.x
+// rejects overlapping dstdomain entries).
+func TestBuildEgressConfigMapSquidDstdomainTranslation(t *testing.T) {
+	t.Run("default allowlist", func(t *testing.T) {
+		cfg := PodConfig{EgressBackend: EgressBackendSquid}.WithDefaults()
+		cm := BuildEgressConfigMap(cfg, "http://hub.interactive.svc.cluster.local:8787")
+		conf := cm.Data["squid.conf"]
+		for _, want := range []string{
+			"acl allowed_domains dstdomain .github.com\n",
+			"acl allowed_domains dstdomain .githubusercontent.com\n",
+			"acl allowed_domains dstdomain proxy.golang.org\n",
+		} {
+			if !strings.Contains(conf, want) {
+				t.Errorf("squid.conf missing %q", want)
+			}
+		}
+		if strings.Contains(conf, "*.") {
+			t.Errorf("squid.conf must not carry the literal \"*.\" spelling Squid matches literally, got:\n%s", conf)
+		}
+		// Squid 5.x rejects overlapping dstdomain entries: with .github.com
+		// present, the bare apex must be suppressed.
+		if strings.Contains(conf, "acl allowed_domains dstdomain github.com\n") {
+			t.Errorf("squid.conf must not carry the overlapping apex github.com alongside .github.com")
+		}
+	})
+	t.Run("apex + wildcard overlap is deduped", func(t *testing.T) {
+		cfg := PodConfig{
+			EgressBackend:   EgressBackendSquid,
+			EgressAllowlist: []string{"github.com", "*.github.com", "example.com"},
+			GatewayEndpoint: "",
+		}.WithDefaults()
+		cm := BuildEgressConfigMap(cfg, "")
+		conf := cm.Data["squid.conf"]
+		for _, want := range []string{
+			"acl allowed_domains dstdomain .github.com\n",
+			"acl allowed_domains dstdomain example.com\n",
+		} {
+			if !strings.Contains(conf, want) {
+				t.Errorf("squid.conf missing %q", want)
+			}
+		}
+		if strings.Contains(conf, "dstdomain github.com\n") {
+			t.Errorf("bare apex github.com must be suppressed when .github.com is present")
+		}
+	})
+}
+
+// TestValidateStaticEnvoyAllowlistAndInertFields pins finding #3 (issue #417):
+// in static Envoy mode (DynamicGrants=false) the proctor address and Kubernetes
+// API CIDRs are inert and must not fail Validate, while the allowlist itself is
+// validated against egresswire's static-render host rules so a bad entry fails
+// at hub startup instead of at every Spawn's render time.
+func TestValidateStaticEnvoyAllowlistAndInertFields(t *testing.T) {
+	t.Run("default allowlist valid", func(t *testing.T) {
+		cfg := PodConfig{EgressBackend: EgressBackendEnvoy}.WithDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() = %v, want nil", err)
+		}
+	})
+	t.Run("inert proctor + API CIDR fields ignored in static mode", func(t *testing.T) {
+		cfg := PodConfig{
+			EgressBackend:            EgressBackendEnvoy,
+			EgressProctorAddress:     "not a host:port",
+			KubernetesAPIEgressCIDRs: []string{"not-a-cidr"},
+		}.WithDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() = %v, want nil (both fields are inert in static mode)", err)
+		}
+	})
+	for _, entry := range []string{
+		"bad..host",
+		"https://github.com",
+		"*.bad_host",
+		"*.",
+		"-github.com",
+	} {
+		t.Run("invalid entry "+entry, func(t *testing.T) {
+			cfg := PodConfig{EgressBackend: EgressBackendEnvoy, EgressAllowlist: []string{entry}}.WithDefaults()
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate() = nil, want error for entry %q", entry)
+			}
+		})
+	}
+	t.Run("invalid proctor still rejected in dynamic mode", func(t *testing.T) {
+		cfg := PodConfig{
+			EgressBackend:        EgressBackendEnvoy,
+			DynamicGrants:        true,
+			EgressProctorAddress: "not a host:port",
+		}.WithDefaults()
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate() = nil, want error for the dynamic-mode proctor address")
+		}
+	})
 }

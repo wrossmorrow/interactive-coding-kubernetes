@@ -2055,8 +2055,8 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		}{
 			{"unknown backend", PodConfig{EgressBackend: "iptables"}},
 			{"envoy with custom proxy port", PodConfig{EgressBackend: EgressBackendEnvoy, ProxyPort: 3129}},
-			{"invalid API CIDR", PodConfig{EgressBackend: EgressBackendEnvoy, KubernetesAPIEgressCIDRs: []string{"not-a-cidr"}}},
-			{"invalid proctor address", PodConfig{EgressBackend: EgressBackendEnvoy, EgressProctorAddress: "no-port"}},
+			{"invalid API CIDR", PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true, KubernetesAPIEgressCIDRs: []string{"not-a-cidr"}}},
+			{"invalid proctor address", PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true, EgressProctorAddress: "no-port"}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
