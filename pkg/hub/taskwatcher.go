@@ -458,12 +458,19 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	// repos do per-repo GitHub work this tick; non-claimed repos keep serving
 	// their last cached data through applyCache/boardViews.
 	claimed := w.claimDueRepos(ctx, repoSet)
-	// Cross-replica refresh: this replica never fetches a non-claimed repo
-	// this tick, so re-read the shared board cache store for the unclaimed
-	// repos (the claiming replica is their writer) and mark the sweep
-	// changed when their data moved. Without this, a non-claiming replica
-	// would serve whatever was hydrated at startup forever.
-	if w.refreshUnclaimedRepos(ctx, claimed) {
+	// Cross-replica refresh: re-read the shared board cache store and mark
+	// the sweep changed when the data moved. Claimed repos are NOT skipped:
+	// a peer's webhook write-through can land for a repo this replica is
+	// about to claim, and skipping it would drop that write until this
+	// replica's own GitHub fetch (which can 304 on a stale ETag or miss
+	// entirely for terminal/skipped cards). Applying claimed-repo records is
+	// safe: the stale-record guards in applyBoardSnapshotLocked (updated_at
+	// for issues/PRs, submitted_at per review ID, merge evidence exempt)
+	// keep a peer's older store record from regressing this replica's newer
+	// in-memory state. The event-driven catch-up (StartPeerSync) covers
+	// webhook writes between ticks; this per-sweep refresh remains the
+	// backstop for missed notifications (live fan-out is drop-on-slow).
+	if w.refreshUnclaimedRepos(ctx, nil) {
 		sweep.markChanged()
 	}
 	// Fetch the automerge policy per claimed repo here, before any card worker

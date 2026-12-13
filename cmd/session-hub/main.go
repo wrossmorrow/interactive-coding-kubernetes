@@ -499,6 +499,12 @@ func main() {
 			srv.SetGitHubWebhookHandler(board.HandleGitHubWebhookEvent)
 			stopBoard := board.Start(context.Background())
 			defer stopBoard()
+			// Multi-replica peer sync: on each board_updated event (webhook or
+			// peer poll sweep), catch this replica's in-memory board cache up
+			// from the shared board cache store so GET /api/board stops
+			// waffling between fresh and stale replicas between poll ticks.
+			stopPeerSync := board.StartPeerSync(context.Background())
+			defer stopPeerSync()
 		}
 	}
 

@@ -106,11 +106,14 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 }
 
 // refreshUnclaimedRepos re-reads the shared board cache store and applies
-// its records for every repo NOT in skip (the repos this replica claims and
-// fetches this tick). This is the cross-replica refresh path: a replica
-// never fetches a non-claimed repo itself, so the only way its in-memory
-// board view for that repo stays fresh is to re-read the store the claiming
-// replica writes through. The read is incremental (LoadBoardCacheSince with
+// its records for every repo NOT in skip. This is the cross-replica refresh
+// path: a peer's webhook write-through (or its claim sweep) is the only way
+// this replica's in-memory board view for a repo it never fetches stays
+// fresh. All current callers pass nil: claimed repos are applied too, so a
+// peer's webhook write to a repo this replica just claimed is not dropped —
+// the stale-record guards in applyBoardSnapshotLocked keep a peer's older
+// record from regressing this replica's newer in-memory state (see the
+// skip parameter's contract below and the PollOnce call site). The read is incremental (LoadBoardCacheSince with
 // the boardWatermark high-water mark): only rows changed since the previous
 // refresh are decoded and compared, so steady-state cost is O(delta) instead
 // of a full-table reload per sweep. Fail-open: a load error is logged and
