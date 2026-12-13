@@ -67,6 +67,9 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
 		t.Fatal("AutomountServiceAccountToken must be false on sandbox pods")
 	}
+	if pod.Spec.EnableServiceLinks == nil || *pod.Spec.EnableServiceLinks {
+		t.Fatal("EnableServiceLinks must be false on sandbox pods")
+	}
 	if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
 		t.Fatalf("RestartPolicy = %q, want Never", pod.Spec.RestartPolicy)
 	}

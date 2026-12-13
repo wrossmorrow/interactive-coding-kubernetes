@@ -1143,6 +1143,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	}
 
 	automount := false
+	enableServiceLinks := false
 	fsGroup := int64(1000)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1159,6 +1160,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		Spec: corev1.PodSpec{
 			RestartPolicy:                corev1.RestartPolicyNever,
 			AutomountServiceAccountToken: &automount,
+			EnableServiceLinks:           &enableServiceLinks,
 			ServiceAccountName:           serviceAccountName,
 			SecurityContext:              &corev1.PodSecurityContext{FSGroup: &fsGroup},
 			InitContainers:               initContainers,
