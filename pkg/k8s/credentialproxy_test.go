@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -97,8 +98,8 @@ func TestGatewayCredentialProxyRender(t *testing.T) {
 		}
 	}
 	slices.Sort(sdsKeys)
-	if !slices.Equal(sdsKeys, []string{gatewaySDSFile, sessionSinkSDSFile}) {
-		t.Fatalf("credential SDS keys = %v, want [%s %s]", sdsKeys, gatewaySDSFile, sessionSinkSDSFile)
+	if !slices.Equal(sdsKeys, []string{egresswire.CredentialSDSFileForSlug(analystCredentialSlug), gatewaySDSFile, sessionSinkSDSFile}) {
+		t.Fatalf("credential SDS keys = %v, want the kind-invariant [gateway session-sink analyst] set (issue #413)", sdsKeys)
 	}
 	sds, ok := cm.Data[gatewaySDSFile]
 	if !ok {
@@ -110,6 +111,15 @@ func TestGatewayCredentialProxyRender(t *testing.T) {
 	for _, want := range []string{"resources:", "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret", "generic_secret", "agent-gateway-token", egresswire.DefaultCredentialSDSDir + "/gateway-token"} {
 		if !strings.Contains(sds, want) {
 			t.Errorf("credential SDS document missing %q: %q", want, sds)
+		}
+	}
+	// Issue #413: the endpoint set is kind-invariant, so the shared CM also
+	// carries the analyst SDS document for interactive spawns, and no SDS
+	// document may leak a per-session Secret name.
+	analystSDSFile := egresswire.CredentialSDSFileForSlug(analystCredentialSlug)
+	for key, doc := range cm.Data {
+		if strings.HasPrefix(key, "sds-") && strings.Contains(doc, spec.SessionID) {
+			t.Errorf("%s must not embed the per-session Secret name (issue #413 shared-CM stability): %q", key, doc)
 		}
 	}
 
@@ -137,16 +147,28 @@ func TestGatewayCredentialProxyRender(t *testing.T) {
 	if !ok || len(sinkProj.Items) != 1 || sinkProj.Items[0].Key != "token" || sinkProj.Items[0].Path != "session-sink-token" {
 		t.Errorf("egress-creds session-sink secret projection mismatch: %+v", sinkProj)
 	}
-	if cmSrc == nil || cmSrc.Name != cfg.EnvoyBootstrapConfigMapName || len(cmSrc.Items) != 2 {
+	if cmSrc == nil || cmSrc.Name != cfg.EnvoyBootstrapConfigMapName || len(cmSrc.Items) != 3 {
 		t.Errorf("egress-creds ConfigMap projection mismatch: %+v", cmSrc)
 	} else {
 		items := map[string]string{}
 		for _, it := range cmSrc.Items {
 			items[it.Key] = it.Path
 		}
-		for _, f := range []string{gatewaySDSFile, sessionSinkSDSFile} {
+		for _, f := range []string{gatewaySDSFile, sessionSinkSDSFile, analystSDSFile} {
 			if items[f] != f {
 				t.Errorf("egress-creds ConfigMap projection missing %s item: %+v", f, cmSrc.Items)
+			}
+		}
+	}
+	// Issue #413: the interactive pod projects every shared SDS document but
+	// NOT the analyst bearer file — its per-session Secret carries no
+	// analyst-token key, so a non-optional item for it would wedge the pod.
+	for _, src := range credVol.Projected.Sources {
+		if src.Secret != nil {
+			for _, it := range src.Secret.Items {
+				if it.Path == "analyst-analyst-token" {
+					t.Errorf("interactive render must not project the analyst-token key (absent from the per-session Secret): %+v", src.Secret)
+				}
 			}
 		}
 	}
@@ -494,10 +516,18 @@ func TestSessionSinkCredentialProxyRender(t *testing.T) {
 	if !ok {
 		t.Fatalf("bootstrap ConfigMap missing the %s SDS document key", sinkSDSFile)
 	}
-	for _, want := range []string{"generic_secret", TokenSecretName(spec.SessionID), egresswire.DefaultCredentialSDSDir + "/session-sink-token"} {
+	// Issue #413: the SDS document carries the stable per-deployment secret
+	// name, never the per-session Secret name (shared-CM stability).
+	for _, want := range []string{"generic_secret", hubCredentialSDSName(sessionSinkCredentialSlug), egresswire.DefaultCredentialSDSDir + "/session-sink-token"} {
 		if !strings.Contains(sinkSDS, want) {
 			t.Errorf("session-sink SDS document missing %q: %q", want, sinkSDS)
 		}
+	}
+	if strings.Contains(sinkSDS, TokenSecretName(spec.SessionID)) {
+		t.Errorf("session-sink SDS document must not embed the per-session Secret name (issue #413): %q", sinkSDS)
+	}
+	if !strings.Contains(cm.Data["envoy.yaml"], hubCredentialSDSName(sessionSinkCredentialSlug)) {
+		t.Errorf("bootstrap hop must reference the stable session-sink SDS secret name %q", hubCredentialSDSName(sessionSinkCredentialSlug))
 	}
 
 	pod := BuildSandboxPod(cfg, spec)
@@ -626,10 +656,15 @@ func TestAnalystCredentialProxyRender(t *testing.T) {
 	}
 	analystSDSFile := egresswire.CredentialSDSFileForSlug(analystCredentialSlug)
 	analystSDS := cm.Data[analystSDSFile]
-	for _, want := range []string{"generic_secret", TokenSecretName(spec.SessionID), egresswire.DefaultCredentialSDSDir + "/analyst-analyst-token"} {
+	// Issue #413: stable per-deployment SDS secret name, never the
+	// per-session Secret name.
+	for _, want := range []string{"generic_secret", hubCredentialSDSName(analystCredentialSlug), egresswire.DefaultCredentialSDSDir + "/analyst-analyst-token"} {
 		if !strings.Contains(analystSDS, want) {
 			t.Errorf("analyst SDS document missing %q: %q", want, analystSDS)
 		}
+	}
+	if strings.Contains(analystSDS, TokenSecretName(spec.SessionID)) {
+		t.Errorf("analyst SDS document must not embed the per-session Secret name (issue #413): %q", analystSDS)
 	}
 
 	pod := BuildSandboxPod(cfg, spec)
@@ -715,4 +750,41 @@ func mustSinkEndpoint(t *testing.T, hubURL string) egresswire.CredentialProxyEnd
 		t.Fatalf("parseCredentialEndpoint: %v", err)
 	}
 	return ep
+}
+
+// TestSharedBootstrapCMSpecIndependent pins the issue #413 contract: the
+// shared sandbox-envoy-bootstrap ConfigMap renders spec-independently — the
+// analyst hop/SDS render for every session kind, and no per-session Secret
+// name (TokenSecretName(spec.SessionID)) leaks into any key or value — so
+// concurrent analyst + interactive sessions never mutate the shared CM.
+func TestSharedBootstrapCMSpecIndependent(t *testing.T) {
+	cfg := credProxyTestCfg().WithDefaults()
+
+	analystSpec := credProxyTestSpec()
+	analystSpec.SessionKind = sessions.KindAnalyst
+	analystSpec.AnalystToken = "an_sess-analyst.deadbeef"
+	interactiveA := credProxyTestSpec()
+	interactiveB := credProxyTestSpec()
+	interactiveB.SessionID = "019dbbc7-4444-4444-5555-777788889999"
+	interactiveB.SessionName = "other-interactive"
+
+	var base map[string]string
+	for _, spec := range []hub.SpawnSpec{analystSpec, interactiveA, interactiveB, interactiveA} {
+		cm, err := BuildEnvoyBootstrapConfigMap(cfg, spec)
+		if err != nil {
+			t.Fatalf("BuildEnvoyBootstrapConfigMap(%s): %v", spec.SessionKind, err)
+		}
+		for key, doc := range cm.Data {
+			if strings.Contains(key, spec.SessionID) || strings.Contains(doc, spec.SessionID) || strings.Contains(doc, TokenSecretName(spec.SessionID)) {
+				t.Errorf("shared CM %s for kind %q embeds per-session content %q (issue #413)", key, spec.SessionKind, spec.SessionID)
+			}
+		}
+		if base == nil {
+			base = cm.Data
+			continue
+		}
+		if !reflect.DeepEqual(base, cm.Data) {
+			t.Errorf("bootstrap CM data drifted between kinds/sessions (issue #413):\nbase=%v\ngot=%v", base, cm.Data)
+		}
+	}
 }

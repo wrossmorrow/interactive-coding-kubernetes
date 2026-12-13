@@ -2152,3 +2152,155 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		}
 	})
 }
+
+// TestSharedBootstrapCMNotMutatedAcrossKindSpawns pins the issue #413
+// failure mode end-to-end against one PodSpawner: spawning an analyst
+// session and then interactive sessions must not mutate the shared
+// sandbox-envoy-bootstrap ConfigMap (no Update action, byte-identical data),
+// and every running pod's egress-creds projection must find all of its
+// ConfigMap-projected keys in the shared CM (no missing projected keys, in
+// either order or direction).
+func TestSharedBootstrapCMNotMutatedAcrossKindSpawns(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cfg := PodConfig{
+		Namespace:         "interactive-sessions",
+		EgressBackend:     EgressBackendEnvoy,
+		GatewaySecretName: "agent-gateway-token",
+	}.WithDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	spawner := NewPodSpawner(cs, cfg, nil)
+	spawner.skipHealthCheck = true
+
+	hubURL := "http://session-hub.session-system.svc.cluster.local:8787"
+	mkSpec := func(id, name string, kind sessions.Kind) hub.SpawnSpec {
+		s := hub.SpawnSpec{
+			SessionID:   id,
+			SessionName: name,
+			SessionKind: kind,
+			Repo:        "wrossmorrow/k8s-agents",
+			HubURL:      hubURL,
+			HubToken:    "tok-" + name,
+		}
+		if kind == sessions.KindAnalyst {
+			s.AnalystToken = "an_" + name + ".deadbeef"
+		}
+		return s
+	}
+	promote := func(sessionID, ip string) {
+		go func() {
+			for i := 0; i < 200; i++ {
+				time.Sleep(25 * time.Millisecond)
+				pod, err := cs.CoreV1().Pods(cfg.Namespace).Get(context.Background(), PodName(sessionID), metav1.GetOptions{})
+				if err != nil {
+					continue
+				}
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.PodIP = ip
+				_, _ = cs.CoreV1().Pods(cfg.Namespace).UpdateStatus(context.Background(), pod, metav1.UpdateOptions{})
+				return
+			}
+		}()
+	}
+
+	spawn := func(spec hub.SpawnSpec, ip string) {
+		promote(spec.SessionID, ip)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if _, err := spawner.Spawn(ctx, spec); err != nil {
+			t.Fatalf("Spawn(%s/%s): %v", spec.SessionKind, spec.SessionID, err)
+		}
+	}
+
+	analystSpec := mkSpec("019dbbc7-1111-2222-3333-444455556667", "analyst-a", sessions.KindAnalyst)
+	interactiveSpec := mkSpec("019dbbc7-3333-4444-5555-666677778888", "interactive-a", sessions.KindInteractive)
+	secondSpec := mkSpec("019dbbc7-5555-6666-7777-888899990000", "interactive-b", sessions.KindInteractive)
+
+	spawn(analystSpec, "10.42.0.11")
+	spawn(interactiveSpec, "10.42.0.12")
+	spawn(secondSpec, "10.42.0.13")
+
+	// No Update may ever hit the shared bootstrap ConfigMap: one create and
+	// byte-identical data across the analyst + interactive spawns.
+	for _, action := range cs.Actions() {
+		if action.GetVerb() != "update" || action.GetResource().Resource != "configmaps" {
+			continue
+		}
+		ua, ok := action.(fstesting.UpdateAction)
+		if !ok {
+			continue
+		}
+		if cm, ok := ua.GetObject().(*corev1.ConfigMap); ok && cm.Name == cfg.EnvoyBootstrapConfigMapName {
+			t.Errorf("shared bootstrap ConfigMap was updated on spawn (issue #413): %+v", cm.Data)
+		}
+	}
+
+	cm, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), cfg.EnvoyBootstrapConfigMapName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get bootstrap ConfigMap: %v", err)
+	}
+	sdsKeys := map[string]bool{}
+	for k, doc := range cm.Data {
+		if strings.HasPrefix(k, "sds-") {
+			sdsKeys[k] = true
+		}
+		if strings.Contains(k, "pi-sess-") || strings.Contains(doc, "pi-sess-") {
+			t.Errorf("shared bootstrap CM %s embeds per-session content %q (issue #413)", k, doc)
+		}
+	}
+	if len(sdsKeys) != 3 || !sdsKeys[egresswire.CredentialSDSFileForSlug(gatewayCredentialSlug)] ||
+		!sdsKeys[egresswire.CredentialSDSFileForSlug(sessionSinkCredentialSlug)] ||
+		!sdsKeys[egresswire.CredentialSDSFileForSlug(analystCredentialSlug)] {
+		t.Fatalf("shared CM SDS keys = %v, want the kind-invariant gateway+session-sink+analyst set", sdsKeys)
+	}
+
+	// Every spawned pod must project exactly the SDS keys the shared CM
+	// carries — a pod restarted after ANY other-kind spawn still finds every
+	// projected key (no missing projected keys, the #413 wedge).
+	pods, err := cs.CoreV1().Pods(cfg.Namespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list pods: %v", err)
+	}
+	if len(pods.Items) != 3 {
+		t.Fatalf("pod count = %d, want 3", len(pods.Items))
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		credVol := findVolume(pod.Spec.Volumes, credentialVolumeName)
+		if credVol == nil || credVol.Projected == nil {
+			t.Fatalf("pod %s missing the egress-creds volume", pod.Name)
+		}
+		projected := map[string]bool{}
+		hasAnalystTokenItem := false
+		for _, src := range credVol.Projected.Sources {
+			if src.ConfigMap != nil && src.ConfigMap.Name == cfg.EnvoyBootstrapConfigMapName {
+				for _, it := range src.ConfigMap.Items {
+					projected[it.Path] = true
+				}
+			}
+			if src.Secret != nil && src.Secret.Name == TokenSecretName(pod.Labels[LabelSessionID]) {
+				for _, it := range src.Secret.Items {
+					if it.Path == "analyst-analyst-token" {
+						hasAnalystTokenItem = true
+					}
+				}
+			}
+		}
+		for k := range sdsKeys {
+			if !projected[k] {
+				t.Errorf("pod %s does not project shared CM key %s", pod.Name, k)
+			}
+		}
+		if len(projected) != len(sdsKeys) {
+			t.Errorf("pod %s projects %v, want exactly the shared CM SDS keys %v", pod.Name, projected, sdsKeys)
+		}
+		// The analyst bearer file projects only on the analyst pod (its
+		// Secret carries the analyst-token key); interactive pods must not
+		// project a missing key.
+		wantAnalystTokenItem := pod.Labels[LabelKind] == string(sessions.KindAnalyst)
+		if hasAnalystTokenItem != wantAnalystTokenItem {
+			t.Errorf("pod %s (kind %s) analyst-token item projected = %v, want %v", pod.Name, pod.Labels[LabelKind], hasAnalystTokenItem, wantAnalystTokenItem)
+		}
+	}
+}
