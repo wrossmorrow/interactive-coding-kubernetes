@@ -88,6 +88,7 @@ func main() {
 		k8sGatewaySecret       = flag.String("k8s-gateway-secret", os.Getenv("K8S_GATEWAY_SECRET"), "Secret name holding AGENT_GATEWAY_TOKEN in sandbox namespace")
 		k8sGitHubSecret        = flag.String("k8s-github-app-secret", os.Getenv("K8S_GITHUB_APP_SECRET"), "Secret name holding interactive author GitHub App PEM")
 		k8sGitHubCM            = flag.String("k8s-github-app-configmap", os.Getenv("K8S_GITHUB_APP_CONFIGMAP"), "ConfigMap name holding interactive GitHub App ID and installation ID")
+		k8sGitHubBroker        = flag.Bool("k8s-github-broker", envBool("K8S_GITHUB_BROKER", false), "route interactive sandbox GitHub traffic through the policy-gated in-pod gh-broker (EGR-15b): no /tokens mount in the agent container; requires --k8s-github-app-secret and a session repo (zero-repo sessions keep the legacy token mount); needs the broker-enabled agentrunner-github-auth base image")
 		k8sModelCatalogCM      = flag.String("k8s-model-catalog-configmap", envOr("K8S_MODEL_CATALOG_CONFIGMAP", "session-model-catalog"), "ConfigMap name holding models.json catalog in sandbox namespace")
 		k8sIdlePauseSec        = flag.Int("k8s-idle-pause-seconds", k8s.DefaultIdlePauseSeconds, "idle auto-pause timeout (seconds) for sandbox Pods")
 		k8sActiveDeadlineSec   = flag.Int("k8s-active-deadline-seconds", k8s.DefaultActiveDeadlineSeconds, "pod-level activeDeadlineSeconds backstop (seconds) for sandbox Pods; 0 disables the Kubernetes-level deadline")
@@ -325,6 +326,7 @@ func main() {
 			GatewaySecretName:                       *k8sGatewaySecret,
 			GitHubAppSecretName:                     *k8sGitHubSecret,
 			GitHubAppConfigMapName:                  *k8sGitHubCM,
+			GitHubBroker:                            *k8sGitHubBroker,
 			ModelCatalogConfigMap:                   *k8sModelCatalogCM,
 			IdlePauseSeconds:                        *k8sIdlePauseSec,
 			ActiveDeadlineSeconds:                   *k8sActiveDeadlineSec,

@@ -229,6 +229,14 @@ sandbox:
     createConfigMap: true
     appId: ""
     installationId: ""
+    # broker (EGR-15b, issue #436) opts interactive sandbox pods into the
+    # policy-gated in-pod GitHub broker: the agent container loses its
+    # /tokens mount and gh/git traffic rides gh-broker in the github-auth
+    # sidecar. Requires base images shipping gh-broker + the dual-mode gh
+    # shim (agentrunner-github-auth + toolchain images) and only affects
+    # interactive sessions with a repo; zero-repo interactive sessions
+    # keep the legacy /tokens mount (gh-broker needs GITHUB_REPO_NAME).
+    broker: false
 
 # EgressGrant escalation surface (issue #369): namespaces the hub lists
 # and decides egress.agentrunner.dev EgressGrant CRs in (e.g. sandbox

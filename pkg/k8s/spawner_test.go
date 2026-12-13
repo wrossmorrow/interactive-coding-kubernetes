@@ -104,6 +104,32 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected main container: %+v", pod.Spec.Containers)
 	}
 
+	// Broker mode is opt-in (default off, issue #436): the golden render is
+	// unchanged — the agent keeps the legacy /tokens mount and no container
+	// carries any broker env.
+	var agentTokensMount, hasBrokerEnv bool
+	for _, m := range pod.Spec.Containers[0].VolumeMounts {
+		if m.Name == "gh-token" && m.MountPath == "/tokens" && m.ReadOnly {
+			agentTokensMount = true
+		}
+	}
+	if !agentTokensMount {
+		t.Fatal("default (broker-disabled) render must keep the agent /tokens mount")
+	}
+	for _, ctr := range append(append([]corev1.Container{}, pod.Spec.Containers...), pod.Spec.InitContainers...) {
+		for _, ev := range ctr.Env {
+			if ev.Name == "AGENTRUNNER_GH_BROKER_URL" || ev.Name == "GH_BROKER_MODE" || ev.Name == "GH_BROKER_ADDR" {
+				hasBrokerEnv = true
+			}
+		}
+	}
+	if hasBrokerEnv {
+		t.Fatal("default (broker-disabled) render must not set broker env")
+	}
+	if cmd := strings.Join(pod.Spec.InitContainers[1].StartupProbe.Exec.Command, " "); cmd != "test -s /tokens/token" {
+		t.Fatalf("default github-auth StartupProbe = %q, want plain token check", cmd)
+	}
+
 	// Verify analyst sessions omit github-auth sidecar and wire analyst AGENTS.md + loopback /analyst credential proxy URL (no raw analyst token in env).
 	analystSpec := spec
 	analystSpec.SessionKind = sessions.KindAnalyst
@@ -126,6 +152,159 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 	}
 	if !hasAnalystMD || !hasAnalystURL || hasAnalystTok {
 		t.Fatalf("analyst pod env mismatch (hasAnalystMD=%v, hasAnalystURL=%v, hasAnalystTok=%v)", hasAnalystMD, hasAnalystURL, hasAnalystTok)
+	}
+}
+
+func TestBuildSandboxPodGitHubBroker(t *testing.T) {
+	cfg := PodConfig{
+		GatewaySecretName:      "agent-gateway-token",
+		GitHubAppSecretName:    "interactive-github-app",
+		GitHubAppConfigMapName: "interactive-github-app-config",
+		GitHubBroker:           true,
+	}.WithDefaults()
+
+	spec := hub.SpawnSpec{
+		SessionID:   "019dbbc7-1111-2222-3333-444455556677",
+		SessionName: "broker-push",
+		SessionKind: sessions.KindInteractive,
+		Repo:        "wrossmorrow/k8s-agents",
+		Toolchain:   "golang",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+		HubToken:    "scoped-secret",
+	}
+
+	pod := BuildSandboxPod(cfg, spec)
+
+	var gh *corev1.Container
+	for i := range pod.Spec.InitContainers {
+		if pod.Spec.InitContainers[i].Name == "github-auth" {
+			gh = &pod.Spec.InitContainers[i]
+		}
+	}
+	if gh == nil {
+		t.Fatal("broker-mode interactive pod must include the github-auth sidecar")
+	}
+	agent := pod.Spec.Containers[0]
+
+	// Zero readable GitHub bearer in the agent: no /tokens or gh-token
+	// volume mount; the gh-token volume itself still exists for the sidecar.
+	for _, m := range agent.VolumeMounts {
+		if m.MountPath == "/tokens" || m.Name == "gh-token" {
+			t.Fatalf("broker-mode agent must not mount %s at %s", m.Name, m.MountPath)
+		}
+	}
+	var hasGhTokenVolume bool
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == "gh-token" {
+			hasGhTokenVolume = true
+		}
+	}
+	if !hasGhTokenVolume {
+		t.Fatal("gh-token volume must still exist for the github-auth sidecar")
+	}
+
+	// Agent env: the dual-mode gh shim + insteadOf transport point at the
+	// loopback broker; GITHUB_REPO keeps feeding pi-sessiond's clone step.
+	agentEnv := map[string]string{}
+	for _, e := range agent.Env {
+		agentEnv[e.Name] = e.Value
+	}
+	if agentEnv["AGENTRUNNER_GH_BROKER_URL"] != "http://"+DefaultGitHubBrokerAddr {
+		t.Errorf("agent AGENTRUNNER_GH_BROKER_URL = %q, want http://%s", agentEnv["AGENTRUNNER_GH_BROKER_URL"], DefaultGitHubBrokerAddr)
+	}
+	if agentEnv["GITHUB_REPOSITORY"] != "wrossmorrow/k8s-agents" {
+		t.Errorf("agent GITHUB_REPOSITORY = %q, want wrossmorrow/k8s-agents", agentEnv["GITHUB_REPOSITORY"])
+	}
+	if agentEnv["GITHUB_REPO"] != "wrossmorrow/k8s-agents" {
+		t.Errorf("agent GITHUB_REPO = %q, want it kept for pi-sessiond's clone", agentEnv["GITHUB_REPO"])
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if !strings.Contains(agentEnv[key], "127.0.0.1") {
+			t.Errorf("agent %s = %q, want it to contain 127.0.0.1 so broker dials bypass envoy", key, agentEnv[key])
+		}
+	}
+
+	// github-auth env: write-mode broker on the shared addr, pinned to the
+	// single repo, and the envoy proxy env (issue #425) still present.
+	ghEnv := map[string]string{}
+	for _, e := range gh.Env {
+		ghEnv[e.Name] = e.Value
+	}
+	if ghEnv["GH_BROKER_MODE"] != "write" {
+		t.Errorf("github-auth GH_BROKER_MODE = %q, want write", ghEnv["GH_BROKER_MODE"])
+	}
+	if ghEnv["GH_BROKER_ADDR"] != DefaultGitHubBrokerAddr {
+		t.Errorf("github-auth GH_BROKER_ADDR = %q, want %s", ghEnv["GH_BROKER_ADDR"], DefaultGitHubBrokerAddr)
+	}
+	if ghEnv["GITHUB_REPO_NAME"] != "wrossmorrow/k8s-agents" {
+		t.Errorf("github-auth GITHUB_REPO_NAME = %q, want wrossmorrow/k8s-agents", ghEnv["GITHUB_REPO_NAME"])
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if ghEnv[key] != "http://127.0.0.1:10000" {
+			t.Errorf("github-auth %s = %q, want http://127.0.0.1:10000 (issue #425)", key, ghEnv[key])
+		}
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if !strings.Contains(ghEnv[key], "localhost,127.0.0.1,::1") {
+			t.Errorf("github-auth %s = %q, want it to contain localhost,127.0.0.1,::1", key, ghEnv[key])
+		}
+	}
+
+	// Both probes prove the broker listener is up (refresh.sh binds it after
+	// the first mint), not just the token file.
+	for _, probe := range []struct {
+		name string
+		p    *corev1.Probe
+	}{{"StartupProbe", gh.StartupProbe}, {"ReadinessProbe", gh.ReadinessProbe}} {
+		if probe.p == nil || probe.p.Exec == nil {
+			t.Fatalf("github-auth %s missing", probe.name)
+		}
+		cmd := strings.Join(probe.p.Exec.Command, " ")
+		if !strings.Contains(cmd, "test -s /tokens/token") {
+			t.Errorf("github-auth %s = %q, want token check", probe.name, cmd)
+		}
+		if !strings.Contains(cmd, "/dev/tcp/127.0.0.1/8585") {
+			t.Errorf("github-auth %s = %q, want broker listener dial", probe.name, cmd)
+		}
+	}
+
+	// Zero-repo interactive session: explicit legacy fallback — gh-broker
+	// cannot run without GITHUB_REPO_NAME, so render exactly as today.
+	zeroRepoSpec := spec
+	zeroRepoSpec.SessionID = "019dbbc7-1111-2222-3333-444455556688"
+	zeroRepoSpec.Repo = ""
+	zeroRepoPod := BuildSandboxPod(cfg, zeroRepoSpec)
+	zeroAgent := zeroRepoPod.Spec.Containers[0]
+	var zeroTokensMount bool
+	for _, m := range zeroAgent.VolumeMounts {
+		if m.Name == "gh-token" && m.MountPath == "/tokens" {
+			zeroTokensMount = true
+		}
+	}
+	if !zeroTokensMount {
+		t.Fatal("zero-repo session must keep the legacy /tokens mount")
+	}
+	for _, e := range zeroAgent.Env {
+		if e.Name == "AGENTRUNNER_GH_BROKER_URL" || e.Name == "GITHUB_REPOSITORY" {
+			t.Fatalf("zero-repo session must not set %s", e.Name)
+		}
+	}
+	var zeroGh *corev1.Container
+	for i := range zeroRepoPod.Spec.InitContainers {
+		if zeroRepoPod.Spec.InitContainers[i].Name == "github-auth" {
+			zeroGh = &zeroRepoPod.Spec.InitContainers[i]
+		}
+	}
+	if zeroGh == nil {
+		t.Fatal("zero-repo session must still include github-auth (legacy token mint)")
+	}
+	for _, e := range zeroGh.Env {
+		if e.Name == "GH_BROKER_MODE" || e.Name == "GH_BROKER_ADDR" || e.Name == "GITHUB_REPO_NAME" {
+			t.Fatalf("zero-repo session github-auth must not set %s", e.Name)
+		}
+	}
+	if cmd := strings.Join(zeroGh.StartupProbe.Exec.Command, " "); cmd != "test -s /tokens/token" {
+		t.Fatalf("zero-repo github-auth StartupProbe = %q, want plain token check", cmd)
 	}
 }
 
@@ -1517,6 +1696,9 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 		GatewaySecretName:      "agent-gateway-token",
 		GitHubAppSecretName:    "interactive-github-app",
 		GitHubAppConfigMapName: "interactive-github-app-config",
+		// GitHubBroker must not reach planner pods: the kind gate wins over
+		// the flag (issue #436) — no broker env, legacy /tokens render.
+		GitHubBroker: true,
 	}.WithDefaults()
 
 	pod := BuildSandboxPod(cfg, hub.SpawnSpec{
@@ -1550,7 +1732,8 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 			}
 		}
 		for _, ev := range ctr.Env {
-			if strings.HasPrefix(ev.Name, "GITHUB_APP_") || ev.Name == "GITHUB_REPO_NAME" {
+			if strings.HasPrefix(ev.Name, "GITHUB_APP_") || ev.Name == "GITHUB_REPO_NAME" ||
+				ev.Name == "GH_BROKER_MODE" || ev.Name == "GH_BROKER_ADDR" || ev.Name == "AGENTRUNNER_GH_BROKER_URL" {
 				t.Fatalf("planner container %s must not set %s", ctr.Name, ev.Name)
 			}
 		}
