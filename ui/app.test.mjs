@@ -6538,7 +6538,7 @@ test("Card Detail survives SSE board refreshes and falls back when the card vani
   assert.equal(boardCardEls(env).length, 1, "board list returns for a vanished card");
 });
 
-// ── Card Detail "Diff & Review" tab (issue #286) ──
+// ── Card Detail Review / Diff tabs (issues #286, #419) ──
 
 // Evaluates an expression in the app's vm realm and returns the JSON-safe
 // result (cross-realm objects fail strict deepEqual otherwise).
@@ -6587,17 +6587,18 @@ function diffReviewBoard(prPatch = {}, cardPatch = {}) {
   return board;
 }
 
-// Boots the factory view, opens the card detail, switches to the Diff &
-// Review tab, and waits for the tab pane to mount.
+// Boots the factory view, opens the card detail, switches to the requested
+// Card Detail tab (opts.tab; default "Diff"), and waits for the pane to mount.
 async function bootDiffTab(prPatch = {}, opts = {}) {
-  const env = await bootApp({ storedView: "factory", boardResponse: diffReviewBoard(prPatch), ...opts });
+  const { tab = "Diff", ...rest } = opts;
+  const env = await bootApp({ storedView: "factory", boardResponse: diffReviewBoard(prPatch), ...rest });
   await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
   boardCardEls(env)[0].click();
   await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "card detail to render" });
-  const tab = findButtonByText(env.element("#board"), "Diff & Review");
-  assert.ok(tab, "Diff & Review tab present");
-  tab.click();
-  await waitFor(() => findChildrenByClass(env.element("#board"), "card-diff-tab").length === 1, { what: "diff tab to render" });
+  const tabBtn = findButtonByText(env.element("#board"), tab);
+  assert.ok(tabBtn, `${tab} tab present`);
+  tabBtn.click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-diff-tab").length === 1, { what: `${tab} pane to render` });
   return env;
 }
 
@@ -6674,10 +6675,13 @@ test("unified parser + split numbering carry correctly across hunks (issue #286)
   assert.deepEqual(parse(""), []);
 });
 
-test("Diff & Review lists files collapsed with status chip, counts, rename + no-patch notice (issue #286)", async () => {
+test("Diff tab lists files collapsed with status chip, counts, rename + no-patch notice (issue #286)", async () => {
   const env = await bootDiffTab({}, { prDiffBody: prDiffFixture });
   const board = env.element("#board");
   await waitFor(() => findChildrenByClass(board, "card-diff-file").length === 3, { what: "file rows" });
+  // Diff pane owns the file list only — never the review entries (#419).
+  assert.equal(findChildrenByClass(board, "card-review").length, 0, "no review entries in the Diff pane");
+  assert.ok(!textTree(board).includes("No reviews yet."), "no reviews section in the Diff pane");
   assert.equal(env.prDiffCalls().length, 1, "pr-diff fetched once on first tab open");
   const files = findChildrenByClass(board, "card-diff-file");
   for (const f of files) assert.equal(f.children[1].hidden, true, "file body collapsed by default");
@@ -6739,28 +6743,31 @@ test("Diff & Review lists files collapsed with status chip, counts, rename + no-
 
 test("PR action buttons gated by canWriteGitHub + open/unmerged/nondraft (issue #286)", async () => {
   // Write access + open, unmerged, non-draft PR → all three actions render.
-  const env = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture });
-  await waitFor(() => findChildrenByClass(env.element("#board"), "card-diff-file").length === 3, { what: "diff panel" });
+  const env = await bootDiffTab({}, { meResponse: writeMe, tab: "Review" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-pr-actions").length === 1, { what: "pr actions" });
   const board = env.element("#board");
   assert.ok(findButtonByText(board, "Approve"), "Approve renders");
   assert.ok(findButtonByText(board, "Enable auto-merge"), "Enable auto-merge renders");
   assert.ok(findButtonByText(board, "Squash & Merge"), "Squash & Merge renders");
   assert.ok(findButtonByText(board, "Approve").title.includes("automerge workflow"), "approve hint mentions automerge workflow");
+  // Review pane owns actions + reviews only — never the diff file list (#419).
+  assert.equal(findChildrenByClass(board, "card-diff-file").length, 0, "no diff file list in the Review pane");
+  assert.equal(env.prDiffCalls().length, 0, "no pr-diff fetch from the Review pane");
   // Read-only board → zero PR action buttons.
-  const ro = await bootDiffTab({}, { prDiffBody: prDiffFixture });
+  const ro = await bootDiffTab({}, { tab: "Review" });
   const roBoard = ro.element("#board");
   assert.equal(findButtonByText(roBoard, "Approve"), null, "no Approve without canWriteGitHub");
   assert.equal(findButtonByText(roBoard, "Squash & Merge"), null, "no merge without canWriteGitHub");
   // Merged PR.
-  const mg = await bootDiffTab({ merged: true, state: "closed" }, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  const mg = await bootDiffTab({ merged: true, state: "closed" }, { meResponse: writeMe, tab: "Review" });
   assert.equal(findButtonByText(mg.element("#board"), "Approve"), null, "no Approve on a merged PR");
   // Draft PR.
-  const dr = await bootDiffTab({ draft: true }, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  const dr = await bootDiffTab({ draft: true }, { meResponse: writeMe, tab: "Review" });
   assert.equal(findButtonByText(dr.element("#board"), "Approve"), null, "no Approve on a draft PR");
 });
 
 test("auto-merge button label flips with the automerge label and posts enabled (issue #286)", async () => {
-  const off = await bootDiffTab({ labels: [] }, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  const off = await bootDiffTab({ labels: [] }, { meResponse: writeMe, tab: "Review" });
   const offBtn = findButtonByText(off.element("#board"), "Enable auto-merge");
   assert.ok(offBtn, "Enable auto-merge without the label");
   assert.equal(findButtonByText(off.element("#board"), "Disable auto-merge"), null);
@@ -6769,7 +6776,7 @@ test("auto-merge button label flips with the automerge label and posts enabled (
   const call = off.prActionCalls().find((c) => c.url === "/api/board/pr/automerge");
   assert.deepEqual(call.body, { repo: "alpha/repo", pr_number: 77, enabled: true });
   // With the automerge label the label flips to Disable and posts enabled:false.
-  const on = await bootDiffTab({ labels: ["automerge"] }, { meResponse: writeMe, prDiffBody: prDiffFixture });
+  const on = await bootDiffTab({ labels: ["automerge"] }, { meResponse: writeMe, tab: "Review" });
   const onBtn = findButtonByText(on.element("#board"), "Disable auto-merge");
   assert.ok(onBtn, "Disable auto-merge with the label");
   onBtn.click();
@@ -6778,18 +6785,18 @@ test("auto-merge button label flips with the automerge label and posts enabled (
 });
 
 test("Approve posts /api/board/pr/review; Squash & Merge confirms and surfaces the 405 (issue #286)", async () => {
-  const env = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture });
-  await waitFor(() => findChildrenByClass(env.element("#board"), "card-diff-file").length === 3, { what: "diff panel" });
+  const env = await bootDiffTab({}, { meResponse: writeMe, tab: "Review" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-pr-actions").length === 1, { what: "pr actions" });
   findButtonByText(env.element("#board"), "Approve").click();
   await waitFor(() => env.prActionCalls().some((c) => c.url === "/api/board/pr/review"), { what: "review POST" });
   assert.deepEqual(env.prActionCalls().find((c) => c.url === "/api/board/pr/review").body, { repo: "alpha/repo", pr_number: 77 });
   // Confirm() declined → no merge POST.
-  const cancel = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture, confirmAnswer: false });
+  const cancel = await bootDiffTab({}, { meResponse: writeMe, tab: "Review", confirmAnswer: false });
   findButtonByText(cancel.element("#board"), "Squash & Merge").click();
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(cancel.prActionCalls().length, 0, "no merge POST when confirm() is declined");
   // Upstream 405 (merge conflict) surfaces in the feedback line.
-  const fail = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture, prActionFail: 405 });
+  const fail = await bootDiffTab({}, { meResponse: writeMe, tab: "Review", prActionFail: 405 });
   findButtonByText(fail.element("#board"), "Squash & Merge").click();
   await waitFor(() => fail.prActionCalls().length === 1, { what: "merge POST" });
   assert.deepEqual(fail.prActionCalls()[0].body, { repo: "alpha/repo", pr_number: 77, merge_method: "squash" });
@@ -6808,8 +6815,8 @@ test("PR action success re-enables buttons when the post-action board refresh fa
   // renderBoardError keeps the card detail open on a transient /api/board
   // failure; the Approve / auto-merge / Squash & Merge buttons must not stay
   // stuck disabled — setBusy(false) runs on the success path regardless.
-  const env = await bootDiffTab({}, { meResponse: writeMe, prDiffBody: prDiffFixture });
-  await waitFor(() => findChildrenByClass(env.element("#board"), "card-diff-file").length === 3, { what: "diff panel" });
+  const env = await bootDiffTab({}, { meResponse: writeMe, tab: "Review" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-pr-actions").length === 1, { what: "pr actions" });
   env.setBoardStatus(500);
   findButtonByText(env.element("#board"), "Approve").click();
   await waitFor(() => env.prActionCalls().some((c) => c.url === "/api/board/pr/review"), { what: "review POST" });
@@ -6838,7 +6845,7 @@ test("pr-diff 503 renders the GitHub-not-configured state with a PR link (issue 
   assert.equal(env.prDiffCalls().length, 1, "one pr-diff attempt");
 });
 
-test("Diff & Review renders bot + human reviews newest first, empty state otherwise (issue #286)", async () => {
+test("Review tab renders bot + human reviews newest first, empty state otherwise (issue #286)", async () => {
   const board = diffReviewBoard({
     reviews: [
       { user: { login: "ci-bot[bot]" }, state: "changes_requested", body: "please fix the diff", submitted_at: "2025-01-05T01:00:00Z", html_url: "https://github.com/alpha/repo/pull/77#pullrequestreview-1" },
@@ -6849,9 +6856,10 @@ test("Diff & Review renders bot + human reviews newest first, empty state otherw
   await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
   boardCardEls(env)[0].click();
   await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail" });
-  findButtonByText(env.element("#board"), "Diff & Review").click();
+  findButtonByText(env.element("#board"), "Review").click();
   await waitFor(() => findChildrenByClass(env.element("#board"), "card-review").length === 2, { what: "reviews" });
-  const entries = findChildrenByClass(env.element("#board"), "card-review");
+  const boardEl = env.element("#board");
+  const entries = findChildrenByClass(boardEl, "card-review");
   // Newest first: alice (02:00) then ci-bot[bot] (01:00).
   assert.ok(entries[0].children[0].children[0].classList.contains("card-review-user"), "plain user, not bot");
   assert.ok(!entries[0].children[0].children[0].classList.contains("bot"), "human login not bot-emphasized");
@@ -6862,13 +6870,16 @@ test("Diff & Review renders bot + human reviews newest first, empty state otherw
   assert.ok(chips[0].classList.contains("pass"));
   assert.equal(chips[1].textContent, "changes requested");
   assert.ok(chips[1].classList.contains("fail"));
+  // Review pane owns review entries only — never the diff file list (#419).
+  assert.equal(findChildrenByClass(boardEl, "card-diff-file").length, 0, "no diff file list in the Review pane");
   // No reviews on the fixture card → empty state.
-  const empty = await bootDiffTab({}, { prDiffBody: prDiffFixture });
+  const empty = await bootDiffTab({}, { prDiffBody: prDiffFixture, tab: "Review" });
   assert.ok(textTree(empty.element("#board")).includes("No reviews yet."), "reviews empty state");
 });
 
-test("Diff & Review empty state without a PR links the issue; cache survives SSE re-renders (issue #286)", async () => {
-  // No PR on the card → empty state with the issue link, no pr-diff fetch.
+test("Review + Diff empty state without a PR links the issue; diff cache survives SSE re-renders (issue #419)", async () => {
+  // No PR on the card → both panes show the same empty state with the issue
+  // link; no pr-diff fetch on either tab.
   const board = cardDetailBoard();
   board.cards[0].pr = null;
   board.cards[0].pr_number = 0;
@@ -6876,14 +6887,21 @@ test("Diff & Review empty state without a PR links the issue; cache survives SSE
   await waitFor(() => boardCardEls(noPr).length === 1, { what: "board card to render" });
   boardCardEls(noPr)[0].click();
   await waitFor(() => findChildrenByClass(noPr.element("#board"), "card-detail").length === 1, { what: "detail" });
-  findButtonByText(noPr.element("#board"), "Diff & Review").click();
-  await waitFor(() => findChildrenByClass(noPr.element("#board"), "card-diff-tab").length === 1, { what: "diff tab" });
-  assert.ok(textTree(noPr.element("#board")).includes("No PR on this card yet."), "empty state");
-  const issueLink = findChildrenByClass(noPr.element("#board"), "board-link").find((a) => a.textContent === "issue #42");
-  assert.ok(issueLink, "issue link in the empty state");
+  const noPrBoard = noPr.element("#board");
+  assert.equal(findChildrenByClass(noPrBoard, "card-detail-tab").length, 3, "tab bar has Overview/Review/Diff");
+  findButtonByText(noPrBoard, "Review").click();
+  await waitFor(() => findChildrenByClass(noPrBoard, "card-diff-tab").length === 1, { what: "review pane" });
+  assert.ok(textTree(noPrBoard).includes("No PR on this card yet."), "Review empty state");
+  const reviewIssueLink = findChildrenByClass(noPrBoard, "board-link").find((a) => a.textContent === "issue #42");
+  assert.ok(reviewIssueLink, "issue link in the Review empty state");
+  findButtonByText(noPrBoard, "Diff").click();
+  await waitFor(() => findChildrenByClass(noPrBoard, "card-diff-tab").length === 1, { what: "diff pane" });
+  assert.ok(textTree(noPrBoard).includes("No PR on this card yet."), "Diff empty state");
+  const issueLink = findChildrenByClass(noPrBoard, "board-link").find((a) => a.textContent === "issue #42");
+  assert.ok(issueLink, "issue link in the Diff empty state");
   assert.equal(issueLink.href, "https://github.com/alpha/repo/issues/42");
   assert.equal(noPr.prDiffCalls().length, 0, "no pr-diff fetch without a PR");
-  assert.equal(noPr.element("#board") && findButtonByText(noPr.element("#board"), "Approve"), null, "no action buttons without a PR");
+  assert.equal(noPrBoard && findButtonByText(noPrBoard, "Approve"), null, "no action buttons without a PR");
   // Cache behavior: SSE-driven in-place re-renders reuse the cached promise;
   // only the Refresh button busts it.
   const b2 = cardDetailBoard();
@@ -6891,7 +6909,7 @@ test("Diff & Review empty state without a PR links the issue; cache survives SSE
   await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
   boardCardEls(env)[0].click();
   await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail" });
-  findButtonByText(env.element("#board"), "Diff & Review").click();
+  findButtonByText(env.element("#board"), "Diff").click();
   await waitFor(() => env.prDiffCalls().length === 1, { what: "pr-diff fetch" });
   b2.cards[0].sessions.unshift({
     session_id: "sess_late", session_name: "late-run", session_kind: "interactive",
@@ -6902,13 +6920,13 @@ test("Diff & Review empty state without a PR links the issue; cache survives SSE
   env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:01Z" });
   await waitFor(() => env.boardCalls() > boardsBefore, { what: "board refetch" });
   await new Promise((r) => setTimeout(r, 30)); // let the in-place re-render land
-  assert.equal(findChildrenByClass(env.element("#board"), "card-diff-tab").length === 1, true, "still on the Diff & Review tab after the re-render");
+  assert.equal(findChildrenByClass(env.element("#board"), "card-diff-tab").length === 1, true, "still on the Diff tab after the re-render");
   assert.equal(env.prDiffCalls().length, 1, "no pr-diff refetch on the SSE-driven re-render");
   findButtonByText(env.element("#board"), "Refresh").click();
   await waitFor(() => env.prDiffCalls().length === 2, { what: "refresh busts the cache" });
 });
 
-test("Diff & Review file expansion survives SSE re-renders and resets on fresh open (issue #302)", async () => {
+test("Diff file expansion survives SSE re-renders and resets on fresh open (issue #302)", async () => {
   const env = await bootDiffTab({}, { prDiffBody: prDiffFixture });
   const board = env.element("#board");
   await waitFor(() => findChildrenByClass(board, "card-diff-file").length === 3, { what: "file rows" });
@@ -6931,7 +6949,7 @@ test("Diff & Review file expansion survives SSE re-renders and resets on fresh o
   await waitFor(() => findChildrenByClass(board, "card-detail").length === 0, { what: "detail closed" });
   boardCardEls(env)[0].click();
   await waitFor(() => findChildrenByClass(board, "card-detail").length === 1, { what: "detail reopened" });
-  findButtonByText(board, "Diff & Review").click();
+  findButtonByText(board, "Diff").click();
   await waitFor(() => findChildrenByClass(board, "card-diff-file").length === 3, { what: "file rows after reopen" });
   for (const f of findChildrenByClass(board, "card-diff-file")) {
     assert.equal(f.children[1].hidden, true, "bodies collapsed again on fresh open");
@@ -6966,7 +6984,7 @@ test("card detail repaint restores focus to the rebuilt control (issue #357)", a
   assert.equal(env.document.activeElement, header2, "focus restored to the rebuilt control, not <body>");
   // Tab buttons carry stable identities too: focus one, repaint, expect it
   // back on the same tab.
-  const diffTab = findButtonByText(board, "Diff & Review");
+  const diffTab = findButtonByText(board, "Diff");
   diffTab.focus();
   assert.equal(env.document.activeElement, diffTab);
   const calls2 = env.boardCalls();
