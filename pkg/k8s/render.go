@@ -1077,6 +1077,13 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		if spec.Repo != "" {
 			ghEnv = append(ghEnv, corev1.EnvVar{Name: "GITHUB_REPO_NAME", Value: spec.Repo})
 		}
+		// Route github-auth's GitHub API traffic through the in-pod envoy
+		// listener (issue #425): with the EGR-01 gate enabled the NetworkPolicy
+		// drops direct api.github.com:443, so without proxy env the token can
+		// never be minted and the StartupProbe wedges the pod. Loopback stays
+		// in NO_PROXY for in-pod health checks; github-auth has no gateway/hub
+		// dependency, so the agent's extended noProxy list is not needed.
+		ghEnv = append(ghEnv, egresswire.ProxyEnv(proxyAddr, "localhost,127.0.0.1,::1")...)
 		initContainers = append(initContainers, corev1.Container{
 			Name:            "github-auth",
 			Image:           cfg.GitHubAuthImage,
