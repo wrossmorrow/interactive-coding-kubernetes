@@ -60,6 +60,11 @@ You are running in a sandboxed container with no access to the host.
   because of its own rules (not your code), stop and report what the check requires.
 - To read PR feedback, run `just pr-feedback <n>` every time you're asked; never rely
   on an earlier result. It includes inline review comments that `gh pr view` omits.
+- When `AGENTRUNNER_GH_BROKER_URL` is set, all GitHub access is brokered: only the bounded
+  `gh` surface works (`gh api`, `gh pr view|list|create|comment`, `gh issue view|comment`;
+  default repo from `GITHUB_REPOSITORY`); `gh repo clone` and `gh auth` are rejected by
+  design. `git clone`/`fetch`/`push` ride the local broker transparently (repo-local
+  `insteadOf`), and no GitHub token exists in the sandbox — never try to read one.
 
 # Protobuf
 

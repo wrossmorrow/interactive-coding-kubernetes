@@ -40,6 +40,11 @@ const (
 	EnvoySidecarUID         = int64(egresswire.EnvoySidecarUID)
 	DecisionPointSidecarUID = int64(egresswire.DecisionPointSidecarUID)
 	DefaultIdlePauseSeconds = 1200 // 20 minutes
+	// DefaultGitHubBrokerAddr is the loopback listener the policy-gated
+	// in-pod gh-broker (EGR-15b, issue #436) binds inside the github-auth
+	// sidecar; both the sidecar env and the agent's gh-shim env derive from
+	// githubBrokerBaseURL so they can never disagree.
+	DefaultGitHubBrokerAddr = "127.0.0.1:8585"
 	// DefaultActiveDeadlineSeconds is the pod-level Kubernetes backstop for
 	// wedged sandboxes (issue #434): when pi-sessiond's in-process idle-pause
 	// cannot fire, the kubelet still terminates the pod after 10h.
@@ -126,8 +131,16 @@ type PodConfig struct {
 	GatewaySecretKey         string
 	GitHubAppSecretName      string
 	GitHubAppConfigMapName   string
-	ModelCatalogConfigMap    string
-	EgressAllowlist          []string
+	// GitHubBroker opts interactive sandbox pods into the policy-gated
+	// in-pod GitHub broker (EGR-15b, issue #436): the agent container loses
+	// the /tokens mount and all GitHub traffic rides gh-broker in the
+	// github-auth sidecar via the toolchain's dual-mode gh shim. Inert
+	// without GitHubAppSecretName or a session repo (gh-broker exits without
+	// GITHUB_REPO_NAME); zero-repo interactive sessions keep the legacy
+	// /tokens mount.
+	GitHubBroker          bool
+	ModelCatalogConfigMap string
+	EgressAllowlist       []string
 	// Envoy-backend object names in Namespace (issue #368). Defaults keep the
 	// conventional unprefixed names; set them (e.g. to release-prefixed names)
 	// so multiple k8s-agents releases sharing one sandbox namespace do not
@@ -160,6 +173,12 @@ type PodConfig struct {
 	FlushIntervalSeconds  int
 	ServiceAccountName    string
 }
+
+// githubBrokerBaseURL is the loopback URL the toolchain gh shim dials and
+// pkg/workspace points git's insteadOf transport at in broker mode; the
+// github-auth sidecar binds DefaultGitHubBrokerAddr, so both sides derive
+// from the same constant and can never disagree.
+func githubBrokerBaseURL() string { return "http://" + DefaultGitHubBrokerAddr }
 
 // WithDefaults fills unset fields with hardened GKE Autopilot defaults.
 func (c PodConfig) WithDefaults() PodConfig {
@@ -1029,9 +1048,27 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	if len(credEps) > 0 {
 		volumes = append(volumes, credentialVolume(cfg, spec, credEps))
 	}
+	// Broker mode (issue #436): interactive sessions with a repo run all
+	// GitHub traffic through the gh-broker listener in the github-auth
+	// sidecar, so the agent container gets zero readable GitHub bearer —
+	// the /tokens mount is dropped and the gh shim + git insteadOf rewrite
+	// are pointed at the loopback broker. Zero-repo interactive sessions
+	// render exactly as today (gh-broker cannot run without
+	// GITHUB_REPO_NAME, and those sessions rely on the unrestricted token
+	// file); planner/analyst never mount github-auth at all.
+	brokerMode := cfg.GitHubBroker && cfg.GitHubAppSecretName != "" &&
+		kind != sessions.KindAnalyst && kind != sessions.KindPlanner && spec.Repo != ""
+	if brokerMode {
+		agentEnv = append(agentEnv,
+			corev1.EnvVar{Name: "AGENTRUNNER_GH_BROKER_URL", Value: githubBrokerBaseURL()},
+			corev1.EnvVar{Name: "GITHUB_REPOSITORY", Value: spec.Repo},
+		)
+	}
 	agentMounts := []corev1.VolumeMount{
 		{Name: "work", MountPath: "/work/repo"},
-		{Name: "gh-token", MountPath: "/tokens", ReadOnly: true},
+	}
+	if !brokerMode {
+		agentMounts = append(agentMounts, corev1.VolumeMount{Name: "gh-token", MountPath: "/tokens", ReadOnly: true})
 	}
 	if cfg.ModelCatalogConfigMap != "" {
 		volumes = append(volumes, corev1.Volume{
@@ -1093,6 +1130,16 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		if spec.Repo != "" {
 			ghEnv = append(ghEnv, corev1.EnvVar{Name: "GITHUB_REPO_NAME", Value: spec.Repo})
 		}
+		// Broker mode (issue #436): refresh.sh auto-launches gh-broker in
+		// write mode (interactive sessions push working branches / open PRs)
+		// once /tokens/token exists; GITHUB_REPO_NAME above pins it to the
+		// single allowed owner/repo (the broker exits without it).
+		if brokerMode {
+			ghEnv = append(ghEnv,
+				corev1.EnvVar{Name: "GH_BROKER_MODE", Value: "write"},
+				corev1.EnvVar{Name: "GH_BROKER_ADDR", Value: DefaultGitHubBrokerAddr},
+			)
+		}
 		// Route github-auth's GitHub API traffic through the in-pod envoy
 		// listener (issue #425): with the EGR-01 gate enabled the NetworkPolicy
 		// drops direct api.github.com:443, so without proxy env the token can
@@ -1100,6 +1147,15 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		// in NO_PROXY for in-pod health checks; github-auth has no gateway/hub
 		// dependency, so the agent's extended noProxy list is not needed.
 		ghEnv = append(ghEnv, egresswire.ProxyEnv(proxyAddr, "localhost,127.0.0.1,::1")...)
+		// Probes: beyond the minted token, broker mode must also prove the
+		// gh-broker listener is up (refresh.sh binds it AFTER the first
+		// mint), so agent's gh calls cannot race the bind. The bash TCP dial
+		// covers both; bash is in the Alpine sidecar image.
+		probeCmd := []string{"test", "-s", "/tokens/token"}
+		if brokerMode {
+			brokerHost, brokerPort, _ := net.SplitHostPort(DefaultGitHubBrokerAddr)
+			probeCmd = []string{"bash", "-c", "test -s /tokens/token && exec 3<>/dev/tcp/" + brokerHost + "/" + brokerPort}
+		}
 		initContainers = append(initContainers, corev1.Container{
 			Name:            "github-auth",
 			Image:           cfg.GitHubAuthImage,
@@ -1120,7 +1176,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 			},
 			StartupProbe: &corev1.Probe{
 				ProbeHandler: corev1.ProbeHandler{
-					Exec: &corev1.ExecAction{Command: []string{"test", "-s", "/tokens/token"}},
+					Exec: &corev1.ExecAction{Command: probeCmd},
 				},
 				InitialDelaySeconds: 1,
 				PeriodSeconds:       1,
@@ -1128,7 +1184,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 			},
 			ReadinessProbe: &corev1.Probe{
 				ProbeHandler: corev1.ProbeHandler{
-					Exec: &corev1.ExecAction{Command: []string{"test", "-s", "/tokens/token"}},
+					Exec: &corev1.ExecAction{Command: probeCmd},
 				},
 				InitialDelaySeconds: 1,
 				PeriodSeconds:       2,
