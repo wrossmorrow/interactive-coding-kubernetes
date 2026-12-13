@@ -522,6 +522,15 @@ func TestEnsureClonedBrokerModeRewritesGitHubURLs(t *testing.T) {
 	if strings.Contains(lc, "git-credential") {
 		t.Fatalf("no credential helper may be written in broker mode: %s", cfg)
 	}
+
+	// Inspect must report the raw repo identity (octo/cats), not the
+	// insteadOf-expanded broker URL: `git remote get-url origin` expands
+	// url.insteadOf and would degrade Repo to the bare "cats" segment,
+	// silently breaking PR auto-link on every daemon flush.
+	st := Inspect(context.Background(), dest)
+	if st.Repo != "octo/cats" {
+		t.Fatalf("Inspect.Repo = %q, want octo/cats (insteadOf must not leak into repo identity)", st.Repo)
+	}
 }
 
 func TestEnsureClonedChecksOutBranch(t *testing.T) {
