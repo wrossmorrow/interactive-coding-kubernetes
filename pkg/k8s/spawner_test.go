@@ -126,6 +126,51 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 	}
 }
 
+func TestBuildSandboxPodActiveDeadlineBackstop(t *testing.T) {
+	base := PodConfig{
+		GatewaySecretName:      "agent-gateway-token",
+		GitHubAppSecretName:    "interactive-github-app",
+		GitHubAppConfigMapName: "interactive-github-app-config",
+		ModelCatalogConfigMap:  "session-model-catalog",
+	}
+	spec := hub.SpawnSpec{
+		SessionID:   "019dbbc7-1111-2222-3333-444455556666",
+		SessionName: "deadline-backstop",
+		Repo:        "wrossmorrow/k8s-agents",
+		Toolchain:   "golang",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+		HubToken:    "scoped-secret",
+	}
+
+	// 0 (default) must leave pod.Spec.ActiveDeadlineSeconds unset: WithDefaults
+	// deliberately does NOT substitute DefaultActiveDeadlineSeconds so operators
+	// can pass 0 (e.g. -k8s-active-deadline-seconds=0) to disable the backstop.
+	unset := BuildSandboxPod(base.WithDefaults(), spec)
+	if unset.Spec.ActiveDeadlineSeconds != nil {
+		t.Fatalf("ActiveDeadlineSeconds = %d, want unset when configured as 0", *unset.Spec.ActiveDeadlineSeconds)
+	}
+
+	// Configured (> 0) must render onto the pod spec.
+	cfg := base.WithDefaults()
+	cfg.ActiveDeadlineSeconds = 60
+	pod := BuildSandboxPod(cfg, spec)
+	if pod.Spec.ActiveDeadlineSeconds == nil || *pod.Spec.ActiveDeadlineSeconds != 60 {
+		t.Fatalf("ActiveDeadlineSeconds = %v, want 60", pod.Spec.ActiveDeadlineSeconds)
+	}
+
+	// The operator-facing default constant must be the documented 10h backstop.
+	if DefaultActiveDeadlineSeconds != 36000 {
+		t.Fatalf("DefaultActiveDeadlineSeconds = %d, want 36000", DefaultActiveDeadlineSeconds)
+	}
+
+	// Negative values are rejected at Validate time.
+	bad := base.WithDefaults()
+	bad.ActiveDeadlineSeconds = -1
+	if err := bad.Validate(); err == nil {
+		t.Fatal("Validate must reject negative ActiveDeadlineSeconds")
+	}
+}
+
 func TestBuildSandboxNetworkPolicyBlocksMetadataAndLateralTraffic(t *testing.T) {
 	np := BuildSandboxNetworkPolicy(PodConfig{}.WithDefaults(), 0)
 	if len(np.Spec.Ingress) != 1 {

@@ -120,6 +120,10 @@ sandbox:
   gatewayEndpoint: http://agent-router.ai-gateway.svc.cluster.local:8080/v1
   gatewaySecretName: agent-gateway-token
   idlePauseSeconds: 1200
+  # Pod-level activeDeadlineSeconds backstop (issue #434): when pi-sessiond
+  # wedges and in-process idle-pause cannot fire, the kubelet terminates the
+  # pod after this many seconds (pod goes Failed / DeadlineExceeded). 0 disables.
+  activeDeadlineSeconds: 36000
   modelCatalogConfigMap: session-model-catalog
   # Sandbox egress backend ("envoy" is the only supported backend; "squid" has
   # been retired under EGR-00). Default envoy mode is the static Envoy

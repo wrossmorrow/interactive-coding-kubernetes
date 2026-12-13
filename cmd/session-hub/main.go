@@ -90,6 +90,7 @@ func main() {
 		k8sGitHubCM            = flag.String("k8s-github-app-configmap", os.Getenv("K8S_GITHUB_APP_CONFIGMAP"), "ConfigMap name holding interactive GitHub App ID and installation ID")
 		k8sModelCatalogCM      = flag.String("k8s-model-catalog-configmap", envOr("K8S_MODEL_CATALOG_CONFIGMAP", "session-model-catalog"), "ConfigMap name holding models.json catalog in sandbox namespace")
 		k8sIdlePauseSec        = flag.Int("k8s-idle-pause-seconds", k8s.DefaultIdlePauseSeconds, "idle auto-pause timeout (seconds) for sandbox Pods")
+		k8sActiveDeadlineSec   = flag.Int("k8s-active-deadline-seconds", k8s.DefaultActiveDeadlineSeconds, "pod-level activeDeadlineSeconds backstop (seconds) for sandbox Pods; 0 disables the Kubernetes-level deadline")
 		k8sEgressBackend       = flag.String("k8s-egress-backend", envOr("K8S_EGRESS_BACKEND", k8s.EgressBackendEnvoy), "sandbox egress proxy backend: envoy (only supported backend; squid has been retired)")
 		k8sEgressDynamicGrants = flag.Bool("k8s-egress-dynamic-grants", envBool("K8S_EGRESS_DYNAMIC_GRANTS", false), "use the dynamic-grants model: per-pod decision-point ext_proc sidecar + EgressGrant CR watches + central proctor escalation (false (default) renders the static Envoy bootstrap with the allowlist enforced in-pod; the decision-point/proctor flags below are inert in static mode)")
 		k8sEnvoyImage          = flag.String("k8s-envoy-image", envOr("K8S_ENVOY_IMAGE", k8s.DefaultEnvoyImage), "Envoy sidecar image when --k8s-egress-backend=envoy")
@@ -326,6 +327,7 @@ func main() {
 			GitHubAppConfigMapName:                  *k8sGitHubCM,
 			ModelCatalogConfigMap:                   *k8sModelCatalogCM,
 			IdlePauseSeconds:                        *k8sIdlePauseSec,
+			ActiveDeadlineSeconds:                   *k8sActiveDeadlineSec,
 			FlushIntervalSeconds:                    *flushIntervalSec,
 			EnvoyBootstrapConfigMapName:             *k8sEnvoyBootstrapCM,
 			DecisionPointServerOptionsConfigMapName: *k8sDPOptionsCM,

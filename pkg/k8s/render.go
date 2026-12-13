@@ -35,14 +35,18 @@ const (
 	DefaultSessiondPort        = 8787
 	// Envoy egress topology constants are pinned to the shared pkg/egresswire
 	// contract so the render and the sidecar builders can never disagree.
-	DefaultEnvoyProxyPort     = egresswire.DefaultEgressProxyPort
-	EnvoyHealthPort           = egresswire.DecisionPointHealthPort
-	EnvoySidecarUID           = int64(egresswire.EnvoySidecarUID)
-	DecisionPointSidecarUID   = int64(egresswire.DecisionPointSidecarUID)
-	DefaultIdlePauseSeconds   = 1200 // 20 minutes
-	EgressBackendEnvoy        = "envoy"
-	DefaultEnvoyImage         = "envoyproxy/envoy:v1.40-latest"
-	DefaultDecisionPointImage = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0"
+	DefaultEnvoyProxyPort   = egresswire.DefaultEgressProxyPort
+	EnvoyHealthPort         = egresswire.DecisionPointHealthPort
+	EnvoySidecarUID         = int64(egresswire.EnvoySidecarUID)
+	DecisionPointSidecarUID = int64(egresswire.DecisionPointSidecarUID)
+	DefaultIdlePauseSeconds = 1200 // 20 minutes
+	// DefaultActiveDeadlineSeconds is the pod-level Kubernetes backstop for
+	// wedged sandboxes (issue #434): when pi-sessiond's in-process idle-pause
+	// cannot fire, the kubelet still terminates the pod after 10h.
+	DefaultActiveDeadlineSeconds = 36000 // 10 hours
+	EgressBackendEnvoy           = "envoy"
+	DefaultEnvoyImage            = "envoyproxy/envoy:v1.40-latest"
+	DefaultDecisionPointImage    = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0"
 	// decision-point v0.2.0 serves ext_proc on a pod-private Unix domain
 	// socket (deploy/decision-point.yaml at tag v0.2.0): envoy connects via
 	// the pipe: transport cluster; there is no TCP ext_proc port.
@@ -148,8 +152,13 @@ type PodConfig struct {
 	EgressGateDNSServers []string
 	SessiondPort         int32
 	IdlePauseSeconds     int
-	FlushIntervalSeconds int
-	ServiceAccountName   string
+	// ActiveDeadlineSeconds maps to pod.Spec.ActiveDeadlineSeconds as a
+	// Kubernetes-level backstop for wedged sandboxes (issue #434): 0 leaves
+	// the field unset (disabled); the CLI flag and chart default to
+	// DefaultActiveDeadlineSeconds so operators can pass 0 to opt out.
+	ActiveDeadlineSeconds int
+	FlushIntervalSeconds  int
+	ServiceAccountName    string
 }
 
 // WithDefaults fills unset fields with hardened GKE Autopilot defaults.
@@ -209,6 +218,10 @@ func (c PodConfig) WithDefaults() PodConfig {
 	if c.IdlePauseSeconds == 0 {
 		c.IdlePauseSeconds = DefaultIdlePauseSeconds
 	}
+	// NOTE: ActiveDeadlineSeconds is deliberately NOT defaulted here: 0 means
+	// "leave pod.Spec.ActiveDeadlineSeconds unset" (no backstop). The
+	// -k8s-active-deadline-seconds flag and sandbox.activeDeadlineSeconds chart
+	// value carry DefaultActiveDeadlineSeconds instead.
 	if c.FlushIntervalSeconds == 0 {
 		c.FlushIntervalSeconds = 30
 	}
@@ -263,6 +276,9 @@ func validateStaticEgressHost(host string) error {
 // allowlist, proctor address, Kubernetes API CIDRs, EGR-01 gate, and EGR-14a
 // gateway reachability) before rendering or spawning pods.
 func (c PodConfig) Validate() error {
+	if c.ActiveDeadlineSeconds < 0 {
+		return fmt.Errorf("active deadline seconds must be >= 0 (0 disables the pod-level backstop), got %d", c.ActiveDeadlineSeconds)
+	}
 	backend := strings.ToLower(strings.TrimSpace(c.EgressBackend))
 	if backend == "" {
 		backend = EgressBackendEnvoy
@@ -1179,6 +1195,15 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		dnsPolicy, dnsConfig := egresswire.EgressGateDNSLockdown(cfg.Namespace, cfg.EgressGateDNSServers)
 		pod.Spec.DNSPolicy = corev1.DNSPolicy(dnsPolicy)
 		pod.Spec.DNSConfig = &dnsConfig
+	}
+
+	// Issue #434: pod-level activeDeadlineSeconds backstop for wedged
+	// sandboxes. With RestartPolicy: Never, deadline expiry (reason
+	// DeadlineExceeded) leaves the pod Failed, so the hub surfaces the session
+	// as failed/closed instead of Running forever. 0 leaves the field unset.
+	if cfg.ActiveDeadlineSeconds > 0 {
+		activeDeadline := int64(cfg.ActiveDeadlineSeconds)
+		pod.Spec.ActiveDeadlineSeconds = &activeDeadline
 	}
 
 	return pod

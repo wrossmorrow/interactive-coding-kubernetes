@@ -127,6 +127,7 @@ spec:
             - --k8s-gateway-url={{ .Values.sandbox.gatewayEndpoint }}
             - --k8s-model-catalog-configmap={{ .Values.sandbox.modelCatalogConfigMap }}
             - --k8s-idle-pause-seconds={{ .Values.sandbox.idlePauseSeconds }}
+            - --k8s-active-deadline-seconds={{ .Values.sandbox.activeDeadlineSeconds }}
             - --k8s-egress-backend={{ $egressBackend }}
             - --k8s-envoy-bootstrap-configmap={{ include "k8s-agents.envoySandboxPrefix" . }}-sandbox-envoy-bootstrap
             {{- if $egressDynamicGrants }}
