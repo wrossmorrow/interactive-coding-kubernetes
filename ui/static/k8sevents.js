@@ -120,8 +120,8 @@ function k8sEventsRow(ev) {
   if (ev.reason) row.append(el("span", "k8s-event-reason", ev.reason));
   const obj = [ev.namespace, ev.objectName].filter(Boolean).join("/");
   if (obj) row.append(el("span", "k8s-event-object", obj));
-  if (ev.message) row.append(el("span", "k8s-event-message", oneLine(ev.message, 160)));
   if (ev.count > 1) row.append(el("span", "k8s-event-count", "×" + ev.count));
+  if (ev.message) row.append(el("span", "k8s-event-message", oneLine(ev.message, 160)));
   return row;
 }
 
@@ -135,13 +135,17 @@ function k8sEventsModalParams() {
   return params;
 }
 
-async function k8sEventsRefreshModal() {
+async function k8sEventsRefreshModal({ quiet = false } = {}) {
   const body = $("#k8s-events-body");
   if (!body) return;
   const seq = ++k8sEventsSeq;
   const params = k8sEventsModalParams();
-  body.replaceChildren();
-  body.append(el("div", "dim", "loading…"));
+  // Explicit open / filter changes paint a loading placeholder; 3s background
+  // poll ticks refresh in-place so the modal never flashes "loading…".
+  if (!quiet) {
+    body.replaceChildren();
+    body.append(el("div", "dim", "loading…"));
+  }
   try {
     const data = await k8sEventsGet(params);
     if (seq !== k8sEventsSeq || !k8sEventsModalIsOpen()) return;
@@ -161,14 +165,20 @@ async function k8sEventsRefreshModal() {
       k8sEvents.warnCount = events.length;
       k8sEventsPaintChip();
     }
+    const prevScrollTop = quiet ? body.scrollTop : 0;
     body.replaceChildren();
     if (!events.length) {
       body.append(el("div", "dim", "no matching events"));
       return;
     }
     for (const ev of events) body.append(k8sEventsRow(ev));
+    if (quiet) body.scrollTop = prevScrollTop;
   } catch {
     if (seq !== k8sEventsSeq) return;
+    // Preserve already-rendered rows (or "no matching events") across transient
+    // poll errors; only replace empty state or a superseded "loading…" stub.
+    const first = body.children && body.children[0];
+    if (quiet && first && first.textContent !== "loading…") return;
     body.replaceChildren();
     body.append(el("div", "k8s-events-error", "failed to load Kubernetes events"));
   }
@@ -189,7 +199,7 @@ function k8sEventsSyncTimers() {
 }
 
 function k8sEventsPollTick() {
-  if (k8sEventsModalIsOpen()) void k8sEventsRefreshModal();
+  if (k8sEventsModalIsOpen()) void k8sEventsRefreshModal({ quiet: true });
   if (k8sEventsProvision.active) void k8sEventsRefreshProvisionFeed();
   k8sEventsSyncTimers(); // re-derive: the state may have moved on since the last sync
 }
