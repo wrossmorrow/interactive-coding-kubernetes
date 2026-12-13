@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestTokenManagerReconcileSyncsToDurableToken(t *testing.T) {
@@ -184,7 +186,7 @@ func TestTokenManagerSigningKeyRevokeAndReconcile(t *testing.T) {
 		return "fresh-rpc-bearer", true
 	})
 	m.mu.Lock()
-	m.rpcTokens["s1"] = "stale-bearer"
+	m.rpcTokens["s1"] = rpcTokenEntry{token: "stale-bearer", fetchedAt: time.Now()}
 	m.mu.Unlock()
 	if m.Reconcile("s1") {
 		t.Fatal("Reconcile returned true in signing-key mode, want false")
@@ -193,10 +195,10 @@ func TestTokenManagerSigningKeyRevokeAndReconcile(t *testing.T) {
 		t.Fatalf("rpcLookup called %d times during Reconcile in key mode, want 1", rpcCalls)
 	}
 	m.mu.RLock()
-	cachedTok := m.rpcTokens["s1"]
+	cached := m.rpcTokens["s1"]
 	m.mu.RUnlock()
-	if cachedTok != "fresh-rpc-bearer" {
-		t.Fatalf("Reconcile left cached RPC bearer %q in key mode, want fresh-rpc-bearer", cachedTok)
+	if cached.token != "fresh-rpc-bearer" {
+		t.Fatalf("Reconcile left cached RPC bearer %q in key mode, want fresh-rpc-bearer", cached.token)
 	}
 }
 
@@ -243,16 +245,16 @@ func TestTokenManagerDaemonTokenCachesRPCLookup(t *testing.T) {
 	calls = 0
 	m.SetLookup(func(sessionID string) (string, bool) { return "session-tok", true })
 	m.mu.Lock()
-	m.rpcTokens["s1"] = "stale-bearer"
+	m.rpcTokens["s1"] = rpcTokenEntry{token: "stale-bearer", fetchedAt: time.Now()}
 	m.mu.Unlock()
 	if !m.Reconcile("s1") {
 		t.Fatal("Reconcile returned false, want true")
 	}
 	m.mu.RLock()
-	cachedTok := m.rpcTokens["s1"]
+	cachedEntry := m.rpcTokens["s1"]
 	m.mu.RUnlock()
-	if cachedTok != "rpc-bearer-1" {
-		t.Fatalf("Reconcile left cached RPC bearer %q, want rpc-bearer-1", cachedTok)
+	if cachedEntry.token != "rpc-bearer-1" {
+		t.Fatalf("Reconcile left cached RPC bearer %q, want rpc-bearer-1", cachedEntry.token)
 	}
 	if got, ok := m.daemonToken("s1"); !ok || got != "rpc-bearer-1" {
 		t.Fatalf("daemonToken after Reconcile = (%q, %v), want (rpc-bearer-1, true)", got, ok)
@@ -293,6 +295,92 @@ func TestTokenManagerDaemonTokenFallsBackToSessionToken(t *testing.T) {
 	btok := bare.Issue("s2")
 	if got, ok := bare.daemonToken("s2"); !ok || got != btok {
 		t.Fatalf("daemonToken without lookup = (%q, %v), want session token (%q, true)", got, ok, btok)
+	}
+}
+
+// TestTokenManagerDaemonTokenRPCTTL verifies that a cached daemon-RPC bearer
+// expires after rpcTokenTTL so a replica that never sees the rejoin's
+// Reconcile (hub.replicas>1 topology) re-resolves from the durable source
+// within one window instead of serving a stale bearer indefinitely.
+func TestTokenManagerDaemonTokenRPCTTL(t *testing.T) {
+	t.Parallel()
+	m := NewTokenManager()
+	m.rpcTokenTTL = 50 * time.Millisecond
+
+	bearer := "pre-rotation"
+	calls := 0
+	m.SetRPCLookup(func(sessionID string) (string, bool) {
+		calls++
+		return bearer, true
+	})
+
+	if got, ok := m.daemonToken("s1"); !ok || got != "pre-rotation" || calls != 1 {
+		t.Fatalf("first daemonToken = (%q, %v, calls=%d), want (pre-rotation, true, 1)", got, ok, calls)
+	}
+	// Within the TTL the cached value is served without a lookup.
+	if got, _ := m.daemonToken("s1"); got != "pre-rotation" || calls != 1 {
+		t.Fatalf("cached bearer re-resolved within TTL (calls=%d), want cached (calls=1)", calls)
+	}
+	// After the TTL the entry is stale: rotate the durable value and confirm
+	// the next daemonToken picks it up.
+	time.Sleep(80 * time.Millisecond)
+	bearer = "post-rotation"
+	if got, ok := m.daemonToken("s1"); !ok || got != "post-rotation" || calls != 2 {
+		t.Fatalf("daemonToken after TTL = (%q, %v, calls=%d), want (post-rotation, true, 2)", got, ok, calls)
+	}
+}
+
+// TestTokenManagerDaemonTokenStaleFillDoesNotClobberFresher verifies the
+// same-replica TOCTOU fix: a daemonToken lookup that started before the Secret
+// rotation (and read the old bearer) must not overwrite the cache entry that
+// refreshRPCToken installed from the post-rotation value.
+func TestTokenManagerDaemonTokenStaleFillDoesNotClobberFresher(t *testing.T) {
+	t.Parallel()
+	m := NewTokenManager()
+
+	var mu sync.Mutex
+	phase := "pre" // pre-rotation: block the lookup; post: return the new bearer
+	started := make(chan struct{})
+	release := make(chan struct{})
+	m.SetRPCLookup(func(sessionID string) (string, bool) {
+		mu.Lock()
+		p := phase
+		mu.Unlock()
+		if p == "pre" {
+			close(started)
+			<-release
+			return "old-bearer", true
+		}
+		return "new-bearer", true
+	})
+
+	result := make(chan string, 1)
+	go func() {
+		tok, _ := m.daemonToken("s1")
+		result <- tok
+	}()
+	<-started // daemonToken's lookup is in flight with the pre-rotation fetch stamp
+	// Let refreshRPCToken install the post-rotation bearer while the stale
+	// lookup is still blocked.
+	mu.Lock()
+	phase = "post"
+	mu.Unlock()
+	time.Sleep(20 * time.Millisecond) // ensure refresh's fetchedAt sorts after the stale fill
+	m.refreshRPCToken("s1")
+	close(release)
+
+	if got := <-result; got != "old-bearer" {
+		t.Fatalf("in-flight daemonToken returned %q, want its own pre-rotation value old-bearer", got)
+	}
+	m.mu.RLock()
+	cached := m.rpcTokens["s1"]
+	m.mu.RUnlock()
+	if cached.token != "new-bearer" {
+		t.Fatalf("stale fill clobbered the cache: token = %q, want new-bearer", cached.token)
+	}
+	// Subsequent calls serve the fresher bearer from the cache.
+	if got, ok := m.daemonToken("s1"); !ok || got != "new-bearer" {
+		t.Fatalf("daemonToken after stale fill = (%q, %v), want (new-bearer, true)", got, ok)
 	}
 }
 
