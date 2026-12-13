@@ -111,9 +111,10 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 // this replica's in-memory board view for a repo it never fetches stays
 // fresh. All current callers pass nil: claimed repos are applied too, so a
 // peer's webhook write to a repo this replica just claimed is not dropped —
-// the stale-record guards in applyBoardSnapshotLocked keep a peer's older
-// record from regressing this replica's newer in-memory state (see the
-// skip parameter's contract below and the PollOnce call site). The read is incremental (LoadBoardCacheSince with
+// the stale-record guards and merge semantics in applyBoardSnapshotLocked
+// keep a peer's older record from regressing this replica's newer in-memory
+// state (see the skip parameter's contract below and the PollOnce call
+// site). The read is incremental (LoadBoardCacheSince with
 // the boardWatermark high-water mark): only rows changed since the previous
 // refresh are decoded and compared, so steady-state cost is O(delta) instead
 // of a full-table reload per sweep. Fail-open: a load error is logged and
@@ -169,8 +170,15 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // (a merged card flipping back to "open" forever, since merged PRs change
 // no more on GitHub). Merge evidence stays exempt, mirroring the
 // board_webhooks.go stale guards: a late merged delivery on a stale record
-// still lands on the newer cached PR. Reviews merge per ID with the same
-// guard (a cached dismissed or strictly newer review wins).
+// still lands on the newer cached PR.
+//
+// Checks and runs merge instead of wholesale-replacing (see
+// mergeBoardChecks/mergeBoardRuns): check_run and workflow_run webhooks do
+// not bump pull.updated_at, so the envelope-level stale guard above never
+// fires for them — a peer's envelope (or its own older webhook state) can
+// lack checks/runs this replica received, and replacing would silently drop
+// them from the board. Reviews merge per ID with the same guard (a cached
+// dismissed or strictly newer review wins).
 func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
 	changed := false
 	now := time.Now()
@@ -324,21 +332,30 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 			if !stale {
 				if env.Pull != nil && env.Pull.HeadSHA != "" && len(env.Checks) > 0 {
 					ck := rec.Repo + "#" + env.Pull.HeadSHA
-					if !jsonDeepEqual(w.checksData[ck], env.Checks) {
+					// Merge by name (max ID wins), never wholesale-replace: a
+					// check_run webhook never bumps pull.updated_at, so a peer's
+					// record can carry neither this replica's just-received
+					// checks nor newer same-name state, and replacing would drop
+					// entries from the board.
+					merged := mergeBoardChecks(w.checksData[ck], env.Checks)
+					if !jsonDeepEqual(w.checksData[ck], merged) {
 						changed = true
 					}
-					w.checksData[ck] = env.Checks
+					w.checksData[ck] = merged
 				}
 				if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && (len(env.Runs) > 0 || env.RunsKnown) {
 					// Hydrate the run set's definitiveness regardless of whether
 					// the payload is empty: a definitively empty set (RunsKnown)
 					// must restore runsFetched, or the vacuous-terminal streak on
 					// this replica could never advance on 304-only sweeps.
+					// Runs merge by workflow key (newest CreatedAt wins), never
+					// wholesale-replace, for the same reason as checks above.
 					rk := rec.Repo + "#" + env.Pull.MergeCommitSHA
-					if !jsonDeepEqual(w.runsData[rk], env.Runs) {
+					merged := mergeBoardRuns(w.runsData[rk], env.Runs)
+					if !jsonDeepEqual(w.runsData[rk], merged) {
 						changed = true
 					}
-					w.runsData[rk] = env.Runs
+					w.runsData[rk] = merged
 					w.runsFetched[rk] = true
 				}
 			}
@@ -394,6 +411,71 @@ func mergeBoardReviews(cur, incoming []PullReview) []PullReview {
 	}
 	if appended {
 		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	}
+	return out
+}
+
+// mergeBoardChecks merges a store record's checks into the current in-memory
+// list, replacing per check name: an incoming check with the same name
+// replaces the cached one unless the cached run has a higher Id — mirroring
+// the webhookCheckRun stale guard — so a peer's stale record cannot drop or
+// regress this replica's newer check-run state (check_run webhooks do not
+// bump pull.updated_at, so the envelope stale guard in
+// applyBoardSnapshotLocked never fires for them). New names are appended;
+// the inputs are not mutated.
+func mergeBoardChecks(cur, incoming []CheckRunInfo) []CheckRunInfo {
+	out := make([]CheckRunInfo, 0, len(cur)+len(incoming))
+	out = append(out, cur...)
+	for _, r := range incoming {
+		idx := -1
+		for i := range out {
+			if out[i].Name == r.Name {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			if out[idx].Id > r.Id {
+				// Stale entry: the cached run for this name is newer.
+				continue
+			}
+			out[idx] = r
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// mergeBoardRuns merges a store record's runs into the current in-memory
+// list, replacing per workflow key (workflowKey: path, falling back to name):
+// an incoming run with the same workflow key replaces the cached one unless
+// the cached run is the same age or newer by CreatedAt — mirroring the
+// webhookWorkflowRun stale guard — so a peer's stale record cannot drop or
+// regress this replica's newer run state (workflow_run webhooks do not bump
+// pull.updated_at, so the envelope stale guard never fires for them). New
+// workflow keys are appended; the inputs are not mutated.
+func mergeBoardRuns(cur, incoming []ActionsRunInfo) []ActionsRunInfo {
+	out := make([]ActionsRunInfo, 0, len(cur)+len(incoming))
+	out = append(out, cur...)
+	for _, r := range incoming {
+		k := workflowKey(r)
+		idx := -1
+		for i := range out {
+			if workflowKey(out[i]) == k {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			if out[idx].CreatedAt >= r.CreatedAt {
+				// Same workflow, no newer payload: superseded/stale entry.
+				continue
+			}
+			out[idx] = r
+			continue
+		}
+		out = append(out, r)
 	}
 	return out
 }

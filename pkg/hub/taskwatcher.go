@@ -465,11 +465,14 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	// replica's own GitHub fetch (which can 304 on a stale ETag or miss
 	// entirely for terminal/skipped cards). Applying claimed-repo records is
 	// safe: the stale-record guards in applyBoardSnapshotLocked (updated_at
-	// for issues/PRs, submitted_at per review ID, merge evidence exempt)
-	// keep a peer's older store record from regressing this replica's newer
-	// in-memory state. The event-driven catch-up (StartPeerSync) covers
-	// webhook writes between ticks; this per-sweep refresh remains the
-	// backstop for missed notifications (live fan-out is drop-on-slow).
+	// for issues/PRs, submitted_at per review ID, merge evidence exempt) and
+	// the per-name/per-workflow merges for checks/runs (max ID / newest
+	// CreatedAt wins — check_run and workflow_run webhooks never bump
+	// pull.updated_at, so the envelope guard cannot protect them) keep a
+	// peer's older store record from dropping or regressing this replica's
+	// newer in-memory state. The event-driven catch-up (StartPeerSync)
+	// covers webhook writes between ticks; this per-sweep refresh remains
+	// the backstop for missed notifications (live fan-out is drop-on-slow).
 	if w.refreshUnclaimedRepos(ctx, nil) {
 		sweep.markChanged()
 	}

@@ -1393,3 +1393,182 @@ func TestBoardPollStaleWebhookReviewDoesNotRegressNewerReview(t *testing.T) {
 		t.Fatalf("B board after stale webhook review refresh = %+v, want review state approved (newer cached review wins)", cards)
 	}
 }
+
+// ---------- #441: split check_run/workflow_run delivery must merge, not replace ----------
+
+// TestBoardPollSplitCheckRunDeliveryKeepsBothReplicasChecks covers the
+// multi-replica check_run merge: check_run webhooks never bump
+// pull.updated_at, so the envelope-level stale guard cannot protect checks.
+// When split deliveries land on two replicas (B terminates {build}, A
+// terminates {test}), A's last-writer-wins store envelope lacks B's check —
+// applying it must MERGE per name (max ID wins), not wholesale-replace, or
+// B's board silently loses {build}. A later stale same-name delivery (lower
+// ID) must not regress B's newer check either.
+func TestBoardPollSplitCheckRunDeliveryKeepsBothReplicasChecks(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	meta := sessions.Metadata{
+		SessionID: "sess-441-ck", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 71,
+	}
+	seedBoardMeta(t, store, meta)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	shared := state.NewMemoryBoardCacheStore()
+	ctx := context.Background()
+	newFetcher := func() *fakeBoardFetcher {
+		fb := newFakeBoardFetcher()
+		// Identical updated_at on both replicas: the envelope stale guard
+		// never fires for split check_run deliveries.
+		fb.pulls["o/r#71"] = &hub.PullInfo{
+			Number: 71, Title: "PR", State: "open", HeadSHA: "h71", Base: "main",
+			UpdatedAt: "2026-01-01T00:00:00Z",
+		}
+		return fb
+	}
+
+	// Both replicas poll PR 71: B claims it; A (not due) hydrates B's
+	// envelope through the store refresh so its webhook write-through
+	// carries the PR payload.
+	fb := newFetcher()
+	wb := hub.NewTaskWatcher(srv, fb, time.Minute, hub.WithBoardCache(shared),
+		hub.WithWebhookBroadcastDebounce(0))
+	wb.PollOnce(ctx)
+	fa := newFetcher()
+	wa := hub.NewTaskWatcher(srv, fa, time.Minute, hub.WithBoardCache(shared),
+		hub.WithWebhookBroadcastDebounce(0))
+	wa.PollOnce(ctx)
+
+	// Split check_run delivery: B terminates {build,id=100}, then A
+	// terminates {test,id=200} — A's write-through (last writer wins)
+	// leaves the store envelope carrying only {test}.
+	wb.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "check_run",
+		CheckRun: &hub.GitHubWebhookCheckRun{
+			Action: "completed", ID: 100, Name: "build", Status: "completed",
+			Conclusion: "success", HeadSHA: "h71",
+			Repo: hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "check_run",
+		CheckRun: &hub.GitHubWebhookCheckRun{
+			Action: "completed", ID: 200, Name: "test", Status: "completed",
+			Conclusion: "success", HeadSHA: "h71",
+			Repo: hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+
+	// B's next sweep is refresh-only (the interval has not elapsed) and
+	// applies A's record: the merge must keep BOTH checks.
+	wb.PollOnce(ctx)
+	cards := wb.BoardCards([]sessions.Metadata{meta})
+	if len(cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(cards))
+	}
+	got := map[string]hub.BoardCheck{}
+	for _, ch := range cards[0].Checks {
+		got[ch.Name] = ch
+	}
+	if len(got) != 2 || got["build"].Id != 100 || got["test"].Id != 200 {
+		t.Fatalf("B board after applying peer record = %+v, want both build(id=100) and test(id=200)", cards[0].Checks)
+	}
+
+	// A stale same-name delivery (build re-runs with a lower ID on A,
+	// which never saw B's build) must not regress B's newer check through
+	// the store.
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "check_run",
+		CheckRun: &hub.GitHubWebhookCheckRun{
+			Action: "completed", ID: 90, Name: "build", Status: "completed",
+			Conclusion: "failure", HeadSHA: "h71",
+			Repo: hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+	wb.PollOnce(ctx)
+	cards = wb.BoardCards([]sessions.Metadata{meta})
+	if len(cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(cards))
+	}
+	for _, ch := range cards[0].Checks {
+		if ch.Name == "build" && (ch.Id != 100 || ch.Conclusion != "success") {
+			t.Fatalf("stale lower-ID build regressed B's check: %+v", cards[0].Checks)
+		}
+	}
+	if len(cards[0].Checks) != 2 {
+		t.Fatalf("checks after stale same-name delivery = %+v, want still exactly build+test", cards[0].Checks)
+	}
+}
+
+// TestBoardPollSplitRunDeliveryKeepsNewerRuns is the runs twin of
+// TestBoardPollSplitCheckRunDeliveryKeepsBothReplicasChecks: workflow_run
+// webhooks also never bump pull.updated_at, so applying a peer's merged-PR
+// run record must merge per workflow key (newest CreatedAt wins) instead of
+// wholesale-replacing — B's webhook-newer ci.yml run must not be clobbered
+// back to A's older failed ci.yml record (which would flip the card's main
+// build red).
+func TestBoardPollSplitRunDeliveryKeepsNewerRuns(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	meta := sessions.Metadata{
+		SessionID: "sess-441-rn", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 72,
+	}
+	seedBoardMeta(t, store, meta)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	shared := state.NewMemoryBoardCacheStore()
+	ctx := context.Background()
+	fb := newFakeBoardFetcher()
+	fb.pulls["o/r#72"] = &hub.PullInfo{
+		Number: 72, Title: "PR", State: "closed", Merged: true, HeadSHA: "h72",
+		MergedAt: "2026-01-01T00:00:00Z", MergeCommitSHA: "m72", Base: "main",
+		UpdatedAt: "2026-01-01T00:00:00Z",
+	}
+	wb := hub.NewTaskWatcher(srv, fb, time.Minute, hub.WithBoardCache(shared),
+		hub.WithWebhookBroadcastDebounce(0))
+	wb.PollOnce(ctx)
+	fa := newFakeBoardFetcher()
+	wa := hub.NewTaskWatcher(srv, fa, time.Minute, hub.WithBoardCache(shared),
+		hub.WithWebhookBroadcastDebounce(0))
+	wa.PollOnce(ctx)
+
+	// Split workflow_run delivery on the merge commit: B terminates the
+	// NEWER ci.yml run (success, 01-02), then A — which never saw B's
+	// delivery and has not refreshed since — terminates the OLDER ci.yml
+	// run (failed, 01-01). A's last-writer-wins envelope carries only the
+	// older failed run.
+	wb.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "workflow_run",
+		WorkflowRun: &hub.GitHubWebhookWorkflowRun{
+			Action: "completed", Event: "push", ID: 2, Name: "CI",
+			Path: ".github/workflows/ci.yml", HeadSHA: "m72", Status: "completed",
+			Conclusion: "success", HTMLURL: "http://x/ci-new",
+			CreatedAt: "2026-01-02T00:00:00Z",
+			Repo:      hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "workflow_run",
+		WorkflowRun: &hub.GitHubWebhookWorkflowRun{
+			Action: "completed", Event: "push", ID: 1, Name: "CI",
+			Path: ".github/workflows/ci.yml", HeadSHA: "m72", Status: "completed",
+			Conclusion: "failure", HTMLURL: "http://x/ci-old",
+			CreatedAt: "2026-01-01T00:00:00Z",
+			Repo:      hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+
+	// B's refresh-only sweep applies A's older record: the per-workflow-key
+	// merge (newest CreatedAt wins) must keep B's newer success run.
+	wb.PollOnce(ctx)
+	cards := wb.BoardCards([]sessions.Metadata{meta})
+	if len(cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(cards))
+	}
+	if cards[0].MainBuild == nil || cards[0].MainBuild.Conclusion != "success" || cards[0].MainBuild.HTMLURL != "http://x/ci-new" {
+		t.Fatalf("B main build after applying peer record = %+v, want the newer success ci.yml run", cards[0].MainBuild)
+	}
+}
