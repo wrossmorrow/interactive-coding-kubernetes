@@ -10077,3 +10077,47 @@ test("k8s events: the failed-provisioning banner retains the last Warning and st
   await new Promise((r) => setTimeout(r, 250));
   assert.equal(env.k8sEventsCalls().length, n, "no pod-event polling after provisioning failed");
 });
+
+test("k8s events: background poll ticks refresh quietly without flashing loading or wiping rows on transient errors", async () => {
+  let mode = "ok";
+  let releasePoll = null;
+  let pollCalls = 0;
+  const env = await bootApp({
+    k8sEventsPollMs: 40,
+    k8sEventsResponse: () => {
+      pollCalls++;
+      if (mode === "hold") {
+        return new Promise((resolve) => {
+          releasePoll = () => resolve(keEnabled([keWarn(), keWarn({ reason: "BackOff", count: 2 })]));
+        });
+      }
+      if (mode === "fail") return { _failNet: true };
+      return keEnabled();
+    },
+  });
+  await waitFor(() => env.element("#tb-events").hidden === false, { what: "events chip painted" });
+  env.element("#tb-events").click();
+  await waitFor(() => findChildrenByClass(env.element("#k8s-events-body"), "k8s-event").length === 1, { what: "initial event row painted" });
+  const body = env.element("#k8s-events-body");
+  body.scrollTop = 42;
+
+  // Next background poll tick: hold response in flight and verify rows stay visible.
+  mode = "hold";
+  const baseCalls = pollCalls;
+  await waitFor(() => pollCalls > baseCalls && typeof releasePoll === "function", { what: "background poll tick started" });
+  assert.equal(findChildrenByClass(body, "k8s-event").length, 1, "existing row remains visible while background poll is in flight");
+  assert.equal(textTree(body).includes("loading"), false, "background poll must not flash loading… placeholder");
+  releasePoll();
+  await waitFor(() => findChildrenByClass(body, "k8s-event").length === 2, { what: "updated poll rows painted" });
+  assert.equal(body.scrollTop, 42, "scrollTop preserved across quiet poll refresh");
+
+  // Transient error on a background poll tick keeps rendered rows intact.
+  mode = "fail";
+  const beforeFail = pollCalls;
+  await waitFor(() => pollCalls >= beforeFail + 2, { what: "transient error poll ticks" });
+  assert.equal(findChildrenByClass(body, "k8s-event").length, 2, "rendered rows preserved across transient poll failure");
+  assert.equal(findChildrenByClass(body, "k8s-events-error").length, 0, "transient poll error must not clobber rendered rows");
+
+  env.element("#k8s-events-modal-close").click();
+  assert.equal(env.element("#k8s-events-modal").hidden, true, "modal closed");
+});
