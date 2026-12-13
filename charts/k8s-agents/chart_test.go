@@ -897,3 +897,73 @@ func TestStaticEnvoyBackendOmitsDecisionPointAndProctor(t *testing.T) {
 		}
 	}
 }
+
+// TestStaticEnvoyModeWarnsOnLegacyDynamicKnobs pins issue #422's upgrade
+// guard: with dynamicGrants.enabled=false (static Envoy mode), setting any
+// legacy dynamic-era knob (kubernetesApiCidrs, gate*) renders a WARNING notice
+// (top-of-manifest YAML comment — Helm 3 has no warn template function)
+// pointing at sandbox.egress.dynamicGrants.enabled=true, instead of silently
+// dropping the decision-point/proctor stack. The render still succeeds
+// (notice, not fail), the default static render and the dynamic-grants render
+// emit no warning.
+func TestStaticEnvoyModeWarnsOnLegacyDynamicKnobs(t *testing.T) {
+	const warnFrag = "set sandbox.egress.dynamicGrants.enabled=true to preserve decision-point/proctor enforcement"
+
+	// Legacy knobs set with dynamic grants off: warn, but still render.
+	for _, tc := range []struct {
+		name    string
+		setArgs []string
+		knob    string
+	}{
+		{
+			name:    "kubernetesApiCidrs",
+			setArgs: []string{"sandbox.egress.kubernetesApiCidrs={10.96.0.1/32}"},
+			knob:    "kubernetesApiCidrs",
+		},
+		{
+			name: "gateAddress",
+			setArgs: []string{
+				"sandbox.egress.gateAddress=egress-gate.egress-gate.svc.cluster.local:9443",
+				"sandbox.egress.gateDNSServers={169.254.20.10}",
+			},
+			knob: "gateAddress",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			helm, err := exec.LookPath("helm")
+			if err != nil {
+				t.Skip("helm not found on PATH; skipping chart render test")
+			}
+			args := []string{"template", "k8s-agents", ".", "--namespace", "session-system",
+				"--set", "sandbox.egress.backend=envoy"}
+			for _, kv := range tc.setArgs {
+				args = append(args, "--set", kv)
+			}
+			out, err := exec.Command(helm, args...).CombinedOutput()
+			if err != nil {
+				t.Fatalf("expected the render to succeed (warn, not fail) with legacy knob %s: %v\n%s", tc.knob, err, out)
+			}
+			if !strings.Contains(string(out), warnFrag) {
+				t.Errorf("static-mode render with legacy knob %s missing the dynamicGrants opt-in warning, got:\n%s", tc.knob, out)
+			}
+			if !strings.Contains(string(out), tc.knob) {
+				t.Errorf("warning should name the offending knob %q, got:\n%s", tc.knob, out)
+			}
+		})
+	}
+
+	// Default static render (no legacy knobs): no warning.
+	if out := renderChart(t, "--set", "sandbox.egress.backend=envoy"); strings.Contains(out, warnFrag) {
+		t.Errorf("default static envoy render must not warn about dynamic-grants migration, got:\n%s", out)
+	}
+
+	// Dynamic grants explicitly enabled: no warning even with legacy knobs.
+	dynamic := renderChart(t,
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.dynamicGrants.enabled=true",
+		"--set", "sandbox.egress.kubernetesApiCidrs={10.96.0.1/32}",
+	)
+	if strings.Contains(dynamic, warnFrag) {
+		t.Errorf("dynamicGrants.enabled=true render must not warn, got:\n%s", dynamic)
+	}
+}

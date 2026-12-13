@@ -139,6 +139,11 @@ sandbox:
     # EgressGrant CR watches + proctor escalation) and restores the pre-#415
     # envoy render. approvals=rpc requires dynamicGrants.enabled=true — the
     # render fails fast otherwise.
+    # Upgrading from a pre-#415 envoy dynamic-grants install (issue #422)?
+    # The upgrade silently switches to static mode unless you set
+    # enabled=true: decision-point/proctor enforcement disappears and
+    # EgressGrant patches succeed with nothing watching them. Set enabled=true
+    # (keeping the CRD + proctor deployed) to preserve the two-sidecar model.
     dynamicGrants:
       enabled: false
     envoyImage: envoyproxy/envoy:v1.40-latest
