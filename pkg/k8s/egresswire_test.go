@@ -17,13 +17,13 @@ import (
 )
 
 // TestSandboxBootstrapSNIRetchekHop pins the core behavioral delta of the
-// pkg/egresswire migration (issue #393): the rendered bootstrap must carry
-// the tls_inspect / sni_ext_proc SNI re-check hop. CONNECT tunnels route
+// pkg/egresswire migration (issue #393): the dynamic-grants bootstrap must
+// carry the tls_inspect / sni_ext_proc SNI re-check hop. CONNECT tunnels route
 // through the tls_inspect internal listener (policy-checked on the real TLS
 // SNI) before any upstream dial, and the ext_proc hop is enforced over the
 // pod-private decision-point UDS.
 func TestSandboxBootstrapSNIRetchekHop(t *testing.T) {
-	cfg := PodConfig{EgressBackend: EgressBackendEnvoy}
+	cfg := PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true}
 	cm, err := BuildEnvoyBootstrapConfigMap(cfg, hub.SpawnSpec{})
 	if err != nil {
 		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
@@ -100,7 +100,7 @@ func egressGateTestSpec() hub.SpawnSpec {
 }
 
 func gatedEgressTestCfg() PodConfig {
-	cfg := PodConfig{EgressBackend: EgressBackendEnvoy}
+	cfg := PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true}
 	cfg.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
 	cfg.EgressGateCAConfigMap = "egress-gate-ca"
 	cfg.EgressGateTokenAudience = "agentrunner-egress-gate"
@@ -256,7 +256,7 @@ func TestEgressGatePodAndPolicyRender(t *testing.T) {
 // shared bootstrap template, no gate volumes exist, no DNS lockdown is
 // applied, and the internet-wide rule stays.
 func TestEgressGateUnchangedWhenUnset(t *testing.T) {
-	cfg := PodConfig{EgressBackend: EgressBackendEnvoy}.WithDefaults()
+	cfg := PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true}.WithDefaults()
 	pod := BuildSandboxPod(cfg, egressGateTestSpec())
 	if findVolume(pod.Spec.Volumes, egresswire.VolumeNameEgressGateToken) != nil ||
 		findVolume(pod.Spec.Volumes, egresswire.VolumeNameEgressGateCA) != nil {
@@ -379,4 +379,313 @@ func TestEgressGateValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestStaticEnvoyModeRenderOmitsDecisionPointAndProctor pins the static Envoy
+// mode of issue #415 (DynamicGrants=false, the zero value): a single envoy
+// native sidecar with an allowlist-enforced bootstrap, no decision-point
+// container, no ext_proc/proctor/kube-api-token volumes, no decision-point
+// ServiceAccount, and a NetworkPolicy without the Kubernetes-API and proctor
+// rules.
+func TestStaticEnvoyModeRenderOmitsDecisionPointAndProctor(t *testing.T) {
+	cfg := PodConfig{EgressBackend: EgressBackendEnvoy}.WithDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	pod := BuildSandboxPod(cfg, hub.SpawnSpec{})
+
+	// Exactly one envoy native sidecar; no decision-point container anywhere.
+	if len(pod.Spec.InitContainers) != 1 || pod.Spec.InitContainers[0].Name != "envoy" {
+		t.Fatalf("static mode must render only the envoy sidecar, got %v", pod.Spec.InitContainers)
+	}
+	envoy := pod.Spec.InitContainers[0]
+	if envoy.RestartPolicy == nil || *envoy.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+		t.Errorf("envoy sidecar must be a native sidecar with restartPolicy: Always")
+	}
+	for _, c := range append(slices.Clone(pod.Spec.InitContainers), pod.Spec.Containers...) {
+		if c.Name == "decision-point" {
+			t.Errorf("static mode must not render a decision-point container")
+		}
+	}
+
+	// The pod never carries the decision-point ServiceAccount (the empty
+	// "default" SA stays unbound) and automount stays off.
+	if pod.Spec.ServiceAccountName != "" {
+		t.Errorf("static mode must leave serviceAccountName empty, got %q", pod.Spec.ServiceAccountName)
+	}
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Errorf("automountServiceAccountToken must be false")
+	}
+
+	// Envoy-shaped volume set only: the bootstrap exists; every
+	// decision-point/proctor/API volume is gone, and envoy carries no ext_proc
+	// UDS mount (the ExtProcTCP no-UDS shape).
+	if findVolume(pod.Spec.Volumes, egresswire.VolumeNameEnvoyBootstrap) == nil {
+		t.Errorf("envoy-bootstrap volume must exist in static mode")
+	}
+	for _, name := range []string{
+		egresswire.VolumeNameServerOptions,
+		egresswire.VolumeNameDecisionPointExtProc,
+		egresswire.VolumeNameKubeAPIToken,
+		egresswire.VolumeNameProctorCA,
+		egresswire.VolumeNameProctorToken,
+	} {
+		if findVolume(pod.Spec.Volumes, name) != nil {
+			t.Errorf("static mode must not carry the %q volume", name)
+		}
+	}
+	for _, m := range envoy.VolumeMounts {
+		if m.Name == egresswire.VolumeNameDecisionPointExtProc {
+			t.Errorf("envoy must not mount the ext_proc UDS volume in static mode")
+		}
+	}
+
+	// Bootstrap: allowlist-enforced static render, no ext_proc / decision-point
+	// clusters, and byte-identical to the shared RenderStaticBootstrap output
+	// (no credentialed endpoint -> the credential-proxy pass is a no-op).
+	cm, err := BuildEnvoyBootstrapConfigMap(cfg, hub.SpawnSpec{})
+	if err != nil {
+		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+	}
+	bootstrap := cm.Data["envoy.yaml"]
+	want, err := egresswire.RenderStaticBootstrap(egresswire.StaticOptions{Domains: cfg.EgressAllowlist})
+	if err != nil {
+		t.Fatalf("RenderStaticBootstrap: %v", err)
+	}
+	if bootstrap != want {
+		t.Errorf("static bootstrap must equal the shared RenderStaticBootstrap output byte-for-byte")
+	}
+	for _, banned := range []string{
+		"envoy.filters.http.ext_proc",
+		"sni_ext_proc_cluster",
+		"pipe:",
+		egresswire.DecisionPointExtProcUDSPath,
+	} {
+		if strings.Contains(bootstrap, banned) {
+			t.Errorf("static bootstrap must not contain %q", banned)
+		}
+	}
+	for _, wantSub := range []string{
+		"dynamic_forward_proxy_cluster",
+		"*.github.com",
+		"EGRESS_HOST_NOT_ALLOWED",
+	} {
+		if !strings.Contains(bootstrap, wantSub) {
+			t.Errorf("static bootstrap missing %q", wantSub)
+		}
+	}
+	// Finding #1 (issue #417): egresswire expands "*.github.com" to
+	// one-or-more subdomain labels and NEVER matches the bare apex, so the
+	// default allowlist must carry its own "github.com" entry — otherwise
+	// `git clone https://github.com/...` 403s in every static-Envoy sandbox.
+	if !strings.Contains(bootstrap, "name: allow-github.com\n") {
+		t.Errorf("static bootstrap must allowlist the bare apex github.com (not only *.github.com)")
+	}
+
+	// NetworkPolicy: scoped DNS + gateway/hub + internet-wide rules; no
+	// Kubernetes-API placeholder rule and no proctor :8443 rule.
+	np := BuildSandboxNetworkPolicy(cfg, 8788)
+	for _, r := range np.Spec.Egress {
+		for _, to := range r.To {
+			if to.IPBlock != nil && to.IPBlock.CIDR == "192.0.2.1/32" {
+				t.Errorf("static mode must not render the Kubernetes-API placeholder rule")
+			}
+		}
+		if slices.ContainsFunc(r.Ports, func(p networkingv1.NetworkPolicyPort) bool {
+			return p.Port != nil && p.Port.IntVal == 8443
+		}) {
+			t.Errorf("static mode must not render the proctor :8443 rule")
+		}
+	}
+}
+
+// TestStaticEnvoyGateWorks pins that the EGR-01 gate knobs still function in
+// static mode: the gated static bootstrap carries the gate cluster + SDS
+// document, the gate volumes mount ONLY in the envoy sidecar, DNS lockdown
+// applies, and the NetworkPolicy renders the gate rule.
+func TestStaticEnvoyGateWorks(t *testing.T) {
+	cfg := gatedEgressTestCfg()
+	cfg.DynamicGrants = false
+	cfg = cfg.WithDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	pod := BuildSandboxPod(cfg, egressGateTestSpec())
+
+	if pod.Spec.DNSPolicy != corev1.DNSNone {
+		t.Errorf("pod dnsPolicy = %q, want None when the gate is enabled", pod.Spec.DNSPolicy)
+	}
+	if len(pod.Spec.InitContainers) != 1 || pod.Spec.InitContainers[0].Name != "envoy" {
+		t.Fatalf("static mode must render only the envoy sidecar, got %v", pod.Spec.InitContainers)
+	}
+	envoy := pod.Spec.InitContainers[0]
+	for _, c := range append(slices.Clone(pod.Spec.InitContainers), pod.Spec.Containers...) {
+		for _, m := range c.VolumeMounts {
+			if (m.Name == egresswire.VolumeNameEgressGateToken || m.Name == egresswire.VolumeNameEgressGateCA) && c.Name != "envoy" {
+				t.Errorf("%s mounted in %q; gate volumes must ONLY mount in envoy", m.Name, c.Name)
+			}
+		}
+	}
+	if !slices.ContainsFunc(envoy.VolumeMounts, func(m corev1.VolumeMount) bool {
+		return m.Name == egresswire.VolumeNameEgressGateToken
+	}) {
+		t.Errorf("envoy sidecar must mount the egress-gate-token volume when gating is on")
+	}
+	if findVolume(pod.Spec.Volumes, egresswire.VolumeNameEgressGateCA) == nil {
+		t.Errorf("egress-gate-ca volume must exist when gating is on")
+	}
+
+	cm, err := BuildEnvoyBootstrapConfigMap(cfg, hub.SpawnSpec{})
+	if err != nil {
+		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+	}
+	for _, want := range []string{"name: egress_gate", "credential_injector"} {
+		if !strings.Contains(cm.Data["envoy.yaml"], want) {
+			t.Errorf("gated static bootstrap missing %q", want)
+		}
+	}
+	sds := cm.Data[egresswire.EgressGateSDSFile]
+	if !strings.Contains(sds, "generic_secret") || !strings.Contains(sds, egresswire.EgressGateTokenFile) {
+		t.Errorf("gated static bootstrap ConfigMap must carry the %s SDS document", egresswire.EgressGateSDSFile)
+	}
+
+	np := BuildSandboxNetworkPolicy(cfg, 8788)
+	if !slices.ContainsFunc(np.Spec.Egress, func(r networkingv1.NetworkPolicyEgressRule) bool {
+		return slices.ContainsFunc(r.Ports, func(p networkingv1.NetworkPolicyPort) bool {
+			return p.Port != nil && p.Port.IntVal == 9443
+		})
+	}) {
+		t.Errorf("static gated NetworkPolicy must carry the egress-gate :9443 rule")
+	}
+}
+
+// TestValidateRejectsLeadingDotAllowlist pins the spelling guard of issue
+// #415: the canonical "*.example.com" spelling is accepted everywhere, and
+// the legacy leading-dot ".example.com" spelling is rejected (envoy backends
+// fail closed in Validate; the squid backend would otherwise emit a literal
+// "*.example.com" dstdomain entry, which Squid matches literally rather than
+// as a wildcard).
+func TestValidateRejectsLeadingDotAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		backend string
+		entry   string
+		wantErr bool
+	}{
+		{"envoy leading-dot default entry", EgressBackendEnvoy, ".github.com", true},
+		{"envoy star-spelling accepted", EgressBackendEnvoy, "*.github.com", false},
+		{"squid leading-dot rejected too", EgressBackendSquid, ".example.com", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := PodConfig{EgressBackend: tc.backend, EgressAllowlist: []string{tc.entry}}.WithDefaults()
+			err := cfg.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatalf("Validate() = nil, want error for entry %q", tc.entry)
+			}
+			if tc.wantErr && !strings.Contains(err.Error(), "*.example.com") && !strings.Contains(err.Error(), "*.github.com") {
+				t.Fatalf("Validate() error %q must suggest the *.example.com spelling", err)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// TestBuildEgressConfigMapSquidDstdomainTranslation pins finding #2 (issue
+// #417): Squid dstdomain does not treat "*" as a wildcard, so BuildEgressConfigMap
+// must translate "*.example.com" to the leading-dot ".example.com" spelling and
+// suppress a bare apex "example.com" shadowed by ".example.com" (Squid 5.x
+// rejects overlapping dstdomain entries).
+func TestBuildEgressConfigMapSquidDstdomainTranslation(t *testing.T) {
+	t.Run("default allowlist", func(t *testing.T) {
+		cfg := PodConfig{EgressBackend: EgressBackendSquid}.WithDefaults()
+		cm := BuildEgressConfigMap(cfg, "http://hub.interactive.svc.cluster.local:8787")
+		conf := cm.Data["squid.conf"]
+		for _, want := range []string{
+			"acl allowed_domains dstdomain .github.com\n",
+			"acl allowed_domains dstdomain .githubusercontent.com\n",
+			"acl allowed_domains dstdomain proxy.golang.org\n",
+		} {
+			if !strings.Contains(conf, want) {
+				t.Errorf("squid.conf missing %q", want)
+			}
+		}
+		if strings.Contains(conf, "*.") {
+			t.Errorf("squid.conf must not carry the literal \"*.\" spelling Squid matches literally, got:\n%s", conf)
+		}
+		// Squid 5.x rejects overlapping dstdomain entries: with .github.com
+		// present, the bare apex must be suppressed.
+		if strings.Contains(conf, "acl allowed_domains dstdomain github.com\n") {
+			t.Errorf("squid.conf must not carry the overlapping apex github.com alongside .github.com")
+		}
+	})
+	t.Run("apex + wildcard overlap is deduped", func(t *testing.T) {
+		cfg := PodConfig{
+			EgressBackend:   EgressBackendSquid,
+			EgressAllowlist: []string{"github.com", "*.github.com", "example.com"},
+			GatewayEndpoint: "",
+		}.WithDefaults()
+		cm := BuildEgressConfigMap(cfg, "")
+		conf := cm.Data["squid.conf"]
+		for _, want := range []string{
+			"acl allowed_domains dstdomain .github.com\n",
+			"acl allowed_domains dstdomain example.com\n",
+		} {
+			if !strings.Contains(conf, want) {
+				t.Errorf("squid.conf missing %q", want)
+			}
+		}
+		if strings.Contains(conf, "dstdomain github.com\n") {
+			t.Errorf("bare apex github.com must be suppressed when .github.com is present")
+		}
+	})
+}
+
+// TestValidateStaticEnvoyAllowlistAndInertFields pins finding #3 (issue #417):
+// in static Envoy mode (DynamicGrants=false) the proctor address and Kubernetes
+// API CIDRs are inert and must not fail Validate, while the allowlist itself is
+// validated against egresswire's static-render host rules so a bad entry fails
+// at hub startup instead of at every Spawn's render time.
+func TestValidateStaticEnvoyAllowlistAndInertFields(t *testing.T) {
+	t.Run("default allowlist valid", func(t *testing.T) {
+		cfg := PodConfig{EgressBackend: EgressBackendEnvoy}.WithDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() = %v, want nil", err)
+		}
+	})
+	t.Run("inert proctor + API CIDR fields ignored in static mode", func(t *testing.T) {
+		cfg := PodConfig{
+			EgressBackend:            EgressBackendEnvoy,
+			EgressProctorAddress:     "not a host:port",
+			KubernetesAPIEgressCIDRs: []string{"not-a-cidr"},
+		}.WithDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() = %v, want nil (both fields are inert in static mode)", err)
+		}
+	})
+	for _, entry := range []string{
+		"bad..host",
+		"https://github.com",
+		"*.bad_host",
+		"*.",
+		"-github.com",
+	} {
+		t.Run("invalid entry "+entry, func(t *testing.T) {
+			cfg := PodConfig{EgressBackend: EgressBackendEnvoy, EgressAllowlist: []string{entry}}.WithDefaults()
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate() = nil, want error for entry %q", entry)
+			}
+		})
+	}
+	t.Run("invalid proctor still rejected in dynamic mode", func(t *testing.T) {
+		cfg := PodConfig{
+			EgressBackend:        EgressBackendEnvoy,
+			DynamicGrants:        true,
+			EgressProctorAddress: "not a host:port",
+		}.WithDefaults()
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate() = nil, want error for the dynamic-mode proctor address")
+		}
+	})
 }

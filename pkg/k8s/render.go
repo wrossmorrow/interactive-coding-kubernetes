@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,12 +68,19 @@ const (
 )
 
 // DefaultEgressAllowlist covers GitHub and standard language package registries.
-// Note: Squid 5.x rejects overlapping dstdomain entries (e.g. both "github.com"
-// and ".github.com"), so wildcard entries like ".github.com" must not be paired
-// with their apex or subdomains.
+// Wildcard entries use the "*.example.com" spelling (Validate rejects legacy
+// leading-dot entries like ".example.com"; BuildEgressConfigMap translates the
+// wildcard to the leading-dot ".example.com" form Squid dstdomain requires —
+// Squid does not treat "*" as a wildcard — and suppresses the now-redundant
+// bare apex "example.com", since Squid 5.x rejects overlapping dstdomain
+// entries). The static-Envoy bootstrap likewise never matches the bare apex
+// with "*.example.com" (egresswire expands it to one-or-more subdomain
+// labels), so apex domains need their own "example.com" entry: without it,
+// plain https://github.com/... clones and pushes would 403 in static mode.
 var DefaultEgressAllowlist = []string{
-	".github.com",
-	".githubusercontent.com",
+	"github.com",
+	"*.github.com",
+	"*.githubusercontent.com",
 	"proxy.golang.org",
 	"sum.golang.org",
 	// proxy.golang.org redirects module zip downloads to storage.googleapis.com.
@@ -107,15 +115,22 @@ type PodConfig struct {
 	// (issue #385).
 	EgressProctorCAConfigMap   string
 	EgressProctorTokenAudience string
-	KubernetesAPIEgressCIDRs   []string
-	GitHubAuthImage            string
-	GatewayEndpoint            string
-	GatewaySecretName          string
-	GatewaySecretKey           string
-	GitHubAppSecretName        string
-	GitHubAppConfigMapName     string
-	ModelCatalogConfigMap      string
-	EgressAllowlist            []string
+	// DynamicGrants opts the envoy backend into the dynamic-grants model
+	// (issue #415): the per-pod decision-point ext_proc sidecar + EgressGrant
+	// CR watches + the central proctor. The zero value (false) selects the
+	// static Envoy mode (EGR-00): the allowlist is enforced inside the
+	// rendered bootstrap itself, so no decision-point sidecar, no EgressGrant
+	// CRD, and no proctor are required. It is inert on the squid backend.
+	DynamicGrants            bool
+	KubernetesAPIEgressCIDRs []string
+	GitHubAuthImage          string
+	GatewayEndpoint          string
+	GatewaySecretName        string
+	GatewaySecretKey         string
+	GitHubAppSecretName      string
+	GitHubAppConfigMapName   string
+	ModelCatalogConfigMap    string
+	EgressAllowlist          []string
 	// Envoy-backend object names in Namespace (issue #368). Defaults keep the
 	// conventional unprefixed names; set them (e.g. to release-prefixed names)
 	// so multiple k8s-agents releases sharing one sandbox namespace do not
@@ -230,6 +245,38 @@ func (c PodConfig) WithDefaults() PodConfig {
 	return c
 }
 
+// staticEgressHostLabelPattern matches one DNS label: alphanumeric at both
+// ends, hyphens only inside the label. It mirrors egresswire's internal
+// validateAllowlistHost rule for the static bootstrap render.
+var staticEgressHostLabelPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
+
+// validateStaticEgressHost validates one egress allowlist entry with the same
+// rules egresswire.RenderStaticBootstrap applies to its Domains input (an
+// optional "*." prefix followed by hostname labels each matching
+// [A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?, total length <= 253). PodConfig.Validate
+// uses it in static Envoy mode so a malformed allowlist fails at hub startup
+// instead of wedging every Spawn at render time. The leading-dot wildcard
+// spelling is rejected here too (a leading empty label cannot match the
+// label pattern).
+func validateStaticEgressHost(host string) error {
+	if len(host) == 0 {
+		return fmt.Errorf("host must not be empty")
+	}
+	if len(host) > 253 {
+		return fmt.Errorf("host %q exceeds 253 characters", host)
+	}
+	rest, isWildcard := strings.CutPrefix(host, "*.")
+	if isWildcard && rest == "" {
+		return fmt.Errorf("wildcard host %q has no domain after %q", host, "*.")
+	}
+	for _, label := range strings.Split(rest, ".") {
+		if !staticEgressHostLabelPattern.MatchString(label) {
+			return fmt.Errorf("host %q has invalid label %q (labels must match [A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)", host, label)
+		}
+	}
+	return nil
+}
+
 // Validate checks PodConfig fields (egress backend selection, Envoy port
 // constraint, proctor address, and Kubernetes API CIDRs) before rendering or
 // spawning pods.
@@ -237,6 +284,17 @@ func (c PodConfig) Validate() error {
 	backend := strings.ToLower(strings.TrimSpace(c.EgressBackend))
 	if backend == "" {
 		backend = EgressBackendSquid
+	}
+	// Fail closed on Squid-style leading-dot allowlist entries on every
+	// backend: the static-Envoy render feeds EgressAllowlist straight into
+	// egresswire.RenderStaticBootstrap, whose validateAllowlistHost rejects
+	// ".example.com" at render time — and a render-time failure would wedge
+	// every spawn, so the config itself must not carry the legacy spelling
+	// (use "*.example.com").
+	for _, raw := range c.EgressAllowlist {
+		if h := strings.ToLower(strings.TrimSpace(raw)); strings.HasPrefix(h, ".") {
+			return fmt.Errorf("egress allowlist entry %q uses the legacy leading-dot wildcard spelling; use %q", raw, "*"+h)
+		}
 	}
 	switch backend {
 	case EgressBackendSquid:
@@ -248,24 +306,41 @@ func (c PodConfig) Validate() error {
 		if c.ProxyPort != 0 && c.ProxyPort != DefaultEnvoyProxyPort {
 			return fmt.Errorf("custom proxy port %d is unsupported for egress backend %q (vendored bootstrap listens on 127.0.0.1:%d)", c.ProxyPort, backend, DefaultEnvoyProxyPort)
 		}
-		proctorAddr := strings.TrimSpace(c.EgressProctorAddress)
-		if proctorAddr == "" {
-			proctorAddr = DefaultEgressProctorAddress
-		}
-		host, portStr, err := net.SplitHostPort(proctorAddr)
-		if err != nil || strings.TrimSpace(host) == "" {
-			return fmt.Errorf("invalid egress proctor address %q: want host:port", proctorAddr)
-		}
-		if p, err := strconv.Atoi(portStr); err != nil || p < 1 || p > 65535 {
-			return fmt.Errorf("invalid egress proctor address port %q", proctorAddr)
-		}
-		for _, cidr := range c.KubernetesAPIEgressCIDRs {
-			trimmed := strings.TrimSpace(cidr)
-			if trimmed == "" {
-				continue
+		if c.DynamicGrants {
+			// Dynamic mode needs a usable proctor and (possibly) the
+			// Kubernetes API CIDRs; static mode never consumes either, so
+			// their validation is gated on the grants model instead of
+			// rejecting inert fields.
+			proctorAddr := strings.TrimSpace(c.EgressProctorAddress)
+			if proctorAddr == "" {
+				proctorAddr = DefaultEgressProctorAddress
 			}
-			if _, _, err := net.ParseCIDR(trimmed); err != nil {
-				return fmt.Errorf("invalid kubernetes API egress CIDR %q: %w", cidr, err)
+			host, portStr, err := net.SplitHostPort(proctorAddr)
+			if err != nil || strings.TrimSpace(host) == "" {
+				return fmt.Errorf("invalid egress proctor address %q: want host:port", proctorAddr)
+			}
+			if p, err := strconv.Atoi(portStr); err != nil || p < 1 || p > 65535 {
+				return fmt.Errorf("invalid egress proctor address port %q", proctorAddr)
+			}
+			for _, cidr := range c.KubernetesAPIEgressCIDRs {
+				trimmed := strings.TrimSpace(cidr)
+				if trimmed == "" {
+					continue
+				}
+				if _, _, err := net.ParseCIDR(trimmed); err != nil {
+					return fmt.Errorf("invalid kubernetes API egress CIDR %q: %w", cidr, err)
+				}
+			}
+		} else {
+			// Static mode (EGR-00) enforces the allowlist inside the rendered
+			// bootstrap itself; validate its entries up front with the same
+			// host rules egresswire.RenderStaticBootstrap applies, so a bad
+			// allowlist fails at hub startup instead of wedging every spawn at
+			// render time.
+			for _, raw := range c.EgressAllowlist {
+				if err := validateStaticEgressHost(strings.ToLower(strings.TrimSpace(raw))); err != nil {
+					return fmt.Errorf("invalid egress allowlist entry %q: %w", raw, err)
+				}
 			}
 		}
 		// Egress-gate (EGR-01) knobs: partial gate configuration is
@@ -332,8 +407,8 @@ func (c PodConfig) hasEgressGateKnobs() bool {
 }
 
 // envoySidecarOptions returns the shared pkg/egresswire sidecar options for
-// this PodConfig (dynamic/UDS mode: no ExtProcTCP opt-out, no allow-hosts
-// on the envoy container — the decision-point carries the allowlist).
+// this PodConfig (dynamic mode: no ExtProcTCP opt-out, no allow-hosts on the
+// envoy container — the decision-point carries the allowlist).
 func (c PodConfig) envoySidecarOptions() egresswire.SidecarOptions {
 	c = c.WithDefaults()
 	return egresswire.SidecarOptions{
@@ -346,6 +421,23 @@ func (c PodConfig) envoySidecarOptions() egresswire.SidecarOptions {
 		ServerOptionsConfigMapName: c.DecisionPointServerOptionsConfigMapName,
 		ProctorCAConfigMapName:     c.EgressProctorCAConfigMap,
 		Gate:                       c.egressGateOptions(),
+	}
+}
+
+// staticEnvoySidecarOptions returns the pkg/egresswire sidecar options for
+// the static Envoy mode (issue #415): the envoy container only, in the
+// no-UDS mount shape github-agent-runner's static buildEnvoySidecar uses
+// (ExtProcTCP: true — no ext_proc UDS socket exists because there is no
+// decision-point at all), and no allow-hosts (the allowlist lives inside the
+// static bootstrap, not the envoy container).
+func (c PodConfig) staticEnvoySidecarOptions() egresswire.SidecarOptions {
+	c = c.WithDefaults()
+	return egresswire.SidecarOptions{
+		EnvoyImage:             c.EnvoyImage,
+		ImagePullPolicy:        c.ImagePullPolicy,
+		BootstrapConfigMapName: c.EnvoyBootstrapConfigMapName,
+		Gate:                   c.egressGateOptions(),
+		ExtProcTCP:             true,
 	}
 }
 
@@ -437,25 +529,37 @@ func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, rp
 // BuildEgressConfigMap renders squid.conf for the per-pod egress-proxy sidecar.
 func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 	cfg = cfg.WithDefaults()
-	seen := map[string]struct{}{}
-	var domains []string
+	// Squid dstdomain does not treat "*" as a wildcard (entries match
+	// literally; wildcards need the leading-dot ".example.com" spelling), so
+	// translate the canonical "*.example.com" allowlist spelling — then drop
+	// any bare apex "example.com" shadowed by ".example.com", since Squid
+	// 5.x rejects overlapping dstdomain entries.
+	squidDomains := make(map[string]struct{}, len(cfg.EgressAllowlist)+2)
 	addHost := func(h string) {
 		h = strings.ToLower(strings.TrimSpace(h))
 		if h == "" {
 			return
 		}
-		if _, ok := seen[h]; ok {
-			return
+		if rest, ok := strings.CutPrefix(h, "*."); ok && rest != "" {
+			h = "." + rest
 		}
-		seen[h] = struct{}{}
-		domains = append(domains, h)
+		squidDomains[h] = struct{}{}
 	}
 	for _, d := range cfg.EgressAllowlist {
 		addHost(d)
 	}
 	addHost(urlHost(cfg.GatewayEndpoint))
 	addHost(urlHost(hubURL))
-	sort.Strings(domains)
+	var domainList []string
+	for h := range squidDomains {
+		if !strings.HasPrefix(h, ".") {
+			if _, covered := squidDomains["."+h]; covered {
+				continue
+			}
+		}
+		domainList = append(domainList, h)
+	}
+	sort.Strings(domainList)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "http_port 127.0.0.1:%d\n", cfg.ProxyPort)
@@ -464,7 +568,7 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 	b.WriteString("access_log stdio:/var/log/squid/access.log\n")
 	b.WriteString("cache_log /var/log/squid/cache.log\n")
 	b.WriteString("cache deny all\n")
-	for _, d := range domains {
+	for _, d := range domainList {
 		fmt.Fprintf(&b, "acl allowed_domains dstdomain %s\n", d)
 	}
 	b.WriteString("http_access allow allowed_domains\n")
@@ -485,22 +589,25 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 	}
 }
 
-// BuildEnvoyBootstrapConfigMap returns the ConfigMap carrying the dynamic-mode
-// Envoy forward-proxy bootstrap rendered by pkg/egresswire — the single source
-// of truth shared with agentrunner-envoyegress deployments (issue #393). The
-// rendered bootstrap carries the tls_inspect/sni_ext_proc SNI re-check hop:
-// CONNECT tunnels are policy-checked on the real TLS SNI before any upstream
-// dial. When the egress gate (EGR-01) is configured, the gated bootstrap is
-// rendered and the filesystem-SDS document (GateSDSDocument) is added under
-// the EgressGateSDSFile key the egress-gate-token volume projects. When the
-// gateway credential proxy (EGR-14a, issues #406 / #407) is active — the
-// envoy backend with a gateway Secret and/or a hub-side endpoint — the
-// bootstrap is additionally run through
-// egresswire.InjectCredentialProxy (loopback :10001 credential_proxy listener
-// + one credential_injector hop per endpoint) and one per-endpoint
-// credential SDS DiscoveryResponse (sds-<slug>.yaml, egresswire v0.5.1)
-// is stored under its own key for the egress-creds volume to project. With
-// no credentialed endpoint the injection is a
+// BuildEnvoyBootstrapConfigMap returns the ConfigMap carrying the envoy
+// forward-proxy bootstrap rendered by pkg/egresswire — the single source of
+// truth shared with agentrunner-envoyegress deployments (issue #393). The
+// mode depends on cfg.DynamicGrants: dynamic mode renders the
+// ext_proc/decision-point bootstrap (tls_inspect/sni_ext_proc SNI re-check
+// hop); static mode (the default, issue #415) renders the
+// RenderStaticBootstrap allowlist-enforced bootstrap with no ext_proc and
+// no decision-point cluster. When the egress gate (EGR-01) is configured,
+// the gate-aware bootstrap is rendered and the filesystem-SDS document
+// (GateSDSDocument) is added under the EgressGateSDSFile key the
+// egress-gate-token volume projects. When the gateway credential proxy
+// (EGR-14a, issues #406 / #407) is active — the envoy backend with a
+// gateway Secret and/or a hub-side endpoint — the bootstrap is additionally
+// run through egresswire.InjectCredentialProxy (loopback :10001
+// credential_proxy listener + one credential_injector hop per endpoint;
+// the shared builder works on both the dynamic and static bootstraps) and
+// one per-endpoint credential SDS DiscoveryResponse (sds-<slug>.yaml,
+// egresswire v0.5.1) is stored under its own key for the egress-creds
+// volume to project. With no credentialed endpoint the injection is a
 // strict no-op and the payload stays byte-identical.
 //
 // The rendered content is spec-independent (issue #413): the analyst hop and
@@ -514,7 +621,23 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 func BuildEnvoyBootstrapConfigMap(cfg PodConfig, spec hub.SpawnSpec) (*corev1.ConfigMap, error) {
 	cfg = cfg.WithDefaults()
 	gate := cfg.egressGateOptions()
-	bootstrap, err := egresswire.RenderDynamicBootstrap(egresswire.DynamicOptions{Gate: gate})
+	var bootstrap string
+	var err error
+	if cfg.DynamicGrants {
+		bootstrap, err = egresswire.RenderDynamicBootstrap(egresswire.DynamicOptions{Gate: gate})
+	} else {
+		// Static Envoy mode (issue #415, EGR-00): the allowlist is enforced
+		// inside the bootstrap itself — one virtual_host per allowlisted host
+		// plus the catch-all 403 — so the pod needs no decision-point, no
+		// EgressGrant CRD, and no proctor. Domains derive from cfg only
+		// (the issue-#413 spec-independent shared ConfigMap invariant);
+		// gateway/hub hosts need no entries because the credential-proxy
+		// upstreams are STRICT_DNS hop clusters independent of the allowlist.
+		bootstrap, err = egresswire.RenderStaticBootstrap(egresswire.StaticOptions{
+			Domains: cfg.EgressAllowlist,
+			Gate:    gate,
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("render sandbox envoy bootstrap: %w", err)
 	}
@@ -583,11 +706,11 @@ func BuildDecisionPointServerOptionsConfigMap(cfg PodConfig) *corev1.ConfigMap {
 }
 
 // decisionPointAllowlist returns sorted, deduped allowlist patterns formatted
-// for decision-point --allow flags, converting Squid's leading-dot wildcards
-// (".github.com") to policy.NewPolicy wildcards ("*.github.com"). Upstream
-// agentrunner-envoyegress/internal/policy.NewPolicy adds both the bare apex
-// domain ("github.com") and subdomains (".github.com") for "*.github.com",
-// preserving exact parity with Squid dstdomain ".github.com" matching.
+// for decision-point --allow flags. Leading-dot wildcards are no longer
+// accepted anywhere (Validate rejects them), so this only lowercases and
+// dedups. Upstream agentrunner-envoyegress/internal/policy.NewPolicy adds
+// both the bare apex domain ("github.com") and subdomains for "*.github.com",
+// preserving exact parity with Squid dstdomain wildcard matching.
 func decisionPointAllowlist(cfg PodConfig) []string {
 	cfg = cfg.WithDefaults()
 	seen := map[string]struct{}{}
@@ -596,9 +719,6 @@ func decisionPointAllowlist(cfg PodConfig) []string {
 		h := strings.ToLower(strings.TrimSpace(raw))
 		if h == "" {
 			continue
-		}
-		if strings.HasPrefix(h, ".") {
-			h = "*" + h
 		}
 		if _, ok := seen[h]; ok {
 			continue
@@ -789,24 +909,26 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 					})
 				}
 				if envoyBackend {
-					// Envoy mode runs a per-pod decision-point sidecar that
-					// watches EgressGrant CRs in its own namespace
-					// (Kubernetes API :443) and escalates denials to the
-					// central proctor Service (:8443). When
-					// KubernetesAPIEgressCIDRs is empty,
+					// Dynamic-grants mode (issue #415 opt-in) runs the per-pod
+					// decision-point sidecar that watches EgressGrant CRs in its
+					// own namespace (Kubernetes API :443) and escalates denials to
+					// the central proctor Service (:8443). Static mode has neither
+					// a decision-point nor a proctor, so neither rule renders.
+					// When KubernetesAPIEgressCIDRs is empty,
 					// egresswire.KubernetesAPIEgressRule emits the unroutable
-					// 192.0.2.1/32 placeholder so private/RFC1918 API
-					// endpoints stay blocked until configured; note the
-					// egress gate removes the 0.0.0.0/0:443 rule, so
-					// public-IP control-plane endpoints require
-					// KubernetesAPIEgressCIDRs to be set explicitly.
-					rules = append(rules, egresswire.KubernetesAPIEgressRule(cfg.KubernetesAPIEgressCIDRs))
-					// The proctor escalation rule carries the namespace
-					// AND pod selectors for the proctor pods; the
-					// authenticated decision-point -> proctor TLS dial
-					// (--proctor-ca/--proctor-token) rides this same rule.
-					if r, ok := egresswire.ProctorEgressRule(cfg.EgressProctorAddress); ok {
-						rules = append(rules, r)
+					// 192.0.2.1/32 placeholder so private/RFC1918 API endpoints
+					// stay blocked until configured; note the egress gate removes
+					// the 0.0.0.0/0:443 rule, so public-IP control-plane endpoints
+					// require KubernetesAPIEgressCIDRs to be set explicitly.
+					if cfg.DynamicGrants {
+						rules = append(rules, egresswire.KubernetesAPIEgressRule(cfg.KubernetesAPIEgressCIDRs))
+						// The proctor escalation rule carries the namespace
+						// AND pod selectors for the proctor pods; the
+						// authenticated decision-point -> proctor TLS dial
+						// (--proctor-ca/--proctor-token) rides this same rule.
+						if r, ok := egresswire.ProctorEgressRule(cfg.EgressProctorAddress); ok {
+							rules = append(rules, r)
+						}
 					}
 				}
 				return rules
@@ -975,21 +1097,28 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		{Name: "gh-token", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
 	}
 	if envoyBackend {
-		// The decision-point + envoy native-sidecar volume set is owned by
-		// pkg/egresswire: server-options, the pod-private ext_proc UDS
-		// emptyDir (writable in decision-point, read-only in envoy, never
-		// in the agent container), the envoy-bootstrap ConfigMap (envoy.yaml
-		// -> bootstrap.yaml remap), the projected kube-api-token trio, and
-		// the proctor CA + dedicated proctor token (token separation from
-		// kube-api-token, issues #385/#386). When the egress gate (EGR-01)
-		// is configured, the egress-gate-token (projected SA token +
+		// Dynamic mode: the decision-point + envoy native-sidecar volume set is
+		// owned by pkg/egresswire: server-options, the pod-private ext_proc UDS
+		// emptyDir (writable in decision-point, read-only in envoy, never in the
+		// agent container), the envoy-bootstrap ConfigMap (envoy.yaml ->
+		// bootstrap.yaml remap), the projected kube-api-token trio, and the
+		// proctor CA + dedicated proctor token (token separation from
+		// kube-api-token, issues #385/#386). When the egress gate (EGR-01) is
+		// configured, the egress-gate-token (projected SA token +
 		// filesystem-SDS document from the bootstrap ConfigMap) and
 		// egress-gate-ca volumes are added and mounted ONLY in envoy.
+		// Static mode (issue #415): no decision-point at all, so only the
+		// envoy-shaped subset of that volume set exists — the envoy-bootstrap
+		// ConfigMap plus the two gate volumes when gating.
+		if cfg.DynamicGrants {
+			volumes = append(volumes, envoySidecarVolumes(cfg)...)
+		} else {
+			volumes = append(volumes, staticEnvoySidecarVolumes(cfg)...)
+		}
 		// EGR-14a (issues #406 / #407): the credential proxy adds the
 		// egress-creds projected volume (bearer Secret keys +
 		// per-endpoint sds-<slug>.yaml, same-directory rotation invariant), also
 		// mounted ONLY in envoy.
-		volumes = append(volumes, envoySidecarVolumes(cfg)...)
 		if len(credEps) > 0 {
 			volumes = append(volumes, credentialVolume(cfg, spec, credEps))
 		}
@@ -1143,7 +1272,10 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	}
 
 	serviceAccountName := cfg.ServiceAccountName
-	if envoyBackend && strings.TrimSpace(serviceAccountName) == "" {
+	if envoyBackend && cfg.DynamicGrants && strings.TrimSpace(serviceAccountName) == "" {
+		// Static mode (issue #415) has no decision-point ServiceAccount: the
+		// pod runs under no ServiceAccount at all (the empty "default" SA is
+		// never bound; automountServiceAccountToken stays false either way).
 		serviceAccountName = cfg.DecisionPointServiceAccountName
 	}
 
@@ -1247,20 +1379,31 @@ func urlHost(raw string) string {
 	return strings.ToLower(strings.TrimSpace(u.Hostname()))
 }
 
-// buildEnvoySidecars renders the decision-point-first native-sidecar pair
-// (decision-point, then envoy) from the shared pkg/egresswire builders
-// (issue #393): both are init Containers with restartPolicy: Always, the
-// decision-point's startupProbe gates envoy's start, and the mount-discipline
-// invariants (proctor credentials only in decision-point, gate volumes only
-// in envoy, ext_proc UDS dir writable in decision-point / read-only in envoy)
-// are enforced there. The --proctor-ca/--proctor-token pair and the
+// buildEnvoySidecars renders the envoy-backend native sidecars from the
+// shared pkg/egresswire builders (issue #393). Dynamic mode renders the
+// decision-point-first pair (decision-point, then envoy): both are init
+// Containers with restartPolicy: Always, the decision-point's startupProbe
+// gates envoy's start, and the mount-discipline invariants (proctor
+// credentials only in decision-point, gate volumes only in envoy, ext_proc
+// UDS dir writable in decision-point / read-only in envoy) are enforced
+// there; the --proctor-ca/--proctor-token pair and the
 // EGRESS_NAMESPACE/EGRESS_SERVICE_ACCOUNT/EGRESS_INSTANCE_ID downward-API env
-// come from the shared contract unchanged.
+// come from the shared contract unchanged. Static mode (issue #415) renders
+// ONLY the envoy sidecar: no ext_proc, no decision-point container, no
+// UDS socket mount (the ExtProcTCP-shaped no-UDS mount shape
+// github-agent-runner's static buildEnvoySidecar uses).
 func buildEnvoySidecars(cfg PodConfig, credProxyActive bool) []corev1.Container {
-	opts := cfg.envoySidecarOptions()
-	containers := []corev1.Container{
-		egresswire.DecisionPointContainer(opts),
-		egresswire.EnvoyContainer(opts),
+	var containers []corev1.Container
+	if cfg.DynamicGrants {
+		opts := cfg.envoySidecarOptions()
+		containers = []corev1.Container{
+			egresswire.DecisionPointContainer(opts),
+			egresswire.EnvoyContainer(opts),
+		}
+	} else {
+		containers = []corev1.Container{
+			egresswire.EnvoyContainer(cfg.staticEnvoySidecarOptions()),
+		}
 	}
 	// EGR-14a (issues #406 / #407): the egress-creds volume mounts read-only in
 	// envoy ONLY (never into decision-point, github-auth, or agent).
@@ -1272,6 +1415,29 @@ func buildEnvoySidecars(cfg PodConfig, credProxyActive bool) []corev1.Container 
 		}
 	}
 	return containers
+}
+
+// staticEnvoySidecarVolumes returns the static-mode envoy volume set
+// (issue #415): the envoy-shaped subset of pkg/egresswire.SidecarVolumes —
+// the envoy-bootstrap ConfigMap plus the egress-gate-token / egress-gate-ca
+// volumes when gating (mirroring github-agent-runner's
+// sidecarVolumesForRender). No server-options, no ext_proc UDS emptyDir,
+// no kube-api-token / proctor-ca / proctor-token: static mode has no
+// decision-point and no proctor.
+func staticEnvoySidecarVolumes(cfg PodConfig) []corev1.Volume {
+	cfg = cfg.WithDefaults()
+	keep := map[string]struct{}{egresswire.VolumeNameEnvoyBootstrap: {}}
+	if cfg.egressGateOptions().Enabled() {
+		keep[egresswire.VolumeNameEgressGateToken] = struct{}{}
+		keep[egresswire.VolumeNameEgressGateCA] = struct{}{}
+	}
+	var out []corev1.Volume
+	for _, v := range egresswire.SidecarVolumes(cfg.staticEnvoySidecarOptions()) {
+		if _, ok := keep[v.Name]; ok {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // envoySidecarVolumes returns the decision-point + envoy shared volume set
