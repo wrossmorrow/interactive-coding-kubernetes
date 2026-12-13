@@ -249,6 +249,46 @@ func TestEgressGatePodAndPolicyRender(t *testing.T) {
 	}) {
 		t.Errorf("egress-gate rule must allow TCP :9443 to the gate pods")
 	}
+
+	// github-auth on the gated path (issue #425): the sidecar must carry the
+	// envoy proxy env so its GitHub API traffic routes through the in-pod
+	// listener instead of a direct api.github.com:443 dial (dropped by the
+	// gate NetworkPolicy). egressGateTestSpec uses a planner kind (no
+	// github-auth), so render an interactive spec here.
+	ghCfg := gatedEgressTestCfg()
+	ghCfg.GitHubAppSecretName = "interactive-github-app"
+	ghSpec := hub.SpawnSpec{
+		SessionID:   "019dbbc7-3333-4444-5555-666677778888",
+		SessionName: "gate-render",
+		SessionKind: sessions.KindInteractive,
+		Repo:        "wrossmorrow/k8s-agents",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+	}
+	ghPod := BuildSandboxPod(ghCfg.WithDefaults(), ghSpec)
+	var ghContainer *corev1.Container
+	for i := range ghPod.Spec.InitContainers {
+		if ghPod.Spec.InitContainers[i].Name == "github-auth" {
+			ghContainer = &ghPod.Spec.InitContainers[i]
+			break
+		}
+	}
+	if ghContainer == nil {
+		t.Fatal("expected a github-auth sidecar on the gated interactive render")
+	}
+	ghEnv := map[string]string{}
+	for _, e := range ghContainer.Env {
+		ghEnv[e.Name] = e.Value
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if ghEnv[key] != "http://127.0.0.1:10000" {
+			t.Errorf("gated github-auth %s = %q, want http://127.0.0.1:10000", key, ghEnv[key])
+		}
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if !strings.Contains(ghEnv[key], "localhost,127.0.0.1,::1") {
+			t.Errorf("gated github-auth %s = %q, want it to contain localhost,127.0.0.1,::1", key, ghEnv[key])
+		}
+	}
 }
 
 // TestEgressGateUnchangedWhenUnset pins the negative half of the gate-knob

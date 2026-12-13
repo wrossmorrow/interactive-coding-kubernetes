@@ -80,6 +80,23 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 		t.Fatal("github-auth sidecar must configure StartupProbe so agent waits for /tokens/token")
 	}
 	requireProxyProbes(t, pod.Spec.InitContainers[0])
+
+	// github-auth must route GitHub API traffic through the in-pod envoy
+	// listener (issue #425) so EGR-01 gated sandboxes can mint /tokens/token.
+	ghEnv := map[string]string{}
+	for _, e := range pod.Spec.InitContainers[1].Env {
+		ghEnv[e.Name] = e.Value
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if ghEnv[key] != "http://127.0.0.1:10000" {
+			t.Errorf("github-auth %s = %q, want http://127.0.0.1:10000", key, ghEnv[key])
+		}
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if !strings.Contains(ghEnv[key], "localhost,127.0.0.1,::1") {
+			t.Errorf("github-auth %s = %q, want it to contain localhost,127.0.0.1,::1", key, ghEnv[key])
+		}
+	}
 	if len(pod.Spec.Containers) != 1 || pod.Spec.Containers[0].Image != "ghcr.io/wrossmorrow/k8s-agents-sandbox-golang:latest" {
 		t.Fatalf("unexpected main container: %+v", pod.Spec.Containers)
 	}
