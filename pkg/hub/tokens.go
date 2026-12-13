@@ -10,7 +10,22 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 )
+
+// rpcTokenTTL bounds how long a cached daemon-RPC bearer may be served
+// without re-reading the durable source. In the hub.replicas>1 topology only
+// the replica handling a rejoin calls Reconcile, so this TTL is what lets the
+// other replicas converge on a rotated bearer within one window.
+const rpcTokenTTL = 60 * time.Second
+
+// rpcTokenEntry is a cached daemon-RPC bearer plus the time the durable
+// lookup that produced it started. fetchedAt orders concurrent fills so a
+// lookup that read a pre-rotation secret can never clobber a fresher entry.
+type rpcTokenEntry struct {
+	token     string
+	fetchedAt time.Time
+}
 
 // TokenManager issues and verifies per-session scoped bearer tokens so each
 // pi-sessiond sandbox can only access its own session's objects on session-hub.
@@ -26,12 +41,14 @@ import (
 //     with zero DB/Secret lookup. Analyst tokens remain random in both modes.
 type TokenManager struct {
 	mu            sync.RWMutex
-	tokens        map[string]string // sessionID -> write-scoped session token
-	analystTokens map[string]string // sessionID -> read-only analyst token
+	tokens        map[string]string        // sessionID -> write-scoped session token
+	analystTokens map[string]string        // sessionID -> read-only analyst token
+	rpcTokens     map[string]rpcTokenEntry // sessionID -> cached daemon-RPC bearer (resolved via rpcLookup)
 	lookup        func(sessionID string) (string, bool)
 	analystLookup func(sessionID string) (string, bool)
 	rpcLookup     func(sessionID string) (string, bool) // sessionID -> daemon-RPC bearer (durable)
 	signingKey    []byte                                // non-nil enables stateless deterministic token derivation
+	rpcTokenTTL   time.Duration                         // cache freshness bound (defaults to rpcTokenTTL)
 }
 
 // tokenSigningKeyPrefix is domain-separated so derived session tokens can
@@ -42,6 +59,8 @@ func NewTokenManager() *TokenManager {
 	return &TokenManager{
 		tokens:        map[string]string{},
 		analystTokens: map[string]string{},
+		rpcTokens:     map[string]rpcTokenEntry{},
+		rpcTokenTTL:   rpcTokenTTL,
 	}
 }
 
@@ -104,17 +123,66 @@ func (m *TokenManager) SetRPCLookup(fn func(sessionID string) (string, bool)) {
 // session's pi-sessiond: the durable RPC token when an RPC lookup is
 // configured and holds one, else the session token (legacy fallback —
 // LocalSpawner and pre-EGR-14a sessions still derive the daemon's RPC bearer
-// from SESSION_HUB_TOKEN).
+// from SESSION_HUB_TOKEN). The resolved RPC bearer is cached per session so
+// proxy/wakeup hot paths do not pay a durable Secrets.Get on every call;
+// Revoke clears the cache and Reconcile refreshes it from the durable source.
+// Cache entries are freshness-bounded (rpcTokenTTL): a replica that never sees
+// the rejoin's Reconcile re-resolves from the durable source within one TTL
+// window instead of serving a stale bearer indefinitely.
 func (m *TokenManager) daemonToken(sessionID string) (string, bool) {
 	m.mu.RLock()
+	entry, ok := m.rpcTokens[sessionID]
 	lookup := m.rpcLookup
+	ttl := m.rpcTokenTTL
 	m.mu.RUnlock()
+	if ok && entry.token != "" && time.Now().Before(entry.fetchedAt.Add(ttl)) {
+		return entry.token, true
+	}
 	if lookup != nil {
+		// Stamp fetchedAt before the lookup so a fill that observed a
+		// pre-rotation secret sorts before any fresher fill (see setRPCToken).
+		fetchedAt := time.Now()
 		if tok, ok := lookup(sessionID); ok && tok != "" {
+			m.setRPCToken(sessionID, tok, fetchedAt)
 			return tok, true
 		}
 	}
 	return m.Get(sessionID)
+}
+
+// setRPCToken installs a resolved bearer into the cache unless a fill from a
+// fresher lookup is already present. This closes the same-replica TOCTOU where
+// a slow daemonToken lookup that read a pre-rotation secret would otherwise
+// resume after Reconcile/refreshRPCToken and clobber the newer bearer.
+func (m *TokenManager) setRPCToken(sessionID, token string, fetchedAt time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.rpcTokens[sessionID]; ok && !fetchedAt.After(existing.fetchedAt) {
+		return
+	}
+	m.rpcTokens[sessionID] = rpcTokenEntry{token: token, fetchedAt: fetchedAt}
+}
+
+// refreshRPCToken re-resolves the cached daemon-RPC bearer for sessionID from
+// the durable lookup, dropping any stale cached value. Called by Reconcile so
+// a Secret rotation (or deletion) is picked up without waiting for session
+// teardown.
+func (m *TokenManager) refreshRPCToken(sessionID string) {
+	m.mu.Lock()
+	lookup := m.rpcLookup
+	m.mu.Unlock()
+	if lookup == nil {
+		return
+	}
+	m.mu.Lock()
+	delete(m.rpcTokens, sessionID)
+	m.mu.Unlock()
+	// Stamp fetchedAt after the cache drop so this refresh outranks any
+	// concurrent daemonToken fill that started before the rotation landed.
+	fetchedAt := time.Now()
+	if tok, ok := lookup(sessionID); ok && tok != "" {
+		m.setRPCToken(sessionID, tok, fetchedAt)
+	}
 }
 
 // IssueAnalyst returns a freshly generated read-only bearer token for an
@@ -248,9 +316,12 @@ func (m *TokenManager) Verify(sessionID, token string) bool {
 // after a concurrent Spawn reused or re-created the shared token secret,
 // the hub verifies against the token the sandbox pod was actually started
 // with. It returns false when no durable lookup is configured or holds a
-// token. In signing-key mode it is a no-op returning false: the derived
-// token is authoritative and there is nothing to sync.
+// token. In signing-key mode the session token is derived and there is
+// nothing to sync, so it still returns false — but the cached daemon-RPC
+// bearer is refreshed in both modes, since each Spawn may rotate the
+// per-session RPC secret independently of the signing key.
 func (m *TokenManager) Reconcile(sessionID string) bool {
+	m.refreshRPCToken(sessionID)
 	m.mu.RLock()
 	key := m.signingKey
 	m.mu.RUnlock()
@@ -289,5 +360,6 @@ func (m *TokenManager) Revoke(sessionID string) {
 	m.mu.Lock()
 	delete(m.tokens, sessionID)
 	delete(m.analystTokens, sessionID)
+	delete(m.rpcTokens, sessionID)
 	m.mu.Unlock()
 }
