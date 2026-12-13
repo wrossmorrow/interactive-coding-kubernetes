@@ -253,6 +253,29 @@ button, input, select { font: inherit; color: inherit; }
 .badge.egress-request { color: var(--accent); border-color: var(--accent); font-weight: 600; cursor: pointer; }
 /* Issue #367: header egress-requests control with pending highlight. */
 #tb-egress.has-pending { color: var(--warning); border-color: var(--warning); font-weight: 600; }
+/* Issue #427: topbar Kubernetes-events chip with warning highlight. */
+#tb-events.has-warnings { color: var(--warning); border-color: var(--warning); font-weight: 600; }
+/* Issue #427: Kubernetes events modal (standard opaque panel styling, like #egress-modal). */
+#k8s-events-modal {
+  background: var(--bgElevated); border: 1px solid var(--borderAccent);
+  padding: 16px; width: 560px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px;
+}
+#k8s-events-modal[hidden] { display: none; }
+.k8s-events-filters { display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--muted); }
+.k8s-events-body { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); max-height: 60vh; overflow-y: auto; }
+.k8s-events-error { color: var(--error); }
+/* Compact event row: time, type badge, reason, object, message, count; Warning rows emphasized. */
+.k8s-event { display: flex; gap: 6px; align-items: baseline; }
+.k8s-event.k8s-event-warning { color: var(--warning); }
+.k8s-event-time { font-family: var(--mono, monospace); color: var(--dim); flex: none; }
+.k8s-event-type { text-transform: lowercase; flex: none; }
+.k8s-event-reason { font-weight: 600; flex: none; }
+.k8s-event-object { font-family: var(--mono, monospace); color: var(--dim); flex: none; word-break: break-all; }
+.k8s-event-message { word-break: break-word; }
+/* Issue #427: inline pod events wrap below the provisioning banner's status row. */
+#provision-banner { flex-wrap: wrap; }
+.provision-events { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+.provision-events[hidden] { display: none; }
 /* Issue #373: the egress-requests panel needs the standard opaque modal
    panel styling (like #release-modal) or it renders transparent over the
    backdrop. */
