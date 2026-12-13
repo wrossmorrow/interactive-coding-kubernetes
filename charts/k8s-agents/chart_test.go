@@ -443,7 +443,8 @@ func TestEnvoyBackendNamespacesDecisionPointResources(t *testing.T) {
 	}
 	renderFor := func(releaseName string, setArgs ...string) string {
 		args := append([]string{"template", releaseName, ".", "--namespace", "session-system",
-			"--set", "sandbox.egress.backend=envoy"}, setArgs...)
+			"--set", "sandbox.egress.backend=envoy",
+			"--set", "sandbox.egress.dynamicGrants.enabled=true"}, setArgs...)
 		out, err := exec.Command(helm, args...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("helm template failed for release %q: %v\n%s", releaseName, err, out)
@@ -516,7 +517,8 @@ func TestEnvoyBackendProctorTLSHubArgs(t *testing.T) {
 	}
 	render := func(setArgs ...string) string {
 		args := append([]string{"template", "rel", ".", "--namespace", "session-system",
-			"--set", "sandbox.egress.backend=envoy"}, setArgs...)
+			"--set", "sandbox.egress.backend=envoy",
+			"--set", "sandbox.egress.dynamicGrants.enabled=true"}, setArgs...)
 		out, err := exec.Command(helm, args...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("helm template failed: %v\n%s", err, out)
@@ -626,6 +628,7 @@ func TestProctorApprovalsPatchNoRPCArtifacts(t *testing.T) {
 func TestProctorApprovalsRPCRendersProctorChannel(t *testing.T) {
 	out := renderChart(t,
 		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.dynamicGrants.enabled=true",
 		"--set", "sandbox.egress.approvals=rpc",
 	)
 	for _, want := range []string{
@@ -660,6 +663,7 @@ func TestProctorApprovalsRPCRendersProctorChannel(t *testing.T) {
 func TestProctorApprovalsRPCOverrides(t *testing.T) {
 	out := renderChart(t,
 		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.dynamicGrants.enabled=true",
 		"--set", "sandbox.egress.approvals=rpc",
 		"--set", "sandbox.egress.proctorTokenAudience=custom-proctor-audience",
 		"--set", "sandbox.egress.proctorCAConfigMap=custom-proctor-ca",
@@ -676,22 +680,31 @@ func TestProctorApprovalsRPCOverrides(t *testing.T) {
 	}
 }
 
-// TestProctorApprovalsRPCRequiresEnvoyBackend proves approvals=rpc under the
-// default backend=squid fails the render instead of silently downgrading to
-// patch mode (the hub would apply decisions via direct CR patch with no
-// proctor channel wired).
+// TestProctorApprovalsRPCRequiresEnvoyBackendDynamicGrants proves
+// approvals=rpc fails the render under backend=squid (no proctor channel
+// exists there at all) and under backend=envoy without
+// dynamicGrants.enabled=true (static Envoy mode has no proctor either),
+// instead of silently downgrading to patch mode.
 func TestProctorApprovalsRPCRequiresEnvoyBackend(t *testing.T) {
 	helm, err := exec.LookPath("helm")
 	if err != nil {
 		t.Skip("helm not found on PATH; skipping chart render test")
 	}
-	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
-		"--set", "sandbox.egress.approvals=rpc").CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected approvals=rpc under backend=squid to fail the render, got:\n%s", out)
-	}
-	if !strings.Contains(string(out), `sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy`) {
-		t.Errorf("expected render error naming the backend=envoy requirement, got:\n%s", out)
+	for _, setArgs := range [][]string{
+		{"sandbox.egress.approvals=rpc"},
+		{"sandbox.egress.approvals=rpc", "sandbox.egress.backend=envoy"},
+	} {
+		args := []string{"template", "k8s-agents", ".", "--namespace", "session-system"}
+		for _, kv := range setArgs {
+			args = append(args, "--set", kv)
+		}
+		out, err := exec.Command(helm, args...).CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected %v to fail the render, got:\n%s", setArgs, out)
+		}
+		if !strings.Contains(string(out), `sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy with sandbox.egress.dynamicGrants.enabled=true`) {
+			t.Errorf("expected render error naming the backend=envoy + dynamicGrants requirement for %v, got:\n%s", setArgs, out)
+		}
 	}
 }
 
@@ -809,5 +822,63 @@ func TestEgressGateRequiresEnvoyBackend(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "sandbox.egress.gate* knobs require sandbox.egress.backend=envoy") {
 		t.Errorf("expected render error naming the backend=envoy requirement, got:\n%s", out)
+	}
+}
+
+// TestStaticEnvoyBackendOmitsDecisionPointAndProctor pins issue #415's chart
+// contract: the default backend=envoy render (static Envoy mode) omits the
+// decision-point RBAC triple, the --k8s-decision-point-* /
+// --k8s-egress-proctor-* hub args, --k8s-api-egress-cidrs, and
+// --k8s-egress-dynamic-grants entirely (the hub renders the static
+// bootstrap, so no CRD/proctor/decision-point wiring is needed), while
+// sandbox.egress.dynamicGrants.enabled=true restores the dynamic-grants
+// render (RBAC triple + all the hub args).
+func TestStaticEnvoyBackendOmitsDecisionPointAndProctor(t *testing.T) {
+	static := renderChart(t, "--set", "sandbox.egress.backend=envoy")
+	for _, banned := range []string{
+		"-decision-point\n",
+		"-agentrunner-envoyegress-decision-point",
+		"--k8s-decision-point-",
+		"--k8s-egress-proctor-",
+		"--k8s-api-egress-cidrs",
+		"--k8s-egress-dynamic-grants",
+	} {
+		if strings.Contains(static, banned) {
+			t.Errorf("static envoy render must not contain %q, got:\n%s", banned, static)
+		}
+	}
+	// The static render keeps the envoy-backend essentials: the shared
+	// bootstrap ConfigMap name + hub arg, the envoy image arg, and the hub's
+	// own egress-grants RBAC (unchanged by issue #415).
+	for _, want := range []string{
+		"--k8s-envoy-bootstrap-configmap=k8s-agents-session-hub-sandbox-envoy-bootstrap",
+		"--k8s-envoy-image=envoyproxy/envoy:v1.40-latest",
+		"name: session-hub-egress-grants",
+	} {
+		if !strings.Contains(static, want) {
+			t.Errorf("static envoy render missing %q, got:\n%s", want, static)
+		}
+	}
+
+	dynamic := renderChart(t,
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.dynamicGrants.enabled=true",
+		"--set", "sandbox.egress.kubernetesApiCidrs={10.96.0.1/32}",
+	)
+	for _, want := range []string{
+		"--k8s-egress-dynamic-grants=true",
+		"--k8s-decision-point-serviceaccount=k8s-agents-session-hub-decision-point",
+		"--k8s-decision-point-server-options-configmap=k8s-agents-session-hub-decision-point-server-options",
+		"--k8s-decision-point-image=ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0",
+		"--k8s-egress-proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443",
+		"--k8s-egress-proctor-ca-configmap=proctor-ca",
+		"--k8s-egress-proctor-token-audience=agentrunner-egress-proctor",
+		"--k8s-api-egress-cidrs=10.96.0.1/32",
+		"name: k8s-agents-session-hub-decision-point",
+		"name: k8s-agents-session-hub-agentrunner-envoyegress-decision-point",
+	} {
+		if !strings.Contains(dynamic, want) {
+			t.Errorf("dynamic-grants envoy render missing %q, got:\n%s", want, dynamic)
+		}
 	}
 }

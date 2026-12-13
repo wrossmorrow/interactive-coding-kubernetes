@@ -82,12 +82,15 @@ roleRef:
   kind: Role
   name: {{ include "k8s-agents.fullname" $ }}-egress-grants
 {{- end }}
-{{- if eq ((.Values.sandbox.egress).backend | default "squid") "envoy" }}
+{{- if and (eq ((.Values.sandbox.egress).backend | default "squid") "envoy") (((.Values.sandbox.egress).dynamicGrants).enabled | default false) }}
 {{- /* Envoy-backend resources in sandboxNamespace are prefixed with
      <release name>-<fullname> (k8s-agents.envoySandboxPrefix) so two
      k8s-agents releases — even default-value ones — (or other
      agentrunner-envoyegress consumers) sharing one sandbox namespace do not
-     collide on the conventional unprefixed names (issue #368). */}}
+     collide on the conventional unprefixed names (issue #368).
+     Static Envoy mode (issue #415; dynamicGrants.enabled=false, the
+     default) runs no decision-point, so this RBAC triple is not rendered
+     at all. */}}
 ---
 apiVersion: v1
 kind: ServiceAccount

@@ -77,8 +77,15 @@ func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, spec hub.Spawn
 		if err := p.ensureConfigMap(ctx, bsCM); err != nil {
 			return err
 		}
-		if err := p.ensureConfigMap(ctx, BuildDecisionPointServerOptionsConfigMap(p.cfg)); err != nil {
-			return err
+		// The server-options ConfigMap feeds the decision-point sidecar
+		// (proctor address, server options, CA). Static mode (issue #415)
+		// has no decision-point, so it is only managed in dynamic-grants
+		// mode; an existing options CM from an earlier dynamic rollout is
+		// left untouched (never mounted by static pods).
+		if p.cfg.DynamicGrants {
+			if err := p.ensureConfigMap(ctx, BuildDecisionPointServerOptionsConfigMap(p.cfg)); err != nil {
+				return err
+			}
 		}
 	} else {
 		if err := p.ensureConfigMap(ctx, BuildEgressConfigMap(p.cfg, spec.HubURL)); err != nil {

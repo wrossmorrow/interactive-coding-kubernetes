@@ -228,7 +228,7 @@ func TestGatewayCredentialProxyRender(t *testing.T) {
 // spec. The squid backend (Secret + hub URL set) never injects and keeps the
 // same legacy token-env shape as before EGR-14a.
 func TestGatewayCredentialProxyStrictNoOpWithoutSecret(t *testing.T) {
-	cfg := PodConfig{EgressBackend: EgressBackendEnvoy}.WithDefaults()
+	cfg := PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true}.WithDefaults()
 	// Hub-less spec: no store to upload to, so no session-sink endpoint and
 	// the legacy env-token shape for the (empty) hub URL is moot.
 	noHubSpec := hub.SpawnSpec{SessionID: credProxyTestSpec().SessionID, SessionKind: sessions.KindInteractive, Repo: "wrossmorrow/k8s-agents"}

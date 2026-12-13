@@ -12,11 +12,20 @@
 {{- if and (ne $egressApprovals "patch") (ne $egressApprovals "rpc") }}
 {{ fail (printf "sandbox.egress.approvals must be \"patch\" or \"rpc\", got %q" $egressApprovals) }}
 {{- end }}
-{{- if and (eq $egressApprovals "rpc") (ne $egressBackend "envoy") }}
-{{- /* Fail fast instead of silently downgrading: the squid backend applies
-       decisions by direct CR patch and renders no proctor artifacts, so
-       approvals=rpc under it would be a lie the operator never sees. */}}
-{{ fail "sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy; with backend=squid the hub applies decisions via direct CR patch and no proctor channel is rendered" }}
+{{- /* Dynamic-grants mode (issue #415): backend=envoy +
+       sandbox.egress.dynamicGrants.enabled=true opts into the
+       decision-point/EgressGrant/proctor model. The zero value renders the
+       static Envoy bootstrap (allowlist enforced in-pod): no decision-point
+       sidecar, no EgressGrant CRD, no proctor, and the decision-point
+       RBAC + proctor hub args stay out of the render entirely. */}}
+{{- $egressDynamicGrants := and (eq $egressBackend "envoy") (((.Values.sandbox.egress).dynamicGrants).enabled | default false) -}}
+{{- if and (eq $egressApprovals "rpc") (not $egressDynamicGrants) }}
+{{- /* Fail fast instead of silently downgrading: rpc-mode approvals need
+       the proctor channel, which only dynamic-grants envoy mode renders.
+       Static Envoy mode (the default) and backend=squid both apply
+       decisions by direct CR patch and render no proctor artifacts, so
+       approvals=rpc under either would be a lie the operator never sees. */}}
+{{ fail "sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy with sandbox.egress.dynamicGrants.enabled=true; static Envoy mode (the default) and backend=squid render no proctor channel and the hub applies decisions via direct CR patch" }}
 {{- end }}
 {{- $egressGateSet := or ((.Values.sandbox.egress).gateAddress) ((.Values.sandbox.egress).gateCAConfigMap) ((.Values.sandbox.egress).gateAudience) ((.Values.sandbox.egress).gateDNSServers) }}
 {{- if and $egressGateSet (ne $egressBackend "envoy") }}
@@ -85,6 +94,8 @@ spec:
             - --k8s-egress-backend={{ $egressBackend }}
             {{- if eq $egressBackend "envoy" }}
             - --k8s-envoy-bootstrap-configmap={{ include "k8s-agents.envoySandboxPrefix" . }}-sandbox-envoy-bootstrap
+            {{- if $egressDynamicGrants }}
+            - --k8s-egress-dynamic-grants=true
             - --k8s-decision-point-server-options-configmap={{ include "k8s-agents.envoySandboxPrefix" . }}-decision-point-server-options
             - --k8s-decision-point-serviceaccount={{ include "k8s-agents.envoySandboxPrefix" . }}-decision-point
             {{- with ((.Values.sandbox.egress).envoyImage) }}
@@ -101,6 +112,17 @@ spec:
             {{- end }}
             {{- with ((.Values.sandbox.egress).proctorTokenAudience) }}
             - --k8s-egress-proctor-token-audience={{ . }}
+            {{- end }}
+            {{- /* The cluster Kubernetes API CIDRs are only consumed by the
+                   decision-point (EgressGrant CR watches) — inert in static
+                   mode, so they render only under dynamic grants too. */}}
+            {{- if ((.Values.sandbox.egress).kubernetesApiCidrs) }}
+            - --k8s-api-egress-cidrs={{ .Values.sandbox.egress.kubernetesApiCidrs | join "," }}
+            {{- end }}
+            {{- else }}
+            {{- with ((.Values.sandbox.egress).envoyImage) }}
+            - --k8s-envoy-image={{ . }}
+            {{- end }}
             {{- end }}
             {{- if $egressApprovalsRPC }}
             - --k8s-egress-proctor-approvals={{ $egressApprovals }}
@@ -123,9 +145,6 @@ spec:
             {{- end }}
             {{- with ((.Values.sandbox.egress).gateDNSServers) }}
             - --k8s-egress-gate-dns-servers={{ join "," . }}
-            {{- end }}
-            {{- if ((.Values.sandbox.egress).kubernetesApiCidrs) }}
-            - --k8s-api-egress-cidrs={{ .Values.sandbox.egress.kubernetesApiCidrs | join "," }}
             {{- end }}
             {{- end }}
             - --wakeup-interval={{ .Values.wakeup.intervalSeconds | default 0 }}

@@ -1784,6 +1784,7 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 	t.Run("envoy backend renders 2-sidecar pod, bootstrap/options ConfigMaps, and NetworkPolicy", func(t *testing.T) {
 		cfg := PodConfig{
 			EgressBackend:            EgressBackendEnvoy,
+			DynamicGrants:            true,
 			GatewaySecretName:        "gw-sec",
 			GitHubAppSecretName:      "gh-sec",
 			KubernetesAPIEgressCIDRs: []string{"10.96.0.1/32"},
@@ -2033,7 +2034,7 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 	})
 
 	t.Run("envoy NetworkPolicy uses fail-closed 192.0.2.1/32 when API CIDRs unset", func(t *testing.T) {
-		np := BuildSandboxNetworkPolicy(PodConfig{EgressBackend: EgressBackendEnvoy}, 8788)
+		np := BuildSandboxNetworkPolicy(PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true}, 8788)
 		hasPlaceholder := false
 		for _, r := range np.Spec.Egress {
 			for _, to := range r.To {
@@ -2071,6 +2072,7 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		cfg := PodConfig{
 			Namespace:                "interactive-sessions",
 			EgressBackend:            EgressBackendEnvoy,
+			DynamicGrants:            true,
 			KubernetesAPIEgressCIDRs: []string{"10.96.0.1/32"},
 		}.WithDefaults()
 		spawner := NewPodSpawner(cs, cfg, nil)
@@ -2089,11 +2091,44 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("PodSpawner static envoy mode creates the bootstrap but no decision-point options ConfigMap", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		cfg := PodConfig{
+			Namespace:                "interactive-sessions",
+			EgressBackend:            EgressBackendEnvoy,
+			KubernetesAPIEgressCIDRs: []string{"10.96.0.1/32"},
+		}.WithDefaults()
+		if cfg.DynamicGrants {
+			t.Fatalf("test requires static mode (DynamicGrants=false)")
+		}
+		spawner := NewPodSpawner(cs, cfg, nil)
+		spawner.skipHealthCheck = true
+		if err := spawner.ensureNamespacePolicies(context.Background(), spec); err != nil {
+			t.Fatalf("ensureNamespacePolicies: %v", err)
+		}
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), cfg.EnvoyBootstrapConfigMapName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("missing envoy bootstrap ConfigMap: %v", err)
+		}
+		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), cfg.DecisionPointServerOptionsConfigMapName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("decision-point options ConfigMap should not exist in static mode, got err=%v", err)
+		}
+		// Static mode NetworkPolicy: no Kubernetes-API or proctor rules.
+		np := BuildSandboxNetworkPolicy(cfg, 8788)
+		for _, r := range np.Spec.Egress {
+			for _, to := range r.To {
+				if to.IPBlock != nil && to.IPBlock.CIDR == egresswire.FailClosedKubernetesAPIPlaceholderCIDR {
+					t.Error("static mode NetworkPolicy must not carry the fail-closed API CIDR rule")
+				}
+			}
+		}
+	})
+
 	t.Run("custom envoy object names flow through render and ensureNamespacePolicies (issue #368)", func(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		cfg := PodConfig{
 			Namespace:                               "interactive-sessions",
 			EgressBackend:                           EgressBackendEnvoy,
+			DynamicGrants:                           true,
 			KubernetesAPIEgressCIDRs:                []string{"10.96.0.1/32"},
 			EnvoyBootstrapConfigMapName:             "rel-a-sandbox-envoy-bootstrap",
 			DecisionPointServerOptionsConfigMapName: "rel-a-decision-point-server-options",
