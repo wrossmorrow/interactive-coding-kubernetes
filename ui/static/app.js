@@ -1333,9 +1333,13 @@ function paintProvisionBanner() {
   const meta = H.currentMeta || {};
   const started = meta.started_at ? Date.parse(meta.started_at) : NaN;
   const elapsedMs = isNaN(started) ? 0 : Date.now() - started;
-  $("#provision-msg").textContent = elapsedMs > PROVISION_SLOW_MS
-    ? "Taking longer than usual — likely pulling a new image or scaling a node…"
-    : "Provisioning sandbox pod…";
+  let slowMsg = "Taking longer than usual — likely pulling a new image or scaling a node…";
+  // Issue #427: with live Kubernetes events, name the concrete last reason instead.
+  if (typeof k8sEventsProvisionReason === "function") {
+    const reason = k8sEventsProvisionReason();
+    if (reason) slowMsg = "Taking longer than usual — " + reason + "…";
+  }
+  $("#provision-msg").textContent = elapsedMs > PROVISION_SLOW_MS ? slowMsg : "Provisioning sandbox pod…";
   $("#provision-elapsed").textContent = Math.max(0, Math.floor(elapsedMs / 1000)) + "s";
 }
 
@@ -1347,6 +1351,9 @@ function showProvisionBanner() {
   provisionTimer = setInterval(paintProvisionBanner, 500);
   // node:test env: never hold the test event loop open for a pending tick.
   if (provisionTimer && typeof provisionTimer.unref === "function") provisionTimer.unref();
+  // Issue #427: arm the inline Kubernetes event feed for this sandbox pod
+  // (no-op when the hub's events surface is disabled — LocalSpawner/dev).
+  if (typeof k8sEventsArmProvisionFeed === "function") k8sEventsArmProvisionFeed(H.currentId);
 }
 
 function hideProvisionBanner() {
@@ -1357,6 +1364,8 @@ function hideProvisionBanner() {
   banner.hidden = true;
   banner.classList.remove("failed");
   $("#provision-actions").textContent = "";
+  // Issue #427: tear down the inline event feed (timer + rows) with the banner.
+  if (typeof k8sEventsStopProvisionFeed === "function") k8sEventsStopProvisionFeed();
 }
 
 // Staged-prompt persistence (issue #350): prompts staged before create (the
@@ -1858,6 +1867,9 @@ function connectHubEvents() {
                 const retry = el("button", "btn", "Retry");
                 retry.onclick = () => rejoinSession(H.currentId);
                 acts.append(retry);
+                // Issue #427: stop the inline event poll but KEEP the last Warning
+                // event(s) rendered so the cause stays legible without kubectl.
+                if (typeof k8sEventsRetainProvisionFeed === "function") k8sEventsRetainProvisionFeed();
               } else if (wasStarting) {
                 // Provisioning settled into some other state (e.g. paused or
                 // closed by an external actor, or paused without an Error):

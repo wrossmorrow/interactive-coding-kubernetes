@@ -32,6 +32,7 @@
     </div>
     <div class="tb-right">
       <button type="button" class="chip" id="tb-egress" title="Pending egress grant escalations" hidden></button>
+      <button type="button" class="chip" id="tb-events" title="Kubernetes events" hidden></button>
       <button type="button" class="chip" id="tb-theme" title="Switch between light and dark mode"></button>
       <div class="tb-auth" id="tb-auth" hidden>
         <span id="auth-user" class="dim"></span>
@@ -99,6 +100,8 @@
       <span id="provision-msg">Provisioning sandbox pod…</span>
       <span id="provision-elapsed" class="dim"></span>
       <div id="provision-actions"></div>
+      <!-- Issue #427: inline Kubernetes event timeline; hidden unless live events are served. -->
+      <div id="provision-events" class="provision-events" hidden></div>
     </div>
 
     <main id="scroll">
@@ -276,10 +279,22 @@
       <button type="button" class="btn" id="egress-modal-close">Close</button>
     </div>
   </div>
+  <div id="k8s-events-modal" hidden>
+    <div class="modal-title">Kubernetes events</div>
+    <div class="k8s-events-filters">
+      <label>Namespace <select id="ke-namespace"><option value="">All namespaces</option></select></label>
+      <label class="im-checkbox"><input id="ke-warn-only" type="checkbox" checked> warnings only</label>
+    </div>
+    <div class="k8s-events-body" id="k8s-events-body"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn" id="k8s-events-modal-close">Close</button>
+    </div>
+  </div>
 </div>
 
 <script src="app.js"></script>
 <script src="egress.js"></script>
+<script src="k8sevents.js"></script>
 <script src="board.js"></script>
 <script src="flow.js"></script>
 <script src="metrics.js"></script>

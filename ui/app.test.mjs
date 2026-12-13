@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const UI_SCRIPTS = ["app.js", "egress.js", "board.js", "flow.js", "metrics.js"];
+const UI_SCRIPTS = ["app.js", "egress.js", "k8sevents.js", "board.js", "flow.js", "metrics.js"];
 const readUI = (f) => readFileSync(path.join(__dirname, "static", f), "utf8");
 
 const baseMeta = {
@@ -165,7 +165,8 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
-  egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null } = {}) {
+  egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
+  k8sEventsResponse = null, k8sEventsPollMs = 50 } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -248,6 +249,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#board", "#flow-view", "#policy-modal", "#release-modal", "#cut-release-modal",
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
     "#view-menu", "#egress-modal", "#tb-egress",
+    "#tb-events", "#k8s-events-modal", "#provision-events",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -291,6 +293,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     // Shrink app.js's "Cancelling…" cancel-lock timeout so the lock-release
     // test finishes in ~20ms instead of the production 5 minutes (issue #294 review).
     CANCEL_LOCK_TIMEOUT_MS: cancelLockMs,
+    // Shrink k8sevents.js's events poll interval so the events-modal tests
+    // finish in ~50ms per tick instead of the production 3s (issue #427).
+    K8S_EVENTS_POLL_MS: k8sEventsPollMs,
     // Shrink app.js's provisioning slow-message threshold so the provisioning
     // banner test finishes fast instead of waiting the production 25s (issue #350).
     ...(provisionSlowMs != null ? { PROVISION_SLOW_MS: provisionSlowMs } : {}),
@@ -315,6 +320,16 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     }
     if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
     // Issue #363/#367: EgressGrant escalation surface (GET list + approve/deny).
+    // Issue #427: live Kubernetes events surface (GET /api/k8s-events with
+    // type/namespace/object filters). Default null → enabled:false (LocalSpawner).
+    if (url.startsWith("/api/k8s-events")) {
+      const payload = await (typeof k8sEventsResponse === "function" ? k8sEventsResponse(url) : k8sEventsResponse);
+      if (payload && payload._failNet) throw new Error("network down");
+      if (payload && payload._failStatus) {
+        return { ok: false, status: payload._failStatus, statusText: "Bad Gateway", json: async () => ({ error: "events unavailable" }) };
+      }
+      return ok(payload === null ? { enabled: false, namespaces: [], events: [] } : payload);
+    }
     if (url === "/api/egress-grants" && method === "GET") {
       const payload = await (typeof egressGrants === "function" ? egressGrants() : egressGrants);
       if (payload && payload._failStatus) {
@@ -539,6 +554,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (typeof fakeWindow.onhashchange === "function") fakeWindow.onhashchange();
     },
     boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
+    k8sEventsCalls() { return calls.filter((c) => c.url.startsWith("/api/k8s-events")); },
     setBoardStatus(status) { boardStatusOverride = status; },
     // Swap the /api/board payload mid-test (transient hub cache-rebuild
     // scenarios: empty or repo-drop payloads on a later refetch).
@@ -9943,4 +9959,121 @@ test("pre-approve background fetch resolving FIRST while post-decision panel ref
   assert.equal(env.element("#tb-egress").classList.contains("has-pending"), false);
   const card = findChildrenByClass(env.element("#session-list"), "sb-item").find((b) => textTree(b).includes("rev-race-sess"));
   assert.equal(findChildrenByClass(card, "egress-request").length, 0, "post-decision panel state wins on card badge");
+});
+
+// ── issue #427: inline pod events in the provisioning banner + Kubernetes events chip/modal ──
+
+const KE_POD = "pi-sess-sess1"; // pkg/k8s.PodName("sess_1")
+const keWarn = (over = {}) => ({
+  time: "2026-12-09T10:00:00Z", namespace: "agentrun", objectName: KE_POD,
+  objectKind: "Pod", type: "Warning", reason: "FailedScheduling",
+  message: "0/3 nodes are available", count: 2, ...over,
+});
+const keEnabled = (events = [keWarn()]) => ({ enabled: true, namespaces: ["agentrun"], events });
+
+test("k8s events: enabled:false latches the surface closed — chip hidden, banner renders no feed", async () => {
+  const env = await bootApp(startingOpts({ provisionSlowMs: 100 }));
+  await waitFor(() => env.k8sEventsCalls().length >= 1, { what: "boot events check" });
+  assert.equal(env.element("#tb-events").hidden, true, "#tb-events hidden when disabled");
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner" });
+  await waitFor(() => env.element("#provision-msg").textContent.includes("Taking longer than usual"), { timeoutMs: 3000, what: "slow message" });
+  assert.equal(env.element("#provision-msg").textContent, "Taking longer than usual — likely pulling a new image or scaling a node…", "generic slow message unchanged");
+  assert.equal(env.element("#provision-events").hidden, true, "inline events feed hidden");
+  assert.equal(env.k8sEventsCalls().some((c) => c.url.includes("object=")), false, "no pod-scoped query on a disabled surface");
+});
+
+test("k8s events: boot check populates namespaces + Warning count without background timers", async () => {
+  const env = await bootApp({ k8sEventsResponse: keEnabled([keWarn(), keWarn({ reason: "BackOff", count: 1 })]) });
+  await waitFor(() => env.element("#tb-events").hidden === false, { what: "events chip painted" });
+  assert.equal(env.element("#tb-events").textContent, "events (2)", "chip shows the Warning count");
+  assert.equal(env.element("#tb-events").classList.contains("has-warnings"), true, "warning highlight applied");
+  const opts = env.element("#ke-namespace").children.filter((c) => c instanceof FakeElement);
+  assert.deepEqual(opts.map((o) => o.textContent), ["All namespaces", "agentrun"], "namespace dropdown populated");
+  const n = env.k8sEventsCalls().length;
+  assert.equal(n, 1, "exactly one boot check fetch");
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(env.k8sEventsCalls().length, n, "no background polling after the boot check");
+});
+
+test("k8s events: a transient boot-check failure does not latch disabled — the next open retries", async () => {
+  let payload = { _failNet: true };
+  const env = await bootApp({ k8sEventsResponse: () => payload });
+  await waitFor(() => env.k8sEventsCalls().length >= 1, { what: "boot events check (failure)" });
+  assert.equal(env.element("#tb-events").hidden, true, "chip hidden while the boot check failed");
+  payload = keEnabled();
+  env.element("#tb-events").click();
+  await waitFor(() => env.element("#tb-events").hidden === false, { what: "chip revealed after a retried check" });
+  await waitFor(() => findChildrenByClass(env.element("#k8s-events-body"), "k8s-event").length === 1, { what: "modal rows painted after retry" });
+});
+
+test("k8s events: the modal polls only while open and clears its interval on close", async () => {
+  const env = await bootApp({ k8sEventsResponse: keEnabled() });
+  await waitFor(() => env.element("#tb-events").hidden === false, { what: "events chip painted" });
+  env.element("#tb-events").click();
+  assert.equal(env.element("#k8s-events-modal").hidden, false, "modal opened");
+  assert.equal(vm.runInContext("MODAL_PANEL_IDS.includes('k8s-events-modal')", env.context), true, "panel registered in MODAL_PANEL_IDS");
+  await waitFor(() => findChildrenByClass(env.element("#k8s-events-body"), "k8s-event").length === 1, { what: "event row painted" });
+  await waitFor(() => env.k8sEventsCalls().length >= 3, { what: "open-only poll tick" });
+  env.element("#k8s-events-modal-close").click();
+  assert.equal(env.element("#k8s-events-modal").hidden, true, "modal closed");
+  const n = env.k8sEventsCalls().length;
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(env.k8sEventsCalls().length, n, "no polling after the modal closed");
+});
+
+test("k8s events: namespace and warnings-only filters map to query params", async () => {
+  const env = await bootApp({ k8sEventsResponse: keEnabled([keWarn(), keWarn({ type: "Normal", reason: "Pulled", count: 1 })]) });
+  await waitFor(() => env.element("#tb-events").hidden === false, { what: "events chip painted" });
+  env.element("#tb-events").click();
+  await waitFor(() => findChildrenByClass(env.element("#k8s-events-body"), "k8s-event").length === 2, { what: "event rows painted" });
+  assert.equal(env.k8sEventsCalls().at(-1).url, "/api/k8s-events?type=Warning", "default query: warnings-only, all namespaces");
+  env.element("#ke-namespace").value = "agentrun";
+  env.element("#ke-namespace")._fire("change");
+  await waitFor(() => env.k8sEventsCalls().at(-1).url === "/api/k8s-events?type=Warning&namespace=agentrun", { what: "namespace-filtered query" });
+  env.element("#ke-warn-only").checked = false;
+  env.element("#ke-warn-only")._fire("change");
+  await waitFor(() => {
+    const url = env.k8sEventsCalls().at(-1).url;
+    return url.includes("namespace=agentrun") && !url.includes("type=");
+  }, { what: "warnings-only toggled off" });
+});
+
+test("k8s events: the slow banner renders the pod timeline, names the last reason, and stops on settle", async () => {
+  const env = await bootApp(startingOpts({
+    provisionSlowMs: 100,
+    k8sEventsResponse: (url) => (url.includes("object=")
+      ? keEnabled([keWarn(), { ...keWarn({ type: "Normal", reason: "Pulling", message: "Pulling image gcr.io/base", count: 1 }) }])
+      : keEnabled()),
+  }));
+  await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner" });
+  await waitFor(() => env.element("#provision-events").hidden === false, { what: "inline events feed shown" });
+  const rows = findChildrenByClass(env.element("#provision-events"), "k8s-event");
+  assert.equal(rows.length, 2, "both pod events rendered inline");
+  assert.equal(findChildrenByClass(env.element("#provision-events"), "k8s-event-warning").length, 1, "Warning row emphasized");
+  assert.ok(textTree(env.element("#provision-events")).includes("FailedScheduling"), "timeline names the Warning reason");
+  assert.ok(textTree(env.element("#provision-events")).includes("Pulling"), "timeline names the status reason");
+  const podCall = env.k8sEventsCalls().find((c) => c.url.includes("object="));
+  assert.ok(podCall && podCall.url.includes(`object=${KE_POD}`), "query carries the PodName-style pod name");
+  assert.equal(podCall.url.includes("namespace="), false, "no hardcoded namespace on the banner query");
+  await waitFor(() => env.element("#provision-msg").textContent === "Taking longer than usual — Pulling: Pulling image gcr.io/base…", { timeoutMs: 3000, what: "concrete slow reason" });
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "active", running: true, updated_at: "2025-01-01T00:00:05Z" } });
+  await waitFor(() => env.element("#provision-banner").hidden === true, { what: "banner cleared on active" });
+  assert.equal(env.element("#provision-events").hidden, true, "inline feed hidden with the banner");
+  const n = env.k8sEventsCalls().length;
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(env.k8sEventsCalls().length, n, "banner feed poll stopped with the banner");
+});
+
+test("k8s events: the failed-provisioning banner retains the last Warning and stops polling", async () => {
+  const env = await bootApp(startingOpts({ k8sEventsResponse: keEnabled() }));
+  await waitFor(() => findChildrenByClass(env.element("#provision-events"), "k8s-event").length === 1, { what: "inline Warning event painted" });
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "paused", running: false, error: "image pull timed out", updated_at: "2025-01-01T00:00:05Z" } });
+  assert.equal(env.element("#provision-banner").hidden, false, "failed banner still visible");
+  assert.ok(env.element("#provision-msg").textContent.includes("image pull timed out"), "failure error text shown");
+  const rows = findChildrenByClass(env.element("#provision-events"), "k8s-event");
+  assert.equal(rows.length, 1, "last Warning event retained in the failed banner");
+  assert.ok(textTree(rows[0]).includes("FailedScheduling"), "retained row names the Warning reason");
+  const n = env.k8sEventsCalls().length;
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(env.k8sEventsCalls().length, n, "no pod-event polling after provisioning failed");
 });
