@@ -232,6 +232,15 @@ sandbox:
 # [ .Values.sandboxNamespace ] to keep existing installs unchanged.
 egressGrantNamespaces: []
 
+# Kubernetes event surface (issue #426): namespaces the hub runs bounded
+# per-namespace core/v1 Event informers in for the read-only
+# GET /api/k8s-events surface (per-replica in-memory, no Postgres writes,
+# no SSE bus fan-out). Empty (default) = feature off — existing installs
+# gain no new informer or RBAC; when set, a dedicated events-only
+# Role/RoleBinding pair is rendered per namespace (never the
+# sandbox-manager Role).
+k8sEventNamespaces: []
+
 # Model catalog rendered as models.json into both the release namespace and sandboxNamespace.
 modelCatalog:
   gatewayEndpoint: http://agent-router.ai-gateway.svc.cluster.local:8080/v1

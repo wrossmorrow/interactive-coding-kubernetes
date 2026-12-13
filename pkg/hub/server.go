@@ -80,7 +80,12 @@ type Config struct {
 	EgressProctorCAFile    string
 	EgressProctorTokenFile string
 	EgressGrantTTL         time.Duration
-	ProvisionTimeout       time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
+	// K8sEvents is the optional read-only Kubernetes event surface backing
+	// GET /api/k8s-events (issue #426): a per-replica bounded informer view
+	// over core/v1 Events in configured namespaces. Nil (the default, and
+	// always for LocalSpawner) soft-disables the surface (200 enabled=false).
+	K8sEvents        K8sEventSource
+	ProvisionTimeout time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
 }
 
 // Server is the session-hub HTTP control plane.
@@ -130,6 +135,10 @@ type Server struct {
 	// egressGrants is the EgressGrant escalation read/approve surface
 	// (issue #363); nil = disabled (no envoy egress stack wired).
 	egressGrants *egressGrantStore
+
+	// k8sEvents is the read-only Kubernetes event surface (issue #426)
+	// behind GET /api/k8s-events; nil = disabled (no informer wired).
+	k8sEvents K8sEventSource
 }
 
 // NewServer creates a session-hub Server.
@@ -246,6 +255,7 @@ func NewServer(cfg Config) *Server {
 			srv.egressGrants = st
 		}
 	}
+	srv.k8sEvents = cfg.K8sEvents
 	return srv
 }
 
@@ -426,6 +436,10 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("GET /api/egress-grants", s.handleListEgressGrants)
 	pub.HandleFunc("POST /api/egress-grants/{ns}/{name}/approve", s.handleEgressGrantDecision("approve"))
 	pub.HandleFunc("POST /api/egress-grants/{ns}/{name}/deny", s.handleEgressGrantDecision("deny"))
+
+	// Kubernetes event surface (issue #426): read-only per-namespace
+	// core/v1 events explaining slow/failed sandbox provisioning.
+	pub.HandleFunc("GET /api/k8s-events", s.handleListK8sEvents)
 
 	// Live session proxy to active pi-sessiond.
 	pub.HandleFunc("GET /s/{id}/{rest...}", s.handleSessionProxy)

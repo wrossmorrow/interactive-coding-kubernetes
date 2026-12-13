@@ -395,6 +395,60 @@ func TestEgressGrantRBACMultiNamespace(t *testing.T) {
 	}
 }
 
+// TestK8sEventRBACEnabled proves the opt-in issue #426 surface: with
+// k8sEventNamespaces set, a dedicated events-only Role/RoleBinding pair is
+// rendered per namespace and the hub args carry --k8s-event-namespaces.
+func TestK8sEventRBACEnabled(t *testing.T) {
+	out := renderChart(t,
+		"--set", "k8sEventNamespaces={interactive-sessions,actions-runners}",
+	)
+	roles := map[string]bool{}
+	bindings := map[string]bool{}
+	for _, doc := range strings.Split(out, "---") {
+		if !strings.Contains(doc, "name: session-hub-k8s-events") {
+			continue
+		}
+		switch {
+		case strings.Contains(doc, "kind: RoleBinding"):
+			for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+				if strings.Contains(doc, "namespace: "+ns) {
+					bindings[ns] = true
+				}
+			}
+		case strings.Contains(doc, "kind: Role\n"):
+			for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+				if strings.Contains(doc, "namespace: "+ns) {
+					roles[ns] = true
+				}
+			}
+			if !strings.Contains(doc, `resources: ["events"]`) || !strings.Contains(doc, `verbs: ["get", "list", "watch"]`) {
+				t.Errorf("k8s-events Role must grant only get/list/watch on events, got:\n%s", doc)
+			}
+		}
+	}
+	for _, ns := range []string{"interactive-sessions", "actions-runners"} {
+		if !roles[ns] {
+			t.Errorf("expected k8s-events Role in namespace %s, got:\n%s", ns, out)
+		}
+		if !bindings[ns] {
+			t.Errorf("expected k8s-events RoleBinding in namespace %s, got:\n%s", ns, out)
+		}
+	}
+	if !strings.Contains(out, "--k8s-event-namespaces=interactive-sessions,actions-runners") {
+		t.Errorf("hub args missing --k8s-event-namespaces, got:\n%s", out)
+	}
+}
+
+// TestK8sEventRBACDisabledByDefault proves the feature is opt-in: default
+// values render no events RBAC and no --k8s-event-namespaces arg, so
+// existing installs gain no informer or Role from an upgrade.
+func TestK8sEventRBACDisabledByDefault(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "session-hub-k8s-events") || strings.Contains(out, "--k8s-event-namespaces") {
+		t.Errorf("default render must not contain the k8s-events surface, got:\n%s", out)
+	}
+}
+
 // TestEgressGrantRBACDedupesNamespaces proves duplicate entries in
 // egressGrantNamespaces render exactly one egress-grants Role/RoleBinding
 // per namespace (some helm versions reject duplicate rendered manifests;
