@@ -222,6 +222,7 @@ func main() {
 		srv                *hub.Server
 		spawner            hub.Spawner
 		tokenLookup        func(string) (string, bool)
+		rpcTokenLookup     func(string) (string, bool)
 		analystTokenLookup func(string) (string, bool)
 		egressGrantClient  dynamic.Interface
 		egressGrantNSs     []string
@@ -316,6 +317,10 @@ func main() {
 		k8sSpawner := k8s.NewPodSpawner(clientset, podCfg, onExit)
 		spawner = k8sSpawner
 		tokenLookup = k8sSpawner.LookupToken
+		// The daemon-RPC bearer is the per-session Secret's rpc-token key
+		// (EGR-14a, issue #407): the archive-upload bearer no longer rides the
+		// agent container, so the hub must not present it to pi-sessiond.
+		rpcTokenLookup = k8sSpawner.LookupRPCToken
 		analystTokenLookup = k8sSpawner.LookupAnalystToken
 	default:
 		log.Fatalf("unsupported --spawner=%q (want local or k8s)", *spawnerMode)
@@ -399,6 +404,7 @@ func main() {
 		MCPTokens:                mcpTokens,
 		TokenSigningKey:          signingKey,
 		TokenLookup:              tokenLookup,
+		RPCTokenLookup:           rpcTokenLookup,
 		AnalystTokenLookup:       analystTokenLookup,
 		AllowedHosts:             strings.Split(*allowedHosts, ","),
 		PublicURL:                strings.TrimSpace(*publicURL),

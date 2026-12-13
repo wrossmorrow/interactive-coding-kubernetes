@@ -3,6 +3,8 @@ package k8s
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -63,12 +65,12 @@ func NewPodSpawner(client kubernetes.Interface, cfg PodConfig, onExit func(sessi
 	}
 }
 
-func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, hubURL string) error {
+func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, spec hub.SpawnSpec) error {
 	if err := p.cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid k8s pod config: %w", err)
 	}
 	if p.cfg.EgressBackend == EgressBackendEnvoy {
-		bsCM, err := BuildEnvoyBootstrapConfigMap(p.cfg)
+		bsCM, err := BuildEnvoyBootstrapConfigMap(p.cfg, spec)
 		if err != nil {
 			return fmt.Errorf("render envoy bootstrap ConfigMap: %w", err)
 		}
@@ -79,7 +81,7 @@ func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, hubURL string)
 			return err
 		}
 	} else {
-		if err := p.ensureConfigMap(ctx, BuildEgressConfigMap(p.cfg, hubURL)); err != nil {
+		if err := p.ensureConfigMap(ctx, BuildEgressConfigMap(p.cfg, spec.HubURL)); err != nil {
 			return err
 		}
 	}
@@ -88,7 +90,7 @@ func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, hubURL string)
 	// so split-listener mode (hub URL on the internal port) is reachable from
 	// sandbox pods. The ingress rule is unchanged: session-hub still dials the
 	// pod's own SessiondPort.
-	hubPort := HubPortFromURL(hubURL, p.cfg.SessiondPort)
+	hubPort := HubPortFromURL(spec.HubURL, p.cfg.SessiondPort)
 	np := BuildSandboxNetworkPolicy(p.cfg, hubPort)
 	if existing, err := p.client.NetworkingV1().NetworkPolicies(p.cfg.Namespace).Get(ctx, np.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
 		if _, cerr := p.client.NetworkingV1().NetworkPolicies(p.cfg.Namespace).Create(ctx, np, metav1.CreateOptions{}); cerr != nil && !apierrors.IsAlreadyExists(cerr) {
@@ -146,7 +148,7 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 	if ep, ok := p.Endpoint(spec.SessionID); ok {
 		return ep, nil
 	}
-	if err := p.ensureNamespacePolicies(ctx, spec.HubURL); err != nil {
+	if err := p.ensureNamespacePolicies(ctx, spec); err != nil {
 		return "", err
 	}
 
@@ -202,8 +204,27 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 		}
 	}
 
+	// EGR-14a (issue #407): when the /session-sink credential-proxy hop is
+	// active, SESSION_HUB_TOKEN no longer rides the agent container and can no
+	// longer double as the daemon RPC bearer — issue the pod a distinct
+	// per-session rpc-token for PI_SESSIOND_TOKEN. Squid/local renders keep the
+	// legacy SESSION_HUB_TOKEN-derived RPC bearer, so no rpc-token is stored
+	// there. Fail closed on an unresolvable endpoint set rather than creating
+	// a half-credentialed pod (ensureNamespacePolicies above already fails on
+	// the same error via the bootstrap ConfigMap).
+	var rpcToken string
+	if eps, cerr := p.cfg.credentialProxyEndpoints(spec); cerr != nil {
+		return "", fmt.Errorf("resolve credential proxy endpoints: %w", cerr)
+	} else if _, ok := credentialEndpointBySlug(eps, sessionSinkCredentialSlug); ok {
+		b := make([]byte, 32)
+		if _, rerr := crand.Read(b); rerr != nil {
+			return "", fmt.Errorf("generate daemon RPC token: %w", rerr)
+		}
+		rpcToken = hex.EncodeToString(b)
+	}
+
 	// Create or replace the per-session scoped bearer token Secret.
-	sec := BuildTokenSecret(ns, spec.SessionID, spec.SessionKind, spec.HubToken, spec.AnalystToken)
+	sec := BuildTokenSecret(ns, spec.SessionID, spec.SessionKind, spec.HubToken, rpcToken, spec.AnalystToken)
 	_ = p.client.CoreV1().Secrets(ns).Delete(ctx, sec.Name, metav1.DeleteOptions{})
 	createdSec, err := p.client.CoreV1().Secrets(ns).Create(ctx, sec, metav1.CreateOptions{})
 	createdByUs := true
@@ -449,6 +470,24 @@ func (p *PodSpawner) LookupToken(sessionID string) (string, bool) {
 		return "", false
 	}
 	if tok := string(sec.Data["token"]); tok != "" {
+		return tok, true
+	}
+	return "", false
+}
+
+// LookupRPCToken recovers the per-session daemon-RPC bearer (the Secret's
+// rpc-token key, EGR-14a issue #407) so session-hub restarts seamlessly
+// re-authenticate its pi-sessiond RPC calls to already-running Pods. Secrets
+// without the key (squid-backend pods, pre-#407 sessions) yield false, and
+// the hub falls back to the session token as the RPC bearer.
+func (p *PodSpawner) LookupRPCToken(sessionID string) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sec, err := p.client.CoreV1().Secrets(p.cfg.Namespace).Get(ctx, TokenSecretName(sessionID), metav1.GetOptions{})
+	if err != nil {
+		return "", false
+	}
+	if tok := string(sec.Data[rpcTokenSecretKey]); tok != "" {
 		return tok, true
 	}
 	return "", false

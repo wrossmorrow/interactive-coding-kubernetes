@@ -42,17 +42,22 @@ type Config struct {
 	TokenSigningKey          []byte     // optional shared HMAC-SHA256 key (>=32 bytes) enabling stateless per-session token derivation for multi-replica hubs; empty = legacy random in-memory tokens
 	TokenLookup              func(sessionID string) (string, bool)
 	AnalystTokenLookup       func(sessionID string) (string, bool)
-	AllowedHosts             []string
-	GitHubAppTokenProvider   TokenProvider           // GitHub App installation token provider for GET /api/repos (may be nil)
-	RepoListCacheTTL         time.Duration           // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
-	Auth                     AuthConfig              // trusted-proxy identity header contract (zero = none)
-	PublicURL                string                  // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
-	StreamKeepaliveInterval  time.Duration           // interval for SSE keepalive comments on active streams (zero = default 25s)
-	GitHubAPIBaseURL         string                  // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
-	StateStore               state.SessionStateStore // optional override for the session-metadata state layer (tests); nil = state.NewBlobStateStore(Store)
-	EventLog                 events.EventLog         // optional hub event log behind GET /api/hub/events SSE; nil = in-memory ring buffer
-	GitHubWebhookSecret      string                  // HMAC-SHA256 secret (raw bytes, no decoding) for POST /webhooks/github; empty = receiver disabled (route answers 404)
-	GitHubWebhookHandler     GitHubWebhookHandler    // optional hook invoked for verified/parsed webhook events; nil = no-op
+	// RPCTokenLookup recovers the per-session daemon-RPC bearer (the K8s
+	// spawner's per-session Secret "rpc-token" key, EGR-14a issue #407).
+	// Nil (LocalSpawner) means the daemon authenticates with the session
+	// token, exactly as before.
+	RPCTokenLookup          func(sessionID string) (string, bool)
+	AllowedHosts            []string
+	GitHubAppTokenProvider  TokenProvider           // GitHub App installation token provider for GET /api/repos (may be nil)
+	RepoListCacheTTL        time.Duration           // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
+	Auth                    AuthConfig              // trusted-proxy identity header contract (zero = none)
+	PublicURL               string                  // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
+	StreamKeepaliveInterval time.Duration           // interval for SSE keepalive comments on active streams (zero = default 25s)
+	GitHubAPIBaseURL        string                  // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
+	StateStore              state.SessionStateStore // optional override for the session-metadata state layer (tests); nil = state.NewBlobStateStore(Store)
+	EventLog                events.EventLog         // optional hub event log behind GET /api/hub/events SSE; nil = in-memory ring buffer
+	GitHubWebhookSecret     string                  // HMAC-SHA256 secret (raw bytes, no decoding) for POST /webhooks/github; empty = receiver disabled (route answers 404)
+	GitHubWebhookHandler    GitHubWebhookHandler    // optional hook invoked for verified/parsed webhook events; nil = no-op
 	// EgressGrantClient is the optional dynamic client over
 	// egress.agentrunner.dev/v1alpha1 EgressGrant CRs backing the
 	// /api/egress-grants read/approve surface (issue #363); nil disables the
@@ -188,6 +193,9 @@ func NewServer(cfg Config) *Server {
 	}
 	if cfg.AnalystTokenLookup != nil {
 		tm.SetAnalystLookup(cfg.AnalystTokenLookup)
+	}
+	if cfg.RPCTokenLookup != nil {
+		tm.SetRPCLookup(cfg.RPCTokenLookup)
 	}
 	stateStore := cfg.StateStore
 	if stateStore == nil {
@@ -1666,7 +1674,7 @@ func (s *Server) postDaemon(ctx context.Context, sessionID, endpoint string) err
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok, ok := s.tokens.Get(sessionID); ok && tok != "" {
+	if tok, ok := s.tokens.daemonToken(sessionID); ok && tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	client := &http.Client{Timeout: 45 * time.Second}

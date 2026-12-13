@@ -685,7 +685,7 @@ func (s *Server) postDaemonJSON(ctx context.Context, sessionID, endpoint string,
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok, ok := s.tokens.Get(sessionID); ok && tok != "" {
+	if tok, ok := s.tokens.daemonToken(sessionID); ok && tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	client := &http.Client{Timeout: 30 * time.Second}

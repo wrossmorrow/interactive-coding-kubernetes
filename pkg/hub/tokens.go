@@ -30,7 +30,8 @@ type TokenManager struct {
 	analystTokens map[string]string // sessionID -> read-only analyst token
 	lookup        func(sessionID string) (string, bool)
 	analystLookup func(sessionID string) (string, bool)
-	signingKey    []byte // non-nil enables stateless deterministic token derivation
+	rpcLookup     func(sessionID string) (string, bool) // sessionID -> daemon-RPC bearer (durable)
+	signingKey    []byte                                // non-nil enables stateless deterministic token derivation
 }
 
 // tokenSigningKeyPrefix is domain-separated so derived session tokens can
@@ -86,6 +87,34 @@ func (m *TokenManager) SetAnalystLookup(fn func(sessionID string) (string, bool)
 	m.mu.Lock()
 	m.analystLookup = fn
 	m.mu.Unlock()
+}
+
+// SetRPCLookup configures the durable source of the daemon-RPC bearer (e.g.
+// the per-session Kubernetes Secret's rpc-token key, EGR-14a issue #407).
+// When set, daemonToken presents it to pi-sessiond instead of the session
+// token: on the envoy credential-proxy backend the upload bearer never rides
+// the agent container, so it can no longer authenticate daemon RPC.
+func (m *TokenManager) SetRPCLookup(fn func(sessionID string) (string, bool)) {
+	m.mu.Lock()
+	m.rpcLookup = fn
+	m.mu.Unlock()
+}
+
+// daemonToken returns the bearer the hub presents when it calls into a
+// session's pi-sessiond: the durable RPC token when an RPC lookup is
+// configured and holds one, else the session token (legacy behavior —
+// LocalSpawner and the squid backend still derive the daemon's RPC bearer
+// from SESSION_HUB_TOKEN).
+func (m *TokenManager) daemonToken(sessionID string) (string, bool) {
+	m.mu.RLock()
+	lookup := m.rpcLookup
+	m.mu.RUnlock()
+	if lookup != nil {
+		if tok, ok := lookup(sessionID); ok && tok != "" {
+			return tok, true
+		}
+	}
+	return m.Get(sessionID)
 }
 
 // IssueAnalyst returns a freshly generated read-only bearer token for an

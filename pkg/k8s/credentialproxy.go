@@ -1,15 +1,18 @@
-// EGR-14a (issue #406): the gateway bearer token (sandbox.gatewaySecretName)
-// never rides the `agent` container on the envoy backend. Instead the render
-// routes the gateway through the in-pod Envoy credential-injection reverse
-// proxy (pkg/egresswire v0.5.1): a loopback 127.0.0.1:10001 credential_proxy
-// listener with a per-endpoint envoy.filters.http.credential_injector hop
-// over filesystem SDS, a projected `egress-creds` volume mounted ONLY in
-// envoy (same-directory token + per-endpoint sds-<slug>.yaml rotation
-// invariant, EGR-01), and
-// AGENT_GATEWAY_URL rewritten to the loopback proxy while AGENT_GATEWAY_TOKEN
-// is dropped from the agent env. With no gateway secret the injection is a
-// strict no-op: the bootstrap stays byte-identical and the token keeps its
-// legacy env projection (the squid backend never injects at all).
+// EGR-14a (issues #406 / #407): none of the bearers a sandbox needs ride the
+// `agent` container on the envoy backend. The render routes every credentialed
+// endpoint — the AI gateway, the session-hub session-sink (archive ingest),
+// and the analyst archive endpoint — through the in-pod Envoy
+// credential-injection reverse proxy (pkg/egresswire v0.5.1): a loopback
+// 127.0.0.1:10001 credential_proxy listener with one per-endpoint
+// envoy.filters.http.credential_injector hop over filesystem SDS, a projected
+// `egress-creds` volume mounted ONLY in envoy (same-directory token +
+// per-endpoint sds-<slug>.yaml rotation invariant, EGR-01), and the consumer
+// env URL rewritten to the loopback prefix while the bearer env is dropped
+// from the agent env. Endpoints render only when their source is configured
+// (gateway Secret / non-empty spec.HubURL / analyst session kind); with no
+// endpoint at all the injection is a strict no-op: the bootstrap stays
+// byte-identical and the tokens keep their legacy env projection (the squid
+// backend never injects at all).
 package k8s
 
 import (
@@ -22,6 +25,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 const (
@@ -36,10 +41,28 @@ const (
 	// route prefix (same spelling as the github-agent-runner render policy).
 	gatewayCredentialSlug   = "gateway"
 	gatewayCredentialPrefix = "/gateway"
+	// sessionSinkCredentialSlug / sessionSinkCredentialPrefix name the
+	// session-hub archive-ingest endpoint (issue #407): pi-sessiond's
+	// SESSION_HUB_URL uploads hop through here so SESSION_HUB_TOKEN never
+	// rides the agent container.
+	sessionSinkCredentialSlug   = "session-sink"
+	sessionSinkCredentialPrefix = "/session-sink"
+	// analystCredentialSlug / analystCredentialPrefix name the analyst
+	// archive-read endpoint (issue #407), rendered for analyst sessions only.
+	analystCredentialSlug   = "analyst"
+	analystCredentialPrefix = "/analyst"
+
+	// Per-session Secret keys of the token Secret (render.go BuildTokenSecret):
+	// the hub-scoped session token injected on the /session-sink hop, the
+	// separate daemon-RPC bearer (PI_SESSIOND_TOKEN), and the read-only
+	// analyst token injected on the /analyst hop.
+	sessionTokenSecretKey = "token"
+	rpcTokenSecretKey     = "rpc-token"
+	analystTokenSecretKey = "analyst-token"
 )
 
-// gatewayCredentialEndpoint parses cfg.GatewayEndpoint into the egresswire
-// credential-proxy endpoint descriptor for the gateway bearer:
+// parseCredentialEndpoint parses raw into the egresswire credential-proxy
+// endpoint descriptor for one bearer:
 //
 //   - BasePath is the URL path with a bare "/" normalized to "" (the proxy
 //     prefix is inserted BEFORE it and it must be preserved byte-exactly:
@@ -48,20 +71,23 @@ const (
 //     :authority after the proxy prefix is stripped);
 //   - Address/Port/UseTLS are the parsed upstream dial target (scheme-default
 //     port when unspecified);
-//   - TokenFile is cfg.GatewaySecretKey sanitized into a safe projected
-//     filename (the SDS DiscoveryResponse references it by the same name in
-//     the same directory).
-func gatewayCredentialEndpoint(cfg PodConfig) (egresswire.CredentialProxyEndpoint, error) {
-	raw := strings.TrimSpace(cfg.GatewayEndpoint)
-	u, err := url.Parse(raw)
+//   - TokenFile is slug + "-" + secretKey sanitized into a safe projected
+//     filename: every endpoint shares the one egress-creds projected volume,
+//     and the apiserver rejects projected volumes with duplicate paths
+//     (validateProjectionSources), so the slug namespacing keeps the default
+//     gateway key ("token") distinct from the session-sink key ("token")
+//     (gateway-token / session-sink-token / analyst-analyst-token). The SDS
+//     DiscoveryResponse references it by the same name in the same directory.
+func parseCredentialEndpoint(slug, prefix, raw, secretName, secretKey, label string) (egresswire.CredentialProxyEndpoint, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Hostname() == "" {
-		return egresswire.CredentialProxyEndpoint{}, fmt.Errorf("gateway endpoint %q is empty or unparseable (credential proxy needs a usable http(s):// endpoint)", raw)
+		return egresswire.CredentialProxyEndpoint{}, fmt.Errorf("%s endpoint %q is empty or unparseable (credential proxy needs a usable http(s):// endpoint)", label, raw)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return egresswire.CredentialProxyEndpoint{}, fmt.Errorf("gateway endpoint %q has unsupported scheme %q (want http or https)", raw, u.Scheme)
+		return egresswire.CredentialProxyEndpoint{}, fmt.Errorf("%s endpoint %q has unsupported scheme %q (want http or https)", label, raw, u.Scheme)
 	}
 	if u.User != nil {
-		return egresswire.CredentialProxyEndpoint{}, fmt.Errorf("gateway endpoint %q carries userinfo (the credential proxy injects the Secret bearer; any user:password would be silently dropped)", raw)
+		return egresswire.CredentialProxyEndpoint{}, fmt.Errorf("%s endpoint %q carries userinfo (the credential proxy injects the Secret bearer; any user:password would be silently dropped)", label, raw)
 	}
 	port := 80
 	if u.Scheme == "https" {
@@ -70,7 +96,7 @@ func gatewayCredentialEndpoint(cfg PodConfig) (egresswire.CredentialProxyEndpoin
 	if p := u.Port(); p != "" {
 		n, cerr := strconv.Atoi(p)
 		if cerr != nil || n < 1 || n > 65535 {
-			return egresswire.CredentialProxyEndpoint{}, fmt.Errorf("gateway endpoint %q has invalid port %q", raw, p)
+			return egresswire.CredentialProxyEndpoint{}, fmt.Errorf("%s endpoint %q has invalid port %q", label, raw, p)
 		}
 		port = n
 	}
@@ -79,16 +105,22 @@ func gatewayCredentialEndpoint(cfg PodConfig) (egresswire.CredentialProxyEndpoin
 		base = ""
 	}
 	return egresswire.CredentialProxyEndpoint{
-		Slug:        gatewayCredentialSlug,
-		Prefix:      gatewayCredentialPrefix,
+		Slug:        slug,
+		Prefix:      prefix,
 		BasePath:    base,
 		HostRewrite: u.Host,
-		TokenFile:   credentialTokenFile(cfg.GatewaySecretKey),
-		SecretName:  strings.TrimSpace(cfg.GatewaySecretName),
+		TokenFile:   credentialTokenFile(slug + "-" + secretKey),
+		SecretName:  strings.TrimSpace(secretName),
 		Address:     u.Hostname(),
 		Port:        port,
 		UseTLS:      u.Scheme == "https",
 	}, nil
+}
+
+// gatewayCredentialEndpoint parses cfg.GatewayEndpoint into the egresswire
+// credential-proxy endpoint descriptor for the gateway bearer.
+func gatewayCredentialEndpoint(cfg PodConfig) (egresswire.CredentialProxyEndpoint, error) {
+	return parseCredentialEndpoint(gatewayCredentialSlug, gatewayCredentialPrefix, cfg.GatewayEndpoint, cfg.GatewaySecretName, cfg.GatewaySecretKey, "gateway")
 }
 
 // credentialTokenFile sanitizes the gateway Secret key into a projected
@@ -116,94 +148,171 @@ func credentialTokenFile(key string) string {
 	return out
 }
 
-// credentialProxyOptions returns the egresswire credential-proxy options for
-// this PodConfig: exactly one gateway endpoint when the envoy backend carries
-// a gateway Secret (EGR-14a active); the zero value (strict no-op:
-// InjectCredentialProxy returns the payload byte-identical) otherwise. The
-// squid backend never injects — its bearer-token posture is unchanged.
-func (c PodConfig) credentialProxyOptions() (egresswire.CredentialProxyOptions, error) {
+// credentialProxyEndpoints resolves the full credentialed endpoint set for
+// this pod (EGR-14a, issues #406 / #407):
+//
+//   - the gateway endpoint when the envoy backend carries a gateway Secret;
+//   - the session-sink endpoint (archive ingest) whenever the sandbox has a
+//     usable spec.HubURL — pi-sessiond uploads hop through the proxy and
+//     SESSION_HUB_TOKEN stays out of the agent container;
+//   - the analyst endpoint for analyst sessions, sourced from the same
+//     per-session Secret's analyst-token key.
+//
+// The squid backend never resolves any endpoint (legacy token-env behavior),
+// and an empty spec.HubURL renders no hub-side endpoint (there is no store
+// to upload to anyway).
+func (c PodConfig) credentialProxyEndpoints(spec hub.SpawnSpec) ([]egresswire.CredentialProxyEndpoint, error) {
 	c = c.WithDefaults()
-	if c.EgressBackend != EgressBackendEnvoy || strings.TrimSpace(c.GatewaySecretName) == "" {
-		return egresswire.CredentialProxyOptions{}, nil
+	if c.EgressBackend != EgressBackendEnvoy {
+		return nil, nil
 	}
-	ep, err := gatewayCredentialEndpoint(c)
+	var eps []egresswire.CredentialProxyEndpoint
+	if strings.TrimSpace(c.GatewaySecretName) != "" {
+		ep, err := gatewayCredentialEndpoint(c)
+		if err != nil {
+			return nil, err
+		}
+		eps = append(eps, ep)
+	}
+	hubURL := strings.TrimSpace(spec.HubURL)
+	if hubURL == "" {
+		return eps, nil
+	}
+	sink, err := parseCredentialEndpoint(sessionSinkCredentialSlug, sessionSinkCredentialPrefix, hubURL, TokenSecretName(spec.SessionID), sessionTokenSecretKey, "session-hub")
+	if err != nil {
+		return nil, err
+	}
+	if err := c.validateHubEndpointReachable(sink, spec.HubURL); err != nil {
+		return nil, err
+	}
+	eps = append(eps, sink)
+	if spec.SessionKind == sessions.KindAnalyst {
+		analyst, err := parseCredentialEndpoint(analystCredentialSlug, analystCredentialPrefix, hubURL, TokenSecretName(spec.SessionID), analystTokenSecretKey, "session-hub analyst")
+		if err != nil {
+			return nil, err
+		}
+		eps = append(eps, analyst)
+	}
+	return eps, nil
+}
+
+// credentialProxyOptions returns the egresswire credential-proxy options for
+// this PodConfig + spawn spec: the resolved endpoint set (strict no-op —
+// InjectCredentialProxy returns the payload byte-identical — when empty).
+func (c PodConfig) credentialProxyOptions(spec hub.SpawnSpec) (egresswire.CredentialProxyOptions, error) {
+	eps, err := c.credentialProxyEndpoints(spec)
 	if err != nil {
 		return egresswire.CredentialProxyOptions{}, err
 	}
-	return egresswire.CredentialProxyOptions{
-		Endpoints: []egresswire.CredentialProxyEndpoint{ep},
-	}, nil
+	return egresswire.CredentialProxyOptions{Endpoints: eps}, nil
 }
 
-// credentialProxyActive reports the gateway credential-proxy endpoint for
-// this (already defaulted) PodConfig, mirroring credentialProxyOptions for
-// the non-erroring BuildSandboxPod path. Validate rejects unparseable gateway
-// endpoints when the Secret is set, so a parse failure here only degrades to
-// the legacy env-token behavior rather than rendering a broken pod.
-func (c PodConfig) credentialProxyActive() (egresswire.CredentialProxyEndpoint, bool) {
-	if c.EgressBackend != EgressBackendEnvoy || strings.TrimSpace(c.GatewaySecretName) == "" {
-		return egresswire.CredentialProxyEndpoint{}, false
-	}
-	ep, err := gatewayCredentialEndpoint(c)
+// credentialProxyEndpointsOrLegacy mirrors credentialProxyEndpoints for the
+// non-erroring BuildSandboxPod path. Validate rejects unparseable gateway
+// endpoints when the Secret is set and Spawn fails closed on an unreachable
+// hub URL (BuildEnvoyBootstrapConfigMap surfaces the error before any pod is
+// created), so a parse failure here only degrades to the legacy env-token
+// behavior rather than rendering a broken pod.
+func (c PodConfig) credentialProxyEndpointsOrLegacy(spec hub.SpawnSpec) ([]egresswire.CredentialProxyEndpoint, bool) {
+	eps, err := c.credentialProxyEndpoints(spec)
 	if err != nil {
-		return egresswire.CredentialProxyEndpoint{}, false
+		return nil, false
 	}
-	return ep, true
+	return eps, len(eps) > 0
 }
 
-// gatewayCredentialURL rewrites a credentialed gateway URL to its loopback
-// credential-proxy URL: http://127.0.0.1:10001/gateway<basePath> — the
+// credentialProxyURL rewrites a credentialed endpoint URL to its loopback
+// credential-proxy URL: http://127.0.0.1:10001<prefix><basePath> — the
 // original base path preserved verbatim (e.g. the default
 // http://agent-router.ai-gateway.svc.cluster.local:8080/v1 becomes
 // http://127.0.0.1:10001/gateway/v1), so client-suffixed paths like
 // /chat/completions keep the /v1 segment and never double-slash.
-func gatewayCredentialURL(ep egresswire.CredentialProxyEndpoint) string {
+func credentialProxyURL(ep egresswire.CredentialProxyEndpoint) string {
 	return egresswire.CredentialProxyBaseURL + ep.Prefix + ep.BasePath
 }
 
-// gatewayCredentialVolume renders the one projected volume the gateway bearer
-// rides into envoy (uid 101, never into agent/decision-point/github-auth):
-// the gateway Secret key as a file source plus the credential-SDS
-// DiscoveryResponse from the bootstrap ConfigMap, all in one directory
+// credentialEndpointBySlug returns the endpoint with the given slug.
+func credentialEndpointBySlug(eps []egresswire.CredentialProxyEndpoint, slug string) (egresswire.CredentialProxyEndpoint, bool) {
+	for _, ep := range eps {
+		if ep.Slug == slug {
+			return ep, true
+		}
+	}
+	return egresswire.CredentialProxyEndpoint{}, false
+}
+
+// credentialSecretKeyForSlug maps an endpoint slug to the Secret key its
+// bearer rides from: the gateway Secret key for the gateway, the per-session
+// Secret's token / analyst-token keys for the hub endpoints.
+func credentialSecretKeyForSlug(cfg PodConfig, slug string) string {
+	switch slug {
+	case gatewayCredentialSlug:
+		return cfg.GatewaySecretKey
+	case sessionSinkCredentialSlug:
+		return sessionTokenSecretKey
+	case analystCredentialSlug:
+		return analystTokenSecretKey
+	}
+	return ""
+}
+
+// credentialVolume renders the one projected volume the credentialed bearers
+// ride into envoy (uid 101, never into agent/decision-point/github-auth):
+// one Secret projection per distinct bearer Secret (each endpoint's key as a
+// file source) plus the per-endpoint credential-SDS DiscoveryResponses from
+// the bootstrap ConfigMap, all in one directory
 // (egresswire.DefaultCredentialSDSDir) so kubelet's symlink swap and Envoy's
 // watched_directory SDS reload stay in lockstep — the same-directory rotation
 // invariant of the EGR-01 egress-gate-token volume.
-func gatewayCredentialVolume(cfg PodConfig) corev1.Volume {
+func credentialVolume(cfg PodConfig, eps []egresswire.CredentialProxyEndpoint) corev1.Volume {
 	// v0.5.1 (upstream #347): one one-resource DiscoveryResponse per endpoint
 	// keyed by sds-<slug>.yaml instead of the shared multi-resource sds.yaml.
-	sdsFile := egresswire.CredentialSDSFileForSlug(gatewayCredentialSlug)
 	// Files land world-readable (kubelet's default Secret-projection mode):
 	// envoy runs as uid 101, which is neither the projected file owner's UID
 	// nor the pod fsGroup, so read must not depend on owner/group bits.
+	sources := make([]corev1.VolumeProjection, 0, len(eps)+1)
+	// Group the token file sources per Secret (session-sink + analyst share
+	// the per-session token Secret; the gateway Secret stands alone).
+	var secretNames []string
+	byName := map[string]*corev1.SecretProjection{}
+	var sdsItems []corev1.KeyToPath
+	for _, ep := range eps {
+		key := credentialSecretKeyForSlug(cfg, ep.Slug)
+		if key == "" {
+			continue
+		}
+		sp, ok := byName[ep.SecretName]
+		if !ok {
+			sp = &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: ep.SecretName}}
+			byName[ep.SecretName] = sp
+			secretNames = append(secretNames, ep.SecretName)
+		}
+		sp.Items = append(sp.Items, corev1.KeyToPath{Key: key, Path: ep.TokenFile})
+		sdsFile := egresswire.CredentialSDSFileForSlug(ep.Slug)
+		sdsItems = append(sdsItems, corev1.KeyToPath{Key: sdsFile, Path: sdsFile})
+	}
+	for _, name := range secretNames {
+		sources = append(sources, corev1.VolumeProjection{Secret: byName[name]})
+	}
+	if len(sdsItems) > 0 {
+		sources = append(sources, corev1.VolumeProjection{
+			ConfigMap: &corev1.ConfigMapProjection{
+				LocalObjectReference: corev1.LocalObjectReference{Name: cfg.EnvoyBootstrapConfigMapName},
+				Items:                sdsItems,
+			},
+		})
+	}
 	return corev1.Volume{
 		Name: credentialVolumeName,
 		VolumeSource: corev1.VolumeSource{
-			Projected: &corev1.ProjectedVolumeSource{
-				Sources: []corev1.VolumeProjection{
-					{
-						Secret: &corev1.SecretProjection{
-							LocalObjectReference: corev1.LocalObjectReference{Name: strings.TrimSpace(cfg.GatewaySecretName)},
-							Items:                []corev1.KeyToPath{{Key: cfg.GatewaySecretKey, Path: credentialTokenFile(cfg.GatewaySecretKey)}},
-						},
-					},
-					{
-						ConfigMap: &corev1.ConfigMapProjection{
-							LocalObjectReference: corev1.LocalObjectReference{Name: cfg.EnvoyBootstrapConfigMapName},
-							Items: []corev1.KeyToPath{{
-								Key:  sdsFile,
-								Path: sdsFile,
-							}},
-						},
-					},
-				},
-			},
+			Projected: &corev1.ProjectedVolumeSource{Sources: sources},
 		},
 	}
 }
 
-// gatewayCredentialVolumeMount is the read-only envoy-only mount of the
-// projected egress-creds volume.
-func gatewayCredentialVolumeMount() corev1.VolumeMount {
+// credentialVolumeMount is the read-only envoy-only mount of the projected
+// egress-creds volume.
+func credentialVolumeMount() corev1.VolumeMount {
 	return corev1.VolumeMount{
 		Name:      credentialVolumeName,
 		MountPath: egresswire.DefaultCredentialSDSDir,
@@ -285,4 +394,59 @@ func validateGatewayEgress(cfg PodConfig) error {
 		}
 	}
 	return nil
+}
+
+// hubEndpointGatedReachable reports whether the credential-proxy upstream
+// dial to a hub-side endpoint host has a NetworkPolicy egress path when EGR-01
+// gating is enabled. The rendered sandbox policy (BuildSandboxNetworkPolicy)
+// carries a dedicated hub egress rule to session-hub pods on the hub URL's
+// port (plus the EGR-01 gate tunnel), so the guard accepts:
+//
+//   - loopback IP literals — traffic never leaves the pod netns;
+//   - cluster-service DNS names (<svc>.<ns>.svc[.cluster.local]) — resolvable
+//     through the cluster resolver the policy's DNS rules admit, and the hub
+//     pod-selector rule (not a namespace/port restriction) covers any
+//     in-cluster service on the hub URL's port.
+//
+// Gated egress carries only raw CONNECT tunnels: it cannot carry the
+// credential proxy's per-request Authorization injection, so anything else
+// (external DNS name, raw non-loopback IP) must fail closed at endpoint
+// resolution rather than render a dial that blackholes.
+func hubEndpointGatedReachable(host string) bool {
+	host = strings.TrimSpace(host)
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	parts := strings.Split(h, ".")
+	if len(parts) < 3 || len(parts) > 5 || parts[2] != "svc" {
+		return false
+	}
+	if len(parts) > 3 && strings.Join(parts[3:], ".") != "cluster.local" {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// validateHubEndpointReachable applies the EGR-01 fail-closed guard to a
+// hub-side credentialed endpoint: with the egress gate enabled, the hub URL
+// host must be loopback or cluster-service DNS (the shapes the rendered
+// NetworkPolicy's DNS + hub rules actually route). Ungated renders impose no
+// host constraint.
+func (c PodConfig) validateHubEndpointReachable(ep egresswire.CredentialProxyEndpoint, rawURL string) error {
+	if !c.egressGateOptions().Enabled() {
+		return nil
+	}
+	if hubEndpointGatedReachable(ep.Address) {
+		return nil
+	}
+	return fmt.Errorf("egress gate (EGR-01) is enabled but session-hub URL %q is not reachable through the sandbox NetworkPolicy: the credential proxy injects a per-request Authorization header that gated CONNECT tunnels cannot carry, so the hub URL must be a loopback address or cluster-service DNS (<svc>.<namespace>.svc[.cluster.local]); disable gating or point --hub-url at a cluster-internal address", rawURL)
 }

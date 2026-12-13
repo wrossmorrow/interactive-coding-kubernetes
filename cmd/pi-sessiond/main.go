@@ -34,6 +34,13 @@ func main() {
 	workDir := envOr("PI_WORK_DIR", mustGetwd())
 	agentDir := envOr("PI_AGENT_DIR", filepath.Join(os.TempDir(), "pi-agent-"+sessionID))
 	hubURL := strings.TrimSpace(os.Getenv("SESSION_HUB_URL"))
+	// SESSION_HUB_URL/TOKEN are the archive-ingest endpoint + bearer. On the
+	// K8s (envoy) backend the bearer is injected by the in-pod credential
+	// proxy at SESSION_HUB_URL (EGR-14a, issue #407), so SESSION_HUB_TOKEN is
+	// absent and the hub authenticates daemon RPC with the per-session
+	// PI_SESSIOND_TOKEN instead. LocalSpawner (just dev) sets neither the URL
+	// rewrite nor a distinct RPC token, so the pre-#407 SESSION_HUB_TOKEN
+	// fallback stays the RPC bearer there.
 	hubToken := strings.TrimSpace(os.Getenv("SESSION_HUB_TOKEN"))
 	authToken := envOr("PI_SESSIOND_TOKEN", hubToken)
 	toolchain := os.Getenv("TOOLCHAIN")
@@ -175,7 +182,12 @@ func main() {
 
 	// Scrub hub/gateway/cloud tokens before exec'ing pi so bash tool calls
 	// inside the sandbox cannot read them. Analyst sessions receive ONLY their
-	// separate read-only SESSION_ANALYST_URL / SESSION_ANALYST_TOKEN.
+	// separate read-only SESSION_ANALYST_URL (plus SESSION_ANALYST_TOKEN in
+	// local/dev mode, where no credential proxy injects the bearer — EGR-14a,
+	// issue #407). Accepted residual (EGR-14b territory): PI_SESSIOND_TOKEN is
+	// scrubbed from pi's env but remains readable via /proc/1/environ; it
+	// grants control of exactly this agent's own daemon and never archive
+	// ingest, so it is intentionally not scrubbed from the daemon process.
 	extraEnv := map[string]string{
 		"PI_CODING_AGENT_DIR": agentDir,
 		"SESSION_ID":          sessionID,

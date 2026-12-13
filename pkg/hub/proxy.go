@@ -59,7 +59,7 @@ func (s *Server) handleSessionProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, _ := s.tokens.Get(id)
+	token, _ := s.tokens.daemonToken(id)
 	prefix := "/s/" + id
 
 	proxy := &httputil.ReverseProxy{
