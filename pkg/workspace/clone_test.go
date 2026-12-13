@@ -533,6 +533,67 @@ func TestEnsureClonedBrokerModeRewritesGitHubURLs(t *testing.T) {
 	}
 }
 
+func TestEnsureClonedReappliesMissingBrokerRewrite(t *testing.T) {
+	setupBin(t, "")
+	brokerURL := "http://broker.internal"
+	t.Setenv("AGENTRUNNER_GH_BROKER_URL", brokerURL)
+
+	// Simulate a broker-mode clone whose repo-local insteadOf persist failed:
+	// a usable .git exists but the rewrite is missing. A later EnsureCloned
+	// invocation must converge (re-apply the rewrite) instead of silently
+	// leaving pushes to bypass the broker.
+	dir := filepath.Join(t.TempDir(), "repo")
+	runGit(t, "", "init", "-b", "main", dir)
+
+	// owner/name shorthand must normalize to a GitHub HTTPS URL.
+	if err := EnsureCloned(context.Background(), dir, "octo/cats", ""); err != nil {
+		t.Fatalf("EnsureCloned with existing .git: %v", err)
+	}
+	key := "url." + brokerURL + "/git/.insteadOf"
+	// Idempotency check helper: read the value back via git config.
+	getRewrite := func() (string, error) {
+		out, err := exec.Command("git", "-C", dir, "config", "--get", key).Output()
+		return strings.TrimSpace(string(out)), err
+	}
+
+	// owner/name shorthand must normalize to a GitHub HTTPS URL.
+	if err := EnsureCloned(context.Background(), dir, "octo/cats", ""); err != nil {
+		t.Fatalf("EnsureCloned with existing .git: %v", err)
+	}
+	if v, err := getRewrite(); err != nil || v != "https://github.com/" {
+		t.Fatalf("insteadOf rewrite not applied, got %q (err=%v)", v, err)
+	}
+
+	// Idempotency: drop the rewrite the way a broken persist would have left
+	// it, run again, and confirm it converges.
+	runGit(t, dir, "config", "--local", "--unset", key)
+	if err := EnsureCloned(context.Background(), dir, "octo/cats", ""); err != nil {
+		t.Fatalf("EnsureCloned second call: %v", err)
+	}
+	if v, err := getRewrite(); err != nil || v != "https://github.com/" {
+		t.Fatalf("insteadOf rewrite not re-applied on re-run, got %q (err=%v)", v, err)
+	}
+}
+
+func TestEnsureClonedBrokerRewriteSkippedForNonGitHub(t *testing.T) {
+	setupBin(t, "")
+	t.Setenv("AGENTRUNNER_GH_BROKER_URL", "http://broker.internal")
+
+	dir := filepath.Join(t.TempDir(), "repo")
+	runGit(t, "", "init", "-b", "main", dir)
+	uri := gitRepoURL(t) // file:// URL: broker rewrite must NOT apply
+	if err := EnsureCloned(context.Background(), dir, uri, ""); err != nil {
+		t.Fatalf("EnsureCloned with existing .git: %v", err)
+	}
+	cfg, err := os.ReadFile(filepath.Join(dir, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToLower(string(cfg)), "insteadof") {
+		t.Fatalf("non-GitHub repo must not get an insteadOf rewrite: %s", cfg)
+	}
+}
+
 func TestEnsureClonedChecksOutBranch(t *testing.T) {
 	setupBin(t, "")
 

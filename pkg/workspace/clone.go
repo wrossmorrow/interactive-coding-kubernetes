@@ -47,17 +47,18 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 		return nil
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-		return nil
+		// Idempotent convergence: an earlier run may have cloned successfully
+		// but failed to persist the broker insteadOf rewrite (pi-sessiond only
+		// logs that error). Re-apply it here so later `git push` / `git fetch`
+		// cannot silently bypass the broker for the life of the session.
+		return ensureBrokerRewrite(ctx, dir, repo)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create workdir %s: %w", dir, err)
 	}
 
 	// Normalize the clone URL: owner/name shorthand becomes the GitHub HTTPS URL.
-	cloneURL := repo
-	if !strings.Contains(repo, "://") && !strings.HasPrefix(repo, "git@") {
-		cloneURL = "https://github.com/" + strings.TrimPrefix(repo, "/") + ".git"
-	}
+	cloneURL := normalizeCloneURL(repo)
 
 	// Broker mode: AGENTRUNNER_GH_BROKER_URL is set only in broker-mode agent
 	// containers (gh-broker + the dual-mode gh shim). The shim rejects
@@ -142,12 +143,13 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 		cmd := exec.CommandContext(ctx, "git", cloneArgs...)
 		out, cerr := cmd.CombinedOutput()
 		if cerr == nil {
-			if brokerGitBase != "" {
-				// Persist the rewrite repo-locally so later plain
-				// `git push` / `git fetch` from the agent also ride the broker.
-				if err := gitRun(ctx, dir, "config", "--local", "url."+brokerGitBase+"/.insteadOf", "https://github.com/"); err != nil {
-					return fmt.Errorf("persist broker insteadOf rewrite: %w", err)
-				}
+			// Persist the rewrite repo-locally so later plain
+			// `git push` / `git fetch` from the agent also ride the broker.
+			// If this fails, the error propagates but the next EnsureCloned
+			// invocation re-applies the rewrite (see ensureBrokerRewrite),
+			// so a failed persist cannot silently disable broker transport.
+			if err := ensureBrokerRewrite(ctx, dir, repo); err != nil {
+				return fmt.Errorf("persist broker insteadOf rewrite: %w", err)
 			}
 			return checkoutBranch(ctx, dir, branch)
 		}
@@ -165,6 +167,36 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 		return fmt.Errorf("git clone %s: %w: %s (gh fallback: %v)", cloneURL, lastErr, lastOut, ghErr)
 	}
 	return fmt.Errorf("git clone %s: %w: %s", cloneURL, lastErr, lastOut)
+}
+
+// normalizeCloneURL expands the owner/name shorthand to the GitHub HTTPS URL.
+func normalizeCloneURL(repo string) string {
+	if !strings.Contains(repo, "://") && !strings.HasPrefix(repo, "git@") {
+		return "https://github.com/" + strings.TrimPrefix(repo, "/") + ".git"
+	}
+	return repo
+}
+
+// ensureBrokerRewrite ensures the repo-local insteadOf rewrite exists in
+// broker mode, so subsequent plain `git push` / `git fetch` from the agent
+// also ride the broker. Idempotent and a no-op when broker mode is off or
+// the repo is not a GitHub HTTPS URL. Returning an error when the rewrite
+// cannot be persisted signals the failure to the caller while the repo
+// stays usable; the next invocation converges again.
+func ensureBrokerRewrite(ctx context.Context, dir, repo string) error {
+	brokerURL := strings.TrimSpace(os.Getenv("AGENTRUNNER_GH_BROKER_URL"))
+	if brokerURL == "" {
+		return nil
+	}
+	if !isGitHubHTTPS(normalizeCloneURL(repo)) {
+		return nil
+	}
+	key := "url." + strings.TrimRight(brokerURL, "/") + "/git/.insteadOf"
+	if out, err := gitRawOut(ctx, dir, "config", "--get", key); err == nil &&
+		strings.TrimSpace(string(out)) == "https://github.com/" {
+		return nil
+	}
+	return gitRun(ctx, dir, "config", "--local", key, "https://github.com/")
 }
 
 // isGitHubHTTPS reports whether repoURL is a GitHub HTTPS URL (the only URLs
