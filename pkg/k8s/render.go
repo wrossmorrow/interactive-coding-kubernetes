@@ -1164,7 +1164,8 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 			Env:             ghEnv,
 			// PSS "restricted" (issue #432): github-auth never writes to its
 			// rootfs; the minted token goes to the /tokens volume and the probes
-			// are read-only `test -s` checks.
+			// are read-only `test -s` checks. It runs as the pod-level numeric
+			// RunAsUser (1000), so runAsNonRoot is kubelet-verifiable.
 			SecurityContext: &corev1.SecurityContext{
 				AllowPrivilegeEscalation: boolPtr(false),
 				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
@@ -1209,6 +1210,13 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	automount := false
 	enableServiceLinks := false
 	runAsNonRoot := true
+	// RunAsUser must be numeric: the kubelet rejects runAsNonRoot=true for
+	// containers whose effective user cannot be verified as non-root (e.g. an
+	// image ending in a non-numeric `USER node`). 1000 is the uid of the
+	// `node` user in the sandbox image and matches FSGroup; the envoy /
+	// decision-point sidecars set their own container-level RunAsUser, which
+	// overrides this pod-level default. github-auth also runs as UID 1000.
+	runAsUser := int64(1000)
 	fsGroup := int64(1000)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1228,12 +1236,13 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 			EnableServiceLinks:           &enableServiceLinks,
 			ServiceAccountName:           serviceAccountName,
 			SecurityContext: &corev1.PodSecurityContext{
-				// PSS "restricted" baseline (issue #432): every container in the
-				// pod already runs as a non-root UID (sandbox image ends with
-				// `USER node`, github-auth is UID 1000, envoy/decision-point are
-				// pinned to their sidecar UIDs).
+				// PSS "restricted" baseline (issue #432): RunAsUser pins a numeric,
+				// kubelet-verifiable non-root UID (a non-root UID alone is not
+				// sufficient when the image's USER is a non-numeric name like
+				// `node`). envoy/decision-point override with their sidecar UIDs.
 				FSGroup:        &fsGroup,
 				RunAsNonRoot:   &runAsNonRoot,
+				RunAsUser:      &runAsUser,
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
 			InitContainers: initContainers,

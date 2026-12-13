@@ -92,6 +92,12 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 		if pod.Spec.SecurityContext.RunAsNonRoot == nil || !*pod.Spec.SecurityContext.RunAsNonRoot {
 			t.Error("pod SecurityContext must set RunAsNonRoot=true")
 		}
+		// RunAsNonRoot alone is not kubelet-verifiable when an image ends in a
+		// non-numeric USER (sandbox image uses `USER node`); the pod must pin a
+		// numeric RunAsUser (uid of the node user, matching FSGroup).
+		if pod.Spec.SecurityContext.RunAsUser == nil || *pod.Spec.SecurityContext.RunAsUser != 1000 {
+			t.Errorf("pod SecurityContext RunAsUser = %+v, want 1000 (numeric uid; image USER is non-numeric)", pod.Spec.SecurityContext.RunAsUser)
+		}
 		if pod.Spec.SecurityContext.SeccompProfile == nil ||
 			pod.Spec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
 			t.Errorf("pod SecurityContext seccompProfile = %+v, want RuntimeDefault", pod.Spec.SecurityContext.SeccompProfile)
