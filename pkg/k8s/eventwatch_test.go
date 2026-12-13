@@ -187,3 +187,99 @@ func TestEventWatchCountUpdateReplacesInPlace(t *testing.T) {
 		t.Fatalf("expected the updated event in place, got %+v", got)
 	}
 }
+
+// ── series aggregation (issue #429 review): LastObservedTime + Series.Count ──
+
+// seriesEventFor builds a series-aggregated Event the way the modern events
+// path records recurring warnings: EventTime stays fixed at the first
+// observation while Series.LastObservedTime advances with the occurrence count.
+func seriesEventFor(ns, name, objName, reason string, first, lastObserved time.Time, seriesCount, legacyCount int32) *corev1.Event {
+	ev := eventFor(ns, name, objName, "Warning", reason, first, legacyCount)
+	ev.Series = &corev1.EventSeries{
+		Count:            seriesCount,
+		LastObservedTime: metav1.NewMicroTime(lastObserved),
+	}
+	return ev
+}
+
+func TestEventTimestampPrefersSeriesLastObserved(t *testing.T) {
+	first := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	lastObserved := first.Add(3 * time.Hour)
+
+	// Series event: LastObservedTime wins over the fixed EventTime.
+	seriesEv := seriesEventFor("agents", "ev-1", "sess-1", "FailedScheduling", first, lastObserved, 42, 0)
+	if got := eventTimestamp(seriesEv); !got.Equal(lastObserved) {
+		t.Errorf("series event: expected last-observed %s, got %s", lastObserved, got)
+	}
+	// Zero LastObservedTime falls back to EventTime.
+	zeroSeries := seriesEventFor("agents", "ev-2", "sess-2", "BackOff", first, time.Time{}, 5, 0)
+	zeroSeries.Series.LastObservedTime = metav1.MicroTime{}
+	if got := eventTimestamp(zeroSeries); !got.Equal(first) {
+		t.Errorf("zero LastObservedTime: expected first-observed fallback %s, got %s", first, got)
+	}
+	// No series: legacy behavior unchanged (EventTime).
+	legacyEv := eventFor("agents", "ev-3", "sess-3", "Normal", "Scheduled", lastObserved, 1)
+	if got := eventTimestamp(legacyEv); !got.Equal(lastObserved) {
+		t.Errorf("legacy event: expected EventTime %s, got %s", lastObserved, got)
+	}
+}
+
+func TestEventWatchSeriesEventRetainedAndCounted(t *testing.T) {
+	// A still-firing series event whose FIRST occurrence is old must survive
+	// the ring prune (retention keys off last-observed, not first-observed)
+	// and report Series.Count, not the stale legacy count.
+	old := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	now := old.Add(time.Hour)
+	events := []*corev1.Event{
+		seriesEventFor("agents", "fs-1", "sess-1", "FailedScheduling", old, now, 99, 1),
+	}
+	// Fill the ring with 300 one-off events first-observed BEFORE the series
+	// event's last-observed time; under first-observed retention the firing
+	// series event would be the one evicted.
+	for i := range 300 {
+		events = append(events, eventFor("agents", fmt.Sprintf("ev-%03d", i), "pod", "Normal", "Scheduled", old.Add(time.Duration(i)*time.Millisecond), 1))
+	}
+	objs := make([]runtime.Object, 0, len(events)+1)
+	for _, ev := range events {
+		objs = append(objs, ev)
+	}
+	client := k8sfake.NewSimpleClientset(objs...)
+	w := NewK8sEventWatcher(client, []string{"agents"})
+	w.ringSize = 300
+	defer w.Stop()
+
+	waitUntil(t, func() bool {
+		for _, ev := range w.Events("", "", "") {
+			if ev.Reason == "FailedScheduling" && ev.Count == 99 {
+				return true
+			}
+		}
+		return false
+	})
+
+	got := w.Events("", "", "")
+	if len(got) != 300 {
+		t.Fatalf("expected ring bound of 300, got %d", len(got))
+	}
+	var fs *int
+	for i, ev := range got {
+		if ev.Reason == "FailedScheduling" {
+			fs = &i
+			if ev.Time != now.Format(time.RFC3339) {
+				t.Errorf("series event should carry last-observed time %s, got %s", now.Format(time.RFC3339), ev.Time)
+			}
+			if ev.Count != 99 {
+				t.Errorf("series event should carry Series.Count 99, got %d", ev.Count)
+			}
+		}
+	}
+	if fs == nil {
+		t.Fatal("actively-firing series event was pruned despite newest last-observed time")
+	}
+	// Retained events stay sorted oldest-first by last-observed time.
+	for i := 1; i < len(got); i++ {
+		if got[i-1].Time > got[i].Time {
+			t.Fatalf("events out of order at %d: %q > %q", i, got[i-1].Time, got[i].Time)
+		}
+	}
+}

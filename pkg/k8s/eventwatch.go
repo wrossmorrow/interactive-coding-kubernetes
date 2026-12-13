@@ -134,6 +134,13 @@ func (w *K8sEventWatcher) record(obj any) {
 	if !ok || ev == nil {
 		return
 	}
+	// For series-aggregated events the occurrence count lives in
+	// Series.Count; take the larger of it and the legacy Count so a firing
+	// series event never reports a stale (possibly zero) count.
+	count := ev.Count
+	if ev.Series != nil && ev.Series.Count > count {
+		count = ev.Series.Count
+	}
 	he := hub.K8sEvent{
 		Time:       eventTimestamp(ev).UTC().Format(time.RFC3339),
 		Namespace:  ev.Namespace,
@@ -142,7 +149,7 @@ func (w *K8sEventWatcher) record(obj any) {
 		Type:       ev.Type,
 		Reason:     ev.Reason,
 		Message:    ev.Message,
-		Count:      ev.Count,
+		Count:      count,
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -187,9 +194,18 @@ func (w *K8sEventWatcher) pruneLocked(ns string) {
 	w.indexes[ns] = idx
 }
 
-// eventTimestamp picks the most recent non-zero timestamp on an Event
-// (EventTime is the modern field; LastTimestamp/FirstTimestamp predate it).
+// eventTimestamp picks the last-observed timestamp on an Event. Repeated
+// occurrences of the same event are aggregated into Event.Series by the
+// modern events path: EventTime stays fixed at the FIRST observation and
+// only Series.LastObservedTime advances, so Series wins when present (the
+// apiserver-side events.k8s.io conversion does not guarantee the deprecated
+// legacy fields are fresh either). This ordering keeps the ring's prune,
+// sort, and UI display honest for events that are actively firing
+// (FailedScheduling/BackOff/Unhealthy).
 func eventTimestamp(ev *corev1.Event) time.Time {
+	if ev.Series != nil && !ev.Series.LastObservedTime.IsZero() {
+		return ev.Series.LastObservedTime.Time
+	}
 	if !ev.EventTime.IsZero() {
 		return ev.EventTime.Time
 	}
