@@ -70,17 +70,21 @@ func forgeIsGitHub(forge string) bool { return forge == "" || forge == boardCach
 // is logged and the sweep proceeds with today's empty-cache behavior.
 // Hydration never marks the sweep changed — the same sweep's fetches
 // (revalidating against the stored ETags) drive change detection.
-func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
+// Returns whether any applied payload record differed from the in-memory
+// state: the first-PollOnce caller ignores it (sweep change detection is
+// fetch-driven), while the peer-sync catch-up uses it to gate its
+// board_updated rebroadcast.
+func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 	w.mu.Lock()
 	if w.hydrated {
 		w.mu.Unlock()
-		return
+		return false
 	}
 	w.hydrated = true
 	store := w.boardCache
 	w.mu.Unlock()
 	if store == nil {
-		return
+		return false
 	}
 	// Capture the high-water mark BEFORE the query (same as
 	// refreshUnclaimedRepos): a row written concurrently with the load is
@@ -95,14 +99,14 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 	snap, err := store.LoadBoardCache(ctx)
 	if err != nil {
 		log.Printf("board poll: load board cache failed (cold start): %v", err)
-		return
+		return false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.boardWatermark.IsZero() {
 		w.boardWatermark = mark
 	}
-	w.applyBoardSnapshotLocked(snap, nil)
+	return w.applyBoardSnapshotLocked(snap, nil)
 }
 
 // refreshUnclaimedRepos re-reads the shared board cache store and applies

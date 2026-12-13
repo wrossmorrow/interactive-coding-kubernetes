@@ -35,13 +35,18 @@ import (
 // once when it finishes. The catch-up body runs on its own goroutine, so
 // the subscribe loop never blocks on the store.
 //
-// No re-publish (loop safety): the catch-up only applies the snapshot —
-// it never calls hub.broadcastBoardUpdate, never marks any sweep changed,
-// and never writes through to the store. The event log fans a publish back
-// out to all subscribers, including the publisher, so a re-publishing
-// catch-up would ping-pong board_updated forever. Receiving our own
-// board_updated is harmless: applyBoardSnapshotLocked dedupes via
-// jsonDeepEqual and the watermark advance is idempotent.
+// Change-gated re-publish (loop safety): the catch-up applies the shared
+// store's delta and re-publishes board_updated ONLY when this replica's
+// in-memory board actually changed, so browsers connected to THIS
+// replica's SSE stream refresh (board_updated is the UI's only board
+// refresh trigger). An unconditional re-publish would ping-pong forever
+// (the event log fans a publish back out to all subscribers, including
+// the publisher); a change-gated one terminates: the origin replica and
+// any already-converged peer apply the echo as a no-op —
+// applyBoardSnapshotLocked dedupes via jsonDeepEqual and reports
+// changed==false — leaving at most one echo per convergence. The catch-up
+// still never marks any sweep changed and never writes through to the
+// store.
 //
 // Missed notifications: live fan-out is drop-on-slow, so a lagging
 // subscriber can miss events; the per-sweep refreshUnclaimedRepos
@@ -99,11 +104,19 @@ func (w *TaskWatcher) StartPeerSync(ctx context.Context) func() {
 // per-request store read is added to handleBoard.
 func (w *TaskWatcher) peerSyncCatchUpLoop(ctx context.Context, mu *sync.Mutex, running, pending *bool) {
 	for {
-		// No re-publish (loop safety, see StartPeerSync): apply the snapshot
-		// only — the changed result of refreshUnclaimedRepos is deliberately
-		// ignored (no sweep marking, no broadcast, no write-through).
-		w.hydrateBoardCache(ctx)
-		w.refreshUnclaimedRepos(ctx, nil)
+		// Change-gated re-publish (loop safety, see StartPeerSync): apply the
+		// shared store's delta and, only when this replica's board actually
+		// changed, re-publish board_updated so browsers on this replica's
+		// SSE stream refetch /api/board. No sweep marking, no write-through:
+		// an unchanged catch-up (including echoes of this rebroadcast) stays
+		// silent.
+		changed := w.hydrateBoardCache(ctx)
+		if w.refreshUnclaimedRepos(ctx, nil) {
+			changed = true
+		}
+		if changed && w.hub != nil {
+			w.hub.broadcastBoardUpdate()
+		}
 		mu.Lock()
 		again := *pending
 		*pending = false

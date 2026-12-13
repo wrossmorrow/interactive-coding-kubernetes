@@ -20,8 +20,9 @@ import (
 // MemoryBoardCacheStore. Replica A takes a GitHub webhook (write-through +
 // board_updated publish); replica B runs StartPeerSync and must converge
 // its in-memory board cache — visible through GET /api/board — without any
-// PollOnce of its own, without re-publishing board_updated, and without
-// dropping a peer webhook write to a repo B itself claims.
+// PollOnce of its own, with board_updated re-published only when the
+// catch-up actually changed the board, and without dropping a peer
+// webhook write to a repo B itself claims.
 
 // peerSyncEnv is the two-replica harness: separate session stores and
 // servers, one shared event log and board cache store.
@@ -185,11 +186,14 @@ func TestBoardPeerReviewWebhookVisibleWithoutPoll(t *testing.T) {
 	}
 }
 
-// TestBoardPeerCatchUpDoesNotRepublish is the loop-safety check: after A's
-// webhook-driven board_updated and B's catch-up have converged, the shared
-// event log holds exactly the expected publish count — catching up must not
-// produce additional board_updated events (which would ping-pong forever).
-func TestBoardPeerCatchUpDoesNotRepublish(t *testing.T) {
+// TestBoardPeerCatchUpRepublishIsChangeGated is the loop-safety + UI
+// notification check: after A's webhook-driven board_updated and B's
+// catch-up have converged, B re-publishes board_updated exactly once (its
+// in-memory board changed — without the echo, browsers on B's SSE stream
+// would never refresh), and the echo terminates: the further catch-up rounds
+// the echo triggers on B apply nothing changed and stay silent, so the log
+// never exceeds the single echo (no ping-pong).
+func TestBoardPeerCatchUpRepublishIsChangeGated(t *testing.T) {
 	t.Parallel()
 	env := newPeerSyncEnv(t, time.Minute)
 	meta := sessions.Metadata{
@@ -213,21 +217,23 @@ func TestBoardPeerCatchUpDoesNotRepublish(t *testing.T) {
 		},
 	})
 
-	// Wait for convergence (the single webhook-driven publish is the only
-	// board_updated the log should ever hold).
+	// Wait for convergence: A's webhook publish plus B's one change-gated
+	// catch-up echo are the only board_updated events the log should ever
+	// hold.
 	waitForCondition(t, 5*time.Second, func() bool {
 		b := peersyncGetBoard(t, env.srvB)
 		return len(b.Cards) == 1 && b.Cards[0].PR != nil && b.Cards[0].PR.Merged
 	}, "replica B never converged after A's webhook")
 
-	n1 := peersyncBoardUpdates(t, env.srvB)
-	if n1 != 1 {
-		t.Fatalf("board_updated events after convergence = %d, want exactly 1 (A's webhook publish only)", n1)
-	}
-	// Stable over a short wait: no delayed catch-up republish sneaks in.
-	time.Sleep(150 * time.Millisecond)
-	if n2 := peersyncBoardUpdates(t, env.srvB); n2 != 1 {
-		t.Fatalf("board_updated events after quiet period = %d, want still exactly 1 (no catch-up re-publish)", n2)
+	waitForCondition(t, 5*time.Second, func() bool {
+		return peersyncBoardUpdates(t, env.srvB) == 2
+	}, "B's changed catch-up never re-published board_updated (browsers on B's SSE stream would never refresh)")
+	// Stable over a wait spanning several catch-up rounds: the echo's own
+	// catch-up rounds apply nothing changed, so no further publish sneaks in
+	// (change-gated rebroadcast terminates).
+	time.Sleep(300 * time.Millisecond)
+	if n := peersyncBoardUpdates(t, env.srvB); n != 2 {
+		t.Fatalf("board_updated events after quiet period = %d, want still exactly 2 (A's publish + B's one gated echo)", n)
 	}
 }
 
