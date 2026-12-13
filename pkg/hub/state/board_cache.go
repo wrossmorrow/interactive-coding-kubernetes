@@ -101,6 +101,14 @@ type RepoCacheRecord struct {
 	// RegisterRepos, e.g. seeded directly) is exempt from the freshness
 	// window and stays claimable.
 	RegisteredAt time.Time `json:"registered_at,omitempty"`
+	// ChangedAt is the store-assigned payload-change timestamp for the row
+	// (memory store: upsert time; Postgres: the changed_at column). It is
+	// provenance only — never read from or written to an incoming upsert —
+	// and is populated on loads so consumers can age-check the row against
+	// their own newer local state (see the repo-row stale guard in
+	// hub.applyBoardSnapshotLocked). Zero = unknown (a row never upserted
+	// through the store), which consumers treat as "apply".
+	ChangedAt time.Time `json:"changed_at,omitempty"`
 }
 
 // IssueCacheRecord is the persisted per-issue watcher cache. Data is the
@@ -424,7 +432,9 @@ func (m *MemoryBoardCacheStore) loadBoardCacheSince(since time.Time) (*BoardCach
 	}
 	for key, rec := range m.repos {
 		if since.IsZero() || m.repoChangedAt[key].After(since) {
-			snap.Repos = append(snap.Repos, rec.clone())
+			rec = rec.clone()
+			rec.ChangedAt = m.repoChangedAt[key]
+			snap.Repos = append(snap.Repos, rec)
 		}
 	}
 	for key, rec := range m.issues {

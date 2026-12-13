@@ -445,7 +445,7 @@ func boardSinceClause(since time.Time) (string, []any) {
 
 const (
 	boardLoadReposSQL = `SELECT repo, forge, etags, tags, automerge_policy,
-	not_found_until, rate_limited_until, next_poll_at, last_polled_at
+	not_found_until, rate_limited_until, next_poll_at, last_polled_at, changed_at
 FROM repos`
 
 	boardLoadIssuesSQL = `SELECT repo, number, state, title, etag, data,
@@ -471,12 +471,16 @@ func loadRepoCacheRows(ctx context.Context, q boardCacheQuerier, since time.Time
 			policy                []byte
 			notFound, rateLimited *time.Time
 			lastPolled            *time.Time
+			changedAt             *time.Time
 		)
 		if err := rows.Scan(&rec.Repo, &rec.Forge, &etags, &rec.Tags, &policy,
-			&notFound, &rateLimited, &rec.NextPollAt, &lastPolled); err != nil {
+			&notFound, &rateLimited, &rec.NextPollAt, &lastPolled, &changedAt); err != nil {
 			return err
 		}
 		rec.AutomergePolicy = policy
+		if changedAt != nil {
+			rec.ChangedAt = *changedAt
+		}
 		if notFound != nil {
 			rec.NotFoundUntil = *notFound
 		}

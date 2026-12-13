@@ -450,10 +450,11 @@ func TestLoadBoardCacheScansRows(t *testing.T) {
 	np := time.Date(2026, 3, 3, 2, 0, 0, 0, time.UTC)
 	updated := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	fetched := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	changed := time.Date(2026, 3, 4, 6, 30, 0, 0, time.UTC)
 	q := &fakeBoardQuerier{resps: []any{
 		&fakeBoardRows{rows: [][]any{{
 			"o/r", "github", []byte(`{"tags":"W/1"}`), []byte(`["v1"]`), []byte(`{}`),
-			nf, nil, np, nil,
+			nf, nil, np, nil, changed,
 		}}},
 		&fakeBoardRows{rows: [][]any{{
 			"o/r", 7, "closed", "a title", `W/"i1"`, []byte(`{"number":7}`), updated, nil, fetched,
@@ -493,6 +494,9 @@ func TestLoadBoardCacheScansRows(t *testing.T) {
 	}
 	if !repo.RateLimitedUntil.IsZero() || !repo.LastPolledAt.IsZero() {
 		t.Errorf("NULL deadlines must scan to zero time, got %v/%v", repo.RateLimitedUntil, repo.LastPolledAt)
+	}
+	if !repo.ChangedAt.Equal(changed) {
+		t.Errorf("repo changed_at = %v, want %v (store-assigned provenance for the repo-row stale guard)", repo.ChangedAt, changed)
 	}
 
 	issue := snap.Issues[0]
@@ -932,7 +936,10 @@ func TestLoadBoardCacheSinceSQLShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, sql := range q2.sqls {
-		if strings.Contains(sql, "WHERE") || strings.Contains(sql, "changed_at") {
+		// No WHERE clause (full load). The repos query does select the
+		// changed_at column — a provenance projection for the repo-row
+		// stale guard, not a filter.
+		if strings.Contains(sql, "WHERE") {
 			t.Errorf("full-load query %d must not filter: %s", i, sql)
 		}
 		if len(q2.args[i]) != 0 {

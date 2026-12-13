@@ -54,8 +54,27 @@ type TaskWatcher struct {
 	notFoundCache   map[string]time.Time
 	tagsData        map[string][]BoardRelease
 	tagsFetched     map[string]bool
-	releaseData     map[string]*BoardRelease
-	releaseDone     map[string]bool
+	// repoLocalAt records when this replica last wrote through its current
+	// repo-row payload (tags/automerge policy/ETags) for a repo (every
+	// upsertRepoCache call). The Repos loop of applyBoardSnapshotLocked uses
+	// it to age-check a shared store row's changed_at stamp: a row stamped
+	// at or before the local write is older than this replica's own state
+	// and never overwrites it. Zero/missing = the replica never fetched or
+	// wrote the repo locally, so any store row applies. Guarded by mu.
+	repoLocalAt map[string]time.Time
+	// repoAppliedAt records the changed_at high-water mark of the newest
+	// repo-row STORE RECORD already applied from the shared store for a
+	// repo (every applied row in applyBoardSnapshotLocked's Repos loop).
+	// refreshUnclaimedRepos loads outside w.mu, so with concurrent callers
+	// (the PollOnce sweep and the peer-sync catch-up) one loader can hold a
+	// v1 row while another has already applied v2; a store row whose
+	// changed_at is not strictly newer than this mark regresses
+	// tags/policy/ETags and is skipped — the same closed-under-apply pattern
+	// as repoLocalAt. Zero/missing = no store row applied yet for the repo.
+	// Guarded by mu.
+	repoAppliedAt map[string]time.Time
+	releaseData   map[string]*BoardRelease
+	releaseDone   map[string]bool
 	// releaseProbeBudget counts remaining FetchCompare calls for release
 	// resolution on the current tag set, per repo. Missing key = default
 	// budget; sized per tag-set change by resolveReleases from actual need
@@ -175,6 +194,8 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		notFoundCache:      map[string]time.Time{},
 		tagsData:           map[string][]BoardRelease{},
 		tagsFetched:        map[string]bool{},
+		repoLocalAt:        map[string]time.Time{},
+		repoAppliedAt:      map[string]time.Time{},
 		releaseData:        map[string]*BoardRelease{},
 		releaseDone:        map[string]bool{},
 		releaseProbeBudget: map[string]int{},
@@ -458,12 +479,26 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	// repos do per-repo GitHub work this tick; non-claimed repos keep serving
 	// their last cached data through applyCache/boardViews.
 	claimed := w.claimDueRepos(ctx, repoSet)
-	// Cross-replica refresh: this replica never fetches a non-claimed repo
-	// this tick, so re-read the shared board cache store for the unclaimed
-	// repos (the claiming replica is their writer) and mark the sweep
-	// changed when their data moved. Without this, a non-claiming replica
-	// would serve whatever was hydrated at startup forever.
-	if w.refreshUnclaimedRepos(ctx, claimed) {
+	// Cross-replica refresh: re-read the shared board cache store and mark
+	// the sweep changed when the data moved. Claimed repos are NOT skipped:
+	// a peer's webhook write-through can land for a repo this replica is
+	// about to claim, and skipping it would drop that write until this
+	// replica's own GitHub fetch (which can 304 on a stale ETag or miss
+	// entirely for terminal/skipped cards). Applying claimed-repo records is
+	// guarded: the stale-record guards in applyBoardSnapshotLocked (updated_at
+	// for issues/PRs, submitted_at per review ID, merge evidence exempt), the
+	// per-name/per-workflow merges for checks/runs (max ID / newest
+	// CreatedAt wins — check_run and workflow_run webhooks never bump
+	// pull.updated_at, so the envelope guard cannot protect them), and the
+	// repo-row changed_at guard (a store row stamped at or before this
+	// replica's last local repo-row write is older than the local state and
+	// never overwrites its tags, policy, or ETags — see
+	// applyBoardSnapshotLocked) keep a peer's older store record from
+	// dropping or regressing this replica's newer in-memory state. The
+	// event-driven catch-up (StartPeerSync) covers webhook writes between
+	// ticks; this per-sweep refresh remains the backstop for missed
+	// notifications (live fan-out is drop-on-slow).
+	if w.refreshUnclaimedRepos(ctx, nil) {
 		sweep.markChanged()
 	}
 	// Fetch the automerge policy per claimed repo here, before any card worker

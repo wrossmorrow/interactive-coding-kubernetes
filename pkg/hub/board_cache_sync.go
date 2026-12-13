@@ -70,17 +70,21 @@ func forgeIsGitHub(forge string) bool { return forge == "" || forge == boardCach
 // is logged and the sweep proceeds with today's empty-cache behavior.
 // Hydration never marks the sweep changed — the same sweep's fetches
 // (revalidating against the stored ETags) drive change detection.
-func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
+// Returns whether any applied payload record differed from the in-memory
+// state: the first-PollOnce caller ignores it (sweep change detection is
+// fetch-driven), while the peer-sync catch-up uses it to gate its
+// board_updated rebroadcast.
+func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 	w.mu.Lock()
 	if w.hydrated {
 		w.mu.Unlock()
-		return
+		return false
 	}
 	w.hydrated = true
 	store := w.boardCache
 	w.mu.Unlock()
 	if store == nil {
-		return
+		return false
 	}
 	// Capture the high-water mark BEFORE the query (same as
 	// refreshUnclaimedRepos): a row written concurrently with the load is
@@ -95,22 +99,26 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) {
 	snap, err := store.LoadBoardCache(ctx)
 	if err != nil {
 		log.Printf("board poll: load board cache failed (cold start): %v", err)
-		return
+		return false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.boardWatermark.IsZero() {
 		w.boardWatermark = mark
 	}
-	w.applyBoardSnapshotLocked(snap, nil)
+	return w.applyBoardSnapshotLocked(snap, nil)
 }
 
 // refreshUnclaimedRepos re-reads the shared board cache store and applies
-// its records for every repo NOT in skip (the repos this replica claims and
-// fetches this tick). This is the cross-replica refresh path: a replica
-// never fetches a non-claimed repo itself, so the only way its in-memory
-// board view for that repo stays fresh is to re-read the store the claiming
-// replica writes through. The read is incremental (LoadBoardCacheSince with
+// its records for every repo NOT in skip. This is the cross-replica refresh
+// path: a peer's webhook write-through (or its claim sweep) is the only way
+// this replica's in-memory board view for a repo it never fetches stays
+// fresh. All current callers pass nil: claimed repos are applied too, so a
+// peer's webhook write to a repo this replica just claimed is not dropped —
+// the stale-record guards and merge semantics in applyBoardSnapshotLocked
+// keep a peer's older record from regressing this replica's newer in-memory
+// state (see the skip parameter's contract below and the PollOnce call
+// site). The read is incremental (LoadBoardCacheSince with
 // the boardWatermark high-water mark): only rows changed since the previous
 // refresh are decoded and compared, so steady-state cost is O(delta) instead
 // of a full-table reload per sweep. Fail-open: a load error is logged and
@@ -143,7 +151,17 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.boardWatermark = mark
+	// Only ever advance the mark: refreshUnclaimedRepos has concurrent
+	// callers (the per-sweep PollOnce path and the board_updated peer-sync
+	// catch-up), and out-of-order stores — caller A computing a later mark,
+	// caller B an earlier one storing last — would regress the high-water
+	// mark, making every later refresh re-decode the overlap window until
+	// the marks re-converge (and silently breaking any future caller that
+	// relies on monotonicity). No row is lost either way: the query window
+	// only grows and applyBoardSnapshotLocked is idempotent.
+	if mark.After(w.boardWatermark) {
+		w.boardWatermark = mark
+	}
 	return w.applyBoardSnapshotLocked(snap, skip)
 }
 
@@ -166,13 +184,68 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // (a merged card flipping back to "open" forever, since merged PRs change
 // no more on GitHub). Merge evidence stays exempt, mirroring the
 // board_webhooks.go stale guards: a late merged delivery on a stale record
-// still lands on the newer cached PR. Reviews merge per ID with the same
-// guard (a cached dismissed or strictly newer review wins).
+// still lands on the newer cached PR.
+//
+// Checks and runs merge instead of wholesale-replacing (see
+// mergeBoardChecks/mergeBoardRuns): check_run and workflow_run webhooks do
+// not bump pull.updated_at, so the envelope-level stale guard above never
+// fires for them — a peer's envelope (or its own older webhook state) can
+// lack checks/runs this replica received, and replacing would silently drop
+// them from the board. Like reviews, the checks/runs merges apply even to a
+// stale envelope: they are self-guarded (max Id per name / newest CreatedAt
+// per workflow key), so a stale record carrying checks/runs this replica
+// never saw still lands, and they can never regress newer cached state.
+// Reviews merge per ID with the same guard (a cached dismissed or strictly
+// newer review wins).
+//
+// Repo-row freshness guard (#441 review): unlike issues/PRs, the repos row
+// carries no payload-level version (updated_at) to compare — it is
+// last-write-wins across replicas — so a peer whose fetch predates a
+// GitHub-side change could overwrite this replica's fresher tags, automerge
+// policy, and the ETags that guard the next fetch. Guard it with the row's
+// store-assigned changed_at stamp instead (RepoCacheRecord.ChangedAt):
+// a row stamped at or before this replica's last local repo-row write
+// (repoLocalAt, stamped by upsertRepoCache) is older than the local state
+// and never applies. In-sweep this matters less (the claimed repo's
+// fetchTags/fetchPolicy repair runs right after the refresh), but the
+// StartPeerSync catch-up runs outside any sweep, so the guard is the only
+// protection there. Rows with a zero changed_at (never upserted through the
+// store) and repos this replica never fetched/wrote locally always apply.
+// The changed_at stamp is the store's DB clock while repoLocalAt is the
+// app clock; the comparison assumes the bounded skew that LoadBoardCacheSince's
+// boardCacheClockOverlap margin already tolerates.
+//
+// Applied-row high-water mark (#441 review follow-up): repoLocalAt only
+// covers this replica's OWN write-throughs, so it does not order two store
+// rows against each other. refreshUnclaimedRepos loads outside w.mu, so
+// with two concurrent callers (the PollOnce sweep and the peer-sync
+// catch-up) one can load v1 of a repo row while another loads v2 (a commit
+// landing between the two loads); if v1's apply lands after v2's, tags/
+// policy/ETags regress to v1 with no payload-level guard behind them
+// (unlike issues/PRs' updated_at or checks/runs' max-Id/CreatedAt merges).
+// Track the newest applied store row's changed_at per repo (repoAppliedAt,
+// set in this loop under w.mu) and skip store rows not strictly newer than
+// it — closed under the apply path itself, so out-of-order applies can
+// never regress in-memory repo state. Rows with a zero changed_at (never
+// upserted through the store) always apply and do not move the mark.
 func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
 	changed := false
 	now := time.Now()
 	for _, rec := range snap.Repos {
 		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
+			continue
+		}
+		// Repo-row stale guards (see the doc comments): skip a store row
+		// stamped at or before this replica's last local repo-row write
+		// (repoLocalAt) or at or before the newest store row already applied
+		// for the repo (repoAppliedAt) — either stamp being newer means the
+		// row is older than state this replica already holds (its own
+		// write-through or a concurrent caller's newer apply), and applying
+		// it would regress the in-memory tags/policy/ETags.
+		if local := w.repoLocalAt[rec.Repo]; !rec.ChangedAt.IsZero() && !local.IsZero() && !rec.ChangedAt.After(local) {
+			continue
+		}
+		if applied := w.repoAppliedAt[rec.Repo]; !rec.ChangedAt.IsZero() && !applied.IsZero() && !rec.ChangedAt.After(applied) {
 			continue
 		}
 		for kind, v := range rec.ETags {
@@ -210,6 +283,12 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		}
 		if rec.RateLimitedUntil.After(now) && rec.RateLimitedUntil.After(w.rateLimitedUntil) {
 			w.rateLimitedUntil = rec.RateLimitedUntil
+		}
+		// Advance the applied-row high-water mark only for stamped rows: an
+		// unstamped row (zero changed_at) has no ordering claim and must not
+		// pin the mark backwards or forwards.
+		if !rec.ChangedAt.IsZero() && rec.ChangedAt.After(w.repoAppliedAt[rec.Repo]) {
+			w.repoAppliedAt[rec.Repo] = rec.ChangedAt
 		}
 	}
 	for _, rec := range snap.Issues {
@@ -318,24 +397,46 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 				}
 				w.reviewsData[key] = merged
 			}
-			if !stale {
-				if env.Pull != nil && env.Pull.HeadSHA != "" && len(env.Checks) > 0 {
-					ck := rec.Repo + "#" + env.Pull.HeadSHA
-					if !jsonDeepEqual(w.checksData[ck], env.Checks) {
-						changed = true
-					}
-					w.checksData[ck] = env.Checks
+			// Checks and runs merge even for a stale envelope, like reviews
+			// above: the merges are self-guarded (max Id per name / newest
+			// CreatedAt per workflow key), so gating them behind the envelope
+			// stale guard would drop a stale record's checks/runs this replica
+			// never saw — check_run/workflow_run deliveries never bump
+			// pull.updated_at, which is exactly the gap these merges exist
+			// for. The stale guards inside the merges keep newer cached state
+			// from ever regressing.
+			if env.Pull != nil && env.Pull.HeadSHA != "" && len(env.Checks) > 0 {
+				ck := rec.Repo + "#" + env.Pull.HeadSHA
+				// Merge by name (max ID wins), never wholesale-replace: a
+				// check_run webhook never bumps pull.updated_at, so a peer's
+				// record can carry neither this replica's just-received
+				// checks nor newer same-name state, and replacing would drop
+				// entries from the board.
+				merged := mergeBoardChecks(w.checksData[ck], env.Checks)
+				if !jsonDeepEqual(w.checksData[ck], merged) {
+					changed = true
 				}
-				if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && (len(env.Runs) > 0 || env.RunsKnown) {
-					// Hydrate the run set's definitiveness regardless of whether
-					// the payload is empty: a definitively empty set (RunsKnown)
-					// must restore runsFetched, or the vacuous-terminal streak on
-					// this replica could never advance on 304-only sweeps.
-					rk := rec.Repo + "#" + env.Pull.MergeCommitSHA
-					if !jsonDeepEqual(w.runsData[rk], env.Runs) {
-						changed = true
-					}
-					w.runsData[rk] = env.Runs
+				w.checksData[ck] = merged
+			}
+			if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && (len(env.Runs) > 0 || env.RunsKnown) {
+				// Hydrate the run set's definitiveness regardless of whether
+				// the payload is empty: a definitively empty set (RunsKnown)
+				// must restore runsFetched, or the vacuous-terminal streak on
+				// this replica could never advance on 304-only sweeps.
+				// Runs merge by workflow key (newest CreatedAt wins), never
+				// wholesale-replace, for the same reason as checks above.
+				rk := rec.Repo + "#" + env.Pull.MergeCommitSHA
+				merged := mergeBoardRuns(w.runsData[rk], env.Runs)
+				if !jsonDeepEqual(w.runsData[rk], merged) {
+					changed = true
+				}
+				w.runsData[rk] = merged
+				if !stale {
+					// runsFetched stays gated on a non-stale envelope: its
+					// definitiveness signal describes the peer's OLDER fetch
+					// (and, on a stale record, possibly an older merge SHA), so
+					// the vacuous-terminal streak on this replica must only
+					// advance on evidence about its own current state.
 					w.runsFetched[rk] = true
 				}
 			}
@@ -395,10 +496,78 @@ func mergeBoardReviews(cur, incoming []PullReview) []PullReview {
 	return out
 }
 
+// mergeBoardChecks merges a store record's checks into the current in-memory
+// list, replacing per check name: an incoming check with the same name
+// replaces the cached one unless the cached run has a higher Id — mirroring
+// the webhookCheckRun stale guard — so a peer's stale record cannot drop or
+// regress this replica's newer check-run state (check_run webhooks do not
+// bump pull.updated_at, so the envelope stale guard in
+// applyBoardSnapshotLocked never fires for them). New names are appended;
+// the inputs are not mutated.
+func mergeBoardChecks(cur, incoming []CheckRunInfo) []CheckRunInfo {
+	out := make([]CheckRunInfo, 0, len(cur)+len(incoming))
+	out = append(out, cur...)
+	for _, r := range incoming {
+		idx := -1
+		for i := range out {
+			if out[i].Name == r.Name {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			if out[idx].Id > r.Id {
+				// Stale entry: the cached run for this name is newer.
+				continue
+			}
+			out[idx] = r
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// mergeBoardRuns merges a store record's runs into the current in-memory
+// list, replacing per workflow key (workflowKey: path, falling back to name):
+// an incoming run with the same workflow key replaces the cached one unless
+// the cached run is the same age or newer by CreatedAt — mirroring the
+// webhookWorkflowRun stale guard — so a peer's stale record cannot drop or
+// regress this replica's newer run state (workflow_run webhooks do not bump
+// pull.updated_at, so the envelope stale guard never fires for them). New
+// workflow keys are appended; the inputs are not mutated.
+func mergeBoardRuns(cur, incoming []ActionsRunInfo) []ActionsRunInfo {
+	out := make([]ActionsRunInfo, 0, len(cur)+len(incoming))
+	out = append(out, cur...)
+	for _, r := range incoming {
+		k := workflowKey(r)
+		idx := -1
+		for i := range out {
+			if workflowKey(out[i]) == k {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			if out[idx].CreatedAt >= r.CreatedAt {
+				// Same workflow, no newer payload: superseded/stale entry.
+				continue
+			}
+			out[idx] = r
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // upsertRepoCache writes through the repo's current watcher cache row: the
 // record is built under w.mu, the store is invoked outside the lock, and
 // errors are logged and swallowed (fail-open — persist failures never fail
-// or block the sweep).
+// or block the sweep). Every call stamps repoLocalAt[repo]: the local
+// tags/policy/ETags correspond to this moment, which is the clock anchor the
+// repo-row stale guard in applyBoardSnapshotLocked compares a shared store
+// row's changed_at against.
 func (w *TaskWatcher) upsertRepoCache(ctx context.Context, repo string) {
 	w.mu.Lock()
 	store := w.boardCache
@@ -407,6 +576,7 @@ func (w *TaskWatcher) upsertRepoCache(ctx context.Context, repo string) {
 		return
 	}
 	now := time.Now()
+	w.repoLocalAt[repo] = now
 	rec := state.RepoCacheRecord{Repo: repo, Forge: boardCacheForge, ETags: map[string]string{}}
 	// The open-issues ETag is deliberately not persisted: the repos row stores
 	// no payload column for the open-issue list, so a hydrated ETag without
