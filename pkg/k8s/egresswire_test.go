@@ -24,7 +24,7 @@ import (
 // pod-private decision-point UDS.
 func TestSandboxBootstrapSNIRetchekHop(t *testing.T) {
 	cfg := PodConfig{EgressBackend: EgressBackendEnvoy}
-	cm, err := BuildEnvoyBootstrapConfigMap(cfg)
+	cm, err := BuildEnvoyBootstrapConfigMap(cfg, hub.SpawnSpec{})
 	if err != nil {
 		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestSandboxBootstrapEnvoyValidate(t *testing.T) {
 	if _, err := os.Stat(bin); err != nil {
 		t.Skipf("ENVOY_BIN %q not usable: %v", bin, err)
 	}
-	cm, err := BuildEnvoyBootstrapConfigMap(PodConfig{EgressBackend: EgressBackendEnvoy})
+	cm, err := BuildEnvoyBootstrapConfigMap(PodConfig{EgressBackend: EgressBackendEnvoy}, hub.SpawnSpec{})
 	if err != nil {
 		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
 	}
@@ -202,7 +202,7 @@ func TestEgressGatePodAndPolicyRender(t *testing.T) {
 	}
 
 	// Gated bootstrap: gate cluster + SDS document alongside the SNI hop.
-	cm, err := BuildEnvoyBootstrapConfigMap(cfg)
+	cm, err := BuildEnvoyBootstrapConfigMap(cfg, hub.SpawnSpec{})
 	if err != nil {
 		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
 	}
@@ -265,7 +265,7 @@ func TestEgressGateUnchangedWhenUnset(t *testing.T) {
 	if pod.Spec.DNSPolicy != "" || pod.Spec.DNSConfig != nil {
 		t.Errorf("no DNS lockdown may be applied when the gate is unset: %+v / %+v", pod.Spec.DNSPolicy, pod.Spec.DNSConfig)
 	}
-	cm, err := BuildEnvoyBootstrapConfigMap(cfg)
+	cm, err := BuildEnvoyBootstrapConfigMap(cfg, hub.SpawnSpec{})
 	if err != nil {
 		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
 	}

@@ -5,24 +5,23 @@ Your workspace is **not** a target code repository — you have zero repo write 
 
 ## Querying the Session Archive
 
-Two environment variables are pre-configured for you:
-- `SESSION_ANALYST_URL`: base URL of `session-hub` (e.g. `http://session-hub.session-system.svc.cluster.local:8787`)
-- `SESSION_ANALYST_TOKEN`: read-only bearer token for `/internal/analyst/*`
+`SESSION_ANALYST_URL` is pre-configured for you and points at the in-pod
+credential proxy (e.g. `http://127.0.0.1:10001/analyst` on the `envoy`
+egress backend), which injects the read-only bearer for
+`/internal/analyst/*` upstream. There is **no token in your environment**:
+call the loopback URL directly, with no `Authorization` header.
 
 Use `curl` + `jq` or `python3` to inspect the archive:
 
 ```bash
 # 1. List sessions (optional filters: kind, repo, pr, status, model, verdict)
-curl -fsS -H "Authorization: Bearer $SESSION_ANALYST_TOKEN" \
-  "$SESSION_ANALYST_URL/internal/analyst/sessions?repo=wrossmorrow/k8s-agents&kind=review" | jq .
+curl -fsS "$SESSION_ANALYST_URL/internal/analyst/sessions?repo=wrossmorrow/k8s-agents&kind=review" | jq .
 
 # 2. Fetch a session's parsed transcript + metadata (or add ?format=raw for raw JSONL)
-curl -fsS -H "Authorization: Bearer $SESSION_ANALYST_TOKEN" \
-  "$SESSION_ANALYST_URL/internal/analyst/sessions/<session_id>/transcript" | jq .
+curl -fsS "$SESSION_ANALYST_URL/internal/analyst/sessions/<session_id>/transcript" | jq .
 
 # 3. Search across archived session metadata and transcripts
-curl -fsS -H "Authorization: Bearer $SESSION_ANALYST_TOKEN" \
-  "$SESSION_ANALYST_URL/internal/analyst/search?q=REQUEST_CHANGES" | jq .
+curl -fsS "$SESSION_ANALYST_URL/internal/analyst/search?q=REQUEST_CHANGES" | jq .
 ```
 
 ## Analysis Guidelines

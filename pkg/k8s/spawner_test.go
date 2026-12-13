@@ -254,7 +254,7 @@ func TestEnsureNamespacePoliciesUpdatesNetworkPolicyOnHubURLChange(t *testing.T)
 	ctx := context.Background()
 
 	// Single-listener hub URL: the egress rule targets the sessiond port.
-	single := "http://session-hub.session-system.svc.cluster.local:8787"
+	single := hub.SpawnSpec{SessionID: "019dbbc7-3333-4444-5555-666677778888", HubURL: "http://session-hub.session-system.svc.cluster.local:8787"}
 	if err := spawner.ensureNamespacePolicies(ctx, single); err != nil {
 		t.Fatalf("first ensureNamespacePolicies: %v", err)
 	}
@@ -268,7 +268,7 @@ func TestEnsureNamespacePoliciesUpdatesNetworkPolicyOnHubURLChange(t *testing.T)
 
 	// Split-listener hub URL: the existing policy is updated to allow egress
 	// to the internal port instead of the stale fixed port.
-	split := "http://session-hub.session-system.svc.cluster.local:8788"
+	split := hub.SpawnSpec{SessionID: "019dbbc7-3333-4444-5555-666677778888", HubURL: "http://session-hub.session-system.svc.cluster.local:8788"}
 	if err := spawner.ensureNamespacePolicies(ctx, split); err != nil {
 		t.Fatalf("second ensureNamespacePolicies: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestEnsureNamespacePoliciesFailsClosedOnNetworkPolicyGetError(t *testing.T)
 		return true, nil, nil
 	})
 
-	err := spawner.ensureNamespacePolicies(ctx, "http://session-hub.session-system.svc.cluster.local:8787")
+	err := spawner.ensureNamespacePolicies(ctx, hub.SpawnSpec{SessionID: "019dbbc7-3333-4444-5555-666677778888", HubURL: "http://session-hub.session-system.svc.cluster.local:8787"})
 	if err == nil {
 		t.Fatal("ensureNamespacePolicies = nil, want the wrapped get error")
 	}
@@ -1358,16 +1358,25 @@ func TestBuildTokenSecretAndLookupAnalystToken(t *testing.T) {
 	ctx := context.Background()
 
 	// Defense in depth: non-analyst sessions must never get analyst-token even if passed one.
-	interactiveSec := BuildTokenSecret(cfg.Namespace, "sess-int-1", sessions.KindInteractive, "hub-tok-int", "spurious-analyst-tok")
+	interactiveSec := BuildTokenSecret(cfg.Namespace, "sess-int-1", sessions.KindInteractive, "hub-tok-int", "rpc-tok-int", "spurious-analyst-tok")
 	if _, ok := interactiveSec.Labels[LabelKind]; ok {
 		t.Fatalf("interactive secret should not carry analyst label, got %q", interactiveSec.Labels[LabelKind])
 	}
 	if _, ok := interactiveSec.Data["analyst-token"]; ok {
 		t.Fatal("interactive secret should not carry analyst-token")
 	}
+	if got := string(interactiveSec.Data["rpc-token"]); got != "rpc-tok-int" {
+		t.Fatalf("interactive secret Data[rpc-token] = %q, want %q", got, "rpc-tok-int")
+	}
+
+	// EGR-14a (issue #407): an empty rpcToken (squid backend) stores no key.
+	squidSec := BuildTokenSecret(cfg.Namespace, "sess-sq-1", sessions.KindInteractive, "hub-tok-sq", "", "")
+	if _, ok := squidSec.Data["rpc-token"]; ok {
+		t.Fatal("secret with empty rpcToken must not carry the rpc-token key")
+	}
 
 	analystTok := "an_sess-an-1.deadbeef"
-	analystSec := BuildTokenSecret(cfg.Namespace, "sess-an-1", sessions.KindAnalyst, "hub-tok-an", analystTok)
+	analystSec := BuildTokenSecret(cfg.Namespace, "sess-an-1", sessions.KindAnalyst, "hub-tok-an", "rpc-tok-an", analystTok)
 	if analystSec.Labels[LabelKind] != string(sessions.KindAnalyst) {
 		t.Fatalf("analyst secret label = %q, want %q", analystSec.Labels[LabelKind], sessions.KindAnalyst)
 	}
@@ -1392,6 +1401,18 @@ func TestBuildTokenSecretAndLookupAnalystToken(t *testing.T) {
 	}
 	if got, ok := spawner.LookupAnalystToken(""); ok || got != "" {
 		t.Fatalf("LookupAnalystToken(\"\") = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	// EGR-14a (issue #407): LookupRPCToken recovers the rpc-token key, and
+	// secrets without it (squid backend) yield false.
+	if got, ok := spawner.LookupRPCToken("sess-int-1"); !ok || got != "rpc-tok-int" {
+		t.Fatalf("LookupRPCToken(sess-int-1) = (%q, %v), want (%q, true)", got, ok, "rpc-tok-int")
+	}
+	if got, ok := spawner.LookupRPCToken("sess-sq-1"); ok || got != "" {
+		t.Fatalf("LookupRPCToken(sess-sq-1) = (%q, %v), want (\"\", false)", got, ok)
+	}
+	if got, ok := spawner.LookupRPCToken("sess-missing"); ok || got != "" {
+		t.Fatalf("LookupRPCToken(sess-missing) = (%q, %v), want (\"\", false)", got, ok)
 	}
 
 	// Verify TokenManager integrates with LookupAnalystToken for post-restart verification.
@@ -1956,7 +1977,7 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		}
 
 		// Rendered ConfigMaps match the pkg/egresswire upstream contract.
-		bsCM, err := BuildEnvoyBootstrapConfigMap(cfg)
+		bsCM, err := BuildEnvoyBootstrapConfigMap(cfg, hub.SpawnSpec{})
 		if err != nil {
 			t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
 		}
@@ -2054,7 +2075,7 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		}.WithDefaults()
 		spawner := NewPodSpawner(cs, cfg, nil)
 		spawner.skipHealthCheck = true
-		if err := spawner.ensureNamespacePolicies(context.Background(), spec.HubURL); err != nil {
+		if err := spawner.ensureNamespacePolicies(context.Background(), spec); err != nil {
 			t.Fatalf("ensureNamespacePolicies: %v", err)
 		}
 		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), cfg.EnvoyBootstrapConfigMapName, metav1.GetOptions{}); err != nil {
@@ -2113,7 +2134,7 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 
 		spawner := NewPodSpawner(cs, cfg, nil)
 		spawner.skipHealthCheck = true
-		if err := spawner.ensureNamespacePolicies(context.Background(), spec.HubURL); err != nil {
+		if err := spawner.ensureNamespacePolicies(context.Background(), spec); err != nil {
 			t.Fatalf("ensureNamespacePolicies: %v", err)
 		}
 		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), "rel-a-sandbox-envoy-bootstrap", metav1.GetOptions{}); err != nil {

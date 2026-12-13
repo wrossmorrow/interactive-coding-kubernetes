@@ -29,6 +29,12 @@ var scrubbedPrefixes = []string{
 
 // ScrubEnv returns a copy of env with hub tokens, gateway tokens, and cloud
 // credentials removed so tool calls executed by pi cannot read them.
+// EGR-14a (issue #407) note: SESSION_HUB_TOKEN / SESSION_ANALYST_TOKEN no
+// longer ride the sandbox env at all on the envoy backend (they live in the
+// envoy sidecar's SDS files), and the daemon RPC bearer moved to
+// PI_SESSIOND_TOKEN (also scrubbed here). Accepted residual: PI_SESSIOND_TOKEN
+// stays readable via /proc/1/environ, but it only grants control of the
+// agent's own daemon — closing that fully is EGR-14b territory.
 func ScrubEnv(env []string, extra map[string]string) []string {
 	out := make([]string, 0, len(env)+len(extra))
 	seen := make(map[string]bool, len(extra))

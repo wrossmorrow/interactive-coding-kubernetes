@@ -368,7 +368,9 @@ func PodName(sessionID string) string {
 	return "pi-sess-" + s
 }
 
-// TokenSecretName returns the per-session Secret name storing SESSION_HUB_TOKEN.
+// TokenSecretName returns the per-session Secret name storing the session
+// bearer (token), the daemon-RPC bearer (rpc-token), and — for analyst
+// sessions — the read-only analyst bearer (analyst-token).
 func TokenSecretName(sessionID string) string {
 	return PodName(sessionID) + "-token"
 }
@@ -401,8 +403,11 @@ func (c PodConfig) SandboxImage(toolchain string) string {
 }
 
 // BuildTokenSecret constructs the per-session scoped bearer token Secret.
-// For analyst sessions it also stores the separate read-only analyst-token key.
-func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, analystToken string) *corev1.Secret {
+// rpcToken (when non-empty) is the separate daemon-RPC bearer (EGR-14a, issue
+// #407): the archive-upload bearer rides the envoy credential proxy, so the
+// daemon's RPC auth moves to its own token. For analyst sessions it also
+// stores the separate read-only analyst-token key.
+func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, rpcToken, analystToken string) *corev1.Secret {
 	labels := map[string]string{
 		LabelApp:       "pi-sessiond",
 		LabelComponent: "sandbox",
@@ -410,6 +415,9 @@ func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, an
 	}
 	data := map[string][]byte{
 		"token": []byte(token),
+	}
+	if rpcToken != "" {
+		data[rpcTokenSecretKey] = []byte(rpcToken)
 	}
 	if kind == sessions.KindAnalyst && analystToken != "" {
 		labels[LabelKind] = string(sessions.KindAnalyst)
@@ -485,33 +493,34 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 // dial. When the egress gate (EGR-01) is configured, the gated bootstrap is
 // rendered and the filesystem-SDS document (GateSDSDocument) is added under
 // the EgressGateSDSFile key the egress-gate-token volume projects. When the
-// gateway credential proxy (EGR-14a, issue #406) is active — the envoy
-// backend with a gateway Secret — the bootstrap is additionally run through
-// egresswire.InjectCredentialProxy (loopback :10001 credential_proxy
-// listener + /gateway credential_injector hop) and one per-endpoint
+// gateway credential proxy (EGR-14a, issues #406 / #407) is active — the
+// envoy backend with a gateway Secret and/or a hub-side endpoint — the
+// bootstrap is additionally run through
+// egresswire.InjectCredentialProxy (loopback :10001 credential_proxy listener
+// + one credential_injector hop per endpoint) and one per-endpoint
 // credential SDS DiscoveryResponse (sds-<slug>.yaml, egresswire v0.5.1)
 // is stored under its own key for the egress-creds volume to project. With
-// no gateway Secret the injection is a
+// no credentialed endpoint the injection is a
 // strict no-op and the payload stays byte-identical.
-func BuildEnvoyBootstrapConfigMap(cfg PodConfig) (*corev1.ConfigMap, error) {
+func BuildEnvoyBootstrapConfigMap(cfg PodConfig, spec hub.SpawnSpec) (*corev1.ConfigMap, error) {
 	cfg = cfg.WithDefaults()
 	gate := cfg.egressGateOptions()
 	bootstrap, err := egresswire.RenderDynamicBootstrap(egresswire.DynamicOptions{Gate: gate})
 	if err != nil {
 		return nil, fmt.Errorf("render sandbox envoy bootstrap: %w", err)
 	}
-	// EGR-14a (issue #406): with the gateway credential proxy active, add the
-	// loopback :10001 credential_proxy listener + /gateway
-	// credential_injector hop after the gate-aware render (strict no-op —
-	// byte-identical payload — when no gateway Secret is configured).
-	credOpts, err := cfg.credentialProxyOptions()
+	// EGR-14a (issues #406 / #407): with the credential proxy active, add the
+	// loopback :10001 credential_proxy listener + one credential_injector hop
+	// per endpoint after the gate-aware render (strict no-op — byte-identical
+	// payload — when no endpoint is configured).
+	credOpts, err := cfg.credentialProxyOptions(spec)
 	if err != nil {
-		return nil, fmt.Errorf("resolve gateway credential proxy: %w", err)
+		return nil, fmt.Errorf("resolve credential proxy: %w", err)
 	}
 	if credOpts.Enabled() {
 		bootstrap, err = egresswire.InjectCredentialProxy(bootstrap, credOpts)
 		if err != nil {
-			return nil, fmt.Errorf("inject gateway credential proxy: %w", err)
+			return nil, fmt.Errorf("inject credential proxy: %w", err)
 		}
 	}
 	data := map[string]string{
@@ -523,7 +532,7 @@ func BuildEnvoyBootstrapConfigMap(cfg PodConfig) (*corev1.ConfigMap, error) {
 	if credOpts.Enabled() {
 		sdsDocs, err := egresswire.CredentialSDSDocuments(credOpts)
 		if err != nil {
-			return nil, fmt.Errorf("render gateway credential SDS documents: %w", err)
+			return nil, fmt.Errorf("render credential SDS documents: %w", err)
 		}
 		for filename, doc := range sdsDocs {
 			data[filename] = doc
@@ -817,15 +826,26 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	}
 
 	envoyBackend := cfg.EgressBackend == EgressBackendEnvoy
-	// EGR-14a (issue #406): when the gateway credential proxy is active the
-	// bearer never rides this container — AGENT_GATEWAY_TOKEN is dropped and
-	// AGENT_GATEWAY_URL is rewritten to the loopback :10001 proxy prefix.
-	// The gateway host leaves NO_PROXY only in that proxied case (loopback is
-	// already in the proxy env's bypass set).
-	credEp, credActive := cfg.credentialProxyActive()
+	// EGR-14a (issues #406 / #407): when the credential proxy is active, none
+	// of the bearers ride this container — AGENT_GATEWAY_TOKEN, SESSION_HUB_TOKEN,
+	// and SESSION_ANALYST_TOKEN are dropped and their URLs are rewritten to the
+	// loopback :10001 proxy prefixes. Proxied hosts leave NO_PROXY only in that
+	// proxied case (loopback is already in the proxy env's bypass set).
+	credEps, _ := cfg.credentialProxyEndpointsOrLegacy(spec)
+	gatewayEP, hasGatewayEP := credentialEndpointBySlug(credEps, gatewayCredentialSlug)
+	sinkEP, hasSinkEP := credentialEndpointBySlug(credEps, sessionSinkCredentialSlug)
+	analystEP, hasAnalystEP := credentialEndpointBySlug(credEps, analystCredentialSlug)
 	gatewayURL := cfg.GatewayEndpoint
-	if credActive {
-		gatewayURL = gatewayCredentialURL(credEp)
+	if hasGatewayEP {
+		gatewayURL = credentialProxyURL(gatewayEP)
+	}
+	sessionHubURL := spec.HubURL
+	if hasSinkEP {
+		sessionHubURL = credentialProxyURL(sinkEP)
+	}
+	sessionAnalystURL := spec.HubURL
+	if hasAnalystEP {
+		sessionAnalystURL = credentialProxyURL(analystEP)
 	}
 	proxyPort := cfg.ProxyPort
 	if envoyBackend {
@@ -833,9 +853,12 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	}
 	proxyAddr := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 	noProxyHosts := []string{"localhost", "127.0.0.1", "::1"}
-	noProxyTargets := []string{cfg.GatewayEndpoint, spec.HubURL}
-	if credActive {
-		noProxyTargets = []string{spec.HubURL}
+	var noProxyTargets []string
+	if !hasGatewayEP {
+		noProxyTargets = append(noProxyTargets, cfg.GatewayEndpoint)
+	}
+	if !hasSinkEP {
+		noProxyTargets = append(noProxyTargets, spec.HubURL)
 	}
 	for _, raw := range noProxyTargets {
 		if h := urlHost(raw); h != "" {
@@ -855,8 +878,31 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		corev1.EnvVar{Name: "TOOLCHAIN", Value: tc},
 		corev1.EnvVar{Name: "GITHUB_REPO", Value: spec.Repo},
 		corev1.EnvVar{Name: "GITHUB_BRANCH", Value: spec.Branch},
-		corev1.EnvVar{Name: "SESSION_HUB_URL", Value: spec.HubURL},
-		corev1.EnvVar{
+		corev1.EnvVar{Name: "SESSION_HUB_URL", Value: sessionHubURL},
+		corev1.EnvVar{Name: "PI_SESSIOND_ADDR", Value: fmt.Sprintf("0.0.0.0:%d", cfg.SessiondPort)},
+		corev1.EnvVar{Name: "PI_WORK_DIR", Value: "/work/repo"},
+		corev1.EnvVar{Name: "AGENT_GATEWAY_URL", Value: gatewayURL},
+		corev1.EnvVar{Name: "PI_IDLE_PAUSE_SECONDS", Value: fmt.Sprintf("%d", cfg.IdlePauseSeconds)},
+		corev1.EnvVar{Name: "PI_FLUSH_INTERVAL_SECONDS", Value: fmt.Sprintf("%d", cfg.FlushIntervalSeconds)},
+	)
+	// EGR-14a (issue #407): SESSION_HUB_TOKEN rides the /session-sink hop's
+	// SDS file, not this env. The daemon's RPC bearer becomes the separate
+	// per-session rpc-token instead (the upload token never authenticates
+	// daemon RPC on this backend); pi-sessiond still derives its RPC bearer
+	// from SESSION_HUB_TOKEN when PI_SESSIOND_TOKEN is absent, so the legacy
+	// squid/local shape below must stay byte-identical.
+	if hasSinkEP {
+		agentEnv = append(agentEnv, corev1.EnvVar{
+			Name: "PI_SESSIOND_TOKEN",
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: tokenSecret},
+					Key:                  rpcTokenSecretKey,
+				},
+			},
+		})
+	} else {
+		agentEnv = append(agentEnv, corev1.EnvVar{
 			Name: "SESSION_HUB_TOKEN",
 			ValueFrom: &corev1.EnvVarSource{
 				SecretKeyRef: &corev1.SecretKeySelector{
@@ -864,13 +910,8 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 					Key:                  "token",
 				},
 			},
-		},
-		corev1.EnvVar{Name: "PI_SESSIOND_ADDR", Value: fmt.Sprintf("0.0.0.0:%d", cfg.SessiondPort)},
-		corev1.EnvVar{Name: "PI_WORK_DIR", Value: "/work/repo"},
-		corev1.EnvVar{Name: "AGENT_GATEWAY_URL", Value: gatewayURL},
-		corev1.EnvVar{Name: "PI_IDLE_PAUSE_SECONDS", Value: fmt.Sprintf("%d", cfg.IdlePauseSeconds)},
-		corev1.EnvVar{Name: "PI_FLUSH_INTERVAL_SECONDS", Value: fmt.Sprintf("%d", cfg.FlushIntervalSeconds)},
-	)
+		})
+	}
 	if kind == sessions.KindPlanner {
 		// Planner sessions run the issue-drafter instructions. They omit the
 		// github-auth sidecar (no repo write access) and require no analyst token.
@@ -881,8 +922,12 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	if kind == sessions.KindAnalyst {
 		agentEnv = append(agentEnv,
 			corev1.EnvVar{Name: "PI_AGENTS_MD", Value: "/opt/agents/analyst.md"},
-			corev1.EnvVar{Name: "SESSION_ANALYST_URL", Value: spec.HubURL},
-			corev1.EnvVar{
+			corev1.EnvVar{Name: "SESSION_ANALYST_URL", Value: sessionAnalystURL},
+		)
+		if !hasAnalystEP {
+			// EGR-14a (issue #407): with the /analyst hop active the bearer rides
+			// its SDS file, not this env.
+			agentEnv = append(agentEnv, corev1.EnvVar{
 				Name: "SESSION_ANALYST_TOKEN",
 				ValueFrom: &corev1.EnvVarSource{
 					SecretKeyRef: &corev1.SecretKeySelector{
@@ -890,8 +935,8 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 						Key:                  "analyst-token",
 					},
 				},
-			},
-		)
+			})
+		}
 	}
 	if spec.Provider != "" {
 		agentEnv = append(agentEnv, corev1.EnvVar{Name: "PI_PROVIDER", Value: spec.Provider})
@@ -902,7 +947,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	if spec.ThinkingLevel != "" {
 		agentEnv = append(agentEnv, corev1.EnvVar{Name: "PI_THINKING_LEVEL", Value: spec.ThinkingLevel})
 	}
-	if cfg.GatewaySecretName != "" && !credActive {
+	if cfg.GatewaySecretName != "" && !hasGatewayEP {
 		// EGR-14a: with the credential proxy active the bearer rides the
 		// envoy sidecar's egress-creds volume instead of this env var.
 		agentEnv = append(agentEnv, corev1.EnvVar{
@@ -931,13 +976,13 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		// is configured, the egress-gate-token (projected SA token +
 		// filesystem-SDS document from the bootstrap ConfigMap) and
 		// egress-gate-ca volumes are added and mounted ONLY in envoy.
-		// EGR-14a (issue #406): the gateway credential proxy adds the
-		// egress-creds projected volume (gateway Secret key +
+		// EGR-14a (issues #406 / #407): the credential proxy adds the
+		// egress-creds projected volume (bearer Secret keys +
 		// per-endpoint sds-<slug>.yaml, same-directory rotation invariant), also
 		// mounted ONLY in envoy.
 		volumes = append(volumes, envoySidecarVolumes(cfg)...)
-		if credActive {
-			volumes = append(volumes, gatewayCredentialVolume(cfg))
+		if len(credEps) > 0 {
+			volumes = append(volumes, credentialVolume(cfg, credEps))
 		}
 	} else {
 		volumes = append(volumes,
@@ -968,7 +1013,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	always := corev1.ContainerRestartPolicyAlways
 	var initContainers []corev1.Container
 	if envoyBackend {
-		initContainers = buildEnvoySidecars(cfg)
+		initContainers = buildEnvoySidecars(cfg, len(credEps) > 0)
 	} else {
 		initContainers = []corev1.Container{
 			{
@@ -1202,18 +1247,18 @@ func urlHost(raw string) string {
 // are enforced there. The --proctor-ca/--proctor-token pair and the
 // EGRESS_NAMESPACE/EGRESS_SERVICE_ACCOUNT/EGRESS_INSTANCE_ID downward-API env
 // come from the shared contract unchanged.
-func buildEnvoySidecars(cfg PodConfig) []corev1.Container {
+func buildEnvoySidecars(cfg PodConfig, credProxyActive bool) []corev1.Container {
 	opts := cfg.envoySidecarOptions()
 	containers := []corev1.Container{
 		egresswire.DecisionPointContainer(opts),
 		egresswire.EnvoyContainer(opts),
 	}
-	// EGR-14a (issue #406): the egress-creds volume mounts read-only in
+	// EGR-14a (issues #406 / #407): the egress-creds volume mounts read-only in
 	// envoy ONLY (never into decision-point, github-auth, or agent).
-	if _, ok := cfg.credentialProxyActive(); ok {
+	if credProxyActive {
 		for i := range containers {
 			if containers[i].Name == "envoy" {
-				containers[i].VolumeMounts = append(containers[i].VolumeMounts, gatewayCredentialVolumeMount())
+				containers[i].VolumeMounts = append(containers[i].VolumeMounts, credentialVolumeMount())
 			}
 		}
 	}
