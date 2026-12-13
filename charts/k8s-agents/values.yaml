@@ -144,6 +144,9 @@ sandbox:
     # enabled=true: decision-point/proctor enforcement disappears and
     # EgressGrant patches succeed with nothing watching them. Set enabled=true
     # (keeping the CRD + proctor deployed) to preserve the two-sidecar model.
+    # A render-time WARNING flags kubernetesApiCidrs (dynamic-only) left set
+    # in static mode; gate* values only emit a NOTE, since EGR-01 gating is
+    # supported in static mode and needs no action on its own.
     dynamicGrants:
       enabled: false
     envoyImage: envoyproxy/envoy:v1.40-latest
