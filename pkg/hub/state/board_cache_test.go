@@ -487,6 +487,11 @@ func TestMemoryBoardCacheLoadBoardCacheSince(t *testing.T) {
 	if len(snap.Repos) != 1 || snap.Repos[0].Repo != "o/r" {
 		t.Errorf("repos since mark = %+v, want the changed repo row", snap.Repos)
 	}
+	// The repo row carries the store-assigned changed_at stamp (the
+	// provenance the hub's repo-row stale guard age-checks).
+	if snap.Repos[0].ChangedAt.IsZero() || snap.Repos[0].ChangedAt.Before(hwm) {
+		t.Errorf("repo ChangedAt = %v, want a stamp after the high-water mark %v", snap.Repos[0].ChangedAt, hwm)
+	}
 	if len(snap.PRs) != 0 {
 		t.Errorf("PRs since mark = %+v, want none (unchanged since the mark)", snap.PRs)
 	}

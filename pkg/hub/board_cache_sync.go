@@ -193,11 +193,34 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // never saw still lands, and they can never regress newer cached state.
 // Reviews merge per ID with the same guard (a cached dismissed or strictly
 // newer review wins).
+//
+// Repo-row freshness guard (#441 review): unlike issues/PRs, the repos row
+// carries no payload-level version (updated_at) to compare — it is
+// last-write-wins across replicas — so a peer whose fetch predates a
+// GitHub-side change could overwrite this replica's fresher tags, automerge
+// policy, and the ETags that guard the next fetch. Guard it with the row's
+// store-assigned changed_at stamp instead (RepoCacheRecord.ChangedAt):
+// a row stamped at or before this replica's last local repo-row write
+// (repoLocalAt, stamped by upsertRepoCache) is older than the local state
+// and never applies. In-sweep this matters less (the claimed repo's
+// fetchTags/fetchPolicy repair runs right after the refresh), but the
+// StartPeerSync catch-up runs outside any sweep, so the guard is the only
+// protection there. Rows with a zero changed_at (never upserted through the
+// store) and repos this replica never fetched/wrote locally always apply.
+// The changed_at stamp is the store's DB clock while repoLocalAt is the
+// app clock; the comparison assumes the bounded skew that LoadBoardCacheSince's
+// boardCacheClockOverlap margin already tolerates.
 func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
 	changed := false
 	now := time.Now()
 	for _, rec := range snap.Repos {
 		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
+			continue
+		}
+		// Repo-row stale guard (see the doc comment): a store row stamped at
+		// or before this replica's last local repo-row write is older than
+		// the local tags/policy/ETags and must not regress them.
+		if local := w.repoLocalAt[rec.Repo]; !rec.ChangedAt.IsZero() && !local.IsZero() && !rec.ChangedAt.After(local) {
 			continue
 		}
 		for kind, v := range rec.ETags {
@@ -510,7 +533,10 @@ func mergeBoardRuns(cur, incoming []ActionsRunInfo) []ActionsRunInfo {
 // upsertRepoCache writes through the repo's current watcher cache row: the
 // record is built under w.mu, the store is invoked outside the lock, and
 // errors are logged and swallowed (fail-open — persist failures never fail
-// or block the sweep).
+// or block the sweep). Every call stamps repoLocalAt[repo]: the local
+// tags/policy/ETags correspond to this moment, which is the clock anchor the
+// repo-row stale guard in applyBoardSnapshotLocked compares a shared store
+// row's changed_at against.
 func (w *TaskWatcher) upsertRepoCache(ctx context.Context, repo string) {
 	w.mu.Lock()
 	store := w.boardCache
@@ -519,6 +545,7 @@ func (w *TaskWatcher) upsertRepoCache(ctx context.Context, repo string) {
 		return
 	}
 	now := time.Now()
+	w.repoLocalAt[repo] = now
 	rec := state.RepoCacheRecord{Repo: repo, Forge: boardCacheForge, ETags: map[string]string{}}
 	// The open-issues ETag is deliberately not persisted: the repos row stores
 	// no payload column for the open-issue list, so a hydrated ETag without
