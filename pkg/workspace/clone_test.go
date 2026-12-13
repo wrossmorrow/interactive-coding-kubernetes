@@ -1,16 +1,28 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+// TestMain forces broker mode off for the package's default tests: the
+// existing clone tests assume AGENTRUNNER_GH_BROKER_URL is unset (gh-first
+// path). Broker-mode tests opt in explicitly via t.Setenv.
+func TestMain(m *testing.M) {
+	os.Unsetenv("AGENTRUNNER_GH_BROKER_URL")
+	os.Exit(m.Run())
+}
 
 // setupBin creates a temp PATH dir containing a symlink to the real git and an
 // optional fake `gh` script. Returns the git path.
@@ -308,6 +320,207 @@ func TestNoProxyExcludes(t *testing.T) {
 	t.Setenv("NO_PROXY", "*")
 	if !noProxyExcludes("http://127.0.0.1:3128", "github.com") {
 		t.Fatal("* should exclude everything")
+	}
+}
+
+// failingGHBody is a fake-gh script that records an invocation in the marker
+// file and fails loudly: broker mode must never invoke gh.
+func failingGHBody(marker string) string {
+	return "echo gh-invoked >> " + marker + "\n" +
+		"echo 'gh must not run in broker mode' >&2\n" +
+		"exit 1"
+}
+
+// listenPlaceholder stands up a live TCP listener on a random loopback port
+// and returns its URL, so waitForProxy succeeds against it.
+func listenPlaceholder(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, aerr := l.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	return "http://" + l.Addr().String()
+}
+
+func TestEnsureClonedBrokerModeSkipsGH(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "gh-called")
+	setupBin(t, failingGHBody(marker))
+	t.Setenv("AGENTRUNNER_GH_BROKER_URL", listenPlaceholder(t))
+
+	uri := gitRepoURL(t) // file:// repo: broker rewrite must NOT apply here
+	dest := filepath.Join(t.TempDir(), "repo")
+	if err := EnsureCloned(context.Background(), dest, uri, ""); err != nil {
+		t.Fatalf("EnsureCloned in broker mode: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("fake gh was invoked in broker mode; must be skipped entirely")
+	}
+	if _, err := os.Stat(filepath.Join(dest, ".git")); err != nil {
+		t.Fatalf("expected broker-mode clone, .git missing: %v", err)
+	}
+	cfg, err := os.ReadFile(filepath.Join(dest, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToLower(string(cfg)), "git-credential") {
+		t.Fatalf("no credential helper may be written in broker mode: %s", cfg)
+	}
+	// file:// URLs are not GitHub HTTPS: no insteadOf rewrite for them.
+	if strings.Contains(strings.ToLower(string(cfg)), "insteadof") {
+		t.Fatalf("file:// repo must not get an insteadOf rewrite: %s", cfg)
+	}
+}
+
+func TestEnsureClonedBrokerModeWaitsForBroker(t *testing.T) {
+	setupBin(t, "")
+
+	// Reserve a loopback port and release it so nothing listens there; the
+	// broker wait must surface as an error instead of hanging or proceeding.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTRUNNER_GH_BROKER_URL", "http://"+addr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err = EnsureCloned(ctx, filepath.Join(t.TempDir(), "repo"), "https://github.com/x/y.git", "")
+	if err == nil || !strings.Contains(err.Error(), "wait for egress proxy") {
+		t.Fatalf("expected broker wait error, got: %v", err)
+	}
+}
+
+// stubBrokerHandler serves git smart-HTTP for repositories under projectRoot
+// via `git http-backend`, mimicking the gh-broker /git route shape
+// (/git/<owner>/<repo>.git/...). The /git prefix is stripped before the
+// remaining path is resolved against projectRoot.
+func stubBrokerHandler(t *testing.T, projectRoot string) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pathInfo := strings.TrimPrefix(r.URL.Path, "/git")
+		contentLength := "0"
+		if r.ContentLength > 0 {
+			contentLength = strconv.FormatInt(r.ContentLength, 10)
+		}
+		env := append(os.Environ(),
+			"GIT_PROJECT_ROOT="+projectRoot,
+			"GIT_HTTP_EXPORT_ALL=1",
+			"PATH_INFO="+pathInfo,
+			"QUERY_STRING="+r.URL.RawQuery,
+			"REQUEST_METHOD="+r.Method,
+			"CONTENT_TYPE="+r.Header.Get("Content-Type"),
+			"CONTENT_LENGTH="+contentLength,
+		)
+		if v := r.Header.Get("Git-Protocol"); v != "" {
+			env = append(env, "GIT_PROTOCOL_VERSION="+v)
+		}
+		if r.Method == http.MethodGet && strings.Contains(r.URL.RawQuery, "git-upload-pack") {
+			env = append(env, "GIT_SERVICE=git-upload-pack")
+		}
+		cmd := exec.Command("git", "http-backend")
+		cmd.Env = env
+		cmd.Stdin = r.Body
+		// Buffer output: `git http-backend` speaks CGI, so it writes its own
+		// header block; Go's ResponseWriter cannot parse that, so relay the
+		// headers/body explicitly.
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = os.Stderr
+		_ = cmd.Run()
+		raw := buf.Bytes()
+		idx := bytes.Index(raw, []byte("\r\n\r\n"))
+		if idx < 0 {
+			t.Logf("git http-backend %s %s: no CGI header block in %d bytes", r.Method, r.URL.Path, len(raw))
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		status := http.StatusOK
+		for _, line := range strings.Split(string(raw[:idx]), "\r\n") {
+			k, v, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if strings.EqualFold(k, "Status") {
+				if n, cerr := strconv.Atoi(strings.Fields(v)[0]); cerr == nil {
+					status = n
+				}
+				continue
+			}
+			w.Header().Add(k, v)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(raw[idx+4:])
+	})
+}
+
+func TestEnsureClonedBrokerModeRewritesGitHubURLs(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "gh-called")
+	setupBin(t, failingGHBody(marker))
+
+	// Bare repo served by the stub broker: <root>/octo/cats.git, so the
+	// broker-mapped URL <base>/git/octo/cats.git resolves via PATH_INFO.
+	root := t.TempDir()
+	bare := filepath.Join(root, "octo", "cats.git")
+	if err := os.MkdirAll(filepath.Dir(bare), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, "", "init", "--bare", "-b", "main", bare)
+	seed := t.TempDir()
+	runGit(t, seed, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "hello.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, seed, "add", "hello.txt")
+	runGit(t, seed, "commit", "-m", "initial")
+	runGit(t, seed, "remote", "add", "origin", "file://"+filepath.ToSlash(bare))
+	runGit(t, seed, "push", "origin", "main")
+
+	srv := httptest.NewServer(stubBrokerHandler(t, root))
+	defer srv.Close()
+	t.Setenv("AGENTRUNNER_GH_BROKER_URL", srv.URL)
+
+	dest := filepath.Join(t.TempDir(), "repo")
+	if err := EnsureCloned(context.Background(), dest, "https://github.com/octo/cats.git", ""); err != nil {
+		t.Fatalf("EnsureCloned through broker stub: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("fake gh was invoked in broker mode; must be skipped entirely")
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "hello.txt"))
+	if err != nil || string(got) != "hi\n" {
+		t.Fatalf("expected cloned hello.txt via broker, got %q (err=%v)", string(got), err)
+	}
+
+	// The insteadOf rewrite must be persisted repo-locally so later plain
+	// git push/fetch also ride the broker.
+	cfg, err := os.ReadFile(filepath.Join(dest, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc := strings.ToLower(string(cfg))
+	if !strings.Contains(lc, "insteadof") || !strings.Contains(string(cfg), srv.URL+"/git/") {
+		t.Fatalf("expected persisted insteadOf rewrite to %s/git/, got:\n%s", srv.URL, cfg)
+	}
+	if !strings.Contains(string(cfg), "https://github.com/") {
+		t.Fatalf("expected insteadOf value https://github.com/, got:\n%s", cfg)
+	}
+	if strings.Contains(lc, "git-credential") {
+		t.Fatalf("no credential helper may be written in broker mode: %s", cfg)
 	}
 }
 
