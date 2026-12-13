@@ -308,16 +308,22 @@ func TestPodSpawnerLifecycleAndRediscovery(t *testing.T) {
 	}
 
 	// Simulate kubelet assigning a PodIP and transitioning the Pod to Running shortly after creation.
+	// Poll-retry (like the other pod-IP simulators in this file) so a slow pod
+	// Create does not push the update past a single one-shot Get.
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		pod, err := cs.CoreV1().Pods(cfg.Namespace).Get(context.Background(), PodName(spec.SessionID), metav1.GetOptions{})
-		if err != nil {
-			return
+		for i := 0; i < 100; i++ {
+			time.Sleep(25 * time.Millisecond)
+			pod, err := cs.CoreV1().Pods(cfg.Namespace).Get(context.Background(), PodName(spec.SessionID), metav1.GetOptions{})
+			if err != nil {
+				continue
+			}
+			pod.UID = types.UID("uid-pod-1")
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.PodIP = "10.42.0.15"
+			if _, err := cs.CoreV1().Pods(cfg.Namespace).UpdateStatus(context.Background(), pod, metav1.UpdateOptions{}); err == nil {
+				return
+			}
 		}
-		pod.UID = types.UID("uid-pod-1")
-		pod.Status.Phase = corev1.PodRunning
-		pod.Status.PodIP = "10.42.0.15"
-		_, _ = cs.CoreV1().Pods(cfg.Namespace).UpdateStatus(context.Background(), pod, metav1.UpdateOptions{})
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
