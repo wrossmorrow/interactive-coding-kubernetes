@@ -84,6 +84,60 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 	}
 	requireProxyProbes(t, pod.Spec.InitContainers[0])
 
+	// PSS "restricted" baseline (issue #432): pod-level hardening applies to
+	// every container in the pod.
+	if pod.Spec.SecurityContext == nil {
+		t.Fatal("sandbox pod must set a pod-level SecurityContext")
+	} else {
+		if pod.Spec.SecurityContext.RunAsNonRoot == nil || !*pod.Spec.SecurityContext.RunAsNonRoot {
+			t.Error("pod SecurityContext must set RunAsNonRoot=true")
+		}
+		// RunAsNonRoot alone is not kubelet-verifiable when an image ends in a
+		// non-numeric USER (sandbox image uses `USER node`); the pod must pin a
+		// numeric RunAsUser (uid of the node user, matching FSGroup).
+		if pod.Spec.SecurityContext.RunAsUser == nil || *pod.Spec.SecurityContext.RunAsUser != 1000 {
+			t.Errorf("pod SecurityContext RunAsUser = %+v, want 1000 (numeric uid; image USER is non-numeric)", pod.Spec.SecurityContext.RunAsUser)
+		}
+		if pod.Spec.SecurityContext.SeccompProfile == nil ||
+			pod.Spec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+			t.Errorf("pod SecurityContext seccompProfile = %+v, want RuntimeDefault", pod.Spec.SecurityContext.SeccompProfile)
+		}
+		if pod.Spec.SecurityContext.FSGroup == nil || *pod.Spec.SecurityContext.FSGroup != 1000 {
+			t.Errorf("pod SecurityContext FSGroup = %+v, want 1000", pod.Spec.SecurityContext.FSGroup)
+		}
+	}
+
+	// github-auth sidecar: fully hardened, including a read-only rootfs.
+	if ghAuthSC := pod.Spec.InitContainers[1].SecurityContext; ghAuthSC == nil {
+		t.Fatal("github-auth sidecar must set a container SecurityContext")
+	} else {
+		if ghAuthSC.AllowPrivilegeEscalation == nil || *ghAuthSC.AllowPrivilegeEscalation {
+			t.Error("github-auth must set AllowPrivilegeEscalation=false")
+		}
+		if ghAuthSC.Capabilities == nil || !slices.Contains(ghAuthSC.Capabilities.Drop, corev1.Capability("ALL")) {
+			t.Errorf("github-auth must Drop ALL capabilities, got %+v", ghAuthSC.Capabilities)
+		}
+		if ghAuthSC.ReadOnlyRootFilesystem == nil || !*ghAuthSC.ReadOnlyRootFilesystem {
+			t.Error("github-auth must set ReadOnlyRootFilesystem=true")
+		}
+	}
+
+	// agent container: hardened but rootfs stays writable (toolchain images
+	// need scratch space until /tmp and $HOME become emptyDirs).
+	if agentSC := pod.Spec.Containers[0].SecurityContext; agentSC == nil {
+		t.Fatal("agent container must set a container SecurityContext")
+	} else {
+		if agentSC.AllowPrivilegeEscalation == nil || *agentSC.AllowPrivilegeEscalation {
+			t.Error("agent must set AllowPrivilegeEscalation=false")
+		}
+		if agentSC.Capabilities == nil || !slices.Contains(agentSC.Capabilities.Drop, corev1.Capability("ALL")) {
+			t.Errorf("agent must Drop ALL capabilities, got %+v", agentSC.Capabilities)
+		}
+		if agentSC.ReadOnlyRootFilesystem != nil && *agentSC.ReadOnlyRootFilesystem {
+			t.Error("agent must NOT set ReadOnlyRootFilesystem (toolchain images need a writable rootfs)")
+		}
+	}
+
 	// github-auth must route GitHub API traffic through the in-pod envoy
 	// listener (issue #425) so EGR-01 gated sandboxes can mint /tokens/token.
 	ghEnv := map[string]string{}
