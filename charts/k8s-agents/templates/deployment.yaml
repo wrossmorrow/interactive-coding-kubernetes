@@ -116,6 +116,12 @@ spec:
             {{- with .Values.egressGrantNamespaces }}
             - --k8s-egress-grant-namespaces={{ join "," . }}
             {{- end }}
+            {{- /* Kubernetes event surface (issue #426): wire the opt-in
+                   event-watcher namespaces only when set; empty keeps the
+                   hub's GET /api/k8s-events surface soft-disabled. */}}
+            {{- with .Values.k8sEventNamespaces }}
+            - --k8s-event-namespaces={{ join "," . }}
+            {{- end }}
             - --k8s-image-repo={{ .Values.sandbox.imageRepository }}
             - --k8s-image-tag={{ .Values.sandbox.imageTag }}
             - --k8s-gateway-url={{ .Values.sandbox.gatewayEndpoint }}

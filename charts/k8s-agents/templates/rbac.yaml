@@ -83,6 +83,44 @@ roleRef:
   kind: Role
   name: {{ include "k8s-agents.fullname" $ }}-egress-grants
 {{- end }}
+{{- /* Kubernetes event surface (issue #426): a dedicated events-only
+       Role + RoleBinding per namespace when k8sEventNamespaces is set, so
+       the hub's informer gets core/v1 events get/list/watch — never the
+       sandbox-manager Role. Empty (default) renders nothing: the feature
+       is opt-in and existing installs gain no new RBAC. */}}
+{{- range (.Values.k8sEventNamespaces | default list | uniq) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "k8s-agents.fullname" $ }}-k8s-events
+  namespace: {{ . }}
+  labels:
+    {{- include "k8s-agents.labels" $ | nindent 4 }}
+rules:
+  # The hub runs a bounded in-memory Event informer per namespace for the
+  # read-only GET /api/k8s-events surface (issue #426). Read-only: the hub
+  # never writes events.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "k8s-agents.fullname" $ }}-k8s-events
+  namespace: {{ . }}
+  labels:
+    {{- include "k8s-agents.labels" $ | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "k8s-agents.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "k8s-agents.fullname" $ }}-k8s-events
+{{- end }}
 {{- if and (eq ((.Values.sandbox.egress).backend | default "envoy") "envoy") (((.Values.sandbox.egress).dynamicGrants).enabled | default false) }}
 {{- /* Envoy-backend resources in sandboxNamespace are prefixed with
      <release name>-<fullname> (k8s-agents.envoySandboxPrefix) so two

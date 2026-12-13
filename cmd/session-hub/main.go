@@ -81,6 +81,7 @@ func main() {
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace           = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
 		k8sEgressGrantNS       = flag.String("k8s-egress-grant-namespaces", envOr("K8S_EGRESS_GRANT_NAMESPACES", ""), "comma-separated namespaces the hub lists/decides EgressGrant CRs in (issue #369); defaults to --k8s-namespace")
+		k8sEventNamespaces     = flag.String("k8s-event-namespaces", envOr("K8S_EVENT_NAMESPACES", ""), "comma-separated namespaces the hub watches core/v1 Events in for the read-only GET /api/k8s-events surface (issue #426); empty (default) = feature off")
 		k8sImageRepo           = flag.String("k8s-image-repo", envOr("K8S_SANDBOX_IMAGE_REPO", "ghcr.io/wrossmorrow"), "container registry/repo for sandbox images")
 		k8sImageTag            = flag.String("k8s-image-tag", envOr("K8S_SANDBOX_IMAGE_TAG", "latest"), "image tag for sandbox images")
 		k8sGatewayURL          = flag.String("k8s-gateway-url", envOr("AGENT_GATEWAY_URL", "http://agent-router.ai-gateway.svc.cluster.local:8080/v1"), "Agent Router OpenAI-compatible base URL")
@@ -227,6 +228,7 @@ func main() {
 		analystTokenLookup func(string) (string, bool)
 		egressGrantClient  dynamic.Interface
 		egressGrantNSs     []string
+		k8sEventsSource    hub.K8sEventSource
 	)
 	onExit := func(id string) {
 		if srv != nil {
@@ -272,6 +274,22 @@ func main() {
 		}
 		if len(egressGrantNSs) == 0 {
 			egressGrantNSs = []string{*k8sNamespace} // default: the sandbox namespace, as before
+		}
+		// Kubernetes event surface (issue #426): per-replica bounded
+		// in-memory informer view behind GET /api/k8s-events. Opt-in only:
+		// empty --k8s-event-namespaces keeps K8sEvents nil so existing
+		// installs gain no informer/RBAC and the endpoint soft-disables.
+		var k8sEventNSs []string
+		for _, ns := range strings.Split(*k8sEventNamespaces, ",") {
+			if trimmed := strings.TrimSpace(ns); trimmed != "" {
+				k8sEventNSs = append(k8sEventNSs, trimmed)
+			}
+		}
+		if len(k8sEventNSs) > 0 {
+			watcher := k8s.NewK8sEventWatcher(clientset, k8sEventNSs)
+			k8sEventsSource = watcher
+			defer watcher.Stop()
+			log.Printf("kubernetes event surface enabled (GET /api/k8s-events, namespaces=%s)", strings.Join(watcher.Namespaces(), ","))
 		}
 		var apiCIDRs []string
 		for _, c := range strings.Split(*k8sAPIEgressCIDRs, ",") {
@@ -420,6 +438,7 @@ func main() {
 		EgressProctorCAFile:      *k8sEgressProctorCAFi,
 		EgressProctorTokenFile:   *k8sEgressProctorTFi,
 		EgressGrantTTL:           *k8sEgressGrantTTLDur,
+		K8sEvents:                k8sEventsSource,
 	})
 	if strings.TrimSpace(*githubWebhookSecret) != "" {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")
