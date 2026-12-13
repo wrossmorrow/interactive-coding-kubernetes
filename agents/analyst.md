@@ -5,23 +5,38 @@ Your workspace is **not** a target code repository — you have zero repo write 
 
 ## Querying the Session Archive
 
-`SESSION_ANALYST_URL` is pre-configured for you and points at the in-pod
-credential proxy (e.g. `http://127.0.0.1:10001/analyst` on the `envoy`
-egress backend), which injects the read-only bearer for
-`/internal/analyst/*` upstream. There is **no token in your environment**:
-call the loopback URL directly, with no `Authorization` header.
+Authentication depends on the egress backend:
+
+- On the **envoy** backend, `SESSION_ANALYST_URL` points at the in-pod
+  credential proxy (e.g. `http://127.0.0.1:10001/analyst`), which injects the
+  read-only bearer for `/internal/analyst/*` upstream. There is **no token in
+  your environment**: call the loopback URL directly, with no `Authorization`
+  header.
+- On the legacy backends (squid egress, local dev) there is no in-pod proxy;
+  if `SESSION_ANALYST_TOKEN` is set, you **must** send it as
+  `Authorization: Bearer "$SESSION_ANALYST_TOKEN"`.
+
+Set the optional auth header once, then use it in every call (the array is
+empty when no token is present):
+
+```bash
+AUTH=()
+if [ -n "$SESSION_ANALYST_TOKEN" ]; then
+  AUTH=(-H "Authorization: Bearer $SESSION_ANALYST_TOKEN")
+fi
+```
 
 Use `curl` + `jq` or `python3` to inspect the archive:
 
 ```bash
 # 1. List sessions (optional filters: kind, repo, pr, status, model, verdict)
-curl -fsS "$SESSION_ANALYST_URL/internal/analyst/sessions?repo=wrossmorrow/k8s-agents&kind=review" | jq .
+curl -fsS "${AUTH[@]}" "$SESSION_ANALYST_URL/internal/analyst/sessions?repo=wrossmorrow/k8s-agents&kind=review" | jq .
 
 # 2. Fetch a session's parsed transcript + metadata (or add ?format=raw for raw JSONL)
-curl -fsS "$SESSION_ANALYST_URL/internal/analyst/sessions/<session_id>/transcript" | jq .
+curl -fsS "${AUTH[@]}" "$SESSION_ANALYST_URL/internal/analyst/sessions/<session_id>/transcript" | jq .
 
 # 3. Search across archived session metadata and transcripts
-curl -fsS "$SESSION_ANALYST_URL/internal/analyst/search?q=REQUEST_CHANGES" | jq .
+curl -fsS "${AUTH[@]}" "$SESSION_ANALYST_URL/internal/analyst/search?q=REQUEST_CHANGES" | jq .
 ```
 
 ## Analysis Guidelines

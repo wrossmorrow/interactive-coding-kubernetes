@@ -107,7 +107,7 @@ func TestGatewayCredentialProxyRender(t *testing.T) {
 	if n := strings.Count(sds, "generic_secret"); n != 1 {
 		t.Errorf("%s must hold a single-resource DiscoveryResponse (1 generic_secret), got %d:\n%s", gatewaySDSFile, n, sds)
 	}
-	for _, want := range []string{"resources:", "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret", "generic_secret", "agent-gateway-token", egresswire.DefaultCredentialSDSDir + "/token"} {
+	for _, want := range []string{"resources:", "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret", "generic_secret", "agent-gateway-token", egresswire.DefaultCredentialSDSDir + "/gateway-token"} {
 		if !strings.Contains(sds, want) {
 			t.Errorf("credential SDS document missing %q: %q", want, sds)
 		}
@@ -130,11 +130,11 @@ func TestGatewayCredentialProxyRender(t *testing.T) {
 		}
 	}
 	gwProj, ok := secretSrcs["agent-gateway-token"]
-	if !ok || len(gwProj.Items) != 1 || gwProj.Items[0].Key != "token" || gwProj.Items[0].Path != "token" {
+	if !ok || len(gwProj.Items) != 1 || gwProj.Items[0].Key != "token" || gwProj.Items[0].Path != "gateway-token" {
 		t.Errorf("egress-creds gateway secret projection mismatch: %+v", gwProj)
 	}
 	sinkProj, ok := secretSrcs[credProxyTokenSecretName(t)]
-	if !ok || len(sinkProj.Items) != 1 || sinkProj.Items[0].Key != "token" || sinkProj.Items[0].Path != "token" {
+	if !ok || len(sinkProj.Items) != 1 || sinkProj.Items[0].Key != "token" || sinkProj.Items[0].Path != "session-sink-token" {
 		t.Errorf("egress-creds session-sink secret projection mismatch: %+v", sinkProj)
 	}
 	if cmSrc == nil || cmSrc.Name != cfg.EnvoyBootstrapConfigMapName || len(cmSrc.Items) != 2 {
@@ -494,7 +494,7 @@ func TestSessionSinkCredentialProxyRender(t *testing.T) {
 	if !ok {
 		t.Fatalf("bootstrap ConfigMap missing the %s SDS document key", sinkSDSFile)
 	}
-	for _, want := range []string{"generic_secret", TokenSecretName(spec.SessionID), egresswire.DefaultCredentialSDSDir + "/token"} {
+	for _, want := range []string{"generic_secret", TokenSecretName(spec.SessionID), egresswire.DefaultCredentialSDSDir + "/session-sink-token"} {
 		if !strings.Contains(sinkSDS, want) {
 			t.Errorf("session-sink SDS document missing %q: %q", want, sinkSDS)
 		}
@@ -528,6 +528,58 @@ func TestSessionSinkCredentialProxyRender(t *testing.T) {
 	basePod := BuildSandboxPod(cfg, baseSpec)
 	if got, _ := containerEnvVar(basePod.Spec.Containers[0], "SESSION_HUB_URL"); got.Value != egresswire.CredentialProxyBaseURL+"/session-sink/base/" {
 		t.Errorf("base-path SESSION_HUB_URL = %q, want the hop prefix + /base/ verbatim", got.Value)
+	}
+}
+
+// TestCredentialProxyUniqueProjectedPaths pins the duplicate-path invariant:
+// the apiserver rejects projected volumes whose sources share a path
+// ("conflicting duplicate paths", validateProjectionSources), and the gateway
+// Secret + the per-session Secret both default to the key "token". The
+// per-endpoint slug namespacing of TokenFile must keep every projected path
+// in the shared egress-creds volume distinct.
+func TestCredentialProxyUniqueProjectedPaths(t *testing.T) {
+	cfg := credProxyTestCfg().WithDefaults()
+	spec := credProxyTestSpec()
+	spec.SessionKind = sessions.KindAnalyst
+	spec.AnalystToken = "an_sess-analyst.deadbeef"
+
+	eps, err := cfg.credentialProxyEndpoints(spec)
+	if err != nil {
+		t.Fatalf("credentialProxyEndpoints: %v", err)
+	}
+	if len(eps) != 3 {
+		t.Fatalf("endpoint count = %d, want gateway + session-sink + analyst", len(eps))
+	}
+	byFile := map[string]string{}
+	for _, ep := range eps {
+		if other, dup := byFile[ep.TokenFile]; dup {
+			t.Fatalf("endpoints %q and %q share projected token file %q (the apiserver rejects conflicting duplicate paths)", other, ep.Slug, ep.TokenFile)
+		}
+		byFile[ep.TokenFile] = ep.Slug
+	}
+
+	// The rendered egress-creds volume carries the same uniqueness across
+	// every Secret + ConfigMap projection source.
+	pod := BuildSandboxPod(cfg, spec)
+	credVol := findVolume(pod.Spec.Volumes, credentialVolumeName)
+	if credVol == nil || credVol.Projected == nil {
+		t.Fatal("egress-creds volume missing on the analyst render")
+	}
+	seen := map[string]bool{}
+	for _, src := range credVol.Projected.Sources {
+		var items []corev1.KeyToPath
+		switch {
+		case src.Secret != nil:
+			items = src.Secret.Items
+		case src.ConfigMap != nil:
+			items = src.ConfigMap.Items
+		}
+		for _, it := range items {
+			if seen[it.Path] {
+				t.Errorf("projected path %q appears more than once in the egress-creds volume (apiserver: conflicting duplicate paths)", it.Path)
+			}
+			seen[it.Path] = true
+		}
 	}
 }
 
@@ -574,7 +626,7 @@ func TestAnalystCredentialProxyRender(t *testing.T) {
 	}
 	analystSDSFile := egresswire.CredentialSDSFileForSlug(analystCredentialSlug)
 	analystSDS := cm.Data[analystSDSFile]
-	for _, want := range []string{"generic_secret", TokenSecretName(spec.SessionID), egresswire.DefaultCredentialSDSDir + "/analyst-token"} {
+	for _, want := range []string{"generic_secret", TokenSecretName(spec.SessionID), egresswire.DefaultCredentialSDSDir + "/analyst-analyst-token"} {
 		if !strings.Contains(analystSDS, want) {
 			t.Errorf("analyst SDS document missing %q: %q", want, analystSDS)
 		}

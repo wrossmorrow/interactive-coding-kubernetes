@@ -71,9 +71,13 @@ const (
 //     :authority after the proxy prefix is stripped);
 //   - Address/Port/UseTLS are the parsed upstream dial target (scheme-default
 //     port when unspecified);
-//   - TokenFile is secretKey sanitized into a safe projected filename (the
-//     SDS DiscoveryResponse references it by the same name in the same
-//     directory).
+//   - TokenFile is slug + "-" + secretKey sanitized into a safe projected
+//     filename: every endpoint shares the one egress-creds projected volume,
+//     and the apiserver rejects projected volumes with duplicate paths
+//     (validateProjectionSources), so the slug namespacing keeps the default
+//     gateway key ("token") distinct from the session-sink key ("token")
+//     (gateway-token / session-sink-token / analyst-analyst-token). The SDS
+//     DiscoveryResponse references it by the same name in the same directory.
 func parseCredentialEndpoint(slug, prefix, raw, secretName, secretKey, label string) (egresswire.CredentialProxyEndpoint, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Hostname() == "" {
@@ -105,7 +109,7 @@ func parseCredentialEndpoint(slug, prefix, raw, secretName, secretKey, label str
 		Prefix:      prefix,
 		BasePath:    base,
 		HostRewrite: u.Host,
-		TokenFile:   credentialTokenFile(secretKey),
+		TokenFile:   credentialTokenFile(slug + "-" + secretKey),
 		SecretName:  strings.TrimSpace(secretName),
 		Address:     u.Hostname(),
 		Port:        port,
