@@ -1106,6 +1106,14 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 			ImagePullPolicy: cfg.ImagePullPolicy,
 			RestartPolicy:   &always,
 			Env:             ghEnv,
+			// PSS "restricted" (issue #432): github-auth never writes to its
+			// rootfs; the minted token goes to the /tokens volume and the probes
+			// are read-only `test -s` checks.
+			SecurityContext: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: boolPtr(false),
+				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+				ReadOnlyRootFilesystem:   boolPtr(true),
+			},
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "gh-token", MountPath: "/tokens"},
 				{Name: "gh-app-key", MountPath: "/run/secrets/gh-app", ReadOnly: true},
@@ -1144,6 +1152,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 
 	automount := false
 	enableServiceLinks := false
+	runAsNonRoot := true
 	fsGroup := int64(1000)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1162,8 +1171,16 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 			AutomountServiceAccountToken: &automount,
 			EnableServiceLinks:           &enableServiceLinks,
 			ServiceAccountName:           serviceAccountName,
-			SecurityContext:              &corev1.PodSecurityContext{FSGroup: &fsGroup},
-			InitContainers:               initContainers,
+			SecurityContext: &corev1.PodSecurityContext{
+				// PSS "restricted" baseline (issue #432): every container in the
+				// pod already runs as a non-root UID (sandbox image ends with
+				// `USER node`, github-auth is UID 1000, envoy/decision-point are
+				// pinned to their sidecar UIDs).
+				FSGroup:        &fsGroup,
+				RunAsNonRoot:   &runAsNonRoot,
+				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			},
+			InitContainers: initContainers,
 			Containers: []corev1.Container{
 				{
 					Name:            "agent",
@@ -1172,7 +1189,15 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 					Ports: []corev1.ContainerPort{
 						{Name: "http", ContainerPort: cfg.SessiondPort, Protocol: corev1.ProtocolTCP},
 					},
-					Env:          agentEnv,
+					Env: agentEnv,
+					// PSS "restricted" (issue #432): drop all capabilities and block
+					// privilege escalation. Deliberately NOT ReadOnlyRootFilesystem:
+					// toolchain images need a writable rootfs until /tmp and $HOME
+					// become emptyDirs (separate future work).
+					SecurityContext: &corev1.SecurityContext{
+						AllowPrivilegeEscalation: boolPtr(false),
+						Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+					},
 					VolumeMounts: agentMounts,
 					ReadinessProbe: &corev1.Probe{
 						ProbeHandler: corev1.ProbeHandler{
@@ -1210,6 +1235,8 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 
 	return pod
 }
+
+func boolPtr(b bool) *bool { return &b }
 
 func sandboxResources(kind sessions.Kind, toolchain, size string) corev1.ResourceRequirements {
 	s := strings.ToLower(strings.TrimSpace(size))
