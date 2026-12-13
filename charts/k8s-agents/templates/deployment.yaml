@@ -255,6 +255,13 @@ spec:
               value: {{ .Values.sandbox.githubApp.secretName | quote }}
             - name: K8S_GITHUB_APP_CONFIGMAP
               value: {{ .Values.sandbox.githubApp.configMapName | quote }}
+            {{- if .Values.sandbox.githubApp.broker }}
+            # EGR-15b (issue #436): broker all GitHub traffic for interactive
+            # sessions with a repo through the in-pod gh-broker (needs the
+            # broker-enabled agentrunner-github-auth base image).
+            - name: K8S_GITHUB_BROKER
+              value: "true"
+            {{- end }}
             {{- end }}
             {{- if .Values.allowedHosts }}
             - name: SESSION_HUB_ALLOWED_HOSTS
