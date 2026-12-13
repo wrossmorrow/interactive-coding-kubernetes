@@ -62,8 +62,19 @@ type TaskWatcher struct {
 	// and never overwrites it. Zero/missing = the replica never fetched or
 	// wrote the repo locally, so any store row applies. Guarded by mu.
 	repoLocalAt map[string]time.Time
-	releaseData map[string]*BoardRelease
-	releaseDone map[string]bool
+	// repoAppliedAt records the changed_at high-water mark of the newest
+	// repo-row STORE RECORD already applied from the shared store for a
+	// repo (every applied row in applyBoardSnapshotLocked's Repos loop).
+	// refreshUnclaimedRepos loads outside w.mu, so with concurrent callers
+	// (the PollOnce sweep and the peer-sync catch-up) one loader can hold a
+	// v1 row while another has already applied v2; a store row whose
+	// changed_at is not strictly newer than this mark regresses
+	// tags/policy/ETags and is skipped — the same closed-under-apply pattern
+	// as repoLocalAt. Zero/missing = no store row applied yet for the repo.
+	// Guarded by mu.
+	repoAppliedAt map[string]time.Time
+	releaseData   map[string]*BoardRelease
+	releaseDone   map[string]bool
 	// releaseProbeBudget counts remaining FetchCompare calls for release
 	// resolution on the current tag set, per repo. Missing key = default
 	// budget; sized per tag-set change by resolveReleases from actual need
@@ -184,6 +195,7 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		tagsData:           map[string][]BoardRelease{},
 		tagsFetched:        map[string]bool{},
 		repoLocalAt:        map[string]time.Time{},
+		repoAppliedAt:      map[string]time.Time{},
 		releaseData:        map[string]*BoardRelease{},
 		releaseDone:        map[string]bool{},
 		releaseProbeBudget: map[string]int{},

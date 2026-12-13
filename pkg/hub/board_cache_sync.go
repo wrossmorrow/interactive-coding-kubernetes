@@ -210,6 +210,20 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // The changed_at stamp is the store's DB clock while repoLocalAt is the
 // app clock; the comparison assumes the bounded skew that LoadBoardCacheSince's
 // boardCacheClockOverlap margin already tolerates.
+//
+// Applied-row high-water mark (#441 review follow-up): repoLocalAt only
+// covers this replica's OWN write-throughs, so it does not order two store
+// rows against each other. refreshUnclaimedRepos loads outside w.mu, so
+// with two concurrent callers (the PollOnce sweep and the peer-sync
+// catch-up) one can load v1 of a repo row while another loads v2 (a commit
+// landing between the two loads); if v1's apply lands after v2's, tags/
+// policy/ETags regress to v1 with no payload-level guard behind them
+// (unlike issues/PRs' updated_at or checks/runs' max-Id/CreatedAt merges).
+// Track the newest applied store row's changed_at per repo (repoAppliedAt,
+// set in this loop under w.mu) and skip store rows not strictly newer than
+// it — closed under the apply path itself, so out-of-order applies can
+// never regress in-memory repo state. Rows with a zero changed_at (never
+// upserted through the store) always apply and do not move the mark.
 func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
 	changed := false
 	now := time.Now()
@@ -217,10 +231,17 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
 			continue
 		}
-		// Repo-row stale guard (see the doc comment): a store row stamped at
-		// or before this replica's last local repo-row write is older than
-		// the local tags/policy/ETags and must not regress them.
+		// Repo-row stale guards (see the doc comments): skip a store row
+		// stamped at or before this replica's last local repo-row write
+		// (repoLocalAt) or at or before the newest store row already applied
+		// for the repo (repoAppliedAt) — either stamp being newer means the
+		// row is older than state this replica already holds (its own
+		// write-through or a concurrent caller's newer apply), and applying
+		// it would regress the in-memory tags/policy/ETags.
 		if local := w.repoLocalAt[rec.Repo]; !rec.ChangedAt.IsZero() && !local.IsZero() && !rec.ChangedAt.After(local) {
+			continue
+		}
+		if applied := w.repoAppliedAt[rec.Repo]; !rec.ChangedAt.IsZero() && !applied.IsZero() && !rec.ChangedAt.After(applied) {
 			continue
 		}
 		for kind, v := range rec.ETags {
@@ -258,6 +279,12 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		}
 		if rec.RateLimitedUntil.After(now) && rec.RateLimitedUntil.After(w.rateLimitedUntil) {
 			w.rateLimitedUntil = rec.RateLimitedUntil
+		}
+		// Advance the applied-row high-water mark only for stamped rows: an
+		// unstamped row (zero changed_at) has no ordering claim and must not
+		// pin the mark backwards or forwards.
+		if !rec.ChangedAt.IsZero() && rec.ChangedAt.After(w.repoAppliedAt[rec.Repo]) {
+			w.repoAppliedAt[rec.Repo] = rec.ChangedAt
 		}
 	}
 	for _, rec := range snap.Issues {

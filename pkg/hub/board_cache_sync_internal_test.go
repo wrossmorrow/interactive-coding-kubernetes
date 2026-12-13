@@ -220,3 +220,94 @@ func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 	}
 	w.mu.Unlock()
 }
+
+// TestApplyBoardSnapshotRepoAppliedHighWaterMark pins the applied-row
+// high-water-mark guard (#441 review follow-up): repoLocalAt only covers
+// this replica's own write-throughs, so concurrent refreshers (PollOnce and
+// the peer-sync catch-up) loading v1/v2 of the same repo row outside w.mu
+// could apply them out of order and regress tags/policy/ETags to v1. Each
+// applied stamped store row must advance repoAppliedAt, and a row not
+// strictly newer than that mark must be skipped.
+func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
+	t.Parallel()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(state.NewMemoryBoardCacheStore()))
+	base := time.Now()
+
+	repoSnap := func(tag, etag string, changedAt time.Time) *state.BoardCacheSnapshot {
+		return &state.BoardCacheSnapshot{Repos: []state.RepoCacheRecord{{
+			Repo:      "o/r",
+			Forge:     boardCacheForge,
+			ETags:     map[string]string{"tags": etag},
+			Tags:      mustMarshalJSON(t, []BoardRelease{{Tag: tag}}),
+			ChangedAt: changedAt,
+		}}}
+	}
+
+	// v2 applies first (the newer store commit wins the apply race).
+	v2At := base
+	v1At := base.Add(-time.Minute)
+	if !w.applyBoardSnapshotLocked(repoSnap("v2.0.0", `W/"v2"`, v2At), nil) {
+		t.Fatal("v2 repo row must apply")
+	}
+	w.mu.Lock()
+	if got := w.repoAppliedAt["o/r"]; !got.Equal(v2At) {
+		t.Fatalf("repoAppliedAt = %v, want %v", got, v2At)
+	}
+	w.mu.Unlock()
+
+	// The out-of-order v1 apply (an older row loaded before v2 committed,
+	// applied after) must be skipped: no tag/policy/ETag regression and no
+	// reported change.
+	if w.applyBoardSnapshotLocked(repoSnap("v1.0.0", `W/"v1"`, v1At), nil) {
+		t.Error("out-of-order v1 repo row reported a change; it must be skipped")
+	}
+	w.mu.Lock()
+	if got := w.tagsData["o/r"]; len(got) != 1 || got[0].Tag != "v2.0.0" {
+		t.Errorf("out-of-order v1 row regressed tags: %+v, want v2.0.0", got)
+	}
+	if w.etags["tags:o/r"] != `W/"v2"` {
+		t.Errorf("out-of-order v1 row regressed ETag: %q", w.etags["tags:o/r"])
+	}
+	w.mu.Unlock()
+
+	// A re-read of the SAME row (the overlap-window idempotent re-load) is
+	// skipped too: it is not strictly newer than the mark.
+	if w.applyBoardSnapshotLocked(repoSnap("v2.0.0", `W/"v2"`, v2At), nil) {
+		t.Error("duplicate re-read of the same repo row must be skipped")
+	}
+
+	// A strictly newer row still applies and advances the mark.
+	if !w.applyBoardSnapshotLocked(repoSnap("v3.0.0", `W/"v3"`, v2At.Add(time.Minute)), nil) {
+		t.Fatal("newer repo row must apply")
+	}
+	w.mu.Lock()
+	if got := w.tagsData["o/r"]; len(got) != 1 || got[0].Tag != "v3.0.0" {
+		t.Errorf("newer row not applied: %+v", got)
+	}
+	if got := w.repoAppliedAt["o/r"]; got != v2At.Add(time.Minute) {
+		t.Errorf("repoAppliedAt = %v, want %v", got, v2At.Add(time.Minute))
+	}
+	w.mu.Unlock()
+
+	// An unstamped (zero changed_at) row always applies and never moves the
+	// mark: without a store stamp there is no ordering claim.
+	if !w.applyBoardSnapshotLocked(repoSnap("v0.0.1", "", time.Time{}), nil) {
+		t.Fatal("zero-changed_at repo row must apply (no stamp to age-check)")
+	}
+	w.mu.Lock()
+	if got := w.repoAppliedAt["o/r"]; got != v2At.Add(time.Minute) {
+		t.Errorf("unstamped row moved repoAppliedAt: %v, want %v", got, v2At.Add(time.Minute))
+	}
+	w.mu.Unlock()
+
+	// The mark is per-repo: a newer row for another repo does not block a
+	// first-applied (older but still newest) row for this one.
+	if !w.applyBoardSnapshotLocked(&state.BoardCacheSnapshot{Repos: []state.RepoCacheRecord{{
+		Repo:      "o/s",
+		Forge:     boardCacheForge,
+		Tags:      mustMarshalJSON(t, []BoardRelease{{Tag: "v1.5.0"}}),
+		ChangedAt: v1At,
+	}}}, nil) {
+		t.Fatal("first row for a fresh repo must apply")
+	}
+}
