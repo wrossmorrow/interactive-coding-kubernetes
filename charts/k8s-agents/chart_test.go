@@ -897,3 +897,87 @@ func TestStaticEnvoyBackendOmitsDecisionPointAndProctor(t *testing.T) {
 		}
 	}
 }
+
+// TestStaticEnvoyModeWarnsOnLegacyDynamicKnobs pins issue #422's upgrade
+// guard: with dynamicGrants.enabled=false (static Envoy mode), setting
+// kubernetesApiCidrs (a dynamic-grants-only knob) renders a WARNING notice
+// (top-of-manifest YAML comment — Helm 3 has no warn template function)
+// pointing at sandbox.egress.dynamicGrants.enabled=true, instead of silently
+// dropping the decision-point/proctor stack. gate* values render only a NOTE:
+// EGR-01 gating is a supported static-mode feature, so a static-mode gate
+// rollout must never see the WARNING's dynamic-migration advice (PR #424
+// review). The render still succeeds in both cases (notice, not fail), the
+// default static render and the dynamic-grants render emit no notice.
+func TestStaticEnvoyModeWarnsOnLegacyDynamicKnobs(t *testing.T) {
+	const warnFrag = "set sandbox.egress.dynamicGrants.enabled=true to preserve decision-point/proctor enforcement"
+	const gateNoteFrag = "EGR-01 gate* gating is a supported static-mode feature"
+
+	staticRender := func(t *testing.T, setArgs ...string) string {
+		t.Helper()
+		helm, err := exec.LookPath("helm")
+		if err != nil {
+			t.Skip("helm not found on PATH; skipping chart render test")
+		}
+		args := []string{"template", "k8s-agents", ".", "--namespace", "session-system",
+			"--set", "sandbox.egress.backend=envoy"}
+		for _, kv := range setArgs {
+			args = append(args, "--set", kv)
+		}
+		out, err := exec.Command(helm, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected the render to succeed (notice, not fail): %v\n%s", err, out)
+		}
+		return string(out)
+	}
+
+	// Dynamic-only knob set with dynamic grants off: WARNING, but still render.
+	out := staticRender(t, "sandbox.egress.kubernetesApiCidrs={10.96.0.1/32}")
+	if !strings.Contains(out, warnFrag) {
+		t.Errorf("static-mode render with kubernetesApiCidrs missing the dynamicGrants opt-in warning, got:\n%s", out)
+	}
+	if !strings.Contains(out, "kubernetesApiCidrs") {
+		t.Errorf("warning should name the offending knob, got:\n%s", out)
+	}
+	if strings.Contains(out, gateNoteFrag) {
+		t.Errorf("gate NOTE must not render without gate* values, got:\n%s", out)
+	}
+
+	// gate* values alone (supported static-mode configuration): NOTE only, no
+	// WARNING and no migration advice that would break a static-mode gate
+	// rollout lacking the EgressGrant CRD + central proctor.
+	gateOut := staticRender(t,
+		"sandbox.egress.gateAddress=egress-gate.egress-gate.svc.cluster.local:9443",
+		"sandbox.egress.gateDNSServers={169.254.20.10}",
+	)
+	if !strings.Contains(gateOut, gateNoteFrag) {
+		t.Errorf("static-mode render with gate* values missing the gate NOTE, got:\n%s", gateOut)
+	}
+	if !strings.Contains(gateOut, "gateAddress") || !strings.Contains(gateOut, "gateDNSServers") {
+		t.Errorf("gate NOTE should name the offending knobs, got:\n%s", gateOut)
+	}
+	if strings.Contains(gateOut, warnFrag) || strings.Contains(gateOut, "# WARNING") {
+		t.Errorf("gate* alone in static mode is a supported configuration and must not emit the dynamic-migration WARNING, got:\n%s", gateOut)
+	}
+	// The NOTE's opt-in sentence must be explicitly conditional on having run
+	// the dynamic model before.
+	if !strings.Contains(gateOut, "Only if you previously ran the pre-#415 dynamic two-sidecar envoy model") {
+		t.Errorf("gate NOTE must condition the dynamicGrants opt-in on a prior dynamic-model install, got:\n%s", gateOut)
+	}
+
+	// Default static render (no legacy knobs): no notice.
+	if out := renderChart(t, "--set", "sandbox.egress.backend=envoy"); strings.Contains(out, warnFrag) || strings.Contains(out, gateNoteFrag) {
+		t.Errorf("default static envoy render must not emit dynamic-grants migration notices, got:\n%s", out)
+	}
+
+	// Dynamic grants explicitly enabled: no notice even with legacy knobs.
+	dynamic := renderChart(t,
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.dynamicGrants.enabled=true",
+		"--set", "sandbox.egress.kubernetesApiCidrs={10.96.0.1/32}",
+		"--set", "sandbox.egress.gateAddress=egress-gate.egress-gate.svc.cluster.local:9443",
+		"--set", "sandbox.egress.gateDNSServers={169.254.20.10}",
+	)
+	if strings.Contains(dynamic, warnFrag) || strings.Contains(dynamic, gateNoteFrag) {
+		t.Errorf("dynamicGrants.enabled=true render must not emit migration notices, got:\n%s", dynamic)
+	}
+}

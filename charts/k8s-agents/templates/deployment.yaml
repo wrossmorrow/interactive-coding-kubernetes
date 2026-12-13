@@ -30,6 +30,41 @@
        operator never sees. */}}
 {{ fail "sandbox.egress.approvals=rpc requires sandbox.egress.dynamicGrants.enabled=true; static Envoy mode (the default) renders no proctor channel and the hub applies decisions via direct CR patch" }}
 {{- end }}
+{{- /* Issue #422: silent-downgrade notice for existing envoy dynamic-grants
+       installs. With dynamicGrants.enabled=false the render drops the
+       decision-point/proctor stack, so upgrading from the pre-#415 two-sidecar
+       model silently switches to static egress (hub-side EgressGrant patches
+       succeed but no decision-point watches them). Emit a notice when legacy
+       dynamic-era knobs are set while static mode is active, pointing at the
+       opt-in value. Helm 3 has no {{ warn }} template function and failing the
+       render would be wrong (static mode is a legitimate end state), so the
+       notice renders as a YAML comment atop the manifest: visible in `helm
+       template` output and `helm get manifest`, harmless to consumers. Only
+       knobs empty by default (kubernetesApiCidrs, gate*) can be reliably
+       detected as explicitly set — decisionPointImage/proctor* ship non-empty
+       defaults indistinguishable from user overrides — so the README carries
+       the full upgrade note for pure-default installs. The notice has two
+       tiers: kubernetesApiCidrs is a dynamic-grants-only knob, so its
+       presence in static mode gets the WARNING; gate* values are a fully
+       supported static-mode feature (EGR-01 gating), so they get a NOTE that
+       claims no downgrade unless the operator previously ran the dynamic
+       model — a routine static-mode gate rollout must not see migration
+       advice. */}}
+{{- $legacyDynamicKnobs := list }}
+{{- $legacyGateKnobs := list }}
+{{- if not $egressDynamicGrants }}
+{{- with ((.Values.sandbox.egress).kubernetesApiCidrs) }}{{- $legacyDynamicKnobs = append $legacyDynamicKnobs "kubernetesApiCidrs" }}{{- end }}
+{{- with ((.Values.sandbox.egress).gateAddress) }}{{- $legacyGateKnobs = append $legacyGateKnobs "gateAddress" }}{{- end }}
+{{- with ((.Values.sandbox.egress).gateCAConfigMap) }}{{- $legacyGateKnobs = append $legacyGateKnobs "gateCAConfigMap" }}{{- end }}
+{{- with ((.Values.sandbox.egress).gateAudience) }}{{- $legacyGateKnobs = append $legacyGateKnobs "gateAudience" }}{{- end }}
+{{- with ((.Values.sandbox.egress).gateDNSServers) }}{{- $legacyGateKnobs = append $legacyGateKnobs "gateDNSServers" }}{{- end }}
+{{- end }}
+{{- if and (not $egressDynamicGrants) $legacyDynamicKnobs }}
+# WARNING: static Envoy egress mode (sandbox.egress.dynamicGrants.enabled=false) is active while legacy dynamic-grants values are set ({{ join ", " $legacyDynamicKnobs }}): this render drops the decision-point/proctor stack and the NetworkPolicy loses the Kubernetes-API rule, so hub-side EgressGrant patches succeed with no decision-point watching them (approvals appear to work but are not enforced). If you are upgrading from the dynamic two-sidecar envoy model (or set decisionPointImage/proctor* for it), set sandbox.egress.dynamicGrants.enabled=true to preserve decision-point/proctor enforcement.
+{{ end -}}
+{{- if and (not $egressDynamicGrants) $legacyGateKnobs }}
+# NOTE: gate value(s) ({{ join ", " $legacyGateKnobs }}) are set with sandbox.egress.dynamicGrants.enabled=false (static Envoy mode). EGR-01 gate* gating is a supported static-mode feature and renders fully in this mode: if this is a static-mode gate rollout, no action is needed. Only if you previously ran the pre-#415 dynamic two-sidecar envoy model should you set sandbox.egress.dynamicGrants.enabled=true (requires the EgressGrant CRD + central proctor deployed).
+{{ end -}}
 {{- /* EgressGrant RPC approval mode (issue #390): rpc-mode artifacts (hub
        RPC args, projected proctor token, proctor-ca mount, approve/deny RBAC
        verbs) render ONLY with dynamicGrants.enabled=true + approvals=rpc, so
