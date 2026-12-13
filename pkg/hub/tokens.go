@@ -28,6 +28,7 @@ type TokenManager struct {
 	mu            sync.RWMutex
 	tokens        map[string]string // sessionID -> write-scoped session token
 	analystTokens map[string]string // sessionID -> read-only analyst token
+	rpcTokens     map[string]string // sessionID -> cached daemon-RPC bearer (resolved via rpcLookup)
 	lookup        func(sessionID string) (string, bool)
 	analystLookup func(sessionID string) (string, bool)
 	rpcLookup     func(sessionID string) (string, bool) // sessionID -> daemon-RPC bearer (durable)
@@ -42,6 +43,7 @@ func NewTokenManager() *TokenManager {
 	return &TokenManager{
 		tokens:        map[string]string{},
 		analystTokens: map[string]string{},
+		rpcTokens:     map[string]string{},
 	}
 }
 
@@ -104,17 +106,48 @@ func (m *TokenManager) SetRPCLookup(fn func(sessionID string) (string, bool)) {
 // session's pi-sessiond: the durable RPC token when an RPC lookup is
 // configured and holds one, else the session token (legacy fallback —
 // LocalSpawner and pre-EGR-14a sessions still derive the daemon's RPC bearer
-// from SESSION_HUB_TOKEN).
+// from SESSION_HUB_TOKEN). The resolved RPC bearer is cached per session
+// (same lifecycle as m.tokens) so proxy/wakeup hot paths do not pay a
+// durable Secrets.Get on every call; Revoke clears the cache and Reconcile
+// refreshes it from the durable source.
 func (m *TokenManager) daemonToken(sessionID string) (string, bool) {
 	m.mu.RLock()
+	cached, ok := m.rpcTokens[sessionID]
 	lookup := m.rpcLookup
 	m.mu.RUnlock()
+	if ok && cached != "" {
+		return cached, true
+	}
 	if lookup != nil {
 		if tok, ok := lookup(sessionID); ok && tok != "" {
+			m.mu.Lock()
+			m.rpcTokens[sessionID] = tok
+			m.mu.Unlock()
 			return tok, true
 		}
 	}
 	return m.Get(sessionID)
+}
+
+// refreshRPCToken re-resolves the cached daemon-RPC bearer for sessionID from
+// the durable lookup, dropping any stale cached value. Called by Reconcile so
+// a Secret rotation (or deletion) is picked up without waiting for session
+// teardown.
+func (m *TokenManager) refreshRPCToken(sessionID string) {
+	m.mu.Lock()
+	lookup := m.rpcLookup
+	m.mu.Unlock()
+	if lookup == nil {
+		return
+	}
+	m.mu.Lock()
+	delete(m.rpcTokens, sessionID)
+	m.mu.Unlock()
+	if tok, ok := lookup(sessionID); ok && tok != "" {
+		m.mu.Lock()
+		m.rpcTokens[sessionID] = tok
+		m.mu.Unlock()
+	}
 }
 
 // IssueAnalyst returns a freshly generated read-only bearer token for an
@@ -257,6 +290,7 @@ func (m *TokenManager) Reconcile(sessionID string) bool {
 	if key != nil {
 		return false
 	}
+	m.refreshRPCToken(sessionID)
 	m.mu.RLock()
 	lookup := m.lookup
 	m.mu.RUnlock()
@@ -289,5 +323,6 @@ func (m *TokenManager) Revoke(sessionID string) {
 	m.mu.Lock()
 	delete(m.tokens, sessionID)
 	delete(m.analystTokens, sessionID)
+	delete(m.rpcTokens, sessionID)
 	m.mu.Unlock()
 }

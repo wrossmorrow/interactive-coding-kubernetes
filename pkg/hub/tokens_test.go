@@ -181,6 +181,102 @@ func TestTokenManagerSigningKeyRevokeAndReconcile(t *testing.T) {
 	}
 }
 
+func TestTokenManagerDaemonTokenCachesRPCLookup(t *testing.T) {
+	t.Parallel()
+	m := NewTokenManager()
+
+	calls := 0
+	m.SetRPCLookup(func(sessionID string) (string, bool) {
+		calls++
+		if sessionID != "s1" {
+			return "", false
+		}
+		return "rpc-bearer-1", true
+	})
+
+	for range 5 {
+		got, ok := m.daemonToken("s1")
+		if !ok || got != "rpc-bearer-1" {
+			t.Fatalf("daemonToken = (%q, %v), want (rpc-bearer-1, true)", got, ok)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("rpcLookup called %d times, want 1 (cached)", calls)
+	}
+
+	// Revoke clears the cached RPC bearer so it never outlives the session.
+	m.Revoke("s1")
+	m.mu.RLock()
+	_, cached := m.rpcTokens["s1"]
+	m.mu.RUnlock()
+	if cached {
+		t.Fatal("rpcTokens cache entry survived Revoke")
+	}
+	// Re-resolving after Revoke hits the lookup again.
+	if got, ok := m.daemonToken("s1"); !ok || got != "rpc-bearer-1" {
+		t.Fatalf("daemonToken after Revoke = (%q, %v), want (rpc-bearer-1, true)", got, ok)
+	}
+	if calls != 2 {
+		t.Fatalf("rpcLookup called %d times after Revoke, want 2", calls)
+	}
+
+	// Reconcile refreshes the cached bearer from the durable lookup.
+	calls = 0
+	m.SetLookup(func(sessionID string) (string, bool) { return "session-tok", true })
+	m.mu.Lock()
+	m.rpcTokens["s1"] = "stale-bearer"
+	m.mu.Unlock()
+	if !m.Reconcile("s1") {
+		t.Fatal("Reconcile returned false, want true")
+	}
+	m.mu.RLock()
+	cachedTok := m.rpcTokens["s1"]
+	m.mu.RUnlock()
+	if cachedTok != "rpc-bearer-1" {
+		t.Fatalf("Reconcile left cached RPC bearer %q, want rpc-bearer-1", cachedTok)
+	}
+	if got, ok := m.daemonToken("s1"); !ok || got != "rpc-bearer-1" {
+		t.Fatalf("daemonToken after Reconcile = (%q, %v), want (rpc-bearer-1, true)", got, ok)
+	}
+	if calls != 1 {
+		t.Fatalf("rpcLookup called %d times during Reconcile, want 1", calls)
+	}
+}
+
+func TestTokenManagerDaemonTokenFallsBackToSessionToken(t *testing.T) {
+	t.Parallel()
+	m := NewTokenManager()
+	tok := m.Issue("s1")
+
+	calls := 0
+	// Missing key: the lookup reports nothing for the session.
+	m.SetRPCLookup(func(sessionID string) (string, bool) {
+		calls++
+		return "", false
+	})
+	got, ok := m.daemonToken("s1")
+	if !ok || got != tok {
+		t.Fatalf("daemonToken = (%q, %v), want session token (%q, true)", got, ok, tok)
+	}
+
+	// Empty-string value must also fall through to the session token.
+	m.SetRPCLookup(func(sessionID string) (string, bool) {
+		calls++
+		return "", true
+	})
+	got, ok = m.daemonToken("s1")
+	if !ok || got != tok {
+		t.Fatalf("daemonToken (empty rpc value) = (%q, %v), want session token (%q, true)", got, ok, tok)
+	}
+
+	// No RPC lookup configured at all: pure fallback.
+	bare := NewTokenManager()
+	btok := bare.Issue("s2")
+	if got, ok := bare.daemonToken("s2"); !ok || got != btok {
+		t.Fatalf("daemonToken without lookup = (%q, %v), want session token (%q, true)", got, ok, btok)
+	}
+}
+
 func TestTokenManagerSigningKeyTooShort(t *testing.T) {
 	t.Parallel()
 	if _, err := NewTokenManagerWithSigningKey([]byte(strings.Repeat("k", 31))); err == nil {
