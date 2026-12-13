@@ -281,16 +281,18 @@ func (m *TokenManager) Verify(sessionID, token string) bool {
 // after a concurrent Spawn reused or re-created the shared token secret,
 // the hub verifies against the token the sandbox pod was actually started
 // with. It returns false when no durable lookup is configured or holds a
-// token. In signing-key mode it is a no-op returning false: the derived
-// token is authoritative and there is nothing to sync.
+// token. In signing-key mode the session token is derived and there is
+// nothing to sync, so it still returns false — but the cached daemon-RPC
+// bearer is refreshed in both modes, since each Spawn may rotate the
+// per-session RPC secret independently of the signing key.
 func (m *TokenManager) Reconcile(sessionID string) bool {
+	m.refreshRPCToken(sessionID)
 	m.mu.RLock()
 	key := m.signingKey
 	m.mu.RUnlock()
 	if key != nil {
 		return false
 	}
-	m.refreshRPCToken(sessionID)
 	m.mu.RLock()
 	lookup := m.lookup
 	m.mu.RUnlock()

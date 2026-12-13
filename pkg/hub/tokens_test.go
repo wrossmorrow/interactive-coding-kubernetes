@@ -175,9 +175,28 @@ func TestTokenManagerSigningKeyRevokeAndReconcile(t *testing.T) {
 	if !m.Verify("s1", tok) {
 		t.Fatal("derived token does not verify after Revoke (key mode)")
 	}
-	// Reconcile is a no-op in key mode.
+	// Reconcile returns false in key mode (the derived session token is
+	// authoritative), but must still refresh the cached daemon-RPC bearer,
+	// since each Spawn can rotate the per-session RPC secret.
+	var rpcCalls int
+	m.SetRPCLookup(func(sessionID string) (string, bool) {
+		rpcCalls++
+		return "fresh-rpc-bearer", true
+	})
+	m.mu.Lock()
+	m.rpcTokens["s1"] = "stale-bearer"
+	m.mu.Unlock()
 	if m.Reconcile("s1") {
 		t.Fatal("Reconcile returned true in signing-key mode, want false")
+	}
+	if rpcCalls != 1 {
+		t.Fatalf("rpcLookup called %d times during Reconcile in key mode, want 1", rpcCalls)
+	}
+	m.mu.RLock()
+	cachedTok := m.rpcTokens["s1"]
+	m.mu.RUnlock()
+	if cachedTok != "fresh-rpc-bearer" {
+		t.Fatalf("Reconcile left cached RPC bearer %q in key mode, want fresh-rpc-bearer", cachedTok)
 	}
 }
 
