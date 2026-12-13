@@ -295,19 +295,17 @@ func TestParseEgressGateFlags(t *testing.T) {
 
 // TestEgressGateFlagDefaultsValidate guards the review finding on PR #396:
 // a k8s-spawner hub started with the gate flags at their defaults (gate off)
-// must build a PodConfig that Validate() accepts on both egress backends.
-// The gate flags themselves default to "" precisely so the gate-off knobs
-// never trip hasEgressGateKnobs, and the documented CA/audience defaults are
-// applied only when the gate address is set.
+// must build a PodConfig that Validate() accepts (both unset and explicit
+// envoy), while squid is rejected with the EGR-00 migration error.
 func TestEgressGateFlagDefaultsValidate(t *testing.T) {
-	t.Run("gate-off defaults validate on both backends", func(t *testing.T) {
+	t.Run("gate-off defaults validate on envoy and unset backend", func(t *testing.T) {
 		// Mirror main.go's wiring with every --k8s-egress-gate-* flag left
 		// at its default (empty).
 		dns, ca, aud, err := parseEgressGateFlags("", "", "", "")
 		if err != nil {
 			t.Fatalf("gate-off defaults must parse cleanly: %v", err)
 		}
-		for _, backend := range []string{"squid", "envoy"} {
+		for _, backend := range []string{"", "envoy"} {
 			podCfg := k8s.PodConfig{
 				Namespace:               "interactive-sessions",
 				ImageRepository:         "registry.example.com/k8s-agents-sandbox-go",
@@ -318,8 +316,22 @@ func TestEgressGateFlagDefaultsValidate(t *testing.T) {
 				EgressGateDNSServers:    dns,
 			}
 			if err := podCfg.Validate(); err != nil {
-				t.Errorf("gate-off PodConfig with backend=%s must validate, got %v", backend, err)
+				t.Errorf("gate-off PodConfig with backend=%q must validate, got %v", backend, err)
 			}
+		}
+	})
+	t.Run("retired squid backend fails Validate with migration error", func(t *testing.T) {
+		podCfg := k8s.PodConfig{
+			Namespace:       "interactive-sessions",
+			ImageRepository: "registry.example.com/k8s-agents-sandbox-go",
+			EgressBackend:   "squid",
+		}
+		err := podCfg.Validate()
+		if err == nil {
+			t.Fatal("expected Validate() to reject retired squid backend")
+		}
+		if !strings.Contains(err.Error(), "retired") || !strings.Contains(err.Error(), "envoy") {
+			t.Fatalf("expected migration error naming retired squid -> envoy, got: %v", err)
 		}
 	})
 	t.Run("gate-on defaults validate on envoy", func(t *testing.T) {

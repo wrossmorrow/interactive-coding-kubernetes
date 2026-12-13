@@ -12,7 +12,7 @@ Authentication depends on the egress backend:
   read-only bearer for `/internal/analyst/*` upstream. There is **no token in
   your environment**: call the loopback URL directly, with no `Authorization`
   header.
-- On the legacy backends (squid egress, local dev) there is no in-pod proxy;
+- In `local dev` mode there is no in-pod proxy;
   if `SESSION_ANALYST_TOKEN` is set, you **must** send it as
   `Authorization: Bearer "$SESSION_ANALYST_TOKEN"`.
 

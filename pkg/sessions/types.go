@@ -179,7 +179,7 @@ type Metadata struct {
 	WipPatchBaseSHA string `json:"wip_patch_base_sha,omitempty"`
 	// EgressDenied is a hub-owned observation flag (issue #362): set when the
 	// hub's transcript-ingest egress detector (pkg/hub/egressdetect) sees a
-	// sandbox egress denial (envoy DENY contract or Squid proxy 403) in a
+	// sandbox egress denial (envoy DENY contract or historical Squid proxy 403) in a
 	// streamed transcript part. Observation only: no approve/request action.
 	// EgressDeniedHost records the first denied host for the session-list
 	// badge. Daemon flushes never carry these fields; the hub merge keeps

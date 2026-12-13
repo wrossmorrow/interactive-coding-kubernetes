@@ -1,8 +1,9 @@
-{{- /* EgressGrant RPC approval mode (issue #390): with backend=envoy +
-       approvals=rpc the per-namespace egress-grants Role also carries the
-       approve/deny custom verbs so the hub SA passes the proctor's per-RPC
-       SubjectAccessReview. patch mode (default) keeps the verbs unchanged. */}}
-{{- $egressApprovalsRPC := and (eq (((.Values.sandbox.egress).backend) | default "squid") "envoy") (eq (((.Values.sandbox.egress).approvals) | default "patch") "rpc") -}}
+{{- /* EgressGrant RPC approval mode (issue #390): with
+       dynamicGrants.enabled=true + approvals=rpc the per-namespace
+       egress-grants Role also carries the approve/deny custom verbs so the
+       hub SA passes the proctor's per-RPC SubjectAccessReview. patch mode
+       (default) keeps the verbs unchanged. */}}
+{{- $egressApprovalsRPC := and (eq (((.Values.sandbox.egress).backend) | default "envoy") "envoy") (((.Values.sandbox.egress).dynamicGrants).enabled | default false) (eq (((.Values.sandbox.egress).approvals) | default "patch") "rpc") -}}
 {{- if .Values.rbac.create }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -82,7 +83,7 @@ roleRef:
   kind: Role
   name: {{ include "k8s-agents.fullname" $ }}-egress-grants
 {{- end }}
-{{- if and (eq ((.Values.sandbox.egress).backend | default "squid") "envoy") (((.Values.sandbox.egress).dynamicGrants).enabled | default false) }}
+{{- if and (eq ((.Values.sandbox.egress).backend | default "envoy") "envoy") (((.Values.sandbox.egress).dynamicGrants).enabled | default false) }}
 {{- /* Envoy-backend resources in sandboxNamespace are prefixed with
      <release name>-<fullname> (k8s-agents.envoySandboxPrefix) so two
      k8s-agents releases — even default-value ones — (or other

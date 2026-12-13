@@ -69,26 +69,20 @@ func (p *PodSpawner) ensureNamespacePolicies(ctx context.Context, spec hub.Spawn
 	if err := p.cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid k8s pod config: %w", err)
 	}
-	if p.cfg.EgressBackend == EgressBackendEnvoy {
-		bsCM, err := BuildEnvoyBootstrapConfigMap(p.cfg, spec)
-		if err != nil {
-			return fmt.Errorf("render envoy bootstrap ConfigMap: %w", err)
-		}
-		if err := p.ensureConfigMap(ctx, bsCM); err != nil {
-			return err
-		}
-		// The server-options ConfigMap feeds the decision-point sidecar
-		// (proctor address, server options, CA). Static mode (issue #415)
-		// has no decision-point, so it is only managed in dynamic-grants
-		// mode; an existing options CM from an earlier dynamic rollout is
-		// left untouched (never mounted by static pods).
-		if p.cfg.DynamicGrants {
-			if err := p.ensureConfigMap(ctx, BuildDecisionPointServerOptionsConfigMap(p.cfg)); err != nil {
-				return err
-			}
-		}
-	} else {
-		if err := p.ensureConfigMap(ctx, BuildEgressConfigMap(p.cfg, spec.HubURL)); err != nil {
+	bsCM, err := BuildEnvoyBootstrapConfigMap(p.cfg, spec)
+	if err != nil {
+		return fmt.Errorf("render envoy bootstrap ConfigMap: %w", err)
+	}
+	if err := p.ensureConfigMap(ctx, bsCM); err != nil {
+		return err
+	}
+	// The server-options ConfigMap feeds the decision-point sidecar
+	// (proctor address, server options, CA). Static mode (issue #415)
+	// has no decision-point, so it is only managed in dynamic-grants
+	// mode; an existing options CM from an earlier dynamic rollout is
+	// left untouched (never mounted by static pods).
+	if p.cfg.DynamicGrants {
+		if err := p.ensureConfigMap(ctx, BuildDecisionPointServerOptionsConfigMap(p.cfg)); err != nil {
 			return err
 		}
 	}
@@ -214,8 +208,8 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 	// EGR-14a (issue #407): when the /session-sink credential-proxy hop is
 	// active, SESSION_HUB_TOKEN no longer rides the agent container and can no
 	// longer double as the daemon RPC bearer — issue the pod a distinct
-	// per-session rpc-token for PI_SESSIOND_TOKEN. Squid/local renders keep the
-	// legacy SESSION_HUB_TOKEN-derived RPC bearer, so no rpc-token is stored
+	// per-session rpc-token for PI_SESSIOND_TOKEN. Local/pre-EGR-14a renders
+	// keep the legacy SESSION_HUB_TOKEN-derived RPC bearer, so no rpc-token is stored
 	// there. Fail closed on an unresolvable endpoint set rather than creating
 	// a half-credentialed pod (ensureNamespacePolicies above already fails on
 	// the same error via the bootstrap ConfigMap).
@@ -485,7 +479,7 @@ func (p *PodSpawner) LookupToken(sessionID string) (string, bool) {
 // LookupRPCToken recovers the per-session daemon-RPC bearer (the Secret's
 // rpc-token key, EGR-14a issue #407) so session-hub restarts seamlessly
 // re-authenticate its pi-sessiond RPC calls to already-running Pods. Secrets
-// without the key (squid-backend pods, pre-#407 sessions) yield false, and
+// without the key (pre-#407 / pre-EGR-14a sessions) yield false, and
 // the hub falls back to the session token as the RPC bearer.
 func (p *PodSpawner) LookupRPCToken(sessionID string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

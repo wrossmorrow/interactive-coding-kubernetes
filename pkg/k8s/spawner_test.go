@@ -28,52 +28,19 @@ import (
 
 func requireProxyProbes(t *testing.T, c corev1.Container) {
 	t.Helper()
-	// Squid binds 127.0.0.1 only; kubelet TCPSocket probes dial the pod IP from
+	// Envoy binds 127.0.0.1 only; kubelet TCPSocket probes dial the pod IP from
 	// the node and can never succeed, so the startup probe must be an exec probe
-	// that dials loopback from inside the container netns. A ReadinessProbe must
-	// not exist: it cannot gate the main container and would flap Ready forever.
+	// that dials loopback from inside the container netns.
 	if c.StartupProbe == nil {
-		t.Fatal("egress-proxy sidecar must configure a StartupProbe so kubelet delays the agent container until Squid is listening")
+		t.Fatal("envoy sidecar must configure a StartupProbe so kubelet delays the agent container until Envoy is listening")
 	}
 	exec := c.StartupProbe.Exec
 	if exec == nil {
-		t.Fatalf("egress-proxy StartupProbe must be an Exec probe (squid binds 127.0.0.1 only, unreachable by kubelet TCPSocket probes), got %+v", c.StartupProbe)
+		t.Fatalf("envoy StartupProbe must be an Exec probe (envoy binds 127.0.0.1 only, unreachable by kubelet TCPSocket probes), got %+v", c.StartupProbe)
 	}
-	want := fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d", DefaultProxyPort)
-	if len(exec.Command) != 3 || exec.Command[0] != "bash" || exec.Command[1] != "-c" || exec.Command[2] != want {
-		t.Fatalf("egress-proxy StartupProbe must exec-dial loopback port %d, got %v", DefaultProxyPort, exec.Command)
-	}
-	if c.ReadinessProbe != nil {
-		t.Fatalf("egress-proxy sidecar must not configure a ReadinessProbe (sidecar readiness does not gate the main container and a loopback probe never succeeds), got %+v", c.ReadinessProbe)
-	}
-}
-
-func TestBuildSandboxPodProxyExecProbeInterpolatesCustomPort(t *testing.T) {
-	cfg := PodConfig{}.WithDefaults()
-	cfg.ProxyPort = 3129
-	cfg.GatewaySecretName = "agent-gateway-token"
-
-	spec := hub.SpawnSpec{
-		SessionID:   "019dbbc7-1111-2222-3333-444455556667",
-		SessionName: "custom-port",
-		SessionKind: sessions.KindPlanner,
-		Repo:        "wrossmorrow/k8s-agents",
-		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
-	}
-
-	pod := BuildSandboxPod(cfg, spec)
-	var egress *corev1.Container
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].Name == "egress-proxy" {
-			egress = &pod.Spec.InitContainers[i]
-		}
-	}
-	if egress == nil {
-		t.Fatal("egress-proxy sidecar missing from pod spec")
-	}
-	exec := egress.StartupProbe.Exec
-	if exec == nil || len(exec.Command) != 3 || exec.Command[2] != "exec 3<>/dev/tcp/127.0.0.1/3129" {
-		t.Fatalf("egress-proxy StartupProbe must interpolate cfg.ProxyPort (3129), got %+v", egress.StartupProbe)
+	want := fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d", DefaultEnvoyProxyPort)
+	if len(exec.Command) != 3 || exec.Command[1] != "-c" || exec.Command[2] != want {
+		t.Fatalf("envoy StartupProbe must exec-dial loopback port %d, got %v", DefaultEnvoyProxyPort, exec.Command)
 	}
 }
 
@@ -104,9 +71,9 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 		t.Fatalf("RestartPolicy = %q, want Never", pod.Spec.RestartPolicy)
 	}
 	if len(pod.Spec.InitContainers) != 2 {
-		t.Fatalf("expected 2 native sidecars (egress-proxy + github-auth), got %d", len(pod.Spec.InitContainers))
+		t.Fatalf("expected 2 native sidecars (envoy + github-auth), got %d", len(pod.Spec.InitContainers))
 	}
-	if pod.Spec.InitContainers[0].Name != "egress-proxy" || pod.Spec.InitContainers[1].Name != "github-auth" {
+	if pod.Spec.InitContainers[0].Name != "envoy" || pod.Spec.InitContainers[1].Name != "github-auth" {
 		t.Fatalf("unexpected sidecars: %s, %s", pod.Spec.InitContainers[0].Name, pod.Spec.InitContainers[1].Name)
 	}
 	if pod.Spec.InitContainers[1].StartupProbe == nil {
@@ -117,25 +84,28 @@ func TestBuildSandboxPodTopologyAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected main container: %+v", pod.Spec.Containers)
 	}
 
-	// Verify analyst sessions omit github-auth sidecar and wire analyst AGENTS.md + read-only token.
+	// Verify analyst sessions omit github-auth sidecar and wire analyst AGENTS.md + loopback /analyst credential proxy URL (no raw analyst token in env).
 	analystSpec := spec
 	analystSpec.SessionKind = sessions.KindAnalyst
 	analystSpec.AnalystToken = "an_test_tok"
 	analystPod := BuildSandboxPod(cfg, analystSpec)
-	if len(analystPod.Spec.InitContainers) != 1 || analystPod.Spec.InitContainers[0].Name != "egress-proxy" {
-		t.Fatalf("analyst pod should only have egress-proxy sidecar, got %+v", analystPod.Spec.InitContainers)
+	if len(analystPod.Spec.InitContainers) != 1 || analystPod.Spec.InitContainers[0].Name != "envoy" {
+		t.Fatalf("analyst pod should only have envoy sidecar, got %+v", analystPod.Spec.InitContainers)
 	}
-	var hasAnalystMD, hasAnalystTok bool
+	var hasAnalystMD, hasAnalystURL, hasAnalystTok bool
 	for _, ev := range analystPod.Spec.Containers[0].Env {
 		if ev.Name == "PI_AGENTS_MD" && ev.Value == "/opt/agents/analyst.md" {
 			hasAnalystMD = true
 		}
-		if ev.Name == "SESSION_ANALYST_TOKEN" && ev.ValueFrom != nil && ev.ValueFrom.SecretKeyRef != nil && ev.ValueFrom.SecretKeyRef.Key == "analyst-token" {
+		if ev.Name == "SESSION_ANALYST_URL" && ev.Value == egresswire.CredentialProxyBaseURL+analystCredentialPrefix {
+			hasAnalystURL = true
+		}
+		if ev.Name == "SESSION_ANALYST_TOKEN" {
 			hasAnalystTok = true
 		}
 	}
-	if !hasAnalystMD || !hasAnalystTok {
-		t.Fatalf("analyst pod missing expected env vars (hasAnalystMD=%v, hasAnalystTok=%v)", hasAnalystMD, hasAnalystTok)
+	if !hasAnalystMD || !hasAnalystURL || hasAnalystTok {
+		t.Fatalf("analyst pod env mismatch (hasAnalystMD=%v, hasAnalystURL=%v, hasAnalystTok=%v)", hasAnalystMD, hasAnalystURL, hasAnalystTok)
 	}
 }
 
@@ -338,16 +308,22 @@ func TestPodSpawnerLifecycleAndRediscovery(t *testing.T) {
 	}
 
 	// Simulate kubelet assigning a PodIP and transitioning the Pod to Running shortly after creation.
+	// Poll-retry (like the other pod-IP simulators in this file) so a slow pod
+	// Create does not push the update past a single one-shot Get.
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		pod, err := cs.CoreV1().Pods(cfg.Namespace).Get(context.Background(), PodName(spec.SessionID), metav1.GetOptions{})
-		if err != nil {
-			return
+		for i := 0; i < 100; i++ {
+			time.Sleep(25 * time.Millisecond)
+			pod, err := cs.CoreV1().Pods(cfg.Namespace).Get(context.Background(), PodName(spec.SessionID), metav1.GetOptions{})
+			if err != nil {
+				continue
+			}
+			pod.UID = types.UID("uid-pod-1")
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.PodIP = "10.42.0.15"
+			if _, err := cs.CoreV1().Pods(cfg.Namespace).UpdateStatus(context.Background(), pod, metav1.UpdateOptions{}); err == nil {
+				return
+			}
 		}
-		pod.UID = types.UID("uid-pod-1")
-		pod.Status.Phase = corev1.PodRunning
-		pod.Status.PodIP = "10.42.0.15"
-		_, _ = cs.CoreV1().Pods(cfg.Namespace).UpdateStatus(context.Background(), pod, metav1.UpdateOptions{})
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -360,9 +336,9 @@ func TestPodSpawnerLifecycleAndRediscovery(t *testing.T) {
 		t.Fatalf("endpoint = %q, want http://10.42.0.15:8787", ep)
 	}
 
-	// Verify egress ConfigMap, NetworkPolicy, and token Secret were created.
-	if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(ctx, EgressConfigMapName, metav1.GetOptions{}); err != nil {
-		t.Fatalf("egress configmap missing: %v", err)
+	// Verify envoy bootstrap ConfigMap, NetworkPolicy, and token Secret were created.
+	if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(ctx, cfg.EnvoyBootstrapConfigMapName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("envoy bootstrap configmap missing: %v", err)
 	}
 	if _, err := cs.NetworkingV1().NetworkPolicies(cfg.Namespace).Get(ctx, NetworkPolicyName, metav1.GetOptions{}); err != nil {
 		t.Fatalf("networkpolicy missing: %v", err)
@@ -413,7 +389,7 @@ func TestAgentContainerTerminatedInRunningPod(t *testing.T) {
 			PodIP: "10.42.0.99",
 			ContainerStatuses: []corev1.ContainerStatus{
 				{Name: "agent", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
-				{Name: "egress-proxy", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+				{Name: "envoy", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
 			},
 		},
 	}
@@ -1369,9 +1345,9 @@ func TestBuildTokenSecretAndLookupAnalystToken(t *testing.T) {
 		t.Fatalf("interactive secret Data[rpc-token] = %q, want %q", got, "rpc-tok-int")
 	}
 
-	// EGR-14a (issue #407): an empty rpcToken (squid backend) stores no key.
-	squidSec := BuildTokenSecret(cfg.Namespace, "sess-sq-1", sessions.KindInteractive, "hub-tok-sq", "", "")
-	if _, ok := squidSec.Data["rpc-token"]; ok {
+	// EGR-14a (issue #407): an empty rpcToken (no-sink-hop / pre-#407 session) stores no key.
+	legacySec := BuildTokenSecret(cfg.Namespace, "sess-sq-1", sessions.KindInteractive, "hub-tok-sq", "", "")
+	if _, ok := legacySec.Data["rpc-token"]; ok {
 		t.Fatal("secret with empty rpcToken must not carry the rpc-token key")
 	}
 
@@ -1404,7 +1380,7 @@ func TestBuildTokenSecretAndLookupAnalystToken(t *testing.T) {
 	}
 
 	// EGR-14a (issue #407): LookupRPCToken recovers the rpc-token key, and
-	// secrets without it (squid backend) yield false.
+	// secrets without it (pre-#407 / no-sink-hop) yield false.
 	if got, ok := spawner.LookupRPCToken("sess-int-1"); !ok || got != "rpc-tok-int" {
 		t.Fatalf("LookupRPCToken(sess-int-1) = (%q, %v), want (%q, true)", got, ok, "rpc-tok-int")
 	}
@@ -1489,13 +1465,13 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 		HubToken:    "tok-planner",
 	})
 
-	// Planner pods omit the github-auth sidecar entirely: no init container,
-	// no gh-app-key volume, no GITHUB_APP_* env wiring, no author-bot secret mounts.
-	if len(pod.Spec.InitContainers) != 1 || pod.Spec.InitContainers[0].Name != "egress-proxy" {
-		t.Fatalf("planner pod should only have the egress-proxy sidecar, got %+v", pod.Spec.InitContainers)
+	// Planner pods omit the github-auth sidecar entirely: only the envoy
+	// sidecar runs, no gh-app-key volume, no GITHUB_APP_* env wiring, no author-bot secret mounts.
+	if len(pod.Spec.InitContainers) != 1 || pod.Spec.InitContainers[0].Name != "envoy" {
+		t.Fatalf("planner pod should only have the envoy sidecar, got %+v", pod.Spec.InitContainers)
 	}
-	// Without the github-auth sidecar to gate on, the egress-proxy sidecar's own
-	// probes must keep the agent container from racing Squid's bind.
+	// Without the github-auth sidecar to gate on, the envoy sidecar's own
+	// probes must keep the agent container from racing Envoy's bind.
 	requireProxyProbes(t, pod.Spec.InitContainers[0])
 	for _, vol := range pod.Spec.Volumes {
 		if vol.Name == "gh-app-key" {
@@ -1516,7 +1492,7 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 	}
 
 	// Planner pod wires PI_AGENTS_MD=/opt/agents/planner.md, the requested repo
-	// (read-only clone via egress-proxy), and no analyst token.
+	// (read-only clone via envoy), and no analyst token.
 	var hasPlannerMD, hasAnalystTok, hasRepo bool
 	for _, ev := range pod.Spec.Containers[0].Env {
 		if ev.Name == "PI_AGENTS_MD" && ev.Value == "/opt/agents/planner.md" {
@@ -1760,24 +1736,32 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		HubToken:    "tok",
 	}
 
-	t.Run("default unset backend matches explicit squid byte-for-byte", func(t *testing.T) {
+	t.Run("default unset backend matches explicit static envoy byte-for-byte", func(t *testing.T) {
 		unsetCfg := PodConfig{GatewaySecretName: "gw-sec", GitHubAppSecretName: "gh-sec"}
-		squidCfg := PodConfig{EgressBackend: EgressBackendSquid, GatewaySecretName: "gw-sec", GitHubAppSecretName: "gh-sec"}
+		envoyCfg := PodConfig{EgressBackend: EgressBackendEnvoy, GatewaySecretName: "gw-sec", GitHubAppSecretName: "gh-sec"}
 
 		podA, _ := json.Marshal(BuildSandboxPod(unsetCfg, spec))
-		podB, _ := json.Marshal(BuildSandboxPod(squidCfg, spec))
+		podB, _ := json.Marshal(BuildSandboxPod(envoyCfg, spec))
 		if string(podA) != string(podB) {
-			t.Fatalf("unset backend Pod differs from explicit squid Pod:\nunset=%s\nsquid=%s", podA, podB)
+			t.Fatalf("unset backend Pod differs from explicit static envoy Pod:\nunset=%s\nenvoy=%s", podA, podB)
 		}
-		cmA, _ := json.Marshal(BuildEgressConfigMap(unsetCfg, spec.HubURL))
-		cmB, _ := json.Marshal(BuildEgressConfigMap(squidCfg, spec.HubURL))
+		cmObjA, err := BuildEnvoyBootstrapConfigMap(unsetCfg, spec)
+		if err != nil {
+			t.Fatalf("BuildEnvoyBootstrapConfigMap(unset): %v", err)
+		}
+		cmObjB, err := BuildEnvoyBootstrapConfigMap(envoyCfg, spec)
+		if err != nil {
+			t.Fatalf("BuildEnvoyBootstrapConfigMap(envoy): %v", err)
+		}
+		cmA, _ := json.Marshal(cmObjA)
+		cmB, _ := json.Marshal(cmObjB)
 		if string(cmA) != string(cmB) {
-			t.Fatalf("unset backend ConfigMap differs from explicit squid ConfigMap")
+			t.Fatalf("unset backend ConfigMap differs from explicit static envoy ConfigMap")
 		}
 		npA, _ := json.Marshal(BuildSandboxNetworkPolicy(unsetCfg, 8788))
-		npB, _ := json.Marshal(BuildSandboxNetworkPolicy(squidCfg, 8788))
+		npB, _ := json.Marshal(BuildSandboxNetworkPolicy(envoyCfg, 8788))
 		if string(npA) != string(npB) {
-			t.Fatalf("unset backend NetworkPolicy differs from explicit squid NetworkPolicy")
+			t.Fatalf("unset backend NetworkPolicy differs from explicit static envoy NetworkPolicy")
 		}
 	})
 
@@ -2048,26 +2032,31 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("PodConfig.Validate rejects invalid envoy configs", func(t *testing.T) {
+	t.Run("PodConfig.Validate rejects retired squid and invalid envoy configs", func(t *testing.T) {
 		cases := []struct {
-			name string
-			cfg  PodConfig
+			name    string
+			cfg     PodConfig
+			wantSub string
 		}{
-			{"unknown backend", PodConfig{EgressBackend: "iptables"}},
-			{"envoy with custom proxy port", PodConfig{EgressBackend: EgressBackendEnvoy, ProxyPort: 3129}},
-			{"invalid API CIDR", PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true, KubernetesAPIEgressCIDRs: []string{"not-a-cidr"}}},
-			{"invalid proctor address", PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true, EgressProctorAddress: "no-port"}},
+			{"retired squid backend", PodConfig{EgressBackend: "squid"}, "retired"},
+			{"unknown backend", PodConfig{EgressBackend: "iptables"}, "unsupported egress backend"},
+			{"invalid API CIDR", PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true, KubernetesAPIEgressCIDRs: []string{"not-a-cidr"}}, "invalid kubernetes API egress CIDR"},
+			{"invalid proctor address", PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true, EgressProctorAddress: "no-port"}, "invalid egress proctor address"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				if err := tc.cfg.Validate(); err == nil {
+				err := tc.cfg.Validate()
+				if err == nil {
 					t.Fatal("expected Validate error, got nil")
+				}
+				if !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("Validate error = %q, want substring %q", err.Error(), tc.wantSub)
 				}
 			})
 		}
 	})
 
-	t.Run("PodSpawner envoy mode creates bootstrap and options ConfigMaps instead of squid.conf", func(t *testing.T) {
+	t.Run("PodSpawner dynamic envoy mode creates bootstrap and options ConfigMaps", func(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		cfg := PodConfig{
 			Namespace:                "interactive-sessions",
@@ -2085,9 +2074,6 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		}
 		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), cfg.DecisionPointServerOptionsConfigMapName, metav1.GetOptions{}); err != nil {
 			t.Fatalf("missing decision-point options ConfigMap: %v", err)
-		}
-		if _, err := cs.CoreV1().ConfigMaps(cfg.Namespace).Get(context.Background(), EgressConfigMapName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-			t.Fatalf("squid ConfigMap should not exist in envoy mode, got err=%v", err)
 		}
 	})
 

@@ -225,8 +225,7 @@ func TestGatewayCredentialProxyRender(t *testing.T) {
 // original AGENT_GATEWAY_URL + NO_PROXY gateway host and the legacy
 // SESSION_HUB_TOKEN SecretRef env. A non-empty hub URL DOES activate the
 // session-sink hop (issue #407), so the no-op render here uses a hub-less
-// spec. The squid backend (Secret + hub URL set) never injects and keeps the
-// same legacy token-env shape as before EGR-14a.
+// spec.
 func TestGatewayCredentialProxyStrictNoOpWithoutSecret(t *testing.T) {
 	cfg := PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true}.WithDefaults()
 	// Hub-less spec: no store to upload to, so no session-sink endpoint and
@@ -263,33 +262,6 @@ func TestGatewayCredentialProxyStrictNoOpWithoutSecret(t *testing.T) {
 	}
 	if _, found := containerEnvVar(agent, "PI_SESSIOND_TOKEN"); found {
 		t.Errorf("tokenless agent must not carry PI_SESSIOND_TOKEN")
-	}
-
-	// Squid backend with the Secret + hub URL set: byte-identical legacy env
-	// behavior (bearers stay in the agent env, URLs untouched).
-	squidCfg := PodConfig{EgressBackend: EgressBackendSquid, GatewaySecretName: "agent-gateway-token"}.WithDefaults()
-	squidPod := BuildSandboxPod(squidCfg, credProxyTestSpec())
-	if findVolume(squidPod.Spec.Volumes, credentialVolumeName) != nil {
-		t.Errorf("the squid backend must never render the egress-creds volume")
-	}
-	squidAgent := squidPod.Spec.Containers[0]
-	gtok, found := containerEnvVar(squidAgent, "AGENT_GATEWAY_TOKEN")
-	if !found || gtok.ValueFrom == nil || gtok.ValueFrom.SecretKeyRef == nil || gtok.ValueFrom.SecretKeyRef.Name != "agent-gateway-token" {
-		t.Errorf("the squid backend must keep the legacy AGENT_GATEWAY_TOKEN SecretKeyRef env, got %+v", gtok)
-	}
-	squidGW, _ := containerEnvVar(squidAgent, "AGENT_GATEWAY_URL")
-	if squidGW.Value != squidCfg.GatewayEndpoint {
-		t.Errorf("squid AGENT_GATEWAY_URL = %q, want the original %q", squidGW.Value, squidCfg.GatewayEndpoint)
-	}
-	hubTok, found := containerEnvVar(squidAgent, "SESSION_HUB_TOKEN")
-	if !found || hubTok.ValueFrom == nil || hubTok.ValueFrom.SecretKeyRef == nil || hubTok.ValueFrom.SecretKeyRef.Key != "token" {
-		t.Errorf("the squid backend must keep the legacy SESSION_HUB_TOKEN SecretKeyRef env, got %+v", hubTok)
-	}
-	if got, _ := containerEnvVar(squidAgent, "SESSION_HUB_URL"); got.Value != credProxyTestSpec().HubURL {
-		t.Errorf("squid SESSION_HUB_URL = %q, want the unwrapped hub URL", got.Value)
-	}
-	if _, found := containerEnvVar(squidAgent, "PI_SESSIOND_TOKEN"); found {
-		t.Errorf("squid agent must not carry PI_SESSIOND_TOKEN")
 	}
 }
 

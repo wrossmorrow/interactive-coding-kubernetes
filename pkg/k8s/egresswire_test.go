@@ -346,9 +346,9 @@ func TestEgressGateValidation(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "gate on squid backend",
+			name: "retired squid backend rejected even with gate knobs",
 			mutate: func(c *PodConfig) {
-				c.EgressBackend = EgressBackendSquid
+				c.EgressBackend = "squid"
 				c.EgressGateAddress = "egress-gate.egress-gate.svc.cluster.local:9443"
 				c.EgressGateCAConfigMap = "egress-gate-ca"
 				c.EgressGateDNSServers = []string{"169.254.20.10"}
@@ -560,11 +560,8 @@ func TestStaticEnvoyGateWorks(t *testing.T) {
 }
 
 // TestValidateRejectsLeadingDotAllowlist pins the spelling guard of issue
-// #415: the canonical "*.example.com" spelling is accepted everywhere, and
-// the legacy leading-dot ".example.com" spelling is rejected (envoy backends
-// fail closed in Validate; the squid backend would otherwise emit a literal
-// "*.example.com" dstdomain entry, which Squid matches literally rather than
-// as a wildcard).
+// #415: the canonical "*.example.com" spelling is accepted and the legacy
+// leading-dot ".example.com" spelling is rejected (fail closed in Validate).
 func TestValidateRejectsLeadingDotAllowlist(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -574,7 +571,7 @@ func TestValidateRejectsLeadingDotAllowlist(t *testing.T) {
 	}{
 		{"envoy leading-dot default entry", EgressBackendEnvoy, ".github.com", true},
 		{"envoy star-spelling accepted", EgressBackendEnvoy, "*.github.com", false},
-		{"squid leading-dot rejected too", EgressBackendSquid, ".example.com", true},
+		{"unset backend leading-dot rejected", "", ".example.com", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := PodConfig{EgressBackend: tc.backend, EgressAllowlist: []string{tc.entry}}.WithDefaults()
@@ -590,56 +587,6 @@ func TestValidateRejectsLeadingDotAllowlist(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestBuildEgressConfigMapSquidDstdomainTranslation pins finding #2 (issue
-// #417): Squid dstdomain does not treat "*" as a wildcard, so BuildEgressConfigMap
-// must translate "*.example.com" to the leading-dot ".example.com" spelling and
-// suppress a bare apex "example.com" shadowed by ".example.com" (Squid 5.x
-// rejects overlapping dstdomain entries).
-func TestBuildEgressConfigMapSquidDstdomainTranslation(t *testing.T) {
-	t.Run("default allowlist", func(t *testing.T) {
-		cfg := PodConfig{EgressBackend: EgressBackendSquid}.WithDefaults()
-		cm := BuildEgressConfigMap(cfg, "http://hub.interactive.svc.cluster.local:8787")
-		conf := cm.Data["squid.conf"]
-		for _, want := range []string{
-			"acl allowed_domains dstdomain .github.com\n",
-			"acl allowed_domains dstdomain .githubusercontent.com\n",
-			"acl allowed_domains dstdomain proxy.golang.org\n",
-		} {
-			if !strings.Contains(conf, want) {
-				t.Errorf("squid.conf missing %q", want)
-			}
-		}
-		if strings.Contains(conf, "*.") {
-			t.Errorf("squid.conf must not carry the literal \"*.\" spelling Squid matches literally, got:\n%s", conf)
-		}
-		// Squid 5.x rejects overlapping dstdomain entries: with .github.com
-		// present, the bare apex must be suppressed.
-		if strings.Contains(conf, "acl allowed_domains dstdomain github.com\n") {
-			t.Errorf("squid.conf must not carry the overlapping apex github.com alongside .github.com")
-		}
-	})
-	t.Run("apex + wildcard overlap is deduped", func(t *testing.T) {
-		cfg := PodConfig{
-			EgressBackend:   EgressBackendSquid,
-			EgressAllowlist: []string{"github.com", "*.github.com", "example.com"},
-			GatewayEndpoint: "",
-		}.WithDefaults()
-		cm := BuildEgressConfigMap(cfg, "")
-		conf := cm.Data["squid.conf"]
-		for _, want := range []string{
-			"acl allowed_domains dstdomain .github.com\n",
-			"acl allowed_domains dstdomain example.com\n",
-		} {
-			if !strings.Contains(conf, want) {
-				t.Errorf("squid.conf missing %q", want)
-			}
-		}
-		if strings.Contains(conf, "dstdomain github.com\n") {
-			t.Errorf("bare apex github.com must be suppressed when .github.com is present")
-		}
-	})
 }
 
 // TestValidateStaticEnvoyAllowlistAndInertFields pins finding #3 (issue #417):

@@ -33,7 +33,6 @@ const (
 	DefaultSessionHubNamespace = "session-system"
 	DefaultAIGatewayNamespace  = "ai-gateway"
 	DefaultSessiondPort        = 8787
-	DefaultProxyPort           = 3128
 	// Envoy egress topology constants are pinned to the shared pkg/egresswire
 	// contract so the render and the sidecar builders can never disagree.
 	DefaultEnvoyProxyPort     = egresswire.DefaultEgressProxyPort
@@ -41,7 +40,6 @@ const (
 	EnvoySidecarUID           = int64(egresswire.EnvoySidecarUID)
 	DecisionPointSidecarUID   = int64(egresswire.DecisionPointSidecarUID)
 	DefaultIdlePauseSeconds   = 1200 // 20 minutes
-	EgressBackendSquid        = "squid"
 	EgressBackendEnvoy        = "envoy"
 	DefaultEnvoyImage         = "envoyproxy/envoy:v1.40-latest"
 	DefaultDecisionPointImage = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0"
@@ -58,7 +56,6 @@ const (
 	DefaultEgressProctorCAConfigMap   = egresswire.DefaultProctorCAConfigMapName
 	DefaultEgressProctorTokenAudience = egresswire.DefaultProctorTokenAudience
 
-	EgressConfigMapName                     = "sandbox-egress-config"
 	EnvoyBootstrapConfigMapName             = "sandbox-envoy-bootstrap"
 	DecisionPointServerOptionsConfigMapName = "decision-point-server-options"
 	DecisionPointServiceAccountName         = "decision-point"
@@ -69,14 +66,11 @@ const (
 
 // DefaultEgressAllowlist covers GitHub and standard language package registries.
 // Wildcard entries use the "*.example.com" spelling (Validate rejects legacy
-// leading-dot entries like ".example.com"; BuildEgressConfigMap translates the
-// wildcard to the leading-dot ".example.com" form Squid dstdomain requires —
-// Squid does not treat "*" as a wildcard — and suppresses the now-redundant
-// bare apex "example.com", since Squid 5.x rejects overlapping dstdomain
-// entries). The static-Envoy bootstrap likewise never matches the bare apex
-// with "*.example.com" (egresswire expands it to one-or-more subdomain
-// labels), so apex domains need their own "example.com" entry: without it,
-// plain https://github.com/... clones and pushes would 403 in static mode.
+// leading-dot entries like ".example.com"). The static-Envoy bootstrap never
+// matches the bare apex with "*.example.com" (egresswire expands it to
+// one-or-more subdomain labels), so apex domains need their own "example.com"
+// entry: without it, plain https://github.com/... clones and pushes would 403
+// in static mode.
 var DefaultEgressAllowlist = []string{
 	"github.com",
 	"*.github.com",
@@ -84,9 +78,9 @@ var DefaultEgressAllowlist = []string{
 	"proxy.golang.org",
 	"sum.golang.org",
 	// proxy.golang.org redirects module zip downloads to storage.googleapis.com.
-	// Accepted tradeoff: Squid dstdomain is host-only (no path ACL over HTTPS
-	// CONNECT), so sandboxes can read public GCS objects; private buckets remain
-	// inaccessible because sandbox pods hold zero GCP credentials / WI.
+	// Accepted tradeoff: the host allowlist is host-only (no path matching over
+	// HTTPS CONNECT), so sandboxes can read public GCS objects; private buckets
+	// remain inaccessible because sandbox pods hold zero GCP credentials / WI.
 	"storage.googleapis.com",
 	"pypi.org",
 	"files.pythonhosted.org",
@@ -104,7 +98,6 @@ type PodConfig struct {
 	ImagePrefix          string
 	ImageTag             string
 	ImagePullPolicy      corev1.PullPolicy
-	ProxyImage           string
 	EgressBackend        string
 	EnvoyImage           string
 	DecisionPointImage   string
@@ -120,7 +113,7 @@ type PodConfig struct {
 	// CR watches + the central proctor. The zero value (false) selects the
 	// static Envoy mode (EGR-00): the allowlist is enforced inside the
 	// rendered bootstrap itself, so no decision-point sidecar, no EgressGrant
-	// CRD, and no proctor are required. It is inert on the squid backend.
+	// CRD, and no proctor are required.
 	DynamicGrants            bool
 	KubernetesAPIEgressCIDRs []string
 	GitHubAuthImage          string
@@ -154,7 +147,6 @@ type PodConfig struct {
 	// non-empty; Validate enforces IP literals).
 	EgressGateDNSServers []string
 	SessiondPort         int32
-	ProxyPort            int32
 	IdlePauseSeconds     int
 	FlushIntervalSeconds int
 	ServiceAccountName   string
@@ -183,12 +175,9 @@ func (c PodConfig) WithDefaults() PodConfig {
 	if c.ImagePullPolicy == "" {
 		c.ImagePullPolicy = corev1.PullIfNotPresent
 	}
-	if c.ProxyImage == "" {
-		c.ProxyImage = "ubuntu/squid:5.2-22.04_beta"
-	}
 	c.EgressBackend = strings.ToLower(strings.TrimSpace(c.EgressBackend))
 	if c.EgressBackend == "" {
-		c.EgressBackend = EgressBackendSquid
+		c.EgressBackend = EgressBackendEnvoy
 	}
 	if c.EnvoyImage == "" {
 		c.EnvoyImage = DefaultEnvoyImage
@@ -216,13 +205,6 @@ func (c PodConfig) WithDefaults() PodConfig {
 	}
 	if c.SessiondPort == 0 {
 		c.SessiondPort = DefaultSessiondPort
-	}
-	if c.ProxyPort == 0 {
-		if c.EgressBackend == EgressBackendEnvoy {
-			c.ProxyPort = DefaultEnvoyProxyPort
-		} else {
-			c.ProxyPort = DefaultProxyPort
-		}
 	}
 	if c.IdlePauseSeconds == 0 {
 		c.IdlePauseSeconds = DefaultIdlePauseSeconds
@@ -277,35 +259,28 @@ func validateStaticEgressHost(host string) error {
 	return nil
 }
 
-// Validate checks PodConfig fields (egress backend selection, Envoy port
-// constraint, proctor address, and Kubernetes API CIDRs) before rendering or
-// spawning pods.
+// Validate checks PodConfig fields (egress backend selection, static
+// allowlist, proctor address, Kubernetes API CIDRs, EGR-01 gate, and EGR-14a
+// gateway reachability) before rendering or spawning pods.
 func (c PodConfig) Validate() error {
 	backend := strings.ToLower(strings.TrimSpace(c.EgressBackend))
 	if backend == "" {
-		backend = EgressBackendSquid
+		backend = EgressBackendEnvoy
 	}
-	// Fail closed on Squid-style leading-dot allowlist entries on every
-	// backend: the static-Envoy render feeds EgressAllowlist straight into
-	// egresswire.RenderStaticBootstrap, whose validateAllowlistHost rejects
-	// ".example.com" at render time — and a render-time failure would wedge
-	// every spawn, so the config itself must not carry the legacy spelling
-	// (use "*.example.com").
+	// Fail closed on legacy leading-dot allowlist entries: the static-Envoy
+	// render feeds EgressAllowlist straight into egresswire.RenderStaticBootstrap,
+	// whose validateAllowlistHost rejects ".example.com" at render time — and a
+	// render-time failure would wedge every spawn, so the config itself must not
+	// carry the legacy spelling (use "*.example.com").
 	for _, raw := range c.EgressAllowlist {
 		if h := strings.ToLower(strings.TrimSpace(raw)); strings.HasPrefix(h, ".") {
 			return fmt.Errorf("egress allowlist entry %q uses the legacy leading-dot wildcard spelling; use %q", raw, "*"+h)
 		}
 	}
 	switch backend {
-	case EgressBackendSquid:
-		if c.hasEgressGateKnobs() {
-			return fmt.Errorf("egress-gate knobs require egress backend %q (got %q)", EgressBackendEnvoy, c.EgressBackend)
-		}
-		return nil
+	case "squid":
+		return fmt.Errorf("egress backend %q has been retired (EGR-00): %q is now the only supported egress backend; static Envoy mode is the default, and dynamic EgressGrant mode is opt-in via DynamicGrants / --k8s-egress-dynamic-grants / sandbox.egress.dynamicGrants.enabled", c.EgressBackend, EgressBackendEnvoy)
 	case EgressBackendEnvoy:
-		if c.ProxyPort != 0 && c.ProxyPort != DefaultEnvoyProxyPort {
-			return fmt.Errorf("custom proxy port %d is unsupported for egress backend %q (vendored bootstrap listens on 127.0.0.1:%d)", c.ProxyPort, backend, DefaultEnvoyProxyPort)
-		}
 		if c.DynamicGrants {
 			// Dynamic mode needs a usable proctor and (possibly) the
 			// Kubernetes API CIDRs; static mode never consumes either, so
@@ -344,15 +319,14 @@ func (c PodConfig) Validate() error {
 			}
 		}
 		// Egress-gate (EGR-01) knobs: partial gate configuration is
-		// rejected (mirroring the squid branch's fail-closed posture) so
-		// an operator cannot silently render an ungated pod; an enabled
-		// gate must carry the CA ConfigMap (ParseTarget enforces) and at
-		// least one DNS server IPv4 literal (dnsPolicy None with an empty
-		// nameservers list would leave the pod with no resolver at all;
-		// the scoped DNS rule only admits IPv4 /32s, so an IPv6 literal
+		// rejected (fail-closed) so an operator cannot silently render an
+		// ungated pod; an enabled gate must carry the CA ConfigMap (ParseTarget
+		// enforces) and at least one DNS server IPv4 literal (dnsPolicy None
+		// with an empty nameservers list would leave the pod with no resolver at
+		// all; the scoped DNS rule only admits IPv4 /32s, so an IPv6 literal
 		// would pin an unreachable resolver).
 		if !c.egressGateOptions().Enabled() && c.hasEgressGateKnobs() {
-			return fmt.Errorf("egress-gate knobs are set but EgressGateAddress is empty: refusing to render an ungated pod on the envoy backend")
+			return fmt.Errorf("egress-gate knobs are set but EgressGateAddress is empty: refusing to render an ungated pod")
 		}
 		if gate := c.egressGateOptions(); gate.Enabled() {
 			if _, _, err := gate.ParseTarget(); err != nil {
@@ -382,7 +356,7 @@ func (c PodConfig) Validate() error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("unsupported egress backend %q (want %q or %q)", c.EgressBackend, EgressBackendSquid, EgressBackendEnvoy)
+		return fmt.Errorf("unsupported egress backend %q (want %q)", c.EgressBackend, EgressBackendEnvoy)
 	}
 }
 
@@ -526,69 +500,6 @@ func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, rp
 	}
 }
 
-// BuildEgressConfigMap renders squid.conf for the per-pod egress-proxy sidecar.
-func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
-	cfg = cfg.WithDefaults()
-	// Squid dstdomain does not treat "*" as a wildcard (entries match
-	// literally; wildcards need the leading-dot ".example.com" spelling), so
-	// translate the canonical "*.example.com" allowlist spelling — then drop
-	// any bare apex "example.com" shadowed by ".example.com", since Squid
-	// 5.x rejects overlapping dstdomain entries.
-	squidDomains := make(map[string]struct{}, len(cfg.EgressAllowlist)+2)
-	addHost := func(h string) {
-		h = strings.ToLower(strings.TrimSpace(h))
-		if h == "" {
-			return
-		}
-		if rest, ok := strings.CutPrefix(h, "*."); ok && rest != "" {
-			h = "." + rest
-		}
-		squidDomains[h] = struct{}{}
-	}
-	for _, d := range cfg.EgressAllowlist {
-		addHost(d)
-	}
-	addHost(urlHost(cfg.GatewayEndpoint))
-	addHost(urlHost(hubURL))
-	var domainList []string
-	for h := range squidDomains {
-		if !strings.HasPrefix(h, ".") {
-			if _, covered := squidDomains["."+h]; covered {
-				continue
-			}
-		}
-		domainList = append(domainList, h)
-	}
-	sort.Strings(domainList)
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "http_port 127.0.0.1:%d\n", cfg.ProxyPort)
-	b.WriteString("max_filedescriptors 1024\n")
-	b.WriteString("pid_filename /tmp/squid.pid\n")
-	b.WriteString("access_log stdio:/var/log/squid/access.log\n")
-	b.WriteString("cache_log /var/log/squid/cache.log\n")
-	b.WriteString("cache deny all\n")
-	for _, d := range domainList {
-		fmt.Fprintf(&b, "acl allowed_domains dstdomain %s\n", d)
-	}
-	b.WriteString("http_access allow allowed_domains\n")
-	b.WriteString("http_access deny all\n")
-
-	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      EgressConfigMapName,
-			Namespace: cfg.Namespace,
-			Labels: map[string]string{
-				LabelApp:       "pi-sessiond",
-				LabelComponent: "sandbox-egress",
-			},
-		},
-		Data: map[string]string{
-			"squid.conf": b.String(),
-		},
-	}
-}
-
 // BuildEnvoyBootstrapConfigMap returns the ConfigMap carrying the envoy
 // forward-proxy bootstrap rendered by pkg/egresswire — the single source of
 // truth shared with agentrunner-envoyegress deployments (issue #393). The
@@ -709,8 +620,7 @@ func BuildDecisionPointServerOptionsConfigMap(cfg PodConfig) *corev1.ConfigMap {
 // for decision-point --allow flags. Leading-dot wildcards are no longer
 // accepted anywhere (Validate rejects them), so this only lowercases and
 // dedups. Upstream agentrunner-envoyegress/internal/policy.NewPolicy adds
-// both the bare apex domain ("github.com") and subdomains for "*.github.com",
-// preserving exact parity with Squid dstdomain wildcard matching.
+// both the bare apex domain ("github.com") and subdomains for "*.github.com".
 func decisionPointAllowlist(cfg PodConfig) []string {
 	cfg = cfg.WithDefaults()
 	seen := map[string]struct{}{}
@@ -772,13 +682,10 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 		hubPort = cfg.SessiondPort
 	}
 	tcp := corev1.ProtocolTCP
-	udp := corev1.ProtocolUDP
-	port53 := intstr.FromInt32(53)
 	port443 := intstr.FromInt32(443)
 	port8080 := intstr.FromInt32(8080)
 	portHub := intstr.FromInt32(hubPort)
 	portSessiond := intstr.FromInt32(cfg.SessiondPort)
-	envoyBackend := cfg.EgressBackend == EgressBackendEnvoy
 	gate := cfg.egressGateOptions()
 
 	return &networkingv1.NetworkPolicy{
@@ -822,27 +729,19 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 				},
 			},
 			Egress: func() []networkingv1.NetworkPolicyEgressRule {
-				dnsRule := networkingv1.NetworkPolicyEgressRule{
-					Ports: []networkingv1.NetworkPolicyPort{
-						{Protocol: &udp, Port: &port53},
-						{Protocol: &tcp, Port: &port53},
-					},
-				}
-				if envoyBackend {
-					// EGR-02: scope DNS to the cluster resolvers the scoped
-					// rule polices (kube-dns / node-local-dns pods plus the
-					// GKE NodeLocal DNSCache link-local address), plus any
-					// gate DNS servers pinned in the pod dnsConfig — raw
-					// :53 sockets must not reach external attacker-controlled
-					// nameservers as an exfiltration/C2 channel.
-					var dnsExtras []string
-					for _, s := range cfg.EgressGateDNSServers {
-						if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && ip.To4() != nil {
-							dnsExtras = append(dnsExtras, ip.String()+"/32")
-						}
+				// EGR-02: scope DNS to the cluster resolvers the scoped
+				// rule polices (kube-dns / node-local-dns pods plus the
+				// GKE NodeLocal DNSCache link-local address), plus any
+				// gate DNS servers pinned in the pod dnsConfig — raw
+				// :53 sockets must not reach external attacker-controlled
+				// nameservers as an exfiltration/C2 channel.
+				var dnsExtras []string
+				for _, s := range cfg.EgressGateDNSServers {
+					if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && ip.To4() != nil {
+						dnsExtras = append(dnsExtras, ip.String()+"/32")
 					}
-					dnsRule = egresswire.ScopedDNSRule(dnsExtras)
 				}
+				dnsRule := egresswire.ScopedDNSRule(dnsExtras)
 				rules := []networkingv1.NetworkPolicyEgressRule{
 					dnsRule,
 					{
@@ -879,7 +778,7 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 						},
 					},
 				}
-				if envoyBackend && gate.Enabled() {
+				if gate.Enabled() {
 					// EGR-01: with the egress gate configured, every
 					// internet-facing dial rides the in-pod Envoy ->
 					// egress-gate tunnel, so the internet-wide :443 rule is
@@ -908,27 +807,25 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 						},
 					})
 				}
-				if envoyBackend {
-					// Dynamic-grants mode (issue #415 opt-in) runs the per-pod
-					// decision-point sidecar that watches EgressGrant CRs in its
-					// own namespace (Kubernetes API :443) and escalates denials to
-					// the central proctor Service (:8443). Static mode has neither
-					// a decision-point nor a proctor, so neither rule renders.
-					// When KubernetesAPIEgressCIDRs is empty,
-					// egresswire.KubernetesAPIEgressRule emits the unroutable
-					// 192.0.2.1/32 placeholder so private/RFC1918 API endpoints
-					// stay blocked until configured; note the egress gate removes
-					// the 0.0.0.0/0:443 rule, so public-IP control-plane endpoints
-					// require KubernetesAPIEgressCIDRs to be set explicitly.
-					if cfg.DynamicGrants {
-						rules = append(rules, egresswire.KubernetesAPIEgressRule(cfg.KubernetesAPIEgressCIDRs))
-						// The proctor escalation rule carries the namespace
-						// AND pod selectors for the proctor pods; the
-						// authenticated decision-point -> proctor TLS dial
-						// (--proctor-ca/--proctor-token) rides this same rule.
-						if r, ok := egresswire.ProctorEgressRule(cfg.EgressProctorAddress); ok {
-							rules = append(rules, r)
-						}
+				// Dynamic-grants mode (issue #415 opt-in) runs the per-pod
+				// decision-point sidecar that watches EgressGrant CRs in its
+				// own namespace (Kubernetes API :443) and escalates denials to
+				// the central proctor Service (:8443). Static mode has neither
+				// a decision-point nor a proctor, so neither rule renders.
+				// When KubernetesAPIEgressCIDRs is empty,
+				// egresswire.KubernetesAPIEgressRule emits the unroutable
+				// 192.0.2.1/32 placeholder so private/RFC1918 API endpoints
+				// stay blocked until configured; note the egress gate removes
+				// the 0.0.0.0/0:443 rule, so public-IP control-plane endpoints
+				// require KubernetesAPIEgressCIDRs to be set explicitly.
+				if cfg.DynamicGrants {
+					rules = append(rules, egresswire.KubernetesAPIEgressRule(cfg.KubernetesAPIEgressCIDRs))
+					// The proctor escalation rule carries the namespace
+					// AND pod selectors for the proctor pods; the
+					// authenticated decision-point -> proctor TLS dial
+					// (--proctor-ca/--proctor-token) rides this same rule.
+					if r, ok := egresswire.ProctorEgressRule(cfg.EgressProctorAddress); ok {
+						rules = append(rules, r)
 					}
 				}
 				return rules
@@ -937,11 +834,11 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 	}
 }
 
-// BuildSandboxPod constructs the 3-container interactive sandbox Pod:
-//   - Native sidecar `egress-proxy` (Squid allowlist)
+// BuildSandboxPod constructs the interactive sandbox Pod:
+//   - Native sidecar `envoy` (plus `decision-point` when DynamicGrants is true)
 //   - Native sidecar `github-auth` (author write-branch App; omitted for analyst
 //     and planner sessions — neither needs GitHub write access. Planner clones the
-//     repo read-only over HTTPS via egress-proxy (public repos only; private
+//     repo read-only over HTTPS via envoy (public repos only; private
 //     repos fail without credentials) and issues are submitted via the
 //     session-hub UI with the user's OAuth token.)
 //   - Main container `agent` running `pi-sessiond` with zero GCS/GCP IAM and AutomountServiceAccountToken=false.
@@ -956,7 +853,6 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		tc = "agent"
 	}
 
-	envoyBackend := cfg.EgressBackend == EgressBackendEnvoy
 	// EGR-14a (issues #406 / #407): when the credential proxy is active, none
 	// of the bearers ride this container — AGENT_GATEWAY_TOKEN, SESSION_HUB_TOKEN,
 	// and SESSION_ANALYST_TOKEN are dropped and their URLs are rewritten to the
@@ -978,11 +874,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	if hasAnalystEP {
 		sessionAnalystURL = credentialProxyURL(analystEP)
 	}
-	proxyPort := cfg.ProxyPort
-	if envoyBackend {
-		proxyPort = DefaultEnvoyProxyPort
-	}
-	proxyAddr := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
+	proxyAddr := fmt.Sprintf("http://127.0.0.1:%d", DefaultEnvoyProxyPort)
 	noProxyHosts := []string{"localhost", "127.0.0.1", "::1"}
 	var noProxyTargets []string
 	if !hasGatewayEP {
@@ -1020,8 +912,8 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	// SDS file, not this env. The daemon's RPC bearer becomes the separate
 	// per-session rpc-token instead (the upload token never authenticates
 	// daemon RPC on this backend); pi-sessiond still derives its RPC bearer
-	// from SESSION_HUB_TOKEN when PI_SESSIOND_TOKEN is absent, so the legacy
-	// squid/local shape below must stay byte-identical.
+	// from SESSION_HUB_TOKEN when PI_SESSIOND_TOKEN is absent, so LocalSpawner
+	// / pre-EGR-14a sessions keep the legacy fallback below.
 	if hasSinkEP {
 		agentEnv = append(agentEnv, corev1.EnvVar{
 			Name: "PI_SESSIOND_TOKEN",
@@ -1096,36 +988,30 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		{Name: "work", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{Name: "gh-token", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
 	}
-	if envoyBackend {
-		// Dynamic mode: the decision-point + envoy native-sidecar volume set is
-		// owned by pkg/egresswire: server-options, the pod-private ext_proc UDS
-		// emptyDir (writable in decision-point, read-only in envoy, never in the
-		// agent container), the envoy-bootstrap ConfigMap (envoy.yaml ->
-		// bootstrap.yaml remap), the projected kube-api-token trio, and the
-		// proctor CA + dedicated proctor token (token separation from
-		// kube-api-token, issues #385/#386). When the egress gate (EGR-01) is
-		// configured, the egress-gate-token (projected SA token +
-		// filesystem-SDS document from the bootstrap ConfigMap) and
-		// egress-gate-ca volumes are added and mounted ONLY in envoy.
-		// Static mode (issue #415): no decision-point at all, so only the
-		// envoy-shaped subset of that volume set exists — the envoy-bootstrap
-		// ConfigMap plus the two gate volumes when gating.
-		if cfg.DynamicGrants {
-			volumes = append(volumes, envoySidecarVolumes(cfg)...)
-		} else {
-			volumes = append(volumes, staticEnvoySidecarVolumes(cfg)...)
-		}
-		// EGR-14a (issues #406 / #407): the credential proxy adds the
-		// egress-creds projected volume (bearer Secret keys +
-		// per-endpoint sds-<slug>.yaml, same-directory rotation invariant), also
-		// mounted ONLY in envoy.
-		if len(credEps) > 0 {
-			volumes = append(volumes, credentialVolume(cfg, spec, credEps))
-		}
+	// Dynamic mode: the decision-point + envoy native-sidecar volume set is
+	// owned by pkg/egresswire: server-options, the pod-private ext_proc UDS
+	// emptyDir (writable in decision-point, read-only in envoy, never in the
+	// agent container), the envoy-bootstrap ConfigMap (envoy.yaml ->
+	// bootstrap.yaml remap), the projected kube-api-token trio, and the
+	// proctor CA + dedicated proctor token (token separation from
+	// kube-api-token, issues #385/#386). When the egress gate (EGR-01) is
+	// configured, the egress-gate-token (projected SA token +
+	// filesystem-SDS document from the bootstrap ConfigMap) and
+	// egress-gate-ca volumes are added and mounted ONLY in envoy.
+	// Static mode (issue #415): no decision-point at all, so only the
+	// envoy-shaped subset of that volume set exists — the envoy-bootstrap
+	// ConfigMap plus the two gate volumes when gating.
+	if cfg.DynamicGrants {
+		volumes = append(volumes, envoySidecarVolumes(cfg)...)
 	} else {
-		volumes = append(volumes,
-			corev1.Volume{Name: "egress-config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: EgressConfigMapName}}}},
-		)
+		volumes = append(volumes, staticEnvoySidecarVolumes(cfg)...)
+	}
+	// EGR-14a (issues #406 / #407): the credential proxy adds the
+	// egress-creds projected volume (bearer Secret keys +
+	// per-endpoint sds-<slug>.yaml, same-directory rotation invariant), also
+	// mounted ONLY in envoy.
+	if len(credEps) > 0 {
+		volumes = append(volumes, credentialVolume(cfg, spec, credEps))
 	}
 	agentMounts := []corev1.VolumeMount{
 		{Name: "work", MountPath: "/work/repo"},
@@ -1149,57 +1035,11 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	}
 
 	always := corev1.ContainerRestartPolicyAlways
-	var initContainers []corev1.Container
-	if envoyBackend {
-		initContainers = buildEnvoySidecars(cfg, len(credEps) > 0)
-	} else {
-		initContainers = []corev1.Container{
-			{
-				Name:            "egress-proxy",
-				Image:           cfg.ProxyImage,
-				ImagePullPolicy: cfg.ImagePullPolicy,
-				RestartPolicy:   &always,
-				Command:         []string{"squid", "-N", "-f", "/etc/squid/conf.d/squid.conf"},
-				VolumeMounts: []corev1.VolumeMount{
-					{Name: "egress-config", MountPath: "/etc/squid/conf.d", ReadOnly: true},
-				},
-				// Gate the main agent container on Squid actually accepting TCP on the
-				// proxy port: with native sidecars, a sidecar StartupProbe delays the
-				// main container. Without it, planner/analyst pods (which omit
-				// github-auth) race Squid's bind and `git clone` via HTTPS_PROXY fails
-				// with connection-refused, leaving /work/repo empty.
-				//
-				// Squid binds 127.0.0.1:<port> only (in-pod-netns proxy access), and
-				// kubelet TCPSocket probes dial the pod IP from the node, so a
-				// TCPSocket probe can never succeed. Use an exec probe that dials the
-				// loopback address from inside the container netns (bash /dev/tcp;
-				// the squid image is Ubuntu-based and ships bash), mirroring the
-				// github-auth sidecar's exec-probe pattern. No ReadinessProbe: it
-				// does not gate the main container and a loopback-only listener would
-				// flap the sidecar's Ready condition forever.
-				StartupProbe: &corev1.Probe{
-					ProbeHandler: corev1.ProbeHandler{
-						Exec: &corev1.ExecAction{
-							Command: []string{"bash", "-c", fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d", cfg.ProxyPort)},
-						},
-					},
-					InitialDelaySeconds: 1,
-					PeriodSeconds:       1,
-					FailureThreshold:    30,
-				},
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("100m"),
-						corev1.ResourceMemory: resource.MustParse("128Mi"),
-					},
-				},
-			},
-		}
-	}
+	initContainers := buildEnvoySidecars(cfg, len(credEps) > 0)
 
 	// Include github-auth sidecar for interactive sessions when configured;
 	// analyst and planner sessions omit it (zero GitHub write access — planner
-	// clones the repo read-only over HTTPS via egress-proxy, public repos only;
+	// clones the repo read-only over HTTPS via envoy, public repos only;
 	// private repos fail without credentials — and issues are submitted via the
 	// session-hub UI).
 	if kind != sessions.KindAnalyst && kind != sessions.KindPlanner && cfg.GitHubAppSecretName != "" {
@@ -1272,7 +1112,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	}
 
 	serviceAccountName := cfg.ServiceAccountName
-	if envoyBackend && cfg.DynamicGrants && strings.TrimSpace(serviceAccountName) == "" {
+	if cfg.DynamicGrants && strings.TrimSpace(serviceAccountName) == "" {
 		// Static mode (issue #415) has no decision-point ServiceAccount: the
 		// pod runs under no ServiceAccount at all (the empty "default" SA is
 		// never bound; automountServiceAccountToken stays false either way).
@@ -1328,7 +1168,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	// EGR-03: with egress gating enabled, pin the pod resolver to the
 	// operator-supplied cluster DNS servers (dnsPolicy None never falls
 	// back to the node resolver; Validate requires a non-empty IP list).
-	if envoyBackend && cfg.egressGateOptions().Enabled() {
+	if cfg.egressGateOptions().Enabled() {
 		dnsPolicy, dnsConfig := egresswire.EgressGateDNSLockdown(cfg.Namespace, cfg.EgressGateDNSServers)
 		pod.Spec.DNSPolicy = corev1.DNSPolicy(dnsPolicy)
 		pod.Spec.DNSConfig = &dnsConfig
@@ -1354,7 +1194,7 @@ func sandboxResources(kind sessions.Kind, toolchain, size string) corev1.Resourc
 	var cpu, mem, disk string
 	switch s {
 	case sessions.SizeLarge:
-		// 8Gi + 1Gi egress-proxy + 1Gi github-auth = 10Gi, within GKE Autopilot's
+		// 8Gi + 1Gi envoy + 1Gi github-auth = 10Gi, within GKE Autopilot's
 		// 10Gi pod ephemeral-storage maximum.
 		cpu, mem, disk = "4000m", "8Gi", "8Gi"
 	case sessions.SizeMedium:

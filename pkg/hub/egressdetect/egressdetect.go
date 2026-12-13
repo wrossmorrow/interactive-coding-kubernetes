@@ -9,14 +9,15 @@
 //     "REASON: <EGRESS_* code>: <host>. <guidance>"; the escalation header
 //     carries the pending EgressGrant CR ref (namespace/name) when the
 //     decision point recorded an escalation for the denial;
-//   - today's Squid sidecar: CONNECT 403 / "Access Denied" / "Forbidden"
-//     proxy responses. Best-effort and marker-based only.
+//   - historical Squid sidecar (retired under EGR-00, retained for transcripts
+//     written before the migration): CONNECT 403 / "Access Denied" /
+//     "Forbidden" proxy responses. Best-effort and marker-based only.
 //
 // Detection is deliberately conservative and fail-open: the scan is bounded
 // (MaxScanBytes), a per-line substring prefilter gates every regexp, and
 // nothing Detect does can fail the caller's ingest path. A plain "403
 // Forbidden" from an *allowed* origin (an ordinary curl error) must NOT
-// match — the Squid heuristic requires a proxy-specific marker.
+// match — the historical Squid heuristic requires a proxy-specific marker.
 package egressdetect
 
 import (
@@ -36,15 +37,15 @@ const MaxDenials = 20
 
 // Denial is one detected egress denial.
 type Denial struct {
-	Source     string // "envoy" or "squid"
-	Host       string // denied host (may be empty for Squid heuristics)
+	Source     string // "envoy" or historical "squid"
+	Host       string // denied host (may be empty for historical Squid heuristics)
 	ReasonCode string // EGRESS_* code (envoy contract only; empty when unknown)
 	Guidance   string // envoy guidance text (may be empty)
 	Tool       string // toolName of the transcript line carrying the denial (may be empty)
 	// EscalationRef is the x-agentrunner-egress-escalation header value: the
 	// pending EgressGrant CR ref ("namespace/name") the decision point
 	// recorded for this denial. Empty on plain (non-escalated) denials and
-	// on Squid detections.
+	// on historical Squid detections.
 	EscalationRef string
 }
 

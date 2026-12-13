@@ -55,7 +55,7 @@ var errEgressGrantTerminal = errors.New("egress grant is no longer pending")
 // errEgressGrantCRDNotFound reports that every configured namespace failed
 // to list EgressGrant CRs with a NotFound/NoMatch error — the shape the
 // API server returns when the EgressGrant CRD is not installed at all
-// (default squid clusters). The handler soft-disables the surface (200 with
+// (clusters without the CRD — e.g. static Envoy mode). The handler soft-disables the surface (200 with
 // enabled=false) instead of 502-ing, so the UI cleanly latches the panel
 // closed rather than retrying every event against a persistent 502.
 var errEgressGrantCRDNotFound = errors.New("egressgrant CRD is not installed on this cluster")
