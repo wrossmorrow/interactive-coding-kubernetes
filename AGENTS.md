@@ -44,7 +44,7 @@ Helm OCI chart. See README.md for full architecture.
   same `hub.Spawner` interface. Fix behavior once in the hub, not per-spawner;
   local E2E must stay green as the k8s-path proxy.
 - **Sandboxes hold no cloud credentials** (no GCS IAM,
-  `AutomountServiceAccountToken=false`, egress allowlist via Squid sidecar).
+  `AutomountServiceAccountToken=false`, egress allowlist via Envoy sidecar).
   Do not add sandbox-side cloud access or new egress.
 - **Authz-sensitive files are automerge-blocked** (`.github/automerge-policy.json`
   `blockedPaths`): `.github/**`, `charts/**`, `images/**`, `go.mod`, `go.sum`,

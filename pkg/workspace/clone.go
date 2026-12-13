@@ -35,7 +35,7 @@ const (
 // the box. When `gh` is missing or fails (e.g. planner/analyst sandboxes omit
 // the github-auth sidecar, so no token exists), it falls back to plain
 // `git clone` over HTTPS: public repos clone anonymously through the
-// egress-proxy, but private repos still fail without credentials.
+// envoy sidecar, but private repos still fail without credentials.
 // If branch is non-empty and exists on origin, it checks it out.
 func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 	repo = strings.TrimSpace(repo)
@@ -57,7 +57,7 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 
 	// Defense-in-depth for the sidecar startup-probe gate: if an http(s) proxy
 	// is configured for this URL, wait for it to accept TCP before cloning so
-	// `git clone` does not race Squid's bind (which leaves /work/repo empty).
+	// `git clone` does not race the proxy sidecar's bind (which leaves /work/repo empty).
 	// No-op when no proxy applies (local dev, file:// URLs).
 	if err := waitForProxy(ctx, proxyForURL(cloneURL)); err != nil {
 		return fmt.Errorf("wait for egress proxy: %w", err)

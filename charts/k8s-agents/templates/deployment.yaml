@@ -4,43 +4,38 @@
 {{- if and .Values.replicaCount (ne (int .Values.replicaCount) 1) }}
 {{ fail "top-level replicaCount is deprecated; set hub.replicas instead" }}
 {{- end }}
-{{- $egressBackend := ((.Values.sandbox.egress).backend | default "squid") -}}
-{{- if and (ne $egressBackend "squid") (ne $egressBackend "envoy") }}
-{{ fail (printf "sandbox.egress.backend must be \"squid\" or \"envoy\", got %q" $egressBackend) }}
+{{- $egressBackend := ((.Values.sandbox.egress).backend | default "envoy") -}}
+{{- if eq $egressBackend "squid" }}
+{{ fail "sandbox.egress.backend=\"squid\" has been retired (EGR-00): \"envoy\" is now the only supported egress backend; static Envoy mode is the default, and dynamic EgressGrant mode is opt-in via sandbox.egress.dynamicGrants.enabled=true" }}
+{{- end }}
+{{- if ne $egressBackend "envoy" }}
+{{ fail (printf "sandbox.egress.backend must be \"envoy\", got %q" $egressBackend) }}
 {{- end }}
 {{- $egressApprovals := ((.Values.sandbox.egress).approvals | default "patch") -}}
 {{- if and (ne $egressApprovals "patch") (ne $egressApprovals "rpc") }}
 {{ fail (printf "sandbox.egress.approvals must be \"patch\" or \"rpc\", got %q" $egressApprovals) }}
 {{- end }}
-{{- /* Dynamic-grants mode (issue #415): backend=envoy +
+{{- /* Dynamic-grants mode (issue #415):
        sandbox.egress.dynamicGrants.enabled=true opts into the
        decision-point/EgressGrant/proctor model. The zero value renders the
        static Envoy bootstrap (allowlist enforced in-pod): no decision-point
        sidecar, no EgressGrant CRD, no proctor, and the decision-point
        RBAC + proctor hub args stay out of the render entirely. */}}
-{{- $egressDynamicGrants := and (eq $egressBackend "envoy") (((.Values.sandbox.egress).dynamicGrants).enabled | default false) -}}
+{{- $egressDynamicGrants := (((.Values.sandbox.egress).dynamicGrants).enabled | default false) -}}
 {{- if and (eq $egressApprovals "rpc") (not $egressDynamicGrants) }}
 {{- /* Fail fast instead of silently downgrading: rpc-mode approvals need
        the proctor channel, which only dynamic-grants envoy mode renders.
-       Static Envoy mode (the default) and backend=squid both apply
-       decisions by direct CR patch and render no proctor artifacts, so
-       approvals=rpc under either would be a lie the operator never sees. */}}
-{{ fail "sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy with sandbox.egress.dynamicGrants.enabled=true; static Envoy mode (the default) and backend=squid render no proctor channel and the hub applies decisions via direct CR patch" }}
-{{- end }}
-{{- $egressGateSet := or ((.Values.sandbox.egress).gateAddress) ((.Values.sandbox.egress).gateCAConfigMap) ((.Values.sandbox.egress).gateAudience) ((.Values.sandbox.egress).gateDNSServers) }}
-{{- if and $egressGateSet (ne $egressBackend "envoy") }}
-{{- /* Same fail-closed posture as the hub: gate knobs (EGR-01) only exist
-       on the envoy backend; rendering them under squid would silently
-       leave the gate off (PodConfig.Validate rejects gate knobs there
-       too), so refuse the render instead. */}}
-{{ fail "sandbox.egress.gate* knobs require sandbox.egress.backend=envoy; with backend=squid no egress-gate wiring is rendered and the hub rejects gate flags at startup" }}
+       Static Envoy mode (the default) renders no proctor channel, so
+       approvals=rpc without dynamicGrants.enabled=true would be a lie the
+       operator never sees. */}}
+{{ fail "sandbox.egress.approvals=rpc requires sandbox.egress.dynamicGrants.enabled=true; static Envoy mode (the default) renders no proctor channel and the hub applies decisions via direct CR patch" }}
 {{- end }}
 {{- /* EgressGrant RPC approval mode (issue #390): rpc-mode artifacts (hub
        RPC args, projected proctor token, proctor-ca mount, approve/deny RBAC
-       verbs) render ONLY with backend=envoy + approvals=rpc, so the patch
-       default keeps the pre-#390 render byte-stable. Paths mirror the hub
-       flag defaults (cmd/session-hub --k8s-egress-proctor-{ca,token}-file). */}}
-{{- $egressApprovalsRPC := and (eq $egressBackend "envoy") (eq $egressApprovals "rpc") -}}
+       verbs) render ONLY with dynamicGrants.enabled=true + approvals=rpc, so
+       the patch default keeps the pre-#390 render byte-stable. Paths mirror
+       the hub flag defaults (cmd/session-hub --k8s-egress-proctor-{ca,token}-file). */}}
+{{- $egressApprovalsRPC := and $egressDynamicGrants (eq $egressApprovals "rpc") -}}
 {{- $egressProctorCAFile := "/etc/proctor-ca/ca.crt" -}}
 {{- $egressProctorTokenFile := "/var/run/secrets/agentrunner/proctor-token/token" -}}
 apiVersion: apps/v1
@@ -92,7 +87,6 @@ spec:
             - --k8s-model-catalog-configmap={{ .Values.sandbox.modelCatalogConfigMap }}
             - --k8s-idle-pause-seconds={{ .Values.sandbox.idlePauseSeconds }}
             - --k8s-egress-backend={{ $egressBackend }}
-            {{- if eq $egressBackend "envoy" }}
             - --k8s-envoy-bootstrap-configmap={{ include "k8s-agents.envoySandboxPrefix" . }}-sandbox-envoy-bootstrap
             {{- if $egressDynamicGrants }}
             - --k8s-egress-dynamic-grants=true
@@ -145,7 +139,6 @@ spec:
             {{- end }}
             {{- with ((.Values.sandbox.egress).gateDNSServers) }}
             - --k8s-egress-gate-dns-servers={{ join "," . }}
-            {{- end }}
             {{- end }}
             - --wakeup-interval={{ .Values.wakeup.intervalSeconds | default 0 }}
           env:

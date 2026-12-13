@@ -11,8 +11,7 @@
 // from the agent env. Endpoints render only when their source is configured
 // (gateway Secret / non-empty spec.HubURL); with no
 // endpoint at all the injection is a strict no-op: the bootstrap stays
-// byte-identical and the tokens keep their legacy env projection (the squid
-// backend never injects at all).
+// byte-identical and the tokens keep their legacy env projection.
 //
 // Issue #413: the resolved endpoint set — and therefore the shared
 // sandbox-envoy-bootstrap ConfigMap rendered from it — is spec-independent:
@@ -188,8 +187,7 @@ func credentialTokenFile(key string) string {
 // advertised URL, constant across a deployment's sessions): the analyst
 // endpoint renders for every session kind and the hub endpoints carry stable
 // SDS secret names, so the shared bootstrap ConfigMap never mutates between
-// spawns (issue #413). The squid backend never resolves any endpoint (legacy
-// token-env behavior), and an empty spec.HubURL renders no hub-side endpoint
+// spawns (issue #413). An empty spec.HubURL renders no hub-side endpoint
 // (there is no store to upload to anyway).
 func (c PodConfig) credentialProxyEndpoints(spec hub.SpawnSpec) ([]egresswire.CredentialProxyEndpoint, error) {
 	c = c.WithDefaults()

@@ -546,16 +546,16 @@ func TestEnvoyBackendProctorTLSHubArgs(t *testing.T) {
 			t.Errorf("custom envoy render missing %q", want)
 		}
 	}
-	// Squid backend must not emit the envoy-only proctor TLS flags.
-	out = renderNoEgressEnvoy(t, helm)
+	// Default static envoy render must not emit decision-point proctor TLS flags.
+	out = renderDefaultStaticEnvoy(t, helm)
 	if strings.Contains(out, "--k8s-egress-proctor-ca-configmap") ||
 		strings.Contains(out, "--k8s-egress-proctor-token-audience") {
-		t.Errorf("default squid render must not emit proctor TLS flags:\n%s", out)
+		t.Errorf("default static envoy render must not emit proctor TLS flags:\n%s", out)
 	}
 }
 
-// renderNoEgressEnvoy renders the chart with default values (squid backend).
-func renderNoEgressEnvoy(t *testing.T, helm string) string {
+// renderDefaultStaticEnvoy renders the chart with default values (static envoy backend).
+func renderDefaultStaticEnvoy(t *testing.T, helm string) string {
 	t.Helper()
 	out, err := exec.Command(helm, "template", "rel", ".", "--namespace", "session-system").CombinedOutput()
 	if err != nil {
@@ -586,10 +586,29 @@ func TestEgressGrantRBACDefaultSingleNamespace(t *testing.T) {
 	}
 }
 
-func TestEnvoyBackendResourcesAbsentForSquid(t *testing.T) {
+func TestDefaultStaticEnvoyOmitsDecisionPointAndRejectsSquid(t *testing.T) {
 	out := renderChart(t)
 	if strings.Contains(out, "decision-point") {
-		t.Errorf("default squid render must not emit decision-point resources, got:\n%s", out)
+		t.Errorf("default static envoy render must not emit decision-point resources, got:\n%s", out)
+	}
+	if !strings.Contains(out, "--k8s-egress-backend=envoy") {
+		t.Errorf("default render must set --k8s-egress-backend=envoy, got:\n%s", out)
+	}
+	if strings.Contains(out, "squid") {
+		t.Errorf("default static envoy render must not reference squid, got:\n%s", out)
+	}
+
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping squid rejection test")
+	}
+	failOut, err := exec.Command(helm, "template", "rel", ".", "--namespace", "session-system",
+		"--set", "sandbox.egress.backend=squid").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected sandbox.egress.backend=squid to fail the render, got:\n%s", failOut)
+	}
+	if !strings.Contains(string(failOut), `sandbox.egress.backend="squid" has been retired`) {
+		t.Errorf("expected migration error for retired squid backend, got:\n%s", failOut)
 	}
 }
 
@@ -680,11 +699,9 @@ func TestProctorApprovalsRPCOverrides(t *testing.T) {
 	}
 }
 
-// TestProctorApprovalsRPCRequiresEnvoyBackendDynamicGrants proves
-// approvals=rpc fails the render under backend=squid (no proctor channel
-// exists there at all) and under backend=envoy without
-// dynamicGrants.enabled=true (static Envoy mode has no proctor either),
-// instead of silently downgrading to patch mode.
+// TestProctorApprovalsRPCRequiresDynamicGrants proves approvals=rpc fails the
+// render without dynamicGrants.enabled=true (static Envoy mode has no proctor
+// channel), instead of silently downgrading to patch mode.
 func TestProctorApprovalsRPCRequiresEnvoyBackend(t *testing.T) {
 	helm, err := exec.LookPath("helm")
 	if err != nil {
@@ -702,8 +719,8 @@ func TestProctorApprovalsRPCRequiresEnvoyBackend(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected %v to fail the render, got:\n%s", setArgs, out)
 		}
-		if !strings.Contains(string(out), `sandbox.egress.approvals=rpc requires sandbox.egress.backend=envoy with sandbox.egress.dynamicGrants.enabled=true`) {
-			t.Errorf("expected render error naming the backend=envoy + dynamicGrants requirement for %v, got:\n%s", setArgs, out)
+		if !strings.Contains(string(out), `sandbox.egress.approvals=rpc requires sandbox.egress.dynamicGrants.enabled=true`) {
+			t.Errorf("expected render error naming the dynamicGrants requirement for %v, got:\n%s", setArgs, out)
 		}
 	}
 }
@@ -727,15 +744,13 @@ func TestProctorApprovalsInvalidValueFails(t *testing.T) {
 }
 
 // TestEgressGateUnsetRenderUnchanged proves (issue #394) the gate-off
-// guarantee: with no gate* values set — neither on the default squid render
-// nor on the envoy-backend render — no --k8s-egress-gate-* arg and no
-// gate* value string appears anywhere, so the render stays byte-identical to
-// the pre-#394 chart (guard: the existing goldens above plus these absence
-// assertions).
+// guarantee: with no gate* values set on either the default render or
+// dynamicGrants render, no --k8s-egress-gate-* arg and no gate* value string
+// appears anywhere, so the render stays byte-identical to the pre-#394 chart.
 func TestEgressGateUnsetRenderUnchanged(t *testing.T) {
 	for name, out := range map[string]string{
-		"squid": renderChart(t),
-		"envoy": renderChart(t, "--set", "sandbox.egress.backend=envoy"),
+		"default-static-envoy": renderChart(t),
+		"explicit-envoy":       renderChart(t, "--set", "sandbox.egress.backend=envoy"),
 	} {
 		for _, banned := range []string{
 			"--k8s-egress-gate-address",
@@ -807,21 +822,21 @@ func TestEgressGateValuesRenderHubArgs(t *testing.T) {
 	}
 }
 
-// TestEgressGateRequiresEnvoyBackend proves gate* knobs under the default
-// backend=squid fail the render (the hub rejects gate knobs on squid too,
-// so a silent gate-off would be a lie the operator never sees).
+// TestEgressGateRequiresEnvoyBackend proves gate* knobs fail when paired
+// with the retired backend=squid (rejected by the backend=squid guard).
 func TestEgressGateRequiresEnvoyBackend(t *testing.T) {
 	helm, err := exec.LookPath("helm")
 	if err != nil {
 		t.Skip("helm not found on PATH; skipping chart render test")
 	}
 	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "sandbox.egress.backend=squid",
 		"--set", "sandbox.egress.gateAddress=egress-gate.egress-gate.svc.cluster.local:9443").CombinedOutput()
 	if err == nil {
 		t.Fatalf("expected gateAddress under backend=squid to fail the render, got:\n%s", out)
 	}
-	if !strings.Contains(string(out), "sandbox.egress.gate* knobs require sandbox.egress.backend=envoy") {
-		t.Errorf("expected render error naming the backend=envoy requirement, got:\n%s", out)
+	if !strings.Contains(string(out), `sandbox.egress.backend="squid" has been retired`) {
+		t.Errorf("expected render error rejecting retired squid backend, got:\n%s", out)
 	}
 }
 

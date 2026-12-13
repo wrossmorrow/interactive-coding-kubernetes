@@ -102,8 +102,8 @@ func (m *TokenManager) SetRPCLookup(fn func(sessionID string) (string, bool)) {
 
 // daemonToken returns the bearer the hub presents when it calls into a
 // session's pi-sessiond: the durable RPC token when an RPC lookup is
-// configured and holds one, else the session token (legacy behavior —
-// LocalSpawner and the squid backend still derive the daemon's RPC bearer
+// configured and holds one, else the session token (legacy fallback —
+// LocalSpawner and pre-EGR-14a sessions still derive the daemon's RPC bearer
 // from SESSION_HUB_TOKEN).
 func (m *TokenManager) daemonToken(sessionID string) (string, bool) {
 	m.mu.RLock()
