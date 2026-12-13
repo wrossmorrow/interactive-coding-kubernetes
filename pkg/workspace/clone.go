@@ -36,52 +36,84 @@ const (
 // the github-auth sidecar, so no token exists), it falls back to plain
 // `git clone` over HTTPS: public repos clone anonymously through the
 // envoy sidecar, but private repos still fail without credentials.
-// If branch is non-empty and exists on origin, it checks it out.
+// When AGENTRUNNER_GH_BROKER_URL is set (broker-mode agent containers), gh
+// repo clone and the gh credential helper are both rejected by the shim, so
+// cloning instead rides the gh-broker git smart-HTTP endpoint via an insteadOf
+// rewrite (see EGR-15b). If branch is non-empty and exists on origin, it
+// checks it out.
 func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 	repo = strings.TrimSpace(repo)
 	if dir == "" || repo == "" {
 		return nil
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-		return nil
+		// Idempotent convergence: an earlier run may have cloned successfully
+		// but failed to persist the broker insteadOf rewrite (pi-sessiond only
+		// logs that error). Re-apply it here so later `git push` / `git fetch`
+		// cannot silently bypass the broker for the life of the session.
+		return ensureBrokerRewrite(ctx, dir, repo)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create workdir %s: %w", dir, err)
 	}
 
 	// Normalize the clone URL: owner/name shorthand becomes the GitHub HTTPS URL.
-	cloneURL := repo
-	if !strings.Contains(repo, "://") && !strings.HasPrefix(repo, "git@") {
-		cloneURL = "https://github.com/" + strings.TrimPrefix(repo, "/") + ".git"
-	}
+	cloneURL := normalizeCloneURL(repo)
+
+	// Broker mode: AGENTRUNNER_GH_BROKER_URL is set only in broker-mode agent
+	// containers (gh-broker + the dual-mode gh shim). The shim rejects
+	// `gh repo clone` and `gh auth git-credential` there, so skip the gh path
+	// entirely and clone through the broker's git smart-HTTP endpoint instead.
+	brokerURL := strings.TrimSpace(os.Getenv("AGENTRUNNER_GH_BROKER_URL"))
+	brokerMode := brokerURL != ""
 
 	// Defense-in-depth for the sidecar startup-probe gate: if an http(s) proxy
 	// is configured for this URL, wait for it to accept TCP before cloning so
 	// `git clone` does not race the proxy sidecar's bind (which leaves /work/repo empty).
-	// No-op when no proxy applies (local dev, file:// URLs).
-	if err := waitForProxy(ctx, proxyForURL(cloneURL)); err != nil {
+	// In broker mode the wait targets the broker listener instead (it binds
+	// only after its first token mint). No-op when neither applies.
+	waitTarget := proxyForURL(cloneURL)
+	if brokerMode {
+		waitTarget = brokerURL
+	}
+	if err := waitForProxy(ctx, waitTarget); err != nil {
 		return fmt.Errorf("wait for egress proxy: %w", err)
 	}
 
 	var ghErr error
-	if ghPath, err := exec.LookPath("gh"); err == nil {
-		cmd := exec.CommandContext(ctx, ghPath, "repo", "clone", repo, dir)
-		if out, cerr := cmd.CombinedOutput(); cerr == nil {
-			// Configure repo-local git credential helper to invoke the gh wrapper on PATH
-			// (e.g. /usr/local/bin/gh) rather than `gh auth setup-git` (which resolves
-			// os.Executable() to /usr/local/lib/gh/gh and bypasses the /tokens/token shim)
-			// without mutating the caller's global ~/.gitconfig in local dev mode.
-			helper := "!" + ghPath + " auth git-credential"
-			if err := gitRun(ctx, dir, "config", "--local", "--add", "credential.https://github.com.helper", ""); err != nil {
-				return fmt.Errorf("reset git credential helper: %w", err)
+	if !brokerMode {
+		if ghPath, err := exec.LookPath("gh"); err == nil {
+			cmd := exec.CommandContext(ctx, ghPath, "repo", "clone", repo, dir)
+			if out, cerr := cmd.CombinedOutput(); cerr == nil {
+				// Configure repo-local git credential helper to invoke the gh wrapper on PATH
+				// (e.g. /usr/local/bin/gh) rather than `gh auth setup-git` (which resolves
+				// os.Executable() to /usr/local/lib/gh/gh and bypasses the /tokens/token shim)
+				// without mutating the caller's global ~/.gitconfig in local dev mode.
+				helper := "!" + ghPath + " auth git-credential"
+				if err := gitRun(ctx, dir, "config", "--local", "--add", "credential.https://github.com.helper", ""); err != nil {
+					return fmt.Errorf("reset git credential helper: %w", err)
+				}
+				if err := gitRun(ctx, dir, "config", "--local", "--add", "credential.https://github.com.helper", helper); err != nil {
+					return fmt.Errorf("configure git credential helper: %w", err)
+				}
+				return checkoutBranch(ctx, dir, branch)
+			} else {
+				ghErr = fmt.Errorf("gh repo clone %s: %w: %s", repo, cerr, strings.TrimSpace(string(out)))
 			}
-			if err := gitRun(ctx, dir, "config", "--local", "--add", "credential.https://github.com.helper", helper); err != nil {
-				return fmt.Errorf("configure git credential helper: %w", err)
-			}
-			return checkoutBranch(ctx, dir, branch)
-		} else {
-			ghErr = fmt.Errorf("gh repo clone %s: %w: %s", repo, cerr, strings.TrimSpace(string(out)))
 		}
+	}
+
+	// Broker-mode rewrite: only for GitHub HTTPS URLs. The rewrite maps
+	// https://github.com/ -> <brokerURL>/git so the clone (and every later
+	// git push/fetch, once persisted locally) rides the broker. The trailing
+	// slash in `url.<base>/.insteadOf` is load-bearing: git splits section
+	// variables on the last dot, so the subsection parses as `<base>/` and
+	// the rewrite lands on <base>/octo/cats rather than <base>octo/cats.
+	var brokerGitBase string
+	cloneArgs := []string{"clone", cloneURL, dir}
+	if brokerMode && isGitHubHTTPS(cloneURL) {
+		brokerGitBase = strings.TrimRight(brokerURL, "/") + "/git"
+		cloneArgs = []string{"-c", "url." + brokerGitBase + "/.insteadOf=https://github.com/", "clone", cloneURL, dir}
 	}
 
 	// Fall back to plain `git clone` over HTTPS (public repos clone
@@ -108,9 +140,17 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 				return fmt.Errorf("recreate workdir %s: %w", dir, err)
 			}
 		}
-		cmd := exec.CommandContext(ctx, "git", "clone", cloneURL, dir)
+		cmd := exec.CommandContext(ctx, "git", cloneArgs...)
 		out, cerr := cmd.CombinedOutput()
 		if cerr == nil {
+			// Persist the rewrite repo-locally so later plain
+			// `git push` / `git fetch` from the agent also ride the broker.
+			// If this fails, the error propagates but the next EnsureCloned
+			// invocation re-applies the rewrite (see ensureBrokerRewrite),
+			// so a failed persist cannot silently disable broker transport.
+			if err := ensureBrokerRewrite(ctx, dir, repo); err != nil {
+				return fmt.Errorf("persist broker insteadOf rewrite: %w", err)
+			}
 			return checkoutBranch(ctx, dir, branch)
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -127,6 +167,46 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 		return fmt.Errorf("git clone %s: %w: %s (gh fallback: %v)", cloneURL, lastErr, lastOut, ghErr)
 	}
 	return fmt.Errorf("git clone %s: %w: %s", cloneURL, lastErr, lastOut)
+}
+
+// normalizeCloneURL expands the owner/name shorthand to the GitHub HTTPS URL.
+func normalizeCloneURL(repo string) string {
+	if !strings.Contains(repo, "://") && !strings.HasPrefix(repo, "git@") {
+		return "https://github.com/" + strings.TrimPrefix(repo, "/") + ".git"
+	}
+	return repo
+}
+
+// ensureBrokerRewrite ensures the repo-local insteadOf rewrite exists in
+// broker mode, so subsequent plain `git push` / `git fetch` from the agent
+// also ride the broker. Idempotent and a no-op when broker mode is off or
+// the repo is not a GitHub HTTPS URL. Returning an error when the rewrite
+// cannot be persisted signals the failure to the caller while the repo
+// stays usable; the next invocation converges again.
+func ensureBrokerRewrite(ctx context.Context, dir, repo string) error {
+	brokerURL := strings.TrimSpace(os.Getenv("AGENTRUNNER_GH_BROKER_URL"))
+	if brokerURL == "" {
+		return nil
+	}
+	if !isGitHubHTTPS(normalizeCloneURL(repo)) {
+		return nil
+	}
+	key := "url." + strings.TrimRight(brokerURL, "/") + "/git/.insteadOf"
+	if out, err := gitRawOut(ctx, dir, "config", "--get", key); err == nil &&
+		strings.TrimSpace(string(out)) == "https://github.com/" {
+		return nil
+	}
+	return gitRun(ctx, dir, "config", "--local", key, "https://github.com/")
+}
+
+// isGitHubHTTPS reports whether repoURL is a GitHub HTTPS URL (the only URLs
+// the broker git transport rewrites).
+func isGitHubHTTPS(repoURL string) bool {
+	u, err := url.Parse(repoURL)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "https" && strings.EqualFold(u.Hostname(), "github.com")
 }
 
 // isTransientCloneError reports whether git clone output indicates a transient

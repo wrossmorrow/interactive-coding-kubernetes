@@ -40,7 +40,14 @@ func Inspect(ctx context.Context, dir string) GitState {
 	if dir == "" || !isGitRepo(ctx, dir) {
 		return st
 	}
-	if out, err := gitOut(ctx, dir, "remote", "get-url", "origin"); err == nil {
+	// Read the raw origin URL from config rather than `git remote get-url
+	// origin`: the latter expands url.insteadOf rewrites, so broker-mode
+	// clones (which persist a repo-local `url.<broker>/git/.insteadOf`
+	// rewrite, see EnsureCloned) would otherwise report the rewritten broker
+	// URL as the repo identity. Metadata.Repo (daemon-owned via this Inspect
+	// result) must stay `owner/repo` so PR auto-link (FindOpenPR) keeps
+	// working.
+	if out, err := gitOut(ctx, dir, "config", "--get", "remote.origin.url"); err == nil {
 		st.Repo = parseRepoName(out)
 	}
 	if out, err := gitOut(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && out != "" && out != "HEAD" {
