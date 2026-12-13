@@ -147,7 +147,17 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.boardWatermark = mark
+	// Only ever advance the mark: refreshUnclaimedRepos has concurrent
+	// callers (the per-sweep PollOnce path and the board_updated peer-sync
+	// catch-up), and out-of-order stores — caller A computing a later mark,
+	// caller B an earlier one storing last — would regress the high-water
+	// mark, making every later refresh re-decode the overlap window until
+	// the marks re-converge (and silently breaking any future caller that
+	// relies on monotonicity). No row is lost either way: the query window
+	// only grows and applyBoardSnapshotLocked is idempotent.
+	if mark.After(w.boardWatermark) {
+		w.boardWatermark = mark
+	}
 	return w.applyBoardSnapshotLocked(snap, skip)
 }
 
@@ -177,8 +187,12 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // not bump pull.updated_at, so the envelope-level stale guard above never
 // fires for them — a peer's envelope (or its own older webhook state) can
 // lack checks/runs this replica received, and replacing would silently drop
-// them from the board. Reviews merge per ID with the same guard (a cached
-// dismissed or strictly newer review wins).
+// them from the board. Like reviews, the checks/runs merges apply even to a
+// stale envelope: they are self-guarded (max Id per name / newest CreatedAt
+// per workflow key), so a stale record carrying checks/runs this replica
+// never saw still lands, and they can never regress newer cached state.
+// Reviews merge per ID with the same guard (a cached dismissed or strictly
+// newer review wins).
 func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
 	changed := false
 	now := time.Now()
@@ -329,33 +343,46 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 				}
 				w.reviewsData[key] = merged
 			}
-			if !stale {
-				if env.Pull != nil && env.Pull.HeadSHA != "" && len(env.Checks) > 0 {
-					ck := rec.Repo + "#" + env.Pull.HeadSHA
-					// Merge by name (max ID wins), never wholesale-replace: a
-					// check_run webhook never bumps pull.updated_at, so a peer's
-					// record can carry neither this replica's just-received
-					// checks nor newer same-name state, and replacing would drop
-					// entries from the board.
-					merged := mergeBoardChecks(w.checksData[ck], env.Checks)
-					if !jsonDeepEqual(w.checksData[ck], merged) {
-						changed = true
-					}
-					w.checksData[ck] = merged
+			// Checks and runs merge even for a stale envelope, like reviews
+			// above: the merges are self-guarded (max Id per name / newest
+			// CreatedAt per workflow key), so gating them behind the envelope
+			// stale guard would drop a stale record's checks/runs this replica
+			// never saw — check_run/workflow_run deliveries never bump
+			// pull.updated_at, which is exactly the gap these merges exist
+			// for. The stale guards inside the merges keep newer cached state
+			// from ever regressing.
+			if env.Pull != nil && env.Pull.HeadSHA != "" && len(env.Checks) > 0 {
+				ck := rec.Repo + "#" + env.Pull.HeadSHA
+				// Merge by name (max ID wins), never wholesale-replace: a
+				// check_run webhook never bumps pull.updated_at, so a peer's
+				// record can carry neither this replica's just-received
+				// checks nor newer same-name state, and replacing would drop
+				// entries from the board.
+				merged := mergeBoardChecks(w.checksData[ck], env.Checks)
+				if !jsonDeepEqual(w.checksData[ck], merged) {
+					changed = true
 				}
-				if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && (len(env.Runs) > 0 || env.RunsKnown) {
-					// Hydrate the run set's definitiveness regardless of whether
-					// the payload is empty: a definitively empty set (RunsKnown)
-					// must restore runsFetched, or the vacuous-terminal streak on
-					// this replica could never advance on 304-only sweeps.
-					// Runs merge by workflow key (newest CreatedAt wins), never
-					// wholesale-replace, for the same reason as checks above.
-					rk := rec.Repo + "#" + env.Pull.MergeCommitSHA
-					merged := mergeBoardRuns(w.runsData[rk], env.Runs)
-					if !jsonDeepEqual(w.runsData[rk], merged) {
-						changed = true
-					}
-					w.runsData[rk] = merged
+				w.checksData[ck] = merged
+			}
+			if env.Pull != nil && env.Pull.Merged && env.Pull.MergeCommitSHA != "" && (len(env.Runs) > 0 || env.RunsKnown) {
+				// Hydrate the run set's definitiveness regardless of whether
+				// the payload is empty: a definitively empty set (RunsKnown)
+				// must restore runsFetched, or the vacuous-terminal streak on
+				// this replica could never advance on 304-only sweeps.
+				// Runs merge by workflow key (newest CreatedAt wins), never
+				// wholesale-replace, for the same reason as checks above.
+				rk := rec.Repo + "#" + env.Pull.MergeCommitSHA
+				merged := mergeBoardRuns(w.runsData[rk], env.Runs)
+				if !jsonDeepEqual(w.runsData[rk], merged) {
+					changed = true
+				}
+				w.runsData[rk] = merged
+				if !stale {
+					// runsFetched stays gated on a non-stale envelope: its
+					// definitiveness signal describes the peer's OLDER fetch
+					// (and, on a stale record, possibly an older merge SHA), so
+					// the vacuous-terminal streak on this replica must only
+					// advance on evidence about its own current state.
 					w.runsFetched[rk] = true
 				}
 			}

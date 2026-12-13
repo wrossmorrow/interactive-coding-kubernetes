@@ -1572,3 +1572,153 @@ func TestBoardPollSplitRunDeliveryKeepsNewerRuns(t *testing.T) {
 		t.Fatalf("B main build after applying peer record = %+v, want the newer success ci.yml run", cards[0].MainBuild)
 	}
 }
+
+// TestBoardPollStaleEnvelopeStillMergesChecks covers the envelope-gate
+// asymmetry: check_run deliveries never bump pull.updated_at, so replica A
+// can write through an envelope carrying an OLDER pull.updated_at plus a
+// check replica B never saw (split delivery: A got the check_run, B got a
+// PR edit that advanced B's cached updated_at). The envelope-level stale
+// guard must not drop the checks: mergeBoardChecks is self-guarded (max Id
+// per name), so the merge applies even for a stale envelope — while the
+// stale PR payload itself must not regress B's newer state.
+func TestBoardPollStaleEnvelopeStillMergesChecks(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	meta := sessions.Metadata{
+		SessionID: "sess-441-stale-ck", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 73,
+	}
+	seedBoardMeta(t, store, meta)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	shared := state.NewMemoryBoardCacheStore()
+	ctx := context.Background()
+
+	// Replica B polls PR 73 to its NEWER state (updated_at 01-02).
+	fb := newFakeBoardFetcher()
+	fb.pulls["o/r#73"] = &hub.PullInfo{
+		Number: 73, Title: "PR-newer", State: "open", HeadSHA: "h73", Base: "main",
+		UpdatedAt: "2026-01-02T00:00:00Z",
+	}
+	wb := hub.NewTaskWatcher(srv, fb, time.Minute, hub.WithBoardCache(shared),
+		hub.WithWebhookBroadcastDebounce(0))
+	wb.PollOnce(ctx)
+
+	// Replica A (never polls) receives the OLDER pull delivery (updated_at
+	// 01-01) plus a check_run B never saw, and writes through the combined
+	// stale envelope.
+	fa := newFakeBoardFetcher()
+	wa := hub.NewTaskWatcher(srv, fa, time.Minute, hub.WithBoardCache(shared),
+		hub.WithWebhookBroadcastDebounce(0))
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "pull_request",
+		PullRequest: &hub.GitHubWebhookPullRequest{
+			Action: "opened", Number: 73, Title: "PR-older", State: "open", HeadSHA: "h73",
+			UpdatedAt: "2026-01-01T00:00:00Z",
+			Repo:      hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "check_run",
+		CheckRun: &hub.GitHubWebhookCheckRun{
+			Action: "completed", ID: 300, Name: "lint", Status: "completed",
+			Conclusion: "success", HeadSHA: "h73",
+			Repo: hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+
+	// B's refresh-only sweep applies A's stale envelope: the check must
+	// still merge, and B's newer PR state must not regress.
+	wb.PollOnce(ctx)
+	cards := wb.BoardCards([]sessions.Metadata{meta})
+	if len(cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(cards))
+	}
+	var lint *hub.BoardCheck
+	for i := range cards[0].Checks {
+		if cards[0].Checks[i].Name == "lint" {
+			lint = &cards[0].Checks[i]
+		}
+	}
+	if lint == nil || lint.Id != 300 || lint.Conclusion != "success" {
+		t.Fatalf("B checks after applying stale peer envelope = %+v, want lint(id=300) merged", cards[0].Checks)
+	}
+	if cards[0].PR == nil || cards[0].PR.Title != "PR-newer" {
+		t.Errorf("B PR after applying stale peer envelope = %+v, want the newer 01-02 state (PR-newer)", cards[0].PR)
+	}
+}
+
+// TestBoardPollStaleEnvelopeStillMergesRuns is the runs twin of
+// TestBoardPollStaleEnvelopeStillMergesChecks: a peer envelope carrying an
+// older pull.updated_at plus a workflow_run this replica never saw must
+// still merge its runs (mergeBoardRuns is self-guarded by newest CreatedAt
+// per workflow key), instead of being dropped wholesale by the envelope
+// stale guard.
+func TestBoardPollStaleEnvelopeStillMergesRuns(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	meta := sessions.Metadata{
+		SessionID: "sess-441-stale-rn", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 74,
+	}
+	seedBoardMeta(t, store, meta)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	shared := state.NewMemoryBoardCacheStore()
+	ctx := context.Background()
+
+	// Replica B polls merged PR 74 to its NEWER state (updated_at 01-02).
+	fb := newFakeBoardFetcher()
+	fb.pulls["o/r#74"] = &hub.PullInfo{
+		Number: 74, Title: "PR-newer", State: "closed", Merged: true, HeadSHA: "h74",
+		MergedAt: "2026-01-01T00:00:00Z", MergeCommitSHA: "m74", Base: "main",
+		UpdatedAt: "2026-01-02T00:00:00Z",
+	}
+	wb := hub.NewTaskWatcher(srv, fb, time.Minute, hub.WithBoardCache(shared),
+		hub.WithWebhookBroadcastDebounce(0))
+	wb.PollOnce(ctx)
+
+	// Replica A (never polls) receives the OLDER merged pull delivery
+	// (updated_at 01-01) plus a workflow_run on the merge commit B never
+	// saw, and writes through the combined stale envelope.
+	fa := newFakeBoardFetcher()
+	wa := hub.NewTaskWatcher(srv, fa, time.Minute, hub.WithBoardCache(shared),
+		hub.WithWebhookBroadcastDebounce(0))
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "pull_request",
+		PullRequest: &hub.GitHubWebhookPullRequest{
+			Action: "closed", Number: 74, Title: "PR-older", State: "closed", HeadSHA: "h74",
+			UpdatedAt: "2026-01-01T00:00:00Z", Merged: true, MergedAt: "2026-01-01T00:00:00Z",
+			MergeCommitSHA: "m74", Base: struct {
+				Ref string `json:"ref"`
+			}{Ref: "main"},
+			Repo: hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+	wa.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "workflow_run",
+		WorkflowRun: &hub.GitHubWebhookWorkflowRun{
+			Action: "completed", Event: "push", ID: 7, Name: "CI",
+			Path: ".github/workflows/ci.yml", HeadSHA: "m74", Status: "completed",
+			Conclusion: "success", HTMLURL: "http://x/ci-74",
+			CreatedAt: "2026-01-01T00:00:00Z",
+			Repo:      hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+
+	// B's refresh-only sweep applies A's stale envelope: the run must still
+	// merge onto the card, and B's newer PR state must not regress.
+	wb.PollOnce(ctx)
+	cards := wb.BoardCards([]sessions.Metadata{meta})
+	if len(cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(cards))
+	}
+	if cards[0].MainBuild == nil || cards[0].MainBuild.Conclusion != "success" || cards[0].MainBuild.HTMLURL != "http://x/ci-74" {
+		t.Fatalf("B main build after applying stale peer envelope = %+v, want the peer's ci.yml run merged", cards[0].MainBuild)
+	}
+	if cards[0].PR == nil || cards[0].PR.Title != "PR-newer" {
+		t.Errorf("B PR after applying stale peer envelope = %+v, want the newer 01-02 state (PR-newer)", cards[0].PR)
+	}
+}
