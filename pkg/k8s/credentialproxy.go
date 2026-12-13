@@ -9,10 +9,19 @@
 // per-endpoint sds-<slug>.yaml rotation invariant, EGR-01), and the consumer
 // env URL rewritten to the loopback prefix while the bearer env is dropped
 // from the agent env. Endpoints render only when their source is configured
-// (gateway Secret / non-empty spec.HubURL / analyst session kind); with no
+// (gateway Secret / non-empty spec.HubURL); with no
 // endpoint at all the injection is a strict no-op: the bootstrap stays
 // byte-identical and the tokens keep their legacy env projection (the squid
 // backend never injects at all).
+//
+// Issue #413: the resolved endpoint set — and therefore the shared
+// sandbox-envoy-bootstrap ConfigMap rendered from it — is spec-independent:
+// the analyst hop/SDS render for EVERY envoy pod (never session-kind
+// gated), and the hub-side endpoints carry stable per-deployment SDS secret
+// names (hubCredentialSDSName) instead of the per-session Secret name, so
+// concurrent analyst + interactive sessions never rewrite the shared CM.
+// The per-session bearer Secret is sourced at projection time in
+// credentialVolume (per-pod), never inside the shared CM content.
 package k8s
 
 import (
@@ -48,7 +57,10 @@ const (
 	sessionSinkCredentialSlug   = "session-sink"
 	sessionSinkCredentialPrefix = "/session-sink"
 	// analystCredentialSlug / analystCredentialPrefix name the analyst
-	// archive-read endpoint (issue #407), rendered for analyst sessions only.
+	// archive-read endpoint (issue #407). Since issue #413 the endpoint
+	// renders for EVERY envoy pod (not just analyst sessions) so the shared
+	// bootstrap ConfigMap never changes shape with the session kind; the
+	// hop is simply unused by sessions that never dial /analyst.
 	analystCredentialSlug   = "analyst"
 	analystCredentialPrefix = "/analyst"
 
@@ -123,6 +135,20 @@ func gatewayCredentialEndpoint(cfg PodConfig) (egresswire.CredentialProxyEndpoin
 	return parseCredentialEndpoint(gatewayCredentialSlug, gatewayCredentialPrefix, cfg.GatewayEndpoint, cfg.GatewaySecretName, cfg.GatewaySecretKey, "gateway")
 }
 
+// hubCredentialSDSName returns the Envoy-side SDS secret name for a hub-side
+// credential endpoint (issue #413): a stable, per-deployment label derived
+// from the endpoint slug, deliberately NOT the per-session Kubernetes Secret
+// name. The SDS DiscoveryResponse name only has to match the credential_injector
+// lookup in the bootstrap — the actual bearer bytes ride the projected token
+// file (gateway-... / session-sink-token / analyst-analyst-token), whose
+// contents come from the per-session Secret at volume-projection time
+// (credentialProjectionSecretName). Keeping this spec-independent is what lets
+// the shared sandbox-envoy-bootstrap ConfigMap survive concurrent sessions
+// of different kinds and session IDs without a per-spawn rewrite.
+func hubCredentialSDSName(slug string) string {
+	return "sandbox-" + slug + "-token"
+}
+
 // credentialTokenFile sanitizes the gateway Secret key into a projected
 // filename: lowercase, non [a-z0-9._-] characters folded to '-', leading dots
 // (kubelet-reserved ".." prefixes) trimmed, empty result falling back to
@@ -155,12 +181,16 @@ func credentialTokenFile(key string) string {
 //   - the session-sink endpoint (archive ingest) whenever the sandbox has a
 //     usable spec.HubURL — pi-sessiond uploads hop through the proxy and
 //     SESSION_HUB_TOKEN stays out of the agent container;
-//   - the analyst endpoint for analyst sessions, sourced from the same
-//     per-session Secret's analyst-token key.
+//   - the analyst endpoint, sourced from the same per-session Secret's
+//     analyst-token key.
 //
-// The squid backend never resolves any endpoint (legacy token-env behavior),
-// and an empty spec.HubURL renders no hub-side endpoint (there is no store
-// to upload to anyway).
+// The resolved set is spec-independent apart from spec.HubURL (the hub's own
+// advertised URL, constant across a deployment's sessions): the analyst
+// endpoint renders for every session kind and the hub endpoints carry stable
+// SDS secret names, so the shared bootstrap ConfigMap never mutates between
+// spawns (issue #413). The squid backend never resolves any endpoint (legacy
+// token-env behavior), and an empty spec.HubURL renders no hub-side endpoint
+// (there is no store to upload to anyway).
 func (c PodConfig) credentialProxyEndpoints(spec hub.SpawnSpec) ([]egresswire.CredentialProxyEndpoint, error) {
 	c = c.WithDefaults()
 	if c.EgressBackend != EgressBackendEnvoy {
@@ -178,7 +208,7 @@ func (c PodConfig) credentialProxyEndpoints(spec hub.SpawnSpec) ([]egresswire.Cr
 	if hubURL == "" {
 		return eps, nil
 	}
-	sink, err := parseCredentialEndpoint(sessionSinkCredentialSlug, sessionSinkCredentialPrefix, hubURL, TokenSecretName(spec.SessionID), sessionTokenSecretKey, "session-hub")
+	sink, err := parseCredentialEndpoint(sessionSinkCredentialSlug, sessionSinkCredentialPrefix, hubURL, hubCredentialSDSName(sessionSinkCredentialSlug), sessionTokenSecretKey, "session-hub")
 	if err != nil {
 		return nil, err
 	}
@@ -186,13 +216,18 @@ func (c PodConfig) credentialProxyEndpoints(spec hub.SpawnSpec) ([]egresswire.Cr
 		return nil, err
 	}
 	eps = append(eps, sink)
-	if spec.SessionKind == sessions.KindAnalyst {
-		analyst, err := parseCredentialEndpoint(analystCredentialSlug, analystCredentialPrefix, hubURL, TokenSecretName(spec.SessionID), analystTokenSecretKey, "session-hub analyst")
-		if err != nil {
-			return nil, err
-		}
-		eps = append(eps, analyst)
+	// The analyst endpoint renders for EVERY envoy pod (issue #413): a
+	// session-kind gate here would flip the shared bootstrap ConfigMap back
+	// and forth between shapes on every interactive spawn, deleting
+	// sds-analyst.yaml from running analyst pods' projection. An
+	// interactive pod's /analyst hop is harmless: its Secret carries no
+	// analyst-token, the hop is never dialed, and an unauthenticated /analyst
+	// request is rejected by the hub's authz anyway.
+	analyst, err := parseCredentialEndpoint(analystCredentialSlug, analystCredentialPrefix, hubURL, hubCredentialSDSName(analystCredentialSlug), analystTokenSecretKey, "session-hub analyst")
+	if err != nil {
+		return nil, err
 	}
+	eps = append(eps, analyst)
 	return eps, nil
 }
 
@@ -256,6 +291,20 @@ func credentialSecretKeyForSlug(cfg PodConfig, slug string) string {
 	return ""
 }
 
+// credentialProjectionSecretName returns the Kubernetes Secret a credentialed
+// endpoint's bearer is projected from: the gateway Secret for the gateway
+// endpoint, the per-session token Secret for the hub-side endpoints (issue
+// #413: the endpoint's SDS secret name is a stable per-deployment label —
+// hubCredentialSDSName — while the per-session Secret name stays out of the
+// shared ConfigMap and is resolved here, per pod).
+func credentialProjectionSecretName(spec hub.SpawnSpec, ep egresswire.CredentialProxyEndpoint) string {
+	switch ep.Slug {
+	case sessionSinkCredentialSlug, analystCredentialSlug:
+		return TokenSecretName(spec.SessionID)
+	}
+	return ep.SecretName
+}
+
 // credentialVolume renders the one projected volume the credentialed bearers
 // ride into envoy (uid 101, never into agent/decision-point/github-auth):
 // one Secret projection per distinct bearer Secret (each endpoint's key as a
@@ -264,7 +313,16 @@ func credentialSecretKeyForSlug(cfg PodConfig, slug string) string {
 // (egresswire.DefaultCredentialSDSDir) so kubelet's symlink swap and Envoy's
 // watched_directory SDS reload stay in lockstep — the same-directory rotation
 // invariant of the EGR-01 egress-gate-token volume.
-func credentialVolume(cfg PodConfig, eps []egresswire.CredentialProxyEndpoint) corev1.Volume {
+//
+// The Secret projection resolves each endpoint's bearer Secret per session
+// (credentialProjectionSecretName); the analyst token item is projected only
+// for analyst sessions because BuildTokenSecret stores the analyst-token key
+// only there — the projection stays non-optional (fail-closed on a missing
+// bearer key) instead of wedging interactive pods on a key their Secret never
+// carries. The shared sds-analyst.yaml document still projects for every pod
+// (it lives in the spec-independent shared ConfigMap); an unresolved analyst
+// credential is harmless for sessions that never dial /analyst.
+func credentialVolume(cfg PodConfig, spec hub.SpawnSpec, eps []egresswire.CredentialProxyEndpoint) corev1.Volume {
 	// v0.5.1 (upstream #347): one one-resource DiscoveryResponse per endpoint
 	// keyed by sds-<slug>.yaml instead of the shared multi-resource sds.yaml.
 	// Files land world-readable (kubelet's default Secret-projection mode):
@@ -281,15 +339,22 @@ func credentialVolume(cfg PodConfig, eps []egresswire.CredentialProxyEndpoint) c
 		if key == "" {
 			continue
 		}
-		sp, ok := byName[ep.SecretName]
-		if !ok {
-			sp = &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: ep.SecretName}}
-			byName[ep.SecretName] = sp
-			secretNames = append(secretNames, ep.SecretName)
-		}
-		sp.Items = append(sp.Items, corev1.KeyToPath{Key: key, Path: ep.TokenFile})
 		sdsFile := egresswire.CredentialSDSFileForSlug(ep.Slug)
 		sdsItems = append(sdsItems, corev1.KeyToPath{Key: sdsFile, Path: sdsFile})
+		if ep.Slug == analystCredentialSlug && spec.SessionKind != sessions.KindAnalyst {
+			// Interactive/planner sessions' Secrets carry no analyst-token
+			// key (issue #413): project the shared SDS document but skip the
+			// bearer file so the non-optional projection never fails.
+			continue
+		}
+		secretName := credentialProjectionSecretName(spec, ep)
+		sp, ok := byName[secretName]
+		if !ok {
+			sp = &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: secretName}}
+			byName[secretName] = sp
+			secretNames = append(secretNames, secretName)
+		}
+		sp.Items = append(sp.Items, corev1.KeyToPath{Key: key, Path: ep.TokenFile})
 	}
 	for _, name := range secretNames {
 		sources = append(sources, corev1.VolumeProjection{Secret: byName[name]})

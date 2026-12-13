@@ -502,6 +502,15 @@ func BuildEgressConfigMap(cfg PodConfig, hubURL string) *corev1.ConfigMap {
 // is stored under its own key for the egress-creds volume to project. With
 // no credentialed endpoint the injection is a
 // strict no-op and the payload stays byte-identical.
+//
+// The rendered content is spec-independent (issue #413): the analyst hop and
+// its SDS document render for every envoy pod regardless of
+// spec.SessionKind, and the hub-side endpoints carry stable per-deployment
+// SDS secret names (hubCredentialSDSName) rather than the per-session Secret
+// name, so only cfg (plus the hub's own constant HubURL) can change the
+// payload — concurrent sessions never rewrite the shared ConfigMap, and the
+// per-session bearer Secret is sourced per pod at projection time
+// (credentialVolume).
 func BuildEnvoyBootstrapConfigMap(cfg PodConfig, spec hub.SpawnSpec) (*corev1.ConfigMap, error) {
 	cfg = cfg.WithDefaults()
 	gate := cfg.egressGateOptions()
@@ -982,7 +991,7 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		// mounted ONLY in envoy.
 		volumes = append(volumes, envoySidecarVolumes(cfg)...)
 		if len(credEps) > 0 {
-			volumes = append(volumes, credentialVolume(cfg, credEps))
+			volumes = append(volumes, credentialVolume(cfg, spec, credEps))
 		}
 	} else {
 		volumes = append(volumes,
