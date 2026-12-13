@@ -1460,11 +1460,11 @@ function renderCardTelemetry(card) {
   return col;
 }
 
-// ── Diff & Review tab (issue #286) ────────────────────────────────
+// ── Review / Diff tabs (issue #286; split in issue #419) ──────────
 // Module-level tab/view state for the Card Detail sub-view: it survives the
 // SSE-driven in-place re-render (renderBoard → renderCardDetail) and resets
 // to "overview" whenever a card is (re)opened (applyBoardTaskHash).
-let cardDetailTab = "overview"; // "overview" | "diff"
+let cardDetailTab = "overview"; // "overview" | "review" | "diff"
 let cardDiffView = "unified";   // "unified" | "split"
 
 // Which diff file rows are expanded (diffFileKey per row). Module-level like
@@ -1834,7 +1834,7 @@ function cardPrActionsAllowed(card) {
   return boardPROpen(card);
 }
 
-// PR action buttons for the Diff & Review tab: Approve (also triggers the
+// PR action buttons for the Review tab: Approve (also triggers the
 // policy-gated automerge workflow), Enable/Disable auto-merge (label derived
 // from the card's automerge label), and Squash & Merge (confirm() first;
 // upstream 405 merge-conflict messages surface in the feedback line). Every
@@ -1896,26 +1896,39 @@ function renderPrActions(card, prN) {
   return wrap;
 }
 
-// The full "Diff & Review" tab pane. No PR → the empty state with the issue
-// link; otherwise the action row (gated), the diff panel, and the reviews.
-function renderDiffReviewTab(card) {
+// The no-PR empty state shared by the Review and Diff panes (issue #419):
+// one line + the issue link. Both panes render it, so the combined pane's
+// old behavior (no pr-diff fetch without a PR) holds for each.
+function renderNoPrPane(card) {
   const wrap = el("div", "card-diff-tab");
-  const prN = boardPRNumber(card);
-  if (!prN) {
-    wrap.append(el("div", "card-diff-empty", "No PR on this card yet."));
-    const issueN = boardIssueN(card);
-    if (issueN > 0) {
-      const a = el("a", "board-link", `issue #${issueN}`);
-      a.href = (card.issue && card.issue.html_url) || `https://github.com/${card.repo || ""}/issues/${issueN}`;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      wrap.append(a);
-    }
-    return wrap;
+  wrap.append(el("div", "card-diff-empty", "No PR on this card yet."));
+  const issueN = boardIssueN(card);
+  if (issueN > 0) {
+    const a = el("a", "board-link", `issue #${issueN}`);
+    a.href = (card.issue && card.issue.html_url) || `https://github.com/${card.repo || ""}/issues/${issueN}`;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    wrap.append(a);
   }
+  return wrap;
+}
+
+// The "Review" pane (issue #419 split): gated PR actions + review threads.
+function renderReviewTab(card) {
+  const prN = boardPRNumber(card);
+  if (!prN) return renderNoPrPane(card);
+  const wrap = el("div", "card-diff-tab");
   if (cardPrActionsAllowed(card)) wrap.append(renderPrActions(card, prN));
-  wrap.append(renderPrDiffPanel(card, prN));
   wrap.append(renderPrReviews(card));
+  return wrap;
+}
+
+// The "Diff" pane (issue #419 split): the changed-files diff panel only.
+function renderDiffTab(card) {
+  const prN = boardPRNumber(card);
+  if (!prN) return renderNoPrPane(card);
+  const wrap = el("div", "card-diff-tab");
+  wrap.append(renderPrDiffPanel(card, prN));
   return wrap;
 }
 
@@ -2017,9 +2030,9 @@ function renderCardDetail(card) {
   head.append(actions);
   detail.append(head);
 
-  // Tab bar (issue #286): Overview keeps the two-column layout; Diff & Review
-  // is always visible. Tab switches re-render the detail in place; the
-  // module-level cardDetailTab survives SSE-driven re-renders.
+  // Tab bar (issues #286/#419): Overview keeps the two-column layout; Review
+  // and Diff each own one pane. Tab switches re-render the detail in place;
+  // the module-level cardDetailTab survives SSE-driven re-renders.
   const tabbar = el("div", "card-detail-tabs");
   const mkTab = (id, label) => {
     const t = el("button", "card-detail-tab" + (cardDetailTab === id ? " active" : ""), label);
@@ -2032,12 +2045,16 @@ function renderCardDetail(card) {
     };
     return t;
   };
-  tabbar.append(mkTab("overview", "Overview"), mkTab("diff", "Diff & Review"));
+  tabbar.append(mkTab("overview", "Overview"), mkTab("review", "Review"), mkTab("diff", "Diff"));
   detail.append(tabbar);
 
   if (cardDetailTab === "diff") {
     const pane = el("div", "card-detail-diff");
-    pane.append(renderDiffReviewTab(card));
+    pane.append(renderDiffTab(card));
+    detail.append(pane);
+  } else if (cardDetailTab === "review") {
+    const pane = el("div", "card-detail-review");
+    pane.append(renderReviewTab(card));
     detail.append(pane);
   } else {
     const body = el("div", "card-detail-body");

@@ -893,7 +893,7 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .card-run-fail { color: var(--error); }
 .card-run .bact { align-self: flex-start; }
 
-/* ── Card Detail "Diff & Review" tab (issue #286) ── */
+/* ── Card Detail Review / Diff tabs (issue #286; split in #419) ── */
 .card-detail-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--borderMuted); }
 .card-detail-tab {
   background: none; border: none; border-bottom: 2px solid transparent;
