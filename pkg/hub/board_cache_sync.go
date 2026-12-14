@@ -68,8 +68,11 @@ func forgeIsGitHub(forge string) bool { return forge == "" || forge == boardCach
 // re-read of unclaimed repos lives in refreshUnclaimedRepos). Fail-open: a
 // LoadBoardCache error
 // is logged and the sweep proceeds with today's empty-cache behavior.
-// Hydration never marks the sweep changed — the same sweep's fetches
-// (revalidating against the stored ETags) drive change detection.
+// Hydration never marks the sweep changed — the same sweep's fetches drive
+// change detection. Hydration imports payload records only: stored ETags
+// belong to other processes' auth tokens and are never imported (see
+// applyBoardSnapshotLocked's token-scoped ETag note), so the first sweep
+// after hydration cold-fetches rather than burning 200s on dead ETags.
 // Returns whether any applied payload record differed from the in-memory
 // state: the first-PollOnce caller ignores it (sweep change detection is
 // fetch-driven), while the peer-sync catch-up uses it to gate its
@@ -177,16 +180,27 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // count. On one-shot hydration the result is deliberately ignored: the same
 // sweep's fetches drive change detection.
 //
+// Token-scoped ETags (#454): w.etags is strictly process-local — ETags are
+// NEVER imported from the shared store, here or on warm hydration. GitHub's
+// REST API incorporates the auth token into the weak ETags (W/"…") it
+// mints, so an ETag stored by replica A (or by a pre-restart process) is
+// rejected — 200 instead of 304 — when replayed under a different token;
+// importing peers' ETags destroyed each replica's warm 304 set and burned
+// the rate limit on cross-token 304→200 bounces. The write-through paths
+// (upsertRepoCache/upsertIssueCache/upsertPRCacheErr) still persist the
+// local process's ETags, so the store keeps ETag-preserving upsert
+// semantics; this apply path simply never reads them back.
+//
 // Stale-record guard (multi-replica write-through, #265): a webhook POST
 // landing on a replica that does not poll the repo upserts the payload's
 // GitHub state to the store stamped changed_at = now(), so the shared store
 // can hold older state (older updated_at/submitted_at) under a newer
 // changed_at. A store record strictly older than the receiver's in-memory
 // entry — by updated_at for issues/PRs, by submitted_at per review ID —
-// never overwrites it (nor restores its ETags): the receiver's own still-
-// valid ETag would 304 the repair fetch and the stale state would persist
-// (a merged card flipping back to "open" forever, since merged PRs change
-// no more on GitHub). Merge evidence stays exempt, mirroring the
+// never overwrites it: the receiver's own still-valid state must not be
+// regressed by an older record (a merged card flipping back to "open"
+// forever, since merged PRs change no more on GitHub). Merge evidence stays
+// exempt, mirroring the
 // board_webhooks.go stale guards: a late merged delivery on a stale record
 // still lands on the newer cached PR.
 //
@@ -205,8 +219,8 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // Repo-row freshness guard (#441 review): unlike issues/PRs, the repos row
 // carries no payload-level version (updated_at) to compare — it is
 // last-write-wins across replicas — so a peer whose fetch predates a
-// GitHub-side change could overwrite this replica's fresher tags, automerge
-// policy, and the ETags that guard the next fetch. Guard it with the row's
+// GitHub-side change could overwrite this replica's fresher tags and
+// automerge policy. Guard it with the row's
 // store-assigned changed_at stamp instead (RepoCacheRecord.ChangedAt):
 // a row stamped at or before this replica's last local repo-row write
 // (repoLocalAt, stamped by upsertRepoCache) is older than the local state
@@ -225,7 +239,7 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // with two concurrent callers (the PollOnce sweep and the peer-sync
 // catch-up) one can load v1 of a repo row while another loads v2 (a commit
 // landing between the two loads); if v1's apply lands after v2's, tags/
-// policy/ETags regress to v1 with no payload-level guard behind them
+// policy regress to v1 with no payload-level guard behind them
 // (unlike issues/PRs' updated_at or checks/runs' max-Id/CreatedAt merges).
 // Track the newest applied store row's changed_at per repo (repoAppliedAt,
 // set in this loop under w.mu) and skip store rows not strictly newer than
@@ -274,24 +288,16 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		// for the repo (repoAppliedAt) — either stamp being newer means the
 		// row is older than state this replica already holds (its own
 		// write-through or a concurrent caller's newer apply), and applying
-		// it would regress the in-memory tags/policy/ETags.
+		// it would regress the in-memory tags/policy.
 		if local := w.repoLocalAt[rec.Repo]; !rec.ChangedAt.IsZero() && !local.IsZero() && !rec.ChangedAt.After(local) {
 			continue
 		}
 		if applied := w.repoAppliedAt[rec.Repo]; !rec.ChangedAt.IsZero() && !applied.IsZero() && !rec.ChangedAt.After(applied) {
 			continue
 		}
-		for kind, v := range rec.ETags {
-			// The open-issues ETag is deliberately not hydrated: the repos row
-			// does not persist the open-issue list payload, so restoring the
-			// ETag would make the first sweep a 304 and leave openIssuesData
-			// empty — zero-session backlog cards would silently vanish until a
-			// real issue change busts the ETag. Force a full re-fetch instead.
-			if kind == "open_issues" {
-				continue
-			}
-			w.etags[kind+":"+rec.Repo] = v
-		}
+		// rec.ETags is deliberately not imported (token-scoped per process,
+		// #454): the payload guards below protect the columns; the ETags stay
+		// process-local.
 		if len(rec.Tags) > 0 {
 			var tags []BoardRelease
 			if json.Unmarshal(rec.Tags, &tags) == nil {
@@ -357,7 +363,7 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		if cached := w.issueData[key]; cached != nil {
 			// Stale-record guard: a store record strictly older than the
 			// in-memory issue (older updated_at, both known) must not regress
-			// it — nor restore its ETag, which belongs to the older state.
+			// it. rec.ETag is never imported (token-scoped, #454).
 			if cachedAt := parseCacheTime(cached.UpdatedAt); !cachedAt.IsZero() {
 				if recordAt := parseCacheTime(info.UpdatedAt); !recordAt.IsZero() && cachedAt.After(recordAt) {
 					continue
@@ -368,9 +374,6 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 			changed = true
 		}
 		w.issueData[key] = &info
-		if rec.ETag != "" {
-			w.etags["issue:"+key] = rec.ETag
-		}
 	}
 	for _, rec := range snap.PRs {
 		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
@@ -383,13 +386,11 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 			haveEnv = json.Unmarshal(rec.Data, &env) == nil
 		}
 		// Stale-record guard: a store record strictly older than the
-		// in-memory PR (older updated_at, both known) must not regress it —
-		// and must not restore its ETags, which belong to the older state
-		// (restoring them would pair them with the newer in-memory payload
-		// and 304 the repair fetch). Merge evidence is exempt (mirrors the
-		// webhookPullRequest stale guard): a late merged delivery on a stale
-		// record still lands on the newer cached PR, carrying only the merge
-		// fields over.
+		// in-memory PR (older updated_at, both known) must not regress it.
+		// rec.ETags is never imported (token-scoped, #454). Merge evidence is
+		// exempt (mirrors the webhookPullRequest stale guard): a late merged
+		// delivery on a stale record still lands on the newer cached PR,
+		// carrying only the merge fields over.
 		stale := false
 		if haveEnv && env.Pull != nil {
 			if cached := w.prData[key]; cached != nil {
@@ -407,22 +408,6 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 							cached.MergedAt = env.Pull.MergedAt
 						}
 						changed = true
-					}
-				}
-			}
-		}
-		if !stale {
-			for kind, v := range rec.ETags {
-				switch kind {
-				case "pr", "files", "pr-reviews":
-					w.etags[kind+":"+key] = v
-				case "checks":
-					if rec.HeadSHA != "" {
-						w.etags["checks:"+rec.Repo+"#"+rec.HeadSHA] = v
-					}
-				case "runs":
-					if rec.MergeCommitSHA != "" {
-						w.etags["runs:"+rec.Repo+"#"+rec.MergeCommitSHA] = v
 					}
 				}
 			}
