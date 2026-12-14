@@ -356,3 +356,49 @@ func TestEgressGateFlagDefaultsValidate(t *testing.T) {
 		}
 	})
 }
+
+// TestEgressSinkFlagDefaultsValidate covers the issue-#447 flag→PodConfig
+// mapping: the --k8s-egress-sink-address / --k8s-egress-sink-namespace flags
+// feed k8s.PodConfig.EgressSinkAddress / EgressSinkNamespace verbatim, sink-off
+// defaults must validate on envoy, a sink namespace without an address and a
+// malformed sink address must fail at startup (PodConfig.Validate).
+func TestEgressSinkFlagDefaultsValidate(t *testing.T) {
+	mirrorWiring := func(address, namespace string) k8s.PodConfig {
+		// Mirror main.go's wiring of the sink flags into the PodConfig.
+		return k8s.PodConfig{
+			Namespace:           "interactive-sessions",
+			ImageRepository:     "registry.example.com/k8s-agents-sandbox-go",
+			EgressBackend:       "envoy",
+			EgressSinkAddress:   address,
+			EgressSinkNamespace: namespace,
+		}
+	}
+	t.Run("sink-off defaults validate on envoy", func(t *testing.T) {
+		if err := mirrorWiring("", "").Validate(); err != nil {
+			t.Fatalf("sink-off PodConfig must validate, got %v", err)
+		}
+	})
+	t.Run("sink address alone defaults the sink namespace", func(t *testing.T) {
+		podCfg := mirrorWiring("egress-sink.egress-sink.svc.cluster.local:9090", "")
+		if err := podCfg.Validate(); err != nil {
+			t.Fatalf("sink-address-only PodConfig must validate (namespace defaults to %q), got %v", k8s.DefaultEgressSinkNamespace, err)
+		}
+		if got := podCfg.EgressSinkNamespace; got != "" {
+			t.Errorf("main.go must pass the flag value verbatim, got %q", got)
+		}
+	})
+	t.Run("sink namespace without address rejected", func(t *testing.T) {
+		err := mirrorWiring("", "egress-sink").Validate()
+		if err == nil || !strings.Contains(err.Error(), "EgressSinkAddress is empty") {
+			t.Fatalf("expected namespace-without-address rejection, got: %v", err)
+		}
+	})
+	t.Run("malformed sink address rejected", func(t *testing.T) {
+		for _, addr := range []string{"egress-sink", "egress-sink:https", "egress-sink:0"} {
+			err := mirrorWiring(addr, "").Validate()
+			if err == nil {
+				t.Fatalf("expected rejection of malformed sink address %q", addr)
+			}
+		}
+	})
+}

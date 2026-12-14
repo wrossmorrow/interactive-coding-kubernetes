@@ -1035,3 +1035,64 @@ func TestStaticEnvoyModeWarnsOnLegacyDynamicKnobs(t *testing.T) {
 		t.Errorf("dynamicGrants.enabled=true render must not emit migration notices, got:\n%s", dynamic)
 	}
 }
+
+// TestEgressSinkUnsetRenderUnchanged proves (issue #447) the sink-off
+// guarantee: with no sink* values set, no --k8s-egress-sink-* arg appears in
+// the rendered Deployment, so the arg list stays byte-identical to the
+// pre-#447 chart.
+func TestEgressSinkUnsetRenderUnchanged(t *testing.T) {
+	for name, out := range map[string]string{
+		"default-static-envoy": renderChart(t),
+		"explicit-envoy":       renderChart(t, "--set", "sandbox.egress.backend=envoy"),
+	} {
+		for _, banned := range []string{
+			"--k8s-egress-sink-address",
+			"--k8s-egress-sink-namespace",
+		} {
+			if strings.Contains(out, banned) {
+				t.Errorf("%s sink-off render must not contain %q, got:\n%s", name, banned, out)
+			}
+		}
+	}
+}
+
+// TestEgressSinkValuesRenderHubArgs asserts (issue #447) that with
+// sandbox.egress.sinkAddress set, the session-hub Deployment carries
+// --k8s-egress-sink-address, and that sinkNamespace renders only when set
+// (empty falls back to the hub default egress-sink, so a sinkAddress-only
+// render emits only the address arg).
+func TestEgressSinkValuesRenderHubArgs(t *testing.T) {
+	out := renderChart(t,
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.sinkAddress=egress-sink.egress-sink.svc.cluster.local:9090",
+		"--set", "sandbox.egress.sinkNamespace=collector",
+	)
+	for _, want := range []string{
+		"--k8s-egress-sink-address=egress-sink.egress-sink.svc.cluster.local:9090",
+		"--k8s-egress-sink-namespace=collector",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("sink-set render missing %q, got:\n%s", want, out)
+		}
+	}
+	// The sink knobs are hub args only: no sink objects are rendered by this
+	// chart outside the hub Deployment.
+	for _, doc := range strings.Split(out, "---") {
+		if !strings.Contains(doc, "kind: Deployment") && strings.Contains(doc, "egress-sink") {
+			t.Errorf("sink values must not render sink objects outside the hub Deployment, got:\n%s", doc)
+		}
+	}
+
+	// sinkAddress alone: only the address arg renders; the namespace flag
+	// stays absent so the hub applies its own default (egress-sink).
+	partial := renderChart(t,
+		"--set", "sandbox.egress.backend=envoy",
+		"--set", "sandbox.egress.sinkAddress=egress-sink.egress-sink.svc.cluster.local:9090",
+	)
+	if !strings.Contains(partial, "--k8s-egress-sink-address=egress-sink.egress-sink.svc.cluster.local:9090") {
+		t.Errorf("sinkAddress-only render missing the address arg, got:\n%s", partial)
+	}
+	if strings.Contains(partial, "--k8s-egress-sink-namespace") {
+		t.Errorf("sinkAddress-only render must not emit the unset namespace arg, got:\n%s", partial)
+	}
+}

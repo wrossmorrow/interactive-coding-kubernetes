@@ -107,6 +107,8 @@ func main() {
 		k8sEgressGateCA        = flag.String("k8s-egress-gate-ca-configmap", envOr("K8S_EGRESS_GATE_CA_CONFIGMAP", ""), "ConfigMap name (sandbox namespace) holding the egress-gate TLS CA (ca.crt) in-pod Envoy trusts when dialing the gate (cluster-distributed; not release-prefixed). Defaults to "+defaultEgressGateCAConfigMap+" when --k8s-egress-gate-address is set")
 		k8sEgressGateAud       = flag.String("k8s-egress-gate-audience", envOr("K8S_EGRESS_GATE_AUDIENCE", ""), "audience for the projected sandbox gate token verified by the egress-gate's TokenReview; must match the gate install's TokenReview audience. Defaults to "+egresswire.DefaultEgressGateAudience+" when --k8s-egress-gate-address is set")
 		k8sEgressGateDNS       = flag.String("k8s-egress-gate-dns-servers", os.Getenv("K8S_EGRESS_GATE_DNS_SERVERS"), "comma-separated cluster resolver IPv4 literals pinned in sandbox dnsConfig when egress gating is on (dnsPolicy None never falls back to the node resolver, so this is required with --k8s-egress-gate-address)")
+		k8sEgressSinkAddr      = flag.String("k8s-egress-sink-address", envOr("K8S_EGRESS_SINK_ADDRESS", ""), "host:port of the optional Envoy ALS (AccessLogService) egress sink for interactive sandbox pods (issue #447; envoy backend only; empty = sink off). Every sandbox HCM then streams structured access logs to the sink over gRPC/h2c ALONGSIDE the always-on stdout access log. Fail-open: Envoy drops ALS logs when the sink is unreachable; sandbox egress is never blocked by sink health")
+		k8sEgressSinkNS        = flag.String("k8s-egress-sink-namespace", envOr("K8S_EGRESS_SINK_NAMESPACE", ""), "Namespace hosting the egress-sink, scoping the sandbox NetworkPolicy sink egress rule (issue #447). Defaults to "+k8s.DefaultEgressSinkNamespace+" when empty; a namespace embedded in a cluster-scoped --k8s-egress-sink-address (<svc>.<ns>.svc) takes precedence")
 		k8sAPIEgressCIDRs      = flag.String("k8s-api-egress-cidrs", os.Getenv("K8S_API_EGRESS_CIDRS"), "comma-separated private/RFC1918 Kubernetes API server CIDRs allowed for decision-point grant watches when --k8s-egress-backend=envoy (empty uses unroutable 192.0.2.1/32 placeholder for private API endpoints; public API IPs use the external 443 rule)")
 		k8sEnvoyBootstrapCM    = flag.String("k8s-envoy-bootstrap-configmap", envOr("K8S_ENVOY_BOOTSTRAP_CONFIGMAP", k8s.EnvoyBootstrapConfigMapName), "ConfigMap name for the Envoy sidecar bootstrap in the sandbox namespace (override to avoid cross-release name collisions)")
 		k8sDPOptionsCM         = flag.String("k8s-decision-point-server-options-configmap", envOr("K8S_DECISION_POINT_SERVER_OPTIONS_CONFIGMAP", k8s.DecisionPointServerOptionsConfigMapName), "ConfigMap name for the decision-point ext_proc server options in the sandbox namespace (override to avoid cross-release name collisions)")
@@ -322,6 +324,8 @@ func main() {
 			EgressGateCAConfigMap:                   gateCA,
 			EgressGateTokenAudience:                 gateAud,
 			EgressGateDNSServers:                    gateDNSServers,
+			EgressSinkAddress:                       *k8sEgressSinkAddr,
+			EgressSinkNamespace:                     *k8sEgressSinkNS,
 			GatewayEndpoint:                         *k8sGatewayURL,
 			GatewaySecretName:                       *k8sGatewaySecret,
 			GitHubAppSecretName:                     *k8sGitHubSecret,

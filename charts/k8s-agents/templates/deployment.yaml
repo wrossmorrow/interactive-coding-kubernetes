@@ -182,6 +182,16 @@ spec:
             {{- with ((.Values.sandbox.egress).gateDNSServers) }}
             - --k8s-egress-gate-dns-servers={{ join "," . }}
             {{- end }}
+            {{- /* Egress-sink (ALS) knobs (issue #447): rendered only
+                   when set — sink-off keeps the pre-#447 arg list
+                   byte-identical. Empty sinkNamespace falls back to the hub
+                   default (egress-sink). */}}
+            {{- with ((.Values.sandbox.egress).sinkAddress) }}
+            - --k8s-egress-sink-address={{ . }}
+            {{- end }}
+            {{- with ((.Values.sandbox.egress).sinkNamespace) }}
+            - --k8s-egress-sink-namespace={{ . }}
+            {{- end }}
             - --wakeup-interval={{ .Values.wakeup.intervalSeconds | default 0 }}
           env:
             {{- if .Values.service.internalPort }}
