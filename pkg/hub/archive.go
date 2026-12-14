@@ -395,6 +395,20 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			meta.ForkedFrom = existing.ForkedFrom
 		}
 
+		// Hub-owned egress denial/escalation fields (issue #362/#363) are
+		// authoritative: recordEgressDenials and clearEgressEscalationRef
+		// write them, and the archive payload carries none of them, so the
+		// terminal archive upload must not silently drop them (mirror
+		// mergeHubMetadata). Without this, the sticky LastEgressEscalationRef
+		// stamping a decided "approved — retry now" / "denied" outcome
+		// vanishes exactly when the run finishes.
+		if existing != nil {
+			meta.EgressDenied = existing.EgressDenied
+			meta.EgressDeniedHost = existing.EgressDeniedHost
+			meta.EgressEscalationRef = existing.EgressEscalationRef
+			meta.LastEgressEscalationRef = existing.LastEgressEscalationRef
+		}
+
 		// The archive-reported terminal outcome must survive update parts that
 		// omit it: an empty error / zero exit code is "not reported here", not
 		// "clear the recorded failure" (mirror the ForkedFrom preservation and

@@ -416,12 +416,12 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "list_egress_grants",
-			"description": "Read-only view of egress escalation grants (EgressGrant CRs) so a session can re-evaluate a blocked egress from enforced hub state instead of transcript prose. Pass session_id to scope results to the session's own escalation: its live EgressEscalationRef, or — once a human has decided — its sticky last-escalation ref so the approved/denied outcome stays visible. A repo argument is only accepted for the unfiltered listing and requires a wildcard (\"*\") token scope, because EgressGrant objects carry no repo attribution and a concrete repo allowlist cannot scope them. Each grant reports namespace/name, state (pending/approved/denied), approved_by, hosts, and timestamps. Read-only: this tool never approves or denies; decisions stay on the hub's authenticated /api/egress-grants/{ns}/{name}/approve|deny surface.",
+			"description": "Read-only view of egress escalation grants (EgressGrant CRs) so a session can re-evaluate a blocked egress from enforced hub state instead of transcript prose. Pass session_id to scope results to the session's own escalation: its live EgressEscalationRef, or — once a human has decided — its sticky last-escalation ref so the approved/denied outcome stays visible. Note: the session's escalation ref is derived from transcript headers and is not verified proof of grant ownership, so this listing is not a tenant isolation boundary. A repo argument is only accepted for the unfiltered listing and requires a wildcard (\"*\") token scope, because EgressGrant objects carry no repo attribution and a concrete repo allowlist cannot scope them. Each grant reports namespace/name, state (pending/approved/denied), approved_by, hosts, and timestamps. Read-only: this tool never approves or denies; decisions stay on the hub's authenticated /api/egress-grants/{ns}/{name}/approve|deny surface.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string", "description": "Optional session ID from list_sessions; when set, results are filtered to the session's own escalation grant (live EgressEscalationRef, falling back to the sticky last-escalation ref after a decision)"},
+					"session_id": map[string]any{"type": "string", "description": "Optional session ID from list_sessions; when set, results are filtered to the session's own escalation grant (live EgressEscalationRef, falling back to the sticky last-escalation ref after a decision). The ref is hub-recorded from transcript headers, not verified ownership, so this scoping is a convenience, not a security boundary"},
 					"repo":       map[string]any{"type": "string", "description": "Optional GitHub repository (owner/name) for the unfiltered listing; grants carry no repo attribution, so this requires a wildcard (\"*\") token scope — a concrete repo allowlist cannot scope the result"},
 				},
 			},
@@ -990,6 +990,17 @@ func (s *Server) mcpSearchSessionTranscript(ctx context.Context, tok *MCPToken, 
 // listing requires a wildcard ("*") repo token: EgressGrant objects carry
 // no repo attribution, so a concrete repo allowlist cannot scope them and
 // every repo-scoped token would otherwise see every tenant's escalations.
+//
+// Known limitation (PR #467 review): EgressEscalationRef is hub-derived
+// from transcript text (recordEgressDenials scans for the
+// x-agentrunner-egress-escalation header), not a verified attestation of
+// grant ownership — a sandbox (or prompt-injected agent) can print a forged
+// header naming any namespace/name, have it recorded on its own session,
+// and then read that grant's state through this tool. Binding the ref to a
+// verified provenance source (e.g. the grant's scope.serviceAccount /
+// requestedBy) is future work; the limitation is documented on the tool so
+// callers do not treat the session-scoped listing as a tenant isolation
+// boundary.
 func (s *Server) mcpListEgressGrants(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
 	var args struct {
 		SessionID string `json:"session_id"`

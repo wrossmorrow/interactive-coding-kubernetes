@@ -698,7 +698,15 @@ func (s *Server) clearEgressEscalationRef(ctx context.Context, ref string) {
 			continue
 		}
 		updated, uerr := s.state.Update(ctx, m.SessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
-			if existing == nil || existing.EgressEscalationRef == "" {
+			// Re-check against the exact decided ref, not merely non-empty:
+			// a concurrent recordEgressDenials pass may have moved the
+			// session off `ref` (cleared on the decision) onto a NEW pending
+			// ref B between the List above and this Update. A non-empty
+			// guard would then stamp the stale decided ref into
+			// LastEgressEscalationRef and wipe the fresh pending B, erasing
+			// the very badge this logic manages; a ref pointing at any other
+			// grant is left untouched.
+			if existing == nil || existing.EgressEscalationRef != ref {
 				return nil, nil
 			}
 			// Retire the pending badge ref, but retain the decided grant as

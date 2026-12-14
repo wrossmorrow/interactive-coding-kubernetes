@@ -21,6 +21,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -879,5 +880,94 @@ func TestEgressGrantDecisionClearsSessionEscalationRef(t *testing.T) {
 	}
 	if got := lastOf("sess-other"); got != "" {
 		t.Fatalf("unrelated session last_egress_escalation_ref = %q, want untouched", got)
+	}
+}
+
+// racingStateStore simulates the TOCTOU window in clearEgressEscalationRef
+// (PR #467 review): between the state List and the per-session Update, a
+// concurrent recordEgressDenials pass moves one session off the decided ref
+// onto a NEW pending ref. The wrapper intercepts that session's Update and
+// re-seeds it with the new pending ref first, exactly as a committed
+// recordEgressDenials write would present by the time the Update closure
+// runs.
+type racingStateStore struct {
+	state.SessionStateStore
+	id, newRef string
+	raced      bool
+}
+
+func (r *racingStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	if id == r.id && !r.raced {
+		r.raced = true
+		// Write-through Save: the inner state store's Update then loads the
+		// session with the NEW pending ref, as a concurrent denial would.
+		if err := r.Save(ctx, &sessions.Metadata{
+			SessionID:           id,
+			Status:              sessions.StatusActive,
+			EgressEscalationRef: r.newRef,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return r.SessionStateStore.Update(ctx, id, fn)
+}
+
+// TestEgressGrantDecisionDoesNotClobberNewPendingRef proves the decision
+// path's clearEgressEscalationRef re-checks the session's ref against the
+// exact decided ref instead of merely testing it non-empty: a session that
+// moved from the decided grant onto a NEW pending ref between the List and
+// the Update keeps its fresh pending ref, and no stale decided ref is
+// stamped into last_egress_escalation_ref (PR #467 review TOCTOU finding).
+func TestEgressGrantDecisionDoesNotClobberNewPendingRef(t *testing.T) {
+	t.Parallel()
+	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := sessions.Metadata{
+		SessionID:           "sess-race",
+		Status:              sessions.StatusActive,
+		EgressEscalationRef: "agentrun/escalation-1",
+	}
+	b, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey("sess-race"), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                 store,
+		Auth:                  hub.AuthConfig{Mode: "proxy-headers"},
+		EgressGrantClient:     dyn,
+		EgressGrantNamespaces: []string{"agentrun"},
+		StateStore: &racingStateStore{
+			SessionStateStore: state.NewBlobStateStore(store),
+			id:                "sess-race",
+			newRef:            "agentrun/escalation-2",
+		},
+	})
+
+	rec, _ := grantPost(t, srv.Routes(), "/api/egress-grants/agentrun/escalation-1/approve", map[string]string{
+		"X-Forwarded-User": "alice",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve status = %d (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	data, err := store.Get(context.Background(), sessions.MetadataKey("sess-race"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.EgressEscalationRef != "agentrun/escalation-2" {
+		t.Fatalf("concurrent new pending ref = %q, want agentrun/escalation-2 (decision must not clobber it)", m.EgressEscalationRef)
+	}
+	if m.LastEgressEscalationRef != "" {
+		t.Fatalf("last_egress_escalation_ref = %q, want empty (stale decided ref must not be stamped over a live pending ref)", m.LastEgressEscalationRef)
 	}
 }
