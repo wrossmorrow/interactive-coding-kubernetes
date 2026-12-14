@@ -6,6 +6,8 @@ The repo ships a control-plane server (`session-hub`, `cmd/session-hub`), a per-
 
 ## Architecture
 
+Full component reference with Mermaid diagrams: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ```
                         ┌──────────────────────── session-system ─────────────────────────────────┐
                         │                                                                        │
@@ -125,18 +127,16 @@ Key `values.yaml` sections:
 | Section | Purpose |
 | --- | --- |
 | `gcs.bucket` | GCS bucket for session archives (sessions, parts, workspace bundles). Empty = local DirStore fallback (local dev only). |
-| `sessionSink` | `{ secretName, secretKey, optional }` — shared bearer secret for ARC v2 `POST /internal/archive`. Defaults to optional. |
 | `mcp` | `{ tokensSecretName, tokensSecretKey, optional }` — mounts a Secret of repo-scoped MCP tokens and sets `MCP_TOKENS_FILE` (file source only; inline `SESSION_HUB_MCP_TOKENS` is also supported on the CLI). |
 | `wakeup` | `intervalSeconds` (0 disables; chart default 0 / CLI default 60), `githubAppSecretName` + `githubAppKeyFile` (preferred; reuses `sandbox.githubApp.appId` / `installationId`), or `githubTokenSecretName` + `githubTokenSecretKey` (static `GITHUB_TOKEN`). |
-| `sandbox` | `imageRepository` / `imageTag` (thin `k8s-agents-sandbox-<toolchain>` images), `gatewayEndpoint`, `gatewaySecretName`, `idlePauseSeconds`, `activeDeadlineSeconds` (pod-level activeDeadlineSeconds backstop, 0 disables; issue #434), `modelCatalogConfigMap`, `egress.{backend, dynamicGrants.enabled, envoyImage, decisionPointImage, proctorAddress, proctorCAConfigMap, proctorTokenAudience, approvals, grantTTL, kubernetesApiCidrs, gateAddress, gateCAConfigMap, gateAudience, gateDNSServers}`, `githubApp.{enabled, secretName, configMapName, createConfigMap, appId, installationId}`. |
 | `modelCatalog` | `gatewayEndpoint`, `defaultProvider`, `defaultModel`, `models[]` (`provider` / `id` / `name` / `reasoning` / `input` / `contextWindow` / `maxTokens`) — rendered as `models.json` into both namespaces. |
 | `sandboxNamespace` (+ `createSandboxNamespace`) | Where sandbox Pods spawn (default `interactive-sessions`); also where the RBAC Role/RoleBinding is created. |
-| `auth` | `{ mode, userHeader, emailHeader, allowedUsers, logoutUrl }` — trusted-proxy identity contract. `mode: none` (default) keeps local/dev behavior; `mode: proxy-headers` gates all public UI/API/SSE routes on the configured user header (401 if missing, 403 if not in `allowedUsers`). Set `userHeader` / `emailHeader` to the ingress-injected header names (defaults `X-Forwarded-User` / `X-Forwarded-Email`). |
 | `publicUrl` | Public base URL the hub is served at behind a reverse proxy (e.g. `https://agents.example.com`). When set, WebSocket/SSE origins are validated against it and its host is added to the Host allowlist. Empty = local/dev. |
 | `extraEnv` | List of container `env` entries appended to the `session-hub` container (each entry rendered as a YAML map, e.g. `{ name: FOO, value: bar }` or a `valueFrom` secretKeyRef). |
 | `networkPolicy` | `{ enabled, publicIngressNamespaces, internalIngressNamespaces }` — opt-in NetworkPolicy restricting ingress to the `session-hub` pods (see below). |
-| `hub` | `replicas` (default 1; multi-replica hub controls live here), `tokenSigningKey.{existingSecret,secretKey}` — injects `SESSION_TOKEN_SIGNING_KEY` from an existing Secret (consumed by the hub for stateless per-session token verification across replicas; pair with `postgres.enabled` when `replicas > 1`), `startupProbe.{enabled,failureThreshold,periodSeconds}` — gates liveness/readiness until cold-start migrations/backfill finish (`/healthz`). |
 | `serviceAccount` / `rbac` / `service` / `image` / `resources` / `nodeSelector` / `tolerations` / `affinity` / `allowedHosts` / `podAnnotations` / `replicaCount` (deprecated: use `hub.replicas`) | Release-level controls (Service type/port, `service.internalPort`, rollout, host allowlist, etc.). |
+
+The `sandbox`, `sessionSink`, `auth`, and `hub` value groups (including `sandbox.egress.*` and `sandbox.githubApp.*` detail) are documented in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 
 ### Optional separate internal listener
 
