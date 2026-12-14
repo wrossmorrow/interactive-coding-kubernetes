@@ -147,6 +147,16 @@ else
     bad "rm-session: gs:// prefix handling failed (rc=$rc): $OUT"
 fi
 
+# --- no hardcoded secrets/prod identifiers in operator scripts -----------
+# Regression guard for issue #485: scripts must not embed literal GCS buckets
+# or session UUIDs.
+HARD=$(grep -rlE 'gs://[a-z0-9-]+|01a[0-9a-f]{4}-[0-9a-f]{4}' "$HERE" --include='*.sh' | grep -v test-scripts.sh || true)
+if [[ -z "$HARD" ]]; then
+    ok "scripts: no hardcoded buckets or session UUIDs"
+else
+    bad "scripts: hardcoded identifiers found in: $HARD"
+fi
+
 # --- check-mcp.sh --------------------------------------------------------
 cat > "$BIN/kubectl" << 'STUB'
 #!/bin/bash
