@@ -128,6 +128,19 @@ type TaskWatcher struct {
 	// changes (see hydrateBoardCache / upsertRepoCache / upsertIssueCache /
 	// upsertPRCache).
 	boardCache state.BoardCacheStore
+	// boardLeaderLock is the optional sticky cross-replica claim pinning
+	// board polling to a single leader replica (nil = always leader,
+	// the single-replica default). Immutable after construction (set by
+	// NewTaskWatcher / WithBoardPollLeaderLock / SetBoardPollLeaderLock).
+	boardLeaderLock BoardPollLeaderLock
+	// boardLeaderRelease is the release func of the held leadership claim
+	// (nil = this replica is not the leader). Guarded by mu.
+	boardLeaderRelease func()
+	// boardLeaderErrLogged edge-triggers the fail-open log line: true once
+	// a leader-lock error has been logged and the trigger has not
+	// re-armed (a later successful claim/liveness check clears it).
+	// Guarded by mu.
+	boardLeaderErrLogged bool
 	// hydrated guards the one-shot board-cache hydration.
 	hydrated bool
 	// boardWatermark is the high-water mark for the per-sweep incremental
@@ -451,6 +464,41 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	}
 	w.hydrateBoardCache(ctx)
 	if w.fetcher == nil {
+		return
+	}
+	// Sticky leader gating (multi-replica Postgres mode): a single replica
+	// holds the board-poll leader claim and runs every GitHub fetch
+	// (claimDueRepos, per-repo fetches, the card worker pool,
+	// resolveReleases). A follower skips all of it but still runs the
+	// cross-replica refresh, so it stays fresh via the leader's
+	// write-through (board_updated + LoadBoardCacheSince, with
+	// StartPeerSync covering between-tick events).
+	if !w.ensureBoardLeader(ctx) {
+		refreshed := w.refreshUnclaimedRepos(ctx, nil)
+		// Followers run the same eviction pass on the same per-tick cadence
+		// as the leader: refreshUnclaimedRepos/applyBoardSnapshotLocked keep
+		// adding prData/issueData/checksData/runsData/filesData/reviewsData/
+		// releaseData entries for every distinct repo#PR / repo#SHA the leader
+		// writes through, so without an eviction pass a long-lived follower
+		// replica's in-memory board would grow monotonically and never evict.
+		// The card set is derived exactly as handleBoard does (local session
+		// index -> boardViews, including synthesized zero-session backlog
+		// cards), so entries referenced by the board this replica serves are
+		// retained and everything else is evictable (all evicted maps are
+		// pure re-fetchable cache data — see pruneUnreferencedLocked). Like
+		// the leader's pass, this must not mark the refresh changed nor
+		// broadcast: the eviction never alters the rendered board.
+		if w.hub != nil {
+			if metas := w.hub.listSessionMetas(ctx); metas != nil {
+				cards := w.boardViews(w.hub.normalizeSessions(ctx, metas))
+				w.mu.Lock()
+				w.pruneUnreferencedLocked(cards)
+				w.mu.Unlock()
+			}
+		}
+		if refreshed && w.hub != nil {
+			w.hub.broadcastBoardUpdate()
+		}
 		return
 	}
 	w.mu.Lock()

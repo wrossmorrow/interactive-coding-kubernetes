@@ -495,6 +495,14 @@ func main() {
 				log.Printf("PR board cache persisted to Postgres (shared --database-url pool)")
 			}
 			board := hub.NewTaskWatcher(srv, fetcher, time.Duration(*boardInterval)*time.Second, boardOpts...)
+			if pgStore != nil {
+				// Sticky cross-replica board-poll leader claim: one replica runs
+				// every GitHub board sweep; peers stay fresh via the shared board
+				// cache (fail-open on lock errors — a duplicate poller only burns
+				// rate limit, a stuck follower never refreshes the board).
+				board.SetBoardPollLeaderLock(state.NewPostgresBoardPollLeaderLock(pgStore))
+				log.Printf("PR board polling pinned to a single leader replica via Postgres advisory lock")
+			}
 			srv.SetTaskWatcher(board)
 			// Wire parsed webhook events into the watcher's caches for
 			// sub-second board updates (zero GitHub polling for data events).
