@@ -75,6 +75,29 @@ type TaskWatcher struct {
 	repoAppliedAt map[string]time.Time
 	releaseData   map[string]*BoardRelease
 	releaseDone   map[string]bool
+	// releaseInvalidatedPending accumulates repo→PR numbers whose release
+	// projections were cleared by tag-set changes — both the local fetchTags
+	// path and the shared-store applies (applyBoardSnapshotLocked's Repos
+	// loop, #445). The lock-releasing callers (flushReleaseInvalidation, via
+	// fetchTags / hydrateBoardCache / refreshUnclaimedRepos) flush it through
+	// upsertPRCacheErr — the cleared rows must reach the store or a peer's
+	// stale resolved=true row survives and warm hydration resurrects it on
+	// restart. A failed write-through re-queues the entry (and keeps its skip
+	// key) so the next flush retries. Guarded by mu.
+	releaseInvalidatedPending map[string][]int
+	// releaseInvalidatedKeys holds the repo#PR keys whose invalidation
+	// write-through has not landed yet (flush-scoped, #445 review): no
+	// applyBoardSnapshotLocked PRs loop may re-apply a release projection
+	// for them (a lagging peer's stale resolved=true row — not stale by the
+	// payload updated_at guard — would resurrect exactly the state the
+	// invalidation cleared, and flushReleaseInvalidation would re-persist it
+	// cluster-wide), including CONCURRENT applies whose snapshots loaded
+	// before the flush lands. Keys are pruned at the END of
+	// flushReleaseInvalidation once the write-through SUCCEEDS (unless a
+	// fresh invalidation re-queued them or the write failed), not per apply;
+	// the post-invalidation resolution re-marks releaseDone on the sweep
+	// after that. Guarded by mu.
+	releaseInvalidatedKeys map[string]bool
 	// releaseProbeBudget counts remaining FetchCompare calls for release
 	// resolution on the current tag set, per repo. Missing key = default
 	// budget; sized per tag-set change by resolveReleases from actual need
@@ -199,6 +222,9 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		releaseData:        map[string]*BoardRelease{},
 		releaseDone:        map[string]bool{},
 		releaseProbeBudget: map[string]int{},
+
+		releaseInvalidatedPending: map[string][]int{},
+		releaseInvalidatedKeys:    map[string]bool{},
 		// Production default: coalesce webhook-driven board_updated bursts on
 		// a ~1s trailing edge (see broadcastWebhookUpdate).
 		webhookBroadcastDelay: defaultWebhookBroadcastDebounce,

@@ -226,6 +226,19 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	var invalidated []int
 	if changed {
 		invalidated = w.invalidateReleaseCacheForRepoLocked(repo, prev, tags)
+		// Queue the affected keys in the flush-scoped skip set UNDER THE SAME
+		// LOCK HOLD as the invalidation (#445 review): between the unlock and
+		// the write-throughs, a concurrent peer-sync catch-up / sweep refresh
+		// could load this replica's changed_at window, re-apply the stored
+		// resolved=true row (its payload updated_at ties with the cached
+		// record, so the stale guard cannot tell it apart), and the write-
+		// through below would persist the resurrected projection
+		// cluster-wide. The PRs loop of any concurrent apply now skips these
+		// keys until flushReleaseInvalidation drains them.
+		for _, pr := range invalidated {
+			w.releaseInvalidatedPending[repo] = append(w.releaseInvalidatedPending[repo], pr)
+			w.releaseInvalidatedKeys[fmt.Sprintf("%s#%d", repo, pr)] = true
+		}
 	}
 	w.mu.Unlock()
 	if changed || newETag != "" {
@@ -236,12 +249,13 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	// carrying the old ReleaseTag/ReleaseResolved would be resurrected by
 	// warm hydration on the next startup — re-applying a stale chip and
 	// releaseDone forever, skipping re-resolution against the new tag set.
-	// Re-persisting each affected PR row here records the cleared
-	// (unresolved) state; later resolutions in this sweep write fresh
-	// results on top.
-	for _, pr := range invalidated {
-		w.upsertPRCache(ctx, repo, pr)
-	}
+	// Draining through flushReleaseInvalidation (rather than a bare
+	// upsertPRCache loop) both persists the cleared (unresolved) state and
+	// prunes the skip-set keys once the write lands: later resolutions in
+	// this sweep write fresh results on top, and a store failure keeps the
+	// keys pending for the next flush instead of dropping the guard.
+	// (invalidated is unused after the queueing above.)
+	w.flushReleaseInvalidation(ctx)
 	return changed
 }
 
