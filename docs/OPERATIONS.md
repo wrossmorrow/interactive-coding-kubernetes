@@ -26,12 +26,25 @@ helm upgrade --install k8s-agents oci://ghcr.io/wrossmorrow/charts/k8s-agents \
 `gcs.bucket` is the GCS bucket for session archives (sessions, parts,
 workspace bundles). Empty = local DirStore fallback (local dev only).
 
-The hub also supports an S3 (or S3-compatible, e.g. MinIO) archive backend
-via `--s3-bucket` / `SESSION_S3_BUCKET` (optional `--s3-endpoint` /
-`SESSION_S3_ENDPOINT` and `--s3-force-path-style` / `SESSION_S3_FORCE_PATH_STYLE`
-for custom endpoints), mutually exclusive with `--gcs-bucket`. It is not yet
-wired into the chart (`charts/**` changes need a human-reviewed PR), so for
-now set the env vars via `extraEnv` or run session-hub directly.
+### Session storage backends
+
+The chart renders the session-archive storage backend from first-class values;
+each is mutually exclusive with the others (the hub binary fails fast at
+startup if multiple store flags are set — set at most one):
+
+| Backend | Chart values | Hub env vars | Identity wiring (via `serviceAccount.annotations`) |
+| --- | --- | --- | --- |
+| GCS (default on GKE) | `gcs.bucket` | `SESSION_GCS_BUCKET` | GKE Workload Identity: `iam.gke.io/gcp-service-account: <sa>@<project>.iam.gserviceaccount.com` |
+| S3 / S3-compatible (e.g. MinIO) | `s3.bucket`, `s3.endpoint` (optional), `s3.forcePathStyle` (optional) | `SESSION_S3_BUCKET`, `SESSION_S3_ENDPOINT`, `SESSION_S3_FORCE_PATH_STYLE` | IRSA on EKS: `eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<irsa-role>` |
+| Azure Blob Storage | `abs.accountUrl`, `abs.container`, `abs.endpoint` (optional, e.g. Azurite) | `SESSION_ABS_ACCOUNT_URL`, `SESSION_ABS_CONTAINER`, `SESSION_ABS_ENDPOINT` | Azure Workload Identity (federated): `azure.workload.identity/client-id: <client-id>` + `azure.workload.identity/use: "true"` (plus the AKS federated pod-identity prerequisites) |
+| DirStore (local dev only) | none set | none (`--store-dir` fallback) | none |
+
+The flags behind the env vars are `--gcs-bucket`, `--s3-bucket`,
+`--s3-endpoint`, `--s3-force-path-style`, `--abs-account-url`,
+`--abs-container`, and `--abs-endpoint` (see `cmd/session-hub/main.go`).
+Identity annotations need no chart plumbing: they ride the existing
+templated `serviceAccount.annotations` map in
+`charts/k8s-agents/values.yaml`.
 
 ### Value groups operators change
 

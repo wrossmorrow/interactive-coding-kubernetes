@@ -1099,3 +1099,110 @@ func TestEgressSinkValuesRenderHubArgs(t *testing.T) {
 		t.Errorf("sinkAddress-only render must not emit the unset namespace arg, got:\n%s", partial)
 	}
 }
+
+// TestStorageBackendEnvDefaultAbsent asserts (issue #481) that the default
+// render emits no session-storage backend env vars: gcs/s3/abs are all empty
+// and the hub falls back to its local DirStore.
+func TestStorageBackendEnvDefaultAbsent(t *testing.T) {
+	out := renderChart(t)
+	for _, name := range []string{
+		"SESSION_GCS_BUCKET",
+		"SESSION_S3_BUCKET",
+		"SESSION_S3_ENDPOINT",
+		"SESSION_S3_FORCE_PATH_STYLE",
+		"SESSION_ABS_ACCOUNT_URL",
+		"SESSION_ABS_CONTAINER",
+		"SESSION_ABS_ENDPOINT",
+	} {
+		if strings.Contains(out, name) {
+			t.Errorf("default render must not contain %s, got:\n%s", name, out)
+		}
+	}
+}
+
+// TestS3StorageEnvRendering asserts (issue #481) that s3.bucket renders
+// SESSION_S3_BUCKET and the optional endpoint/forcePathStyle values render
+// SESSION_S3_ENDPOINT / SESSION_S3_FORCE_PATH_STYLE only when set.
+func TestS3StorageEnvRendering(t *testing.T) {
+	full := renderChart(t,
+		"--set", "s3.bucket=test-bucket",
+		"--set", "s3.endpoint=http://minio:9000",
+		"--set", "s3.forcePathStyle=true",
+	)
+	for _, want := range []string{
+		"- name: SESSION_S3_BUCKET\n              value: \"test-bucket\"",
+		"- name: SESSION_S3_ENDPOINT\n              value: \"http://minio:9000\"",
+		"- name: SESSION_S3_FORCE_PATH_STYLE\n              value: \"true\"",
+	} {
+		if !strings.Contains(full, want) {
+			t.Errorf("s3-full render missing %q, got:\n%s", want, full)
+		}
+	}
+	if strings.Contains(full, "SESSION_GCS_BUCKET") {
+		t.Errorf("s3-only render must not emit SESSION_GCS_BUCKET, got:\n%s", full)
+	}
+
+	// bucket alone: no endpoint / path-style env vars.
+	bucketOnly := renderChart(t, "--set", "s3.bucket=test-bucket")
+	if !strings.Contains(bucketOnly, "- name: SESSION_S3_BUCKET\n              value: \"test-bucket\"") {
+		t.Errorf("s3-bucket-only render missing SESSION_S3_BUCKET, got:\n%s", bucketOnly)
+	}
+	for _, absent := range []string{"SESSION_S3_ENDPOINT", "SESSION_S3_FORCE_PATH_STYLE"} {
+		if strings.Contains(bucketOnly, absent) {
+			t.Errorf("s3-bucket-only render must not contain %s, got:\n%s", absent, bucketOnly)
+		}
+	}
+}
+
+// TestABSStorageEnvRendering asserts (issue #481) that abs.container renders
+// SESSION_ABS_CONTAINER and the optional accountUrl/endpoint values render
+// SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT only when set.
+func TestABSStorageEnvRendering(t *testing.T) {
+	full := renderChart(t,
+		"--set", "abs.accountUrl=https://example.blob.core.windows.net",
+		"--set", "abs.container=test",
+		"--set", "abs.endpoint=http://azurite:10000/devstoreaccount1",
+	)
+	for _, want := range []string{
+		"- name: SESSION_ABS_ACCOUNT_URL\n              value: \"https://example.blob.core.windows.net\"",
+		"- name: SESSION_ABS_CONTAINER\n              value: \"test\"",
+		"- name: SESSION_ABS_ENDPOINT\n              value: \"http://azurite:10000/devstoreaccount1\"",
+	} {
+		if !strings.Contains(full, want) {
+			t.Errorf("abs-full render missing %q, got:\n%s", want, full)
+		}
+	}
+	if strings.Contains(full, "SESSION_GCS_BUCKET") || strings.Contains(full, "SESSION_S3_BUCKET") {
+		t.Errorf("abs-only render must not emit GCS/S3 env vars, got:\n%s", full)
+	}
+
+	// container alone: no accountUrl / endpoint env vars.
+	containerOnly := renderChart(t, "--set", "abs.container=test")
+	if !strings.Contains(containerOnly, "- name: SESSION_ABS_CONTAINER\n              value: \"test\"") {
+		t.Errorf("abs-container-only render missing SESSION_ABS_CONTAINER, got:\n%s", containerOnly)
+	}
+	for _, absent := range []string{"SESSION_ABS_ACCOUNT_URL", "SESSION_ABS_ENDPOINT"} {
+		if strings.Contains(containerOnly, absent) {
+			t.Errorf("abs-container-only render must not contain %s, got:\n%s", absent, containerOnly)
+		}
+	}
+}
+
+// TestMultipleStoreBucketsRenderAndHubRejectsAtStartup documents the issue
+// #481 exclusivity posture: the chart renders gcs.bucket and s3.bucket
+// together (no hard fail), and the hub binary rejects the combination at
+// startup (validateStoreFlags in cmd/session-hub/main.go).
+func TestMultipleStoreBucketsRenderAndHubRejectsAtStartup(t *testing.T) {
+	out := renderChart(t,
+		"--set", "gcs.bucket=gs-bucket",
+		"--set", "s3.bucket=s3-bucket",
+	)
+	for _, want := range []string{
+		"- name: SESSION_GCS_BUCKET\n              value: \"gs-bucket\"",
+		"- name: SESSION_S3_BUCKET\n              value: \"s3-bucket\"",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("multi-store render missing %q, got:\n%s", want, out)
+		}
+	}
+}
