@@ -66,6 +66,8 @@ func TestRelocatedReadmeContentHasAHome(t *testing.T) {
 		{"OAuth trusted-proxy contract", "docs/OPERATIONS.md", "proxy-headers"},
 		{"identity-header strip prerequisite (operations)", "docs/OPERATIONS.md", "never forward client-supplied"},
 		{"deferred value groups have a reference home", "docs/OPERATIONS.md", "publicIngressNamespaces"},
+		{"storage-backend matrix (issue #481)", "docs/OPERATIONS.md", "SESSION_S3_FORCE_PATH_STYLE"},
+		{"ABS container value reference (issue #481)", "docs/OPERATIONS.md", "abs.container"},
 		{"wakeup value reference", "docs/OPERATIONS.md", "intervalSeconds"},
 		{"modelCatalog value reference", "docs/OPERATIONS.md", "modelCatalog"},
 		{"egress-gate value family", "docs/OPERATIONS.md", "gateDNSServers"},

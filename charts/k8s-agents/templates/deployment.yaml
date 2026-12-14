@@ -202,6 +202,41 @@ spec:
             - name: SESSION_GCS_BUCKET
               value: {{ .Values.gcs.bucket | quote }}
             {{- end }}
+            {{- /* Storage backends (issue #481): s3 and abs are mutually
+                   exclusive with gcs.bucket — the hub binary fails fast at
+                   startup if multiple store flags are set, so the chart
+                   renders them all and lets the hub enforce exclusivity
+                   (documented in values.yaml). */}}
+            {{- with .Values.s3 }}
+            {{- if .bucket }}
+            - name: SESSION_S3_BUCKET
+              value: {{ .bucket | quote }}
+            {{- if .endpoint }}
+            - name: SESSION_S3_ENDPOINT
+              value: {{ .endpoint | quote }}
+            {{- end }}
+            {{- if .forcePathStyle }}
+            - name: SESSION_S3_FORCE_PATH_STYLE
+              value: "true"
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.abs }}
+            {{- if or .accountUrl .container .endpoint }}
+            {{- if .accountUrl }}
+            - name: SESSION_ABS_ACCOUNT_URL
+              value: {{ .accountUrl | quote }}
+            {{- end }}
+            {{- if .container }}
+            - name: SESSION_ABS_CONTAINER
+              value: {{ .container | quote }}
+            {{- end }}
+            {{- if .endpoint }}
+            - name: SESSION_ABS_ENDPOINT
+              value: {{ .endpoint | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.wakeup.githubAppSecretName }}
             - name: GITHUB_APP_ID
               value: {{ required "sandbox.githubApp.appId is required when wakeup.githubAppSecretName is set" .Values.sandbox.githubApp.appId | quote }}

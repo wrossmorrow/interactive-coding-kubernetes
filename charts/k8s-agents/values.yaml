@@ -60,9 +60,47 @@ service:
   # Leave null to keep the single-listener behavior (everything served on `port`).
   internalPort: null
 
+# Session archive storage backends (hub session archive: sessions, parts,
+# workspace bundles, metrics). Exactly one backend may be configured: set at
+# most ONE of gcs.bucket / s3.bucket / abs.container. The hub binary fails
+# fast at startup if multiple store flags are set (see
+# validateStoreFlags in cmd/session-hub/main.go), so the chart documents the
+# exclusivity here instead of hard-failing the render (both buckets may be
+# set and rejected at startup — same posture as the hub binary itself).
+# All three empty = local DirStore fallback (local dev only).
+#
+# Identity wiring goes through serviceAccount.annotations (no chart plumbing):
+#   - GCS: GKE Workload Identity annotation on the hub ServiceAccount
+#   - S3: IRSA annotation (eks.amazonaws.com/role-arn) on the hub ServiceAccount
+#   - ABS: Azure Workload Identity annotation (azure.workload.identity/*)
+
 # GCS session archive bucket (accessed by session-hub via Workload Identity).
 gcs:
   bucket: ""
+
+# S3 (or S3-compatible, e.g. MinIO) session archive bucket (accessed by
+# session-hub via the SDK default credential chain, e.g. IRSA). Mutually
+# exclusive with gcs.bucket and abs.container — the hub fails fast at startup
+# if multiple are set.
+s3:
+  bucket: ""
+  # Optional custom endpoint URL (e.g. http://minio:9000); empty uses the
+  # AWS endpoint.
+  endpoint: ""
+  # Use path-style addressing (required by most MinIO/Azurite-style endpoints).
+  forcePathStyle: false
+
+# Azure Blob Storage session archive container (accessed by session-hub via
+# DefaultAzureCredential, e.g. Azure Workload Identity). Mutually exclusive
+# with gcs.bucket and s3.bucket — the hub fails fast at startup if multiple
+# are set.
+abs:
+  # Account URL, e.g. https://<account>.blob.core.windows.net.
+  accountUrl: ""
+  container: ""
+  # Optional custom blob service endpoint URL (e.g. Azurite's
+  # http://<host>:10000/devstoreaccount1); empty uses accountUrl.
+  endpoint: ""
 
 # Optional provider-agnostic Postgres connection for session-hub (e.g. Cloud
 # SQL or a CNPG `<cluster>-app` secret). Provider-neutral: no cloud-specific
