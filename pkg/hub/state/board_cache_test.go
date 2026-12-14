@@ -77,6 +77,85 @@ func TestMemoryBoardCacheStoreLastWriteWins(t *testing.T) {
 	}
 }
 
+// TestMemoryBoardCacheStoreETagsMergePreserved pins the in-memory mirror of
+// the Postgres ETag-preserving merge (#444): an upsert that carries no
+// ETags (a webhook write-through from a replica that never polled the repo)
+// must never erase ETags another writer persisted, and an incoming ETag for
+// a kind both writers hold wins.
+func TestMemoryBoardCacheStoreETagsMergePreserved(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+
+	// Repo: a poller persists tags+policy ETags; an ETag-less write-through
+	// lands; then a partial write-through (fresh tags, no policy).
+	if err := store.UpsertRepo(ctx, RepoCacheRecord{Repo: "o/r", ETags: map[string]string{"tags": `W/"t1"`, "policy": `W/"p1"`}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo(ctx, RepoCacheRecord{Repo: "o/r", ETags: map[string]string{}}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snap.Repos[0].ETags; got["tags"] != `W/"t1"` || got["policy"] != `W/"p1"` {
+		t.Fatalf("ETag-less repo upsert erased persisted ETags: %v", got)
+	}
+	if err := store.UpsertRepo(ctx, RepoCacheRecord{Repo: "o/r", ETags: map[string]string{"tags": `W/"t2"`}}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = store.LoadBoardCache(ctx)
+	if got := snap.Repos[0].ETags; got["tags"] != `W/"t2"` || got["policy"] != `W/"p1"` {
+		t.Fatalf("partial repo upsert: incoming kind must win, untouched kinds survive: %v", got)
+	}
+
+	// PR: same kind-level merge across all five watcher etag kinds.
+	if err := store.UpsertPR(ctx, PRCacheRecord{Repo: "o/r", Number: 9, ETags: map[string]string{
+		"pr": "a", "files": "b", "pr-reviews": "c", "checks": "d", "runs": "e",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPR(ctx, PRCacheRecord{Repo: "o/r", Number: 9}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = store.LoadBoardCache(ctx)
+	want := map[string]string{"pr": "a", "files": "b", "pr-reviews": "c", "checks": "d", "runs": "e"}
+	for kind, v := range want {
+		if snap.PRs[0].ETags[kind] != v {
+			t.Fatalf("ETag-less PR upsert lost kind %q: %v", kind, snap.PRs[0].ETags)
+		}
+	}
+	if err := store.UpsertPR(ctx, PRCacheRecord{Repo: "o/r", Number: 9, ETags: map[string]string{"pr": "z"}}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = store.LoadBoardCache(ctx)
+	want["pr"] = "z"
+	for kind, v := range want {
+		if snap.PRs[0].ETags[kind] != v {
+			t.Fatalf("partial PR upsert: %s = %q, want %q", kind, snap.PRs[0].ETags[kind], v)
+		}
+	}
+
+	// Issue: an incoming empty ETag keeps the stored one; non-empty wins.
+	if err := store.UpsertIssue(ctx, IssueCacheRecord{Repo: "o/r", Number: 7, ETag: `W/"i1"`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertIssue(ctx, IssueCacheRecord{Repo: "o/r", Number: 7}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = store.LoadBoardCache(ctx)
+	if snap.Issues[0].ETag != `W/"i1"` {
+		t.Fatalf("ETag-less issue upsert erased the stored ETag: %q", snap.Issues[0].ETag)
+	}
+	if err := store.UpsertIssue(ctx, IssueCacheRecord{Repo: "o/r", Number: 7, ETag: `W/"i2"`}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = store.LoadBoardCache(ctx)
+	if snap.Issues[0].ETag != `W/"i2"` {
+		t.Fatalf("incoming issue ETag must win: %q", snap.Issues[0].ETag)
+	}
+}
+
 // TestMemoryBoardCacheStoreCopyOnReturn verifies the copy-on-return
 // discipline: mutating a returned snapshot (or the record passed to an
 // upsert afterwards) must not corrupt the store.

@@ -1722,3 +1722,129 @@ func TestBoardPollStaleEnvelopeStillMergesRuns(t *testing.T) {
 		t.Errorf("B PR after applying stale peer envelope = %+v, want the newer 01-02 state (PR-newer)", cards[0].PR)
 	}
 }
+
+// ---------- #444: webhook write-through must preserve persisted ETags ----------
+
+// TestBoardCacheWebhookWriteThroughKeepsPersistedETags is the #444
+// regression: on a multi-replica hub a webhook write-through lands on a
+// replica that never polls the repo — it holds payloads but no ETags — and
+// its upsert must not erase the ETags the polling replica persisted for the
+// same rows. After such a webhook, a fresh watcher hydrating from the same
+// store (a cold-starting pod after a restart) must 304 on every persisted
+// ETag kind on its first PollOnce, instead of cold-fetching the whole board
+// and burning the rate limit.
+func TestBoardCacheWebhookWriteThroughKeepsPersistedETags(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	m := boardCacheMeta()
+	seedBoardMeta(t, store, m)
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	shared := state.NewMemoryBoardCacheStore()
+	ctx := context.Background()
+
+	// Watcher A polls o/r and persists the full bundle: per-kind PR ETags
+	// (pr/files/pr-reviews/checks/runs), the issue ETag, and the repo tags
+	// ETag.
+	fa := newFakeBoardFetcher()
+	seedBoardCacheFetcher(fa)
+	fa.policies["o/r"] = &hub.AutomergePolicy{}
+	fa.files["o/r#9"] = []string{"a.go"}
+	fa.checks["o/r#h1"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
+	fa.runs["o/r#m1"] = []hub.ActionsRunInfo{{Name: "ci", Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:00:00Z"}}
+	wa := hub.NewTaskWatcher(srv, fa, 0, hub.WithBoardCache(shared))
+	wa.PollOnce(ctx)
+
+	// Watcher B never polls o/r (no hydration, no fetcher data): it receives
+	// webhook deliveries carrying payloads but no ETags. The pull_request
+	// delivery establishes B's local PR payload; the check_run write-through
+	// then fires upsertPRCache with an empty ETag map — which must not
+	// erase A's persisted ETags.
+	fb := newFakeBoardFetcher()
+	wb := hub.NewTaskWatcher(srv, fb, 0, hub.WithBoardCache(shared),
+		hub.WithWebhookBroadcastDebounce(0))
+	wb.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "pull_request",
+		PullRequest: &hub.GitHubWebhookPullRequest{
+			Action: "closed", Number: 9, Title: "merged PR", State: "closed",
+			Merged: true, MergedAt: "2026-01-02T00:00:00Z", MergeCommitSHA: "m1",
+			HeadSHA: "h1", UpdatedAt: "2026-01-02T00:00:00Z",
+			Base: struct {
+				Ref string `json:"ref"`
+			}{Ref: "main"},
+			Repo: hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+	wb.HandleGitHubWebhookEvent(ctx, hub.GitHubWebhookEvent{
+		Type: "check_run",
+		CheckRun: &hub.GitHubWebhookCheckRun{
+			Action: "completed", ID: 7, Name: "lint", Status: "completed",
+			Conclusion: "success", HeadSHA: "h1",
+			Repo: hub.GitHubWebhookRepo{FullName: "o/r"},
+		},
+	})
+	if n := fb.callsFor(""); n != 0 {
+		t.Fatalf("non-poller replica issued %d fetches, want 0 (webhooks must not fetch)", n)
+	}
+
+	// The store row must still carry A's ETags after the ETag-less
+	// write-through (erase-on-write is the #444 bug).
+	snap, err := shared.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prRow *state.PRCacheRecord
+	for i := range snap.PRs {
+		if snap.PRs[i].Repo == "o/r" && snap.PRs[i].Number == 9 {
+			prRow = &snap.PRs[i]
+		}
+	}
+	if prRow == nil {
+		t.Fatal("PR row o/r#9 missing from the shared store")
+	}
+	for _, kind := range []string{"pr", "files", "checks", "runs"} {
+		if prRow.ETags[kind] == "" {
+			t.Fatalf("webhook write-through erased the persisted %q ETag (#444): etags = %+v", kind, prRow.ETags)
+		}
+	}
+
+	// Watcher C is a restarted pod: fresh watcher + fresh fetcher whose
+	// server side holds exactly the ETags A generated. Its first sweep must
+	// be 304-only on every persisted ETag kind — no unconditional
+	// re-fetches.
+	fc := newFakeBoardFetcher()
+	seedBoardCacheFetcher(fc)
+	fa.mu.Lock()
+	for k, v := range fa.tegs {
+		fc.tegs[k] = v
+	}
+	fa.mu.Unlock()
+	wc := hub.NewTaskWatcher(srv, fc, 0, hub.WithBoardCache(shared))
+	wc.PollOnce(ctx)
+
+	warmKeys := []string{
+		"pull:o/r#9", "files:o/r#9",
+		"checks:o/r#h1", "runs:o/r#m1",
+		"issue:o/r#10", "tags:o/r",
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fresh, notModified := 0, 0
+	for _, key := range warmKeys {
+		sent := fc.seenEtag[key]
+		if sent == "" {
+			t.Fatalf("warm start sent no If-None-Match for %s: the persisted ETag was lost across the webhook write-through (#444)", key)
+		}
+		if fc.tegs[key] == sent {
+			// 304: the server ETag still matches what was sent.
+			notModified++
+			continue
+		}
+		fresh++
+		t.Errorf("%s: fresh fetch after warm start (etag moved %q -> %q), want a 304", key, sent, fc.tegs[key])
+	}
+	if fresh != 0 || notModified != len(warmKeys) {
+		t.Fatalf("warm start sweep: fresh=%d 304=%d, want fresh=0 304=%d (304-only sweep after webhook write-through)", fresh, notModified, len(warmKeys))
+	}
+}
