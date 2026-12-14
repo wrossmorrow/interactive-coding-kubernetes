@@ -814,8 +814,10 @@ func TestEgressGrantDecisionConcurrentLoserGetsConflict(t *testing.T) {
 
 // TestEgressGrantDecisionClearsSessionEscalationRef proves the sticky
 // egress_escalation_ref cross-link is retired once the grant is decided, so
-// the session card never asserts a stale pending state. Refs pointing at
-// other grants are untouched.
+// the session card never asserts a stale pending state, while the decided
+// ref is retained in last_egress_escalation_ref so the read-only
+// list_egress_grants MCP tool can still surface the outcome (PR #467
+// review). Refs pointing at other grants are untouched.
 func TestEgressGrantDecisionClearsSessionEscalationRef(t *testing.T) {
 	t.Parallel()
 	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
@@ -855,10 +857,27 @@ func TestEgressGrantDecisionClearsSessionEscalationRef(t *testing.T) {
 		}
 		return m.EgressEscalationRef
 	}
+	lastOf := func(id string) string {
+		b, err := store.Get(context.Background(), sessions.MetadataKey(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m sessions.Metadata
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m.LastEgressEscalationRef
+	}
 	if got := refOf("sess-decided"); got != "" {
 		t.Fatalf("decided session keeps egress_escalation_ref = %q, want cleared", got)
 	}
+	if got := lastOf("sess-decided"); got != "agentrun/escalation-1" {
+		t.Fatalf("decided session last_egress_escalation_ref = %q, want agentrun/escalation-1", got)
+	}
 	if got := refOf("sess-other"); got != "agentrun/other-grant" {
 		t.Fatalf("unrelated session ref = %q, want untouched", got)
+	}
+	if got := lastOf("sess-other"); got != "" {
+		t.Fatalf("unrelated session last_egress_escalation_ref = %q, want untouched", got)
 	}
 }

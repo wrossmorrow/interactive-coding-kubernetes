@@ -867,14 +867,15 @@ func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedSessionMeta(t, store, sessions.Metadata{
-		SessionID:           sid,
-		SessionKind:         sessions.KindInteractive,
-		Status:              sessions.StatusActive,
-		Repo:                "wrossmorrow/k8s-agents",
-		Branch:              "feat/egress-flush",
-		EgressDenied:        true,
-		EgressDeniedHost:    "raw.githubusercontent.com",
-		EgressEscalationRef: "agentrun/escalation-1",
+		SessionID:               sid,
+		SessionKind:             sessions.KindInteractive,
+		Status:                  sessions.StatusActive,
+		Repo:                    "wrossmorrow/k8s-agents",
+		Branch:                  "feat/egress-flush",
+		EgressDenied:            true,
+		EgressDeniedHost:        "raw.githubusercontent.com",
+		EgressEscalationRef:     "agentrun/escalation-1",
+		LastEgressEscalationRef: "agentrun/escalation-0",
 	})
 	srv := hub.NewServer(hub.Config{
 		Store: store,
@@ -914,5 +915,8 @@ func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
 	}
 	if got.EgressEscalationRef != "agentrun/escalation-1" {
 		t.Fatalf("after daemon flush: EgressEscalationRef=%q; want agentrun/escalation-1", got.EgressEscalationRef)
+	}
+	if got.LastEgressEscalationRef != "agentrun/escalation-0" {
+		t.Fatalf("after daemon flush: LastEgressEscalationRef=%q; want agentrun/escalation-0", got.LastEgressEscalationRef)
 	}
 }

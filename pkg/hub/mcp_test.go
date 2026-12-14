@@ -448,6 +448,14 @@ func mcpSeededGrantServer(t *testing.T, dyn dynamic.Interface, toks []hub.MCPTok
 		SessionID: "sess-a-plain",
 		Repo:      "wrossmorrow/github-agent-runner",
 	})
+	// Decided escalation: the hub clears EgressEscalationRef on
+	// approve/deny but stamps the sticky LastEgressEscalationRef (PR #467
+	// review), so the session-scoped view must still surface the outcome.
+	seed(sessions.Metadata{
+		SessionID:               "sess-a-decided",
+		Repo:                    "wrossmorrow/github-agent-runner",
+		LastEgressEscalationRef: "agentrun/escalation-2",
+	})
 	seed(sessions.Metadata{
 		SessionID:           "sess-b-secret",
 		Repo:                "wrossmorrow/other-private-repo",
@@ -472,8 +480,9 @@ func mcpCallEgressGrants(t *testing.T, h http.Handler, token string, args map[st
 
 // TestMCPListEgressGrants covers the issue #460 tool: registered in
 // tools/list with a read-only annotation, session-scoped via
-// EgressEscalationRef, repo-scoped unfiltered listing behind the token
-// allowlist, cross-repo denial, and no mutation surface.
+// EgressEscalationRef (with the sticky last-escalation fallback after a
+// decision), unfiltered listing restricted to wildcard ("*") repo tokens,
+// cross-repo denial, and no mutation surface.
 func TestMCPListEgressGrants(t *testing.T) {
 	t.Parallel()
 	dyn := newGrantFakeClient(
@@ -489,8 +498,10 @@ func TestMCPListEgressGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	const tok = "mcp_egress_grants_token_secret"
+	const tokWild = "mcp_egress_grants_wildcard_token"
 	srv := mcpSeededGrantServer(t, dyn, []hub.MCPToken{
 		{ID: "repo-a-ro", Token: tok, Repos: []string{"wrossmorrow/github-agent-runner"}},
+		{ID: "wild-ro", Token: tokWild, Repos: []string{"*"}},
 	}, store)
 	h := srv.Routes()
 
@@ -551,10 +562,42 @@ func TestMCPListEgressGrants(t *testing.T) {
 		t.Fatalf("grant hosts = %v, want [registry.npmjs.org]", g.Hosts)
 	}
 
-	// 3. Repo scope: unfiltered listing reports both grants incl. approved state.
-	txt, isErr = mcpCallEgressGrants(t, h, tok, map[string]any{"repo": "wrossmorrow/github-agent-runner"})
+	// 3. Session scope after a decision: EgressEscalationRef is cleared but
+	// the sticky LastEgressEscalationRef keeps the approved outcome visible
+	// ("approved — retry now" must not collapse into "never escalated").
+	txt, isErr = mcpCallEgressGrants(t, h, tok, map[string]any{"session_id": "sess-a-decided"})
 	if isErr {
-		t.Fatalf("list_egress_grants(repo) unexpected error: %s", txt)
+		t.Fatalf("list_egress_grants(session_id, decided) unexpected error: %s", txt)
+	}
+	var decided struct {
+		Enabled       bool   `json:"enabled"`
+		EscalationRef string `json:"escalation_ref"`
+		Grants        []struct {
+			Name       string `json:"name"`
+			State      string `json:"state"`
+			ApprovedBy string `json:"approved_by"`
+		} `json:"grants"`
+	}
+	if err := json.Unmarshal([]byte(txt), &decided); err != nil {
+		t.Fatalf("unmarshal decided session result: %v; text=%s", err, txt)
+	}
+	if !decided.Enabled || decided.EscalationRef != "agentrun/escalation-2" || len(decided.Grants) != 1 {
+		t.Fatalf("unexpected decided session result: %s", txt)
+	}
+	if decided.Grants[0].Name != "escalation-2" || decided.Grants[0].State != "approved" || decided.Grants[0].ApprovedBy != "alice" {
+		t.Fatalf("decided grant view = %+v", decided.Grants[0])
+	}
+
+	// 4. Repo scope: unfiltered listing requires a wildcard ("*") token —
+	// EgressGrant objects carry no repo attribution, so a concrete repo
+	// allowlist cannot scope the result (PR #467 review).
+	txt, isErr = mcpCallEgressGrants(t, h, tok, map[string]any{"repo": "wrossmorrow/github-agent-runner"})
+	if !isErr || !strings.Contains(txt, "wildcard") {
+		t.Fatalf("repo mode with a concrete-repo token must require wildcard scope: isErr=%v text=%s", isErr, txt)
+	}
+	txt, isErr = mcpCallEgressGrants(t, h, tokWild, map[string]any{"repo": "wrossmorrow/github-agent-runner"})
+	if isErr {
+		t.Fatalf("list_egress_grants(repo) with wildcard token unexpected error: %s", txt)
 	}
 	var unfiltered struct {
 		Enabled bool `json:"enabled"`
@@ -589,7 +632,7 @@ func TestMCPListEgressGrants(t *testing.T) {
 		t.Fatalf("escalation-2 approved view = %+v", views["escalation-2"])
 	}
 
-	// 4. Session without an escalation ref: empty grant list, not an error.
+	// 5. Session without any escalation: empty grant list, not an error.
 	txt, isErr = mcpCallEgressGrants(t, h, tok, map[string]any{"session_id": "sess-a-plain"})
 	if isErr {
 		t.Fatalf("list_egress_grants(session without ref) unexpected error: %s", txt)
@@ -602,7 +645,7 @@ func TestMCPListEgressGrants(t *testing.T) {
 		t.Fatalf("expected empty grants for session without ref: err=%v text=%s", err, txt)
 	}
 
-	// 5. Cross-repo session and repo are both denied by the token allowlist.
+	// 6. Cross-repo session and repo are both denied by the token allowlist.
 	txtCross, isErrCross := mcpCallEgressGrants(t, h, tok, map[string]any{"session_id": "sess-b-secret"})
 	if !isErrCross || !strings.Contains(txtCross, "access denied") {
 		t.Fatalf("cross-repo session list_egress_grants must be denied: isErr=%v text=%s", isErrCross, txtCross)
@@ -612,13 +655,13 @@ func TestMCPListEgressGrants(t *testing.T) {
 		t.Fatalf("cross-repo repo list_egress_grants must be denied: isErr=%v text=%s", isErrRepo, txtRepo)
 	}
 
-	// 6. Neither scope argument: explicit usage error.
+	// 7. Neither scope argument: explicit usage error.
 	txtNone, isErrNone := mcpCallEgressGrants(t, h, tok, nil)
 	if !isErrNone || !strings.Contains(txtNone, "session_id or repo is required") {
 		t.Fatalf("missing scope args must error: isErr=%v text=%s", isErrNone, txtNone)
 	}
 
-	// 7. No MCP mutation surface: approve/deny tool names are unknown tools.
+	// 8. No MCP mutation surface: approve/deny tool names are unknown tools.
 	for _, name := range []string{"approve_egress_grant", "deny_egress_grant", "approve_egress_grants", "egress_grant_decision"} {
 		rec := mcpPost(t, h, tok, map[string]any{
 			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -630,7 +673,7 @@ func TestMCPListEgressGrants(t *testing.T) {
 		}
 	}
 
-	// 8. Read-only proof: every dynamic-client action issued by the tool
+	// 9. Read-only proof: every dynamic-client action issued by the tool
 	// calls was a list/get — never a create/update/patch/delete.
 	for _, a := range dyn.Actions() {
 		if verb := a.GetVerb(); verb != "list" && verb != "get" {
@@ -646,7 +689,7 @@ func TestMCPListEgressGrants(t *testing.T) {
 func TestMCPListEgressGrantsSoftDisabled(t *testing.T) {
 	t.Parallel()
 	const tok = "mcp_egress_grants_token_secret"
-	toks := []hub.MCPToken{{ID: "repo-a-ro", Token: tok, Repos: []string{"wrossmorrow/github-agent-runner"}}}
+	toks := []hub.MCPToken{{ID: "wild-ro", Token: tok, Repos: []string{"*"}}}
 
 	// 1. No EgressGrantClient (local spawner / no envoy egress stack).
 	store, err := sessions.NewDirStore(t.TempDir())

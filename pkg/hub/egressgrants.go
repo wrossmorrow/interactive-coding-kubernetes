@@ -701,6 +701,13 @@ func (s *Server) clearEgressEscalationRef(ctx context.Context, ref string) {
 			if existing == nil || existing.EgressEscalationRef == "" {
 				return nil, nil
 			}
+			// Retire the pending badge ref, but retain the decided grant as
+			// the sticky last-escalation ref so the read-only
+			// list_egress_grants MCP tool can still surface the
+			// "approved — retry now" / "denied" outcome after this decision
+			// (the UI panel only reads EgressEscalationRef, so the pending
+			// badge still dies with the decision).
+			existing.LastEgressEscalationRef = ref
 			existing.EgressEscalationRef = ""
 			return existing, nil
 		})

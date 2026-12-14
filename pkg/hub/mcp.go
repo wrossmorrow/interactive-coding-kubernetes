@@ -157,6 +157,22 @@ func mcpTokenAllowsRepo(tok *MCPToken, repo string) bool {
 	return false
 }
 
+// mcpTokenHasWildcardRepo reports whether the token's repo allowlist covers
+// every repo ("*" scope). EgressGrant objects carry no repo attribution, so
+// unfiltered egress-grant listings are only offered to wildcard-scoped
+// tokens — a concrete repo allowlist cannot scope them (PR #467 review).
+func mcpTokenHasWildcardRepo(tok *MCPToken) bool {
+	if tok == nil {
+		return false
+	}
+	for _, allowed := range tok.Repos {
+		if allowed == "*" {
+			return true
+		}
+	}
+	return false
+}
+
 // JSON-RPC 2.0 wire types for Streamable-HTTP MCP.
 type mcpRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -400,13 +416,13 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "list_egress_grants",
-			"description": "Read-only view of egress escalation grants (EgressGrant CRs) so a session can re-evaluate a blocked egress from enforced hub state instead of transcript prose. Pass session_id to scope results to the session's own escalation (its EgressEscalationRef), or repo for an unfiltered repo-scoped listing. Each grant reports namespace/name, state (pending/approved/denied), approved_by, hosts, and timestamps. Read-only: this tool never approves or denies; decisions stay on the hub's authenticated /api/egress-grants/{ns}/{name}/approve|deny surface.",
+			"description": "Read-only view of egress escalation grants (EgressGrant CRs) so a session can re-evaluate a blocked egress from enforced hub state instead of transcript prose. Pass session_id to scope results to the session's own escalation: its live EgressEscalationRef, or — once a human has decided — its sticky last-escalation ref so the approved/denied outcome stays visible. A repo argument is only accepted for the unfiltered listing and requires a wildcard (\"*\") token scope, because EgressGrant objects carry no repo attribution and a concrete repo allowlist cannot scope them. Each grant reports namespace/name, state (pending/approved/denied), approved_by, hosts, and timestamps. Read-only: this tool never approves or denies; decisions stay on the hub's authenticated /api/egress-grants/{ns}/{name}/approve|deny surface.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string", "description": "Optional session ID from list_sessions; when set, results are filtered to the session's own EgressEscalationRef grant"},
-					"repo":       map[string]any{"type": "string", "description": "Optional GitHub repository (owner/name); required for an unfiltered listing unless session_id is set"},
+					"session_id": map[string]any{"type": "string", "description": "Optional session ID from list_sessions; when set, results are filtered to the session's own escalation grant (live EgressEscalationRef, falling back to the sticky last-escalation ref after a decision)"},
+					"repo":       map[string]any{"type": "string", "description": "Optional GitHub repository (owner/name) for the unfiltered listing; grants carry no repo attribution, so this requires a wildcard (\"*\") token scope — a concrete repo allowlist cannot scope the result"},
 				},
 			},
 		},
@@ -967,9 +983,13 @@ func (s *Server) mcpSearchSessionTranscript(ctx context.Context, tok *MCPToken, 
 // reuses the UI panel's listing helper (listEgressGrantsSnapshot) and has
 // no approve/deny path — decisions stay on the hub's authenticated
 // /api/egress-grants surface. When session_id is given, the listing is
-// scoped to that session's own EgressEscalationRef ("namespace/name") so a
-// session sees only its own escalation; the unfiltered listing requires a
-// repo the MCP token's allowlist covers (mcpTokenAllowsRepo).
+// scoped to that session's own escalation: its live EgressEscalationRef,
+// falling back to the sticky LastEgressEscalationRef once a decision has
+// cleared the live ref, so an "approved — retry now" outcome remains
+// observable after the human decides (PR #467 review). The unfiltered
+// listing requires a wildcard ("*") repo token: EgressGrant objects carry
+// no repo attribution, so a concrete repo allowlist cannot scope them and
+// every repo-scoped token would otherwise see every tenant's escalations.
 func (s *Server) mcpListEgressGrants(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
 	var args struct {
 		SessionID string `json:"session_id"`
@@ -988,10 +1008,23 @@ func (s *Server) mcpListEgressGrants(ctx context.Context, tok *MCPToken, rawArgs
 			return errRes
 		}
 		ref = strings.TrimSpace(meta.EgressEscalationRef)
+		if ref == "" {
+			// Decisions clear EgressEscalationRef (retiring the pending
+			// badge); fall back to the sticky last-escalation ref so the
+			// decided "approved — retry now" / "denied" state stays
+			// visible instead of collapsing into "never escalated".
+			ref = strings.TrimSpace(meta.LastEgressEscalationRef)
+		}
 		scoped = true
 	} else if repo := strings.TrimSpace(args.Repo); repo != "" {
 		if !mcpTokenAllowsRepo(tok, repo) {
 			return mcpErrorResult("access denied for repo: " + repo)
+		}
+		if !mcpTokenHasWildcardRepo(tok) {
+			// Grants carry no repo attribution, so a concrete repo
+			// allowlist cannot scope the listing: only wildcard-scoped
+			// tokens may see the unfiltered inventory (PR #467 review).
+			return mcpErrorResult("unfiltered egress grant listing requires a wildcard (\"*\") repo scope: EgressGrant objects carry no repo attribution, so pass session_id to scope to a session's own escalation")
 		}
 	} else {
 		return mcpErrorResult("session_id or repo is required")
