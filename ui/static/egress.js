@@ -1,6 +1,6 @@
 // egress-panel — EgressGrant escalation surface (issue #363).
 //
-// Lists pending egress.agentrunner.dev/v1alpha1 EgressGrant escalations via
+// Lists pending agentrunner.wrossmorrow.org/v1alpha1 EgressGrant escalations via
 // the hub (/api/egress-grants) with one-click Approve/Deny actions. Approval
 // is attributed by the hub's existing proxy-headers auth: the resolved user
 // becomes spec.approvedBy on the grant CR. The hub is not the grant writer —

@@ -27,10 +27,10 @@ import (
 // ── issue #363: EgressGrant escalation surface ──
 //
 // The fake discovery-backed dynamic client stands in for the cluster's
-// egress.agentrunner.dev/v1alpha1 EgressGrant CRs.
+// agentrunner.wrossmorrow.org/v1alpha1 EgressGrant CRs.
 
 var egressGrantGVRForTest = schema.GroupVersionResource{
-	Group:    "egress.agentrunner.dev",
+	Group:    "agentrunner.wrossmorrow.org",
 	Version:  "v1alpha1",
 	Resource: "egressgrants",
 }
@@ -57,7 +57,7 @@ func grantObj(ns, name string, specMutate func(spec map[string]any), metaMutate 
 		specMutate(spec)
 	}
 	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "egress.agentrunner.dev/v1alpha1",
+		"apiVersion": "agentrunner.wrossmorrow.org/v1alpha1",
 		"kind":       "EgressGrant",
 		"metadata":   meta,
 		"spec":       spec,
@@ -580,7 +580,7 @@ func TestEgressGrantListMissingCRDDisablesSurface(t *testing.T) {
 	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
 	dyn.PrependReactor("list", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(
-			schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, "egressgrants")
+			schema.GroupResource{Group: "agentrunner.wrossmorrow.org", Resource: "egressgrants"}, "egressgrants")
 	})
 	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{})
 
@@ -604,7 +604,7 @@ func TestEgressGrantListNoMatchErrorDisablesSurface(t *testing.T) {
 	dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
 	dyn.PrependReactor("list", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, &meta.NoResourceMatchError{PartialResource: schema.GroupVersionResource{
-			Group: "egress.agentrunner.dev", Version: "v1alpha1", Resource: "egressgrants",
+			Group: "agentrunner.wrossmorrow.org", Version: "v1alpha1", Resource: "egressgrants",
 		}}
 	})
 	srv, _ := newGrantTestServer(t, dyn, hub.AuthConfig{})
@@ -627,7 +627,7 @@ func TestEgressGrantListAllNamespacesForbiddenIsBadGateway(t *testing.T) {
 			dyn := newGrantFakeClient(grantObj("agentrun", "escalation-1", nil, nil))
 			dyn.PrependReactor("list", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
 				return true, nil, apierrors.NewForbidden(
-					schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"},
+					schema.GroupResource{Group: "agentrunner.wrossmorrow.org", Resource: "egressgrants"},
 					"", errors.New("forbidden by RBAC"))
 			})
 			return dyn
@@ -640,11 +640,11 @@ func TestEgressGrantListAllNamespacesForbiddenIsBadGateway(t *testing.T) {
 			dyn.PrependReactor("list", "egressgrants", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				if a.GetNamespace() == "agentrun" {
 					return true, nil, apierrors.NewForbidden(
-						schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"},
+						schema.GroupResource{Group: "agentrunner.wrossmorrow.org", Resource: "egressgrants"},
 						"", errors.New("forbidden by RBAC"))
 				}
 				return true, nil, apierrors.NewNotFound(
-					schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, "egressgrants")
+					schema.GroupResource{Group: "agentrunner.wrossmorrow.org", Resource: "egressgrants"}, "egressgrants")
 			})
 			return dyn
 		},
@@ -685,7 +685,7 @@ func TestEgressGrantListNotFoundNamespacePartialSuccess(t *testing.T) {
 	dyn.PrependReactor("list", "egressgrants", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		if a.GetNamespace() == brokenNs {
 			return true, nil, apierrors.NewNotFound(
-				schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, "egressgrants")
+				schema.GroupResource{Group: "agentrunner.wrossmorrow.org", Resource: "egressgrants"}, "egressgrants")
 		}
 		return false, nil, nil
 	})
@@ -785,7 +785,7 @@ func TestEgressGrantDecisionConcurrentLoserGetsConflict(t *testing.T) {
 	var decided bool
 	dyn.PrependReactor("patch", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
 		decided = true
-		return true, nil, errors.New(`EgressGrant.egress.agentrunner.dev "escalation-1" is invalid: spec.state: concurrent decision; patch test precondition failed`)
+		return true, nil, errors.New(`EgressGrant.agentrunner.wrossmorrow.org "escalation-1" is invalid: spec.state: concurrent decision; patch test precondition failed`)
 	})
 	dyn.PrependReactor("get", "egressgrants", func(_ k8stesting.Action) (bool, runtime.Object, error) {
 		if !decided {

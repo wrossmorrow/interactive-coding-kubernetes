@@ -3,7 +3,8 @@
 //
 // It recognizes two denial contracts:
 //
-//   - the envoy backend contract (agentrunner-envoyegress docs/ARCHITECTURE.md
+//   - the envoy backend contract (wrossmorrow/github-agent-runner
+//     docs/ARCHITECTURE.md
 //     "Egress denial convention"): the x-agentrunner-egress-reason/-host/
 //     -escalation/-guidance response headers and a DenyBody line of the form
 //     "REASON: <EGRESS_* code>: <host>. <guidance>"; the escalation header

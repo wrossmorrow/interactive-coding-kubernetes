@@ -2,8 +2,8 @@ package egressdetect
 
 import "testing"
 
-// The envoy DenyBody contract (agentrunner-envoyegress docs/ARCHITECTURE.md
-// "Egress denial convention"): "REASON: <EGRESS_* code>: <host>. <guidance>".
+// The envoy DenyBody contract (wrossmorrow/github-agent-runner
+// docs/ARCHITECTURE.md "Egress denial convention"): "REASON: <EGRESS_* code>: <host>. <guidance>".
 func TestDetectEnvoyDenyBody(t *testing.T) {
 	t.Parallel()
 	line := `{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"curl: (22) REASON: EGRESS_HOST_NOT_ALLOWLISTED: raw.githubusercontent.com. Ask a maintainer to add the host to the egress allowlist."}]}`

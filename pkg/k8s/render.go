@@ -51,14 +51,15 @@ const (
 	DefaultActiveDeadlineSeconds = 36000 // 10 hours
 	EgressBackendEnvoy           = "envoy"
 	DefaultEnvoyImage            = "envoyproxy/envoy:v1.40-latest"
-	DefaultDecisionPointImage    = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0"
-	// decision-point v0.2.0 serves ext_proc on a pod-private Unix domain
-	// socket (deploy/decision-point.yaml at tag v0.2.0): envoy connects via
-	// the pipe: transport cluster; there is no TCP ext_proc port.
+	DefaultDecisionPointImage    = "ghcr.io/wrossmorrow/agentrunner-egress-decision-point:0.8.0"
+	// decision-point v0.8.0 (wrossmorrow/github-agent-runner
+	// cmd/decision-point) serves ext_proc on a pod-private Unix domain
+	// socket: envoy connects via the pipe: transport cluster; there is no
+	// TCP ext_proc port.
 	DecisionPointExtProcSocketPath = egresswire.DecisionPointExtProcUDSPath
 	DecisionPointExtProcSocketDir  = egresswire.DecisionPointExtProcUDSDir
 	DefaultEgressProctorAddress    = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
-	// decision-point v0.2.0 requires --proctor-ca + --proctor-token (TLS +
+	// decision-point requires --proctor-ca + --proctor-token (TLS +
 	// TokenReview auth against the proctor). The proctor-ca ConfigMap is
 	// cluster-distributed by the proctor install and is deliberately NOT
 	// release-prefixed (issue #385).
@@ -68,9 +69,15 @@ const (
 	EnvoyBootstrapConfigMapName             = "sandbox-envoy-bootstrap"
 	DecisionPointServerOptionsConfigMapName = "decision-point-server-options"
 	DecisionPointServiceAccountName         = "decision-point"
-	DecisionPointRoleName                   = "agentrunner-envoyegress-decision-point"
-	egressGrantAPIGroup                     = "egress.agentrunner.dev"
-	NetworkPolicyName                       = "sandbox-isolation"
+	// Historical k8s-agents resource name (kept verbatim so existing
+	// RBAC bindings survive; the decision-point now ships from
+	// wrossmorrow/github-agent-runner).
+	DecisionPointRoleName = "agentrunner-envoyegress-decision-point"
+	// EgressGrant API group (renamed from the pre-v0.8.0 group when the
+	// CRD moved to wrossmorrow/github-agent-runner; no conversion
+	// webhook, so old-group objects do not carry over).
+	egressGrantAPIGroup = "agentrunner.wrossmorrow.org"
+	NetworkPolicyName   = "sandbox-isolation"
 )
 
 // DefaultEgressAllowlist covers GitHub and standard language package registries.
@@ -574,7 +581,7 @@ func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, rp
 
 // BuildEnvoyBootstrapConfigMap returns the ConfigMap carrying the envoy
 // forward-proxy bootstrap rendered by pkg/egresswire — the single source of
-// truth shared with agentrunner-envoyegress deployments (issue #393). The
+// truth shared with github-agent-runner deployments (issue #393). The
 // mode depends on cfg.DynamicGrants: dynamic mode renders the
 // ext_proc/decision-point bootstrap (tls_inspect/sni_ext_proc SNI re-check
 // hop); static mode (the default, issue #415) renders the
@@ -589,7 +596,7 @@ func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, rp
 // credential_proxy listener + one credential_injector hop per endpoint;
 // the shared builder works on both the dynamic and static bootstraps) and
 // one per-endpoint credential SDS DiscoveryResponse (sds-<slug>.yaml,
-// egresswire v0.5.1) is stored under its own key for the egress-creds
+// egresswire v0.8.0) is stored under its own key for the egress-creds
 // volume to project. With no credentialed endpoint the injection is a
 // strict no-op and the payload stays byte-identical.
 //
@@ -683,7 +690,7 @@ func BuildEnvoyBootstrapConfigMap(cfg PodConfig, spec hub.SpawnSpec) (*corev1.Co
 
 // BuildDecisionPointServerOptionsConfigMap returns the ConfigMap pinning the
 // decision-point server options from the canonical pkg/egresswire payload.
-// UDS ext_proc mode (v0.2.0) disables the TCP SDK path, so the file pins no
+// UDS ext_proc mode (v0.8.0) disables the TCP SDK path, so the file pins no
 // extproc_port; the remaining values mirror the SDK defaults (ServerOptions
 // replaces defaults wholesale, so every field must be spelled out).
 func BuildDecisionPointServerOptionsConfigMap(cfg PodConfig) *corev1.ConfigMap {
@@ -706,7 +713,8 @@ func BuildDecisionPointServerOptionsConfigMap(cfg PodConfig) *corev1.ConfigMap {
 // decisionPointAllowlist returns sorted, deduped allowlist patterns formatted
 // for decision-point --allow flags. Leading-dot wildcards are no longer
 // accepted anywhere (Validate rejects them), so this only lowercases and
-// dedups. Upstream agentrunner-envoyegress/internal/policy.NewPolicy adds
+// dedups. Upstream github-agent-runner addons/egress-proctor
+// internal/policy.NewPolicy adds
 // both the bare apex domain ("github.com") and subdomains for "*.github.com".
 func decisionPointAllowlist(cfg PodConfig) []string {
 	cfg = cfg.WithDefaults()
