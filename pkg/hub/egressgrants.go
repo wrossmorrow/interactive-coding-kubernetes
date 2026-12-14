@@ -368,35 +368,61 @@ func (st *egressGrantStore) DecideEgressGrant(ctx context.Context, namespace, na
 	return out, nil
 }
 
-// handleListEgressGrants answers GET /api/egress-grants. Without a dynamic
-// client (local spawner / no envoy egress stack) the surface is disabled:
-// the list answers 200 with enabled=false so the UI can hide its panel, and
-// the decision actions answer 404.
-func (s *Server) handleListEgressGrants(w http.ResponseWriter, r *http.Request) {
+// listEgressGrantsResult is the shared listing outcome used by both the UI
+// panel (GET /api/egress-grants) and the read-only list_egress_grants MCP
+// tool (issue #460), so the two surfaces cannot drift.
+type listEgressGrantsResult struct {
+	Enabled bool          // false when the surface is unconfigured or the CRD is missing
+	Grants  []EgressGrant // oldest first (may be empty)
+	Errors  []string      // partial per-namespace listing failures (healthy namespaces still listed)
+}
+
+// listEgressGrantsSnapshot lists the EgressGrant CRs, soft-disabling
+// (Enabled=false, no error) exactly like the nil-client path when the
+// egress-grant surface is unconfigured (local spawner / no envoy egress
+// stack) or the CRD is not installed (errEgressGrantCRDNotFound, issue
+// #381), so callers hide their panel / answer an empty result instead of
+// retrying against a persistent failure.
+func (s *Server) listEgressGrantsSnapshot(ctx context.Context) (listEgressGrantsResult, error) {
 	if s.egressGrants == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "grants": []EgressGrant{}})
-		return
+		return listEgressGrantsResult{}, nil
 	}
-	grants, nsErrs, err := s.egressGrants.ListEgressGrants(r.Context())
+	grants, nsErrs, err := s.egressGrants.ListEgressGrants(ctx)
 	if errors.Is(err, errEgressGrantCRDNotFound) {
 		// CRD not installed (issue #381): soft-disable exactly like the
 		// nil-client path so the UI hides the panel and stops polling.
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "grants": []EgressGrant{}})
-		return
+		return listEgressGrantsResult{}, nil
 	}
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
-		return
+		return listEgressGrantsResult{}, err
 	}
 	if grants == nil {
 		grants = []EgressGrant{}
 	}
-	resp := map[string]any{"enabled": true, "grants": grants}
+	return listEgressGrantsResult{Enabled: true, Grants: grants, Errors: nsErrs}, nil
+}
+
+// handleListEgressGrants answers GET /api/egress-grants via the shared
+// listEgressGrantsSnapshot listing (same helper backs the MCP
+// list_egress_grants tool, issue #460). The decision actions stay on
+// POST /api/egress-grants/{ns}/{name}/approve|deny and answer 404 when the
+// surface is disabled.
+func (s *Server) handleListEgressGrants(w http.ResponseWriter, r *http.Request) {
+	res, err := s.listEgressGrantsSnapshot(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if !res.Enabled {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "grants": []EgressGrant{}})
+		return
+	}
+	resp := map[string]any{"enabled": true, "grants": res.Grants}
 	// Partial failure indicator: which configured namespaces could not be
 	// listed this round. The UI surfaces it so operators know the panel may
 	// be missing escalations even though healthy namespaces rendered.
-	if len(nsErrs) > 0 {
-		resp["namespaceErrors"] = nsErrs
+	if len(res.Errors) > 0 {
+		resp["namespaceErrors"] = res.Errors
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

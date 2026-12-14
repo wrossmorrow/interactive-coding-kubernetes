@@ -11,6 +11,12 @@ import (
 	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	k8stesting "k8s.io/client-go/testing"
+
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -183,7 +189,7 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 		t.Fatalf("MCP RO token on /internal/archive = %d, want 401", wArchive.Code)
 	}
 
-	// 3. Protocol handshake: initialize, notifications/initialized (202), tools/list (4 tools).
+	// 3. Protocol handshake: initialize, notifications/initialized (202), tools/list (6 tools).
 	recInit := mcpPost(t, h, tokRepoA, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "initialize",
 		"params": map[string]any{"protocolVersion": "2025-03-26"},
@@ -211,8 +217,8 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recTools.Body.Bytes(), &tl)
-	if len(tl.Result.Tools) != 5 {
-		t.Fatalf("expected 5 MCP tools, got %d", len(tl.Result.Tools))
+	if len(tl.Result.Tools) != 6 {
+		t.Fatalf("expected 6 MCP tools, got %d", len(tl.Result.Tools))
 	}
 
 	// 4. list_sessions: allowed repo succeeds & sorts newest-first; cross-repo is denied.
@@ -418,5 +424,273 @@ func TestMCPListSessionsEnumIncludesPlanner(t *testing.T) {
 		if !found {
 			t.Fatalf("session_kind enum missing %q: %v", kind, enum)
 		}
+	}
+}
+
+// ── issue #460: read-only list_egress_grants MCP tool ──
+
+// mcpSeededGrantServer builds a hub server with an MCP RO token, a fake
+// dynamic client over EgressGrant CRs, and seeded session metadata.
+func mcpSeededGrantServer(t *testing.T, dyn dynamic.Interface, toks []hub.MCPToken, store sessions.Store) *hub.Server {
+	t.Helper()
+	seed := func(meta sessions.Metadata) {
+		b, _ := json.Marshal(meta)
+		if err := store.Put(context.Background(), sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(sessions.Metadata{
+		SessionID:           "sess-a-escalated",
+		Repo:                "wrossmorrow/github-agent-runner",
+		EgressEscalationRef: "agentrun/escalation-1",
+	})
+	seed(sessions.Metadata{
+		SessionID: "sess-a-plain",
+		Repo:      "wrossmorrow/github-agent-runner",
+	})
+	seed(sessions.Metadata{
+		SessionID:           "sess-b-secret",
+		Repo:                "wrossmorrow/other-private-repo",
+		EgressEscalationRef: "agentrun/escalation-1",
+	})
+	return hub.NewServer(hub.Config{
+		Store:                 store,
+		MCPTokens:             toks,
+		EgressGrantClient:     dyn,
+		EgressGrantNamespaces: []string{"agentrun"},
+	})
+}
+
+func mcpCallEgressGrants(t *testing.T, h http.Handler, token string, args map[string]any) (string, bool) {
+	t.Helper()
+	rec := mcpPost(t, h, token, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "list_egress_grants", "arguments": args},
+	})
+	return decodeMCPToolText(t, rec)
+}
+
+// TestMCPListEgressGrants covers the issue #460 tool: registered in
+// tools/list with a read-only annotation, session-scoped via
+// EgressEscalationRef, repo-scoped unfiltered listing behind the token
+// allowlist, cross-repo denial, and no mutation surface.
+func TestMCPListEgressGrants(t *testing.T) {
+	t.Parallel()
+	dyn := newGrantFakeClient(
+		grantObj("agentrun", "escalation-1", nil, nil),
+		grantObj("agentrun", "escalation-2", func(spec map[string]any) {
+			spec["state"] = "approved"
+			spec["approvedBy"] = "alice"
+			spec["approvedAt"] = "2026-12-09T11:00:00Z"
+		}, nil),
+	)
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tok = "mcp_egress_grants_token_secret"
+	srv := mcpSeededGrantServer(t, dyn, []hub.MCPToken{
+		{ID: "repo-a-ro", Token: tok, Repos: []string{"wrossmorrow/github-agent-runner"}},
+	}, store)
+	h := srv.Routes()
+
+	// 1. Registered in tools/list, read-only annotated.
+	rec := mcpPost(t, h, tok, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	var tl struct {
+		Result struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				Annotations map[string]any `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("unmarshal tools/list: %v; body=%s", err, rec.Body.String())
+	}
+	var found bool
+	for _, tool := range tl.Result.Tools {
+		if tool.Name != "list_egress_grants" {
+			continue
+		}
+		found = true
+		if tool.Annotations["readOnlyHint"] != true || tool.Annotations["destructiveHint"] != false {
+			t.Fatalf("list_egress_grants annotations = %v, want readOnly+non-destructive", tool.Annotations)
+		}
+	}
+	if !found {
+		t.Fatal("tools/list is missing list_egress_grants")
+	}
+
+	// 2. Session scope: only the session's own escalation, pending with hosts.
+	txt, isErr := mcpCallEgressGrants(t, h, tok, map[string]any{"session_id": "sess-a-escalated"})
+	if isErr {
+		t.Fatalf("list_egress_grants(session_id) unexpected error: %s", txt)
+	}
+	var scoped struct {
+		Enabled       bool   `json:"enabled"`
+		EscalationRef string `json:"escalation_ref"`
+		Grants        []struct {
+			Namespace string   `json:"namespace"`
+			Name      string   `json:"name"`
+			State     string   `json:"state"`
+			Hosts     []string `json:"hosts"`
+			CreatedAt string   `json:"created_at"`
+		} `json:"grants"`
+	}
+	if err := json.Unmarshal([]byte(txt), &scoped); err != nil {
+		t.Fatalf("unmarshal list_egress_grants result: %v; text=%s", err, txt)
+	}
+	if !scoped.Enabled || scoped.EscalationRef != "agentrun/escalation-1" || len(scoped.Grants) != 1 {
+		t.Fatalf("unexpected session-scoped result: %s", txt)
+	}
+	g := scoped.Grants[0]
+	if g.Namespace != "agentrun" || g.Name != "escalation-1" || g.State != "pending" || g.CreatedAt == "" {
+		t.Fatalf("unexpected grant view: %+v", g)
+	}
+	if len(g.Hosts) != 1 || g.Hosts[0] != "registry.npmjs.org" {
+		t.Fatalf("grant hosts = %v, want [registry.npmjs.org]", g.Hosts)
+	}
+
+	// 3. Repo scope: unfiltered listing reports both grants incl. approved state.
+	txt, isErr = mcpCallEgressGrants(t, h, tok, map[string]any{"repo": "wrossmorrow/github-agent-runner"})
+	if isErr {
+		t.Fatalf("list_egress_grants(repo) unexpected error: %s", txt)
+	}
+	var unfiltered struct {
+		Enabled bool `json:"enabled"`
+		Grants  []struct {
+			Name       string `json:"name"`
+			State      string `json:"state"`
+			ApprovedBy string `json:"approved_by"`
+			ApprovedAt string `json:"approved_at"`
+			ExpiresAt  string `json:"expires_at"`
+		} `json:"grants"`
+	}
+	if err := json.Unmarshal([]byte(txt), &unfiltered); err != nil {
+		t.Fatalf("unmarshal list_egress_grants result: %v; text=%s", err, txt)
+	}
+	if !unfiltered.Enabled || len(unfiltered.Grants) != 2 {
+		t.Fatalf("unexpected unfiltered result: %s", txt)
+	}
+	type approvedView struct {
+		State      string `json:"state"`
+		ApprovedBy string `json:"approved_by"`
+		ApprovedAt string `json:"approved_at"`
+		ExpiresAt  string `json:"expires_at"`
+	}
+	views := map[string]approvedView{}
+	for _, gr := range unfiltered.Grants {
+		views[gr.Name] = approvedView{gr.State, gr.ApprovedBy, gr.ApprovedAt, gr.ExpiresAt}
+	}
+	if views["escalation-1"].State != "pending" {
+		t.Fatalf("escalation-1 state = %q, want pending", views["escalation-1"].State)
+	}
+	if views["escalation-2"].State != "approved" || views["escalation-2"].ApprovedBy != "alice" || views["escalation-2"].ApprovedAt == "" || views["escalation-2"].ExpiresAt == "" {
+		t.Fatalf("escalation-2 approved view = %+v", views["escalation-2"])
+	}
+
+	// 4. Session without an escalation ref: empty grant list, not an error.
+	txt, isErr = mcpCallEgressGrants(t, h, tok, map[string]any{"session_id": "sess-a-plain"})
+	if isErr {
+		t.Fatalf("list_egress_grants(session without ref) unexpected error: %s", txt)
+	}
+	var empty struct {
+		Enabled bool       `json:"enabled"`
+		Grants  []struct{} `json:"grants"`
+	}
+	if err := json.Unmarshal([]byte(txt), &empty); err != nil || !empty.Enabled || len(empty.Grants) != 0 {
+		t.Fatalf("expected empty grants for session without ref: err=%v text=%s", err, txt)
+	}
+
+	// 5. Cross-repo session and repo are both denied by the token allowlist.
+	txtCross, isErrCross := mcpCallEgressGrants(t, h, tok, map[string]any{"session_id": "sess-b-secret"})
+	if !isErrCross || !strings.Contains(txtCross, "access denied") {
+		t.Fatalf("cross-repo session list_egress_grants must be denied: isErr=%v text=%s", isErrCross, txtCross)
+	}
+	txtRepo, isErrRepo := mcpCallEgressGrants(t, h, tok, map[string]any{"repo": "wrossmorrow/other-private-repo"})
+	if !isErrRepo || !strings.Contains(txtRepo, "access denied") {
+		t.Fatalf("cross-repo repo list_egress_grants must be denied: isErr=%v text=%s", isErrRepo, txtRepo)
+	}
+
+	// 6. Neither scope argument: explicit usage error.
+	txtNone, isErrNone := mcpCallEgressGrants(t, h, tok, nil)
+	if !isErrNone || !strings.Contains(txtNone, "session_id or repo is required") {
+		t.Fatalf("missing scope args must error: isErr=%v text=%s", isErrNone, txtNone)
+	}
+
+	// 7. No MCP mutation surface: approve/deny tool names are unknown tools.
+	for _, name := range []string{"approve_egress_grant", "deny_egress_grant", "approve_egress_grants", "egress_grant_decision"} {
+		rec := mcpPost(t, h, tok, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": name, "arguments": map[string]any{"namespace": "agentrun", "name": "escalation-1"}},
+		})
+		out, errFlag := decodeMCPToolText(t, rec)
+		if !errFlag || !strings.Contains(out, "unknown tool") {
+			t.Fatalf("tool %q must be rejected as unknown: isErr=%v text=%s", name, errFlag, out)
+		}
+	}
+
+	// 8. Read-only proof: every dynamic-client action issued by the tool
+	// calls was a list/get — never a create/update/patch/delete.
+	for _, a := range dyn.Actions() {
+		if verb := a.GetVerb(); verb != "list" && verb != "get" {
+			t.Fatalf("list_egress_grants issued mutating verb %q: %+v", verb, a)
+		}
+	}
+}
+
+// TestMCPListEgressGrantsSoftDisabled covers both soft-disable shapes the
+// UI panel already handles (issue #381/#460): an unconfigured surface (nil
+// dynamic client) and a missing CRD (all-namespaces NotFound) answer an
+// enabled=false result, never a tool error.
+func TestMCPListEgressGrantsSoftDisabled(t *testing.T) {
+	t.Parallel()
+	const tok = "mcp_egress_grants_token_secret"
+	toks := []hub.MCPToken{{ID: "repo-a-ro", Token: tok, Repos: []string{"wrossmorrow/github-agent-runner"}}}
+
+	// 1. No EgressGrantClient (local spawner / no envoy egress stack).
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, MCPTokens: toks})
+	b, _ := json.Marshal(sessions.Metadata{SessionID: "sess-a-plain", Repo: "wrossmorrow/github-agent-runner"})
+	if err := store.Put(context.Background(), sessions.MetadataKey("sess-a-plain"), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range []map[string]any{{"session_id": "sess-a-plain"}, {"repo": "wrossmorrow/github-agent-runner"}} {
+		txt, isErr := mcpCallEgressGrants(t, srv.Routes(), tok, args)
+		if isErr {
+			t.Fatalf("list_egress_grants on unconfigured surface must not error: %s", txt)
+		}
+		var res struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.Unmarshal([]byte(txt), &res); err != nil || res.Enabled {
+			t.Fatalf("expected enabled=false for unconfigured surface: err=%v text=%s", err, txt)
+		}
+	}
+
+	// 2. CRD not installed: every namespace fails with the API server's
+	// NotFound shape → soft-disable, not an error.
+	dyn := newGrantFakeClient()
+	dyn.PrependReactor("list", "egressgrants", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "agentrunner.wrossmorrow.org", Resource: "egressgrants"}, "")
+	})
+	srv = hub.NewServer(hub.Config{
+		Store:                 store,
+		MCPTokens:             toks,
+		EgressGrantClient:     dyn,
+		EgressGrantNamespaces: []string{"agentrun"},
+	})
+	txt, isErr := mcpCallEgressGrants(t, srv.Routes(), tok, map[string]any{"repo": "wrossmorrow/github-agent-runner"})
+	if isErr {
+		t.Fatalf("list_egress_grants on missing-CRD cluster must not error: %s", txt)
+	}
+	var res struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.Unmarshal([]byte(txt), &res); err != nil || res.Enabled {
+		t.Fatalf("expected enabled=false when the CRD is missing: err=%v text=%s", err, txt)
 	}
 }

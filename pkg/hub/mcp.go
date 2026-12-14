@@ -398,6 +398,18 @@ func mcpToolDefinitions() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "list_egress_grants",
+			"description": "Read-only view of egress escalation grants (EgressGrant CRs) so a session can re-evaluate a blocked egress from enforced hub state instead of transcript prose. Pass session_id to scope results to the session's own escalation (its EgressEscalationRef), or repo for an unfiltered repo-scoped listing. Each grant reports namespace/name, state (pending/approved/denied), approved_by, hosts, and timestamps. Read-only: this tool never approves or denies; decisions stay on the hub's authenticated /api/egress-grants/{ns}/{name}/approve|deny surface.",
+			"annotations": roAnnot,
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Optional session ID from list_sessions; when set, results are filtered to the session's own EgressEscalationRef grant"},
+					"repo":       map[string]any{"type": "string", "description": "Optional GitHub repository (owner/name); required for an unfiltered listing unless session_id is set"},
+				},
+			},
+		},
 	}
 }
 
@@ -433,6 +445,8 @@ func (s *Server) dispatchMCPTool(ctx context.Context, tok *MCPToken, name string
 		return s.mcpGetSessionPatch(ctx, tok, rawArgs)
 	case "search_session_transcript":
 		return s.mcpSearchSessionTranscript(ctx, tok, rawArgs)
+	case "list_egress_grants":
+		return s.mcpListEgressGrants(ctx, tok, rawArgs)
 	default:
 		return mcpErrorResult("unknown tool: " + name)
 	}
@@ -944,6 +958,94 @@ func (s *Server) mcpSearchSessionTranscript(ctx context.Context, tok *MCPToken, 
 		"query":      query,
 		"matches":    matches,
 	})
+}
+
+// mcpListEgressGrants answers the read-only list_egress_grants tool
+// (issue #460): a structured, enforced-state view of the EgressGrant CRs so
+// a session can distinguish "still pending" / "denied" / "approved — retry
+// now" without trusting untrusted prose. Read-only by construction: it
+// reuses the UI panel's listing helper (listEgressGrantsSnapshot) and has
+// no approve/deny path — decisions stay on the hub's authenticated
+// /api/egress-grants surface. When session_id is given, the listing is
+// scoped to that session's own EgressEscalationRef ("namespace/name") so a
+// session sees only its own escalation; the unfiltered listing requires a
+// repo the MCP token's allowlist covers (mcpTokenAllowsRepo).
+func (s *Server) mcpListEgressGrants(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		SessionID string `json:"session_id"`
+		Repo      string `json:"repo"`
+	}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorResult("invalid arguments: " + err.Error())
+		}
+	}
+	var ref string
+	scoped := false // session-scoped mode: only the session's own escalation
+	if sessionID := strings.TrimSpace(args.SessionID); sessionID != "" {
+		meta, errRes, ok := s.loadAuthorizedMCPMeta(ctx, tok, sessionID)
+		if !ok {
+			return errRes
+		}
+		ref = strings.TrimSpace(meta.EgressEscalationRef)
+		scoped = true
+	} else if repo := strings.TrimSpace(args.Repo); repo != "" {
+		if !mcpTokenAllowsRepo(tok, repo) {
+			return mcpErrorResult("access denied for repo: " + repo)
+		}
+	} else {
+		return mcpErrorResult("session_id or repo is required")
+	}
+
+	res, err := s.listEgressGrantsSnapshot(ctx)
+	if err != nil {
+		return mcpErrorResult("list egress grants: " + err.Error())
+	}
+	// Soft-disabled (unconfigured surface or missing CRD, issue #381):
+	// answer with an empty, enabled=false result — never an error.
+	if !res.Enabled {
+		return mcpJSONResult(map[string]any{"enabled": false, "grants": []any{}})
+	}
+
+	type compactGrant struct {
+		Namespace  string   `json:"namespace"`
+		Name       string   `json:"name"`
+		State      string   `json:"state"`
+		ApprovedBy string   `json:"approved_by,omitempty"`
+		Hosts      []string `json:"hosts,omitempty"`
+		CreatedAt  string   `json:"created_at,omitempty"`
+		ApprovedAt string   `json:"approved_at,omitempty"`
+		ExpiresAt  string   `json:"expires_at,omitempty"`
+	}
+	out := make([]compactGrant, 0, len(res.Grants))
+	for _, g := range res.Grants {
+		if scoped && (ref == "" || g.Namespace+"/"+g.Name != ref) {
+			// Session-scoped view: only the session's own escalation (empty
+			// when it has none), so a session never sees (or infers) another
+			// session's grants.
+			continue
+		}
+		out = append(out, compactGrant{
+			Namespace:  g.Namespace,
+			Name:       g.Name,
+			State:      g.State,
+			ApprovedBy: g.ApprovedBy,
+			Hosts:      g.Hosts,
+			CreatedAt:  g.CreatedAt,
+			ApprovedAt: g.ApprovedAt,
+			ExpiresAt:  g.ExpiresAt,
+		})
+	}
+	resp := map[string]any{"enabled": true, "grants": out}
+	if ref != "" {
+		resp["escalation_ref"] = ref
+	}
+	// Partial failure indicator (same shape as the UI panel's
+	// namespaceErrors): which configured namespaces could not be listed.
+	if len(res.Errors) > 0 {
+		resp["namespace_errors"] = res.Errors
+	}
+	return mcpJSONResult(resp)
 }
 
 type parsedToolCall struct {
