@@ -3,6 +3,9 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -309,5 +312,341 @@ func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 		ChangedAt: v1At,
 	}}}, nil) {
 		t.Fatal("first row for a fresh repo must apply")
+	}
+}
+
+// ---------- Multi-replica release-projection propagation (#445) ----------
+
+// replicaTestFetcher is a minimal BoardFetcher for the multi-replica release
+// propagation tests: only FetchTags and FetchCompare serve real data; every
+// other method is a zero-value stub (the paths under test — fetchTags,
+// resolveRelease, hydrateBoardCache, refreshUnclaimedRepos, upsertPRCache —
+// never reach the rest).
+type replicaTestFetcher struct {
+	mu           sync.Mutex
+	tags         map[string][]BoardRelease
+	tagsErr      map[string]error
+	compares     map[string]int
+	compareErr   map[string]error
+	etagSeq      int
+	compareCalls int
+}
+
+func newReplicaTestFetcher() *replicaTestFetcher {
+	return &replicaTestFetcher{
+		tags:       map[string][]BoardRelease{},
+		tagsErr:    map[string]error{},
+		compares:   map[string]int{},
+		compareErr: map[string]error{},
+	}
+}
+
+func (f *replicaTestFetcher) FetchTags(_ context.Context, repo, etag string) ([]BoardRelease, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.tagsErr[repo]; err != nil {
+		return nil, etag, false, err
+	}
+	tags := f.tags[repo]
+	out := make([]BoardRelease, len(tags))
+	copy(out, tags)
+	f.etagSeq++
+	return out, fmt.Sprintf("etag-%d", f.etagSeq), false, nil
+}
+
+func (f *replicaTestFetcher) FetchCompare(_ context.Context, repo, base, head string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.compareCalls++
+	key := fmt.Sprintf("%s#%s#%s", repo, base, head)
+	if err := f.compareErr[key]; err != nil {
+		return 0, err
+	}
+	return f.compares[key], nil
+}
+
+func (f *replicaTestFetcher) countFetchCompare() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.compareCalls
+}
+
+func (f *replicaTestFetcher) FetchPull(context.Context, string, int, string) (*PullInfo, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func (f *replicaTestFetcher) FetchPullFiles(context.Context, string, int, string) ([]string, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func (f *replicaTestFetcher) FetchReviews(context.Context, string, int, string) ([]PullReview, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func (f *replicaTestFetcher) FetchIssue(context.Context, string, int, string) (*IssueInfo, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func (f *replicaTestFetcher) FetchOpenIssues(context.Context, string, string) ([]IssueInfo, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func (f *replicaTestFetcher) FetchCheckRuns(context.Context, string, string, string) ([]CheckRunInfo, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func (f *replicaTestFetcher) FetchActionsRuns(context.Context, string, string, string) ([]ActionsRunInfo, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func (f *replicaTestFetcher) FetchAutomergePolicy(context.Context, string, string) (*AutomergePolicy, string, bool, error) {
+	return nil, "", false, nil
+}
+
+// loadPRProjection reads the shared store's release projections for repo#pr.
+func loadPRProjection(t *testing.T, store state.BoardCacheStore, repo string, pr int) (string, bool) {
+	t.Helper()
+	snap, err := store.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range snap.PRs {
+		if r.Repo == repo && r.Number == pr {
+			return r.ReleaseTag, r.ReleaseResolved
+		}
+	}
+	t.Fatalf("no PR row for %s#%d in store", repo, pr)
+	return "", false
+}
+
+// TestBoardCacheSyncClearedReleaseResolvedPropagates is the #445 regression:
+// replica A resolves a merged PR as unreleased (exhausted crawl ⇒ store row
+// release_resolved=true, no chip), replica B hydrates it (releaseDone=true), a
+// newer tag is pushed (prefix-additive) and A's sweep invalidates the
+// unreleased entry + writes the cleared ("", false) row through. B's refresh
+// must CLEAR its in-memory releaseDone from the applied row, and B's
+// subsequent webhook-style write-through must leave ("", false) in the store
+// — not resurrect resolved=true over the shared store (which strands the
+// already-released PR in UNRELEASED for every replica).
+func TestBoardCacheSyncClearedReleaseResolvedPropagates(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	merged := &PullInfo{Number: 9, Title: "merged PR", State: "closed", Merged: true,
+		MergeCommitSHA: "m1", HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z"}
+
+	// Replica A: crawls every tag and finds no chip — the exhausted crawl
+	// caches the unreleased resolution ("", true).
+	fa := newReplicaTestFetcher()
+	fa.tags["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
+	fa.compares["o/r#m1#v0.9.0"] = 7
+	fa.compares["o/r#m1#v1.0.0"] = 3
+	wa := NewTaskWatcher(nil, fa, 0, WithBoardCache(store))
+	wa.mu.Lock()
+	wa.prData["o/r#9"] = merged
+	wa.mu.Unlock()
+	if !wa.fetchTags(ctx, "o/r") {
+		t.Fatal("first fetchTags did not populate the tag cache")
+	}
+	res, found := wa.resolveRelease(ctx, "o/r", merged)
+	if !res || found {
+		t.Fatalf("first resolution = (resolved %v, found %v), want (true, false) (exhausted crawl)", res, found)
+	}
+	wa.upsertPRCache(ctx, "o/r", 9)
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || !resolved {
+		t.Fatalf("initial store row = (%q, %v), want (\"\", true) (exhausted-crawl unreleased)", tag, resolved)
+	}
+
+	// Replica B warm-hydrates: the unreleased resolution restores releaseDone.
+	wb := NewTaskWatcher(nil, newReplicaTestFetcher(), 0, WithBoardCache(store))
+	wb.hydrateBoardCache(ctx)
+	wb.mu.Lock()
+	done := wb.releaseDone["o/r#9"]
+	wb.mu.Unlock()
+	if !done {
+		t.Fatal("hydration lost the resolved-unreleased state (releaseDone unset)")
+	}
+
+	// A newer tag is pushed; A's sweep invalidates the unreleased entry
+	// (prefix-additive) and writes the cleared row. A's re-resolution fails
+	// (the new oldest-unknown tag's compare errors), so the cleared row is
+	// what persists.
+	fa.mu.Lock()
+	fa.tags["o/r"] = []BoardRelease{{Tag: "v2.0.0"}, {Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
+	fa.compareErr["o/r#m1#v2.0.0"] = errors.New("compare boom")
+	fa.mu.Unlock()
+	if !wa.fetchTags(ctx, "o/r") {
+		t.Fatal("tag-set change did not report a change")
+	}
+	if resolved, _ := wa.resolveRelease(ctx, "o/r", merged); resolved {
+		t.Fatal("A's re-resolution unexpectedly succeeded; compareErr must keep the cleared row")
+	}
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || resolved {
+		t.Fatalf("store row after A's invalidation = (%q, %v), want (\"\", false)", tag, resolved)
+	}
+
+	// B's cross-replica refresh applies the new tag row + cleared PR row: its
+	// releaseDone must be cleared (both by the applied tag-set invalidation and
+	// the two-way PR projection).
+	if !wb.refreshUnclaimedRepos(ctx, nil) {
+		t.Error("refresh must report the tag-set/projection change")
+	}
+	wb.mu.Lock()
+	done = wb.releaseDone["o/r#9"]
+	wb.mu.Unlock()
+	if done {
+		t.Fatal("cleared release_resolved did not propagate: B still holds releaseDone")
+	}
+
+	// B's webhook-style write-through (upsertPRCache) must leave the cleared
+	// projection in the store — the stranding bug re-persisted resolved=true
+	// from B's stale in-memory state.
+	wb.upsertPRCache(ctx, "o/r", 9)
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || resolved {
+		t.Fatalf("store row after B's write-through = (%q, %v), want (\"\", false) (no resurrection)", tag, resolved)
+	}
+}
+
+// TestBoardCacheSyncOutOfOrderTagPushClearsPeerChips is the tag-set half of
+// #445: A holds a chip, B hydrates it, A pushes an out-of-order (mid-list)
+// tag ⇒ full invalidation on A + the cleared rows written through. After B's
+// refresh, B's in-memory chip/releaseDone must be dropped (the applied tag row
+// triggers the same invalidation semantics as a local fetchTags) and B's
+// write-through must persist the clear rather than the stale chip.
+func TestBoardCacheSyncOutOfOrderTagPushClearsPeerChips(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	merged := &PullInfo{Number: 9, Title: "merged PR", State: "closed", Merged: true,
+		MergeCommitSHA: "m1", HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z"}
+
+	// Replica A holds a resolved chip for PR 9 and writes both rows through.
+	fa := newReplicaTestFetcher()
+	wa := NewTaskWatcher(nil, fa, 0, WithBoardCache(store))
+	wa.mu.Lock()
+	wa.prData["o/r#9"] = merged
+	wa.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
+	wa.tagsFetched["o/r"] = true
+	wa.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
+	wa.releaseDone["o/r#9"] = true
+	wa.mu.Unlock()
+	wa.upsertRepoCache(ctx, "o/r")
+	wa.upsertPRCache(ctx, "o/r", 9)
+
+	// Replica B hydrates the chip + resolution.
+	wb := NewTaskWatcher(nil, newReplicaTestFetcher(), 0, WithBoardCache(store))
+	wb.hydrateBoardCache(ctx)
+	wb.mu.Lock()
+	chip := wb.releaseData["o/r#9"]
+	done := wb.releaseDone["o/r#9"]
+	wb.mu.Unlock()
+	if chip == nil || chip.Tag != "v1.0.0" || !done {
+		t.Fatalf("hydration lost the chip/resolution: chip=%+v done=%v", chip, done)
+	}
+
+	// A pushes an out-of-order (mid-list) tag: full invalidation clears the
+	// chip + releaseDone and writes the cleared row through.
+	fa.mu.Lock()
+	fa.tags["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}}
+	fa.mu.Unlock()
+	if !wa.fetchTags(ctx, "o/r") {
+		t.Fatal("out-of-order tag push did not report a change")
+	}
+	wa.mu.Lock()
+	waChip := wa.releaseData["o/r#9"]
+	wa.mu.Unlock()
+	if waChip != nil {
+		t.Fatalf("A kept a chip after full invalidation: %+v", waChip)
+	}
+
+	// B's refresh applies the new tag row (prev differs ⇒ invalidation drops
+	// B's chip + releaseDone) and the cleared PR row.
+	if !wb.refreshUnclaimedRepos(ctx, nil) {
+		t.Error("refresh must report the tag-set/projection change")
+	}
+	wb.mu.Lock()
+	bChip := wb.releaseData["o/r#9"]
+	bDone := wb.releaseDone["o/r#9"]
+	wb.mu.Unlock()
+	if bChip != nil || bDone {
+		t.Fatalf("peer chips survived the out-of-order tag push: chip=%+v done=%v", bChip, bDone)
+	}
+
+	// B's write-through persists the clear, not the stale chip.
+	wb.upsertPRCache(ctx, "o/r", 9)
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || resolved {
+		t.Fatalf("store row after B's write-through = (%q, %v), want (\"\", false)", tag, resolved)
+	}
+}
+
+// TestBoardCacheSyncHydrateReleaseProjectionsSurvive pins the warm-hydration
+// contract the #445 invalidation ordering must NOT regress: a resolved row
+// hydrates chip + releaseDone with zero FetchCompare probes from the fresh
+// replica (the invalidation runs before the PR loop with empty maps, so it is
+// a no-op during hydration), and a cleared row ("", false) hydrates as
+// unreleased (no releaseDone).
+func TestBoardCacheSyncHydrateReleaseProjectionsSurvive(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	envData := func(number int) []byte {
+		b, err := json.Marshal(prCacheEnvelope{Pull: &PullInfo{
+			Number: number, State: "closed", Merged: true, MergeCommitSHA: "m1",
+			HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	if err := store.UpsertPR(ctx, state.PRCacheRecord{
+		Repo: "o/r", Forge: boardCacheForge, Number: 9, State: "closed", Merged: true,
+		HeadSHA: "h1", MergeCommitSHA: "m1", ReleaseTag: "v1.0.0", ReleaseResolved: true,
+		Data: envData(9), FetchedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPR(ctx, state.PRCacheRecord{
+		Repo: "o/r", Forge: boardCacheForge, Number: 8, State: "closed", Merged: true,
+		HeadSHA: "h1", MergeCommitSHA: "m1", ReleaseResolved: false,
+		Data: envData(8), FetchedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tags, err := json.Marshal([]BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo(ctx, state.RepoCacheRecord{
+		Repo: "o/r", Forge: boardCacheForge, Tags: tags,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fb := newReplicaTestFetcher()
+	wb := NewTaskWatcher(nil, fb, 0, WithBoardCache(store))
+	wb.hydrateBoardCache(ctx)
+
+	wb.mu.Lock()
+	chip := wb.releaseData["o/r#9"]
+	done9 := wb.releaseDone["o/r#9"]
+	done8 := wb.releaseDone["o/r#8"]
+	chip8 := wb.releaseData["o/r#8"]
+	wb.mu.Unlock()
+	if chip == nil || chip.Tag != "v1.0.0" || !done9 {
+		t.Fatalf("resolved row did not hydrate chip + releaseDone: chip=%+v done=%v", chip, done9)
+	}
+	if done8 || chip8 != nil {
+		t.Fatalf("cleared row hydrated as released: chip=%+v done=%v", chip8, done8)
+	}
+	if n := fb.countFetchCompare(); n != 0 {
+		t.Fatalf("warm hydration issued %d FetchCompare probes, want 0", n)
+	}
+	// The hydration-time invalidation must not have rewritten the store rows.
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "v1.0.0" || !resolved {
+		t.Fatalf("hydration rewrote the resolved row: (%q, %v)", tag, resolved)
+	}
+	if tag, resolved := loadPRProjection(t, store, "o/r", 8); tag != "" || resolved {
+		t.Fatalf("hydration rewrote the cleared row: (%q, %v)", tag, resolved)
 	}
 }

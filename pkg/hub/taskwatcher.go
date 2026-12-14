@@ -75,6 +75,14 @@ type TaskWatcher struct {
 	repoAppliedAt map[string]time.Time
 	releaseData   map[string]*BoardRelease
 	releaseDone   map[string]bool
+	// releaseInvalidatedPending accumulates repo→PR numbers whose release
+	// projections were cleared by tag-set changes applied from shared store
+	// rows (applyBoardSnapshotLocked's Repos loop, #445). The lock-releasing
+	// callers of applyBoardSnapshotLocked (hydrateBoardCache /
+	// refreshUnclaimedRepos) flush it through upsertPRCache — the cleared
+	// rows must reach the store or a peer's stale resolved=true row survives
+	// and warm hydration resurrects it on restart. Guarded by mu.
+	releaseInvalidatedPending map[string][]int
 	// releaseProbeBudget counts remaining FetchCompare calls for release
 	// resolution on the current tag set, per repo. Missing key = default
 	// budget; sized per tag-set change by resolveReleases from actual need
@@ -199,6 +207,8 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		releaseData:        map[string]*BoardRelease{},
 		releaseDone:        map[string]bool{},
 		releaseProbeBudget: map[string]int{},
+
+		releaseInvalidatedPending: map[string][]int{},
 		// Production default: coalesce webhook-driven board_updated bursts on
 		// a ~1s trailing edge (see broadcastWebhookUpdate).
 		webhookBroadcastDelay: defaultWebhookBroadcastDebounce,

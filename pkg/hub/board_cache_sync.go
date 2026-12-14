@@ -102,11 +102,13 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 		return false
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.boardWatermark.IsZero() {
 		w.boardWatermark = mark
 	}
-	return w.applyBoardSnapshotLocked(snap, nil)
+	changed := w.applyBoardSnapshotLocked(snap, nil)
+	w.mu.Unlock()
+	w.flushReleaseInvalidation(ctx)
+	return changed
 }
 
 // refreshUnclaimedRepos re-reads the shared board cache store and applies
@@ -150,7 +152,6 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 		return false
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	// Only ever advance the mark: refreshUnclaimedRepos has concurrent
 	// callers (the per-sweep PollOnce path and the board_updated peer-sync
 	// catch-up), and out-of-order stores — caller A computing a later mark,
@@ -162,7 +163,10 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 	if mark.After(w.boardWatermark) {
 		w.boardWatermark = mark
 	}
-	return w.applyBoardSnapshotLocked(snap, skip)
+	changed := w.applyBoardSnapshotLocked(snap, skip)
+	w.mu.Unlock()
+	w.flushReleaseInvalidation(ctx)
+	return changed
 }
 
 // applyBoardSnapshotLocked applies a loaded snapshot to the in-memory board
@@ -228,6 +232,20 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // it — closed under the apply path itself, so out-of-order applies can
 // never regress in-memory repo state. Rows with a zero changed_at (never
 // upserted through the store) always apply and do not move the mark.
+//
+// Two-way release projections + tag-set invalidation (#445): the shared
+// store is the cross-replica source of truth, so the PR loop's release
+// projections apply BOTH directions — an applied row that says "no chip" or
+// "unresolved" also clears this replica's in-memory chip/releaseDone (gated
+// on a non-stale envelope, so a genuinely older record cannot clobber newer
+// local state). And the Repos loop applies fetchTags' tag-change invalidation
+// semantics to store rows: an applied tag set that differs from the cached one
+// invalidates the repo's release state (prefix-additive keeps chips, anything
+// else drops chips + releaseDone) BEFORE the snapshot's PR rows apply, and the
+// affected PR numbers accumulate in releaseInvalidatedPending for the
+// lock-releasing callers to write through (flushReleaseInvalidation) — a peer's
+// stale resolved=true row must not survive in the store, or warm hydration
+// resurrects it on restart.
 func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
 	changed := false
 	now := time.Now()
@@ -262,8 +280,23 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		if len(rec.Tags) > 0 {
 			var tags []BoardRelease
 			if json.Unmarshal(rec.Tags, &tags) == nil {
-				if !jsonDeepEqual(w.tagsData[rec.Repo], tags) {
+				prev := w.tagsData[rec.Repo]
+				if !jsonDeepEqual(prev, tags) {
 					changed = true
+					// An applied row whose tag set differs carries the same
+					// invalidation semantics as the local fetchTags path (#445):
+					// capture prev before overwriting and invalidate BEFORE the
+					// snapshot's Issues/PRs loops apply the row payloads — the peer
+					// wrote those rows after its own invalidation (fetchTags'
+					// write-back order), so they are applied last and can never be
+					// undone by this invalidation. Without it a replica holding
+					// releaseDone/chip state for the old tag set would re-persist it
+					// on its next write-through, stranding released PRs in
+					// UNRELEASED. On warm hydration this is a no-op (the release
+					// maps start empty), so freshly hydrated chips survive.
+					if affected := w.invalidateReleaseCacheForRepoLocked(rec.Repo, prev, tags); len(affected) > 0 {
+						w.releaseInvalidatedPending[rec.Repo] = append(w.releaseInvalidatedPending[rec.Repo], affected...)
+					}
 				}
 				w.tagsData[rec.Repo] = tags
 				w.tagsFetched[rec.Repo] = true
@@ -441,18 +474,80 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 				}
 			}
 		}
+		// Two-way release projections (#445): the store row is the cross-replica
+		// source of truth for the release state, so an applied row that says
+		// "no chip" or "unresolved" must CLEAR this replica's in-memory chip /
+		// releaseDone too — otherwise upsertPRCache re-persists the stale
+		// projection over the shared store (the stranding sequence: replica B
+		// holds releaseDone=true from before a peer's invalidation, applies the
+		// peer's cleared rows one-way, and its next write-through resurrects
+		// resolved=true over Postgres, stranding the released PR in UNRELEASED
+		// for every replica).
 		if rec.ReleaseTag != "" {
 			if existing := w.releaseData[key]; existing == nil ||
 				existing.Tag != rec.ReleaseTag || existing.Name != rec.ReleaseTag {
 				changed = true
 			}
 			w.releaseData[key] = &BoardRelease{Tag: rec.ReleaseTag, Name: rec.ReleaseTag}
-		}
-		if rec.ReleaseResolved {
 			w.releaseDone[key] = true
+		} else if rec.ReleaseResolved {
+			// Resolved-unreleased: the peer cached an exhausted crawl with no
+			// chip. Chip-setting behavior stays ungated (merge-evidence-style
+			// carries must not regress); the delete IS a clear direction, so it
+			// is stale-gated like the others below.
+			w.releaseDone[key] = true
+			if !stale && w.releaseData[key] != nil {
+				delete(w.releaseData, key)
+			}
+		} else if !stale {
+			// The store says unresolved: no chip is possible either. Apply the
+			// clear only for a non-stale envelope (see the stale-record guard
+			// above): invalidation write-throughs preserve the PR payload, so
+			// their updated_at ties with the cached record and they are never
+			// stale, but a genuinely older peer record must not clobber this
+			// replica's newer chip/resolution. changed is marked only when a
+			// clear actually removed in-memory state — the peersync re-broadcast
+			// is change-gated (no ping-pong), and re-apply stays idempotent.
+			cleared := false
+			if w.releaseDone[key] {
+				delete(w.releaseDone, key)
+				cleared = true
+			}
+			if w.releaseData[key] != nil {
+				delete(w.releaseData, key)
+				cleared = true
+			}
+			if cleared {
+				changed = true
+			}
 		}
 	}
 	return changed
+}
+
+// flushReleaseInvalidation writes the release projections cleared by an
+// applied shared store snapshot (releaseInvalidatedPending) through to the
+// store via upsertPRCache, exactly like fetchTags' write-back after its own
+// invalidation. Must be called WITHOUT w.mu held (upsertPRCache takes it).
+func (w *TaskWatcher) flushReleaseInvalidation(ctx context.Context) {
+	w.mu.Lock()
+	store := w.boardCache
+	pending := w.releaseInvalidatedPending
+	w.releaseInvalidatedPending = map[string][]int{}
+	w.mu.Unlock()
+	if store == nil || len(pending) == 0 {
+		return
+	}
+	repos := make([]string, 0, len(pending))
+	for repo := range pending {
+		repos = append(repos, repo)
+	}
+	sort.Strings(repos)
+	for _, repo := range repos {
+		for _, pr := range pending[repo] {
+			w.upsertPRCache(ctx, repo, pr)
+		}
+	}
 }
 
 // mergeBoardReviews merges a store record's reviews into the current
