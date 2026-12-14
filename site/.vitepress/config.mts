@@ -38,14 +38,18 @@ export default defineConfig({
   themeConfig: {
     logo: '/logo.svg',
     nav: [
-      {
-        text: 'Guide',
-        link: 'https://github.com/wrossmorrow/interactive-coding-kubernetes/blob/main/README.md',
-      },
+      { text: 'Guide', link: '/guide/factory-and-flow' },
       { text: 'Tutorials', link: '/tutorials/00-local-dev' },
       { text: 'agentrunner ↗', link: 'https://agentrunner.wrossmorrow.org' },
     ],
     sidebar: [
+      {
+        text: 'Guides',
+        items: [
+          { text: 'Factory board and Flow DAG', link: '/guide/factory-and-flow' },
+          { text: 'MCP and telemetry', link: '/guide/mcp-and-telemetry' },
+        ],
+      },
       {
         text: 'Tutorials',
         items: [
