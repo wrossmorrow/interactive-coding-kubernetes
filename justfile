@@ -29,6 +29,10 @@ test:
 test-ui:
     node --test ui/app.test.mjs
 
+# run the VitePress site content unit tests (tutorials + sidebar, node:test)
+test-site:
+    node --test site/tutorials.test.mjs
+
 # run the operator-script behavioral tests (stubbed gcloud/kubectl/curl)
 test-scripts:
     bash scripts/test-scripts.sh
@@ -40,7 +44,7 @@ test-v:
 alias validate := check
 
 # run all formatting, static, build, and test validations
-check: fmt-check vet build test test-ui test-scripts
+check: fmt-check vet build test test-ui test-site test-scripts
 
 # run session-hub locally with dirStore and local pi-sessiond backed by fake-pi.mjs
 dev port="8787":

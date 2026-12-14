@@ -56,6 +56,8 @@ export default defineConfig({
           { text: '00 — Local dev in 60s', link: '/tutorials/00-local-dev' },
           { text: '01 — First Kubernetes deploy', link: '/tutorials/01-first-k8s-deploy' },
           { text: '02 — HA + OAuth', link: '/tutorials/02-ha-and-oauth' },
+          { text: '03 — Sandbox security', link: '/tutorials/03-sandbox-security' },
+          { text: '04 — Factory workflow', link: '/tutorials/04-factory-workflow' },
         ],
       },
       {

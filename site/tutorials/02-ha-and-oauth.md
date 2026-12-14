@@ -95,3 +95,9 @@ should show your user in the header with the sign-out link.
 
 For the full operator guide (egress-gate, dynamic grants, split listeners,
 analyst mode), see the [README](https://github.com/wrossmorrow/interactive-coding-kubernetes/blob/main/README.md).
+
+## Next
+
+Hardening the sandbox egress posture — dynamic grants, the egress gate,
+the in-pod GitHub broker, and egress-sink streaming — is covered in
+[Tutorial 03 — Sandbox security](/tutorials/03-sandbox-security).
