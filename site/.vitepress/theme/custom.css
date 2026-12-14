@@ -26,3 +26,56 @@
 .ick-block-warning {
   border-left-color: var(--vp-c-yellow-1, #d97706);
 }
+
+
+.ick-showcase {
+  max-width: 1152px;
+  margin: 48px auto 0;
+  padding: 0 24px 32px;
+}
+
+.ick-showcase h2 {
+  font-size: 1.5rem;
+  font-weight: 600;
+  margin: 32px 0 8px;
+  border: 0;
+  padding: 0;
+}
+
+.ick-showcase p.ick-lead {
+  color: var(--vp-c-text-2);
+  margin: 0 0 16px;
+}
+
+.ick-frame {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--vp-c-divider);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.08);
+  margin: 12px 0 8px;
+}
+
+.dark .ick-frame {
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+}
+
+.ick-caption {
+  font-size: 0.875rem;
+  color: var(--vp-c-text-2);
+  margin: 0 0 24px;
+}
+
+.ick-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
+@media (max-width: 768px) {
+  .ick-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}

@@ -34,15 +34,27 @@ features:
     details: An embedded no-bundler SPA (ui/), optional Postgres state + event log and a GCS archive (gcs.bucket), live SSE (/api/hub/events), a read-only POST /mcp endpoint, Kubernetes events, and per-session resource telemetry.
 ---
 
-<!--
-  Screenshots placeholder:
+<div class="ick-showcase">
 
-  Drop UI screenshots into site/public/images/ (e.g. site/public/images/
-  sessions-sidebar.png, factory-board.png, flow.png, metrics.png) and
-  reference them from markdown with:
+<h2>Factory Board</h2>
+<p class="ick-lead">Live GitHub issues, PRs, check statuses, reviews, and attached agent runs in one view.</p>
+<img src="/images/factory-board.png" alt="Factory board showing issues, PRs, check statuses, and agent runs" class="ick-frame" />
 
-      ![Sessions sidebar](/images/sessions-sidebar.png)
+<h2>Flow DAG &amp; Causal Lineage</h2>
+<p class="ick-lead">Release-banded pipeline from planner sessions through issues, PRs, pre-release audits, and tags — hover any node to highlight its full upstream and downstream lineage.</p>
+<div class="ick-grid-2">
+  <div>
+    <img src="/images/flow-board.png" alt="Flow DAG showing release bands and causal pipeline edges" class="ick-frame" />
+    <p class="ick-caption">Release bands ordered by semver with cross-band lineage.</p>
+  </div>
+  <div>
+    <img src="/images/flow-highlight.png" alt="Flow DAG with lineage hover highlighting a single release thread" class="ick-frame" />
+    <p class="ick-caption">Hovering any node isolates its upstream and downstream path.</p>
+  </div>
+</div>
 
-  Do not commit binary screenshots yet — add them when the visuals are
-  final.
--->
+<h2>Interactive Sessions</h2>
+<p class="ick-lead">Per-session Kubernetes sandboxes with live streaming, tool-call telemetry, pause/resume, and forking.</p>
+<img src="/images/sessions.png" alt="Interactive pi session view with sidebar, live transcript, and controls" class="ick-frame" />
+
+</div>
