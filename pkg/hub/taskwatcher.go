@@ -128,6 +128,19 @@ type TaskWatcher struct {
 	// changes (see hydrateBoardCache / upsertRepoCache / upsertIssueCache /
 	// upsertPRCache).
 	boardCache state.BoardCacheStore
+	// boardLeaderLock is the optional sticky cross-replica claim pinning
+	// board polling to a single leader replica (nil = always leader,
+	// the single-replica default). Immutable after construction (set by
+	// NewTaskWatcher / WithBoardPollLeaderLock / SetBoardPollLeaderLock).
+	boardLeaderLock BoardPollLeaderLock
+	// boardLeaderRelease is the release func of the held leadership claim
+	// (nil = this replica is not the leader). Guarded by mu.
+	boardLeaderRelease func()
+	// boardLeaderErrLogged edge-triggers the fail-open log line: true once
+	// a leader-lock error has been logged and the trigger has not
+	// re-armed (a later successful claim/liveness check clears it).
+	// Guarded by mu.
+	boardLeaderErrLogged bool
 	// hydrated guards the one-shot board-cache hydration.
 	hydrated bool
 	// boardWatermark is the high-water mark for the per-sweep incremental
@@ -451,6 +464,19 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	}
 	w.hydrateBoardCache(ctx)
 	if w.fetcher == nil {
+		return
+	}
+	// Sticky leader gating (multi-replica Postgres mode): a single replica
+	// holds the board-poll leader claim and runs every GitHub fetch
+	// (claimDueRepos, per-repo fetches, the card worker pool,
+	// resolveReleases). A follower skips all of it but still runs the
+	// cross-replica refresh, so it stays fresh via the leader's
+	// write-through (board_updated + LoadBoardCacheSince, with
+	// StartPeerSync covering between-tick events).
+	if !w.ensureBoardLeader(ctx) {
+		if w.refreshUnclaimedRepos(ctx, nil) && w.hub != nil {
+			w.hub.broadcastBoardUpdate()
+		}
 		return
 	}
 	w.mu.Lock()
