@@ -178,14 +178,37 @@ function renderMarkdown(target, src) {
   }
 }
 
+// Issue #476: clipboard write with a non-secure-context fallback. In any
+// http:// origin that is not localhost navigator.clipboard is undefined, so
+// the async clipboard API throws/absent and every copy button was dead. Fall
+// back to the classic hidden-textarea + document.execCommand("copy") path;
+// only when both fail does the caller report "failed".
+async function writeClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try { await navigator.clipboard.writeText(text); return; } catch { /* fall through to execCommand */ }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = String(text ?? "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.append(ta);
+  if (typeof ta.select === "function") ta.select();
+  let ok = false;
+  try { ok = typeof document.execCommand === "function" && document.execCommand("copy"); } catch { ok = false; }
+  ta.remove();
+  if (!ok) throw new Error("clipboard write failed");
+}
+
 function copyButton(get, label = "copy") {
   const b = el("button", "mini-btn", label);
   b.type = "button";
   b.addEventListener("click", async (e) => {
     e.stopPropagation();
-    try { await navigator.clipboard.writeText(get()); b.textContent = "copied"; }
+    try { await writeClipboard(get()); b.textContent = "copied"; }
     catch { b.textContent = "failed"; }
-    setTimeout(() => (b.textContent = label), 1200);
+    const timer = setTimeout(() => (b.textContent = label), 1200);
+    // node:test env: never hold the test event loop open for the label reset.
+    if (timer && typeof timer.unref === "function") timer.unref();
   });
   return b;
 }
@@ -276,7 +299,16 @@ function assistantEntry() {
   const e = el("div", "entry assistant");
   const actions = el("div", "entry-actions");
   const view = { el: e, blocks: new Map(), msg: null };
-  actions.append(copyButton(() => [...view.blocks.values()].filter((b) => b.kind === "text").map((b) => b.text).join("\n\n")));
+  // Issue #476: hide the entry-level copy button until the message actually
+  // carries text — a pure tool-call or pure thinking message would otherwise
+  // copy "" while flashing "copied". syncCopy() is invoked whenever blocks
+  // change (streaming deltas, finalizeAssistant).
+  const copyBtn = copyButton(() => [...view.blocks.values()].filter((b) => b.kind === "text").map((b) => b.text).join("\n\n"));
+  copyBtn.hidden = true;
+  view.syncCopy = () => {
+    copyBtn.hidden = ![...view.blocks.values()].some((b) => b.kind === "text" && b.text.trim() !== "");
+  };
+  actions.append(copyBtn);
   e.append(actions);
   append(e);
   return view;
@@ -293,12 +325,20 @@ function thinkingBlock(parent) {
   const b = { kind: "thinking", text: "", live: false, el: el("div", "thinking") };
   const head = el("div", "thinking-head");
   const body = el("div", "thinking-body");
+  // Issue #476: the label lives in its own span so paint() never clobbers the
+  // copy button; the button stays hidden while the block has no text and its
+  // stopPropagation keeps it from toggling the head open/closed.
+  const label = el("span", "thinking-label");
+  const copy = copyButton(() => b.text);
+  copy.hidden = true;
+  head.append(label, copy);
   b.el.append(head, body);
   head.addEventListener("click", () => b.el.classList.toggle("open"));
   b.paint = () => {
     const n = b.text.length;
-    head.textContent = `∴ ${b.live ? "thinking…" : "thought"}  ${n ? fmtNum(n) + " chars" : ""}`;
+    label.textContent = `∴ ${b.live ? "thinking…" : "thought"}  ${n ? fmtNum(n) + " chars" : ""}`;
     body.textContent = b.text;
+    copy.hidden = !n;
   };
   parent.append(b.el);
   b.paint();
@@ -364,7 +404,11 @@ function toolView(id, name, args, opts = {}) {
   const meta = el("span", "tool-meta");
   const egNote = el("span", "egress-note");
   egNote.hidden = true;
-  head.append(glyph, tname, sum, meta, egNote);
+  // Issue #476: per-tool copy of the full output. Hidden until output exists;
+  // copyButton's stopPropagation keeps the click from toggling open/closed.
+  const copy = copyButton(() => t.output);
+  copy.hidden = true;
+  head.append(glyph, tname, sum, meta, egNote, copy);
   const tail = el("div", "tool-tail");
   const body = el("div", "tool-body");
   t.el.append(head, tail, body);
@@ -389,6 +433,7 @@ function toolView(id, name, args, opts = {}) {
     glyph.textContent = t.status === "done" ? "✓" : t.status === "error" ? "✕" : t.status === "running" ? "●" : "·";
     sum.textContent = argSummary(t.name, t.args);
     t.paintMeta();
+    copy.hidden = !t.output;
     const lines = t.output ? t.output.replace(/\n$/, "").split("\n") : [];
     tail.textContent = lines.length ? lines.slice(-2).join("\n") : "";
     tail.hidden = !tail.textContent;
@@ -439,6 +484,7 @@ function finalizeAssistant(v, m) {
     }
     if (b) { v.blocks.set(i, b); T.dirty.delete(b); }
   });
+  v.syncCopy?.();
   if (m.stopReason === "error") v.el.append(el("div", "notice error", "error: " + (m.errorMessage || "model request failed")));
   if (v.el.childElementCount <= 1) v.el.remove();
   afterContent();
@@ -586,6 +632,7 @@ function apply(ev, known) {
         T.cur.el.append(t.el);
         T.cur.blocks.set(i, t);
       }
+      T.cur?.syncCopy?.(); // issue #476: keep the entry copy button's visibility in sync
       break;
     }
     case "message_end": {
