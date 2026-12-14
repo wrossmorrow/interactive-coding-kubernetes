@@ -158,9 +158,8 @@ func main() {
 		store sessions.Store
 		err   error
 	)
-	if (*gcsBucket != "" && (*s3Bucket != "" || *absContainer != "")) ||
-		(*s3Bucket != "" && *absContainer != "") {
-		log.Fatalf("--gcs-bucket, --s3-bucket and --abs-container are mutually exclusive; set at most one (all empty falls back to --store-dir)")
+	if verr := validateStoreFlags(*gcsBucket, *s3Bucket, *absContainer, *absAccountURL, *absEndpoint, *absInsecureHTTP); verr != nil {
+		log.Fatalf("%v", verr)
 	}
 	if *gcsBucket != "" {
 		gcs, gerr := sessions.NewGCSStore(context.Background(), *gcsBucket)
@@ -756,6 +755,22 @@ func validateInternalHubURL(hubBaseURL, internalAddr string) error {
 // gate-off deploys carry no gate knobs and PodConfig.Validate treats the
 // gate as off).
 const defaultEgressGateCAConfigMap = "egress-gate-ca"
+
+// validateStoreFlags validates the session-store flag selection: at most one
+// of --gcs-bucket / --s3-bucket / --abs-container may be set (all empty falls
+// back to --store-dir), and the auxiliary ABS flags require --abs-container
+// so a partial ABS configuration fails fast instead of silently falling back
+// to the ephemeral pod-local DirStore (PR #483 review finding).
+func validateStoreFlags(gcsBucket, s3Bucket, absContainer, absAccountURL, absEndpoint string, absInsecureHTTP bool) error {
+	if (gcsBucket != "" && (s3Bucket != "" || absContainer != "")) ||
+		(s3Bucket != "" && absContainer != "") {
+		return fmt.Errorf("--gcs-bucket, --s3-bucket and --abs-container are mutually exclusive; set at most one (all empty falls back to --store-dir)")
+	}
+	if absContainer == "" && (absAccountURL != "" || absEndpoint != "" || absInsecureHTTP) {
+		return fmt.Errorf("--abs-account-url, --abs-endpoint and --abs-insecure-http require --abs-container (all empty falls back to --store-dir)")
+	}
+	return nil
+}
 
 // parseEgressGateFlags parses the --k8s-egress-gate-* flag family (issue
 // #394) and enforces the all-or-nothing gate contract: an empty address
