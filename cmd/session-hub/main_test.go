@@ -14,6 +14,46 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 )
 
+// TestValidateStoreFlags covers the PR #483 review finding: partial ABS
+// configuration (any --abs-* auxiliary flag or SESSION_ABS_* env var set
+// without --abs-container) must fail fast at startup instead of silently
+// falling back to the pod-local DirStore, and the store flags remain
+// mutually exclusive.
+func TestValidateStoreFlags(t *testing.T) {
+	cases := []struct {
+		name            string
+		gcs, s3, abs    string
+		absURL, absEp   string
+		absInsecureHTTP bool
+		wantErr         string
+	}{
+		{name: "all empty (DirStore fallback)", wantErr: ""},
+		{name: "gcs alone", gcs: "bucket", wantErr: ""},
+		{name: "s3 alone", s3: "bucket", wantErr: ""},
+		{name: "abs fully configured", abs: "container", absURL: "https://acct.blob.core.windows.net", wantErr: ""},
+		{name: "gcs plus s3", gcs: "bucket", s3: "bucket", wantErr: "mutually exclusive"},
+		{name: "gcs plus abs", gcs: "bucket", abs: "container", wantErr: "mutually exclusive"},
+		{name: "s3 plus abs", s3: "bucket", abs: "container", wantErr: "mutually exclusive"},
+		{name: "abs account url without container", absURL: "https://acct.blob.core.windows.net", wantErr: "require --abs-container"},
+		{name: "abs endpoint without container", absEp: "http://127.0.0.1:10000/devstoreaccount1", wantErr: "require --abs-container"},
+		{name: "abs insecure http without container", absInsecureHTTP: true, wantErr: "require --abs-container"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateStoreFlags(tc.gcs, tc.s3, tc.abs, tc.absURL, tc.absEp, tc.absInsecureHTTP)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateStoreFlags(%q, %q, %q, %q, %q, %v) = %v, want nil", tc.gcs, tc.s3, tc.abs, tc.absURL, tc.absEp, tc.absInsecureHTTP, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validateStoreFlags(%q, %q, %q, %q, %q, %v) = %v, want error containing %q", tc.gcs, tc.s3, tc.abs, tc.absURL, tc.absEp, tc.absInsecureHTTP, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestDefaultHubBaseURL(t *testing.T) {
 	cases := []struct {
 		name         string

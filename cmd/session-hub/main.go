@@ -40,13 +40,16 @@ func main() {
 		internalAddr             = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
 		hubURL                   = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<internal-addr> in split mode, else http://<addr>); in split mode this MUST point at the internal listener")
 		spawnerMode              = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
-		storeDir                 = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket and --s3-bucket are empty)")
+		storeDir                 = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket, --s3-bucket and --abs-container are empty)")
 		gcsBucket                = flag.String("gcs-bucket", os.Getenv("SESSION_GCS_BUCKET"), "GCS bucket for session storage (uses Workload Identity / ADC)")
 		s3Bucket                 = flag.String("s3-bucket", os.Getenv("SESSION_S3_BUCKET"), "S3 (or S3-compatible) bucket for session storage (uses the SDK default credential chain, e.g. IRSA via the hub ServiceAccount); mutually exclusive with --gcs-bucket")
 		s3Endpoint               = flag.String("s3-endpoint", os.Getenv("SESSION_S3_ENDPOINT"), "optional custom endpoint URL for --s3-bucket (e.g. http://minio:9000); empty uses the AWS endpoint")
 		s3ForcePathStyle         = flag.Bool("s3-force-path-style", envBool("SESSION_S3_FORCE_PATH_STYLE", false), "use path-style addressing for --s3-bucket (required by most MinIO/Azurite-style endpoints)")
+		absAccountURL            = flag.String("abs-account-url", os.Getenv("SESSION_ABS_ACCOUNT_URL"), "Azure Blob Storage account URL for session storage, e.g. https://<account>.blob.core.windows.net (uses DefaultAzureCredential, e.g. Azure Workload Identity via the hub ServiceAccount); mutually exclusive with --gcs-bucket/--s3-bucket")
+		absContainer             = flag.String("abs-container", os.Getenv("SESSION_ABS_CONTAINER"), "Azure Blob Storage container for session storage; mutually exclusive with --gcs-bucket/--s3-bucket (all empty falls back to --store-dir)")
+		absEndpoint              = flag.String("abs-endpoint", os.Getenv("SESSION_ABS_ENDPOINT"), "optional custom blob service endpoint URL for --abs-container (e.g. http://127.0.0.1:10000/devstoreaccount1 for Azurite); empty uses --abs-account-url")
 		tokenSigningKey          = flag.String("token-signing-key", envOr("SESSION_TOKEN_SIGNING_KEY", ""), "optional shared per-session token signing key (raw bytes, >=32 chars; no decoding); when non-empty, tokens are derived via HMAC-SHA256 so any hub replica verifies any sandbox pod's uploads (multi-replica mode)")
-		databaseURL              = flag.String("database-url", envOr("DATABASE_URL", ""), "optional Postgres connection URL for session-metadata state (e.g. postgres://user:pass@host/db); empty = object-store-backed state (default, fully backwards-compatible). The object store (--gcs-bucket/--s3-bucket/--store-dir) remains required because non-metadata objects still live there.")
+		databaseURL              = flag.String("database-url", envOr("DATABASE_URL", ""), "optional Postgres connection URL for session-metadata state (e.g. postgres://user:pass@host/db); empty = object-store-backed state (default, fully backwards-compatible). The object store (--gcs-bucket/--s3-bucket/--abs-container/--store-dir) remains required because non-metadata objects still live there.")
 		backfillFromStore        = flag.Bool("backfill-from-store", envBool("BACKFILL_FROM_STORE", false), "one-time import of existing store metadata.json objects into the Postgres sessions table (requires --database-url; also runs automatically when the table is empty; existing rows are never overwritten)")
 		workDir                  = flag.String("work-dir", envOr("SESSION_WORK_DIR", ".dev/work"), "local work directory for LocalSpawner")
 		sessiondBin              = flag.String("sessiond-bin", envOr("PI_SESSIOND_BIN", "pi-sessiond"), "path to pi-sessiond binary for LocalSpawner")
@@ -79,6 +82,7 @@ func main() {
 		eventsRetentionTTL       = flag.Duration("events-retention-ttl", envDuration("EVENTS_RETENTION_TTL", events.DefaultRetentionTTL), "hub_events retention TTL (e.g. 720h): monthly partitions whose range upper bound is at least this old are archived to events/YYYY-MM.jsonl.gz in the object store before being dropped; <= 0 disables the retention pruner")
 		boardPollConcurrency     = flag.Int("board-poll-concurrency", envInt("BOARD_POLL_CONCURRENCY", 8), "max concurrent GitHub fetches per board sweep (0/negative falls back to default 8)")
 		board404CacheTTLFlag     = flag.Duration("board-404-cache-ttl", envDuration("BOARD_404_CACHE_TTL", 15*time.Minute), "negative-cache TTL for per-repo open-issue 404s (e.g. 15m); 0 disables the cache")
+		absInsecureHTTP          = flag.Bool("abs-insecure-http", envBool("SESSION_ABS_INSECURE_HTTP", false), "permit bearer-token requests over plaintext HTTP for --abs-container (local Azurite testing only; never enable against real Azure Storage)")
 		githubWebhookSecret      = flag.String("github-webhook-secret", envOr("GITHUB_WEBHOOK_SECRET", ""), "optional HMAC-SHA256 secret (raw bytes, no decoding) for the GitHub webhook receiver at POST /webhooks/github; empty disables the receiver (route answers 404)")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
@@ -154,8 +158,8 @@ func main() {
 		store sessions.Store
 		err   error
 	)
-	if *gcsBucket != "" && *s3Bucket != "" {
-		log.Fatalf("--gcs-bucket and --s3-bucket are mutually exclusive; set exactly one (both empty falls back to --store-dir)")
+	if verr := validateStoreFlags(*gcsBucket, *s3Bucket, *absContainer, *absAccountURL, *absEndpoint, *absInsecureHTTP); verr != nil {
+		log.Fatalf("%v", verr)
 	}
 	if *gcsBucket != "" {
 		gcs, gerr := sessions.NewGCSStore(context.Background(), *gcsBucket)
@@ -177,6 +181,23 @@ func main() {
 			log.Fatalf("init s3 store: %v", serr)
 		}
 		store = s3Store
+	} else if *absContainer != "" {
+		if *absAccountURL == "" && *absEndpoint == "" {
+			log.Fatalf("--abs-container requires --abs-account-url (or --abs-endpoint) to locate the blob storage account")
+		}
+		accountURL := *absAccountURL
+		var absOpts []sessions.ABSStoreOption
+		if *absEndpoint != "" {
+			accountURL = *absEndpoint
+		}
+		if *absInsecureHTTP {
+			absOpts = append(absOpts, sessions.WithABSInsecureHTTP(true))
+		}
+		absStore, aerr := sessions.NewABSStore(context.Background(), accountURL, *absContainer, absOpts...)
+		if aerr != nil {
+			log.Fatalf("init abs store: %v", aerr)
+		}
+		store = absStore
 	} else {
 		store, err = sessions.NewDirStore(*storeDir)
 		if err != nil {
@@ -734,6 +755,22 @@ func validateInternalHubURL(hubBaseURL, internalAddr string) error {
 // gate-off deploys carry no gate knobs and PodConfig.Validate treats the
 // gate as off).
 const defaultEgressGateCAConfigMap = "egress-gate-ca"
+
+// validateStoreFlags validates the session-store flag selection: at most one
+// of --gcs-bucket / --s3-bucket / --abs-container may be set (all empty falls
+// back to --store-dir), and the auxiliary ABS flags require --abs-container
+// so a partial ABS configuration fails fast instead of silently falling back
+// to the ephemeral pod-local DirStore (PR #483 review finding).
+func validateStoreFlags(gcsBucket, s3Bucket, absContainer, absAccountURL, absEndpoint string, absInsecureHTTP bool) error {
+	if (gcsBucket != "" && (s3Bucket != "" || absContainer != "")) ||
+		(s3Bucket != "" && absContainer != "") {
+		return fmt.Errorf("--gcs-bucket, --s3-bucket and --abs-container are mutually exclusive; set at most one (all empty falls back to --store-dir)")
+	}
+	if absContainer == "" && (absAccountURL != "" || absEndpoint != "" || absInsecureHTTP) {
+		return fmt.Errorf("--abs-account-url, --abs-endpoint and --abs-insecure-http require --abs-container (all empty falls back to --store-dir)")
+	}
+	return nil
+}
 
 // parseEgressGateFlags parses the --k8s-egress-gate-* flag family (issue
 // #394) and enforces the all-or-nothing gate contract: an empty address
