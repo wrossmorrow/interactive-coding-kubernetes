@@ -1,6 +1,6 @@
 // Unit tests for scripts/sync-docs.mjs (run with: node --test site/scripts/)
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -88,6 +88,28 @@ test('stale markdown from a previous sync is removed', () => {
     runSync(repo, site)
     const sidebar = JSON.parse(readFileSync(join(site, 'docs', '_sidebar.json'), 'utf8'))
     assert.deepEqual(sidebar, [])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the real repo docs/SECURITY.md syncs into the site with an H1-titled sidebar entry', () => {
+  // Reads the real repo docs/ (source of the canonical security reference,
+  // issue #462) into a throwaway site dir — never touches site/docs.
+  const repoRoot = resolve(here, '..', '..')
+  const securitySrc = join(repoRoot, 'docs', 'SECURITY.md')
+  assert.ok(existsSync(securitySrc), 'docs/SECURITY.md must exist (issue #462)')
+  const root = makeTmp()
+  try {
+    const site = join(root, 'site')
+    const out = runSync(repoRoot, site)
+    assert.match(out, /synced 1 doc\(s\)/)
+    const sidebar = JSON.parse(readFileSync(join(site, 'docs', '_sidebar.json'), 'utf8'))
+    assert.deepEqual(sidebar, [{ text: 'Security', link: '/docs/SECURITY.md' }])
+    assert.equal(
+      readFileSync(join(site, 'docs', 'SECURITY.md'), 'utf8'),
+      readFileSync(securitySrc, 'utf8'),
+    )
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
