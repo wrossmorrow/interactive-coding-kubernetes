@@ -26,6 +26,13 @@ helm upgrade --install k8s-agents oci://ghcr.io/wrossmorrow/charts/k8s-agents \
 `gcs.bucket` is the GCS bucket for session archives (sessions, parts,
 workspace bundles). Empty = local DirStore fallback (local dev only).
 
+The hub also supports an S3 (or S3-compatible, e.g. MinIO) archive backend
+via `--s3-bucket` / `SESSION_S3_BUCKET` (optional `--s3-endpoint` /
+`SESSION_S3_ENDPOINT` and `--s3-force-path-style` / `SESSION_S3_FORCE_PATH_STYLE`
+for custom endpoints), mutually exclusive with `--gcs-bucket`. It is not yet
+wired into the chart (`charts/**` changes need a human-reviewed PR), so for
+now set the env vars via `extraEnv` or run session-hub directly.
+
 ### Value groups operators change
 
 The four groups below — `sandbox`, `sessionSink`, `auth`, and `hub` — are the

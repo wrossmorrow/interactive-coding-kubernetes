@@ -40,10 +40,13 @@ func main() {
 		internalAddr             = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
 		hubURL                   = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<internal-addr> in split mode, else http://<addr>); in split mode this MUST point at the internal listener")
 		spawnerMode              = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
-		storeDir                 = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket is empty)")
+		storeDir                 = flag.String("store-dir", envOr("SESSION_STORE_DIR", ".dev/store"), "local DirStore path (used when --gcs-bucket and --s3-bucket are empty)")
 		gcsBucket                = flag.String("gcs-bucket", os.Getenv("SESSION_GCS_BUCKET"), "GCS bucket for session storage (uses Workload Identity / ADC)")
+		s3Bucket                 = flag.String("s3-bucket", os.Getenv("SESSION_S3_BUCKET"), "S3 (or S3-compatible) bucket for session storage (uses the SDK default credential chain, e.g. IRSA via the hub ServiceAccount); mutually exclusive with --gcs-bucket")
+		s3Endpoint               = flag.String("s3-endpoint", os.Getenv("SESSION_S3_ENDPOINT"), "optional custom endpoint URL for --s3-bucket (e.g. http://minio:9000); empty uses the AWS endpoint")
+		s3ForcePathStyle         = flag.Bool("s3-force-path-style", envBool("SESSION_S3_FORCE_PATH_STYLE", false), "use path-style addressing for --s3-bucket (required by most MinIO/Azurite-style endpoints)")
 		tokenSigningKey          = flag.String("token-signing-key", envOr("SESSION_TOKEN_SIGNING_KEY", ""), "optional shared per-session token signing key (raw bytes, >=32 chars; no decoding); when non-empty, tokens are derived via HMAC-SHA256 so any hub replica verifies any sandbox pod's uploads (multi-replica mode)")
-		databaseURL              = flag.String("database-url", envOr("DATABASE_URL", ""), "optional Postgres connection URL for session-metadata state (e.g. postgres://user:pass@host/db); empty = object-store-backed state (default, fully backwards-compatible). The object store (--gcs-bucket/--store-dir) remains required because non-metadata objects still live there.")
+		databaseURL              = flag.String("database-url", envOr("DATABASE_URL", ""), "optional Postgres connection URL for session-metadata state (e.g. postgres://user:pass@host/db); empty = object-store-backed state (default, fully backwards-compatible). The object store (--gcs-bucket/--s3-bucket/--store-dir) remains required because non-metadata objects still live there.")
 		backfillFromStore        = flag.Bool("backfill-from-store", envBool("BACKFILL_FROM_STORE", false), "one-time import of existing store metadata.json objects into the Postgres sessions table (requires --database-url; also runs automatically when the table is empty; existing rows are never overwritten)")
 		workDir                  = flag.String("work-dir", envOr("SESSION_WORK_DIR", ".dev/work"), "local work directory for LocalSpawner")
 		sessiondBin              = flag.String("sessiond-bin", envOr("PI_SESSIOND_BIN", "pi-sessiond"), "path to pi-sessiond binary for LocalSpawner")
@@ -151,6 +154,9 @@ func main() {
 		store sessions.Store
 		err   error
 	)
+	if *gcsBucket != "" && *s3Bucket != "" {
+		log.Fatalf("--gcs-bucket and --s3-bucket are mutually exclusive; set exactly one (both empty falls back to --store-dir)")
+	}
 	if *gcsBucket != "" {
 		gcs, gerr := sessions.NewGCSStore(context.Background(), *gcsBucket)
 		if gerr != nil {
@@ -158,6 +164,19 @@ func main() {
 		}
 		defer func() { _ = gcs.Close() }()
 		store = gcs
+	} else if *s3Bucket != "" {
+		var s3Opts []sessions.S3StoreOption
+		if *s3Endpoint != "" {
+			s3Opts = append(s3Opts, sessions.WithS3Endpoint(*s3Endpoint))
+		}
+		if *s3ForcePathStyle {
+			s3Opts = append(s3Opts, sessions.WithS3ForcePathStyle(true))
+		}
+		s3Store, serr := sessions.NewS3Store(context.Background(), *s3Bucket, s3Opts...)
+		if serr != nil {
+			log.Fatalf("init s3 store: %v", serr)
+		}
+		store = s3Store
 	} else {
 		store, err = sessions.NewDirStore(*storeDir)
 		if err != nil {
