@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -26,7 +28,14 @@ type fakeS3 struct {
 	mu     sync.Mutex
 	objs   map[string][]byte
 	types  map[string]string
+	reqs   []s3Req // recorded requests (method, key, x-amz-content-sha256)
 	server *httptest.Server
+}
+
+type s3Req struct {
+	method   string
+	key      string
+	payloadH string // x-amz-content-sha256 header value
 }
 
 func newFakeS3(t *testing.T) *fakeS3 {
@@ -43,6 +52,9 @@ func newFakeS3(t *testing.T) *fakeS3 {
 func (f *fakeS3) handle(w http.ResponseWriter, r *http.Request) {
 	// Path-style: /test-bucket/<key> for objects, /test-bucket for list.
 	key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/test-bucket"), "/")
+	f.mu.Lock()
+	f.reqs = append(f.reqs, s3Req{method: r.Method, key: key, payloadH: r.Header.Get("X-Amz-Content-Sha256")})
+	f.mu.Unlock()
 	switch {
 	case r.Method == http.MethodGet && key == "" && r.URL.Query().Get("list-type") == "2":
 		f.handleList(w, r)
@@ -390,5 +402,50 @@ func TestS3StoreComposeMissingSource(t *testing.T) {
 	err := store.Compose(context.Background(), "dst", []string{"present", "missing"}, "")
 	if err != ErrNotFound {
 		t.Fatalf("Compose with missing source: got %v, want ErrNotFound", err)
+	}
+}
+
+func TestS3StoreComposeScopesPrecomputedHashToPut(t *testing.T) {
+	// Compose signs its GetObject calls with the normal empty-payload hash and
+	// attaches the pre-computed concatenation hash to the PutObject only: a
+	// stricter S3-compatible store validating x-amz-content-sha256 against the
+	// (empty) GET payload must not see the compose hash on body-less Gets.
+	const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	f := newFakeS3(t)
+	store := newTestS3Store(t, f)
+	ctx := context.Background()
+	member := gzipMember(t, "line\n")
+	if err := store.Put(ctx, "src", member, PartContentType); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	f.mu.Lock()
+	f.reqs = nil // assert only on Compose's requests
+	f.mu.Unlock()
+	if err := store.Compose(ctx, "dst", []string{"src"}, PartContentType); err != nil {
+		t.Fatalf("Compose: %v", err)
+	}
+	want := sha256.Sum256(member)
+	var gets, puts int
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, rq := range f.reqs {
+		switch rq.method {
+		case http.MethodGet:
+			gets++
+			if rq.payloadH != emptySHA256 {
+				t.Fatalf("Compose Get %s: x-amz-content-sha256 = %q, want empty-payload hash", rq.key, rq.payloadH)
+			}
+		case http.MethodPut:
+			if rq.key != "dst" {
+				continue
+			}
+			puts++
+			if got := rq.payloadH; got != hex.EncodeToString(want[:]) {
+				t.Fatalf("Compose Put dst: x-amz-content-sha256 = %q, want pre-computed hash %x", got, want)
+			}
+		}
+	}
+	if gets == 0 || puts != 1 {
+		t.Fatalf("Compose issued %d Gets and %d Puts, want >=1 Get and exactly 1 Put", gets, puts)
 	}
 }

@@ -188,10 +188,9 @@ func (s *S3Store) Compose(ctx context.Context, dstKey string, srcKeys []string, 
 		total += n
 	}
 
-	// Pass 2: stream the sources again into a single Put. The pre-computed
-	// payload hash (attached via the precomputedPayloadHash middleware) keeps
-	// sigv4 from trying to (re)hash the unseekable body.
-	ctx = withPrecomputedPayloadHash(ctx, hex.EncodeToString(hash.Sum(nil)))
+	// Pass 2: stream the sources again into a single Put. The Gets keep the
+	// original ctx so they are signed with the normal (empty-payload) hash;
+	// only the Put carries the pre-computed hash.
 	var bodies []io.ReadCloser
 	closeBodies := func() {
 		for _, b := range bodies {
@@ -218,7 +217,10 @@ func (s *S3Store) Compose(ctx context.Context, dstKey string, srcKeys []string, 
 	if contentType != "" {
 		in.ContentType = &contentType
 	}
-	if _, err := s.client.PutObject(ctx, in); err != nil {
+	// The pre-computed payload hash (attached via the precomputedPayloadHash
+	// middleware) keeps sigv4 from trying to (re)hash the unseekable body.
+	putCtx := withPrecomputedPayloadHash(ctx, hex.EncodeToString(hash.Sum(nil)))
+	if _, err := s.client.PutObject(putCtx, in); err != nil {
 		return fmt.Errorf("s3 compose %s: %w", dstKey, err)
 	}
 	return nil
