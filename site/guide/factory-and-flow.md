@@ -22,6 +22,8 @@ run — hard-failing conclusions (`failure`, `timed_out`, `stale`) render red,
 pending states warn, `cancelled` is its own non-red chip, everything else
 is green — so a card's health chip never lies about partial green checks.
 
+<img src="/images/factory-board.png" alt="Factory board showing live issue and PR cards" class="ick-frame" />
+
 ### Board actions
 
 All board mutations go through the `/api/board/*` routes registered in
@@ -102,6 +104,8 @@ The Flow view renders the repo's pipeline as a real layered DAG:
   and lineage hover all survive webhook bursts with no flicker.
 - **#351 rule** — sessions attach to the board by their issue/PR identity,
   not by free-floating state; release drafts live on the Flow DAG only.
+
+<img src="/images/flow-highlight.png" alt="Flow DAG with lineage hover highlighting upstream and downstream nodes" class="ick-frame" />
 
 ## Wake-up watcher (`pkg/hub/wakeup.go`)
 
