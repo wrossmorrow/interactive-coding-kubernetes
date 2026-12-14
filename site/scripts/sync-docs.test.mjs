@@ -136,6 +136,25 @@ test('docs/ARCHITECTURE.md Mermaid blocks are fence-balanced with known diagram 
   assert.equal(mermaidBlocks, 2, 'expected exactly two Mermaid diagrams')
 })
 
+test('real repo docs/OPERATIONS.md syncs with an H1-titled sidebar entry', () => {
+  const repo = resolve(here, '..', '..')
+  const site = makeTmp()
+  try {
+    const out = runSync(repo, site)
+    assert.match(out, /synced [1-9]\d* doc\(s\)/)
+    const sidebar = JSON.parse(readFileSync(join(site, 'docs', '_sidebar.json'), 'utf8'))
+    const entry = sidebar.find((e) => e.link === '/docs/OPERATIONS.md')
+    assert.ok(entry, 'sidebar must include OPERATIONS.md')
+    assert.equal(entry.text, 'Operations Guide')
+    assert.equal(
+      readFileSync(join(site, 'docs', 'OPERATIONS.md'), 'utf8'),
+      readFileSync(join(repo, 'docs', 'OPERATIONS.md'), 'utf8'),
+    )
+  } finally {
+    rmSync(site, { recursive: true, force: true })
+  }
+})
+
 test('stale markdown from a previous sync is removed', () => {
   const root = makeTmp()
   try {
