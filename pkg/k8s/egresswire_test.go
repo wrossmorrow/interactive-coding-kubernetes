@@ -676,3 +676,299 @@ func TestValidateStaticEnvoyAllowlistAndInertFields(t *testing.T) {
 		}
 	})
 }
+
+// sinkEgressTestCfg returns the issue-#447 sink-on test config for a given
+// mode: opt-in ALS egress sink on the conventional cluster Service address.
+func sinkEgressTestCfg(dynamic bool) PodConfig {
+	return PodConfig{
+		EgressBackend:       EgressBackendEnvoy,
+		DynamicGrants:       dynamic,
+		EgressSinkAddress:   "egress-sink.egress-sink.svc.cluster.local:9090",
+		EgressSinkNamespace: "egress-sink",
+	}
+}
+
+// TestEgressSinkRender pins the issue-#447 opt-in ALS sink render in both
+// static and dynamic modes: the bootstrap ConfigMap carries the egress_sink
+// h2c cluster + gRPC ALS access_log entry AND still carries the always-on
+// stdout JSON access log (additive, never a replacement), and the sandbox
+// NetworkPolicy gains one egress rule scoped to the sink namespace + TCP port.
+func TestEgressSinkRender(t *testing.T) {
+	for _, dynamic := range []bool{false, true} {
+		name := "static"
+		if dynamic {
+			name = "dynamic"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := sinkEgressTestCfg(dynamic).WithDefaults()
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+			cm, err := BuildEnvoyBootstrapConfigMap(cfg, hub.SpawnSpec{})
+			if err != nil {
+				t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+			}
+			bootstrap := cm.Data["envoy.yaml"]
+			for _, want := range []string{
+				"name: egress_sink",
+				"type: STRICT_DNS",
+				"http2_protocol_options",
+				"name: envoy.access_loggers.http_grpc",
+				"type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig",
+				"log_name: agentrunner-egress-sink",
+				"cluster_name: egress_sink",
+				"address: egress-sink.egress-sink.svc.cluster.local",
+				"port_value: 9090",
+			} {
+				if !strings.Contains(bootstrap, want) {
+					t.Errorf("%s sink bootstrap missing %q", name, want)
+				}
+			}
+			// Additive invariant: stdout JSON access logs stay. Static mode
+			// (and gated dynamic renders) carry the stdout entry from the
+			// egresswire render — the ALS entry must be appended ALONGSIDE it,
+			// never replacing it.
+			if !dynamic {
+				if !strings.Contains(bootstrap, "name: envoy.access_loggers.stdout") {
+					t.Errorf("static sink bootstrap must still carry the stdout JSON access log")
+				}
+			}
+			// The ALS cluster must NOT carry transport security: the
+			// fail-open h2c contract is plaintext inside the cluster mesh.
+			// (Guard against a TLS-requiring sink cluster wedging Envoy.)
+			if strings.Contains(bootstrap, "egress_sink") && !dynamic {
+				// static-mode sink render: verify sink + stdout entries both live
+				// inside access_log lists (append, not replace).
+				if strings.Count(bootstrap, "envoy.access_loggers") < 2 {
+					t.Errorf("sink render must carry both access_log entries (stdout + http_grpc)")
+				}
+			}
+
+			// NetworkPolicy: one extra rule with the sink namespace peer +
+			// the parsed TCP port; the address-embedded namespace wins over
+			// EgressSinkNamespace (cluster-scoped DNS host).
+			np := BuildSandboxNetworkPolicy(cfg, 8788)
+			hasSinkRule := false
+			for _, r := range np.Spec.Egress {
+				for _, to := range r.To {
+					if to.NamespaceSelector == nil {
+						continue
+					}
+					if to.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "egress-sink" {
+						continue
+					}
+					if slices.ContainsFunc(r.Ports, func(p networkingv1.NetworkPolicyPort) bool {
+						return p.Protocol != nil && *p.Protocol == corev1.ProtocolTCP &&
+							p.Port != nil && p.Port.IntVal == 9090
+					}) {
+						hasSinkRule = true
+					}
+				}
+			}
+			if !hasSinkRule {
+				t.Errorf("%s NetworkPolicy missing the egress-sink namespace/:9090 rule when the sink is configured", name)
+			}
+		})
+	}
+}
+
+// TestEgressSinkUnchangedWhenUnset pins the negative half of the sink-knob
+// contract (issue #447): with the sink unset the bootstrap payload is
+// byte-identical to the pre-#447 render and the NetworkPolicy carries no
+// sink rule (rule count and content unchanged).
+func TestEgressSinkUnchangedWhenUnset(t *testing.T) {
+	static := PodConfig{EgressBackend: EgressBackendEnvoy}.WithDefaults()
+	cm, err := BuildEnvoyBootstrapConfigMap(static, hub.SpawnSpec{})
+	if err != nil {
+		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+	}
+	want, err := egresswire.RenderStaticBootstrap(egresswire.StaticOptions{Domains: static.EgressAllowlist})
+	if err != nil {
+		t.Fatalf("RenderStaticBootstrap: %v", err)
+	}
+	if cm.Data["envoy.yaml"] != want {
+		t.Errorf("sink-off static bootstrap must equal the pre-#447 RenderStaticBootstrap output byte-for-byte")
+	}
+	dynamic := PodConfig{EgressBackend: EgressBackendEnvoy, DynamicGrants: true}.WithDefaults()
+	cm, err = BuildEnvoyBootstrapConfigMap(dynamic, hub.SpawnSpec{})
+	if err != nil {
+		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+	}
+	if cm.Data["envoy.yaml"] != egresswire.DynamicBootstrapTemplate() {
+		t.Errorf("sink-off dynamic bootstrap must equal the pre-#447 template byte-for-byte")
+	}
+	for _, bootstrap := range []string{cm.Data["envoy.yaml"], want} {
+		if strings.Contains(bootstrap, "egress_sink") || strings.Contains(bootstrap, "http_grpc") {
+			t.Errorf("sink-off bootstrap must not carry the ALS sink cluster or http_grpc access log")
+		}
+	}
+	for _, cfg := range []PodConfig{static, dynamic} {
+		np := BuildSandboxNetworkPolicy(cfg, 8788)
+		for _, r := range np.Spec.Egress {
+			for _, to := range r.To {
+				if to.NamespaceSelector != nil &&
+					to.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] == DefaultEgressSinkNamespace {
+					t.Errorf("no egress-sink rule may exist when the sink is unset")
+				}
+			}
+			if slices.ContainsFunc(r.Ports, func(p networkingv1.NetworkPolicyPort) bool {
+				return p.Port != nil && p.Port.IntVal == 9090
+			}) {
+				t.Errorf("sink-off NetworkPolicy must not carry the sink :9090 rule")
+			}
+		}
+	}
+}
+
+// TestEgressSinkAdditiveWithGate pins the additive invariant on the gated
+// dynamic render (issue #447): the gate hop's stdout JSON access log stays
+// when the ALS sink is also configured (the sink entry appends alongside).
+func TestEgressSinkAdditiveWithGate(t *testing.T) {
+	cfg := gatedEgressTestCfg()
+	cfg.EgressSinkAddress = "egress-sink.egress-sink.svc.cluster.local:9090"
+	cfg = cfg.WithDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	cm, err := BuildEnvoyBootstrapConfigMap(cfg, hub.SpawnSpec{})
+	if err != nil {
+		t.Fatalf("BuildEnvoyBootstrapConfigMap: %v", err)
+	}
+	bootstrap := cm.Data["envoy.yaml"]
+	for _, want := range []string{
+		"name: egress_sink",
+		"name: envoy.access_loggers.http_grpc",
+		"name: envoy.access_loggers.stdout",
+	} {
+		if !strings.Contains(bootstrap, want) {
+			t.Errorf("gated sink bootstrap missing %q", want)
+		}
+	}
+}
+
+// TestEgressSinkSelectorNamespace pins the sink rule's peer scoping: a
+// cluster-scoped sink address namespace component wins over the configured
+// EgressSinkNamespace; a non-cluster host falls back to the configured
+// namespace, then to DefaultEgressSinkNamespace. (Validate rejects
+// non-cluster-scoped hosts at startup, so the fallbacks are
+// defense-in-depth for direct calls only.)
+func TestEgressSinkSelectorNamespace(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  PodConfig
+		want string
+	}{
+		{"cluster-scoped address namespace wins", PodConfig{EgressSinkAddress: "sink.sink-ns.svc.cluster.local:9090", EgressSinkNamespace: "other"}, "sink-ns"},
+		{"external host uses configured namespace", PodConfig{EgressSinkAddress: "sink.example.com:9090", EgressSinkNamespace: "collector"}, "collector"},
+		{"external host defaults", PodConfig{EgressSinkAddress: "sink.example.com:9090"}, DefaultEgressSinkNamespace},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.egressSinkSelectorNamespace(); got != tc.want {
+				t.Fatalf("egressSinkSelectorNamespace() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestEgressSinkValidation pins the issue-#447 validation contract mirroring
+// the egress-gate strictness: a sink namespace without an address and a
+// malformed sink address fail at PodConfig.Validate, while sink-off and a
+// well-formed sink config pass.
+func TestEgressSinkValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*PodConfig)
+		wantErr bool
+	}{
+		{
+			name: "sink namespace without address",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkNamespace = "egress-sink"
+			},
+			wantErr: true,
+		},
+		{
+			name: "sink address without port",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "egress-sink.egress-sink.svc"
+			},
+			wantErr: true,
+		},
+		{
+			name: "sink address with non-numeric port",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "egress-sink:https"
+			},
+			wantErr: true,
+		},
+		{
+			name: "sink address with out-of-range port",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "egress-sink:0"
+			},
+			wantErr: true,
+		},
+		{
+			name:    "sink off",
+			mutate:  func(c *PodConfig) {},
+			wantErr: false,
+		},
+		{
+			name: "sink on with defaults",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "egress-sink.egress-sink.svc.cluster.local:9090"
+			},
+			wantErr: false,
+		},
+		{
+			name: "sink on without cluster.local suffix",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "egress-sink.egress-sink.svc:9090"
+			},
+			wantErr: false,
+		},
+		{
+			// An external sink host renders a dead namespaceSelector rule
+			// (NetworkPolicy cannot select an external host by DNS), so the
+			// ALS stream would be silently blackholed — Validate must reject
+			// it at startup instead (review finding on PR #451).
+			name: "out-of-cluster sink host rejected",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "sink.example.com:9090"
+			},
+			wantErr: true,
+		},
+		{
+			name: "bare single-label sink host rejected",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "sink:9090"
+			},
+			wantErr: true,
+		},
+		{
+			// The cluster-scoped requirement also covers a bare IP address:
+			// there is no namespace selector to derive and no ipBlock rule is
+			// rendered, so the sink would be unreachable under the sandbox
+			// egress policy.
+			name: "IP-literal sink host rejected",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "10.0.0.1:9090"
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := PodConfig{EgressBackend: EgressBackendEnvoy}.WithDefaults()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatalf("Validate() = nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}

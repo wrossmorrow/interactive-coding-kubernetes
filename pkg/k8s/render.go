@@ -163,8 +163,24 @@ type PodConfig struct {
 	// never falls back to the node resolver, so the list must be
 	// non-empty; Validate enforces IP literals).
 	EgressGateDNSServers []string
-	SessiondPort         int32
-	IdlePauseSeconds     int
+	// EgressSinkAddress / EgressSinkNamespace are the opt-in Envoy ALS
+	// (AccessLogService) egress-sink knobs (issue #447): when
+	// EgressSinkAddress is set (envoy backend only), every HCM of the
+	// rendered bootstrap streams structured access logs to the sink over
+	// gRPC/h2c ALONGSIDE the always-on stdout JSON access log, and the
+	// sandbox NetworkPolicy gains one egress rule to the sink. The address
+	// host MUST be an in-cluster Service DNS name (<svc>.<ns>.svc or
+	// <svc>.<ns>.svc.cluster.local): NetworkPolicy peers cannot select an
+	// external host by DNS, so an out-of-cluster sink would render a dead
+	// egress rule and silently blackhole the ALS stream — Validate rejects
+	// anything else at startup. Empty Address = sink off (renders
+	// byte-identical to the pre-#447 path). Fail-open: Envoy drops ALS logs
+	// when the sink is unreachable; no volumes/secrets/CRDs are involved and
+	// egress is never blocked by sink health. See pkg/k8s/egresssink.go.
+	EgressSinkAddress   string
+	EgressSinkNamespace string
+	SessiondPort        int32
+	IdlePauseSeconds    int
 	// ActiveDeadlineSeconds maps to pod.Spec.ActiveDeadlineSeconds as a
 	// Kubernetes-level backstop for wedged sandboxes (issue #434): 0 leaves
 	// the field unset (disabled); the CLI flag and chart default to
@@ -380,6 +396,27 @@ func (c PodConfig) Validate() error {
 			}
 			if servers == 0 {
 				return fmt.Errorf("egress gate requires at least one EgressGateDNSServers entry (dnsPolicy None pins the resolver; an empty dnsConfig.nameservers leaves the pod with none)")
+			}
+		}
+		// Egress-sink (issue #447) knobs mirror the egress-gate strictness:
+		// a sink namespace without an address is a startup error, and an
+		// enabled sink address must parse as host:port (both the rendered
+		// ALS cluster and the NetworkPolicy sink rule derive from it).
+		if strings.TrimSpace(c.EgressSinkNamespace) != "" && strings.TrimSpace(c.EgressSinkAddress) == "" {
+			return fmt.Errorf("egress-sink namespace is set but EgressSinkAddress is empty: refusing to render an ALS sink without an address")
+		}
+		if c.egressSinkEnabled() {
+			host, _, err := parseEgressSinkTarget(c.EgressSinkAddress)
+			if err != nil {
+				return fmt.Errorf("invalid egress-sink config: %w", err)
+			}
+			// The sink egress rule scopes the peer by namespace label, which
+			// NetworkPolicy cannot express for an out-of-cluster host: any
+			// non-cluster address would render a dead rule and silently
+			// blackhole the ALS stream. Fail fast instead of accepting an
+			// address that can never deliver audit records.
+			if egresswire.ClusterServiceNamespace(host) == "" {
+				return fmt.Errorf("invalid egress-sink config: %q: sink host %q must be an in-cluster Service DNS name (<svc>.<ns>.svc[.cluster.local]); NetworkPolicy cannot scope an egress rule to an external host, so an out-of-cluster sink would silently never receive logs", c.EgressSinkAddress, host)
 			}
 		}
 		// EGR-14a (issue #406): fail-closed guards for the gateway bearer — a
@@ -599,6 +636,21 @@ func BuildEnvoyBootstrapConfigMap(cfg PodConfig, spec hub.SpawnSpec) (*corev1.Co
 		bootstrap, err = egresswire.InjectCredentialProxy(bootstrap, credOpts)
 		if err != nil {
 			return nil, fmt.Errorf("inject credential proxy: %w", err)
+		}
+	}
+	// Issue #447: with the opt-in ALS egress sink configured, append the
+	// egress_sink h2c cluster and the gRPC ALS access_log entry alongside
+	// the always-on stdout JSON entry on every HCM (after the credential
+	// proxy pass, so the proxy hop listeners stream to the sink too).
+	// Strict no-op — byte-identical payload — when EgressSinkAddress is
+	// empty; fail-open, no volumes/secrets/CRDs are involved.
+	if cfg.egressSinkEnabled() {
+		sinkHost, sinkPort, serr := parseEgressSinkTarget(cfg.EgressSinkAddress)
+		if serr != nil {
+			return nil, fmt.Errorf("resolve egress-sink address: %w", serr)
+		}
+		if bootstrap, err = injectEgressSink(bootstrap, sinkHost, sinkPort); err != nil {
+			return nil, fmt.Errorf("inject egress-sink access log: %w", err)
 		}
 	}
 	data := map[string]string{
@@ -862,6 +914,13 @@ func BuildSandboxNetworkPolicy(cfg PodConfig, hubPort int32) *networkingv1.Netwo
 					if r, ok := egresswire.ProctorEgressRule(cfg.EgressProctorAddress); ok {
 						rules = append(rules, r)
 					}
+				}
+				// Issue #447: the ALS sink stream is a dial from the
+				// in-pod Envoy, so the sink rule must exist in every mode
+				// (gate on/off, static/dynamic); the namespace-scoped peer +
+				// parsed TCP port only render when the sink is configured.
+				if r, ok := egressSinkEgressRule(cfg); ok {
+					rules = append(rules, r)
 				}
 				return rules
 			}(),
