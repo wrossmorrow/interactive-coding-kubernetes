@@ -44,7 +44,7 @@ helm upgrade --install k8s-agents oci://ghcr.io/wrossmorrow/charts/k8s-agents \
   --set gcs.bucket=<your-session-archive-bucket>
 ```
 
-The chart installs the session-hub Deployment (`session-system`), ClusterIP Service, `interactive-sessions` RBAC, and the model-catalog ConfigMap. The full values reference (`gcs`, `mcp`, `wakeup`, `modelCatalog`, `sandbox.*`, `auth`, `networkPolicy`, HA/Postgres) is in [docs/OPERATIONS.md](docs/OPERATIONS.md); production postures (OAuth-ready ingress, egress gate, dynamic grants) are in [tutorials 01–03](https://ick.wrossmorrow.org/tutorials/01-first-k8s-deploy).
+The chart installs the session-hub Deployment (`session-system`), ClusterIP Service, `interactive-sessions` RBAC, and the model-catalog ConfigMap. The full values reference (`gcs`, `mcp`, `wakeup`, `modelCatalog`, `sandbox.*`, `auth`, `networkPolicy`, HA/Postgres) is in [docs/OPERATIONS.md](docs/OPERATIONS.md), with per-value defaults commented in [charts/k8s-agents/values.yaml](charts/k8s-agents/values.yaml); production postures (OAuth-ready ingress, egress gate, dynamic grants) are in [tutorials 01–03](https://ick.wrossmorrow.org/tutorials/01-first-k8s-deploy).
 
 ## Accessing the UI (zero ingress)
 

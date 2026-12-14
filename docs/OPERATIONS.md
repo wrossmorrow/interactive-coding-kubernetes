@@ -28,19 +28,35 @@ workspace bundles). Empty = local DirStore fallback (local dev only).
 
 ### Value groups operators change
 
-The remaining chart values (`mcp`, `wakeup`, `modelCatalog`,
-`sandboxNamespace`, `publicUrl`, `extraEnv`, `networkPolicy`, release-level
-controls) are documented per-value in `charts/k8s-agents/values.yaml` and in
-the site tutorials (https://ick.wrossmorrow.org/tutorials/01-first-k8s-deploy).
-The four groups below — `sandbox`, `sessionSink`, `auth`, and `hub` — are
-maintained here so the deploy surface has one home.
+The four groups below — `sandbox`, `sessionSink`, `auth`, and `hub` — are the
+core deploy surface and are maintained here. The remaining value groups
+(`mcp`, `wakeup`, `modelCatalog`, `sandboxNamespace`, `publicUrl`,
+`extraEnv`, `networkPolicy`, release-level controls) get a compact reference
+in the second table below, with full per-value semantics in the comments of
+`charts/k8s-agents/values.yaml`.
 
 | Section | Purpose |
 | --- | --- |
 | `sessionSink` | `{ secretName, secretKey, optional }` — shared bearer secret for ARC v2 `POST /internal/archive`. Defaults to optional. |
 | `sandbox` | `imageRepository` / `imageTag` (thin `k8s-agents-sandbox-<toolchain>` images), `gatewayEndpoint`, `gatewaySecretName`, `idlePauseSeconds`, `activeDeadlineSeconds` (pod-level activeDeadlineSeconds backstop, 0 disables; issue #434), `modelCatalogConfigMap`, `egress.{backend, dynamicGrants.enabled, envoyImage, decisionPointImage, proctorAddress, proctorCAConfigMap, proctorTokenAudience, approvals, grantTTL, kubernetesApiCidrs, gateAddress, gateCAConfigMap, gateAudience, gateDNSServers}`, `githubApp.{enabled, secretName, configMapName, createConfigMap, appId, installationId}`. |
-| `auth` | `{ mode, userHeader, emailHeader, allowedUsers, logoutUrl }` — trusted-proxy identity contract. `mode: none` (default) keeps local/dev behavior; `mode: proxy-headers` gates all public UI/API/SSE routes on the configured user header (401 if missing, 403 if not in `allowedUsers`). Set `userHeader` / `emailHeader` to the ingress-injected header names (defaults `X-Forwarded-User` / `X-Forwarded-Email`). |
+| `auth` | `{ mode, userHeader, emailHeader, allowedUsers, logoutUrl }` — trusted-proxy identity contract. `mode: none` (default) keeps local/dev behavior; `mode: proxy-headers` gates all public UI/API/SSE routes on the configured user header (401 if missing, 403 if not in `allowedUsers`). Set `userHeader` / `emailHeader` to the ingress-injected header names (defaults `X-Forwarded-User` / `X-Forwarded-Email`). **Prerequisite:** the gateway must strip or override client-supplied identity headers and inject identity from its own auth layer — never forward client-supplied `X-Forwarded-User` / `X-Forwarded-Email` (or the configured names) verbatim, or any client that can reach the public listener can forge an identity and bypass both the 401 gate and the 403 allowlist. |
 | `hub` | `replicas` (default 1; multi-replica hub controls live here), `tokenSigningKey.{existingSecret,secretKey}` — injects `SESSION_TOKEN_SIGNING_KEY` from an existing Secret (consumed by the hub for stateless per-session token verification across replicas; pair with `postgres.enabled` when `replicas > 1`), `startupProbe.{enabled,failureThreshold,periodSeconds}` — gates liveness/readiness until cold-start migrations/backfill finish (`/healthz`). |
+
+### Remaining value groups (compact reference)
+
+Per-value defaults and semantics are commented inline in
+`charts/k8s-agents/values.yaml`.
+
+| Section | Purpose |
+| --- | --- |
+| `mcp` | `{ tokensSecretName, tokensSecretKey, optional }` — mounts a Secret of repo-scoped MCP tokens and sets `MCP_TOKENS_FILE` for the read-only `POST /mcp` endpoint (file source only; inline `SESSION_HUB_MCP_TOKENS` is also supported on the CLI). |
+| `wakeup` | `intervalSeconds` (poll interval; 0 disables, chart default 0) plus GitHub credentials for the conditional-ETag PR review wake-up loop: `githubAppSecretName` + `githubAppKeyFile` (preferred; reuses `sandbox.githubApp.appId` / `installationId`) or `githubTokenSecretName` + `githubTokenSecretKey` (static `GITHUB_TOKEN`). |
+| `modelCatalog` | `gatewayEndpoint`, `defaultProvider`, `defaultModel`, `models[]` (`provider` / `id` / `name` / `reasoning` / `input` / `contextWindow` / `maxTokens`) — rendered as `models.json` into both the release and sandbox namespaces. |
+| `sandboxNamespace` (+ `createSandboxNamespace`) | Where sandbox Pods spawn (default `interactive-sessions`); also where the RBAC Role/RoleBinding is created. |
+| `publicUrl` | Public base URL the hub is served at behind a reverse proxy (e.g. `https://agents.example.com`). When set, WebSocket/SSE `Origin` headers are validated against it and its host is added to the Host allowlist. Empty = local/dev. |
+| `extraEnv` | List of container `env` entries appended to the `session-hub` container (each entry rendered as a YAML map, e.g. `{ name: FOO, value: bar }` or a `valueFrom` secretKeyRef). |
+| `networkPolicy` | `{ enabled, publicIngressNamespaces, internalIngressNamespaces }` — opt-in NetworkPolicy restricting ingress to the `session-hub` pods. `publicIngressNamespaces` lists the gateway namespace(s) allowed to reach the public port (matched by the `kubernetes.io/metadata.name` label); the sandbox namespace (`sandboxNamespace`) is always auto-added to the internal rule (deduplicated) so spawned sandboxes keep hub connectivity. |
+| Release-level controls | `serviceAccount` / `rbac` / `service` (incl. `service.internalPort` split listener) / `image` / `resources` / `nodeSelector` / `tolerations` / `affinity` / `allowedHosts` / `podAnnotations` / `replicaCount` (deprecated: use `hub.replicas`). |
 
 ### `sandbox.egress.*` detail
 

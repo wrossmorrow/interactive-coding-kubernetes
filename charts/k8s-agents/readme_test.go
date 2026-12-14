@@ -64,10 +64,16 @@ func TestRelocatedReadmeContentHasAHome(t *testing.T) {
 		{"credential proxy detail", "docs/SECURITY.md", "Credential proxy detail"},
 		{"env scrubbing list", "docs/SECURITY.md", "Env scrubbing"},
 		{"OAuth trusted-proxy contract", "docs/OPERATIONS.md", "proxy-headers"},
+		{"identity-header strip prerequisite (operations)", "docs/OPERATIONS.md", "never forward client-supplied"},
+		{"deferred value groups have a reference home", "docs/OPERATIONS.md", "publicIngressNamespaces"},
+		{"wakeup value reference", "docs/OPERATIONS.md", "intervalSeconds"},
+		{"modelCatalog value reference", "docs/OPERATIONS.md", "modelCatalog"},
 		{"egress-gate value family", "docs/OPERATIONS.md", "gateDNSServers"},
 		{"proctor upgrade runbook", "docs/OPERATIONS.md", "Migration order"},
 		{"metrics schema + DuckDB query", "site/guide/mcp-and-telemetry.md", "DuckDB"},
 		{"OAuth ingress recipe", "site/tutorials/02-ha-and-oauth.md", "X-Forwarded-User"},
+		{"identity-header strip prerequisite (tutorial)", "site/tutorials/02-ha-and-oauth.md", "strip or override"},
+		{"never-forward-verbatim warning (tutorial)", "site/tutorials/02-ha-and-oauth.md", "Never forward a client-supplied value verbatim"},
 		{"egress-gate rollout prerequisites", "site/tutorials/03-sandbox-security.md", "gateAddress"},
 	}
 	for _, c := range checks {
