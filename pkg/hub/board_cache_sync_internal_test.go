@@ -850,3 +850,189 @@ func TestBoardCacheSyncResolvedUnreleasedChipDeleteMarksChanged(t *testing.T) {
 		t.Fatal("resolved-unreleased row did not set releaseDone")
 	}
 }
+
+// failingUpsertStore wraps a BoardCacheStore and can toggle UpsertPR failures
+// to test the fail-open invalidation flush: flushReleaseInvalidation must
+// keep the pending entry AND the skip key when the cleared row never reached
+// the store, and retry on the next flush once writes succeed again.
+type failingUpsertStore struct {
+	state.BoardCacheStore
+	mu   sync.Mutex
+	fail bool
+}
+
+func (s *failingUpsertStore) UpsertPR(ctx context.Context, rec state.PRCacheRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fail {
+		return errors.New("store down")
+	}
+	return s.BoardCacheStore.UpsertPR(ctx, rec)
+}
+
+func (s *failingUpsertStore) setFail(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fail = v
+}
+
+// TestBoardCacheSyncFlushKeepsPendingOnStoreFailure is the #445 review
+// regression on the flush's fail-open behavior: upsertPRCache only LOGS store
+// errors, so if the invalidation write-through fails (transient
+// Postgres/network failure), the cleared row never reaches the store — and
+// pruning the skip key would remove the only guard against the stale
+// resolved=true row being re-applied on the next full load (warm hydration on
+// any replica restart). The failed flush must keep BOTH the pending entry and
+// the skip key, and the next (successful) flush must drain and clear them.
+func TestBoardCacheSyncFlushKeepsPendingOnStoreFailure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := &failingUpsertStore{BoardCacheStore: state.NewMemoryBoardCacheStore()}
+	merged := &PullInfo{Number: 9, Title: "merged PR", State: "closed", Merged: true,
+		MergeCommitSHA: "m1", HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z"}
+	wb := NewTaskWatcher(nil, newReplicaTestFetcher(), 0, WithBoardCache(store))
+	wb.mu.Lock()
+	wb.prData["o/r#9"] = merged
+	wb.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
+	wb.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
+	wb.releaseDone["o/r#9"] = true
+	wb.mu.Unlock()
+	wb.upsertPRCache(ctx, "o/r", 9)
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "v1.0.0" || !resolved {
+		t.Fatalf("setup failed: store row = (%q, %v), want (v1.0.0, true)", tag, resolved)
+	}
+
+	// Apply a tag-set invalidation (new tag set differs from the cached one):
+	// the chip is cleared and PR 9 is queued in the pending/skip sets.
+	tagsJSON := mustMarshalJSON(t, []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}})
+	wb.mu.Lock()
+	wb.applyBoardSnapshotLocked(&state.BoardCacheSnapshot{Repos: []state.RepoCacheRecord{{
+		Repo: "o/r", Forge: boardCacheForge, Tags: tagsJSON,
+	}}}, nil)
+	wb.mu.Unlock()
+
+	// The write-through FAILS (transient store outage): the flush must keep
+	// the pending entry and the skip key — pruning would drop the only guard
+	// against the stale resolved row in the store being re-applied.
+	store.setFail(true)
+	wb.flushReleaseInvalidation(ctx)
+	wb.mu.Lock()
+	kept := wb.releaseInvalidatedKeys["o/r#9"]
+	pending := wb.releaseInvalidatedPending["o/r"]
+	wb.mu.Unlock()
+	if !kept {
+		t.Fatal("failed write-through pruned the skip key: the clear never reached the store")
+	}
+	if len(pending) != 1 || pending[0] != 9 {
+		t.Fatalf("failed write-through dropped the pending entry: %v, want [9]", pending)
+	}
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "v1.0.0" || !resolved {
+		t.Fatalf("store row changed despite the failed write: (%q, %v)", tag, resolved)
+	}
+
+	// Store recovers: the next flush retries, persists the clear, and only
+	// then prunes the skip key.
+	store.setFail(false)
+	wb.flushReleaseInvalidation(ctx)
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || resolved {
+		t.Fatalf("store row after the retry flush = (%q, %v), want (\"\", false)", tag, resolved)
+	}
+	wb.mu.Lock()
+	kept = wb.releaseInvalidatedKeys["o/r#9"]
+	pending = wb.releaseInvalidatedPending["o/r"]
+	wb.mu.Unlock()
+	if kept {
+		t.Fatal("successful retry flush left the key in the skip set")
+	}
+	if len(pending) != 0 {
+		t.Fatalf("successful retry flush left the pending entry: %v, want none", pending)
+	}
+}
+
+// TestBoardCacheSyncFetchTagsInvalidationQueuesSkipKeys is the #445 review
+// regression on the local fetchTags path: its invalidation shares the exact
+// resurrection window the apply path's skip set closes — between the lock
+// release and the write-throughs, a concurrent peer-sync catch-up / sweep
+// refresh can re-apply the stored resolved=true row (payload updated_at ties,
+// so the stale guard cannot tell it apart). fetchTags must therefore queue
+// the affected keys in releaseInvalidatedPending/releaseInvalidatedKeys under
+// the same lock hold as the invalidation, and drain them via
+// flushReleaseInvalidation. With a failing store the keys must survive (and
+// a concurrent stale row must not resurrect the chip); with a working store
+// the flush clears the store row and prunes the keys.
+func TestBoardCacheSyncFetchTagsInvalidationQueuesSkipKeys(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := &failingUpsertStore{BoardCacheStore: state.NewMemoryBoardCacheStore()}
+	merged := &PullInfo{Number: 9, Title: "merged PR", State: "closed", Merged: true,
+		MergeCommitSHA: "m1", HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z"}
+	fa := newReplicaTestFetcher()
+	wa := NewTaskWatcher(nil, fa, 0, WithBoardCache(store))
+	wa.mu.Lock()
+	wa.prData["o/r#9"] = merged
+	wa.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
+	wa.tagsFetched["o/r"] = true
+	wa.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
+	wa.releaseDone["o/r#9"] = true
+	wa.mu.Unlock()
+	store.setFail(false)
+	wa.upsertRepoCache(ctx, "o/r")
+	wa.upsertPRCache(ctx, "o/r", 9)
+
+	// Out-of-order tag push ⇒ full invalidation, but the store write-through
+	// fails: fetchTags must have queued the key in the pending/skip sets,
+	// and the failed drain must keep it there.
+	store.setFail(true)
+	fa.mu.Lock()
+	fa.tags["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}}
+	fa.mu.Unlock()
+	if !wa.fetchTags(ctx, "o/r") {
+		t.Fatal("out-of-order tag push did not report a change")
+	}
+	wa.mu.Lock()
+	chip := wa.releaseData["o/r#9"]
+	kept := wa.releaseInvalidatedKeys["o/r#9"]
+	pending := wa.releaseInvalidatedPending["o/r"]
+	wa.mu.Unlock()
+	if chip != nil {
+		t.Fatalf("chip survived the invalidation: %+v", chip)
+	}
+	if !kept {
+		t.Fatal("fetchTags invalidation did not populate the skip set (or a failed write-through pruned it)")
+	}
+	if len(pending) != 1 || pending[0] != 9 {
+		t.Fatalf("fetchTags invalidation did not queue the pending entry: %v, want [9]", pending)
+	}
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "v1.0.0" || !resolved {
+		t.Fatalf("store row changed despite the failed write-through: (%q, %v)", tag, resolved)
+	}
+
+	// A concurrent peer-sync catch-up / sweep refresh on THIS replica loads a
+	// snapshot carrying only the lagging peer's stale resolved row while the
+	// keys are still pending: the skip set must block the resurrection even
+	// though the invalidation originated in fetchTags, not in an apply.
+	stalePR := state.PRCacheRecord{Repo: "o/r", Number: 9, Forge: boardCacheForge,
+		ReleaseTag: "v1.0.0", ReleaseResolved: true}
+	wa.mu.Lock()
+	wa.applyBoardSnapshotLocked(&state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{stalePR}}, nil)
+	staleChip, staleDone := wa.releaseData["o/r#9"], wa.releaseDone["o/r#9"]
+	wa.mu.Unlock()
+	if staleChip != nil || staleDone {
+		t.Fatalf("stale row resurrected the invalidation cleared state despite the skip key: chip=%+v done=%v", staleChip, staleDone)
+	}
+
+	// Store recovers: the next flush drains the pending entry, persists the
+	// clear, and prunes the skip key.
+	store.setFail(false)
+	wa.flushReleaseInvalidation(ctx)
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || resolved {
+		t.Fatalf("store row after the retry flush = (%q, %v), want (\"\", false)", tag, resolved)
+	}
+	wa.mu.Lock()
+	kept = wa.releaseInvalidatedKeys["o/r#9"]
+	pending = wa.releaseInvalidatedPending["o/r"]
+	wa.mu.Unlock()
+	if kept || len(pending) != 0 {
+		t.Fatalf("retry flush did not drain: kept=%v pending=%v", kept, pending)
+	}
+}

@@ -579,24 +579,35 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 // resolutions once the flush is done. A key re-added to
 // releaseInvalidatedPending while this flush was writing (a fresh tag-set
 // invalidation on a concurrently loaded snapshot) stays in the skip set for
-// its own flush. Must be called WITHOUT w.mu held (upsertPRCache takes it).
+// its own flush.
 //
 // KNOWN RESIDUAL WINDOW (deliberate trade-off, #445 review): the skip set is
-// time-boxed and only closes the INTRA-flush window. Pruning the keys here
-// re-opens the resurrection window one step later for rows that arrive AFTER
-// the flush lands: a lagging peer whose stale resolved=true in-memory
-// projection is re-persisted by an unrelated webhook write-through
-// (board_webhooks.go / taskwatcher.go call upsertPRCache, which always
-// re-persists the peer's ReleaseTag/ReleaseDone) can land in the store after
-// this prune and be re-applied by the next refreshUnclaimedRepos — the
-// updated_at stale guard cannot tell it apart (the invalidation
-// write-throughs preserve the PR payload, so the timestamps tie),
-// releaseData/releaseDone come back, and releaseDone blocks re-resolution
-// until the next tag-set change. Fully closing this needs a fencing token
-// (e.g. an invalidation generation/epoch stored with the PR row and checked
-// on apply), not a skip set; the skip set is pruned here anyway because
-// keeping it indefinitely would permanently block genuine post-invalidation
-// resolutions, which the regression test below requires.
+// time-boxed and only closes the INTRA-flush window. Pruning the keys of a
+// SUCCESSFULLY written-through entry re-opens the resurrection window one
+// step later for rows that arrive AFTER the flush lands: a lagging peer whose
+// stale resolved=true in-memory projection is re-persisted by an unrelated
+// webhook write-through (board_webhooks.go / taskwatcher.go call
+// upsertPRCache, which always re-persists the peer's
+// ReleaseTag/ReleaseDone) can land in the store after this prune and be
+// re-applied by the next refreshUnclaimedRepos — the updated_at stale guard
+// cannot tell it apart (the invalidation write-throughs preserve the PR
+// payload, so the timestamps tie), releaseData/releaseDone come back, and
+// releaseDone blocks re-resolution until the next tag-set change. Fully
+// closing this needs a fencing token (e.g. an invalidation generation/epoch
+// stored with the PR row and checked on apply), not a skip set; the skip set
+// is pruned here anyway because keeping it indefinitely would permanently
+// block genuine post-invalidation resolutions, which the regression test
+// below requires. Entries whose write-through FAILED are never pruned (see
+// below) — that case is not this residual window.
+//
+// Fail-open retry (#445 review): a write-through whose store UpsertPR fails
+// (transient Postgres/network error) keeps both the pending entry and the
+// skip key — the cleared row never reached the store, so pruning would drop
+// the only guard against the stale resolved=true row being re-applied on the
+// next full load (warm hydration on any replica restart). The entry is
+// re-queued for the next flush to retry.
+//
+// Must be called WITHOUT w.mu held (upsertPRCache takes it).
 func (w *TaskWatcher) flushReleaseInvalidation(ctx context.Context) {
 	w.mu.Lock()
 	store := w.boardCache
@@ -611,9 +622,16 @@ func (w *TaskWatcher) flushReleaseInvalidation(ctx context.Context) {
 		repos = append(repos, repo)
 	}
 	sort.Strings(repos)
+	failed := map[string]map[int]bool{}
 	for _, repo := range repos {
 		for _, pr := range pending[repo] {
-			w.upsertPRCache(ctx, repo, pr)
+			if err := w.upsertPRCacheErr(ctx, repo, pr); err != nil {
+				log.Printf("board poll: persist PR cache %s#%d: %v", repo, pr, err)
+				if failed[repo] == nil {
+					failed[repo] = map[int]bool{}
+				}
+				failed[repo][pr] = true
+			}
 		}
 	}
 	w.mu.Lock()
@@ -626,15 +644,24 @@ func (w *TaskWatcher) flushReleaseInvalidation(ctx context.Context) {
 					break
 				}
 			}
-			if !repended {
-				// Prune trade-off (see the KNOWN RESIDUAL WINDOW note above):
-				// after this delete, a lagging peer's stale resolved=true row
-				// arriving in the store post-flush can be re-applied by the next
-				// refresh — indistinguishable by the updated_at guard. A fencing
-				// token would be needed to close that window; pruning anyway is
-				// required so genuine post-invalidation resolutions re-apply.
-				delete(w.releaseInvalidatedKeys, fmt.Sprintf("%s#%d", repo, pr))
+			if repended {
+				continue
 			}
+			if failed[repo][pr] {
+				// The clear was not persisted: re-queue for the next flush and
+				// KEEP the skip key so a concurrent apply (or a hydration load
+				// of this replica's own store window) cannot resurrect the
+				// stale resolved projection in the meantime.
+				w.releaseInvalidatedPending[repo] = append(w.releaseInvalidatedPending[repo], pr)
+				continue
+			}
+			// Prune trade-off (see the KNOWN RESIDUAL WINDOW note above):
+			// after this delete, a lagging peer's stale resolved=true row
+			// arriving in the store post-flush can be re-applied by the next
+			// refresh — indistinguishable by the updated_at guard. A fencing
+			// token would be needed to close that window; pruning anyway is
+			// required so genuine post-invalidation resolutions re-apply.
+			delete(w.releaseInvalidatedKeys, fmt.Sprintf("%s#%d", repo, pr))
 		}
 	}
 	w.mu.Unlock()
@@ -829,13 +856,23 @@ func (w *TaskWatcher) upsertIssueCache(ctx context.Context, repo string, issue i
 
 // upsertPRCache writes through the PR's current watcher cache row: the whole
 // bundle envelope, the per-kind ETags, and the release projections
-// (fail-open).
+// (fail-open). Callers that must know whether the write landed (the
+// invalidation flush) use upsertPRCacheErr instead.
 func (w *TaskWatcher) upsertPRCache(ctx context.Context, repo string, pr int) {
+	if err := w.upsertPRCacheErr(ctx, repo, pr); err != nil {
+		log.Printf("board poll: persist PR cache %s#%d: %v", repo, pr, err)
+	}
+}
+
+// upsertPRCacheErr is upsertPRCache reporting the store error instead of
+// only logging it: a nil return means the cleared/current projections are
+// durable (or there is no store at all).
+func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int) error {
 	w.mu.Lock()
 	store := w.boardCache
 	if store == nil {
 		w.mu.Unlock()
-		return
+		return nil
 	}
 	key := fmt.Sprintf("%s#%d", repo, pr)
 	rec := state.PRCacheRecord{Repo: repo, Forge: boardCacheForge, Number: pr, FetchedAt: time.Now(), ETags: map[string]string{}}
@@ -879,9 +916,7 @@ func (w *TaskWatcher) upsertPRCache(ctx context.Context, repo string, pr int) {
 		rec.Data = b
 	}
 	w.mu.Unlock()
-	if err := store.UpsertPR(ctx, rec); err != nil {
-		log.Printf("board poll: persist PR cache %s#%d: %v", repo, pr, err)
-	}
+	return store.UpsertPR(ctx, rec)
 }
 
 // claimDueRepos registers the discovered repos with the shared board cache

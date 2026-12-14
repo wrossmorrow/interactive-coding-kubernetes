@@ -76,12 +76,14 @@ type TaskWatcher struct {
 	releaseData   map[string]*BoardRelease
 	releaseDone   map[string]bool
 	// releaseInvalidatedPending accumulates repo→PR numbers whose release
-	// projections were cleared by tag-set changes applied from shared store
-	// rows (applyBoardSnapshotLocked's Repos loop, #445). The lock-releasing
-	// callers of applyBoardSnapshotLocked (hydrateBoardCache /
-	// refreshUnclaimedRepos) flush it through upsertPRCache — the cleared
-	// rows must reach the store or a peer's stale resolved=true row survives
-	// and warm hydration resurrects it on restart. Guarded by mu.
+	// projections were cleared by tag-set changes — both the local fetchTags
+	// path and the shared-store applies (applyBoardSnapshotLocked's Repos
+	// loop, #445). The lock-releasing callers (flushReleaseInvalidation, via
+	// fetchTags / hydrateBoardCache / refreshUnclaimedRepos) flush it through
+	// upsertPRCacheErr — the cleared rows must reach the store or a peer's
+	// stale resolved=true row survives and warm hydration resurrects it on
+	// restart. A failed write-through re-queues the entry (and keeps its skip
+	// key) so the next flush retries. Guarded by mu.
 	releaseInvalidatedPending map[string][]int
 	// releaseInvalidatedKeys holds the repo#PR keys whose invalidation
 	// write-through has not landed yet (flush-scoped, #445 review): no
@@ -91,9 +93,10 @@ type TaskWatcher struct {
 	// invalidation cleared, and flushReleaseInvalidation would re-persist it
 	// cluster-wide), including CONCURRENT applies whose snapshots loaded
 	// before the flush lands. Keys are pruned at the END of
-	// flushReleaseInvalidation (unless a fresh invalidation re-queued them),
-	// not per apply; the post-invalidation resolution re-marks releaseDone on
-	// the sweep after that. Guarded by mu.
+	// flushReleaseInvalidation once the write-through SUCCEEDS (unless a
+	// fresh invalidation re-queued them or the write failed), not per apply;
+	// the post-invalidation resolution re-marks releaseDone on the sweep
+	// after that. Guarded by mu.
 	releaseInvalidatedKeys map[string]bool
 	// releaseProbeBudget counts remaining FetchCompare calls for release
 	// resolution on the current tag set, per repo. Missing key = default
