@@ -706,3 +706,66 @@ func TestArchiveTerminalOutcomePersistedAndPreserved(t *testing.T) {
 		t.Fatalf("metadata.json contains an exit_code key for a clean archive: %s", gb)
 	}
 }
+
+// TestAgentrunnerArchivePreservesHubOwnedEgressFields proves the terminal
+// archive upload does not silently drop the hub-owned egress denial /
+// escalation fields (issue #362/#363): the archive payload carries none of
+// them, so the closure inside handleInternalArchive must restore them from
+// the stored record (mirror mergeHubMetadata). Without this, the sticky
+// LastEgressEscalationRef stamping a decided "approved — retry now" /
+// "denied" outcome vanishes exactly when the run finishes (PR #467 review).
+func TestAgentrunnerArchivePreservesHubOwnedEgressFields(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	seed := sessions.Metadata{
+		SessionID:               "ar-review-1234",
+		Status:                  sessions.StatusActive,
+		EgressDenied:            true,
+		EgressDeniedHost:        "registry.npmjs.org",
+		EgressEscalationRef:     "agentrun/escalation-1",
+		LastEgressEscalationRef: "agentrun/escalation-0",
+	}
+	b, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey("ar-review-1234"), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	wOK := httptest.NewRecorder()
+	h.ServeHTTP(wOK, buildAgentrunnerArchiveRequest(t, "sink-secret-token"))
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", wOK.Code, wOK.Body.String())
+	}
+
+	data, err := store.Get(context.Background(), sessions.MetadataKey("ar-review-1234"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Status != sessions.StatusClosed {
+		t.Fatalf("archived status = %q, want closed", m.Status)
+	}
+	if !m.EgressDenied || m.EgressDeniedHost != "registry.npmjs.org" {
+		t.Fatalf("egress denial fields not preserved: denied=%v host=%q", m.EgressDenied, m.EgressDeniedHost)
+	}
+	if m.EgressEscalationRef != "agentrun/escalation-1" {
+		t.Fatalf("egress_escalation_ref = %q, want agentrun/escalation-1", m.EgressEscalationRef)
+	}
+	if m.LastEgressEscalationRef != "agentrun/escalation-0" {
+		t.Fatalf("last_egress_escalation_ref = %q, want agentrun/escalation-0 (approved — retry now outcome must survive the final archive)", m.LastEgressEscalationRef)
+	}
+}

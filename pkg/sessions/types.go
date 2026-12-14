@@ -190,8 +190,18 @@ type Metadata struct {
 	// ("namespace/name", from the x-agentrunner-egress-escalation header)
 	// seen for this session (issue #363 cross-link): the UI surfaces the
 	// matching pending grant inline on flagged session cards. Hub-owned and
-	// sticky like the flags above; daemon flushes never carry it.
+	// sticky like the flags above; daemon flushes never carry it. Cleared by
+	// the hub when the grant is decided so the pending badge dies with the
+	// decision; the decided ref is retained in LastEgressEscalationRef.
 	EgressEscalationRef string `json:"egress_escalation_ref,omitempty"`
+	// LastEgressEscalationRef is the sticky record of the most recent
+	// *decided* EgressGrant ref ("namespace/name") for this session: the hub
+	// stamps it when clearing EgressEscalationRef on approve/deny so the
+	// read-only list_egress_grants MCP tool can still surface the
+	// "approved — retry now" / "denied" outcome after the human decision
+	// (the decision path clears the pending badge ref authoritatively). Like
+	// EgressEscalationRef, it is hub-owned; daemon flushes never carry it.
+	LastEgressEscalationRef string `json:"last_egress_escalation_ref,omitempty"`
 	// Archived marks a hub-owned flag that hides the session/board card from
 	// the default dashboard view. Purely presentational: it never deletes or
 	// mutates any stored objects. Set/cleared by the hub's archive endpoints;

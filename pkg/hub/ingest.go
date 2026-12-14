@@ -215,6 +215,7 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	incoming.EgressDenied = existing.EgressDenied
 	incoming.EgressDeniedHost = existing.EgressDeniedHost
 	incoming.EgressEscalationRef = existing.EgressEscalationRef
+	incoming.LastEgressEscalationRef = existing.LastEgressEscalationRef
 	// Hub-owned archive flag is authoritative: daemon flushes never carry it.
 	incoming.Archived = existing.Archived
 	incoming.ArchivedAt = existing.ArchivedAt
