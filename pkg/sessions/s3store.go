@@ -266,12 +266,18 @@ func (precomputedPayloadHash) HandleDeserialize(smithymw.DeserializeInput, smith
 	panic("precomputedPayloadHash: deserialize not implemented")
 }
 
-// isS3NotFound reports whether err is an S3 not-found response (modeled
-// NoSuchKey/NotFound errors or any 404 status), mirroring GCSStore's
-// storage.ErrObjectNotExist mapping.
+// isS3NotFound reports whether err is an object-level S3 not-found response
+// (modeled NoSuchKey/NotFound errors or any 404 status), mirroring GCSStore's
+// storage.ErrObjectNotExist mapping. Bucket-level failures (NoSuchBucket,
+// e.g. a misnamed --s3-bucket) are deliberately excluded: they must stay
+// loud configuration errors, not be mapped to a silently missing session.
 func isS3NotFound(err error) bool {
 	if err == nil {
 		return false
+	}
+	var noSuchBucket *types.NoSuchBucket
+	if errors.As(err, &noSuchBucket) {
+		return false // bucket-level failure, not a missing object
 	}
 	var noSuchKey *types.NoSuchKey
 	if errors.As(err, &noSuchKey) {

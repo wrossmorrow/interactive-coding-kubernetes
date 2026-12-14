@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	httpresp "github.com/aws/smithy-go/transport/http"
 )
 
 // fakeS3 is an httptest-backed in-memory S3 subset (path-style): PUT/GET/DELETE
@@ -205,6 +209,59 @@ func TestS3StoreGetNotFound(t *testing.T) {
 	_, err := store.Get(context.Background(), "missing/key")
 	if err != ErrNotFound {
 		t.Fatalf("Get on missing key: got %v, want ErrNotFound", err)
+	}
+}
+
+func TestIsS3NotFound(t *testing.T) {
+	notFoundRespErr := &httpresp.ResponseError{Response: &httpresp.Response{Response: &http.Response{StatusCode: http.StatusNotFound}}}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"NoSuchKey modeled", &types.NoSuchKey{}, true},
+		{"NotFound modeled", &types.NotFound{}, true},
+		{"generic 404", notFoundRespErr, true},
+		{"NoSuchBucket is not object-not-found", &types.NoSuchBucket{}, false},
+		{"NoSuchBucket wrapped in 404 response error", &httpresp.ResponseError{
+			Response: &httpresp.Response{Response: &http.Response{StatusCode: http.StatusNotFound}},
+			Err:      &types.NoSuchBucket{},
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isS3NotFound(tc.err); got != tc.want {
+				t.Fatalf("isS3NotFound(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestS3StoreGetNoSuchBucketStaysLoud(t *testing.T) {
+	// A nonexistent/misnamed bucket surfaces as 404 NoSuchBucket; it must not
+	// be mapped to ErrNotFound, so bad --s3-bucket config stays loud.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist.")
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDTESTING")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("AWS_REGION", "us-east-1")
+	store, err := NewS3Store(context.Background(), "misnamed-bucket",
+		WithS3Endpoint(srv.URL), WithS3ForcePathStyle(true))
+	if err != nil {
+		t.Fatalf("NewS3Store: %v", err)
+	}
+	_, err = store.Get(context.Background(), "sessions/s1/metadata.json")
+	if err == nil {
+		t.Fatal("Get on missing bucket: got nil error, want loud failure")
+	}
+	if errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get on missing bucket mapped to ErrNotFound: %v", err)
+	}
+	var noSuchBucket *types.NoSuchBucket
+	if !errors.As(err, &noSuchBucket) {
+		t.Fatalf("Get on missing bucket: got %v, want errors.As *types.NoSuchBucket", err)
 	}
 }
 
