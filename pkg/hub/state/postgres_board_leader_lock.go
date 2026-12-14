@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -122,6 +123,29 @@ func boardPollConnAlive(ctx context.Context, q wakeLockQuerier, timeout time.Dur
 //
 // On success the returned release function must be called to unlock and
 // give the connection back to the pool (idempotent).
+// boardPollUnlock runs the advisory-unlock round trip on the pinned
+// connection of a held claim through the narrow executor surface
+// (backfillExecutor: *pgxpool.Conn satisfies it via its embedded *pgx.Conn).
+// Like the liveness probe, it is detached from the caller's ctx (a cancelled
+// release must not skip the unlock) and BOUNDED: without a deadline a
+// black-holed pinned backend (alive-but-wedged, stuck syscall) would park
+// the release — and with it the single board-poll goroutine — forever, and
+// no replica could then claim the advisory lock. Bounding it lets the Exec
+// fail fast; conn.Release() then destroys the failed conn, severing the
+// session so Postgres releases the lock server-side, and the next tick
+// re-claims.
+func boardPollUnlock(ctx context.Context, e boardPollExecer) {
+	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), boardPollLivenessTimeout)
+	defer cancel()
+	_, _ = e.Exec(unlockCtx, boardPollUnlockSQL, boardPollLeaderLockKey)
+}
+
+// boardPollExecer is the narrow Exec surface boardPollUnlock needs; the
+// pinned *pgxpool.Conn satisfies it via its embedded *pgx.Conn.
+type boardPollExecer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
 func (l *PostgresBoardPollLeaderLock) TryClaim(ctx context.Context) (func(), bool, error) {
 	l.mu.Lock()
 	if l.held != nil {
@@ -170,10 +194,11 @@ func (l *PostgresBoardPollLeaderLock) TryClaim(ctx context.Context) (func(), boo
 				l.release = nil
 			}
 			l.mu.Unlock()
-			// Best-effort unlock: the lock is also released automatically
-			// when the pinned connection is returned and eventually closes,
-			// so a failure here cannot leak the claim.
-			_, _ = conn.Exec(context.WithoutCancel(ctx), boardPollUnlockSQL, boardPollLeaderLockKey)
+			// Best-effort unlock (bounded, see boardPollUnlock): the lock
+			// is also released automatically when the pinned connection is
+			// returned and eventually closes (or destroyed on release after
+			// a failed unlock), so a failure here cannot leak the claim.
+			boardPollUnlock(ctx, conn)
 			conn.Release()
 		})
 	}

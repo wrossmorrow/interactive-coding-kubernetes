@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // TestBoardPollLeaderLockSQLShape pins the claim path's SQL discipline
@@ -148,6 +149,89 @@ func TestBoardPollConnAlive(t *testing.T) {
 	// this deterministic and fast).
 	if boardPollConnAlive(context.Background(), &blockingProbeQuerier{}, 20*time.Millisecond) {
 		t.Fatal("boardPollConnAlive = true on a timed-out probe, want false")
+	}
+}
+
+// --- Bounded release-path unlock unit tests (no live database) ---
+
+// blockingExecer is a boardPollExecer whose Exec blocks until its context
+// expires, then fails like a real client-side cancel would (a black-holed
+// backend analogue).
+type blockingExecer struct {
+	sqls   []string
+	args   [][]any
+	ctxErr error // ctx.Err() observed at unblock time
+}
+
+func (b *blockingExecer) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	b.sqls = append(b.sqls, sql)
+	b.args = append(b.args, args)
+	<-ctx.Done()
+	b.ctxErr = ctx.Err()
+	return pgconn.CommandTag{}, ctx.Err()
+}
+
+// recordingExecer is a boardPollExecer that records SQL/args and the
+// context deadline seen at call time, then succeeds.
+type recordingExecer struct {
+	sqls     []string
+	args     [][]any
+	deadline time.Time
+}
+
+func (r *recordingExecer) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	r.sqls = append(r.sqls, sql)
+	r.args = append(r.args, args)
+	r.deadline, _ = ctx.Deadline()
+	return pgconn.NewCommandTag("SELECT 1"), nil
+}
+
+// TestBoardPollUnlock pins the bounded release-path unlock: one
+// pg_advisory_unlock round trip on a detached (caller-cancel-immune)
+// context bounded by boardPollLivenessTimeout. A wedged backend must fail
+// the Exec at the deadline instead of parking the release forever, which
+// would wedge the single board-poll goroutine cluster-wide.
+func TestBoardPollUnlock(t *testing.T) {
+	t.Parallel()
+
+	// Healthy unlock: the right SQL, the fixed leader key, and a bounded
+	// deadline within the documented window, detached from a cancelled
+	// caller ctx (release must still attempt the unlock).
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	e := &recordingExecer{}
+	boardPollUnlock(cancelled, e)
+	if len(e.sqls) != 1 || e.sqls[0] != boardPollUnlockSQL {
+		t.Fatalf("unlock SQL = %v, want [%s]", e.sqls, boardPollUnlockSQL)
+	}
+	if len(e.args) != 1 || len(e.args[0]) != 1 || e.args[0][0] != any(boardPollLeaderLockKey) {
+		t.Fatalf("unlock args = %v, want exactly [%d] (the fixed leader key)", e.args[0], boardPollLeaderLockKey)
+	}
+	if e.deadline.IsZero() {
+		t.Fatal("unlock context has no deadline: the round trip must be bounded")
+	}
+	if d := time.Until(e.deadline); d <= 0 || d > boardPollLivenessTimeout {
+		t.Fatalf("unlock deadline in %v, want (0, %v]", d, boardPollLivenessTimeout)
+	}
+
+	// A wedged (black-holed) backend: the Exec must unblock at the deadline
+	// instead of parking the release forever.
+	done := make(chan struct{})
+	blocked := &blockingExecer{}
+	go func() {
+		boardPollUnlock(context.Background(), blocked)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(boardPollLivenessTimeout + 5*time.Second):
+		t.Fatal("boardPollUnlock did not return: the unlock Exec is not bounded")
+	}
+	if blocked.ctxErr != context.DeadlineExceeded {
+		t.Fatalf("wedged unlock ended with %v, want context.DeadlineExceeded", blocked.ctxErr)
+	}
+	if len(blocked.sqls) != 1 || blocked.sqls[0] != boardPollUnlockSQL {
+		t.Fatalf("wedged unlock SQL = %v, want [%s]", blocked.sqls, boardPollUnlockSQL)
 	}
 }
 
