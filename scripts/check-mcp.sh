@@ -8,7 +8,7 @@ if [[ -z "$TOK" ]]; then
     exit 1
 fi
 
-# Should print all 4 read-only tool names
+# Should print all 5 read-only tool names
 curl -fsS -X POST http://127.0.0.1:8787/mcp \
   -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq -r '.result.tools[].name'

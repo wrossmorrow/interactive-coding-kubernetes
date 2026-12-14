@@ -184,9 +184,11 @@ test('the real repo docs/SECURITY.md syncs into the site with an H1-titled sideb
   try {
     const site = join(root, 'site')
     const out = runSync(repoRoot, site)
-    assert.match(out, /synced 1 doc\(s\)/)
+    assert.match(out, /synced [1-9]\d* doc\(s\)/)
     const sidebar = JSON.parse(readFileSync(join(site, 'docs', '_sidebar.json'), 'utf8'))
-    assert.deepEqual(sidebar, [{ text: 'Security', link: '/docs/SECURITY.md' }])
+    const entry = sidebar.find((e) => e.link === '/docs/SECURITY.md')
+    assert.ok(entry, 'sidebar must include SECURITY.md')
+    assert.equal(entry.text, 'Security')
     assert.equal(
       readFileSync(join(site, 'docs', 'SECURITY.md'), 'utf8'),
       readFileSync(securitySrc, 'utf8'),

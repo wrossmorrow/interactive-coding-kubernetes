@@ -191,7 +191,7 @@ Reads the repo-scoped MCP token from Secret
 `http://127.0.0.1:8787` (i.e. a live `just ui` port-forward or a local
 `just dev` hub):
 
-1. `tools/list` — should print all 4 read-only tool names.
+1. `tools/list` — should print all 5 read-only tool names.
 2. `tools/call list_sessions` for `repo=wrossmorrow/interactive-coding-kubernetes`,
    `limit=3` — should return the 3 most recent sessions.
 3. `list_sessions` for a **different** repo — should return
