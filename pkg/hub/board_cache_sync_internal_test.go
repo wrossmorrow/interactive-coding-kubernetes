@@ -727,6 +727,92 @@ func TestBoardCacheSyncInvalidatedKeyNotResurrectedByPeerRow(t *testing.T) {
 	}
 }
 
+// TestBoardCacheSyncConcurrentApplySkipsKeyPendingFlush is the #445 review
+// follow-up regression: releaseInvalidatedKeys is FLUSH-scoped, not
+// apply-scoped. Both refreshUnclaimedRepos callers run concurrently (the
+// PollOnce sweep and the peer-sync catch-up), so a second
+// applyBoardSnapshotLocked whose snapshot loaded BEFORE the first apply's
+// flushReleaseInvalidation lands must still skip the pending keys —
+// otherwise it re-applies the lagging peer's stale resolved projection (not
+// stale by the updated_at guard: invalidation write-throughs never change the
+// PR payload) and the second flush re-persists the resurrected state
+// cluster-wide. After the flush drains, the skip set is cleared and a genuine
+// post-invalidation resolution re-applies.
+func TestBoardCacheSyncConcurrentApplySkipsKeyPendingFlush(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	merged := &PullInfo{Number: 9, Title: "merged PR", State: "closed", Merged: true,
+		MergeCommitSHA: "m1", HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z"}
+	envData, err := json.Marshal(prCacheEnvelope{Pull: merged})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wb := NewTaskWatcher(nil, newReplicaTestFetcher(), 0, WithBoardCache(store))
+	wb.mu.Lock()
+	wb.prData["o/r#9"] = merged
+	wb.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
+	wb.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
+	wb.releaseDone["o/r#9"] = true
+	wb.mu.Unlock()
+	wb.upsertPRCache(ctx, "o/r", 9)
+
+	stalePR := state.PRCacheRecord{Repo: "o/r", Number: 9, Forge: boardCacheForge,
+		ReleaseTag: "v1.0.0", ReleaseResolved: true, Data: envData}
+	tagsJSON, err := json.Marshal([]BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Apply 1 (e.g. the PollOnce sweep): the tag-set invalidation clears the
+	// chip and queues PR 9 for write-through.
+	snap1 := &state.BoardCacheSnapshot{
+		Repos: []state.RepoCacheRecord{{Repo: "o/r", Forge: boardCacheForge, Tags: tagsJSON}},
+		PRs:   []state.PRCacheRecord{stalePR},
+	}
+	wb.mu.Lock()
+	if !wb.applyBoardSnapshotLocked(snap1, nil) {
+		t.Fatal("tag-set invalidation apply did not report a change")
+	}
+	wb.mu.Unlock()
+	// Apply 2 (the concurrent peer-sync catch-up) loads a snapshot that
+	// carries ONLY the lagging peer's stale resolved row and lands before
+	// flushReleaseInvalidation: the flush-scoped skip set must still honor
+	// the pending key.
+	snap2 := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{stalePR}}
+	wb.mu.Lock()
+	wb.applyBoardSnapshotLocked(snap2, nil)
+	chip, done, kept := wb.releaseData["o/r#9"], wb.releaseDone["o/r#9"], wb.releaseInvalidatedKeys["o/r#9"]
+	wb.mu.Unlock()
+	if chip != nil || done {
+		t.Fatalf("concurrent pre-flush apply resurrected the stale projection: chip=%+v done=%v", chip, done)
+	}
+	if !kept {
+		t.Fatal("pending key was pruned from the skip set before the flush drained it")
+	}
+	wb.flushReleaseInvalidation(ctx)
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || resolved {
+		t.Fatalf("store row after flush = (%q, %v), want (\"\", false)", tag, resolved)
+	}
+	wb.mu.Lock()
+	kept = wb.releaseInvalidatedKeys["o/r#9"]
+	wb.mu.Unlock()
+	if kept {
+		t.Fatal("flush drained the key but left it in the skip set")
+	}
+	// Once the flush has landed, later applies must be able to re-apply a
+	// genuine post-invalidation resolution.
+	resolvedPR := state.PRCacheRecord{Repo: "o/r", Number: 9, Forge: boardCacheForge,
+		ReleaseTag: "v1.0.1", ReleaseResolved: true, Data: envData}
+	snap3 := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{resolvedPR}}
+	wb.mu.Lock()
+	wb.applyBoardSnapshotLocked(snap3, nil)
+	chip, done = wb.releaseData["o/r#9"], wb.releaseDone["o/r#9"]
+	wb.mu.Unlock()
+	if chip == nil || chip.Tag != "v1.0.1" || !done {
+		t.Fatalf("post-flush resolution not re-applied: chip=%+v done=%v", chip, done)
+	}
+}
+
 // TestBoardCacheSyncResolvedUnreleasedChipDeleteMarksChanged covers the
 // review nit: an applied resolved-unreleased row that DELETES an in-memory
 // chip must mark the apply changed (like the unresolved branch and the

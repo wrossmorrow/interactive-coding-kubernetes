@@ -83,14 +83,17 @@ type TaskWatcher struct {
 	// rows must reach the store or a peer's stale resolved=true row survives
 	// and warm hydration resurrects it on restart. Guarded by mu.
 	releaseInvalidatedPending map[string][]int
-	// releaseInvalidatedKeys holds the repo#PR keys invalidated by the
-	// current applyBoardSnapshotLocked call: the same call's PRs loop must
-	// not re-apply a release projection for them (a lagging peer's stale
-	// resolved=true row would resurrect exactly the state the Repos-loop
-	// invalidation just cleared, and flushReleaseInvalidation would
-	// re-persist it cluster-wide). Reset at the top of each apply; the
-	// post-invalidation resolution re-marks releaseDone on the next sweep.
-	// Guarded by mu.
+	// releaseInvalidatedKeys holds the repo#PR keys whose invalidation
+	// write-through has not landed yet (flush-scoped, #445 review): no
+	// applyBoardSnapshotLocked PRs loop may re-apply a release projection
+	// for them (a lagging peer's stale resolved=true row — not stale by the
+	// payload updated_at guard — would resurrect exactly the state the
+	// invalidation cleared, and flushReleaseInvalidation would re-persist it
+	// cluster-wide), including CONCURRENT applies whose snapshots loaded
+	// before the flush lands. Keys are pruned at the END of
+	// flushReleaseInvalidation (unless a fresh invalidation re-queued them),
+	// not per apply; the post-invalidation resolution re-marks releaseDone on
+	// the sweep after that. Guarded by mu.
 	releaseInvalidatedKeys map[string]bool
 	// releaseProbeBudget counts remaining FetchCompare calls for release
 	// resolution on the current tag set, per repo. Missing key = default
