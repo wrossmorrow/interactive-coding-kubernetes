@@ -91,10 +91,16 @@ func TestEnsureClonedFallsBackToGitWhenGHMissing(t *testing.T) {
 
 func TestEnsureClonedPrefersGHOnSuccess(t *testing.T) {
 	gitPath := setupBin(t, "")
-	// Re-put a gh script that proxies to real git and asserts gh ran.
-	bin := os.Getenv("PATH") // t.Setenv value
+	// Re-put a gh script that proxies to real git, records the env gh was
+	// invoked with, and asserts gh ran.
+	bin := os.Getenv("PATH") // t.Setenv value from setupBin
+	// setupBin shrinks PATH to the shim dir only; re-add the system dirs so
+	// the script below can invoke `env` to record what gh was invoked with.
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	envFile := filepath.Join(t.TempDir(), "gh-env")
 	script := filepath.Join(bin, "gh")
 	content := "#!/bin/sh\n" +
+		"env > " + envFile + "\n" +
 		"repo=\"$3\"\ndir=\"$4\"\n" +
 		"exec " + gitPath + " clone \"$repo\" \"$dir\"\n"
 	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
@@ -112,6 +118,36 @@ func TestEnsureClonedPrefersGHOnSuccess(t *testing.T) {
 	}
 	if !strings.Contains(string(help), "auth git-credential") {
 		t.Fatalf("expected gh credential helper, got %q", string(help))
+	}
+
+	// Legacy non-broker clone path: the env gh spawns git with must be
+	// scrubbed of inherited GIT_* injection vars and carry the hardened base
+	// env, but must OMIT GIT_CONFIG_NOSYSTEM so the /etc/gitconfig gh
+	// credential helper (images/sandbox/Dockerfile) stays readable.
+	rawEnv, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatalf("gh env dump missing: %v", err)
+	}
+	ghEnv := string(rawEnv)
+	if strings.Contains(ghEnv, "GIT_CONFIG_NOSYSTEM") {
+		t.Fatalf("legacy gh clone must not set GIT_CONFIG_NOSYSTEM (system helper needed):\n%s", ghEnv)
+	}
+	for _, want := range []string{
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_SSH_COMMAND=ssh -F /dev/null",
+	} {
+		if !strings.Contains(ghEnv, want+"\n") {
+			t.Fatalf("expected hardened env %q in gh clone env:\n%s", want, ghEnv)
+		}
+	}
+	// Guard the scrub itself: GIT_* vars must be stripped except the
+	// hardened base entries appended above.
+	for _, line := range strings.Split(ghEnv, "\n") {
+		if strings.HasPrefix(line, "GIT_") && !strings.HasPrefix(line, "GIT_TERMINAL_PROMPT=") &&
+			!strings.HasPrefix(line, "GIT_CONFIG_GLOBAL=") && !strings.HasPrefix(line, "GIT_SSH_COMMAND=") {
+			t.Fatalf("unexpected GIT_* var leaked into gh clone env: %s", line)
+		}
 	}
 }
 

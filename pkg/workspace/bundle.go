@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -101,10 +100,14 @@ func SaveBundle(ctx context.Context, dir string) ([]byte, GitState, error) {
 		}
 	}
 
-	if out, err := gitRawOut(ctx, dir, "diff", "--cached", "--binary"); err == nil && len(out) > 0 {
+	// --no-ext-diff --no-textconv immediately after the `diff` token
+	// neutralizes both diff.external and arbitrary diff.<driver>.textconv
+	// drivers planted via .git/config + .gitattributes by an in-run agent,
+	// without having to enumerate driver names (see gitexec.go).
+	if out, err := gitRawOut(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary"); err == nil && len(out) > 0 {
 		stagedPatch = out
 	}
-	if out, err := gitRawOut(ctx, dir, "diff", "--binary"); err == nil && len(out) > 0 {
+	if out, err := gitRawOut(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--binary"); err == nil && len(out) > 0 {
 		unstagedPatch = out
 	}
 	if out, err := gitOut(ctx, dir, "ls-files", "--others", "--exclude-standard"); err == nil && out != "" {
@@ -290,8 +293,7 @@ func ApplyPatch(ctx context.Context, dir string, patch []byte) error {
 }
 
 func applyPatch(ctx context.Context, dir string, patch []byte, extraArgs ...string) error {
-	args := append([]string{"-C", dir, "apply"}, extraArgs...)
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := newGitCmd(ctx, gitArgsFor(dir, gitNeutralizeFlags, append([]string{"apply"}, extraArgs...)), false)
 	cmd.Stdin = bytes.NewReader(patch)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -327,12 +329,12 @@ func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 func gitRawOut(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd := newGitCmd(ctx, gitArgsFor(dir, gitNeutralizeFlags, args), false)
 	return cmd.Output()
 }
 
 func gitRun(ctx context.Context, dir string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd := newGitCmd(ctx, gitArgsFor(dir, gitNeutralizeFlags, args), false)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))

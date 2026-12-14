@@ -84,6 +84,10 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 	if !brokerMode {
 		if ghPath, err := exec.LookPath("gh"); err == nil {
 			cmd := exec.CommandContext(ctx, ghPath, "repo", "clone", repo, dir)
+			// Legacy non-broker path: gh spawns git internally and takes no -c
+			// flags, so only the env is scrubbed; GIT_CONFIG_NOSYSTEM must stay
+			// unset here so the /etc/gitconfig gh credential helper applies.
+			cmd.Env = gitHardenedEnv(true)
 			if out, cerr := cmd.CombinedOutput(); cerr == nil {
 				// Configure repo-local git credential helper to invoke the gh wrapper on PATH
 				// (e.g. /usr/local/bin/gh) rather than `gh auth setup-git` (which resolves
@@ -140,7 +144,20 @@ func EnsureCloned(ctx context.Context, dir, repo, branch string) error {
 				return fmt.Errorf("recreate workdir %s: %w", dir, err)
 			}
 		}
-		cmd := exec.CommandContext(ctx, "git", cloneArgs...)
+		// Hardened clone. Broker mode rides the neutralizing -c prefix
+		// (including credential.helper=) with GIT_CONFIG_NOSYSTEM=1. The
+		// legacy non-broker path keeps the /etc/gitconfig gh credential
+		// helper readable: omit credential.helper= from the -c prefix and
+		// GIT_CONFIG_NOSYSTEM from the env (see gitexec.go). Broker-mode
+		// cloneArgs already carry their own -c insteadOf flag; hardening
+		// flags target different keys, so they compose.
+		cloneFlags := gitNeutralizeFlagsAllowCredentialHelper
+		allowSystemConfig := true
+		if brokerMode {
+			cloneFlags = gitNeutralizeFlags
+			allowSystemConfig = false
+		}
+		cmd := newGitCmd(ctx, append(append([]string{}, cloneFlags...), cloneArgs...), allowSystemConfig)
 		out, cerr := cmd.CombinedOutput()
 		if cerr == nil {
 			// Persist the rewrite repo-locally so later plain
