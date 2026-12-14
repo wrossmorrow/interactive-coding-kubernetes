@@ -1,10 +1,11 @@
 # Architecture
 
 This is the canonical architecture reference for interactive-coding-kubernetes.
-It is extracted from the README's `## Architecture` section and cross-checked
-against the code. Operational guides (Helm values, OAuth ingress, egress
-modes) stay in the README; this document covers components, invariants, and
-data flow.
+It is cross-checked against the code. Operational guides (Helm values,
+OAuth ingress, egress modes) live in
+[OPERATIONS.md](OPERATIONS.md) and the site tutorials at
+https://ick.wrossmorrow.org; this document covers components, invariants,
+and data flow.
 
 ```
                           ┌──────────────────────── session-system ────────────────────────────────┐
@@ -55,8 +56,8 @@ the sandbox namespace). The route table lives in `pkg/hub/server.go`:
 | `GET/POST /s/{id}/{rest...}` | `handleSessionProxy` | live SSE/RPC reverse proxy to the per-session daemon |
 
 With `service.internalPort` set, the public listener drops `/internal/*` and
-`/mcp` (404) and the internal listener serves them — see the README's
-"Optional separate internal listener".
+`/mcp` (404) and the internal listener serves them — see the commented
+`service.internalPort` knob in `charts/k8s-agents/values.yaml`.
 
 ### `cmd/pi-sessiond` — per-sandbox daemon
 
@@ -257,8 +258,9 @@ feed in the provisioning banner.
   no GCS IAM; sandboxes reach the archive only through the hub's ingest API
   (through the credential proxy on the envoy backend).
 
-See the README for the full egress-matrix (static vs dynamic-grants modes,
-EGR-01 gating, approvals via proctor RPC) and Helm values.
+See [SECURITY.md](SECURITY.md) and [OPERATIONS.md](OPERATIONS.md) for the
+full egress-matrix (static vs dynamic-grants modes, EGR-01 gating, approvals
+via proctor RPC) and the Helm values reference.
 
 ## Related invariants
 

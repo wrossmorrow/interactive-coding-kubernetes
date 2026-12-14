@@ -94,7 +94,7 @@ requests to `/api/sessions` should return `401`, and a signed-in browser
 should show your user in the header with the sign-out link.
 
 For the full operator guide (egress-gate, dynamic grants, split listeners,
-analyst mode), see the [README](https://github.com/wrossmorrow/interactive-coding-kubernetes/blob/main/README.md).
+analyst mode), see the [Operations reference](/docs/OPERATIONS.md) in this site.
 
 ## Next
 

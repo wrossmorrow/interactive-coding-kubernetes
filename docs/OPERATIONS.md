@@ -30,9 +30,10 @@ workspace bundles). Empty = local DirStore fallback (local dev only).
 
 The remaining chart values (`mcp`, `wakeup`, `modelCatalog`,
 `sandboxNamespace`, `publicUrl`, `extraEnv`, `networkPolicy`, release-level
-controls) stay documented in the README's values table. The four groups below
-— `sandbox`, `sessionSink`, `auth`, and `hub` — are maintained here so the
-deploy surface has one home.
+controls) are documented per-value in `charts/k8s-agents/values.yaml` and in
+the site tutorials (https://ick.wrossmorrow.org/tutorials/01-first-k8s-deploy).
+The four groups below — `sandbox`, `sessionSink`, `auth`, and `hub` — are
+maintained here so the deploy surface has one home.
 
 | Section | Purpose |
 | --- | --- |
