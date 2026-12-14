@@ -269,8 +269,9 @@ the scrubbing and git hardening are the parity guarantees that carry over.
 - The hub itself is a high-value target (it owns the archive and can spawn /
   terminate sandboxes): keep it behind an authorized ingress or `just ui`
   port-forward, and use the hub's auth modes / NetworkPolicy rather than
-  exposing it directly. See the README's "Deploying behind OAuth-ready
-  ingress" section.
+  exposing it directly. See site tutorial 02 (HA + OAuth ingress,
+  https://ick.wrossmorrow.org/tutorials/02-ha-and-oauth) and the `auth.*`
+  row in [OPERATIONS.md](OPERATIONS.md).
 
 ## Verifying the posture
 
@@ -306,6 +307,6 @@ just check
 ```
 
 Deployment-side posture (gate CA distribution, `proctor-ca` distribution,
-`gateDNSServers` pinning) is documented per-value in the README's
-"Sandbox Envoy egress" section and the Helm chart values; the controls above
+`gateDNSServers` pinning) is documented per-value in
+[OPERATIONS.md](OPERATIONS.md) and the Helm chart values; the controls above
 all fail closed when their prerequisites are missing.

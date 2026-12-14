@@ -97,7 +97,7 @@ sandbox:
       - 169.254.20.10         # IPv4 literals the gate's scoped DNS rule admits
 ```
 
-Rollout prerequisites (README "Egress-gate outer-tunnel gating"):
+Rollout prerequisites:
 
 1. **CA distribution** — the gate CA ConfigMap (`ca.crt`, name
    `sandbox.egress.gateCAConfigMap`) must be distributed into the sandbox

@@ -6,9 +6,21 @@ multi-replica hubs, and the GitHub App webhook receiver.
 
 ## 1. Auth behind an identity-injecting gateway
 
-The hub ships a fail-closed trusted-proxy identity contract. Set `auth.mode:
-proxy-headers` and put the hub behind **oauth2-proxy** (or any gateway that
-injects identity headers — Envoy OIDC, IAP, etc.):
+The hub ships a fail-closed trusted-proxy identity contract.
+
+**Prerequisite — strip client-supplied identity headers.** Before the hub sees
+a request, the gateway must strip or override any **client-supplied** identity
+headers — `X-Forwarded-User` / `X-Forwarded-Email` (or the names you configure
+via `auth.userHeader` / `auth.emailHeader`) — and inject identity from its own
+auth layer. **Never forward a client-supplied value verbatim:** if the gateway
+passes `X-Forwarded-User` straight through, any client that can reach the
+public listener can forge an identity and bypass both the `401` gate and the
+`403` allowlist. This applies to every route on the public listener (UI,
+`/api/*`, WebSocket/SSE), not just browser traffic.
+
+With that in place, set `auth.mode: proxy-headers` and put the hub behind
+**oauth2-proxy** (or any gateway that injects identity headers — Envoy OIDC,
+IAP, etc.):
 
 ```yaml
 auth:
@@ -94,7 +106,7 @@ requests to `/api/sessions` should return `401`, and a signed-in browser
 should show your user in the header with the sign-out link.
 
 For the full operator guide (egress-gate, dynamic grants, split listeners,
-analyst mode), see the [README](https://github.com/wrossmorrow/interactive-coding-kubernetes/blob/main/README.md).
+analyst mode), see the [Operations reference](/docs/OPERATIONS.md) in this site.
 
 ## Next
 
