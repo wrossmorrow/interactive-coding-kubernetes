@@ -73,7 +73,7 @@ test('tutorial 04 covers the factory loop and cross-links the DAG guide', () => 
   const t04 = norm(tutorial04)
   for (const needle of [
     'planner',
-    'ready-for-agent',
+    'queued-solve',
     'wake_policy',
     'View CI Review',
     'Pre-release Audit',

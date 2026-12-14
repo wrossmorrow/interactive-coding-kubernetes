@@ -34,9 +34,12 @@ omitted, so the session cannot create issues, push branches, or comment. That
 is deliberate: the human is the submission gate. Review each draft and click
 **Submit as Issue** — the submit dialog lists one row per draft and creates
 the issues via `POST /api/board/issues`, stitching each resulting issue onto
-the planner's card immediately. Submitted issues are tagged
-`ready-for-agent`, which is the label the auto-fix workflows watch (README,
-"More").
+the planner's card immediately. Submission does **not** dispatch an agent by
+itself: check **solve** to have the board post a `/solve` comment on the new
+issue, or **queue_solve** to apply the `queued-solve` label (the queued-solve
+workflow dispatches a solve run once the issue's open dependencies close).
+The two checkboxes are mutually exclusive; with neither checked the issue is
+created inert, awaiting an explicit `/solve` later.
 
 Repo-qualified links matter here: planners commonly draft for *other*
 repositories, and each submission is recorded as a `{Repo, Number}`
@@ -63,8 +66,9 @@ comment on the issue on your behalf:
   `/solve resume <run-id>` plus extra instructions, so a retry continues a
   run instead of starting cold (`POST /api/board/solve`,
   `pkg/hub/board_actions.go`).
-- The `ready-for-agent` label means the auto-fix workflows in
-  `.github/workflows/` also pick the issue up without manual action.
+- Checking **queue_solve** at submission time applies the `queued-solve`
+  label, so a solve run is dispatched automatically once the issue's open
+  dependencies close — no further manual action needed.
 
 Each solve/fix session opens a PR; the board stitches PR state in (changed
 files, checks, reviews, automerge policy) so the card's health chip reflects
