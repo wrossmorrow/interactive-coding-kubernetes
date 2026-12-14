@@ -4,3 +4,9 @@
 
 costing/
 backup/
+
+# VitePress docs site (site/ is the only npm-consumed tree; repo root + ui/ stay zero-build)
+site/docs
+site/node_modules
+site/.vitepress/dist
+site/.vitepress/cache
