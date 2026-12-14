@@ -107,8 +107,8 @@ const boardUpsertIssueSQL = `INSERT INTO issues (
 ON CONFLICT (repo, number) DO UPDATE SET
 	state      = EXCLUDED.state,
 	title      = EXCLUDED.title,
-	// An ETag-less write-through must not erase the persisted ETag
-	// (#444): the incoming ETag wins only when non-empty.
+	-- An ETag-less write-through must not erase the persisted ETag
+	-- (#444): the incoming ETag wins only when non-empty.
 	etag       = COALESCE(NULLIF(EXCLUDED.etag, ''), issues.etag),
 	data       = EXCLUDED.data,
 	updated_at = EXCLUDED.updated_at,
@@ -127,9 +127,9 @@ ON CONFLICT (repo, number) DO UPDATE SET
 	merge_commit_sha = EXCLUDED.merge_commit_sha,
 	release_tag      = EXCLUDED.release_tag,
 	release_resolved = EXCLUDED.release_resolved,
-	// Kind-level JSONB merge (#444): existing kinds fill gaps an
-	// ETag-less (or partial) write-through leaves, and the incoming
-	// writer's fresh ETag wins where both hold a kind.
+	-- Kind-level JSONB merge (#444): existing kinds fill gaps an
+	-- ETag-less (or partial) write-through leaves, and the incoming
+	-- writer's fresh ETag wins where both hold a kind.
 	etags            = pull_requests.etags || EXCLUDED.etags,
 	data             = EXCLUDED.data,
 	fetched_at       = EXCLUDED.fetched_at,

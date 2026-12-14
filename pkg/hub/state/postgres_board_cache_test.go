@@ -146,6 +146,25 @@ func TestNewPostgresBoardCacheStoreSharesPool(t *testing.T) {
 
 // --- Upsert SQL shape (zero-infra: fake executor) ---
 
+// TestBoardUpsertSQLCommentsArePostgresValid guards against Go-style `//`
+// comments inside SQL string literals: PostgreSQL only recognizes `--` and
+// `/* */` comments, so a `//` line inside an upsert statement is a syntax
+// error at execution time that shape-matching tests would not catch.
+func TestBoardUpsertSQLCommentsArePostgresValid(t *testing.T) {
+	for name, sql := range map[string]string{
+		"boardUpsertRepoSQL":  boardUpsertRepoSQL,
+		"boardUpsertIssueSQL": boardUpsertIssueSQL,
+		"boardUpsertPRSQL":    boardUpsertPRSQL,
+	} {
+		for i, line := range strings.Split(sql, "\n") {
+			if strings.Contains(line, "//") {
+				t.Errorf("%s line %d contains %q; PostgreSQL has no // comment syntax (use -- or /* */): %s",
+					name, i+1, "//", strings.TrimSpace(line))
+			}
+		}
+	}
+}
+
 type fakeBoardExecer struct {
 	sqls []string
 	args [][]any
