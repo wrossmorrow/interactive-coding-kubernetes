@@ -1,0 +1,321 @@
+# Operations Guide
+
+Operator runbook for a production `interactive-coding-kubernetes` deployment:
+the Helm OCI install and the value groups operators change most, the
+`agentrunner-egress-proctor` v0.8.0 CRD migration, the `scripts/` admin tools,
+and troubleshooting for the failure modes that generate the most pager noise.
+
+Everything here is verified against the tree: `charts/k8s-agents/values.yaml`,
+`pkg/hub/egressgrants.go`, `pkg/k8s/credentialproxy.go`, and `pkg/hub/tokens.go`.
+
+## Helm OCI install + values reference
+
+### Install
+
+The chart (`charts/k8s-agents`) installs the session-hub Deployment
+(`session-system` namespace), a ClusterIP Service (`session-hub:8787`), the
+`interactive-sessions` Role/RoleBinding, the model-catalog ConfigMap, and
+(optionally) the GitHub App ConfigMap:
+
+```bash
+helm upgrade --install k8s-agents oci://ghcr.io/wrossmorrow/charts/k8s-agents \
+  --namespace session-system --create-namespace \
+  --set gcs.bucket=<your-session-archive-bucket>
+```
+
+`gcs.bucket` is the GCS bucket for session archives (sessions, parts,
+workspace bundles). Empty = local DirStore fallback (local dev only).
+
+### Value groups operators change
+
+The remaining chart values (`mcp`, `wakeup`, `modelCatalog`,
+`sandboxNamespace`, `publicUrl`, `extraEnv`, `networkPolicy`, release-level
+controls) stay documented in the README's values table. The four groups below
+— `sandbox`, `sessionSink`, `auth`, and `hub` — are maintained here so the
+deploy surface has one home.
+
+| Section | Purpose |
+| --- | --- |
+| `sessionSink` | `{ secretName, secretKey, optional }` — shared bearer secret for ARC v2 `POST /internal/archive`. Defaults to optional. |
+| `sandbox` | `imageRepository` / `imageTag` (thin `k8s-agents-sandbox-<toolchain>` images), `gatewayEndpoint`, `gatewaySecretName`, `idlePauseSeconds`, `activeDeadlineSeconds` (pod-level activeDeadlineSeconds backstop, 0 disables; issue #434), `modelCatalogConfigMap`, `egress.{backend, dynamicGrants.enabled, envoyImage, decisionPointImage, proctorAddress, proctorCAConfigMap, proctorTokenAudience, approvals, grantTTL, kubernetesApiCidrs, gateAddress, gateCAConfigMap, gateAudience, gateDNSServers}`, `githubApp.{enabled, secretName, configMapName, createConfigMap, appId, installationId}`. |
+| `auth` | `{ mode, userHeader, emailHeader, allowedUsers, logoutUrl }` — trusted-proxy identity contract. `mode: none` (default) keeps local/dev behavior; `mode: proxy-headers` gates all public UI/API/SSE routes on the configured user header (401 if missing, 403 if not in `allowedUsers`). Set `userHeader` / `emailHeader` to the ingress-injected header names (defaults `X-Forwarded-User` / `X-Forwarded-Email`). |
+| `hub` | `replicas` (default 1; multi-replica hub controls live here), `tokenSigningKey.{existingSecret,secretKey}` — injects `SESSION_TOKEN_SIGNING_KEY` from an existing Secret (consumed by the hub for stateless per-session token verification across replicas; pair with `postgres.enabled` when `replicas > 1`), `startupProbe.{enabled,failureThreshold,periodSeconds}` — gates liveness/readiness until cold-start migrations/backfill finish (`/healthz`). |
+
+### `sandbox.egress.*` detail
+
+`backend: envoy` is the only supported backend (Squid was retired under
+EGR-00). The default is the single-sidecar **static** mode;
+`dynamicGrants.enabled: true` opts into the two-sidecar dynamic-grants model
+(per-pod `decision-point` ext_proc sidecar + central proctor).
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `backend` | `envoy` | `squid` fails chart rendering and hub startup with a migration error. |
+| `dynamicGrants.enabled` | `false` | Opt-in for the decision-point/proctor model. Pre-#415 dynamic-mode installs that leave this false silently lose enforcement — see the upgrade runbook below. |
+| `envoyImage` | `envoyproxy/envoy:v1.40-latest` | Envoy sidecar image. |
+| `decisionPointImage` | `ghcr.io/wrossmorrow/agentrunner-egress-decision-point:0.8.0` | Version-pinned so clusters don't silently track `:latest`. |
+| `proctorAddress` | `agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443` | Central proctor (TLS gRPC, `--auth-mode=required`). |
+| `proctorCAConfigMap` | `proctor-ca` | Cluster-distributed CA (`ca.crt`) in the sandbox namespace; deliberately **not** release-prefixed. |
+| `proctorTokenAudience` | `agentrunner-egress-proctor` | Audience of the projected decision-point token verified by the proctor's TokenReview. |
+| `approvals` | `patch` | `patch` = hub JSON-patches the `EgressGrant` CR; `rpc` = decisions route through the proctor's `EgressService` Approve/Deny. `rpc` **fails the render** when `dynamicGrants.enabled` is false. |
+| `grantTTL` | `24h` | TTL applied to approvals routed through the proctor rpc path (1s–168h; only used with `approvals: rpc`). |
+| `kubernetesApiCidrs` | `[]` | Cluster API `/32` CIDR(s); required for live `EgressGrant` watches against private/RFC1918 API endpoints in dynamic-grants mode. Empty renders the unroutable `192.0.2.1/32` placeholder (see Troubleshooting). |
+| `gateAddress` | `""` | EGR-01 outer-tunnel gating: SNI-validated CONNECT tunnels hop through the in-pod Envoy credential-injector to the cluster egress-gate Service. Empty = gate off (byte-identical render). |
+| `gateCAConfigMap` | `""` | Gate CA ConfigMap (`ca.crt`) in the sandbox namespace; hub default `egress-gate-ca` when gating is on. |
+| `gateAudience` | `""` | Projected sandbox gate token audience; must match the egress-gate install (defaults to `agentrunner-egress-gate` when gating is on). |
+| `gateDNSServers` | `[]` | Required with `gateAddress`: comma-separated cluster resolver IPv4 literals pinned in sandbox `dnsConfig` (gating pins `dnsPolicy: None`, so an empty list leaves pods with no resolver). |
+
+Any gate knob set without `gateAddress` fails hub startup rather than
+silently dropping the gate. When dynamic grants are off, a set
+`kubernetesApiCidrs` emits a render-time WARNING (dynamic-only knob) and the
+`gate*` values emit a NOTE (EGR-01 gating is fully supported in static mode).
+
+### `sandbox.githubApp.*` detail
+
+Configures what the `github-auth` sidecar uses to mint the authoring GitHub
+App token (interactive sessions only; the ConfigMap defaults to
+`interactive-github-app-config` in the sandbox namespace and the PEM Secret is
+read from `sandbox.githubApp.secretName`):
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `enabled` | `false` | Master switch for the sidecar's authoring token. |
+| `secretName` | `interactive-github-app` | Secret holding the App PEM. |
+| `configMapName` | `interactive-github-app-config` | Rendered App ID / installation ID ConfigMap. |
+| `createConfigMap` | `true` | Chart renders the ConfigMap; set false to manage it yourself. |
+| `appId` / `installationId` | `""` | Also reused by the `wakeup` watcher when it points at this App. |
+
+## agentrunner-egress-proctor v0.8.0 CRD upgrade runbook
+
+One-time but permanent: an install that skips any step below fails closed
+(every escalation denied) or silently loses enforcement.
+
+**Why it exists (issue #452 / commit 61eb030):** the decision-point stack
+(CRD, proctor, decision-point image) moved from `wrossmorrow/agentrunner-envoyegress`
+to `wrossmorrow/github-agent-runner`, and the `EgressGrant` CRD's API group
+moved to `agentrunner.wrossmorrow.org/v1alpha1` (`pkg/hub/egressgrants.go`
+declares `EgressGrantAPIGroup = "agentrunner.wrossmorrow.org"`,
+`EgressGrantAPIVersion = "v1alpha1"`). There is **no conversion webhook**:
+old-group objects do not convert, and installs still scoped to the old group
+fail closed until migrated.
+
+### Migration order
+
+1. **Upgrade the proctor install** to the
+   `oci://ghcr.io/wrossmorrow/charts/agentrunner-egress-proctor` chart (repo
+   `wrossmorrow/github-agent-runner`; the decision-point image
+   `ghcr.io/wrossmorrow/agentrunner-egress-decision-point` ships from the
+   same repo).
+2. **Install the new-group `EgressGrant` CRD**
+   (`agentrunner.wrossmorrow.org/v1alpha1`). No conversion webhook is
+   involved — the old-group CRD and the new one are independent objects.
+3. **Re-issue grants.** Pre-existing old-group grants are **lost** and must
+   be recreated by fresh escalations (a denied host records a new pending
+   grant; approvals happen via the hub UI or `approvals: rpc`).
+4. **Roll the hub and sandbox pods** so they watch/patch the new group.
+
+The chart's `<prefix>-agentrunner-envoyegress-decision-point` Role/RoleBinding
+names are unchanged (historical k8s-agents resource names) — only their
+`apiGroups` entry moved.
+
+### Pre-#415 dynamic-grants upgrade note (issue #422)
+
+Installs that already ran `sandbox.egress.backend: envoy` with the dynamic
+two-sidecar model (the pre-#415 default) and `approvals: patch` do **not**
+fail the upgrade: the chart renders cleanly in the new static mode
+(`dynamicGrants.enabled: false` is the default) — the decision-point
+RBAC/ServiceAccount disappear, `NetworkPolicy/sandbox-isolation` drops the
+Kubernetes-API/proctor rules, and hub-side `EgressGrant` CR patches keep
+succeeding while no decision-point watches them, so approvals *appear* to
+work but nothing enforces them. To preserve decision-point/proctor
+enforcement, **set `sandbox.egress.dynamicGrants.enabled: true`** (and keep
+the `EgressGrant` CRD + central proctor deployed) *before* upgrading.
+
+### `approvals: rpc` render-fail combination
+
+`approvals: rpc` is the one combination that **fails the render** instead of
+downgrading: it needs the proctor channel, so the chart errors when
+`sandbox.egress.approvals: rpc` is set while `dynamicGrants.enabled` is false.
+Rollout checklist before flipping (issue #390):
+
+1. **CA distribution:** add the hub's namespace (default `session-system`) to
+   the proctor install's `TLS_DISTRIBUTION_NAMESPACES` so
+   `ConfigMap/proctor-ca` is distributed there too — the hub mounts it at
+   `/etc/proctor-ca/ca.crt` (`--k8s-egress-proctor-ca-file`).
+2. **Reachability:** confirm the hub pod can reach the proctor on `:8443`
+   (TLS gRPC, `--auth-mode=required`); the hub mounts a projected
+   ServiceAccount token (audience `sandbox.egress.proctorTokenAudience`, 1h
+   expiry) at `/var/run/secrets/agentrunner/proctor-token/token`
+   (`--k8s-egress-proctor-token-file`).
+3. **RBAC:** in `rpc` mode the chart adds the `approve`/`deny` custom verbs
+   to the per-namespace `-egress-grants` Role (the proctor's per-RPC
+   SubjectAccessReview checks them). Alternative: bind upstream's unbound
+   `agentrunner-envoyegress-approver` ClusterRole to the hub SA as a
+   cluster-level manual step — the chart picks the namespace-scoped verbs by
+   default, so no manual binding is needed.
+4. **Flip + rollback:** `--set sandbox.egress.approvals=rpc` redeploys the
+   hub; rollback is setting it back to `patch` (or unset) — the patch path
+   keeps deciding grants unchanged, and `approvals=patch` renders no
+   RPC-mode volumes/args/verbs at all.
+
+### `proctor-ca` / `proctor-token` startup requirements
+
+decision-point v0.8.0+ **fails at startup** without the `--proctor-ca` /
+`--proctor-token` pair:
+
+- `--proctor-ca=/etc/envoyegress/proctor-ca/ca.crt` — read-only mount of the
+  `ca.crt` key from `sandbox.egress.proctorCAConfigMap` (default `proctor-ca`).
+  The proctor install must distribute that ConfigMap into `sandboxNamespace`
+  **before** sandbox pods roll.
+- `--proctor-token=/var/run/secrets/agentrunner/proctor-token/token` —
+  projected token, audience `sandbox.egress.proctorTokenAudience` (default
+  `agentrunner-egress-proctor`), 1h expiry.
+
+Both are mounted **only** into the `decision-point` container, never into
+`envoy`, `github-auth`, or the agent container. A stale plaintext caller
+fails the TLS handshake and degrades to fail-closed denials — if escalations
+suddenly deny everything, check that the proctor is serving TLS on `:8443`
+with `--auth-mode=required` and that the CA matches.
+
+## scripts/ admin tools
+
+All scripts under `scripts/` are operator tools run from a workstation with
+`gcloud` / `kubectl` / `jq` credentials; none are wired into CI except the
+test harness.
+
+### `scripts/check-mcp.sh` — smoke-test the read-only MCP endpoint
+
+Reads the repo-scoped MCP token from Secret
+`session-history-mcp-interactive-coding-kubernetes` (key `token`, namespace
+`actions-runners`), then issues three JSON-RPC calls against `POST /mcp` on
+`http://127.0.0.1:8787` (i.e. a live `just ui` port-forward or a local
+`just dev` hub):
+
+1. `tools/list` — should print all 4 read-only tool names.
+2. `tools/call list_sessions` for `repo=wrossmorrow/interactive-coding-kubernetes`,
+   `limit=3` — should return the 3 most recent sessions.
+3. `list_sessions` for a **different** repo — should return
+   `isError: true` ("access denied for repo: …"), proving repo scoping.
+
+Expects the Secret to exist and the token to be non-empty (it exits 1 on an
+empty token).
+
+### `scripts/fix-session.sh` — rewrite a session's repo field
+
+```
+scripts/fix-session.sh <bucket> <owner/name> <session_id>
+```
+
+Downloads `gs://<bucket>/sessions/<session_id>/metadata.json`, rewrites
+`.repo` to the target repo, shows the diff, requires typing `ok` to confirm,
+then re-uploads with `--content-type=application/json` and runs
+`kubectl -n session-system rollout restart deploy/session-hub` so the hub
+re-reads the corrected metadata. Requires `gcloud` auth to the archive
+bucket; strict-mode — a failed download aborts before any upload.
+
+### `scripts/rm-session.sh` — back up and delete a session
+
+```
+scripts/rm-session.sh [--yes|-y] <bucket> <session_id>
+```
+
+Recursively backs up `gs://<bucket>/sessions/<session_id>/` into
+`./backup/sessions/` first, requires typing `yes` to proceed (skipped with
+`--yes` / `-y`), then runs `gcloud storage rm -r` on the session prefix.
+The backup is local-only — copy it off the workstation if it matters.
+
+### `scripts/test-scripts.sh` — behavioral test harness
+
+```bash
+bash scripts/test-scripts.sh   # or: just test-scripts
+```
+
+Runs the operator scripts against stubbed `gcloud` / `kubectl` / `curl`
+binaries (no real cloud operations) and asserts the guard rails: missing-arg
+refusal, strict-mode abort before upload, the confirmation prompts, the
+`--yes` bypass, and the check-mcp call sequence. `just check` runs this via
+the `test-scripts` recipe.
+
+## Troubleshooting
+
+### Egress `403 EGRESS_HOST_NOT_ALLOWED`
+
+The sandbox envoy sidecar rejected a CONNECT/request for a host outside the
+allowlist. The ratified static-bootstrap denial is a direct `403` with the
+`EGRESS_HOST_NOT_ALLOWED` reason (plus `x-agentrunner-egress-*` denial
+headers on proxied requests). Diagnosis order:
+
+1. **Is the host supposed to be allowlisted?** Allowlist entries must be
+   glob-form: legacy Squid-style leading-dot entries (`.github.com`) are
+   rejected by the hub with a "use `*.example.com`" error. Check the rendered
+   `<prefix>-sandbox-envoy-bootstrap` ConfigMap in `sandboxNamespace`.
+2. **Dynamic-grants mode:** the host should have escalated into a pending
+   `EgressGrant` CR (`agentrunner.wrossmorrow.org/v1alpha1`) in
+   `sandboxNamespace`. Approve it via the hub UI (or the proctor rpc path if
+   `approvals: rpc`). If grants never appear, check the decision-point
+   sidecar logs and the CRD's presence (see the v0.8.0 runbook above —
+   installs scoped to the old group fail closed).
+3. **`403` + `squid` / `proxy` strings** in agent output are what the hub's
+   egress detector keys on to record escalations (`pkg/hub/egressdetect`),
+   so a denial that produces neither the structured body nor a `403` status
+   can hide the escalation entirely.
+
+### `kubernetesApiCidrs` and the RFC1918 rule
+
+Dynamic-grants mode needs the decision-point sidecar to reach the Kubernetes
+API to watch `EgressGrant`s. `NetworkPolicy/sandbox-isolation` only admits
+the cluster API when `sandbox.egress.kubernetesApiCidrs` lists its `/32`
+CIDR(s):
+
+- Get them with `kubectl get endpoints kubernetes`.
+- **Rule:** if the API endpoint is a private/RFC1918 address, you must set
+  the CIDR explicitly. When the value is empty the policy renders the
+  unroutable `192.0.2.1/32` placeholder, so RFC1918 API endpoints remain
+  blocked (fail-closed) — decision-point watches go stale and grants are
+  never enforced. Public-IP API endpoints (e.g. default GKE Autopilot
+  control planes) already match the external TCP 443 rule.
+- The knob is inert (and a render-time WARNING) when
+  `dynamicGrants.enabled: false`.
+
+### Per-session token Secret key shapes
+
+The per-session Kubernetes Secret carries three bearers used by the envoy
+credential proxy (EGR-14a, issues #406 / #407) and the hub's token manager:
+
+| Key | Consumer |
+| --- | --- |
+| `token` | session-sink ingest (`POST /internal/sessions/{id}/*` uploads from pi-sessiond). |
+| `rpc-token` | daemon RPC — `PI_SESSIOND_TOKEN` references it, since the upload token no longer rides the agent env. The hub resolves it via `TokenManager`'s RPC lookup (`pkg/hub/tokens.go`: `SetRPCLookup` / durable-source resolution). |
+| `analyst-token` | analyst hop (`SESSION_ANALYST_URL` → `/analyst` route; analyst-mode sessions only). |
+
+If daemon RPC auth fails after a hub upgrade, check that the hub's RPC lookup
+is wired (durable Secrets source on the `rpc-token` key) — the legacy
+fallback to `SESSION_HUB_TOKEN` only applies to LocalSpawner and pre-EGR-14a
+sessions, and hub-side cache entries are freshness-bounded, so a replica that
+misses a rejoin re-resolves within one TTL window rather than serving a
+stale bearer forever.
+
+### Postgres / HA knobs (and the `TEST_DATABASE_URL` gate)
+
+- `postgres.enabled: true` switches session metadata to Postgres
+  (JSONB + indexed projection columns, one-time backfill; terminal
+  `metadata.json` mirrored to the object store fail-open) and enables the
+  Postgres event log with cross-replica SSE fan-out (LISTEN/NOTIFY).
+- Connection: `postgres.existingSecret` (key `uri`) wins over
+  `postgres.url`; enabling neither fails at render time. The URL is injected
+  as `DATABASE_URL`.
+- **Supported HA configuration:** `hub.replicas > 1` must be paired with
+  `postgres.enabled: true` and `hub.tokenSigningKey.existingSecret` (stateless
+  per-session token verification across replicas). `hub.startupProbe` (on by
+  default) holds liveness/readiness until cold-start migrations/backfill
+  finish. Board polling is pinned to a single leader replica via a Postgres
+  advisory lock — no per-replica duplicate polling.
+- The Postgres-backed code paths (`pkg/hub/state`, `pkg/hub/events`) have
+  integration tests gated on the `TEST_DATABASE_URL` environment variable;
+  `just check` (and CI) never sets it, so they skip. To exercise them
+  manually:
+
+  ```bash
+  TEST_DATABASE_URL=postgres://user:pass@host/db \
+    go test -race -v ./pkg/hub/state/ ./pkg/hub/events/
+  ```
