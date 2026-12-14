@@ -6,6 +6,8 @@ The repo ships a control-plane server (`session-hub`, `cmd/session-hub`), a per-
 
 ## Architecture
 
+Full component reference with Mermaid diagrams: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ```
                         ┌──────────────────────── session-system ─────────────────────────────────┐
                         │                                                                        │
