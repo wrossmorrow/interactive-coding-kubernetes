@@ -141,7 +141,9 @@ class FakeElement {
     // disabled-button tests exercise the same path as production.
     if (this.disabled) return;
     if (typeof this.onclick === "function") this.onclick({ target: this, currentTarget: this });
-    this._fire("click", { target: this, currentTarget: this });
+    // stopPropagation/preventDefault no-ops: app.js copy buttons call them
+    // (issue #476); the fake DOM does not bubble, so both are inert here.
+    this._fire("click", { target: this, currentTarget: this, stopPropagation() {}, preventDefault() {} });
   }
   focus() { if (fakeActiveDocument) fakeActiveDocument.activeElement = this; }
   getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
@@ -233,6 +235,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   let boardGate = null;
   const sessionGates = new Map();
   const calls = [];
+  // Records every navigator.clipboard.writeText payload (issue #476 copy
+  // button tests); exposed as env.clipboardWrites.
+  const clipboardWrites = [];
   const elements = new Map();
   const eventSources = [];
   const transcriptBodies = transcriptResponses ? [...transcriptResponses] : null;
@@ -523,7 +528,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
         _map: map,
       };
     })(),
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: { clipboard: { writeText: async (text) => { clipboardWrites.push(String(text)); } } },
     fetch: fetchImpl,
     confirm: () => confirmAnswer,
     EventSource: FakeEventSource,
@@ -533,7 +538,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   });
 
   return {
-    context, document, eventSources, calls, meta, location: fakeLocation,
+    context, document, eventSources, calls, meta, location: fakeLocation, clipboardWrites,
     storage: context.localStorage._map,
     sessionStorage: ssMap,
     storageView() { const v = context.localStorage.getItem("piworkbench.view"); return v == null ? null : JSON.parse(v); },
@@ -9588,6 +9593,102 @@ test("running tick refreshes only the meta span, not the tool body DOM", async (
   assert.equal(body.children[0], pre, "tick did not rebuild the body pre element");
   assert.equal(pre.scrollTop, 42, "tick preserved the body pre scrollTop");
   assert.ok(t.paintMeta, "tool exposes a lightweight paintMeta update path");
+});
+
+// ── issue #476: transcript copy buttons (tool output, thinking, entry-level) ──
+
+// Archived transcript fixture: a thinking+toolCall assistant message with a
+// matching toolResult, followed by a plain text assistant message.
+const copyFixtureMessages = [
+  { role: "assistant", content: [
+    { type: "thinking", thinking: "pondering the failing test" },
+    { type: "toolCall", id: "c1", name: "bash", arguments: { command: "go test ./..." } },
+  ] },
+  { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "ok  \tpkg/test  0.2s\nPASS" }] },
+  { role: "assistant", content: [{ type: "text", text: "all green now" }] },
+];
+
+function bootCopyFixture() {
+  return bootApp({
+    // Closed session: the archive transcript path renders the stored messages
+    // at boot, matching the read-only renderer the issue calls out.
+    metaOverride: { ...baseMeta, running: false, status: "closed" },
+    transcriptResponses: [{ messages: copyFixtureMessages }],
+  });
+}
+
+test("archived transcript: per-tool copy button copies the exact tool output", async () => {
+  const env = await bootCopyFixture();
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 1, { what: "tool view painted" });
+  const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
+  const btn = findChildrenByClass(tool, "mini-btn")[0];
+  assert.ok(btn, "tool header carries a copy button");
+  assert.equal(btn.textContent, "copy");
+  assert.equal(btn.hidden, false, "copy button visible once output exists");
+  btn.click();
+  await waitFor(() => btn.textContent === "copied", { what: "tool copy confirms" });
+  assert.deepEqual(env.clipboardWrites, ["ok  \tpkg/test  0.2s\nPASS"], "writeText got the exact tool output");
+});
+
+test("archived transcript: thinking block copy button copies the thinking text", async () => {
+  const env = await bootCopyFixture();
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "thinking").length >= 1, { what: "thinking block painted" });
+  // (The fake DOM duplicates a node on re-append; the real DOM moves it. Take [0].)
+  const think = findChildrenByClass(env.element("#transcript"), "thinking")[0];
+  const head = findChildrenByClass(think, "thinking-head")[0];
+  assert.ok(head, "thinking head rendered");
+  const btn = findChildrenByClass(head, "mini-btn")[0];
+  assert.ok(btn, "thinking head carries a copy button");
+  assert.equal(btn.hidden, false, "copy button visible for non-empty thinking");
+  // Clicking the copy button must not toggle the block open/closed (the fake
+  // DOM does not bubble, so assert via the label text staying untouched).
+  btn.click();
+  await waitFor(() => btn.textContent === "copied", { what: "thinking copy confirms" });
+  assert.deepEqual(env.clipboardWrites, ["pondering the failing test"], "writeText got the exact thinking text");
+  assert.equal(findChildrenByClass(think, "thinking-label")[0].textContent.includes("thought"), true, "head label still rendered");
+});
+
+test("entry-level copy button is hidden for text-less assistant messages, shown for text ones", async () => {
+  const env = await bootCopyFixture();
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 1, { what: "tool view painted" });
+  const entries = findChildrenByClass(env.element("#transcript"), "assistant");
+  assert.equal(entries.length, 2, "two assistant entries rendered");
+  const firstBtn = findChildrenByClass(findChildrenByClass(entries[0], "entry-actions")[0], "mini-btn")[0];
+  const secondBtn = findChildrenByClass(findChildrenByClass(entries[1], "entry-actions")[0], "mini-btn")[0];
+  assert.ok(firstBtn, "entry copy button rendered for the thinking+toolCall message");
+  assert.equal(firstBtn.hidden, true, "entry copy hidden for a text-less (thinking/toolCall) message");
+  assert.equal(secondBtn.hidden, false, "entry copy visible for a text message");
+  secondBtn.click();
+  await waitFor(() => secondBtn.textContent === "copied", { what: "entry copy confirms" });
+  assert.deepEqual(env.clipboardWrites, ["all green now"], "entry copy still copies the message text");
+});
+
+test("copy falls back to execCommand when navigator.clipboard is unavailable (non-secure origin)", async () => {
+  const env = await bootCopyFixture();
+  // Simulate a non-localhost http:// origin: no navigator.clipboard at all.
+  env.context.navigator = {};
+  const execCalls = [];
+  env.document.execCommand = (cmd) => { execCalls.push(cmd); return true; };
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 1, { what: "tool view painted" });
+  const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
+  const btn = findChildrenByClass(tool, "mini-btn")[0];
+  btn.click();
+  await waitFor(() => btn.textContent === "copied", { what: "fallback copy confirms" });
+  assert.deepEqual(execCalls, ["copy"], "execCommand('copy') fallback ran");
+  const ta = env.document.body.children.find((c) => c instanceof FakeElement && c.tagName === "TEXTAREA");
+  assert.ok(ta, "fallback textarea created on <body>");
+  assert.equal(ta.value, "ok  \tpkg/test  0.2s\nPASS", "textarea held the exact output");
+});
+
+test("copy reports failed only when both the clipboard API and execCommand fail", async () => {
+  const env = await bootCopyFixture();
+  env.context.navigator = {};
+  env.document.execCommand = () => false;
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 1, { what: "tool view painted" });
+  const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
+  const btn = findChildrenByClass(tool, "mini-btn")[0];
+  btn.click();
+  await waitFor(() => btn.textContent === "failed", { what: "both paths failed" });
 });
 
 // ── issue #363: EgressGrant escalation panel + session cross-link ──
