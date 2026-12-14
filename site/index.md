@@ -32,6 +32,7 @@ features:
   - icon: 🧩
     title: Zero-Build UI + HA Control Plane
     details: An embedded no-bundler SPA (ui/), optional Postgres state + event log and a GCS archive (gcs.bucket), live SSE (/api/hub/events), a read-only POST /mcp endpoint, Kubernetes events, and per-session resource telemetry.
+---
 
 <!--
   Screenshots placeholder:
