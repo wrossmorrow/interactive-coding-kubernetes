@@ -228,8 +228,12 @@ sandbox:
     # ALONGSIDE the always-on stdout access log, and the hub-rendered
     # sandbox NetworkPolicy gains one egress rule to the sink.
     # Fail-open: Envoy drops ALS logs when the sink is unreachable; sandbox
-    # egress is never blocked by sink health. Empty = sink off (byte-identical
-    # render to the pre-#447 chart, mirroring the gate-off guarantee).
+    # egress is never blocked by sink health. The host must be an in-cluster
+    # Service DNS name (<svc>.<ns>.svc[.cluster.local]): hub startup
+    # validation rejects anything else because NetworkPolicy cannot scope an
+    # egress rule to an external host (such a sink would silently never
+    # receive logs). Empty = sink off (byte-identical render to the pre-#447
+    # chart, mirroring the gate-off guarantee).
     sinkAddress: ""
     # Namespace hosting the egress-sink, scoping the sandbox NetworkPolicy
     # sink egress rule. Empty = hub default egress-sink. A namespace

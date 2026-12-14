@@ -168,11 +168,15 @@ type PodConfig struct {
 	// EgressSinkAddress is set (envoy backend only), every HCM of the
 	// rendered bootstrap streams structured access logs to the sink over
 	// gRPC/h2c ALONGSIDE the always-on stdout JSON access log, and the
-	// sandbox NetworkPolicy gains one egress rule to the sink. Empty
-	// Address = sink off (renders byte-identical to the pre-#447 path).
-	// Fail-open: Envoy drops ALS logs when the sink is unreachable; no
-	// volumes/secrets/CRDs are involved and egress is never blocked by
-	// sink health. See pkg/k8s/egresssink.go.
+	// sandbox NetworkPolicy gains one egress rule to the sink. The address
+	// host MUST be an in-cluster Service DNS name (<svc>.<ns>.svc or
+	// <svc>.<ns>.svc.cluster.local): NetworkPolicy peers cannot select an
+	// external host by DNS, so an out-of-cluster sink would render a dead
+	// egress rule and silently blackhole the ALS stream — Validate rejects
+	// anything else at startup. Empty Address = sink off (renders
+	// byte-identical to the pre-#447 path). Fail-open: Envoy drops ALS logs
+	// when the sink is unreachable; no volumes/secrets/CRDs are involved and
+	// egress is never blocked by sink health. See pkg/k8s/egresssink.go.
 	EgressSinkAddress   string
 	EgressSinkNamespace string
 	SessiondPort        int32
@@ -402,8 +406,17 @@ func (c PodConfig) Validate() error {
 			return fmt.Errorf("egress-sink namespace is set but EgressSinkAddress is empty: refusing to render an ALS sink without an address")
 		}
 		if c.egressSinkEnabled() {
-			if _, _, err := parseEgressSinkTarget(c.EgressSinkAddress); err != nil {
+			host, _, err := parseEgressSinkTarget(c.EgressSinkAddress)
+			if err != nil {
 				return fmt.Errorf("invalid egress-sink config: %w", err)
+			}
+			// The sink egress rule scopes the peer by namespace label, which
+			// NetworkPolicy cannot express for an out-of-cluster host: any
+			// non-cluster address would render a dead rule and silently
+			// blackhole the ALS stream. Fail fast instead of accepting an
+			// address that can never deliver audit records.
+			if egresswire.ClusterServiceNamespace(host) == "" {
+				return fmt.Errorf("invalid egress-sink config: %q: sink host %q must be an in-cluster Service DNS name (<svc>.<ns>.svc[.cluster.local]); NetworkPolicy cannot scope an egress rule to an external host, so an out-of-cluster sink would silently never receive logs", c.EgressSinkAddress, host)
 			}
 		}
 		// EGR-14a (issue #406): fail-closed guards for the gateway bearer — a

@@ -77,6 +77,11 @@ func parseEgressSinkTarget(address string) (host string, port int, err error) {
 // DefaultEgressSinkNamespace. The derivation mirrors upstream's
 // egressSinkSelectorNamespace, so the rule can never disagree with the
 // rendered bootstrap about where the sink lives.
+//
+// PodConfig.Validate rejects non-cluster-scoped sink hosts at startup (a
+// NetworkPolicy peer cannot select an external host by DNS, so such a sink
+// would be a silently dead rule); the fallbacks below are defense-in-depth
+// for direct calls and can never be reached by a validated config.
 func (c PodConfig) egressSinkSelectorNamespace() string {
 	if host, _, err := parseEgressSinkTarget(c.EgressSinkAddress); err == nil {
 		if ns := egresswire.ClusterServiceNamespace(host); ns != "" {
@@ -161,6 +166,17 @@ func egressSinkAccessLogEntry() map[string]any {
 // sink is configured, so sink-off renders stay byte-identical. Fail-open:
 // Envoy drops ALS logs when the sink is unreachable — egress is never blocked
 // by sink health.
+//
+// Deliberate divergence from upstream: this does NOT enrich the bootstrap
+// node block (node.id = <ns>.<deployment>, node.cluster, node.metadata).
+// Upstream's sink attributes every StreamAccessLogs record to a specific
+// deployment's bootstrap; here ALS records carry whatever node block the
+// base egresswire render already sets (its GenericSecretSdsApi id/cluster),
+// and per-pod attribution is intentionally deferred to the egress-gate's
+// per-sandbox telemetry — the sink here is a hub-wide audit stream, not a
+// per-pod attribution channel. Touching the node block would also risk
+// breaking Envoy's GenericSecretSdsApi contract that the base render
+// satisfies for credential_injector's filesystem SDS.
 func injectEgressSink(payload string, host string, port int) (string, error) {
 	var bootstrap map[string]any
 	if err := yaml.Unmarshal([]byte(payload), &bootstrap); err != nil {

@@ -849,7 +849,9 @@ func TestEgressSinkAdditiveWithGate(t *testing.T) {
 // TestEgressSinkSelectorNamespace pins the sink rule's peer scoping: a
 // cluster-scoped sink address namespace component wins over the configured
 // EgressSinkNamespace; a non-cluster host falls back to the configured
-// namespace, then to DefaultEgressSinkNamespace.
+// namespace, then to DefaultEgressSinkNamespace. (Validate rejects
+// non-cluster-scoped hosts at startup, so the fallbacks are
+// defense-in-depth for direct calls only.)
 func TestEgressSinkSelectorNamespace(t *testing.T) {
 	cases := []struct {
 		name string
@@ -918,6 +920,42 @@ func TestEgressSinkValidation(t *testing.T) {
 				c.EgressSinkAddress = "egress-sink.egress-sink.svc.cluster.local:9090"
 			},
 			wantErr: false,
+		},
+		{
+			name: "sink on without cluster.local suffix",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "egress-sink.egress-sink.svc:9090"
+			},
+			wantErr: false,
+		},
+		{
+			// An external sink host renders a dead namespaceSelector rule
+			// (NetworkPolicy cannot select an external host by DNS), so the
+			// ALS stream would be silently blackholed — Validate must reject
+			// it at startup instead (review finding on PR #451).
+			name: "out-of-cluster sink host rejected",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "sink.example.com:9090"
+			},
+			wantErr: true,
+		},
+		{
+			name: "bare single-label sink host rejected",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "sink:9090"
+			},
+			wantErr: true,
+		},
+		{
+			// The cluster-scoped requirement also covers a bare IP address:
+			// there is no namespace selector to derive and no ipBlock rule is
+			// rendered, so the sink would be unreachable under the sandbox
+			// egress policy.
+			name: "IP-literal sink host rejected",
+			mutate: func(c *PodConfig) {
+				c.EgressSinkAddress = "10.0.0.1:9090"
+			},
+			wantErr: true,
 		},
 	}
 	for _, tc := range cases {
