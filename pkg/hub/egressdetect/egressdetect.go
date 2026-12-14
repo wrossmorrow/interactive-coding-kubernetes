@@ -9,7 +9,11 @@
 //     -escalation/-guidance response headers and a DenyBody line of the form
 //     "REASON: <EGRESS_* code>: <host>. <guidance>"; the escalation header
 //     carries the pending EgressGrant CR ref (namespace/name) when the
-//     decision point recorded an escalation for the denial;
+//     decision point recorded an escalation for the denial. The header
+//     contract requires the FULL envelope — reason and host headers — before
+//     any denial (and its escalation ref) is emitted, so a lone escalation
+//     header an agent echoes into tool output never fabricates a denial or
+//     pins an escalation ref (PR #467 review).
 //   - historical Squid sidecar (retired under EGR-00, retained for transcripts
 //     written before the migration): CONNECT 403 / "Access Denied" /
 //     "Forbidden" proxy responses. Best-effort and marker-based only.
@@ -45,8 +49,9 @@ type Denial struct {
 	Tool       string // toolName of the transcript line carrying the denial (may be empty)
 	// EscalationRef is the x-agentrunner-egress-escalation header value: the
 	// pending EgressGrant CR ref ("namespace/name") the decision point
-	// recorded for this denial. Empty on plain (non-escalated) denials and
-	// on historical Squid detections.
+	// recorded for this denial. Only ever set on a full envoy denial envelope
+	// (reason + host headers present); empty on plain (non-escalated)
+	// denials, on partial header suites, and on historical Squid detections.
 	EscalationRef string
 }
 
@@ -116,30 +121,36 @@ func Detect(text string) []Denial {
 	return out
 }
 
-// envoyHeaderSuite parses the x-agentrunner-egress-reason/-host/-guidance
-// header suite (which may span several header lines) once over the whole
-// text. It returns false when none of the headers carries a value (e.g. a
-// bare mention of the convention docs).
+// envoyHeaderSuite parses the x-agentrunner-egress-reason/-host/-guidance/
+// -escalation header suite (which may span several header lines) once over
+// the whole text. A denial is only emitted when the suite carries BOTH the
+// reason and the host header — the full envoy denial envelope: a bare
+// escalation or guidance header (e.g. a mention of the convention docs, or
+// a line an agent echoes into tool output) must not fabricate a denial, and
+// the escalation ref only ever travels with a full envelope. This is the
+// provenance binding recordEgressDenials relies on to pin
+// EgressEscalationRef (PR #467 review); it raises the forgery bar but is
+// still a transcript heuristic, not a verified attestation.
 func envoyHeaderSuite(text string) (Denial, bool) {
 	d := Denial{Source: "envoy"}
-	found := false
 	if m := reasonHdrRE.FindStringSubmatch(text); m != nil {
 		d.ReasonCode = m[1]
-		found = true
 	}
 	if m := hostHdrRE.FindStringSubmatch(text); m != nil {
 		d.Host = m[1]
-		found = true
+	}
+	if d.ReasonCode == "" || d.Host == "" {
+		// Incomplete envelope (e.g. a lone x-agentrunner-egress-escalation
+		// line): not a denial, and never a source of an escalation ref.
+		return Denial{}, false
 	}
 	if m := guidanceHdrRE.FindStringSubmatch(text); m != nil {
 		d.Guidance = strings.Trim(m[1], "\"} \r\n")
-		found = true
 	}
 	if m := escalationHdrRE.FindStringSubmatch(text); m != nil {
 		d.EscalationRef = m[1]
-		found = true
 	}
-	return d, found
+	return d, true
 }
 
 // detectLine reports whether one transcript line carries a denial and what

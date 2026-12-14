@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -679,6 +680,103 @@ func TestMCPListEgressGrants(t *testing.T) {
 		if verb := a.GetVerb(); verb != "list" && verb != "get" {
 			t.Fatalf("list_egress_grants issued mutating verb %q: %+v", verb, a)
 		}
+	}
+}
+
+// TestMCPListEgressGrantsWildcardCap covers the PR #467 review: the
+// unfiltered (wildcard) listing is capped newest-first (default 10, max 25)
+// and reports total/truncated, so a growing grant inventory (terminal CRs
+// that are never deleted) degrades gracefully instead of eventually
+// hard-failing on the mcpMaxResponseBytes cap.
+func TestMCPListEgressGrantsWildcardCap(t *testing.T) {
+	t.Parallel()
+	objs := make([]runtime.Object, 0, 30)
+	for i := range 30 {
+		ts := fmt.Sprintf("2026-01-%02dT10:00:00Z", i+1)
+		objs = append(objs, grantObj("agentrun", fmt.Sprintf("escalation-%02d", i), nil, func(meta map[string]any) {
+			meta["creationTimestamp"] = ts
+		}))
+	}
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tokWild = "mcp_egress_grants_wildcard_cap_token"
+	srv := hub.NewServer(hub.Config{
+		Store:                 store,
+		MCPTokens:             []hub.MCPToken{{ID: "wild-ro", Token: tokWild, Repos: []string{"*"}}},
+		EgressGrantClient:     newGrantFakeClient(objs...),
+		EgressGrantNamespaces: []string{"agentrun"},
+	})
+	h := srv.Routes()
+
+	type capRes struct {
+		Enabled   bool `json:"enabled"`
+		Total     int  `json:"total"`
+		Truncated bool `json:"truncated"`
+		Grants    []struct {
+			Name string `json:"name"`
+		} `json:"grants"`
+	}
+	call := func(limit any) capRes {
+		t.Helper()
+		args := map[string]any{"repo": "wrossmorrow/github-agent-runner"}
+		if limit != nil {
+			args["limit"] = limit
+		}
+		txt, isErr := mcpCallEgressGrants(t, h, tokWild, args)
+		if isErr {
+			t.Fatalf("list_egress_grants(repo) unexpected error: %s", txt)
+		}
+		var res capRes
+		if err := json.Unmarshal([]byte(txt), &res); err != nil {
+			t.Fatalf("unmarshal list_egress_grants result: %v; text=%s", err, txt)
+		}
+		return res
+	}
+
+	// Default cap: 10 newest-first, total 30, truncated flag set.
+	res := call(nil)
+	if !res.Enabled || res.Total != 30 || !res.Truncated || len(res.Grants) != 10 {
+		t.Fatalf("default unfiltered listing: %+v (want total=30, truncated, 10 grants)", res)
+	}
+	if res.Grants[0].Name != "escalation-29" || res.Grants[9].Name != "escalation-20" {
+		t.Fatalf("unfiltered listing not newest-first: first=%s last=%s", res.Grants[0].Name, res.Grants[9].Name)
+	}
+
+	// Explicit limit wins.
+	res = call(3)
+	if res.Total != 30 || !res.Truncated || len(res.Grants) != 3 || res.Grants[2].Name != "escalation-27" {
+		t.Fatalf("limit=3 result: %+v", res)
+	}
+
+	// Limit clamps to the max (25).
+	res = call(99)
+	if res.Total != 30 || !res.Truncated || len(res.Grants) != 25 {
+		t.Fatalf("limit=99 must clamp to 25: %+v", res)
+	}
+
+	// Under the cap: everything listed, not truncated, total == len(grants).
+	store2, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2 := hub.NewServer(hub.Config{
+		Store:                 store2,
+		MCPTokens:             []hub.MCPToken{{ID: "wild-ro", Token: tokWild, Repos: []string{"*"}}},
+		EgressGrantClient:     newGrantFakeClient(objs[28], objs[29]),
+		EgressGrantNamespaces: []string{"agentrun"},
+	})
+	txt, isErr := mcpCallEgressGrants(t, srv2.Routes(), tokWild, map[string]any{"repo": "wrossmorrow/github-agent-runner"})
+	if isErr {
+		t.Fatalf("list_egress_grants(repo) unexpected error: %s", txt)
+	}
+	var full capRes
+	if err := json.Unmarshal([]byte(txt), &full); err != nil {
+		t.Fatalf("unmarshal list_egress_grants result: %v; text=%s", err, txt)
+	}
+	if full.Total != 2 || full.Truncated || len(full.Grants) != 2 {
+		t.Fatalf("under-cap result: %+v (want full listing, not truncated)", full)
 	}
 }
 

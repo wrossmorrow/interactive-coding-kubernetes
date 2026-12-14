@@ -302,6 +302,9 @@ func (s *Server) recordEgressDenials(ctx context.Context, sessionID, text string
 		// Issue #363 cross-link: keep the first EgressGrant escalation ref
 		// (x-agentrunner-egress-escalation, "namespace/name") seen so the
 		// hub's egress panel can match the pending grant to this session.
+		// egressdetect only emits EscalationRef from a full envoy denial
+		// envelope (reason + host headers), so a lone echoed header can never
+		// pin a ref here (PR #467 review).
 		if existing.EgressEscalationRef == "" {
 			for _, d := range denials {
 				if d.EscalationRef != "" {

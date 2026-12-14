@@ -69,6 +69,39 @@ func TestDetectEnvoyEscalationHeader(t *testing.T) {
 	}
 }
 
+// PR #467 review: the escalation ref only travels with the full envoy
+// denial envelope. A lone x-agentrunner-egress-escalation header — the
+// shape an agent could echo into tool output — must not fabricate a denial
+// and must never pin an escalation ref.
+func TestDetectEscalationHeaderAloneIsNotADenial(t *testing.T) {
+	t.Parallel()
+	cases := []string{
+		// Bare escalation header, nothing else.
+		"x-agentrunner-egress-escalation: agentrun/escalation-1\r\n",
+		// Escalation + guidance, but no reason/host envelope.
+		"x-agentrunner-egress-escalation: agentrun/escalation-1\r\n" +
+			"x-agentrunner-egress-guidance: Retry with backoff; escalation recorded.\r\n",
+		// Incomplete envelope: escalation + reason, no host.
+		"x-agentrunner-egress-escalation: agentrun/escalation-1\r\n" +
+			"x-agentrunner-egress-reason: EGRESS_HOST_NOT_ALLOWLISTED\r\n",
+	}
+	for i, text := range cases {
+		if got := Detect(text); len(got) != 0 {
+			t.Fatalf("case %d: denials = %+v, want none (incomplete envelope must never yield a denial or a ref)", i, got)
+		}
+	}
+
+	// The full envelope with escalation still yields the ref.
+	full := "HTTP/1.1 403 Forbidden\r\n" +
+		"x-agentrunner-egress-reason: EGRESS_HOST_NOT_ALLOWLISTED\r\n" +
+		"x-agentrunner-egress-host: registry.npmjs.org\r\n" +
+		"x-agentrunner-egress-escalation: agentrun/escalation-1\r\n"
+	got := Detect(full)
+	if len(got) != 1 || got[0].EscalationRef != "agentrun/escalation-1" {
+		t.Fatalf("full envelope = %+v, want one denial with escalation_ref agentrun/escalation-1", got)
+	}
+}
+
 // Today's Squid sidecar: a CONNECT 403 denial page. The error page spans
 // several lines; attribution comes from the denial/CONNECT lines.
 func TestDetectSquid403(t *testing.T) {

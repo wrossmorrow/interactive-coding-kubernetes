@@ -416,13 +416,14 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "list_egress_grants",
-			"description": "Read-only view of egress escalation grants (EgressGrant CRs) so a session can re-evaluate a blocked egress from enforced hub state instead of transcript prose. Pass session_id to scope results to the session's own escalation: its live EgressEscalationRef, or — once a human has decided — its sticky last-escalation ref so the approved/denied outcome stays visible. Note: the session's escalation ref is derived from transcript headers and is not verified proof of grant ownership, so this listing is not a tenant isolation boundary. A repo argument is only accepted for the unfiltered listing and requires a wildcard (\"*\") token scope, because EgressGrant objects carry no repo attribution and a concrete repo allowlist cannot scope them. Each grant reports namespace/name, state (pending/approved/denied), approved_by, hosts, and timestamps. Read-only: this tool never approves or denies; decisions stay on the hub's authenticated /api/egress-grants/{ns}/{name}/approve|deny surface.",
+			"description": "Read-only view of egress escalation grants (EgressGrant CRs) so a session can re-evaluate a blocked egress from enforced hub state instead of transcript prose. Pass session_id to scope results to the session's own escalation: its live EgressEscalationRef, or — once a human has decided — its sticky last-escalation ref so the approved/denied outcome stays visible. Note: the session's escalation ref is derived from transcript headers (only full envoy denial envelopes carry one) and is not verified proof of grant ownership, so this listing is not a tenant isolation boundary. A repo argument is only accepted for the unfiltered listing and requires a wildcard (\"*\") token scope, because EgressGrant objects carry no repo attribution and a concrete repo allowlist cannot scope them; the unfiltered listing is capped (newest-first, default 10, max 25) and reports total/truncated. Each grant reports namespace/name, state (pending/approved/denied), approved_by, hosts, and timestamps. Read-only: this tool never approves or denies; decisions stay on the hub's authenticated /api/egress-grants/{ns}/{name}/approve|deny surface.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string", "description": "Optional session ID from list_sessions; when set, results are filtered to the session's own escalation grant (live EgressEscalationRef, falling back to the sticky last-escalation ref after a decision). The ref is hub-recorded from transcript headers, not verified ownership, so this scoping is a convenience, not a security boundary"},
+					"session_id": map[string]any{"type": "string", "description": "Optional session ID from list_sessions; when set, results are filtered to the session's own escalation grant (live EgressEscalationRef, falling back to the sticky last-escalation ref after a decision). The ref is hub-recorded from transcript headers (full envoy denial envelopes only), not verified ownership, so this scoping is a convenience, not a security boundary"},
 					"repo":       map[string]any{"type": "string", "description": "Optional GitHub repository (owner/name) for the unfiltered listing; grants carry no repo attribution, so this requires a wildcard (\"*\") token scope — a concrete repo allowlist cannot scope the result"},
+					"limit":      map[string]any{"type": "integer", "default": mcpDefaultListLimit, "minimum": 1, "maximum": mcpMaxListLimit, "description": "Unfiltered listing only: max grants returned, newest-first (clamped to 25); the response reports the full total and a truncated flag"},
 				},
 			},
 		},
@@ -993,18 +994,22 @@ func (s *Server) mcpSearchSessionTranscript(ctx context.Context, tok *MCPToken, 
 //
 // Known limitation (PR #467 review): EgressEscalationRef is hub-derived
 // from transcript text (recordEgressDenials scans for the
-// x-agentrunner-egress-escalation header), not a verified attestation of
-// grant ownership — a sandbox (or prompt-injected agent) can print a forged
-// header naming any namespace/name, have it recorded on its own session,
-// and then read that grant's state through this tool. Binding the ref to a
-// verified provenance source (e.g. the grant's scope.serviceAccount /
-// requestedBy) is future work; the limitation is documented on the tool so
-// callers do not treat the session-scoped listing as a tenant isolation
-// boundary.
+// x-agentrunner-egress-escalation header, but egressdetect only emits a ref
+// from a full envoy denial envelope — reason + host headers — so a lone
+// echoed header never pins one), not a verified attestation of grant
+// ownership. A sandbox (or prompt-injected agent) that can reproduce the
+// full envoy denial envelope can still forge a ref naming any
+// namespace/name and then read that grant's state through this tool.
+// Binding the ref to a verified provenance source (e.g. the grant's
+// scope.serviceAccount / requestedBy) is tracked future work that must land
+// before MCP tokens are delivered to sandbox pods; the limitation is
+// documented on the tool so callers do not treat the session-scoped listing
+// as a tenant isolation boundary.
 func (s *Server) mcpListEgressGrants(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
 	var args struct {
 		SessionID string `json:"session_id"`
 		Repo      string `json:"repo"`
+		Limit     int    `json:"limit"`
 	}
 	if len(rawArgs) > 0 {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -1081,6 +1086,28 @@ func (s *Server) mcpListEgressGrants(ctx context.Context, tok *MCPToken, rawArgs
 		})
 	}
 	resp := map[string]any{"enabled": true, "grants": out}
+	if !scoped {
+		// The unfiltered inventory is capped (newest-first, like the other
+		// listing tools): grants are terminal CRs that never get deleted, so
+		// serializing all of them would eventually exceed mcpMaxResponseBytes
+		// and hard-fail the tool (PR #467 review). Degrade gracefully instead:
+		// report the total and a truncated flag.
+		sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+		total := len(out)
+		limit := args.Limit
+		if limit > mcpMaxListLimit {
+			limit = mcpMaxListLimit
+		}
+		if limit <= 0 {
+			limit = mcpDefaultListLimit
+		}
+		if total > limit {
+			out = out[:limit]
+			resp["grants"] = out
+			resp["truncated"] = true
+		}
+		resp["total"] = total
+	}
 	if ref != "" {
 		resp["escalation_ref"] = ref
 	}

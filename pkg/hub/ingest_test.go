@@ -755,7 +755,9 @@ func TestSessionEventsEgressDenialDetection(t *testing.T) {
 // TestSessionEventsEgressEscalationRef covers the issue #363 cross-link: a
 // denial carrying the x-agentrunner-egress-escalation header records the
 // pending EgressGrant ref (namespace/name) on the session metadata (sticky,
-// hub-owned) and in the event payload.
+// hub-owned) and in the event payload. PR #467 review: the ref only binds
+// from a full envoy denial envelope — a forged lone escalation header (the
+// shape an agent could echo into tool output) must never pin one.
 func TestSessionEventsEgressEscalationRef(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
@@ -768,17 +770,33 @@ func TestSessionEventsEgressEscalationRef(t *testing.T) {
 	const sid = "ev-egress-esc-1"
 	seedEventsSession(t, store, sid, sessions.StatusActive)
 
+	// eventsLine interpolates raw text into a JSONL line, so escape the
+	// CRLFs for the wire; the decoded transcript text keeps them.
+	escape := strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace
+
+	// 1. Forged lone escalation header (no reason/host envelope): must not
+	// pin an escalation ref, so the session cannot use a fabricated ref to
+	// read another grant's state via list_egress_grants.
+	forged := "x-agentrunner-egress-escalation: agentrun/escalation-9\r\n"
+	forgedLine := eventsLine(escape(forged))
+	w := postEvents(t, h, eventsToken, sid, map[string]any{"offset": 0, "chunk": forgedLine})
+	expectNext(t, w, int64(len(forgedLine)))
+	meta := storedMeta(t, store, sid)
+	if meta.EgressEscalationRef != "" {
+		t.Fatalf("lone forged escalation header must not pin a ref: EgressEscalationRef = %q", meta.EgressEscalationRef)
+	}
+
+	// 2. Full envoy denial envelope with the escalation header: the ref
+	// binds (sticky, hub-owned) and lands in the event payload.
 	escalated := "HTTP/1.1 403 Forbidden\r\n" +
 		"x-agentrunner-egress-reason: EGRESS_HOST_NOT_ALLOWLISTED\r\n" +
 		"x-agentrunner-egress-host: registry.npmjs.org\r\n" +
 		"x-agentrunner-egress-escalation: agentrun/escalation-7\r\n"
-	// eventsLine interpolates raw text into a JSONL line, so escape the
-	// CRLFs for the wire; the decoded transcript text keeps them.
-	escaped := strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace(escalated)
-	w := postEvents(t, h, eventsToken, sid, map[string]any{"offset": 0, "chunk": eventsLine(escaped)})
-	expectNext(t, w, int64(len(eventsLine(escaped))))
+	offset := int64(len(forgedLine))
+	w = postEvents(t, h, eventsToken, sid, map[string]any{"offset": offset, "chunk": eventsLine(escape(escalated))})
+	expectNext(t, w, offset+int64(len(eventsLine(escape(escalated)))))
 
-	meta := storedMeta(t, store, sid)
+	meta = storedMeta(t, store, sid)
 	if meta.EgressEscalationRef != "agentrun/escalation-7" {
 		t.Fatalf("metadata EgressEscalationRef = %q, want agentrun/escalation-7", meta.EgressEscalationRef)
 	}
