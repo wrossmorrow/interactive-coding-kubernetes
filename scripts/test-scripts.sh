@@ -150,7 +150,7 @@ fi
 # --- no hardcoded secrets/prod identifiers in operator scripts -----------
 # Regression guard for issue #485: scripts must not embed literal GCS buckets
 # or session UUIDs.
-HARD=$(grep -rlE 'gs://[a-z0-9-]+|01a[0-9a-f]{4}-[0-9a-f]{4}' "$HERE" --include='*.sh' | grep -v test-scripts.sh || true)
+HARD=$(grep -rlE 'gs://[a-z0-9-]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' "$HERE" --include='*.sh' | grep -v test-scripts.sh || true)
 if [[ -z "$HARD" ]]; then
     ok "scripts: no hardcoded buckets or session UUIDs"
 else
