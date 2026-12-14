@@ -10,9 +10,16 @@ import (
 
 // BoardCacheStore is the forge-agnostic persistence seam for the board poll
 // cache (TaskWatcher): a snapshot load for warm hydration on hub restart plus
-// per-record last-write-wins upserts for write-through, and the horizontal
+// per-record upserts for write-through, and the horizontal
 // peer work-claiming pair (RegisterRepos/ClaimDueRepo) that splits board
-// sweeps across replicas. Records carry no forge-specific names and no
+// sweeps across replicas. Upserts are payload last-write-wins but
+// ETag-preserving: a record that carries no ETags (or only some kinds) must
+// never erase ETags another writer persisted for the same row (Postgres:
+// JSONB merge with || / COALESCE; memory: merge incoming over existing).
+// A webhook write-through landing on a replica that does not poll the repo
+// routinely carries payloads without ETags, and erasing on write would
+// force every post-restart hydration into an unconditional cold-fetch
+// sweep (#444). Records carry no forge-specific names and no
 // pkg/hub types; opaque JSON payloads are decoded by the hub. Implementations
 // must be safe for concurrent use. There is no delete method: stale store rows
 // are harmless (worst case a re-fetch or a 304), and a repo row that stops
@@ -172,8 +179,9 @@ func boardClaimCutoff(now time.Time, pollInterval time.Duration) time.Time {
 }
 
 // MemoryBoardCacheStore is the in-memory BoardCacheStore: mutex-guarded
-// maps keyed per repo / (repo, number), last-write-wins upserts, and
-// copy-on-return reads. The zero value is ready to use.
+// maps keyed per repo / (repo, number), last-write-wins upserts with
+// ETag-preserving merge (see BoardCacheStore), and copy-on-return reads.
+// The zero value is ready to use.
 type MemoryBoardCacheStore struct {
 	mu     sync.Mutex
 	repos  map[string]RepoCacheRecord
@@ -209,6 +217,26 @@ func cloneStringMap(m map[string]string) map[string]string {
 	return out
 }
 
+// mergeStringMaps merges two per-kind ETag maps with incoming winning over
+// existing per key — the in-memory analogue of the Postgres JSONB merge
+// (existing.etags || EXCLUDED.etags): kinds an ETag-less (or partial)
+// write-through omits survive, and the incoming writer's fresh ETag wins
+// where both hold a kind. Returns nil when both inputs are empty, keeping
+// "no ETags" records map-free.
+func mergeStringMaps(existing, incoming map[string]string) map[string]string {
+	if len(existing) == 0 && len(incoming) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(existing)+len(incoming))
+	for k, v := range existing {
+		out[k] = v
+	}
+	for k, v := range incoming {
+		out[k] = v
+	}
+	return out
+}
+
 func cloneBytes(b []byte) []byte {
 	if b == nil {
 		return nil
@@ -236,13 +264,16 @@ func (r PRCacheRecord) clone() PRCacheRecord {
 	return r
 }
 
-// UpsertRepo implements BoardCacheStore (last-write-wins). The claim
+// UpsertRepo implements BoardCacheStore (last-write-wins payload,
+// ETag-preserving merge). The claim
 // schedule columns (NextPollAt/LastPolledAt) and the rate-limit deadline
 // (RateLimitedUntil) are protected on an existing row: an existing row keeps
 // its schedule and its deadline regardless of the incoming record, mirroring
 // the Postgres upsert which writes them on insert only — a routine
 // write-through from a non-rate-limited replica must never clear a peer's
-// active backoff (use ExtendRepoRateLimit to raise the deadline). A new row
+// active backoff (use ExtendRepoRateLimit to raise the deadline). ETags are
+// merged kind-wise (existing kinds survive an ETag-less write-through; an
+// incoming kind wins), mirroring repos.etags || EXCLUDED.etags. A new row
 // takes the incoming schedule (zero = due now) and deadline.
 func (m *MemoryBoardCacheStore) UpsertRepo(_ context.Context, rec RepoCacheRecord) error {
 	m.mu.Lock()
@@ -256,6 +287,7 @@ func (m *MemoryBoardCacheStore) UpsertRepo(_ context.Context, rec RepoCacheRecor
 		rec.LastPolledAt = old.LastPolledAt
 		rec.RateLimitedUntil = old.RateLimitedUntil
 		rec.RegisteredAt = old.RegisteredAt
+		rec.ETags = mergeStringMaps(old.ETags, rec.ETags)
 	}
 	m.repos[key] = rec.clone()
 	if m.repoChangedAt == nil {
@@ -377,7 +409,10 @@ func (m *MemoryBoardCacheStore) ClaimDueRepo(_ context.Context, now time.Time, p
 	return best, true, nil
 }
 
-// UpsertIssue implements BoardCacheStore (last-write-wins).
+// UpsertIssue implements BoardCacheStore (last-write-wins payload,
+// ETag-preserving): an incoming empty ETag keeps the stored one, a non-empty
+// incoming ETag wins — the scalar analogue of
+// COALESCE(NULLIF(EXCLUDED.etag, ”), issues.etag).
 func (m *MemoryBoardCacheStore) UpsertIssue(_ context.Context, rec IssueCacheRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -385,6 +420,9 @@ func (m *MemoryBoardCacheStore) UpsertIssue(_ context.Context, rec IssueCacheRec
 		m.issues = map[string]IssueCacheRecord{}
 	}
 	key := issueKey(rec.Repo, rec.Number)
+	if old, ok := m.issues[key]; ok && rec.ETag == "" {
+		rec.ETag = old.ETag
+	}
 	m.issues[key] = rec.clone()
 	if m.issueChanged == nil {
 		m.issueChanged = map[string]time.Time{}
@@ -393,7 +431,9 @@ func (m *MemoryBoardCacheStore) UpsertIssue(_ context.Context, rec IssueCacheRec
 	return nil
 }
 
-// UpsertPR implements BoardCacheStore (last-write-wins).
+// UpsertPR implements BoardCacheStore (last-write-wins payload,
+// ETag-preserving merge): mirrors pull_requests.etags || EXCLUDED.etags —
+// stored kinds survive an ETag-less write-through, an incoming kind wins.
 func (m *MemoryBoardCacheStore) UpsertPR(_ context.Context, rec PRCacheRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -401,6 +441,9 @@ func (m *MemoryBoardCacheStore) UpsertPR(_ context.Context, rec PRCacheRecord) e
 		m.prs = map[string]PRCacheRecord{}
 	}
 	key := prKey(rec.Repo, rec.Number)
+	if old, ok := m.prs[key]; ok {
+		rec.ETags = mergeStringMaps(old.ETags, rec.ETags)
+	}
 	m.prs[key] = rec.clone()
 	if m.prChanged == nil {
 		m.prChanged = map[string]time.Time{}

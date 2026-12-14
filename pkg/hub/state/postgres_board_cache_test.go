@@ -146,6 +146,25 @@ func TestNewPostgresBoardCacheStoreSharesPool(t *testing.T) {
 
 // --- Upsert SQL shape (zero-infra: fake executor) ---
 
+// TestBoardUpsertSQLCommentsArePostgresValid guards against Go-style `//`
+// comments inside SQL string literals: PostgreSQL only recognizes `--` and
+// `/* */` comments, so a `//` line inside an upsert statement is a syntax
+// error at execution time that shape-matching tests would not catch.
+func TestBoardUpsertSQLCommentsArePostgresValid(t *testing.T) {
+	for name, sql := range map[string]string{
+		"boardUpsertRepoSQL":  boardUpsertRepoSQL,
+		"boardUpsertIssueSQL": boardUpsertIssueSQL,
+		"boardUpsertPRSQL":    boardUpsertPRSQL,
+	} {
+		for i, line := range strings.Split(sql, "\n") {
+			if strings.Contains(line, "//") {
+				t.Errorf("%s line %d contains %q; PostgreSQL has no // comment syntax (use -- or /* */): %s",
+					name, i+1, "//", strings.TrimSpace(line))
+			}
+		}
+	}
+}
+
 type fakeBoardExecer struct {
 	sqls []string
 	args [][]any
@@ -175,6 +194,15 @@ func TestUpsertRepoCacheSQLShape(t *testing.T) {
 	if len(ex.sqls) != 1 || !strings.Contains(ex.sqls[0], "INSERT INTO repos") ||
 		!strings.Contains(ex.sqls[0], "ON CONFLICT (repo) DO UPDATE SET") {
 		t.Fatalf("unexpected upsert SQL: %v", ex.sqls)
+	}
+	// #444: ETags merge kind-level on conflict — an ETag-less write-through
+	// must never erase a polling replica's persisted ETags.
+	sqlFlat := strings.Join(strings.Fields(ex.sqls[0]), " ")
+	if !strings.Contains(sqlFlat, "etags = repos.etags || EXCLUDED.etags") {
+		t.Errorf("repo upsert must merge etags (etags = repos.etags || EXCLUDED.etags), got: %s", ex.sqls[0])
+	}
+	if strings.Contains(sqlFlat, "etags = EXCLUDED.etags") {
+		t.Errorf("repo upsert replaces etags wholesale (clobbers peer ETags, #444): %s", ex.sqls[0])
 	}
 	args := ex.args[0]
 	if args[0] != "o/r" || args[1] != "github" {
@@ -242,6 +270,14 @@ func TestUpsertIssueCacheSQLShape(t *testing.T) {
 		!strings.Contains(ex.sqls[0], "ON CONFLICT (repo, number) DO UPDATE SET") {
 		t.Fatalf("unexpected upsert SQL: %v", ex.sqls)
 	}
+	// #444: an ETag-less write-through must not erase the persisted ETag.
+	sqlFlat := strings.Join(strings.Fields(ex.sqls[0]), " ")
+	if !strings.Contains(sqlFlat, "etag = COALESCE(NULLIF(EXCLUDED.etag, ''), issues.etag)") {
+		t.Errorf("issue upsert must COALESCE an empty incoming etag onto the stored one, got: %s", ex.sqls[0])
+	}
+	if strings.Contains(sqlFlat, "etag = EXCLUDED.etag") {
+		t.Errorf("issue upsert replaces the etag wholesale (clobbers peer ETag, #444): %s", ex.sqls[0])
+	}
 	args := ex.args[0]
 	if args[0] != "o/r" || args[1] != 7 || args[2] != "closed" || args[3] != "a title" || args[4] != `W/"i1"` {
 		t.Errorf("issue projection args = %v", args[:5])
@@ -286,6 +322,15 @@ func TestUpsertPRCacheSQLShape(t *testing.T) {
 	if len(ex.sqls) != 1 || !strings.Contains(ex.sqls[0], "INSERT INTO pull_requests") ||
 		!strings.Contains(ex.sqls[0], "ON CONFLICT (repo, number) DO UPDATE SET") {
 		t.Fatalf("unexpected upsert SQL: %v", ex.sqls)
+	}
+	// #444: per-kind JSONB merge on conflict — a webhook write-through
+	// replica without the ETags must not erase the polling replica's.
+	sqlFlat := strings.Join(strings.Fields(ex.sqls[0]), " ")
+	if !strings.Contains(sqlFlat, "etags = pull_requests.etags || EXCLUDED.etags") {
+		t.Errorf("PR upsert must merge etags (etags = pull_requests.etags || EXCLUDED.etags), got: %s", ex.sqls[0])
+	}
+	if strings.Contains(sqlFlat, "etags = EXCLUDED.etags") {
+		t.Errorf("PR upsert replaces etags wholesale (clobbers peer ETags, #444): %s", ex.sqls[0])
 	}
 	args := ex.args[0]
 	if args[0] != "o/r" || args[1] != 9 || args[2] != "closed" || args[3] != true ||

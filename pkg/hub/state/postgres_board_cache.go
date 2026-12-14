@@ -83,13 +83,19 @@ const defaultBoardForge = "github"
 // only), and never rewinds the registration timestamp owned by RegisterRepos.
 // changed_at is a payload-change signal (LoadBoardCacheSince high-water) and
 // is bumped on both insert (column default) and conflict.
+//
+// ETag preservation (#444): payload columns are last-write-wins, but ETag
+// columns are merge-preserving — the conflict branch merges instead of
+// replacing, so a write-through from a writer that holds no (or only part
+// of) the ETags (e.g. a webhook delivery on a replica that does not poll
+// the repo) can never erase ETags another writer persisted.
 const boardUpsertRepoSQL = `INSERT INTO repos (
 	repo, forge, etags, tags, automerge_policy,
 	not_found_until, rate_limited_until, next_poll_at, last_polled_at
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, now()), $9)
 ON CONFLICT (repo) DO UPDATE SET
 	forge             = EXCLUDED.forge,
-	etags             = EXCLUDED.etags,
+	etags             = repos.etags || EXCLUDED.etags,
 	tags              = EXCLUDED.tags,
 	automerge_policy  = EXCLUDED.automerge_policy,
 	not_found_until   = EXCLUDED.not_found_until,
@@ -101,7 +107,9 @@ const boardUpsertIssueSQL = `INSERT INTO issues (
 ON CONFLICT (repo, number) DO UPDATE SET
 	state      = EXCLUDED.state,
 	title      = EXCLUDED.title,
-	etag       = EXCLUDED.etag,
+	-- An ETag-less write-through must not erase the persisted ETag
+	-- (#444): the incoming ETag wins only when non-empty.
+	etag       = COALESCE(NULLIF(EXCLUDED.etag, ''), issues.etag),
 	data       = EXCLUDED.data,
 	updated_at = EXCLUDED.updated_at,
 	closed_at  = EXCLUDED.closed_at,
@@ -119,7 +127,10 @@ ON CONFLICT (repo, number) DO UPDATE SET
 	merge_commit_sha = EXCLUDED.merge_commit_sha,
 	release_tag      = EXCLUDED.release_tag,
 	release_resolved = EXCLUDED.release_resolved,
-	etags            = EXCLUDED.etags,
+	-- Kind-level JSONB merge (#444): existing kinds fill gaps an
+	-- ETag-less (or partial) write-through leaves, and the incoming
+	-- writer's fresh ETag wins where both hold a kind.
+	etags            = pull_requests.etags || EXCLUDED.etags,
 	data             = EXCLUDED.data,
 	fetched_at       = EXCLUDED.fetched_at,
 	changed_at       = now()`
