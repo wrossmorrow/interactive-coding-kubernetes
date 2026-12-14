@@ -520,7 +520,7 @@ func TestEnvoyBackendNamespacesDecisionPointResources(t *testing.T) {
 			"--k8s-decision-point-server-options-configmap=" + prefix + "-decision-point-server-options",
 			// Pinned decision-point image default (issue #386): clusters must
 			// not silently track :latest.
-			"--k8s-decision-point-image=ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0",
+			"--k8s-decision-point-image=ghcr.io/wrossmorrow/agentrunner-egress-decision-point:0.8.0",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("release %q render missing %q", releaseName, want)
@@ -938,13 +938,16 @@ func TestStaticEnvoyBackendOmitsDecisionPointAndProctor(t *testing.T) {
 		"--k8s-egress-dynamic-grants=true",
 		"--k8s-decision-point-serviceaccount=k8s-agents-session-hub-decision-point",
 		"--k8s-decision-point-server-options-configmap=k8s-agents-session-hub-decision-point-server-options",
-		"--k8s-decision-point-image=ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0",
+		"--k8s-decision-point-image=ghcr.io/wrossmorrow/agentrunner-egress-decision-point:0.8.0",
 		"--k8s-egress-proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443",
 		"--k8s-egress-proctor-ca-configmap=proctor-ca",
 		"--k8s-egress-proctor-token-audience=agentrunner-egress-proctor",
 		"--k8s-api-egress-cidrs=10.96.0.1/32",
 		"name: k8s-agents-session-hub-decision-point",
 		"name: k8s-agents-session-hub-agentrunner-envoyegress-decision-point",
+		// EgressGrant RBAC (hub + decision-point Roles) carries the
+		// agentrunner.wrossmorrow.org group after the v0.8.0 CRD move.
+		`apiGroups: ["agentrunner.wrossmorrow.org"]`,
 	} {
 		if !strings.Contains(dynamic, want) {
 			t.Errorf("dynamic-grants envoy render missing %q, got:\n%s", want, dynamic)

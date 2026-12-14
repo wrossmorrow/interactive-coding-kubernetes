@@ -140,10 +140,10 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/wrossmorrow/agentrunner-envoyegress v0.2.2 h1:Gaujyv8WudzS4oeSh9JKGsIi4LqxwvewsQM2WKomi9A=
-github.com/wrossmorrow/agentrunner-envoyegress v0.2.2/go.mod h1:BhbMZZ0Z0aGnV9wvL8+q50NzgfUbALGOXNPKrgOQdx8=
-github.com/wrossmorrow/github-agent-runner/pkg/egresswire v0.5.1 h1:6vm99mKe/nImWpCMxKw5bE5k7513BtuLy81x80ILOWg=
-github.com/wrossmorrow/github-agent-runner/pkg/egresswire v0.5.1/go.mod h1:vUvN3sVvc4cHGX+KMKLBZ8KNloISF82QPCuMYijoWzI=
+github.com/wrossmorrow/github-agent-runner/addons/egress-proctor v0.8.0 h1:c5DnjXQroPRlo+hPn9Gg03sPUTtNhlO9Np+2HQU6OSk=
+github.com/wrossmorrow/github-agent-runner/addons/egress-proctor v0.8.0/go.mod h1:bzbc1x71Pvij1lByKM1K8Ix1pxquvqvvvNtCuW3UI3o=
+github.com/wrossmorrow/github-agent-runner/pkg/egresswire v0.8.0 h1:beS6iGRwzHih2sfJbKyZ23y/TujvS2JrwjQ0biliUKQ=
+github.com/wrossmorrow/github-agent-runner/pkg/egresswire v0.8.0/go.mod h1:vUvN3sVvc4cHGX+KMKLBZ8KNloISF82QPCuMYijoWzI=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
 github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=

@@ -59,7 +59,7 @@ type Config struct {
 	GitHubWebhookSecret     string                  // HMAC-SHA256 secret (raw bytes, no decoding) for POST /webhooks/github; empty = receiver disabled (route answers 404)
 	GitHubWebhookHandler    GitHubWebhookHandler    // optional hook invoked for verified/parsed webhook events; nil = no-op
 	// EgressGrantClient is the optional dynamic client over
-	// egress.agentrunner.dev/v1alpha1 EgressGrant CRs backing the
+	// agentrunner.wrossmorrow.org/v1alpha1 EgressGrant CRs backing the
 	// /api/egress-grants read/approve surface (issue #363); nil disables the
 	// surface. EgressGrantNamespaces scopes the list/decision surface to the
 	// given namespaces (issue #369: multiple, e.g. sandbox + CI-runner
@@ -69,7 +69,8 @@ type Config struct {
 	// EgressGrantDecisionMode selects how approve/deny decisions are applied
 	// (issue #389): "patch" (default) JSON-patches the EgressGrant CR
 	// directly; "rpc" routes the decision through the central proctor's
-	// EgressService Approve/Deny via agentrunner-envoyegress pkg/proctorclient.
+	// EgressService Approve/Deny via github-agent-runner addons/egress-proctor
+	// pkg/proctorclient.
 	// Unknown values fall back to the patch path.
 	EgressGrantDecisionMode string
 	// EgressProctorAddress/EgressProctorCAFile/EgressProctorTokenFile are the

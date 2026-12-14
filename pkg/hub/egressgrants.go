@@ -22,21 +22,21 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 
-	egressv1 "github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
-	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/proctorclient"
+	egressv1 "github.com/wrossmorrow/github-agent-runner/addons/egress-proctor/gen/egress/v1"
+	"github.com/wrossmorrow/github-agent-runner/addons/egress-proctor/pkg/proctorclient"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
-// EgressGrant CR coordinates (agentrunner-envoyegress
-// egress.agentrunner.dev/v1alpha1). The hub decodes these objects as
+// EgressGrant CR coordinates (wrossmorrow/github-agent-runner
+// agentrunner.wrossmorrow.org/v1alpha1). The hub decodes these objects as
 // unstructured — it never imports upstream Go types and never writes the
 // grant lifecycle: the hub is not the grant writer. A denied sandbox host
 // records a pending EgressGrant (spec.state=pending with empty
 // spec.approvedBy, never enforced); the hub's job is the read/approve
 // surface only.
 const (
-	EgressGrantAPIGroup   = "egress.agentrunner.dev"
+	EgressGrantAPIGroup   = "agentrunner.wrossmorrow.org"
 	EgressGrantAPIVersion = "v1alpha1"
 	EgressGrantResource   = "egressgrants"
 )
@@ -410,8 +410,8 @@ type proctorClient interface {
 }
 
 // rpcEgressDecider applies decisions through the central proctor's
-// EgressService Approve/Deny RPCs (agentrunner-envoyegress v0.2.0
-// pkg/proctorclient) instead of JSON-patching the CR directly
+// EgressService Approve/Deny RPCs (github-agent-runner
+// addons/egress-proctor v0.8.0 pkg/proctorclient) instead of JSON-patching the CR directly
 // (--k8s-egress-proctor-approvals=rpc, issue #389). The TLS channel is
 // dialed lazily on the first decision and reused after that; a failed dial
 // is never cached, so a proctor that comes up later heals on retry.
@@ -591,7 +591,7 @@ func (d *rpcEgressDecider) mapProctorError(ctx context.Context, err error, names
 		}
 		return EgressGrant{}, err
 	case codes.PermissionDenied:
-		return EgressGrant{}, fmt.Errorf("%w: hub service account needs the %q verb on egress.agentrunner.dev egressgrants: %w", errEgressGrantRBAC, verb, err)
+		return EgressGrant{}, fmt.Errorf("%w: hub service account needs the %q verb on %s egressgrants: %w", errEgressGrantRBAC, verb, EgressGrantAPIGroup, err)
 	case codes.Unauthenticated:
 		return EgressGrant{}, fmt.Errorf("%w: the projected proctor token was rejected; the hub re-reads the token file on every RPC, so retrying picks up kubelet's rotation: %w", errEgressGrantProctorAuth, err)
 	default:

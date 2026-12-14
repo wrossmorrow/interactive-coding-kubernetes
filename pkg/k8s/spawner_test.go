@@ -2147,7 +2147,7 @@ func TestEgressBackendRenderAndValidation(t *testing.T) {
 		}
 		// The default decision-point image must be pinned (issue #386):
 		// :latest now resolves to the breaking v0.2.0 binary.
-		if dp.Image != "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.2.0" {
+		if dp.Image != "ghcr.io/wrossmorrow/agentrunner-egress-decision-point:0.8.0" {
 			t.Errorf("decision-point default image = %q, want pinned :0.2.0 tag", dp.Image)
 		}
 

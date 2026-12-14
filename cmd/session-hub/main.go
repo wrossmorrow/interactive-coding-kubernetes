@@ -23,7 +23,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
-	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/proctorclient"
+	"github.com/wrossmorrow/github-agent-runner/addons/egress-proctor/pkg/proctorclient"
 	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
@@ -97,7 +97,7 @@ func main() {
 		k8sEnvoyImage          = flag.String("k8s-envoy-image", envOr("K8S_ENVOY_IMAGE", k8s.DefaultEnvoyImage), "Envoy sidecar image when --k8s-egress-backend=envoy")
 		k8sDecisionPointImage  = flag.String("k8s-decision-point-image", envOr("K8S_DECISION_POINT_IMAGE", k8s.DefaultDecisionPointImage), "decision-point ext_proc sidecar image when --k8s-egress-backend=envoy")
 		k8sEgressProctorAddr   = flag.String("k8s-egress-proctor-address", envOr("K8S_EGRESS_PROCTOR_ADDRESS", k8s.DefaultEgressProctorAddress), "central proctor escalation gRPC host:port when --k8s-egress-backend=envoy")
-		k8sEgressProctorCA     = flag.String("k8s-egress-proctor-ca-configmap", envOr("K8S_EGRESS_PROCTOR_CA_CONFIGMAP", k8s.DefaultEgressProctorCAConfigMap), "ConfigMap name (sandbox namespace) holding the proctor TLS CA (ca.crt) for the mandatory decision-point v0.2.0 proctor channel (cluster-distributed; not release-prefixed)")
+		k8sEgressProctorCA     = flag.String("k8s-egress-proctor-ca-configmap", envOr("K8S_EGRESS_PROCTOR_CA_CONFIGMAP", k8s.DefaultEgressProctorCAConfigMap), "ConfigMap name (sandbox namespace) holding the proctor TLS CA (ca.crt) for the mandatory decision-point v0.8.0 proctor channel (cluster-distributed; not release-prefixed)")
 		k8sEgressProctorAud    = flag.String("k8s-egress-proctor-token-audience", envOr("K8S_EGRESS_PROCTOR_TOKEN_AUDIENCE", k8s.DefaultEgressProctorTokenAudience), "audience for the projected decision-point proctor token verified by the proctor's TokenReview when --k8s-egress-backend=envoy")
 		k8sEgressApprovals     = flag.String("k8s-egress-proctor-approvals", envOr("K8S_EGRESS_PROCTOR_APPROVALS", "patch"), "how the hub applies EgressGrant approve/deny decisions (issue #389): patch (default) JSON-patches the EgressGrant CR directly; rpc routes through the central proctor's EgressService Approve/Deny via pkg/proctorclient")
 		k8sEgressProctorCAFi   = flag.String("k8s-egress-proctor-ca-file", envOr("K8S_EGRESS_PROCTOR_CA_FILE", "/etc/proctor-ca/ca.crt"), "PEM CA bundle verifying the proctor's serving certificate for --k8s-egress-proctor-approvals=rpc (TLS-only; bearer tokens never ride plaintext)")

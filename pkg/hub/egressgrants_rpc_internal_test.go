@@ -19,8 +19,8 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	egressv1 "github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
-	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/proctorclient"
+	egressv1 "github.com/wrossmorrow/github-agent-runner/addons/egress-proctor/gen/egress/v1"
+	"github.com/wrossmorrow/github-agent-runner/addons/egress-proctor/pkg/proctorclient"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -61,7 +61,7 @@ func (f *fakeProctorClient) Deny(_ context.Context, p proctorclient.DenyParams) 
 }
 
 var rpcGrantGVR = schema.GroupVersionResource{
-	Group:    "egress.agentrunner.dev",
+	Group:    "agentrunner.wrossmorrow.org",
 	Version:  "v1alpha1",
 	Resource: "egressgrants",
 }
@@ -73,7 +73,7 @@ func rpcGrantObj(ns, name, state string) *unstructured.Unstructured {
 		spec["state"] = state
 	}
 	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "egress.agentrunner.dev/v1alpha1",
+		"apiVersion": "agentrunner.wrossmorrow.org/v1alpha1",
 		"kind":       "EgressGrant",
 		"metadata":   meta,
 		"spec":       spec,
