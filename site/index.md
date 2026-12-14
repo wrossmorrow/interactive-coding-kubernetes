@@ -3,7 +3,7 @@ layout: home
 
 hero:
   name: interactive-coding-kubernetes
-  text: The Kubernetes workbench for pi coding sessions
+  text: A Kubernetes workbench for pi coding sessions
   tagline: A model-agnostic control plane for interactive pi sessions — and the UI for an autonomous GitHub agent factory. Sandboxes hold zero cloud credentials.
   actions:
     - theme: brand
