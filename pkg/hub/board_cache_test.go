@@ -65,17 +65,20 @@ func TestBoardWarmHydrationEmptyRunsTerminal304Only(t *testing.T) {
 		t.Fatalf("envelope = %s, want runs_known:true for a definitively empty run set", snap.PRs[0].Data)
 	}
 
-	// Phase 2: a fresh replica (hub restart) hydrates from the snapshot; the
-	// hydrated runs etag makes every runs fetch a 304. After
-	// emptyRunsTerminalSweeps (3) sweeps the card must be vacuously terminal:
-	// polling stops, with zero fresh (non-304) runs fetches.
+	// Phase 2: a fresh replica (hub restart) hydrates from the snapshot. The
+	// hydrated runsFetched signal (RunsKnown) drives the vacuous-terminal
+	// streak; the peer's runs ETag is NOT replayed (#454: ETags are scoped
+	// to per-process auth tokens), so the first sweep issues exactly one
+	// fresh runs fetch and later sweeps 304 against the in-process ETag.
+	// After emptyRunsTerminalSweeps (3) sweeps the card must be vacuously
+	// terminal: polling stops, with no further runs fetches.
 	w2 := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithBoardCache(cache))
 	freshRuns := fetcher.callsFor("etag:runs:o/r#msha")
 	for i := 0; i < 3; i++ { // emptyRunsTerminalSweeps
 		w2.PollOnce(ctx)
 	}
-	if got := fetcher.callsFor("etag:runs:o/r#msha"); got != freshRuns {
-		t.Fatalf("fresh runs fetches = %d, want %d (304-only sweeps must not issue fresh runs fetches)", got, freshRuns)
+	if got := fetcher.callsFor("etag:runs:o/r#msha"); got != freshRuns+1 {
+		t.Fatalf("fresh runs fetches = %d, want %d (stored ETags are never replayed: the first sweep cold-fetches once, later sweeps 304 on the in-process ETag)", got, freshRuns+1)
 	}
 	pullCalls := fetcher.callsFor("pull:")
 	w2.PollOnce(ctx)
@@ -626,8 +629,8 @@ func TestRateLimitDeadlineFallback(t *testing.T) {
 // end to end: watcher w1 writes through to the store (repo/issue/PR rows with
 // the resolved release chip), then a fresh watcher w2 over a fresh fetcher
 // warm-hydrates from the same store — serving the cached release chip and
-// issue/PR data, sending every stored ETag, and issuing zero cold-start
-// FetchCompare probes.
+// issue/PR data WITHOUT replaying the stored ETags (token-scoped per
+// process, #454) and issuing zero cold-start FetchCompare probes.
 func TestBoardCacheHydrateWarmStart(t *testing.T) {
 	t.Parallel()
 	store := newStore(t)
@@ -699,13 +702,14 @@ func TestBoardCacheHydrateWarmStart(t *testing.T) {
 		seen[k] = v
 	}
 	f2.mu.Unlock()
-	for key, want := range map[string]string{
-		"tags:o/r":     rr.ETags["tags"],
-		"issue:o/r#10": ir.ETag,
-		"pull:o/r#9":   pr.ETags["pr"],
+	// Stored ETags are never replayed on warm hydration (#454: GitHub folds
+	// the auth token into its weak ETags, so another process's ETag is
+	// dead-on-arrival): every fetch goes out without If-None-Match.
+	for key := range map[string]bool{
+		"tags:o/r": true, "issue:o/r#10": true, "pull:o/r#9": true,
 	} {
-		if got := seen[key]; got != want {
-			t.Fatalf("etag sent for %s = %q, want stored %q", key, got, want)
+		if got := seen[key]; got != "" {
+			t.Fatalf("etag sent for %s = %q, want empty (stored ETags are token-scoped and never imported, #454)", key, got)
 		}
 	}
 	// The open-issues ETag is never persisted, so the warm start must re-fetch
@@ -1729,10 +1733,10 @@ func TestBoardPollStaleEnvelopeStillMergesRuns(t *testing.T) {
 // regression: on a multi-replica hub a webhook write-through lands on a
 // replica that never polls the repo — it holds payloads but no ETags — and
 // its upsert must not erase the ETags the polling replica persisted for the
-// same rows. After such a webhook, a fresh watcher hydrating from the same
-// store (a cold-starting pod after a restart) must 304 on every persisted
-// ETag kind on its first PollOnce, instead of cold-fetching the whole board
-// and burning the rate limit.
+// same rows (the store-side ETag-preserving merge). ETags are never
+// REPLAYED into another process (#454: they are token-scoped), so the
+// restarted watcher below still serves the hydrated payloads but sends no
+// If-None-Match on its first sweep.
 func TestBoardCacheWebhookWriteThroughKeepsPersistedETags(t *testing.T) {
 	t.Parallel()
 	store := newStore(t)
@@ -1810,9 +1814,10 @@ func TestBoardCacheWebhookWriteThroughKeepsPersistedETags(t *testing.T) {
 	}
 
 	// Watcher C is a restarted pod: fresh watcher + fresh fetcher whose
-	// server side holds exactly the ETags A generated. Its first sweep must
-	// be 304-only on every persisted ETag kind — no unconditional
-	// re-fetches.
+	// server side holds exactly the ETags A generated. It must NOT replay
+	// them: GitHub folds the auth token into its weak ETags, so A's ETags
+	// are dead-on-arrival under C's token (#454) — C cold-fetches every
+	// kind with no If-None-Match while still serving the hydrated payloads.
 	fc := newFakeBoardFetcher()
 	seedBoardCacheFetcher(fc)
 	fa.mu.Lock()
@@ -1830,21 +1835,9 @@ func TestBoardCacheWebhookWriteThroughKeepsPersistedETags(t *testing.T) {
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	fresh, notModified := 0, 0
 	for _, key := range warmKeys {
-		sent := fc.seenEtag[key]
-		if sent == "" {
-			t.Fatalf("warm start sent no If-None-Match for %s: the persisted ETag was lost across the webhook write-through (#444)", key)
+		if sent := fc.seenEtag[key]; sent != "" {
+			t.Fatalf("warm start replayed the persisted ETag for %s (%q): ETags are token-scoped per process and must never be imported (#454)", key, sent)
 		}
-		if fc.tegs[key] == sent {
-			// 304: the server ETag still matches what was sent.
-			notModified++
-			continue
-		}
-		fresh++
-		t.Errorf("%s: fresh fetch after warm start (etag moved %q -> %q), want a 304", key, sent, fc.tegs[key])
-	}
-	if fresh != 0 || notModified != len(warmKeys) {
-		t.Fatalf("warm start sweep: fresh=%d 304=%d, want fresh=0 304=%d (304-only sweep after webhook write-through)", fresh, notModified, len(warmKeys))
 	}
 }

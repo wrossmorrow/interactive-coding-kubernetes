@@ -106,9 +106,10 @@ func mustMarshalJSON(t *testing.T, v any) []byte {
 // carries no payload-level version, so applyBoardSnapshotLocked age-checks
 // its store-assigned changed_at stamp against the replica's last local
 // repo-row write (repoLocalAt). A row stamped at or before that write is
-// older than the local state and must never overwrite the local tags,
-// automerge policy, or ETags — even outside a sweep, where the peer-sync
-// catch-up has no fetchTags/fetchPolicy repair path.
+// older than the local state and must never overwrite the local tags or
+// automerge policy — even outside a sweep, where the peer-sync catch-up has
+// no fetchTags/fetchPolicy repair path. ETags are never imported from the
+// store at all (#454): they are token-scoped per process.
 func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 	t.Parallel()
 	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(state.NewMemoryBoardCacheStore()))
@@ -190,8 +191,10 @@ func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 	if got := w.tagsData["o/r"]; len(got) != 1 || got[0].Tag != "v1.0.0" {
 		t.Errorf("fresh row not applied: %+v", got)
 	}
-	if w.etags["tags:o/r"] != `W/"fresh-tags"` {
-		t.Errorf("fresh ETag not applied: %q", w.etags["tags:o/r"])
+	// ETags are token-scoped per process (#454): even a fresh, applicable
+	// row's ETags are never imported — the local ETags survive untouched.
+	if w.etags["tags:o/r"] != `W/"local-tags"` {
+		t.Errorf("fresh row imported a peer ETag: tags=%q, want the local `W/\"local-tags\"`", w.etags["tags:o/r"])
 	}
 	w.mu.Unlock()
 
@@ -228,9 +231,9 @@ func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 // high-water-mark guard (#441 review follow-up): repoLocalAt only covers
 // this replica's own write-throughs, so concurrent refreshers (PollOnce and
 // the peer-sync catch-up) loading v1/v2 of the same repo row outside w.mu
-// could apply them out of order and regress tags/policy/ETags to v1. Each
-// applied stamped store row must advance repoAppliedAt, and a row not
-// strictly newer than that mark must be skipped.
+// could apply them out of order and regress tags/policy. Each applied
+// stamped store row must advance repoAppliedAt, and a row not strictly
+// newer than that mark must be skipped.
 func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 	t.Parallel()
 	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(state.NewMemoryBoardCacheStore()))
@@ -256,10 +259,15 @@ func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 	if got := w.repoAppliedAt["o/r"]; !got.Equal(v2At) {
 		t.Fatalf("repoAppliedAt = %v, want %v", got, v2At)
 	}
+	// ETags are never imported from the shared store (#454): the v2 row's
+	// ETag must not land in w.etags.
+	if w.etags["tags:o/r"] != "" {
+		t.Errorf("applied row imported a peer ETag: %q, want none", w.etags["tags:o/r"])
+	}
 	w.mu.Unlock()
 
 	// The out-of-order v1 apply (an older row loaded before v2 committed,
-	// applied after) must be skipped: no tag/policy/ETag regression and no
+	// applied after) must be skipped: no tag/policy regression and no
 	// reported change.
 	if w.applyBoardSnapshotLocked(repoSnap("v1.0.0", `W/"v1"`, v1At), nil) {
 		t.Error("out-of-order v1 repo row reported a change; it must be skipped")
@@ -268,8 +276,8 @@ func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 	if got := w.tagsData["o/r"]; len(got) != 1 || got[0].Tag != "v2.0.0" {
 		t.Errorf("out-of-order v1 row regressed tags: %+v, want v2.0.0", got)
 	}
-	if w.etags["tags:o/r"] != `W/"v2"` {
-		t.Errorf("out-of-order v1 row regressed ETag: %q", w.etags["tags:o/r"])
+	if w.etags["tags:o/r"] != "" {
+		t.Errorf("out-of-order v1 row imported a peer ETag: %q, want none", w.etags["tags:o/r"])
 	}
 	w.mu.Unlock()
 
@@ -312,6 +320,194 @@ func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 		ChangedAt: v1At,
 	}}}, nil) {
 		t.Fatal("first row for a fresh repo must apply")
+	}
+}
+
+// ---------- Process-local ETags (#454) ----------
+
+// peerETagSnapshot is the #454 test snapshot: one repo row, one issue row,
+// and one merged PR row, each carrying the ETags a PEER process minted under
+// its own auth token, plus full payloads for every applied cache column.
+func peerETagSnapshot(t *testing.T) *state.BoardCacheSnapshot {
+	t.Helper()
+	return &state.BoardCacheSnapshot{
+		Repos: []state.RepoCacheRecord{{
+			Repo:            "o/r",
+			Forge:           boardCacheForge,
+			ETags:           map[string]string{"tags": `W/"peer-tags"`, "policy": `W/"peer-policy"`, "open_issues": `W/"peer-issues"`},
+			Tags:            mustMarshalJSON(t, []BoardRelease{{Tag: "v1.0.0"}}),
+			AutomergePolicy: mustMarshalJSON(t, &AutomergePolicy{BlockedPaths: []string{"docs/"}}),
+		}},
+		Issues: []state.IssueCacheRecord{{
+			Repo: "o/r", Forge: boardCacheForge, Number: 7,
+			ETag: `W/"peer-issue"`,
+			Data: mustMarshalJSON(t, &IssueInfo{Number: 7, State: "open"}),
+		}},
+		PRs: []state.PRCacheRecord{{
+			Repo: "o/r", Forge: boardCacheForge, Number: 42,
+			HeadSHA:        "headsha",
+			MergeCommitSHA: "mergesha",
+			ETags: map[string]string{
+				"pr": `W/"peer-pr"`, "files": `W/"peer-files"`, "pr-reviews": `W/"peer-reviews"`,
+				"checks": `W/"peer-checks"`, "runs": `W/"peer-runs"`,
+			},
+			Data: mustMarshalJSON(t, prCacheEnvelope{
+				Pull:      &PullInfo{Number: 42, State: "closed", Merged: true, HeadSHA: "headsha", MergeCommitSHA: "mergesha", UpdatedAt: "2026-01-01T00:00:00Z"},
+				Files:     []string{"a.go"},
+				Reviews:   []PullReview{{ID: 1, State: "APPROVED", SubmittedAt: "2026-01-01T00:00:00Z"}},
+				Checks:    []CheckRunInfo{{Id: 5, Name: "ci"}},
+				Runs:      []ActionsRunInfo{{Name: "build", CreatedAt: "2026-01-01T00:00:00Z"}},
+				RunsKnown: true,
+			}),
+		}},
+	}
+}
+
+// TestApplyBoardSnapshotNeverImportsPeerETags is the #454 regression:
+// GitHub's REST API folds the auth token into its weak ETags, so ETags in
+// the shared store belong to whichever process wrote them. applyBoardSnapshotLocked
+// must apply every payload column of a snapshot (tags, policy, issue info,
+// PR pull/files/reviews/checks/runs) while leaving w.etags strictly
+// process-local: importing a peer's (or a pre-restart process's) ETags
+// destroyed each replica's warm 304 set and burned the rate limit on
+// cross-token 304→200 bounces.
+func TestApplyBoardSnapshotNeverImportsPeerETags(t *testing.T) {
+	t.Parallel()
+	t.Run("direct apply", func(t *testing.T) {
+		w := NewTaskWatcher(nil, nil, 0, WithBoardCache(state.NewMemoryBoardCacheStore()))
+		if !w.applyBoardSnapshotLocked(peerETagSnapshot(t), nil) {
+			t.Fatal("snapshot with new payloads must report a change")
+		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		// Payloads apply in full.
+		if got := w.tagsData["o/r"]; len(got) != 1 || got[0].Tag != "v1.0.0" {
+			t.Errorf("tags not applied: %+v", got)
+		}
+		if !w.tagsFetched["o/r"] {
+			t.Error("tagsFetched not set")
+		}
+		if p := w.policyData["o/r"]; p == nil || len(p.BlockedPaths) != 1 || p.BlockedPaths[0] != "docs/" {
+			t.Errorf("policy not applied: %+v", p)
+		}
+		if w.issueData["o/r#7"] == nil {
+			t.Error("issue payload not applied")
+		}
+		if w.prData["o/r#42"] == nil || !w.prData["o/r#42"].Merged {
+			t.Error("PR payload not applied")
+		}
+		if got := w.filesData["o/r#42"]; len(got) != 1 || got[0] != "a.go" {
+			t.Errorf("files not applied: %+v", got)
+		}
+		if got := w.reviewsData["o/r#42"]; len(got) != 1 || got[0].ID != 1 {
+			t.Errorf("reviews not applied: %+v", got)
+		}
+		if got := w.checksData["o/r#headsha"]; len(got) != 1 || got[0].Id != 5 {
+			t.Errorf("checks not applied: %+v", got)
+		}
+		if got := w.runsData["o/r#mergesha"]; len(got) != 1 || got[0].Name != "build" {
+			t.Errorf("runs not applied: %+v", got)
+		}
+		if !w.runsFetched["o/r#mergesha"] {
+			t.Error("runsFetched not set")
+		}
+		// No ETag of any kind is imported — the w.etags map stays empty.
+		if len(w.etags) != 0 {
+			t.Errorf("peer ETags imported into w.etags: %v", w.etags)
+		}
+	})
+	t.Run("warm hydration", func(t *testing.T) {
+		// Warm hydration (restart into a store populated by a previous
+		// process): the stored ETags belong to the dead process's token and
+		// must never be restored.
+		store := state.NewMemoryBoardCacheStore()
+		ctx := context.Background()
+		snap := peerETagSnapshot(t)
+		for _, rec := range snap.Repos {
+			if err := store.UpsertRepo(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, rec := range snap.Issues {
+			if err := store.UpsertIssue(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, rec := range snap.PRs {
+			if err := store.UpsertPR(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+		if !w.hydrateBoardCache(ctx) {
+			t.Fatal("hydration of new payloads must report a change")
+		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if len(w.etags) != 0 {
+			t.Errorf("hydration imported ETags into w.etags: %v", w.etags)
+		}
+		if got := w.tagsData["o/r"]; len(got) != 1 || got[0].Tag != "v1.0.0" {
+			t.Errorf("hydrated tags not applied: %+v", got)
+		}
+		if w.issueData["o/r#7"] == nil {
+			t.Error("hydrated issue payload not applied")
+		}
+		if w.prData["o/r#42"] == nil {
+			t.Error("hydrated PR payload not applied")
+		}
+	})
+}
+
+// TestBoardCacheETagsNotExchangedBetweenWatchers is the cross-replica half
+// of the #454 regression: two watchers (replicas) sharing one board cache
+// store must never exchange ETags. Watcher A writes through its own
+// token-scoped ETags, watcher B writes through ITS OWN incompatible ones,
+// and A's next refresh applies B's payloads (tags/policy flow across
+// replicas as designed) while A's w.etags keep A's original values — so A's
+// next fetch still sends A's own ETags and can 304 instead of burning a
+// 200 on a dead cross-token ETag.
+func TestBoardCacheETagsNotExchangedBetweenWatchers(t *testing.T) {
+	t.Parallel()
+	store := state.NewMemoryBoardCacheStore()
+	ctx := context.Background()
+	a := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+	b := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+
+	// Replica A fetches and writes through its own ETag set.
+	a.mu.Lock()
+	a.etags["tags:o/r"] = `W/"a-tags"`
+	a.etags["policy:o/r"] = `W/"a-policy"`
+	a.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}}
+	a.mu.Unlock()
+	a.upsertRepoCache(ctx, "o/r")
+
+	// Replica B (a different token) writes through its own incompatible
+	// ETag set. Sleep so B's store-changed_at stamp is strictly after A's
+	// repoLocalAt anchor — otherwise A's stale guard would skip B's row for
+	// clock granularity, not cross-token ETag policy.
+	time.Sleep(2 * time.Millisecond)
+	b.mu.Lock()
+	b.etags["tags:o/r"] = `W/"b-tags"`
+	b.etags["policy:o/r"] = `W/"b-policy"`
+	b.tagsData["o/r"] = []BoardRelease{{Tag: "v2.0.0"}}
+	b.mu.Unlock()
+	b.upsertRepoCache(ctx, "o/r")
+
+	// A's refresh applies B's row (B stamped later): payloads propagate...
+	a.refreshUnclaimedRepos(ctx, nil)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if got := a.tagsData["o/r"]; len(got) != 1 || got[0].Tag != "v2.0.0" {
+		t.Errorf("peer payload did not propagate to A: %+v, want v2.0.0", got)
+	}
+	// ...but A's ETags keep their ORIGINAL values: A's next fetch would
+	// still send A's own ETags, not B's dead-on-arrival cross-token ones.
+	if a.etags["tags:o/r"] != `W/"a-tags"` {
+		t.Errorf("A imported B's tags ETag: %q, want `W/\"a-tags\"`", a.etags["tags:o/r"])
+	}
+	if a.etags["policy:o/r"] != `W/"a-policy"` {
+		t.Errorf("A imported B's policy ETag: %q, want `W/\"a-policy\"`", a.etags["policy:o/r"])
 	}
 }
 
