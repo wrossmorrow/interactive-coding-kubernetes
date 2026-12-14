@@ -40,6 +40,10 @@ features:
 <p class="ick-lead">Live GitHub issues, PRs, check statuses, reviews, and attached agent runs in one view.</p>
 <img src="/images/factory-board.png" alt="Factory board showing issues, PRs, check statuses, and agent runs" class="ick-frame" />
 
+<h2>Plan Issue Chains</h2>
+<p class="ick-lead">Read-only planner sessions draft multi-issue dependency chains you can review, submit, and queue for autonomous solving directly from the UI.</p>
+<img src="/images/chained-issues.png" alt="Planner session drafting a chained set of dependent GitHub issues" class="ick-frame" />
+
 <h2>Flow DAG &amp; Causal Lineage</h2>
 <p class="ick-lead">Release-banded pipeline from planner sessions through issues, PRs, pre-release audits, and tags — hover any node to highlight its full upstream and downstream lineage.</p>
 <div class="ick-grid-2">
@@ -54,7 +58,20 @@ features:
 </div>
 
 <h2>Interactive Sessions</h2>
-<p class="ick-lead">Per-session Kubernetes sandboxes with live streaming, tool-call telemetry, pause/resume, and forking.</p>
-<img src="/images/sessions.png" alt="Interactive pi session view with sidebar, live transcript, and controls" class="ick-frame" />
+<p class="ick-lead">Per-session Kubernetes sandboxes with live pod provisioning events, streaming tool calls, pause/resume, and forking.</p>
+<div class="ick-grid-2">
+  <div>
+    <img src="/images/interactive-session.png" alt="Interactive pi coding session in a Kubernetes sandbox" class="ick-frame" />
+    <p class="ick-caption">Interactive pi session running inside an isolated sandbox pod.</p>
+  </div>
+  <div>
+    <img src="/images/session-launch-events.png" alt="Live Kubernetes pod events streamed during sandbox provisioning" class="ick-frame" />
+    <p class="ick-caption">Inline Kubernetes events stream scheduling, image pulls, and readiness while a sandbox starts.</p>
+  </div>
+</div>
+
+<h2>Live Transcripts from CI Runners</h2>
+<p class="ick-lead">Real-time streaming transcripts, tool-call durations, and compute telemetry archived from autonomous GitHub Actions runner pods.</p>
+<img src="/images/sessions.png" alt="Live transcript and telemetry streamed from a CI runner session" class="ick-frame" />
 
 </div>

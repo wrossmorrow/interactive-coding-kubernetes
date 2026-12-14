@@ -149,6 +149,8 @@ provisioning banner. Two properties keep it cheap and honest:
   `enabled: false` — never 502 — so the provisioning banner latches its
   detail closed instead of retrying against a persistent failure.
 
+<img src="/images/session-launch-events.png" alt="Live Kubernetes events streamed in the provisioning banner while a sandbox pod starts" class="ick-frame" />
+
 ## See also
 
 - [MCP and telemetry](/guide/mcp-and-telemetry) — how the same archive that

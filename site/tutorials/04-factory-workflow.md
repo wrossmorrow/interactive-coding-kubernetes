@@ -54,6 +54,8 @@ Two guardrails worth internalizing before you rely on the loop:
   `just check`, `node --test ui/app.test.mjs`) is what the solve session runs
   before finishing, so a good draft is the cheapest quality gate in the loop.
 
+<img src="/images/chained-issues.png" alt="Planner session drafting a dependency chain of GitHub issues" class="ick-frame" />
+
 ## 2. Solve / Fix — issues become PRs
 
 On the factory board, each issue card carries **Solve** (and, for PR cards
@@ -85,6 +87,8 @@ behalf:
   `.github/automerge-policy.json` decides what the label may do (the
   `blockedPaths` list keeps authz-sensitive files off the automerge track;
   a PR touching them cannot automerge and needs a human).
+
+<img src="/images/sessions.png" alt="Live transcript streamed from an autonomous CI runner solve session" class="ick-frame" />
 
 ## 3. Review — the wake-up loop
 
