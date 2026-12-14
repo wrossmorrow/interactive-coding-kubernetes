@@ -650,3 +650,117 @@ func TestBoardCacheSyncHydrateReleaseProjectionsSurvive(t *testing.T) {
 		t.Fatalf("hydration rewrote the cleared row: (%q, %v)", tag, resolved)
 	}
 }
+
+// TestBoardCacheSyncInvalidatedKeyNotResurrectedByPeerRow is the #445 review
+// regression: within ONE snapshot apply, the Repos-loop tag-set invalidation
+// clears the in-memory chip and queues the PR for write-through, but the
+// PRs loop of the same apply may then re-apply a stale resolved projection
+// from a lagging peer row (changed_at inside the refresh window, payload
+// unchanged so the updated_at stale guard never fires), and the flush would
+// re-persist that resurrected state with a fresh changed_at — re-propagating
+// the stale chip cluster-wide. The apply must skip release projections for
+// exactly the keys it invalidated, and the flush must persist the clear.
+func TestBoardCacheSyncInvalidatedKeyNotResurrectedByPeerRow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	merged := &PullInfo{Number: 9, Title: "merged PR", State: "closed", Merged: true,
+		MergeCommitSHA: "m1", HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z"}
+
+	// Replica A holds the chip for PR 9 and writes both rows through.
+	fa := newReplicaTestFetcher()
+	wa := NewTaskWatcher(nil, fa, 0, WithBoardCache(store))
+	wa.mu.Lock()
+	wa.prData["o/r#9"] = merged
+	wa.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
+	wa.tagsFetched["o/r"] = true
+	wa.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
+	wa.releaseDone["o/r#9"] = true
+	wa.mu.Unlock()
+	wa.upsertRepoCache(ctx, "o/r")
+	wa.upsertPRCache(ctx, "o/r", 9)
+
+	// Replica B hydrates the chip + resolution.
+	wb := NewTaskWatcher(nil, newReplicaTestFetcher(), 0, WithBoardCache(store))
+	wb.hydrateBoardCache(ctx)
+
+	// A pushes an out-of-order (mid-list) tag: full invalidation clears
+	// A's chip and writes the cleared row through.
+	fa.mu.Lock()
+	fa.tags["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}}
+	fa.mu.Unlock()
+	if !wa.fetchTags(ctx, "o/r") {
+		t.Fatal("out-of-order tag push did not report a change")
+	}
+
+	// A lagging replica C (never refreshed) webhook-write-throughs its
+	// stale state, re-stamping the store row to the chip + resolved=true
+	// with a fresh changed_at. The PR payload is unchanged, so the row is
+	// NOT stale by the updated_at guard on any replica.
+	wc := NewTaskWatcher(nil, newReplicaTestFetcher(), 0, WithBoardCache(store))
+	wc.mu.Lock()
+	wc.prData["o/r#9"] = merged
+	wc.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
+	wc.releaseDone["o/r#9"] = true
+	wc.mu.Unlock()
+	wc.upsertPRCache(ctx, "o/r", 9)
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "v1.0.0" || !resolved {
+		t.Fatalf("lagging peer's write-through did not re-stamp the row: (%q, %v)", tag, resolved)
+	}
+
+	// B's refresh loads A's tag row + C's stale row in ONE snapshot: the
+	// repos loop invalidates B's chip and queues PR 9, and the PRs loop
+	// must NOT re-apply C's stale resolved projection — the flush then
+	// persists the clear, not the resurrected state.
+	if !wb.refreshUnclaimedRepos(ctx, nil) {
+		t.Error("refresh must report the tag-set change")
+	}
+	wb.mu.Lock()
+	bChip := wb.releaseData["o/r#9"]
+	bDone := wb.releaseDone["o/r#9"]
+	wb.mu.Unlock()
+	if bChip != nil || bDone {
+		t.Fatalf("invalidation was undone by the peer's stale row: chip=%+v done=%v", bChip, bDone)
+	}
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || resolved {
+		t.Fatalf("store row after refresh = (%q, %v), want (\"\", false): the stale projection must not be re-propagated", tag, resolved)
+	}
+}
+
+// TestBoardCacheSyncResolvedUnreleasedChipDeleteMarksChanged covers the
+// review nit: an applied resolved-unreleased row that DELETES an in-memory
+// chip must mark the apply changed (like the unresolved branch and the
+// chip-setting branch), or the peer-sync catch-up path suppresses the
+// board_updated re-broadcast and connected browsers keep rendering the chip.
+func TestBoardCacheSyncResolvedUnreleasedChipDeleteMarksChanged(t *testing.T) {
+	t.Parallel()
+	wb := NewTaskWatcher(nil, newReplicaTestFetcher(), 0)
+	envData, err := json.Marshal(prCacheEnvelope{Pull: &PullInfo{
+		Number: 9, State: "closed", Merged: true, MergeCommitSHA: "m1",
+		HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wb.mu.Lock()
+	wb.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
+	wb.releaseDone["o/r#9"] = true
+	wb.mu.Unlock()
+	snap := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{{
+		Repo: "o/r", Number: 9, Forge: boardCacheForge,
+		ReleaseResolved: true, Data: envData,
+	}}}
+	if !wb.applyBoardSnapshotLocked(snap, nil) {
+		t.Fatal("resolved-unreleased row deleting an in-memory chip did not mark the apply changed")
+	}
+	wb.mu.Lock()
+	chip := wb.releaseData["o/r#9"]
+	done := wb.releaseDone["o/r#9"]
+	wb.mu.Unlock()
+	if chip != nil {
+		t.Fatalf("resolved-unreleased row did not clear the chip: %+v", chip)
+	}
+	if !done {
+		t.Fatal("resolved-unreleased row did not set releaseDone")
+	}
+}

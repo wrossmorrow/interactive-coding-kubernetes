@@ -245,8 +245,20 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // affected PR numbers accumulate in releaseInvalidatedPending for the
 // lock-releasing callers to write through (flushReleaseInvalidation) — a peer's
 // stale resolved=true row must not survive in the store, or warm hydration
-// resurrects it on restart.
+// resurrects it on restart. The same call's PRs loop skips the release
+// projections of exactly those keys, so a stale peer row landing in the same
+// snapshot cannot resurrect the just-cleared state.
+// invalidation write-through (flushReleaseInvalidation); the affected keys
+// are tracked in releaseInvalidatedKeys so the PRs loop of the SAME call
+// skips re-applying release projections for them — a lagging peer whose
+// stale resolved=true webhook write-through lands in the same snapshot is
+// not newer by the payload updated_at guard (the webhook never changed the
+// PR payload), so without the skip it would resurrect the exact state the
+// invalidation just cleared in memory and the flush would re-persist it
+// cluster-wide with a fresh changed_at. A post-invalidation resolution
+// re-marks releaseDone on the next sweep.
 func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
+	w.releaseInvalidatedKeys = map[string]bool{}
 	changed := false
 	now := time.Now()
 	for _, rec := range snap.Repos {
@@ -286,16 +298,22 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 					// An applied row whose tag set differs carries the same
 					// invalidation semantics as the local fetchTags path (#445):
 					// capture prev before overwriting and invalidate BEFORE the
-					// snapshot's Issues/PRs loops apply the row payloads — the peer
-					// wrote those rows after its own invalidation (fetchTags'
-					// write-back order), so they are applied last and can never be
-					// undone by this invalidation. Without it a replica holding
+					// snapshot's Issues/PRs loops apply the row payloads. The
+					// affected keys are also recorded in
+					// releaseInvalidatedKeys, which the PRs loop honors: a peer
+					// row in the same snapshot cannot resurrect the invalidated
+					// state even when its payload is not stale by the
+					// updated_at guard (a lagging replica's stale webhook
+					// write-through). Without it a replica holding
 					// releaseDone/chip state for the old tag set would re-persist it
 					// on its next write-through, stranding released PRs in
 					// UNRELEASED. On warm hydration this is a no-op (the release
 					// maps start empty), so freshly hydrated chips survive.
 					if affected := w.invalidateReleaseCacheForRepoLocked(rec.Repo, prev, tags); len(affected) > 0 {
-						w.releaseInvalidatedPending[rec.Repo] = append(w.releaseInvalidatedPending[rec.Repo], affected...)
+						for _, pr := range affected {
+							w.releaseInvalidatedPending[rec.Repo] = append(w.releaseInvalidatedPending[rec.Repo], pr)
+							w.releaseInvalidatedKeys[fmt.Sprintf("%s#%d", rec.Repo, pr)] = true
+						}
 					}
 				}
 				w.tagsData[rec.Repo] = tags
@@ -483,6 +501,19 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		// peer's cleared rows one-way, and its next write-through resurrects
 		// resolved=true over Postgres, stranding the released PR in UNRELEASED
 		// for every replica).
+		//
+		// Keys invalidated by THIS call's Repos loop (releaseInvalidatedKeys)
+		// skip the projections entirely: their in-memory state was just
+		// cleared by the invalidation, and a peer row in the same snapshot
+		// carrying a stale resolved projection is not stale by the updated_at
+		// guard (invalidation write-throughs preserve the PR payload, so their
+		// updated_at ties with the cached record) — re-applying it here would
+		// resurrect the cleared state and flushReleaseInvalidation would
+		// re-persist it cluster-wide with a fresh changed_at. The genuine
+		// resolution re-marks the projection on the next sweep.
+		if w.releaseInvalidatedKeys[key] {
+			continue
+		}
 		if rec.ReleaseTag != "" {
 			if existing := w.releaseData[key]; existing == nil ||
 				existing.Tag != rec.ReleaseTag || existing.Name != rec.ReleaseTag {
@@ -498,6 +529,7 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 			w.releaseDone[key] = true
 			if !stale && w.releaseData[key] != nil {
 				delete(w.releaseData, key)
+				changed = true
 			}
 		} else if !stale {
 			// The store says unresolved: no chip is possible either. Apply the
@@ -528,7 +560,11 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 // flushReleaseInvalidation writes the release projections cleared by an
 // applied shared store snapshot (releaseInvalidatedPending) through to the
 // store via upsertPRCache, exactly like fetchTags' write-back after its own
-// invalidation. Must be called WITHOUT w.mu held (upsertPRCache takes it).
+// invalidation. The pending keys were also skipped by the same call's PRs
+// loop (releaseInvalidatedKeys), so the in-memory projections for them are
+// the cleared state upsertPRCache writes — a peer's stale resolved projection
+// from the snapshot can never be re-applied and re-persisted here. Must be
+// called WITHOUT w.mu held (upsertPRCache takes it).
 func (w *TaskWatcher) flushReleaseInvalidation(ctx context.Context) {
 	w.mu.Lock()
 	store := w.boardCache
