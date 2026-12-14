@@ -580,6 +580,23 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 // releaseInvalidatedPending while this flush was writing (a fresh tag-set
 // invalidation on a concurrently loaded snapshot) stays in the skip set for
 // its own flush. Must be called WITHOUT w.mu held (upsertPRCache takes it).
+//
+// KNOWN RESIDUAL WINDOW (deliberate trade-off, #445 review): the skip set is
+// time-boxed and only closes the INTRA-flush window. Pruning the keys here
+// re-opens the resurrection window one step later for rows that arrive AFTER
+// the flush lands: a lagging peer whose stale resolved=true in-memory
+// projection is re-persisted by an unrelated webhook write-through
+// (board_webhooks.go / taskwatcher.go call upsertPRCache, which always
+// re-persists the peer's ReleaseTag/ReleaseDone) can land in the store after
+// this prune and be re-applied by the next refreshUnclaimedRepos — the
+// updated_at stale guard cannot tell it apart (the invalidation
+// write-throughs preserve the PR payload, so the timestamps tie),
+// releaseData/releaseDone come back, and releaseDone blocks re-resolution
+// until the next tag-set change. Fully closing this needs a fencing token
+// (e.g. an invalidation generation/epoch stored with the PR row and checked
+// on apply), not a skip set; the skip set is pruned here anyway because
+// keeping it indefinitely would permanently block genuine post-invalidation
+// resolutions, which the regression test below requires.
 func (w *TaskWatcher) flushReleaseInvalidation(ctx context.Context) {
 	w.mu.Lock()
 	store := w.boardCache
@@ -610,6 +627,12 @@ func (w *TaskWatcher) flushReleaseInvalidation(ctx context.Context) {
 				}
 			}
 			if !repended {
+				// Prune trade-off (see the KNOWN RESIDUAL WINDOW note above):
+				// after this delete, a lagging peer's stale resolved=true row
+				// arriving in the store post-flush can be re-applied by the next
+				// refresh — indistinguishable by the updated_at guard. A fencing
+				// token would be needed to close that window; pruning anyway is
+				// required so genuine post-invalidation resolutions re-apply.
 				delete(w.releaseInvalidatedKeys, fmt.Sprintf("%s#%d", repo, pr))
 			}
 		}
