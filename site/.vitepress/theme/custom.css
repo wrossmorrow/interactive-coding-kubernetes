@@ -1,0 +1,28 @@
+/* Brand styling for the interactive-coding-kubernetes docs site. */
+:root {
+  --vp-c-brand-1: #3451b2;
+  --vp-c-brand-2: #3a5bc7;
+  --vp-c-brand-3: #5672cd;
+}
+
+.dark {
+  --vp-c-brand-1: #a8b1ff;
+  --vp-c-brand-2: #8f9aff;
+  --vp-c-brand-3: #c8d1ff;
+}
+
+.ick-block {
+  border: 1px solid var(--vp-c-divider);
+  border-left: 4px solid var(--vp-c-brand-1);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin: 16px 0;
+}
+
+.ick-block-tip {
+  border-left-color: var(--vp-c-green-1, #16a34a);
+}
+
+.ick-block-warning {
+  border-left-color: var(--vp-c-yellow-1, #d97706);
+}

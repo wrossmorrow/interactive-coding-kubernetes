@@ -1,0 +1,97 @@
+# Tutorial 02 — Production: HA + OAuth
+
+This tutorial takes the [Tutorial 01](/tutorials/01-first-k8s-deploy) install
+to a production posture: identity-aware auth, durable Postgres state with
+multi-replica hubs, and the GitHub App webhook receiver.
+
+## 1. Auth behind an identity-injecting gateway
+
+The hub ships a fail-closed trusted-proxy identity contract. Set `auth.mode:
+proxy-headers` and put the hub behind **oauth2-proxy** (or any gateway that
+injects identity headers — Envoy OIDC, IAP, etc.):
+
+```yaml
+auth:
+  mode: proxy-headers
+  userHeader: X-Forwarded-User      # default; falls back to emailHeader
+  emailHeader: X-Forwarded-Email    # default
+  allowedUsers:                     # optional allowlist (user or email, case-insensitive)
+    - you@example.com
+  logoutUrl: https://<oauth2-proxy-host>/oauth2/sign_out
+```
+
+Behavior:
+
+- Every public UI, API, and SSE route requires the user header — missing/empty
+  → `401`, not in `allowedUsers` → `403`.
+- `GET /api/me` returns `{ "user", "email", "logoutUrl" }` (or
+  `{ "authMode": "none" }` when disabled); the UI header shows the signed-in
+  user with a sign-out link when `logoutUrl` is set.
+- `/internal/*`, `/mcp`, and health endpoints are never gated — they keep
+  their own bearer tokens.
+- An unknown `auth.mode` is rejected at startup and fails closed.
+
+## 2. Durable archive + Postgres state, 2 hub replicas
+
+```yaml
+gcs:
+  bucket: your-session-archive-bucket
+
+postgres:
+  enabled: true
+  existingSecret: my-cluster-app   # secret with a `uri` key holding the Postgres URL
+
+hub:
+  replicas: 2
+  tokenSigningKey:
+    existingSecret: hub-token-signing
+```
+
+- `postgres.existingSecret` names an existing Secret whose **`uri`** key is
+  injected as the connection URL — e.g. the CNPG `<cluster>-app` secret.
+  (An inline `postgres.url` also works; prefer the Secret for anything
+  non-dev.)
+- With Postgres enabled it becomes the source of truth for session metadata
+  and enables the durable event log with cross-replica SSE fan-out
+  (LISTEN/NOTIFY) and `Last-Event-ID` replay.
+- The supported HA shape is `hub.replicas > 1` + `postgres.enabled` +
+  `hub.tokenSigningKey.existingSecret` (stateless per-session token
+  verification across replicas).
+
+## 3. GitHub App webhook receiver
+
+For event-driven board/PR updates, enable the HMAC-verified webhook receiver
+at `POST /webhooks/github`:
+
+```yaml
+githubWebhook:
+  existingSecret: github-webhook   # Secret whose `secret` key holds the HMAC secret
+
+sandbox:
+  githubApp:
+    enabled: true
+    appId: "<app id>"
+    installationId: "<installation id>"
+```
+
+- `githubWebhook.existingSecret` is injected as `GITHUB_WEBHOOK_SECRET`; when
+  set, `POST /webhooks/github` is enabled (an empty secret keeps the route at
+  404). Configure your GitHub App's webhook to point at that URL.
+- `sandbox.githubApp` supplies the interactive GitHub App identity
+  (`appId` / `installationId`, PEM key material via the chart's Secret/
+  ConfigMap values) used for in-sandbox GitHub access — including the
+  policy-gated in-pod `gh-broker` listener on `127.0.0.1:8585` (EGR-15b).
+
+## Verify
+
+```bash
+kubectl -n session-system rollout status deploy/session-hub
+kubectl get networkpolicy -n <sandbox-namespace>   # sandbox-isolation present
+```
+
+Open the UI through your oauth2-proxy-protected gateway: unauthenticated
+requests to `/api/sessions` should return `401`, and a signed-in browser
+should show your user in the header with the sign-out link.
+
+For the full operator guide (egress-gate, dynamic grants, split listeners,
+analyst mode), see the [README](https://github.com/wrossmorrow/interactive-coding-kubernetes/blob/main/README.md).
