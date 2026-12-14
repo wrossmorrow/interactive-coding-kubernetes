@@ -5,6 +5,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // TestBoardPollLeaderLockSQLShape pins the claim path's SQL discipline
@@ -55,6 +58,106 @@ func TestBoardPollLeaderLockSQLShape(t *testing.T) {
 	if _, err := tryBoardPollLock(ctx, q3); !errors.Is(err, boom) {
 		t.Fatalf("tryBoardPollLock err = %v, want %v", err, boom)
 	}
+}
+
+// --- Liveness probe unit tests (no live database) ---
+
+// fakeProbeRow is a pgx.Row carrying a single int (the SELECT 1 probe shape).
+type fakeProbeRow struct {
+	val int
+	err error
+}
+
+func (r *fakeProbeRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	target, ok := dest[0].(*int)
+	if !ok {
+		return errors.New("fakeProbeRow: scan target is not *int")
+	}
+	*target = r.val
+	return nil
+}
+
+// fakeProbeQuerier records the contexts and SQL the liveness probe sends;
+// ctxErrs snapshots ctx.Err() at query time (the probe's defer cancel() has
+// fired by the time the caller asserts).
+type fakeProbeQuerier struct {
+	sqls   []string
+	ctxs   []context.Context
+	ctxErr []error
+	row    pgx.Row
+}
+
+func (f *fakeProbeQuerier) QueryRow(ctx context.Context, sql string, _ ...any) pgx.Row {
+	f.sqls = append(f.sqls, sql)
+	f.ctxs = append(f.ctxs, ctx)
+	f.ctxErr = append(f.ctxErr, ctx.Err())
+	return f.row
+}
+
+// TestBoardPollConnAlive pins the bounded liveness probe: one `SELECT 1`
+// round trip on a detached (caller-cancel-immune) context bounded by
+// boardPollLivenessTimeout, with any error or unexpected row meaning
+// leadership lost.
+func TestBoardPollConnAlive(t *testing.T) {
+	t.Parallel()
+
+	// Healthy probe: SELECT 1 scans to 1, the probe context carries a
+	// bounded deadline within the documented window, and the SQL is the
+	// liveness statement (never an advisory-lock call — re-claiming here
+	// would race a legitimate peer).
+	q := &fakeProbeQuerier{row: &fakeProbeRow{val: 1}}
+	if !boardPollConnAlive(context.Background(), q, boardPollLivenessTimeout) {
+		t.Fatal("boardPollConnAlive = false on a healthy probe, want true")
+	}
+	if len(q.sqls) != 1 || q.sqls[0] != boardPollLivenessSQL {
+		t.Fatalf("probe SQL = %v, want [%s]", q.sqls, boardPollLivenessSQL)
+	}
+	deadline, ok := q.ctxs[0].Deadline()
+	if !ok {
+		t.Fatal("probe context has no deadline: the round trip must be bounded")
+	}
+	if d := time.Until(deadline); d <= 0 || d > boardPollLivenessTimeout {
+		t.Fatalf("probe deadline in %v, want (0, %v]", d, boardPollLivenessTimeout)
+	}
+
+	// A failed round trip (closed/half-open connection, dead backend,
+	// timeout surfaced by the context) means leadership lost, never a
+	// panic or hang.
+	boom := errors.New("connection reset by peer")
+	if boardPollConnAlive(context.Background(), &fakeProbeQuerier{row: &fakeProbeRow{err: boom}}, boardPollLivenessTimeout) {
+		t.Fatal("boardPollConnAlive = true on a probe error, want false (leadership lost)")
+	}
+
+	// An already-cancelled caller context must NOT read as leadership
+	// loss: the probe detaches from it (WithoutCancel) and stays bounded.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	q3 := &fakeProbeQuerier{row: &fakeProbeRow{val: 1}}
+	if !boardPollConnAlive(cancelled, q3, boardPollLivenessTimeout) {
+		t.Fatal("boardPollConnAlive = false under a cancelled caller ctx, want true (probe must detach)")
+	}
+	if q3.ctxErr[0] != nil {
+		t.Fatalf("probe ctx err at query time = %v, want nil (detached from the cancelled parent)", q3.ctxErr[0])
+	}
+
+	// A probe timeout actually fires: a query that blocks past the timeout
+	// yields false instead of hanging the poll tick (short timeout keeps
+	// this deterministic and fast).
+	if boardPollConnAlive(context.Background(), &blockingProbeQuerier{}, 20*time.Millisecond) {
+		t.Fatal("boardPollConnAlive = true on a timed-out probe, want false")
+	}
+}
+
+// blockingProbeQuerier is a wakeLockQuerier whose QueryRow blocks until the
+// probe context expires, then fails like a real client-side cancel would.
+type blockingProbeQuerier struct{}
+
+func (b *blockingProbeQuerier) QueryRow(ctx context.Context, _ string, _ ...any) pgx.Row {
+	<-ctx.Done()
+	return &fakeProbeRow{err: ctx.Err()}
 }
 
 // TestPostgresBoardPollLeaderLockSharesPool pins that the lock rides the
@@ -136,6 +239,78 @@ func TestPostgresBoardPollLeaderLockContention(t *testing.T) {
 	}
 	if !claimedB {
 		t.Fatal("B TryClaim claimed = false, want true after A released")
+	}
+	releaseB()
+}
+
+// TestPostgresBoardPollLeaderLockSilentBackendDeath verifies the bounded
+// liveness probe against a live database: a Postgres-side backend kill
+// (restart/failover/pg_terminate_backend analogue) releases the session-level
+// advisory lock without the holder's pgconn ever flipping IsClosed() on its
+// own, so the holder's next TryClaim must observe the loss via the probe and
+// report claimed=false — a peer can then claim.
+func TestPostgresBoardPollLeaderLockSilentBackendDeath(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	lockA := NewPostgresBoardPollLeaderLock(s)
+	lockB := NewPostgresBoardPollLeaderLock(s)
+
+	releaseA, claimedA, err := lockA.TryClaim(ctx)
+	if err != nil {
+		t.Fatalf("A TryClaim: %v", err)
+	}
+	if !claimedA {
+		t.Fatal("A TryClaim claimed = false, want true on a free lock")
+	}
+
+	// Kill A's backend server-side, the way a failover or
+	// pg_terminate_backend would: Postgres releases the session-level
+	// advisory lock; the holder's pgconn stays locally "open" until touched.
+	lockA.mu.Lock()
+	pinned := lockA.held
+	lockA.mu.Unlock()
+	if pinned == nil {
+		t.Fatal("A holds no pinned connection while claiming leadership")
+	}
+	var pid int
+	if err := pinned.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatalf("pg_backend_pid: %v", err)
+	}
+	var terminated bool
+	if err := s.pool.QueryRow(ctx, "SELECT pg_terminate_backend($1)", pid).Scan(&terminated); err != nil {
+		t.Fatalf("pg_terminate_backend: %v", err)
+	}
+	if !terminated {
+		t.Skip("pg_terminate_backend declined (insufficient privileges for this backend)")
+	}
+
+	// A's next TryClaim liveness probe must observe the dead backend and
+	// report leadership lost — not the stale claimed=true forever.
+	releaseA2, claimedA2, err := lockA.TryClaim(ctx)
+	if err != nil {
+		t.Fatalf("A holder TryClaim after backend kill: %v", err)
+	}
+	if claimedA2 {
+		t.Fatal("A holder TryClaim claimed = true after backend kill, want false (leadership lost)")
+	}
+	if releaseA2 != nil {
+		t.Fatal("A got a non-nil release alongside claimed=false after backend kill")
+	}
+	if lockA.LeaderAlive() {
+		t.Fatal("A LeaderAlive = true after losing leadership")
+	}
+
+	// The stale release func A still holds must stay safe to call (idempotent,
+	// best-effort on the dead connection) and return the connection to the pool.
+	releaseA()
+
+	// B claims on its next tick: the lock is genuinely free after the kill.
+	releaseB, claimedB, err := lockB.TryClaim(ctx)
+	if err != nil {
+		t.Fatalf("B TryClaim after A's backend kill: %v", err)
+	}
+	if !claimedB {
+		t.Fatal("B TryClaim claimed = false, want true after A's backend released the lock")
 	}
 	releaseB()
 }

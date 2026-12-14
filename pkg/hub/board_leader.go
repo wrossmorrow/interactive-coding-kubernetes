@@ -20,7 +20,8 @@ type BoardPollLeaderLock interface {
 	// implementation returns the same release func with claimed=true and
 	// acts as a liveness check — a subsequent call reports claimed=false
 	// once leadership is lost (e.g. the pinned connection behind a Postgres
-	// advisory lock died and Postgres auto-released it). claimed=false with
+	// advisory lock died — the bounded liveness round trip fails — and
+	// Postgres auto-released the lock). claimed=false with
 	// a nil error means a peer holds the claim (or leadership was lost):
 	// the caller should skip its GitHub work. A non-nil error reports a
 	// claim failure; callers decide the fallback (TaskWatcher fails open:
@@ -78,11 +79,11 @@ func (w *TaskWatcher) ensureBoardLeader(ctx context.Context) bool {
 			return true
 		}
 		if !claimed {
-			// Leadership is gone: the pinned connection behind the advisory
-			// lock died (Postgres auto-released it) or a peer legitimately
-			// holds the claim. Drop the stale claim and stop polling until a
-			// later tick re-acquires — avoiding a second poller until the
-			// lock is genuinely free.
+			// Leadership is gone: the liveness probe on the pinned connection
+			// failed (the backend died and Postgres auto-released the advisory
+			// lock) or a peer legitimately holds the claim. Drop the stale
+			// claim and stop polling until a later tick re-acquires — avoiding
+			// a second poller until the lock is genuinely free.
 			held()
 			w.mu.Lock()
 			w.boardLeaderRelease = nil

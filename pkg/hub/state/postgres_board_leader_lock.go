@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -21,6 +22,17 @@ const boardPollLeaderLockKey int64 = 2
 const (
 	boardPollTryLockSQL = `SELECT pg_try_advisory_lock($1)`
 	boardPollUnlockSQL  = `SELECT pg_advisory_unlock($1)`
+	// boardPollLivenessSQL is the bounded round-trip probe sent on the
+	// pinned connection of a held claim: a pgconn-level closed-check alone
+	// can never observe a silently dead backend (pgconn flips IsClosed() only
+	// when its own status field changes, and nothing touches the pinned
+	// connection in steady state), so leadership liveness needs a real
+	// round trip to detect Postgres restarts/failovers/backend kills that
+	// silently released the session-level advisory lock.
+	boardPollLivenessSQL = `SELECT 1`
+	// boardPollLivenessTimeout bounds the liveness round trip so a half-open
+	// connection costs one failed probe per tick instead of hanging.
+	boardPollLivenessTimeout = 3 * time.Second
 )
 
 // PostgresBoardPollLeaderLock is the Postgres implementation of the hub
@@ -38,11 +50,16 @@ const (
 // a peer's next TryClaim acquires it — self-healing, no lease table.
 //
 // Liveness: a TryClaim call from the current holder is idempotent and acts
-// as a liveness check — a pgconn-level closed-check on the pinned
-// connection (no round trip). If the connection died, the advisory lock has
-// already been auto-released by Postgres, so TryClaim reports
-// claimed=false (leadership gone) instead of attempting a fresh claim; the
-// caller returns to follower mode and may re-claim on a later tick.
+// as a liveness check — a bounded SELECT 1 round trip on the pinned
+// connection (3s timeout), preceded by the cheap pgconn closed-check. Any
+// probe failure (closed connection, dead or unreachable backend, timeout)
+// means the session-level advisory lock is gone — Postgres auto-released it
+// when the backend died — so TryClaim reports claimed=false (leadership
+// gone) instead of attempting a fresh claim; the caller returns to follower
+// mode and may re-claim on a later tick. A silently dead backend (restart,
+// failover, pg_terminate_backend, idle reaping) that a closed-check alone
+// could never observe is thereby converted into at most one failed liveness
+// probe per poll interval.
 type PostgresBoardPollLeaderLock struct {
 	pool *pgxpool.Pool
 
@@ -72,12 +89,31 @@ func tryBoardPollLock(ctx context.Context, q wakeLockQuerier) (bool, error) {
 	return claimed, nil
 }
 
+// boardPollConnAlive runs the bounded liveness round trip on the pinned
+// connection of a held claim. Any error — including the pgconn error a
+// silently dead backend surfaces on read, or a context deadline — means the
+// session is gone and Postgres has released the advisory lock, so the caller
+// must treat it as leadership lost. The probe context is detached from the
+// caller's ctx (a cancelled tick ctx must not read as leadership loss) and
+// bounded by the caller-supplied timeout (boardPollLivenessTimeout in
+// production; short in tests).
+func boardPollConnAlive(ctx context.Context, q wakeLockQuerier, timeout time.Duration) bool {
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	var one int
+	if err := q.QueryRow(probeCtx, boardPollLivenessSQL).Scan(&one); err != nil {
+		return false
+	}
+	return one == 1
+}
+
 // TryClaim implements BoardPollLeaderLock. Three cases:
 //
 //   - This instance already holds a LIVE claim: the call is
 //     holder-idempotent and returns the same release func with
-//     claimed=true — it is also the liveness check (a closed pinned
-//     connection means Postgres auto-released the lock).
+//     claimed=true — it is also the liveness check (a bounded SELECT 1
+//     round trip on the pinned connection; any probe failure means the
+//     backend died and Postgres auto-released the lock).
 //   - This instance does not hold a claim: pin a pool connection and
 //     attempt the non-blocking advisory lock. claimed=false (nil error)
 //     means a peer holds the claim.
@@ -89,18 +125,24 @@ func tryBoardPollLock(ctx context.Context, q wakeLockQuerier) (bool, error) {
 func (l *PostgresBoardPollLeaderLock) TryClaim(ctx context.Context) (func(), bool, error) {
 	l.mu.Lock()
 	if l.held != nil {
-		if l.held.Conn().IsClosed() {
-			// The pinned connection is gone: Postgres already auto-released
-			// the session-level advisory lock when it closed, so leadership
-			// is genuinely lost. Drop the stale state and report a follower
-			// outcome (no fresh claim here — the caller returns to follower
-			// mode and re-claims on a later tick).
+		conn, rel := l.held, l.release
+		// Bounded round-trip liveness probe (the closed-check alone cannot
+		// observe a silently dead backend): the closed-check is a cheap
+		// short-circuit, and boardPollConnAlive does the real round trip.
+		alive := !conn.Conn().IsClosed() && boardPollConnAlive(ctx, conn, boardPollLivenessTimeout)
+		if !alive {
+			// The pinned connection is closed or the probe failed: Postgres
+			// released the session-level advisory lock (connection close or
+			// backend death), so leadership is genuinely lost. Drop the stale
+			// state and report a follower outcome (no fresh claim here — the
+			// caller returns to follower mode and re-claims on a later tick;
+			// the release func it already holds still returns the connection
+			// to the pool best-effort).
 			l.held = nil
 			l.release = nil
 			l.mu.Unlock()
 			return nil, false, nil
 		}
-		rel := l.release
 		l.mu.Unlock()
 		return rel, true, nil
 	}
@@ -142,10 +184,13 @@ func (l *PostgresBoardPollLeaderLock) TryClaim(ctx context.Context) (func(), boo
 	return release, true, nil
 }
 
-// LeaderAlive reports whether this lock instance currently holds a live
-// board-poll leader claim: a pinned connection that is still open (and thus
-// still holds the session-level advisory lock). A false result means
-// leadership was never held or was lost when the pinned connection died.
+// LeaderAlive reports whether this lock instance currently holds a board-poll
+// leader claim whose pinned connection is locally still open (and thus, as
+// far as this replica knows, still holds the session-level advisory lock).
+// This is a cheap local closed-check with no round trip; the authoritative
+// detection of a silently dead backend lives in TryClaim's bounded liveness
+// probe. A false result means leadership was never held or was lost when the
+// pinned connection closed.
 func (l *PostgresBoardPollLeaderLock) LeaderAlive() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
