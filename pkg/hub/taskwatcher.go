@@ -474,7 +474,29 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	// write-through (board_updated + LoadBoardCacheSince, with
 	// StartPeerSync covering between-tick events).
 	if !w.ensureBoardLeader(ctx) {
-		if w.refreshUnclaimedRepos(ctx, nil) && w.hub != nil {
+		refreshed := w.refreshUnclaimedRepos(ctx, nil)
+		// Followers run the same eviction pass on the same per-tick cadence
+		// as the leader: refreshUnclaimedRepos/applyBoardSnapshotLocked keep
+		// adding prData/issueData/checksData/runsData/filesData/reviewsData/
+		// releaseData entries for every distinct repo#PR / repo#SHA the leader
+		// writes through, so without an eviction pass a long-lived follower
+		// replica's in-memory board would grow monotonically and never evict.
+		// The card set is derived exactly as handleBoard does (local session
+		// index -> boardViews, including synthesized zero-session backlog
+		// cards), so entries referenced by the board this replica serves are
+		// retained and everything else is evictable (all evicted maps are
+		// pure re-fetchable cache data — see pruneUnreferencedLocked). Like
+		// the leader's pass, this must not mark the refresh changed nor
+		// broadcast: the eviction never alters the rendered board.
+		if w.hub != nil {
+			if metas := w.hub.listSessionMetas(ctx); metas != nil {
+				cards := w.boardViews(w.hub.normalizeSessions(ctx, metas))
+				w.mu.Lock()
+				w.pruneUnreferencedLocked(cards)
+				w.mu.Unlock()
+			}
+		}
+		if refreshed && w.hub != nil {
 			w.hub.broadcastBoardUpdate()
 		}
 		return

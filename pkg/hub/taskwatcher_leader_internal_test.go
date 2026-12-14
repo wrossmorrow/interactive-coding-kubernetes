@@ -216,3 +216,66 @@ func TestPollOnceBoardLeaderLockErrorFailsOpen(t *testing.T) {
 		t.Fatal("watcher stopped polling on a leader-lock error; expected fail-open (always poll)")
 	}
 }
+
+// Follower cache eviction: a non-leader replica runs the same eviction pass
+// as the leader, so entries orphaned between leader elections (head-SHA
+// rotation, vanished cards) do not accumulate forever on a long-lived
+// follower — while entries referenced by the live board (including records
+// the leader writes through via the shared board cache) are retained.
+func TestPollOnceBoardLeaderFollowerPrunesOrphanedCache(t *testing.T) {
+	t.Parallel()
+	srv, store := newPruneTestServer(t)
+	now := time.Now().UTC().Format(time.RFC3339)
+	seedPruneMeta(t, store, sessions.Metadata{
+		SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusPaused, UpdatedAt: now, PRNumber: 52, IssueNumber: 200,
+	})
+	cache := state.NewMemoryBoardCacheStore()
+	claim := &boardClaimState{}
+	lockA := &sharedBoardLeaderLock{id: 1, claim: claim}
+	lockB := &sharedBoardLeaderLock{id: 2, claim: claim}
+	fA := newLeaderTestFetcher()
+	fB := newLeaderTestFetcher()
+	fA.inner.issues["o/r#200"] = &IssueInfo{Number: 200, State: "open"}
+	wA := NewTaskWatcher(srv, fA, 0, WithBoardCache(cache), WithBoardPollLeaderLock(lockA))
+	wB := NewTaskWatcher(srv, fB, 0, WithBoardCache(cache), WithBoardPollLeaderLock(lockB))
+	ctx := context.Background()
+
+	// Leader sweep + first follower tick: the follower hydrates its board
+	// from the shared cache without issuing any GitHub fetches.
+	wA.PollOnce(ctx)
+	wB.PollOnce(ctx)
+	if got := fB.callsNow(); got != 0 {
+		t.Fatalf("follower issued %d GitHub fetches while a peer held the board-poll claim, want 0", got)
+	}
+
+	// Simulate orphan growth accumulated on the follower (e.g. a card whose
+	// PR vanished between the leader's elections): PR 99 is not on any
+	// current card and never existed in the shared store, so no refresh
+	// path can re-add it.
+	wB.mu.Lock()
+	wB.prData["o/r#99"] = &PullInfo{Number: 99, State: "open", Base: "main", HeadSHA: "h99"}
+	wB.checksData["o/r#h99"] = []CheckRunInfo{{Id: 99, Name: "ci", Conclusion: "success"}}
+	wB.etags["pr:o/r#99"] = `"etag-99"`
+	wB.mu.Unlock()
+
+	// Next follower tick: the eviction pass runs on the follower path too.
+	wB.PollOnce(ctx)
+
+	wB.mu.Lock()
+	defer wB.mu.Unlock()
+	if _, ok := wB.prData["o/r#99"]; ok {
+		t.Fatal("follower retained an orphaned prData entry; the follower eviction pass did not run")
+	}
+	if _, ok := wB.checksData["o/r#h99"]; ok {
+		t.Fatal("follower retained an orphaned checksData entry; the follower eviction pass did not run")
+	}
+	if _, ok := wB.etags["pr:o/r#99"]; ok {
+		t.Fatal("follower retained an orphaned pr etag; the follower eviction pass did not run")
+	}
+	// Entries referenced by the live board survive the follower's eviction
+	// pass: the leader's write-through issue record for the on-board card.
+	if wB.issueData["o/r#200"] == nil {
+		t.Fatal("follower evicted a live issue record referenced by an on-board card")
+	}
+}
