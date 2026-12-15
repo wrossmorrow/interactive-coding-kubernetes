@@ -4922,6 +4922,27 @@ test("Submit as Issue falls back to the current meta's repo when the session met
   assert.equal(env.element("#im-repo").value, "owner/repo", "repo prefilled from the current-meta fallback");
 });
 
+// Same regression (#487), other direction: board cards open the modal for a
+// planner session that may NOT be the currently selected one. When that
+// session's meta and the card repo are both empty, the modal must fail closed
+// to an empty repo instead of prefilling the viewed session's repo (which
+// would file the issue in the wrong repo).
+test("Submit as Issue does not leak the current meta's repo for a non-current session (#487)", async () => {
+  const transcript = { messages: [{ role: "assistant", content: [{ type: "text", text: "Title: Other session\n\n## Problem\nDifferent planner session." }] }] };
+  const env = await bootApp({
+    meResponse: writeMe,
+    transcriptResponses: [transcript],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+  });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Submit as Issue"), { what: "topbar planner controls" });
+  // H.currentId stays 'sess_1' (the viewed session); open the modal for a
+  // stranger session with an empty repo and no card fallback.
+  vm.runInContext("H.sessions.set('sess_other', { session_id: 'sess_other', repo: '', updated_at: '' })", env.context);
+  await vm.runInContext("openSubmitIssueModal('sess_other', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  assert.equal(env.element("#im-repo").value, "", "repo left empty rather than another session's repo");
+});
+
 test("Submit as Issue falls back to full message when the draft is unstructured", async () => {
   const unstructured = "Just a plain paragraph with no structure at all.";
   const env = await bootApp({
