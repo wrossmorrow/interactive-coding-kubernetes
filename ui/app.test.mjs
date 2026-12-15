@@ -10220,10 +10220,11 @@ test("k8s events: the slow banner renders the pod timeline, names the last reaso
   await waitFor(() => env.element("#provision-banner").hidden === false, { what: "provision banner" });
   await waitFor(() => env.element("#provision-events").hidden === false, { what: "inline events feed shown" });
   const rows = findChildrenByClass(env.element("#provision-events"), "k8s-event");
-  assert.equal(rows.length, 2, "both pod events rendered inline");
-  assert.equal(findChildrenByClass(env.element("#provision-events"), "k8s-event-warning").length, 1, "Warning row emphasized");
-  assert.ok(textTree(env.element("#provision-events")).includes("FailedScheduling"), "timeline names the Warning reason");
-  assert.ok(textTree(env.element("#provision-events")).includes("Pulling"), "timeline names the status reason");
+  assert.equal(rows.length, 1, "exactly one headline row inline (the latest event only)");
+  assert.ok(textTree(rows[0]).includes("Pulling"), "headline names the latest event reason");
+  assert.ok(!textTree(rows[0]).includes("FailedScheduling"), "earlier Warning event not repeated inline");
+  assert.ok(!textTree(rows[0]).includes("Pulling image gcr.io/base"), "no message caption in the headline");
+  assert.ok(textTree(rows[0]).includes("view all…"), "trailing hint points at the events modal");
   const podCall = env.k8sEventsCalls().find((c) => c.url.includes("object="));
   assert.ok(podCall && podCall.url.includes(`object=${KE_POD}`), "query carries the PodName-style pod name");
   assert.equal(podCall.url.includes("namespace="), false, "no hardcoded namespace on the banner query");
@@ -10234,6 +10235,24 @@ test("k8s events: the slow banner renders the pod timeline, names the last reaso
   const n = env.k8sEventsCalls().length;
   await new Promise((r) => setTimeout(r, 250));
   assert.equal(env.k8sEventsCalls().length, n, "banner feed poll stopped with the banner");
+});
+
+test("k8s events: clicking the banner headline opens the detailed events modal", async () => {
+  const env = await bootApp(startingOpts({
+    provisionSlowMs: 100,
+    k8sEventsResponse: (url) => (url.includes("object=")
+      ? keEnabled([keWarn(), { ...keWarn({ type: "Normal", reason: "Pulling", message: "Pulling image gcr.io/base", count: 1 }) }])
+      : keEnabled()),
+  }));
+  await waitFor(() => env.element("#provision-events").hidden === false, { what: "inline events feed shown" });
+  assert.equal(env.element("#k8s-events-modal").hidden, true, "modal starts closed");
+  const rows = findChildrenByClass(env.element("#provision-events"), "k8s-event");
+  assert.equal(rows.length, 1, "single headline row");
+  rows[0].click();
+  assert.equal(env.element("#k8s-events-modal").hidden, false, "headline click opens the events modal");
+  await waitFor(() => findChildrenByClass(env.element("#k8s-events-body"), "k8s-event").length === 1, { what: "modal detail row painted" });
+  assert.ok(textTree(env.element("#k8s-events-body")).includes("FailedScheduling"), "modal keeps the full-detail Warning line");
+  assert.ok(textTree(env.element("#k8s-events-body")).includes("0/3 nodes are available"), "modal row keeps the message");
 });
 
 test("k8s events: the failed-provisioning banner retains the last Warning and stops polling", async () => {
