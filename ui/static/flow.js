@@ -1275,9 +1275,13 @@ function renderDeployModal(d) {
   row("running", running || "—");
   if (Number(d.helm_revision) > 0) row("helm revision", `rev ${d.helm_revision}`);
   body.append(grid);
-  if (d.run_url) {
+  // run_url is CI-supplied (POST /internal/deployments) and only validated
+  // for presence; restrict the anchor to http(s) so a javascript:/data: URL
+  // can never become a clickable script-execution link in the drawer.
+  const ciRunURL = String(d.run_url || "").trim();
+  if (/^https?:\/\//i.test(ciRunURL)) {
     const run = el("a", "deploy-detail-run", "CI run ↗");
-    run.href = String(d.run_url);
+    run.href = ciRunURL;
     run.target = "_blank";
     run.rel = "noopener";
     body.append(run);

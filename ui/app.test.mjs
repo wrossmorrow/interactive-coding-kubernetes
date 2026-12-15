@@ -10540,3 +10540,44 @@ test("deployment drawer omits the events link when the k8s-events surface is dis
   env.element("#deploy-modal-close").click();
   assert.equal(env.element("#deploy-modal").hidden, true, "drawer closed");
 });
+
+test("deploy drawer restricts the CI run link to http(s) run_url schemes (issue #498 review)", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowDeployBoard(), k8sEventsResponse: keEnabled() });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  const body = env.element("#deploy-modal-body");
+  const render = (over) => env.context.renderDeployModal(flowDeploySummary(over));
+  const runLinks = () => findChildrenByClass(body, "deploy-detail-run");
+  render({ run_url: "javascript:alert(1)" });
+  assert.equal(runLinks().length, 0, "javascript: scheme dropped");
+  render({ run_url: "data:text/html,<script>alert(1)</script>" });
+  assert.equal(runLinks().length, 0, "data: scheme dropped");
+  render({ run_url: "ftp://ci.example.com/run/9" });
+  assert.equal(runLinks().length, 0, "non-http(s) scheme dropped");
+  render({ run_url: " http://ci.example.com/run/9 " });
+  assert.equal(runLinks().length, 1, "http scheme kept");
+  assert.equal(runLinks()[0].href, "http://ci.example.com/run/9", "href trimmed");
+  render({});
+  assert.equal(runLinks().length, 1, "https fixture keeps its link");
+  assert.equal(runLinks()[0].href, "https://ci.example.com/run/9", "https href unchanged");
+  render({ run_url: "" });
+  assert.equal(runLinks().length, 0, "empty run_url renders no link");
+});
+
+test("k8s events: a scoped modal open survives a still-in-flight boot check (issue #498 review)", async () => {
+  let resolveBoot;
+  const gate = new Promise((r) => { resolveBoot = r; });
+  const env = await bootApp({ k8sEventsResponse: async () => { await gate; return keEnabled(); } });
+  await waitFor(() => env.k8sEventsCalls().length >= 1, { what: "boot probe in flight" });
+  // The drawer quick-filter scopes to "apps" — not in the dropdown (which is
+  // still unpopulated while the boot probe pends) — while that probe is open.
+  env.context.openK8sEventsModal({ namespace: "apps", object: "alpha-repo" });
+  assert.equal(env.element("#ke-namespace").value, "apps", "scoped selection set synchronously at open");
+  // The probe resolves now: k8sEventsBootCheck() completes and re-populates
+  // the <select> (replaceChildren), which wipes the injected option. The
+  // open's .then must re-apply the scope so the first query stays scoped.
+  resolveBoot();
+  await waitFor(() => env.k8sEventsCalls().some((c) => c.url.includes("namespace=apps") && c.url.includes("object=alpha-repo")), { what: "scoped query after boot completes" });
+  assert.equal(env.element("#ke-namespace").value, "apps", "selection preserved across the boot re-populate");
+  env.element("#k8s-events-modal-close").click();
+  assert.equal(env.element("#k8s-events-modal").hidden, true, "modal closed");
+});

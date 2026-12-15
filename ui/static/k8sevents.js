@@ -220,33 +220,37 @@ function k8sEventsPollTick() {
   k8sEventsSyncTimers(); // re-derive: the state may have moved on since the last sync
 }
 
+// Apply a drawer-scoped namespace selection to the <select>. The quick-filter
+// link (issue #498) may scope a namespace that is not in the
+// k8s-event-namespaces dropdown (independent hub flags). A real <select>
+// refuses a non-matching value assignment, so inject a temporary option
+// first — otherwise the query silently loses the namespace.
+function k8sEventsApplyNamespaceScope(scope) {
+  const sel = $("#ke-namespace");
+  if (!sel) return;
+  const ns = scope && scope.namespace ? String(scope.namespace) : "";
+  if (ns) {
+    let found = false;
+    for (const o of sel.children) if (o && o.value === ns) { found = true; break; }
+    if (!found) {
+      const opt = el("option");
+      opt.textContent = ns;
+      opt.value = ns;
+      sel.append(opt);
+    }
+    sel.value = ns;
+  } else {
+    // Plain open (no scope): reset to "All namespaces" so a previous
+    // drawer-scoped selection doesn't linger.
+    sel.value = "";
+  }
+}
+
 function openK8sEventsModal(scope) {
   k8sEventsObjectScope = String((scope && scope.object) || "");
   showOnlyModal("k8s-events-modal");
   k8sEventsPopulateNamespaces();
-  // The drawer quick-filter (issue #498) may scope a namespace that is not in
-  // the k8s-event-namespaces dropdown (independent hub flags). A real
-  // <select> refuses a non-matching value assignment, so inject a temporary
-  // option first — otherwise the query silently loses the namespace.
-  const sel = $("#ke-namespace");
-  if (sel) {
-    const ns = scope && scope.namespace ? String(scope.namespace) : "";
-    if (ns) {
-      let found = false;
-      for (const o of sel.children) if (o && o.value === ns) { found = true; break; }
-      if (!found) {
-        const opt = el("option");
-        opt.textContent = ns;
-        opt.value = ns;
-        sel.append(opt);
-      }
-      sel.value = ns;
-    } else {
-      // Plain open (no scope): reset to "All namespaces" so a previous
-      // drawer-scoped selection doesn't linger.
-      sel.value = "";
-    }
-  }
+  k8sEventsApplyNamespaceScope(scope);
   void k8sEventsEnsureEnabled().then((on) => {
     if (!k8sEventsModalIsOpen()) return;
     if (!on) {
@@ -254,6 +258,12 @@ function openK8sEventsModal(scope) {
       if (body) { body.replaceChildren(); body.append(el("div", "dim", "Kubernetes events are not enabled on this hub.")); }
       return;
     }
+    // If the boot probe was still in flight at open time, its completion
+    // re-populated the <select> (replaceChildren), which wipes the scoped
+    // injection above; re-apply the scope before the first refresh so the
+    // query stays scoped to the drawer's namespace instead of silently
+    // broadening to all namespaces.
+    k8sEventsApplyNamespaceScope(scope);
     void k8sEventsRefreshModal();
     k8sEventsSyncTimers();
   });
