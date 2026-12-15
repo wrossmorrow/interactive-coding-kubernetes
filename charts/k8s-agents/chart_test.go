@@ -1281,6 +1281,19 @@ func TestMultipleStoreBackendsFailRender(t *testing.T) {
 			set:   []string{"abs.container=c"},
 			wantS: absContainerRequiresLocator,
 		},
+		{
+			// Only SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT supply a
+			// locator; other SESSION_ABS_* extraEnv names (no locator) must not
+			// exempt the guard or the hub would still log.Fatalf at startup.
+			name:  "abs.container with extraEnv SESSION_ABS_INSECURE_HTTP only",
+			set:   []string{"abs.container=c", "extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "extraEnv[0].value=true"},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			name:  "abs.container with extraEnv SESSION_ABS_CONTAINER only",
+			set:   []string{"abs.container=c", "extraEnv[0].name=SESSION_ABS_CONTAINER", "extraEnv[0].value=c"},
+			wantS: absContainerRequiresLocator,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := []string{"template", "rel", ".", "--namespace", "session-system"}
@@ -1309,9 +1322,11 @@ func TestSingleStoreBackendsRenderCleanly(t *testing.T) {
 		"abs-with-aux":      {"--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "abs.container=c", "--set", "abs.endpoint=http://azurite:10000/devstoreaccount1"},
 		"abs-insecure-http": {"--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "abs.container=c", "--set", "abs.insecureHttp=true"},
 		// abs.container without a chart-level locator fails the render unless
-		// SESSION_ABS_* is supplied via extraEnv (the guard cannot see it).
-		"abs-container-extraEnv-escape": {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "--set", "extraEnv[0].value=https://example.blob.core.windows.net"},
-		"all-empty":                     nil,
+		// the locator itself (SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT)
+		// is supplied via extraEnv (the guard cannot see it).
+		"abs-container-extraEnv-escape":          {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "--set", "extraEnv[0].value=https://example.blob.core.windows.net"},
+		"abs-container-extraEnv-endpoint-escape": {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ENDPOINT", "--set", "extraEnv[0].value=http://azurite:10000/devstoreaccount1"},
+		"all-empty":                              nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			out := renderChart(t, args...)

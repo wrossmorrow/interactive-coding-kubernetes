@@ -22,13 +22,15 @@
 {{- end }}
 {{- /* And the other hub startup check (log.Fatalf "--abs-container requires
        --abs-account-url (or --abs-endpoint)..."): abs.container without a
-       locator crashes the pod post-render. The only escape hatch is wiring
-       SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT via extraEnv, which the
-       chart cannot see, so an extraEnv-supplied SESSION_ABS_* name exempts the
-       guard. */}}
+       locator crashes the pod post-render. The only escape hatch is wiring the
+       locator itself — SESSION_ABS_ACCOUNT_URL or SESSION_ABS_ENDPOINT — via
+       extraEnv, which the chart cannot see, so an extraEnv entry with one of
+       those two names exempts the guard. Other SESSION_ABS_* names (e.g.
+       SESSION_ABS_INSECURE_HTTP, SESSION_ABS_CONTAINER) carry no locator and
+       must not exempt it. */}}
 {{- $absEnvWired := false }}
 {{- range .Values.extraEnv }}
-{{- if and (hasKey . "name") (contains "SESSION_ABS_" (toString .name)) }}{{- $absEnvWired = true }}{{- end }}
+{{- if and (hasKey . "name") (or (eq (toString .name) "SESSION_ABS_ACCOUNT_URL") (eq (toString .name) "SESSION_ABS_ENDPOINT")) }}{{- $absEnvWired = true }}{{- end }}
 {{- end }}
 {{- if and (not (empty $abs.container)) (empty $abs.accountUrl) (empty $abs.endpoint) (not $absEnvWired) }}
 {{ fail "abs.container requires abs.accountUrl (or abs.endpoint) to locate the blob storage account; set one of them (or wire SESSION_ABS_ACCOUNT_URL/SESSION_ABS_ENDPOINT via extraEnv)" }}
