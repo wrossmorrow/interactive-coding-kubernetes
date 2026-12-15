@@ -1211,21 +1211,86 @@ func TestABSStorageEnvRendering(t *testing.T) {
 	}
 }
 
-// TestMultipleStoreBucketsRenderAndHubRejectsAtStartup documents the issue
-// #481 exclusivity posture: the chart renders gcs.bucket and s3.bucket
-// together (no hard fail), and the hub binary rejects the combination at
-// startup (validateStoreFlags in cmd/session-hub/main.go).
-func TestMultipleStoreBucketsRenderAndHubRejectsAtStartup(t *testing.T) {
-	out := renderChart(t,
-		"--set", "gcs.bucket=gs-bucket",
-		"--set", "s3.bucket=s3-bucket",
-	)
-	for _, want := range []string{
-		"- name: SESSION_GCS_BUCKET\n              value: \"gs-bucket\"",
-		"- name: SESSION_S3_BUCKET\n              value: \"s3-bucket\"",
+// TestMultipleStoreBackendsFailRender proves (issue #490) that setting more
+// than one session-archive backend fails the render at deploy time (instead
+// of rendering cleanly and crashing the hub pod later), and that partial
+// ABS configurations (auxiliary flags without abs.container) fail too. The
+// render-time guards mirror validateStoreFlags in cmd/session-hub/main.go.
+func TestMultipleStoreBackendsFailRender(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	const mutuallyExclusive = "mutually exclusive; set at most one"
+	const absAuxRequiresContainer = "require abs.container"
+	for _, tc := range []struct {
+		name  string
+		set   []string
+		wantS string // substring the error must contain
+	}{
+		{
+			name:  "gcs+s3",
+			set:   []string{"gcs.bucket=a", "s3.bucket=b"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "gcs+abs",
+			set:   []string{"gcs.bucket=a", "abs.container=c"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "s3+abs",
+			set:   []string{"s3.bucket=b", "abs.container=c"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "all three",
+			set:   []string{"gcs.bucket=a", "s3.bucket=b", "abs.container=c"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "abs.accountUrl without abs.container",
+			set:   []string{"abs.accountUrl=https://example.blob.core.windows.net"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			name:  "abs.endpoint without abs.container",
+			set:   []string{"abs.endpoint=http://azurite:10000/devstoreaccount1"},
+			wantS: absAuxRequiresContainer,
+		},
 	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("multi-store render missing %q, got:\n%s", want, out)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"template", "rel", ".", "--namespace", "session-system"}
+			for _, kv := range tc.set {
+				args = append(args, "--set", kv)
+			}
+			out, err := exec.Command(helm, args...).CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected %v to fail the render, got:\n%s", tc.set, out)
+			}
+			if !strings.Contains(string(out), tc.wantS) {
+				t.Errorf("expected render error containing %q for %v, got:\n%s", tc.wantS, tc.set, out)
+			}
+		})
+	}
+}
+
+// TestSingleStoreBackendsRenderCleanly proves (issue #490) the render-time
+// exclusivity guard does not regress the legitimate shapes: gcs-only, s3-only,
+// abs-with-container, and the all-empty local DirStore fallback all render.
+func TestSingleStoreBackendsRenderCleanly(t *testing.T) {
+	for name, args := range map[string][]string{
+		"gcs-only":           {"--set", "gcs.bucket=a"},
+		"s3-only":            {"--set", "s3.bucket=b"},
+		"abs-with-aux":       {"--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "abs.container=c", "--set", "abs.endpoint=http://azurite:10000/devstoreaccount1"},
+		"abs-container-only": {"--set", "abs.container=c"},
+		"all-empty":          nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := renderChart(t, args...)
+			if !strings.Contains(out, "kind: Deployment") {
+				t.Errorf("%s render missing Deployment manifest, got:\n%s", name, out)
+			}
+		})
 	}
 }

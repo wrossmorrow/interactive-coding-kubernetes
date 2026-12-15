@@ -4,6 +4,22 @@
 {{- if and .Values.replicaCount (ne (int .Values.replicaCount) 1) }}
 {{ fail "top-level replicaCount is deprecated; set hub.replicas instead" }}
 {{- end }}
+{{- /* Issue #490: exactly one session-archive backend may be configured
+       (at most one of gcs.bucket / s3.bucket / abs.container), mirroring
+       validateStoreFlags in cmd/session-hub/main.go. Fail at render time so
+       the misconfiguration surfaces at `helm template`/`helm upgrade` instead
+       of as a CrashLoopBackOff pod. The hub startup check remains as
+       defense-in-depth (it is also driven outside the chart). */}}
+{{- $storeBackends := add (ternary 1 0 (not (empty ((.Values.gcs).bucket)))) (ternary 1 0 (not (empty ((.Values.s3).bucket)))) (ternary 1 0 (not (empty ((.Values.abs).container)))) }}
+{{- if gt $storeBackends 1 }}
+{{ fail "gcs.bucket, s3.bucket and abs.container are mutually exclusive; set at most one (all empty falls back to the local DirStore)" }}
+{{- end }}
+{{- /* Same shape the hub guards: ABS auxiliary flags are meaningless without
+       abs.container. */}}
+{{- $abs := .Values.abs }}
+{{- if and (empty $abs.container) (or (not (empty $abs.accountUrl)) (not (empty $abs.endpoint)) (not (empty $abs.insecureHttp))) }}
+{{ fail "abs.accountUrl, abs.endpoint and abs.insecureHttp require abs.container (all empty falls back to the local DirStore)" }}
+{{- end }}
 {{- $egressBackend := ((.Values.sandbox.egress).backend | default "envoy") -}}
 {{- if eq $egressBackend "squid" }}
 {{ fail "sandbox.egress.backend=\"squid\" has been retired (EGR-00): \"envoy\" is now the only supported egress backend; static Envoy mode is the default, and dynamic EgressGrant mode is opt-in via sandbox.egress.dynamicGrants.enabled=true" }}
@@ -202,11 +218,12 @@ spec:
             - name: SESSION_GCS_BUCKET
               value: {{ .Values.gcs.bucket | quote }}
             {{- end }}
-            {{- /* Storage backends (issue #481): s3 and abs are mutually
-                   exclusive with gcs.bucket — the hub binary fails fast at
-                   startup if multiple store flags are set, so the chart
-                   renders them all and lets the hub enforce exclusivity
-                   (documented in values.yaml). */}}
+            {{- /* Storage backends (issues #481, #490): s3 and abs are
+                   mutually exclusive with gcs.bucket — the render-time fail
+                   guard at the top of this template (mirroring
+                   validateStoreFlags in cmd/session-hub/main.go) rejects more
+                   than one backend, and the hub startup check remains as
+                   defense-in-depth. */}}
             {{- with .Values.s3 }}
             {{- if .bucket }}
             - name: SESSION_S3_BUCKET
