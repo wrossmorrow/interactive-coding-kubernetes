@@ -169,23 +169,38 @@ jobs:
           fi
           helm package charts/k8s-agents --version "${ver}" --app-version "${app_ver}" -d /tmp/charts
           helm push "/tmp/charts/k8s-agents-${ver}.tgz" "oci://${REGISTRY}/${IMAGE_OWNER}/charts"
-  
+
   notify-deploy:
     name: Dispatch release to ops repo
-    needs: 
+    needs:
       - session-hub
       - sandbox
       - chart
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && vars.DEPLOY_DISPATCH_REPO != ''
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Dispatch k8s-agents-released event
         env:
           GH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
           TARGET_REPO: ${{ vars.DEPLOY_DISPATCH_REPO }}
           VERSION: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::DEPLOY_DISPATCH_TOKEN secret is not set"
+            exit 1
+          fi
           ver="${VERSION#v}"
+          prerelease=false
+          if [[ "${ver}" == *-* ]]; then
+            prerelease=true
+          fi
           gh api "repos/${TARGET_REPO}/dispatches" \
             -f event_type=k8s-agents-released \
-            -f "client_payload[version]=${ver}"
+            -f "client_payload[version]=${ver}" \
+            -f "client_payload[tag]=${VERSION}" \
+            -f "client_payload[sha]=${SHA}" \
+            -f "client_payload[run_url]=${RUN_URL}" \
+            -F "client_payload[prerelease]=${prerelease}"
