@@ -1,10 +1,33 @@
 package k8sagents
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 )
+
+// TestChartMetadata pins issue #489: Chart.yaml must point at the current
+// repo name (not the stale wrossmorrow/k8s-agents) and carry the canonical
+// project home page.
+func TestChartMetadata(t *testing.T) {
+	data, err := os.ReadFile("Chart.yaml")
+	if err != nil {
+		t.Fatalf("read Chart.yaml: %v", err)
+	}
+	content := string(data)
+	for _, want := range []string{
+		"home: https://ick.wrossmorrow.org",
+		"sources:\n  - https://github.com/wrossmorrow/interactive-coding-kubernetes",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("Chart.yaml missing %q, got:\n%s", want, content)
+		}
+	}
+	if strings.Contains(content, "github.com/wrossmorrow/k8s-agents") {
+		t.Errorf("Chart.yaml still contains the stale repo URL, got:\n%s", content)
+	}
+}
 
 // renderChart renders the chart via `helm template` with the given extra args.
 // It skips when helm is not on PATH (e.g. minimal environments); CI installs
