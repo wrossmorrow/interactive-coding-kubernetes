@@ -1005,6 +1005,10 @@ function paintTopbar(meta) {
   } else {
     badge.className = "badge " + (meta.status || "paused");
     badge.textContent = meta.status || "paused";
+    // #tb-badge is a singleton reused across sessions: clear the outcome
+    // tooltip set on the terminal path so a healthy session shows no stale
+    // failure text (mirrors the tbMeta.title reset below).
+    badge.title = "";
   }
   const tbMeta = $("#tb-meta");
   const metaParts = [meta.repo, meta.branch, meta.toolchain].filter(Boolean);

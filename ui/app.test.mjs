@@ -8237,6 +8237,23 @@ test("a review session with no verdict keeps the red error badge (issue #501)", 
   assert.ok(sbBadge.classList.contains("fail"), "sidebar badge keeps the fail class");
 });
 
+test("the topbar badge tooltip does not go stale when switching to a healthy session", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "closed", error: "timeout", exit_code: 1 },
+  });
+  const tbBadge = env.element("#tb-badge");
+  assert.ok(tbBadge.title.length > 0, "failed session shows the outcome tooltip");
+  // #tb-badge is a singleton element reused across paintTopbar calls; the
+  // non-terminal path must clear the tooltip instead of leaving the stale
+  // failure text on a healthy session.
+  vm.runInContext(
+    'paintTopbar({ session_id: "sess_healthy", session_name: "healthy", repo: "o/r", status: "running" })',
+    env.context
+  );
+  assert.equal(tbBadge.textContent, "running", "badge reflects the healthy session");
+  assert.equal(tbBadge.title, "", "stale failure tooltip is cleared");
+});
+
 test("a completed-with-findings review run in the timeline is warn-styled, not failed (issue #501)", async () => {
   const env = await bootApp({
     storedView: "factory",
