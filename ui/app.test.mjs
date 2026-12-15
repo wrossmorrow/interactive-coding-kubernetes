@@ -4586,6 +4586,22 @@ test("Cut release repo display and tag prefill resolve from the session meta + l
   assert.equal(env.element("#cr-tag-hint").hidden, true, "no manual-entry hint when the bump resolves");
 });
 
+// Same regression (#487), other direction: when the cut-release modal is
+// opened for a session that is NOT the currently selected one, the current
+// meta's repo must not leak into the prefill — a wiped meta must fail closed
+// to the manual-entry input instead of tagging the wrong repository.
+test("Cut release does not leak the current meta's repo for a non-current session (#487)", async () => {
+  const env = await bootAuditSession();
+  // H.currentId stays 'sess_1' (the viewed session); open the modal for a
+  // stranger session with an empty repo and no card fallback.
+  vm.runInContext("H.sessions.set('sess_other', { session_id: 'sess_other', repo: '', updated_at: '' })", env.context);
+  await vm.runInContext("openCutReleaseModal('sess_other', '')", env.context);
+  await waitFor(() => env.element("#cut-release-modal").hidden === false, { what: "cut-release modal open" });
+  assert.equal(env.element("#cr-repo-display").textContent, "", "repo display left empty rather than another session's repo");
+  assert.equal(env.element("#cr-repo-display").hidden, true, "repo display hidden when no repo resolved");
+  assert.equal(env.element("#cr-repo-input-wrap").hidden, false, "manual repo entry offered instead of a wrong prefill");
+});
+
 test("Cut release tag mode also POSTs /api/board/releases when the Advanced toggle is checked", async () => {
   const env = await bootAuditSession();
   fireAuditRunEnd(env, "all clear\n`READY`");
