@@ -20,6 +20,19 @@
 {{- if and (empty $abs.container) (or (not (empty $abs.accountUrl)) (not (empty $abs.endpoint)) (not (empty $abs.insecureHttp))) }}
 {{ fail "abs.accountUrl, abs.endpoint and abs.insecureHttp require abs.container (all empty falls back to the local DirStore)" }}
 {{- end }}
+{{- /* And the other hub startup check (log.Fatalf "--abs-container requires
+       --abs-account-url (or --abs-endpoint)..."): abs.container without a
+       locator crashes the pod post-render. The only escape hatch is wiring
+       SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT via extraEnv, which the
+       chart cannot see, so an extraEnv-supplied SESSION_ABS_* name exempts the
+       guard. */}}
+{{- $absEnvWired := false }}
+{{- range .Values.extraEnv }}
+{{- if and (hasKey . "name") (contains "SESSION_ABS_" (toString .name)) }}{{- $absEnvWired = true }}{{- end }}
+{{- end }}
+{{- if and (not (empty $abs.container)) (empty $abs.accountUrl) (empty $abs.endpoint) (not $absEnvWired) }}
+{{ fail "abs.container requires abs.accountUrl (or abs.endpoint) to locate the blob storage account; set one of them (or wire SESSION_ABS_ACCOUNT_URL/SESSION_ABS_ENDPOINT via extraEnv)" }}
+{{- end }}
 {{- $egressBackend := ((.Values.sandbox.egress).backend | default "envoy") -}}
 {{- if eq $egressBackend "squid" }}
 {{ fail "sandbox.egress.backend=\"squid\" has been retired (EGR-00): \"envoy\" is now the only supported egress backend; static Envoy mode is the default, and dynamic EgressGrant mode is opt-in via sandbox.egress.dynamicGrants.enabled=true" }}
@@ -251,6 +264,10 @@ spec:
             {{- if .endpoint }}
             - name: SESSION_ABS_ENDPOINT
               value: {{ .endpoint | quote }}
+            {{- end }}
+            {{- if .insecureHttp }}
+            - name: SESSION_ABS_INSECURE_HTTP
+              value: "true"
             {{- end }}
             {{- end }}
             {{- end }}

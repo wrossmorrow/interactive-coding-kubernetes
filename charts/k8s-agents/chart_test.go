@@ -1136,6 +1136,7 @@ func TestStorageBackendEnvDefaultAbsent(t *testing.T) {
 		"SESSION_ABS_ACCOUNT_URL",
 		"SESSION_ABS_CONTAINER",
 		"SESSION_ABS_ENDPOINT",
+		"SESSION_ABS_INSECURE_HTTP",
 	} {
 		if strings.Contains(out, name) {
 			t.Errorf("default render must not contain %s, got:\n%s", name, out)
@@ -1178,18 +1179,21 @@ func TestS3StorageEnvRendering(t *testing.T) {
 }
 
 // TestABSStorageEnvRendering asserts (issue #481) that abs.container renders
-// SESSION_ABS_CONTAINER and the optional accountUrl/endpoint values render
-// SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT only when set.
+// SESSION_ABS_CONTAINER and the optional accountUrl/endpoint/insecureHttp
+// values render SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT /
+// SESSION_ABS_INSECURE_HTTP only when set.
 func TestABSStorageEnvRendering(t *testing.T) {
 	full := renderChart(t,
 		"--set", "abs.accountUrl=https://example.blob.core.windows.net",
 		"--set", "abs.container=test",
 		"--set", "abs.endpoint=http://azurite:10000/devstoreaccount1",
+		"--set", "abs.insecureHttp=true",
 	)
 	for _, want := range []string{
 		"- name: SESSION_ABS_ACCOUNT_URL\n              value: \"https://example.blob.core.windows.net\"",
 		"- name: SESSION_ABS_CONTAINER\n              value: \"test\"",
 		"- name: SESSION_ABS_ENDPOINT\n              value: \"http://azurite:10000/devstoreaccount1\"",
+		"- name: SESSION_ABS_INSECURE_HTTP\n              value: \"true\"",
 	} {
 		if !strings.Contains(full, want) {
 			t.Errorf("abs-full render missing %q, got:\n%s", want, full)
@@ -1199,14 +1203,19 @@ func TestABSStorageEnvRendering(t *testing.T) {
 		t.Errorf("abs-only render must not emit GCS/S3 env vars, got:\n%s", full)
 	}
 
-	// container alone: no accountUrl / endpoint env vars.
-	containerOnly := renderChart(t, "--set", "abs.container=test")
-	if !strings.Contains(containerOnly, "- name: SESSION_ABS_CONTAINER\n              value: \"test\"") {
-		t.Errorf("abs-container-only render missing SESSION_ABS_CONTAINER, got:\n%s", containerOnly)
+	// container + accountUrl only: no endpoint / insecureHttp env vars.
+	// (abs.container alone fails the render — the hub log.Fatals without a
+	// locator — so the minimal legal shape pairs it with accountUrl.)
+	minimal := renderChart(t,
+		"--set", "abs.accountUrl=https://example.blob.core.windows.net",
+		"--set", "abs.container=test",
+	)
+	if !strings.Contains(minimal, "- name: SESSION_ABS_CONTAINER\n              value: \"test\"") {
+		t.Errorf("abs-minimal render missing SESSION_ABS_CONTAINER, got:\n%s", minimal)
 	}
-	for _, absent := range []string{"SESSION_ABS_ACCOUNT_URL", "SESSION_ABS_ENDPOINT"} {
-		if strings.Contains(containerOnly, absent) {
-			t.Errorf("abs-container-only render must not contain %s, got:\n%s", absent, containerOnly)
+	for _, absent := range []string{"SESSION_ABS_ENDPOINT", "SESSION_ABS_INSECURE_HTTP"} {
+		if strings.Contains(minimal, absent) {
+			t.Errorf("abs-minimal render must not contain %s, got:\n%s", absent, minimal)
 		}
 	}
 }
@@ -1223,6 +1232,7 @@ func TestMultipleStoreBackendsFailRender(t *testing.T) {
 	}
 	const mutuallyExclusive = "mutually exclusive; set at most one"
 	const absAuxRequiresContainer = "require abs.container"
+	const absContainerRequiresLocator = "abs.container requires abs.accountUrl"
 	for _, tc := range []struct {
 		name  string
 		set   []string
@@ -1258,6 +1268,19 @@ func TestMultipleStoreBackendsFailRender(t *testing.T) {
 			set:   []string{"abs.endpoint=http://azurite:10000/devstoreaccount1"},
 			wantS: absAuxRequiresContainer,
 		},
+		{
+			name:  "abs.insecureHttp without abs.container",
+			set:   []string{"abs.insecureHttp=true"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			// The shape the hub log.Fatalf's on at startup ("--abs-container
+			// requires --abs-account-url (or --abs-endpoint)..."): caught here
+			// instead of as a CrashLoopBackOff pod.
+			name:  "abs.container without accountUrl/endpoint",
+			set:   []string{"abs.container=c"},
+			wantS: absContainerRequiresLocator,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := []string{"template", "rel", ".", "--namespace", "session-system"}
@@ -1277,14 +1300,18 @@ func TestMultipleStoreBackendsFailRender(t *testing.T) {
 
 // TestSingleStoreBackendsRenderCleanly proves (issue #490) the render-time
 // exclusivity guard does not regress the legitimate shapes: gcs-only, s3-only,
-// abs-with-container, and the all-empty local DirStore fallback all render.
+// abs-with-locator, the extraEnv escape hatch for abs.container, and the
+// all-empty local DirStore fallback all render.
 func TestSingleStoreBackendsRenderCleanly(t *testing.T) {
 	for name, args := range map[string][]string{
-		"gcs-only":           {"--set", "gcs.bucket=a"},
-		"s3-only":            {"--set", "s3.bucket=b"},
-		"abs-with-aux":       {"--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "abs.container=c", "--set", "abs.endpoint=http://azurite:10000/devstoreaccount1"},
-		"abs-container-only": {"--set", "abs.container=c"},
-		"all-empty":          nil,
+		"gcs-only":          {"--set", "gcs.bucket=a"},
+		"s3-only":           {"--set", "s3.bucket=b"},
+		"abs-with-aux":      {"--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "abs.container=c", "--set", "abs.endpoint=http://azurite:10000/devstoreaccount1"},
+		"abs-insecure-http": {"--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "abs.container=c", "--set", "abs.insecureHttp=true"},
+		// abs.container without a chart-level locator fails the render unless
+		// SESSION_ABS_* is supplied via extraEnv (the guard cannot see it).
+		"abs-container-extraEnv-escape": {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "--set", "extraEnv[0].value=https://example.blob.core.windows.net"},
+		"all-empty":                     nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			out := renderChart(t, args...)
