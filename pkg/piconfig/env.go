@@ -5,6 +5,7 @@ import "strings"
 var scrubbedExact = map[string]bool{
 	"SESSION_HUB_TOKEN":              true,
 	"SESSION_SINK_TOKEN":             true,
+	"DEPLOYMENT_INGEST_TOKEN":        true,
 	"SESSION_ANALYST_TOKEN":          true,
 	"SESSION_HUB_MCP_TOKENS":         true,
 	"MCP_TOKENS_FILE":                true,
