@@ -1294,6 +1294,48 @@ func TestMultipleStoreBackendsFailRender(t *testing.T) {
 			set:   []string{"abs.container=c", "extraEnv[0].name=SESSION_ABS_CONTAINER", "extraEnv[0].value=c"},
 			wantS: absContainerRequiresLocator,
 		},
+		{
+			// Same locator-guard crash class with the container itself wired
+			// through extraEnv: no locator anywhere -> the hub log.Fatals
+			// post-render, so the render must fail.
+			name:  "extraEnv SESSION_ABS_CONTAINER without locator",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_CONTAINER", "extraEnv[0].value=c"},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			// An extraEnv entry with an explicitly empty value carries nothing
+			// for the hub (it would see an empty locator and log.Fatalf), so it
+			// must not exempt the locator guard.
+			name:  "abs.container with extraEnv SESSION_ABS_ACCOUNT_URL empty value",
+			set:   []string{"abs.container=c", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "extraEnv[0].value="},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			name:  "abs.container with extraEnv SESSION_ABS_ENDPOINT empty value",
+			set:   []string{"abs.container=c", "extraEnv[0].name=SESSION_ABS_ENDPOINT", "extraEnv[0].value="},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			// extraEnv-wired backends count toward the exclusivity guard.
+			name:  "gcs.bucket + extraEnv SESSION_ABS_CONTAINER",
+			set:   []string{"gcs.bucket=a", "extraEnv[0].name=SESSION_ABS_CONTAINER", "extraEnv[0].value=c"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "s3.bucket + extraEnv SESSION_GCS_BUCKET",
+			set:   []string{"s3.bucket=b", "extraEnv[0].name=SESSION_GCS_BUCKET", "extraEnv[0].value=a"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "extraEnv SESSION_GCS_BUCKET + extraEnv SESSION_S3_BUCKET",
+			set:   []string{"extraEnv[0].name=SESSION_GCS_BUCKET", "extraEnv[0].value=a", "extraEnv[1].name=SESSION_S3_BUCKET", "extraEnv[1].value=b"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "abs.container + extraEnv SESSION_S3_BUCKET",
+			set:   []string{"abs.container=c", "abs.accountUrl=https://example.blob.core.windows.net", "extraEnv[0].name=SESSION_S3_BUCKET", "extraEnv[0].value=b"},
+			wantS: mutuallyExclusive,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := []string{"template", "rel", ".", "--namespace", "session-system"}
@@ -1326,7 +1368,15 @@ func TestSingleStoreBackendsRenderCleanly(t *testing.T) {
 		// is supplied via extraEnv (the guard cannot see it).
 		"abs-container-extraEnv-escape":          {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "--set", "extraEnv[0].value=https://example.blob.core.windows.net"},
 		"abs-container-extraEnv-endpoint-escape": {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ENDPOINT", "--set", "extraEnv[0].value=http://azurite:10000/devstoreaccount1"},
-		"all-empty":                              nil,
+		// A valueFrom-sourced locator exempts the guard too (the value lives
+		// in a secret the render cannot read).
+		"abs-container-extraEnv-valueFrom-escape": {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "--set", "extraEnv[0].valueFrom.secretKeyRef.name=abs-secret", "--set", "extraEnv[0].valueFrom.secretKeyRef.key=account-url"},
+		// The same backend via chart value AND extraEnv is one backend (env
+		// duplicates/overrides the name), not an exclusivity violation.
+		"gcs-chart-and-env-same-backend": {"--set", "gcs.bucket=a", "--set", "extraEnv[0].name=SESSION_GCS_BUCKET", "--set", "extraEnv[0].value=a"},
+		// An env-only backend is a legitimate single-backend shape.
+		"gcs-env-only": {"--set", "extraEnv[0].name=SESSION_GCS_BUCKET", "--set", "extraEnv[0].value=a"},
+		"all-empty":    nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			out := renderChart(t, args...)

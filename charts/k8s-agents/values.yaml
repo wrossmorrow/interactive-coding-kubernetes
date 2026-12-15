@@ -97,7 +97,11 @@ s3:
 # container: setting them without abs.container also fails the render, and
 # abs.container without accountUrl/endpoint likewise fails (the hub log.Fatals
 # at startup on that shape; the only escape hatch is wiring
-# SESSION_ABS_ACCOUNT_URL/SESSION_ABS_ENDPOINT via extraEnv).
+# SESSION_ABS_ACCOUNT_URL/SESSION_ABS_ENDPOINT via extraEnv with a non-empty
+# value or a valueFrom source). extraEnv entries wiring
+# SESSION_GCS_BUCKET/SESSION_S3_BUCKET/SESSION_ABS_CONTAINER (again with a real
+# value) count toward the mutual-exclusivity and locator guards, so the render
+# catches those shapes too.
 abs:
   # Account URL, e.g. https://<account>.blob.core.windows.net.
   accountUrl: ""
