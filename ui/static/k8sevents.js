@@ -111,17 +111,21 @@ function k8sEventsPopulateNamespaces() {
 
 // One compact event row (time, type, reason, object, message, count) —
 // textContent throughout, no HTML interpolation; Warning rows emphasized.
-function k8sEventsRow(ev) {
+// headlineOnly trims it to time/type/reason/×count for the banner headline
+// (no object, no message caption) — the modal keeps the full detail line.
+function k8sEventsRow(ev, { headlineOnly = false } = {}) {
   const row = el("div", "k8s-event" + (ev.type === "Warning" ? " k8s-event-warning" : ""));
   // Keep the UTC clock part of an RFC3339 timestamp for compact rows.
   const tmatch = /T(\d{2}:\d{2}:\d{2})/.exec(String(ev.time || ""));
   row.append(el("span", "k8s-event-time", tmatch ? tmatch[1] : String(ev.time || "")));
   row.append(el("span", "badge k8s-event-type", ev.type === "Warning" ? "warning" : "normal"));
   if (ev.reason) row.append(el("span", "k8s-event-reason", ev.reason));
-  const obj = [ev.namespace, ev.objectName].filter(Boolean).join("/");
-  if (obj) row.append(el("span", "k8s-event-object", obj));
+  if (!headlineOnly) {
+    const obj = [ev.namespace, ev.objectName].filter(Boolean).join("/");
+    if (obj) row.append(el("span", "k8s-event-object", obj));
+  }
   if (ev.count > 1) row.append(el("span", "k8s-event-count", "×" + ev.count));
-  if (ev.message) row.append(el("span", "k8s-event-message", oneLine(ev.message, 160)));
+  if (!headlineOnly && ev.message) row.append(el("span", "k8s-event-message", oneLine(ev.message, 160)));
   return row;
 }
 
@@ -251,8 +255,18 @@ async function k8sEventsRefreshProvisionFeed() {
     const box = $("#provision-events");
     if (!box) return;
     box.replaceChildren();
-    for (const ev of k8sEventsProvision.events) box.append(k8sEventsRow(ev));
-    box.hidden = k8sEventsProvision.events.length === 0;
+    // Only the latest event (payload is ascending by time) as a headline that
+    // opens the detailed modal on click — the banner is not a log surface.
+    const latest = k8sEventsProvision.events[k8sEventsProvision.events.length - 1];
+    if (latest) {
+      const row = k8sEventsRow(latest, { headlineOnly: true });
+      row.classList.add("k8s-event-headline");
+      row.title = "Open the Kubernetes events modal";
+      row.onclick = () => openK8sEventsModal();
+      row.append(el("span", "k8s-event-all", "view all…"));
+      box.append(row);
+    }
+    box.hidden = !latest;
   } catch {
     // Transient failure: keep the last rendered timeline; the next tick retries.
   }
