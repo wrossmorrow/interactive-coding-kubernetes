@@ -10494,9 +10494,20 @@ test("deployed node click opens the deployment drawer with checks, run link, and
   link.click();
   assert.equal(env.element("#deploy-modal").hidden, true, "drawer closed");
   assert.equal(env.element("#k8s-events-modal").hidden, false, "events modal opened");
+  // Review on #503: "apps" is not in the k8s-event-namespaces dropdown (only
+  // "agentrun"), so the fix injects a temporary option — otherwise a real
+  // <select> refuses the value and the query silently loses the namespace.
+  const nsSel = env.element("#ke-namespace");
+  const nsVals = nsSel.children.filter((c) => c instanceof FakeElement).map((o) => o.value);
+  assert.ok(nsVals.includes("apps"), "temporary option injected for the scoped namespace");
+  assert.equal(nsSel.value, "apps", "dropdown scoped to the workload namespace");
   await waitFor(() => env.k8sEventsCalls().some((c) => c.url.includes("namespace=apps") && c.url.includes("object=alpha-repo")), { what: "scoped events query" });
   env.element("#k8s-events-modal-close").click();
   assert.equal(env.element("#k8s-events-modal").hidden, true, "events modal closed");
+  // A plain (no-scope) reopen resets the namespace back to "All namespaces"
+  // instead of keeping the drawer-scoped selection.
+  env.element("#tb-events").click();
+  assert.equal(env.element("#ke-namespace").value, "", "plain reopen resets the namespace scope");
 });
 
 test("deployment drawer omits the events link when the k8s-events surface is disabled (issue #498)", async () => {

@@ -221,9 +221,28 @@ function openK8sEventsModal(scope) {
   k8sEventsObjectScope = String((scope && scope.object) || "");
   showOnlyModal("k8s-events-modal");
   k8sEventsPopulateNamespaces();
-  if (scope && scope.namespace) {
-    const sel = $("#ke-namespace");
-    if (sel) sel.value = scope.namespace;
+  // The drawer quick-filter (issue #498) may scope a namespace that is not in
+  // the k8s-event-namespaces dropdown (independent hub flags). A real
+  // <select> refuses a non-matching value assignment, so inject a temporary
+  // option first — otherwise the query silently loses the namespace.
+  const sel = $("#ke-namespace");
+  if (sel) {
+    const ns = scope && scope.namespace ? String(scope.namespace) : "";
+    if (ns) {
+      let found = false;
+      for (const o of sel.children) if (o && o.value === ns) { found = true; break; }
+      if (!found) {
+        const opt = el("option");
+        opt.textContent = ns;
+        opt.value = ns;
+        sel.append(opt);
+      }
+      sel.value = ns;
+    } else {
+      // Plain open (no scope): reset to "All namespaces" so a previous
+      // drawer-scoped selection doesn't linger.
+      sel.value = "";
+    }
   }
   void k8sEventsEnsureEnabled().then((on) => {
     if (!k8sEventsModalIsOpen()) return;

@@ -265,10 +265,17 @@ type DeploymentSummary struct {
 	ObservedAt      string `json:"observed_at,omitempty"`
 }
 
+// deploymentSummaryChecksCap bounds the check history embedded in a board
+// deployment summary (review on #503): the drawer only renders the newest
+// slice(-10), and the full retained history (maxDeploymentCheckHistory per
+// record, 10 records per repo) would otherwise bloat every /api/board poll.
+const deploymentSummaryChecksCap = 10
+
 // deploymentSummaries groups records (newest-first, as returned by
 // listDeploymentRecords) per repo, capped at boardDeploymentsPerRepoCap per
-// repo. Returns nil when nothing is recorded so the board response omits
-// the key entirely.
+// repo, with each record's check history capped to the newest
+// deploymentSummaryChecksCap entries. Returns nil when nothing is recorded
+// so the board response omits the key entirely.
 func deploymentSummaries(records []DeploymentRecord) map[string][]DeploymentSummary {
 	if len(records) == 0 {
 		return nil
@@ -279,6 +286,10 @@ func deploymentSummaries(records []DeploymentRecord) map[string][]DeploymentSumm
 		if len(list) >= boardDeploymentsPerRepoCap {
 			continue
 		}
+		checks := rec.Checks
+		if len(checks) > deploymentSummaryChecksCap {
+			checks = checks[len(checks)-deploymentSummaryChecksCap:]
+		}
 		out[rec.Repo] = append(list, DeploymentSummary{
 			Tag:          rec.Tag,
 			Environment:  rec.Environment,
@@ -286,7 +297,7 @@ func deploymentSummaries(records []DeploymentRecord) map[string][]DeploymentSumm
 			Version:      rec.Version,
 			RunURL:       rec.RunURL,
 			HelmRevision: rec.HelmRevision,
-			Checks:       rec.Checks,
+			Checks:       checks,
 			UpdatedAt:    rec.UpdatedAt,
 		})
 	}

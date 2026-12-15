@@ -893,6 +893,13 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .flow-live-pill-bad { color: var(--error); border-color: var(--error); }
 .flow-live-pill-dim { color: var(--muted); }
 
+/* #deploy-modal: same opaque panel chrome as #release-modal / #k8s-events-modal;
+   without this the drawer renders transparent over the backdrop (cf. issue #373). */
+#deploy-modal {
+  background: var(--bgElevated); border: 1px solid var(--borderAccent);
+  padding: 16px; width: 460px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px;
+}
+#deploy-modal[hidden] { display: none; }
 /* Deployment detail drawer (issue #498): the #deploy-modal body — env +
    state pill, key/value grid, CI run link, smoke-check breakdown, live
    readiness, and the k8s-events quick-filter link. */
