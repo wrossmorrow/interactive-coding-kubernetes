@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -60,6 +61,7 @@ func main() {
 		plannerAgentsMD          = flag.String("planner-agents-md", envOr("PI_PLANNER_AGENTS_MD", existingFile("agents/planner.md")), "optional AGENTS.md path for LocalSpawner planner sessions")
 		modelCatalog             = flag.String("model-catalog", os.Getenv("PI_MODEL_CATALOG"), "optional JSON model catalog path")
 		archiveSinkToken         = flag.String("archive-sink-token", os.Getenv("SESSION_SINK_TOKEN"), "bearer token accepted on POST /internal/archive for agentrunner CI archives")
+		deploymentIngestToken    = flag.String("deployment-ingest-token", os.Getenv("DEPLOYMENT_INGEST_TOKEN"), "bearer token accepted on POST /internal/deployments for CI/human post-release deployment records (issue #496); empty (default) rejects every request (feature inert)")
 		eventsMaxTranscriptBytes = flag.Int64("events-max-transcript-bytes", envInt64("SESSION_EVENTS_MAX_TRANSCRIPT_BYTES", int64(60)<<20), "cumulative uncompressed transcript cap (bytes) for POST /internal/sessions/{id}/events; must stay <= the 60 MiB /internal/archive transcript-part cap so the 413 full-archive-resync fallback is feasible; <= 0 falls back to the hub default (60 MiB)")
 		mcpTokensFile            = flag.String("mcp-tokens-file", os.Getenv("MCP_TOKENS_FILE"), "optional JSON file path defining repo-scoped read-only bearer tokens for POST /mcp")
 		mcpTokensJSON            = flag.String("mcp-tokens", os.Getenv("SESSION_HUB_MCP_TOKENS"), "optional inline JSON array defining repo-scoped read-only bearer tokens for POST /mcp")
@@ -253,6 +255,19 @@ func main() {
 		} else {
 			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention disabled)")
 		}
+	}
+
+	// Post-release deployment records (issue #496): Postgres-backed on the
+	// shared --database-url pool when configured, otherwise a JSON-file
+	// fallback under the store dir so `just dev` (LocalSpawner + DirStore,
+	// no Postgres) keeps DirStore/Postgres parity.
+	var deploymentStore state.DeploymentStore
+	if pgStore != nil {
+		deploymentStore = state.NewPostgresDeploymentStore(pgStore)
+	} else if dstore, derr := state.NewFileDeploymentStore(filepath.Join(*storeDir, "deployments")); derr != nil {
+		log.Fatalf("init deployment store: %v", derr)
+	} else {
+		deploymentStore = dstore
 	}
 
 	cat := piconfig.DefaultCatalog()
@@ -487,7 +502,12 @@ func main() {
 		EgressProctorTokenFile:   *k8sEgressProctorTFi,
 		EgressGrantTTL:           *k8sEgressGrantTTLDur,
 		K8sEvents:                k8sEventsSource,
+		DeploymentStore:          deploymentStore,
+		DeploymentIngestToken:    *deploymentIngestToken,
 	})
+	if strings.TrimSpace(*deploymentIngestToken) != "" {
+		log.Printf("deployment ingest enabled (POST /internal/deployments)")
+	}
 	if strings.TrimSpace(*githubWebhookSecret) != "" {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")
 	}

@@ -121,6 +121,11 @@ type boardResponse struct {
 	// boardTagsExposureCap per repo (issue #323). Omitted when no tags are
 	// known so older consumers and non-GitHub mode see neither key.
 	Tags map[string][]BoardRelease `json:"tags,omitempty"`
+	// Deployments is the per-repo post-release deployment summary (issue
+	// #496): newest-first record summaries from the deployment store, so
+	// the Flow view stays a single fetch. Omitted when the store is
+	// unconfigured or nothing has been recorded yet.
+	Deployments map[string][]DeploymentSummary `json:"deployments,omitempty"`
 }
 
 // ---------- Watcher-internal cache shapes ----------

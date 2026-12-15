@@ -85,8 +85,18 @@ type Config struct {
 	// GET /api/k8s-events (issue #426): a per-replica bounded informer view
 	// over core/v1 Events in configured namespaces. Nil (the default, and
 	// always for LocalSpawner) soft-disables the surface (200 enabled=false).
-	K8sEvents        K8sEventSource
-	ProvisionTimeout time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
+	K8sEvents K8sEventSource
+	// DeploymentStore is the optional post-release deployment-record store
+	// backing POST /internal/deployments ingest and GET /api/deployments
+	// (issue #496). Nil (the default) disables the surface: the ingest
+	// endpoint answers 503 and the read endpoint soft-disables (200 with
+	// enabled=false).
+	DeploymentStore state.DeploymentStore
+	// DeploymentIngestToken is the dedicated bearer secret accepted on
+	// POST /internal/deployments (issue #496). Empty (default) rejects
+	// every request: the ingest feature is inert until configured.
+	DeploymentIngestToken string
+	ProvisionTimeout      time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
 }
 
 // Server is the session-hub HTTP control plane.
@@ -140,6 +150,12 @@ type Server struct {
 	// k8sEvents is the read-only Kubernetes event surface (issue #426)
 	// behind GET /api/k8s-events; nil = disabled (no informer wired).
 	k8sEvents K8sEventSource
+
+	// deployments is the post-release deployment-record store (issue
+	// #496); nil = disabled (POST /internal/deployments 503, GET
+	// /api/deployments soft-disables).
+	deployments           state.DeploymentStore
+	deploymentIngestToken string
 }
 
 // NewServer creates a session-hub Server.
@@ -242,6 +258,8 @@ func NewServer(cfg Config) *Server {
 		githubAPIBaseURL:         githubAPIBaseURL,
 		githubWebhookSecret:      strings.TrimSpace(cfg.GitHubWebhookSecret),
 		githubWebhookHandler:     cfg.GitHubWebhookHandler,
+		deployments:              cfg.DeploymentStore,
+		deploymentIngestToken:    strings.TrimSpace(cfg.DeploymentIngestToken),
 	}
 	if cfg.EgressGrantClient != nil {
 		if st := newEgressGrantStore(cfg.EgressGrantClient, cfg.EgressGrantNamespaces); len(st.namespaces) > 0 {
@@ -386,6 +404,7 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 
 	// Internal sandbox ingest API + agentrunner multipart archive sink + read-only analyst API.
 	mux.HandleFunc("POST /internal/archive", s.handleInternalArchive)
+	mux.HandleFunc("POST /internal/deployments", s.handleInternalDeployment)
 	mux.HandleFunc("POST /internal/sessions/{id}/events", s.handleInternalSessionEvents)
 	mux.HandleFunc("GET /internal/analyst/sessions", s.handleAnalystListSessions)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/transcript", s.handleAnalystGetTranscript)
@@ -441,6 +460,10 @@ func (s *Server) publicHandler() http.Handler {
 	// Kubernetes event surface (issue #426): read-only per-namespace
 	// core/v1 events explaining slow/failed sandbox provisioning.
 	pub.HandleFunc("GET /api/k8s-events", s.handleListK8sEvents)
+
+	// Deployment record surface (issue #496): read-only post-release
+	// deployment records posted by CI via POST /internal/deployments.
+	pub.HandleFunc("GET /api/deployments", s.handleListDeployments)
 
 	// Live session proxy to active pi-sessiond.
 	pub.HandleFunc("GET /s/{id}/{rest...}", s.handleSessionProxy)
@@ -626,6 +649,7 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		Cards:            cards,
 		LatestTags:       latestTags,
 		Tags:             tags,
+		Deployments:      s.boardDeployments(ctx),
 	})
 }
 
