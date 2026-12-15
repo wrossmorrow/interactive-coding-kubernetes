@@ -138,6 +138,17 @@ sessionSink:
   secretKey: token
   optional: true
 
+# Optional bearer secret for CI post-release deployment record ingest
+# (POST /internal/deployments, issue #496). Secret holds the bearer token
+# under `secretKey`; empty secretName leaves the endpoint disabled (hub
+# feature inert). Deployment records themselves need Postgres
+# (postgres.enabled): without --database-url the hub soft-disables them
+# when a cloud object store is selected.
+deploymentIngest:
+  secretName: ""
+  secretKey: token
+  optional: true
+
 # Optional read-only Streamable-HTTP MCP endpoint (POST /mcp) for repo-scoped
 # session history lookup by ephemeral agentrunner pods.
 mcp:

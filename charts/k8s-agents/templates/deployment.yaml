@@ -339,6 +339,17 @@ spec:
                   key: {{ .Values.sessionSink.secretKey | default "token" }}
                   optional: {{ .Values.sessionSink.optional }}
             {{- end }}
+            {{- /* Deployment record ingest (issue #496): rendered only when a
+                   secret is named; empty keeps DEPLOYMENT_INGEST_TOKEN unset and
+                   the POST /internal/deployments endpoint inert. */}}
+            {{- if .Values.deploymentIngest.secretName }}
+            - name: DEPLOYMENT_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.deploymentIngest.secretName }}
+                  key: {{ .Values.deploymentIngest.secretKey | default "token" }}
+                  optional: {{ .Values.deploymentIngest.optional }}
+            {{- end }}
             {{- if .Values.postgres.enabled }}
             {{- if .Values.postgres.existingSecret }}
             - name: DATABASE_URL

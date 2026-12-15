@@ -47,10 +47,20 @@ type DeploymentStore interface {
 	// Load returns the stored document for the (repo, tag, environment)
 	// key, or ErrDeploymentNotFound when no record exists for it.
 	Load(ctx context.Context, repo, tag, environment string) ([]byte, error)
-	// Save upserts doc under the (repo, tag, environment) key. The caller
-	// guarantees doc is a valid JSON object whose repo/tag/environment
-	// fields agree with the key arguments.
+	// Save upserts doc under the (repo, tag, environment) key, last-write-
+	// wins. The caller guarantees doc is a valid JSON object whose repo/
+	// tag/environment fields agree with the key arguments. Callers that
+	// merge against the persisted state must use Update instead, so the
+	// read-merge-write is a single atomic critical section.
 	Save(ctx context.Context, repo, tag, environment string, doc []byte) error
+	// Update performs the whole load-merge-save read-modify-write under
+	// one critical section (Postgres: a transaction with a key-scoped
+	// advisory xact lock; file: the store mutex), so concurrent upserts
+	// of the same key cannot lose each other's writes. mergeFn receives
+	// the current document bytes for the key (nil when no record exists)
+	// and returns the document to store; a mergeFn error aborts with no
+	// write.
+	Update(ctx context.Context, repo, tag, environment string, mergeFn func(existing []byte) ([]byte, error)) error
 	// List returns every record for repo, newest-first where the backend
 	// guarantees ordering. repo == "" returns all records.
 	List(ctx context.Context, repo string) ([]DeploymentRecordDoc, error)
@@ -94,10 +104,47 @@ ON CONFLICT (repo, tag, environment) DO UPDATE SET
 	record     = EXCLUDED.record,
 	updated_at = now()`
 
-// Save implements DeploymentStore.
+// Update implements DeploymentStore: atomic read-merge-write in one
+// transaction. A transaction-scoped advisory lock keyed on the (repo, tag,
+// environment) triple serializes concurrent Updates of the same key
+// (including the absent-row create path, which FOR UPDATE alone cannot
+// lock); the existing row is then selected FOR UPDATE (mergeFn receives
+// nil when absent), mergeFn's result is upserted under the row lock, and
+// a mergeFn error aborts with no write.
+func (s *PostgresDeploymentStore) Update(ctx context.Context, repo, tag, environment string, mergeFn func([]byte) ([]byte, error)) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	key := repo + "\x00" + tag + "\x00" + environment
+	// The advisory lock is held until commit/rollback and serializes every
+	// Update of the same key across transactions; FOR UPDATE alone locks
+	// zero rows for an absent record. Hash collisions only cause extra
+	// serialization across different keys (never incorrectness).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
+		return fmt.Errorf("state: advisory lock deployment %s: %w", key, err)
+	}
+	var doc []byte
+	err = tx.QueryRow(ctx, `SELECT record FROM deployments WHERE repo = $1 AND tag = $2 AND environment = $3 FOR UPDATE`,
+		repo, tag, environment).Scan(&doc)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err // ErrNoRows: first write for this key, mergeFn receives nil
+	}
+	merged, err := mergeFn(doc)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, deploymentUpsertSQL, repo, tag, environment, merged); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// Save implements DeploymentStore as an Update with a constant merge fn:
+// the plain last-write-wins upsert.
 func (s *PostgresDeploymentStore) Save(ctx context.Context, repo, tag, environment string, doc []byte) error {
-	_, err := s.pool.Exec(ctx, deploymentUpsertSQL, repo, tag, environment, doc)
-	return err
+	return s.Update(ctx, repo, tag, environment, func([]byte) ([]byte, error) { return doc, nil })
 }
 
 // Load implements DeploymentStore: returns ErrDeploymentNotFound when no
@@ -246,10 +293,14 @@ func (f *FileDeploymentStore) writeRepoFile(repo string, doc *fileDeploymentFile
 	return os.Rename(tmpName, f.path(repo))
 }
 
-// Save implements DeploymentStore: read-modify-write of the repo's file,
-// replacing the record with a matching (repo, tag, environment) key or
-// appending the new one.
-func (f *FileDeploymentStore) Save(_ context.Context, repo, tag, environment string, doc []byte) error {
+// Update implements DeploymentStore: the whole load-merge-save sequence
+// runs under the store mutex — one critical section per process, so
+// concurrent upserts of the same (repo, tag, environment) key cannot lose
+// updates within the process (cross-process concurrency is out of scope
+// for the dev/E2E fallback; the Postgres store is the multi-replica
+// answer). mergeFn receives the current document bytes (nil when absent);
+// a mergeFn error aborts with no write.
+func (f *FileDeploymentStore) Update(_ context.Context, repo, tag, environment string, mergeFn func([]byte) ([]byte, error)) error {
 	if repo == "" || tag == "" || environment == "" {
 		return errors.New("state: deployment key fields must be non-empty")
 	}
@@ -259,28 +310,46 @@ func (f *FileDeploymentStore) Save(_ context.Context, repo, tag, environment str
 	if err != nil {
 		return err
 	}
-	var key deploymentKeyFields
-	keyMatches := json.Unmarshal(doc, &key) == nil &&
-		key.Repo == repo && key.Tag == tag && key.Environment == environment
+	var existing []byte
+	for _, rec := range file.Records {
+		var k deploymentKeyFields
+		if err := json.Unmarshal(rec, &k); err == nil &&
+			k.Repo == repo && k.Tag == tag && k.Environment == environment {
+			existing = append([]byte(nil), rec...)
+			break
+		}
+	}
+	merged, err := mergeFn(existing)
+	if err != nil {
+		return err
+	}
 	records := make([]json.RawMessage, 0, len(file.Records)+1)
 	replaced := false
-	for _, existing := range file.Records {
-		if keyMatches {
-			var ek deploymentKeyFields
-			if err := json.Unmarshal(existing, &ek); err == nil &&
-				ek.Repo == repo && ek.Tag == tag && ek.Environment == environment {
-				// Replace in place: the new document supersedes the old one.
-				replaced = true
-				records = append(records, doc)
-				continue
+	for _, rec := range file.Records {
+		var k deploymentKeyFields
+		if err := json.Unmarshal(rec, &k); err == nil &&
+			k.Repo == repo && k.Tag == tag && k.Environment == environment {
+			if replaced {
+				continue // duplicate rows for the key (should not happen): collapse
 			}
+			// Replace in place: the merged document supersedes the old one.
+			replaced = true
+			records = append(records, merged)
+			continue
 		}
-		records = append(records, existing)
+		records = append(records, rec)
 	}
 	if !replaced {
-		records = append(records, doc)
+		records = append(records, merged)
 	}
 	return f.writeRepoFile(repo, &fileDeploymentFile{Repo: repo, Records: records})
+}
+
+// Save implements DeploymentStore as an Update with a constant merge fn:
+// read-modify-write of the repo's file, replacing the record with a
+// matching (repo, tag, environment) key or appending the new one.
+func (f *FileDeploymentStore) Save(ctx context.Context, repo, tag, environment string, doc []byte) error {
+	return f.Update(ctx, repo, tag, environment, func([]byte) ([]byte, error) { return doc, nil })
 }
 
 // Load implements DeploymentStore: returns ErrDeploymentNotFound when no

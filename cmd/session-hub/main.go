@@ -215,6 +215,10 @@ func main() {
 	// process (sandboxes hold none).
 	var stateStore state.SessionStateStore
 	var pgStore *state.PostgresStateStore
+	// localStore records whether the local DirStore is the selected session
+	// store (no cloud bucket configured); the deployment store below only
+	// falls back to its file backend in that case.
+	localStore := *gcsBucket == "" && *s3Bucket == "" && *absContainer == ""
 	// eventLog stays nil unless --database-url is set: hub.NewServer then
 	// defaults to the in-memory ring buffer (single-replica behavior).
 	var eventLog events.EventLog
@@ -258,16 +262,28 @@ func main() {
 	}
 
 	// Post-release deployment records (issue #496): Postgres-backed on the
-	// shared --database-url pool when configured, otherwise a JSON-file
-	// fallback under the store dir so `just dev` (LocalSpawner + DirStore,
-	// no Postgres) keeps DirStore/Postgres parity.
+	// shared --database-url pool when configured. Otherwise a JSON-file
+	// fallback under the store dir — but only when the local DirStore is the
+	// selected session store (just dev / LocalSpawner, no Postgres). With a
+	// cloud object store (GCS/S3/ABS) and no --database-url, the file path
+	// would be the pod's ephemeral disk (lost on restart, divergent across
+	// replicas), so the feature stays soft-disabled and deployment records
+	// require --database-url.
 	var deploymentStore state.DeploymentStore
-	if pgStore != nil {
+	switch {
+	case pgStore != nil:
 		deploymentStore = state.NewPostgresDeploymentStore(pgStore)
-	} else if dstore, derr := state.NewFileDeploymentStore(filepath.Join(*storeDir, "deployments")); derr != nil {
-		log.Fatalf("init deployment store: %v", derr)
-	} else {
-		deploymentStore = dstore
+	case localStore:
+		if dstore, derr := state.NewFileDeploymentStore(filepath.Join(*storeDir, "deployments")); derr != nil {
+			// Optional feature: a failure here must never block hub startup.
+			log.Printf("deployment store disabled (file store init: %v)", derr)
+		} else {
+			deploymentStore = dstore
+		}
+	default:
+		if strings.TrimSpace(*deploymentIngestToken) != "" {
+			log.Printf("WARNING: deployment ingest token configured but deployment records disabled: cloud object store selected without --database-url (deployment records require --database-url)")
+		}
 	}
 
 	cat := piconfig.DefaultCatalog()

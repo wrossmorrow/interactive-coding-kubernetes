@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
-	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
-	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
 // Deployment statuses accepted on POST /internal/deployments (issue #496).
@@ -82,18 +80,20 @@ func validDeploymentStatus(s string) bool {
 
 // mergeDeploymentRecord applies the ingest merge rules to an incoming
 // record over the existing one (nil when absent): unset scalars fall back
-// to the persisted value, StartedAt is sticky (first write wins, defaulting
-// to now), and the incoming checks are appended to the persisted check
-// history (bounded by maxDeploymentCheckHistory, oldest dropped).
+// to the persisted value, StartedAt is sticky — the persisted first-write
+// value wins over any incoming started_at (CI deploys typically stamp one
+// on every post) — and the incoming checks are appended to the persisted
+// check history (bounded by maxDeploymentCheckHistory, oldest dropped).
 // UpdatedAt is always stamped with now.
 func mergeDeploymentRecord(existing *DeploymentRecord, in DeploymentRecord, now string) DeploymentRecord {
 	out := in
 	out.UpdatedAt = now
+	out.StartedAt = in.StartedAt
+	if existing != nil && existing.StartedAt != "" {
+		out.StartedAt = existing.StartedAt
+	}
 	if out.StartedAt == "" {
 		out.StartedAt = now
-		if existing != nil && existing.StartedAt != "" {
-			out.StartedAt = existing.StartedAt
-		}
 	}
 	if existing != nil {
 		if out.Version == "" {
@@ -124,9 +124,12 @@ func mergeDeploymentRecord(existing *DeploymentRecord, in DeploymentRecord, now 
 // record is validated (repo + tag required, environment required, status
 // must be one of the four known values), the body is bounded, upserted on
 // (repo, tag, environment) with appended check history (mergeDeployment-
-// Record), and on accept published as a deployment_updated event (Repo-
-// scoped, payload = the record) on the hub event log so it rides the
-// existing GET /api/hub/events SSE replay.
+// Record, under one atomic store critical section via
+// DeploymentStore.Update), and on accept published as a deployment_updated
+// event (Repo-scoped, payload = a {"type":"deployment_updated",
+// "deployment":{…}} envelope, matching the session_updated shape SSE
+// consumers dispatch on) on the hub event log so it rides the existing
+// GET /api/hub/events SSE replay.
 func (s *Server) handleInternalDeployment(w http.ResponseWriter, r *http.Request) {
 	if s.deploymentIngestToken == "" {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "deployment ingest not configured"})
@@ -174,32 +177,42 @@ func (s *Server) handleInternalDeployment(w http.ResponseWriter, r *http.Request
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	var existing *DeploymentRecord
-	doc, err := s.deployments.Load(r.Context(), rec.Repo, rec.Tag, rec.Environment)
-	switch {
-	case err == nil:
-		var ex DeploymentRecord
-		if err := json.Unmarshal(doc, &ex); err == nil {
-			existing = &ex
+	// The whole load-merge-save runs inside one store critical section
+	// (DeploymentStore.Update), so two concurrent posts for the same
+	// (repo, tag, environment) key cannot clobber each other's appended
+	// check entries (lost update).
+	var merged DeploymentRecord
+	err = s.deployments.Update(r.Context(), rec.Repo, rec.Tag, rec.Environment, func(existing []byte) ([]byte, error) {
+		var prior *DeploymentRecord
+		if len(existing) > 0 {
+			var ex DeploymentRecord
+			// A corrupt persisted record must not wedge the merge: treat it
+			// as absent and let the incoming record supersede it.
+			if err := json.Unmarshal(existing, &ex); err == nil {
+				prior = &ex
+			}
 		}
-	case errors.Is(err, state.ErrDeploymentNotFound):
-		// First write for this key.
-	default:
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "load deployment: " + err.Error()})
-		return
-	}
-
-	merged := mergeDeploymentRecord(existing, rec, now)
-	data, err := json.Marshal(merged)
+		m := mergeDeploymentRecord(prior, rec, now)
+		data, err := json.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		merged = m
+		return data, nil
+	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "marshal deployment: " + err.Error()})
-		return
-	}
-	if err := s.deployments.Save(r.Context(), merged.Repo, merged.Tag, merged.Environment, data); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "save deployment: " + err.Error()})
 		return
 	}
-	s.publishEvent(events.Event{Type: "deployment_updated", Repo: merged.Repo, Payload: data})
+	// handleHubEvents writes only ev.Payload as the SSE data: line, so
+	// consumers dispatch on the payload's own "type" field: carry the same
+	// {"type": …, …} discriminator every other hub event embeds.
+	deployEvent, merr := json.Marshal(map[string]any{"type": "deployment_updated", "deployment": merged})
+	if merr != nil {
+		log.Printf("deployment_updated: marshal event payload: %v", merr)
+	} else {
+		s.publishEvent(events.Event{Type: "deployment_updated", Repo: merged.Repo, Payload: deployEvent})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "deployment": merged})
 }
 

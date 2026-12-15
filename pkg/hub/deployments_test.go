@@ -54,6 +54,27 @@ func (f *fakeDeploymentStore) Save(_ context.Context, repo, tag, env string, doc
 	return nil
 }
 
+// Update mirrors the real stores' atomic read-merge-write: the whole
+// merge-fn call runs under the store mutex, so it doubles as the
+// lost-update barrier under concurrent posts.
+func (f *fakeDeploymentStore) Update(_ context.Context, repo, tag, env string, mergeFn func([]byte) ([]byte, error)) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failErr != nil {
+		return f.failErr
+	}
+	var existing []byte
+	if doc, ok := f.records[depKey(repo, tag, env)]; ok {
+		existing = append([]byte(nil), doc...)
+	}
+	merged, err := mergeFn(existing)
+	if err != nil {
+		return err
+	}
+	f.records[depKey(repo, tag, env)] = append(json.RawMessage(nil), merged...)
+	return nil
+}
+
 func (f *fakeDeploymentStore) List(_ context.Context, repo string) ([]state.DeploymentRecordDoc, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -250,22 +271,44 @@ func TestDeploymentIngestUpsertAppendsChecksAndPublishes(t *testing.T) {
 		t.Errorf("started_at not sticky: %q vs %q", stored.StartedAt, firstStartedAt)
 	}
 
+	// StartedAt is sticky: the persisted first-write value wins even when
+	// the incoming record carries its own started_at (CI deploys typically
+	// stamp one on every post).
+	third := hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v1.0.0", Environment: "production", Status: "verified",
+		StartedAt: "2020-01-01T00:00:00Z",
+	}
+	rec = deploymentsPost(t, h, depTestToken, depRecordJSON(t, third))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("third post: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if stored := store.get(t, "org/repo", "v1.0.0", "production"); stored.StartedAt != firstStartedAt {
+		t.Errorf("incoming started_at overwrote the sticky first write: %q vs %q", stored.StartedAt, firstStartedAt)
+	}
+
 	// The deployment_updated event rides the hub event log, repo-scoped
-	// with the record as payload.
+	// with a {"type": …, "deployment": …} envelope payload (the SSE
+	// consumers dispatch on the payload's own type field).
 	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "deployment_updated", Repo: "org/repo"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs) != 2 {
-		t.Fatalf("expected 2 deployment_updated events, got %d", len(evs))
+	if len(evs) != 3 {
+		t.Fatalf("expected 3 deployment_updated events, got %d", len(evs))
 	}
 	last := evs[len(evs)-1]
-	var evRec hub.DeploymentRecord
-	if err := json.Unmarshal(last.Payload, &evRec); err != nil {
+	var evEnv struct {
+		Type       string               `json:"type"`
+		Deployment hub.DeploymentRecord `json:"deployment"`
+	}
+	if err := json.Unmarshal(last.Payload, &evEnv); err != nil {
 		t.Fatal(err)
 	}
-	if evRec.Status != "verified" || evRec.Tag != "v1.0.0" {
-		t.Errorf("event payload = %+v", evRec)
+	if evEnv.Type != "deployment_updated" {
+		t.Errorf("event payload type = %q, want deployment_updated (SSE consumers dispatch on it)", evEnv.Type)
+	}
+	if evEnv.Deployment.Status != "verified" || evEnv.Deployment.Tag != "v1.0.0" {
+		t.Errorf("event payload deployment = %+v", evEnv.Deployment)
 	}
 	// Repo scoping: another repo's event does not show under this filter.
 	other, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "deployment_updated", Repo: "other/repo"})
