@@ -26,9 +26,12 @@ let k8sEventsSeq = 0;
 const k8sEventsProvision = { podName: "", events: [], active: false };
 
 // Object scope (issue #498): when the flow deployment drawer opens this
-// modal via its quick-filter link, queries narrow to that workload object
-// and the namespace dropdown preselects its namespace. Every plain open
-// (chip click, headline click) passes no scope and clears it.
+// modal via its quick-filter link, queries narrow to that workload and the
+// namespace dropdown preselects its namespace. The backend object filter is
+// family-aware (exact name plus "<name>-<suffix>" Pods/ReplicaSets), so the
+// scoped view covers rollout-failure events, not just events recorded on the
+// Deployment object. Every plain open (chip click, headline click) passes no
+// scope and clears it.
 let k8sEventsObjectScope = "";
 
 // k8sEventsPodName mirrors pkg/k8s.PodName(sessionID) (egress.js pattern).

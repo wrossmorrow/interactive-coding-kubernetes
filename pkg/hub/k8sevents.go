@@ -30,7 +30,10 @@ type K8sEvent struct {
 //
 // Empty filters mean "all": namespace == "" searches every configured
 // namespace, objectName == "" matches every involved object, and eventType
-// == "" matches both Warning and Normal.
+// == "" matches both Warning and Normal. The objectName filter is
+// family-aware: it matches the exact name plus "<name>-<suffix>" objects
+// (Pods/ReplicaSets named "<workload>-<hash>" carry the interesting rollout
+// failure events for a workload).
 type K8sEventSource interface {
 	Events(namespace, objectName, eventType string) []K8sEvent
 	Namespaces() []string

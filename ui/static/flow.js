@@ -1307,6 +1307,10 @@ function renderDeployModal(d) {
   }
   // Quick-filter into the events modal, scoped to the workload — only when
   // the surface is enabled and the summary carries the live object identity.
+  // The backend object filter is family-aware ("<name>" plus "<name>-<hash>"
+  // Pods/ReplicaSets), so this view does cover rollout-failure events. If the
+  // deploy namespace isn't in --k8s-event-namespaces the surface simply has
+  // no events for it.
   if (typeof k8sEvents !== "undefined" && k8sEvents.enabled && d.namespace && d.name) {
     const link = el("a", "deploy-detail-events", `Kubernetes events for ${d.namespace}/${d.kind || "workload"}/${d.name}`);
     link.onclick = () => {

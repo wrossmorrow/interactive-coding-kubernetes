@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,19 +127,26 @@ func TestEventWatchFilterSemantics(t *testing.T) {
 		*eventFor("agents", "n1", "sess-1", "Normal", "Pulled", base.Add(2*time.Second), 1),
 		*eventFor("agents", "w2", "sess-2", "Warning", "BackOff", base.Add(3*time.Second), 1),
 		*eventFor("runners", "w3", "sess-1", "Warning", "Quota", base.Add(4*time.Second), 1),
+		// Issue #503 review: rollout failures land on <workload>-<hash> Pods
+		// and ReplicaSets, never on the Deployment name itself.
+		*eventFor("agents", "f1", "web-7d9f8b-x2kq9", "Warning", "ImagePullBackOff", base.Add(5*time.Second), 1),
+		*eventFor("agents", "f2", "web-7d9f8b", "Warning", "FailedCreate", base.Add(6*time.Second), 1),
+		*eventFor("agents", "f3", "web", "Normal", "NewReplicaSetAvailable", base.Add(7*time.Second), 1),
+		// Sibling sharing the stem but not the "-" boundary must not match.
+		*eventFor("agents", "f4", "webshop-pod", "Warning", "Unhealthy", base.Add(8*time.Second), 1),
 	})...)
 	w := NewK8sEventWatcher(client, []string{"agents", "runners"})
 	defer w.Stop()
 
-	waitUntil(t, func() bool { return len(w.Events("", "", "")) == 4 })
+	waitUntil(t, func() bool { return len(w.Events("", "", "")) == 8 })
 
 	if ns := w.Namespaces(); len(ns) != 2 || ns[0] != "agents" || ns[1] != "runners" {
 		t.Errorf("expected sorted [agents runners], got %v", ns)
 	}
 	// No filters: everything, oldest first.
 	all := w.Events("", "", "")
-	if len(all) != 4 || all[0].Reason != "FailedScheduling" || all[3].Reason != "Quota" {
-		t.Errorf("expected all 4 events oldest-first, got %+v", all)
+	if len(all) != 8 || all[0].Reason != "FailedScheduling" || all[7].Reason != "Unhealthy" {
+		t.Errorf("expected all 8 events oldest-first, got %+v", all)
 	}
 	// Namespace filter never crosses configured namespaces.
 	if got := w.Events("runners", "", ""); len(got) != 1 || got[0].Reason != "Quota" {
@@ -151,14 +159,28 @@ func TestEventWatchFilterSemantics(t *testing.T) {
 	if got := w.Events("agents", "sess-1", ""); len(got) != 2 {
 		t.Errorf("object filter broken: %+v", got)
 	}
-	if got := w.Events("", "", "Warning"); len(got) != 3 {
+	if got := w.Events("", "", "Warning"); len(got) != 6 {
 		t.Errorf("type filter broken: %+v", got)
 	}
 	if got := w.Events("agents", "sess-1", "Warning"); len(got) != 1 || got[0].Reason != "FailedScheduling" {
 		t.Errorf("combined filters broken: %+v", got)
 	}
-	if got := w.Events("", "", "warning"); len(got) != 3 {
+	if got := w.Events("", "", "warning"); len(got) != 6 {
 		t.Errorf("type filter must match case-insensitively: %+v", got)
+	}
+	// Family filter (issue #503 review): "web" matches the exact name plus
+	// the "web-<suffix>" ReplicaSet/Pod family, but not "webshop-pod".
+	family := w.Events("", "web", "")
+	if len(family) != 3 {
+		t.Fatalf("family filter: expected 3 events (web, web-7d9f8b, web-7d9f8b-x2kq9), got %+v", family)
+	}
+	for _, ev := range family {
+		if ev.ObjectName != "web" && !strings.HasPrefix(ev.ObjectName, "web-") {
+			t.Errorf("family filter leaked %+v", ev)
+		}
+	}
+	if got := w.Events("", "webshop", ""); len(got) != 1 || got[0].Reason != "Unhealthy" {
+		t.Errorf("family filter must require the '-' boundary, got %+v", got)
 	}
 }
 
