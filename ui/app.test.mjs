@@ -8152,6 +8152,9 @@ test("terminalVerdict classifies completed-with-findings review/suggest sessions
   assert.equal(tv({ session_kind: "review", verdict: "changes_requested", exit_code: 1 }), "changes_requested");
   assert.equal(tv({ session_kind: "review", verdict: "changes-requested", error: "review posted" }), "changes_requested");
   assert.equal(tv({ session_kind: "suggest", verdict: "CHANGES_REQUESTED", exit_code: 1 }), "changes_requested");
+  // Real archived spelling: sessions in this repo archive GitHub review-event
+  // verdicts ("REQUEST_CHANGES"), which must also classify as changes-requested.
+  assert.equal(tv({ session_kind: "suggest", verdict: "REQUEST_CHANGES", exit_code: 1, error: "review posted", findings: 1 }), "changes_requested");
   // Other kinds are never reclassified (planner reuses `verdict` for READY/HOLD audits).
   assert.equal(tv({ session_kind: "planner", verdict: "changes_requested", exit_code: 1 }), null);
   assert.equal(tv({ session_kind: "interactive", verdict: "changes_requested", exit_code: 1 }), null);

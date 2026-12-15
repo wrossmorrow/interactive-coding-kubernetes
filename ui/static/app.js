@@ -974,7 +974,8 @@ function terminalOutcome(s) {
 }
 
 // Issue #501: a review/suggest session that completed by requesting changes
-// (verdict "changes_requested") is an on-purpose, successful review outcome,
+// (verdict "REQUEST_CHANGES" — archived GitHub review-event spelling — or
+// the board's derived "changes_requested") is an on-purpose, successful review outcome,
 // not a failure. terminalVerdict(s) classifies those sessions: it returns
 // "changes_requested" only when terminalOutcome(s) is non-null AND the
 // session kind is review/suggest AND the archive-reported verdict matches
@@ -987,7 +988,10 @@ function terminalVerdict(s) {
   const kind = String(s.session_kind || "");
   if (kind !== "review" && kind !== "suggest") return null;
   const v = String(s.verdict || "").trim().toLowerCase().replace(/[-\s]+/g, "_");
-  return v === "changes_requested" ? "changes_requested" : null;
+  // Accept both spellings: archives carry GitHub review-event
+  // "REQUEST_CHANGES" (normalizes to "request_changes"); "changes_requested"
+  // only exists for the board card's derived review_state.
+  return (v === "changes_requested" || v === "request_changes") ? "changes_requested" : null;
 }
 
 function paintTopbar(meta) {
