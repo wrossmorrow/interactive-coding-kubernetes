@@ -90,8 +90,13 @@ func NewWorkloadWatcher(clientset kubernetes.Interface, specs []hub.WorkloadSpec
 			continue
 		}
 		key := workloadResourceKey(spec.Namespace, spec.Kind, spec.Name)
-		if _, dup := w.specIndex[key]; dup {
-			continue // first spec wins on a duplicate key
+		if prev, dup := w.specIndex[key]; dup {
+			// First spec wins on a duplicate key, but say so: a silently
+			// dropped spec leaves the losing repo's board/deployments view
+			// empty with no signal in the logs.
+			log.Printf("deploy-watch: duplicate spec for %s (keeping %s/%s, dropping %s/%s); watch one workload per ns/kind/name",
+				key, prev.Repo, prev.Environment, spec.Repo, spec.Environment)
+			continue
 		}
 		w.specIndex[key] = spec
 		w.specs = append(w.specs, spec)

@@ -291,7 +291,20 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "deployments": records})
 		return
 	}
-	views := mergeDeploymentWorkloads(records, s.workloadSource.Workloads())
+	// The repo filter must apply to the workload overlay too: without it
+	// the live-only entries of every other watched repo would leak into a
+	// repo-filtered response (the records path already filters).
+	workloads := s.workloadSource.Workloads()
+	if repo != "" {
+		filtered := make([]WorkloadStatus, 0, len(workloads))
+		for _, wl := range workloads {
+			if wl.Repo == repo {
+				filtered = append(filtered, wl)
+			}
+		}
+		workloads = filtered
+	}
+	views := mergeDeploymentWorkloads(records, workloads)
 	if views == nil {
 		views = []DeploymentView{}
 	}

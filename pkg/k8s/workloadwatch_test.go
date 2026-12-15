@@ -1,6 +1,9 @@
 package k8s
 
 import (
+	"bytes"
+	"log"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -308,5 +311,29 @@ func TestWorkloadWatcherDropsInvalidSpecs(t *testing.T) {
 	}
 	if wl := watcher.Workloads(); len(wl) != 0 {
 		t.Fatalf("expected no workloads, got %+v", wl)
+	}
+}
+
+// TestWorkloadWatcherDupsLog proves a duplicate ns/kind/name spec is
+// dropped with a logged warning (first spec wins) instead of vanishing
+// silently: the losing repo's board/deployments view would otherwise be
+// empty with no signal for the operator.
+func TestWorkloadWatcherDupsLog(t *testing.T) {
+	client := k8sfake.NewSimpleClientset()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	watcher := NewWorkloadWatcher(client, []hub.WorkloadSpec{
+		{Repo: "org/a", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "shared"},
+		{Repo: "org/b", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "shared"},
+	})
+	defer watcher.Stop()
+	if len(watcher.specs) != 1 || watcher.specs[0].Repo != "org/a" {
+		t.Fatalf("expected first spec to win, got %+v", watcher.specs)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "org/a") || !strings.Contains(out, "org/b") || !strings.Contains(out, "duplicate") {
+		t.Fatalf("expected duplicate-spec warning naming both repos, got log: %q", out)
 	}
 }

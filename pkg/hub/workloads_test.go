@@ -176,6 +176,59 @@ func TestDeploymentWorkloadLivePrecedence(t *testing.T) {
 	}
 }
 
+// TestDeploymentWorkloadRepoFilter pins the repo-filter contract for the
+// workload overlay: GET /api/deployments?repo=X must not merge the
+// UNFILTERED workload list, or live-only entries of other watched repos
+// leak into a repo-filtered response.
+func TestDeploymentWorkloadRepoFilter(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	if err := store.Save(context.Background(), "org/repo", "v1.0.0", "production", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v1.0.0", Environment: "production", Status: "verified",
+		Version: "1.0.0", RunURL: "https://ci.example.com/run/1", UpdatedAt: "2026-12-15T10:00:00Z",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			Repo: "org/repo", Environment: "production", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "1.2.0", ReadyReplicas: 2, DesiredReplicas: 2,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+		{
+			// Live-only entry for a DIFFERENT repo: must not ride the ?repo= response.
+			Repo: "other/live-only", Environment: "prod", Namespace: "prod", Kind: "statefulset", Name: "db",
+			RunningVersion: "9.9.9", ReadyReplicas: 3, DesiredReplicas: 3,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/deployments?repo=org/repo", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deployments: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Enabled     bool                 `json:"enabled"`
+		Deployments []hub.DeploymentView `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Deployments) != 1 {
+		t.Fatalf("repo filter must exclude other repos' workloads, got: %s", rec.Body.String())
+	}
+	view := body.Deployments[0]
+	if view.Repo != "org/repo" || view.Workload == nil || view.Version != "1.2.0" {
+		t.Fatalf("expected merged org/repo view, got: %+v", view)
+	}
+	if strings.Contains(rec.Body.String(), "other/live-only") {
+		t.Errorf("leaked other repo's workload into repo-filtered response: %s", rec.Body.String())
+	}
+}
+
 // TestBoardWorkloadMerge proves the board path: matching summaries take
 // the live version and carry the workload overlay fields; live-only
 // workloads appear as summaries; a nil source keeps the pre-#497 summary
