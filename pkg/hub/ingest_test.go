@@ -137,6 +137,91 @@ func TestDaemonFlushBranchGuard(t *testing.T) {
 	}
 }
 
+// TestDaemonFlushPreservesRepo verifies the hub-side merge (issue #487): a
+// daemon metadata flush whose repo is empty (e.g. one that beat the sandbox
+// clone, so the git remote was not yet readable) must not clear the repo
+// recorded at session creation. A non-empty incoming repo still updates it —
+// the daemon stays authoritative on live git state.
+func TestDaemonFlushPreservesRepo(t *testing.T) {
+	t.Parallel()
+	flush := func(t *testing.T, seed sessions.Metadata, flushRepo string) sessions.Metadata {
+		t.Helper()
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedSessionMeta(t, store, seed)
+
+		srv := hub.NewServer(hub.Config{
+			Store: store,
+			TokenLookup: func(id string) (string, bool) {
+				if id == seed.SessionID {
+					return "tok-repo", true
+				}
+				return "", false
+			},
+		})
+		ts := httptest.NewServer(srv.Routes())
+		defer ts.Close()
+
+		body := sessions.Metadata{
+			SessionID:   seed.SessionID,
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			Repo:        flushRepo,
+			Branch:      seed.Branch,
+		}
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+seed.SessionID+"/objects/metadata.json", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer tok-repo")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ingest status = %d", resp.StatusCode)
+		}
+
+		gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got sessions.Metadata
+		_ = json.Unmarshal(gotBytes, &got)
+		return got
+	}
+
+	t.Run("repo-less flush retains the seeded repo", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "sess-repo-a",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			Repo:        "wrossmorrow/k8s-agents",
+			Branch:      "feat/a",
+		}
+		got := flush(t, seed, "")
+		if got.Repo != "wrossmorrow/k8s-agents" {
+			t.Fatalf("Repo = %q, want retained %q", got.Repo, "wrossmorrow/k8s-agents")
+		}
+	})
+
+	t.Run("non-empty flush updates the repo", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "sess-repo-b",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			Repo:        "wrossmorrow/k8s-agents",
+			Branch:      "feat/b",
+		}
+		got := flush(t, seed, "other/repo")
+		if got.Repo != "other/repo" {
+			t.Fatalf("Repo = %q, want updated %q", got.Repo, "other/repo")
+		}
+	})
+}
+
 // TestDaemonFlushPreservesIssueNumber verifies the hub-side merge: a daemon
 // metadata.json flush without issue_number must not detach a session from its
 // issue card. An explicitly flushed non-zero issue_number is still honored.
