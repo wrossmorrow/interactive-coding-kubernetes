@@ -62,11 +62,11 @@ service:
 
 # Session archive storage backends (hub session archive: sessions, parts,
 # workspace bundles, metrics). Exactly one backend may be configured: set at
-# most ONE of gcs.bucket / s3.bucket / abs.container. The hub binary fails
-# fast at startup if multiple store flags are set (see
-# validateStoreFlags in cmd/session-hub/main.go), so the chart documents the
-# exclusivity here instead of hard-failing the render (both buckets may be
-# set and rejected at startup — same posture as the hub binary itself).
+# most ONE of gcs.bucket / s3.bucket / abs.container. The chart fails the
+# render if more than one is set (as does the hub binary at startup if
+# multiple store flags are reached outside the chart — see validateStoreFlags
+# in cmd/session-hub/main.go). ABS auxiliary values (accountUrl / endpoint /
+# insecureHttp) without abs.container likewise fail the render.
 # All three empty = local DirStore fallback (local dev only).
 #
 # Identity wiring goes through serviceAccount.annotations (no chart plumbing):
@@ -80,8 +80,8 @@ gcs:
 
 # S3 (or S3-compatible, e.g. MinIO) session archive bucket (accessed by
 # session-hub via the SDK default credential chain, e.g. IRSA). Mutually
-# exclusive with gcs.bucket and abs.container — the hub fails fast at startup
-# if multiple are set.
+# exclusive with gcs.bucket and abs.container — the chart fails the render if
+# more than one is set (and so does the hub at startup).
 s3:
   bucket: ""
   # Optional custom endpoint URL (e.g. http://minio:9000); empty uses the
@@ -92,8 +92,16 @@ s3:
 
 # Azure Blob Storage session archive container (accessed by session-hub via
 # DefaultAzureCredential, e.g. Azure Workload Identity). Mutually exclusive
-# with gcs.bucket and s3.bucket — the hub fails fast at startup if multiple
-# are set.
+# with gcs.bucket and s3.bucket — the chart fails the render if more than one
+# is set (and so does the hub at startup). accountUrl/endpoint require
+# container: setting them without abs.container also fails the render, and
+# abs.container without accountUrl/endpoint likewise fails (the hub log.Fatals
+# at startup on that shape; the only escape hatch is wiring
+# SESSION_ABS_ACCOUNT_URL/SESSION_ABS_ENDPOINT via extraEnv with a non-empty
+# value or a valueFrom source). extraEnv entries wiring
+# SESSION_GCS_BUCKET/SESSION_S3_BUCKET/SESSION_ABS_CONTAINER (again with a real
+# value) count toward the mutual-exclusivity and locator guards, so the render
+# catches those shapes too.
 abs:
   # Account URL, e.g. https://<account>.blob.core.windows.net.
   accountUrl: ""
@@ -101,6 +109,10 @@ abs:
   # Optional custom blob service endpoint URL (e.g. Azurite's
   # http://<host>:10000/devstoreaccount1); empty uses accountUrl.
   endpoint: ""
+  # Permit bearer-token requests over plaintext HTTP (local Azurite testing
+  # only; never enable against real Azure Storage). Renders
+  # SESSION_ABS_INSECURE_HTTP=true.
+  insecureHttp: false
 
 # Optional provider-agnostic Postgres connection for session-hub (e.g. Cloud
 # SQL or a CNPG `<cluster>-app` secret). Provider-neutral: no cloud-specific

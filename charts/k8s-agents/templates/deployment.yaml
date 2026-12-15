@@ -4,6 +4,67 @@
 {{- if and .Values.replicaCount (ne (int .Values.replicaCount) 1) }}
 {{ fail "top-level replicaCount is deprecated; set hub.replicas instead" }}
 {{- end }}
+{{- /* Issue #490: exactly one session-archive backend may be configured
+       (at most one of gcs.bucket / s3.bucket / abs.container, counting the
+       SESSION_GCS_BUCKET / SESSION_S3_BUCKET / SESSION_ABS_CONTAINER env vars
+       wired via extraEnv), mirroring validateStoreFlags in cmd/session-hub/
+       main.go. Fail at render time so the misconfiguration surfaces at
+       `helm template`/`helm upgrade` instead of as a CrashLoopBackOff pod.
+       The hub startup check remains as defense-in-depth (it is also driven
+       outside the chart). An extraEnv entry counts only when it actually
+       carries a value: a non-empty `value` or a `valueFrom` source. Name-only
+       or explicitly-empty entries carry nothing for the hub (it would see an
+       unset/empty env var), so they count toward neither the backend
+       exclusivity nor the locator guard. */}}
+{{- $envGCS := false }}
+{{- $envS3 := false }}
+{{- $envABSContainer := false }}
+{{- $envABSLocator := false }}
+{{- $envABSInsecureHttp := false }}
+{{- $abs := .Values.abs }}
+{{- range .Values.extraEnv }}
+{{- if hasKey . "name" }}
+{{- $wired := or (hasKey . "valueFrom") (and (hasKey . "value") (not (empty .value))) }}
+{{- if $wired }}
+{{- $n := toString .name }}
+{{- if eq $n "SESSION_GCS_BUCKET" }}{{- $envGCS = true }}{{- end }}
+{{- if eq $n "SESSION_S3_BUCKET" }}{{- $envS3 = true }}{{- end }}
+{{- if eq $n "SESSION_ABS_CONTAINER" }}{{- $envABSContainer = true }}{{- end }}
+{{- if or (eq $n "SESSION_ABS_ACCOUNT_URL") (eq $n "SESSION_ABS_ENDPOINT") }}{{- $envABSLocator = true }}{{- end }}
+{{- if eq $n "SESSION_ABS_INSECURE_HTTP" }}{{- $envABSInsecureHttp = true }}{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* A backend counts as set when its chart value is non-empty OR extraEnv
+       wires its env var. The same backend supplied through both doors is one
+       backend (the env var simply duplicates/overrides the name), so OR per
+       backend name rather than summing per source. */}}
+{{- $gcsSet := or (not (empty ((.Values.gcs).bucket))) $envGCS }}
+{{- $s3Set := or (not (empty ((.Values.s3).bucket))) $envS3 }}
+{{- $absSet := or (not (empty $abs.container)) $envABSContainer }}
+{{- $storeBackends := add (ternary 1 0 $gcsSet) (ternary 1 0 $s3Set) (ternary 1 0 $absSet) }}
+{{- if gt $storeBackends 1 }}
+{{ fail "gcs.bucket, s3.bucket and abs.container are mutually exclusive; set at most one via values or extraEnv (all empty falls back to the local DirStore)" }}
+{{- end }}
+{{- /* Same shape the hub guards: ABS auxiliary flags are meaningless without
+       abs.container (a chart value or an extraEnv-wired one). extraEnv-wired
+       aux flags count too — the hub flags default from SESSION_ABS_ACCOUNT_URL /
+       SESSION_ABS_ENDPOINT / SESSION_ABS_INSECURE_HTTP, so a lone (or
+       non-ABS-backend) extraEnv aux entry still log.Fatalf's the hub. */}}
+{{- if and (not $absSet) (or (not (empty $abs.accountUrl)) (not (empty $abs.endpoint)) (not (empty $abs.insecureHttp)) $envABSLocator $envABSInsecureHttp) }}
+{{ fail "abs.accountUrl, abs.endpoint and abs.insecureHttp require abs.container (all empty falls back to the local DirStore; extraEnv-wired SESSION_ABS_ACCOUNT_URL/SESSION_ABS_ENDPOINT/SESSION_ABS_INSECURE_HTTP count too)" }}
+{{- end }}
+{{- /* And the other hub startup check (log.Fatalf "--abs-container requires
+       --abs-account-url (or --abs-endpoint)..."): an ABS container without a
+       locator crashes the pod post-render. The locator can come from a chart
+       value or from an extraEnv entry wiring SESSION_ABS_ACCOUNT_URL /
+       SESSION_ABS_ENDPOINT with a real value (non-empty `value` or a
+       `valueFrom` source), which the chart cannot fully see — such an entry
+       exempts the guard. Other SESSION_ABS_* names (e.g.
+       SESSION_ABS_INSECURE_HTTP) carry no locator and must not exempt it. */}}
+{{- if and $absSet (empty $abs.accountUrl) (empty $abs.endpoint) (not $envABSLocator) }}
+{{ fail "abs.container requires abs.accountUrl (or abs.endpoint) to locate the blob storage account; set one of them (or wire SESSION_ABS_ACCOUNT_URL/SESSION_ABS_ENDPOINT via extraEnv with a non-empty value)" }}
+{{- end }}
 {{- $egressBackend := ((.Values.sandbox.egress).backend | default "envoy") -}}
 {{- if eq $egressBackend "squid" }}
 {{ fail "sandbox.egress.backend=\"squid\" has been retired (EGR-00): \"envoy\" is now the only supported egress backend; static Envoy mode is the default, and dynamic EgressGrant mode is opt-in via sandbox.egress.dynamicGrants.enabled=true" }}
@@ -202,11 +263,12 @@ spec:
             - name: SESSION_GCS_BUCKET
               value: {{ .Values.gcs.bucket | quote }}
             {{- end }}
-            {{- /* Storage backends (issue #481): s3 and abs are mutually
-                   exclusive with gcs.bucket — the hub binary fails fast at
-                   startup if multiple store flags are set, so the chart
-                   renders them all and lets the hub enforce exclusivity
-                   (documented in values.yaml). */}}
+            {{- /* Storage backends (issues #481, #490): s3 and abs are
+                   mutually exclusive with gcs.bucket — the render-time fail
+                   guard at the top of this template (mirroring
+                   validateStoreFlags in cmd/session-hub/main.go) rejects more
+                   than one backend, and the hub startup check remains as
+                   defense-in-depth. */}}
             {{- with .Values.s3 }}
             {{- if .bucket }}
             - name: SESSION_S3_BUCKET
@@ -234,6 +296,10 @@ spec:
             {{- if .endpoint }}
             - name: SESSION_ABS_ENDPOINT
               value: {{ .endpoint | quote }}
+            {{- end }}
+            {{- if .insecureHttp }}
+            - name: SESSION_ABS_INSECURE_HTTP
+              value: "true"
             {{- end }}
             {{- end }}
             {{- end }}

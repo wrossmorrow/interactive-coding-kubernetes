@@ -1136,6 +1136,7 @@ func TestStorageBackendEnvDefaultAbsent(t *testing.T) {
 		"SESSION_ABS_ACCOUNT_URL",
 		"SESSION_ABS_CONTAINER",
 		"SESSION_ABS_ENDPOINT",
+		"SESSION_ABS_INSECURE_HTTP",
 	} {
 		if strings.Contains(out, name) {
 			t.Errorf("default render must not contain %s, got:\n%s", name, out)
@@ -1178,18 +1179,21 @@ func TestS3StorageEnvRendering(t *testing.T) {
 }
 
 // TestABSStorageEnvRendering asserts (issue #481) that abs.container renders
-// SESSION_ABS_CONTAINER and the optional accountUrl/endpoint values render
-// SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT only when set.
+// SESSION_ABS_CONTAINER and the optional accountUrl/endpoint/insecureHttp
+// values render SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT /
+// SESSION_ABS_INSECURE_HTTP only when set.
 func TestABSStorageEnvRendering(t *testing.T) {
 	full := renderChart(t,
 		"--set", "abs.accountUrl=https://example.blob.core.windows.net",
 		"--set", "abs.container=test",
 		"--set", "abs.endpoint=http://azurite:10000/devstoreaccount1",
+		"--set", "abs.insecureHttp=true",
 	)
 	for _, want := range []string{
 		"- name: SESSION_ABS_ACCOUNT_URL\n              value: \"https://example.blob.core.windows.net\"",
 		"- name: SESSION_ABS_CONTAINER\n              value: \"test\"",
 		"- name: SESSION_ABS_ENDPOINT\n              value: \"http://azurite:10000/devstoreaccount1\"",
+		"- name: SESSION_ABS_INSECURE_HTTP\n              value: \"true\"",
 	} {
 		if !strings.Contains(full, want) {
 			t.Errorf("abs-full render missing %q, got:\n%s", want, full)
@@ -1199,33 +1203,229 @@ func TestABSStorageEnvRendering(t *testing.T) {
 		t.Errorf("abs-only render must not emit GCS/S3 env vars, got:\n%s", full)
 	}
 
-	// container alone: no accountUrl / endpoint env vars.
-	containerOnly := renderChart(t, "--set", "abs.container=test")
-	if !strings.Contains(containerOnly, "- name: SESSION_ABS_CONTAINER\n              value: \"test\"") {
-		t.Errorf("abs-container-only render missing SESSION_ABS_CONTAINER, got:\n%s", containerOnly)
+	// container + accountUrl only: no endpoint / insecureHttp env vars.
+	// (abs.container alone fails the render — the hub log.Fatals without a
+	// locator — so the minimal legal shape pairs it with accountUrl.)
+	minimal := renderChart(t,
+		"--set", "abs.accountUrl=https://example.blob.core.windows.net",
+		"--set", "abs.container=test",
+	)
+	if !strings.Contains(minimal, "- name: SESSION_ABS_CONTAINER\n              value: \"test\"") {
+		t.Errorf("abs-minimal render missing SESSION_ABS_CONTAINER, got:\n%s", minimal)
 	}
-	for _, absent := range []string{"SESSION_ABS_ACCOUNT_URL", "SESSION_ABS_ENDPOINT"} {
-		if strings.Contains(containerOnly, absent) {
-			t.Errorf("abs-container-only render must not contain %s, got:\n%s", absent, containerOnly)
+	for _, absent := range []string{"SESSION_ABS_ENDPOINT", "SESSION_ABS_INSECURE_HTTP"} {
+		if strings.Contains(minimal, absent) {
+			t.Errorf("abs-minimal render must not contain %s, got:\n%s", absent, minimal)
 		}
 	}
 }
 
-// TestMultipleStoreBucketsRenderAndHubRejectsAtStartup documents the issue
-// #481 exclusivity posture: the chart renders gcs.bucket and s3.bucket
-// together (no hard fail), and the hub binary rejects the combination at
-// startup (validateStoreFlags in cmd/session-hub/main.go).
-func TestMultipleStoreBucketsRenderAndHubRejectsAtStartup(t *testing.T) {
-	out := renderChart(t,
-		"--set", "gcs.bucket=gs-bucket",
-		"--set", "s3.bucket=s3-bucket",
-	)
-	for _, want := range []string{
-		"- name: SESSION_GCS_BUCKET\n              value: \"gs-bucket\"",
-		"- name: SESSION_S3_BUCKET\n              value: \"s3-bucket\"",
+// TestMultipleStoreBackendsFailRender proves (issue #490) that setting more
+// than one session-archive backend fails the render at deploy time (instead
+// of rendering cleanly and crashing the hub pod later), and that partial
+// ABS configurations (auxiliary flags without abs.container) fail too. The
+// render-time guards mirror validateStoreFlags in cmd/session-hub/main.go.
+func TestMultipleStoreBackendsFailRender(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	const mutuallyExclusive = "mutually exclusive; set at most one"
+	const absAuxRequiresContainer = "require abs.container"
+	const absContainerRequiresLocator = "abs.container requires abs.accountUrl"
+	for _, tc := range []struct {
+		name  string
+		set   []string
+		wantS string // substring the error must contain
+	}{
+		{
+			name:  "gcs+s3",
+			set:   []string{"gcs.bucket=a", "s3.bucket=b"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "gcs+abs",
+			set:   []string{"gcs.bucket=a", "abs.container=c"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "s3+abs",
+			set:   []string{"s3.bucket=b", "abs.container=c"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "all three",
+			set:   []string{"gcs.bucket=a", "s3.bucket=b", "abs.container=c"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "abs.accountUrl without abs.container",
+			set:   []string{"abs.accountUrl=https://example.blob.core.windows.net"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			name:  "abs.endpoint without abs.container",
+			set:   []string{"abs.endpoint=http://azurite:10000/devstoreaccount1"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			name:  "abs.insecureHttp without abs.container",
+			set:   []string{"abs.insecureHttp=true"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			// ABS aux flags wired via extraEnv are invisible to the chart-value
+			// checks but the hub flags default from these env vars, so a lone
+			// aux entry still log.Fatalf's the pod post-render.
+			name:  "extraEnv SESSION_ABS_ACCOUNT_URL without abs.container",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "extraEnv[0].value=https://example.blob.core.windows.net"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			name:  "extraEnv SESSION_ABS_ENDPOINT without abs.container",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_ENDPOINT", "extraEnv[0].value=http://azurite:10000/devstoreaccount1"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			name:  "extraEnv SESSION_ABS_INSECURE_HTTP without abs.container",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "extraEnv[0].value=true"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			// The aux entry coexists with a *non-ABS* backend: aux flags are
+			// still meaningless without abs.container, so the render must fail
+			// with the aux guard rather than render a CrashLoopBackOff pod.
+			name:  "gcs.bucket + extraEnv SESSION_ABS_ACCOUNT_URL",
+			set:   []string{"gcs.bucket=a", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "extraEnv[0].value=https://example.blob.core.windows.net"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			name:  "s3.bucket + extraEnv SESSION_ABS_INSECURE_HTTP",
+			set:   []string{"s3.bucket=b", "extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "extraEnv[0].value=true"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			// A valueFrom-sourced aux entry carries a real value the render
+			// cannot read: same as a non-empty `value`, so it counts.
+			name:  "extraEnv SESSION_ABS_ENDPOINT valueFrom without abs.container",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_ENDPOINT", "extraEnv[0].valueFrom.secretKeyRef.name=abs-secret", "extraEnv[0].valueFrom.secretKeyRef.key=endpoint"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			// The shape the hub log.Fatalf's on at startup ("--abs-container
+			// requires --abs-account-url (or --abs-endpoint)..."): caught here
+			// instead of as a CrashLoopBackOff pod.
+			name:  "abs.container without accountUrl/endpoint",
+			set:   []string{"abs.container=c"},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			// Only SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT supply a
+			// locator; other SESSION_ABS_* extraEnv names (no locator) must not
+			// exempt the guard or the hub would still log.Fatalf at startup.
+			name:  "abs.container with extraEnv SESSION_ABS_INSECURE_HTTP only",
+			set:   []string{"abs.container=c", "extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "extraEnv[0].value=true"},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			name:  "abs.container with extraEnv SESSION_ABS_CONTAINER only",
+			set:   []string{"abs.container=c", "extraEnv[0].name=SESSION_ABS_CONTAINER", "extraEnv[0].value=c"},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			// Same locator-guard crash class with the container itself wired
+			// through extraEnv: no locator anywhere -> the hub log.Fatals
+			// post-render, so the render must fail.
+			name:  "extraEnv SESSION_ABS_CONTAINER without locator",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_CONTAINER", "extraEnv[0].value=c"},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			// An extraEnv entry with an explicitly empty value carries nothing
+			// for the hub (it would see an empty locator and log.Fatalf), so it
+			// must not exempt the locator guard.
+			name:  "abs.container with extraEnv SESSION_ABS_ACCOUNT_URL empty value",
+			set:   []string{"abs.container=c", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "extraEnv[0].value="},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			name:  "abs.container with extraEnv SESSION_ABS_ENDPOINT empty value",
+			set:   []string{"abs.container=c", "extraEnv[0].name=SESSION_ABS_ENDPOINT", "extraEnv[0].value="},
+			wantS: absContainerRequiresLocator,
+		},
+		{
+			// extraEnv-wired backends count toward the exclusivity guard.
+			name:  "gcs.bucket + extraEnv SESSION_ABS_CONTAINER",
+			set:   []string{"gcs.bucket=a", "extraEnv[0].name=SESSION_ABS_CONTAINER", "extraEnv[0].value=c"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "s3.bucket + extraEnv SESSION_GCS_BUCKET",
+			set:   []string{"s3.bucket=b", "extraEnv[0].name=SESSION_GCS_BUCKET", "extraEnv[0].value=a"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "extraEnv SESSION_GCS_BUCKET + extraEnv SESSION_S3_BUCKET",
+			set:   []string{"extraEnv[0].name=SESSION_GCS_BUCKET", "extraEnv[0].value=a", "extraEnv[1].name=SESSION_S3_BUCKET", "extraEnv[1].value=b"},
+			wantS: mutuallyExclusive,
+		},
+		{
+			name:  "abs.container + extraEnv SESSION_S3_BUCKET",
+			set:   []string{"abs.container=c", "abs.accountUrl=https://example.blob.core.windows.net", "extraEnv[0].name=SESSION_S3_BUCKET", "extraEnv[0].value=b"},
+			wantS: mutuallyExclusive,
+		},
 	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("multi-store render missing %q, got:\n%s", want, out)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"template", "rel", ".", "--namespace", "session-system"}
+			for _, kv := range tc.set {
+				args = append(args, "--set", kv)
+			}
+			out, err := exec.Command(helm, args...).CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected %v to fail the render, got:\n%s", tc.set, out)
+			}
+			if !strings.Contains(string(out), tc.wantS) {
+				t.Errorf("expected render error containing %q for %v, got:\n%s", tc.wantS, tc.set, out)
+			}
+		})
+	}
+}
+
+// TestSingleStoreBackendsRenderCleanly proves (issue #490) the render-time
+// exclusivity guard does not regress the legitimate shapes: gcs-only, s3-only,
+// abs-with-locator, the extraEnv escape hatch for abs.container, and the
+// all-empty local DirStore fallback all render.
+func TestSingleStoreBackendsRenderCleanly(t *testing.T) {
+	for name, args := range map[string][]string{
+		"gcs-only":          {"--set", "gcs.bucket=a"},
+		"s3-only":           {"--set", "s3.bucket=b"},
+		"abs-with-aux":      {"--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "abs.container=c", "--set", "abs.endpoint=http://azurite:10000/devstoreaccount1"},
+		"abs-insecure-http": {"--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "abs.container=c", "--set", "abs.insecureHttp=true"},
+		// abs.container without a chart-level locator fails the render unless
+		// the locator itself (SESSION_ABS_ACCOUNT_URL / SESSION_ABS_ENDPOINT)
+		// is supplied via extraEnv (the guard cannot see it).
+		"abs-container-extraEnv-escape":          {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "--set", "extraEnv[0].value=https://example.blob.core.windows.net"},
+		"abs-container-extraEnv-endpoint-escape": {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ENDPOINT", "--set", "extraEnv[0].value=http://azurite:10000/devstoreaccount1"},
+		// A valueFrom-sourced locator exempts the guard too (the value lives
+		// in a secret the render cannot read).
+		"abs-container-extraEnv-valueFrom-escape": {"--set", "abs.container=c", "--set", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "--set", "extraEnv[0].valueFrom.secretKeyRef.name=abs-secret", "--set", "extraEnv[0].valueFrom.secretKeyRef.key=account-url"},
+		// The same backend via chart value AND extraEnv is one backend (env
+		// duplicates/overrides the name), not an exclusivity violation.
+		"gcs-chart-and-env-same-backend": {"--set", "gcs.bucket=a", "--set", "extraEnv[0].name=SESSION_GCS_BUCKET", "--set", "extraEnv[0].value=a"},
+		// An env-only backend is a legitimate single-backend shape.
+		"gcs-env-only": {"--set", "extraEnv[0].name=SESSION_GCS_BUCKET", "--set", "extraEnv[0].value=a"},
+		// extraEnv aux entries alongside abs.container are legitimate aux
+		// wiring, and an explicitly-empty aux entry carries nothing for the hub.
+		"abs-container-extraEnv-aux":            {"--set", "abs.container=c", "--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "--set", "extraEnv[0].value=true"},
+		"extraEnv-aux-empty-value-no-container": {"--set", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "--set", "extraEnv[0].value="},
+		"extraEnv-insecure-empty-value":         {"--set", "abs.container=c", "--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "--set", "extraEnv[0].value="},
+		"all-empty":                             nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := renderChart(t, args...)
+			if !strings.Contains(out, "kind: Deployment") {
+				t.Errorf("%s render missing Deployment manifest, got:\n%s", name, out)
+			}
+		})
 	}
 }
