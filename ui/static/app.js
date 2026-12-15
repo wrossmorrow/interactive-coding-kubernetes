@@ -973,24 +973,55 @@ function terminalOutcome(s) {
   return { short, full };
 }
 
+// Issue #501: a review/suggest session that completed by requesting changes
+// (verdict "REQUEST_CHANGES" — archived GitHub review-event spelling — or
+// the board's derived "changes_requested") is an on-purpose, successful review outcome,
+// not a failure. terminalVerdict(s) classifies those sessions: it returns
+// "changes_requested" only when terminalOutcome(s) is non-null AND the
+// session kind is review/suggest AND the archive-reported verdict matches
+// (case-insensitive; "-"/spaces normalized to "_"). Any other kind (the
+// planner reuses `verdict` for READY/HOLD audits), an absent/unrecognized
+// verdict, or a failure with no verdict stays null — real errors keep the
+// red "error" badge.
+function terminalVerdict(s) {
+  if (!s || !terminalOutcome(s)) return null;
+  const kind = String(s.session_kind || "");
+  if (kind !== "review" && kind !== "suggest") return null;
+  const v = String(s.verdict || "").trim().toLowerCase().replace(/[-\s]+/g, "_");
+  // Accept both spellings: archives carry GitHub review-event
+  // "REQUEST_CHANGES" (normalizes to "request_changes"); "changes_requested"
+  // only exists for the board card's derived review_state.
+  return (v === "changes_requested" || v === "request_changes") ? "changes_requested" : null;
+}
+
 function paintTopbar(meta) {
   $("#tb-title").textContent = meta.session_name || meta.session_id.slice(0, 8);
   const badge = $("#tb-badge");
   badge.hidden = false;
   const out = terminalOutcome(meta);
+  const changes = out ? terminalVerdict(meta) : null;
   if (out) {
-    badge.className = "badge fail";
-    badge.textContent = "error";
+    // Issue #501: completed-with-findings reviews read "changes" (warn),
+    // not a red "error"; the tooltip keeps the full outcome text.
+    badge.className = changes ? "badge warn" : "badge fail";
+    badge.textContent = changes ? "changes" : "error";
+    badge.title = out.full;
   } else {
     badge.className = "badge " + (meta.status || "paused");
     badge.textContent = meta.status || "paused";
+    // #tb-badge is a singleton reused across sessions: clear the outcome
+    // tooltip set on the terminal path so a healthy session shows no stale
+    // failure text (mirrors the tbMeta.title reset below).
+    badge.title = "";
   }
   const tbMeta = $("#tb-meta");
   const metaParts = [meta.repo, meta.branch, meta.toolchain].filter(Boolean);
   if (out) metaParts.push(out.short);
   tbMeta.textContent = metaParts.join(" · ");
   tbMeta.title = out ? out.full : "";
-  tbMeta.className = out ? "dim err" : "dim";
+  // Issue #501: match the badge — completed-with-findings reviews get warn
+  // styling in the meta line, not the red error color.
+  tbMeta.className = out ? (changes ? "dim warn" : "dim err") : "dim";
 
   const acts = $("#tb-actions");
   acts.textContent = "";
@@ -1141,7 +1172,11 @@ function fmtEndedAt(iso) {
 function showArchiveBanner(meta) {
   const banner = $("#archive-banner");
   banner.hidden = false;
-  if (meta.status === "closed" && terminalOutcome(meta)) banner.classList.add("failed");
+  // Issue #501: completed-with-findings reviews are not failures — keep the
+  // banner neutral and word it as a review outcome (metrics.js chip/popover
+  // route through terminalVerdict for the same reason).
+  const changes = terminalVerdict(meta);
+  if (meta.status === "closed" && terminalOutcome(meta) && !changes) banner.classList.add("failed");
   else banner.classList.remove("failed");
   const automated = isAutomatedSession(meta);
   if (automated && meta.status === "active") {
@@ -1153,7 +1188,8 @@ function showArchiveBanner(meta) {
       if (meta.ended_at) extras.push(`ended ${fmtEndedAt(meta.ended_at)}`);
       if (meta.end_reason) extras.push(`reason: ${meta.end_reason}`);
       const tail = extras.length ? ` · ${extras.join(" · ")}` : "";
-      $("#archive-msg").textContent = `Archived session failed: ${out.full}${tail}. Fork to continue in a new session.`;
+      const label = changes ? "Archived review requested changes" : "Archived session failed";
+      $("#archive-msg").textContent = `${label}: ${out.full}${tail}. Fork to continue in a new session.`;
     } else {
       $("#archive-msg").textContent = "Read-only archived session (0 running daemons). Fork to continue in a new session.";
     }
@@ -1801,8 +1837,13 @@ function paintSidebar() {
     btn.type = "button";
     const row = el("div", "sb-row");
     row.append(el("span", "sb-name", s.session_name || s.session_id.slice(0, 8)));
-    if (out) row.append(el("span", "badge fail", "error"));
-    else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
+    if (out) {
+      // Issue #501: completed-with-findings reviews read "changes" (warn).
+      const changes = terminalVerdict(s);
+      const badge = el("span", changes ? "badge warn" : "badge fail", changes ? "changes" : "error");
+      badge.title = out.full;
+      row.append(badge);
+    } else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
     // Issue #362: hub-flagged egress-denial observation badge (no action).
     if (s.egress_denied) row.append(el("span", "badge egress-denied", "egress denied"));
     // Issue #363 + #367: inline cross-link — either the transcript denial's
