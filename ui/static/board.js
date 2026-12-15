@@ -499,8 +499,12 @@ function renderBoardSession(s) {
   const kind = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}] ` : "";
   const name = s.session_name || (s.session_id ? s.session_id.slice(0, 8) : "session");
   btn.append(el("span", "kind", kind), el("span", "bsess-name", name));
-  if (out) btn.append(el("span", "badge fail", "error"));
-  else if (s.status) btn.append(el("span", "badge " + s.status, s.status));
+  if (out) {
+    // Issue #501: completed-with-findings reviews read "changes" (warn),
+    // not a red "error"; btn.title keeps the full outcome text.
+    const changes = terminalVerdict(s);
+    btn.append(el("span", changes ? "badge warn" : "badge fail", changes ? "changes" : "error"));
+  } else if (s.status) btn.append(el("span", "badge " + s.status, s.status));
   btn.onclick = () => {
     setView(VIEWS.SESSIONS);
     selectSession(s.session_id, true);
@@ -1275,7 +1279,10 @@ function cardTimelineSessions(card) {
 // throttle / peak RAM), and an Open transcript button.
 function renderCardSessionRun(s) {
   const out = terminalOutcome(s);
-  const run = el("div", "card-run" + (s.archived ? " archived" : "") + (out ? " failed" : ""));
+  // Issue #501: completed-with-findings reviews are not failures — no red
+  // `failed` class or ✗ block; a warn-styled marker stands in instead.
+  const changes = out ? terminalVerdict(s) : null;
+  const run = el("div", "card-run" + (s.archived ? " archived" : "") + (out && !changes ? " failed" : ""));
   const started = String((s && s.started_at) || (s && s.updated_at) || "");
   const startMs = Date.parse(started);
   const endMs = Date.parse(String((s && s.ended_at) || ""));
@@ -1288,12 +1295,16 @@ function renderCardSessionRun(s) {
   const outBits = [s.status, s.verdict, s.findings != null ? `${s.findings} findings` : "", s.exit_code ? `exit ${s.exit_code}` : ""].filter(Boolean);
   if (outBits.length) run.append(el("div", "card-run-out", outBits.join(" · ")));
   if (out) {
-    const fail = el("div", "card-run-fail", `✗ ${out.full}`);
-    const reason = String((s && s.end_reason) || "").trim();
-    const err = String((s && s.error) || "").trim();
-    if (reason) fail.append(el("div", "dim", `end_reason: ${reason}`));
-    if (err) fail.append(el("div", "dim", err));
-    run.append(fail);
+    if (changes) {
+      run.append(el("div", "card-run-warn", `⚠ ${out.full}`));
+    } else {
+      const fail = el("div", "card-run-fail", `✗ ${out.full}`);
+      const reason = String((s && s.end_reason) || "").trim();
+      const err = String((s && s.error) || "").trim();
+      if (reason) fail.append(el("div", "dim", `end_reason: ${reason}`));
+      if (err) fail.append(el("div", "dim", err));
+      run.append(fail);
+    }
   }
   if (s.has_wip_patch) {
     const a = el("a", "badge wip-badge", "WIP patch");

@@ -247,6 +247,7 @@ button, input, select { font: inherit; color: inherit; }
 .badge.closed { color: var(--dim); border-color: var(--borderMuted); }
 .badge.starting { color: var(--accent); border-color: var(--accent); }
 .badge.fail { color: var(--error); border-color: var(--error); }
+.badge.warn { color: var(--warning); border-color: var(--warning); }
 /* Issue #362: egress-denial observation badge (session list). */
 .badge.egress-denied { color: var(--warning); border-color: var(--warning); font-weight: 600; }
 /* Issue #363: pending EgressGrant escalation cross-link + panel rows. */
@@ -925,6 +926,7 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .card-run-meta, .card-run-stats { color: var(--muted); overflow-wrap: anywhere; }
 .card-run-out { color: var(--fg); }
 .card-run-fail { color: var(--error); }
+.card-run-warn { color: var(--warning); }
 .card-run .bact { align-self: flex-start; }
 
 /* ── Card Detail Review / Diff tabs (issue #286; split in #419) ── */

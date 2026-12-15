@@ -8143,6 +8143,124 @@ test("a failed board session chip drops the failed styling and renders a red err
   assert.ok(chip.title.includes(out.full), "chip title carries the full outcome");
 });
 
+// ── board session badges: completed-with-findings reviews are warn, not error (issue #501) ──
+
+test("terminalVerdict classifies completed-with-findings review/suggest sessions", async () => {
+  const env = await bootApp();
+  const tv = env.context.terminalVerdict;
+  // review/suggest + terminal outcome + changes-requested verdict (any case/separator).
+  assert.equal(tv({ session_kind: "review", verdict: "changes_requested", exit_code: 1 }), "changes_requested");
+  assert.equal(tv({ session_kind: "review", verdict: "changes-requested", error: "review posted" }), "changes_requested");
+  assert.equal(tv({ session_kind: "suggest", verdict: "CHANGES_REQUESTED", exit_code: 1 }), "changes_requested");
+  // Other kinds are never reclassified (planner reuses `verdict` for READY/HOLD audits).
+  assert.equal(tv({ session_kind: "planner", verdict: "changes_requested", exit_code: 1 }), null);
+  assert.equal(tv({ session_kind: "interactive", verdict: "changes_requested", exit_code: 1 }), null);
+  // Absent or unrecognized verdict, or no terminal outcome, stays an error.
+  assert.equal(tv({ session_kind: "review", exit_code: 1 }), null);
+  assert.equal(tv({ session_kind: "review", verdict: "approved", exit_code: 1 }), null);
+  assert.equal(tv({ session_kind: "review", verdict: "changes_requested" }), null, "no terminal outcome");
+  assert.equal(tv(null), null);
+});
+
+const changesBoardSession = { session_id: "sess_3", session_name: "review-2", session_kind: "review", status: "closed", verdict: "changes_requested", findings: 2, error: "review posted: changes requested", exit_code: 1, updated_at: "2025-01-02T00:00:00Z" };
+
+test("a completed-with-findings review board pill shows a warn changes badge (issue #501)", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [{ ...boardMergedCard, sessions: [changesBoardSession] }] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length === 1, { what: "session chip" });
+  const chip = findChildrenByClass(env.element("#board"), "bsess")[0];
+  const badge = findChildrenByClass(chip, "badge")[0];
+  assert.ok(badge, "badge rendered");
+  assert.equal(badge.textContent, "changes", "badge reads changes");
+  assert.ok(badge.classList.contains("warn"), "badge carries the warn class");
+  assert.ok(!badge.classList.contains("fail"), "badge is not fail");
+  const out = env.context.terminalOutcome(changesBoardSession);
+  assert.ok(chip.title.includes(out.full), "chip title keeps the full outcome text");
+});
+
+test("a completed-with-findings review shows warn badges in the topbar and sidebar (issue #501)", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      status: "closed",
+      verdict: "changes_requested",
+      findings: 3,
+      error: "review posted: changes requested",
+      exit_code: 1,
+      started_at: "2025-01-01T00:00:00Z",
+      ended_at: "2025-01-01T00:05:00Z",
+    },
+  });
+  const tbBadge = env.element("#tb-badge");
+  assert.equal(tbBadge.textContent, "changes", "topbar badge reads changes");
+  assert.ok(tbBadge.classList.contains("warn"), "topbar badge carries the warn class");
+  assert.ok(!tbBadge.classList.contains("fail"), "topbar badge is not fail");
+  const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
+  assert.ok(sbItem, "sidebar item rendered");
+  const sbBadge = findChildrenByClass(sbItem, "badge")[0];
+  assert.equal(sbBadge.textContent, "changes", "sidebar badge reads changes");
+  assert.ok(sbBadge.classList.contains("warn"), "sidebar badge carries the warn class");
+});
+
+test("a non-review session with a changes_requested verdict keeps the red error badge (issue #501)", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      session_kind: "planner",
+      status: "closed",
+      verdict: "changes_requested",
+      error: "boom",
+      exit_code: 1,
+    },
+  });
+  const tbBadge = env.element("#tb-badge");
+  assert.equal(tbBadge.textContent, "error", "planner badge still reads error");
+  assert.ok(tbBadge.classList.contains("fail"), "planner badge keeps the fail class");
+  const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
+  const sbBadge = findChildrenByClass(sbItem, "badge")[0];
+  assert.equal(sbBadge.textContent, "error", "sidebar badge still reads error");
+  assert.ok(sbBadge.classList.contains("fail"), "sidebar badge keeps the fail class");
+});
+
+test("a review session with no verdict keeps the red error badge (issue #501)", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "closed", error: "exceeded maxTurns (100)", exit_code: 1 },
+  });
+  const tbBadge = env.element("#tb-badge");
+  assert.equal(tbBadge.textContent, "error", "verdict-less review keeps the error badge");
+  assert.ok(tbBadge.classList.contains("fail"), "badge keeps the fail class");
+  const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
+  const sbBadge = findChildrenByClass(sbItem, "badge")[0];
+  assert.equal(sbBadge.textContent, "error", "sidebar keeps the error badge");
+  assert.ok(sbBadge.classList.contains("fail"), "sidebar badge keeps the fail class");
+});
+
+test("a completed-with-findings review run in the timeline is warn-styled, not failed (issue #501)", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [{ ...boardMergedCard, sessions: [changesBoardSession] }] },
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-run").length === 1, { what: "run block" });
+  const run = findChildrenByClass(env.element("#board"), "card-run")[0];
+  assert.ok(!run.classList.contains("failed"), "run keeps neutral styling");
+  assert.ok(!textTree(run).includes("\u2717"), "no red fail marker");
+  const warn = findChildrenByClass(run, "card-run-warn")[0];
+  assert.ok(warn, "warn marker rendered");
+  assert.ok(textTree(warn).includes("error · review posted: changes requested (exit 1)"), "warn marker carries the full outcome");
+  assert.ok(textTree(run).includes("changes_requested"), "outcome line shows the verdict");
+  assert.ok(textTree(run).includes("2 findings"), "outcome line shows the findings count");
+});
+
+test("app.css: .badge.warn and .card-run-warn use the warning color (issue #501)", () => {
+  const css = readUI("app.css");
+  assert.match(css, /\.badge\.warn \{ color: var\(--warning\); border-color: var\(--warning\); \}/);
+  assert.match(css, /\.card-run-warn \{ color: var\(--warning\); \}/);
+});
+
 test("a failed closed session topbar shows the outcome in #tb-meta with fail styling (issue #267)", async () => {
   const env = await bootApp({
     metaOverride: { ...automatedMeta, status: "closed", error: "timeout", exit_code: 1, started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:05:00Z" },

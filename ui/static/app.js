@@ -973,14 +973,35 @@ function terminalOutcome(s) {
   return { short, full };
 }
 
+// Issue #501: a review/suggest session that completed by requesting changes
+// (verdict "changes_requested") is an on-purpose, successful review outcome,
+// not a failure. terminalVerdict(s) classifies those sessions: it returns
+// "changes_requested" only when terminalOutcome(s) is non-null AND the
+// session kind is review/suggest AND the archive-reported verdict matches
+// (case-insensitive; "-"/spaces normalized to "_"). Any other kind (the
+// planner reuses `verdict` for READY/HOLD audits), an absent/unrecognized
+// verdict, or a failure with no verdict stays null — real errors keep the
+// red "error" badge.
+function terminalVerdict(s) {
+  if (!s || !terminalOutcome(s)) return null;
+  const kind = String(s.session_kind || "");
+  if (kind !== "review" && kind !== "suggest") return null;
+  const v = String(s.verdict || "").trim().toLowerCase().replace(/[-\s]+/g, "_");
+  return v === "changes_requested" ? "changes_requested" : null;
+}
+
 function paintTopbar(meta) {
   $("#tb-title").textContent = meta.session_name || meta.session_id.slice(0, 8);
   const badge = $("#tb-badge");
   badge.hidden = false;
   const out = terminalOutcome(meta);
+  const changes = out ? terminalVerdict(meta) : null;
   if (out) {
-    badge.className = "badge fail";
-    badge.textContent = "error";
+    // Issue #501: completed-with-findings reviews read "changes" (warn),
+    // not a red "error"; the tooltip keeps the full outcome text.
+    badge.className = changes ? "badge warn" : "badge fail";
+    badge.textContent = changes ? "changes" : "error";
+    badge.title = out.full;
   } else {
     badge.className = "badge " + (meta.status || "paused");
     badge.textContent = meta.status || "paused";
@@ -1801,8 +1822,13 @@ function paintSidebar() {
     btn.type = "button";
     const row = el("div", "sb-row");
     row.append(el("span", "sb-name", s.session_name || s.session_id.slice(0, 8)));
-    if (out) row.append(el("span", "badge fail", "error"));
-    else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
+    if (out) {
+      // Issue #501: completed-with-findings reviews read "changes" (warn).
+      const changes = terminalVerdict(s);
+      const badge = el("span", changes ? "badge warn" : "badge fail", changes ? "changes" : "error");
+      badge.title = out.full;
+      row.append(badge);
+    } else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
     // Issue #362: hub-flagged egress-denial observation badge (no action).
     if (s.egress_denied) row.append(el("span", "badge egress-denied", "egress denied"));
     // Issue #363 + #367: inline cross-link — either the transcript denial's
