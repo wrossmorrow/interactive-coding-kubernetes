@@ -1170,7 +1170,11 @@ function fmtEndedAt(iso) {
 function showArchiveBanner(meta) {
   const banner = $("#archive-banner");
   banner.hidden = false;
-  if (meta.status === "closed" && terminalOutcome(meta)) banner.classList.add("failed");
+  // Issue #501: completed-with-findings reviews are not failures — keep the
+  // banner neutral and word it as a review outcome (metrics.js chip/popover
+  // route through terminalVerdict for the same reason).
+  const changes = terminalVerdict(meta);
+  if (meta.status === "closed" && terminalOutcome(meta) && !changes) banner.classList.add("failed");
   else banner.classList.remove("failed");
   const automated = isAutomatedSession(meta);
   if (automated && meta.status === "active") {
@@ -1182,7 +1186,8 @@ function showArchiveBanner(meta) {
       if (meta.ended_at) extras.push(`ended ${fmtEndedAt(meta.ended_at)}`);
       if (meta.end_reason) extras.push(`reason: ${meta.end_reason}`);
       const tail = extras.length ? ` · ${extras.join(" · ")}` : "";
-      $("#archive-msg").textContent = `Archived session failed: ${out.full}${tail}. Fork to continue in a new session.`;
+      const label = changes ? "Archived review requested changes" : "Archived session failed";
+      $("#archive-msg").textContent = `${label}: ${out.full}${tail}. Fork to continue in a new session.`;
     } else {
       $("#archive-msg").textContent = "Read-only archived session (0 running daemons). Fork to continue in a new session.";
     }

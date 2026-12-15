@@ -663,9 +663,15 @@ function paintMetricsChipInner() {
       if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
     }
     // A terminal failure keeps the chip visible (even with no uptime or
-    // resource_summary) and forces the fail highlight.
+    // resource_summary) and forces the fail highlight. Issue #501:
+    // completed-with-findings reviews render as a warn "changes" segment,
+    // not a red failure.
     const out = terminalOutcome(meta);
-    if (out) { parts.push(`✗ ${out.short}`); level = "fail"; }
+    if (out) {
+      const changes = terminalVerdict(meta);
+      parts.push(`${changes ? "⚠" : "✗"} ${out.short}`);
+      level = changes ? "warn" : "fail";
+    }
     if (!parts.length) hideMetricsChip();
     else showMetricsChip(parts.join(" · "), level);
     return;
@@ -681,9 +687,9 @@ function paintMetricsChipInner() {
     if (rs.cpu_sec) parts.push(`${rs.cpu_sec.toFixed(1)}s CPU`);
     if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
   }
-  if (out) parts.push(`✗ ${out.short}`);
+  if (out) parts.push(`${terminalVerdict(meta) ? "⚠" : "✗"} ${out.short}`);
   if (!parts.length) { hideMetricsChip(); return; }
-  showMetricsChip(parts.join(" · "), out ? "fail" : "");
+  showMetricsChip(parts.join(" · "), out ? (terminalVerdict(meta) ? "warn" : "fail") : "");
 }
 
 function paintMetricsChip() {
@@ -722,7 +728,8 @@ function renderMetricsPopover({ samples, summary }) {
   // Running time for automated (CI) sessions (issue #228): live uptime or
   // static total, paired with the deadline budget when deadline_at exists.
   if (up) metricsRow(pop, "Running time", up.text, up.level);
-  if (out) metricsRow(pop, "Terminal", out.full, "fail");
+  // Issue #501: a completed-with-findings review is warn, not a failure.
+  if (out) metricsRow(pop, "Terminal", out.full, terminalVerdict(H.currentMeta) ? "warn" : "fail");
 
   // Resource rows only when there is actual resource data to summarize; an
   // uptime-only automated session renders just the Running time row.

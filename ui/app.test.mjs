@@ -8431,6 +8431,44 @@ test("a failed session without a metrics object still opens the popover with the
   assert.equal(termRow.children[1].textContent, "error · timeout (exit 1)");
 });
 
+// ── sibling surfaces: banner / metrics chip / popover agree on warn for completed-with-findings reviews (issue #501) ──
+
+test("a completed-with-findings review renders warn on the archive banner, chip, and popover (issue #501)", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      running: false,
+      status: "closed",
+      session_kind: "suggest",
+      verdict: "REQUEST_CHANGES",
+      findings: 1,
+      error: "review posted: changes requested",
+      exit_code: 1,
+      started_at: "2025-01-01T00:00:00Z",
+      ended_at: "2025-01-01T00:05:00Z",
+    },
+  });
+  // Archive banner: neutral styling, review-outcome wording — not "failed".
+  const banner = env.element("#archive-banner");
+  assert.ok(!banner.classList.contains("failed"), "banner keeps neutral styling for a changes-requested review");
+  assert.match(
+    env.element("#archive-msg").textContent,
+    /^Archived review requested changes: error · review posted: changes requested \(exit 1\) · ended 2025-01-01 00:05\. Fork to continue in a new session\.$/,
+    "banner words the outcome as a review, not a session failure"
+  );
+  // Metrics chip: warn "⚠" outcome segment, never the red "✗" fail level.
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "outcome chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /⚠ error · review posted: changes requested \(exit 1/, "chip carries the warn outcome segment");
+  assert.ok(chip.classList.contains("warn"), "chip forced to the warn level");
+  assert.ok(!chip.classList.contains("fail"), "chip is not fail-styled");
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  const termRow = metricsRows(env).find((r) => r.children[0] && r.children[0].textContent === "Terminal");
+  assert.ok(termRow, "Terminal row rendered");
+  assert.ok(termRow.children[1].classList.contains("warn"), "Terminal row value is warn-styled");
+});
+
 // ──────────────────────────────────────────────── flow view (issue #321)
 
 // flowModelEnv runs app.js + board.js + flow.js WITHOUT metrics.js (no boot
