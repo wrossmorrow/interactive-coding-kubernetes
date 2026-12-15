@@ -8281,6 +8281,23 @@ test("app.css: .badge.warn and .card-run-warn use the warning color (issue #501)
   assert.match(css, /\.card-run-warn \{ color: var\(--warning\); \}/);
 });
 
+test("a completed-with-findings review topbar meta line is warn-styled, not red (issue #501)", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "closed", verdict: "REQUEST_CHANGES", error: "review posted: changes requested", exit_code: 1 },
+  });
+  const tbMeta = env.element("#tb-meta");
+  assert.ok(!tbMeta.classList.contains("err"), "#tb-meta does not carry the err class");
+  assert.ok(tbMeta.classList.contains("warn"), "#tb-meta carries the warn class");
+  const tbBadge = env.element("#tb-badge");
+  assert.ok(tbBadge.classList.contains("warn"), "#tb-badge carries the warn class");
+  assert.equal(tbBadge.textContent, "changes", "#tb-badge reads changes");
+});
+
+test("app.css: .dim.warn overrides .dim.err styling with the warning color (issue #501)", () => {
+  const css = readUI("app.css");
+  assert.match(css, /\.dim\.warn \{ color: var\(--warning\); \}/);
+});
+
 test("a failed closed session topbar shows the outcome in #tb-meta with fail styling (issue #267)", async () => {
   const env = await bootApp({
     metaOverride: { ...automatedMeta, status: "closed", error: "timeout", exit_code: 1, started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:05:00Z" },

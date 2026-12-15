@@ -538,6 +538,7 @@ button, input, select { font: inherit; color: inherit; }
 #f-model { color: var(--muted); }
 .warn { color: var(--warning); } .err { color: var(--error); } .dim { color: var(--dim); }
 .dim.err { color: var(--error); }
+.dim.warn { color: var(--warning); }
 #conn { position: fixed; top: 8px; left: 58%; transform: translateX(-50%); background: var(--toolErrorBg); color: var(--error); border: 1px solid var(--error); padding: 2px 12px; font-size: 12px; z-index: 20; }
 
 /* ---------- modal ---------- */

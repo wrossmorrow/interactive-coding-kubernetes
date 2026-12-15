@@ -1019,7 +1019,9 @@ function paintTopbar(meta) {
   if (out) metaParts.push(out.short);
   tbMeta.textContent = metaParts.join(" · ");
   tbMeta.title = out ? out.full : "";
-  tbMeta.className = out ? "dim err" : "dim";
+  // Issue #501: match the badge — completed-with-findings reviews get warn
+  // styling in the meta line, not the red error color.
+  tbMeta.className = out ? (changes ? "dim warn" : "dim err") : "dim";
 
   const acts = $("#tb-actions");
   acts.textContent = "";
