@@ -121,6 +121,51 @@ roleRef:
   kind: Role
   name: {{ include "k8s-agents.fullname" $ }}-k8s-events
 {{- end }}
+{{- /* Read-only workload observer (issue #497): a dedicated
+       deployments/statefulsets-only Role + RoleBinding per namespace
+       referenced by deployWatch, so the hub's informers get apps
+       get/list/watch — never the sandbox-manager Role. Empty (default)
+       renders nothing: the feature is opt-in and existing installs gain
+       no new RBAC. */}}
+{{- $seenDeployWatchNS := list }}
+{{- range $repo := sortAlpha (keys (.Values.deployWatch | default dict)) }}
+{{- $spec := index $.Values.deployWatch $repo }}
+{{- $watchNs := $spec.namespace | default "" }}
+{{- if and $watchNs (not (has $watchNs $seenDeployWatchNS)) }}
+{{- $seenDeployWatchNS = append $seenDeployWatchNS $watchNs }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "k8s-agents.fullname" $ }}-deploy-watch
+  namespace: {{ $watchNs }}
+  labels:
+    {{- include "k8s-agents.labels" $ | nindent 4 }}
+rules:
+  # The hub runs bounded in-memory apps/v1 informers over the
+  # configured workloads for the read-only workload observer (issue
+  # #497). Read-only: the hub never writes workloads.
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "k8s-agents.fullname" $ }}-deploy-watch
+  namespace: {{ $watchNs }}
+  labels:
+    {{- include "k8s-agents.labels" $ | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "k8s-agents.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "k8s-agents.fullname" $ }}-deploy-watch
+{{- end }}
+{{- end }}
 {{- if and (eq ((.Values.sandbox.egress).backend | default "envoy") "envoy") (((.Values.sandbox.egress).dynamicGrants).enabled | default false) }}
 {{- /* Envoy-backend resources in sandboxNamespace are prefixed with
      <release name>-<fullname> (k8s-agents.envoySandboxPrefix) so two

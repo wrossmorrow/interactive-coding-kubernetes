@@ -442,3 +442,69 @@ func TestEgressSinkFlagDefaultsValidate(t *testing.T) {
 		}
 	})
 }
+
+// TestParseDeployWatchSpecs covers the issue #497 --k8s-deploy-watch flag
+// parsing: JSON array, JSON repo-keyed map, and comma-separated
+// repo=env=ns/kind/name pairs — including the omitted-kind pair shorthand
+// and startup-fatal rejection of malformed entries.
+func TestParseDeployWatchSpecs(t *testing.T) {
+	t.Parallel()
+	t.Run("json array", func(t *testing.T) {
+		specs, err := parseDeployWatchSpecs(`[{"repo":"org/repo","environment":"prod","namespace":"apps","kind":"statefulset","name":"db"}]`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(specs) != 1 || specs[0].Repo != "org/repo" || specs[0].Environment != "prod" ||
+			specs[0].Namespace != "apps" || specs[0].Kind != "statefulset" || specs[0].Name != "db" {
+			t.Fatalf("unexpected specs: %+v", specs)
+		}
+	})
+	t.Run("json map keyed by repo", func(t *testing.T) {
+		specs, err := parseDeployWatchSpecs(`{"org/repo":{"environment":"prod","namespace":"apps","kind":"deployment","name":"api"},"k8s-agents":{"environment":"staging","namespace":"ks","name":"hub"}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(specs) != 2 {
+			t.Fatalf("expected 2 specs, got %+v", specs)
+		}
+		if specs[0].Repo != "k8s-agents" || specs[0].Kind != "deployment" {
+			t.Errorf("expected deterministic repo order with defaulted kind, got %+v", specs[0])
+		}
+		if specs[1].Repo != "org/repo" || specs[1].Kind != "deployment" {
+			t.Errorf("unexpected second spec: %+v", specs[1])
+		}
+	})
+	t.Run("pairs", func(t *testing.T) {
+		specs, err := parseDeployWatchSpecs("org/repo=prod=apps/statefulset/db,k8s-agents=staging=ks/hub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(specs) != 2 || specs[0].Kind != "statefulset" || specs[1].Kind != "deployment" {
+			t.Fatalf("unexpected specs: %+v", specs)
+		}
+		if specs[1].Repo != "k8s-agents" || specs[1].Environment != "staging" || specs[1].Namespace != "ks" || specs[1].Name != "hub" {
+			t.Errorf("pair shorthand: %+v", specs[1])
+		}
+	})
+	t.Run("empty", func(t *testing.T) {
+		specs, err := parseDeployWatchSpecs("   ")
+		if err != nil || len(specs) != 0 {
+			t.Fatalf("empty value must parse to no specs: %v %+v", err, specs)
+		}
+	})
+	t.Run("rejects malformed", func(t *testing.T) {
+		for _, bad := range []string{
+			"org/repo=prod=apps",                     // missing kind/name part
+			"org/repo=prod=apps/deployment/db/extra", // too many slash parts
+			"org/repo=apps/deployment/db",            // missing environment
+			`=prod=apps/deployment/db`,               // empty repo
+			`org/repo==apps/deployment/db`,           // empty environment
+			`[{"repo":"org/repo","environment":"prod","namespace":"apps","kind":"pod","name":"x"}]`, // unknown kind
+			`{"org/repo":{"environment":"prod"}}`,                                                   // missing namespace/name
+		} {
+			if _, err := parseDeployWatchSpecs(bad); err == nil {
+				t.Errorf("expected rejection of %q", bad)
+			}
+		}
+	})
+}

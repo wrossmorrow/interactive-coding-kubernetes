@@ -183,6 +183,17 @@ spec:
             {{- with .Values.k8sEventNamespaces }}
             - --k8s-event-namespaces={{ join "," . }}
             {{- end }}
+            {{- /* Read-only workload observer (issue #497): wire the
+                   opt-in deploy-watch targets only when set; empty keeps
+                   the hub's WorkloadSource nil (no informer, records-only
+                   board/deployments payloads). */}}
+            {{- if .Values.deployWatch }}
+            {{- $deployWatchEntries := list }}
+            {{- range $repo, $spec := .Values.deployWatch }}
+            {{- $deployWatchEntries = append $deployWatchEntries (dict "repo" $repo "environment" ($spec.environment | default "") "namespace" ($spec.namespace | default "") "kind" ($spec.kind | default "deployment") "name" ($spec.name | default "")) }}
+            {{- end }}
+            - --k8s-deploy-watch={{ $deployWatchEntries | toJson }}
+            {{- end }}
             - --k8s-image-repo={{ .Values.sandbox.imageRepository }}
             - --k8s-image-tag={{ .Values.sandbox.imageTag }}
             - --k8s-gateway-url={{ .Values.sandbox.gatewayEndpoint }}

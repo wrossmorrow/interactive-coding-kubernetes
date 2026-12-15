@@ -86,6 +86,11 @@ type Config struct {
 	// over core/v1 Events in configured namespaces. Nil (the default, and
 	// always for LocalSpawner) soft-disables the surface (200 enabled=false).
 	K8sEvents K8sEventSource
+	// WorkloadSource is the optional read-only live workload surface
+	// (issue #497): observed apps/v1 Deployment/StatefulSet state merged
+	// into GET /api/board and GET /api/deployments. Nil (the default, and
+	// always without --k8s-deploy-watch) keeps both payloads records-only.
+	WorkloadSource WorkloadSource
 	// DeploymentStore is the optional post-release deployment-record store
 	// backing POST /internal/deployments ingest and GET /api/deployments
 	// (issue #496). Nil (the default) disables the surface: the ingest
@@ -150,6 +155,11 @@ type Server struct {
 	// k8sEvents is the read-only Kubernetes event surface (issue #426)
 	// behind GET /api/k8s-events; nil = disabled (no informer wired).
 	k8sEvents K8sEventSource
+
+	// workloadSource is the read-only live workload surface (issue
+	// #497) merged into the board/deployments payloads; nil = disabled
+	// (no informer wired, payloads records-only).
+	workloadSource WorkloadSource
 
 	// deployments is the post-release deployment-record store (issue
 	// #496); nil = disabled (POST /internal/deployments 503, GET
@@ -275,6 +285,7 @@ func NewServer(cfg Config) *Server {
 		}
 	}
 	srv.k8sEvents = cfg.K8sEvents
+	srv.workloadSource = cfg.WorkloadSource
 	return srv
 }
 

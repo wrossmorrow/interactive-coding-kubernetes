@@ -1,0 +1,307 @@
+package hub_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// ── issue #497: read-only workload observer merge ──
+
+// fakeWorkloadSource is a static hub.WorkloadSource standing in for the
+// pkg/k8s informer watcher.
+type fakeWorkloadSource struct {
+	workloads []hub.WorkloadStatus
+}
+
+func (f fakeWorkloadSource) Workloads() []hub.WorkloadStatus { return f.workloads }
+
+func newWorkloadTestServer(t *testing.T, store state.DeploymentStore, src hub.WorkloadSource) (*hub.Server, http.Handler) {
+	t.Helper()
+	dirStore, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                 dirStore,
+		DeploymentStore:       store,
+		DeploymentIngestToken: depTestToken,
+		WorkloadSource:        src,
+	})
+	return srv, srv.Routes()
+}
+
+// TestBoardWorkloadWithoutRecords pins the zero-record path: when the
+// deployment store is unconfigured (or empty/erroring) deploymentSummaries
+// returns nil, so applyWorkloadSummaries must initialize the map before
+// the live-only append loop — otherwise /api/board panics on nil-map
+// assignment as soon as one workload is observed.
+func TestBoardWorkloadWithoutRecords(t *testing.T) {
+	t.Parallel()
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			Repo: "org/repo", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "1.0.0", ReadyReplicas: 1, DesiredReplicas: 1,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, nil, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("board: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != 1 || sums[0].Health != hub.WorkloadHealthHealthy || sums[0].Version != "1.0.0" {
+		t.Fatalf("expected live-only summary, got %+v", board.Deployments)
+	}
+}
+
+// TestDeploymentWorkloadNilSourceParity pins the nil-source contract: with
+// no WorkloadSource the GET /api/deployments payload stays records-only —
+// byte-identical shape to the pre-#497 surface (no "workload" keys, stored
+// version untouched).
+func TestDeploymentWorkloadNilSourceParity(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	if err := store.Save(context.Background(), "org/repo", "v1.0.0", "production", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v1.0.0", Environment: "production", Status: "verified",
+		Version: "1.0.0", RunURL: "https://ci.example.com/run/1", UpdatedAt: "2026-12-15T10:00:00Z",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	_, h := newWorkloadTestServer(t, store, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/deployments", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deployments: got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := string(rec.Body.Bytes()); strings.Contains(got, `"workload"`) || strings.Contains(got, `"health"`) {
+		t.Errorf("nil source must not emit workload overlays, got: %s", got)
+	}
+	var body struct {
+		Enabled     bool                   `json:"enabled"`
+		Deployments []hub.DeploymentRecord `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.Enabled || len(body.Deployments) != 1 || body.Deployments[0].Version != "1.0.0" {
+		t.Fatalf("unexpected body: %s", rec.Body.String())
+	}
+}
+
+// TestDeploymentWorkloadLivePrecedence proves the merge: a stored record
+// keeps run_url/helm_revision/checks, the live running_version wins on the
+// version field, and the observed workload rides as the "workload"
+// overlay. A workload with no stored record (a manual upgrade CI never
+// posted) appears as a live-only entry.
+func TestDeploymentWorkloadLivePrecedence(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	if err := store.Save(context.Background(), "org/repo", "v1.0.0", "production", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v1.0.0", Environment: "production", Status: "verified",
+		Version: "1.0.0", RunURL: "https://ci.example.com/run/1", HelmRevision: 7,
+		Checks:    []hub.DeploymentCheck{{Name: "smoke", OK: true}},
+		UpdatedAt: "2026-12-15T10:00:00Z",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			Repo: "org/repo", Environment: "production", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "1.2.0", ImageTag: "v1.2.0", ReadyReplicas: 2, DesiredReplicas: 2,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+		{
+			Repo: "other/live-only", Environment: "prod", Namespace: "prod", Kind: "statefulset", Name: "db",
+			RunningVersion: "9.9.9", ReadyReplicas: 3, DesiredReplicas: 3,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/deployments", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deployments: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Enabled     bool                 `json:"enabled"`
+		Deployments []hub.DeploymentView `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.Enabled {
+		t.Fatalf("expected enabled: %s", rec.Body.String())
+	}
+	if len(body.Deployments) != 2 {
+		t.Fatalf("expected 2 views (record + live-only), got: %s", rec.Body.String())
+	}
+	merged := body.Deployments[0]
+	if merged.Repo != "org/repo" || merged.Workload == nil {
+		t.Fatalf("expected merged record first, got: %+v", merged)
+	}
+	if merged.Version != "1.2.0" {
+		t.Errorf("live running_version must win on version, got %q", merged.Version)
+	}
+	if merged.RunURL != "https://ci.example.com/run/1" || merged.HelmRevision != 7 || len(merged.Checks) != 1 {
+		t.Errorf("record must supply run_url/helm_revision/checks, got: %+v", merged.DeploymentRecord)
+	}
+	if merged.Workload.Health != hub.WorkloadHealthHealthy || merged.Workload.Namespace != "prod" {
+		t.Errorf("workload overlay: %+v", merged.Workload)
+	}
+	liveOnly := body.Deployments[1]
+	if liveOnly.Repo != "other/live-only" || liveOnly.Version != "9.9.9" || liveOnly.Status != "" || liveOnly.Workload == nil {
+		t.Errorf("live-only entry: %+v", liveOnly)
+	}
+}
+
+// TestDeploymentWorkloadRepoFilter pins the repo-filter contract for the
+// workload overlay: GET /api/deployments?repo=X must not merge the
+// UNFILTERED workload list, or live-only entries of other watched repos
+// leak into a repo-filtered response.
+func TestDeploymentWorkloadRepoFilter(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	if err := store.Save(context.Background(), "org/repo", "v1.0.0", "production", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v1.0.0", Environment: "production", Status: "verified",
+		Version: "1.0.0", RunURL: "https://ci.example.com/run/1", UpdatedAt: "2026-12-15T10:00:00Z",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			Repo: "org/repo", Environment: "production", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "1.2.0", ReadyReplicas: 2, DesiredReplicas: 2,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+		{
+			// Live-only entry for a DIFFERENT repo: must not ride the ?repo= response.
+			Repo: "other/live-only", Environment: "prod", Namespace: "prod", Kind: "statefulset", Name: "db",
+			RunningVersion: "9.9.9", ReadyReplicas: 3, DesiredReplicas: 3,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/deployments?repo=org/repo", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deployments: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Enabled     bool                 `json:"enabled"`
+		Deployments []hub.DeploymentView `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Deployments) != 1 {
+		t.Fatalf("repo filter must exclude other repos' workloads, got: %s", rec.Body.String())
+	}
+	view := body.Deployments[0]
+	if view.Repo != "org/repo" || view.Workload == nil || view.Version != "1.2.0" {
+		t.Fatalf("expected merged org/repo view, got: %+v", view)
+	}
+	if strings.Contains(rec.Body.String(), "other/live-only") {
+		t.Errorf("leaked other repo's workload into repo-filtered response: %s", rec.Body.String())
+	}
+}
+
+// TestBoardWorkloadMerge proves the board path: matching summaries take
+// the live version and carry the workload overlay fields; live-only
+// workloads appear as summaries; a nil source keeps the pre-#497 summary
+// shape (no overlay fields serialized).
+func TestBoardWorkloadMerge(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	if err := store.Save(context.Background(), "org/repo", "v1.0.0", "production", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v1.0.0", Environment: "production", Status: "verified",
+		Version: "1.0.0", RunURL: "https://ci.example.com/run/1", UpdatedAt: "2026-12-15T10:00:00Z",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			Repo: "org/repo", Environment: "production", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "1.2.0", ImageTag: "v1.2.0", ReadyReplicas: 2, DesiredReplicas: 2,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+		{
+			Repo: "other/live-only", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "svc",
+			RunningVersion: "0.1.0", ReadyReplicas: 0, DesiredReplicas: 3,
+			Health: hub.WorkloadHealthDegraded, Message: "only 0/3 replicas ready", ObservedAt: "2026-12-16T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("board: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != 1 {
+		t.Fatalf("expected 1 summary for org/repo, got %+v", board.Deployments)
+	}
+	if sums[0].Version != "1.2.0" || sums[0].Health != hub.WorkloadHealthHealthy || sums[0].Kind != "deployment" {
+		t.Errorf("merged summary: %+v", sums[0])
+	}
+	if sums[0].RunURL != "https://ci.example.com/run/1" {
+		t.Errorf("record must supply run_url: %+v", sums[0])
+	}
+	liveOnly := board.Deployments["other/live-only"]
+	if len(liveOnly) != 1 || liveOnly[0].Health != hub.WorkloadHealthDegraded || liveOnly[0].Version != "0.1.0" {
+		t.Errorf("live-only summary: %+v", liveOnly)
+	}
+
+	// Nil source: the summary carries no overlay fields on the wire.
+	_, h = newWorkloadTestServer(t, store, nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &probe); err != nil {
+		t.Fatal(err)
+	}
+	var byRepo map[string][]map[string]json.RawMessage
+	if err := json.Unmarshal(probe["deployments"], &byRepo); err != nil {
+		t.Fatal(err)
+	}
+	for repo, sums := range byRepo {
+		for _, sum := range sums {
+			if _, ok := sum["health"]; ok {
+				t.Errorf("nil source must not emit health overlay, got: %s/%+v", repo, sum)
+			}
+		}
+	}
+}
