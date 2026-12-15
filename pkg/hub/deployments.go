@@ -240,14 +240,18 @@ func (s *Server) listDeploymentRecords(ctx context.Context, repo string) ([]Depl
 // The live-workload fields (issue #497) are omitempty overlays filled in
 // only when a hub.WorkloadSource observes a workload for the same
 // (repo, environment): a records-only store keeps this struct's JSON
-// byte-identical to the pre-#497 shape.
+// byte-identical to the pre-#497 shape. HelmRevision/Checks (issue #498)
+// ride along for the Flow detail drawer and stay omitempty, so a record
+// without either keeps the payload stable.
 type DeploymentSummary struct {
-	Tag         string `json:"tag"`
-	Environment string `json:"environment"`
-	Status      string `json:"status"`
-	Version     string `json:"version,omitempty"`
-	RunURL      string `json:"run_url,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
+	Tag          string            `json:"tag"`
+	Environment  string            `json:"environment"`
+	Status       string            `json:"status"`
+	Version      string            `json:"version,omitempty"`
+	RunURL       string            `json:"run_url,omitempty"`
+	HelmRevision int               `json:"helm_revision,omitempty"`
+	Checks       []DeploymentCheck `json:"checks,omitempty"`
+	UpdatedAt    string            `json:"updated_at,omitempty"`
 	// Live workload overlay (issue #497): observed rollout state for the
 	// (repo, environment) of this summary. Live data wins on version.
 	Namespace       string `json:"namespace,omitempty"`
@@ -276,12 +280,14 @@ func deploymentSummaries(records []DeploymentRecord) map[string][]DeploymentSumm
 			continue
 		}
 		out[rec.Repo] = append(list, DeploymentSummary{
-			Tag:         rec.Tag,
-			Environment: rec.Environment,
-			Status:      rec.Status,
-			Version:     rec.Version,
-			RunURL:      rec.RunURL,
-			UpdatedAt:   rec.UpdatedAt,
+			Tag:          rec.Tag,
+			Environment:  rec.Environment,
+			Status:       rec.Status,
+			Version:      rec.Version,
+			RunURL:       rec.RunURL,
+			HelmRevision: rec.HelmRevision,
+			Checks:       rec.Checks,
+			UpdatedAt:    rec.UpdatedAt,
 		})
 	}
 	return out

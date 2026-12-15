@@ -25,6 +25,12 @@ let k8sEventsSeq = 0;
 // Pod-scoped event timeline rendered inline in the provisioning banner.
 const k8sEventsProvision = { podName: "", events: [], active: false };
 
+// Object scope (issue #498): when the flow deployment drawer opens this
+// modal via its quick-filter link, queries narrow to that workload object
+// and the namespace dropdown preselects its namespace. Every plain open
+// (chip click, headline click) passes no scope and clears it.
+let k8sEventsObjectScope = "";
+
 // k8sEventsPodName mirrors pkg/k8s.PodName(sessionID) (egress.js pattern).
 function k8sEventsPodName(sessionId) {
   let s = String(sessionId || "").toLowerCase().replace(/[^a-z0-9-]/g, "").replace(/^-+|-+$/g, "");
@@ -130,12 +136,15 @@ function k8sEventsRow(ev, { headlineOnly = false } = {}) {
 }
 
 // Namespace "" = "All" (omitted); warnings-only (default on) = type=Warning.
+// The issue #498 object scope (deployment drawer quick filter) rides as an
+// extra object= param when set.
 function k8sEventsModalParams() {
   const params = {};
   const warn = $("#ke-warn-only");
   if (!warn || warn.checked !== false) params.type = "Warning";
   const sel = $("#ke-namespace");
   if (sel && sel.value) params.namespace = sel.value;
+  if (k8sEventsObjectScope) params.object = k8sEventsObjectScope;
   return params;
 }
 
@@ -208,9 +217,14 @@ function k8sEventsPollTick() {
   k8sEventsSyncTimers(); // re-derive: the state may have moved on since the last sync
 }
 
-function openK8sEventsModal() {
+function openK8sEventsModal(scope) {
+  k8sEventsObjectScope = String((scope && scope.object) || "");
   showOnlyModal("k8s-events-modal");
   k8sEventsPopulateNamespaces();
+  if (scope && scope.namespace) {
+    const sel = $("#ke-namespace");
+    if (sel) sel.value = scope.namespace;
+  }
   void k8sEventsEnsureEnabled().then((on) => {
     if (!k8sEventsModalIsOpen()) return;
     if (!on) {

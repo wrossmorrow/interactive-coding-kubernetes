@@ -254,7 +254,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#board", "#flow-view", "#policy-modal", "#release-modal", "#cut-release-modal",
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
     "#view-menu", "#egress-modal", "#tb-egress",
-    "#tb-events", "#k8s-events-modal", "#provision-events",
+    "#tb-events", "#k8s-events-modal", "#provision-events", "#deploy-modal",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -10311,4 +10311,206 @@ test("k8s events: background poll ticks refresh quietly without flashing loading
 
   env.element("#k8s-events-modal-close").click();
   assert.equal(env.element("#k8s-events-modal").hidden, true, "modal closed");
+});
+
+// ───────── flow deployed stage, LIVE pill, and deploy drawer (issue #498)
+
+const flowDeploySummary = (over) => ({
+  tag: "v2.0.0", environment: "prod", status: "verified", version: "2.0.0",
+  run_url: "https://ci.example.com/run/9", helm_revision: 7, updated_at: "2025-01-21T00:00:00Z",
+  checks: [{ name: "smoke", ok: true, duration_ms: 812, message: "200 OK" }],
+  ...over,
+});
+
+// One released tag (v2.0.0) + its merged card, no deployment data.
+const flowDeployBoard = (over = {}) => ({
+  cards: [flowMerged(21, "2025-01-20T00:00:00Z", "v2.0.0")],
+  tags: { "alpha/repo": [{ tag: "v2.0.0", name: "v2.0.0", published_at: "", html_url: "" }] },
+  ...over,
+});
+
+test("buildFlowDAG renders a deployed stage column with release_to_deployed edges from deployment records (issue #498)", async () => {
+  const env = await flowModelEnv();
+  const board = flowDeployBoard();
+  board.deployments = { "alpha/repo": [flowDeploySummary()] };
+  const d = flowDAG(env, board, "alpha/repo");
+  const dep = flowNodesOf(d, "deployed");
+  assert.equal(dep.length, 1, "one deployed node for the recorded environment");
+  const node = dep[0];
+  assert.equal(node.id, "deployed:prod:v2.0.0");
+  assert.equal(node.stage, "deployed");
+  assert.equal(node.rank, 6, "deployed column sits one stage right of release_draft");
+  assert.equal(node.label, "prod");
+  const rel = flowNodesOf(d, "release")[0];
+  assert.ok(node.x >= rel.x + rel.w, "deployed column is to the right of the release column");
+  assert.ok(Number.isFinite(node.x) && Number.isFinite(node.y), "finite geometry");
+  const edges = flowEdgesOf(d, "release_to_deployed");
+  assert.equal(edges.length, 1);
+  assert.equal(edges[0].from, "release:v2.0.0");
+  assert.equal(edges[0].to, "deployed:prod:v2.0.0");
+  assert.equal(node.status, "verified", "record status drives the dot");
+  assert.equal(node.badge, "", "records without live state carry no readiness badge");
+  assert.equal(node.live, undefined, "record-only summaries do not pill");
+});
+
+test("buildFlowDAG links a live-only workload by image tag and surfaces readiness + health (issue #498)", async () => {
+  const env = await flowModelEnv();
+  const board = flowDeployBoard();
+  board.deployments = { "alpha/repo": [{
+    environment: "prod", version: "v2.0.0", image_tag: "v2.0.0",
+    namespace: "apps", kind: "deployment", name: "alpha-repo",
+    ready_replicas: 2, desired_replicas: 3, health: "degraded",
+    message: "0/3 unavailable", observed_at: "2025-01-21T00:05:00Z",
+  }] };
+  const d = flowDAG(env, board, "alpha/repo");
+  const dep = flowNodesOf(d, "deployed");
+  assert.equal(dep.length, 1, "live-only workload linked via its image tag");
+  assert.equal(dep[0].id, "deployed:prod:v2.0.0");
+  assert.equal(dep[0].status, "degraded", "live health wins on the dot");
+  assert.equal(dep[0].badge, "2/3", "live readiness badge");
+  assert.equal(flowEdgesOf(d, "release_to_deployed").length, 1);
+  // LIVE pill lands on the release node whose tag is the running version.
+  const rel = flowNodesOf(d, "release")[0];
+  // Compare via JSON: the live object crosses the vm realm boundary, so its
+  // prototype differs from this realm's Object prototype (strict deepEqual).
+  assert.equal(JSON.stringify(rel.live), JSON.stringify({ tone: "bad", running: "v2.0.0", environment: "prod", live: true }));
+});
+
+test("buildFlowDAG merges the record + live overlay into one deployed node and one LIVE pill (issue #498)", async () => {
+  const env = await flowModelEnv();
+  const board = flowDeployBoard();
+  board.deployments = { "alpha/repo": [flowDeploySummary({
+    health: "healthy", ready_replicas: 3, desired_replicas: 3,
+    image_tag: "v2.0.0", namespace: "apps", kind: "deployment", name: "alpha-repo",
+    observed_at: "2025-01-21T00:05:00Z",
+  })] };
+  const d = flowDAG(env, board, "alpha/repo");
+  const dep = flowNodesOf(d, "deployed");
+  assert.equal(dep.length, 1, "record + overlay collapse to a single node");
+  assert.equal(dep[0].status, "healthy");
+  assert.equal(dep[0].badge, "3/3");
+  assert.equal(flowEdgesOf(d, "release_to_deployed").length, 1);
+  const rel = flowNodesOf(d, "release")[0];
+  assert.equal(rel.live.tone, "ok", "healthy live overlay → green pill");
+  assert.equal(rel.live.running, "2.0.0", "the live running_version is the matched running version");
+});
+
+test("buildFlowDAG emits zero deployed nodes/edges and byte-identical output without deployment data (issue #498)", async () => {
+  const env = await flowModelEnv();
+  const board = flowDeployBoard();
+  const baseline = JSON.stringify(flowDAG(env, JSON.parse(JSON.stringify(board)), "alpha/repo"));
+  board.deployments = {};
+  assert.equal(JSON.stringify(flowDAG(env, board, "alpha/repo")), baseline, "empty deployments map: zero diff");
+  board.deployments = { "alpha/repo": [] };
+  assert.equal(JSON.stringify(flowDAG(env, board, "alpha/repo")), baseline, "empty deployments list: zero diff");
+  const d = JSON.parse(baseline);
+  assert.ok(!d.nodes.some((n) => n.kind === "deployed"), "no deployed nodes");
+  assert.ok(!d.edges.some((e) => e.kind === "release_to_deployed"), "no release_to_deployed edges");
+  // The deployed column must not consume width when empty: canvas width
+  // equals the widest occupied column + gutters (release band ends at the
+  // draft/release columns, unchanged from the pre-#498 layout).
+  const maxRight = Math.max(...d.nodes.map((n) => n.x + n.w));
+  assert.ok(d.width <= maxRight + 8, "no phantom deployed column inflates the canvas");
+});
+
+test("flowDeployTone maps live health and record status to pill tones (issue #498)", async () => {
+  const env = await flowModelEnv();
+  const tone = (o) => env.context.flowDeployTone(o);
+  assert.equal(tone({ health: "healthy" }), "ok");
+  assert.equal(tone({ health: "progressing" }), "warn");
+  assert.equal(tone({ health: "degraded" }), "bad");
+  assert.equal(tone({ status: "verified" }), "ok");
+  assert.equal(tone({ status: "deploying" }), "warn");
+  assert.equal(tone({ status: "failed" }), "bad");
+  assert.equal(tone({ status: "rolled_back" }), "bad");
+  assert.equal(tone({}), "dim");
+  assert.equal(tone(null), "dim");
+  // Live health wins over a stale record status.
+  assert.equal(tone({ health: "healthy", status: "failed" }), "ok");
+});
+
+test("flowDagSignature flips on deployment updates and holds on unchanged payloads (issue #498)", async () => {
+  const env = await flowModelEnv();
+  const board = flowDeployBoard();
+  board.deployments = { "alpha/repo": [flowDeploySummary()] };
+  const sigOf = (b) => env.context.flowDagSignature("alpha/repo", "5", flowDAG(env, JSON.parse(JSON.stringify(b)), "alpha/repo"));
+  const base = sigOf(board);
+  assert.equal(sigOf(board), base, "unchanged payload keeps the same signature (no-op repaint)");
+  // A checks-only append (status/version/geometry all identical) must still
+  // flip the signature — the deployment overlay is part of the fingerprint.
+  const checksAppended = flowDeployBoard();
+  checksAppended.deployments = { "alpha/repo": [flowDeploySummary({
+    checks: [
+      { name: "smoke", ok: true, duration_ms: 812, message: "200 OK" },
+      { name: "db-ping", ok: true, duration_ms: 15, message: "" },
+    ],
+  })] };
+  assert.notEqual(sigOf(checksAppended), base, "check-history append flips the signature");
+  // A live health flip flips it too.
+  const healthFlipped = flowDeployBoard();
+  healthFlipped.deployments = { "alpha/repo": [{ ...flowDeploySummary(), health: "degraded" }] };
+  assert.notEqual(sigOf(healthFlipped), base, "live health update flips the signature");
+  // Removing all deployment data also flips it (the deployed node vanishes).
+  assert.notEqual(sigOf({ ...flowDeployBoard() }), base, "dropping deployment data flips the signature");
+});
+
+test("deployed node click opens the deployment drawer with checks, run link, and scoped events link (issue #498)", async () => {
+  const board = flowDeployBoard();
+  board.deployments = { "alpha/repo": [flowDeploySummary({
+    health: "healthy", ready_replicas: 3, desired_replicas: 3,
+    namespace: "apps", kind: "deployment", name: "alpha-repo",
+    observed_at: "2025-01-21T00:05:00Z", message: "all replicas ready",
+  })] };
+  const env = await bootApp({ storedView: "flow", boardResponse: board, k8sEventsResponse: keEnabled() });
+  await waitFor(() => env.element("#tb-events").hidden === false, { what: "events chip painted (surface enabled)" });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  // The release node carries the green LIVE pill.
+  const relEl = flowNodeEls(env).find((n) => n.getAttribute("data-node-kind") === "release");
+  assert.ok(relEl, "release node rendered");
+  const pill = findChildrenByClass(relEl, "flow-live-pill")[0];
+  assert.ok(pill, "LIVE pill on the running release");
+  assert.ok(pill.classList.contains("flow-live-pill-ok"), "healthy → green pill");
+  // Open the drawer from the deployed node.
+  const depEl = flowNodeEls(env).find((n) => n.getAttribute("data-node-kind") === "deployed");
+  assert.ok(depEl, "deployed node rendered");
+  assert.ok(textTree(depEl).includes("prod"), "deployed node labels the environment");
+  depEl.click();
+  assert.equal(env.element("#deploy-modal").hidden, false, "drawer opened");
+  assert.equal(vm.runInContext("MODAL_PANEL_IDS.includes('deploy-modal')", env.context), true, "panel registered in MODAL_PANEL_IDS");
+  const body = env.element("#deploy-modal-body");
+  const text = textTree(body);
+  assert.ok(text.includes("prod"), "environment named");
+  assert.ok(text.includes("v2.0.0"), "deployed tag shown");
+  assert.ok(text.includes("rev 7"), "helm revision shown");
+  assert.ok(text.includes("smoke"), "smoke check named");
+  assert.ok(text.includes("200 OK"), "check message shown");
+  assert.ok(text.includes("3/3 ready"), "live readiness shown");
+  assert.ok(text.includes("all replicas ready"), "live health message shown");
+  const run = findChildrenByClass(body, "deploy-detail-run")[0];
+  assert.ok(run && run.href === "https://ci.example.com/run/9", "CI run link from run_url");
+  // Quick-filter link opens the events modal scoped to the workload object.
+  const link = findChildrenByClass(body, "deploy-detail-events")[0];
+  assert.ok(link, "events quick-filter link when the surface is enabled");
+  link.click();
+  assert.equal(env.element("#deploy-modal").hidden, true, "drawer closed");
+  assert.equal(env.element("#k8s-events-modal").hidden, false, "events modal opened");
+  await waitFor(() => env.k8sEventsCalls().some((c) => c.url.includes("namespace=apps") && c.url.includes("object=alpha-repo")), { what: "scoped events query" });
+  env.element("#k8s-events-modal-close").click();
+  assert.equal(env.element("#k8s-events-modal").hidden, true, "events modal closed");
+});
+
+test("deployment drawer omits the events link when the k8s-events surface is disabled (issue #498)", async () => {
+  const board = flowDeployBoard();
+  board.deployments = { "alpha/repo": [flowDeploySummary({ namespace: "apps", kind: "deployment", name: "alpha-repo", observed_at: "2025-01-21T00:05:00Z" })] };
+  const env = await bootApp({ storedView: "flow", boardResponse: board });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  const depEl = flowNodeEls(env).find((n) => n.getAttribute("data-node-kind") === "deployed");
+  assert.ok(depEl, "deployed node rendered");
+  depEl.click();
+  assert.equal(env.element("#deploy-modal").hidden, false, "drawer opened");
+  const body = env.element("#deploy-modal-body");
+  assert.equal(findChildrenByClass(body, "deploy-detail-events").length, 0, "no events link when disabled");
+  assert.ok(textTree(body).includes("0/0 ready"), "observed record without replica counts still renders the readiness line");
+  env.element("#deploy-modal-close").click();
+  assert.equal(env.element("#deploy-modal").hidden, true, "drawer closed");
 });

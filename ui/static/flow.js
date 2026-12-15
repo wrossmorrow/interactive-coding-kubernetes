@@ -40,6 +40,7 @@ const FLOW_DIMS = {
   audit: { w: 210, h: 34 },
   release: { w: 150, h: 44 },
   release_draft: { w: 160, h: 34 },
+  deployed: { w: 170, h: 34 },
 };
 
 const flowCardIssue = (card) => {
@@ -55,6 +56,49 @@ const flowCardPR = (card) => {
   const n = Number(card && card.pr_number) || 0;
   return n > 0 ? { number: n, title: "", state: "open", merged: false, merged_at: "", html_url: "" } : null;
 };
+
+// flowDeployTone: display tone ("ok" | "warn" | "bad" | "dim") for one
+// deployment summary, color-coded by the live health when observed
+// (healthy → ok, progressing → warn, degraded → bad), else by the stored
+// record status (verified → ok, deploying → warn, failed/rolled_back →
+// bad) — issue #498. Unknown/missing state is "dim".
+function flowDeployTone(d) {
+  const health = String((d && d.health) || "").trim();
+  if (health === "healthy") return "ok";
+  if (health === "progressing") return "warn";
+  if (health === "degraded") return "bad";
+  const status = String((d && d.status) || "").trim();
+  if (status === "verified") return "ok";
+  if (status === "deploying") return "warn";
+  if (status === "failed" || status === "rolled_back") return "bad";
+  return "dim";
+}
+
+// flowDeployIsLive: true when the summary carries the live workload
+// overlay (a health value or an observation timestamp) rather than only a
+// stored record — drives the LIVE pill and the readiness line.
+function flowDeployIsLive(d) {
+  return Boolean(String((d && d.health) || "").trim() || String((d && d.observed_at) || "").trim());
+}
+
+// flowDeployTitle: the deployed node's second line — "<tag> → <env>",
+// naming the running version when it differs from the tag.
+function flowDeployTitle(d, tag) {
+  const env = String((d && d.environment) || "").trim();
+  const running = String((d && (d.version || d.image_tag)) || "").trim();
+  const base = running && running !== tag ? `${tag} · running ${running}` : tag;
+  return env ? `${base} → ${env}` : base;
+}
+
+// flowDeployBadge: live readiness "ready/desired" for observed workloads;
+// records without live state carry no badge.
+function flowDeployBadge(d) {
+  if (!d || !flowDeployIsLive(d)) return "";
+  const ready = Number(d.ready_replicas) || 0;
+  const desired = Number(d.desired_replicas) || 0;
+  if (!ready && !desired) return "";
+  return `${ready}/${desired}`;
+}
 
 // Tiny secondary badge for issue/PR nodes: session activity is a dot, never a
 // separate untitled node. Automated sessions dominate; else "interactive".
@@ -136,12 +180,13 @@ function flowAuditPrevTag(session) {
 // Infinity); it defaults to the newest 5 releases. opts.sort is "asc"
 // (default: oldest band top, Unreleased bottom) or "desc" (newest top,
 // Unreleased top) — it only reorders the bands, never the window selection.
-// Nodes: planner / issue / pr / audit / release / release_draft, each
+// Nodes: planner / issue / pr / audit / release / release_draft / deployed
+// (issue #498), each
 // { id, kind, rank (intra-band stage-column index), lane (index within the
 // column), x, y, w, h, label, title, status, timestamp, cardKey, sessionId,
 // url, badge }. Edges: { id, from, to, kind, x1, y1, x2, y2, vertical? } with
 // kinds planner_to_issue, issue_to_pr, depends_on, pr_to_audit, pr_to_release,
-// audit_to_release, release_to_notes, release_spine. Every node wraps a real entity: closed
+// audit_to_release, release_to_notes, release_spine, release_to_deployed. Every node wraps a real entity: closed
 // standalone planner sessions with zero linked issues, and closed issues
 // without a PR, are dropped so the canvas never renders ghost pills.
 function buildFlowDAG(boardData, repo, opts) {
@@ -465,6 +510,63 @@ function buildFlowDAG(boardData, repo, opts) {
     addEdge(releaseNodeByTag.get(tag).id, node.id, "release_to_notes");
   }
 
+  // ── deployed stage (issue #498): one environment deployment node to the
+  // right of release/release_draft, built from the hub's per-repo deployment
+  // summaries (boardData.deployments — stored POST /internal/deployments
+  // records merged with the live WorkloadStatus overlay). A live-only
+  // summary with no tag links by its observed image tag when it matches a
+  // release in the window. Repos with neither records nor live workloads
+  // add no nodes, edges, or column — the DAG stays byte-identical to the
+  // pre-#498 output. ──
+  const depSummaries = boardData && boardData.deployments && Array.isArray(boardData.deployments[repoName])
+    ? boardData.deployments[repoName] : [];
+  const seenDeployed = new Set();
+  for (const d of depSummaries) {
+    if (!d || typeof d !== "object") continue;
+    let tag = String(d.tag || "").trim();
+    if (!tag) {
+      const it = String(d.image_tag || "").trim();
+      if (it && epochIdxByTag.has(it)) tag = it;
+    }
+    if (!tag || !releaseNodeByTag.has(tag)) continue;
+    const env = String(d.environment || "").trim();
+    if (!env) continue;
+    const id = `deployed:${env}:${tag}`;
+    if (seenDeployed.has(id)) continue;
+    seenDeployed.add(id);
+    addNode({
+      id, kind: "deployed", epoch: epochIdxByTag.get(tag), stage: "deployed", depth: 0,
+      label: env,
+      title: flowDeployTitle(d, tag),
+      status: String(d.health || d.status || "").trim(),
+      timestamp: String(d.updated_at || d.observed_at || "").trim(),
+      cardKey: null, sessionId: null,
+      url: String(d.run_url || "").trim(),
+      badge: flowDeployBadge(d), _num: epochIdxByTag.get(tag),
+      deployment: d,
+    });
+    addEdge(`release:${tag}`, id, "release_to_deployed");
+  }
+
+  // LIVE pill (issue #498): a release whose tag is the currently running
+  // cluster version — matched via the live running_version/image_tag or a
+  // stored record for the tag — carries the pill; the tone maps the live
+  // health, falling back to the record status (flowDeployTone).
+  for (const d of depSummaries) {
+    if (!d || typeof d !== "object") continue;
+    const tag = String(d.tag || "").trim();
+    const running = String(d.version || "").trim();
+    const image = String(d.image_tag || "").trim();
+    const node = releaseNodeByTag.get(tag) || (running && releaseNodeByTag.get(running)) || (image && releaseNodeByTag.get(image));
+    if (!node || node.live) continue;
+    node.live = {
+      tone: flowDeployTone(d),
+      running: running || image,
+      environment: String(d.environment || "").trim(),
+      live: flowDeployIsLive(d),
+    };
+  }
+
   // Merged PRs fan into their epoch's audit node when one exists, else
   // straight into the release node; audits link to their release.
   for (const c of cards) {
@@ -483,7 +585,7 @@ function buildFlowDAG(boardData, repo, opts) {
 
   // ── band layout (issue #339) ──
   // One horizontal band per displayed release: stage columns left→right
-  // planner → issues → PRs → audit → release → release_draft, same-stage
+  // planner → issues → PRs → audit → release → release_draft → deployed, same-stage
   // nodes stacking vertically inside their column. The Unreleased band
   // (drafts → open issues by depends_on topological depth → PRs → audit)
   // sits adjacent to the newest release band. Bands stack vertically:
@@ -491,7 +593,7 @@ function buildFlowDAG(boardData, repo, opts) {
   // "desc" flips the stack. Stage columns are global slots across bands, so
   // the columns align and release_spine connectors run vertically between
   // consecutive release bands.
-  const slotOf = { planner: 0, drafts: 0, issues: 1, prs: 2, audit: 3, release: 4, draft: 5 };
+  const slotOf = { planner: 0, drafts: 0, issues: 1, prs: 2, audit: 3, release: 4, draft: 5, deployed: 6 };
   const at = (epoch, stage) => nodes.filter((n) => n.epoch === epoch && n.stage === stage)
     .sort((a, b) => (a._num - b._num) || (a.timestamp < b.timestamp ? -1 : 1) || (a.id < b.id ? -1 : 1));
   const bands = [];
@@ -503,6 +605,7 @@ function buildFlowDAG(boardData, repo, opts) {
       { slot: 3, nodes: at(k, "audit") },
       { slot: 4, nodes: at(k, "release") },
       { slot: 5, nodes: at(k, "draft") },
+      { slot: 6, nodes: at(k, "deployed") },
     ].filter((st) => st.nodes.length);
     if (stages.length) bands.push({ epoch: k, label: rel.tag, unreleased: false, stages });
   });
@@ -529,14 +632,14 @@ function buildFlowDAG(boardData, repo, opts) {
   // Global column widths: one width per slot — the max node width in that
   // column across all bands — so stage columns align across bands. x
   // accumulates left→right over the occupied slots after the left gutter.
-  const colW = new Array(6).fill(0);
+  const colW = new Array(7).fill(0);
   for (const n of nodes) {
     const s = slotOf[n.stage];
     if (s != null && n.w > colW[s]) colW[s] = n.w;
   }
   const colX = new Map();
   let cx = FLOW_PAD + FLOW_GUTTER_W;
-  for (let s = 0; s < 6; s++) {
+  for (let s = 0; s < 7; s++) {
     if (!colW[s]) continue;
     colX.set(s, cx);
     cx += colW[s] + FLOW_RANK_GAP;
@@ -748,11 +851,17 @@ function flowResolveRepo(allCards, selected) {
   return best ? best.r : "";
 }
 
-// Status dot class from a node's status string.
+// Status dot class from a node's status string. Deployment statuses
+// (issue #498) map through the live-health vocabulary as well: healthy/
+// verified pass, deploying/progressing active, degraded/failed/rolled_back
+// fail.
 function flowDotClass(n) {
   if (n.status === "merged" || n.status === "released") return "pass";
   if (n.status === "open" || n.status === "active" || n.status === "needs-attention") return "active";
   if (n.status === "paused") return "warn";
+  if (n.status === "verified" || n.status === "healthy") return "pass";
+  if (n.status === "deploying" || n.status === "progressing") return "active";
+  if (n.status === "failed" || n.status === "degraded" || n.status === "rolled_back") return "fail";
   return "dim";
 }
 
@@ -772,13 +881,21 @@ function flowNodeEl(n) {
   if (n.cardKey) node.setAttribute("data-card-key", n.cardKey);
   const top = el("div", "flow-node-top");
   top.append(el("span", "flow-node-label", n.label), el("span", "flow-dot " + flowDotClass(n), ""));
+  // LIVE pill (issue #498): release nodes whose tag is the version running
+  // in a watched environment; tone maps live health, else the record status.
+  if (n.live) {
+    top.append(el("span", `flow-live-pill flow-live-pill-${n.live.tone}`, "LIVE"));
+  }
   if (n.badge) top.append(el("span", "flow-node-badge", n.badge));
   node.append(top, el("div", "flow-node-title", n.title));
   node.title = `${n.title}${n.timestamp ? " · " + n.timestamp : ""}`;
+  if (n.live) node.title += ` · running ${n.live.running}${n.live.environment ? " in " + n.live.environment : ""}`;
   node.onclick = () => {
     if ((n.kind === "issue" || n.kind === "pr") && n.cardKey) {
       const card = flowByKey.get(n.cardKey);
       if (card) openCardDetail(card);
+    } else if (n.kind === "deployed") {
+      openDeployModal(n.deployment);
     } else if (n.kind === "release") {
       if (n.url && typeof window !== "undefined" && typeof window.open === "function") window.open(n.url, "_blank");
     } else if (n.sessionId) {
@@ -973,6 +1090,19 @@ function syncFlowChrome(allCards) {
   return repo;
 }
 
+// flowDeploySig: the deployment-overlay part of a node's DAG-signature
+// entry (issue #498): the LIVE pill state and the full deployment summary
+// identity — a record edit or a live health/replicas/version update flips
+// the signature and repaints in place, while an unchanged payload keeps the
+// no-op repaint contract (issue #337).
+function flowDeploySig(n) {
+  if (n.live) return `live:${n.live.tone}:${n.live.running}:${n.live.environment}:${n.live.live ? 1 : 0}`;
+  const d = n.deployment;
+  if (!d) return "";
+  const checks = Array.isArray(d.checks) ? d.checks.length : 0;
+  return `dep:${d.status || ""}:${d.version || ""}:${d.health || ""}:${d.ready_replicas || 0}/${d.desired_replicas || 0}:${checks}:${d.run_url || ""}:${d.helm_revision || 0}:${d.observed_at || ""}:${d.updated_at || ""}`;
+}
+
 // flowDagSignature: a cheap content fingerprint of a built DAG (repo + window
 // + sorted node id/kind/geometry/status/label/title/timestamp/badge/
 // sessionId/url + sorted edge ids). When a
@@ -982,7 +1112,7 @@ function syncFlowChrome(allCards) {
 function flowDagSignature(repo, win, dag) {
   const nodes = [...dag.nodes]
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map((n) => `${n.id}|${n.kind}|${n.x},${n.y},${n.w},${n.h}|${n.status}|${n.label}|${n.title}|${n.timestamp}|${n.badge}|${n.sessionId}|${n.url}`)
+    .map((n) => `${n.id}|${n.kind}|${n.x},${n.y},${n.w},${n.h}|${n.status}|${n.label}|${n.title}|${n.timestamp}|${n.badge}|${n.sessionId}|${n.url}|${flowDeploySig(n)}`)
     .join(";");
   const edges = dag.edges.map((e) => e.id).sort().join(";");
   return `${repo}|${win}|${dag.width}x${dag.height}|${nodes}|${edges}`;
@@ -1111,3 +1241,86 @@ function renderFlowError(e) {
   flowCanvasEl.textContent = "";
   flowCanvasEl.append(el("div", "board-error", `Board unavailable — ${e && e.message ? e.message : "fetch failed"}.`));
 }
+// ── deployment detail drawer (issue #498) ──
+// Clicking a deployed-stage node opens the shared #deploy-modal: the
+// environment, running version vs the deployed tag, helm revision, the CI
+// run link, the smoke-check breakdown, the live readiness, and — when the
+// k8s-events surface is enabled — a quick-filter link into the events modal
+// scoped to the workload's namespace/object. All data comes from the board
+// payload's deployment summary; no extra fetch.
+
+if (typeof MODAL_PANEL_IDS !== "undefined" && !MODAL_PANEL_IDS.includes("deploy-modal")) {
+  MODAL_PANEL_IDS.push("deploy-modal");
+}
+
+// renderDeployModal(d): fill #deploy-modal-title/-body from one deployment
+// summary (a boardData.deployments entry). textContent throughout — no HTML
+// interpolation; the run link and events link are the only anchors.
+function renderDeployModal(d) {
+  const body = $("#deploy-modal-body");
+  if (!body || !d || typeof d !== "object") return;
+  body.replaceChildren();
+  const tag = String(d.tag || "").trim();
+  const env = String(d.environment || "").trim();
+  const running = String(d.version || d.image_tag || "").trim();
+  const title = $("#deploy-modal-title");
+  if (title) title.textContent = `deployment · ${tag || running || env || "—"}`;
+  const head = el("div", "deploy-detail-head");
+  head.append(el("span", "deploy-detail-env", env || "(unknown environment)"));
+  head.append(el("span", `flow-live-pill flow-live-pill-${flowDeployTone(d)}`, String(d.health || d.status || "unknown")));
+  body.append(head);
+  const grid = el("div", "deploy-detail-grid");
+  const row = (k, v) => { grid.append(el("span", "deploy-detail-key", k), el("span", "deploy-detail-val", v)); };
+  row("tag", tag || "—");
+  row("running", running || "—");
+  if (Number(d.helm_revision) > 0) row("helm revision", `rev ${d.helm_revision}`);
+  body.append(grid);
+  if (d.run_url) {
+    const run = el("a", "deploy-detail-run", "CI run ↗");
+    run.href = String(d.run_url);
+    run.target = "_blank";
+    run.rel = "noopener";
+    body.append(run);
+  }
+  const checks = Array.isArray(d.checks) ? d.checks.filter((c) => c && typeof c === "object") : [];
+  if (checks.length) {
+    const box = el("div", "deploy-detail-checks");
+    box.append(el("div", "deploy-detail-sub", "smoke checks"));
+    // Newest-first summaries keep the checks oldest-first in the payload;
+    // the drawer shows the most recent 10 so a long history stays legible.
+    for (const chk of checks.slice(-10)) {
+      const line = el("div", "deploy-check" + (chk.ok ? " ok" : " bad"));
+      line.append(el("span", "deploy-check-mark", chk.ok ? "✓" : "✗"), el("span", "deploy-check-name", String(chk.name || "")));
+      if (Number(chk.duration_ms) > 0) line.append(el("span", "deploy-check-dur", fmtDur(Number(chk.duration_ms))));
+      if (chk.message) line.append(el("span", "deploy-check-msg", oneLine(chk.message, 120)));
+      box.append(line);
+    }
+    body.append(box);
+  }
+  if (flowDeployIsLive(d)) {
+    const ready = Number(d.ready_replicas) || 0;
+    const desired = Number(d.desired_replicas) || 0;
+    const obj = [d.namespace, d.kind && d.name ? `${d.kind}/${d.name}` : ""].filter(Boolean).join(" ");
+    const bits = [obj, `${ready}/${desired} ready`, String(d.health || "")].filter(Boolean);
+    if (d.message) bits.push(oneLine(String(d.message), 120));
+    body.append(el("div", "deploy-detail-live", bits.join(" · ")));
+  }
+  // Quick-filter into the events modal, scoped to the workload — only when
+  // the surface is enabled and the summary carries the live object identity.
+  if (typeof k8sEvents !== "undefined" && k8sEvents.enabled && d.namespace && d.name) {
+    const link = el("a", "deploy-detail-events", `Kubernetes events for ${d.namespace}/${d.kind || "workload"}/${d.name}`);
+    link.onclick = () => {
+      dismissModal();
+      openK8sEventsModal({ namespace: String(d.namespace), object: String(d.name) });
+    };
+    body.append(link);
+  }
+}
+
+function openDeployModal(d) {
+  renderDeployModal(d);
+  showOnlyModal("deploy-modal");
+}
+
+const flowDeployCloseBtn = $("#deploy-modal-close");
+if (flowDeployCloseBtn) flowDeployCloseBtn.onclick = () => dismissModal();
