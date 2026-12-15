@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -91,6 +93,7 @@ func main() {
 		k8sNamespace           = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
 		k8sEgressGrantNS       = flag.String("k8s-egress-grant-namespaces", envOr("K8S_EGRESS_GRANT_NAMESPACES", ""), "comma-separated namespaces the hub lists/decides EgressGrant CRs in (issue #369); defaults to --k8s-namespace")
 		k8sEventNamespaces     = flag.String("k8s-event-namespaces", envOr("K8S_EVENT_NAMESPACES", ""), "comma-separated namespaces the hub watches core/v1 Events in for the read-only GET /api/k8s-events surface (issue #426); empty (default) = feature off")
+		k8sDeployWatch         = flag.String("k8s-deploy-watch", envOr("K8S_DEPLOY_WATCH", ""), "read-only workload observer targets (issue #497), merged into GET /api/board + GET /api/deployments: either a JSON array/map of {repo: {environment, namespace, kind, name}} or comma-separated repo=env=ns/kind/name pairs (kind: deployment|statefulset); empty (default) = feature off (no informer, no RBAC)")
 		k8sImageRepo           = flag.String("k8s-image-repo", envOr("K8S_SANDBOX_IMAGE_REPO", "ghcr.io/wrossmorrow"), "container registry/repo for sandbox images")
 		k8sImageTag            = flag.String("k8s-image-tag", envOr("K8S_SANDBOX_IMAGE_TAG", "latest"), "image tag for sandbox images")
 		k8sGatewayURL          = flag.String("k8s-gateway-url", envOr("AGENT_GATEWAY_URL", "http://agent-router.ai-gateway.svc.cluster.local:8080/v1"), "Agent Router OpenAI-compatible base URL")
@@ -304,6 +307,7 @@ func main() {
 		egressGrantClient  dynamic.Interface
 		egressGrantNSs     []string
 		k8sEventsSource    hub.K8sEventSource
+		workloadSource     hub.WorkloadSource
 	)
 	onExit := func(id string) {
 		if srv != nil {
@@ -365,6 +369,23 @@ func main() {
 			k8sEventsSource = watcher
 			defer watcher.Stop()
 			log.Printf("kubernetes event surface enabled (GET /api/k8s-events, namespaces=%s)", strings.Join(watcher.Namespaces(), ","))
+		}
+		// Read-only workload observer (issue #497): bounded apps/v1
+		// informer over configured Deployments/StatefulSets merged into the
+		// board/deployments payloads. Opt-in only: empty --k8s-deploy-watch
+		// keeps WorkloadSource nil so existing installs gain no informer or
+		// RBAC and the payloads stay records-only.
+		if raw := strings.TrimSpace(*k8sDeployWatch); raw != "" {
+			deploySpecs, werr := parseDeployWatchSpecs(raw)
+			if werr != nil {
+				log.Fatalf("invalid --k8s-deploy-watch: %v", werr)
+			}
+			if len(deploySpecs) > 0 {
+				workloadWatcher := k8s.NewWorkloadWatcher(clientset, deploySpecs)
+				workloadSource = workloadWatcher
+				defer workloadWatcher.Stop()
+				log.Printf("kubernetes deploy watch enabled (GET /api/deployments overlay, %d workload(s) in %s)", len(deploySpecs), strings.Join(workloadWatcher.Namespaces(), ","))
+			}
 		}
 		var apiCIDRs []string
 		for _, c := range strings.Split(*k8sAPIEgressCIDRs, ",") {
@@ -518,6 +539,7 @@ func main() {
 		EgressProctorTokenFile:   *k8sEgressProctorTFi,
 		EgressGrantTTL:           *k8sEgressGrantTTLDur,
 		K8sEvents:                k8sEventsSource,
+		WorkloadSource:           workloadSource,
 		DeploymentStore:          deploymentStore,
 		DeploymentIngestToken:    *deploymentIngestToken,
 	})
@@ -970,4 +992,140 @@ func existingFile(path string) string {
 		return path
 	}
 	return ""
+}
+
+// deployWatchJSON is the JSON shape accepted by --k8s-deploy-watch: an
+// array of entries (repo optional, taken from the map key in the map
+// form) or a repo → entry map.
+type deployWatchJSON struct {
+	Repo        string `json:"repo,omitempty"`
+	Environment string `json:"environment"`
+	Namespace   string `json:"namespace"`
+	Kind        string `json:"kind,omitempty"`
+	Name        string `json:"name"`
+}
+
+// parseDeployWatchSpecs parses the --k8s-deploy-watch flag value (issue
+// #497) into workload specs. Two forms are accepted:
+//
+//   - JSON: an array of {repo, environment, namespace, kind, name}
+//     objects, or a map of repo → {environment, namespace, kind, name};
+//   - comma-separated pairs of repo=env=ns/kind/name (kind defaults to
+//     deployment when omitted from the pair, i.e. repo=env=ns/name).
+//
+// Entries missing required fields or carrying an unknown kind are
+// rejected: a typo must fail at startup, not silently drop a watched
+// workload.
+func parseDeployWatchSpecs(raw string) ([]hub.WorkloadSpec, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(raw, "[") || strings.HasPrefix(raw, "{") {
+		return parseDeployWatchJSON(raw)
+	}
+	var specs []hub.WorkloadSpec
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.Split(entry, "=")
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("entry %q: want repo=env=ns/kind/name", entry)
+		}
+		repo := strings.TrimSpace(parts[0])
+		env := strings.TrimSpace(parts[1])
+		target := strings.Split(parts[2], "/")
+		kind := "deployment"
+		if len(target) == 3 {
+			kind = strings.TrimSpace(target[1])
+		} else if len(target) != 2 {
+			return nil, fmt.Errorf("entry %q: want repo=env=ns/kind/name (or repo=env=ns/name)", entry)
+		}
+		ns, name := strings.TrimSpace(target[0]), strings.TrimSpace(target[len(target)-1])
+		spec, err := validateDeployWatchSpec(hub.WorkloadSpec{Repo: repo, Environment: env, Namespace: ns, Kind: kind, Name: name})
+		if err != nil {
+			return nil, fmt.Errorf("entry %q: %w", entry, err)
+		}
+		specs = append(specs, spec)
+	}
+	return specs, nil
+}
+
+// parseDeployWatchJSON parses the JSON forms of --k8s-deploy-watch.
+func parseDeployWatchJSON(raw string) ([]hub.WorkloadSpec, error) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") {
+		var byRepo map[string]deployWatchJSON
+		if err := json.Unmarshal([]byte(trimmed), &byRepo); err != nil {
+			return nil, fmt.Errorf("invalid JSON map: %w", err)
+		}
+		repos := make([]string, 0, len(byRepo))
+		for repo := range byRepo {
+			repos = append(repos, repo)
+		}
+		sort.Strings(repos)
+		var specs []hub.WorkloadSpec
+		for _, repo := range repos {
+			entry := byRepo[repo]
+			if strings.TrimSpace(entry.Repo) == "" {
+				entry.Repo = repo
+			}
+			spec, err := validateDeployWatchSpec(toDeployWatchSpec(entry))
+			if err != nil {
+				return nil, fmt.Errorf("entry %q: %w", repo, err)
+			}
+			specs = append(specs, spec)
+		}
+		return specs, nil
+	}
+	var entries []deployWatchJSON
+	if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
+		return nil, fmt.Errorf("invalid JSON array: %w", err)
+	}
+	var specs []hub.WorkloadSpec
+	for i, entry := range entries {
+		spec, err := validateDeployWatchSpec(toDeployWatchSpec(entry))
+		if err != nil {
+			return nil, fmt.Errorf("entry %d: %w", i, err)
+		}
+		specs = append(specs, spec)
+	}
+	return specs, nil
+}
+
+func toDeployWatchSpec(e deployWatchJSON) hub.WorkloadSpec {
+	kind := strings.ToLower(strings.TrimSpace(e.Kind))
+	if kind == "" {
+		kind = "deployment"
+	}
+	return hub.WorkloadSpec{Repo: e.Repo, Environment: e.Environment, Namespace: e.Namespace, Kind: kind, Name: e.Name}
+}
+
+// validateDeployWatchSpec normalizes and validates one parsed spec: repo,
+// environment, namespace and name are required and kind must be
+// deployment or statefulset.
+func validateDeployWatchSpec(spec hub.WorkloadSpec) (hub.WorkloadSpec, error) {
+	spec.Repo = strings.TrimSpace(spec.Repo)
+	spec.Environment = strings.TrimSpace(spec.Environment)
+	spec.Namespace = strings.TrimSpace(spec.Namespace)
+	spec.Kind = strings.ToLower(strings.TrimSpace(spec.Kind))
+	spec.Name = strings.TrimSpace(spec.Name)
+	if spec.Repo == "" {
+		return spec, fmt.Errorf("repo is required")
+	}
+	if spec.Environment == "" {
+		return spec, fmt.Errorf("environment is required")
+	}
+	if spec.Namespace == "" {
+		return spec, fmt.Errorf("namespace is required")
+	}
+	if spec.Name == "" {
+		return spec, fmt.Errorf("name is required")
+	}
+	if spec.Kind != "deployment" && spec.Kind != "statefulset" {
+		return spec, fmt.Errorf("unknown kind %q (want deployment or statefulset)", spec.Kind)
+	}
+	return spec, nil
 }

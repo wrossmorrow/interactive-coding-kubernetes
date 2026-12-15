@@ -332,6 +332,24 @@ egressGrantNamespaces: []
 # sandbox-manager Role).
 k8sEventNamespaces: []
 
+# Read-only workload observer (issue #497): repo → {environment,
+# namespace, kind, name} map wiring the hub's --k8s-deploy-watch flag.
+# The hub runs bounded read-only apps/v1 informers over these workloads
+# and merges the observed running version + rollout health into
+# GET /api/board and GET /api/deployments (manual helm upgrades and
+# kubectl rollouts become visible with zero CI coupling). Empty (default)
+# = feature off — no informer, no RBAC; when set, a dedicated
+# get/list/watch-only Role/RoleBinding pair is rendered per namespace
+# (kind defaults to deployment; statefulset is the other accepted value).
+# example:
+# deployWatch:
+#   k8s-agents:
+#     environment: prod
+#     namespace: k8s-agents
+#     kind: deployment
+#     name: k8s-agents-hub
+deployWatch: {}
+
 # Model catalog rendered as models.json into both the release namespace and sandboxNamespace.
 modelCatalog:
   gatewayEndpoint: http://agent-router.ai-gateway.svc.cluster.local:8080/v1

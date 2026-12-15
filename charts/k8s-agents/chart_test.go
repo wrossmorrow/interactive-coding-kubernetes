@@ -1429,3 +1429,86 @@ func TestSingleStoreBackendsRenderCleanly(t *testing.T) {
 		})
 	}
 }
+
+// TestWorkloadRBACEnabled proves the opt-in issue #497 surface: with a
+// deployWatch entry, exactly one deploy-watch Role + RoleBinding pair is
+// rendered in the mapped namespace, granting only get/list/watch on apps
+// deployments/statefulsets, and the hub args carry the encoded
+// --k8s-deploy-watch flag.
+func TestWorkloadRBACEnabled(t *testing.T) {
+	out := renderChart(t,
+		"--set", "deployWatch.k8s-agents.environment=prod",
+		"--set", "deployWatch.k8s-agents.namespace=k8s-agents",
+		"--set", "deployWatch.k8s-agents.kind=deployment",
+		"--set", "deployWatch.k8s-agents.name=k8s-agents-hub",
+	)
+	roles, bindings := 0, 0
+	for _, doc := range strings.Split(out, "---") {
+		if !strings.Contains(doc, "name: session-hub-deploy-watch") {
+			continue
+		}
+		if !strings.Contains(doc, "namespace: k8s-agents\n") {
+			t.Errorf("deploy-watch pair must land in the mapped namespace, got:\n%s", doc)
+		}
+		switch {
+		case strings.Contains(doc, "kind: RoleBinding"):
+			bindings++
+		case strings.Contains(doc, "kind: Role\n"):
+			roles++
+			if !strings.Contains(doc, `resources: ["deployments", "statefulsets"]`) {
+				t.Errorf("deploy-watch Role must target apps deployments/statefulsets, got:\n%s", doc)
+			}
+			if !strings.Contains(doc, `verbs: ["get", "list", "watch"]`) {
+				t.Errorf("deploy-watch Role must grant only get/list/watch, got:\n%s", doc)
+			}
+		}
+	}
+	if roles != 1 || bindings != 1 {
+		t.Errorf("expected exactly 1 Role + 1 RoleBinding, got roles=%d bindings=%d:\n%s", roles, bindings, out)
+	}
+	if !strings.Contains(out, "--k8s-deploy-watch=") {
+		t.Errorf("hub args missing --k8s-deploy-watch, got:\n%s", out)
+	}
+	if !strings.Contains(out, `"repo":"k8s-agents"`) || !strings.Contains(out, `"environment":"prod"`) ||
+		!strings.Contains(out, `"namespace":"k8s-agents"`) || !strings.Contains(out, `"name":"k8s-agents-hub"`) {
+		t.Errorf("--k8s-deploy-watch arg must carry the configured target, got:\n%s", out)
+	}
+}
+
+// TestWorkloadRBACDisabledByDefault proves the feature is opt-in: default
+// values render zero workload Roles and no --k8s-deploy-watch arg, so
+// existing installs gain no informer or RBAC from an upgrade.
+func TestWorkloadRBACDisabledByDefault(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "session-hub-deploy-watch") || strings.Contains(out, "--k8s-deploy-watch") {
+		t.Errorf("default render must not contain the workload observer surface, got:\n%s", out)
+	}
+}
+
+// TestWorkloadRBACDedupesNamespaces proves two deployWatch entries sharing
+// a namespace render exactly one Role/RoleBinding pair per namespace (no
+// duplicate manifests).
+func TestWorkloadRBACDedupesNamespaces(t *testing.T) {
+	out := renderChart(t,
+		"--set", "deployWatch.a.environment=prod",
+		"--set", "deployWatch.a.namespace=shared",
+		"--set", "deployWatch.a.name=svc-a",
+		"--set", "deployWatch.b.environment=prod",
+		"--set", "deployWatch.b.namespace=shared",
+		"--set", "deployWatch.b.name=svc-b",
+	)
+	roles, bindings := 0, 0
+	for _, doc := range strings.Split(out, "---") {
+		if !strings.Contains(doc, "name: session-hub-deploy-watch") {
+			continue
+		}
+		if strings.Contains(doc, "kind: RoleBinding") {
+			bindings++
+		} else if strings.Contains(doc, "kind: Role\n") {
+			roles++
+		}
+	}
+	if roles != 1 || bindings != 1 {
+		t.Errorf("expected exactly 1 Role + 1 RoleBinding for the shared namespace, got roles=%d bindings=%d:\n%s", roles, bindings, out)
+	}
+}

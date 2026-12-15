@@ -1,0 +1,268 @@
+package hub
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"sort"
+	"strings"
+)
+
+// Workload health vocabulary (issue #497): the live rollout health the
+// read-only workload observer computes from apps/v1 status.
+const (
+	WorkloadHealthHealthy     = "healthy"
+	WorkloadHealthProgressing = "progressing"
+	WorkloadHealthDegraded    = "degraded"
+)
+
+// WorkloadStatus is the hub-facing DTO for one observed live workload
+// (issue #497): the running version and rollout health of one
+// apps/v1 Deployment/StatefulSet, mapped to a repo + environment by the
+// operator's --k8s-deploy-watch configuration. The hub never leaks raw
+// appsv1 objects across the package boundary — only these fields ride the
+// GET /api/board and GET /api/deployments payloads.
+type WorkloadStatus struct {
+	Repo            string `json:"repo"`
+	Environment     string `json:"environment"`
+	Namespace       string `json:"namespace"`
+	Kind            string `json:"kind"` // deployment | statefulset
+	Name            string `json:"name"`
+	RunningVersion  string `json:"running_version,omitempty"`
+	ImageTag        string `json:"image_tag,omitempty"`
+	ReadyReplicas   int32  `json:"ready_replicas"`
+	DesiredReplicas int32  `json:"desired_replicas"`
+	Health          string `json:"health"` // healthy | progressing | degraded
+	Message         string `json:"message,omitempty"`
+	ObservedAt      string `json:"observed_at"` // RFC3339 (UTC)
+}
+
+// WorkloadSpec configures one watched workload: the hub-side identity
+// (repo + environment) stitched onto the observed apps/v1 object at
+// (namespace, kind, name). Kinds are deployment or statefulset.
+type WorkloadSpec struct {
+	Repo        string
+	Environment string
+	Namespace   string
+	Kind        string
+	Name        string
+}
+
+// WorkloadSource is the read-only live workload surface behind the board
+// and deployments payloads (issue #497). Implementations run bounded
+// read-only informers (pkg/k8s.WorkloadWatcher watches configured
+// apps/v1 Deployments/StatefulSets); the hub is the only consumer and
+// never writes to the apiserver. The interface mirrors the K8sEventSource
+// inversion: pkg/k8s imports pkg/hub, so pkg/hub must not import pkg/k8s.
+// A nil WorkloadSource disables the surface: GET /api/board and
+// GET /api/deployments stay byte-identical to the records-only payload.
+type WorkloadSource interface {
+	Workloads() []WorkloadStatus
+}
+
+// workloadMergeKey is the (repo, environment) join key shared by stored
+// DeploymentRecords and observed WorkloadStatus entries.
+func workloadMergeKey(repo, environment string) string {
+	return repo + "\x00" + environment
+}
+
+// indexWorkloads keys observed workloads by (repo, environment); later
+// entries win on a duplicate key (deterministic: callers feed a stable
+// order).
+func indexWorkloads(workloads []WorkloadStatus) map[string]WorkloadStatus {
+	idx := make(map[string]WorkloadStatus, len(workloads))
+	for _, wl := range workloads {
+		idx[workloadMergeKey(wl.Repo, wl.Environment)] = wl
+	}
+	return idx
+}
+
+// DeploymentView is the GET /api/deployments merge output (issue #497): a
+// stored DeploymentRecord (supplying run_url/helm_revision/checks) paired
+// with the live WorkloadStatus observed for the same (repo, environment),
+// if any. The record's Version is overridden by the live running_version
+// (live data takes precedence on version/health); Workload is omitted
+// entirely when no workload matches, keeping the JSON stable for
+// records-only stores.
+type DeploymentView struct {
+	DeploymentRecord
+	Workload *WorkloadStatus `json:"workload,omitempty"`
+}
+
+// mergeDeploymentWorkloads overlays live workload state on stored
+// deployment records: for each record whose (repo, environment) has an
+// observed workload, the live running_version overrides the stored
+// version and the workload rides as the "workload" overlay. Observed
+// workloads with no matching record (a manual helm upgrade or kubectl
+// rollout the CI never posted) are appended as view-only entries
+// carrying just the live fields, sorted by repo/environment for a stable
+// payload.
+func mergeDeploymentWorkloads(records []DeploymentRecord, workloads []WorkloadStatus) []DeploymentView {
+	idx := indexWorkloads(workloads)
+	matched := make(map[string]bool, len(workloads))
+	views := make([]DeploymentView, 0, len(records)+len(idx))
+	for _, rec := range records {
+		view := DeploymentView{DeploymentRecord: rec}
+		key := workloadMergeKey(rec.Repo, rec.Environment)
+		if wl, ok := idx[key]; ok {
+			if wl.RunningVersion != "" {
+				view.Version = wl.RunningVersion
+			}
+			wl := wl
+			view.Workload = &wl
+			matched[key] = true
+		}
+		views = append(views, view)
+	}
+	// Live-only entries: deterministic order via sorted keys.
+	keys := make([]string, 0, len(idx))
+	for k := range idx {
+		if !matched[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		wl := idx[k]
+		views = append(views, DeploymentView{
+			DeploymentRecord: DeploymentRecord{
+				Repo:        wl.Repo,
+				Environment: wl.Environment,
+				Version:     wl.RunningVersion,
+				UpdatedAt:   wl.ObservedAt,
+			},
+			Workload: &wl,
+		})
+	}
+	return views
+}
+
+// applyWorkloadSummaries merges observed workloads into the per-repo board
+// summaries (issue #497): matching (repo, environment) summaries take the
+// live running_version and carry the live workload fields; observed
+// workloads with no stored record are appended as live-only summaries
+// (per-repo cap respected). Summaries whose record is kept provide
+// run_url/status untouched.
+func applyWorkloadSummaries(summaries map[string][]DeploymentSummary, workloads []WorkloadStatus) map[string][]DeploymentSummary {
+	if len(workloads) == 0 {
+		return summaries
+	}
+	idx := indexWorkloads(workloads)
+	matched := make(map[string]bool, len(workloads))
+	for repo, list := range summaries {
+		for i := range list {
+			key := workloadMergeKey(repo, list[i].Environment)
+			wl, ok := idx[key]
+			if !ok {
+				continue
+			}
+			if wl.RunningVersion != "" {
+				list[i].Version = wl.RunningVersion
+			}
+			list[i].Namespace = wl.Namespace
+			list[i].Kind = wl.Kind
+			list[i].Name = wl.Name
+			list[i].ImageTag = wl.ImageTag
+			list[i].ReadyReplicas = wl.ReadyReplicas
+			list[i].DesiredReplicas = wl.DesiredReplicas
+			list[i].Health = wl.Health
+			list[i].Message = wl.Message
+			list[i].ObservedAt = wl.ObservedAt
+			matched[key] = true
+		}
+		summaries[repo] = list
+	}
+	// Live-only summaries in deterministic repo order.
+	keys := make([]string, 0, len(idx))
+	for k := range idx {
+		if !matched[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		wl := idx[k]
+		if len(summaries[wl.Repo]) >= boardDeploymentsPerRepoCap {
+			continue
+		}
+		summaries[wl.Repo] = append(summaries[wl.Repo], DeploymentSummary{
+			Environment:     wl.Environment,
+			Version:         wl.RunningVersion,
+			Namespace:       wl.Namespace,
+			Kind:            wl.Kind,
+			Name:            wl.Name,
+			ImageTag:        wl.ImageTag,
+			ReadyReplicas:   wl.ReadyReplicas,
+			DesiredReplicas: wl.DesiredReplicas,
+			Health:          wl.Health,
+			Message:         wl.Message,
+			ObservedAt:      wl.ObservedAt,
+		})
+	}
+	return summaries
+}
+
+// boardDeployments is the fail-open per-repo deployment summary for
+// handleBoard: nil (key omitted) when neither the record store nor the
+// workload source is configured, empty, or the read fails (logged, never
+// fatal — the board must stay a single successful fetch). Live workload
+// state (issue #497) is merged in when a WorkloadSource is configured; a
+// nil source keeps this byte-identical to the records-only summary.
+func (s *Server) boardDeployments(ctx context.Context) map[string][]DeploymentSummary {
+	if s.deployments == nil && s.workloadSource == nil {
+		return nil
+	}
+	var records []DeploymentRecord
+	if s.deployments != nil {
+		var err error
+		records, err = s.listDeploymentRecords(ctx, "")
+		if err != nil {
+			log.Printf("board: deployment summaries: %v", err)
+		}
+	}
+	summaries := deploymentSummaries(records)
+	if s.workloadSource != nil {
+		if workloads := s.workloadSource.Workloads(); len(workloads) > 0 {
+			summaries = applyWorkloadSummaries(summaries, workloads)
+		}
+	}
+	return summaries
+}
+
+// handleListDeployments answers GET /api/deployments?repo=… on the public
+// (auth-gated) mux (issue #496). Without a configured store (and no
+// workload source) the surface is disabled: the endpoint answers 200 with
+// enabled=false and an empty list — never 502 — so the UI cleanly latches
+// the Flow deploy node closed instead of retrying against a persistent
+// failure (same soft-disable convention as GET /api/k8s-events). When a
+// WorkloadSource is configured (issue #497), the payload carries merged
+// DeploymentViews: stored records with the live workload overlay and the
+// live running_version winning on the version field.
+func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
+	if s.deployments == nil && s.workloadSource == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "deployments": []DeploymentRecord{}})
+		return
+	}
+	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
+	var records []DeploymentRecord
+	if s.deployments != nil {
+		var err error
+		records, err = s.listDeploymentRecords(r.Context(), repo)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "list deployments: " + err.Error()})
+			return
+		}
+	}
+	if s.workloadSource == nil {
+		if records == nil {
+			records = []DeploymentRecord{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "deployments": records})
+		return
+	}
+	views := mergeDeploymentWorkloads(records, s.workloadSource.Workloads())
+	if views == nil {
+		views = []DeploymentView{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "deployments": views})
+}

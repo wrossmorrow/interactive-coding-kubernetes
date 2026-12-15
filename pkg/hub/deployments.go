@@ -235,31 +235,12 @@ func (s *Server) listDeploymentRecords(ctx context.Context, repo string) ([]Depl
 	return records, nil
 }
 
-// handleListDeployments answers GET /api/deployments?repo=… on the public
-// (auth-gated) mux (issue #496). Without a configured store the surface is
-// disabled: the endpoint answers 200 with enabled=false and an empty list —
-// never 502 — so the UI cleanly latches the Flow deploy node closed instead
-// of retrying against a persistent failure (same soft-disable convention as
-// GET /api/k8s-events).
-func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
-	if s.deployments == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "deployments": []DeploymentRecord{}})
-		return
-	}
-	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
-	records, err := s.listDeploymentRecords(r.Context(), repo)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "list deployments: " + err.Error()})
-		return
-	}
-	if records == nil {
-		records = []DeploymentRecord{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "deployments": records})
-}
-
 // DeploymentSummary is the compact per-record deployment summary embedded
 // in GET /api/board, so the Flow view stays a single fetch (issue #496).
+// The live-workload fields (issue #497) are omitempty overlays filled in
+// only when a hub.WorkloadSource observes a workload for the same
+// (repo, environment): a records-only store keeps this struct's JSON
+// byte-identical to the pre-#497 shape.
 type DeploymentSummary struct {
 	Tag         string `json:"tag"`
 	Environment string `json:"environment"`
@@ -267,6 +248,17 @@ type DeploymentSummary struct {
 	Version     string `json:"version,omitempty"`
 	RunURL      string `json:"run_url,omitempty"`
 	UpdatedAt   string `json:"updated_at,omitempty"`
+	// Live workload overlay (issue #497): observed rollout state for the
+	// (repo, environment) of this summary. Live data wins on version.
+	Namespace       string `json:"namespace,omitempty"`
+	Kind            string `json:"kind,omitempty"`
+	Name            string `json:"name,omitempty"`
+	ImageTag        string `json:"image_tag,omitempty"`
+	ReadyReplicas   int32  `json:"ready_replicas"`
+	DesiredReplicas int32  `json:"desired_replicas"`
+	Health          string `json:"health,omitempty"`
+	Message         string `json:"message,omitempty"`
+	ObservedAt      string `json:"observed_at,omitempty"`
 }
 
 // deploymentSummaries groups records (newest-first, as returned by
@@ -293,20 +285,4 @@ func deploymentSummaries(records []DeploymentRecord) map[string][]DeploymentSumm
 		})
 	}
 	return out
-}
-
-// boardDeployments is the fail-open per-repo deployment summary for
-// handleBoard: nil (key omitted) when the store is unconfigured, empty, or
-// the read fails (logged, never fatal — the board must stay a single
-// successful fetch).
-func (s *Server) boardDeployments(ctx context.Context) map[string][]DeploymentSummary {
-	if s.deployments == nil {
-		return nil
-	}
-	records, err := s.listDeploymentRecords(ctx, "")
-	if err != nil {
-		log.Printf("board: deployment summaries: %v", err)
-		return nil
-	}
-	return deploymentSummaries(records)
 }
