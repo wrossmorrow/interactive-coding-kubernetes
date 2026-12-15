@@ -4,7 +4,8 @@ description: Model-agnostic Kubernetes interactive coding-session workbench for 
 type: application
 version: 0.1.0
 appVersion: "latest"
+home: https://ick.wrossmorrow.org
 sources:
-  - https://github.com/wrossmorrow/k8s-agents
+  - https://github.com/wrossmorrow/interactive-coding-kubernetes
 annotations:
   licenses: Apache-2.0
