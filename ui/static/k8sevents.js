@@ -25,6 +25,15 @@ let k8sEventsSeq = 0;
 // Pod-scoped event timeline rendered inline in the provisioning banner.
 const k8sEventsProvision = { podName: "", events: [], active: false };
 
+// Object scope (issue #498): when the flow deployment drawer opens this
+// modal via its quick-filter link, queries narrow to that workload and the
+// namespace dropdown preselects its namespace. The backend object filter is
+// family-aware (exact name plus "<name>-<suffix>" Pods/ReplicaSets), so the
+// scoped view covers rollout-failure events, not just events recorded on the
+// Deployment object. Every plain open (chip click, headline click) passes no
+// scope and clears it.
+let k8sEventsObjectScope = "";
+
 // k8sEventsPodName mirrors pkg/k8s.PodName(sessionID) (egress.js pattern).
 function k8sEventsPodName(sessionId) {
   let s = String(sessionId || "").toLowerCase().replace(/[^a-z0-9-]/g, "").replace(/^-+|-+$/g, "");
@@ -130,12 +139,15 @@ function k8sEventsRow(ev, { headlineOnly = false } = {}) {
 }
 
 // Namespace "" = "All" (omitted); warnings-only (default on) = type=Warning.
+// The issue #498 object scope (deployment drawer quick filter) rides as an
+// extra object= param when set.
 function k8sEventsModalParams() {
   const params = {};
   const warn = $("#ke-warn-only");
   if (!warn || warn.checked !== false) params.type = "Warning";
   const sel = $("#ke-namespace");
   if (sel && sel.value) params.namespace = sel.value;
+  if (k8sEventsObjectScope) params.object = k8sEventsObjectScope;
   return params;
 }
 
@@ -208,9 +220,37 @@ function k8sEventsPollTick() {
   k8sEventsSyncTimers(); // re-derive: the state may have moved on since the last sync
 }
 
-function openK8sEventsModal() {
+// Apply a drawer-scoped namespace selection to the <select>. The quick-filter
+// link (issue #498) may scope a namespace that is not in the
+// k8s-event-namespaces dropdown (independent hub flags). A real <select>
+// refuses a non-matching value assignment, so inject a temporary option
+// first — otherwise the query silently loses the namespace.
+function k8sEventsApplyNamespaceScope(scope) {
+  const sel = $("#ke-namespace");
+  if (!sel) return;
+  const ns = scope && scope.namespace ? String(scope.namespace) : "";
+  if (ns) {
+    let found = false;
+    for (const o of sel.children) if (o && o.value === ns) { found = true; break; }
+    if (!found) {
+      const opt = el("option");
+      opt.textContent = ns;
+      opt.value = ns;
+      sel.append(opt);
+    }
+    sel.value = ns;
+  } else {
+    // Plain open (no scope): reset to "All namespaces" so a previous
+    // drawer-scoped selection doesn't linger.
+    sel.value = "";
+  }
+}
+
+function openK8sEventsModal(scope) {
+  k8sEventsObjectScope = String((scope && scope.object) || "");
   showOnlyModal("k8s-events-modal");
   k8sEventsPopulateNamespaces();
+  k8sEventsApplyNamespaceScope(scope);
   void k8sEventsEnsureEnabled().then((on) => {
     if (!k8sEventsModalIsOpen()) return;
     if (!on) {
@@ -218,6 +258,12 @@ function openK8sEventsModal() {
       if (body) { body.replaceChildren(); body.append(el("div", "dim", "Kubernetes events are not enabled on this hub.")); }
       return;
     }
+    // If the boot probe was still in flight at open time, its completion
+    // re-populated the <select> (replaceChildren), which wipes the scoped
+    // injection above; re-apply the scope before the first refresh so the
+    // query stays scoped to the drawer's namespace instead of silently
+    // broadening to all namespaces.
+    k8sEventsApplyNamespaceScope(scope);
     void k8sEventsRefreshModal();
     k8sEventsSyncTimers();
   });

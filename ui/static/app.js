@@ -1844,6 +1844,13 @@ function connectHubEvents() {
       if (ev.type === "board_updated") {
         scheduleBoardUpdateRefresh();
         scheduleMetricsRefresh();
+      } else if (ev.type === "deployment_updated") {
+        // CI-deploy records (POST /internal/deployments, pkg/hub/deployments.go)
+        // feed the flow DAG's deployed stage, the release-node LIVE pill, and
+        // the deploy drawer, all sourced from the board payload. Refetch the
+        // board family data (same debounced path as board_updated) so an idle
+        // flow view never freezes on pre-deploy data.
+        scheduleBoardUpdateRefresh();
       } else if (ev.type === "egress_denied") {
         if (typeof scheduleEgressSummaryRefresh === "function") scheduleEgressSummaryRefresh();
       } else if (ev.type === "session_updated" && ev.session) {

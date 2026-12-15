@@ -223,6 +223,11 @@ func eventTimestamp(ev *corev1.Event) time.Time {
 // namespace, objectName == "" matches every involved object, eventType == ""
 // matches both Warning and Normal (matched case-insensitively). Unknown
 // namespaces match nothing.
+//
+// The objectName filter is family-aware: it matches the exact involvedObject
+// name plus the "<name>-<suffix>" family, because rollout failures surface
+// as events on Pods and ReplicaSets named "<workload>-<hash>" which never
+// equal the Deployment/StatefulSet name itself.
 func (w *K8sEventWatcher) Events(namespace, objectName, eventType string) []hub.K8sEvent {
 	w.ensureStarted()
 	namespace = strings.TrimSpace(namespace)
@@ -237,7 +242,7 @@ func (w *K8sEventWatcher) Events(namespace, objectName, eventType string) []hub.
 		}
 		for _, slot := range w.byNS[ns] {
 			ev := slot.ev
-			if objectName != "" && ev.ObjectName != objectName {
+			if objectName != "" && ev.ObjectName != objectName && !strings.HasPrefix(ev.ObjectName, objectName+"-") {
 				continue
 			}
 			if eventType != "" && !strings.EqualFold(ev.Type, eventType) {

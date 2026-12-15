@@ -240,14 +240,18 @@ func (s *Server) listDeploymentRecords(ctx context.Context, repo string) ([]Depl
 // The live-workload fields (issue #497) are omitempty overlays filled in
 // only when a hub.WorkloadSource observes a workload for the same
 // (repo, environment): a records-only store keeps this struct's JSON
-// byte-identical to the pre-#497 shape.
+// byte-identical to the pre-#497 shape. HelmRevision/Checks (issue #498)
+// ride along for the Flow detail drawer and stay omitempty, so a record
+// without either keeps the payload stable.
 type DeploymentSummary struct {
-	Tag         string `json:"tag"`
-	Environment string `json:"environment"`
-	Status      string `json:"status"`
-	Version     string `json:"version,omitempty"`
-	RunURL      string `json:"run_url,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
+	Tag          string            `json:"tag"`
+	Environment  string            `json:"environment"`
+	Status       string            `json:"status"`
+	Version      string            `json:"version,omitempty"`
+	RunURL       string            `json:"run_url,omitempty"`
+	HelmRevision int               `json:"helm_revision,omitempty"`
+	Checks       []DeploymentCheck `json:"checks,omitempty"`
+	UpdatedAt    string            `json:"updated_at,omitempty"`
 	// Live workload overlay (issue #497): observed rollout state for the
 	// (repo, environment) of this summary. Live data wins on version.
 	Namespace       string `json:"namespace,omitempty"`
@@ -261,10 +265,17 @@ type DeploymentSummary struct {
 	ObservedAt      string `json:"observed_at,omitempty"`
 }
 
+// deploymentSummaryChecksCap bounds the check history embedded in a board
+// deployment summary (review on #503): the drawer only renders the newest
+// slice(-10), and the full retained history (maxDeploymentCheckHistory per
+// record, 10 records per repo) would otherwise bloat every /api/board poll.
+const deploymentSummaryChecksCap = 10
+
 // deploymentSummaries groups records (newest-first, as returned by
 // listDeploymentRecords) per repo, capped at boardDeploymentsPerRepoCap per
-// repo. Returns nil when nothing is recorded so the board response omits
-// the key entirely.
+// repo, with each record's check history capped to the newest
+// deploymentSummaryChecksCap entries. Returns nil when nothing is recorded
+// so the board response omits the key entirely.
 func deploymentSummaries(records []DeploymentRecord) map[string][]DeploymentSummary {
 	if len(records) == 0 {
 		return nil
@@ -275,13 +286,19 @@ func deploymentSummaries(records []DeploymentRecord) map[string][]DeploymentSumm
 		if len(list) >= boardDeploymentsPerRepoCap {
 			continue
 		}
+		checks := rec.Checks
+		if len(checks) > deploymentSummaryChecksCap {
+			checks = checks[len(checks)-deploymentSummaryChecksCap:]
+		}
 		out[rec.Repo] = append(list, DeploymentSummary{
-			Tag:         rec.Tag,
-			Environment: rec.Environment,
-			Status:      rec.Status,
-			Version:     rec.Version,
-			RunURL:      rec.RunURL,
-			UpdatedAt:   rec.UpdatedAt,
+			Tag:          rec.Tag,
+			Environment:  rec.Environment,
+			Status:       rec.Status,
+			Version:      rec.Version,
+			RunURL:       rec.RunURL,
+			HelmRevision: rec.HelmRevision,
+			Checks:       checks,
+			UpdatedAt:    rec.UpdatedAt,
 		})
 	}
 	return out

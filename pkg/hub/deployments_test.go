@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -400,6 +401,15 @@ func TestBoardDeploymentSummary(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
+	// Issue #498: the Flow detail drawer reads helm revision + smoke checks
+	// straight off the board summary, so records carry both through.
+	if err := store.Save(context.Background(), "org/repo", "v1.1.0", "staging", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v1.1.0", Environment: "staging", Status: "deploying",
+		Version: "1.1.0", HelmRevision: 7, UpdatedAt: "2026-12-15T11:00:00Z",
+		Checks: []hub.DeploymentCheck{{Name: "smoke", OK: true, DurationMS: 812, Message: "200 OK"}},
+	})); err != nil {
+		t.Fatal(err)
+	}
 	_, h := newDeploymentTestServer(t, store, depTestToken)
 	req = httptest.NewRequest(http.MethodGet, "/api/board", nil)
 	req.Host = "localhost"
@@ -415,11 +425,67 @@ func TestBoardDeploymentSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	sums, ok := board.Deployments["org/repo"]
-	if !ok || len(sums) != 1 {
-		t.Fatalf("expected 1 summary for org/repo, got %+v", board.Deployments)
+	if !ok || len(sums) != 2 {
+		t.Fatalf("expected 2 summaries for org/repo, got %+v", board.Deployments)
 	}
-	if sums[0].Tag != "v1.0.0" || sums[0].Status != "verified" || sums[0].Version != "1.0.0" {
-		t.Errorf("unexpected summary: %+v", sums[0])
+	byEnv := map[string]hub.DeploymentSummary{}
+	for _, s := range sums {
+		byEnv[s.Environment] = s
+	}
+	prod, hasProd := byEnv["production"]
+	if !hasProd || prod.Tag != "v1.0.0" || prod.Status != "verified" || prod.Version != "1.0.0" {
+		t.Errorf("unexpected production summary: %+v", prod)
+	} else if prod.HelmRevision != 0 || prod.Checks != nil {
+		t.Errorf("record without helm/checks must omit both (omitempty), got %+v", prod)
+	}
+	stg, hasStg := byEnv["staging"]
+	if !hasStg || stg.HelmRevision != 7 || len(stg.Checks) != 1 || stg.Checks[0].Name != "smoke" || !stg.Checks[0].OK {
+		t.Errorf("staging summary must carry helm revision + checks, got %+v", stg)
+	}
+}
+
+// TestBoardDeploymentSummaryCapsChecks (review on #503): the board summary
+// embeds only the newest deploymentSummaryChecksCap checks — the drawer
+// renders slice(-10) anyway, and the full retained history (up to
+// maxDeploymentCheckHistory per record) must not bloat every /api/board poll.
+func TestBoardDeploymentSummaryCapsChecks(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	checks := make([]hub.DeploymentCheck, 0, 25)
+	for i := range 25 {
+		checks = append(checks, hub.DeploymentCheck{Name: "check-" + strconv.Itoa(i), OK: true, DurationMS: int64(i)})
+	}
+	if err := store.Save(context.Background(), "org/repo", "v1.0.0", "production", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v1.0.0", Environment: "production", Status: "verified",
+		Checks: checks,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	_, h := newDeploymentTestServer(t, store, depTestToken)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("board: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != 1 {
+		t.Fatalf("expected 1 summary, got %+v", board.Deployments)
+	}
+	got := sums[0].Checks
+	if len(got) != 10 {
+		t.Fatalf("expected the check history capped to 10, got %d", len(got))
+	}
+	// Newest-first retained history → the summary keeps the LAST 10 entries.
+	if got[0].DurationMS != 15 || got[9].DurationMS != 24 {
+		t.Errorf("expected newest checks 15..24, got first=%d last=%d", got[0].DurationMS, got[9].DurationMS)
 	}
 }
 
