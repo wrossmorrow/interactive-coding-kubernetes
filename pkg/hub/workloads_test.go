@@ -38,6 +38,40 @@ func newWorkloadTestServer(t *testing.T, store state.DeploymentStore, src hub.Wo
 	return srv, srv.Routes()
 }
 
+// TestBoardWorkloadWithoutRecords pins the zero-record path: when the
+// deployment store is unconfigured (or empty/erroring) deploymentSummaries
+// returns nil, so applyWorkloadSummaries must initialize the map before
+// the live-only append loop — otherwise /api/board panics on nil-map
+// assignment as soon as one workload is observed.
+func TestBoardWorkloadWithoutRecords(t *testing.T) {
+	t.Parallel()
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			Repo: "org/repo", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "1.0.0", ReadyReplicas: 1, DesiredReplicas: 1,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, nil, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("board: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != 1 || sums[0].Health != hub.WorkloadHealthHealthy || sums[0].Version != "1.0.0" {
+		t.Fatalf("expected live-only summary, got %+v", board.Deployments)
+	}
+}
+
 // TestDeploymentWorkloadNilSourceParity pins the nil-source contract: with
 // no WorkloadSource the GET /api/deployments payload stays records-only —
 // byte-identical shape to the pre-#497 surface (no "workload" keys, stored

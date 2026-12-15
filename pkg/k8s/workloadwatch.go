@@ -242,7 +242,8 @@ func workloadStatusFromDeployment(spec hub.WorkloadSpec, d *appsv1.Deployment) h
 		conds = append(conds, workloadCondition{Type: string(c.Type), Status: string(c.Status), Reason: c.Reason, Message: c.Message})
 	}
 	version, imageTag := workloadVersion(d.Labels, podSpecOfDeployment(d), d.Name)
-	health, message := computeWorkloadHealth(d.Status.ReadyReplicas, d.Status.Replicas, conds)
+	desired := desiredReplicas(d.Spec.Replicas)
+	health, message := computeWorkloadHealth("deployment", d.Status.ReadyReplicas, desired, conds)
 	return hub.WorkloadStatus{
 		Repo:            spec.Repo,
 		Environment:     spec.Environment,
@@ -252,7 +253,7 @@ func workloadStatusFromDeployment(spec hub.WorkloadSpec, d *appsv1.Deployment) h
 		RunningVersion:  version,
 		ImageTag:        imageTag,
 		ReadyReplicas:   d.Status.ReadyReplicas,
-		DesiredReplicas: d.Status.Replicas,
+		DesiredReplicas: desired,
 		Health:          health,
 		Message:         message,
 		ObservedAt:      time.Now().UTC().Format(time.RFC3339),
@@ -266,7 +267,8 @@ func workloadStatusFromStatefulSet(spec hub.WorkloadSpec, ss *appsv1.StatefulSet
 		conds = append(conds, workloadCondition{Type: string(c.Type), Status: string(c.Status), Reason: c.Reason, Message: c.Message})
 	}
 	version, imageTag := workloadVersion(ss.Labels, podSpecOfStatefulSet(ss), ss.Name)
-	health, message := computeWorkloadHealth(ss.Status.ReadyReplicas, ss.Status.Replicas, conds)
+	desired := desiredReplicas(ss.Spec.Replicas)
+	health, message := computeWorkloadHealth("statefulset", ss.Status.ReadyReplicas, desired, conds)
 	return hub.WorkloadStatus{
 		Repo:            spec.Repo,
 		Environment:     spec.Environment,
@@ -276,7 +278,7 @@ func workloadStatusFromStatefulSet(spec hub.WorkloadSpec, ss *appsv1.StatefulSet
 		RunningVersion:  version,
 		ImageTag:        imageTag,
 		ReadyReplicas:   ss.Status.ReadyReplicas,
-		DesiredReplicas: ss.Status.Replicas,
+		DesiredReplicas: desired,
 		Health:          health,
 		Message:         message,
 		ObservedAt:      time.Now().UTC().Format(time.RFC3339),
@@ -285,6 +287,18 @@ func workloadStatusFromStatefulSet(spec hub.WorkloadSpec, ss *appsv1.StatefulSet
 
 func podSpecOfDeployment(d *appsv1.Deployment) corev1.PodSpec {
 	return d.Spec.Template.Spec
+}
+
+// desiredReplicas resolves the desired side of the replica counts from
+// Spec.Replicas (nil → the k8s default of 1). Status.Replicas counts
+// non-terminated pods actually created, so it lies about the desired
+// number when the controller cannot create pods (quota exhaustion,
+// admission denial) and during scale-ups.
+func desiredReplicas(spec *int32) int32 {
+	if spec == nil {
+		return 1
+	}
+	return *spec
 }
 
 func podSpecOfStatefulSet(ss *appsv1.StatefulSet) corev1.PodSpec {
@@ -349,11 +363,13 @@ func imageTagFromRef(image string) string {
 //   - stalled rollouts (Progressing=False/ProgressDeadlineExceeded) and
 //     replica shortfalls past DefaultWorkloadDegradedReplicaMismatch are
 //     degraded;
-//   - ready == desired with Available=True (or a zero-replica workload)
-//     is healthy;
+//   - ready == desired with Available=True (or a zero-replica workload) is
+//     healthy; apps/v1 StatefulSets never publish an Available condition,
+//     so for kind=statefulset a zero-condition ready == desired is the
+//     steady state, not perpetually "progressing";
 //   - everything else (an in-flight rollout, missing conditions) is
 //     progressing.
-func computeWorkloadHealth(ready, desired int32, conds []workloadCondition) (health, message string) {
+func computeWorkloadHealth(kind string, ready, desired int32, conds []workloadCondition) (health, message string) {
 	r, d := ready, desired
 	var available, progressing *workloadCondition
 	for i := range conds {
@@ -374,6 +390,12 @@ func computeWorkloadHealth(ready, desired int32, conds []workloadCondition) (hea
 		return hub.WorkloadHealthHealthy, "no replicas desired"
 	}
 	if available != nil && available.Status == "True" && r == d {
+		return hub.WorkloadHealthHealthy, ""
+	}
+	if r == d && available == nil && kind == "statefulset" {
+		// apps/v1 StatefulSets have no Available condition in the pinned
+		// k8s.io/api (only the alpha Progressing): ready == desired with no
+		// conditions is a fully rolled-out StatefulSet, not "waiting".
 		return hub.WorkloadHealthHealthy, ""
 	}
 	return hub.WorkloadHealthProgressing, fmt.Sprintf("waiting for %d/%d replicas ready", r, d)

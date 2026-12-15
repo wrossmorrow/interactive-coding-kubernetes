@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Workload health vocabulary (issue #497): the live rollout health the
@@ -66,13 +67,37 @@ func workloadMergeKey(repo, environment string) string {
 	return repo + "\x00" + environment
 }
 
+// dupKeyWarn tracks (repo, environment) keys already logged as watched by
+// two different workloads, so the warning fires once per key instead of on
+// every board/deployments poll.
+var (
+	dupKeyMu     sync.Mutex
+	dupKeyWarned = map[string]bool{}
+)
+
 // indexWorkloads keys observed workloads by (repo, environment); later
 // entries win on a duplicate key (deterministic: callers feed a stable
-// order).
+// order). The merge key cannot distinguish two workloads watching the
+// same repo+environment (e.g. an app Deployment and its database
+// StatefulSet): when the evicted workload is a different
+// (namespace, kind, name) object, log once — otherwise one watched
+// workload would silently vanish from the payload. Watch one workload per
+// repo+environment to get both on the board.
 func indexWorkloads(workloads []WorkloadStatus) map[string]WorkloadStatus {
 	idx := make(map[string]WorkloadStatus, len(workloads))
 	for _, wl := range workloads {
-		idx[workloadMergeKey(wl.Repo, wl.Environment)] = wl
+		key := workloadMergeKey(wl.Repo, wl.Environment)
+		if prev, ok := idx[key]; ok &&
+			(prev.Namespace != wl.Namespace || prev.Kind != wl.Kind || prev.Name != wl.Name) {
+			dupKeyMu.Lock()
+			if !dupKeyWarned[key] {
+				dupKeyWarned[key] = true
+				log.Printf("workloads: repo=%s environment=%s is watched by both %s %s/%s and %s %s/%s; keeping the latter, the former is not shown — watch one workload per repo+environment",
+					wl.Repo, wl.Environment, prev.Kind, prev.Namespace, prev.Name, wl.Kind, wl.Namespace, wl.Name)
+			}
+			dupKeyMu.Unlock()
+		}
+		idx[key] = wl
 	}
 	return idx
 }
@@ -146,6 +171,12 @@ func mergeDeploymentWorkloads(records []DeploymentRecord, workloads []WorkloadSt
 func applyWorkloadSummaries(summaries map[string][]DeploymentSummary, workloads []WorkloadStatus) map[string][]DeploymentSummary {
 	if len(workloads) == 0 {
 		return summaries
+	}
+	// deploymentSummaries returns nil for zero records (unconfigured or
+	// empty store, or a read error); the live-only append loop below must
+	// not write into a nil map.
+	if summaries == nil {
+		summaries = map[string][]DeploymentSummary{}
 	}
 	idx := indexWorkloads(workloads)
 	matched := make(map[string]bool, len(workloads))

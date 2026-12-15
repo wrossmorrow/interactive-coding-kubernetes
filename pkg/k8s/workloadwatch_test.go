@@ -54,42 +54,63 @@ func availableCond(status string) appsv1.DeploymentCondition {
 func TestWorkloadHealthMapping(t *testing.T) {
 	tests := []struct {
 		name           string
+		kind           string
 		ready, desired int32
 		conds          []workloadCondition
 		wantHealth     string
 	}{
 		{
 			name:  "equal and available is healthy",
+			kind:  "deployment",
 			ready: 2, desired: 2,
 			conds:      []workloadCondition{{Type: "Available", Status: "True"}},
 			wantHealth: hub.WorkloadHealthHealthy,
 		},
 		{
 			name:  "zero replicas desired is healthy",
+			kind:  "deployment",
 			ready: 0, desired: 0,
 			conds:      []workloadCondition{{Type: "Available", Status: "True"}},
 			wantHealth: hub.WorkloadHealthHealthy,
 		},
 		{
 			name:  "in-flight rollout is progressing",
+			kind:  "deployment",
 			ready: 1, desired: 2,
 			conds:      []workloadCondition{{Type: "Available", Status: "True"}},
 			wantHealth: hub.WorkloadHealthProgressing,
 		},
 		{
 			name:  "not available yet is progressing",
+			kind:  "deployment",
 			ready: 2, desired: 2,
 			conds:      []workloadCondition{{Type: "Available", Status: "False", Reason: "MinimumReplicasUnavailable"}},
 			wantHealth: hub.WorkloadHealthProgressing,
 		},
 		{
 			name:  "missing conditions is progressing",
+			kind:  "deployment",
 			ready: 1, desired: 1,
 			conds:      nil,
 			wantHealth: hub.WorkloadHealthProgressing,
 		},
 		{
+			name:  "ready statefulset without conditions is healthy",
+			kind:  "statefulset",
+			ready: 3, desired: 3,
+			conds:      nil, // real apps/v1 StatefulSets never publish an Available condition
+			wantHealth: hub.WorkloadHealthHealthy,
+		},
+		{
+			name:  "statefulset rollout shortfall stays progressing",
+			kind:  "statefulset",
+			ready: 2, desired: 3,
+			conds:      nil,
+			wantHealth: hub.WorkloadHealthProgressing,
+		},
+		{
 			name:  "stalled rollout is degraded",
+			kind:  "deployment",
 			ready: 0, desired: 3,
 			conds: []workloadCondition{
 				{Type: "Progressing", Status: "False", Reason: "ProgressDeadlineExceeded", Message: "exceeded progress deadline"},
@@ -99,12 +120,14 @@ func TestWorkloadHealthMapping(t *testing.T) {
 		},
 		{
 			name:  "replica mismatch past threshold is degraded",
+			kind:  "deployment",
 			ready: 0, desired: 3,
 			conds:      []workloadCondition{{Type: "Available", Status: "False", Reason: "MinimumReplicasUnavailable"}},
 			wantHealth: hub.WorkloadHealthDegraded,
 		},
 		{
 			name:  "one-replica shortfall stays progressing",
+			kind:  "deployment",
 			ready: 2, desired: 3,
 			conds:      []workloadCondition{{Type: "Available", Status: "True"}},
 			wantHealth: hub.WorkloadHealthProgressing,
@@ -112,7 +135,7 @@ func TestWorkloadHealthMapping(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _ := computeWorkloadHealth(tc.ready, tc.desired, tc.conds)
+			got, _ := computeWorkloadHealth(tc.kind, tc.ready, tc.desired, tc.conds)
 			if got != tc.wantHealth {
 				t.Errorf("health = %q, want %q", got, tc.wantHealth)
 			}
@@ -157,8 +180,8 @@ func TestWorkloadVersionLabelWins(t *testing.T) {
 func TestWorkloadWatcherObserves(t *testing.T) {
 	healthy := workloadDeploymentFor("prod", "k8s-agents-hub", "ghcr.io/wrossmorrow/k8s-agents:v1.5.0",
 		map[string]string{AppVersionLabel: "1.5.0"}, 2, 2, []appsv1.DeploymentCondition{availableCond("True")})
-	rolling := workloadStatefulSetFor("prod", "redis", "redis:7.2", nil, 3, 2,
-		[]appsv1.StatefulSetCondition{{Type: "Available", Status: "True"}})
+	// No Available condition: real apps/v1 StatefulSets never emit one.
+	rolling := workloadStatefulSetFor("prod", "redis", "redis:7.2", nil, 3, 2, nil)
 	unwatched := workloadDeploymentFor("prod", "not-configured", "other:1", nil, 1, 1,
 		[]appsv1.DeploymentCondition{availableCond("True")})
 	client := k8sfake.NewSimpleClientset(toWorkloadObjects(healthy, rolling, unwatched)...)
@@ -204,6 +227,69 @@ func TestWorkloadWatcherObserves(t *testing.T) {
 	}
 	if stsWl.ReadyReplicas != 2 || stsWl.DesiredReplicas != 3 {
 		t.Errorf("statefulset replicas: %+v", stsWl)
+	}
+}
+
+// TestWorkloadStatefulSetHealthyWithoutConditions pins the real-cluster
+// steady state: a fully-ready StatefulSet with zero conditions (apps/v1
+// StatefulSets never publish an Available condition) reports healthy, not
+// a self-contradictory "waiting for 3/3 replicas ready".
+func TestWorkloadStatefulSetHealthyWithoutConditions(t *testing.T) {
+	db := workloadStatefulSetFor("prod", "db", "postgres:16", nil, 3, 3, nil)
+	client := k8sfake.NewSimpleClientset(toWorkloadObjects(db)...)
+	watcher := NewWorkloadWatcher(client, []hub.WorkloadSpec{
+		{Repo: "org/repo", Environment: "prod", Namespace: "prod", Kind: "statefulset", Name: "db"},
+	})
+	defer watcher.Stop()
+	var got []hub.WorkloadStatus
+	waitUntil(t, func() bool {
+		got = watcher.Workloads()
+		return len(got) == 1
+	})
+	if got[0].Health != hub.WorkloadHealthHealthy {
+		t.Errorf("ready statefulset must be healthy, got %q (%q)", got[0].Health, got[0].Message)
+	}
+	if got[0].DesiredReplicas != 3 || got[0].ReadyReplicas != 3 {
+		t.Errorf("statefulset replicas: %+v", got[0])
+	}
+}
+
+// TestWorkloadDesiredReplicasFromSpec pins the desired side to
+// Spec.Replicas: a Deployment whose controller cannot create pods (quota
+// exhausted) keeps Status.Replicas at 0 while Spec.Replicas is 3 — the
+// watcher must report desired=3/degraded, not "healthy, no replicas
+// desired"; nil Spec.Replicas defaults to 1.
+func TestWorkloadDesiredReplicasFromSpec(t *testing.T) {
+	stuck := workloadDeploymentFor("prod", "web", "nginx:1.27", nil, 3, 0,
+		[]appsv1.DeploymentCondition{availableCond("False")})
+	stuck.Status.Replicas = 0 // no pods ever created despite spec.replicas=3
+	nilSpec := workloadDeploymentFor("prod", "default-one", "nginx:1.27", nil, 3, 0, nil)
+	nilSpec.Spec.Replicas = nil
+	nilSpec.Status.Replicas = 0
+	client := k8sfake.NewSimpleClientset(toWorkloadObjects(stuck, nilSpec)...)
+	watcher := NewWorkloadWatcher(client, []hub.WorkloadSpec{
+		{Repo: "org/repo", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "web"},
+		{Repo: "org/repo2", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "default-one"},
+	})
+	defer watcher.Stop()
+	var got []hub.WorkloadStatus
+	waitUntil(t, func() bool {
+		got = watcher.Workloads()
+		return len(got) == 2
+	})
+	byName := map[string]hub.WorkloadStatus{}
+	for _, wl := range got {
+		byName[wl.Name] = wl
+	}
+	web := byName["web"]
+	if web.DesiredReplicas != 3 || web.ReadyReplicas != 0 {
+		t.Fatalf("quota-stuck deployment must report desired=3, got %+v", web)
+	}
+	if web.Health != hub.WorkloadHealthDegraded {
+		t.Errorf("quota-stuck deployment must be degraded, got %q (%q)", web.Health, web.Message)
+	}
+	if d := byName["default-one"]; d.DesiredReplicas != 1 {
+		t.Errorf("nil spec.replicas must default to 1, got %+v", d)
 	}
 }
 
