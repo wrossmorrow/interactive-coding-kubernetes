@@ -2248,6 +2248,21 @@ test("a board_updated burst is coalesced into a single board refetch", async () 
   assert.equal(env.boardCalls(), before + 1, "the burst must produce exactly one refetch");
 });
 
+test("deployment_updated hub events refetch the board after a short debounce (issue #498)", async () => {
+  // The hub publishes deployment_updated on every accepted
+  // POST /internal/deployments (pkg/hub/deployments.go); the flow view's
+  // deployed stage, LIVE pill, and drawer all read the board payload, so an
+  // idle view must refetch on the event or the data stays frozen until an
+  // unrelated board/session event fires.
+  const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
+  env.element("#view-factory").click();
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  const before = env.boardCalls();
+  env.fireHubEvent({ type: "deployment_updated", deployment: { tag: "v9", environment: "prod", updated_at: "2025-01-03T00:00:10Z" } });
+  assert.equal(env.boardCalls(), before, "refetch must be debounced (not immediate)");
+  await waitFor(() => env.boardCalls() > before, { timeoutMs: 3000, what: "debounced deployment_updated refetch" });
+});
+
 test("a failed /api/board fetch fails open and leaves the sessions view usable", async () => {
   const env = await bootApp({ boardStatus: 500 });
   env.element("#view-factory").click();
