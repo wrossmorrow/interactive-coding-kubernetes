@@ -435,6 +435,77 @@ func TestAgentrunnerArchiveMintsHomeRepoRefFallsBackToExistingRepo(t *testing.T)
 	}
 }
 
+// TestAgentrunnerArchivePreservesRepo verifies the archive-sink counterpart
+// of the daemon-flush repo guard (issue #487): an archive payload that
+// carries no repo must not wipe the repo recorded at session creation, and
+// a non-empty arriving repo still updates it.
+func TestAgentrunnerArchivePreservesRepo(t *testing.T) {
+	t.Parallel()
+	ingest := func(t *testing.T, seed sessions.Metadata, archiveRepo string) sessions.Metadata {
+		t.Helper()
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedSessionMeta(t, store, seed)
+		srv := hub.NewServer(hub.Config{
+			Store:            store,
+			ArchiveSinkToken: "sink-secret-token",
+		})
+		h := srv.Routes()
+
+		payload := map[string]any{
+			"session_id":   seed.SessionID,
+			"session_kind": "interactive",
+			"repo":         archiveRepo,
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", payload))
+		if w.Code != http.StatusOK {
+			t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+		}
+
+		rGet := httptest.NewRequest(http.MethodGet, "/api/sessions/"+seed.SessionID, nil)
+		rGet.Host = "localhost"
+		wGet := httptest.NewRecorder()
+		h.ServeHTTP(wGet, rGet)
+		if wGet.Code != http.StatusOK {
+			t.Fatalf("GET session status = %d (%s)", wGet.Code, wGet.Body.String())
+		}
+		var sess sessions.Metadata
+		if err := json.Unmarshal(wGet.Body.Bytes(), &sess); err != nil {
+			t.Fatal(err)
+		}
+		return sess
+	}
+
+	t.Run("repo-less archive retains the seeded repo", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "ar-repo-keep",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			Repo:        "wrossmorrow/k8s-agents",
+		}
+		sess := ingest(t, seed, "")
+		if sess.Repo != "wrossmorrow/k8s-agents" {
+			t.Fatalf("Repo = %q, want retained %q", sess.Repo, "wrossmorrow/k8s-agents")
+		}
+	})
+
+	t.Run("non-empty archive repo updates the repo", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "ar-repo-update",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			Repo:        "wrossmorrow/k8s-agents",
+		}
+		sess := ingest(t, seed, "other/repo")
+		if sess.Repo != "other/repo" {
+			t.Fatalf("Repo = %q, want updated %q", sess.Repo, "other/repo")
+		}
+	})
+}
+
 // TestAgentrunnerArchivePreservesForkedFrom verifies that fork lineage
 // survives an archive update that omits forked_from (the agentrunner metadata
 // shape carries no forked_from). Without this, a resumed fork's lineage is

@@ -2368,12 +2368,17 @@ async function loadIssueDrafts(sessionId, { flush = false } = {}) {
 // openSubmitIssueModal extracts drafts from the session's latest assistant
 // message and opens the issue modal pre-filled with the session's repo, the
 // first extracted draft, kept solve checkbox, and the session_id attached.
+// Repo resolution falls back to the fallback repo (board card) and then the
+// currently selected session's meta (#487), but only when this modal is for
+// that session — board cards can open it for another planner session, and
+// prefilling a stranger session's repo risks filing the issue in the wrong
+// repo.
 // With N>1 drafts the modal shows a per-draft picker; submission is one issue
 // per user action through the same POST /api/board/issues path.
 async function openSubmitIssueModal(sessionId, fallbackRepo) {
   const modalSeq = ++modalOpenSeq;
   const meta = H.sessions.get(sessionId);
-  const repo = (meta && meta.repo) || fallbackRepo || "";
+  const repo = (meta && meta.repo) || fallbackRepo || (sessionId === H.currentId && H.currentMeta && H.currentMeta.repo) || "";
   const drafts = sessionId ? await loadIssueDrafts(sessionId, { flush: true }) : [];
   // Last click wins: if another modal opened while the draft fetch was in
   // flight, abort so this late-resolving fetch cannot paint a superseded

@@ -4572,6 +4572,36 @@ test("Cut release modal prefills the next patch tag and POSTs /api/board/tags by
   assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop closed after success");
 });
 
+// Regression (issue #487): the cut-release repo resolution and the next-patch
+// tag prefill share the same meta repo. With the repo present and latest_tags
+// known, the read-only repo display must stay visible and #cr-tag must be
+// prefilled with the bumped patch tag — not left on the manual-entry hint.
+test("Cut release repo display and tag prefill resolve from the session meta + latest_tags (issue #487)", async () => {
+  const env = await bootAuditSession();
+  await vm.runInContext("openCutReleaseModal('sess_1', '')", env.context);
+  assert.equal(env.element("#cr-repo-display").textContent, "owner/repo", "read-only repo display from session meta");
+  assert.equal(env.element("#cr-repo-display").hidden, false, "repo display visible");
+  assert.equal(env.element("#cr-repo-input-wrap").hidden, true, "editable repo fallback stays hidden");
+  assert.equal(env.element("#cr-tag").value, "v1.2.4", "tag prefilled with the next patch version");
+  assert.equal(env.element("#cr-tag-hint").hidden, true, "no manual-entry hint when the bump resolves");
+});
+
+// Same regression (#487), other direction: when the cut-release modal is
+// opened for a session that is NOT the currently selected one, the current
+// meta's repo must not leak into the prefill — a wiped meta must fail closed
+// to the manual-entry input instead of tagging the wrong repository.
+test("Cut release does not leak the current meta's repo for a non-current session (#487)", async () => {
+  const env = await bootAuditSession();
+  // H.currentId stays 'sess_1' (the viewed session); open the modal for a
+  // stranger session with an empty repo and no card fallback.
+  vm.runInContext("H.sessions.set('sess_other', { session_id: 'sess_other', repo: '', updated_at: '' })", env.context);
+  await vm.runInContext("openCutReleaseModal('sess_other', '')", env.context);
+  await waitFor(() => env.element("#cut-release-modal").hidden === false, { what: "cut-release modal open" });
+  assert.equal(env.element("#cr-repo-display").textContent, "", "repo display left empty rather than another session's repo");
+  assert.equal(env.element("#cr-repo-display").hidden, true, "repo display hidden when no repo resolved");
+  assert.equal(env.element("#cr-repo-input-wrap").hidden, false, "manual repo entry offered instead of a wrong prefill");
+});
+
 test("Cut release tag mode also POSTs /api/board/releases when the Advanced toggle is checked", async () => {
   const env = await bootAuditSession();
   fireAuditRunEnd(env, "all clear\n`READY`");
@@ -4886,6 +4916,47 @@ test("Submit as Issue extracts Title + ## Problem body and submits session_id", 
   assert.equal(call.body.session_id, "sess_1", "session_id attached to the submission");
   assert.equal(call.body.repo, "owner/repo");
   assert.equal(call.body.title, "Smoke suite stabilizer");
+});
+
+// Regression (issue #487): the session-list meta can lose `repo` (e.g. a
+// daemon flush that beat the sandbox clone), while the currently selected
+// session's meta still carries it — the Submit as Issue modal must fall back
+// to it instead of opening with a blank #im-repo.
+test("Submit as Issue falls back to the current meta's repo when the session meta lost it (issue #487)", async () => {
+  const transcript = { messages: [{ role: "assistant", content: [{ type: "text", text: "Title: Degraded meta\n\n## Problem\nThe repo field got wiped." }] }] };
+  const env = await bootApp({
+    meResponse: writeMe,
+    transcriptResponses: [transcript],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+  });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Submit as Issue"), { what: "topbar planner controls" });
+  // Simulate the degraded hub state: the H.sessions entry carries an empty
+  // repo (wiped flush) while H.currentMeta still carries the repo.
+  vm.runInContext("H.sessions.set('sess_1', Object.assign({}, H.sessions.get('sess_1'), { repo: '' }))", env.context);
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  assert.equal(env.element("#im-repo").value, "owner/repo", "repo prefilled from the current-meta fallback");
+});
+
+// Same regression (#487), other direction: board cards open the modal for a
+// planner session that may NOT be the currently selected one. When that
+// session's meta and the card repo are both empty, the modal must fail closed
+// to an empty repo instead of prefilling the viewed session's repo (which
+// would file the issue in the wrong repo).
+test("Submit as Issue does not leak the current meta's repo for a non-current session (#487)", async () => {
+  const transcript = { messages: [{ role: "assistant", content: [{ type: "text", text: "Title: Other session\n\n## Problem\nDifferent planner session." }] }] };
+  const env = await bootApp({
+    meResponse: writeMe,
+    transcriptResponses: [transcript],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+  });
+  await waitFor(() => findButtonByText(env.element("#tb-actions"), "Submit as Issue"), { what: "topbar planner controls" });
+  // H.currentId stays 'sess_1' (the viewed session); open the modal for a
+  // stranger session with an empty repo and no card fallback.
+  vm.runInContext("H.sessions.set('sess_other', { session_id: 'sess_other', repo: '', updated_at: '' })", env.context);
+  await vm.runInContext("openSubmitIssueModal('sess_other', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  assert.equal(env.element("#im-repo").value, "", "repo left empty rather than another session's repo");
 });
 
 test("Submit as Issue falls back to full message when the draft is unstructured", async () => {

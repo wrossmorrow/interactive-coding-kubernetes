@@ -2302,7 +2302,7 @@ async function openCutReleaseModal(sessionId, fallbackRepo) {
   const seq = ++cutReleaseSeq;
   const modalSeq = ++modalOpenSeq;
   const meta = (sessionId && H.sessions.get(sessionId)) || (sessionId === H.currentId ? H.currentMeta : null);
-  const repo = String((meta && meta.repo) || fallbackRepo || (H.currentMeta && H.currentMeta.repo) || "").trim();
+  const repo = String((meta && meta.repo) || fallbackRepo || (sessionId === H.currentId && H.currentMeta && H.currentMeta.repo) || "").trim();
   cutReleaseRepo = repo;
   cutReleaseWorkflow = null;
   const display = $("#cr-repo-display");

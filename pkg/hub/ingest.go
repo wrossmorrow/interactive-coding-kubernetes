@@ -135,6 +135,14 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if incoming.HeadSHA == "" {
 		incoming.HeadSHA = existing.HeadSHA
 	}
+	// Same guard for Repo (issue #487): a flush with an empty repo (e.g. one
+	// that beat the sandbox clone, so workspace.Inspect had no remote to read)
+	// must not wipe the repo recorded at session creation. A non-empty
+	// incoming repo still updates it — the daemon stays authoritative on live
+	// git state, per the Branch semantics above.
+	if incoming.Repo == "" {
+		incoming.Repo = existing.Repo
+	}
 	// Hub-owned PR linkage and wake-up bookkeeping are authoritative.
 	incoming.PRNumber = existing.PRNumber
 	incoming.PRAutoLinked = existing.PRAutoLinked

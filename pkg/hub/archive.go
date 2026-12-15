@@ -359,6 +359,13 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		if len(meta.IssueRefs) == 0 && existing != nil && len(existing.IssueRefs) > 0 {
 			meta.IssueRefs = existing.IssueRefs
 		}
+		// Same invariant for Repo (issue #487): an archive payload that carries
+		// no repo (the agentrunner metadata shape may omit it) must not wipe the
+		// repo recorded at session creation (mirror mergeHubMetadata and the
+		// daemon-flush guard). A non-empty arriving repo still updates it.
+		if meta.Repo == "" && existing != nil {
+			meta.Repo = existing.Repo
+		}
 		// A planner archive carrying a bare issue_number must also carry the
 		// home-repo ref the board's refs-confirmation gate requires (issue
 		// #399): once a session has any IssueRefs, an unconfirmed IssueNumber
