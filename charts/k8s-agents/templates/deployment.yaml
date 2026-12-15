@@ -20,6 +20,7 @@
 {{- $envS3 := false }}
 {{- $envABSContainer := false }}
 {{- $envABSLocator := false }}
+{{- $envABSInsecureHttp := false }}
 {{- $abs := .Values.abs }}
 {{- range .Values.extraEnv }}
 {{- if hasKey . "name" }}
@@ -30,6 +31,7 @@
 {{- if eq $n "SESSION_S3_BUCKET" }}{{- $envS3 = true }}{{- end }}
 {{- if eq $n "SESSION_ABS_CONTAINER" }}{{- $envABSContainer = true }}{{- end }}
 {{- if or (eq $n "SESSION_ABS_ACCOUNT_URL") (eq $n "SESSION_ABS_ENDPOINT") }}{{- $envABSLocator = true }}{{- end }}
+{{- if eq $n "SESSION_ABS_INSECURE_HTTP" }}{{- $envABSInsecureHttp = true }}{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -45,9 +47,12 @@
 {{ fail "gcs.bucket, s3.bucket and abs.container are mutually exclusive; set at most one via values or extraEnv (all empty falls back to the local DirStore)" }}
 {{- end }}
 {{- /* Same shape the hub guards: ABS auxiliary flags are meaningless without
-       abs.container (a chart value or an extraEnv-wired one). */}}
-{{- if and (not $absSet) (or (not (empty $abs.accountUrl)) (not (empty $abs.endpoint)) (not (empty $abs.insecureHttp))) }}
-{{ fail "abs.accountUrl, abs.endpoint and abs.insecureHttp require abs.container (all empty falls back to the local DirStore)" }}
+       abs.container (a chart value or an extraEnv-wired one). extraEnv-wired
+       aux flags count too — the hub flags default from SESSION_ABS_ACCOUNT_URL /
+       SESSION_ABS_ENDPOINT / SESSION_ABS_INSECURE_HTTP, so a lone (or
+       non-ABS-backend) extraEnv aux entry still log.Fatalf's the hub. */}}
+{{- if and (not $absSet) (or (not (empty $abs.accountUrl)) (not (empty $abs.endpoint)) (not (empty $abs.insecureHttp)) $envABSLocator $envABSInsecureHttp) }}
+{{ fail "abs.accountUrl, abs.endpoint and abs.insecureHttp require abs.container (all empty falls back to the local DirStore; extraEnv-wired SESSION_ABS_ACCOUNT_URL/SESSION_ABS_ENDPOINT/SESSION_ABS_INSECURE_HTTP count too)" }}
 {{- end }}
 {{- /* And the other hub startup check (log.Fatalf "--abs-container requires
        --abs-account-url (or --abs-endpoint)..."): an ABS container without a

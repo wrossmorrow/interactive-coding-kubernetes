@@ -1274,6 +1274,44 @@ func TestMultipleStoreBackendsFailRender(t *testing.T) {
 			wantS: absAuxRequiresContainer,
 		},
 		{
+			// ABS aux flags wired via extraEnv are invisible to the chart-value
+			// checks but the hub flags default from these env vars, so a lone
+			// aux entry still log.Fatalf's the pod post-render.
+			name:  "extraEnv SESSION_ABS_ACCOUNT_URL without abs.container",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "extraEnv[0].value=https://example.blob.core.windows.net"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			name:  "extraEnv SESSION_ABS_ENDPOINT without abs.container",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_ENDPOINT", "extraEnv[0].value=http://azurite:10000/devstoreaccount1"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			name:  "extraEnv SESSION_ABS_INSECURE_HTTP without abs.container",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "extraEnv[0].value=true"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			// The aux entry coexists with a *non-ABS* backend: aux flags are
+			// still meaningless without abs.container, so the render must fail
+			// with the aux guard rather than render a CrashLoopBackOff pod.
+			name:  "gcs.bucket + extraEnv SESSION_ABS_ACCOUNT_URL",
+			set:   []string{"gcs.bucket=a", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "extraEnv[0].value=https://example.blob.core.windows.net"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			name:  "s3.bucket + extraEnv SESSION_ABS_INSECURE_HTTP",
+			set:   []string{"s3.bucket=b", "extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "extraEnv[0].value=true"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
+			// A valueFrom-sourced aux entry carries a real value the render
+			// cannot read: same as a non-empty `value`, so it counts.
+			name:  "extraEnv SESSION_ABS_ENDPOINT valueFrom without abs.container",
+			set:   []string{"extraEnv[0].name=SESSION_ABS_ENDPOINT", "extraEnv[0].valueFrom.secretKeyRef.name=abs-secret", "extraEnv[0].valueFrom.secretKeyRef.key=endpoint"},
+			wantS: absAuxRequiresContainer,
+		},
+		{
 			// The shape the hub log.Fatalf's on at startup ("--abs-container
 			// requires --abs-account-url (or --abs-endpoint)..."): caught here
 			// instead of as a CrashLoopBackOff pod.
@@ -1376,7 +1414,12 @@ func TestSingleStoreBackendsRenderCleanly(t *testing.T) {
 		"gcs-chart-and-env-same-backend": {"--set", "gcs.bucket=a", "--set", "extraEnv[0].name=SESSION_GCS_BUCKET", "--set", "extraEnv[0].value=a"},
 		// An env-only backend is a legitimate single-backend shape.
 		"gcs-env-only": {"--set", "extraEnv[0].name=SESSION_GCS_BUCKET", "--set", "extraEnv[0].value=a"},
-		"all-empty":    nil,
+		// extraEnv aux entries alongside abs.container are legitimate aux
+		// wiring, and an explicitly-empty aux entry carries nothing for the hub.
+		"abs-container-extraEnv-aux":            {"--set", "abs.container=c", "--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "--set", "extraEnv[0].value=true"},
+		"extraEnv-aux-empty-value-no-container": {"--set", "extraEnv[0].name=SESSION_ABS_ACCOUNT_URL", "--set", "extraEnv[0].value="},
+		"extraEnv-insecure-empty-value":         {"--set", "abs.container=c", "--set", "abs.accountUrl=https://example.blob.core.windows.net", "--set", "extraEnv[0].name=SESSION_ABS_INSECURE_HTTP", "--set", "extraEnv[0].value="},
+		"all-empty":                             nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			out := renderChart(t, args...)
