@@ -50,7 +50,7 @@ templated `serviceAccount.annotations` map in
 
 The four groups below — `sandbox`, `sessionSink`, `auth`, and `hub` — are the
 core deploy surface and are maintained here. The remaining value groups
-(`mcp`, `wakeup`, `modelCatalog`, `sandboxNamespace`, `publicUrl`,
+(`mcp`, `wakeup`, `deploymentIngest`, `modelCatalog`, `sandboxNamespace`, `publicUrl`,
 `extraEnv`, `networkPolicy`, release-level controls) get a compact reference
 in the second table below, with full per-value semantics in the comments of
 `charts/k8s-agents/values.yaml`.
@@ -70,6 +70,7 @@ Per-value defaults and semantics are commented inline in
 | Section | Purpose |
 | --- | --- |
 | `mcp` | `{ tokensSecretName, tokensSecretKey, optional }` — mounts a Secret of repo-scoped MCP tokens and sets `MCP_TOKENS_FILE` for the read-only `POST /mcp` endpoint (file source only; inline `SESSION_HUB_MCP_TOKENS` is also supported on the CLI). |
+| `deploymentIngest` | `{ secretName, secretKey, optional }` — bearer secret for CI post-release deployment record ingest (`POST /internal/deployments`, issue #496); empty `secretName` (default) leaves the endpoint inert. Records themselves require `postgres.enabled`: with a cloud object store and no `--database-url` the hub soft-disables them. |
 | `wakeup` | `intervalSeconds` (poll interval; 0 disables, chart default 0) plus GitHub credentials for the conditional-ETag PR review wake-up loop: `githubAppSecretName` + `githubAppKeyFile` (preferred; reuses `sandbox.githubApp.appId` / `installationId`) or `githubTokenSecretName` + `githubTokenSecretKey` (static `GITHUB_TOKEN`). |
 | `modelCatalog` | `gatewayEndpoint`, `defaultProvider`, `defaultModel`, `models[]` (`provider` / `id` / `name` / `reasoning` / `input` / `contextWindow` / `maxTokens`) — rendered as `models.json` into both the release and sandbox namespaces. |
 | `sandboxNamespace` (+ `createSandboxNamespace`) | Where sandbox Pods spawn (default `interactive-sessions`); also where the RBAC Role/RoleBinding is created. |

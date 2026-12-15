@@ -116,6 +116,7 @@ func TestScrubEnvRemovesSecrets(t *testing.T) {
 		"PATH=/usr/bin",
 		"HOME=/home/node",
 		"SESSION_HUB_TOKEN=super-secret",
+		"DEPLOYMENT_INGEST_TOKEN=deploy-secret",
 		"AGENT_GATEWAY_TOKEN=gw-secret",
 		"AWS_SECRET_ACCESS_KEY=aws-secret",
 		"GOOGLE_APPLICATION_CREDENTIALS=/etc/gcp.json",
@@ -126,7 +127,7 @@ func TestScrubEnvRemovesSecrets(t *testing.T) {
 		"SESSION_KIND":        "interactive",
 	})
 	joined := strings.Join(out, "\n")
-	for _, forbidden := range []string{"SESSION_HUB_TOKEN", "AGENT_GATEWAY_TOKEN", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "MOTHERDUCK_TOKEN"} {
+	for _, forbidden := range []string{"SESSION_HUB_TOKEN", "DEPLOYMENT_INGEST_TOKEN", "AGENT_GATEWAY_TOKEN", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "MOTHERDUCK_TOKEN"} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("env still contains %s: %v", forbidden, out)
 		}
