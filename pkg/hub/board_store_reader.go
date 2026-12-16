@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
@@ -108,6 +109,71 @@ func boardViewFromSnapshot(snap *state.BoardCacheSnapshot) *TaskWatcher {
 	w := NewTaskWatcher(nil, nil, 0)
 	w.mu.Lock()
 	w.applyBoardSnapshotLocked(snap, nil)
+	hydrateOpenIssuesFromSnapshotLocked(w, snap)
 	w.mu.Unlock()
 	return w
+}
+
+// hydrateOpenIssuesFromSnapshotLocked repopulates w.openIssuesData from the
+// snapshot's issue rows: the board cache deliberately persists no per-repo
+// open-issue list (the repos row carries no payload column for it, so no
+// open_issues ETag is stored either), and boardViews synthesizes zero-session
+// backlog cards exclusively from openIssuesData. Without this hydration an
+// open issue with no session silently vanishes from every store-backed board
+// view (role=web replicas), while role=all keeps it via the live poller.
+//
+// The reconstruction is approximate by design: an issue-cache row is open iff
+// its cached payload says so, so the synthesized list contains every open
+// issue ever cached — not an authoritative live open-issue set. That is
+// strictly better than an empty list for the only consumer that matters here
+// (backlog card synthesis; applyBlockedBy fails open on an empty list
+// anyway), and issues that have a session card are suppressed as duplicates
+// by boardViews. Only open-state rows are hydrated, so closed issues never
+// resurrect as backlog cards. The resulting map is read-only: the view is
+// never polled or written through, and the live poller on the ingestor owns
+// the authoritative list for its own board.
+func hydrateOpenIssuesFromSnapshotLocked(w *TaskWatcher, snap *state.BoardCacheSnapshot) {
+	seen := make(map[string]map[int]bool)
+	for repo, issues := range w.openIssuesData {
+		set := make(map[int]bool, len(issues))
+		for _, iss := range issues {
+			set[iss.Number] = true
+		}
+		seen[repo] = set
+	}
+	for _, rec := range snap.Issues {
+		if !forgeIsGitHub(rec.Forge) {
+			continue
+		}
+		var info IssueInfo
+		if len(rec.Data) > 0 {
+			if json.Unmarshal(rec.Data, &info) != nil {
+				continue // undecodable payload: no basis for a backlog card
+			}
+		}
+		if info.Number == 0 {
+			info.Number = rec.Number
+		}
+		if info.Number <= 0 {
+			continue
+		}
+		if info.State == "" {
+			info.State = rec.State
+		}
+		if info.State != "open" {
+			continue // closed rows never belong on the open-issue list
+		}
+		if info.Title == "" {
+			info.Title = rec.Title
+		}
+		if seen[rec.Repo] == nil {
+			seen[rec.Repo] = map[int]bool{}
+		}
+		if seen[rec.Repo][info.Number] {
+			continue
+		}
+		seen[rec.Repo][info.Number] = true
+		iss := info
+		w.openIssuesData[rec.Repo] = append(w.openIssuesData[rec.Repo], iss)
+	}
 }

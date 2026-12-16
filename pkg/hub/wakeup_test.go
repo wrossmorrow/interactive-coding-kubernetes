@@ -1665,3 +1665,42 @@ func TestWakeWatcherTickClaimFailOpenOnClaimError(t *testing.T) {
 		t.Fatalf("claim releases = %d, want 1 (held across the sweep, then released)", okLock.released)
 	}
 }
+
+// TestTriggerWakeupNoSpawnerErrors is the regression for the PR #522 review
+// finding: a spawner-less hub (the --role=web / --role=ingestor split) has no
+// daemon endpoints to wake. TriggerWakeup must return a clean error instead
+// of nil-dereferencing s.spawner.Endpoint (which panicked and took down the
+// single ingestor); main.go additionally refuses to start the WakeWatcher
+// without a spawner, and this guard is the defense in depth.
+func TestTriggerWakeupNoSpawnerErrors(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store}) // no Spawner: spawner-less hub
+
+	seed := sessions.Metadata{
+		SessionID:              "sess-no-spawner",
+		SessionKind:            sessions.KindInteractive,
+		Status:                 sessions.StatusNeedsAttention,
+		Repo:                   "wrossmorrow/k8s-agents",
+		PRNumber:               42,
+		HeadSHA:                "abc123",
+		WakePolicy:             sessions.WakePolicyEvaluateAndStage,
+		MaxWakeupsPerHumanTurn: 3,
+	}
+	seedSessionMeta(t, store, seed)
+
+	err = srv.TriggerWakeup(context.Background(), &seed, hub.PullReview{
+		ID:       1,
+		State:    "CHANGES_REQUESTED",
+		CommitID: "abc123",
+	})
+	if err == nil {
+		t.Fatal("TriggerWakeup with no spawner: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "no spawner") {
+		t.Fatalf("TriggerWakeup error = %v, want a no-spawner error", err)
+	}
+}

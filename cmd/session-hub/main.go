@@ -41,7 +41,7 @@ import (
 func main() {
 	var (
 		addr                     = flag.String("addr", envOr("SESSION_HUB_ADDR", "127.0.0.1:8787"), "HTTP listen address")
-		role                     = flag.String("role", envOr("SESSION_HUB_ROLE", "all"), "process role (issue #520): all = single-process hub (today's behavior, unchanged); web = stateless reader (UI, /api/*, /internal/*, /mcp, SSE; GET /api/board cards come from the shared board cache store — no TaskWatcher/WakeWatcher/notifier/Spawner, no board RAM mirror; spawner-dependent mutations — session create/fork/pause/close/rejoin and the /s/{id} live proxy — answer 503; requires --database-url); ingestor = the single GitHub-side writer (board sweep write-through to the board cache store, POST /webhooks/github, wake polling, deploy-watch, Slack notifier; HTTP surface is the webhook receiver plus /healthz and /readyz only; requires --database-url)")
+		role                     = flag.String("role", envOr("SESSION_HUB_ROLE", "all"), "process role (issue #520): all = single-process hub (today's behavior, unchanged); web = stateless reader (UI, /api/*, /internal/*, /mcp, SSE; GET /api/board cards come from the shared board cache store — no TaskWatcher/WakeWatcher/notifier/Spawner, no board RAM mirror; spawner-dependent mutations — session create/fork/pause/close/rejoin and the /s/{id} live proxy — answer 503; requires --database-url); ingestor = the single GitHub-side writer (board sweep write-through to the board cache store, POST /webhooks/github, deploy-watch, Slack notifier; no Spawner and therefore no wake polling — wake delivery needs daemon endpoints only a spawner role holds; HTTP surface is the webhook receiver plus /healthz and /readyz only; requires --database-url)")
 		ingestorURL              = flag.String("ingestor-url", os.Getenv("SESSION_HUB_INGESTOR_URL"), "ingestor webhook endpoint for --role=web: POST /webhooks/github is reverse-proxied verbatim (raw body + X-Hub-Signature-256, no re-signing) to this http(s) URL so the ingestor's own HMAC verification runs; --role=web with --github-webhook-secret requires this (fail fast at startup, otherwise web acks deliveries it cannot handle); ignored unless --role=web")
 		internalAddr             = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
 		hubURL                   = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<internal-addr> in split mode, else http://<addr>); in split mode this MUST point at the internal listener")
@@ -722,9 +722,14 @@ func main() {
 		}
 	}
 
-	// Role split (issue #520): web replicas run no WakeWatcher — wake polling
-	// is a writer-side loop owned by the single ingestor (or role=all).
-	if *wakeupInterval > 0 && hubRole != "web" {
+	// Role split (issue #520): the WakeWatcher runs only where a Spawner
+	// exists. Wake delivery targets a sandbox daemon endpoint via the
+	// spawner, and the ingestor (and web replicas) build no Spawner: with the
+	// old hubRole != "web" gate the ingestor would start wake polling and
+	// panic in TriggerWakeup (nil-interface s.spawner.Endpoint) on the first
+	// actionable review on any session with a linked PR, taking down the
+	// single ingestor. Role=all is the only role that constructs a spawner.
+	if *wakeupInterval > 0 && spawner != nil {
 		var fetcher *hub.GitHubReviewFetcher
 		staticTok := strings.TrimSpace(*githubToken)
 		switch {

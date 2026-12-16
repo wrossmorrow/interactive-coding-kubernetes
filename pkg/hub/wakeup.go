@@ -572,6 +572,14 @@ func (s *Server) TriggerWakeup(ctx context.Context, meta *sessions.Metadata, rev
 	if meta.WakeupsSinceHumanTurn >= effectiveMaxWakeups(meta) {
 		return fmt.Errorf("wakeup cap reached (%d/%d) for session %s", meta.WakeupsSinceHumanTurn, effectiveMaxWakeups(meta), meta.SessionID)
 	}
+	if s.spawner == nil {
+		// Defense in depth for the role-split deploy (issue #520): a
+		// spawner-less hub (web/ingestor roles) has no daemon endpoints to
+		// wake. main.go already refuses to start the WakeWatcher without a
+		// spawner; this guard turns any other wake path (e.g. a manual or
+		// future caller) into a clean error instead of a nil-interface panic.
+		return fmt.Errorf("no spawner configured: cannot wake session %s", meta.SessionID)
+	}
 
 	endpoint, running := s.spawner.Endpoint(meta.SessionID)
 	if !running {

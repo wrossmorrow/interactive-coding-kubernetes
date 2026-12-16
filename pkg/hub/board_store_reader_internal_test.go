@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -174,6 +175,80 @@ type erroringBoardStore struct {
 
 func (s *erroringBoardStore) LoadBoardCache(context.Context) (*state.BoardCacheSnapshot, error) {
 	return nil, errors.New("store unavailable")
+}
+
+// TestHandleBoardStoreBackedBacklogCards is the regression for the review
+// finding: the board cache persists no per-repo open-issue list, so the
+// store-backed read path must reconstruct one from the snapshot's open-state
+// issue rows — otherwise zero-session backlog cards silently vanish on
+// role=web replicas. Open issues without a session must render as backlog
+// cards; closed issue rows must not.
+func TestHandleBoardStoreBackedBacklogCards(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedWebBoardMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-backlog",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusPaused,
+		Repo:        "o/r",
+		IssueNumber: 51,
+		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+	})
+
+	mem := state.NewMemoryBoardCacheStore()
+	seedIssue := func(number int, issueState string) {
+		t.Helper()
+		b, err := json.Marshal(&IssueInfo{Number: number, Title: "Issue " + strconv.Itoa(number), State: issueState, UpdatedAt: "2026-08-01T09:00:00Z"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.UpsertIssue(ctx, state.IssueCacheRecord{Repo: "o/r", Number: number, State: issueState, Title: "Issue " + strconv.Itoa(number), Data: b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedIssue(51, "open")   // has a session: must render once, as the session card
+	seedIssue(60, "open")   // no session: must render as a synthesized backlog card
+	seedIssue(59, "closed") // closed row: must never render
+
+	srv := NewServer(Config{Store: store, BoardCache: mem})
+	srv.boardReader.ttl = 10 * time.Millisecond
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		Cards []struct {
+			IssueNumber int `json:"issue_number"`
+			Issue       *struct {
+				Number int    `json:"number"`
+				Title  string `json:"title"`
+			} `json:"issue"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int]int{}
+	for _, c := range resp.Cards {
+		seen[c.IssueNumber]++
+	}
+	if seen[51] != 1 {
+		t.Fatalf("session issue 51 rendered %d times, want 1 (backlog synthesis must not duplicate session cards): %+v", seen[51], resp.Cards)
+	}
+	if seen[60] != 1 {
+		t.Fatalf("zero-session open issue 60 rendered %d times, want 1 (backlog card must not vanish on role=web): %+v", seen[60], resp.Cards)
+	}
+	if seen[59] != 0 {
+		t.Fatalf("closed issue 59 rendered %d times, want 0: %+v", seen[59], resp.Cards)
+	}
 }
 
 // countingBoardStore counts full-snapshot loads to prove the reader
