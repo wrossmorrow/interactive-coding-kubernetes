@@ -472,6 +472,51 @@ func TestPollPathPREventDraftFlip(t *testing.T) {
 	}
 }
 
+// TestPollPathPreDraftReadyReFlipSuppressed pins the watermark gate on the
+// poll path's draft → ready emission: a ready → draft → ready re-flip must
+// stay silent on the poll exactly as the webhook path suppresses it, so the
+// same transition never gets two different answers depending on which
+// detector runs (including a flip re-observed from a hydrated peer mark).
+func TestPollPathPreDraftReadyReFlipSuppressed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, w, f := newLifecycleEnv(t)
+
+	f.mu.Lock()
+	f.pull = &PullInfo{Number: 52, Title: "Flip PR", State: "open", Draft: true,
+		HTMLURL: "https://github.com/o/r/pull/52", Base: "main", Head: "bot/issue-52"}
+	f.mu.Unlock()
+	w.fetchPR(ctx, "o/r", 52)
+
+	// First draft → ready flip: emits once and sets the Opened watermark.
+	f.mu.Lock()
+	f.pull.Draft = false
+	f.mu.Unlock()
+	w.fetchPR(ctx, "o/r", 52)
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 1 {
+		t.Fatalf("first ready flip pr_opened events = %d, want 1", len(evs))
+	}
+
+	// ready → draft: not a pr_opened transition, silent.
+	f.mu.Lock()
+	f.pull.Draft = true
+	f.mu.Unlock()
+	w.fetchPR(ctx, "o/r", 52)
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 1 {
+		t.Fatalf("ready→draft published %d pr_opened events, want 1 total", len(evs))
+	}
+
+	// Second draft → ready flip: the Opened watermark is already set, so the
+	// poll suppresses — matching the webhook path's gate on the same flip.
+	f.mu.Lock()
+	f.pull.Draft = false
+	f.mu.Unlock()
+	w.fetchPR(ctx, "o/r", 52)
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 1 {
+		t.Fatalf("ready→draft→ready re-flip published %d pr_opened events, want 1 total (watermark gate)", len(evs))
+	}
+}
+
 // TestPollPathPREventReview: the poll path detects the derived-review-state
 // flip (a NEW qualifying review, e.g. a webhook that never arrived) as a
 // pr_review event; re-fetched identical lists and non-qualifying reviews
@@ -829,4 +874,77 @@ func TestUpsertPRCacheErrMergesStoreWatermark(t *testing.T) {
 	if env.Notified != fresh {
 		t.Fatalf("second write-through persisted %+v, want the newer local %+v", env.Notified, fresh)
 	}
+}
+
+// loadPRHookStore wraps a BoardCacheStore and invokes a hook when LoadPR is
+// called, simulating a concurrent same-replica watermark advance during the
+// write-through's LoadPR round-trip.
+type loadPRHookStore struct {
+	state.BoardCacheStore
+	onLoadPR func(repo string, number int)
+}
+
+func (s loadPRHookStore) LoadPR(ctx context.Context, repo string, number int) (*state.PRCacheRecord, bool, error) {
+	if s.onLoadPR != nil {
+		s.onLoadPR(repo, number)
+	}
+	return s.BoardCacheStore.LoadPR(ctx, repo, number)
+}
+
+// TestUpsertPRCacheErrFoldsConcurrentLocalMark pins the same-replica
+// monotonicity of the write-through: a webhook/poll that advances
+// w.prNotified[key] while upsertPRCacheErr is between its envelope snapshot
+// and the UpsertPR must not have its newer mark overwritten by the stale
+// snapshot — the row would regress and a restart would re-notify.
+func TestUpsertPRCacheErrFoldsConcurrentLocalMark(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("no stored row", func(t *testing.T) {
+		t.Parallel()
+		var w *TaskWatcher
+		store := state.NewMemoryBoardCacheStore()
+		srv, wRet, _ := newLifecycleEnv(t, WithBoardCache(loadPRHookStore{store, func(repo string, number int) {
+			// Concurrent advance during the round-trip (e.g. fetchPRReviews).
+			w.mu.Lock()
+			key := repo + "#" + strconv.Itoa(number)
+			w.prNotified[key] = mergeNotifyMark(w.prNotified[key], prNotifyMark{Opened: true, LastReviewID: 777})
+			w.mu.Unlock()
+		}}))
+		w = wRet
+		_ = srv
+		if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+			t.Fatalf("upsertPRCacheErr: %v", err)
+		}
+		env := loadPRCacheEnvelope(t, store, "o/r", 52)
+		if !env.Notified.Opened || env.Notified.LastReviewID != 777 {
+			t.Fatalf("concurrent same-replica advance lost: %+v, want Opened + review 777", env.Notified)
+		}
+	})
+
+	t.Run("stored row present", func(t *testing.T) {
+		t.Parallel()
+		var w *TaskWatcher
+		store := state.NewMemoryBoardCacheStore()
+		srv, wRet, _ := newLifecycleEnv(t, WithBoardCache(loadPRHookStore{store, func(repo string, number int) {
+			w.mu.Lock()
+			key := repo + "#" + strconv.Itoa(number)
+			w.prNotified[key] = mergeNotifyMark(w.prNotified[key], prNotifyMark{Merged: true})
+			w.mu.Unlock()
+		}}))
+		w = wRet
+		_ = srv
+		// Seed a stored row with a zero watermark: the merge branch is a
+		// no-op, and only the pre-write fold keeps the concurrent advance.
+		if err := store.UpsertPR(ctx, state.PRCacheRecord{Repo: "o/r", Number: 52, Forge: boardCacheForge}); err != nil {
+			t.Fatalf("seed row: %v", err)
+		}
+		if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+			t.Fatalf("upsertPRCacheErr: %v", err)
+		}
+		env := loadPRCacheEnvelope(t, store, "o/r", 52)
+		if !env.Notified.Merged {
+			t.Fatalf("concurrent same-replica merge advance lost: %+v, want Merged", env.Notified)
+		}
+	})
 }

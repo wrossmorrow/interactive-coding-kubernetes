@@ -969,19 +969,29 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	if stored, ok, err := store.LoadPR(ctx, repo, pr); err == nil && ok && len(stored.Data) > 0 {
 		var seen prCacheEnvelope
 		if json.Unmarshal(stored.Data, &seen) == nil && seen.Notified != (prNotifyMark{}) {
-			if merged := mergeNotifyMark(env.Notified, seen.Notified); merged != env.Notified {
-				env.Notified = merged
-				w.mu.Lock()
-				w.prNotified[key] = mergeNotifyMark(w.prNotified[key], seen.Notified)
-				w.mu.Unlock()
-				if b, err := json.Marshal(env); err == nil {
-					rec.Data = b
-				}
-			}
+			w.mu.Lock()
+			w.prNotified[key] = mergeNotifyMark(w.prNotified[key], seen.Notified)
+			w.mu.Unlock()
 		}
 	} else if err != nil {
 		log.Printf("board poll: pre-write watermark merge for %s#%d: %v", repo, pr, err)
 	}
+	// Fold the *current* in-memory mark in right before the write: env.Notified
+	// is a snapshot taken before the LoadPR round-trip, and a concurrent
+	// webhook/poll on this replica may have advanced w.prNotified[key] since
+	// (e.g. fetchPRReviews flipping Opened or a new LastReviewID). Persisting
+	// the stale snapshot would let this last-writer-wins UpsertPR overwrite
+	// the newer mark, and a restart would re-hydrate the regressed mark and
+	// re-notify. (Cross-replica LoadPR/UpsertPR interleavings remain inherently
+	// non-atomic without a SQL-side max or transaction.)
+	w.mu.Lock()
+	if env.Notified != w.prNotified[key] {
+		env.Notified = w.prNotified[key]
+		if b, err := json.Marshal(env); err == nil {
+			rec.Data = b
+		}
+	}
+	w.mu.Unlock()
 	return store.UpsertPR(ctx, rec)
 }
 
