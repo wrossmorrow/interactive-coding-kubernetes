@@ -127,6 +127,27 @@ func decodeLifecycleEvent(t *testing.T, ev events.Event) PRLifecycleEvent {
 	return p
 }
 
+// loadPRCacheEnvelope decodes the hub-owned prCacheEnvelope persisted on the
+// shared store's row for repo#pr.
+func loadPRCacheEnvelope(t *testing.T, store state.BoardCacheStore, repo string, pr int) prCacheEnvelope {
+	t.Helper()
+	snap, err := store.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	for _, r := range snap.PRs {
+		if r.Repo == repo && r.Number == pr {
+			var env prCacheEnvelope
+			if err := json.Unmarshal(r.Data, &env); err != nil {
+				t.Fatalf("decode PR cache envelope: %v", err)
+			}
+			return env
+		}
+	}
+	t.Fatalf("no PR row for %s#%d in store", repo, pr)
+	return prCacheEnvelope{}
+}
+
 func reviewEvent(id int64, state, login string) GitHubWebhookEvent {
 	var rv GitHubWebhookReview
 	rv.Action = "submitted"
@@ -247,10 +268,14 @@ func TestWebhookPollWinsOpenedRace(t *testing.T) {
 
 	// The genuine race: the poll caches the fresh open PR first (silently),
 	// the webhook "opened" delivery lands seconds later and notifies once.
-	srv, w, f := newLifecycleEnv(t)
+	store := state.NewMemoryBoardCacheStore()
+	srv, w, f := newLifecycleEnv(t, WithBoardCache(store))
 	f.mu.Lock()
-	f.pull = &PullInfo{Number: 52, Title: "Raced PR", State: "open",
-		HTMLURL: "https://github.com/o/r/pull/52", Base: "main", Head: "bot/issue-52"}
+	// Deep-equals the "opened" payload prWebhookEvent builds (same fields,
+	// same UpdatedAt), so the webhook delivery lands with changed == false:
+	// the poll-wins race in its exact form.
+	f.pull = &PullInfo{Number: 52, Title: "Raced PR", State: "open", UpdatedAt: "2026-01-01T00:00:00Z",
+		HTMLURL: "https://github.com/o/r/pull/52"}
 	f.mu.Unlock()
 	w.fetchPR(ctx, "o/r", 52)
 	assertLifecycleCounts(t, srv, 0, 0, 0)
@@ -263,6 +288,24 @@ func TestWebhookPollWinsOpenedRace(t *testing.T) {
 	if p := decodeLifecycleEvent(t, evs[0]); p.PRNumber != 52 || p.Action != "opened" || p.Title != "Raced PR" {
 		t.Fatalf("poll-wins race pr_opened payload = %+v", p)
 	}
+	// The cached record already deep-equalled the "opened" payload, so the
+	// webhook flush gated on `changed` alone would leave the Opened mark
+	// memory-only. The store row must carry it, or a restart (or peer
+	// hydration) before any later write-through would let a re-delivered
+	// "opened" re-notify.
+	env := loadPRCacheEnvelope(t, store, "o/r", 52)
+	if !env.Notified.Opened {
+		t.Fatalf("persisted watermark after unchanged-record open = %+v, want Opened set", env.Notified)
+	}
+	// Restart simulation: a fresh replica hydrating from the same store sees
+	// the persisted mark and stays silent on a re-delivered "opened".
+	srvR, wR, _ := newLifecycleEnv(t, WithBoardCache(store))
+	wR.hydrateBoardCache(ctx)
+	wR.HandleGitHubWebhookEvent(ctx, prWebhookEvent("opened", 52, "Raced PR", false))
+	if evs := listLifecycleEvents(t, srvR, "pr_opened"); len(evs) != 0 {
+		t.Fatalf("restarted replica re-notified: %d pr_opened events, want 0", len(evs))
+	}
+
 	// Re-delivery of the same "opened": the watermark suppresses it without
 	// any reliance on the notifier's dedup cooldown.
 	w.HandleGitHubWebhookEvent(ctx, prWebhookEvent("opened", 52, "Raced PR", false))

@@ -309,8 +309,18 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	}
 	w.prData[key] = info
 	w.mu.Unlock()
-	if changed {
+	// The watermark must reach the store even when the record did not change:
+	// in the poll-wins race the cached PR already deep-equals the "opened"
+	// payload (changed == false), yet prOpened flips the Opened mark. Flushing
+	// only on `changed` would leave the mark memory-only — a restart (or a
+	// peer hydrating before any later write-through) would drop it and a
+	// re-delivered "opened" would re-notify. The broadcast stays gated on
+	// `changed`: UI state is identical in that case.
+	markAdvanced := prOpened || prMergedFired
+	if changed || markAdvanced {
 		w.upsertPRCache(ctx, repo, pr.Number)
+	}
+	if changed {
 		w.broadcastWebhookUpdate()
 	}
 	// Publishing sits outside the changed gate: in the poll-wins race the
