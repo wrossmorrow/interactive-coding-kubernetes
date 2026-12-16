@@ -169,11 +169,15 @@ type TaskWatcher struct {
 	// Guarded by mu.
 	webhookRefRunning map[string]bool
 	webhookRefQueued  map[string]bool
-	// pendingPREvents queues PR lifecycle events detected while w.mu is held
-	// (the applyBoardSnapshotLocked cache-restore path detects transitions
-	// inside the lock, and publishPREvent must run unlocked); the apply
-	// callers drain and publish the queue after unlocking. Guarded by mu.
-	pendingPREvents []pendingPREvent
+	// prNotified tracks the per-PR notification watermarks (issue #518): the
+	// lifecycle events already announced for each PR. The marks mirror
+	// prCacheEnvelope.Notified (persisted by upsertPRCacheErr on every
+	// write-through) and merge max-wise from peer rows in
+	// applyBoardSnapshotLocked. The webhook/poll emit paths flip a watermark
+	// under mu in the same critical section that detects the transition, so
+	// the second observer of the same transition (poll for a webhook-
+	// announced event or vice versa) stays silent. Guarded by mu.
+	prNotified map[string]prNotifyMark
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -229,6 +233,7 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		checksData:         map[string][]CheckRunInfo{},
 		runsData:           map[string][]ActionsRunInfo{},
 		runsFetched:        map[string]bool{},
+		prNotified:         map[string]prNotifyMark{},
 		emptyRunsStreak:    map[string]int{},
 		policyData:         map[string]*AutomergePolicy{},
 		openIssuesData:     map[string][]IssueInfo{},
@@ -850,42 +855,58 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 		return false
 	}
 	w.mu.Lock()
-	prev := w.prData[fmt.Sprintf("%s#%d", repo, pr)]
+	dataKey := fmt.Sprintf("%s#%d", repo, pr)
+	prev := w.prData[dataKey]
 	changed := !jsonDeepEqual(prev, info)
-	w.prData[fmt.Sprintf("%s#%d", repo, pr)] = info
+	w.prData[dataKey] = info
 	if newETag != "" {
 		w.etags[key] = newETag
 	}
-	// Poll-path lifecycle transitions (issue #511): the webhook ingest path
-	// detects pr_opened/pr_merged old-vs-new, but a webhook miss (hub
-	// restart, GitHub delivery failure) must not swallow the notification,
-	// so the poll detects the same transitions against the shared cache.
-	// A webhook that lands first flips the cache and suppresses its own
-	// event exactly once; the shared old-vs-new comparison keeps the two
-	// paths from double-notifying. A first-seen record (prev == nil) is
-	// deliberately excluded from pr_opened (prOpenTransition requires
-	// prev != nil), mirroring the cache-restore path: without a Postgres
-	// board cache every tracked PR is first-seen on a cold boot, and
-	// notifying would re-post "PR opened" for all of them on every hub
-	// restart. Real opens are covered by the webhook "opened" action (the
-	// webhook also covers the poll-wins race via its openedRaceFresh check).
-	var pending []pendingPREvent
+	// Poll-path lifecycle transitions (issue #511, watermark-gated per
+	// #518): the webhook ingest path detects pr_merged/pr_opened
+	// old-vs-new, but a webhook miss (hub restart, GitHub delivery failure)
+	// must not swallow the notification, so the poll detects the same
+	// transitions against the shared cache. Emission flips the persisted
+	// notification watermark under mu in the same critical section, so a
+	// webhook that lands first (announcing the same transition and setting
+	// the watermark) leaves the poll a clean no-op and vice versa. A
+	// first-seen record (prev == nil) is deliberately excluded from pr_opened
+	// (prOpenTransition requires prev != nil): without a Postgres board
+	// cache every tracked PR is first-seen on a cold boot, and notifying
+	// would re-post "PR opened" for all of them on every hub restart. Real
+	// opens are covered by the webhook "opened" action, which emits whenever
+	// the Opened watermark is unset — so the poll-wins race (the sweep
+	// caching a just-opened PR seconds before its "opened" delivery lands)
+	// still notifies exactly once, from the webhook.
+	mark := w.prNotified[dataKey]
+	var mergedEvent, openedEvent *PRLifecycleEvent
 	switch {
 	case prMergedTransition(prev, info):
-		pending = append(pending, pendingPREvent{"pr_merged", prLifecycleEvent(repo, pr, info, "merged", "")})
+		if !mark.Merged {
+			mark.Merged = true
+			w.prNotified[dataKey] = mark
+			ev := prLifecycleEvent(repo, pr, info, "merged", "")
+			mergedEvent = &ev
+		}
 	case prOpenTransition(prev, info):
 		// prOpenTransition only fires on the draft → ready flip, so the
-		// action matches the webhook path's "ready_for_review": the
-		// notifier's dedup key includes the action, and identical action
-		// strings across paths let the shared dedup collapse a webhook +
-		// poll double-detection into a single Slack post.
-		pending = append(pending, pendingPREvent{"pr_opened", prLifecycleEvent(repo, pr, info, "ready_for_review", "")})
+		// action matches the webhook path's "ready_for_review": identical
+		// action strings across paths let the notifier's shared dedup key
+		// collapse a webhook + poll double-detection into a single post.
+		mark.Opened = true
+		w.prNotified[dataKey] = mark
+		ev := prLifecycleEvent(repo, pr, info, "ready_for_review", "")
+		openedEvent = &ev
 	}
 	w.mu.Unlock()
 	if changed || newETag != "" {
 		w.upsertPRCache(ctx, repo, pr)
 	}
-	w.publishDrainedPREvents(pending)
+	if mergedEvent != nil {
+		w.publishPREvent("pr_merged", *mergedEvent)
+	} else if openedEvent != nil {
+		w.publishPREvent("pr_opened", *openedEvent)
+	}
 	return changed
 }
 
@@ -941,24 +962,34 @@ func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) b
 		return false
 	}
 	w.mu.Lock()
-	prevReviews := w.reviewsData[fmt.Sprintf("%s#%d", repo, pr)]
+	dataKey := fmt.Sprintf("%s#%d", repo, pr)
+	prevReviews := w.reviewsData[dataKey]
 	changed := !jsonDeepEqual(prevReviews, reviews)
-	prevPR := w.prData[fmt.Sprintf("%s#%d", repo, pr)]
-	// Poll-path pr_review transition (issue #511): the same derived-state
-	// flip the webhook review path detects, so a missed webhook delivery
-	// cannot swallow the notification. candidate == nil lets the latest new
-	// qualifying review drive the event. A first-seen review list
-	// (prevReviews == nil) is deliberately excluded, mirroring pr_opened:
-	// without a Postgres board cache every tracked PR's reviews are
-	// first-seen on a cold boot, and deriving "unreviewed" →
-	// "approved" would re-post "PR approved" for every pre-existing
-	// approved PR on every hub restart. Real reviews are covered by the
-	// webhook path and by the next post-boot review change.
+	prevPR := w.prData[dataKey]
+	// Poll-path pr_review transition (issue #511, watermark-gated per
+	// #518): a first-seen review list (no watermark record yet) seeds the
+	// watermark SILENTLY — on a cold boot without a Postgres board cache
+	// every tracked PR's reviews are first-seen, and deriving "unreviewed"
+	// → "approved" would re-post "PR approved" for every pre-existing
+	// approved PR on every hub restart. Once the watermark exists (a
+	// webhook "opened" delivery, a prior review emission, or a peer's
+	// merged row), a review list flipping the derived state emits gated on
+	// the persisted LastReviewID watermark: a review list the poll fetches
+	// seconds before the webhook's review delivery (the poll-wins race)
+	// notifies exactly once, from the poll, because the webhook's
+	// re-delivery of the same review lands behind the watermark the
+	// emission set.
+	mark, seen := w.prNotified[dataKey]
 	var reviewEvent *PRLifecycleEvent
-	if prevReviews != nil {
-		reviewEvent = reviewTransitionEvent(repo, pr, prevPR, prevReviews, reviews, nil, "")
+	if !seen {
+		w.prNotified[dataKey] = prNotifyMark{ReviewState: deriveReviewState(reviews), LastReviewID: maxReviewID(reviews)}
+	} else if ev, driverID := reviewTransitionEvent(repo, pr, prevPR, prevReviews, reviews, nil, ""); ev != nil && driverID > mark.LastReviewID {
+		mark.ReviewState = deriveReviewState(reviews)
+		mark.LastReviewID = driverID
+		w.prNotified[dataKey] = mark
+		reviewEvent = ev
 	}
-	w.reviewsData[fmt.Sprintf("%s#%d", repo, pr)] = reviews
+	w.reviewsData[dataKey] = reviews
 	if newETag != "" {
 		w.etags[key] = newETag
 	}

@@ -156,6 +156,13 @@ type wbEnvelope struct {
 	Reviews []hub.PullReview     `json:"reviews"`
 	Checks  []hub.CheckRunInfo   `json:"checks"`
 	Runs    []hub.ActionsRunInfo `json:"runs"`
+	// Notified is the PR's persisted notification watermark (issue #518).
+	Notified struct {
+		Opened       bool   `json:"opened"`
+		Merged       bool   `json:"merged"`
+		ReviewState  string `json:"review_state"`
+		LastReviewID int64  `json:"last_review_id"`
+	} `json:"notified"`
 }
 
 func (e *boardWebhookEnv) cachedPR(t *testing.T, repo string, num int) (state.PRCacheRecord, wbEnvelope) {
@@ -990,6 +997,13 @@ func TestBoardWebhookPREventOpened(t *testing.T) {
 	}
 	if evs[0].Repo != "o/r" {
 		t.Fatalf("pr_opened envelope repo = %q, want o/r", evs[0].Repo)
+	}
+
+	// The Opened watermark persists with the PR row (issue #518), so any
+	// replica observing the store sees the open as already announced.
+	_, env := e.cachedPR(t, "o/r", 52)
+	if !env.Notified.Opened {
+		t.Fatalf("persisted notification watermark = %+v, want Opened set", env.Notified)
 	}
 
 	// Re-delivered identical body: no cache change, no re-notification.

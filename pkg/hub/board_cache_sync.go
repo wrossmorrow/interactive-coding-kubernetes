@@ -29,6 +29,40 @@ const boardCacheForge = "github"
 // diffs count as changes.
 const boardCacheClockOverlap = 2 * time.Second
 
+// prNotifyMark is the per-PR notification watermark (issue #518): which PR
+// lifecycle events have already been announced (or were observed without
+// ever being announced, via the silent first-seed). Persisted on
+// prCacheEnvelope.Notified so every replica observes the same watermarks,
+// and mirrored in-memory on TaskWatcher.prNotified (upsertPRCacheErr
+// rebuilds the envelope from the in-memory maps on every write-through, so
+// without the in-memory mirror the watermarks would be dropped). Store rows
+// merge into the in-memory marks MAX-WISE (mergeNotifyMark): a stale or
+// older peer envelope can never un-mark a sent notification.
+type prNotifyMark struct {
+	Opened       bool   `json:"opened,omitempty"`
+	Merged       bool   `json:"merged,omitempty"`
+	ReviewState  string `json:"review_state,omitempty"`
+	LastReviewID int64  `json:"last_review_id,omitempty"`
+}
+
+// mergeNotifyMark merges the incoming (store/peer) watermark into the local
+// one max-wise: booleans OR, review watermark wins by LastReviewID. An
+// older/stale envelope carrying cleared watermarks can never un-mark a
+// notification the local replica already sent.
+func mergeNotifyMark(cur, incoming prNotifyMark) prNotifyMark {
+	out := prNotifyMark{
+		Opened:       cur.Opened || incoming.Opened,
+		Merged:       cur.Merged || incoming.Merged,
+		ReviewState:  cur.ReviewState,
+		LastReviewID: cur.LastReviewID,
+	}
+	if incoming.LastReviewID > cur.LastReviewID {
+		out.LastReviewID = incoming.LastReviewID
+		out.ReviewState = incoming.ReviewState
+	}
+	return out
+}
+
 // prCacheEnvelope is the hub-owned opaque JSON shape of PRCacheRecord.Data:
 // the PR's whole watcher cache bundle in one record (unknown fields tolerated
 // on decode; the shape is hub-internal).
@@ -44,6 +78,11 @@ type prCacheEnvelope struct {
 	// hydrating a merged PR's row cannot tell "definitively zero runs"
 	// apart from "never fetched".
 	RunsKnown bool `json:"runs_known,omitempty"`
+	// Notified is the PR's persisted notification watermark (issue #518):
+	// the lifecycle events announced for this PR (or silently observed at
+	// first sight), so any replica observing the transition first emits it
+	// exactly once. Zero value = nothing announced or observed yet.
+	Notified prNotifyMark `json:"notified,omitempty"`
 }
 
 // parseCacheTime parses an ISO-8601 timestamp for a cache-record projection;
@@ -110,7 +149,6 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 	}
 	changed := w.applyBoardSnapshotLocked(snap, nil)
 	w.mu.Unlock()
-	w.publishDrainedPREvents(w.drainPREvents())
 	w.flushReleaseInvalidation(ctx)
 	return changed
 }
@@ -169,11 +207,6 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 	}
 	changed := w.applyBoardSnapshotLocked(snap, skip)
 	w.mu.Unlock()
-	// Cache-restore lifecycle transitions (issue #511): applyBoardSnapshotLocked
-	// detects the same pr_merged / draft→ready flips the webhook ingest path
-	// detects, but must publish them unlocked (publishEvent is a lock-taking
-	// fan-out), so they are queued under w.mu and drained here.
-	w.publishDrainedPREvents(w.drainPREvents())
 	w.flushReleaseInvalidation(ctx)
 	return changed
 }
@@ -391,6 +424,15 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		if len(rec.Data) > 0 {
 			haveEnv = json.Unmarshal(rec.Data, &env) == nil
 		}
+		// Notification-watermark merge (issue #518): a store row merges into the
+		// in-memory marks MAX-WISE, so a stale or older peer envelope with
+		// cleared watermarks can never un-mark a notification this replica
+		// already sent. The restore path deliberately emits nothing (issue
+		// #518): the webhook/poll paths own emission and rows carry the
+		// winner's watermarks, so applying this snapshot is always silent.
+		if haveEnv && (env.Notified != (prNotifyMark{}) || w.prNotified[key] != (prNotifyMark{})) {
+			w.prNotified[key] = mergeNotifyMark(w.prNotified[key], env.Notified)
+		}
 		// Stale-record guard: a store record strictly older than the
 		// in-memory PR (older updated_at, both known) must not regress it.
 		// rec.ETags is never imported (token-scoped, #454). Merge evidence is
@@ -414,41 +456,16 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 							cached.MergedAt = env.Pull.MergedAt
 						}
 						changed = true
-						// Cache-restore merge transition (issue #511): the stale
-						// payload's merge evidence landed on the fresher cached
-						// record, so the event carries the cached Title/HTMLURL/
-						// diff stats (mirrors the webhook stale-guard path).
-						w.enqueuePREventLocked("pr_merged", prLifecycleEvent(rec.Repo, rec.Number, cached, "merged", ""))
 					}
 				}
 			}
 		}
 		if haveEnv {
 			if env.Pull != nil && !stale {
-				prevPull := w.prData[key]
-				if !jsonDeepEqual(prevPull, env.Pull) {
+				if !jsonDeepEqual(w.prData[key], env.Pull) {
 					changed = true
 				}
 				w.prData[key] = env.Pull
-				// Cache-restore lifecycle transitions (issue #511): a peer's
-				// record landing the Merged flip or the draft → ready flip the
-				// in-memory record never saw must still notify, so a webhook
-				// miss on this replica does not swallow the event. A first-seen
-				// record is deliberately excluded: on cold hydration every
-				// stored PR is first-seen and indistinguishable from long-
-				// settled state, so notifying would storm on every restart.
-				if prevPull != nil {
-					switch {
-					case prMergedTransition(prevPull, env.Pull):
-						w.enqueuePREventLocked("pr_merged", prLifecycleEvent(rec.Repo, rec.Number, env.Pull, "merged", ""))
-					case prOpenTransition(prevPull, env.Pull):
-						// Same action as the webhook path's "ready_for_review"
-						// (prOpenTransition only fires on the draft → ready flip)
-						// so the notifier's action-aware dedup key collapses a
-						// webhook + cache-restore double-detection into one post.
-						w.enqueuePREventLocked("pr_opened", prLifecycleEvent(rec.Repo, rec.Number, env.Pull, "ready_for_review", ""))
-					}
-				}
 			}
 			if !stale && len(env.Files) > 0 {
 				if !jsonDeepEqual(w.filesData[key], env.Files) {
@@ -465,22 +482,6 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 				merged := mergeBoardReviews(prevReviews, env.Reviews)
 				if !jsonDeepEqual(prevReviews, merged) {
 					changed = true
-				}
-				// Cache-restore lifecycle transitions (issue #511): a peer's
-				// record that adds a qualifying review flipping the derived
-				// review state must still notify, so a webhook miss on this
-				// replica does not swallow pr_review — the one lifecycle type
-				// the poll path can also miss (fetchPRReviews only runs for
-				// open cards of repos claimed this tick). A first-seen review
-				// list (prevReviews == nil) is deliberately excluded, mirroring
-				// the pr_merged / draft→ready pr_opened exclusion above: on
-				// cold hydration every stored review list is first-seen and
-				// indistinguishable from long-settled state, so notifying would
-				// storm on every restart.
-				if prevReviews != nil {
-					if ev := reviewTransitionEvent(rec.Repo, rec.Number, w.prData[key], prevReviews, merged, nil, ""); ev != nil {
-						w.enqueuePREventLocked("pr_review", *ev)
-					}
 				}
 				w.reviewsData[key] = merged
 			}
@@ -917,6 +918,11 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 		rec.HeadSHA = info.HeadSHA
 		rec.MergeCommitSHA = info.MergeCommitSHA
 	}
+	// Persist the notification watermark (issue #518) alongside the
+	// in-memory mirror: the envelope is rebuilt from the in-memory maps on
+	// every write-through, so without this the watermarks would be dropped
+	// on each flush.
+	env.Notified = w.prNotified[key]
 	env.Files = w.filesData[key]
 	env.Reviews = w.reviewsData[key]
 	if env.Pull != nil && env.Pull.HeadSHA != "" {
@@ -1061,6 +1067,11 @@ func (w *TaskWatcher) pruneUnreferencedLocked(cards []*taskCard) {
 	for key := range w.reviewsData {
 		if !livePRs[key] {
 			delete(w.reviewsData, key)
+		}
+	}
+	for key := range w.prNotified {
+		if !livePRs[key] {
+			delete(w.prNotified, key)
 		}
 	}
 	for key := range w.checksData {
