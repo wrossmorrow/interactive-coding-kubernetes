@@ -783,6 +783,13 @@ func prLine(repo string, prNumber int) string {
 // pkg/hub validBoardRepo; duplicated because pkg/hub imports pkg/hub/notify
 // and cannot be imported back).
 func validRepoSlug(repo string) bool {
+	// repo arrives unvalidated from the create request / daemon flush, so
+	// cap it at the longest possible GitHub owner/name slug (39 + 1 + 100
+	// bytes); a giant charset-valid slug would otherwise push the mrkdwn
+	// section past Slack's 3000-char limit (invalid_blocks drops the alert).
+	if len(repo) > 140 {
+		return false
+	}
 	if !notifyRepoPattern.MatchString(repo) {
 		return false
 	}

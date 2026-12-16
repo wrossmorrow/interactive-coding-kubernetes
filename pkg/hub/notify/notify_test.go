@@ -762,6 +762,38 @@ func TestClosedWithPRNonGithubRepoRendersPlain(t *testing.T) {
 	}
 }
 
+func TestClosedWithPRGiantRepoSlugFallsBackToPlain(t *testing.T) {
+	// repo is stored verbatim from the create request / daemon flush with
+	// no length cap; a charset-valid but multi-KB slug must not reach the
+	// PR link (it would push the mrkdwn section past Slack's 3000-char
+	// limit and the whole alert would be dropped as invalid_blocks). The
+	// length cap in validRepoSlug must fall back to plain "PR #n".
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed",
+			"repo": "o/" + strings.Repeat("r", 4000), "pr_number": 123,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	section := lastBodyText(t, bodies[0])
+	if !strings.Contains(section, "PR #123") {
+		t.Errorf("giant-slug repo body missing plain PR text: %s", bodies[0])
+	}
+	if strings.Contains(section, "https://github.com/") || strings.Contains(section, strings.Repeat("r", 300)) {
+		t.Errorf("giant-slug repo must not render a PR link: %s", bodies[0])
+	}
+	if n := len([]rune(section)); n > 3000 {
+		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
+	}
+}
+
 func TestClosedContextLinesRender(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
