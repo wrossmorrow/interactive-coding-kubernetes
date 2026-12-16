@@ -684,10 +684,17 @@ func slackPayload(eventType string, f fields) map[string]any {
 		case "needs-attention":
 			title = "Session needs-attention"
 			// Slack's header block plain_text caps at 150 chars; the
-			// "Session needs-attention — " prefix is 26, so cap the reason at
-			// 124 runes or Slack rejects the whole payload (invalid_blocks).
-			if why := oneLine(firstNonEmpty(strings.TrimSpace(f.endReason), f.sessionErr), 124); why != "" {
-				title += " \u2014 " + slackEscape(why)
+			// "Session needs-attention — " prefix is 26, so cap the
+			// escaped reason at 124 runes or Slack rejects the whole
+			// payload (invalid_blocks). Escape BEFORE truncating:
+			// slackEscape expands &/< /> after oneLine() would have capped
+			// the raw text, so escaper-heavy reasons (common in daemon
+			// errors) would otherwise push the header past the limit.
+			// Escaping first bounds the final title regardless of content
+			// (oneLine still flattens whitespace; truncation may split an
+			// entity, harmless in plain_text).
+			if why := oneLine(slackEscape(firstNonEmpty(strings.TrimSpace(f.endReason), f.sessionErr)), 124); why != "" {
+				title += " \u2014 " + why
 			}
 		default:
 			title = fmt.Sprintf("Session %s", slackEscape(f.status))
