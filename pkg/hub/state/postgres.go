@@ -539,6 +539,16 @@ const migrationLockKey = "k8s-agents:state:migrations"
 // encoding cannot reject it (issue #527). Collisions between different
 // tuples are possible (64-bit hash) but only cause extra serialization of
 // unrelated keys, never incorrectness.
+//
+// Rolling-upgrade caveat: the lock-key domain changed from Postgres
+// hashtextextended to this Go-side FNV-1a, so during a rolling upgrade
+// old and new hub replicas compute different keys for the same logical
+// resource and briefly do not mutually serialize on advisory locks.
+// Exposure is narrow and self-resolving once the rollout completes:
+// updates to existing rows stay serialized by SELECT ... FOR UPDATE,
+// upserts are last-write-wins, and migration DDL is idempotent and
+// transactional. Schedule rollouts so hub replicas are not mixed-version
+// while writes are in flight when this matters.
 func advisoryLockKey(parts ...string) int64 {
 	h := fnv.New64a()
 	var lenBuf [8]byte
