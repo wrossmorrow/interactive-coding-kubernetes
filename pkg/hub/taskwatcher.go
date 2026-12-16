@@ -941,8 +941,17 @@ func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) b
 	// Poll-path pr_review transition (issue #511): the same derived-state
 	// flip the webhook review path detects, so a missed webhook delivery
 	// cannot swallow the notification. candidate == nil lets the latest new
-	// qualifying review drive the event.
-	reviewEvent := reviewTransitionEvent(repo, pr, prevPR, prevReviews, reviews, nil, "")
+	// qualifying review drive the event. A first-seen review list
+	// (prevReviews == nil) is deliberately excluded, mirroring pr_opened:
+	// without a Postgres board cache every tracked PR's reviews are
+	// first-seen on a cold boot, and deriving "unreviewed" →
+	// "approved" would re-post "PR approved" for every pre-existing
+	// approved PR on every hub restart. Real reviews are covered by the
+	// webhook path and by the next post-boot review change.
+	var reviewEvent *PRLifecycleEvent
+	if prevReviews != nil {
+		reviewEvent = reviewTransitionEvent(repo, pr, prevPR, prevReviews, reviews, nil, "")
+	}
 	w.reviewsData[fmt.Sprintf("%s#%d", repo, pr)] = reviews
 	if newETag != "" {
 		w.etags[key] = newETag

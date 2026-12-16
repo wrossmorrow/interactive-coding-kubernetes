@@ -226,7 +226,8 @@ func TestPollPathPREventDraftFlip(t *testing.T) {
 // TestPollPathPREventReview: the poll path detects the derived-review-state
 // flip (a NEW qualifying review, e.g. a webhook that never arrived) as a
 // pr_review event; re-fetched identical lists and non-qualifying reviews
-// publish nothing.
+// publish nothing. A first-seen review list (cold boot) publishes nothing:
+// pre-existing approved reviews must not re-notify on every hub restart.
 func TestPollPathPREventReview(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -247,37 +248,36 @@ func TestPollPathPREventReview(t *testing.T) {
 	if !w.fetchPRReviews(ctx, "o/r", 52) {
 		t.Fatal("first fetchPRReviews did not report a change")
 	}
-	evs := listLifecycleEvents(t, srv, "pr_review")
-	if len(evs) != 1 {
-		t.Fatalf("pr_review events = %d, want 1", len(evs))
-	}
-	p := decodeLifecycleEvent(t, evs[0])
-	if p.Repo != "o/r" || p.PRNumber != 52 || p.Action != "approved" || p.Reviewer != "rev" {
-		t.Fatalf("pr_review payload = %+v", p)
-	}
-	if p.Title != "Review PR" || p.HTMLURL != "https://github.com/o/r/pull/52" {
-		t.Fatalf("pr_review identity = %+v", p)
+	// First-seen reviews (cold boot) must not fire: pre-existing approved
+	// reviews re-posting on every hub restart is the storm the pr_opened
+	// prev != nil guard exists to prevent.
+	if evs := listLifecycleEvents(t, srv, "pr_review"); len(evs) != 0 {
+		t.Fatalf("first-seen approved reviews published %d pr_review events, want 0 (cold-boot storm guard)", len(evs))
 	}
 
 	// Re-fetched identical list: no re-notification.
 	w.fetchPRReviews(ctx, "o/r", 52)
-	if evs := listLifecycleEvents(t, srv, "pr_review"); len(evs) != 1 {
-		t.Fatalf("re-fetched reviews published %d pr_review events, want 1 total", len(evs))
+	if evs := listLifecycleEvents(t, srv, "pr_review"); len(evs) != 0 {
+		t.Fatalf("re-fetched reviews published %d pr_review events, want 0 total", len(evs))
 	}
 
-	// A newer CHANGES_REQUESTED review flips the derived state: one more
-	// event with that reviewer.
+	// A newer CHANGES_REQUESTED review flips the derived state: one event
+	// with that reviewer, carrying the cached PR identity.
 	f.mu.Lock()
 	f.reviews = append(f.reviews, PullReview{ID: 778, State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-01T02:00:00Z"})
 	f.reviews[1].User.Login = "boss"
 	f.mu.Unlock()
 	w.fetchPRReviews(ctx, "o/r", 52)
-	evs = listLifecycleEvents(t, srv, "pr_review")
-	if len(evs) != 2 {
-		t.Fatalf("pr_review events = %d, want 2", len(evs))
+	evs := listLifecycleEvents(t, srv, "pr_review")
+	if len(evs) != 1 {
+		t.Fatalf("pr_review events = %d, want 1", len(evs))
 	}
-	if p := decodeLifecycleEvent(t, evs[1]); p.Action != "changes_requested" || p.Reviewer != "boss" {
+	p := decodeLifecycleEvent(t, evs[0])
+	if p.Repo != "o/r" || p.PRNumber != 52 || p.Action != "changes_requested" || p.Reviewer != "boss" {
 		t.Fatalf("changes_requested payload = %+v", p)
+	}
+	if p.Title != "Review PR" || p.HTMLURL != "https://github.com/o/r/pull/52" {
+		t.Fatalf("pr_review identity = %+v", p)
 	}
 
 	// A COMMENTED review that leaves the derived state unchanged publishes
@@ -287,8 +287,8 @@ func TestPollPathPREventReview(t *testing.T) {
 	f.reviews[2].User.Login = "nit"
 	f.mu.Unlock()
 	w.fetchPRReviews(ctx, "o/r", 52)
-	if evs := listLifecycleEvents(t, srv, "pr_review"); len(evs) != 2 {
-		t.Fatalf("commented review published %d pr_review events, want 2 total", len(evs))
+	if evs := listLifecycleEvents(t, srv, "pr_review"); len(evs) != 1 {
+		t.Fatalf("commented review published %d pr_review events, want 1 total", len(evs))
 	}
 }
 
