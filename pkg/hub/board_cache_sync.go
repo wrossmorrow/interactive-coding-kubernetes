@@ -927,8 +927,8 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	// Persist the notification watermark (issue #518) alongside the
 	// in-memory mirror: the envelope is rebuilt from the in-memory maps on
 	// every write-through, so without this the watermarks would be dropped
-	// on each flush. The stored row's watermark is then merged back max-wise
-	// below (read-modify-write) before the upsert lands.
+	// on each flush. The stored row's watermark is merged back max-wise
+	// atomically below (store-side UpdatePR) before the row is written.
 	env.Notified = w.prNotified[key]
 	env.Files = w.filesData[key]
 	env.Reviews = w.reviewsData[key]
@@ -962,43 +962,66 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 		rec.Data = b
 	}
 	w.mu.Unlock()
-	// Watermark read-modify-write (issue #518): the read/apply side merges
-	// watermarks max-wise (applyBoardSnapshotLocked), so the write side must
-	// too. A replica whose peer catch-up (peer-sync is drop-on-slow) has not
+	// Watermark merge (issue #518): the read/apply side merges watermarks
+	// max-wise (applyBoardSnapshotLocked), so the write side must too. A
+	// replica whose peer catch-up (peer-sync is drop-on-slow) has not
 	// applied a peer's newer row yet would otherwise persist its older (or
 	// zero) mark verbatim and silently regress the shared row; the next
-	// restart would hydrate the regressed mark and could re-notify. Load the
-	// stored row and merge its Notified max-wise into the envelope (the
-	// in-memory mirror follows). Fail-open: a load error persists verbatim
-	// — the watermark is repaired by the next catch-up, and a broken store
-	// degrades to today's behavior, not a stalled write.
-	if stored, ok, err := store.LoadPR(ctx, repo, pr); err == nil && ok && len(stored.Data) > 0 {
-		var seen prCacheEnvelope
-		if json.Unmarshal(stored.Data, &seen) == nil && seen.Notified != (prNotifyMark{}) {
-			w.mu.Lock()
-			w.prNotified[key] = mergeNotifyMark(w.prNotified[key], seen.Notified)
-			w.mu.Unlock()
+	// restart would hydrate the regressed mark and could re-notify.
+	// UpdatePR performs the merge atomically at the store: mutate runs
+	// between a locked read of the stored row and the write, under one row
+	// lock (Postgres transaction; memory-store mutex), so no other replica
+	// (or writer on this replica) can slip a newer mark in between and have
+	// it overwritten — the application-level LoadPR + UpsertPR
+	// read-modify-write this replaces left exactly that cross-replica race.
+	// Fail-open as before: a store error persists nothing (the watermark is
+	// repaired by the next catch-up), and an undecodable stored envelope is
+	// written verbatim rather than stalling the sweep.
+	var storedMark prNotifyMark
+	if err := store.UpdatePR(ctx, repo, pr, func(existing *state.PRCacheRecord) state.PRCacheRecord {
+		// Re-read the *current* in-memory mark: env.Notified is the snapshot
+		// from above, and a concurrent webhook/poll on this replica may have
+		// advanced w.prNotified[key] since (e.g. fetchPRReviews flipping
+		// Opened or a new LastReviewID). Taking w.mu inside the store's
+		// critical section is safe: no code path holds w.mu across a store
+		// call, so store-lock → watcher-lock is the only ordering in play.
+		w.mu.Lock()
+		current := w.prNotified[key]
+		w.mu.Unlock()
+		merged := current
+		if existing != nil && len(existing.Data) > 0 {
+			var seen prCacheEnvelope
+			if json.Unmarshal(existing.Data, &seen) == nil {
+				if seen.Notified != (prNotifyMark{}) {
+					storedMark = seen.Notified
+				}
+				merged = mergeNotifyMark(seen.Notified, current)
+			}
 		}
-	} else if err != nil {
-		log.Printf("board poll: pre-write watermark merge for %s#%d: %v", repo, pr, err)
-	}
-	// Fold the *current* in-memory mark in right before the write: env.Notified
-	// is a snapshot taken before the LoadPR round-trip, and a concurrent
-	// webhook/poll on this replica may have advanced w.prNotified[key] since
-	// (e.g. fetchPRReviews flipping Opened or a new LastReviewID). Persisting
-	// the stale snapshot would let this last-writer-wins UpsertPR overwrite
-	// the newer mark, and a restart would re-hydrate the regressed mark and
-	// re-notify. (Cross-replica LoadPR/UpsertPR interleavings remain inherently
-	// non-atomic without a SQL-side max or transaction.)
-	w.mu.Lock()
-	if env.Notified != w.prNotified[key] {
-		env.Notified = w.prNotified[key]
-		if b, err := json.Marshal(env); err == nil {
-			rec.Data = b
+		if merged == env.Notified {
+			return rec
 		}
+		mergedEnv := env
+		mergedEnv.Notified = merged
+		b, err := json.Marshal(mergedEnv)
+		if err != nil {
+			return rec
+		}
+		out := rec
+		out.Data = b
+		return out
+	}); err != nil {
+		return err
 	}
-	w.mu.Unlock()
-	return store.UpsertPR(ctx, rec)
+	// Follow the in-memory mirror to the stored watermark: the peer's newer
+	// mark (learned just now) must not be re-notified by this replica, and
+	// the next write-through must not persist a regressed envelope.
+	if storedMark != (prNotifyMark{}) {
+		w.mu.Lock()
+		w.prNotified[key] = mergeNotifyMark(w.prNotified[key], storedMark)
+		w.mu.Unlock()
+	}
+	return nil
 }
 
 // claimDueRepos registers the discovered repos with the shared board cache

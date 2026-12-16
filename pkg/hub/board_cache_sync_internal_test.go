@@ -1047,8 +1047,8 @@ func TestBoardCacheSyncResolvedUnreleasedChipDeleteMarksChanged(t *testing.T) {
 	}
 }
 
-// failingUpsertStore wraps a BoardCacheStore and can toggle UpsertPR failures
-// to test the fail-open invalidation flush: flushReleaseInvalidation must
+// failingUpsertStore wraps a BoardCacheStore and can toggle write failures
+// (UpsertPR / UpdatePR) to test the fail-open invalidation flush: flushReleaseInvalidation must
 // keep the pending entry AND the skip key when the cleared row never reached
 // the store, and retry on the next flush once writes succeed again.
 type failingUpsertStore struct {
@@ -1064,6 +1064,15 @@ func (s *failingUpsertStore) UpsertPR(ctx context.Context, rec state.PRCacheReco
 		return errors.New("store down")
 	}
 	return s.BoardCacheStore.UpsertPR(ctx, rec)
+}
+
+func (s *failingUpsertStore) UpdatePR(ctx context.Context, repo string, number int, mutate func(*state.PRCacheRecord) state.PRCacheRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fail {
+		return errors.New("store down")
+	}
+	return s.BoardCacheStore.UpdatePR(ctx, repo, number, mutate)
 }
 
 func (s *failingUpsertStore) setFail(v bool) {

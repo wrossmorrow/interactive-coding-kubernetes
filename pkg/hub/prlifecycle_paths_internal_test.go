@@ -868,14 +868,7 @@ func TestPruneKeepsNotificationWatermarks(t *testing.T) {
 	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
 		t.Fatalf("upsertPRCacheErr: %v", err)
 	}
-	stored, ok, err := store.LoadPR(ctx, "o/r", 52)
-	if err != nil || !ok {
-		t.Fatalf("LoadPR after re-add = (%+v, %v, %v)", stored, ok, err)
-	}
-	var env prCacheEnvelope
-	if err := json.Unmarshal(stored.Data, &env); err != nil {
-		t.Fatalf("decode stored envelope: %v", err)
-	}
+	env := loadPRCacheEnvelope(t, store, "o/r", 52)
 	if !env.Notified.Opened {
 		t.Fatalf("re-add write-through persisted %+v, want the Opened watermark kept", env.Notified)
 	}
@@ -914,14 +907,7 @@ func TestUpsertPRCacheErrMergesStoreWatermark(t *testing.T) {
 	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
 		t.Fatalf("upsertPRCacheErr: %v", err)
 	}
-	stored, ok, err := store.LoadPR(ctx, "o/r", 52)
-	if err != nil || !ok {
-		t.Fatalf("LoadPR = (%+v, %v, %v)", stored, ok, err)
-	}
-	var env prCacheEnvelope
-	if err := json.Unmarshal(stored.Data, &env); err != nil {
-		t.Fatalf("decode stored envelope: %v", err)
-	}
+	env := loadPRCacheEnvelope(t, store, "o/r", 52)
 	if env.Notified != peerMark {
 		t.Fatalf("write-through regressed the store watermark: %+v, want %+v", env.Notified, peerMark)
 	}
@@ -940,38 +926,31 @@ func TestUpsertPRCacheErrMergesStoreWatermark(t *testing.T) {
 	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
 		t.Fatalf("second upsertPRCacheErr: %v", err)
 	}
-	stored, _, err = store.LoadPR(ctx, "o/r", 52)
-	if err != nil {
-		t.Fatalf("LoadPR: %v", err)
-	}
-	env = prCacheEnvelope{}
-	if err := json.Unmarshal(stored.Data, &env); err != nil {
-		t.Fatalf("decode stored envelope: %v", err)
-	}
+	env = loadPRCacheEnvelope(t, store, "o/r", 52)
 	if env.Notified != fresh {
 		t.Fatalf("second write-through persisted %+v, want the newer local %+v", env.Notified, fresh)
 	}
 }
 
-// loadPRHookStore wraps a BoardCacheStore and invokes a hook when LoadPR is
-// called, simulating a concurrent same-replica watermark advance during the
-// write-through's LoadPR round-trip.
-type loadPRHookStore struct {
+// updatePRHookStore wraps a BoardCacheStore and invokes a hook when UpdatePR
+// is called, simulating a concurrent same-replica watermark advance during
+// the write-through's store round-trip.
+type updatePRHookStore struct {
 	state.BoardCacheStore
-	onLoadPR func(repo string, number int)
+	onUpdatePR func(repo string, number int)
 }
 
-func (s loadPRHookStore) LoadPR(ctx context.Context, repo string, number int) (*state.PRCacheRecord, bool, error) {
-	if s.onLoadPR != nil {
-		s.onLoadPR(repo, number)
+func (s updatePRHookStore) UpdatePR(ctx context.Context, repo string, number int, mutate func(*state.PRCacheRecord) state.PRCacheRecord) error {
+	if s.onUpdatePR != nil {
+		s.onUpdatePR(repo, number)
 	}
-	return s.BoardCacheStore.LoadPR(ctx, repo, number)
+	return s.BoardCacheStore.UpdatePR(ctx, repo, number, mutate)
 }
 
 // TestUpsertPRCacheErrFoldsConcurrentLocalMark pins the same-replica
 // monotonicity of the write-through: a webhook/poll that advances
 // w.prNotified[key] while upsertPRCacheErr is between its envelope snapshot
-// and the UpsertPR must not have its newer mark overwritten by the stale
+// and the store write must not have its newer mark overwritten by the stale
 // snapshot — the row would regress and a restart would re-notify.
 func TestUpsertPRCacheErrFoldsConcurrentLocalMark(t *testing.T) {
 	t.Parallel()
@@ -981,7 +960,7 @@ func TestUpsertPRCacheErrFoldsConcurrentLocalMark(t *testing.T) {
 		t.Parallel()
 		var w *TaskWatcher
 		store := state.NewMemoryBoardCacheStore()
-		srv, wRet, _ := newLifecycleEnv(t, WithBoardCache(loadPRHookStore{store, func(repo string, number int) {
+		srv, wRet, _ := newLifecycleEnv(t, WithBoardCache(updatePRHookStore{store, func(repo string, number int) {
 			// Concurrent advance during the round-trip (e.g. fetchPRReviews).
 			w.mu.Lock()
 			key := repo + "#" + strconv.Itoa(number)
@@ -1003,7 +982,7 @@ func TestUpsertPRCacheErrFoldsConcurrentLocalMark(t *testing.T) {
 		t.Parallel()
 		var w *TaskWatcher
 		store := state.NewMemoryBoardCacheStore()
-		srv, wRet, _ := newLifecycleEnv(t, WithBoardCache(loadPRHookStore{store, func(repo string, number int) {
+		srv, wRet, _ := newLifecycleEnv(t, WithBoardCache(updatePRHookStore{store, func(repo string, number int) {
 			w.mu.Lock()
 			key := repo + "#" + strconv.Itoa(number)
 			w.prNotified[key] = mergeNotifyMark(w.prNotified[key], prNotifyMark{Merged: true})

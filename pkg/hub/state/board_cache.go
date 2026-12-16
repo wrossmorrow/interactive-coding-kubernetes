@@ -38,15 +38,21 @@ type BoardCacheStore interface {
 	UpsertRepo(ctx context.Context, rec RepoCacheRecord) error
 	UpsertIssue(ctx context.Context, rec IssueCacheRecord) error
 	UpsertPR(ctx context.Context, rec PRCacheRecord) error
-	// LoadPR returns the stored PR row keyed by (repo, number); ok is false
-	// (nil error, nil record) when no row exists. It exists for the hub's
-	// read-modify-write of the notification watermark (issue #518): the
-	// envelope in Data is last-write-wins, but the hub merges the stored
-	// watermark into its own max-wise before writing, so a replica that has
-	// not caught up with a peer's newer row cannot regress the shared
-	// watermark. Single-row by design: the write-through path must not pay
-	// for a full snapshot load.
-	LoadPR(ctx context.Context, repo string, number int) (*PRCacheRecord, bool, error)
+	// UpdatePR atomically read-modify-writes the PR row keyed by (repo,
+	// number): mutate receives the stored record (nil when no row exists)
+	// and returns the record to persist, all under one row lock — Postgres
+	// runs one transaction (SELECT ... FOR UPDATE, then UPDATE; guarded
+	// INSERT for a missing row), the memory store holds its mutex. It exists
+	// for the hub's notification-watermark merge (issue #518): because the
+	// read and the write happen in the same critical section, a peer replica
+	// can never slip a write between them and have the result silently
+	// overwritten (the LoadPR + UpsertPR read-modify-write this replaces
+	// left that exact cross-replica race). mutate must be a pure function of
+	// the stored record. The ETag-preserving merge of UpsertPR still applies
+	// (stored kinds survive an ETag-less write-through; an incoming kind
+	// wins), and the store keys the row by (repo, number) regardless of the
+	// keys carried on mutate's return value.
+	UpdatePR(ctx context.Context, repo string, number int, mutate func(existing *PRCacheRecord) PRCacheRecord) error
 	// RegisterRepos idempotently registers discovered repos for work
 	// claiming, refreshing each repo's registration timestamp (the
 	// ClaimDueRepo freshness window). Newly inserted rows are immediately
@@ -461,17 +467,34 @@ func (m *MemoryBoardCacheStore) UpsertPR(_ context.Context, rec PRCacheRecord) e
 	return nil
 }
 
-// LoadPR implements BoardCacheStore: returns a copy of the stored PR row
-// (nil, false, nil when absent). The row's ChangedAt provenance is not
-// carried on PRCacheRecord, so the copy is the payload as upserted.
-func (m *MemoryBoardCacheStore) LoadPR(_ context.Context, repo string, number int) (*PRCacheRecord, bool, error) {
+// UpdatePR implements BoardCacheStore: the read-modify-write of the stored
+// PR row happens entirely under the store mutex, so a concurrent upsert
+// (same replica or another in-process caller) can never interleave between
+// mutate's read and the write. A missing row calls mutate(nil). The ETag
+// merge of UpsertPR applies to an existing row (stored kinds survive an
+// ETag-less mutate result; an incoming kind wins).
+func (m *MemoryBoardCacheStore) UpdatePR(_ context.Context, repo string, number int, mutate func(*PRCacheRecord) PRCacheRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if rec, ok := m.prs[prKey(repo, number)]; ok {
-		rec = rec.clone()
-		return &rec, true, nil
+	key := prKey(repo, number)
+	var existing *PRCacheRecord
+	if old, ok := m.prs[key]; ok {
+		e := old.clone()
+		existing = &e
 	}
-	return nil, false, nil
+	rec := mutate(existing)
+	if existing != nil {
+		rec.ETags = mergeStringMaps(existing.ETags, rec.ETags)
+	}
+	if m.prs == nil {
+		m.prs = map[string]PRCacheRecord{}
+	}
+	m.prs[key] = rec.clone()
+	if m.prChanged == nil {
+		m.prChanged = map[string]time.Time{}
+	}
+	m.prChanged[key] = time.Now()
+	return nil
 }
 
 // LoadBoardCache implements BoardCacheStore, returning a deep copy of the

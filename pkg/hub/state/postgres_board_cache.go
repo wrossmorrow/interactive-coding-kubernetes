@@ -116,6 +116,9 @@ ON CONFLICT (repo, number) DO UPDATE SET
 	fetched_at = EXCLUDED.fetched_at,
 	changed_at = now()`
 
+// boardUpsertPRSQL is the last-write-wins upsert variant; the UpdatePR path
+// (below) uses the keyed statements instead so the hub's watermark merge can
+// run between a locked read and a locked write.
 const boardUpsertPRSQL = `INSERT INTO pull_requests (
 	repo, number, state, merged, head_sha, merge_commit_sha,
 	release_tag, release_resolved, etags, data, fetched_at
@@ -237,39 +240,119 @@ func (s *PostgresBoardCacheStore) UpsertPR(ctx context.Context, rec PRCacheRecor
 	return upsertPRCache(ctx, s.pool, rec)
 }
 
-// boardLoadPRSQL is the single-row variant of boardLoadPRsSQL: keyed fetch
-// for the hub's watermark read-modify-write before a write-through.
-const boardLoadPRSQL = `SELECT repo, number, state, merged, head_sha, merge_commit_sha,
+// boardPRForUpdateSQL is the keyed single-row fetch under FOR UPDATE: the
+// read half of UpdatePR's transaction (the lock serializes concurrent
+// UpdatePR/UpsertPR writers on the same row).
+const boardPRForUpdateSQL = `SELECT repo, number, state, merged, head_sha, merge_commit_sha,
 	release_tag, release_resolved, etags, data, fetched_at
-FROM pull_requests WHERE repo = $1 AND number = $2`
+FROM pull_requests WHERE repo = $1 AND number = $2 FOR UPDATE`
 
-// LoadPR implements BoardCacheStore: selects the single PR row keyed on
-// (repo, number); (nil, false, nil) when no row exists.
-func (s *PostgresBoardCacheStore) LoadPR(ctx context.Context, repo string, number int) (*PRCacheRecord, bool, error) {
-	return loadPRCacheOne(ctx, s.pool, repo, number)
+// boardInsertPRNoConflictSQL is UpdatePR's insert path: the row's missing-
+// row candidate insert. ON CONFLICT DO NOTHING (not DO UPDATE) so a row
+// created concurrently is never clobbered by mutate(nil)'s output — the
+// transaction re-reads under FOR UPDATE and re-applies mutate instead.
+const boardInsertPRNoConflictSQL = `INSERT INTO pull_requests (
+	repo, number, state, merged, head_sha, merge_commit_sha,
+	release_tag, release_resolved, etags, data, fetched_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, now()))
+ON CONFLICT (repo, number) DO NOTHING`
+
+// boardUpdatePRRowSQL is UpdatePR's write half: the mutate result over the
+// row locked by boardPRForUpdateSQL (the ETag merge already happened in Go
+// against the stored row's kinds).
+const boardUpdatePRRowSQL = `UPDATE pull_requests SET
+	state = $3, merged = $4, head_sha = $5, merge_commit_sha = $6,
+	release_tag = $7, release_resolved = $8, etags = $9, data = $10,
+	fetched_at = COALESCE($11, now()), changed_at = now()
+WHERE repo = $1 AND number = $2`
+
+// UpdatePR implements BoardCacheStore: one transaction that applies mutate
+// to the stored row under FOR UPDATE (see the interface doc for the race it
+// closes). A missing row takes a guarded INSERT; a row created concurrently
+// with the miss is re-read under the lock and mutate is re-applied to it.
+func (s *PostgresBoardCacheStore) UpdatePR(ctx context.Context, repo string, number int, mutate func(*PRCacheRecord) PRCacheRecord) error {
+	return updatePRCache(ctx, s.pool, repo, number, mutate)
 }
 
-func loadPRCacheOne(ctx context.Context, q boardCacheQuerier, repo string, number int) (*PRCacheRecord, bool, error) {
-	rows, err := q.Query(ctx, boardLoadPRSQL, repo, number)
+func updatePRCache(ctx context.Context, st boardCacheTxStarter, repo string, number int, mutate func(*PRCacheRecord) PRCacheRecord) error {
+	if repo == "" {
+		return errors.New("state: UpdatePR requires a repo key")
+	}
+	if mutate == nil {
+		return errors.New("state: UpdatePR requires a mutate func")
+	}
+	tx, err := st.Begin(ctx)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return nil, false, err
-		}
-		return nil, false, nil
+	if err := updatePRCacheTx(ctx, tx, repo, number, mutate); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
 	}
-	rec, err := scanPRCacheRow(rows)
-	if err != nil {
-		return nil, false, err
-	}
-	return &rec, true, nil
+	return tx.Commit(ctx)
 }
 
-// scanPRCacheRow scans one pull_requests row (shared by the incremental
-// snapshot load and the keyed single-row LoadPR).
+func updatePRCacheTx(ctx context.Context, tx pgx.Tx, repo string, number int, mutate func(*PRCacheRecord) PRCacheRecord) error {
+	existing, found, err := selectPRForUpdate(ctx, tx, repo, number)
+	if err != nil {
+		return err
+	}
+	if found {
+		return updatePRCacheRow(ctx, tx, repo, number, mergePRETags(existing, mutate(&existing)))
+	}
+	tag, err := tx.Exec(ctx, boardInsertPRNoConflictSQL, prCacheRowArgs(repo, number, mutate(nil))...)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	// The insert lost a race: another writer created the row between our
+	// miss and our INSERT. Lock it and apply mutate to the *stored* record
+	// so a concurrent (possibly newer) watermark survives.
+	existing, found, err = selectPRForUpdate(ctx, tx, repo, number)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errors.New("state: UpdatePR: PR row vanished between statements")
+	}
+	return updatePRCacheRow(ctx, tx, repo, number, mergePRETags(existing, mutate(&existing)))
+}
+
+func selectPRForUpdate(ctx context.Context, tx pgx.Tx, repo string, number int) (PRCacheRecord, bool, error) {
+	rec, err := scanPRCacheRow(tx.QueryRow(ctx, boardPRForUpdateSQL, repo, number))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PRCacheRecord{}, false, nil
+	}
+	if err != nil {
+		return PRCacheRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+// mergePRETags applies UpsertPR's ETag-preserving merge to a mutate result
+// over the stored row: stored kinds an ETag-less result omits survive, an
+// incoming kind wins.
+func mergePRETags(existing, rec PRCacheRecord) PRCacheRecord {
+	rec.ETags = mergeStringMaps(existing.ETags, rec.ETags)
+	return rec
+}
+
+func prCacheRowArgs(repo string, number int, rec PRCacheRecord) []any {
+	return []any{
+		repo, number, rec.State, rec.Merged, rec.HeadSHA, rec.MergeCommitSHA,
+		rec.ReleaseTag, rec.ReleaseResolved, boardETagsJSON(rec.ETags), boardJSONPayload(rec.Data),
+		boardNullTime(rec.FetchedAt),
+	}
+}
+
+func updatePRCacheRow(ctx context.Context, tx pgx.Tx, repo string, number int, rec PRCacheRecord) error {
+	_, err := tx.Exec(ctx, boardUpdatePRRowSQL, prCacheRowArgs(repo, number, rec)...)
+	return err
+}
+
+// scanPRCacheRow scans one pull_requests row (shared by the snapshot load).
 func scanPRCacheRow(row pgx.Row) (PRCacheRecord, error) {
 	var (
 		rec   PRCacheRecord
