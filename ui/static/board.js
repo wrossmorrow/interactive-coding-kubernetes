@@ -1258,10 +1258,23 @@ function applyBoardTaskHash() {
   renderActiveBoardView(lastBoardData);
 }
 
+// #task/ deep links (e.g. the Slack "Open task" notification link) are only
+// honored on the factory/flow views until the landing view follows the hash
+// (#514). Off those views, surface a toast instead of silently dropping the
+// link so recipients know why the card did not open.
+function warnTaskHashUnsupported() {
+  if (isBoardFamilyView()) return;
+  if (!(location.hash || "").startsWith("#task/")) return;
+  toast("Task deep link ignored: task cards open in the Factory or Flow view — switch view and reopen the link.");
+}
+
 // The factory view honors only #task/ hashes; #s/<id> is the sessions view's
 // and is ignored here (issue #280).
 function handleBoardHashChange() {
-  if (!isBoardFamilyView()) return;
+  if (!isBoardFamilyView()) {
+    warnTaskHashUnsupported();
+    return;
+  }
   applyBoardTaskHash();
 }
 window.onhashchange = handleBoardHashChange;

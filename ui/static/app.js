@@ -2927,6 +2927,10 @@ async function boot() {
   // Fire-and-forget: populate #tb-egress count + reason-based grant links.
   if (typeof refreshEgressSummary === "function") void refreshEgressSummary();
   connectHubEvents();
+  // Off the board-family views a #task/ hash would otherwise be dropped in
+  // silence (the landing view only follows the hash once #514 lands); toast
+  // so notification deep links never silently no-op.
+  warnTaskHashUnsupported();
   if (isBoardFamilyView()) {
     await loadBoard();
     // Restore a #task/<repo>/<anchor> Card Detail deep link once the board

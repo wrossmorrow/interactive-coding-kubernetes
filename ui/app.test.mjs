@@ -6505,6 +6505,25 @@ test("boot restores Card Detail from a #task hash while the factory view is stor
   assert.equal(boardCardEls(env).length, 0, "board list stays unmounted while the deep-linked detail is open");
 });
 
+test("boot on a non-board view toasts that a #task deep link is ignored (#514 dependency)", async () => {
+  // The default landing view is sessions and does not honor #task/ hashes
+  // until #514 lands; the notification deep link must not no-op silently.
+  const env = await bootApp({ hash: CARD_DETAIL_HASH });
+  const stack = env.element("#toast-stack");
+  assert.ok(stack, "toast stack exists on the sessions view");
+  assert.ok(textTree(stack).includes("Task deep link ignored"), "ignored-task-link toast shown on boot");
+});
+
+test("hashchange to a #task link on the sessions view toasts instead of silently no-oping", async () => {
+  const env = await bootApp();
+  env.location.hash = CARD_DETAIL_HASH;
+  env.fireHashChange();
+  const stack = env.element("#toast-stack");
+  assert.ok(stack, "toast stack exists");
+  assert.ok(textTree(stack).includes("Task deep link ignored"), "ignored-task-link toast shown on hashchange");
+  assert.ok(!env.element("#view-factory").classList.contains("active"), "view unchanged: the hash is surfaced, not acted on");
+});
+
 test("clicks on inner card controls never open Card Detail (issue #280)", async () => {
   const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard() });
   await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
