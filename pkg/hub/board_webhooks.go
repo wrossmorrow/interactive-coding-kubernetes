@@ -2,11 +2,14 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 )
 
 // ---------- GitHub webhook → board cache write-through ----------
@@ -216,6 +219,7 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%d", repo, pr.Number)
 	changed := false
+	prMerged := false
 	if cached := w.prData[key]; cached != nil {
 		// Stale guard (mirrors webhookIssue): a cached PR strictly newer
 		// than the payload wins, so a GitHub retry that lands after the
@@ -239,15 +243,20 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 					cached.MergedAt = info.MergedAt
 				}
 				changed = true
+				prMerged = true
 			}
 			w.mu.Unlock()
 			if changed {
 				w.upsertPRCache(ctx, repo, pr.Number)
 				w.broadcastWebhookUpdate()
+				if prMerged {
+					w.publishPREvent("pr_merged", prLifecycleEvent(repo, pr.Number, info, "merged", ""))
+				}
 			}
 			return
 		}
 	}
+	prev := w.prData[key]
 	if cached := w.prData[key]; cached != nil && cached.Merged && !info.Merged {
 		info.Merged = true
 		info.State = "closed"
@@ -259,12 +268,60 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		}
 	}
 	changed = !jsonDeepEqual(w.prData[key], info)
+	// PR lifecycle transitions (issue #511): computed old-vs-new so webhook
+	// retries and stale deliveries never re-notify. A first-seen "opened"
+	// delivery, a draft → ready flip, and the cached Merged false → true
+	// flip (merge-monotonic guards above already prevent demotions) are the
+	// only real transitions; the events publish outside w.mu below.
+	action := strings.ToLower(strings.TrimSpace(pr.Action))
+	prOpened := prev == nil && action == "opened"
+	if !prOpened && prev != nil && action == "ready_for_review" && prev.Draft && !info.Draft {
+		prOpened = true
+	}
+	prMerged = prev != nil && !prev.Merged && info.Merged
 	w.prData[key] = info
 	w.mu.Unlock()
 	if changed {
 		w.upsertPRCache(ctx, repo, pr.Number)
 		w.broadcastWebhookUpdate()
+		switch {
+		case prOpened:
+			w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, action, ""))
+		case prMerged:
+			w.publishPREvent("pr_merged", prLifecycleEvent(repo, pr.Number, info, "merged", ""))
+		}
 	}
+}
+
+// prLifecycleEvent builds the pr_opened/pr_review/pr_merged event payload
+// from a PullInfo. Action names the transition; reviewer is set for pr_review
+// events only (the PR itself carries no actor).
+func prLifecycleEvent(repo string, number int, p *PullInfo, action, reviewer string) PRLifecycleEvent {
+	ev := PRLifecycleEvent{Repo: repo, PRNumber: number, Action: action, Reviewer: reviewer}
+	if p != nil {
+		ev.Title = p.Title
+		ev.HTMLURL = p.HTMLURL
+		ev.Head = p.Head
+		ev.Base = p.Base
+		ev.ChangedFiles = p.ChangedFiles
+		ev.Additions = p.Additions
+		ev.Deletions = p.Deletions
+	}
+	return ev
+}
+
+// publishPREvent emits one PR lifecycle event (pr_opened / pr_review /
+// pr_merged, issue #511) on the hub event log with the Repo envelope set.
+// publishEvent is non-blocking; the caller must NOT hold w.mu.
+func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
+	if w.hub == nil {
+		return
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	w.hub.publishEvent(events.Event{Type: evType, Repo: ev.Repo, Payload: json.RawMessage(b)})
 }
 
 // webhookReview applies a "pull_request_review" event payload to reviewsData,
@@ -295,6 +352,9 @@ func (w *TaskWatcher) webhookReview(ctx context.Context, rv *GitHubWebhookReview
 	}
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%d", repo, rv.PullRequest.Number)
+	prevReviews := w.reviewsData[key]
+	prevPR := w.prData[key]
+	dismissed := strings.EqualFold(strings.TrimSpace(rv.Action), "dismissed")
 	for i := range w.reviewsData[key] {
 		if w.reviewsData[key][i].ID != review.ID {
 			continue
@@ -333,11 +393,36 @@ func (w *TaskWatcher) webhookReview(ctx context.Context, rv *GitHubWebhookReview
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
 	changed := !jsonDeepEqual(w.reviewsData[key], list)
+	// pr_review transition (issue #511): a NEW qualifying review (new ID,
+	// not dismissed, not a re-delivery) whose submission flips the derived
+	// review state to approved/changes_requested. Re-delivered IDs and
+	// dismissed deliveries publish nothing.
+	var reviewEvent *PRLifecycleEvent
+	if !dismissed && (strings.EqualFold(review.State, "APPROVED") || strings.EqualFold(review.State, "CHANGES_REQUESTED")) {
+		isNew := true
+		for i := range prevReviews {
+			if prevReviews[i].ID == review.ID {
+				isNew = false
+				break
+			}
+		}
+		newState := deriveReviewState(list)
+		if isNew && (newState == "approved" || newState == "changes_requested") && newState != deriveReviewState(prevReviews) {
+			ev := prLifecycleEvent(repo, rv.PullRequest.Number, prevPR, newState, rv.User.Login)
+			if ev.HTMLURL == "" {
+				ev.HTMLURL = rv.PullRequest.HTMLURL
+			}
+			reviewEvent = &ev
+		}
+	}
 	w.reviewsData[key] = list
 	w.mu.Unlock()
 	if changed {
 		w.upsertPRCache(ctx, repo, rv.PullRequest.Number)
 		w.broadcastWebhookUpdate()
+	}
+	if reviewEvent != nil {
+		w.publishPREvent("pr_review", *reviewEvent)
 	}
 }
 

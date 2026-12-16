@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,12 +43,16 @@ import (
 // Recognized filter tokens (comma-separated configuration surface, e.g.
 // "needs-attention,egress_denied,deployment_updated"). needs-attention and
 // closed are predicates on session_updated events (the session status must
-// match); egress_denied and deployment_updated gate whole event types.
+// match); egress_denied, deployment_updated, pr_opened, pr_review, and
+// pr_merged gate whole event types.
 const (
 	FilterNeedsAttention          = "needs-attention"
 	FilterClosed                  = "closed"
 	FilterEgressDenied            = "egress_denied"
 	FilterDeploymentUpdated       = "deployment_updated"
+	FilterPROpened                = "pr_opened"
+	FilterPRReview                = "pr_review"
+	FilterPRMerged                = "pr_merged"
 	DefaultDedupCooldown          = 10 * time.Minute
 	DefaultDeliverTimeout         = 10 * time.Second
 	DefaultRetryBaseDelay         = 1 * time.Second
@@ -78,8 +83,9 @@ type Config struct {
 	EventLog        events.EventLog
 	SlackWebhookURL string
 	// Filters is the comma-separated allowlist ("needs-attention",
-	// "closed", "egress_denied", "deployment_updated"). Empty = all
-	// recognized filters; unrecognized tokens are ignored (logged).
+	// "closed", "egress_denied", "deployment_updated", "pr_opened",
+	// "pr_review", "pr_merged"). Empty = all recognized filters;
+	// unrecognized tokens are ignored (logged).
 	Filters string
 	// PublicURL is the hub public base URL (SESSION_PUBLIC_URL); when set,
 	// session events carry a deep link to the hub session view.
@@ -195,7 +201,7 @@ func parseFilters(raw string) map[string]bool {
 	f := map[string]bool{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated} {
+		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged} {
 			f[tok] = true
 		}
 		return f
@@ -206,7 +212,7 @@ func parseFilters(raw string) map[string]bool {
 			continue
 		}
 		switch tok {
-		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated:
+		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged:
 			f[tok] = true
 		default:
 			log.Printf("notify: ignoring unrecognized filter %q", tok)
@@ -260,6 +266,12 @@ type fields struct {
 	deployment  string // deployment tag/environment summary
 	link        string // hub session deep link (empty when no PublicURL/session)
 	taskLink    string // hub board task deep link (empty when no PublicURL/repo/PR/issue)
+	prTitle     string // PR title (pr_opened/pr_review/pr_merged)
+	prURL       string // PR html_url (pr_opened/pr_review/pr_merged)
+	reviewer    string // review submitter login (pr_review)
+	changed     int    // changed files (pr_merged)
+	additions   int    // added lines (pr_merged)
+	deletions   int    // deleted lines (pr_merged)
 }
 
 // handle processes one event: filter first (cheap), then the leader gate,
@@ -272,7 +284,7 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 	if !n.ensureLeader(ctx) {
 		return
 	}
-	key := strings.Join([]string{dedupIdentity(ev, f), ev.Type, f.status, f.host, f.reason, f.deployment}, "|")
+	key := strings.Join([]string{dedupIdentity(ev, f), ev.Type, f.status, f.host, f.reason, f.deployment, prDedupIdentity(ev, f)}, "|")
 	if n.suppressed(key) {
 		return
 	}
@@ -287,13 +299,32 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 // threadKey returns the Slack thread correlation key for an event (issue
 // #505): session-scoped events (session_updated, egress_denied) map to the
 // session id, so their notifications thread into one root message per
-// session. Hub-global events without session context (deployment_updated,
+// session. PR lifecycle events (issue #511) thread under one root per
+// repo#N, so a PR's opened/review/merged notifications share a conversation.
+// Hub-global events without session or PR context (deployment_updated,
 // board_updated) return "": they always post as roots.
 func threadKey(ev events.Event, f fields) string {
 	switch ev.Type {
 	case "session_updated", "egress_denied":
 		if f.sessionID != "" {
 			return f.sessionID
+		}
+	case "pr_opened", "pr_review", "pr_merged":
+		if repo := firstNonEmpty(f.repo, ev.Repo); repo != "" && f.prNumber > 0 {
+			return "pr:" + repo + "#" + strconv.Itoa(f.prNumber)
+		}
+	}
+	return ""
+}
+
+// prDedupIdentity returns the repo#N identity of PR lifecycle events (issue
+// #511; "" for every other event) so distinct PRs in the same repo never
+// suppress each other within the dedup cooldown.
+func prDedupIdentity(ev events.Event, f fields) string {
+	switch ev.Type {
+	case "pr_opened", "pr_review", "pr_merged":
+		if id := firstNonEmpty(f.repo, ev.Repo); id != "" && f.prNumber > 0 {
+			return id + "#" + strconv.Itoa(f.prNumber)
 		}
 	}
 	return ""
@@ -409,6 +440,47 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			repo:       firstNonEmpty(d.Repo, ev.Repo),
 			status:     d.Status,
 			deployment: strings.TrimSpace(strings.Join(nonEmpty([]string{d.Tag, d.Environment}), " ")),
+		}
+		return f, true
+	case "pr_opened", "pr_review", "pr_merged":
+		var filter string
+		switch ev.Type {
+		case "pr_opened":
+			filter = FilterPROpened
+		case "pr_review":
+			filter = FilterPRReview
+		case "pr_merged":
+			filter = FilterPRMerged
+		}
+		if !n.filters[filter] {
+			return fields{}, false
+		}
+		var p struct {
+			Repo         string `json:"repo"`
+			PRNumber     int    `json:"pr_number"`
+			Title        string `json:"title"`
+			HTMLURL      string `json:"html_url"`
+			Action       string `json:"action"`
+			Head         string `json:"head"`
+			Base         string `json:"base"`
+			Reviewer     string `json:"reviewer"`
+			ChangedFiles int    `json:"changed_files"`
+			Additions    int    `json:"additions"`
+			Deletions    int    `json:"deletions"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return fields{}, false
+		}
+		f := fields{
+			repo:      firstNonEmpty(p.Repo, ev.Repo),
+			prNumber:  p.PRNumber,
+			prTitle:   p.Title,
+			prURL:     p.HTMLURL,
+			status:    p.Action,
+			reviewer:  p.Reviewer,
+			changed:   p.ChangedFiles,
+			additions: p.Additions,
+			deletions: p.Deletions,
 		}
 		return f, true
 	default:
@@ -781,6 +853,29 @@ func slackPayload(eventType string, f fields) map[string]any {
 		if f.status != "" {
 			lines = append(lines, fmt.Sprintf("*Status:* %s", slackEscape(f.status)))
 		}
+	case "pr_opened", "pr_review", "pr_merged":
+		lines = append(lines, prEventLine(f))
+		switch eventType {
+		case "pr_opened":
+			title = "PR opened"
+			if f.status == "ready_for_review" {
+				lines = append(lines, "Draft \u2192 ready for review")
+			}
+		case "pr_review":
+			if f.status == "changes_requested" {
+				title = "PR changes requested"
+			} else {
+				title = "PR approved"
+			}
+			if f.reviewer != "" {
+				lines = append(lines, fmt.Sprintf("by @%s", slackEscape(f.reviewer)))
+			}
+		case "pr_merged":
+			title = "PR merged"
+			if f.changed > 0 || f.additions > 0 || f.deletions > 0 {
+				lines = append(lines, fmt.Sprintf("%d files +%d/\u2212%d", f.changed, f.additions, f.deletions))
+			}
+		}
 	default:
 		title = eventType
 	}
@@ -813,6 +908,29 @@ func slackPayload(eventType string, f fields) map[string]any {
 			{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": body}},
 		},
 	}
+}
+
+// prEventLine renders the PR identity line for pr_opened/pr_review/
+// pr_merged events (issue #511): a live <url|title (#N)> link, falling back
+// to plain "PR #N" text when no safe URL is available. The link URL comes
+// from the event's html_url only when it matches the strict github.com PR
+// pattern below, else it is constructed from the validated repo slug and PR
+// number — nothing dynamic reaches the mrkdwn unescaped (the title is
+// escaped and capped).
+var prURLPattern = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+$`)
+
+func prEventLine(f fields) string {
+	label := fmt.Sprintf("PR #%d", f.prNumber)
+	if t := oneLine(slackEscape(strings.TrimSpace(f.prTitle)), 120); t != "" {
+		label = fmt.Sprintf("%s (#%d)", t, f.prNumber)
+	}
+	if prURLPattern.MatchString(f.prURL) {
+		return fmt.Sprintf("<%s|%s>", f.prURL, label)
+	}
+	if validRepoSlug(f.repo) {
+		return fmt.Sprintf("<https://github.com/%s/pull/%d|%s>", f.repo, f.prNumber, label)
+	}
+	return label
 }
 
 // prLine renders the linked pull request: a live <url|label> link when the

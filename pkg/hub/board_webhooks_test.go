@@ -906,3 +906,198 @@ func TestBoardWebhookStaleMergedApplied(t *testing.T) {
 	e.assertNoFetcherCalls(t)
 	e.assertNoSpawns(t)
 }
+
+// ---------- PR lifecycle events (issue #511) ----------
+//
+// Each real PR transition (opened, draft → ready, approve, merge) must
+// publish exactly one typed event on the hub event log; re-delivered,
+// stale, and dismissed deliveries must publish nothing.
+
+// wbPREvent is one decoded pr_opened / pr_review / pr_merged payload.
+type wbPREvent struct {
+	Repo         string `json:"repo"`
+	PRNumber     int    `json:"pr_number"`
+	Title        string `json:"title"`
+	HTMLURL      string `json:"html_url"`
+	Action       string `json:"action"`
+	Head         string `json:"head"`
+	Base         string `json:"base"`
+	Reviewer     string `json:"reviewer"`
+	ChangedFiles int    `json:"changed_files"`
+	Additions    int    `json:"additions"`
+	Deletions    int    `json:"deletions"`
+}
+
+// prEvents lists the hub event log's events of one type.
+func (e *boardWebhookEnv) prEvents(t *testing.T, evType string) []events.Event {
+	t.Helper()
+	evs, err := e.srv.EventLog().List(context.Background(), events.EventFilter{Type: evType, Limit: 100})
+	if err != nil {
+		t.Fatalf("list %s events: %v", evType, err)
+	}
+	return evs
+}
+
+// decodePREvent decodes one lifecycle event payload.
+func decodePREvent(t *testing.T, ev events.Event) wbPREvent {
+	t.Helper()
+	var p wbPREvent
+	if err := json.Unmarshal(ev.Payload, &p); err != nil {
+		t.Fatalf("decode %s payload %s: %v", ev.Type, ev.Payload, err)
+	}
+	return p
+}
+
+// TestBoardWebhookPREventOpened: a first-seen "opened" delivery publishes
+// exactly one pr_opened event; a re-delivered identical body publishes
+// nothing (changed/stale guards hold).
+func TestBoardWebhookPREventOpened(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	body := `{"action":"opened","pull_request":{"number":52,"title":"Webhook PR","state":"open","draft":false,` +
+		`"html_url":"https://github.com/o/r/pull/52","changed_files":3,"additions":9,"deletions":1,` +
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`
+	e.post(t, "pull_request", body)
+
+	evs := e.prEvents(t, "pr_opened")
+	if len(evs) != 1 {
+		t.Fatalf("pr_opened events = %d, want 1", len(evs))
+	}
+	p := decodePREvent(t, evs[0])
+	if p.Repo != "o/r" || p.PRNumber != 52 || p.Action != "opened" {
+		t.Fatalf("pr_opened payload = %+v", p)
+	}
+	if p.Title != "Webhook PR" || p.HTMLURL != "https://github.com/o/r/pull/52" {
+		t.Fatalf("pr_opened payload title/url = %+v", p)
+	}
+	if p.Head != "bot/issue-52" || p.Base != "main" {
+		t.Fatalf("pr_opened payload head/base = %+v", p)
+	}
+	if evs[0].Repo != "o/r" {
+		t.Fatalf("pr_opened envelope repo = %q, want o/r", evs[0].Repo)
+	}
+
+	// Re-delivered identical body: no cache change, no re-notification.
+	e.post(t, "pull_request", body)
+	if evs := e.prEvents(t, "pr_opened"); len(evs) != 1 {
+		t.Fatalf("re-delivered opened published %d pr_opened events, want 1 total", len(evs))
+	}
+}
+
+// TestBoardWebhookPREventReadyForReview: a draft → ready transition
+// publishes pr_opened with the ready_for_review action; a repeat of the same
+// ready body publishes nothing more.
+func TestBoardWebhookPREventReadyForReview(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.post(t, "pull_request", `{"action":"opened","pull_request":{"number":52,"title":"Draft thing","state":"open","draft":true,`+
+		`"html_url":"https://github.com/o/r/pull/52","base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	if evs := e.prEvents(t, "pr_opened"); len(evs) != 1 || decodePREvent(t, evs[0]).Action != "opened" {
+		t.Fatalf("draft opened events = %+v, want one opened", e.prEvents(t, "pr_opened"))
+	}
+	ready := `{"action":"ready_for_review","pull_request":{"number":52,"title":"Draft thing","state":"open","draft":false,` +
+		`"html_url":"https://github.com/o/r/pull/52","base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`
+	e.post(t, "pull_request", ready)
+	evs := e.prEvents(t, "pr_opened")
+	if len(evs) != 2 {
+		t.Fatalf("pr_opened events = %d, want 2 (opened + ready)", len(evs))
+	}
+	if p := decodePREvent(t, evs[1]); p.Action != "ready_for_review" || p.PRNumber != 52 {
+		t.Fatalf("ready_for_review payload = %+v", p)
+	}
+	// Re-delivered ready body: no further notification.
+	e.post(t, "pull_request", ready)
+	if evs := e.prEvents(t, "pr_opened"); len(evs) != 2 {
+		t.Fatalf("re-delivered ready published %d pr_opened events, want 2 total", len(evs))
+	}
+}
+
+// TestBoardWebhookPREventMerged: the cached Merged false → true flip
+// publishes exactly one pr_merged event (with diff stats); a re-delivered
+// merge body publishes nothing more.
+func TestBoardWebhookPREventMerged(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.post(t, "pull_request", `{"action":"opened","pull_request":{"number":52,"title":"Merge me","state":"open","draft":false,`+
+		`"html_url":"https://github.com/o/r/pull/52","base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	merged := `{"action":"closed","pull_request":{"number":52,"title":"Merge me","state":"closed",` +
+		`"merged":true,"merged_at":"2026-01-02T12:00:00Z","merge_commit_sha":"m52",` +
+		`"changed_files":3,"additions":9,"deletions":1,` +
+		`"html_url":"https://github.com/o/r/pull/52","base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`
+	e.post(t, "pull_request", merged)
+
+	evs := e.prEvents(t, "pr_merged")
+	if len(evs) != 1 {
+		t.Fatalf("pr_merged events = %d, want 1", len(evs))
+	}
+	p := decodePREvent(t, evs[0])
+	if p.PRNumber != 52 || p.Action != "merged" || p.Title != "Merge me" {
+		t.Fatalf("pr_merged payload = %+v", p)
+	}
+	if p.ChangedFiles != 3 || p.Additions != 9 || p.Deletions != 1 {
+		t.Fatalf("pr_merged stats = %+v", p)
+	}
+	// Re-delivered merge body: merge-monotonic guard makes it a no-op.
+	e.post(t, "pull_request", merged)
+	if evs := e.prEvents(t, "pr_merged"); len(evs) != 1 {
+		t.Fatalf("re-delivered merge published %d pr_merged events, want 1 total", len(evs))
+	}
+}
+
+// TestBoardWebhookPREventReview: a new APPROVED review that flips the
+// derived review state publishes one pr_review event with the reviewer;
+// re-delivered review IDs, COMMENTED reviews, and dismissed deliveries
+// publish nothing.
+func TestBoardWebhookPREventReview(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.post(t, "pull_request", `{"action":"opened","pull_request":{"number":52,"title":"Review me","state":"open","draft":false,`+
+		`"html_url":"https://github.com/o/r/pull/52","base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	approve := `{"action":"submitted","review":{"id":777,"state":"APPROVED","body":"lgtm","commit_id":"h52",` +
+		`"html_url":"https://github.com/o/r/pull/52#review-777","submitted_at":"2026-01-01T01:00:00Z",` +
+		`"user":{"login":"rev"},"pull_request":{"number":52,"html_url":"https://github.com/o/r/pull/52"}},"repository":{"full_name":"o/r"}}`
+	e.post(t, "pull_request_review", approve)
+
+	evs := e.prEvents(t, "pr_review")
+	if len(evs) != 1 {
+		t.Fatalf("pr_review events = %d, want 1", len(evs))
+	}
+	p := decodePREvent(t, evs[0])
+	if p.Repo != "o/r" || p.PRNumber != 52 || p.Action != "approved" || p.Reviewer != "rev" {
+		t.Fatalf("pr_review payload = %+v", p)
+	}
+	if p.Title != "Review me" || p.HTMLURL != "https://github.com/o/r/pull/52" {
+		t.Fatalf("pr_review identity = %+v", p)
+	}
+	if evs[0].Repo != "o/r" {
+		t.Fatalf("pr_review envelope repo = %q, want o/r", evs[0].Repo)
+	}
+
+	// Re-delivered review ID: suppressed.
+	e.post(t, "pull_request_review", approve)
+	// COMMENTED review: derived state leaves approved, but commented is not
+	// a qualifying transition — no pr_review.
+	e.post(t, "pull_request_review", `{"action":"submitted","review":{"id":778,"state":"COMMENTED","body":"nit",`+
+		`"submitted_at":"2026-01-01T02:00:00Z","user":{"login":"nit"},"pull_request":{"number":52}},"repository":{"full_name":"o/r"}}`)
+	// Dismissed delivery of the comment: terminal, no event.
+	e.post(t, "pull_request_review", `{"action":"dismissed","review":{"id":778,"state":"COMMENTED",`+
+		`"submitted_at":"2026-01-01T02:00:00Z","user":{"login":"nit"},"pull_request":{"number":52}},"repository":{"full_name":"o/r"}}`)
+	// Re-approval after the dismissal must NOT resurrect: the dismissed ID
+	// is cached DISMISSED, so the replay hits the stale guard.
+	e.post(t, "pull_request_review", approve)
+	if evs := e.prEvents(t, "pr_review"); len(evs) != 1 {
+		t.Fatalf("pr_review events = %d, want 1 total (re-deliveries/comment/dismissal silent)", len(evs))
+	}
+
+	// A fresh CHANGES_REQUESTED review flips approved → changes_requested:
+	// exactly one more pr_review.
+	e.post(t, "pull_request_review", `{"action":"submitted","review":{"id":779,"state":"CHANGES_REQUESTED","body":"fix up",`+
+		`"submitted_at":"2026-01-01T03:00:00Z","user":{"login":"boss"},"pull_request":{"number":52}},"repository":{"full_name":"o/r"}}`)
+	evs = e.prEvents(t, "pr_review")
+	if len(evs) != 2 {
+		t.Fatalf("pr_review events = %d, want 2", len(evs))
+	}
+	if p := decodePREvent(t, evs[1]); p.Action != "changes_requested" || p.Reviewer != "boss" {
+		t.Fatalf("changes_requested payload = %+v", p)
+	}
+}
