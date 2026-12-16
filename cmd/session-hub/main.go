@@ -30,6 +30,7 @@ import (
 	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
@@ -516,6 +517,16 @@ func main() {
 		boardPollLock = state.NewPostgresBoardPollLeaderLock(pgStore)
 	}
 
+	// Slack thread correlation store (issue #505): Postgres-backed when
+	// --database-url is configured, so a session's Slack thread survives hub
+	// restarts and is shared across replicas. Nil without Postgres: the
+	// notifier falls back to its in-memory per-replica map (threads may
+	// re-root on replica change — documented known limitation).
+	var notifyThreads notify.ThreadStore
+	if pgStore != nil {
+		notifyThreads = state.NewPostgresNotifyThreadStore(pgStore, notify.DefaultThreadTTL)
+	}
+
 	srv = hub.NewServer(hub.Config{
 		Store: store,
 		// StateStore is nil unless --database-url is set, so NewServer keeps
@@ -557,6 +568,7 @@ func main() {
 		NotifySlackWebhookURL:    strings.TrimSpace(*notifySlackWebhookURL),
 		NotifyFilters:            strings.TrimSpace(*notifyFilters),
 		NotifyLeaderLock:         boardPollLock,
+		NotifyThreadStore:        notifyThreads,
 	})
 	if strings.TrimSpace(*notifySlackWebhookURL) != "" {
 		log.Printf("hub outbound notifier enabled (Slack webhook, filters=%q)", strings.TrimSpace(*notifyFilters))

@@ -1,0 +1,221 @@
+package state
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// fakeNotifyRow is a pgx.Row serving a canned (channel, thread_ts) pair.
+type fakeNotifyRow struct {
+	channel string
+	ts      string
+	err     error
+}
+
+func (r *fakeNotifyRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if len(dest) != 2 {
+		return errors.New("fakeNotifyRow: expected two scan targets")
+	}
+	*dest[0].(*string) = r.channel
+	*dest[1].(*string) = r.ts
+	return nil
+}
+
+// fakeNotifyQuerier records the SQL/args the lookup path sends and returns a
+// canned row; zero-infra substitute for *pgxpool.Pool.QueryRow.
+type fakeNotifyQuerier struct {
+	sqls []string
+	args [][]any
+	row  pgx.Row
+}
+
+func (f *fakeNotifyQuerier) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	f.sqls = append(f.sqls, sql)
+	f.args = append(f.args, args)
+	return f.row
+}
+
+// fakeNotifyExecer records the SQL/args the upsert path sends.
+type fakeNotifyExecer struct {
+	sqls []string
+	args [][]any
+	err  error
+}
+
+func (f *fakeNotifyExecer) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	f.sqls = append(f.sqls, sql)
+	f.args = append(f.args, args)
+	return pgconn.NewCommandTag("INSERT 0 1"), f.err
+}
+
+// TestNotifyThreadLookupSQLShape pins the lookup path without a live
+// database: the query filters on thread_key AND an updated_at cutoff (the
+// TTL is enforced in SQL against a caller-computed cutoff), an expired or
+// absent row scans as ok=false with a nil error (the notifier opens a fresh
+// root), and real errors surface to the caller (which fails open).
+func TestNotifyThreadLookupSQLShape(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cutoff := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	q := &fakeNotifyQuerier{row: &fakeNotifyRow{channel: "C1", ts: "111.222"}}
+	channel, ts, ok, err := lookupNotifyThread(ctx, q, "sess-1", cutoff)
+	if err != nil || !ok {
+		t.Fatalf("lookup = (%q, %q, %v, %v); want a hit", channel, ts, ok, err)
+	}
+	if channel != "C1" || ts != "111.222" {
+		t.Errorf("lookup = (%q, %q), want (C1, 111.222)", channel, ts)
+	}
+	if len(q.sqls) != 1 || !strings.Contains(q.sqls[0], "notify_threads") ||
+		!strings.Contains(q.sqls[0], "thread_key = $1") || !strings.Contains(q.sqls[0], "updated_at >= $2") {
+		t.Fatalf("unexpected lookup SQL: %v", q.sqls)
+	}
+	if len(q.args) != 1 || len(q.args[0]) != 2 || q.args[0][0] != any("sess-1") || q.args[0][1] != any(cutoff) {
+		t.Fatalf("lookup args = %v, want [sess-1 cutoff]", q.args[0])
+	}
+
+	// An expired/absent row (pgx.ErrNoRows) is ok=false, never an error.
+	q2 := &fakeNotifyQuerier{row: &fakeNotifyRow{err: pgx.ErrNoRows}}
+	if _, _, ok, err := lookupNotifyThread(ctx, q2, "sess-1", cutoff); err != nil || ok {
+		t.Fatalf("absent lookup = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+
+	// Query failures surface (the notifier fails open).
+	boom := errors.New("boom")
+	q3 := &fakeNotifyQuerier{row: &fakeNotifyRow{err: boom}}
+	if _, _, _, err := lookupNotifyThread(ctx, q3, "sess-1", cutoff); !errors.Is(err, boom) {
+		t.Fatalf("lookup err = %v, want %v", err, boom)
+	}
+}
+
+// TestNotifyThreadUpsertSQLShape pins the upsert path: a single trivially
+// keyed INSERT ... ON CONFLICT (thread_key) upsert (last-write-wins, TTL
+// restart via updated_at), with the exec error surfacing to the caller.
+func TestNotifyThreadUpsertSQLShape(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	ex := &fakeNotifyExecer{}
+	if err := upsertNotifyThread(ctx, ex, "sess-1", "C1", "111.222"); err != nil {
+		t.Fatal(err)
+	}
+	if len(ex.sqls) != 1 {
+		t.Fatalf("upsert = %d statements, want 1", len(ex.sqls))
+	}
+	sql := ex.sqls[0]
+	if !strings.Contains(sql, "INSERT INTO notify_threads") || !strings.Contains(sql, "ON CONFLICT (thread_key) DO UPDATE") {
+		t.Fatalf("unexpected upsert SQL: %s", sql)
+	}
+	if len(ex.args) != 1 || len(ex.args[0]) != 3 ||
+		ex.args[0][0] != any("sess-1") || ex.args[0][1] != any("C1") || ex.args[0][2] != any("111.222") {
+		t.Fatalf("upsert args = %v, want [sess-1 C1 111.222]", ex.args[0])
+	}
+
+	boom := errors.New("boom")
+	ex2 := &fakeNotifyExecer{err: boom}
+	if err := upsertNotifyThread(ctx, ex2, "k", "c", "t"); !errors.Is(err, boom) {
+		t.Fatalf("upsert err = %v, want %v", err, boom)
+	}
+}
+
+// TestMigration007CreatesNotifyThreads pins the new migration's identity:
+// version 7 exists among the embedded migrations and creates the
+// notify_threads table (runMigrations applies it alongside 001–006).
+func TestMigration007CreatesNotifyThreads(t *testing.T) {
+	t.Parallel()
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, m := range migrations {
+		if m.version != 7 {
+			continue
+		}
+		found = true
+		if !strings.Contains(m.sql, "CREATE TABLE IF NOT EXISTS notify_threads") {
+			t.Errorf("migration %s does not create notify_threads: %s", m.name, m.sql)
+		}
+		if !strings.Contains(m.sql, "thread_key TEXT PRIMARY KEY") {
+			t.Errorf("migration %s does not key notify_threads on thread_key: %s", m.name, m.sql)
+		}
+	}
+	if !found {
+		t.Fatal("no migration version 7 found")
+	}
+}
+
+// TestNewPostgresNotifyThreadStoreSharesPool mirrors the board lock /
+// deployment store pool-sharing tests: the thread store must reuse the state
+// store's pool (pointer identity), fall back to the 7-day default TTL on
+// ttl <= 0, and never own (or close) the pool.
+func TestNewPostgresNotifyThreadStoreSharesPool(t *testing.T) {
+	t.Parallel()
+	pgStore := &PostgresStateStore{}
+	s := NewPostgresNotifyThreadStore(pgStore, 0)
+	if s.pool != pgStore.pool {
+		t.Fatal("thread store did not share the state store pool (pointer identity)")
+	}
+	if s.ttl != 7*24*time.Hour {
+		t.Errorf("default ttl = %v, want 7*24h", s.ttl)
+	}
+	custom := NewPostgresNotifyThreadStore(pgStore, time.Hour)
+	if custom.ttl != time.Hour {
+		t.Errorf("custom ttl = %v, want 1h", custom.ttl)
+	}
+}
+
+// --- Integration tests (gated on TEST_DATABASE_URL; skipped by just check) ---
+
+// TestPostgresNotifyThreadStoreRoundTrip exercises put/lookup, the
+// upsert-overwrite path, and TTL expiry against a live database.
+func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
+	pgStore := testStore(t)
+	s := NewPostgresNotifyThreadStore(pgStore, 0)
+	ctx := context.Background()
+	key := "itest-" + t.Name()
+
+	if _, _, ok, err := s.Lookup(ctx, key); err != nil || ok {
+		t.Fatalf("absent Lookup = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+	if err := s.Put(ctx, key, "C1", "111.222"); err != nil {
+		t.Fatal(err)
+	}
+	channel, ts, ok, err := s.Lookup(ctx, key)
+	if err != nil || !ok || channel != "C1" || ts != "111.222" {
+		t.Fatalf("Lookup = (%q, %q, %v, %v), want (C1, 111.222, true, nil)", channel, ts, ok, err)
+	}
+	// Upsert on the same key overwrites (re-root refresh), never duplicates.
+	if err := s.Put(ctx, key, "C2", "333.444"); err != nil {
+		t.Fatal(err)
+	}
+	channel, ts, ok, err = s.Lookup(ctx, key)
+	if err != nil || !ok || channel != "C2" || ts != "333.444" {
+		t.Fatalf("Lookup after re-root = (%q, %q, %v, %v), want (C2, 333.444, true, nil)", channel, ts, ok, err)
+	}
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM notify_threads WHERE thread_key = $1`, key).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("rows for key = %d, want 1 (upsert must not duplicate)", n)
+	}
+
+	// A store with a ~zero TTL treats the row as expired (fresh root): back
+	// the row's updated_at out beyond any sane TTL, deterministically.
+	if _, err := s.pool.Exec(ctx, `UPDATE notify_threads SET updated_at = now() - interval '30 days' WHERE thread_key = $1`, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := s.Lookup(ctx, key); err != nil || ok {
+		t.Fatalf("expired Lookup = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+}

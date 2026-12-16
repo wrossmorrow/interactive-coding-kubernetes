@@ -1,7 +1,17 @@
-// Package notify implements the opt-in hub outbound notifier (issue #504):
-// a bounded background loop that subscribes to the hub event log, filters
-// events through a configured allowlist, suppresses repeats within a
-// cooldown, and delivers the survivors to a Slack incoming-webhook sink.
+// Package notify implements the opt-in hub outbound notifier (issue #504,
+// extended by issue #505): a bounded background loop that subscribes to the
+// hub event log, filters events through a configured allowlist, suppresses
+// repeats within a cooldown, and delivers the survivors to a Slack
+// incoming-webhook sink. Session-scoped events are correlated into Slack
+// threads (issue #505): the first event for a session opens a root message
+// and later filtered events for the same session reply into it via thread_ts,
+// with the mapping persisted through an optional ThreadStore (Postgres
+// backing survives restarts; the default is an in-memory per-replica map).
+// Threading requires the sink's success response to carry a message ts: it
+// does when the webhook response is JSON {ok, channel, ts}, but a plain
+// Slack incoming webhook replies with text/plain "ok" and no ts — with a
+// plain webhook threading is inert (one root per event, the pre-#505
+// behavior) and the missing ts is logged once.
 //
 // The notifier is inert unless a sink is configured (hub.Config
 // NotifySlackWebhookURL): hub.Server then starts exactly one goroutine per
@@ -40,6 +50,7 @@ const (
 	DefaultDedupCooldown          = 10 * time.Minute
 	DefaultDeliverTimeout         = 10 * time.Second
 	DefaultRetryBaseDelay         = 1 * time.Second
+	DefaultThreadTTL              = 7 * 24 * time.Hour
 	maxDeliverAttempts            = 3
 	maxDedupKeys                  = 4096
 	maxLoggedBodyBytes      int64 = 4 << 10
@@ -81,6 +92,14 @@ type Config struct {
 	RetryBaseDelay time.Duration
 	// Now supplies the dedup clock (tests); nil = time.Now.
 	Now func() time.Time
+	// ThreadStore persists the session → Slack-thread mapping (issue #505);
+	// nil = the built-in in-memory per-replica store (a hub restart or
+	// replica change may re-root a conversation — documented known
+	// limitation). Postgres-backed stores live in pkg/hub/state.
+	ThreadStore ThreadStore
+	// ThreadTTL is how long a thread mapping stays valid before a fresh
+	// root is opened; zero = DefaultThreadTTL (7 days).
+	ThreadTTL time.Duration
 }
 
 // Notifier subscribes to the hub event log and delivers filtered events to
@@ -97,10 +116,13 @@ type Notifier struct {
 	cooldown   time.Duration
 	retryDelay time.Duration
 	now        func() time.Time
+	threads    ThreadStore
 
 	// leader state: run-goroutine only (no lock needed).
-	heldRelease     func()
-	leaderErrLogged bool
+	heldRelease      func()
+	leaderErrLogged  bool
+	threadErrLogged  bool
+	threadNoTsLogged bool
 
 	dedupMu sync.Mutex
 	dedup   map[string]time.Time
@@ -138,6 +160,14 @@ func New(cfg Config) (*Notifier, error) {
 	if now == nil {
 		now = time.Now
 	}
+	threadTTL := cfg.ThreadTTL
+	if threadTTL <= 0 {
+		threadTTL = DefaultThreadTTL
+	}
+	threads := cfg.ThreadStore
+	if threads == nil {
+		threads = newMemoryThreadStore(threadTTL, now)
+	}
 	return &Notifier{
 		eventLog:   cfg.EventLog,
 		webhookURL: webhook,
@@ -148,6 +178,7 @@ func New(cfg Config) (*Notifier, error) {
 		cooldown:   cooldown,
 		retryDelay: retryDelay,
 		now:        now,
+		threads:    threads,
 		dedup:      map[string]time.Time{},
 	}, nil
 }
@@ -235,9 +266,24 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 	// Record the dedup key only after a successful post: a failed delivery
 	// must not burn the cooldown, or a Slack outage would silently swallow
 	// the alert until the cooldown expires.
-	if n.deliver(ctx, ev, f) {
+	if n.deliver(ctx, ev, f, threadKey(ev, f)) {
 		n.markDelivered(key)
 	}
+}
+
+// threadKey returns the Slack thread correlation key for an event (issue
+// #505): session-scoped events (session_updated, egress_denied) map to the
+// session id, so their notifications thread into one root message per
+// session. Hub-global events without session context (deployment_updated,
+// board_updated) return "": they always post as roots.
+func threadKey(ev events.Event, f fields) string {
+	switch ev.Type {
+	case "session_updated", "egress_denied":
+		if f.sessionID != "" {
+			return f.sessionID
+		}
+	}
+	return ""
 }
 
 // dedupIdentity prefers the session id, falling back to the repo so
@@ -410,12 +456,32 @@ func (n *Notifier) markDelivered(key string) {
 
 // deliver POSTs the Slack payload with a bounded per-attempt timeout and
 // bounded retries (maxDeliverAttempts with exponential backoff), then drops
-// the event. It reports whether delivery succeeded so the caller records the
-// dedup key only on success. It only ever runs on the notifier goroutine and
-// never surfaces an error to hub request handling. The webhook URL never
-// appears in logs.
-func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields) bool {
-	body, err := json.Marshal(slackPayload(ev.Type, f))
+// the event. When key is non-empty and a thread mapping exists, the post
+// carries thread_ts so the event replies into the session's root message
+// (issue #505); a stale-ts rejection from Slack (msg_ts/not_in_channel)
+// re-roots exactly once with a fresh root message — the re-root gets its own
+// attempt, never consuming the retry budget — whose ts then refreshes the
+// mapping. On success the response's channel/ts are recorded (when present)
+// so later events for the same key thread in. It reports whether delivery succeeded
+// so the caller records the dedup key only on success. It only ever runs on
+// the notifier goroutine and never surfaces an error to hub request handling.
+// The webhook URL never appears in logs.
+func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key string) bool {
+	payload := slackPayload(ev.Type, f)
+	threaded := false
+	if key != "" {
+		// The stored channel is informational (an incoming webhook always
+		// posts to its bound channel); thread_ts drives the reply.
+		_, threadTS, ok, err := n.threads.Lookup(ctx, key)
+		switch {
+		case err != nil:
+			n.logThreadErr("thread lookup", err)
+		case ok && threadTS != "":
+			threaded = true
+			payload["thread_ts"] = threadTS
+		}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		log.Printf("notify: marshal slack payload for %s: %v", ev.Type, err)
 		return false
@@ -430,26 +496,101 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields) bool 
 			case <-time.After(backoff):
 			}
 		}
-		lastErr = n.post(ctx, body)
-		if lastErr == nil {
+		res, err := n.post(ctx, body)
+		lastErr = err
+		if err == nil {
+			// Only a root post refreshes the mapping: the response ts of a
+			// threaded reply is the reply's ts, not the root's, and the
+			// root's TTL must not be perpetually extended by activity.
+			if !threaded {
+				n.recordThread(ctx, key, res)
+			}
 			return true
+		}
+		if threaded && errors.Is(err, errStaleThread) {
+			// The stored thread_ts is stale (message deleted / too old):
+			// re-root exactly once with a fresh root message; the success
+			// path below then refreshes the mapping. The re-root gets its
+			// own attempt: don't consume the retry budget for it, and a
+			// stale rejection on the last attempt must not drop the event.
+			log.Printf("notify: slack rejected stored thread_ts for %s; re-rooting", key)
+			delete(payload, "thread_ts")
+			threaded = false
+			attempt-- // loop post-statement restores the counter (safe: threaded is false now, so this branch cannot fire twice)
+			if body, err = json.Marshal(payload); err != nil {
+				log.Printf("notify: marshal slack payload for %s: %v", ev.Type, err)
+				return false
+			}
 		}
 	}
 	log.Printf("notify: dropping %s event after %d attempts: %v", ev.Type, maxDeliverAttempts, lastErr)
 	return false
 }
 
-// post performs one bounded delivery attempt. Non-2xx counts as a failure.
-func (n *Notifier) post(ctx context.Context, body []byte) error {
+// recordThread persists the root mapping after a successful ROOT post: when
+// the webhook response carries {ok, channel, ts}, later events for the same
+// key reply into ts. Keys without session context (hub-global events) and
+// threaded replies leave the mapping untouched. A 2xx response without a ts
+// (a plain Slack incoming webhook replies with text/plain "ok" and no ts;
+// only some gateway/sink shapes include it) leaves the mapping unset: the
+// feature degrades to one root per event (the pre-#505 behavior), and the
+// missing ts is logged once so silent no-op threading is observable in
+// production instead of failing silently.
+func (n *Notifier) recordThread(ctx context.Context, key string, res slackPostResult) {
+	if key == "" {
+		return
+	}
+	if res.TS == "" {
+		if !n.threadNoTsLogged {
+			n.threadNoTsLogged = true
+			log.Printf("notify: slack response for %s root post carried no ts (plain incoming webhooks reply 'ok'); thread correlation inactive until the sink returns a ts", key)
+		}
+		return
+	}
+	if err := n.threads.Put(ctx, key, res.Channel, res.TS); err != nil {
+		n.logThreadErr("thread record", err)
+	}
+}
+
+// logThreadErr logs the first thread-store failure only: a broken store
+// degrades threading (every event re-roots) but must never spam the log or
+// fail delivery.
+func (n *Notifier) logThreadErr(what string, err error) {
+	if !n.threadErrLogged {
+		n.threadErrLogged = true
+		log.Printf("notify: %s failed (continuing unthreaded): %v", what, err)
+	}
+}
+
+// slackPostResult is the parsed Slack webhook response. A JSON reply is
+// {"ok":true,"channel":...,"ts":...}; a plain incoming webhook replies with
+// text/plain "ok" and no ts (Channel/TS stay empty — thread correlation is
+// inert, delivery still succeeds).
+type slackPostResult struct {
+	Channel string
+	TS      string
+}
+
+// errStaleThread marks a Slack rejection of the stored thread_ts (msg_ts /
+// not_in_channel): the caller re-roots with a fresh root message.
+var errStaleThread = errors.New("notify: slack rejected the stored thread_ts")
+
+// post performs one bounded delivery attempt. Non-2xx counts as a failure;
+// a 2xx response carrying ok:false is a failure too (webhook errors can
+// arrive with 200). A body naming msg_ts/not_in_channel maps to
+// errStaleThread regardless of status. An empty or unparseable body (e.g.
+// the plain incoming webhook's text/plain "ok") is treated as success
+// without a recorded ts — delivery succeeds, threading stays inactive.
+func (n *Notifier) post(ctx context.Context, body []byte) (slackPostResult, error) {
 	rctx, cancel := context.WithTimeout(ctx, DefaultDeliverTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodPost, n.webhookURL, bytes.NewReader(body))
 	if err != nil {
 		var uerr *url.Error
 		if errors.As(err, &uerr) {
-			return uerr.Err
+			return slackPostResult{}, uerr.Err
 		}
-		return err
+		return slackPostResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := n.client.Do(req)
@@ -458,18 +599,33 @@ func (n *Notifier) post(ctx context.Context, body []byte) error {
 		if errors.As(err, &uerr) {
 			// url.Error embeds the full request URL (the secret webhook);
 			// unwrap it so failure logs never carry the secret.
-			return uerr.Err
+			return slackPostResult{}, uerr.Err
 		}
-		return err
+		return slackPostResult{}, err
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxLoggedBodyBytes))
+	var raw []byte
+	if resp.Body != nil {
+		raw, _ = io.ReadAll(io.LimitReader(resp.Body, maxLoggedBodyBytes))
 		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("slack webhook returned status %d", resp.StatusCode)
 	}
-	return nil
+	var parsed struct {
+		OK      *bool  `json:"ok"`
+		Channel string `json:"channel"`
+		TS      string `json:"ts"`
+		Error   string `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &parsed) // best effort: tolerate non-JSON bodies
+	res := slackPostResult{Channel: parsed.Channel, TS: parsed.TS}
+	if strings.Contains(parsed.Error, "msg_ts") || strings.Contains(parsed.Error, "not_in_channel") {
+		return res, errStaleThread
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return res, fmt.Errorf("slack webhook returned status %d", resp.StatusCode)
+	}
+	if parsed.OK != nil && !*parsed.OK {
+		return res, fmt.Errorf("slack webhook rejected payload: %s", parsed.Error)
+	}
+	return res, nil
 }
 
 // slackEscape escapes Slack's mrkdwn control characters (& -> &amp;,
