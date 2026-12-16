@@ -118,13 +118,10 @@ func TestIngestorEnabledTopology(t *testing.T) {
 	if !strings.Contains(hub, "--role=web") || !strings.Contains(hub, "--ingestor-url=http://session-hub-ingestor:8787") {
 		t.Errorf("hub Deployment missing --role=web/--ingestor-url, got:\n%s", hub)
 	}
-	for _, banned := range []string{"--wakeup-interval", "GITHUB_APP_ID", "SESSION_NOTIFY_SLACK_WEBHOOK_URL", "gh-app-key"} {
+	for _, banned := range []string{"--wakeup-interval", "GITHUB_APP_ID", "SESSION_NOTIFY_SLACK_WEBHOOK_URL", "gh-app-key", "GITHUB_WEBHOOK_SECRET"} {
 		if strings.Contains(hub, banned) {
 			t.Errorf("web replica must not carry %q (the ingestor owns it), got:\n%s", banned, hub)
 		}
-	}
-	if !strings.Contains(hub, "GITHUB_WEBHOOK_SECRET") {
-		t.Errorf("web replica keeps GITHUB_WEBHOOK_SECRET (webhook proxy), got:\n%s", hub)
 	}
 	if strings.Contains(hub, "component: ingestor") {
 		t.Errorf("hub must not carry the ingestor component label (selector overlap), got:\n%s", hub)

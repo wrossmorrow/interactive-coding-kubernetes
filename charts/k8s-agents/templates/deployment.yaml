@@ -371,7 +371,12 @@ spec:
                   name: {{ .Values.hub.tokenSigningKey.existingSecret }}
                   key: {{ .Values.hub.tokenSigningKey.secretKey | default "signing-key" }}
             {{- end }}
-            {{- if .Values.githubWebhook.existingSecret }}
+            {{- /* Issue #523 review: with the ingestor deployed the web role
+                   proxies deliveries verbatim and HMAC verification runs on
+                   the single writer, so the webhook secret belongs only on
+                   the ingestor — a compromised web replica must not be able
+                   to forge signed deliveries. */}}
+            {{- if and (not $ingestorEnabled) .Values.githubWebhook.existingSecret }}
             - name: GITHUB_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:

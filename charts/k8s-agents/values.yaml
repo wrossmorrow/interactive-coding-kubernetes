@@ -186,6 +186,8 @@ mcp:
 # existingSecret names an existing Secret, its key is injected as
 # GITHUB_WEBHOOK_SECRET and the /github/webhook endpoint is enabled.
 # Leave existingSecret empty to keep the endpoint disabled (404).
+# With hub.ingestor.enabled the secret lands only on the ingestor Deployment
+# (issue #523): web replicas proxy deliveries verbatim and never see it.
 githubWebhook:
   existingSecret: ""
   secretKey: secret
