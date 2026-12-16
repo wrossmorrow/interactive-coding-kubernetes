@@ -61,6 +61,33 @@ type WorkloadSource interface {
 	Workloads() []WorkloadStatus
 }
 
+// normalizeTagV strips one leading "v" so a GitHub release tag ("v0.0.74")
+// compares equal to the v-less image tag / Helm app.kubernetes.io/version
+// value ("0.0.74") the workload observer reports — Kubernetes image tags
+// and release tags disagree on the leading "v" (issue #508).
+func normalizeTagV(v string) string {
+	return strings.TrimPrefix(strings.TrimSpace(v), "v")
+}
+
+// sameReleaseTag reports whether a stored release tag and a live version
+// denote the same release, differing (if at all) only by the leading "v".
+func sameReleaseTag(tag, version string) bool {
+	tag, version = strings.TrimSpace(tag), strings.TrimSpace(version)
+	return tag != "" && version != "" && normalizeTagV(tag) == normalizeTagV(version)
+}
+
+// mergeLiveVersion picks the version field of a payload entry once a live
+// workload overlays it. The live running_version normally wins; when it
+// differs from the stored release tag only by its leading "v" the tag's
+// representation is kept, so one deployment never ships tag "v0.0.74"
+// together with version "0.0.74" (issue #508).
+func mergeLiveVersion(tag, running string) string {
+	if running == "" || sameReleaseTag(tag, running) {
+		return tag
+	}
+	return running
+}
+
 // workloadMergeKey is the (repo, environment) join key shared by stored
 // DeploymentRecords and observed WorkloadStatus entries.
 func workloadMergeKey(repo, environment string) string {
@@ -106,7 +133,9 @@ func indexWorkloads(workloads []WorkloadStatus) map[string]WorkloadStatus {
 // stored DeploymentRecord (supplying run_url/helm_revision/checks) paired
 // with the live WorkloadStatus observed for the same (repo, environment),
 // if any. The record's Version is overridden by the live running_version
-// (live data takes precedence on version/health); Workload is omitted
+// (live data takes precedence on version/health, except when the running
+// version differs from the stored tag only by its leading "v" — see
+// mergeLiveVersion, issue #508); Workload is omitted
 // entirely when no workload matches, keeping the JSON stable for
 // records-only stores.
 type DeploymentView struct {
@@ -131,7 +160,7 @@ func mergeDeploymentWorkloads(records []DeploymentRecord, workloads []WorkloadSt
 		key := workloadMergeKey(rec.Repo, rec.Environment)
 		if wl, ok := idx[key]; ok {
 			if wl.RunningVersion != "" {
-				view.Version = wl.RunningVersion
+				view.Version = mergeLiveVersion(rec.Tag, wl.RunningVersion)
 			}
 			wl := wl
 			view.Workload = &wl
@@ -188,7 +217,7 @@ func applyWorkloadSummaries(summaries map[string][]DeploymentSummary, workloads 
 				continue
 			}
 			if wl.RunningVersion != "" {
-				list[i].Version = wl.RunningVersion
+				list[i].Version = mergeLiveVersion(list[i].Tag, wl.RunningVersion)
 			}
 			list[i].Namespace = wl.Namespace
 			list[i].Kind = wl.Kind
