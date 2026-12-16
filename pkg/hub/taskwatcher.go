@@ -169,6 +169,11 @@ type TaskWatcher struct {
 	// Guarded by mu.
 	webhookRefRunning map[string]bool
 	webhookRefQueued  map[string]bool
+	// pendingPREvents queues PR lifecycle events detected while w.mu is held
+	// (the applyBoardSnapshotLocked cache-restore path detects transitions
+	// inside the lock, and publishPREvent must run unlocked); the apply
+	// callers drain and publish the queue after unlocking. Guarded by mu.
+	pendingPREvents []pendingPREvent
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -844,16 +849,32 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	if notModified || info == nil {
 		return false
 	}
-	changed := !jsonDeepEqual(w.getPull(repo, pr), info)
 	w.mu.Lock()
+	prev := w.prData[fmt.Sprintf("%s#%d", repo, pr)]
+	changed := !jsonDeepEqual(prev, info)
 	w.prData[fmt.Sprintf("%s#%d", repo, pr)] = info
 	if newETag != "" {
 		w.etags[key] = newETag
+	}
+	// Poll-path lifecycle transitions (issue #511): the webhook ingest path
+	// detects pr_opened/pr_merged old-vs-new, but a webhook miss (hub
+	// restart, GitHub delivery failure) must not swallow the notification,
+	// so the poll detects the same transitions against the shared cache.
+	// A webhook that lands first flips the cache and suppresses its own
+	// event exactly once; the shared old-vs-new comparison keeps the two
+	// paths from double-notifying.
+	var pending []pendingPREvent
+	switch {
+	case prMergedTransition(prev, info):
+		pending = append(pending, pendingPREvent{"pr_merged", prLifecycleEvent(repo, pr, info, "merged", "")})
+	case prOpenTransition(prev, info):
+		pending = append(pending, pendingPREvent{"pr_opened", prLifecycleEvent(repo, pr, info, "opened", "")})
 	}
 	w.mu.Unlock()
 	if changed || newETag != "" {
 		w.upsertPRCache(ctx, repo, pr)
 	}
+	w.publishDrainedPREvents(pending)
 	return changed
 }
 
@@ -908,8 +929,15 @@ func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) b
 	if notModified || reviews == nil {
 		return false
 	}
-	changed := !jsonDeepEqual(w.getPRReviews(repo, pr), reviews)
 	w.mu.Lock()
+	prevReviews := w.reviewsData[fmt.Sprintf("%s#%d", repo, pr)]
+	changed := !jsonDeepEqual(prevReviews, reviews)
+	prevPR := w.prData[fmt.Sprintf("%s#%d", repo, pr)]
+	// Poll-path pr_review transition (issue #511): the same derived-state
+	// flip the webhook review path detects, so a missed webhook delivery
+	// cannot swallow the notification. candidate == nil lets the latest new
+	// qualifying review drive the event.
+	reviewEvent := reviewTransitionEvent(repo, pr, prevPR, prevReviews, reviews, nil, "")
 	w.reviewsData[fmt.Sprintf("%s#%d", repo, pr)] = reviews
 	if newETag != "" {
 		w.etags[key] = newETag
@@ -917,6 +945,9 @@ func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) b
 	w.mu.Unlock()
 	if changed || newETag != "" {
 		w.upsertPRCache(ctx, repo, pr)
+	}
+	if reviewEvent != nil {
+		w.publishPREvent("pr_review", *reviewEvent)
 	}
 	return changed
 }

@@ -281,7 +281,7 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	if !prOpened && prev != nil && action == "ready_for_review" && prev.Draft && !info.Draft {
 		prOpened = true
 	}
-	prMerged = prev != nil && !prev.Merged && info.Merged
+	prMerged = prMergedTransition(prev, info)
 	w.prData[key] = info
 	w.mu.Unlock()
 	if changed {
@@ -311,6 +311,109 @@ func prLifecycleEvent(repo string, number int, p *PullInfo, action, reviewer str
 		ev.Deletions = p.Deletions
 	}
 	return ev
+}
+
+// pendingPREvent is a lifecycle event detected while w.mu was held, queued
+// for publishing once the lock is released (see enqueuePREventLocked).
+type pendingPREvent struct {
+	evType string
+	ev     PRLifecycleEvent
+}
+
+// enqueuePREventLocked queues a PR lifecycle event detected while w.mu is
+// held: publishPREvent must run unlocked, so the applyBoardSnapshotLocked
+// callers drain and publish the queue after releasing the lock. Caller must
+// hold w.mu.
+func (w *TaskWatcher) enqueuePREventLocked(evType string, ev PRLifecycleEvent) {
+	w.pendingPREvents = append(w.pendingPREvents, pendingPREvent{evType: evType, ev: ev})
+}
+
+// drainPREvents returns and clears the queued lifecycle events. The caller
+// publishes them (via publishDrainedPREvents) after releasing w.mu.
+func (w *TaskWatcher) drainPREvents() []pendingPREvent {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := w.pendingPREvents
+	w.pendingPREvents = nil
+	return out
+}
+
+// publishDrainedPREvents publishes lifecycle events queued under w.mu. Each
+// event publishes like publishPREvent; the caller must NOT hold w.mu.
+func (w *TaskWatcher) publishDrainedPREvents(pending []pendingPREvent) {
+	for _, p := range pending {
+		w.publishPREvent(p.evType, p.ev)
+	}
+}
+
+// prOpenTransition reports whether prev → next is a pr_opened transition for
+// the paths without a webhook action (the poll and cache-restore paths): a
+// first-seen open record, or a draft → ready flip. A first-seen record that
+// is already merged/closed transitioned before this replica observed it, so
+// it does not count.
+func prOpenTransition(prev, next *PullInfo) bool {
+	if next == nil {
+		return false
+	}
+	if prev == nil {
+		return !next.Merged && strings.EqualFold(strings.TrimSpace(next.State), "open")
+	}
+	return prev.Draft && !next.Draft
+}
+
+// prMergedTransition reports whether prev → next flips the cached Merged
+// false → true. The merge-monotonic guards (webhook stale guard, restore
+// merge-evidence exemption) prevent demotions, so the flip fires exactly
+// once per PR across every path that applies a record.
+func prMergedTransition(prev, next *PullInfo) bool {
+	return prev != nil && next != nil && !prev.Merged && next.Merged
+}
+
+// reviewTransitionEvent detects the pr_review lifecycle transition (issue
+// #511) between two review lists: the derived review state must change to
+// approved/changes_requested, driven by a NEW qualifying review (ID absent
+// from prev, state APPROVED or CHANGES_REQUESTED). candidate, when non-nil,
+// restricts the event to that specific review (the webhook path's just-
+// submitted review); nil lets the latest new qualifying review drive the
+// event (the poll path, which has no single submitted review). Returns nil
+// when nothing qualifies. Shared by the webhook ingest and poll paths so a
+// webhook miss does not swallow the lifecycle event.
+func reviewTransitionEvent(repo string, number int, pr *PullInfo, prev, list []PullReview, candidate *PullReview, fallbackURL string) *PRLifecycleEvent {
+	prevState, newState := deriveReviewState(prev), deriveReviewState(list)
+	if newState == prevState || (newState != "approved" && newState != "changes_requested") {
+		return nil
+	}
+	var driver *PullReview
+	for i := range list {
+		r := &list[i]
+		if !strings.EqualFold(strings.TrimSpace(r.State), "APPROVED") && !strings.EqualFold(strings.TrimSpace(r.State), "CHANGES_REQUESTED") {
+			continue
+		}
+		if candidate != nil && r.ID != candidate.ID {
+			continue
+		}
+		known := false
+		for j := range prev {
+			if prev[j].ID == r.ID {
+				known = true
+				break
+			}
+		}
+		if known {
+			continue
+		}
+		if driver == nil || r.ID > driver.ID {
+			driver = r
+		}
+	}
+	if driver == nil {
+		return nil
+	}
+	ev := prLifecycleEvent(repo, number, pr, newState, driver.User.Login)
+	if ev.HTMLURL == "" {
+		ev.HTMLURL = fallbackURL
+	}
+	return &ev
 }
 
 // publishPREvent emits one PR lifecycle event (pr_opened / pr_review /
@@ -401,22 +504,8 @@ func (w *TaskWatcher) webhookReview(ctx context.Context, rv *GitHubWebhookReview
 	// review state to approved/changes_requested. Re-delivered IDs and
 	// dismissed deliveries publish nothing.
 	var reviewEvent *PRLifecycleEvent
-	if !dismissed && (strings.EqualFold(review.State, "APPROVED") || strings.EqualFold(review.State, "CHANGES_REQUESTED")) {
-		isNew := true
-		for i := range prevReviews {
-			if prevReviews[i].ID == review.ID {
-				isNew = false
-				break
-			}
-		}
-		newState := deriveReviewState(list)
-		if isNew && (newState == "approved" || newState == "changes_requested") && newState != deriveReviewState(prevReviews) {
-			ev := prLifecycleEvent(repo, rv.PullRequest.Number, prevPR, newState, rv.User.Login)
-			if ev.HTMLURL == "" {
-				ev.HTMLURL = rv.PullRequest.HTMLURL
-			}
-			reviewEvent = &ev
-		}
+	if !dismissed {
+		reviewEvent = reviewTransitionEvent(repo, rv.PullRequest.Number, prevPR, prevReviews, list, &review, rv.PullRequest.HTMLURL)
 	}
 	w.reviewsData[key] = list
 	w.mu.Unlock()

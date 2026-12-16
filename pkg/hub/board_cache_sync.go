@@ -110,6 +110,7 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 	}
 	changed := w.applyBoardSnapshotLocked(snap, nil)
 	w.mu.Unlock()
+	w.publishDrainedPREvents(w.drainPREvents())
 	w.flushReleaseInvalidation(ctx)
 	return changed
 }
@@ -168,6 +169,11 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 	}
 	changed := w.applyBoardSnapshotLocked(snap, skip)
 	w.mu.Unlock()
+	// Cache-restore lifecycle transitions (issue #511): applyBoardSnapshotLocked
+	// detects the same pr_merged / draft→ready flips the webhook ingest path
+	// detects, but must publish them unlocked (publishEvent is a lock-taking
+	// fan-out), so they are queued under w.mu and drained here.
+	w.publishDrainedPREvents(w.drainPREvents())
 	w.flushReleaseInvalidation(ctx)
 	return changed
 }
@@ -408,16 +414,37 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 							cached.MergedAt = env.Pull.MergedAt
 						}
 						changed = true
+						// Cache-restore merge transition (issue #511): the stale
+						// payload's merge evidence landed on the fresher cached
+						// record, so the event carries the cached Title/HTMLURL/
+						// diff stats (mirrors the webhook stale-guard path).
+						w.enqueuePREventLocked("pr_merged", prLifecycleEvent(rec.Repo, rec.Number, cached, "merged", ""))
 					}
 				}
 			}
 		}
 		if haveEnv {
 			if env.Pull != nil && !stale {
-				if !jsonDeepEqual(w.prData[key], env.Pull) {
+				prevPull := w.prData[key]
+				if !jsonDeepEqual(prevPull, env.Pull) {
 					changed = true
 				}
 				w.prData[key] = env.Pull
+				// Cache-restore lifecycle transitions (issue #511): a peer's
+				// record landing the Merged flip or the draft → ready flip the
+				// in-memory record never saw must still notify, so a webhook
+				// miss on this replica does not swallow the event. A first-seen
+				// record is deliberately excluded: on cold hydration every
+				// stored PR is first-seen and indistinguishable from long-
+				// settled state, so notifying would storm on every restart.
+				if prevPull != nil {
+					switch {
+					case prMergedTransition(prevPull, env.Pull):
+						w.enqueuePREventLocked("pr_merged", prLifecycleEvent(rec.Repo, rec.Number, env.Pull, "merged", ""))
+					case prOpenTransition(prevPull, env.Pull):
+						w.enqueuePREventLocked("pr_opened", prLifecycleEvent(rec.Repo, rec.Number, env.Pull, "opened", ""))
+					}
+				}
 			}
 			if !stale && len(env.Files) > 0 {
 				if !jsonDeepEqual(w.filesData[key], env.Files) {
