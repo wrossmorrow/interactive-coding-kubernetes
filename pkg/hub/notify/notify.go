@@ -7,6 +7,11 @@
 // and later filtered events for the same session reply into it via thread_ts,
 // with the mapping persisted through an optional ThreadStore (Postgres
 // backing survives restarts; the default is an in-memory per-replica map).
+// Threading requires the sink's success response to carry a message ts: it
+// does when the webhook response is JSON {ok, channel, ts}, but a plain
+// Slack incoming webhook replies with text/plain "ok" and no ts — with a
+// plain webhook threading is inert (one root per event, the pre-#505
+// behavior) and the missing ts is logged once.
 //
 // The notifier is inert unless a sink is configured (hub.Config
 // NotifySlackWebhookURL): hub.Server then starts exactly one goroutine per
@@ -114,9 +119,10 @@ type Notifier struct {
 	threads    ThreadStore
 
 	// leader state: run-goroutine only (no lock needed).
-	heldRelease     func()
-	leaderErrLogged bool
-	threadErrLogged bool
+	heldRelease      func()
+	leaderErrLogged  bool
+	threadErrLogged  bool
+	threadNoTsLogged bool
 
 	dedupMu sync.Mutex
 	dedup   map[string]time.Time
@@ -453,9 +459,10 @@ func (n *Notifier) markDelivered(key string) {
 // the event. When key is non-empty and a thread mapping exists, the post
 // carries thread_ts so the event replies into the session's root message
 // (issue #505); a stale-ts rejection from Slack (msg_ts/not_in_channel)
-// re-roots exactly once with a fresh root message, whose ts then refreshes
-// the mapping. On success the response's channel/ts are recorded so later
-// events for the same key thread in. It reports whether delivery succeeded
+// re-roots exactly once with a fresh root message — the re-root gets its own
+// attempt, never consuming the retry budget — whose ts then refreshes the
+// mapping. On success the response's channel/ts are recorded (when present)
+// so later events for the same key thread in. It reports whether delivery succeeded
 // so the caller records the dedup key only on success. It only ever runs on
 // the notifier goroutine and never surfaces an error to hub request handling.
 // The webhook URL never appears in logs.
@@ -503,10 +510,13 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 		if threaded && errors.Is(err, errStaleThread) {
 			// The stored thread_ts is stale (message deleted / too old):
 			// re-root exactly once with a fresh root message; the success
-			// path below then refreshes the mapping.
+			// path below then refreshes the mapping. The re-root gets its
+			// own attempt: don't consume the retry budget for it, and a
+			// stale rejection on the last attempt must not drop the event.
 			log.Printf("notify: slack rejected stored thread_ts for %s; re-rooting", key)
 			delete(payload, "thread_ts")
 			threaded = false
+			attempt-- // loop post-statement restores the counter (safe: threaded is false now, so this branch cannot fire twice)
 			if body, err = json.Marshal(payload); err != nil {
 				log.Printf("notify: marshal slack payload for %s: %v", ev.Type, err)
 				return false
@@ -517,13 +527,24 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 	return false
 }
 
-// recordThread persists the root mapping after a successful ROOT post: the
-// incoming-webhook response carries {ok, channel, ts}, and later events for
-// the same key reply into ts. Keys without session context (hub-global
-// events), threaded replies, and responses without a ts leave the mapping
-// untouched.
+// recordThread persists the root mapping after a successful ROOT post: when
+// the webhook response carries {ok, channel, ts}, later events for the same
+// key reply into ts. Keys without session context (hub-global events) and
+// threaded replies leave the mapping untouched. A 2xx response without a ts
+// (a plain Slack incoming webhook replies with text/plain "ok" and no ts;
+// only some gateway/sink shapes include it) leaves the mapping unset: the
+// feature degrades to one root per event (the pre-#505 behavior), and the
+// missing ts is logged once so silent no-op threading is observable in
+// production instead of failing silently.
 func (n *Notifier) recordThread(ctx context.Context, key string, res slackPostResult) {
-	if key == "" || res.TS == "" {
+	if key == "" {
+		return
+	}
+	if res.TS == "" {
+		if !n.threadNoTsLogged {
+			n.threadNoTsLogged = true
+			log.Printf("notify: slack response for %s root post carried no ts (plain incoming webhooks reply 'ok'); thread correlation inactive until the sink returns a ts", key)
+		}
 		return
 	}
 	if err := n.threads.Put(ctx, key, res.Channel, res.TS); err != nil {
@@ -541,8 +562,10 @@ func (n *Notifier) logThreadErr(what string, err error) {
 	}
 }
 
-// slackPostResult is the parsed Slack incoming-webhook response: a success
-// reply is {"ok":true,"channel":...,"ts":...}.
+// slackPostResult is the parsed Slack webhook response. A JSON reply is
+// {"ok":true,"channel":...,"ts":...}; a plain incoming webhook replies with
+// text/plain "ok" and no ts (Channel/TS stay empty — thread correlation is
+// inert, delivery still succeeds).
 type slackPostResult struct {
 	Channel string
 	TS      string
@@ -555,9 +578,9 @@ var errStaleThread = errors.New("notify: slack rejected the stored thread_ts")
 // post performs one bounded delivery attempt. Non-2xx counts as a failure;
 // a 2xx response carrying ok:false is a failure too (webhook errors can
 // arrive with 200). A body naming msg_ts/not_in_channel maps to
-// errStaleThread regardless of status. An empty or unparseable body is
-// treated as success without a recorded ts (backwards compatible with
-// non-Slack test sinks).
+// errStaleThread regardless of status. An empty or unparseable body (e.g.
+// the plain incoming webhook's text/plain "ok") is treated as success
+// without a recorded ts — delivery succeeds, threading stays inactive.
 func (n *Notifier) post(ctx context.Context, body []byte) (slackPostResult, error) {
 	rctx, cancel := context.WithTimeout(ctx, DefaultDeliverTimeout)
 	defer cancel()

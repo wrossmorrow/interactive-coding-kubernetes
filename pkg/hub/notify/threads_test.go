@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,8 +21,11 @@ import (
 // slackStub is an httptest Slack sink that answers with realistic
 // incoming-webhook responses: {"ok":true,"channel","ts"} with a synthetic
 // increasing ts per request, unless the test queues canned responses (used
-// to simulate the stale-thread_ts rejection). Every received body is decoded
-// and recorded so tests can assert thread_ts placement.
+// to simulate the stale-thread_ts rejection). A plain Slack incoming webhook
+// actually replies with text/plain "ok" and no ts — that shape is covered
+// separately by TestNoTsSuccessResponseLogsOnceThreadingInactive. Every
+// received body is decoded and recorded so tests can assert thread_ts
+// placement.
 type slackStub struct {
 	mu      sync.Mutex
 	resps   []string // canned bodies consumed in order; beyond that: default ok response
@@ -231,6 +236,191 @@ func TestStaleThreadDetectionNotInChannel(t *testing.T) {
 	stub.waitForPosts(t, 3)
 	if _, ok := stub.threadTSOf(t, 2); ok {
 		t.Fatal("re-root after not_in_channel must post without thread_ts")
+	}
+}
+
+// TestStaleThreadTsRerootOnFinalAttemptNotDropped: a stale-ts rejection that
+// arrives on the LAST allowed delivery attempt must still re-root — the
+// re-root gets its own attempt, not the retry budget — instead of dropping
+// the event. Attempts 1–2 fail with transient 5xx, attempt 3 (the final one)
+// hits the stale mapping, and the re-root must post on its own attempt 4.
+func TestStaleThreadTsRerootOnFinalAttemptNotDropped(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	var mu sync.Mutex
+	var bodies []map[string]any
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(body, &parsed)
+		mu.Lock()
+		requests++
+		i := requests
+		bodies = append(bodies, parsed)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch i {
+		case 1, 2: // transient failures consume attempts 1–2 of the retry budget
+			w.WriteHeader(http.StatusInternalServerError)
+		case 3: // the final allowed attempt hits the stale mapping
+			_, _ = io.WriteString(w, `{"ok":false,"error":"msg_ts_not_found"}`)
+		default: // the re-root gets its own attempt (4) and succeeds
+			_, _ = io.WriteString(w, `{"ok":true,"channel":"C1","ts":"100.9999"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	// Pre-seed a stale mapping so the first event threads immediately and
+	// burns the retry budget exactly as the review scenario describes.
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	if err := store.Put(context.Background(), "s1", "C1", "111.0001"); err != nil {
+		t.Fatal(err)
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "egress_denied", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+
+	// All four attempts land: 2×500, stale rejection, and the re-root post.
+	deadline := time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		got := len(bodies)
+		mu.Unlock()
+		if got >= 4 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for the re-root attempt, got %d requests", got)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	mu.Lock()
+	reRooted := bodies[3]
+	mu.Unlock()
+	if _, ok := reRooted["thread_ts"]; ok {
+		t.Fatal("re-root post must not carry the stale thread_ts")
+	}
+
+	// The re-root succeeded, so the dedup key was recorded: an identical
+	// repeat must be suppressed (proof the event was NOT dropped).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	got := len(bodies)
+	mu.Unlock()
+	if got != 4 {
+		t.Fatalf("re-rooted event was dropped or duplicated: %d requests, want 4", got)
+	}
+
+	// The mapping was refreshed by the re-root: the next event threads into
+	// the NEW root (ts 100.9999), not the stale 111.0001.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("b.example", "DENY")})
+	deadline = time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		got = len(bodies)
+		mu.Unlock()
+		if got >= 5 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for the follow-up post, got %d requests", got)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	mu.Lock()
+	ts, ok := bodies[4]["thread_ts"].(string)
+	mu.Unlock()
+	if !ok || ts != "100.9999" {
+		t.Fatalf("post after re-root thread_ts = (%q, %v), want (\"100.9999\", true)", ts, ok)
+	}
+}
+
+// TestNoTsSuccessResponseLogsOnceThreadingInactive pins the documented
+// plain-webhook behavior: a 200 with a text/plain "ok" body and no ts means
+// delivery succeeds but thread correlation cannot engage. That must be
+// observable (one log line), never a silent no-op, and nothing must be
+// persisted to the store.
+func TestNoTsSuccessResponseLogsOnceThreadingInactive(t *testing.T) {
+	var mu sync.Mutex
+	var logs strings.Builder
+	oldOut := log.Writer()
+	log.SetOutput(funcWriter{fn: func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return logs.Write(p)
+	}})
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+
+	evtLog := events.NewMemoryEventLog(64)
+	posts := 0
+	arrived := make(chan struct{}, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.ReadAll(req.Body)
+		mu.Lock()
+		posts++
+		mu.Unlock()
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok") // the plain incoming-webhook reply: no ts
+	}))
+	t.Cleanup(srv.Close)
+
+	store := &recordingThreadStore{memory: newMemoryThreadStore(time.Hour, time.Now)}
+	n := newTestNotifier(t, evtLog, srv.URL, "needs-attention,egress_denied", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "needs-attention")})
+	<-arrived
+	// The one-time observability log must fire for the ts-less root post.
+	deadline := time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		snapshot := logs.String()
+		mu.Unlock()
+		if strings.Contains(snapshot, "no ts") {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for the no-ts log line, got logs: %q", snapshot)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	// Nothing was persisted: the mapping store never received a Put.
+	if store.puts.Load() != 0 {
+		t.Fatalf("store Put count = %d, want 0 (no ts to record)", store.puts.Load())
+	}
+
+	// A second event still delivers — as a fresh root (threading inert), and
+	// the no-ts warning is logged exactly once, not per event.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	<-arrived
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	got, snapshot := posts, logs.String()
+	mu.Unlock()
+	if got != 2 {
+		t.Fatalf("posts = %d, want 2 (ts-less responses must still deliver)", got)
+	}
+	if c := strings.Count(snapshot, "no ts"); c != 1 {
+		t.Fatalf("no-ts log fired %d times, want exactly 1 (one-time log): %q", c, snapshot)
 	}
 }
 
