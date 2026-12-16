@@ -41,8 +41,8 @@ import (
 func main() {
 	var (
 		addr                     = flag.String("addr", envOr("SESSION_HUB_ADDR", "127.0.0.1:8787"), "HTTP listen address")
-		role                     = flag.String("role", envOr("SESSION_HUB_ROLE", "all"), "process role (issue #520): all = single-process hub (today's behavior, unchanged); web = stateless reader (UI, /api/*, /internal/*, /mcp, SSE; GET /api/board cards come from the shared board cache store — no TaskWatcher/WakeWatcher/notifier/Spawner, no board RAM mirror; requires --database-url); ingestor = the single GitHub-side writer (board sweep write-through to the board cache store, POST /webhooks/github, wake polling, deploy-watch, Slack notifier; HTTP surface is the webhook receiver plus /healthz and /readyz only; requires --database-url)")
-		ingestorURL              = flag.String("ingestor-url", os.Getenv("SESSION_HUB_INGESTOR_URL"), "ingestor webhook endpoint for --role=web: POST /webhooks/github is reverse-proxied verbatim (raw body + X-Hub-Signature-256, no re-signing) to this http(s) URL so the ingestor's own HMAC verification runs; empty (default) = web keeps its local receiver; ignored unless --role=web")
+		role                     = flag.String("role", envOr("SESSION_HUB_ROLE", "all"), "process role (issue #520): all = single-process hub (today's behavior, unchanged); web = stateless reader (UI, /api/*, /internal/*, /mcp, SSE; GET /api/board cards come from the shared board cache store — no TaskWatcher/WakeWatcher/notifier/Spawner, no board RAM mirror; spawner-dependent mutations — session create/fork/pause/close/rejoin and the /s/{id} live proxy — answer 503; requires --database-url); ingestor = the single GitHub-side writer (board sweep write-through to the board cache store, POST /webhooks/github, wake polling, deploy-watch, Slack notifier; HTTP surface is the webhook receiver plus /healthz and /readyz only; requires --database-url)")
+		ingestorURL              = flag.String("ingestor-url", os.Getenv("SESSION_HUB_INGESTOR_URL"), "ingestor webhook endpoint for --role=web: POST /webhooks/github is reverse-proxied verbatim (raw body + X-Hub-Signature-256, no re-signing) to this http(s) URL so the ingestor's own HMAC verification runs; --role=web with --github-webhook-secret requires this (fail fast at startup, otherwise web acks deliveries it cannot handle); ignored unless --role=web")
 		internalAddr             = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
 		hubURL                   = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<internal-addr> in split mode, else http://<addr>); in split mode this MUST point at the internal listener")
 		spawnerMode              = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
@@ -146,6 +146,15 @@ func main() {
 		}
 	} else if ingestorURLTrimmed != "" && hubRole != "web" {
 		log.Printf("WARNING: --ingestor-url is only used with --role=web; ignoring it (role=%s)", hubRole)
+	}
+	// --role=web runs no TaskWatcher (issue #520), so it has no local webhook
+	// handler: a delivery reaching the secret-configured local receiver would
+	// be HMAC-verified and acked 200, then silently discarded while GitHub
+	// stops retrying (stale board, no signal anywhere). Fail fast: a web
+	// replica must proxy deliveries to the ingestor, or not accept webhooks
+	// at all (no secret).
+	if hubRole == "web" && ingestorURLTrimmed == "" && strings.TrimSpace(*githubWebhookSecret) != "" {
+		log.Fatalf("--role=web with --github-webhook-secret requires --ingestor-url: web replicas run no local webhook handler, and deliveries acked locally would be silently discarded")
 	}
 
 	if mode := strings.ToLower(strings.TrimSpace(*authMode)); mode != "" && mode != "none" && mode != "proxy-headers" {
@@ -632,10 +641,12 @@ func main() {
 	// restart, so without this sweep the 201-final "starting" status would be
 	// the terminal persisted truth. Deliberately not inside NewServer: an
 	// earlier attempt there pinned the blob state index before out-of-band
-	// seeded sessions could be added. Role-split deploys (issue #520) skip
-	// it: reconciliation is a writer-side mutation and N stateless web
-	// replicas must not all race the same stranded sessions.
-	if hubRole == "all" {
+	// seeded sessions could be added. In a role-split deploy (issue #520) the
+	// single ingestor writer runs the sweep — with no spawner of its own, any
+	// still-"starting" session is by definition stranded and settles as
+	// paused; the N stateless web replicas skip it so they never race the
+	// same stranded sessions.
+	if hubRole != "web" {
 		srv.ReconcileStartingSessions()
 	}
 

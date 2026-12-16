@@ -856,6 +856,14 @@ func (s *Server) modelSupportsReasoning(provider, modelID string) bool {
 const defaultProvisionTimeout = 5 * time.Minute
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	if s.spawner == nil {
+		// --role=web (issue #520): a web replica runs no Spawner, so it cannot
+		// own a new session's lifecycle. Fail closed with 503 before the
+		// "starting" row is persisted, rather than nil-dereferencing the
+		// provisioning path.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session creation is unavailable on this replica (role=web runs no spawner)"})
+		return
+	}
 	var req struct {
 		Name          string        `json:"name"`
 		Repo          string        `json:"repo"`
@@ -984,7 +992,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) provisionSession(spec SpawnSpec) {
 	id := spec.SessionID
 	ctx, cancel := context.WithTimeout(context.Background(), s.provisionTimeout)
-	_, err := s.spawner.Spawn(ctx, spec)
+	// Defensive (issue #520): handleCreateSession answers 503 when no
+	// spawner is configured, so this bare goroutine must never
+	// nil-dereference the interface — an unrecovered panic here would kill
+	// the whole process. A missing spawner settles as a failed spawn.
+	var err error
+	if s.spawner != nil {
+		_, err = s.spawner.Spawn(ctx, spec)
+	} else {
+		log.Printf("hub provision %s: no spawner on this replica; settling as paused", id)
+		err = errors.New("spawner unavailable on this replica")
+	}
 	cancel()
 
 	// The guarded update runs on a context that outlives the spawn: in the
@@ -1177,6 +1195,11 @@ func (s *Server) handleRejoinSession(w http.ResponseWriter, r *http.Request) {
 		// The blocking rejoin path must not double-spawn a session whose
 		// detached create-spawn is still in flight (issue #348).
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "session is still provisioning; wait for it to become active or paused"})
+		return
+	}
+	if s.spawner == nil {
+		// --role=web (issue #520): fail closed instead of nil-dereferencing.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session rejoin is unavailable on this replica (role=web runs no spawner)"})
 		return
 	}
 	if s.spawner.Running(id) {
@@ -1523,6 +1546,11 @@ func (s *Server) resetHumanTurn(sessionID string) {
 
 func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if s.spawner == nil {
+		// --role=web (issue #520): fail closed instead of nil-dereferencing.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session pause is unavailable on this replica (role=web runs no spawner)"})
+		return
+	}
 	if ep, ok := s.spawner.Endpoint(id); ok {
 		if err := s.postDaemon(r.Context(), id, ep+"/api/pause"); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
@@ -1544,6 +1572,11 @@ func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if s.spawner == nil {
+		// --role=web (issue #520): fail closed instead of nil-dereferencing.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session close is unavailable on this replica (role=web runs no spawner)"})
+		return
+	}
 	if ep, ok := s.spawner.Endpoint(id); ok {
 		if err := s.postDaemon(r.Context(), id, ep+"/api/close"); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
@@ -1598,6 +1631,12 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
+	if s.spawner == nil {
+		// --role=web (issue #520): a fork must spawn a sandbox; fail closed
+		// instead of nil-dereferencing before anything is persisted.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session fork is unavailable on this replica (role=web runs no spawner)"})
+		return
+	}
 	srcID := r.PathValue("id")
 	srcMeta, err := s.loadMetadata(r.Context(), srcID)
 	if err != nil {
