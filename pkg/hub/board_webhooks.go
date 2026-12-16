@@ -288,19 +288,24 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	// The events publish outside w.mu below.
 	action := strings.ToLower(strings.TrimSpace(pr.Action))
 	prOpened := false
+	prReady := false
 	switch action {
 	case "opened":
 		if !info.Merged && !mark.Opened {
 			prOpened = true
 		}
 	case "ready_for_review":
-		if prev != nil && prev.Draft && !info.Draft {
-			prOpened = true
+		if prev != nil && prev.Draft && !info.Draft && !mark.Ready {
+			prReady = true
 		}
 	}
 	prMergedFired := prMergedTransition(prev, info) && !mark.Merged
 	if prOpened {
 		mark.Opened = true
+		w.prNotified[key] = mark
+	}
+	if prReady {
+		mark.Ready = true
 		w.prNotified[key] = mark
 	}
 	if prMergedFired {
@@ -316,7 +321,7 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	// peer hydrating before any later write-through) would drop it and a
 	// re-delivered "opened" would re-notify. The broadcast stays gated on
 	// `changed`: UI state is identical in that case.
-	markAdvanced := prOpened || prMergedFired
+	markAdvanced := prOpened || prReady || prMergedFired
 	if changed || markAdvanced {
 		w.upsertPRCache(ctx, repo, pr.Number)
 	}
@@ -328,7 +333,9 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	// false), yet the open itself was never announced and must still notify.
 	switch {
 	case prOpened:
-		w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, action, ""))
+		w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, "opened", ""))
+	case prReady:
+		w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, "ready_for_review", ""))
 	case prMergedFired:
 		w.publishPREvent("pr_merged", prLifecycleEvent(repo, pr.Number, info, "merged", ""))
 	}

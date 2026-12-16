@@ -39,7 +39,12 @@ const boardCacheClockOverlap = 2 * time.Second
 // merge into the in-memory marks MAX-WISE (mergeNotifyMark): a stale or
 // older peer envelope can never un-mark a sent notification.
 type prNotifyMark struct {
-	Opened       bool   `json:"opened,omitempty"`
+	Opened bool `json:"opened,omitempty"`
+	// Ready marks the draft → ready ("ready_for_review") transition, kept
+	// distinct from Opened (the initial open announcement) so the poll
+	// backstop still fires when a draft PR's "opened" webhook arrived but
+	// its ready_for_review delivery was lost.
+	Ready        bool   `json:"ready,omitempty"`
 	Merged       bool   `json:"merged,omitempty"`
 	ReviewState  string `json:"review_state,omitempty"`
 	LastReviewID int64  `json:"last_review_id,omitempty"`
@@ -52,6 +57,7 @@ type prNotifyMark struct {
 func mergeNotifyMark(cur, incoming prNotifyMark) prNotifyMark {
 	out := prNotifyMark{
 		Opened:       cur.Opened || incoming.Opened,
+		Ready:        cur.Ready || incoming.Ready,
 		Merged:       cur.Merged || incoming.Merged,
 		ReviewState:  cur.ReviewState,
 		LastReviewID: cur.LastReviewID,

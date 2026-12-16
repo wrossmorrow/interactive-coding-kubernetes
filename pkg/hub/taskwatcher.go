@@ -893,11 +893,14 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 		// action matches the webhook path's "ready_for_review": identical
 		// action strings across paths let the notifier's shared dedup key
 		// collapse a webhook + poll double-detection into a single post.
-		// Watermark-gated like every other emission site: a ready → draft →
-		// ready re-flip (or a flip re-observed from a hydrated peer mark)
-		// must stay silent — the webhook path suppresses the same flip.
-		if !mark.Opened {
-			mark.Opened = true
+		// Watermark-gated on the dedicated Ready mark (not Opened): a draft
+		// PR's "opened" webhook sets only Opened, so a lost ready_for_review
+		// delivery leaves this backstop free to fire exactly once. A ready →
+		// draft → ready re-flip (or a flip re-observed from a hydrated peer
+		// mark) stays silent — the webhook path gates the same flip on the
+		// same Ready watermark.
+		if !mark.Ready {
+			mark.Ready = true
 			w.prNotified[dataKey] = mark
 			ev := prLifecycleEvent(repo, pr, info, "ready_for_review", "")
 			openedEvent = &ev

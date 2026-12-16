@@ -179,6 +179,14 @@ func prWebhookEvent(action string, number int, title string, merged bool) GitHub
 	return GitHubWebhookEvent{Type: "pull_request", PullRequest: &pr}
 }
 
+// prWebhookEventDraft is prWebhookEvent with an explicit draft flag (the
+// webhook delivery for a draft PR, or its ready_for_review flip).
+func prWebhookEventDraft(action string, number int, title string, draft bool) GitHubWebhookEvent {
+	ev := prWebhookEvent(action, number, title, false)
+	ev.PullRequest.Draft = draft
+	return ev
+}
+
 // TestPollPathPREventOpenedMerged: the poll path detects the lifecycle
 // transitions the webhook path does: a first-seen open PR is deliberately
 // suppressed (a cold poll sweep must not storm on every restart), a repeated
@@ -488,7 +496,7 @@ func TestPollPathPreDraftReadyReFlipSuppressed(t *testing.T) {
 	f.mu.Unlock()
 	w.fetchPR(ctx, "o/r", 52)
 
-	// First draft → ready flip: emits once and sets the Opened watermark.
+	// First draft → ready flip: emits once and sets the Ready watermark.
 	f.mu.Lock()
 	f.pull.Draft = false
 	f.mu.Unlock()
@@ -506,7 +514,7 @@ func TestPollPathPreDraftReadyReFlipSuppressed(t *testing.T) {
 		t.Fatalf("ready→draft published %d pr_opened events, want 1 total", len(evs))
 	}
 
-	// Second draft → ready flip: the Opened watermark is already set, so the
+	// Second draft → ready flip: the Ready watermark is already set, so the
 	// poll suppresses — matching the webhook path's gate on the same flip.
 	f.mu.Lock()
 	f.pull.Draft = false
@@ -514,6 +522,75 @@ func TestPollPathPreDraftReadyReFlipSuppressed(t *testing.T) {
 	w.fetchPR(ctx, "o/r", 52)
 	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 1 {
 		t.Fatalf("ready→draft→ready re-flip published %d pr_opened events, want 1 total (watermark gate)", len(evs))
+	}
+}
+
+// TestDraftReadyWebhookMissPollBackstop pins the separation of the two open
+// watermarks: a draft PR's "opened" webhook sets only the Opened mark, so
+// when its ready_for_review webhook delivery is lost the poll path's
+// draft → ready backstop still fires exactly once (gated on the Ready mark),
+// and a ready → draft → ready re-flip stays silent on both the poll and the
+// webhook path.
+func TestDraftReadyWebhookMissPollBackstop(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, w, f := newLifecycleEnv(t)
+
+	// Draft PR opened via webhook: emits the "opened" announcement and sets
+	// the Opened mark only.
+	w.HandleGitHubWebhookEvent(ctx, prWebhookEventDraft("opened", 52, "Draft PR", true))
+	evs := listLifecycleEvents(t, srv, "pr_opened")
+	if len(evs) != 1 || decodeLifecycleEvent(t, evs[0]).Action != "opened" {
+		t.Fatalf("draft opened events = %d, want one opened", len(evs))
+	}
+	if mark := func() prNotifyMark {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.prNotified["o/r#52"]
+	}(); !mark.Opened || mark.Ready {
+		t.Fatalf("watermark after draft opened = %+v, want Opened set, Ready unset", mark)
+	}
+
+	// The ready_for_review webhook delivery is lost. The poll path fetches
+	// the now-ready PR: the backstop fires exactly once.
+	f.mu.Lock()
+	f.pull = &PullInfo{Number: 52, Title: "Draft PR", State: "open",
+		HTMLURL: "https://github.com/o/r/pull/52", Base: "main", Head: "bot/issue-52"}
+	f.mu.Unlock()
+	w.fetchPR(ctx, "o/r", 52)
+	evs = listLifecycleEvents(t, srv, "pr_opened")
+	if len(evs) != 2 {
+		t.Fatalf("missed ready_for_review webhook pr_opened events = %d, want 2 (opened + poll backstop)", len(evs))
+	}
+	if p := decodeLifecycleEvent(t, evs[1]); p.Action != "ready_for_review" || p.PRNumber != 52 {
+		t.Fatalf("poll backstop payload = %+v", p)
+	}
+	w.mu.Lock()
+	readyMark := w.prNotified["o/r#52"]
+	w.mu.Unlock()
+	if !readyMark.Ready {
+		t.Fatalf("watermark after poll backstop = %+v, want Ready set", readyMark)
+	}
+
+	// A late ready_for_review webhook delivery for the same flip stays
+	// silent (poll-beats-webhook symmetry).
+	w.HandleGitHubWebhookEvent(ctx, prWebhookEventDraft("ready_for_review", 52, "Draft PR", false))
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 2 {
+		t.Fatalf("late ready_for_review webhook published %d pr_opened events, want 2 total", len(evs))
+	}
+
+	// ready → draft → ready re-flip: silent on the poll path — the Ready
+	// watermark suppresses it, matching the webhook path's gate.
+	f.mu.Lock()
+	f.pull.Draft = true
+	f.mu.Unlock()
+	w.fetchPR(ctx, "o/r", 52)
+	f.mu.Lock()
+	f.pull.Draft = false
+	f.mu.Unlock()
+	w.fetchPR(ctx, "o/r", 52)
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 2 {
+		t.Fatalf("ready→draft→ready re-flip published %d pr_opened events, want 2 total (Ready watermark)", len(evs))
 	}
 }
 
