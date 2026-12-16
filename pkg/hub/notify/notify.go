@@ -729,11 +729,16 @@ func slackPayload(eventType string, f fields) map[string]any {
 		}
 	case "egress_denied":
 		title = "Egress denied"
+		// host and reason derive from egressdetect over the ingested
+		// transcript (sandbox-agent-controlled, unbounded regex matches);
+		// a multi-KB single token would push the section past Slack's
+		// 3000-char limit (invalid_blocks) and drop the alert, so apply
+		// the same escape-then-cap treatment as Session/Branch/Repo.
 		if f.host != "" {
-			lines = append(lines, fmt.Sprintf("*Host:* %s", slackEscape(f.host)))
+			lines = append(lines, fmt.Sprintf("*Host:* %s", oneLine(slackEscape(f.host), 256)))
 		}
 		if f.reason != "" {
-			lines = append(lines, fmt.Sprintf("*Reason:* %s", slackEscape(f.reason)))
+			lines = append(lines, fmt.Sprintf("*Reason:* %s", oneLine(slackEscape(f.reason), 256)))
 		}
 	case "deployment_updated":
 		title = "Deployment updated"

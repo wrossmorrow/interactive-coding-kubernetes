@@ -1093,6 +1093,56 @@ func TestBranchAndRepoCappedInSectionBody(t *testing.T) {
 	}
 }
 
+func TestEgressDeniedHostAndReasonCappedInSectionBody(t *testing.T) {
+	// host and reason come from egressdetect over the ingested
+	// transcript (sandbox-agent-controlled, unbounded regex matches); a
+	// multi-KB single token pushes the mrkdwn section past Slack's
+	// 3000-char limit and the egress-denial alert is dropped
+	// (invalid_blocks). Both lines must get the same
+	// oneLine(slackEscape(...), 256) treatment as Session/Branch/Repo.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "s1",
+		Payload: egressDeniedPayload(strings.Repeat("h", 5000), strings.Repeat("r", 5000)),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var section string
+	for _, b := range p.Blocks {
+		if b.Type == "section" && b.Text.Type == "mrkdwn" {
+			section = b.Text.Text
+		}
+	}
+	if section == "" {
+		t.Fatalf("no mrkdwn section block: %s", bodies[0])
+	}
+	if n := len([]rune(section)); n > 3000 {
+		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
+	}
+	if !strings.Contains(section, "*Host:* "+strings.Repeat("h", 255)+"\u2026") || strings.Contains(section, strings.Repeat("h", 300)) {
+		t.Errorf("section does not carry the escaped, truncated host: %q", section)
+	}
+	if !strings.Contains(section, "*Reason:* "+strings.Repeat("r", 255)+"\u2026") || strings.Contains(section, strings.Repeat("r", 300)) {
+		t.Errorf("section does not carry the escaped, truncated reason: %q", section)
+	}
+}
+
 func TestOneLineAndShortSessionID(t *testing.T) {
 	if got := oneLine("a\nb\t c\n\nd", 10); got != "a b c d" {
 		t.Errorf("oneLine flatten = %q", got)
