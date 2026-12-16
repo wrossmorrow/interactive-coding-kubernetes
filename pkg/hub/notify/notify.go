@@ -252,7 +252,7 @@ type fields struct {
 	repo        string
 	status      string // session status (session_updated) or deployment status
 	prNumber    int    // linked pull request number (session_updated)
-	issueNumber int    // first linked issue number (session_updated)
+	issueNumber int    // linked issue number (session_updated): first of issue_numbers, else legacy issue_number
 	endReason   string // why the session ended (session_updated)
 	sessionErr  string // session failure detail (session_updated)
 	host        string // egress denial host
@@ -324,6 +324,7 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 				Branch       string `json:"branch"`
 				Kind         string `json:"session_kind"`
 				PRNumber     int    `json:"pr_number"`
+				IssueNumber  int    `json:"issue_number"`
 				IssueNumbers []int  `json:"issue_numbers"`
 				EndReason    string `json:"end_reason"`
 				Error        string `json:"error"`
@@ -355,8 +356,15 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			endReason:   p.Session.EndReason,
 			sessionErr:  p.Session.Error,
 		}
+		// Prefer the first entry of issue_numbers, but fall back to the
+		// legacy singular issue_number field: the board groups cards by
+		// IssueNumber and the ingest/archive merges preserve it
+		// independently of IssueNumbers, so sessions linked only via the
+		// old "Link Issue" flow (e.g. legacy planners) still have a card.
 		if len(p.Session.IssueNumbers) > 0 {
 			f.issueNumber = p.Session.IssueNumbers[0]
+		} else {
+			f.issueNumber = p.Session.IssueNumber
 		}
 		f.link = n.sessionLink(f.sessionID)
 		f.taskLink = n.taskLink(f.repo, f.prNumber, f.issueNumber)
@@ -422,7 +430,10 @@ func (n *Notifier) sessionLink(sessionID string) string {
 // URL is configured and the session carries a PR or issue anchor. PR wins
 // over issue to mirror cardKey() precedence in ui/static/board.js, otherwise
 // the anchor would never match a card and the view would silently fall back
-// to the list. The repo is validated before it reaches the URL.
+// to the list. The repo is validated before it reaches the URL. Note: the
+// #task/ hash is only honored when the user's landing view is factory/flow;
+// the landing-view fix is #514 (dependency tracked in issue #515) — merge
+// this after #514 lands or the link silently no-ops on the sessions view.
 func (n *Notifier) taskLink(repo string, prNumber, issueNumber int) string {
 	if n.publicURL == "" || !validRepoSlug(repo) {
 		return ""

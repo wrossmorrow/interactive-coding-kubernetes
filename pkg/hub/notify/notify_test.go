@@ -712,6 +712,65 @@ func TestTaskLinkIssueAnchoredForIssueOnlySession(t *testing.T) {
 	}
 }
 
+// TestTaskLinkFallsBackToSingularIssueNumber covers the legacy singular
+// issue_number field: sessions linked only via the old "Link Issue" flow
+// (no issue_numbers list) still get an issue-anchored task link and the
+// "*Issue:*" line, matching the board card built from IssueNumber.
+func TestTaskLinkFallsBackToSingularIssueNumber(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s77",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s77", "status": "needs-attention",
+			"repo": "owner/name", "pr_number": 0, "issue_number": 77,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	if !strings.Contains(text, "<https://agents.example.com/#task/owner/name/issue:77|Open issue #77>") {
+		t.Errorf("issue-anchored task deep link missing from post: %s", text)
+	}
+	if !strings.Contains(text, "*Issue:* #77") {
+		t.Errorf("issue line missing from post: %s", text)
+	}
+}
+
+// TestTaskLinkPrefersIssueNumbersList verifies the singular issue_number is
+// only a last-resort fallback: when issue_numbers is present it wins.
+func TestTaskLinkPrefersIssueNumbersListOverSingular(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s88",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s88", "status": "needs-attention",
+			"repo": "owner/name", "pr_number": 0,
+			"issue_number": 88, "issue_numbers": []int{91},
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	if !strings.Contains(text, "<https://agents.example.com/#task/owner/name/issue:91|Open issue #91>") {
+		t.Errorf("issue_numbers[0] should win over singular issue_number: %s", text)
+	}
+	if strings.Contains(text, "issue:88") || strings.Contains(text, "#88") {
+		t.Errorf("singular issue_number must not appear when the list is present: %s", text)
+	}
+}
+
 func TestTaskLinkOmittedForInvalidOrMissingRepo(t *testing.T) {
 	for _, tc := range []struct{ name, repo string }{
 		{"missing", ""},
