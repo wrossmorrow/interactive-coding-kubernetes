@@ -181,6 +181,10 @@ func TestIngestorEnabledTopology(t *testing.T) {
 		"name: GITHUB_WEBHOOK_SECRET",
 		"name: SESSION_NOTIFY_SLACK_WEBHOOK_URL",
 		"name: gh-app-key",
+		// Review #526: the App key volume alone is not enough — the
+		// container must actually mount it, or GITHUB_APP_PRIVATE_KEY_PATH
+		// points at a missing file and App auth fails at startup.
+		"mountPath: /run/secrets/gh-app",
 	} {
 		if !strings.Contains(ing, want) {
 			t.Errorf("ingestor Deployment missing %q, got:\n%s", want, ing)

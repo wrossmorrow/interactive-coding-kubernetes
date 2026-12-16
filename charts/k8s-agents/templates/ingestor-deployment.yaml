@@ -113,6 +113,15 @@ spec:
             - name: http
               containerPort: {{ .Values.service.port }}
               protocol: TCP
+          {{- /* GitHub App key mount: the board sweep mints installation
+                 tokens from this key; without the mount the env var above
+                 points at a missing file and App auth fails at startup. */}}
+          {{- if .Values.wakeup.githubAppSecretName }}
+          volumeMounts:
+            - name: gh-app-key
+              mountPath: /run/secrets/gh-app
+              readOnly: true
+          {{- end }}
           {{- if .Values.hub.startupProbe.enabled }}
           startupProbe:
             httpGet:
@@ -137,15 +146,15 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      {{- if .Values.wakeup.githubAppSecretName }}
       volumes:
-        {{- if .Values.wakeup.githubAppSecretName }}
         - name: gh-app-key
           secret:
             secretName: {{ .Values.wakeup.githubAppSecretName }}
             items:
               - key: {{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}
                 path: {{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}
-        {{- end }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
