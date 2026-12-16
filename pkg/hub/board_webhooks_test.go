@@ -870,13 +870,15 @@ func TestBoardWebhookStaleMergedApplied(t *testing.T) {
 	// Poller-like fresh delivery: cache holds open state, updated_at newer
 	// than the merge delivery that follows.
 	e.post(t, "pull_request", `{"action":"synchronize","pull_request":{"number":52,"title":"Fresh title","state":"open",`+
-		`"updated_at":"2026-01-03T00:00:00Z","merged":false,`+
+		`"updated_at":"2026-01-03T00:00:00Z","merged":false,"html_url":"https://github.com/o/r/pull/52",`+
+		`"changed_files":3,"additions":9,"deletions":1,`+
 		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
 	// Late merged delivery with an older updated_at: stale by timestamp but
 	// carries merge evidence the cache lacks, so only the merge fields must
 	// be carried over the fresher cached record.
 	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Stale title","state":"closed",`+
 		`"updated_at":"2026-01-02T00:00:00Z","merged":true,"merged_at":"2026-01-02T12:00:00Z","merge_commit_sha":"m52",`+
+		`"changed_files":1,"additions":2,"deletions":0,`+
 		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
 
 	b := e.board(t)
@@ -894,6 +896,19 @@ func TestBoardWebhookStaleMergedApplied(t *testing.T) {
 	}
 	if pr.PR.Title != "Fresh title" {
 		t.Fatalf("stale payload regressed fresher cached title: %+v", pr.PR)
+	}
+	// The pr_merged notification in this stale-guard path must carry the
+	// cached (fresher) title/stats, not the superseded payload's.
+	evMerge := e.prEvents(t, "pr_merged")
+	if len(evMerge) != 1 {
+		t.Fatalf("pr_merged events = %d, want 1", len(evMerge))
+	}
+	p := decodePREvent(t, evMerge[0])
+	if p.Title != "Fresh title" {
+		t.Fatalf("pr_merged payload title = %q, want fresher cached title", p.Title)
+	}
+	if p.ChangedFiles != 3 || p.Additions != 9 || p.Deletions != 1 {
+		t.Fatalf("pr_merged stats = %+v, want the cached record's 3/9/1", p)
 	}
 	rec, env := e.cachedPR(t, "o/r", 52)
 	if !rec.Merged || rec.MergeCommitSHA != "m52" {

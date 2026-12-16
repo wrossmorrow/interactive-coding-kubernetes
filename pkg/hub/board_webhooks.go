@@ -250,7 +250,10 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 				w.upsertPRCache(ctx, repo, pr.Number)
 				w.broadcastWebhookUpdate()
 				if prMerged {
-					w.publishPREvent("pr_merged", prLifecycleEvent(repo, pr.Number, info, "merged", ""))
+					// Use cached, not info: the payload is stale by
+					// construction in this path, so cached carries the
+					// fresher Title/HTMLURL/diff stats for the event.
+					w.publishPREvent("pr_merged", prLifecycleEvent(repo, pr.Number, cached, "merged", ""))
 				}
 			}
 			return
