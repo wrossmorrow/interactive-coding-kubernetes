@@ -118,7 +118,21 @@ func TestIngestorEnabledTopology(t *testing.T) {
 	if !strings.Contains(hub, "--role=web") || !strings.Contains(hub, "--ingestor-url=http://session-hub-ingestor:8787") {
 		t.Errorf("hub Deployment missing --role=web/--ingestor-url, got:\n%s", hub)
 	}
-	for _, banned := range []string{"--wakeup-interval", "GITHUB_APP_ID", "SESSION_NOTIFY_SLACK_WEBHOOK_URL", "gh-app-key", "GITHUB_WEBHOOK_SECRET"} {
+	// Issue #525: the GitHub App credentials stay on web — they mint the
+	// read-only installation tokens for the UI surfaces (GET /api/repos,
+	// PR diff), not polling. Only the polling/webhook/notifier wiring stays
+	// strictly ingestor-side.
+	for _, want := range []string{
+		"name: GITHUB_APP_ID",
+		"name: GITHUB_APP_INSTALLATION_ID",
+		"name: GITHUB_APP_PRIVATE_KEY_PATH",
+		"name: gh-app-key",
+	} {
+		if !strings.Contains(hub, want) {
+			t.Errorf("web Deployment missing %q (read-only-token minting for UI surfaces, issue #525), got:\n%s", want, hub)
+		}
+	}
+	for _, banned := range []string{"--wakeup-interval", "SESSION_NOTIFY_SLACK_WEBHOOK_URL", "GITHUB_WEBHOOK_SECRET"} {
 		if strings.Contains(hub, banned) {
 			t.Errorf("web replica must not carry %q (the ingestor owns it), got:\n%s", banned, hub)
 		}

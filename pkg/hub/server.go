@@ -873,10 +873,12 @@ const defaultProvisionTimeout = 5 * time.Minute
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if s.spawner == nil {
-		// --role=web (issue #520): a web replica runs no Spawner, so it cannot
-		// own a new session's lifecycle. Fail closed with 503 before the
-		// "starting" row is persisted, rather than nil-dereferencing the
-		// provisioning path.
+		// Server-level fail-closed contract (issue #520): a server built without
+		// a Spawner (e.g. --role=ingestor, or a web deployment that failed to
+		// wire one) cannot own a new session's lifecycle. Fail closed with 503
+		// before the "starting" row is persisted, rather than nil-dereferencing
+		// the provisioning path. Defense-in-depth even though role=web now ships
+		// a spawner (issue #525).
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session creation is unavailable on this replica (role=web runs no spawner)"})
 		return
 	}
@@ -1086,13 +1088,24 @@ func (s *Server) provisionSession(spec SpawnSpec) {
 // at startup: each starting session is flipped to active when the spawner
 // still reports a live sandbox (e.g. a k8s pod that survived the hub restart),
 // otherwise settled as paused with Error set. Fail-open on store errors.
-func (s *Server) ReconcileStartingSessions() {
+//
+// minAge guards the role-split restart race (issue #525): when > 0, starting
+// sessions whose UpdatedAt is newer than minAge are skipped — a restarting
+// web replica must not settle a session a peer replica may still be actively
+// provisioning (the detached spawn goroutine lives in the peer). 0 settles
+// every starting session (the single-process role=all behavior).
+func (s *Server) ReconcileStartingSessions(minAge time.Duration) {
 	ctx := context.Background()
 	metas := s.listSessionMetas(ctx)
 	settled := 0
 	for i := range metas {
 		if metas[i].Status != sessions.StatusStarting {
 			continue
+		}
+		if minAge > 0 && metas[i].UpdatedAt != "" {
+			if ts, terr := time.Parse(time.RFC3339, metas[i].UpdatedAt); terr == nil && time.Since(ts) < minAge {
+				continue
+			}
 		}
 		id := metas[i].SessionID
 		updated, err := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {

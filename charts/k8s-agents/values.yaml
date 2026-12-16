@@ -29,14 +29,19 @@ hub:
     periodSeconds: 5
   # Opt-in split topology (issue #521): a dedicated single-replica ingestor
   # Deployment (--role=ingestor: GitHub board sweep, webhook receiver,
-  # Slack notifier) plus stateless web replicas (--role=web) that read the
-  # shared board cache from Postgres and proxy webhook deliveries to the
-  # ingestor. Default false renders exactly the single-process hub as
-  # before. Requires postgres.enabled (both roles read/write the shared
-  # board cache store there). When enabled, the hub Deployment drops the
-  # GitHub polling / notifier wiring it no longer uses and hub.replicas
-  # is free to scale (multi-replica without the ingestor fails the render:
-  # N role=all replicas would duplicate sweeps / Slack notifications).
+  # Slack notifier) plus web replicas (--role=web) that are the stateless
+  # UI + interactive-session + live-proxy tier: they build a stateless
+  # Spawner (session create/pause/close/fork/rejoin, the /s/{id} live proxy
+  # and the EgressGrant surface all work), read the shared board cache from
+  # Postgres, and proxy webhook deliveries to the ingestor. Default false
+  # renders exactly the single-process hub as before. Requires
+  # postgres.enabled (both roles read/write the shared board cache store
+  # there). When enabled, the hub Deployment drops the webhook secret,
+  # Slack notifier and wake-polling wiring (single-writer surfaces; the
+  # GitHub App credentials stay for read-only UI token minting) and
+  # hub.replicas is free to scale (multi-replica without the ingestor
+  # fails the render: N role=all replicas would duplicate sweeps / Slack
+  # notifications).
   ingestor:
     enabled: false
     # Fixed at 1: the ingestor is the single GitHub-side writer (two

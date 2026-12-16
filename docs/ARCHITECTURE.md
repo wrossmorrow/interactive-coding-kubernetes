@@ -221,12 +221,17 @@ GCS/Postgres, not in-process:
   partitioned `PostgresEventLog` (`hub_events`) that fans out with
   LISTEN/NOTIFY plus a bounded fallback poll, deduplicated against a shared
   LISTEN loop, and replays from a `Last-Event-ID` reconnect cursor.
-- **Ingestor/web role split** (issue #521): GitHub-side work (board
+- **Ingestor/web role split** (issues #521/#525): GitHub-side work (board
   polling, webhook reconciliation, notifications) runs in a single
-  `--role=ingestor` replica (wake-up sweeps do NOT run in this topology:
-  wake delivery needs a Spawner, which neither the ingestor nor the web
-  replicas build, and the hub logs a startup warning); `--role=web`
-  replicas serve the UI/API and read the shared board cache. Because
+  `--role=ingestor` replica; `--role=web` replicas are the stateless UI +
+  interactive-session + live-proxy tier — they build a stateless Spawner
+  (session create/pause/close/fork/rejoin, the `/s/{id}` live proxy and
+  the EgressGrant surface all work), read the shared board cache, and
+  proxy webhook deliveries to the ingestor (no TaskWatcher, no direct
+  webhook ingest, no Slack notifier). Wake-up polling does NOT run in the
+  split topology yet: the ingestor builds no Spawner at all, and N web
+  replicas would duplicate every wake-up (deferred to a follow-up; the
+  hub logs a startup warning). Because
   exactly one process writes each GitHub-derived surface, the
   cross-replica board-sync layer (leader locks, peer catch-up sync,
   incremental refresh) is gone — web replicas simply render the shared

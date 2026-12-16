@@ -293,11 +293,12 @@ spec:
             {{- with ((.Values.sandbox.egress).sinkNamespace) }}
             - --k8s-egress-sink-namespace={{ . }}
             {{- end }}
-            {{- /* Wake polling is a spawner-side loop: in the split topology
-                   neither role builds a Spawner, so wake-up polling does NOT
-                   move to the ingestor — it is unavailable there (the hub
-                   logs a startup warning to that effect) and web drops the
-                   flag entirely; issue #521. */}}
+            {{- /* Wake polling stays single-process: the ingestor builds no
+                   Spawner (delivery is impossible) and although web does build
+                   one, N web replicas would duplicate every wake-up until
+                   wake delivery is made multi-replica-safe (deferred to a
+                   follow-up issue, #525). Web therefore drops the flag
+                   entirely; the hub logs a startup warning to that effect. */}}
             {{- if not $ingestorEnabled }}
             - --wakeup-interval={{ .Values.wakeup.intervalSeconds | default 0 }}
             {{- end }}
@@ -350,7 +351,13 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- if and (not $ingestorEnabled) .Values.wakeup.githubAppSecretName }}
+            {{- /* Issue #525: the GitHub App credentials stay on web in the
+                   split topology — they mint the read-only installation tokens
+                   for the UI surfaces (GET /api/repos, PR diff), NOT polling
+                   (wake polling and the webhook secret remain ingestor-only).
+                   The static-token fallback still feeds a polling loop only,
+                   so it stays off web. */}}
+            {{- if .Values.wakeup.githubAppSecretName }}
             - name: GITHUB_APP_ID
               value: {{ required "sandbox.githubApp.appId is required when wakeup.githubAppSecretName is set" .Values.sandbox.githubApp.appId | quote }}
             - name: GITHUB_APP_INSTALLATION_ID
@@ -497,7 +504,10 @@ spec:
             - name: model-catalog
               mountPath: /etc/session-hub
               readOnly: true
-            {{- if and (not $ingestorEnabled) .Values.wakeup.githubAppSecretName }}
+            {{- /* GitHub App key mount: read-only-token minting for the UI
+                   surfaces (GET /api/repos, PR diff) on every role, including
+                   web in the split topology (issue #525). */}}
+            {{- if .Values.wakeup.githubAppSecretName }}
             - name: gh-app-key
               mountPath: /run/secrets/gh-app
               readOnly: true
@@ -562,7 +572,10 @@ spec:
         - name: model-catalog
           configMap:
             name: {{ .Values.sandbox.modelCatalogConfigMap }}
-        {{- if and (not $ingestorEnabled) .Values.wakeup.githubAppSecretName }}
+        {{- /* Shared with the ingestor Deployment, which mounts the same key
+               for its board sweep (issue #525: web keeps it for UI token
+               minting). */}}
+        {{- if .Values.wakeup.githubAppSecretName }}
         - name: gh-app-key
           secret:
             secretName: {{ .Values.wakeup.githubAppSecretName }}

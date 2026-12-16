@@ -4,9 +4,10 @@
        (POST /webhooks/github, HMAC-verified locally), and runs the outbound
        Slack notifier. Its HTTP surface is the webhook receiver plus /healthz
        and /readyz only; web replicas proxy deliveries here (hub Deployment's
-       --ingestor-url loop). Wake-up sweeps do NOT run here or in the web
-       replicas: wake delivery needs a Spawner, which neither split role
-       builds (the hub logs a startup warning). The render only exists with
+       --ingestor-url loop). Wake-up polling does NOT run in the split
+       topology: the ingestor builds no Spawner, and web replicas build one
+       but N of them would duplicate every wake-up (deferred to a follow-up;
+       the hub logs a startup warning). The render only exists with
        hub.ingestor.enabled=true (guarded in deployment.yaml). */}}
 {{- if (((.Values.hub).ingestor).enabled | default false) }}
 {{- $ingestorImageRepo := (.Values.hub.ingestor).image | default dict -}}
