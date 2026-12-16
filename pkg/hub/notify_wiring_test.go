@@ -12,8 +12,15 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
+
+// compile-time proof that the Postgres-backed thread store satisfies the
+// notifier's ThreadStore contract (the state package cannot import notify —
+// pkg/hub is the only place that sees both).
+var _ notify.ThreadStore = (*state.PostgresNotifyThreadStore)(nil)
 
 // TestNotifierDisabledByDefault pins the issue #504 inert default: with no
 // webhook URL configured, NewServer starts no notifier and no subscription.

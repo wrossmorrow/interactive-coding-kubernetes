@@ -112,7 +112,14 @@ type Config struct {
 	NotifySlackWebhookURL string
 	NotifyFilters         string
 	NotifyLeaderLock      BoardPollLeaderLock
-	ProvisionTimeout      time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
+	// NotifyThreadStore persists the Slack thread correlation mapping
+	// (issue #505): session-scoped events thread into one root message per
+	// session. Nil (default) = the notifier's in-memory per-replica map (a
+	// restart or replica change may re-root a conversation — documented
+	// known limitation); set the Postgres-backed store from pkg/hub/state
+	// for restart-safe, cross-replica threads.
+	NotifyThreadStore notify.ThreadStore
+	ProvisionTimeout  time.Duration // bounds the request-detached spawn of a newly created session (zero = defaultProvisionTimeout); tests lower it to exercise the wedged-spawn path
 }
 
 // Server is the session-hub HTTP control plane.
@@ -314,6 +321,7 @@ func NewServer(cfg Config) *Server {
 			Filters:         cfg.NotifyFilters,
 			PublicURL:       cfg.PublicURL,
 			LeaderLock:      cfg.NotifyLeaderLock,
+			ThreadStore:     cfg.NotifyThreadStore,
 		})
 		if nerr != nil {
 			log.Printf("hub notifier disabled (config: %v)", nerr)
