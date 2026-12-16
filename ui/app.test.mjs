@@ -722,13 +722,21 @@ async function bootApp(opts) {
   // and its panel is shown; for sessions views wait until the topbar paints
   // the selected session's name.
   const storedView = (opts && opts.storedView) || null;
+  // Deep-link boot override (issue #514) mirrors bootView(): a #task/ or #s/
+  // hash picks the boot view when the stored preference disagrees, so wait
+  // for the panel that view actually renders.
+  let bootViewName = storedView || "sessions";
+  if (opts && opts.hash) {
+    if (opts.hash.startsWith("#task/") && bootViewName !== "factory" && bootViewName !== "flow") bootViewName = "factory";
+    else if (opts.hash.startsWith("#s/") && bootViewName !== "sessions") bootViewName = "sessions";
+  }
   const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
-    if (storedView === "factory") {
+    if (bootViewName === "factory") {
       if (env.element("#view-factory").classList.contains("active") && env.element("#board").hidden === false) return env;
-    } else if (storedView === "metrics") {
+    } else if (bootViewName === "metrics") {
       if (env.element("#view-metrics").classList.contains("active") && env.element("#metrics").hidden === false) return env;
-    } else if (storedView === "flow") {
+    } else if (bootViewName === "flow") {
       if (env.element("#view-flow").classList.contains("active") && env.element("#flow-view").hidden === false) return env;
     } else if (env.element("#tb-title").textContent === title) {
       return env;
@@ -2435,24 +2443,20 @@ test("Escape aborts again after switching back to the sessions view", async () =
   assert.equal(env.abortCalls().length, 1, "sessions view aborts normally");
 });
 
-test("factory-view boot restores the hash session on switch back to the sessions view", async () => {
+test("factory-stored boot with a #s/ deep link lands on the sessions view with that session selected (issue #514)", async () => {
   const env = await bootApp({
     storedView: "factory",
     hash: "#s/" + baseMeta.session_id,
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
   });
-  // Boot in factory view: the hash session is deliberately not restored —
-  // the board owns the UI until the user switches back.
-  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
-  assert.equal(env.element("#view-factory").classList.contains("active"), true);
-  assert.equal(env.element("#tb-title").textContent, "");
-  assert.equal(env.storageView(), "factory");
-
-  env.element("#view-sessions").click();
-  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
+  // An explicit #s/ URL outranks the stored factory preference at boot, and
+  // the override is persisted so isBoardFamilyView() agrees with the UI.
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "hash session restored" });
   assert.equal(env.element("#view-sessions").classList.contains("active"), true);
+  assert.equal(env.element("#view-factory").classList.contains("active"), false);
   assert.equal(env.element("#board").hidden, true);
   assert.equal(env.element("#scroll").hidden, false);
+  assert.equal(env.storageView(), "sessions", "deep-link override persists through the same path setView() uses");
 });
 
 test("factory-view boot falls back to the first session on switch back", async () => {
@@ -2468,25 +2472,60 @@ test("factory-view boot falls back to the first session on switch back", async (
   assert.equal(env.element("#board").hidden, true);
 });
 
-test("factory-view boot leaves an empty hash-less URL honored when the sessions view is re-selected", async () => {
-  // A stale hash for an unknown session falls back to the first session the
-  // same way the default boot does.
+test("factory-stored boot with an unknown #s/ hash falls back to the first session (issue #514)", async () => {
+  // The view override still happens; the unknown hash then falls back to the
+  // first session exactly like the default boot does.
   const env = await bootApp({
     storedView: "factory",
     hash: "#s/does-not-exist",
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
   });
-  await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
-
-  env.element("#view-sessions").click();
   await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "session restored" });
+  assert.equal(env.element("#view-sessions").classList.contains("active"), true);
+});
+
+test("factory-stored boot with a #task/ deep link opens the board Card Detail (issue #514)", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard(), hash: CARD_DETAIL_HASH });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail restored on boot" });
+  assert.equal(env.element("#view-factory").classList.contains("active"), true, "#task/ hash is honored by the stored factory view");
+  assert.equal(env.element("#board").hidden, false, "board pane is mounted behind the open detail");
+  assert.equal(env.storageView(), "factory", "no view change needed — the stored view already honors #task/");
+  assert.ok(textTree(env.element("#board")).includes("planner-run"), "timeline rendered from the deep link");
+});
+
+test("flow-stored boot with a #task/ deep link stays in the flow view and opens the detail (issue #514)", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowBoardFixture(), hash: "#task/beta/repo/issue:8" });
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "card-detail").length === 1, { what: "flow detail restored on boot" });
+  assert.equal(env.element("#view-flow").classList.contains("active"), true, "flow is board-family: the stored view stays");
+  assert.equal(env.storageView(), "flow", "no spurious view rewrite for a hash flow already honors");
+});
+
+test("metrics-stored boot with a #task/ deep link falls back to the factory view (issue #514)", async () => {
+  const env = await bootApp({ storedView: "metrics", boardResponse: cardDetailBoard(), hash: CARD_DETAIL_HASH });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "factory detail restored on boot" });
+  assert.equal(env.element("#view-factory").classList.contains("active"), true, "#task/ resolves metrics → factory at boot");
+  assert.equal(env.element("#view-metrics").classList.contains("active"), false);
+  assert.equal(env.storageView(), "factory", "the deep-link override is persisted");
+});
+
+test("sessions-stored boot with a #s/ deep link does not rewrite the view key (issue #514)", async () => {
+  const env = await bootApp({ hash: "#s/" + baseMeta.session_id });
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "hash session restored" });
+  assert.equal(env.element("#view-sessions").classList.contains("active"), true);
+  assert.equal(env.storageView(), null, "a no-op override must not store the default view");
+});
+
+test("factory-stored boot with a #task/ hash for an absent card falls back to the board list (issue #514)", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard(), hash: "#task/alpha/repo/pr:42" });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card rendered" });
+  assert.equal(env.element("#view-factory").classList.contains("active"), true);
+  assert.equal(findChildrenByClass(env.element("#board"), "card-detail").length, 0, "no blank detail pane for an unresolvable #task hash");
 });
 
 
 test("factory-view chip click: explicit selection wins over the in-flight hash restore", async () => {
   const env = await bootApp({
     storedView: "factory",
-    hash: "#s/" + baseMeta.session_id,
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardMergedCard] },
     secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
   });
@@ -2494,9 +2533,12 @@ test("factory-view chip click: explicit selection wins over the in-flight hash r
   assert.equal(env.element("#tb-title").textContent, "");
 
   // Hold both per-session fetches so the hash-restore (sess_1) resolves LAST,
-  // mimicking the race the review flagged.
+  // mimicking the race the review flagged. Issue #514: a #s/ hash present at
+  // boot would override the factory view, so stage the deep link after boot —
+  // the chip click's switch to the sessions view is what starts the restore.
   env.holdSessionFetch(baseMeta.session_id);
   env.holdSessionFetch("sess_2");
+  env.location.hash = "#s/" + baseMeta.session_id;
 
   const chip = findChildrenByClass(env.element("#board"), "bsess")[0];
   chip.click();
@@ -2517,7 +2559,6 @@ test("factory-view sidebar click: explicit selection wins over the in-flight has
   const second = { ...baseMeta, session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" };
   const env = await bootApp({
     storedView: "factory",
-    hash: "#s/" + baseMeta.session_id,
     sessionsList: [baseMeta, second],
     secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
   });
@@ -2525,6 +2566,10 @@ test("factory-view sidebar click: explicit selection wins over the in-flight has
 
   env.holdSessionFetch(baseMeta.session_id);
   env.holdSessionFetch("sess_2");
+  // Issue #514: a #s/ hash at boot would override the factory view, so stage
+  // the deep link after boot and start the restore via the view switch.
+  env.location.hash = "#s/" + baseMeta.session_id;
+  env.element("#view-sessions").click();
 
   const items = findChildrenByClass(env.element("#session-list"), "sb-item");
   const btn = items.find((b) => textTree(b).includes("second-sess"));
@@ -2545,7 +2590,8 @@ test("factory-view: two rapid explicit selections — stale older selection reso
   const second = { ...baseMeta, session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" };
   const env = await bootApp({
     storedView: "factory",
-    hash: "#s/" + baseMeta.session_id,
+    // No #s/ hash: issue #514 makes a boot-time deep link override the
+    // stored factory view; this race is purely between the two selections.
     sessionsList: [baseMeta, second],
     secondMeta: { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review" },
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
@@ -2638,10 +2684,12 @@ test("sidebar orders by started_at desc, not updated_at, and stays put across se
 test("switching to the sessions view with no pending explicit selection still restores the hash session", async () => {
   const env = await bootApp({
     storedView: "factory",
-    hash: "#s/" + baseMeta.session_id,
     boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] },
   });
   await waitFor(() => env.boardCalls() >= 1, { what: "initial board fetch" });
+  // Issue #514: a #s/ hash at boot would override the factory view outright,
+  // so stage the hash after boot to exercise the switch-back restore path.
+  env.location.hash = "#s/" + baseMeta.session_id;
   env.element("#view-sessions").click();
   await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "hash restore" });
   assert.equal(env.location.hash, "s/" + baseMeta.session_id);

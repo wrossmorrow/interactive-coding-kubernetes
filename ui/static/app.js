@@ -710,6 +710,27 @@ function isBoardFamilyView() {
   return currentView() === VIEWS.FACTORY || currentView() === VIEWS.FLOW;
 }
 
+// bootView: the view to boot into — an explicit URL hash is a deep-link intent
+// (issue #514) that outranks the per-browser "piworkbench.view" preference,
+// but ONLY at boot:
+//   - #task/ is honored by the board-family views (factory AND flow), so a
+//     stored sessions/metrics view must fall back to factory; a stored flow
+//     stays flow.
+//   - #s/ is the sessions view's, so any other stored view must fall back to
+//     sessions.
+// Callers persist the override through the same path setView() uses
+// (store.set + applyView) so isBoardFamilyView() — derived from the store via
+// currentView() — always agrees with the rendered UI. currentView() itself
+// must NOT become hash-aware: in-app setView(VIEWS.SESSIONS) calls (e.g.
+// "Open transcript →") deliberately keep a #task/ hash in place.
+function bootView() {
+  const h = location.hash || "";
+  const v = currentView();
+  if (h.startsWith("#task/") && !isBoardFamilyView()) return VIEWS.FACTORY;
+  if (h.startsWith("#s/") && v !== VIEWS.SESSIONS) return VIEWS.SESSIONS;
+  return v;
+}
+
 function fmtTokens(tokens) {
   if (!tokens || typeof tokens !== "object") return "";
   const parts = [];
@@ -2890,7 +2911,12 @@ async function restoreInitialSession() {
 // ---------------------------------------------------------------- boot
 
 async function boot() {
-  applyView(currentView());
+  // Deep-link boot override (issue #514): persist + apply before any
+  // isBoardFamilyView() branch below, so the board branch's applyBoardTaskHash()
+  // and the sessions branch's restoreInitialSession() see the overridden view.
+  const view = bootView();
+  if (view !== currentView()) store.set("view", view);
+  applyView(view);
   paintFooter();
   await Promise.all([loadModels(), loadSessions()]);
   // Fire-and-forget: a slow cold-cache /api/repos fetch must not block the
