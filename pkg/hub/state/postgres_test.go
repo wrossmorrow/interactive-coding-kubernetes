@@ -254,6 +254,7 @@ type fakeTx struct {
 	commits   int
 	rollbacks int
 	stmts     []string // SQL of every Exec, in order
+	args      [][]any  // args of every Exec, in order (parallel to stmts)
 }
 
 // upserts reports how many Exec calls were the upsert (as opposed to the
@@ -278,8 +279,9 @@ func (f *fakeTx) Rollback(context.Context) error {
 	return nil
 }
 
-func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+func (f *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	f.stmts = append(f.stmts, sql)
+	f.args = append(f.args, args)
 	return pgconn.NewCommandTag("SELECT 1"), nil
 }
 
@@ -367,6 +369,14 @@ func TestUpdateSessionTxAcquiresAdvisoryLock(t *testing.T) {
 			}
 			if len(tx.stmts) == 0 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
 				t.Fatalf("first statement must be the advisory lock, got %v", tx.stmts)
+			}
+			// Regression for issue #527: the lock key must be a Go-hashed
+			// int64, never a text parameter Postgres could reject on encoding.
+			if len(tx.args) == 0 || len(tx.args[0]) != 1 {
+				t.Fatalf("advisory lock must take exactly one argument, got %v", tx.args)
+			}
+			if _, ok := tx.args[0][0].(int64); !ok {
+				t.Fatalf("advisory lock arg must be int64, got %T (%v)", tx.args[0][0], tx.args[0][0])
 			}
 		})
 	}

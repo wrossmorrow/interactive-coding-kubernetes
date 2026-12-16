@@ -3,9 +3,11 @@ package state
 import (
 	"context"
 	"embed"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"strconv"
 	"strings"
@@ -127,8 +129,11 @@ func updateSessionTx(ctx context.Context, tx pgx.Tx, id string, fn func(existing
 	// same id would both run fn(nil) and last-writer-wins via the upsert;
 	// with the advisory lock, the second transaction's SELECT (read
 	// committed) sees the row the first committed. Hash collisions only cause
-	// extra serialization across different ids (never incorrectness).
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, id); err != nil {
+	// extra serialization across different ids (never incorrectness). The
+	// key is hashed in Go and passed as int64: no text parameter, so no
+	// Postgres string-encoding edge cases (issue #527: NUL bytes in text
+	// parameters are rejected with SQLSTATE 22021).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(id)); err != nil {
 		return nil, fmt.Errorf("state: advisory lock session %s: %w", id, err)
 	}
 	var doc []byte
@@ -522,8 +527,28 @@ func parseMigrations(fsys embed.FS) ([]migration, error) {
 
 // migrationLockKey is the fixed store-level advisory-lock key that
 // serializes the migration check-then-apply across concurrent hub replicas
-// (same hashtextextended pattern as the per-session lock in updateSessionTx).
+// (hashed with advisoryLockKey, same pattern as the per-session lock in
+// updateSessionTx).
 const migrationLockKey = "k8s-agents:state:migrations"
+
+// advisoryLockKey derives a stable int64 advisory-lock key from the given
+// key components. Each component is fed to fnv-1a length-prefixed, so
+// distinct tuples always map to distinct hash inputs even when components
+// contain NUL bytes or one component ends where the next begins — and the
+// key itself is an int64, never a text parameter, so Postgres string
+// encoding cannot reject it (issue #527). Collisions between different
+// tuples are possible (64-bit hash) but only cause extra serialization of
+// unrelated keys, never incorrectness.
+func advisoryLockKey(parts ...string) int64 {
+	h := fnv.New64a()
+	var lenBuf [8]byte
+	for _, p := range parts {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(p)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(p))
+	}
+	return int64(h.Sum64())
+}
 
 // runMigrations applies every unapplied embedded migration in version order.
 // The whole check-then-apply runs inside a single transaction that first
@@ -568,7 +593,7 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 // an abort (e.g. a unique violation from a racing replica) rolls the whole
 // transaction back cleanly.
 func applyMigrationsTx(ctx context.Context, tx pgx.Tx, migrations []migration) error {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, migrationLockKey); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(migrationLockKey)); err != nil {
 		return fmt.Errorf("state: advisory lock migrations: %w", err)
 	}
 	applied := map[int]bool{}
