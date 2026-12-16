@@ -683,7 +683,10 @@ func slackPayload(eventType string, f fields) map[string]any {
 			}
 		case "needs-attention":
 			title = "Session needs-attention"
-			if why := oneLine(firstNonEmpty(strings.TrimSpace(f.endReason), f.sessionErr), 160); why != "" {
+			// Slack's header block plain_text caps at 150 chars; the
+			// "Session needs-attention — " prefix is 26, so cap the reason at
+			// 124 runes or Slack rejects the whole payload (invalid_blocks).
+			if why := oneLine(firstNonEmpty(strings.TrimSpace(f.endReason), f.sessionErr), 124); why != "" {
 				title += " \u2014 " + slackEscape(why)
 			}
 		default:

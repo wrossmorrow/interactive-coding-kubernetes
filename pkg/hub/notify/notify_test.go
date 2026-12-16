@@ -824,6 +824,43 @@ func TestNeedsAttentionTitleShowsEndReason(t *testing.T) {
 	}
 }
 
+func TestNeedsAttentionTitleFitsSlackHeaderLimit(t *testing.T) {
+	// Slack rejects header blocks whose plain_text exceeds 150 chars, which
+	// would silently drop the needs-attention alert. A long end_reason must
+	// be truncated so the title always fits.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: richSessionPayload(t, map[string]any{
+		"session_id": "s1", "status": "needs-attention", "repo": "o/r", "end_reason": strings.Repeat("x", 300),
+	})})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(p.Blocks) == 0 || p.Blocks[0].Type != "header" {
+		t.Fatalf("first block is not a header: %s", bodies[0])
+	}
+	title := p.Blocks[0].Text.Text
+	if n := len([]rune(title)); n > 150 {
+		t.Errorf("header plain_text is %d runes, exceeds Slack's 150-char limit: %q", n, title)
+	}
+	if !strings.Contains(title, "\u2026") || !strings.Contains(title, strings.Repeat("x", 123)) {
+		t.Errorf("header does not carry the truncated reason: %q", title)
+	}
+}
+
 func TestSessionUpdatedMrkdwnInjectionEscaped(t *testing.T) {
 	// mrkdwn-injecting session_name/error values must not render as live
 	// Slack links/mentions; the constructed PR link stays unescaped.
