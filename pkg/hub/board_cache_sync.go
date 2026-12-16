@@ -442,7 +442,11 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 					case prMergedTransition(prevPull, env.Pull):
 						w.enqueuePREventLocked("pr_merged", prLifecycleEvent(rec.Repo, rec.Number, env.Pull, "merged", ""))
 					case prOpenTransition(prevPull, env.Pull):
-						w.enqueuePREventLocked("pr_opened", prLifecycleEvent(rec.Repo, rec.Number, env.Pull, "opened", ""))
+						// Same action as the webhook path's "ready_for_review"
+						// (prOpenTransition only fires on the draft → ready flip)
+						// so the notifier's action-aware dedup key collapses a
+						// webhook + cache-restore double-detection into one post.
+						w.enqueuePREventLocked("pr_opened", prLifecycleEvent(rec.Repo, rec.Number, env.Pull, "ready_for_review", ""))
 					}
 				}
 			}

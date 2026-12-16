@@ -873,7 +873,12 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	case prMergedTransition(prev, info):
 		pending = append(pending, pendingPREvent{"pr_merged", prLifecycleEvent(repo, pr, info, "merged", "")})
 	case prOpenTransition(prev, info):
-		pending = append(pending, pendingPREvent{"pr_opened", prLifecycleEvent(repo, pr, info, "opened", "")})
+		// prOpenTransition only fires on the draft → ready flip, so the
+		// action matches the webhook path's "ready_for_review": the
+		// notifier's dedup key includes the action, and identical action
+		// strings across paths let the shared dedup collapse a webhook +
+		// poll double-detection into a single Slack post.
+		pending = append(pending, pendingPREvent{"pr_opened", prLifecycleEvent(repo, pr, info, "ready_for_review", "")})
 	}
 	w.mu.Unlock()
 	if changed || newETag != "" {

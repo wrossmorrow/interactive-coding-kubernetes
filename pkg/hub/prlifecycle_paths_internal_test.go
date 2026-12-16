@@ -213,7 +213,7 @@ func TestPollPathPREventDraftFlip(t *testing.T) {
 		t.Fatalf("draft flip pr_opened events = %d, want 1 (ready flip)", len(evs))
 	}
 	p := decodeLifecycleEvent(t, evs[0])
-	if p.PRNumber != 52 || p.Action != "opened" || p.Title != "Draft PR" {
+	if p.PRNumber != 52 || p.Action != "ready_for_review" || p.Title != "Draft PR" {
 		t.Fatalf("pr_opened payload = %+v", p)
 	}
 	// Re-fetch: no further notification.
