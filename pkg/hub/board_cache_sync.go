@@ -921,7 +921,8 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	// Persist the notification watermark (issue #518) alongside the
 	// in-memory mirror: the envelope is rebuilt from the in-memory maps on
 	// every write-through, so without this the watermarks would be dropped
-	// on each flush.
+	// on each flush. The stored row's watermark is then merged back max-wise
+	// below (read-modify-write) before the upsert lands.
 	env.Notified = w.prNotified[key]
 	env.Files = w.filesData[key]
 	env.Reviews = w.reviewsData[key]
@@ -955,6 +956,32 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 		rec.Data = b
 	}
 	w.mu.Unlock()
+	// Watermark read-modify-write (issue #518): the read/apply side merges
+	// watermarks max-wise (applyBoardSnapshotLocked), so the write side must
+	// too. A replica whose peer catch-up (peer-sync is drop-on-slow) has not
+	// applied a peer's newer row yet would otherwise persist its older (or
+	// zero) mark verbatim and silently regress the shared row; the next
+	// restart would hydrate the regressed mark and could re-notify. Load the
+	// stored row and merge its Notified max-wise into the envelope (the
+	// in-memory mirror follows). Fail-open: a load error persists verbatim
+	// — the watermark is repaired by the next catch-up, and a broken store
+	// degrades to today's behavior, not a stalled write.
+	if stored, ok, err := store.LoadPR(ctx, repo, pr); err == nil && ok && len(stored.Data) > 0 {
+		var seen prCacheEnvelope
+		if json.Unmarshal(stored.Data, &seen) == nil && seen.Notified != (prNotifyMark{}) {
+			if merged := mergeNotifyMark(env.Notified, seen.Notified); merged != env.Notified {
+				env.Notified = merged
+				w.mu.Lock()
+				w.prNotified[key] = mergeNotifyMark(w.prNotified[key], seen.Notified)
+				w.mu.Unlock()
+				if b, err := json.Marshal(env); err == nil {
+					rec.Data = b
+				}
+			}
+		}
+	} else if err != nil {
+		log.Printf("board poll: pre-write watermark merge for %s#%d: %v", repo, pr, err)
+	}
 	return store.UpsertPR(ctx, rec)
 }
 
@@ -1032,7 +1059,10 @@ func (w *TaskWatcher) claimDueRepos(ctx context.Context, repoSet map[string]bool
 // All evicted maps are pure re-fetchable cache data, so eviction is
 // correctness-safe: the worst observable effect is a fresh fetch instead of
 // a 304, and a re-referenced SHA/PR repopulates on the next poll of an
-// eligible card. Per-repo etags (policy:, open_issues:, tags:) have no
+// eligible card. The notification watermarks (prNotified) are deliberately
+// NOT pruned: they are not re-fetchable like the maps above, and eviction
+// would let the next write-through persist a zero watermark over the store
+// row on re-add. Per-repo etags (policy:, open_issues:, tags:) have no
 // per-item referent and are left untouched.
 func (w *TaskWatcher) pruneUnreferencedLocked(cards []*taskCard) {
 	livePRs := make(map[string]bool, len(cards))
@@ -1069,11 +1099,13 @@ func (w *TaskWatcher) pruneUnreferencedLocked(cards []*taskCard) {
 			delete(w.reviewsData, key)
 		}
 	}
-	for key := range w.prNotified {
-		if !livePRs[key] {
-			delete(w.prNotified, key)
-		}
-	}
+	// prNotified is deliberately NOT pruned: it is the only record that a
+	// lifecycle event was announced (not re-fetchable like the maps above),
+	// and eviction lets the next write-through persist a zero watermark
+	// over the store row when the card re-appears (fetchPR sees prev == nil,
+	// changed == true, and rebuilds the envelope from the evicted mark).
+	// The marks are a few bytes per PR ever seen; nothing re-populates them
+	// from GitHub.
 	for key := range w.checksData {
 		if !liveHeadSHAs[key] {
 			delete(w.checksData, key)

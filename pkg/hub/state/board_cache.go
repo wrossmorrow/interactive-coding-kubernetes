@@ -38,6 +38,15 @@ type BoardCacheStore interface {
 	UpsertRepo(ctx context.Context, rec RepoCacheRecord) error
 	UpsertIssue(ctx context.Context, rec IssueCacheRecord) error
 	UpsertPR(ctx context.Context, rec PRCacheRecord) error
+	// LoadPR returns the stored PR row keyed by (repo, number); ok is false
+	// (nil error, nil record) when no row exists. It exists for the hub's
+	// read-modify-write of the notification watermark (issue #518): the
+	// envelope in Data is last-write-wins, but the hub merges the stored
+	// watermark into its own max-wise before writing, so a replica that has
+	// not caught up with a peer's newer row cannot regress the shared
+	// watermark. Single-row by design: the write-through path must not pay
+	// for a full snapshot load.
+	LoadPR(ctx context.Context, repo string, number int) (*PRCacheRecord, bool, error)
 	// RegisterRepos idempotently registers discovered repos for work
 	// claiming, refreshing each repo's registration timestamp (the
 	// ClaimDueRepo freshness window). Newly inserted rows are immediately
@@ -450,6 +459,19 @@ func (m *MemoryBoardCacheStore) UpsertPR(_ context.Context, rec PRCacheRecord) e
 	}
 	m.prChanged[key] = time.Now()
 	return nil
+}
+
+// LoadPR implements BoardCacheStore: returns a copy of the stored PR row
+// (nil, false, nil when absent). The row's ChangedAt provenance is not
+// carried on PRCacheRecord, so the copy is the payload as upserted.
+func (m *MemoryBoardCacheStore) LoadPR(_ context.Context, repo string, number int) (*PRCacheRecord, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rec, ok := m.prs[prKey(repo, number)]; ok {
+		rec = rec.clone()
+		return &rec, true, nil
+	}
+	return nil, false, nil
 }
 
 // LoadBoardCache implements BoardCacheStore, returning a deep copy of the

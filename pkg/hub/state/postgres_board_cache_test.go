@@ -1094,3 +1094,47 @@ func TestExtendRepoRateLimitsSQLShape(t *testing.T) {
 		t.Errorf("single-repo SQL differs from batched SQL: %q", ex4.sqls[0])
 	}
 }
+
+// TestLoadPRSQLShapeAndScan pins the keyed single-row PR fetch used by the
+// hub's watermark read-modify-write: one WHERE repo/number query against
+// pull_requests, the same row shape the incremental load scans, an empty
+// result set as (nil, false, nil), and query errors propagated.
+func TestLoadPRSQLShapeAndScan(t *testing.T) {
+	ctx := context.Background()
+	fetched := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	q := &fakeBoardQuerier{resps: []any{&fakeBoardRows{rows: [][]any{{
+		"o/r", 9, "closed", true, "abc", "def", "v1.1.0", true,
+		[]byte(`{"pr":"W/1"}`), []byte(`{"pull":{}}`), fetched,
+	}}}}}
+	rec, ok, err := loadPRCacheOne(ctx, q, "o/r", 9)
+	if err != nil || !ok || rec == nil {
+		t.Fatalf("loadPRCacheOne(hit) = (%+v, %v, %v)", rec, ok, err)
+	}
+	if !strings.Contains(q.sqls[0], "FROM pull_requests WHERE repo = $1 AND number = $2") {
+		t.Errorf("load SQL missing keyed WHERE clause: %s", q.sqls[0])
+	}
+	if len(q.args[0]) != 2 || q.args[0][0] != "o/r" || q.args[0][1] != 9 {
+		t.Errorf("load args = %v, want [o/r 9]", q.args[0])
+	}
+	if rec.Repo != "o/r" || rec.Number != 9 || !rec.Merged || rec.ETags["pr"] != `W/1` ||
+		string(rec.Data) != `{"pull":{}}` || !rec.FetchedAt.Equal(fetched) {
+		t.Errorf("PR row mismatch: %+v", rec)
+	}
+
+	// Empty result set: (nil, false, nil), row closed.
+	rows := &fakeBoardRows{}
+	q2 := &fakeBoardQuerier{resps: []any{rows}}
+	rec, ok, err = loadPRCacheOne(ctx, q2, "o/r", 10)
+	if rec != nil || ok || err != nil {
+		t.Fatalf("loadPRCacheOne(miss) = (%+v, %v, %v), want (nil, false, nil)", rec, ok, err)
+	}
+	if !rows.closed {
+		t.Error("loadPRCacheOne leaked the rows cursor on a miss")
+	}
+
+	// Query error propagates.
+	q3 := &fakeBoardQuerier{resps: []any{errors.New("boom")}}
+	if _, _, err := loadPRCacheOne(ctx, q3, "o/r", 9); err == nil {
+		t.Fatal("loadPRCacheOne swallowed a query error")
+	}
+}

@@ -700,3 +700,133 @@ func TestWatcherRestartHydrationEmitsNothing(t *testing.T) {
 		t.Fatalf("hydrated watermark = %+v, want {Opened, Merged, review 777}", mark)
 	}
 }
+
+// TestPruneKeepsNotificationWatermarks pins the review fix for the
+// re-add sequence: pruneUnreferencedLocked evicts the re-fetchable caches
+// of a vanished card, but prNotified is NOT re-fetchable and must survive,
+// so the next write-through after the card re-appears (fetchPR sees
+// prev == nil, changed == true, envelope rebuilt from the in-memory maps)
+// cannot persist a zero watermark over the store row.
+func TestPruneKeepsNotificationWatermarks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	srv, w, _ := newLifecycleEnv(t, WithBoardCache(store))
+	_ = srv
+
+	// The webhook announces the open and persists the watermark.
+	w.HandleGitHubWebhookEvent(ctx, prWebhookEvent("opened", 52, "Vanish PR", false))
+	w.mu.Lock()
+	if !w.prNotified["o/r#52"].Opened {
+		t.Fatalf("watermark after opened webhook = %+v, want Opened", w.prNotified["o/r#52"])
+	}
+	w.filesData["o/r#52"] = []string{"a.go"}
+	w.mu.Unlock()
+
+	// The card vanishes: a sweep with no referencing card prunes the
+	// re-fetchable file cache but keeps the watermark.
+	w.mu.Lock()
+	w.pruneUnreferencedLocked(nil)
+	mark := w.prNotified["o/r#52"]
+	_, filesSurvived := w.filesData["o/r#52"]
+	w.mu.Unlock()
+	if !mark.Opened {
+		t.Fatalf("watermark pruned with vanished card: %+v", mark)
+	}
+	if filesSurvived {
+		t.Fatal("re-fetchable filesData survived prune; expected eviction")
+	}
+
+	// The card re-appears and the record is rebuilt: the persisted
+	// watermark must not be zeroed.
+	w.mu.Lock()
+	w.prData["o/r#52"] = &PullInfo{Number: 52, Title: "Vanish PR", State: "open",
+		UpdatedAt: "2026-01-01T00:00:00Z", HTMLURL: "https://github.com/o/r/pull/52"}
+	w.mu.Unlock()
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+	stored, ok, err := store.LoadPR(ctx, "o/r", 52)
+	if err != nil || !ok {
+		t.Fatalf("LoadPR after re-add = (%+v, %v, %v)", stored, ok, err)
+	}
+	var env prCacheEnvelope
+	if err := json.Unmarshal(stored.Data, &env); err != nil {
+		t.Fatalf("decode stored envelope: %v", err)
+	}
+	if !env.Notified.Opened {
+		t.Fatalf("re-add write-through persisted %+v, want the Opened watermark kept", env.Notified)
+	}
+}
+
+// TestUpsertPRCacheErrMergesStoreWatermark pins the monotone write-through
+// (review fix): before persisting, the stored row's watermark is merged
+// max-wise into the envelope, so a replica whose peer catch-up has not
+// applied a peer's newer row cannot regress the shared store row — and a
+// newer local watermark still wins.
+func TestUpsertPRCacheErrMergesStoreWatermark(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+
+	// A peer persists a newer watermark for o/r#52.
+	peerMark := prNotifyMark{Opened: true, Merged: true, ReviewState: "approved", LastReviewID: 900}
+	peerData, err := json.Marshal(prCacheEnvelope{Notified: peerMark})
+	if err != nil {
+		t.Fatalf("marshal peer envelope: %v", err)
+	}
+	if err := store.UpsertPR(ctx, state.PRCacheRecord{Repo: "o/r", Number: 52, Forge: boardCacheForge, Data: peerData}); err != nil {
+		t.Fatalf("seed peer row: %v", err)
+	}
+
+	srv, w, _ := newLifecycleEnv(t, WithBoardCache(store))
+	_ = srv
+	// This replica only knows an older mark (its catch-up has not applied
+	// the peer's row yet).
+	w.mu.Lock()
+	w.prNotified["o/r#52"] = prNotifyMark{Opened: true}
+	w.prData["o/r#52"] = &PullInfo{Number: 52, Title: "Peer title", State: "open",
+		UpdatedAt: "2026-01-01T00:00:00Z", HTMLURL: "https://github.com/o/r/pull/52"}
+	w.mu.Unlock()
+
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+	stored, ok, err := store.LoadPR(ctx, "o/r", 52)
+	if err != nil || !ok {
+		t.Fatalf("LoadPR = (%+v, %v, %v)", stored, ok, err)
+	}
+	var env prCacheEnvelope
+	if err := json.Unmarshal(stored.Data, &env); err != nil {
+		t.Fatalf("decode stored envelope: %v", err)
+	}
+	if env.Notified != peerMark {
+		t.Fatalf("write-through regressed the store watermark: %+v, want %+v", env.Notified, peerMark)
+	}
+	w.mu.Lock()
+	mirror := w.prNotified["o/r#52"]
+	w.mu.Unlock()
+	if mirror != peerMark {
+		t.Fatalf("in-memory mirror after merge = %+v, want %+v", mirror, peerMark)
+	}
+
+	// A newer local watermark still wins over the (now older) stored row.
+	w.mu.Lock()
+	fresh := prNotifyMark{Opened: true, Merged: true, ReviewState: "changes_requested", LastReviewID: 1000}
+	w.prNotified["o/r#52"] = fresh
+	w.mu.Unlock()
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("second upsertPRCacheErr: %v", err)
+	}
+	stored, _, err = store.LoadPR(ctx, "o/r", 52)
+	if err != nil {
+		t.Fatalf("LoadPR: %v", err)
+	}
+	env = prCacheEnvelope{}
+	if err := json.Unmarshal(stored.Data, &env); err != nil {
+		t.Fatalf("decode stored envelope: %v", err)
+	}
+	if env.Notified != fresh {
+		t.Fatalf("second write-through persisted %+v, want the newer local %+v", env.Notified, fresh)
+	}
+}

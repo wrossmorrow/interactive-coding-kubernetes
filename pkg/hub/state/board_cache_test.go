@@ -591,3 +591,38 @@ func TestMemoryBoardCacheLoadBoardCacheSince(t *testing.T) {
 		t.Fatalf("zero-since load = %d/%d/%d, want 1/1/1", len(zero.Repos), len(zero.Issues), len(zero.PRs))
 	}
 }
+
+func TestMemoryBoardCacheLoadPR(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+
+	// Absent row: (nil, false, nil).
+	if rec, ok, err := store.LoadPR(ctx, "o/r", 9); err != nil || ok || rec != nil {
+		t.Fatalf("LoadPR(absent) = (%+v, %v, %v), want (nil, false, nil)", rec, ok, err)
+	}
+
+	rec := PRCacheRecord{Repo: "o/r", Number: 9, State: "closed", Merged: true,
+		HeadSHA: "h1", MergeCommitSHA: "m1", ETags: map[string]string{"pr": "pe"},
+		Data: []byte(`{"notified":{"merged":true}}`), FetchedAt: time.Now()}
+	if err := store.UpsertPR(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := store.LoadPR(ctx, "o/r", 9)
+	if err != nil || !ok || got == nil {
+		t.Fatalf("LoadPR(hit) = (%+v, %v, %v), want a record", got, ok, err)
+	}
+	if got.Repo != "o/r" || got.Number != 9 || !got.Merged || got.ETags["pr"] != "pe" || string(got.Data) != `{"notified":{"merged":true}}` {
+		t.Fatalf("LoadPR row mismatch: %+v", got)
+	}
+	// Copy-on-return: mutating the result must not touch the stored row.
+	got.Data[0] = 'X'
+	got.ETags["pr"] = "clobbered"
+	again, _, _ := store.LoadPR(ctx, "o/r", 9)
+	if string(again.Data) != `{"notified":{"merged":true}}` || again.ETags["pr"] != "pe" {
+		t.Fatalf("LoadPR is not copy-on-return: %+v", again)
+	}
+	// A keyed miss on a different number stays a miss even with a live row.
+	if _, ok, _ := store.LoadPR(ctx, "o/r", 10); ok {
+		t.Fatal("LoadPR(o/r#10) hit a row keyed o/r#9")
+	}
+}

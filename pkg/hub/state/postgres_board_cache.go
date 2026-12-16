@@ -237,6 +237,57 @@ func (s *PostgresBoardCacheStore) UpsertPR(ctx context.Context, rec PRCacheRecor
 	return upsertPRCache(ctx, s.pool, rec)
 }
 
+// boardLoadPRSQL is the single-row variant of boardLoadPRsSQL: keyed fetch
+// for the hub's watermark read-modify-write before a write-through.
+const boardLoadPRSQL = `SELECT repo, number, state, merged, head_sha, merge_commit_sha,
+	release_tag, release_resolved, etags, data, fetched_at
+FROM pull_requests WHERE repo = $1 AND number = $2`
+
+// LoadPR implements BoardCacheStore: selects the single PR row keyed on
+// (repo, number); (nil, false, nil) when no row exists.
+func (s *PostgresBoardCacheStore) LoadPR(ctx context.Context, repo string, number int) (*PRCacheRecord, bool, error) {
+	return loadPRCacheOne(ctx, s.pool, repo, number)
+}
+
+func loadPRCacheOne(ctx context.Context, q boardCacheQuerier, repo string, number int) (*PRCacheRecord, bool, error) {
+	rows, err := q.Query(ctx, boardLoadPRSQL, repo, number)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	rec, err := scanPRCacheRow(rows)
+	if err != nil {
+		return nil, false, err
+	}
+	return &rec, true, nil
+}
+
+// scanPRCacheRow scans one pull_requests row (shared by the incremental
+// snapshot load and the keyed single-row LoadPR).
+func scanPRCacheRow(row pgx.Row) (PRCacheRecord, error) {
+	var (
+		rec   PRCacheRecord
+		etags []byte
+	)
+	if err := row.Scan(&rec.Repo, &rec.Number, &rec.State, &rec.Merged, &rec.HeadSHA,
+		&rec.MergeCommitSHA, &rec.ReleaseTag, &rec.ReleaseResolved, &etags, &rec.Data,
+		&rec.FetchedAt); err != nil {
+		return rec, err
+	}
+	if len(etags) > 0 {
+		if err := json.Unmarshal(etags, &rec.ETags); err != nil {
+			return rec, fmt.Errorf("decode etags for %s#%d: %w", rec.Repo, rec.Number, err)
+		}
+	}
+	return rec, nil
+}
+
 // boardRegisterReposBatch bounds the placeholders per RegisterRepos statement
 // (the repo list is a small union of session + configured repos, but batching
 // keeps the statement well-formed regardless).
@@ -547,19 +598,9 @@ func loadPRCacheRows(ctx context.Context, q boardCacheQuerier, since time.Time, 
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var (
-			rec   PRCacheRecord
-			etags []byte
-		)
-		if err := rows.Scan(&rec.Repo, &rec.Number, &rec.State, &rec.Merged, &rec.HeadSHA,
-			&rec.MergeCommitSHA, &rec.ReleaseTag, &rec.ReleaseResolved, &etags, &rec.Data,
-			&rec.FetchedAt); err != nil {
+		rec, err := scanPRCacheRow(rows)
+		if err != nil {
 			return err
-		}
-		if len(etags) > 0 {
-			if err := json.Unmarshal(etags, &rec.ETags); err != nil {
-				return fmt.Errorf("decode etags for %s#%d: %w", rec.Repo, rec.Number, err)
-			}
 		}
 		*out = append(*out, rec)
 	}

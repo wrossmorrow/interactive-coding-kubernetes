@@ -772,6 +772,13 @@ func (f *failingBoardCacheStore) UpsertPR(_ context.Context, _ state.PRCacheReco
 
 func (f *failingBoardCacheStore) Close() error { return nil }
 
+// LoadPR reports "no stored row" (the fail-open tests never seed PR rows):
+// the watermark read-modify-write then persists verbatim, keeping the
+// load/upsert counters the fail-open assertions rely on untouched.
+func (f *failingBoardCacheStore) LoadPR(_ context.Context, _ string, _ int) (*state.PRCacheRecord, bool, error) {
+	return nil, false, nil
+}
+
 func (f *failingBoardCacheStore) claimsStore() *state.MemoryBoardCacheStore {
 	f.mu.Lock()
 	defer f.mu.Unlock()
