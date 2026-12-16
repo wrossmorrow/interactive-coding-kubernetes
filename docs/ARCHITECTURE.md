@@ -222,12 +222,19 @@ GCS/Postgres, not in-process:
   LISTEN/NOTIFY plus a bounded fallback poll, deduplicated against a shared
   LISTEN loop, and replays from a `Last-Event-ID` reconnect cursor.
 - **Ingestor/web role split** (issue #521): GitHub-side work (board
-  polling, wake-up sweeps, webhook reconciliation, notifications) runs in a
-  single `--role=ingestor` replica; `--role=web` replicas serve the UI/API
-  and read the shared board cache. Because exactly one process writes each
-  GitHub-derived surface, the cross-replica board-sync layer (leader locks,
-  peer catch-up sync, incremental refresh) is gone — web replicas simply
-  render the shared store and proxy webhook deliveries to the ingestor.
+  polling, webhook reconciliation, notifications) runs in a single
+  `--role=ingestor` replica (wake-up sweeps do NOT run in this topology:
+  wake delivery needs a Spawner, which neither the ingestor nor the web
+  replicas build, and the hub logs a startup warning); `--role=web`
+  replicas serve the UI/API and read the shared board cache. Because
+  exactly one process writes each GitHub-derived surface, the
+  cross-replica board-sync layer (leader locks, peer catch-up sync,
+  incremental refresh) is gone — web replicas simply render the shared
+  store and proxy webhook deliveries to the ingestor. Multi-replica
+  therefore requires the split: N `--role=all` replicas would duplicate
+  GitHub sweeps and Slack notifications (the notifier dedups per
+  process), so the chart fails `hub.replicas > 1` unless
+  `hub.ingestor.enabled`.
 - **Stateless auth**: `SESSION_TOKEN_SIGNING_KEY` makes per-session tokens
   verifiable across replicas.
 

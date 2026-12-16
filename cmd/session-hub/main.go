@@ -693,6 +693,14 @@ func main() {
 	// panic in TriggerWakeup (nil-interface s.spawner.Endpoint) on the first
 	// actionable review on any session with a linked PR, taking down the
 	// single ingestor. Role=all is the only role that constructs a spawner.
+	//
+	// Review #523: docs once claimed wake-up sweeps move to the ingestor —
+	// they cannot (delivery needs a Spawner). Make the loss loud instead of
+	// silent: any split-role process still carrying a non-zero wake
+	// interval warns at startup that PR-review wake-ups are off.
+	if hubRole != "all" && *wakeupInterval > 0 {
+		log.Printf("WARNING: --role=%s runs no PR-review wake-up polling: wake delivery needs a Spawner, which web/ingestor roles never build; PR-review wake-ups are disabled in this split topology (run a --role=all hub to keep them)", hubRole)
+	}
 	if *wakeupInterval > 0 && spawner != nil {
 		var fetcher *hub.GitHubReviewFetcher
 		staticTok := strings.TrimSpace(*githubToken)

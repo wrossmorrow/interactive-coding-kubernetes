@@ -124,9 +124,11 @@ when review activity lands:
   head branch matches the session's live branch; auto-linked PRs are
   re-validated every tick and unlinked when the branch no longer has one,
   while explicitly user-linked PRs are never touched.
-- **Multi-replica safety** — with the `--role=ingestor` topology (issue
-  #521) exactly one ingestor runs GitHub sweeps; the watcher's idempotency
-  guard keeps correctness even if two processes ever overlap.
+- **Topology note** — wake-up polling runs only in the single-process
+  `--role=all` hub: with the `--role=ingestor` topology (issue #521) the
+  ingestor owns the board sweep, but no split-mode replica builds a
+  Spawner, so PR-review wake-ups are unavailable there (the hub logs a
+  loud startup warning); wake-driven sessions need a `--role=all` hub.
 
 Session metadata itself (repo, branch, HEAD SHA) is re-read on every daemon
 flush, so a wake always evaluates against current state.

@@ -120,7 +120,12 @@ type Config struct {
 	// NotifyFilters is the comma-separated filter allowlist. Delivery is
 	// single-writer by construction (only the ingestor, or the
 	// single-process hub, runs the notifier — issue #520/#521), so no
-	// cross-replica leader lock pins it.
+	// cross-replica leader lock pins it. Caveat (review #523): N
+	// --role=all replicas would each deliver every notification — dedup
+	// is per-process in-memory and the Postgres ThreadStore only
+	// correlates threads, it does not dedup sends — so multi-replica
+	// requires the split topology; the chart fails hub.replicas > 1
+	// unless hub.ingestor.enabled.
 	NotifySlackWebhookURL string
 	NotifyFilters         string
 	// NotifyThreadStore persists the Slack thread correlation mapping

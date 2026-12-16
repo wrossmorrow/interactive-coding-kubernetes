@@ -4,7 +4,9 @@
        (POST /webhooks/github, HMAC-verified locally), and runs the outbound
        Slack notifier. Its HTTP surface is the webhook receiver plus /healthz
        and /readyz only; web replicas proxy deliveries here (hub Deployment's
-       --ingestor-url loop). The render only exists with
+       --ingestor-url loop). Wake-up sweeps do NOT run here or in the web
+       replicas: wake delivery needs a Spawner, which neither split role
+       builds (the hub logs a startup warning). The render only exists with
        hub.ingestor.enabled=true (guarded in deployment.yaml). */}}
 {{- if (((.Values.hub).ingestor).enabled | default false) }}
 {{- $ingestorImageRepo := (.Values.hub.ingestor).image | default dict -}}
@@ -17,6 +19,13 @@ metadata:
     {{- include "k8s-agents.ingestorLabels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.hub.ingestor.replicas | default 1 }}
+  {{- /* Recreate, not the default RollingUpdate: with 1 replica maxSurge
+         rounds up to 1, so every rollout would briefly run TWO ingestors —
+         both sweeping GitHub and consuming the Postgres LISTEN/NOTIFY
+         stream (duplicate Slack messages, doubled write-through traffic),
+         exactly what the single-writer invariant forbids. */}}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "k8s-agents.ingestorSelectorLabels" . | nindent 6 }}
@@ -30,6 +39,12 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "k8s-agents.serviceAccountName" . }}
+      {{- /* The ingestor role builds no k8s client (it breaks out of the
+             spawner switch and constructs no informers): do not mount the
+             hub ServiceAccount token, which holds sandbox-namespace pod /
+             secret / networkpolicy verbs this role never uses. The probes
+             are kubelet HTTP GETs and need no token. */}}
+      automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 6 }}

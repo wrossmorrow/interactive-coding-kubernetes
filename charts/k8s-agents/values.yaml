@@ -3,7 +3,11 @@ replicaCount: 1
 
 # Multi-replica session-hub controls.
 hub:
-  # Number of session-hub replicas (default 1; set >1 for HA).
+  # Number of session-hub replicas (default 1). >1 is only supported with
+  # hub.ingestor.enabled=true (web replicas scale freely): N --role=all
+  # replicas would duplicate GitHub sweeps and Slack notifications (the
+  # notifier dedups per process), so the render fails on hub.replicas > 1
+  # without the ingestor.
   replicas: 1
   # Optional shared token-signing key injected as SESSION_TOKEN_SIGNING_KEY
   # (via secretKeyRef from an existing Secret). session-hub already consumes
@@ -30,8 +34,9 @@ hub:
   # ingestor. Default false renders exactly the single-process hub as
   # before. Requires postgres.enabled (both roles read/write the shared
   # board cache store there). When enabled, the hub Deployment drops the
-  # GitHub polling / wake / notifier wiring it no longer uses and hub.replicas
-  # is free to scale.
+  # GitHub polling / notifier wiring it no longer uses and hub.replicas
+  # is free to scale (multi-replica without the ingestor fails the render:
+  # N role=all replicas would duplicate sweeps / Slack notifications).
   ingestor:
     enabled: false
     # Fixed at 1: the ingestor is the single GitHub-side writer (two
@@ -143,8 +148,9 @@ abs:
 # metadata + indexed projection columns, with a one-time backfill): Postgres is
 # the source of truth and terminal metadata.json is mirrored to the object store
 # fail-open. It also enables the Postgres event log with cross-replica SSE
-# fan-out (LISTEN/NOTIFY). Pair hub.replicas > 1 with postgres.enabled and
-# hub.tokenSigningKey.existingSecret for the supported HA configuration.
+# fan-out (LISTEN/NOTIFY). The supported HA configuration pairs
+# hub.tokenSigningKey.existingSecret with hub.replicas > 1 + postgres.enabled
+# (hub.replicas > 1 additionally requires hub.ingestor.enabled=true).
 postgres:
   enabled: false
   # Name of an existing secret with a `uri` key holding the Postgres URL.

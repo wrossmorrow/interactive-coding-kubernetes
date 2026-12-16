@@ -146,6 +146,14 @@
 {{- if and $ingestorEnabled (ne (int (((.Values.hub).ingestor).replicas | default 1)) 1) }}
 {{ fail "hub.ingestor.replicas must be 1: the ingestor is the single GitHub-side writer (duplicated sweeps / webhook handling)" }}
 {{- end }}
+{{- /* Review #523: with the cross-replica leader locks gone (issue #521), N
+       role=all replicas sweep GitHub N times and the notifier dedups only
+       per process (every replica delivers every Slack message). Multi-replica
+       without the split is therefore no longer a supported HA mode: fail at
+       render time instead of silently duplicating notifications. */}}
+{{- if and (not $ingestorEnabled) (gt (int (.Values.hub.replicas | default 1)) 1) }}
+{{ fail "hub.replicas > 1 requires hub.ingestor.enabled=true: multiple --role=all replicas duplicate GitHub sweeps and Slack notifications (the notifier dedups per process); use a single hub replica or the ingestor/web split topology" }}
+{{- end }}
 {{- $ingestorName := include "k8s-agents.ingestorName" . -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -285,9 +293,11 @@ spec:
             {{- with ((.Values.sandbox.egress).sinkNamespace) }}
             - --k8s-egress-sink-namespace={{ . }}
             {{- end }}
-            {{- /* Wake polling is a spawner-side loop the web role never
-                   runs: with the ingestor deployed it moves to the ingestor
-                   (and web drops the flag entirely); issue #521. */}}
+            {{- /* Wake polling is a spawner-side loop: in the split topology
+                   neither role builds a Spawner, so wake-up polling does NOT
+                   move to the ingestor — it is unavailable there (the hub
+                   logs a startup warning to that effect) and web drops the
+                   flag entirely; issue #521. */}}
             {{- if not $ingestorEnabled }}
             - --wakeup-interval={{ .Values.wakeup.intervalSeconds | default 0 }}
             {{- end }}
