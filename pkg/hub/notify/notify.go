@@ -704,7 +704,12 @@ func slackPayload(eventType string, f fields) map[string]any {
 			name = shortSessionID(f.sessionID)
 		}
 		if name != "" {
-			lines = append(lines, fmt.Sprintf("*Session:* %s", slackEscape(name)))
+			// session_name is user-controlled (UI rename / set_session_name)
+			// and arrives uncapped from daemon state; Slack rejects mrkdwn
+			// section text over 3000 chars (invalid_blocks), silently
+			// dropping the alert. Escape BEFORE truncating (mirroring the
+			// header fix) so the section stays bounded for any content.
+			lines = append(lines, fmt.Sprintf("*Session:* %s", oneLine(slackEscape(name), 256)))
 		}
 		if f.kind != "" && f.kind != "interactive" {
 			lines = append(lines, fmt.Sprintf("*Kind:* %s", slackEscape(f.kind)))

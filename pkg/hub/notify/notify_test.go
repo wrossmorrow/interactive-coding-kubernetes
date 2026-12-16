@@ -960,6 +960,55 @@ func TestSessionUpdatedMrkdwnInjectionEscaped(t *testing.T) {
 	}
 }
 
+func TestSessionNameCappedInSectionBody(t *testing.T) {
+	// A user-controlled session_name flows into the mrkdwn section text;
+	// Slack rejects section blocks over 3000 chars (invalid_blocks), which
+	// silently drops the notification. The escaped name must be truncated
+	// so the section stays bounded regardless of name length or escaper
+	// density.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention,closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "needs-attention", "repo": "o/r",
+			"session_name": strings.Repeat("&", 5000),
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var section string
+	for _, b := range p.Blocks {
+		if b.Type == "section" && b.Text.Type == "mrkdwn" {
+			section = b.Text.Text
+		}
+	}
+	if section == "" {
+		t.Fatalf("no mrkdwn section block: %s", bodies[0])
+	}
+	if n := len([]rune(section)); n > 3000 {
+		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
+	}
+	if !strings.Contains(section, "*Session:* &amp;&amp;") || strings.Contains(section, strings.Repeat("&", 500)) {
+		t.Errorf("section does not carry the escaped, truncated session name: %q", section)
+	}
+}
+
 func TestOneLineAndShortSessionID(t *testing.T) {
 	if got := oneLine("a\nb\t c\n\nd", 10); got != "a b c d" {
 		t.Errorf("oneLine flatten = %q", got)
