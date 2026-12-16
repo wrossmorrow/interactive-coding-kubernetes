@@ -1486,6 +1486,27 @@ func TestPRDedupIsolation(t *testing.T) {
 	rec.waitForPosts(t, 3)
 }
 
+// TestPRReviewDedupIsPerReviewer: two different reviewers submitting the
+// same review state on the same PR within the cooldown both notify (the
+// dedup identity carries the reviewer), while the same reviewer repeating
+// the same state is suppressed.
+func TestPRReviewDedupIsPerReviewer(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "pr_opened,pr_review,pr_merged")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Two reviewers, same state, same PR: both post.
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r", Payload: prLifecyclePayload(9, "changes_requested", "A", "alice")})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r", Payload: prLifecyclePayload(9, "changes_requested", "A", "bob")})
+	rec.waitForPosts(t, 2)
+	// Same reviewer, same state again: suppressed by the cooldown.
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r", Payload: prLifecyclePayload(9, "changes_requested", "A", "bob")})
+	rec.expectQuiet(t)
+}
+
 // TestPREventsThreadPerPR: PR lifecycle events for one repo#N thread under
 // a single root; a different PR opens its own root.
 func TestPREventsThreadPerPR(t *testing.T) {

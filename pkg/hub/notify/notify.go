@@ -319,12 +319,18 @@ func threadKey(ev events.Event, f fields) string {
 
 // prDedupIdentity returns the repo#N identity of PR lifecycle events (issue
 // #511; "" for every other event) so distinct PRs in the same repo never
-// suppress each other within the dedup cooldown.
+// suppress each other within the dedup cooldown. The reviewer is appended
+// for pr_review so that two different reviewers submitting the same state
+// on the same PR (a common multi-reviewer flow) do not collapse onto one
+// dedup key; webhook and poll paths agree on the driver's login, so their
+// double-detection collapse is preserved. pr_opened/pr_merged are
+// unaffected (the reviewer is empty and at most one such event exists per
+// PR).
 func prDedupIdentity(ev events.Event, f fields) string {
 	switch ev.Type {
 	case "pr_opened", "pr_review", "pr_merged":
 		if id := firstNonEmpty(f.repo, ev.Repo); id != "" && f.prNumber > 0 {
-			return id + "#" + strconv.Itoa(f.prNumber)
+			return id + "#" + strconv.Itoa(f.prNumber) + "|" + f.reviewer
 		}
 	}
 	return ""
