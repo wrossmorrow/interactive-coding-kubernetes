@@ -195,6 +195,32 @@ func TestIngestorEnabledTopology(t *testing.T) {
 	}
 }
 
+// TestPublicUrlRenderedOnIngestor pins issue #528: the ingestor (the single
+// writer where the Slack notifier runs) must receive SESSION_PUBLIC_URL when
+// publicUrl is set, so notifier deep links survive the split topology; with
+// publicUrl unset, neither Deployment renders the env var (the guard works).
+func TestPublicUrlRenderedOnIngestor(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "publicUrl=https://agents.example.com",
+	)
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+	for name, doc := range map[string]string{"hub": hub, "ingestor": ing} {
+		if !strings.Contains(doc, "name: SESSION_PUBLIC_URL") || !strings.Contains(doc, `value: "https://agents.example.com"`) {
+			t.Errorf("%s Deployment missing SESSION_PUBLIC_URL env, got:\n%s", name, doc)
+		}
+	}
+
+	// Guard off: unset publicUrl renders no SESSION_PUBLIC_URL anywhere.
+	out = renderChart(t)
+	if strings.Contains(out, "SESSION_PUBLIC_URL") {
+		t.Errorf("default render must not contain SESSION_PUBLIC_URL, got:\n%s", out)
+	}
+}
+
 // TestIngestorRequiresPostgres proves the split topology fails the render
 // without the shared Postgres board cache store (the web role's read path).
 func TestIngestorRequiresPostgres(t *testing.T) {
