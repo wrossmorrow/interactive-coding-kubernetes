@@ -1047,8 +1047,8 @@ func TestBoardCacheSyncResolvedUnreleasedChipDeleteMarksChanged(t *testing.T) {
 	}
 }
 
-// failingUpsertStore wraps a BoardCacheStore and can toggle UpsertPR failures
-// to test the fail-open invalidation flush: flushReleaseInvalidation must
+// failingUpsertStore wraps a BoardCacheStore and can toggle write failures
+// (UpsertPR / UpdatePR) to test the fail-open invalidation flush: flushReleaseInvalidation must
 // keep the pending entry AND the skip key when the cleared row never reached
 // the store, and retry on the next flush once writes succeed again.
 type failingUpsertStore struct {
@@ -1064,6 +1064,15 @@ func (s *failingUpsertStore) UpsertPR(ctx context.Context, rec state.PRCacheReco
 		return errors.New("store down")
 	}
 	return s.BoardCacheStore.UpsertPR(ctx, rec)
+}
+
+func (s *failingUpsertStore) UpdatePR(ctx context.Context, repo string, number int, mutate func(*state.PRCacheRecord) state.PRCacheRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fail {
+		return errors.New("store down")
+	}
+	return s.BoardCacheStore.UpdatePR(ctx, repo, number, mutate)
 }
 
 func (s *failingUpsertStore) setFail(v bool) {
@@ -1230,5 +1239,61 @@ func TestBoardCacheSyncFetchTagsInvalidationQueuesSkipKeys(t *testing.T) {
 	wa.mu.Unlock()
 	if kept || len(pending) != 0 {
 		t.Fatalf("retry flush did not drain: kept=%v pending=%v", kept, pending)
+	}
+}
+
+// TestNotifyMarkMaxWiseMerge pins the notification-watermark merge rules
+// (issue #518): booleans OR, the review watermark advances by LastReviewID,
+// and a stale/older peer envelope with cleared watermarks can never un-mark
+// a notification the local replica already sent.
+func TestNotifyMarkMaxWiseMerge(t *testing.T) {
+	t.Parallel()
+
+	local := prNotifyMark{Opened: true, Merged: true, ReviewState: "approved", LastReviewID: 500}
+
+	// Cleared watermarks on the incoming row: nothing regresses.
+	if got := mergeNotifyMark(local, prNotifyMark{}); got != local {
+		t.Fatalf("cleared incoming row changed local marks: %+v, want %+v", got, local)
+	}
+
+	// Older review watermark incoming: local review state wins.
+	older := prNotifyMark{ReviewState: "changes_requested", LastReviewID: 400}
+	if got := mergeNotifyMark(local, older); got != local {
+		t.Fatalf("older review watermark changed local marks: %+v, want %+v", got, local)
+	}
+
+	// Newer review watermark incoming: review fields advance, booleans kept.
+	newer := prNotifyMark{ReviewState: "changes_requested", LastReviewID: 800}
+	want := prNotifyMark{Opened: true, Merged: true, ReviewState: "changes_requested", LastReviewID: 800}
+	if got := mergeNotifyMark(local, newer); got != want {
+		t.Fatalf("newer review watermark merge = %+v, want %+v", got, want)
+	}
+
+	// Boolean-only progress on the incoming row ORs in.
+	peer := prNotifyMark{Merged: true}
+	want = prNotifyMark{Opened: true, Merged: true}
+	if got := mergeNotifyMark(prNotifyMark{Opened: true}, peer); got != want {
+		t.Fatalf("boolean OR merge = %+v, want %+v", got, want)
+	}
+
+	// The watermark round-trips through the persisted envelope JSON, and an
+	// envelope without the field decodes to the zero mark (old rows).
+	b, err := json.Marshal(prCacheEnvelope{Notified: local})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var env prCacheEnvelope
+	if err := json.Unmarshal(b, &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if env.Notified != local {
+		t.Fatalf("envelope round-trip = %+v, want %+v", env.Notified, local)
+	}
+	var legacy prCacheEnvelope
+	if err := json.Unmarshal([]byte(`{"pull":{"number":1}}`), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy envelope: %v", err)
+	}
+	if legacy.Notified != (prNotifyMark{}) {
+		t.Fatalf("legacy envelope watermark = %+v, want zero", legacy.Notified)
 	}
 }

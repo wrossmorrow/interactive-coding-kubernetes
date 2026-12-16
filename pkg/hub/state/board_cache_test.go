@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -589,5 +590,121 @@ func TestMemoryBoardCacheLoadBoardCacheSince(t *testing.T) {
 	}
 	if len(zero.Repos) != 1 || len(zero.Issues) != 1 || len(zero.PRs) != 1 {
 		t.Fatalf("zero-since load = %d/%d/%d, want 1/1/1", len(zero.Repos), len(zero.Issues), len(zero.PRs))
+	}
+}
+
+// loadStoredPRForTest fetches one PR row from a board cache store by key;
+// ok is false when no row exists.
+func loadStoredPRForTest(t *testing.T, store BoardCacheStore, repo string, number int) (PRCacheRecord, bool) {
+	t.Helper()
+	snap, err := store.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	for _, rec := range snap.PRs {
+		if rec.Repo == repo && rec.Number == number {
+			return rec, true
+		}
+	}
+	return PRCacheRecord{}, false
+}
+
+// TestMemoryBoardCacheUpdatePR pins the atomic read-modify-write: mutate
+// sees a copy of the stored row (nil on a missing row), its result is
+// persisted under the same lock, and concurrent writers cannot interleave
+// between the read and the write (every bump survives, even under -race).
+func TestMemoryBoardCacheUpdatePR(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryBoardCacheStore()
+
+	// Missing row: mutate receives nil and its result creates the row.
+	sawExisting := false
+	seed := PRCacheRecord{Repo: "o/r", Number: 9, State: "open",
+		ETags: map[string]string{"pr": "pe"}, Data: []byte(`{"n":1}`)}
+	if err := store.UpdatePR(ctx, "o/r", 9, func(existing *PRCacheRecord) PRCacheRecord {
+		sawExisting = existing != nil
+		return seed
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sawExisting {
+		t.Fatal("UpdatePR on a missing row passed a non-nil existing record")
+	}
+	got, ok := loadStoredPRForTest(t, store, "o/r", 9)
+	if !ok || got.State != "open" || string(got.Data) != `{"n":1}` || got.ETags["pr"] != "pe" {
+		t.Fatalf("row after insert-path UpdatePR = %+v", got)
+	}
+
+	// Existing row: mutate receives the stored row; stored ETag kinds an
+	// ETag-less mutate result omits survive, an incoming kind wins.
+	if err := store.UpdatePR(ctx, "o/r", 9, func(existing *PRCacheRecord) PRCacheRecord {
+		out := *existing
+		out.ETags = map[string]string{"files": "fe"}
+		out.State = "closed"
+		return out
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = loadStoredPRForTest(t, store, "o/r", 9)
+	if got.State != "closed" || got.ETags["pr"] != "pe" || got.ETags["files"] != "fe" {
+		t.Fatalf("row after mutate = %+v, want state=closed and both ETag kinds", got)
+	}
+	if err := store.UpdatePR(ctx, "o/r", 9, func(existing *PRCacheRecord) PRCacheRecord {
+		out := *existing
+		out.ETags = nil
+		return out
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = loadStoredPRForTest(t, store, "o/r", 9)
+	if got.ETags["pr"] != "pe" || got.ETags["files"] != "fe" {
+		t.Fatalf("ETag-less mutate result erased stored kinds: %+v", got.ETags)
+	}
+
+	// Keyed isolation: an update to o/r#9 must not touch o/r#10.
+	if err := store.UpsertPR(ctx, PRCacheRecord{Repo: "o/r", Number: 10, Data: []byte(`{"n":0}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdatePR(ctx, "o/r", 9, func(existing *PRCacheRecord) PRCacheRecord { return *existing }); err != nil {
+		t.Fatal(err)
+	}
+	ten, _ := loadStoredPRForTest(t, store, "o/r", 10)
+	if string(ten.Data) != `{"n":0}` {
+		t.Fatalf("o/r#10 mutated by an o/r#9 UpdatePR: %+v", ten)
+	}
+
+	// Concurrent interleaved writers: every bump inside UpdatePR must
+	// survive — a read-modify-write with a race window would lose updates.
+	const writers = 64
+	raced := NewMemoryBoardCacheStore()
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = raced.UpdatePR(ctx, "o/r", 1, func(existing *PRCacheRecord) PRCacheRecord {
+				var box struct {
+					N int `json:"n"`
+				}
+				if existing != nil {
+					_ = json.Unmarshal(existing.Data, &box)
+				}
+				b, _ := json.Marshal(struct {
+					N int `json:"n"`
+				}{N: box.N + 1})
+				return PRCacheRecord{Repo: "o/r", Number: 1, Data: b}
+			})
+		}()
+	}
+	wg.Wait()
+	final, _ := loadStoredPRForTest(t, raced, "o/r", 1)
+	var box struct {
+		N int `json:"n"`
+	}
+	if err := json.Unmarshal(final.Data, &box); err != nil {
+		t.Fatalf("decode final watermark: %v", err)
+	}
+	if box.N != writers {
+		t.Fatalf("final watermark = %d, want %d (lost updates under concurrent UpdatePR)", box.N, writers)
 	}
 }

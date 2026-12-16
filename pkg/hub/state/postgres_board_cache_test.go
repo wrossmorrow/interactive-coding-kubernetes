@@ -798,11 +798,27 @@ func (r *fakeBoardRow) Scan(dest ...any) error {
 	return nil
 }
 
-// fakeBoardTx implements the slice of pgx.Tx that claimDueRepoTx uses; the
-// embedded nil interface stands in for the rest (never called).
+// fakeBoardPRRow is a pgx.Row carrying one full pull_requests row (the shape
+// scanPRCacheRow scans); the column count / type checks ride the shared
+// fakeBoardRows scan.
+type fakeBoardPRRow struct {
+	rows *fakeBoardRows
+}
+
+func (r *fakeBoardPRRow) Scan(dest ...any) error {
+	r.rows.Next() // a pgx.Row scans lazily; the fake cursor must advance once
+	return r.rows.Scan(dest...)
+}
+
+// fakeBoardTx implements the slice of pgx.Tx that claimDueRepoTx and
+// updatePRCacheTx use; the embedded nil interface stands in for the rest
+// (never called). rows/tags are response queues consumed in order (empty →
+// fall back to row / the default UPDATE tag).
 type fakeBoardTx struct {
 	pgx.Tx
 	row       *fakeBoardRow
+	rows      []pgx.Row
+	tags      []pgconn.CommandTag
 	sqls      []string
 	args      [][]any
 	execErr   error
@@ -813,12 +829,22 @@ type fakeBoardTx struct {
 func (f *fakeBoardTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	f.sqls = append(f.sqls, sql)
 	f.args = append(f.args, args)
+	if len(f.rows) > 0 {
+		row := f.rows[0]
+		f.rows = f.rows[1:]
+		return row
+	}
 	return f.row
 }
 
 func (f *fakeBoardTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	f.sqls = append(f.sqls, sql)
 	f.args = append(f.args, args)
+	if len(f.tags) > 0 {
+		tag := f.tags[0]
+		f.tags = f.tags[1:]
+		return tag, f.execErr
+	}
 	return pgconn.NewCommandTag("UPDATE 1"), f.execErr
 }
 
@@ -1093,4 +1119,160 @@ func TestExtendRepoRateLimitsSQLShape(t *testing.T) {
 	if ex4.sqls[0] != sql {
 		t.Errorf("single-repo SQL differs from batched SQL: %q", ex4.sqls[0])
 	}
+}
+
+// TestUpdatePRSQLShape pins the transactional read-modify-write behind
+// UpdatePR (the store-side watermark merge for issue #518): one transaction
+// that SELECTs the row FOR UPDATE, applies mutate, and UPDATEs it; a guarded
+// INSERT (ON CONFLICT DO NOTHING) for a missing row; the concurrent-insert
+// race re-reading under the lock and re-applying mutate to the *stored*
+// record; and errors mapped to a rollback. The mutate function stays a
+// caller-supplied callback, so the state package never inspects the opaque
+// hub payload.
+func TestUpdatePRSQLShape(t *testing.T) {
+	ctx := context.Background()
+	fetched := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	storedRow := func() *fakeBoardPRRow {
+		return &fakeBoardPRRow{rows: &fakeBoardRows{rows: [][]any{{
+			"o/r", 9, "closed", true, "abc", "def", "v1.1.0", true,
+			[]byte(`{"pr":"W/1"}`), []byte(`{"n":1}`), fetched,
+		}}}}
+	}
+	missRow := func() pgx.Row {
+		return &fakeBoardPRRow{rows: &fakeBoardRows{scanErr: pgx.ErrNoRows}}
+	}
+	// mutate: flip state to open, keeping every other field (including the
+	// opaque data payload) of the record it is handed.
+	mutate := func(existing *PRCacheRecord) PRCacheRecord {
+		if existing == nil {
+			return PRCacheRecord{Repo: "o/r", Number: 9, State: "open", Data: []byte(`{"n":1}`)}
+		}
+		out := *existing
+		out.State = "open"
+		out.ETags = nil
+		return out
+	}
+
+	t.Run("existing row", func(t *testing.T) {
+		tx := &fakeBoardTx{rows: []pgx.Row{storedRow()}}
+		if err := updatePRCache(ctx, &fakeBoardTxStarter{tx: tx}, "o/r", 9, mutate); err != nil {
+			t.Fatalf("updatePRCache: %v", err)
+		}
+		if tx.commits != 1 || tx.rollbacks != 0 {
+			t.Fatalf("tx outcomes = commits %d rollbacks %d, want 1/0", tx.commits, tx.rollbacks)
+		}
+		if len(tx.sqls) != 2 {
+			t.Fatalf("tx statements = %v, want SELECT FOR UPDATE + UPDATE", tx.sqls)
+		}
+		if !strings.Contains(tx.sqls[0], "FROM pull_requests WHERE repo = $1 AND number = $2 FOR UPDATE") {
+			t.Errorf("read SQL missing keyed FOR UPDATE: %s", tx.sqls[0])
+		}
+		if !strings.Contains(tx.sqls[1], "UPDATE pull_requests SET") || !strings.Contains(tx.sqls[1], "WHERE repo = $1 AND number = $2") {
+			t.Errorf("write SQL missing keyed UPDATE: %s", tx.sqls[1])
+		}
+		if len(tx.args[0]) != 2 || tx.args[0][0] != "o/r" || tx.args[0][1] != 9 {
+			t.Errorf("SELECT args = %v, want [o/r 9]", tx.args[0])
+		}
+		// The UPDATE carries mutate's result: state flipped, the opaque data
+		// payload untouched, and the stored ETag kind surviving the ETag-less
+		// mutate result (the store-side merge).
+		args := tx.args[1]
+		if args[2] != "open" {
+			t.Errorf("UPDATE state = %v, want open", args[2])
+		}
+		if string(args[9].([]byte)) != `{"n":1}` {
+			t.Errorf("UPDATE data = %s, want the mutate result's payload", args[9])
+		}
+		if string(args[8].([]byte)) != `{"pr":"W/1"}` {
+			t.Errorf("UPDATE etags = %s, want the stored kind preserved", args[8])
+		}
+	})
+
+	t.Run("missing row inserts guarded", func(t *testing.T) {
+		tx := &fakeBoardTx{rows: []pgx.Row{missRow()}, tags: []pgconn.CommandTag{pgconn.NewCommandTag("INSERT 0 1")}}
+		if err := updatePRCache(ctx, &fakeBoardTxStarter{tx: tx}, "o/r", 9, mutate); err != nil {
+			t.Fatalf("updatePRCache: %v", err)
+		}
+		if tx.commits != 1 || tx.rollbacks != 0 {
+			t.Fatalf("tx outcomes = commits %d rollbacks %d, want 1/0", tx.commits, tx.rollbacks)
+		}
+		if len(tx.sqls) != 2 {
+			t.Fatalf("tx statements = %v, want SELECT FOR UPDATE + guarded INSERT", tx.sqls)
+		}
+		if !strings.Contains(tx.sqls[1], "ON CONFLICT (repo, number) DO NOTHING") {
+			t.Errorf("insert SQL not conflict-guarded: %s", tx.sqls[1])
+		}
+		if tx.args[1][2] != "open" {
+			t.Errorf("INSERT state = %v, want mutate(nil)'s open", tx.args[1][2])
+		}
+	})
+
+	t.Run("concurrent insert re-reads under the lock", func(t *testing.T) {
+		// Miss → guarded INSERT no-ops (a peer created the row first) → the
+		// transaction re-reads FOR UPDATE and applies mutate to the stored
+		// record: the peer's payload must not be clobbered by mutate(nil).
+		tx := &fakeBoardTx{
+			rows: []pgx.Row{missRow(), storedRow()},
+			tags: []pgconn.CommandTag{pgconn.NewCommandTag("INSERT 0 0"), pgconn.NewCommandTag("UPDATE 1")},
+		}
+		if err := updatePRCache(ctx, &fakeBoardTxStarter{tx: tx}, "o/r", 9, mutate); err != nil {
+			t.Fatalf("updatePRCache: %v", err)
+		}
+		if tx.commits != 1 || tx.rollbacks != 0 {
+			t.Fatalf("tx outcomes = commits %d rollbacks %d, want 1/0", tx.commits, tx.rollbacks)
+		}
+		if len(tx.sqls) != 4 {
+			t.Fatalf("tx statements = %v, want SELECT + INSERT + SELECT FOR UPDATE + UPDATE", tx.sqls)
+		}
+		if !strings.Contains(tx.sqls[2], "FOR UPDATE") {
+			t.Errorf("re-read not locked: %s", tx.sqls[2])
+		}
+		if string(tx.args[3][9].([]byte)) != `{"n":1}` || tx.args[3][2] != "open" {
+			t.Errorf("final UPDATE = state %v data %s, want mutate(stored row)'s result", tx.args[3][2], tx.args[3][9])
+		}
+	})
+
+	t.Run("errors roll back", func(t *testing.T) {
+		// SELECT failure.
+		tx := &fakeBoardTx{rows: []pgx.Row{&fakeBoardPRRow{rows: &fakeBoardRows{scanErr: errors.New("boom")}}}}
+		if err := updatePRCache(ctx, &fakeBoardTxStarter{tx: tx}, "o/r", 9, mutate); err == nil {
+			t.Fatal("swallowed a SELECT error")
+		}
+		if tx.rollbacks != 1 || tx.commits != 0 {
+			t.Errorf("SELECT-failure tx = commits %d rollbacks %d, want 0/1", tx.commits, tx.rollbacks)
+		}
+		// INSERT failure.
+		tx2 := &fakeBoardTx{rows: []pgx.Row{missRow()}, execErr: errors.New("boom")}
+		if err := updatePRCache(ctx, &fakeBoardTxStarter{tx: tx2}, "o/r", 9, mutate); err == nil {
+			t.Fatal("swallowed an INSERT error")
+		}
+		if tx2.rollbacks != 1 || tx2.commits != 0 {
+			t.Errorf("INSERT-failure tx = commits %d rollbacks %d, want 0/1", tx2.commits, tx2.rollbacks)
+		}
+		// A row that vanished between statements (no delete path exists; pin
+		// the defensive error) rolls back instead of persisting nothing.
+		tx3 := &fakeBoardTx{
+			rows: []pgx.Row{missRow(), missRow()},
+			tags: []pgconn.CommandTag{pgconn.NewCommandTag("INSERT 0 0")},
+		}
+		if err := updatePRCache(ctx, &fakeBoardTxStarter{tx: tx3}, "o/r", 9, mutate); err == nil {
+			t.Fatal("missing row after a conflict no-op returned no error")
+		}
+		if tx3.rollbacks != 1 || tx3.commits != 0 {
+			t.Errorf("vanished-row tx = commits %d rollbacks %d, want 0/1", tx3.commits, tx3.rollbacks)
+		}
+	})
+
+	t.Run("validation before the transaction", func(t *testing.T) {
+		st := &fakeBoardTxStarter{tx: &fakeBoardTx{}}
+		if err := updatePRCache(ctx, st, "", 9, mutate); err == nil {
+			t.Fatal("empty repo key returned no error")
+		}
+		if err := updatePRCache(ctx, st, "o/r", 9, nil); err == nil {
+			t.Fatal("nil mutate returned no error")
+		}
+		if len(st.tx.sqls) != 0 {
+			t.Fatalf("validation failure still ran statements: %v", st.tx.sqls)
+		}
+	})
 }

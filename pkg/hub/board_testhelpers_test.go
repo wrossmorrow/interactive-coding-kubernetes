@@ -770,6 +770,16 @@ func (f *failingBoardCacheStore) UpsertPR(_ context.Context, _ state.PRCacheReco
 	return f.upsertErr
 }
 
+// UpdatePR reports the configured upsert failure without applying the
+// mutation (the fail-open tests never seed PR rows): it keeps the upsert
+// counters the fail-open assertions rely on untouched.
+func (f *failingBoardCacheStore) UpdatePR(_ context.Context, _ string, _ int, _ func(*state.PRCacheRecord) state.PRCacheRecord) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upserts++
+	return f.upsertErr
+}
+
 func (f *failingBoardCacheStore) Close() error { return nil }
 
 func (f *failingBoardCacheStore) claimsStore() *state.MemoryBoardCacheStore {
