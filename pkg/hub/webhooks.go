@@ -335,6 +335,14 @@ func parseGitHubWebhookEvent(eventType string, raw []byte) (GitHubWebhookEvent, 
 // parsing happens. Unknown events are acknowledged with 200 so GitHub does
 // not retry them.
 func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	if s.ingestorURL != "" {
+		// --role=web (issue #520): forward the delivery verbatim to the
+		// ingestor writer replica so its own HMAC verification runs on the
+		// exact raw body bytes GitHub signed (no re-signing here; see
+		// proxyGitHubWebhook).
+		s.proxyGitHubWebhook(w, r)
+		return
+	}
 	secret := s.githubWebhookSecret
 	if secret == "" {
 		// Fail closed: the route is registered but inert until a secret

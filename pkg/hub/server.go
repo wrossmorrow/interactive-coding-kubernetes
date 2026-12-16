@@ -59,6 +59,17 @@ type Config struct {
 	EventLog                events.EventLog         // optional hub event log behind GET /api/hub/events SSE; nil = in-memory ring buffer
 	GitHubWebhookSecret     string                  // HMAC-SHA256 secret (raw bytes, no decoding) for POST /webhooks/github; empty = receiver disabled (route answers 404)
 	GitHubWebhookHandler    GitHubWebhookHandler    // optional hook invoked for verified/parsed webhook events; nil = no-op
+	// BoardCache is the shared board-cache store behind GET /api/board for
+	// stateless reader replicas (--role=web, issue #520): cards are built
+	// directly from its snapshots (short-TTL singleflight-coalesced loads,
+	// no persistent RAM mirror) and stitched with local session metas.
+	// Nil (the default) keeps the TaskWatcher-backed path (role=all).
+	BoardCache state.BoardCacheStore
+	// IngestorURL is the webhook-ingestor endpoint POST /webhooks/github is
+	// reverse-proxied to verbatim (raw body + X-Hub-Signature-256, no
+	// re-signing) for --role=web replicas (--ingestor-url, issue #520).
+	// Empty (the default) keeps the local receiver behavior.
+	IngestorURL string
 	// EgressGrantClient is the optional dynamic client over
 	// agentrunner.wrossmorrow.org/v1alpha1 EgressGrant CRs backing the
 	// /api/egress-grants read/approve surface (issue #363); nil disables the
@@ -166,6 +177,17 @@ type Server struct {
 	githubWebhookSecret  string
 	githubWebhookHandler GitHubWebhookHandler
 
+	// boardReader is the store-backed GET /api/board read path (--role=web,
+	// issue #520): cards are built from shared BoardCacheStore snapshots
+	// instead of a per-replica RAM mirror. Nil = TaskWatcher-backed path.
+	boardReader *boardStoreReader
+
+	// ingestorURL/ingestorClient reverse-proxy POST /webhooks/github verbatim
+	// to the ingestor writer replica (--role=web, issue #520); empty URL =
+	// the local receiver keeps handling deliveries.
+	ingestorURL    string
+	ingestorClient *http.Client
+
 	// egressGrants is the EgressGrant escalation read/approve surface
 	// (issue #363); nil = disabled (no envoy egress stack wired).
 	egressGrants *egressGrantStore
@@ -259,6 +281,22 @@ func NewServer(cfg Config) *Server {
 	if stateStore == nil {
 		stateStore = state.NewBlobStateStore(cfg.Store)
 	}
+	// Store-backed board read path + webhook ingestor proxy (--role=web,
+	// issue #520): both optional; see Config for the contracts. A malformed
+	// ingestor URL is logged and the proxy stays off (fail-open, matching
+	// the other optional hub surfaces); main rejects it at startup first.
+	var boardReader *boardStoreReader
+	if cfg.BoardCache != nil {
+		boardReader = newBoardStoreReader(cfg.BoardCache)
+	}
+	ingestorEndpoint := ""
+	var ingestorClient *http.Client
+	if endpoint, perr := ParseIngestorURL(cfg.IngestorURL); perr != nil {
+		log.Printf("WARNING: %v; webhook proxy disabled", perr)
+	} else if endpoint != "" {
+		ingestorEndpoint = endpoint
+		ingestorClient = &http.Client{Timeout: ingestorProxyTimeout}
+	}
 	eventLog := cfg.EventLog
 	if eventLog == nil {
 		eventLog = events.NewMemoryEventLog(events.DefaultCapacity)
@@ -290,6 +328,9 @@ func NewServer(cfg Config) *Server {
 		githubAPIBaseURL:         githubAPIBaseURL,
 		githubWebhookSecret:      strings.TrimSpace(cfg.GitHubWebhookSecret),
 		githubWebhookHandler:     cfg.GitHubWebhookHandler,
+		boardReader:              boardReader,
+		ingestorURL:              ingestorEndpoint,
+		ingestorClient:           ingestorClient,
 		deployments:              cfg.DeploymentStore,
 		deploymentIngestToken:    strings.TrimSpace(cfg.DeploymentIngestToken),
 	}
@@ -452,6 +493,19 @@ func (s *Server) InternalRoutes() http.Handler {
 	s.registerInternal(mux)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
+	return mux
+}
+
+// IngestorRoutes returns the minimal HTTP handler for the --role=ingestor
+// writer replica (issue #520): the GitHub webhook receiver plus the health
+// probes and nothing else. No UI, no /api, no /internal ingest, no MCP — the
+// single writer owns the GitHub-side stack (board sweep, wake polling,
+// notifier) out-of-band, and web replicas proxy webhook deliveries here.
+func (s *Server) IngestorRoutes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /readyz", s.handleReady)
+	mux.HandleFunc("POST /webhooks/github", s.handleGitHubWebhook)
 	return mux
 }
 
@@ -690,18 +744,34 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalized := s.normalizeSessions(ctx, metas)
+	// Two board read paths (issue #520): the poller-backed RAM mirror
+	// (--role=all/ingestor, today's behavior) or the stateless, store-backed
+	// reader (--role=web: cards are built from shared BoardCacheStore
+	// snapshots with short-TTL coalesced loads, never a persistent mirror).
 	githubConfigured := s.taskWatcher != nil
 	var cards []BoardCard
-	if githubConfigured {
-		cards = s.taskWatcher.BoardCards(normalized)
-	} else {
-		cards = boardViewFromCards(buildCards(normalized, nil))
-	}
 	var latestTags map[string]string
 	var tags map[string][]BoardRelease
-	if githubConfigured {
+	switch {
+	case s.taskWatcher != nil:
+		cards = s.taskWatcher.BoardCards(normalized)
 		latestTags = s.taskWatcher.LatestTags()
 		tags = s.taskWatcher.TagsByRepo()
+	case s.boardReader != nil:
+		if view, rerr := s.boardReader.View(ctx); rerr != nil {
+			// Fail-open: a transient store error must not 500 the board; serve
+			// local-only cards and report github_configured=false for this
+			// request (the next request retries the load).
+			log.Printf("board: store-backed read failed (%v); serving local-only cards", rerr)
+		} else {
+			githubConfigured = true
+			cards = view.BoardCards(normalized)
+			latestTags = view.LatestTags()
+			tags = view.TagsByRepo()
+		}
+	}
+	if !githubConfigured {
+		cards = boardViewFromCards(buildCards(normalized, nil))
 	}
 	writeJSON(w, http.StatusOK, boardResponse{
 		GeneratedAt:      time.Now().UTC().Format(time.RFC3339),
