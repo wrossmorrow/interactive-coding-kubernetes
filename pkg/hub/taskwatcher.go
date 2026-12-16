@@ -862,7 +862,12 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	// so the poll detects the same transitions against the shared cache.
 	// A webhook that lands first flips the cache and suppresses its own
 	// event exactly once; the shared old-vs-new comparison keeps the two
-	// paths from double-notifying.
+	// paths from double-notifying. A first-seen record (prev == nil) is
+	// deliberately excluded from pr_opened (prOpenTransition requires
+	// prev != nil), mirroring the cache-restore path: without a Postgres
+	// board cache every tracked PR is first-seen on a cold boot, and
+	// notifying would re-post "PR opened" for all of them on every hub
+	// restart. Real opens are covered by the webhook "opened" action.
 	var pending []pendingPREvent
 	switch {
 	case prMergedTransition(prev, info):
@@ -950,12 +955,6 @@ func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) b
 		w.publishPREvent("pr_review", *reviewEvent)
 	}
 	return changed
-}
-
-func (w *TaskWatcher) getPRReviews(repo string, pr int) []PullReview {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.reviewsData[fmt.Sprintf("%s#%d", repo, pr)]
 }
 
 // deriveReviewState maps the PR's review list to a single board state: the

@@ -347,18 +347,15 @@ func (w *TaskWatcher) publishDrainedPREvents(pending []pendingPREvent) {
 }
 
 // prOpenTransition reports whether prev → next is a pr_opened transition for
-// the paths without a webhook action (the poll and cache-restore paths): a
-// first-seen open record, or a draft → ready flip. A first-seen record that
-// is already merged/closed transitioned before this replica observed it, so
-// it does not count.
+// the paths without a webhook action (the poll and cache-restore paths): the
+// draft → ready flip. A first-seen record (prev == nil) is deliberately
+// excluded, mirroring the cache-restore path: on a cold boot with an empty
+// board cache every tracked PR is first-seen and indistinguishable from
+// long-settled state, so notifying would storm on every hub restart. Real
+// first opens are covered by the webhook "opened" action; a restart-missed
+// open still notifies via the draft → ready flip or the later merge.
 func prOpenTransition(prev, next *PullInfo) bool {
-	if next == nil {
-		return false
-	}
-	if prev == nil {
-		return !next.Merged && strings.EqualFold(strings.TrimSpace(next.State), "open")
-	}
-	return prev.Draft && !next.Draft
+	return prev != nil && next != nil && prev.Draft && !next.Draft
 }
 
 // prMergedTransition reports whether prev → next flips the cached Merged

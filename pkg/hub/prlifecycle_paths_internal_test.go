@@ -108,10 +108,11 @@ func decodeLifecycleEvent(t *testing.T, ev events.Event) PRLifecycleEvent {
 	return p
 }
 
-// TestPollPathPREventOpenedMerged: the poll path detects the same lifecycle
-// transitions the webhook path does: a first-seen open PR fires pr_opened,
-// a repeated identical fetch fires nothing, and the Merged false → true flip
-// fires pr_merged exactly once.
+// TestPollPathPREventOpenedMerged: the poll path detects the lifecycle
+// transitions the webhook path does: a first-seen open PR is deliberately
+// suppressed (a cold poll sweep must not storm on every restart), a repeated
+// identical fetch fires nothing, and the Merged false → true flip fires
+// pr_merged exactly once.
 func TestPollPathPREventOpenedMerged(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -125,16 +126,8 @@ func TestPollPathPREventOpenedMerged(t *testing.T) {
 	if !w.fetchPR(ctx, "o/r", 52) {
 		t.Fatal("first fetchPR did not report a change")
 	}
-	evs := listLifecycleEvents(t, srv, "pr_opened")
-	if len(evs) != 1 {
-		t.Fatalf("pr_opened events = %d, want 1", len(evs))
-	}
-	p := decodeLifecycleEvent(t, evs[0])
-	if p.Repo != "o/r" || p.PRNumber != 52 || p.Action != "opened" || p.Title != "Poll PR" {
-		t.Fatalf("pr_opened payload = %+v", p)
-	}
-	if evs[0].Repo != "o/r" {
-		t.Fatalf("pr_opened envelope repo = %q, want o/r", evs[0].Repo)
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 0 {
+		t.Fatalf("first-seen fetchPR published %d pr_opened events, want 0 (cold-boot storm guard)", len(evs))
 	}
 
 	// Repeated identical fetch: no re-notification.
@@ -143,8 +136,8 @@ func TestPollPathPREventOpenedMerged(t *testing.T) {
 		// but jsonDeepEqual on the record must report no change.
 		t.Log("repeated fetchPR reported a change (etags alone); checking events")
 	}
-	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 1 {
-		t.Fatalf("repeated fetchPR published %d pr_opened events, want 1 total", len(evs))
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 0 {
+		t.Fatalf("repeated fetchPR published %d pr_opened events, want 0 total", len(evs))
 	}
 
 	// The merge flip on the poll path: pr_merged fires exactly once with the
@@ -158,11 +151,11 @@ func TestPollPathPREventOpenedMerged(t *testing.T) {
 	if !w.fetchPR(ctx, "o/r", 52) {
 		t.Fatal("merged fetchPR did not report a change")
 	}
-	evs = listLifecycleEvents(t, srv, "pr_merged")
+	evs := listLifecycleEvents(t, srv, "pr_merged")
 	if len(evs) != 1 {
 		t.Fatalf("pr_merged events = %d, want 1", len(evs))
 	}
-	p = decodeLifecycleEvent(t, evs[0])
+	p := decodeLifecycleEvent(t, evs[0])
 	if p.PRNumber != 52 || p.Action != "merged" || p.Title != "Poll PR" {
 		t.Fatalf("pr_merged payload = %+v", p)
 	}
@@ -177,8 +170,9 @@ func TestPollPathPREventOpenedMerged(t *testing.T) {
 	}
 
 	// A webhook "opened" delivery landing after the poll pre-populated the
-	// cache must NOT double-notify (the webhook's prev != nil suppression
-	// plus the poll's already-fired event = exactly one notification).
+	// cache must NOT double-notify: the webhook's prev != nil suppression
+	// plus the poll's cached record = zero duplicate notifications (the
+	// first-seen open itself was never announced by the poll).
 	w.HandleGitHubWebhookEvent(ctx, GitHubWebhookEvent{Type: "pull_request", PullRequest: &GitHubWebhookPullRequest{
 		Action: "opened", Number: 52, Title: "Poll PR", State: "open",
 		HTMLURL: "https://github.com/o/r/pull/52", UpdatedAt: "2026-01-03T00:00:00Z",
@@ -187,13 +181,14 @@ func TestPollPathPREventOpenedMerged(t *testing.T) {
 		Action: "opened", Number: 52, Title: "Poll PR", State: "open", Draft: false,
 		HTMLURL: "https://github.com/o/r/pull/52", UpdatedAt: "2026-01-01T00:00:00Z",
 	}})
-	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 1 {
-		t.Fatalf("webhook opened after poll fired %d pr_opened events, want 1 total", len(evs))
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 0 {
+		t.Fatalf("webhook opened after poll fired %d pr_opened events, want 0 total", len(evs))
 	}
 }
 
 // TestPollPathPREventDraftFlip: the poll path detects the draft → ready flip
-// as a pr_opened transition (a first-seen draft already notified as opened).
+// as a pr_opened transition; the first-seen draft itself is suppressed (no
+// cold-boot storm).
 func TestPollPathPREventDraftFlip(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -204,8 +199,8 @@ func TestPollPathPREventDraftFlip(t *testing.T) {
 		HTMLURL: "https://github.com/o/r/pull/52", Base: "main", Head: "bot/issue-52"}
 	f.mu.Unlock()
 	w.fetchPR(ctx, "o/r", 52)
-	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 1 {
-		t.Fatalf("first-seen draft pr_opened events = %d, want 1", len(evs))
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 0 {
+		t.Fatalf("first-seen draft pr_opened events = %d, want 0 (cold-boot storm guard)", len(evs))
 	}
 
 	// Draft → ready flip on the poll path.
@@ -214,13 +209,17 @@ func TestPollPathPREventDraftFlip(t *testing.T) {
 	f.mu.Unlock()
 	w.fetchPR(ctx, "o/r", 52)
 	evs := listLifecycleEvents(t, srv, "pr_opened")
-	if len(evs) != 2 {
-		t.Fatalf("draft flip pr_opened events = %d, want 2 (first-seen + ready)", len(evs))
+	if len(evs) != 1 {
+		t.Fatalf("draft flip pr_opened events = %d, want 1 (ready flip)", len(evs))
+	}
+	p := decodeLifecycleEvent(t, evs[0])
+	if p.PRNumber != 52 || p.Action != "opened" || p.Title != "Draft PR" {
+		t.Fatalf("pr_opened payload = %+v", p)
 	}
 	// Re-fetch: no further notification.
 	w.fetchPR(ctx, "o/r", 52)
-	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 2 {
-		t.Fatalf("re-fetch published %d pr_opened events, want 2 total", len(evs))
+	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 1 {
+		t.Fatalf("re-fetch published %d pr_opened events, want 1 total", len(evs))
 	}
 }
 
