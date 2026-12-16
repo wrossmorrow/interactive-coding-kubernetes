@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -1352,5 +1353,183 @@ func mustPublish(t *testing.T, ctx context.Context, log events.EventLog, ev even
 	t.Helper()
 	if _, err := log.Publish(ctx, ev); err != nil {
 		t.Fatalf("publish %s: %v", ev.Type, err)
+	}
+}
+
+// ---------- PR lifecycle events (issue #511) ----------
+
+func prLifecyclePayload(prNumber int, action, title, reviewer string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"repo":      "o/r",
+		"pr_number": prNumber,
+		"title":     title,
+		"html_url":  fmt.Sprintf("https://github.com/o/r/pull/%d", prNumber),
+		"action":    action,
+		"reviewer":  reviewer,
+	})
+	return b
+}
+
+func prMergedPayload(prNumber int, title string, files, add, del int) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"repo":          "o/r",
+		"pr_number":     prNumber,
+		"title":         title,
+		"html_url":      fmt.Sprintf("https://github.com/o/r/pull/%d", prNumber),
+		"action":        "merged",
+		"changed_files": files,
+		"additions":     add,
+		"deletions":     del,
+	})
+	return b
+}
+
+// TestPREventFiltersGateEachType: each new filter token gates exactly its
+// event type; unlisted PR tokens produce no posts.
+func TestPREventFiltersGateEachType(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "pr_review")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "pr_opened", Repo: "o/r", Payload: prLifecyclePayload(52, "opened", "T", "")})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_merged", Repo: "o/r", Payload: prMergedPayload(52, "T", 1, 1, 0)})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r", Payload: prLifecyclePayload(52, "approved", "T", "rev")})
+
+	bodies := rec.waitForPosts(t, 1)
+	if !strings.Contains(bodies[0], "PR approved") || !strings.Contains(bodies[0], "@rev") {
+		t.Errorf("pr_review post = %s", bodies[0])
+	}
+	rec.expectQuiet(t)
+
+	// Empty filters enable the PR tokens too (default set after upgrade).
+	rec2, ts2 := newRecorder(t)
+	n2 := newTestNotifier(t, log, ts2.URL, "")
+	n2.Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "pr_opened", Repo: "o/r", Payload: prLifecyclePayload(53, "opened", "U", "")})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_merged", Repo: "o/r", Payload: prMergedPayload(53, "U", 2, 5, 1)})
+	bodies = rec2.waitForPosts(t, 2)
+	if !strings.Contains(bodies[0], "PR opened") || !strings.Contains(bodies[1], "PR merged") {
+		t.Errorf("default-set posts = %q, %q", bodies[0], bodies[1])
+	}
+}
+
+// TestPREventPayloadsRender: opened/review/merged render the PR link, the
+// escaped title, the reviewer, and the diff stats; all dynamic values go
+// through slackEscape.
+func TestPREventPayloadsRender(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "pr_opened,pr_review,pr_merged")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "pr_opened", Repo: "o/r",
+		Payload: prLifecyclePayload(52, "opened", "<b>Fix</b> & ship", "")})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r",
+		Payload: prLifecyclePayload(52, "changes_requested", "Fix", "boss")})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prMergedPayload(52, "Fix", 3, 9, 1)})
+
+	bodies := rec.waitForPosts(t, 3)
+	texts := make([]string, 0, 6)
+	for _, b := range bodies {
+		var p struct {
+			Blocks []struct {
+				Text struct {
+					Text string `json:"text"`
+				} `json:"text"`
+			} `json:"blocks"`
+		}
+		if err := json.Unmarshal([]byte(b), &p); err != nil || len(p.Blocks) < 2 {
+			t.Fatalf("body is not a Block Kit payload: %v (%s)", err, b)
+		}
+		texts = append(texts, p.Blocks[0].Text.Text, p.Blocks[1].Text.Text)
+	}
+	// texts pairs: [0]=opened header, [1]=opened section, [2]=review header,
+	// [3]=review section, [4]=merged header, [5]=merged section.
+	if texts[0] != "PR opened" ||
+		!strings.Contains(texts[1], "<https://github.com/o/r/pull/52|&lt;b&gt;Fix&lt;/b&gt; &amp; ship (#52)>") ||
+		!strings.Contains(texts[1], "*Repo:* o/r") {
+		t.Errorf("pr_opened post = %q / %q", texts[0], texts[1])
+	}
+	if texts[2] != "PR changes requested" || !strings.Contains(texts[3], "by @boss") {
+		t.Errorf("pr_review post = %q / %q", texts[2], texts[3])
+	}
+	if texts[4] != "PR merged" || !strings.Contains(texts[5], "3 files +9/\u22121") {
+		t.Errorf("pr_merged post = %q / %q", texts[4], texts[5])
+	}
+}
+
+// TestPRDedupIsolation: two different PRs in the same repo both notify
+// (dedup identity carries the PR number), while a repeat of the same PR's
+// opened event is suppressed within the cooldown.
+func TestPRDedupIsolation(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "pr_opened,pr_review,pr_merged")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "pr_opened", Repo: "o/r", Payload: prLifecyclePayload(1, "opened", "A", "")})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_opened", Repo: "o/r", Payload: prLifecyclePayload(2, "opened", "B", "")})
+	rec.waitForPosts(t, 2)
+	// Same PR, same transition again: suppressed by the cooldown.
+	mustPublish(t, ctx, log, events.Event{Type: "pr_opened", Repo: "o/r", Payload: prLifecyclePayload(1, "opened", "A", "")})
+	rec.expectQuiet(t)
+	// Same PR, different transition: not suppressed (status differs).
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r", Payload: prLifecyclePayload(1, "approved", "A", "rev")})
+	rec.waitForPosts(t, 3)
+}
+
+// TestPRReviewDedupIsPerReviewer: two different reviewers submitting the
+// same review state on the same PR within the cooldown both notify (the
+// dedup identity carries the reviewer), while the same reviewer repeating
+// the same state is suppressed.
+func TestPRReviewDedupIsPerReviewer(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "pr_opened,pr_review,pr_merged")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Two reviewers, same state, same PR: both post.
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r", Payload: prLifecyclePayload(9, "changes_requested", "A", "alice")})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r", Payload: prLifecyclePayload(9, "changes_requested", "A", "bob")})
+	rec.waitForPosts(t, 2)
+	// Same reviewer, same state again: suppressed by the cooldown.
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r", Payload: prLifecyclePayload(9, "changes_requested", "A", "bob")})
+	rec.expectQuiet(t)
+}
+
+// TestPREventsThreadPerPR: PR lifecycle events for one repo#N thread under
+// a single root; a different PR opens its own root.
+func TestPREventsThreadPerPR(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	n := newTestNotifier(t, evtLog, srv.URL, "pr_opened,pr_review,pr_merged")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_opened", Repo: "o/r", Payload: prLifecyclePayload(7, "opened", "T", "")})
+	stub.waitForPosts(t, 1)
+	if _, ok := stub.threadTSOf(t, 0); ok {
+		t.Fatal("first PR event must open the root without thread_ts")
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_review", Repo: "o/r", Payload: prLifecyclePayload(7, "approved", "T", "rev")})
+	stub.waitForPosts(t, 2)
+	if ts, ok := stub.threadTSOf(t, 1); !ok || ts != tsAt(1) {
+		t.Fatalf("same-PR review thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(1))
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_opened", Repo: "o/r", Payload: prLifecyclePayload(8, "opened", "T", "")})
+	stub.waitForPosts(t, 3)
+	if _, ok := stub.threadTSOf(t, 2); ok {
+		t.Fatal("a different PR must open its own root, not thread into #7's")
 	}
 }

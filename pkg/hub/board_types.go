@@ -154,6 +154,26 @@ type PullInfo struct {
 	Labels         []string `json:"labels,omitempty"`
 }
 
+// PRLifecycleEvent is the payload of the pr_opened / pr_review / pr_merged
+// hub events (issue #511): the PR identity and the transition detail the
+// outbound notifier (pkg/hub/notify) renders into Slack messages. Action
+// carries the pull_request webhook action ("opened", "ready_for_review",
+// "merged") or, for pr_review, the derived review state ("approved",
+// "changes_requested"). Reviewer is set for pr_review only.
+type PRLifecycleEvent struct {
+	Repo         string `json:"repo"`
+	PRNumber     int    `json:"pr_number"`
+	Title        string `json:"title,omitempty"`
+	HTMLURL      string `json:"html_url,omitempty"`
+	Action       string `json:"action,omitempty"`
+	Head         string `json:"head,omitempty"`
+	Base         string `json:"base,omitempty"`
+	Reviewer     string `json:"reviewer,omitempty"`
+	ChangedFiles int    `json:"changed_files,omitempty"`
+	Additions    int    `json:"additions,omitempty"`
+	Deletions    int    `json:"deletions,omitempty"`
+}
+
 // IssueInfo is the subset of GitHub's issues response used by the board.
 type IssueInfo struct {
 	Number    int      `json:"number"`

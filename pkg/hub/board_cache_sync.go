@@ -110,6 +110,7 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 	}
 	changed := w.applyBoardSnapshotLocked(snap, nil)
 	w.mu.Unlock()
+	w.publishDrainedPREvents(w.drainPREvents())
 	w.flushReleaseInvalidation(ctx)
 	return changed
 }
@@ -168,6 +169,11 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 	}
 	changed := w.applyBoardSnapshotLocked(snap, skip)
 	w.mu.Unlock()
+	// Cache-restore lifecycle transitions (issue #511): applyBoardSnapshotLocked
+	// detects the same pr_merged / draft→ready flips the webhook ingest path
+	// detects, but must publish them unlocked (publishEvent is a lock-taking
+	// fan-out), so they are queued under w.mu and drained here.
+	w.publishDrainedPREvents(w.drainPREvents())
 	w.flushReleaseInvalidation(ctx)
 	return changed
 }
@@ -408,16 +414,41 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 							cached.MergedAt = env.Pull.MergedAt
 						}
 						changed = true
+						// Cache-restore merge transition (issue #511): the stale
+						// payload's merge evidence landed on the fresher cached
+						// record, so the event carries the cached Title/HTMLURL/
+						// diff stats (mirrors the webhook stale-guard path).
+						w.enqueuePREventLocked("pr_merged", prLifecycleEvent(rec.Repo, rec.Number, cached, "merged", ""))
 					}
 				}
 			}
 		}
 		if haveEnv {
 			if env.Pull != nil && !stale {
-				if !jsonDeepEqual(w.prData[key], env.Pull) {
+				prevPull := w.prData[key]
+				if !jsonDeepEqual(prevPull, env.Pull) {
 					changed = true
 				}
 				w.prData[key] = env.Pull
+				// Cache-restore lifecycle transitions (issue #511): a peer's
+				// record landing the Merged flip or the draft → ready flip the
+				// in-memory record never saw must still notify, so a webhook
+				// miss on this replica does not swallow the event. A first-seen
+				// record is deliberately excluded: on cold hydration every
+				// stored PR is first-seen and indistinguishable from long-
+				// settled state, so notifying would storm on every restart.
+				if prevPull != nil {
+					switch {
+					case prMergedTransition(prevPull, env.Pull):
+						w.enqueuePREventLocked("pr_merged", prLifecycleEvent(rec.Repo, rec.Number, env.Pull, "merged", ""))
+					case prOpenTransition(prevPull, env.Pull):
+						// Same action as the webhook path's "ready_for_review"
+						// (prOpenTransition only fires on the draft → ready flip)
+						// so the notifier's action-aware dedup key collapses a
+						// webhook + cache-restore double-detection into one post.
+						w.enqueuePREventLocked("pr_opened", prLifecycleEvent(rec.Repo, rec.Number, env.Pull, "ready_for_review", ""))
+					}
+				}
 			}
 			if !stale && len(env.Files) > 0 {
 				if !jsonDeepEqual(w.filesData[key], env.Files) {
@@ -430,9 +461,26 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 				// dismissed or strictly newer review wins) even for a stale
 				// record: the record may carry review IDs the in-memory list
 				// never saw, while its older same-ID reviews must not regress.
-				merged := mergeBoardReviews(w.reviewsData[key], env.Reviews)
-				if !jsonDeepEqual(w.reviewsData[key], merged) {
+				prevReviews := w.reviewsData[key]
+				merged := mergeBoardReviews(prevReviews, env.Reviews)
+				if !jsonDeepEqual(prevReviews, merged) {
 					changed = true
+				}
+				// Cache-restore lifecycle transitions (issue #511): a peer's
+				// record that adds a qualifying review flipping the derived
+				// review state must still notify, so a webhook miss on this
+				// replica does not swallow pr_review — the one lifecycle type
+				// the poll path can also miss (fetchPRReviews only runs for
+				// open cards of repos claimed this tick). A first-seen review
+				// list (prevReviews == nil) is deliberately excluded, mirroring
+				// the pr_merged / draft→ready pr_opened exclusion above: on
+				// cold hydration every stored review list is first-seen and
+				// indistinguishable from long-settled state, so notifying would
+				// storm on every restart.
+				if prevReviews != nil {
+					if ev := reviewTransitionEvent(rec.Repo, rec.Number, w.prData[key], prevReviews, merged, nil, ""); ev != nil {
+						w.enqueuePREventLocked("pr_review", *ev)
+					}
 				}
 				w.reviewsData[key] = merged
 			}
