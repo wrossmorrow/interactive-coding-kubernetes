@@ -851,7 +851,14 @@ function setView(view) {
     stopMetricsPolling();
     hideMetricsChip();
     hideMetricsPopover();
-    loadBoard();
+    // A pending #task/ deep link (e.g. a Slack link toasted by
+    // warnTaskHashUnsupported while another view was active) stays in the
+    // URL: apply it once the board payload has loaded so switching to a
+    // board-family view actually opens the card (issue #515). loadBoard()
+    // catches its own fetch errors, so this never rejects.
+    void loadBoard().then(() => {
+      if ((location.hash || "").startsWith("#task/")) applyBoardTaskHash();
+    });
   } else if (next === VIEWS.METRICS) {
     stopMetricsPolling();
     hideMetricsChip();
@@ -2927,10 +2934,6 @@ async function boot() {
   // Fire-and-forget: populate #tb-egress count + reason-based grant links.
   if (typeof refreshEgressSummary === "function") void refreshEgressSummary();
   connectHubEvents();
-  // Off the board-family views a #task/ hash would otherwise be dropped in
-  // silence (the landing view only follows the hash once #514 lands); toast
-  // so notification deep links never silently no-op.
-  warnTaskHashUnsupported();
   if (isBoardFamilyView()) {
     await loadBoard();
     // Restore a #task/<repo>/<anchor> Card Detail deep link once the board

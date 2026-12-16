@@ -6505,15 +6505,6 @@ test("boot restores Card Detail from a #task hash while the factory view is stor
   assert.equal(boardCardEls(env).length, 0, "board list stays unmounted while the deep-linked detail is open");
 });
 
-test("boot on a non-board view toasts that a #task deep link is ignored (#514 dependency)", async () => {
-  // The default landing view is sessions and does not honor #task/ hashes
-  // until #514 lands; the notification deep link must not no-op silently.
-  const env = await bootApp({ hash: CARD_DETAIL_HASH });
-  const stack = env.element("#toast-stack");
-  assert.ok(stack, "toast stack exists on the sessions view");
-  assert.ok(textTree(stack).includes("Task deep link ignored"), "ignored-task-link toast shown on boot");
-});
-
 test("hashchange to a #task link on the sessions view toasts instead of silently no-oping", async () => {
   const env = await bootApp();
   env.location.hash = CARD_DETAIL_HASH;
@@ -6522,6 +6513,19 @@ test("hashchange to a #task link on the sessions view toasts instead of silently
   assert.ok(stack, "toast stack exists");
   assert.ok(textTree(stack).includes("Task deep link ignored"), "ignored-task-link toast shown on hashchange");
   assert.ok(!env.element("#view-factory").classList.contains("active"), "view unchanged: the hash is surfaced, not acted on");
+});
+
+test("switching to the factory view after the #task-link toast opens the deep-linked card (issue #515)", async () => {
+  // The toast's suggested remedy must actually work: a #task/ hash that landed
+  // on the sessions view stays in the URL, and setView → loadBoard applies it
+  // once the board payload renders.
+  const env = await bootApp({ boardResponse: cardDetailBoard() });
+  env.location.hash = CARD_DETAIL_HASH;
+  env.fireHashChange();
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "deep-linked card to open after view switch" });
+  assert.ok(textTree(env.element("#board")).includes("planner-run"), "timeline rendered from the deep link");
+  assert.equal(env.storageView(), "factory", "view switch persisted through setView");
 });
 
 test("clicks on inner card controls never open Card Detail (issue #280)", async () => {

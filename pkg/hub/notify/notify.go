@@ -431,9 +431,9 @@ func (n *Notifier) sessionLink(sessionID string) string {
 // over issue to mirror cardKey() precedence in ui/static/board.js, otherwise
 // the anchor would never match a card and the view would silently fall back
 // to the list. The repo is validated before it reaches the URL. Note: the
-// #task/ hash is only honored on the factory/flow views; the UI toasts when a
-// link lands elsewhere (warnTaskHashUnsupported) until the landing view
-// follows the hash (#514, tracked in issue #515).
+// #task/ hash is only honored on the factory/flow views (bootView routes a
+// boot-time hash there); a hashchange landing elsewhere toasts
+// (warnTaskHashUnsupported) and switching views opens the card.
 func (n *Notifier) taskLink(repo string, prNumber, issueNumber int) string {
 	if n.publicURL == "" || !validRepoSlug(repo) {
 		return ""
