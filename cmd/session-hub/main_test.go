@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -660,4 +661,54 @@ func TestRoleWiringSpawnerAndEgress(t *testing.T) {
 			t.Fatal("expected an error for an empty --spawner value")
 		}
 	})
+}
+
+// TestStartReconcileLoop covers the issue-#525 review finding: a role=web
+// replica that crashes mid-provision would otherwise strand sessions at
+// "starting" until a later boot settles them, so web re-runs the
+// grace-windowed sweep on a timer. The loop must invoke the sweep with the
+// configured grace on every tick and stop when the stop channel closes.
+func TestStartReconcileLoop(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotGraces []time.Duration
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		startReconcileLoop(func(grace time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			gotGraces = append(gotGraces, grace)
+		}, 5*time.Millisecond, webReconcileGrace, stop)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(gotGraces)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reconcile loop only ran %d sweep(s) in 2s, want >= 2", n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startReconcileLoop did not return after the stop channel closed")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, g := range gotGraces {
+		if g != webReconcileGrace {
+			t.Fatalf("sweep invoked with grace %v, want webReconcileGrace (%v)", g, webReconcileGrace)
+		}
+	}
 }

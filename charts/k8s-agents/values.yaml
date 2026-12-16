@@ -38,7 +38,9 @@ hub:
   # postgres.enabled (both roles read/write the shared board cache store
   # there). When enabled, the hub Deployment drops the webhook secret,
   # Slack notifier and wake-polling wiring (single-writer surfaces; the
-  # GitHub App credentials stay for read-only UI token minting) and
+  # GitHub App credentials stay for UI token minting — the minted tokens carry
+  # the App's full permission set, so configure the App read-only before
+  # exposing the web tier) and
   # hub.replicas is free to scale (multi-replica without the ingestor
   # fails the render: N role=all replicas would duplicate sweeps / Slack
   # notifications).

@@ -18,7 +18,7 @@ func (s *Server) handleSessionProxy(w http.ResponseWriter, r *http.Request) {
 		// --role=web (issue #520): the proxy resolves the daemon endpoint via
 		// the spawner; fail closed instead of nil-dereferencing inside the
 		// handler (which net/http would recover as a dropped connection).
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "live session proxy is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "live session proxy is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	endpoint, ok := s.spawner.Endpoint(id)

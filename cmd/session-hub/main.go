@@ -625,12 +625,18 @@ func main() {
 	// settling a fresh "starting" row would falsely pause a live session),
 	// hence the grace window. role=ingestor has no spawner at all — it cannot
 	// tell "stranded" from "a web replica is provisioning" — so it runs no
-	// sweep.
+	// sweep. The grace window alone only helps at replica boot: a web replica
+	// that crashes mid-provision would strand its sessions at "starting"
+	// until some later boot or peer settles them, so web also re-runs the
+	// sweep on a timer (the conditional Update in the settle path makes
+	// repeated sweeps race-safe).
 	switch hubRole {
 	case "all":
 		srv.ReconcileStartingSessions(0)
 	case "web":
 		srv.ReconcileStartingSessions(webReconcileGrace)
+		// Never-closed stop channel: the sweep lives for the process lifetime.
+		go startReconcileLoop(srv.ReconcileStartingSessions, webReconcileSweepInterval, webReconcileGrace, make(chan struct{}))
 	}
 
 	// Explicit 0 disables caching; a zero hub value defaults to 15m, so the
@@ -1119,6 +1125,29 @@ func envDuration(key string, def time.Duration) time.Duration {
 // peer replica may still be running the detached provisioning goroutine, so
 // the sweep must not race it into a false paused.
 const webReconcileGrace = 5 * time.Minute
+
+// webReconcileSweepInterval is how often a role=web replica re-runs the
+// grace-windowed starting-session sweep: a replica that crashes between the
+// 201 and the provisioning goroutine flipping the session off "starting"
+// would otherwise strand the row at "starting" indefinitely (no later boot
+// happens to settle it), so peers settle it on their next tick.
+const webReconcileSweepInterval = time.Minute
+
+// startReconcileLoop re-runs the starting-session sweep on a timer until stop
+// is closed (issue #525 review): sweep is typically
+// (*hub.Server).ReconcileStartingSessions, invoked with grace each tick.
+func startReconcileLoop(sweep func(minAge time.Duration), interval, grace time.Duration, stop <-chan struct{}) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			sweep(grace)
+		}
+	}
+}
 
 // roleWiring bundles the role-dependent spawner/EgressGrant wiring: the
 // Spawner (nil only for --role=ingestor), the k8s typed client (nil unless

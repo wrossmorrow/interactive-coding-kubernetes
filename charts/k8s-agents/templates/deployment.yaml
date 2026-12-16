@@ -352,11 +352,14 @@ spec:
             {{- end }}
             {{- end }}
             {{- /* Issue #525: the GitHub App credentials stay on web in the
-                   split topology — they mint the read-only installation tokens
-                   for the UI surfaces (GET /api/repos, PR diff), NOT polling
-                   (wake polling and the webhook secret remain ingestor-only).
-                   The static-token fallback still feeds a polling loop only,
-                   so it stays off web. */}}
+                   split topology — they mint installation tokens for the UI
+                   surfaces (GET /api/repos, PR diff), NOT polling (wake
+                   polling and the webhook secret remain ingestor-only).
+                   NOTE: the hub mints installation tokens with the App's full
+                   permission set, so the App itself must be configured with
+                   read-only permissions for the internet-facing web tier to
+                   be safe. The static-token fallback still feeds a polling
+                   loop only, so it stays off web. */}}
             {{- if .Values.wakeup.githubAppSecretName }}
             - name: GITHUB_APP_ID
               value: {{ required "sandbox.githubApp.appId is required when wakeup.githubAppSecretName is set" .Values.sandbox.githubApp.appId | quote }}
@@ -504,9 +507,11 @@ spec:
             - name: model-catalog
               mountPath: /etc/session-hub
               readOnly: true
-            {{- /* GitHub App key mount: read-only-token minting for the UI
+            {{- /* GitHub App key mount: installation-token minting for the UI
                    surfaces (GET /api/repos, PR diff) on every role, including
-                   web in the split topology (issue #525). */}}
+                   web in the split topology (issue #525). The minted tokens
+                   carry the App's full permission set — configure the App
+                   read-only before exposing web. */}}
             {{- if .Values.wakeup.githubAppSecretName }}
             - name: gh-app-key
               mountPath: /run/secrets/gh-app

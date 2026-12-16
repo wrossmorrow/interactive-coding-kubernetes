@@ -879,7 +879,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		// before the "starting" row is persisted, rather than nil-dereferencing
 		// the provisioning path. Defense-in-depth even though role=web now ships
 		// a spawner (issue #525).
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session creation is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session creation is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	var req struct {
@@ -1228,7 +1228,7 @@ func (s *Server) handleRejoinSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.spawner == nil {
 		// --role=web (issue #520): fail closed instead of nil-dereferencing.
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session rejoin is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session rejoin is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	if s.spawner.Running(id) {
@@ -1577,7 +1577,7 @@ func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if s.spawner == nil {
 		// --role=web (issue #520): fail closed instead of nil-dereferencing.
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session pause is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session pause is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	if ep, ok := s.spawner.Endpoint(id); ok {
@@ -1603,7 +1603,7 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if s.spawner == nil {
 		// --role=web (issue #520): fail closed instead of nil-dereferencing.
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session close is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session close is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	if ep, ok := s.spawner.Endpoint(id); ok {
@@ -1663,7 +1663,7 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	if s.spawner == nil {
 		// --role=web (issue #520): a fork must spawn a sandbox; fail closed
 		// instead of nil-dereferencing before anything is persisted.
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session fork is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session fork is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	srcID := r.PathValue("id")
