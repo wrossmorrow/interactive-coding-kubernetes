@@ -342,6 +342,22 @@ spec:
                   name: {{ .Values.githubWebhook.existingSecret }}
                   key: {{ .Values.githubWebhook.secretKey | default "secret" }}
             {{- end }}
+            {{- /* Outbound Slack notifier (issue #504): rendered only when
+                   configured; existingSecret wins over the inline URL; empty
+                   leaves SESSION_NOTIFY_SLACK_WEBHOOK_URL unset and the
+                   notifier fully inert. */}}
+            {{- if or .Values.notify.slackWebhookUrl .Values.notify.existingSecret }}
+            - name: SESSION_NOTIFY_SLACK_WEBHOOK_URL
+              {{- if .Values.notify.existingSecret }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.notify.existingSecret }}
+                  key: {{ .Values.notify.secretKey | default "webhook-url" }}
+                  optional: {{ .Values.notify.optional | default true }}
+              {{- else }}
+              value: {{ .Values.notify.slackWebhookUrl | quote }}
+              {{- end }}
+            {{- end }}
             {{- if .Values.sessionSink.secretName }}
             - name: SESSION_SINK_TOKEN
               valueFrom:

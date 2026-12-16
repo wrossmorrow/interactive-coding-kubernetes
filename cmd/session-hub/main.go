@@ -88,6 +88,8 @@ func main() {
 		board404CacheTTLFlag     = flag.Duration("board-404-cache-ttl", envDuration("BOARD_404_CACHE_TTL", 15*time.Minute), "negative-cache TTL for per-repo open-issue 404s (e.g. 15m); 0 disables the cache")
 		absInsecureHTTP          = flag.Bool("abs-insecure-http", envBool("SESSION_ABS_INSECURE_HTTP", false), "permit bearer-token requests over plaintext HTTP for --abs-container (local Azurite testing only; never enable against real Azure Storage)")
 		githubWebhookSecret      = flag.String("github-webhook-secret", envOr("GITHUB_WEBHOOK_SECRET", ""), "optional HMAC-SHA256 secret (raw bytes, no decoding) for the GitHub webhook receiver at POST /webhooks/github; empty disables the receiver (route answers 404)")
+		notifySlackWebhookURL    = flag.String("notify-slack-webhook-url", os.Getenv("SESSION_NOTIFY_SLACK_WEBHOOK_URL"), "optional Slack incoming-webhook URL for the outbound hub notifier (issue #504): filtered hub events (needs-attention/closed sessions, egress denials, deployment updates) are POSTed by a single leader replica; the URL is a secret and never logged; empty (default) = feature fully inert (no goroutine, no outbound traffic)")
+		notifyFilters            = flag.String("notify-filters", envOr("SESSION_NOTIFY_FILTERS", "needs-attention,closed,egress_denied,deployment_updated"), "comma-separated allowlist for the outbound hub notifier (issue #504): needs-attention/closed filter session_updated by status, egress_denied/deployment_updated gate those event types; unrecognized tokens are ignored at startup")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace           = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
@@ -504,6 +506,16 @@ func main() {
 		}
 	}
 
+	// Sticky board-poll leader claim (issue #504): when Postgres is
+	// configured, the SAME lock instance pins both the board sweep and the
+	// outbound Slack notifier to a single leader replica (holder-idempotent
+	// TryClaim, so both loops share the one claim). Nil without Postgres:
+	// both consumers stay always-leader, as before.
+	var boardPollLock hub.BoardPollLeaderLock
+	if pgStore != nil {
+		boardPollLock = state.NewPostgresBoardPollLeaderLock(pgStore)
+	}
+
 	srv = hub.NewServer(hub.Config{
 		Store: store,
 		// StateStore is nil unless --database-url is set, so NewServer keeps
@@ -542,7 +554,13 @@ func main() {
 		WorkloadSource:           workloadSource,
 		DeploymentStore:          deploymentStore,
 		DeploymentIngestToken:    *deploymentIngestToken,
+		NotifySlackWebhookURL:    strings.TrimSpace(*notifySlackWebhookURL),
+		NotifyFilters:            strings.TrimSpace(*notifyFilters),
+		NotifyLeaderLock:         boardPollLock,
 	})
+	if strings.TrimSpace(*notifySlackWebhookURL) != "" {
+		log.Printf("hub outbound notifier enabled (Slack webhook, filters=%q)", strings.TrimSpace(*notifyFilters))
+	}
 	if strings.TrimSpace(*deploymentIngestToken) != "" {
 		log.Printf("deployment ingest enabled (POST /internal/deployments)")
 	}
@@ -597,8 +615,10 @@ func main() {
 				// Sticky cross-replica board-poll leader claim: one replica runs
 				// every GitHub board sweep; peers stay fresh via the shared board
 				// cache (fail-open on lock errors — a duplicate poller only burns
-				// rate limit, a stuck follower never refreshes the board).
-				board.SetBoardPollLeaderLock(state.NewPostgresBoardPollLeaderLock(pgStore))
+				// rate limit, a stuck follower never refreshes the board). The
+				// same claim instance also pins the outbound notifier (issue
+				// #504) to the leader replica.
+				board.SetBoardPollLeaderLock(boardPollLock)
 				log.Printf("PR board polling pinned to a single leader replica via Postgres advisory lock")
 			}
 			srv.SetTaskWatcher(board)
