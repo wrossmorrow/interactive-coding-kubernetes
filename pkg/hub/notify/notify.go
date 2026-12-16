@@ -1,0 +1,549 @@
+// Package notify implements the opt-in hub outbound notifier (issue #504):
+// a bounded background loop that subscribes to the hub event log, filters
+// events through a configured allowlist, suppresses repeats within a
+// cooldown, and delivers the survivors to a Slack incoming-webhook sink.
+//
+// The notifier is inert unless a sink is configured (hub.Config
+// NotifySlackWebhookURL): hub.Server then starts exactly one goroutine per
+// replica. A failing sink never affects hub request handling — delivery
+// happens on the notifier's own goroutine with a bounded per-attempt
+// timeout, bounded retries, and drop-after semantics. The webhook URL is a
+// secret and is never included in log output or errors.
+package notify
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+)
+
+// Recognized filter tokens (comma-separated configuration surface, e.g.
+// "needs-attention,egress_denied,deployment_updated"). needs-attention and
+// closed are predicates on session_updated events (the session status must
+// match); egress_denied and deployment_updated gate whole event types.
+const (
+	FilterNeedsAttention          = "needs-attention"
+	FilterClosed                  = "closed"
+	FilterEgressDenied            = "egress_denied"
+	FilterDeploymentUpdated       = "deployment_updated"
+	DefaultDedupCooldown          = 10 * time.Minute
+	DefaultDeliverTimeout         = 10 * time.Second
+	DefaultRetryBaseDelay         = 1 * time.Second
+	maxDeliverAttempts            = 3
+	maxDedupKeys                  = 4096
+	maxLoggedBodyBytes      int64 = 4 << 10
+)
+
+// LeaderLock is the notifier's view of hub.BoardPollLeaderLock (the sticky
+// cross-replica board-poll claim): when set, only the leader replica posts,
+// matching how the other background loops avoid duplication.
+type LeaderLock interface {
+	// TryClaim attempts a non-blocking claim. Holder-idempotent: the current
+	// holder gets claimed=true back (doubling as a liveness check).
+	// claimed=false with a nil error means a peer holds the claim.
+	TryClaim(ctx context.Context) (release func(), claimed bool, err error)
+}
+
+// Config configures a Notifier. SlackWebhookURL is required (New rejects
+// empty values so the feature is fully inert until configured); EventLog is
+// required. All other fields are optional with documented defaults.
+type Config struct {
+	EventLog        events.EventLog
+	SlackWebhookURL string
+	// Filters is the comma-separated allowlist ("needs-attention",
+	// "closed", "egress_denied", "deployment_updated"). Empty = all
+	// recognized filters; unrecognized tokens are ignored (logged).
+	Filters string
+	// PublicURL is the hub public base URL (SESSION_PUBLIC_URL); when set,
+	// session events carry a deep link to the hub session view.
+	PublicURL string
+	// LeaderLock pins delivery to a single replica; nil = always the leader.
+	LeaderLock LeaderLock
+	// HTTPClient overrides the Slack delivery client (tests); the default
+	// carries DefaultDeliverTimeout.
+	HTTPClient *http.Client
+	// DedupCooldown suppresses repeats of the same (identity, type,
+	// status/reason) key; zero = DefaultDedupCooldown.
+	DedupCooldown time.Duration
+	// RetryBaseDelay is the first retry backoff (exponential thereafter);
+	// zero = DefaultRetryBaseDelay.
+	RetryBaseDelay time.Duration
+	// Now supplies the dedup clock (tests); nil = time.Now.
+	Now func() time.Time
+}
+
+// Notifier subscribes to the hub event log and delivers filtered events to
+// the configured sink. One Notifier runs exactly one bounded goroutine
+// (started by Start); all mutation happens on that goroutine except the
+// mutex-guarded dedup map.
+type Notifier struct {
+	eventLog   events.EventLog
+	webhookURL string
+	publicURL  string
+	client     *http.Client
+	filters    map[string]bool
+	lock       LeaderLock
+	cooldown   time.Duration
+	retryDelay time.Duration
+	now        func() time.Time
+
+	// leader state: run-goroutine only (no lock needed).
+	heldRelease     func()
+	leaderErrLogged bool
+
+	dedupMu sync.Mutex
+	dedup   map[string]time.Time
+}
+
+// New validates the configuration and builds a Notifier. It returns an
+// error (never including the webhook URL) when the sink is missing or the
+// URL is unusable.
+func New(cfg Config) (*Notifier, error) {
+	if cfg.EventLog == nil {
+		return nil, errors.New("notify: EventLog is required")
+	}
+	webhook := strings.TrimSpace(cfg.SlackWebhookURL)
+	if webhook == "" {
+		return nil, errors.New("notify: SlackWebhookURL is required (empty = feature inert)")
+	}
+	u, err := url.Parse(webhook)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		// Deliberately does not quote the URL: it is a secret.
+		return nil, errors.New("notify: SlackWebhookURL must be an absolute http(s) URL")
+	}
+	cooldown := cfg.DedupCooldown
+	if cooldown <= 0 {
+		cooldown = DefaultDedupCooldown
+	}
+	retryDelay := cfg.RetryBaseDelay
+	if retryDelay <= 0 {
+		retryDelay = DefaultRetryBaseDelay
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: DefaultDeliverTimeout}
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Notifier{
+		eventLog:   cfg.EventLog,
+		webhookURL: webhook,
+		publicURL:  strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		client:     client,
+		filters:    parseFilters(cfg.Filters),
+		lock:       cfg.LeaderLock,
+		cooldown:   cooldown,
+		retryDelay: retryDelay,
+		now:        now,
+		dedup:      map[string]time.Time{},
+	}, nil
+}
+
+// parseFilters turns the comma-separated configuration into the active
+// filter set. An empty configuration enables every recognized filter;
+// unrecognized tokens are ignored with a startup log line (never fatal).
+func parseFilters(raw string) map[string]bool {
+	f := map[string]bool{}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated} {
+			f[tok] = true
+		}
+		return f
+	}
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.ToLower(strings.TrimSpace(tok))
+		if tok == "" {
+			continue
+		}
+		switch tok {
+		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated:
+			f[tok] = true
+		default:
+			log.Printf("notify: ignoring unrecognized filter %q", tok)
+		}
+	}
+	return f
+}
+
+// Start subscribes to the event log (live-only) and spawns the single
+// bounded notifier goroutine. A subscribe failure is logged and leaves the
+// hub untouched (the notifier stays inert for this process).
+func (n *Notifier) Start(ctx context.Context) {
+	ch, err := n.eventLog.Subscribe(ctx, "")
+	if err != nil {
+		log.Printf("notify: event log subscribe failed (notifier inert): %v", err)
+		return
+	}
+	go n.run(ctx, ch)
+}
+
+// run is the single notifier goroutine: filter, leader-gate, dedup, deliver.
+func (n *Notifier) run(ctx context.Context, ch <-chan events.Event) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			n.handle(ctx, ev)
+		}
+	}
+}
+
+// fields are the parsed event details rendered into the Slack message and
+// the dedup key.
+type fields struct {
+	sessionID  string
+	repo       string
+	status     string // session status (session_updated) or deployment status
+	host       string // egress denial host
+	reason     string // egress denial reason code
+	deployment string // deployment tag/environment summary
+	link       string // hub session deep link (empty when no PublicURL/session)
+}
+
+// handle processes one event: filter first (cheap), then the leader gate,
+// then dedup, then delivery.
+func (n *Notifier) handle(ctx context.Context, ev events.Event) {
+	f, ok := n.evaluate(ev)
+	if !ok {
+		return
+	}
+	if !n.ensureLeader(ctx) {
+		return
+	}
+	key := strings.Join([]string{dedupIdentity(ev, f), ev.Type, f.status, f.host, f.reason, f.deployment}, "|")
+	if n.suppressed(key) {
+		return
+	}
+	// Record the dedup key only after a successful post: a failed delivery
+	// must not burn the cooldown, or a Slack outage would silently swallow
+	// the alert until the cooldown expires.
+	if n.deliver(ctx, ev, f) {
+		n.markDelivered(key)
+	}
+}
+
+// dedupIdentity prefers the session id, falling back to the repo so
+// session-less events (deployment_updated) dedup per repo.
+func dedupIdentity(ev events.Event, f fields) string {
+	if id := f.sessionID; id != "" {
+		return id
+	}
+	if ev.SessionID != "" {
+		return ev.SessionID
+	}
+	return ev.Repo
+}
+
+// evaluate applies the filter allowlist and extracts the message fields.
+func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
+	switch ev.Type {
+	case "session_updated":
+		var p struct {
+			Session struct {
+				SessionID   string `json:"session_id"`
+				SessionName string `json:"session_name"`
+				Status      string `json:"status"`
+				Repo        string `json:"repo"`
+				Branch      string `json:"branch"`
+			} `json:"session"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return fields{}, false
+		}
+		var want string
+		switch p.Session.Status {
+		case "needs-attention":
+			want = FilterNeedsAttention
+		case "closed":
+			want = FilterClosed
+		default:
+			return fields{}, false
+		}
+		if !n.filters[want] {
+			return fields{}, false
+		}
+		f := fields{
+			sessionID: firstNonEmpty(p.Session.SessionID, ev.SessionID),
+			repo:      firstNonEmpty(p.Session.Repo, ev.Repo),
+			status:    p.Session.Status,
+		}
+		f.link = n.sessionLink(f.sessionID)
+		return f, true
+	case "egress_denied":
+		if !n.filters[FilterEgressDenied] {
+			return fields{}, false
+		}
+		var p struct {
+			SessionID  string `json:"session_id"`
+			Host       string `json:"host"`
+			ReasonCode string `json:"reason_code"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return fields{}, false
+		}
+		f := fields{
+			sessionID: firstNonEmpty(p.SessionID, ev.SessionID),
+			repo:      ev.Repo,
+			host:      p.Host,
+			reason:    p.ReasonCode,
+		}
+		f.link = n.sessionLink(f.sessionID)
+		return f, true
+	case "deployment_updated":
+		if !n.filters[FilterDeploymentUpdated] {
+			return fields{}, false
+		}
+		var p struct {
+			Deployment struct {
+				Repo        string `json:"repo"`
+				Tag         string `json:"tag"`
+				Environment string `json:"environment"`
+				Status      string `json:"status"`
+			} `json:"deployment"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return fields{}, false
+		}
+		d := p.Deployment
+		f := fields{
+			repo:       firstNonEmpty(d.Repo, ev.Repo),
+			status:     d.Status,
+			deployment: strings.TrimSpace(strings.Join(nonEmpty([]string{d.Tag, d.Environment}), " ")),
+		}
+		return f, true
+	default:
+		return fields{}, false
+	}
+}
+
+// sessionLink builds the hub deep link to a session view when a public URL
+// is configured (the SPA opens sessions at <publicURL>/#s/<id>).
+func (n *Notifier) sessionLink(sessionID string) string {
+	if n.publicURL == "" || sessionID == "" {
+		return ""
+	}
+	return n.publicURL + "/#s/" + sessionID
+}
+
+// ensureLeader reports whether this replica may post. No lock = always the
+// leader. With a lock the claim is sticky (the first successful TryClaim is
+// held across events and re-confirmed on every event, mirroring the board
+// watcher); claim errors fail open — a duplicate poster only duplicates a
+// chat message, while a stuck follower silences the channel entirely.
+func (n *Notifier) ensureLeader(ctx context.Context) bool {
+	if n.lock == nil {
+		return true
+	}
+	rel, claimed, err := n.lock.TryClaim(ctx)
+	if err != nil {
+		if !n.leaderErrLogged {
+			n.leaderErrLogged = true
+			log.Printf("notify: leader liveness check failed (fail-open, still posting): %v", err)
+		}
+		return true
+	}
+	if !claimed {
+		// Leadership lost: release the held claim before dropping the
+		// reference (mirrors taskwatcher.go). The release func returns the
+		// pinned pool connection; it is idempotent via sync.Once.
+		if n.heldRelease != nil {
+			n.heldRelease()
+			n.heldRelease = nil
+		}
+		return false
+	}
+	n.leaderErrLogged = false
+	// Always adopt the freshest release closure: the lock is sticky with
+	// generation-based re-claims, and after a lost/re-acquired leadership
+	// transition TryClaim hands out a NEW closure bound to the new pinned
+	// conn. Keeping a stale (possibly already-executed) one would both leak
+	// that fresh connection and turn the next release into a no-op
+	// (mirrors taskwatcher.go, which re-assigns its release every tick).
+	n.heldRelease = rel
+	return true
+}
+
+// suppressed reports whether the key was already delivered within the
+// cooldown. Expired entries are pruned when the map grows past its bound so
+// a busy hub cannot leak keys. The key is recorded (markDelivered) only
+// after a successful post, so failed deliveries can retry on the next event.
+func (n *Notifier) suppressed(key string) bool {
+	now := n.now()
+	n.dedupMu.Lock()
+	defer n.dedupMu.Unlock()
+	if len(n.dedup) > maxDedupKeys {
+		for k, last := range n.dedup {
+			if now.Sub(last) >= n.cooldown {
+				delete(n.dedup, k)
+			}
+		}
+	}
+	last, ok := n.dedup[key]
+	return ok && now.Sub(last) < n.cooldown
+}
+
+// markDelivered records a successfully delivered key so repeats within the
+// cooldown are suppressed. Called only after deliver reports success.
+func (n *Notifier) markDelivered(key string) {
+	n.dedupMu.Lock()
+	defer n.dedupMu.Unlock()
+	n.dedup[key] = n.now()
+}
+
+// deliver POSTs the Slack payload with a bounded per-attempt timeout and
+// bounded retries (maxDeliverAttempts with exponential backoff), then drops
+// the event. It reports whether delivery succeeded so the caller records the
+// dedup key only on success. It only ever runs on the notifier goroutine and
+// never surfaces an error to hub request handling. The webhook URL never
+// appears in logs.
+func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields) bool {
+	body, err := json.Marshal(slackPayload(ev.Type, f))
+	if err != nil {
+		log.Printf("notify: marshal slack payload for %s: %v", ev.Type, err)
+		return false
+	}
+	var lastErr error
+	for attempt := 1; attempt <= maxDeliverAttempts; attempt++ {
+		if attempt > 1 {
+			backoff := n.retryDelay * time.Duration(1<<(attempt-2))
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(backoff):
+			}
+		}
+		lastErr = n.post(ctx, body)
+		if lastErr == nil {
+			return true
+		}
+	}
+	log.Printf("notify: dropping %s event after %d attempts: %v", ev.Type, maxDeliverAttempts, lastErr)
+	return false
+}
+
+// post performs one bounded delivery attempt. Non-2xx counts as a failure.
+func (n *Notifier) post(ctx context.Context, body []byte) error {
+	rctx, cancel := context.WithTimeout(ctx, DefaultDeliverTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, n.webhookURL, bytes.NewReader(body))
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			return uerr.Err
+		}
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := n.client.Do(req)
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			// url.Error embeds the full request URL (the secret webhook);
+			// unwrap it so failure logs never carry the secret.
+			return uerr.Err
+		}
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxLoggedBodyBytes))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("slack webhook returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// slackEscape escapes Slack's mrkdwn control characters (& -> &amp;,
+// < -> &lt;, > -> &gt;) so user-influenced values (repo, egress host/reason,
+// deployment tag, session id) cannot inject live links or mentions like
+// <!channel> or <@U123> into the ops channel. Applied to every dynamic
+// value; the constructed <link|label> URL is left unescaped on purpose.
+func slackEscape(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	return strings.ReplaceAll(s, ">", "&gt;")
+}
+
+// slackPayload builds the JSON Block Kit body for one event.
+func slackPayload(eventType string, f fields) map[string]any {
+	var title string
+	var lines []string
+	switch eventType {
+	case "session_updated":
+		title = fmt.Sprintf("Session %s", slackEscape(f.status))
+		lines = append(lines, fmt.Sprintf("*Status:* %s", slackEscape(f.status)))
+	case "egress_denied":
+		title = "Egress denied"
+		if f.host != "" {
+			lines = append(lines, fmt.Sprintf("*Host:* %s", slackEscape(f.host)))
+		}
+		if f.reason != "" {
+			lines = append(lines, fmt.Sprintf("*Reason:* %s", slackEscape(f.reason)))
+		}
+	case "deployment_updated":
+		title = "Deployment updated"
+		if f.deployment != "" {
+			lines = append(lines, fmt.Sprintf("*Deployment:* %s", slackEscape(f.deployment)))
+		}
+		if f.status != "" {
+			lines = append(lines, fmt.Sprintf("*Status:* %s", slackEscape(f.status)))
+		}
+	default:
+		title = eventType
+	}
+	if f.sessionID != "" {
+		lines = append(lines, fmt.Sprintf("*Session:* %s", slackEscape(f.sessionID)))
+	}
+	if f.repo != "" {
+		lines = append(lines, fmt.Sprintf("*Repo:* %s", slackEscape(f.repo)))
+	}
+	if f.link != "" {
+		lines = append(lines, fmt.Sprintf("<%s|Open session>", f.link))
+	}
+	body := strings.Join(lines, "\n")
+	return map[string]any{
+		"text": title + "\n" + body,
+		"blocks": []map[string]any{
+			{"type": "header", "text": map[string]any{"type": "plain_text", "text": title}},
+			{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": body}},
+		},
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func nonEmpty(vals []string) []string {
+	var out []string
+	for _, v := range vals {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}

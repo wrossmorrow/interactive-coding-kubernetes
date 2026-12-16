@@ -1,0 +1,668 @@
+package notify
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+)
+
+// recorder is the httptest Slack sink: it records every received body and
+// can be told to fail (status) for the failure-isolation tests.
+type recorder struct {
+	mu      sync.Mutex
+	bodies  []string
+	status  int // non-zero => reply with this status instead of 200
+	arrived chan struct{}
+}
+
+func newRecorder(t *testing.T) (*recorder, *httptest.Server) {
+	t.Helper()
+	r := &recorder{arrived: make(chan struct{}, 64)}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", req.Method)
+		}
+		body, _ := io.ReadAll(req.Body)
+		r.mu.Lock()
+		r.bodies = append(r.bodies, string(body))
+		status := r.status
+		r.mu.Unlock()
+		select {
+		case r.arrived <- struct{}{}:
+		default:
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(ts.Close)
+	return r, ts
+}
+
+func (r *recorder) setStatus(status int) {
+	r.mu.Lock()
+	r.status = status
+	r.mu.Unlock()
+}
+
+func (r *recorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.bodies)
+}
+
+// waitForPosts blocks until at least n posts arrived (or fails the test).
+func (r *recorder) waitForPosts(t *testing.T, n int) []string {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		if r.count() >= n {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return append([]string(nil), r.bodies...)
+		}
+		select {
+		case <-r.arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d posts, got %d", n, r.count())
+		}
+	}
+}
+
+// expectQuiet fails if any post arrives within a short grace window.
+func (r *recorder) expectQuiet(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.arrived:
+		t.Fatalf("unexpected post to slack sink (bodies: %v)", r.snapshot())
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func (r *recorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.bodies...)
+}
+
+func sessionUpdatedPayload(t *testing.T, sessionID, status string) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"type":    "session_updated",
+		"session": map[string]any{"session_id": sessionID, "status": status, "repo": "o/r"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func egressDeniedPayload(host, reason string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type": "egress_denied", "host": host, "reason_code": reason,
+	})
+	return b
+}
+
+func deploymentUpdatedPayload(tag, env, status string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type": "deployment_updated",
+		"deployment": map[string]any{
+			"repo": "o/r", "tag": tag, "environment": env, "status": status,
+		},
+	})
+	return b
+}
+
+func newTestNotifier(t *testing.T, log events.EventLog, webhookURL, filters string, mut ...func(*Config)) *Notifier {
+	t.Helper()
+	cfg := Config{
+		EventLog:        log,
+		SlackWebhookURL: webhookURL,
+		Filters:         filters,
+		RetryBaseDelay:  time.Millisecond, // keep the failure-retry test fast
+		DedupCooldown:   time.Hour,
+	}
+	for _, m := range mut {
+		m(&cfg)
+	}
+	n, err := New(cfg)
+	if err != nil {
+		t.Fatalf("notify.New: %v", err)
+	}
+	return n
+}
+
+func TestNewRejectsEmptyWebhook(t *testing.T) {
+	log := events.NewMemoryEventLog(16)
+	if _, err := New(Config{EventLog: log}); err == nil {
+		t.Fatal("New with empty SlackWebhookURL = nil error, want error")
+	}
+	if _, err := New(Config{EventLog: log, SlackWebhookURL: "not-a-url"}); err == nil {
+		t.Fatal("New with malformed SlackWebhookURL = nil error, want error")
+	}
+	if _, err := New(Config{SlackWebhookURL: "https://hooks.example/x"}); err == nil {
+		t.Fatal("New without EventLog = nil error, want error")
+	}
+}
+
+func TestFilteredEventsPostedAndFilteredOutSilent(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "needs-attention,egress_denied,deployment_updated")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Filtered-out session statuses produce no post.
+	mustPublish(t, ctx, log, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "active")})
+	mustPublish(t, ctx, log, events.Event{Type: "board_updated", Payload: json.RawMessage(`{"type":"board_updated"}`)})
+	rec.expectQuiet(t)
+
+	// needs-attention session + egress denial + deployment update all post.
+	mustPublish(t, ctx, log, events.Event{Type: "session_updated", SessionID: "s2", Payload: sessionUpdatedPayload(t, "s2", "needs-attention")})
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s2", Payload: egressDeniedPayload("example.com", "fqDENY")})
+	mustPublish(t, ctx, log, events.Event{Type: "deployment_updated", Repo: "o/r", Payload: deploymentUpdatedPayload("v1.2.3", "prod", "verified")})
+
+	bodies := rec.waitForPosts(t, 3)
+	if !strings.Contains(bodies[0], "needs-attention") || !strings.Contains(bodies[0], "s2") {
+		t.Errorf("session post missing status/session id: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[1], "example.com") {
+		t.Errorf("egress post missing host: %s", bodies[1])
+	}
+	if !strings.Contains(bodies[2], "v1.2.3") {
+		t.Errorf("deployment post missing tag: %s", bodies[2])
+	}
+	// Every body is a Block Kit payload.
+	for i, b := range bodies {
+		var p map[string]any
+		if json.Unmarshal([]byte(b), &p) != nil {
+			t.Fatalf("body %d is not JSON: %s", i, b)
+		}
+		if _, ok := p["blocks"]; !ok {
+			t.Errorf("body %d missing blocks: %s", i, b)
+		}
+	}
+}
+
+func TestClosedFilterPredicate(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	// "closed" NOT in the filter: closed sessions stay silent.
+	n := newTestNotifier(t, log, ts.URL, "needs-attention")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "closed")})
+	rec.expectQuiet(t)
+
+	// With the closed filter, it posts.
+	rec2, ts2 := newRecorder(t)
+	n2 := newTestNotifier(t, log, ts2.URL, "needs-attention,closed")
+	n2.Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "session_updated", SessionID: "s2", Payload: sessionUpdatedPayload(t, "s2", "closed")})
+	rec2.waitForPosts(t, 1)
+}
+
+func TestEmptyFiltersEnableAllRecognized(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "closed")})
+	rec.waitForPosts(t, 1)
+}
+
+func TestUnrecognizedFiltersIgnoredWithLogLine(t *testing.T) {
+	// Capture log output while parsing a filter string with one junk token.
+	var logs strings.Builder
+	oldOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+
+	parseFilters("bogus-filter,egress_denied")
+
+	out := logs.String()
+	if !strings.Contains(out, "bogus-filter") {
+		t.Errorf("unrecognized filter not logged, got: %q", out)
+	}
+	if !strings.Contains(out, "unrecognized") {
+		t.Errorf("log line missing 'unrecognized' wording, got: %q", out)
+	}
+}
+
+func TestDedupSuppressesRepeatsWithinCooldown(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	var clock atomic.Int64 // unix seconds, advanced by the test
+	n := newTestNotifier(t, log, ts.URL, "egress_denied", func(c *Config) {
+		c.Now = func() time.Time { return time.Unix(clock.Load(), 0).UTC() }
+		c.DedupCooldown = 10 * time.Minute
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Same (session, type, host/reason) twice, well within cooldown: one post.
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 1)
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	clock.Add(60) // one minute later — still inside the cooldown
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.expectQuiet(t)
+
+	// Different host: distinct dedup key, posts.
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("b.example", "DENY")})
+	rec.waitForPosts(t, 2)
+
+	// Past the cooldown the original key posts again.
+	clock.Add(11 * 60)
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 3)
+}
+
+func TestSinkFailureIsolatedAndDroppedAfterRetries(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	rec.setStatus(http.StatusInternalServerError)
+	n := newTestNotifier(t, log, ts.URL, "egress_denied")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	// Exactly maxDeliverAttempts attempts, then drop (no unbounded retry storm).
+	deadline := time.After(5 * time.Second)
+	for rec.count() < maxDeliverAttempts {
+		select {
+		case <-rec.arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d attempts, got %d", maxDeliverAttempts, rec.count())
+		}
+	}
+	rec.expectQuiet(t) // dropped after the bounded retries
+
+	// A later recovery delivers: the notifier goroutine survived the failure.
+	rec.setStatus(0)
+	rec.mu.Lock()
+	rec.bodies = nil
+	rec.mu.Unlock()
+	// New dedup identity (new host) so dedup does not suppress the retry of the same event.
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("b.example", "DENY")})
+	rec.waitForPosts(t, 1)
+}
+
+// fakeLock is a programmable LeaderLock for the gating tests.
+type fakeLock struct {
+	claimed  atomic.Bool
+	claims   atomic.Int64
+	releases atomic.Int64
+	err      error
+}
+
+func (l *fakeLock) TryClaim(ctx context.Context) (func(), bool, error) {
+	l.claims.Add(1)
+	if l.err != nil {
+		return nil, false, l.err
+	}
+	if !l.claimed.Load() {
+		return nil, false, nil
+	}
+	return func() { l.releases.Add(1) }, true, nil
+}
+
+func TestLeaderLockGatesDelivery(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	lock := &fakeLock{}
+	n := newTestNotifier(t, log, ts.URL, "egress_denied", func(c *Config) { c.LeaderLock = lock })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Follower: events are consumed but not posted.
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.expectQuiet(t)
+	if lock.claims.Load() == 0 {
+		t.Fatal("follower never consulted the leader lock")
+	}
+
+	// Promoted to leader: the next event posts.
+	lock.claimed.Store(true)
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s2", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 1)
+
+	// Leadership lost again: silent.
+	lock.claimed.Store(false)
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s3", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.expectQuiet(t)
+}
+
+func TestLeadershipLossReleasesHeldClaim(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	lock := &fakeLock{}
+	lock.claimed.Store(true)
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied", func(c *Config) { c.LeaderLock = lock })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Leader claim is held across events.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 1)
+
+	// Leadership lost: the next event triggers the !claimed path, which must
+	// call the held release func (returning the pinned pool connection) before
+	// dropping the reference.
+	lock.claimed.Store(false)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s2", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.expectQuiet(t)
+	if lock.releases.Load() != 1 {
+		t.Fatalf("held release not called on leadership loss (releases = %d, want 1)", lock.releases.Load())
+	}
+}
+
+// genLock hands out a FRESH release closure on every successful claim
+// (mirroring the board-poll lock's generation-based re-claims) and counts
+// how many times each generation's closure was called.
+type genLock struct {
+	mu      sync.Mutex
+	claimed bool
+	calls   []int
+}
+
+func (l *genLock) TryClaim(ctx context.Context) (func(), bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.claimed {
+		return nil, false, nil
+	}
+	gen := len(l.calls)
+	l.calls = append(l.calls, 0)
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.calls[gen]++
+	}, true, nil
+}
+
+func (l *genLock) snapshot() []int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]int(nil), l.calls...)
+}
+
+func TestHeldReleaseAdoptsFreshestClosureAcrossReclaim(t *testing.T) {
+	// The lock is sticky with generation-based re-claims: after leadership is
+	// lost and re-acquired, TryClaim returns a NEW release closure bound to
+	// the new pinned conn. The notifier must adopt the fresh closure
+	// (releasing it on the next leadership loss), never the stale
+	// already-executed one (mirrors taskwatcher.go re-assigning its release).
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	lock := &genLock{claimed: true}
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied", func(c *Config) { c.LeaderLock = lock })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Generation 0: acquire + deliver.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 1)
+
+	// Leadership lost: the held release (generation 0) is executed once.
+	lock.mu.Lock()
+	lock.claimed = false
+	lock.mu.Unlock()
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s2", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.expectQuiet(t)
+
+	// Re-claimed as generation 1: acquire + deliver again.
+	lock.mu.Lock()
+	lock.claimed = true
+	lock.mu.Unlock()
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s3", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 2)
+
+	// Leadership lost again: the release executed must be the FRESH
+	// generation-1 closure, not the stale generation-0 one.
+	lock.mu.Lock()
+	lock.claimed = false
+	lock.mu.Unlock()
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s4", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.expectQuiet(t)
+
+	calls := lock.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 claim generations, got %d", len(calls))
+	}
+	if calls[0] != 1 {
+		t.Errorf("generation-0 release calls = %d, want 1", calls[0])
+	}
+	if calls[1] != 1 {
+		t.Errorf("generation-1 release calls = %d, want 1 (stale closure kept instead of the fresh one)", calls[1])
+	}
+}
+
+func TestSlackMrkdwnInjectionEscaped(t *testing.T) {
+	// User-influenced strings (repo, egress host/reason) must not render as
+	// live Slack mrkdwn (links/mentions/broadcasts) in the ops channel.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied,deployment_updated")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "<!channel>",
+		Repo:    "o/<@U123>",
+		Payload: egressDeniedPayload("<!channel>", "deny<here>&more"),
+	})
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type:    "deployment_updated",
+		Repo:    "o/r",
+		Payload: deploymentUpdatedPayload("v<!channel>", "<@U123>", "verified"),
+	})
+
+	bodies := rec.waitForPosts(t, 2)
+	// Decode the mrkdwn text out of the Block Kit payload (json.Marshal
+	// HTML-escapes & in the raw wire bytes, so assert on decoded text).
+	for i, b := range bodies {
+		var p struct {
+			Blocks []struct {
+				Text struct {
+					Text string `json:"text"`
+				} `json:"text"`
+			} `json:"blocks"`
+		}
+		if err := json.Unmarshal([]byte(b), &p); err != nil || len(p.Blocks) == 0 {
+			t.Fatalf("body %d is not a Block Kit payload: %v (%s)", i, err, b)
+		}
+		text := p.Blocks[len(p.Blocks)-1].Text.Text
+		if strings.Contains(text, "<!channel>") || strings.Contains(text, "<@U123>") {
+			t.Errorf("body %d contains unescaped mrkdwn injection: %s", i, text)
+		}
+		bodies[i] = text
+	}
+	if !strings.Contains(bodies[0], "&lt;!channel&gt;") {
+		t.Errorf("egress body missing escaped host: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[0], "deny&lt;here&gt;&amp;more") {
+		t.Errorf("egress body missing escaped reason: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[0], "o/&lt;@U123&gt;") {
+		t.Errorf("egress body missing escaped repo: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[0], "*Session:* &lt;!channel&gt;") {
+		t.Errorf("egress body missing escaped session id: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[1], "v&lt;!channel&gt; &lt;@U123&gt;") {
+		t.Errorf("deployment body missing escaped tag/environment: %s", bodies[1])
+	}
+}
+
+func TestSessionLinkNotEscaped(t *testing.T) {
+	// The constructed <link|Open session> URL stays a live link even though
+	// the session-id value line itself is escaped.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "needs-attention")})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) == 0 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[0])
+	}
+	if !strings.Contains(p.Blocks[len(p.Blocks)-1].Text.Text, "<https://agents.example.com/#s/s1|Open session>") {
+		t.Errorf("session link not kept as a live link: %s", p.Blocks[len(p.Blocks)-1].Text.Text)
+	}
+}
+
+// funcWriter adapts a func to io.Writer (for the leak-test log capture).
+type funcWriter struct{ fn func([]byte) (int, error) }
+
+func (f funcWriter) Write(p []byte) (int, error) { return f.fn(p) }
+
+func TestTransportFailureLogsDoNotLeakWebhookURL(t *testing.T) {
+	// Point the notifier at a closed server with a secret-looking path: the
+	// client.Do failure is a *url.Error whose string embeds the full request
+	// URL (the secret webhook). The final-failure log line must carry only
+	// the underlying cause, never the URL/secret.
+	evtLog := events.NewMemoryEventLog(64)
+	_, ts := newRecorder(t)
+	webhookURL := ts.URL + "/services/T123/B456/supersecret-token"
+	ts.Close() // connection refused on every attempt
+
+	var mu sync.Mutex
+	var logs strings.Builder
+	oldOut := log.Writer()
+	log.SetOutput(funcWriter{fn: func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return logs.Write(p)
+	}})
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+
+	n := newTestNotifier(t, evtLog, webhookURL, "egress_denied")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	deadline := time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		snapshot := logs.String()
+		mu.Unlock()
+		if strings.Contains(snapshot, "dropping") {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for drop log line, got logs: %q", snapshot)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	mu.Lock()
+	snapshot := logs.String()
+	mu.Unlock()
+	if strings.Contains(snapshot, webhookURL) || strings.Contains(snapshot, "supersecret-token") {
+		t.Errorf("failure log leaked the webhook URL/secret: %q", snapshot)
+	}
+}
+
+func TestFailedDeliveryDoesNotBurnDedupCooldown(t *testing.T) {
+	// A delivery that fails all retries must NOT record the dedup key: an
+	// identical event posted later (after the sink recovers) must still
+	// deliver, rather than being silently suppressed for the cooldown.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	rec.setStatus(http.StatusInternalServerError)
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	payload := egressDeniedPayload("a.example", "DENY")
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: payload})
+	// Wait for the bounded retries to exhaust, then let the drop log land.
+	deadline := time.After(5 * time.Second)
+	for rec.count() < maxDeliverAttempts {
+		select {
+		case <-rec.arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d attempts, got %d", maxDeliverAttempts, rec.count())
+		}
+	}
+
+	// Sink recovers; the identical event (same key) must still post.
+	rec.setStatus(0)
+	rec.mu.Lock()
+	rec.bodies = nil
+	rec.mu.Unlock()
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: payload})
+	rec.waitForPosts(t, 1)
+}
+
+func TestLeaderLockErrorFailsOpen(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	lock := &fakeLock{err: context.DeadlineExceeded}
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied", func(c *Config) { c.LeaderLock = lock })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 1)
+}
+
+func TestSessionLinkIncludedWhenPublicURLSet(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+		c.PublicURL = "https://agents.example.com/"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s9", Payload: sessionUpdatedPayload(t, "s9", "needs-attention")})
+	bodies := rec.waitForPosts(t, 1)
+	if !strings.Contains(bodies[0], "https://agents.example.com/#s/s9") {
+		t.Errorf("session deep link missing from post: %s", bodies[0])
+	}
+}
+
+func mustPublish(t *testing.T, ctx context.Context, log events.EventLog, ev events.Event) {
+	t.Helper()
+	if _, err := log.Publish(ctx, ev); err != nil {
+		t.Fatalf("publish %s: %v", ev.Type, err)
+	}
+}

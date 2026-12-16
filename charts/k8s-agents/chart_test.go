@@ -1512,3 +1512,55 @@ func TestWorkloadRBACDedupesNamespaces(t *testing.T) {
 		t.Errorf("expected exactly 1 Role + 1 RoleBinding for the shared namespace, got roles=%d bindings=%d:\n%s", roles, bindings, out)
 	}
 }
+
+// TestNotifySlackWebhookDisabledByDefault proves the outbound Slack
+// notifier (issue #504) is opt-in: default values render no
+// SESSION_NOTIFY_SLACK_WEBHOOK_URL env, so existing installs gain no
+// outbound traffic from an upgrade.
+func TestNotifySlackWebhookDisabledByDefault(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "SESSION_NOTIFY_SLACK_WEBHOOK_URL") {
+		t.Errorf("default render must not contain SESSION_NOTIFY_SLACK_WEBHOOK_URL, got:\n%s", out)
+	}
+}
+
+// TestNotifySlackWebhookExistingSecret proves the webhook URL rides an
+// existing Secret via secretKeyRef when notify.existingSecret is set.
+func TestNotifySlackWebhookExistingSecret(t *testing.T) {
+	out := renderChart(t, "--set", "notify.existingSecret=slack-hook")
+	for _, want := range []string{
+		"name: SESSION_NOTIFY_SLACK_WEBHOOK_URL",
+		"secretKeyRef:",
+		"name: slack-hook",
+		"key: webhook-url",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("notify existingSecret render missing %q, got:\n%s", want, out)
+		}
+	}
+}
+
+// TestNotifySlackWebhookInlineURLFallback proves the inline
+// notify.slackWebhookUrl renders as a plain env value, and loses to
+// existingSecret when both are set (the URL is a secret).
+func TestNotifySlackWebhookInlineURLFallback(t *testing.T) {
+	out := renderChart(t, "--set", "notify.slackWebhookUrl=https://hooks.example/x")
+	for _, want := range []string{
+		"name: SESSION_NOTIFY_SLACK_WEBHOOK_URL",
+		`value: "https://hooks.example/x"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("notify inline URL render missing %q, got:\n%s", want, out)
+		}
+	}
+	out = renderChart(t,
+		"--set", "notify.slackWebhookUrl=https://hooks.example/x",
+		"--set", "notify.existingSecret=slack-hook",
+	)
+	if strings.Contains(out, "hooks.example") {
+		t.Errorf("inline URL must not render when existingSecret is set, got:\n%s", out)
+	}
+	if !strings.Contains(out, "name: slack-hook") {
+		t.Errorf("existingSecret should win when both set, got:\n%s", out)
+	}
+}

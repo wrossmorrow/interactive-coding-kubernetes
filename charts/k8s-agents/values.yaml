@@ -164,6 +164,21 @@ githubWebhook:
   existingSecret: ""
   secretKey: secret
 
+# Optional outbound Slack notifier (issue #504): filtered hub events
+# (needs-attention / closed sessions, egress denials, deployment updates)
+# are POSTed to a Slack incoming webhook by a single leader replica. The
+# webhook URL is a secret: prefer existingSecret naming an existing Secret
+# whose key holds the URL; slackWebhookUrl is an inline (plaintext, not
+# recommended) fallback. Empty on both leaves SESSION_NOTIFY_SLACK_WEBHOOK_URL
+# unset and the notifier fully inert (no goroutine, no outbound traffic).
+notify:
+  # Inline incoming-webhook URL (plaintext; prefer existingSecret).
+  slackWebhookUrl: ""
+  # Name of an existing Secret holding the webhook URL (wins over slackWebhookUrl).
+  existingSecret: ""
+  secretKey: webhook-url
+  optional: true
+
 # Optional outbound conditional-ETag GitHub PR review wake-up poller.
 # Preferred: sync the interactive GitHub App PEM into the release namespace as
 # `githubAppSecretName` (reuses sandbox.githubApp.appId & installationId).
