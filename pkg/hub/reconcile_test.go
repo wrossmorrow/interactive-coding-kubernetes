@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -178,6 +179,59 @@ func TestReconcileActiveSandboxesUsesRunningSet(t *testing.T) {
 	}
 	if gone.Status != sessions.StatusPaused {
 		t.Fatalf("session with no sandbox pod reconciled to %q, want paused", gone.Status)
+	}
+}
+
+// errRunningSetSpawner simulates the apiserver brownout case: the
+// cluster-wide liveness List fails, and (like the real k8s probes) a
+// per-session probe against the same failing API would also read false.
+type errRunningSetSpawner struct{ *gatedSpawner }
+
+func (e *errRunningSetSpawner) Running(string) bool { return false }
+
+func (e *errRunningSetSpawner) RunningSet(context.Context) (map[string]bool, error) {
+	return nil, errors.New("Get \"https://apiserver:6443/api/v1/pods\": connection refused")
+}
+
+// TestReconcileActiveSandboxesSkipsOnLivenessError pins the fail-open sweep
+// behavior (issue #526 review): when RunningSet fails, the sweep must skip
+// the tick rather than fall back to per-session probes that read false on the
+// same transient API error — otherwise an apiserver brownout would persist+
+// broadcast a mass active→paused downgrade and revoke tokens for live
+// sessions.
+func TestReconcileActiveSandboxesSkipsOnLivenessError(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := events.NewMemoryEventLog(events.DefaultCapacity)
+	sp := &errRunningSetSpawner{gatedSpawner: newGatedSpawner()}
+	srv := NewServer(Config{Store: store, Spawner: sp, EventLog: log})
+
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+	seedActiveSession(t, srv, "brownout-active", sessions.StatusActive, sessions.KindInteractive, old)
+	srv.tokens.Issue("brownout-active")
+
+	srv.ReconcileActiveSandboxes(0)
+
+	meta, err := srv.state.Get(ctx, "brownout-active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("session reconciled to %q during liveness-probe failure, want active (sweep must fail open)", meta.Status)
+	}
+	if _, ok := srv.tokens.Get("brownout-active"); !ok {
+		t.Fatal("session token revoked during liveness-probe failure")
+	}
+	evs, err := log.List(ctx, events.EventFilter{SessionID: "brownout-active", Type: "session_updated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("session_updated events during liveness-probe failure = %d, want 0", len(evs))
 	}
 }
 

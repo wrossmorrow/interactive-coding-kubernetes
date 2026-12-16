@@ -1146,11 +1146,20 @@ func (s *Server) ReconcileStartingSessions(minAge time.Duration) {
 // session_updated event and the shared store drifted at "active" until the
 // next daemon flush or reconcile. This sweep closes the gap symmetric to
 // ReconcileStartingSessions: it resolves liveness cluster-wide via
-// Spawner.RunningSet (one pod List) with a per-session Running fallback,
-// downgrades interactive "active" sessions with no live sandbox, publishes
-// the transition and revokes this replica's session tokens (mirroring
-// NotifyExit). Automated (ARC) sessions are excluded — their daemons are not
-// hub-managed — as is every session on a replica with no Spawner.
+// Spawner.RunningSet (one pod List) with a per-session Running fallback
+// downgrades interactive "active" sessions with no live sandbox,
+// publishes the transition and revokes this replica's session tokens
+// (mirroring NotifyExit). Automated (ARC) sessions are excluded — their
+// daemons are not hub-managed — as is every session on a replica with no
+// Spawner.
+//
+// The sweep is fail-open like the read paths: when the spawner implements
+// RunningSetProvider and RunningSet fails, the tick is skipped rather than
+// falling back to per-session probes. Those probe the same API and read false
+// on transient errors too, so during an apiserver brownout/rollout the sweep
+// would otherwise persist+broadcast a mass active→paused downgrade and revoke
+// tokens for perfectly live sessions. The per-session fallback remains only
+// for spawners without RunningSet (LocalSpawner).
 //
 // minAge mirrors ReconcileStartingSessions: when > 0, sessions whose
 // UpdatedAt is newer than minAge are left alone so a restarting web replica
@@ -1162,7 +1171,19 @@ func (s *Server) ReconcileActiveSandboxes(minAge time.Duration) {
 	}
 	ctx := context.Background()
 	metas := s.listSessionMetas(ctx)
-	running := s.runningSet(ctx, metas)
+	// Fail open: a failed cluster-wide liveness probe means "cannot tell",
+	// not "sandbox is gone" (see the method doc).
+	liveSet, ok := s.runningSetStrict(ctx)
+	if !ok {
+		log.Printf("hub reconcile active: liveness probe failed; skipping sweep (apiserver unreachable is not sandbox-gone)")
+		return
+	}
+	// Spawners without RunningSetProvider keep the per-session fallback;
+	// runningSetStrict only returns a nil set in that case.
+	running := liveSet
+	if running == nil {
+		running = s.runningSet(ctx, metas)
+	}
 	downgraded := 0
 	for i := range metas {
 		if metas[i].Status != sessions.StatusActive || metas[i].SessionKind.IsAutomated() {

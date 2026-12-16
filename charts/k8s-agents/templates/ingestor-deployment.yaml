@@ -39,12 +39,13 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "k8s-agents.serviceAccountName" . }}
-      {{- /* The ingestor role builds no k8s client (it breaks out of the
-             spawner switch and constructs no informers): do not mount the
-             hub ServiceAccount token, which holds sandbox-namespace pod /
-             secret / networkpolicy verbs this role never uses. The probes
-             are kubelet HTTP GETs and need no token. */}}
+      {{- /* Dedicated zero-permission ServiceAccount (see serviceaccount.yaml):
+             the ingestor role builds no k8s client (it breaks out of the
+             spawner switch and constructs no informers), so it references
+             neither the hub ServiceAccount — which holds sandbox-namespace
+             pod / secret / networkpolicy verbs it never uses — nor a token at
+             all. The probes are kubelet HTTP GETs and need no token. */}}
+      serviceAccountName: {{ include "k8s-agents.ingestorName" . }}
       automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:

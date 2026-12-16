@@ -156,6 +156,19 @@ func TestIngestorEnabledTopology(t *testing.T) {
 	if !strings.Contains(ing, "automountServiceAccountToken: false") {
 		t.Errorf("ingestor Deployment must not mount the hub ServiceAccount token, got:\n%s", ing)
 	}
+	// Least-privilege ingestor identity (issue #526 review): the ingestor
+	// renders on a dedicated ServiceAccount with zero RBAC bindings, never on
+	// the shared hub SA bound to the sandbox-manager Role.
+	sa := ingestorDoc(t, out, "ServiceAccount", "name: session-hub-ingestor\n")
+	if strings.Contains(sa, "secrets") || strings.Contains(sa, "networkpolicies") {
+		t.Errorf("ingestor ServiceAccount must carry no RBAC bindings, got:\n%s", sa)
+	}
+	if !strings.Contains(ing, "serviceAccountName: session-hub-ingestor\n") {
+		t.Errorf("ingestor Deployment must run on the dedicated session-hub-ingestor SA, got:\n%s", ing)
+	}
+	if strings.Contains(ing, "serviceAccountName: session-hub\n") {
+		t.Errorf("ingestor Deployment must not run on the shared hub SA, got:\n%s", ing)
+	}
 	if strings.Contains(hub, "automountServiceAccountToken") {
 		t.Errorf("web replicas keep the ServiceAccount token (the spawner path needs it), got:\n%s", hub)
 	}
