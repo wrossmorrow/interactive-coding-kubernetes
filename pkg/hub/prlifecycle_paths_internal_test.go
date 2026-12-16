@@ -3,8 +3,10 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
@@ -170,9 +172,10 @@ func TestPollPathPREventOpenedMerged(t *testing.T) {
 	}
 
 	// A webhook "opened" delivery landing after the poll pre-populated the
-	// cache must NOT double-notify: the webhook's prev != nil suppression
-	// plus the poll's cached record = zero duplicate notifications (the
-	// first-seen open itself was never announced by the poll).
+	// cache: these cached records carry no updated_at (and the second is
+	// merged), so the webhook's poll-wins-race freshness check (openedRaceFresh)
+	// excludes them and nothing re-notifies. The genuine poll-wins race — a
+	// FRESH, unmerged cached record — is covered by TestWebhookOpenedPollRace.
 	w.HandleGitHubWebhookEvent(ctx, GitHubWebhookEvent{Type: "pull_request", PullRequest: &GitHubWebhookPullRequest{
 		Action: "opened", Number: 52, Title: "Poll PR", State: "open",
 		HTMLURL: "https://github.com/o/r/pull/52", UpdatedAt: "2026-01-03T00:00:00Z",
@@ -183,6 +186,153 @@ func TestPollPathPREventOpenedMerged(t *testing.T) {
 	}})
 	if evs := listLifecycleEvents(t, srv, "pr_opened"); len(evs) != 0 {
 		t.Fatalf("webhook opened after poll fired %d pr_opened events, want 0 total", len(evs))
+	}
+}
+
+// TestWebhookOpenedPollRace pins the webhook poll-wins-race fix: the poll
+// path never notifies a first-seen PR, so when a sweep (or a peer's
+// cache-restore apply) caches a just-opened PR before GitHub's variable-
+// latency "opened" delivery lands, the webhook must still emit pr_opened
+// because the cached record is demonstrably fresh (updated_at within the
+// race window). A stale cached record (restart hydration of a long-settled
+// PR) and a merged cached record stay excluded — no storm, no resurrection.
+func TestWebhookOpenedPollRace(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	openedEvent := func(updatedAt string, number int) GitHubWebhookEvent {
+		return GitHubWebhookEvent{Type: "pull_request", PullRequest: &GitHubWebhookPullRequest{
+			Action: "opened", Number: number, Title: "Raced PR", State: "open",
+			HTMLURL:   "https://github.com/o/r/pull/" + strconv.Itoa(number),
+			UpdatedAt: updatedAt,
+			Repo:      GitHubWebhookRepo{FullName: "o/r"},
+		}}
+	}
+
+	// Fresh cached record (poll cached the open PR seconds ago): the webhook
+	// emits pr_opened exactly once even though prev != nil and the payload is
+	// deep-equal to the cache (changed == false).
+	srv, w, _ := newLifecycleEnv(t)
+	fresh := time.Now().UTC().Add(-10 * time.Second).Format(time.RFC3339)
+	w.mu.Lock()
+	w.prData["o/r#52"] = &PullInfo{Number: 52, Title: "Raced PR", State: "open",
+		UpdatedAt: fresh, HTMLURL: "https://github.com/o/r/pull/52", Base: "main", Head: "bot/issue-52"}
+	w.mu.Unlock()
+	w.HandleGitHubWebhookEvent(ctx, openedEvent(fresh, 52))
+	evs := listLifecycleEvents(t, srv, "pr_opened")
+	if len(evs) != 1 {
+		t.Fatalf("poll-wins race pr_opened events = %d, want 1 (fresh cached record)", len(evs))
+	}
+	if p := decodeLifecycleEvent(t, evs[0]); p.PRNumber != 52 || p.Action != "opened" || p.Title != "Raced PR" {
+		t.Fatalf("poll-wins race pr_opened payload = %+v", p)
+	}
+
+	// Stale cached record (updated_at outside the race window, e.g. a restart
+	// hydration of a long-settled PR): the delayed "opened" delivery notifies
+	// nothing — the restart-storm exclusion still holds.
+	_, w2, _ := newLifecycleEnv(t)
+	stale := time.Now().UTC().Add(-2 * openedRaceFreshWindow).Format(time.RFC3339)
+	w2.mu.Lock()
+	w2.prData["o/r#53"] = &PullInfo{Number: 53, Title: "Settled PR", State: "open",
+		UpdatedAt: stale, HTMLURL: "https://github.com/o/r/pull/53"}
+	w2.mu.Unlock()
+	w2.HandleGitHubWebhookEvent(ctx, openedEvent(stale, 53))
+	if evs := listLifecycleEvents(t, w2.hub, "pr_opened"); len(evs) != 0 {
+		t.Fatalf("stale-cached opened published %d pr_opened events, want 0", len(evs))
+	}
+
+	// Fresh but MERGED cached record: the merge-monotonic guard wins; a late
+	// "opened" delivery must not resurrect a pr_opened on a merged PR.
+	_, w3, _ := newLifecycleEnv(t)
+	w3.mu.Lock()
+	w3.prData["o/r#54"] = &PullInfo{Number: 54, Title: "Merged PR", State: "closed", Merged: true,
+		UpdatedAt: fresh, HTMLURL: "https://github.com/o/r/pull/54"}
+	w3.mu.Unlock()
+	w3.HandleGitHubWebhookEvent(ctx, openedEvent(fresh, 54))
+	if evs := listLifecycleEvents(t, w3.hub, "pr_opened"); len(evs) != 0 {
+		t.Fatalf("merged-cached opened published %d pr_opened events, want 0", len(evs))
+	}
+}
+
+// TestCacheRestorePREventReview pins the cache-restore pr_review fix: a
+// peer's record that adds a qualifying review flipping the derived review
+// state queues pr_review (the lifecycle type the poll path can also miss),
+// while a first-seen review list (cold hydration) queues nothing.
+func TestCacheRestorePREventReview(t *testing.T) {
+	t.Parallel()
+	newReview := func(id int64, state, login, at string) PullReview {
+		var r PullReview
+		r.ID = id
+		r.State = state
+		r.User.Login = login
+		r.SubmittedAt = at
+		return r
+	}
+	envJSON := func(pull *PullInfo, reviews []PullReview) []byte {
+		b, err := json.Marshal(prCacheEnvelope{Pull: pull, Reviews: reviews})
+		if err != nil {
+			t.Fatalf("marshal envelope: %v", err)
+		}
+		return b
+	}
+
+	// Warm restore: the cached PR already has a COMMENTED review (derived
+	// state "commented"); the peer's record adds an APPROVED review, flipping
+	// the derived state to approved → pr_review queued from the merged list.
+	srv, w, _ := newLifecycleEnv(t)
+	w.mu.Lock()
+	w.prData["o/r#52"] = &PullInfo{Number: 52, Title: "Review restore", State: "open",
+		UpdatedAt: "2026-01-01T00:00:00Z", HTMLURL: "https://github.com/o/r/pull/52"}
+	w.reviewsData["o/r#52"] = []PullReview{newReview(100, "COMMENTED", "nit", "2026-01-01T00:30:00Z")}
+	w.mu.Unlock()
+	warm := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{{
+		Repo: "o/r", Number: 52, Forge: boardCacheForge,
+		Data: envJSON(nil, []PullReview{newReview(101, "APPROVED", "rev", "2026-01-01T01:00:00Z")}),
+	}}}
+	w.mu.Lock()
+	if !w.applyBoardSnapshotLocked(warm, nil) {
+		t.Fatal("review restore apply did not report a change")
+	}
+	w.mu.Unlock()
+	pending := w.drainPREvents()
+	if len(pending) != 1 || pending[0].evType != "pr_review" {
+		t.Fatalf("warm restore queued %+v, want one pr_review", pending)
+	}
+	w.publishDrainedPREvents(pending)
+	evs := listLifecycleEvents(t, srv, "pr_review")
+	if len(evs) != 1 {
+		t.Fatalf("published pr_review events = %+v, want one", evs)
+	}
+	p := decodeLifecycleEvent(t, evs[0])
+	if p.Repo != "o/r" || p.PRNumber != 52 || p.Action != "approved" || p.Reviewer != "rev" {
+		t.Fatalf("restore pr_review payload = %+v", p)
+	}
+	if p.Title != "Review restore" || p.HTMLURL != "https://github.com/o/r/pull/52" {
+		t.Fatalf("restore pr_review identity = %+v (cached PR identity)", p)
+	}
+	// Re-applying the same snapshot: the APPROVED review is already cached,
+	// no NEW qualifying review, nothing queued.
+	w.mu.Lock()
+	if w.applyBoardSnapshotLocked(warm, nil) {
+		t.Fatal("re-applied identical snapshot reported a change")
+	}
+	w.mu.Unlock()
+	if pending := w.drainPREvents(); len(pending) != 0 {
+		t.Fatalf("re-applied snapshot queued %+v, want nothing", pending)
+	}
+
+	// Cold first-seen apply (restart hydration): memory is empty, so the
+	// peer's pre-existing approved review must queue nothing — the restart
+	// storm the prevReviews != nil guard exists to prevent.
+	_, w2, _ := newLifecycleEnv(t)
+	cold := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{{
+		Repo: "o/r", Number: 52, Forge: boardCacheForge,
+		Data: envJSON(nil, []PullReview{newReview(101, "APPROVED", "rev", "2026-01-01T01:00:00Z")}),
+	}}}
+	w2.mu.Lock()
+	w2.applyBoardSnapshotLocked(cold, nil)
+	w2.mu.Unlock()
+	if pending := w2.drainPREvents(); len(pending) != 0 {
+		t.Fatalf("cold review hydration queued %+v, want nothing", pending)
 	}
 }
 

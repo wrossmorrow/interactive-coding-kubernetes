@@ -867,7 +867,8 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	// prev != nil), mirroring the cache-restore path: without a Postgres
 	// board cache every tracked PR is first-seen on a cold boot, and
 	// notifying would re-post "PR opened" for all of them on every hub
-	// restart. Real opens are covered by the webhook "opened" action.
+	// restart. Real opens are covered by the webhook "opened" action (the
+	// webhook also covers the poll-wins race via its openedRaceFresh check).
 	var pending []pendingPREvent
 	switch {
 	case prMergedTransition(prev, info):

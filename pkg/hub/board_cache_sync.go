@@ -461,9 +461,26 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 				// dismissed or strictly newer review wins) even for a stale
 				// record: the record may carry review IDs the in-memory list
 				// never saw, while its older same-ID reviews must not regress.
-				merged := mergeBoardReviews(w.reviewsData[key], env.Reviews)
-				if !jsonDeepEqual(w.reviewsData[key], merged) {
+				prevReviews := w.reviewsData[key]
+				merged := mergeBoardReviews(prevReviews, env.Reviews)
+				if !jsonDeepEqual(prevReviews, merged) {
 					changed = true
+				}
+				// Cache-restore lifecycle transitions (issue #511): a peer's
+				// record that adds a qualifying review flipping the derived
+				// review state must still notify, so a webhook miss on this
+				// replica does not swallow pr_review — the one lifecycle type
+				// the poll path can also miss (fetchPRReviews only runs for
+				// open cards of repos claimed this tick). A first-seen review
+				// list (prevReviews == nil) is deliberately excluded, mirroring
+				// the pr_merged / draft→ready pr_opened exclusion above: on
+				// cold hydration every stored review list is first-seen and
+				// indistinguishable from long-settled state, so notifying would
+				// storm on every restart.
+				if prevReviews != nil {
+					if ev := reviewTransitionEvent(rec.Repo, rec.Number, w.prData[key], prevReviews, merged, nil, ""); ev != nil {
+						w.enqueuePREventLocked("pr_review", *ev)
+					}
 				}
 				w.reviewsData[key] = merged
 			}

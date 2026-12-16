@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
 )
 
 // ---------- GitHub webhook → board cache write-through ----------
@@ -273,11 +274,28 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	changed = !jsonDeepEqual(w.prData[key], info)
 	// PR lifecycle transitions (issue #511): computed old-vs-new so webhook
 	// retries and stale deliveries never re-notify. A first-seen "opened"
-	// delivery, a draft → ready flip, and the cached Merged false → true
-	// flip (merge-monotonic guards above already prevent demotions) are the
-	// only real transitions; the events publish outside w.mu below.
+	// delivery, a fresh-cached "opened" (the poll-wins race below), a draft →
+	// ready flip, and the cached Merged false → true flip (merge-monotonic
+	// guards above already prevent demotions) are the only real transitions;
+	// the events publish outside w.mu below.
 	action := strings.ToLower(strings.TrimSpace(pr.Action))
-	prOpened := prev == nil && action == "opened"
+	prOpened := action == "opened" && prev == nil
+	// Poll-wins race (issue #511 review): the poll path deliberately never
+	// notifies a first-seen PR, so if a sweep (or a peer's cache-restore
+	// apply) caches this just-opened PR in the seconds between its creation
+	// and GitHub's variable-latency "opened" delivery, prev != nil and the
+	// first-seen exclusion above would swallow the open forever. Emit anyway
+	// when the cached record is demonstrably still at the open: its GitHub
+	// updated_at is within openedRaceFreshWindow, so the record carries the
+	// open payload's state and no path has announced it yet (a restart
+	// hydration of a long-settled PR has an old updated_at and stays
+	// excluded). A re-delivery of an already-announced open lands inside
+	// the notifier's dedup cooldown and collapses there; once the window
+	// closes, the cached updated_at is stale and the delivery notifies
+	// nothing.
+	if !prOpened && action == "opened" && prev != nil && !prev.Merged && openedRaceFresh(prev) {
+		prOpened = true
+	}
 	if !prOpened && prev != nil && action == "ready_for_review" && prev.Draft && !info.Draft {
 		prOpened = true
 	}
@@ -287,12 +305,16 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	if changed {
 		w.upsertPRCache(ctx, repo, pr.Number)
 		w.broadcastWebhookUpdate()
-		switch {
-		case prOpened:
-			w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, action, ""))
-		case prMerged:
-			w.publishPREvent("pr_merged", prLifecycleEvent(repo, pr.Number, info, "merged", ""))
-		}
+	}
+	// Publishing sits outside the changed gate: in the poll-wins race the
+	// cached record already equals the "opened" payload (changed == false),
+	// yet the open itself was never announced and must still notify. A
+	// prMerged flip always implies a change, so its publish is unaffected.
+	switch {
+	case prOpened:
+		w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, action, ""))
+	case prMerged:
+		w.publishPREvent("pr_merged", prLifecycleEvent(repo, pr.Number, info, "merged", ""))
 	}
 }
 
@@ -346,14 +368,38 @@ func (w *TaskWatcher) publishDrainedPREvents(pending []pendingPREvent) {
 	}
 }
 
+// openedRaceFreshWindow bounds the webhook poll-wins-race freshness check:
+// a cached record whose GitHub updated_at is this recent is still at the
+// PR's open state, so an "opened" delivery to it is the real first open and
+// must notify. The window is sized to the notifier's default dedup cooldown
+// (notify.DefaultDedupCooldown): a GitHub re-delivery of an open that was
+// already announced emits again, but inside the cooldown the notifier
+// collapses the duplicate on the shared pr_opened dedup key; past the window
+// the cached updated_at is too old to pass openedRaceFresh.
+const openedRaceFreshWindow = notify.DefaultDedupCooldown
+
+// openedRaceFresh reports whether prev's GitHub updated_at is recent enough
+// that the cached record still reflects the PR's open (see
+// openedRaceFreshWindow). An unset/unparseable updated_at maps to the zero
+// time and is never fresh.
+func openedRaceFresh(prev *PullInfo) bool {
+	prevAt := parseCacheTime(prev.UpdatedAt)
+	if prevAt.IsZero() {
+		return false
+	}
+	return time.Since(prevAt) <= openedRaceFreshWindow
+}
+
 // prOpenTransition reports whether prev → next is a pr_opened transition for
 // the paths without a webhook action (the poll and cache-restore paths): the
 // draft → ready flip. A first-seen record (prev == nil) is deliberately
 // excluded, mirroring the cache-restore path: on a cold boot with an empty
 // board cache every tracked PR is first-seen and indistinguishable from
 // long-settled state, so notifying would storm on every hub restart. Real
-// first opens are covered by the webhook "opened" action; a restart-missed
-// open still notifies via the draft → ready flip or the later merge.
+// first opens are covered by the webhook "opened" action — including the
+// poll-wins race, where the webhook emits for a just-cached fresh record
+// (openedRaceFresh) — so an open missed entirely by the webhook still
+// notifies via the draft → ready flip or the later merge.
 func prOpenTransition(prev, next *PullInfo) bool {
 	return prev != nil && next != nil && prev.Draft && !next.Draft
 }
