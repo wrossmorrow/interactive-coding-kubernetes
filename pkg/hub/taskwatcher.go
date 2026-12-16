@@ -65,9 +65,8 @@ type TaskWatcher struct {
 	// repoAppliedAt records the changed_at high-water mark of the newest
 	// repo-row STORE RECORD already applied from the shared store for a
 	// repo (every applied row in applyBoardSnapshotLocked's Repos loop).
-	// refreshUnclaimedRepos loads outside w.mu, so with concurrent callers
-	// (the PollOnce sweep and the peer-sync catch-up) one loader can hold a
-	// v1 row while another has already applied v2; a store row whose
+	// snapshot loads happen outside w.mu, so two apply sources can hand
+	// the loop a v1 row after v2 already applied; a store row whose
 	// changed_at is not strictly newer than this mark regresses
 	// tags/policy/ETags and is skipped — the same closed-under-apply pattern
 	// as repoLocalAt. Zero/missing = no store row applied yet for the repo.
@@ -79,7 +78,7 @@ type TaskWatcher struct {
 	// projections were cleared by tag-set changes — both the local fetchTags
 	// path and the shared-store applies (applyBoardSnapshotLocked's Repos
 	// loop, #445). The lock-releasing callers (flushReleaseInvalidation, via
-	// fetchTags / hydrateBoardCache / refreshUnclaimedRepos) flush it through
+	// fetchTags / hydrateBoardCache) flush it through
 	// upsertPRCacheErr — the cleared rows must reach the store or a peer's
 	// stale resolved=true row survives and warm hydration resurrects it on
 	// restart. A failed write-through re-queues the entry (and keeps its skip
@@ -128,30 +127,8 @@ type TaskWatcher struct {
 	// changes (see hydrateBoardCache / upsertRepoCache / upsertIssueCache /
 	// upsertPRCache).
 	boardCache state.BoardCacheStore
-	// boardLeaderLock is the optional sticky cross-replica claim pinning
-	// board polling to a single leader replica (nil = always leader,
-	// the single-replica default). Immutable after construction (set by
-	// NewTaskWatcher / WithBoardPollLeaderLock / SetBoardPollLeaderLock).
-	boardLeaderLock BoardPollLeaderLock
-	// boardLeaderRelease is the release func of the held leadership claim
-	// (nil = this replica is not the leader). Guarded by mu.
-	boardLeaderRelease func()
-	// boardLeaderErrLogged edge-triggers the fail-open log line: true once
-	// a leader-lock error has been logged and the trigger has not
-	// re-armed (a later successful claim/liveness check clears it).
-	// Guarded by mu.
-	boardLeaderErrLogged bool
 	// hydrated guards the one-shot board-cache hydration.
 	hydrated bool
-	// boardWatermark is the high-water mark for the per-sweep incremental
-	// cross-replica refresh (LoadBoardCacheSince): records changed at or
-	// before it are already in memory or were applied to this watcher's
-	// current sweep. The mark is app-clock; queries subtract
-	// boardCacheClockOverlap so the mark and changed_at (DB clock) are
-	// compared with a cross-clock safety margin (see that constant). Zero =
-	// nothing loaded yet, so the next refresh falls back to a full load.
-	// Guarded by mu.
-	boardWatermark time.Time
 	// webhookBroadcastDelay is the trailing-edge coalescing window for
 	// webhook-originated board_updated broadcasts: repeated triggers within
 	// the window (a CI push delivering N check_run + N workflow_run events,
@@ -476,41 +453,6 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	if w.fetcher == nil {
 		return
 	}
-	// Sticky leader gating (multi-replica Postgres mode): a single replica
-	// holds the board-poll leader claim and runs every GitHub fetch
-	// (claimDueRepos, per-repo fetches, the card worker pool,
-	// resolveReleases). A follower skips all of it but still runs the
-	// cross-replica refresh, so it stays fresh via the leader's
-	// write-through (board_updated + LoadBoardCacheSince, with
-	// StartPeerSync covering between-tick events).
-	if !w.ensureBoardLeader(ctx) {
-		refreshed := w.refreshUnclaimedRepos(ctx, nil)
-		// Followers run the same eviction pass on the same per-tick cadence
-		// as the leader: refreshUnclaimedRepos/applyBoardSnapshotLocked keep
-		// adding prData/issueData/checksData/runsData/filesData/reviewsData/
-		// releaseData entries for every distinct repo#PR / repo#SHA the leader
-		// writes through, so without an eviction pass a long-lived follower
-		// replica's in-memory board would grow monotonically and never evict.
-		// The card set is derived exactly as handleBoard does (local session
-		// index -> boardViews, including synthesized zero-session backlog
-		// cards), so entries referenced by the board this replica serves are
-		// retained and everything else is evictable (all evicted maps are
-		// pure re-fetchable cache data — see pruneUnreferencedLocked). Like
-		// the leader's pass, this must not mark the refresh changed nor
-		// broadcast: the eviction never alters the rendered board.
-		if w.hub != nil {
-			if metas := w.hub.listSessionMetas(ctx); metas != nil {
-				cards := w.boardViews(w.hub.normalizeSessions(ctx, metas))
-				w.mu.Lock()
-				w.pruneUnreferencedLocked(cards)
-				w.mu.Unlock()
-			}
-		}
-		if refreshed && w.hub != nil {
-			w.hub.broadcastBoardUpdate()
-		}
-		return
-	}
 	w.mu.Lock()
 	rateLimited := time.Now().Before(w.rateLimitedUntil)
 	w.mu.Unlock()
@@ -563,28 +505,6 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	// repos do per-repo GitHub work this tick; non-claimed repos keep serving
 	// their last cached data through applyCache/boardViews.
 	claimed := w.claimDueRepos(ctx, repoSet)
-	// Cross-replica refresh: re-read the shared board cache store and mark
-	// the sweep changed when the data moved. Claimed repos are NOT skipped:
-	// a peer's webhook write-through can land for a repo this replica is
-	// about to claim, and skipping it would drop that write until this
-	// replica's own GitHub fetch (which can 304 on a stale ETag or miss
-	// entirely for terminal/skipped cards). Applying claimed-repo records is
-	// guarded: the stale-record guards in applyBoardSnapshotLocked (updated_at
-	// for issues/PRs, submitted_at per review ID, merge evidence exempt), the
-	// per-name/per-workflow merges for checks/runs (max ID / newest
-	// CreatedAt wins — check_run and workflow_run webhooks never bump
-	// pull.updated_at, so the envelope guard cannot protect them), and the
-	// repo-row changed_at guard (a store row stamped at or before this
-	// replica's last local repo-row write is older than the local state and
-	// never overwrites its tags, policy, or ETags — see
-	// applyBoardSnapshotLocked) keep a peer's older store record from
-	// dropping or regressing this replica's newer in-memory state. The
-	// event-driven catch-up (StartPeerSync) covers webhook writes between
-	// ticks; this per-sweep refresh remains the backstop for missed
-	// notifications (live fan-out is drop-on-slow).
-	if w.refreshUnclaimedRepos(ctx, nil) {
-		sweep.markChanged()
-	}
 	// Fetch the automerge policy per claimed repo here, before any card worker
 	// starts: every claimed card's repo is a member of claimed, so policyData
 	// is fresh for all in-pool fetchPullFiles gating, and fetchPolicy never

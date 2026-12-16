@@ -23,6 +23,26 @@ hub:
     enabled: true
     failureThreshold: 30
     periodSeconds: 5
+  # Opt-in split topology (issue #521): a dedicated single-replica ingestor
+  # Deployment (--role=ingestor: GitHub board sweep, webhook receiver,
+  # Slack notifier) plus stateless web replicas (--role=web) that read the
+  # shared board cache from Postgres and proxy webhook deliveries to the
+  # ingestor. Default false renders exactly the single-process hub as
+  # before. Requires postgres.enabled (both roles read/write the shared
+  # board cache store there). When enabled, the hub Deployment drops the
+  # GitHub polling / wake / notifier wiring it no longer uses and hub.replicas
+  # is free to scale.
+  ingestor:
+    enabled: false
+    # Fixed at 1: the ingestor is the single GitHub-side writer (two
+    # ingestors would duplicate every sweep); the render fails on other
+    # values.
+    replicas: 1
+    # Optional image override for the ingestor Deployment (same image as the
+    # hub by default).
+    image:
+      repository: ""
+      tag: ""
 
 image:
   repository: ghcr.io/wrossmorrow/k8s-agents-session-hub

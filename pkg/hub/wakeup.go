@@ -235,28 +235,12 @@ func effectiveMaxWakeups(meta *sessions.Metadata) int {
 	return meta.MaxWakeupsPerHumanTurn
 }
 
-// WakeupTickLock is an optional cross-replica per-tick claim used by
-// WakeWatcher so only one hub replica sweeps per tick (the others skip the
-// tick, avoiding N-fold GitHub polling). A nil lock on the watcher is a
-// no-op that always claims, preserving single-replica behavior.
-type WakeupTickLock interface {
-	// TryClaim attempts a non-blocking claim of the sweep tick. When claimed
-	// is true the caller holds the claim until the returned release function
-	// is invoked (the claim must not outlive the sweep); claimed=false means
-	// a peer replica holds the claim and the caller should skip its tick.
-	// A non-nil error reports a claim failure; callers decide the fallback
-	// (WakeWatcher fails open: the TriggerWakeup idempotency guard carries
-	// correctness, and a lost tick only delays a wake by one interval).
-	TryClaim(ctx context.Context) (release func(), claimed bool, err error)
-}
-
 // WakeWatcher polls GitHub PR reviews using conditional ETags and wakes linked
 // interactive sessions subject to wake_policy and maxWakeupsPerHumanTurn.
 type WakeWatcher struct {
 	hub      *Server
 	fetcher  ReviewFetcher
 	interval time.Duration
-	tickLock WakeupTickLock // optional cross-replica per-tick claim; nil = always claim
 
 	mu    sync.Mutex
 	etags map[string]string // "repo#pr" -> ETag
@@ -459,32 +443,8 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 	}
 }
 
-// SetTickLock installs the optional cross-replica per-tick claim (see
-// WakeupTickLock). Nil keeps the watcher on its single-replica no-op default.
-func (w *WakeWatcher) SetTickLock(l WakeupTickLock) {
-	w.tickLock = l
-}
-
 // PollOnce performs one conditional-ETag sweep across all eligible interactive sessions.
 func (w *WakeWatcher) PollOnce(ctx context.Context) {
-	if w.tickLock != nil {
-		release, claimed, err := w.tickLock.TryClaim(ctx)
-		switch {
-		case err != nil:
-			// Fail open: proceed with the sweep. Correctness of overlapping
-			// sweeps is carried by the TriggerWakeup idempotency guard; a lost
-			// tick would only delay a wake by one interval.
-			log.Printf("wakeup: tick claim error (proceeding with sweep): %v", err)
-		case !claimed:
-			// A peer replica is sweeping this tick: skip (no GitHub polling).
-			log.Printf("wakeup: tick claim held by a peer replica; skipping sweep")
-			return
-		default:
-			if release != nil {
-				defer release()
-			}
-		}
-	}
 	metas := w.hub.listSessionMetas(ctx)
 	if metas == nil {
 		log.Printf("wakeup poll: metadata index unavailable, skipping sweep")

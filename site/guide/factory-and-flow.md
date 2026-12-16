@@ -124,9 +124,9 @@ when review activity lands:
   head branch matches the session's live branch; auto-linked PRs are
   re-validated every tick and unlinked when the branch no longer has one,
   while explicitly user-linked PRs are never touched.
-- **Multi-replica safety** — an optional per-tick claim
-  (`WakeupTickLock.TryClaim`) keeps one replica per sweep; the watcher
-  fails open (the idempotency guard carries correctness).
+- **Multi-replica safety** — with the `--role=ingestor` topology (issue
+  #521) exactly one ingestor runs GitHub sweeps; the watcher's idempotency
+  guard keeps correctness even if two processes ever overlap.
 
 Session metadata itself (repo, branch, HEAD SHA) is re-read on every daemon
 flush, so a wake always evaluates against current state.

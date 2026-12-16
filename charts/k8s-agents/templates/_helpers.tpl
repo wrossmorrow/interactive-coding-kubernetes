@@ -21,6 +21,28 @@ app.kubernetes.io/part-of: k8s-agents
 app.kubernetes.io/name: {{ include "k8s-agents.name" . }}
 {{- end -}}
 
+{{- /* Opt-in ingestor topology (issue #521): name of the ingestor Deployment
+       / Service. Deliberately NOT labeled with the hub's
+       app.kubernetes.io/name selector label: the hub Deployment's selector
+       must never match ingestor pods (two controllers may not claim the
+       same pods), so the ingestor carries its own name label. */}}
+{{- define "k8s-agents.ingestorName" -}}
+{{- printf "%s-ingestor" (include "k8s-agents.fullname" .) -}}
+{{- end -}}
+
+{{- define "k8s-agents.ingestorLabels" -}}
+app.kubernetes.io/name: {{ include "k8s-agents.ingestorName" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/part-of: k8s-agents
+app.kubernetes.io/component: ingestor
+{{- end -}}
+
+{{- define "k8s-agents.ingestorSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "k8s-agents.ingestorName" . }}
+app.kubernetes.io/component: ingestor
+{{- end -}}
+
 {{- /* Unique prefix for envoy-backend resources in sandboxNamespace (issue
      #368): combines .Release.Name with the release fullname so two
      default-value k8s-agents releases sharing one sandbox namespace do not

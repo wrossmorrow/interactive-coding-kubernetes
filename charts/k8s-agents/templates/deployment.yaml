@@ -134,6 +134,19 @@
 {{- $egressApprovalsRPC := and $egressDynamicGrants (eq $egressApprovals "rpc") -}}
 {{- $egressProctorCAFile := "/etc/proctor-ca/ca.crt" -}}
 {{- $egressProctorTokenFile := "/var/run/secrets/agentrunner/proctor-token/token" -}}
+{{- /* Opt-in ingestor topology (issue #521): hub.ingestor.enabled=true deploys
+       the single-writer ingestor Deployment (--role=ingestor) and turns this
+       Deployment into a stateless web replica (--role=web, --ingestor-url
+       loop). Both roles require the shared Postgres board cache store, and
+       the ingestor is the single GitHub-side writer: replicas > 1 fails. */}}
+{{- $ingestorEnabled := (((.Values.hub).ingestor).enabled | default false) -}}
+{{- if and $ingestorEnabled (not .Values.postgres.enabled) }}
+{{ fail "hub.ingestor.enabled requires postgres.enabled (the web and ingestor roles read/write the shared board cache in Postgres)" }}
+{{- end }}
+{{- if and $ingestorEnabled (ne (int (((.Values.hub).ingestor).replicas | default 1)) 1) }}
+{{ fail "hub.ingestor.replicas must be 1: the ingestor is the single GitHub-side writer (duplicated sweeps / webhook handling)" }}
+{{- end }}
+{{- $ingestorName := include "k8s-agents.ingestorName" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -167,6 +180,14 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --addr=0.0.0.0:{{ .Values.service.port }}
+            {{- /* Split topology (issue #521): with the ingestor deployed,
+                   this Deployment runs the stateless web role and proxies
+                   webhook deliveries to the ingestor; hub.replicas is free
+                   to scale. Default render (ingestor off) is unchanged. */}}
+            {{- if $ingestorEnabled }}
+            - --role=web
+            - --ingestor-url=http://{{ $ingestorName }}:{{ .Values.service.port }}
+            {{- end }}
             - --hub-url=http://{{ include "k8s-agents.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.internalPort | default .Values.service.port }}
             - --spawner=k8s
             - --model-catalog=/etc/session-hub/models.json
@@ -264,7 +285,12 @@ spec:
             {{- with ((.Values.sandbox.egress).sinkNamespace) }}
             - --k8s-egress-sink-namespace={{ . }}
             {{- end }}
+            {{- /* Wake polling is a spawner-side loop the web role never
+                   runs: with the ingestor deployed it moves to the ingestor
+                   (and web drops the flag entirely); issue #521. */}}
+            {{- if not $ingestorEnabled }}
             - --wakeup-interval={{ .Values.wakeup.intervalSeconds | default 0 }}
+            {{- end }}
           env:
             {{- if .Values.service.internalPort }}
             - name: INTERNAL_LISTEN_ADDR
@@ -314,14 +340,14 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- if .Values.wakeup.githubAppSecretName }}
+            {{- if and (not $ingestorEnabled) .Values.wakeup.githubAppSecretName }}
             - name: GITHUB_APP_ID
               value: {{ required "sandbox.githubApp.appId is required when wakeup.githubAppSecretName is set" .Values.sandbox.githubApp.appId | quote }}
             - name: GITHUB_APP_INSTALLATION_ID
               value: {{ required "sandbox.githubApp.installationId is required when wakeup.githubAppSecretName is set" .Values.sandbox.githubApp.installationId | quote }}
             - name: GITHUB_APP_PRIVATE_KEY_PATH
               value: "/run/secrets/gh-app/{{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}"
-            {{- else if .Values.wakeup.githubTokenSecretName }}
+            {{- else if and (not $ingestorEnabled) .Values.wakeup.githubTokenSecretName }}
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -345,8 +371,10 @@ spec:
             {{- /* Outbound Slack notifier (issue #504): rendered only when
                    configured; existingSecret wins over the inline URL; empty
                    leaves SESSION_NOTIFY_SLACK_WEBHOOK_URL unset and the
-                   notifier fully inert. */}}
-            {{- if or .Values.notify.slackWebhookUrl .Values.notify.existingSecret }}
+                   notifier fully inert. With the ingestor deployed the
+                   notifier runs on the single writer (issue #521), so the
+                   web replica drops the env entirely. */}}
+            {{- if and (not $ingestorEnabled) (or .Values.notify.slackWebhookUrl .Values.notify.existingSecret) }}
             - name: SESSION_NOTIFY_SLACK_WEBHOOK_URL
               {{- if .Values.notify.existingSecret }}
               valueFrom:
@@ -454,7 +482,7 @@ spec:
             - name: model-catalog
               mountPath: /etc/session-hub
               readOnly: true
-            {{- if .Values.wakeup.githubAppSecretName }}
+            {{- if and (not $ingestorEnabled) .Values.wakeup.githubAppSecretName }}
             - name: gh-app-key
               mountPath: /run/secrets/gh-app
               readOnly: true
@@ -519,7 +547,7 @@ spec:
         - name: model-catalog
           configMap:
             name: {{ .Values.sandbox.modelCatalogConfigMap }}
-        {{- if .Values.wakeup.githubAppSecretName }}
+        {{- if and (not $ingestorEnabled) .Values.wakeup.githubAppSecretName }}
         - name: gh-app-key
           secret:
             secretName: {{ .Values.wakeup.githubAppSecretName }}

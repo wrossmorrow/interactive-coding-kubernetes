@@ -108,7 +108,7 @@ func (r *boardStoreReader) View(ctx context.Context) (*TaskWatcher, error) {
 func boardViewFromSnapshot(snap *state.BoardCacheSnapshot) *TaskWatcher {
 	w := NewTaskWatcher(nil, nil, 0)
 	w.mu.Lock()
-	w.applyBoardSnapshotLocked(snap, nil)
+	w.applyBoardSnapshotLocked(snap)
 	hydrateOpenIssuesFromSnapshotLocked(w, snap)
 	w.mu.Unlock()
 	return w

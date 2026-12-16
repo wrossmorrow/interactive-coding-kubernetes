@@ -702,7 +702,7 @@ func TestCacheRestoreEmitsNothing(t *testing.T) {
 			prNotifyMark{Merged: true}),
 	}}}
 	w.mu.Lock()
-	if !w.applyBoardSnapshotLocked(snap, nil) {
+	if !w.applyBoardSnapshotLocked(snap) {
 		t.Fatal("merged restore apply did not report a change")
 	}
 	w.mu.Unlock()
@@ -716,7 +716,7 @@ func TestCacheRestoreEmitsNothing(t *testing.T) {
 
 	// Re-applying the same snapshot: no change, nothing queued.
 	w.mu.Lock()
-	if w.applyBoardSnapshotLocked(snap, nil) {
+	if w.applyBoardSnapshotLocked(snap) {
 		t.Fatal("re-applied identical snapshot reported a change")
 	}
 	w.mu.Unlock()
@@ -738,7 +738,7 @@ func TestCacheRestoreEmitsNothing(t *testing.T) {
 			UpdatedAt: "2026-01-02T00:00:00Z"}, prNotifyMark{}),
 	}}}
 	w2.mu.Lock()
-	if !w2.applyBoardSnapshotLocked(staleSnap, nil) {
+	if !w2.applyBoardSnapshotLocked(staleSnap) {
 		t.Fatal("stale merged restore apply did not report a change")
 	}
 	w2.mu.Unlock()
@@ -759,7 +759,7 @@ func TestCacheRestoreEmitsNothing(t *testing.T) {
 			prNotifyMark{ReviewState: "changes_requested", LastReviewID: 800}),
 	}}}
 	w2.mu.Lock()
-	w2.applyBoardSnapshotLocked(newerSnap, nil)
+	w2.applyBoardSnapshotLocked(newerSnap)
 	w2.mu.Unlock()
 	w2.mu.Lock()
 	advanced := w2.prNotified["o/r#53"]
@@ -778,7 +778,7 @@ func TestCacheRestoreEmitsNothing(t *testing.T) {
 			Data: envJSON(&PullInfo{Number: 2, Title: "Settled B", State: "open", UpdatedAt: "2026-01-01T00:00:00Z"}, prNotifyMark{})},
 	}}
 	w3.mu.Lock()
-	w3.applyBoardSnapshotLocked(cold, nil)
+	w3.applyBoardSnapshotLocked(cold)
 	w3.mu.Unlock()
 }
 
