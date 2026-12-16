@@ -117,16 +117,31 @@ func (s *PostgresDeploymentStore) Update(ctx context.Context, repo, tag, environ
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
-	key := repo + "\x00" + tag + "\x00" + environment
+	return updateDeploymentTx(ctx, tx, repo, tag, environment, mergeFn)
+}
+
+// updateDeploymentTx performs the Update read-merge-write on tx: it first
+// takes a transaction-scoped advisory lock keyed on the (repo, tag,
+// environment) triple, then selects the existing row FOR UPDATE, upserts
+// mergeFn's result under the row lock, and commits the transaction before
+// returning.
+func updateDeploymentTx(ctx context.Context, tx pgx.Tx, repo, tag, environment string, mergeFn func([]byte) ([]byte, error)) error {
 	// The advisory lock is held until commit/rollback and serializes every
 	// Update of the same key across transactions; FOR UPDATE alone locks
-	// zero rows for an absent record. Hash collisions only cause extra
-	// serialization across different keys (never incorrectness).
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
-		return fmt.Errorf("state: advisory lock deployment %s: %w", key, err)
+	// zero rows for an absent record. The lock key is computed in Go and
+	// passed as a plain int64: Postgres rejects NUL bytes in text
+	// parameters (SQLSTATE 22021), which made the old NUL-joined text key
+	// fail every Update against real Postgres (issue #527). Collisions only
+	// cause extra serialization across different keys (never incorrectness).
+	// No transitional legacy double-lock is needed here: the old NUL-joined
+	// key was always rejected by Postgres, so pre-#530 replicas never held
+	// the deployment lock and there is no old key domain to double-lock
+	// against (see advisoryLockKey doc).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(repo, tag, environment)); err != nil {
+		return fmt.Errorf("state: advisory lock deployment %s/%s/%s: %w", repo, tag, environment, err)
 	}
 	var doc []byte
-	err = tx.QueryRow(ctx, `SELECT record FROM deployments WHERE repo = $1 AND tag = $2 AND environment = $3 FOR UPDATE`,
+	err := tx.QueryRow(ctx, `SELECT record FROM deployments WHERE repo = $1 AND tag = $2 AND environment = $3 FOR UPDATE`,
 		repo, tag, environment).Scan(&doc)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err // ErrNoRows: first write for this key, mergeFn receives nil

@@ -7,10 +7,12 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -282,6 +284,138 @@ func TestNewPostgresDeploymentStoreSharesPool(t *testing.T) {
 	if boardPoolClosed(s.pool) {
 		t.Fatal("Close() closed the shared pool; it must be a no-op")
 	}
+}
+
+// --- advisory-lock key + zero-infra updateDeploymentTx tests ---
+
+// TestAdvisoryLockKey: the Go-side lock key must be unambiguous (the tuple
+// mapping must not collide merely because one component ends where the next
+// begins) and must tolerate arbitrary bytes, including NUL, since Postgres
+// rejects NUL in text parameters (issue #527 — the key never reaches Postgres
+// as text, but the hash input must still be well-defined).
+func TestAdvisoryLockKey(t *testing.T) {
+	if advisoryLockKey("ab", "c") == advisoryLockKey("a", "bc") {
+		t.Fatal(`length-prefixed components collided: ("ab","c") == ("a","bc")`)
+	}
+	if advisoryLockKey("repo", "tag") == advisoryLockKey("tag", "repo") {
+		t.Fatal("component order does not affect the key")
+	}
+	if advisoryLockKey("repo", "") == advisoryLockKey("repo", "\x00") {
+		t.Fatal("empty and NUL components must hash differently")
+	}
+	if advisoryLockKey("repo", "tag", "env") != advisoryLockKey("repo", "tag", "env") {
+		t.Fatal("advisoryLockKey must be deterministic")
+	}
+	_ = advisoryLockKey("a\x00b", "c") // must not panic on NUL bytes
+}
+
+// TestUpdateDeploymentTxAdvisoryLockIsInt64 is the zero-infra regression
+// test for issue #527: the advisory lock must be taken as
+// `SELECT pg_advisory_xact_lock($1)` with a Go-hashed int64 argument. The
+// old code passed a NUL-joined text key through hashtextextended, which real
+// Postgres rejected with SQLSTATE 22021; a fake tx cannot catch the encoding
+// error itself, but asserting the argument type pins the encoding-safe
+// call shape.
+func TestUpdateDeploymentTxAdvisoryLockIsInt64(t *testing.T) {
+	tx := &fakeTx{row: &fakeRow{doc: []byte(`{"status":"deploying"}`)}}
+	err := updateDeploymentTx(context.Background(), tx, "wrossmorrow/repo", "v1.0.0", "production",
+		func([]byte) ([]byte, error) {
+			return depDoc("wrossmorrow/repo", "v1.0.0", "production", "verified"), nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.stmts) == 0 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
+		t.Fatalf("first statement must be the advisory lock, got %v", tx.stmts)
+	}
+	if len(tx.args) == 0 || len(tx.args[0]) != 1 {
+		t.Fatalf("advisory lock must take exactly one argument, got %v", tx.args)
+	}
+	if _, ok := tx.args[0][0].(int64); !ok {
+		t.Fatalf("advisory lock arg must be int64, got %T (%v)", tx.args[0][0], tx.args[0][0])
+	}
+	if deploymentUpserts(tx) != 1 || tx.commits != 1 {
+		t.Errorf("expected 1 upsert + 1 commit, got upserts=%d commits=%d", deploymentUpserts(tx), tx.commits)
+	}
+	// No transitional legacy double-lock: the old NUL-joined key was always
+	// rejected by Postgres (issue #527), so pre-#530 replicas never held
+	// the deployment lock — hashtextextended must not appear at all.
+	for _, s := range tx.stmts {
+		if strings.Contains(s, "hashtextextended") {
+			t.Fatalf("deployment lock must not take the legacy hashtextextended lock, got %q", s)
+		}
+	}
+}
+
+// TestUpdateDeploymentTxReadMergeWrite covers the updateDeploymentTx
+// transaction shape with a fake tx: absent row -> mergeFn(nil), present row
+// -> mergeFn sees the persisted document; a mergeFn error aborts before any
+// write; a lock failure aborts before fn runs.
+func TestUpdateDeploymentTxReadMergeWrite(t *testing.T) {
+	// Absent row: mergeFn receives nil.
+	tx := &fakeTx{row: &fakeRow{err: pgx.ErrNoRows}}
+	var sawExisting bool
+	err := updateDeploymentTx(context.Background(), tx, "r", "t", "e", func(existing []byte) ([]byte, error) {
+		sawExisting = existing != nil
+		return depDoc("r", "t", "e", "deploying"), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sawExisting {
+		t.Fatal("absent row: mergeFn received a non-nil existing document")
+	}
+	if n := deploymentUpserts(tx); n != 1 || tx.commits != 1 {
+		t.Errorf("expected 1 upsert + 1 commit, got upserts=%d commits=%d", n, tx.commits)
+	}
+
+	// Present row: mergeFn sees the persisted document.
+	tx = &fakeTx{row: &fakeRow{doc: depDoc("r", "t", "e", "deploying")}}
+	var gotExisting []byte
+	err = updateDeploymentTx(context.Background(), tx, "r", "t", "e", func(existing []byte) ([]byte, error) {
+		gotExisting = existing
+		return depDoc("r", "t", "e", "verified"), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(gotExisting, []byte("deploying")) {
+		t.Fatalf("mergeFn existing = %s, want the persisted doc", gotExisting)
+	}
+
+	// mergeFn error: no upsert, no commit.
+	mergeErr := errors.New("merge boom")
+	tx = &fakeTx{row: &fakeRow{err: pgx.ErrNoRows}}
+	if err := updateDeploymentTx(context.Background(), tx, "r", "t", "e", func([]byte) ([]byte, error) { return nil, mergeErr }); !errors.Is(err, mergeErr) {
+		t.Fatalf("Update mergeFn error = %v, want %v", err, mergeErr)
+	}
+	if deploymentUpserts(tx) != 0 || tx.commits != 0 {
+		t.Errorf("mergeFn error must abort with no write/commit, got upserts=%d commits=%d", deploymentUpserts(tx), tx.commits)
+	}
+
+	// Advisory lock failure: aborts before mergeFn runs.
+	lockTx := &lockErrTx{err: errors.New("lock boom")}
+	err = updateDeploymentTx(context.Background(), lockTx, "r", "t", "e", func([]byte) ([]byte, error) {
+		return nil, errors.New("mergeFn must not run when the advisory lock fails")
+	})
+	if err == nil || !strings.Contains(err.Error(), "advisory lock") {
+		t.Fatalf("expected advisory-lock error wrapping 'advisory lock', got %v", err)
+	}
+	if lockTx.commits != 0 {
+		t.Errorf("expected no commit after lock failure, got %d", lockTx.commits)
+	}
+}
+
+// deploymentUpserts reports how many Exec calls on tx were the deployments
+// upsert (as opposed to the advisory lock acquisition).
+func deploymentUpserts(tx *fakeTx) int {
+	n := 0
+	for _, s := range tx.stmts {
+		if strings.HasPrefix(s, "INSERT INTO deployments") {
+			n++
+		}
+	}
+	return n
 }
 
 // --- Integration tests (gated on TEST_DATABASE_URL; skipped by just check) ---

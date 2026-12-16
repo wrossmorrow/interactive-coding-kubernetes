@@ -3,9 +3,11 @@ package state
 import (
 	"context"
 	"embed"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"strconv"
 	"strings"
@@ -127,9 +129,18 @@ func updateSessionTx(ctx context.Context, tx pgx.Tx, id string, fn func(existing
 	// same id would both run fn(nil) and last-writer-wins via the upsert;
 	// with the advisory lock, the second transaction's SELECT (read
 	// committed) sees the row the first committed. Hash collisions only cause
-	// extra serialization across different ids (never incorrectness).
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, id); err != nil {
+	// extra serialization across different ids (never incorrectness). The
+	// key is hashed in Go and passed as int64: no text parameter, so no
+	// Postgres string-encoding edge cases (issue #527: NUL bytes in text
+	// parameters are rejected with SQLSTATE 22021).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(id)); err != nil {
 		return nil, fmt.Errorf("state: advisory lock session %s: %w", id, err)
+	}
+	// Transitional double-lock: also hold the pre-#530 hashtextextended
+	// lock so mixed-version hub replicas keep mutually excluding during a
+	// rolling upgrade (see advisoryLockKey doc).
+	if err := legacyAdvisoryLockTx(ctx, tx, id); err != nil {
+		return nil, fmt.Errorf("state: advisory lock session %s (legacy key): %w", id, err)
 	}
 	var doc []byte
 	err := tx.QueryRow(ctx, `SELECT metadata FROM sessions WHERE session_id = $1 FOR UPDATE`, id).Scan(&doc)
@@ -522,8 +533,54 @@ func parseMigrations(fsys embed.FS) ([]migration, error) {
 
 // migrationLockKey is the fixed store-level advisory-lock key that
 // serializes the migration check-then-apply across concurrent hub replicas
-// (same hashtextextended pattern as the per-session lock in updateSessionTx).
+// (hashed with advisoryLockKey, same pattern as the per-session lock in
+// updateSessionTx).
 const migrationLockKey = "k8s-agents:state:migrations"
+
+// advisoryLockKey derives a stable int64 advisory-lock key from the given
+// key components. Each component is fed to fnv-1a length-prefixed, so
+// distinct tuples always map to distinct hash inputs even when components
+// contain NUL bytes or one component ends where the next begins — and the
+// key itself is an int64, never a text parameter, so Postgres string
+// encoding cannot reject it (issue #527). Collisions between different
+// tuples are possible (64-bit hash) but only cause extra serialization of
+// unrelated keys, never incorrectness.
+//
+// Rolling-upgrade transition: the lock-key domain changed from Postgres
+// hashtextextended to this Go-side FNV-1a. To keep old and new hub
+// replicas mutually excluding while both versions are live, every
+// session/migration lock transaction also takes the pre-#530
+// hashtextextended lock alongside this int64 lock (see
+// legacyAdvisoryLockTx), so mixed-version replicas still serialize on the
+// old key domain during the rollout. Deployment locks need no legacy
+// double-lock: the old NUL-joined key was always rejected by Postgres
+// (issue #527), so pre-#530 replicas never held the deployment lock.
+// legacyAdvisoryLockTx can be dropped in a release after this one.
+func advisoryLockKey(parts ...string) int64 {
+	h := fnv.New64a()
+	var lenBuf [8]byte
+	for _, p := range parts {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(p)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(p))
+	}
+	return int64(h.Sum64())
+}
+
+// legacyAdvisoryLockTx takes the pre-#530 advisory lock — Postgres
+// hashtextextended over the raw text key — so that during a rolling
+// upgrade new and old hub replicas mutually exclude on the old key domain
+// as well as the new one (transitional double-lock; see advisoryLockKey
+// doc). Keys containing NUL bytes are skipped: the old code path rejected
+// them with SQLSTATE 22021 too (issue #527), so pre-#530 replicas never
+// held a lock for them and there is no exclusion to preserve.
+func legacyAdvisoryLockTx(ctx context.Context, tx pgx.Tx, key string) error {
+	if strings.ContainsRune(key, 0) {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key)
+	return err
+}
 
 // runMigrations applies every unapplied embedded migration in version order.
 // The whole check-then-apply runs inside a single transaction that first
@@ -568,8 +625,14 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 // an abort (e.g. a unique violation from a racing replica) rolls the whole
 // transaction back cleanly.
 func applyMigrationsTx(ctx context.Context, tx pgx.Tx, migrations []migration) error {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, migrationLockKey); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(migrationLockKey)); err != nil {
 		return fmt.Errorf("state: advisory lock migrations: %w", err)
+	}
+	// Transitional double-lock: also hold the pre-#530 hashtextextended
+	// lock so mixed-version hub replicas keep mutually excluding during a
+	// rolling upgrade (see advisoryLockKey doc).
+	if err := legacyAdvisoryLockTx(ctx, tx, migrationLockKey); err != nil {
+		return fmt.Errorf("state: advisory lock migrations (legacy key): %w", err)
 	}
 	applied := map[int]bool{}
 	rows, err := tx.Query(ctx, `SELECT version FROM schema_migrations`)
