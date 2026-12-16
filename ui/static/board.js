@@ -1180,8 +1180,27 @@ function taskHashForCard(card) {
   return `#task/${(card && card.repo) || ""}/${i >= 0 ? key.slice(i + 1) : key}`;
 }
 
+// Every anchor by which a #task/ hash can name a card. cardKey() prefers
+// pr over issue, but a hash anchored on the other field must still resolve:
+// a Slack notification anchors at the SESSION level (e.g. a needs-attention
+// session with only issue 42 emits #task/<repo>/issue:42) while the card
+// itself may be keyed pr:<M> from a different session's PR. So match pr:M
+// against the card's PR and issue:N against the card's issue, regardless of
+// which one cardKey() picked as canonical.
+function cardHashAnchors(card) {
+  const pr = (card && card.pr && card.pr.number) || (card && card.pr_number) || 0;
+  const issue = (card && card.issue && card.issue.number) || (card && card.issue_number) || 0;
+  const anchors = [];
+  if (pr) anchors.push(`pr:${pr}`);
+  if (issue) anchors.push(`issue:${issue}`);
+  if (!anchors.length) {
+    anchors.push(`standalone:${((card && card.sessions) || []).map((s) => s.session_id).join(",")}`);
+  }
+  return anchors;
+}
+
 // The card matching a #task/ hash (repo + anchor against lastBoardData), or
-// null when nothing matches.
+// null when nothing matches. See cardHashAnchors() for the anchor rules.
 function findBoardCardByHash(h) {
   if (!h || !h.startsWith("#task/")) return null;
   const rest = h.slice("#task/".length);
@@ -1192,9 +1211,7 @@ function findBoardCardByHash(h) {
   const cards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
   for (const c of cards) {
     if (!c) continue;
-    const key = cardKey(c);
-    const j = key.indexOf("#");
-    if ((c.repo || "") === repo && (j >= 0 ? key.slice(j + 1) : key) === anchor) return c;
+    if ((c.repo || "") === repo && cardHashAnchors(c).includes(anchor)) return c;
   }
   return null;
 }
@@ -1258,10 +1275,25 @@ function applyBoardTaskHash() {
   renderActiveBoardView(lastBoardData);
 }
 
+// #task/ deep links (e.g. the Slack "Open task" notification link) are only
+// honored on the factory/flow views: bootView() (#517) routes a boot-time
+// hash there, but a hashchange while another view is active lands off-board.
+// Surface a toast instead of silently dropping the link; setView() then
+// applies the pending hash after the board payload loads, so switching to
+// the Factory or Flow view actually opens the card.
+function warnTaskHashUnsupported() {
+  if (isBoardFamilyView()) return;
+  if (!(location.hash || "").startsWith("#task/")) return;
+  toast("Task deep link ignored: task cards open in the Factory or Flow view — switch view to open it.");
+}
+
 // The factory view honors only #task/ hashes; #s/<id> is the sessions view's
 // and is ignored here (issue #280).
 function handleBoardHashChange() {
-  if (!isBoardFamilyView()) return;
+  if (!isBoardFamilyView()) {
+    warnTaskHashUnsupported();
+    return;
+  }
   applyBoardTaskHash();
 }
 window.onhashchange = handleBoardHashChange;

@@ -6505,6 +6505,43 @@ test("boot restores Card Detail from a #task hash while the factory view is stor
   assert.equal(boardCardEls(env).length, 0, "board list stays unmounted while the deep-linked detail is open");
 });
 
+test("an issue-anchored #task hash resolves a PR-keyed card via its issue_number (#516)", async () => {
+  // Slack anchors at the SESSION level: a session with only issue 42 emits
+  // #task/<repo>/issue:42 even though the card is keyed pr:77 (PR-first).
+  // findBoardCardByHash must tolerate the mismatch instead of silently
+  // falling back to the board list.
+  const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard(), hash: "#task/alpha/repo/issue:42" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "PR-keyed card to open from an issue-anchored hash" });
+  assert.ok(textTree(env.element("#board")).includes("planner-run"), "timeline rendered from the deep link");
+  // A hashchange to the issue anchor keeps the same card open (no fallback flicker).
+  env.location.hash = "#task/alpha/repo/issue:42";
+  env.fireHashChange();
+  assert.equal(findChildrenByClass(env.element("#board"), "card-detail").length, 1, "issue-anchored detail survives hashchange");
+});
+
+test("hashchange to a #task link on the sessions view toasts instead of silently no-oping", async () => {
+  const env = await bootApp();
+  env.location.hash = CARD_DETAIL_HASH;
+  env.fireHashChange();
+  const stack = env.element("#toast-stack");
+  assert.ok(stack, "toast stack exists");
+  assert.ok(textTree(stack).includes("Task deep link ignored"), "ignored-task-link toast shown on hashchange");
+  assert.ok(!env.element("#view-factory").classList.contains("active"), "view unchanged: the hash is surfaced, not acted on");
+});
+
+test("switching to the factory view after the #task-link toast opens the deep-linked card (issue #515)", async () => {
+  // The toast's suggested remedy must actually work: a #task/ hash that landed
+  // on the sessions view stays in the URL, and setView → loadBoard applies it
+  // once the board payload renders.
+  const env = await bootApp({ boardResponse: cardDetailBoard() });
+  env.location.hash = CARD_DETAIL_HASH;
+  env.fireHashChange();
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "deep-linked card to open after view switch" });
+  assert.ok(textTree(env.element("#board")).includes("planner-run"), "timeline rendered from the deep link");
+  assert.equal(env.storageView(), "factory", "view switch persisted through setView");
+});
+
 test("clicks on inner card controls never open Card Detail (issue #280)", async () => {
   const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard() });
   await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });

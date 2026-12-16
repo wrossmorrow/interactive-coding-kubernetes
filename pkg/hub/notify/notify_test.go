@@ -660,6 +660,196 @@ func TestSessionLinkIncludedWhenPublicURLSet(t *testing.T) {
 	}
 }
 
+func TestTaskLinkIncludedForPRSession(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+		c.PublicURL = "https://agents.example.com/"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s513",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s513", "status": "needs-attention",
+			"repo": "wrossmorrow/interactive-coding-kubernetes", "pr_number": 513,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	if !strings.Contains(text, "<https://agents.example.com/#task/wrossmorrow/interactive-coding-kubernetes/pr:513|Open task #513>") {
+		t.Errorf("task deep link missing from post: %s", text)
+	}
+	if !strings.Contains(text, "<https://agents.example.com/#s/s513|Open session>") {
+		t.Errorf("session deep link missing alongside task link: %s", text)
+	}
+}
+
+func TestTaskLinkIssueAnchoredForIssueOnlySession(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s42",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s42", "status": "needs-attention",
+			"repo": "owner/name", "pr_number": 0, "issue_numbers": []int{42},
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	if !strings.Contains(text, "<https://agents.example.com/#task/owner/name/issue:42|Open issue #42>") {
+		t.Errorf("issue-anchored task deep link missing from post: %s", text)
+	}
+	if !strings.Contains(text, "<https://agents.example.com/#s/s42|Open session>") {
+		t.Errorf("session deep link missing alongside task link: %s", text)
+	}
+}
+
+// TestTaskLinkFallsBackToSingularIssueNumber covers the legacy singular
+// issue_number field: sessions linked only via the old "Link Issue" flow
+// (no issue_numbers list) still get an issue-anchored task link and the
+// "*Issue:*" line, matching the board card built from IssueNumber.
+func TestTaskLinkFallsBackToSingularIssueNumber(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s77",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s77", "status": "needs-attention",
+			"repo": "owner/name", "pr_number": 0, "issue_number": 77,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	if !strings.Contains(text, "<https://agents.example.com/#task/owner/name/issue:77|Open issue #77>") {
+		t.Errorf("issue-anchored task deep link missing from post: %s", text)
+	}
+	if !strings.Contains(text, "*Issue:* #77") {
+		t.Errorf("issue line missing from post: %s", text)
+	}
+}
+
+// TestTaskLinkPrefersIssueNumbersList verifies the singular issue_number is
+// only a last-resort fallback: when issue_numbers is present it wins.
+func TestTaskLinkPrefersIssueNumbersListOverSingular(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s88",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s88", "status": "needs-attention",
+			"repo": "owner/name", "pr_number": 0,
+			"issue_number": 88, "issue_numbers": []int{91},
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	if !strings.Contains(text, "<https://agents.example.com/#task/owner/name/issue:91|Open issue #91>") {
+		t.Errorf("issue_numbers[0] should win over singular issue_number: %s", text)
+	}
+	if strings.Contains(text, "issue:88") || strings.Contains(text, "#88") {
+		t.Errorf("singular issue_number must not appear when the list is present: %s", text)
+	}
+}
+
+func TestTaskLinkOmittedForInvalidOrMissingRepo(t *testing.T) {
+	for _, tc := range []struct{ name, repo string }{
+		{"missing", ""},
+		{"not-a-slug", "just-a-name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evtLog := events.NewMemoryEventLog(64)
+			rec, ts := newRecorder(t)
+			n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+				c.PublicURL = "https://agents.example.com"
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n.Start(ctx)
+			sess := map[string]any{
+				"session_id": "s1", "status": "needs-attention",
+				"pr_number": 7, "issue_numbers": []int{9},
+			}
+			if tc.repo != "" {
+				sess["repo"] = tc.repo
+			}
+			mustPublish(t, ctx, evtLog, events.Event{
+				Type: "session_updated", SessionID: "s1", Payload: richSessionPayload(t, sess),
+			})
+			bodies := rec.waitForPosts(t, 1)
+			text := lastBodyText(t, bodies[0])
+			if strings.Contains(text, "#task/") {
+				t.Errorf("body should not carry a task link: %s", text)
+			}
+			if !strings.Contains(text, "<https://agents.example.com/#s/s1|Open session>") {
+				t.Errorf("session deep link missing: %s", text)
+			}
+		})
+	}
+}
+
+func TestTaskLinkOmittedWithoutPublicURL(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "needs-attention",
+			"repo": "owner/name", "pr_number": 12,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	if strings.Contains(text, "#task/") || strings.Contains(text, "#s/") {
+		t.Errorf("no deep links expected without PublicURL: %s", text)
+	}
+}
+
+func TestEgressDeniedHasNoTaskLink(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY"),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	if strings.Contains(text, "#task/") {
+		t.Errorf("egress_denied body should not carry a task link: %s", text)
+	}
+	if !strings.Contains(text, "<https://agents.example.com/#s/s1|Open session>") {
+		t.Errorf("session deep link missing from egress_denied post: %s", text)
+	}
+}
+
 // richSessionPayload builds a session_updated payload with arbitrary extra
 // session fields (name, kind, branch, pr_number, issue_numbers, end_reason,
 // error) for the issue-#510 enrichment tests.

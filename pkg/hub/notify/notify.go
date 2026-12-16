@@ -252,13 +252,14 @@ type fields struct {
 	repo        string
 	status      string // session status (session_updated) or deployment status
 	prNumber    int    // linked pull request number (session_updated)
-	issueNumber int    // first linked issue number (session_updated)
+	issueNumber int    // linked issue number (session_updated): first of issue_numbers, else legacy issue_number
 	endReason   string // why the session ended (session_updated)
 	sessionErr  string // session failure detail (session_updated)
 	host        string // egress denial host
 	reason      string // egress denial reason code
 	deployment  string // deployment tag/environment summary
 	link        string // hub session deep link (empty when no PublicURL/session)
+	taskLink    string // hub board task deep link (empty when no PublicURL/repo/PR/issue)
 }
 
 // handle processes one event: filter first (cheap), then the leader gate,
@@ -323,6 +324,7 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 				Branch       string `json:"branch"`
 				Kind         string `json:"session_kind"`
 				PRNumber     int    `json:"pr_number"`
+				IssueNumber  int    `json:"issue_number"`
 				IssueNumbers []int  `json:"issue_numbers"`
 				EndReason    string `json:"end_reason"`
 				Error        string `json:"error"`
@@ -354,10 +356,18 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			endReason:   p.Session.EndReason,
 			sessionErr:  p.Session.Error,
 		}
+		// Prefer the first entry of issue_numbers, but fall back to the
+		// legacy singular issue_number field: the board groups cards by
+		// IssueNumber and the ingest/archive merges preserve it
+		// independently of IssueNumbers, so sessions linked only via the
+		// old "Link Issue" flow (e.g. legacy planners) still have a card.
 		if len(p.Session.IssueNumbers) > 0 {
 			f.issueNumber = p.Session.IssueNumbers[0]
+		} else {
+			f.issueNumber = p.Session.IssueNumber
 		}
 		f.link = n.sessionLink(f.sessionID)
+		f.taskLink = n.taskLink(f.repo, f.prNumber, f.issueNumber)
 		return f, true
 	case "egress_denied":
 		if !n.filters[FilterEgressDenied] {
@@ -413,6 +423,29 @@ func (n *Notifier) sessionLink(sessionID string) string {
 		return ""
 	}
 	return n.publicURL + "/#s/" + sessionID
+}
+
+// taskLink builds the hub deep link to a board task card (the SPA opens
+// tasks at <publicURL>/#task/<repo>/pr:<N> or .../issue:<N>) when a public
+// URL is configured and the session carries a PR or issue anchor. PR wins
+// over issue for the common case (it is the canonical cardKey() anchor in
+// ui/static/board.js); findBoardCardByHash() is deliberately tolerant, also
+// matching an issue:<N> anchor against a PR-keyed card whose issue_number
+// is N, so a session anchored on the issue still resolves the card. The repo is validated before it reaches the URL. Note: the
+// #task/ hash is only honored on the factory/flow views (bootView routes a
+// boot-time hash there); a hashchange landing elsewhere toasts
+// (warnTaskHashUnsupported) and switching views opens the card.
+func (n *Notifier) taskLink(repo string, prNumber, issueNumber int) string {
+	if n.publicURL == "" || !validRepoSlug(repo) {
+		return ""
+	}
+	if prNumber > 0 {
+		return fmt.Sprintf("%s/#task/%s/pr:%d", n.publicURL, repo, prNumber)
+	}
+	if issueNumber > 0 {
+		return fmt.Sprintf("%s/#task/%s/issue:%d", n.publicURL, repo, issueNumber)
+	}
+	return ""
 }
 
 // ensureLeader reports whether this replica may post. No lock = always the
@@ -759,6 +792,15 @@ func slackPayload(eventType string, f fields) map[string]any {
 		// daemon state without a length cap (only the request body limit
 		// applies), so cap it like the other dynamic section lines.
 		lines = append(lines, fmt.Sprintf("*Repo:* %s", oneLine(slackEscape(f.repo), 256)))
+	}
+	if f.taskLink != "" {
+		label := "Open task"
+		if f.prNumber <= 0 && f.issueNumber > 0 {
+			label = fmt.Sprintf("Open issue #%d", f.issueNumber)
+		} else if f.prNumber > 0 {
+			label = fmt.Sprintf("Open task #%d", f.prNumber)
+		}
+		lines = append(lines, fmt.Sprintf("<%s|%s>", f.taskLink, label))
 	}
 	if f.link != "" {
 		lines = append(lines, fmt.Sprintf("<%s|Open session>", f.link))
