@@ -82,6 +82,60 @@ func TestWebhookProxyForwardsRawBodyAndSignature(t *testing.T) {
 	}
 }
 
+// A 3xx from the ingestor (or an ingress in front of it) must be relayed
+// verbatim, never followed: following a 307/308 would re-POST the raw body
+// plus X-Hub-Signature-256 to the redirect target, and a 301/302 would
+// silently downgrade the delivery to a GET while GitHub saw a 2xx.
+func TestWebhookProxyDoesNotFollowRedirects(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			hits := 0
+			redirectTarget := http.NewServeMux()
+			redirectTarget.HandleFunc("/webhooks/github", func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				hits++
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			})
+			target := httptest.NewServer(redirectTarget)
+			defer target.Close()
+
+			ingestor := http.NewServeMux()
+			ingestor.HandleFunc("/webhooks/github", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", target.URL+"/webhooks/github")
+				w.WriteHeader(code)
+			})
+			up := httptest.NewServer(ingestor)
+			defer up.Close()
+
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := NewServer(Config{Store: store, IngestorURL: up.URL})
+
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader([]byte("{}")))
+			req.Header.Set("X-Hub-Signature-256", "sha256=deadbeef")
+			rec := httptest.NewRecorder()
+			srv.Routes().ServeHTTP(rec, req)
+
+			if rec.Code != code {
+				t.Fatalf("status = %d, want %d relayed verbatim (redirect not followed)", rec.Code, code)
+			}
+			if loc := rec.Header().Get("Location"); loc != target.URL+"/webhooks/github" {
+				t.Fatalf("Location header = %q, want the ingestor's Location relayed", loc)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if hits != 0 {
+				t.Fatalf("redirect target received %d request(s); the proxy must never follow redirects", hits)
+			}
+		})
+	}
+}
+
 func TestParseIngestorURL(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

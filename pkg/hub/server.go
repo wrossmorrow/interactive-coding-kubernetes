@@ -295,7 +295,16 @@ func NewServer(cfg Config) *Server {
 		log.Printf("WARNING: %v; webhook proxy disabled", perr)
 	} else if endpoint != "" {
 		ingestorEndpoint = endpoint
-		ingestorClient = &http.Client{Timeout: ingestorProxyTimeout}
+		ingestorClient = &http.Client{
+			Timeout: ingestorProxyTimeout,
+			// Verbatim-relay contract: never follow a 301/302/307/308 from
+			// the ingestor hop. Following could re-POST the raw body plus
+			// X-Hub-Signature-256 to a redirect target (leaking the signed
+			// delivery) or silently turn the delivery into a GET, so the
+			// ingestor's status (and Location header) is relayed verbatim
+			// instead; GitHub retries on non-2xx as designed.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	eventLog := cfg.EventLog
 	if eventLog == nil {

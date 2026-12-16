@@ -92,7 +92,13 @@ func (s *Server) proxyGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	client := s.ingestorClient
 	if client == nil {
-		client = &http.Client{Timeout: ingestorProxyTimeout}
+		// Defense in depth for a Server built without NewServer wiring:
+		// same no-redirect policy as the wired client so the ingestor's
+		// response is always relayed verbatim.
+		client = &http.Client{
+			Timeout:       ingestorProxyTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
