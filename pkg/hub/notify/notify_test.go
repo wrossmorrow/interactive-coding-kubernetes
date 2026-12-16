@@ -660,6 +660,245 @@ func TestSessionLinkIncludedWhenPublicURLSet(t *testing.T) {
 	}
 }
 
+// richSessionPayload builds a session_updated payload with arbitrary extra
+// session fields (name, kind, branch, pr_number, issue_numbers, end_reason,
+// error) for the issue-#510 enrichment tests.
+func richSessionPayload(t *testing.T, session map[string]any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"type":    "session_updated",
+		"session": session,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// lastBodyText extracts the mrkdwn section text from a delivered Block Kit
+// body (json.Marshal HTML-escapes & in raw wire bytes, so decode first).
+func lastBodyText(t *testing.T, body string) string {
+	t.Helper()
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(body), &p); err != nil || len(p.Blocks) == 0 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, body)
+	}
+	return p.Blocks[len(p.Blocks)-1].Text.Text
+}
+
+func TestClosedWithPRRendersTitleAndLink(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "owner/name",
+			"pr_number": 123, "session_name": "fix the flake", "session_kind": "solve",
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	if !strings.Contains(bodies[0], "PR #123 ready for review") {
+		t.Errorf("closed-with-PR body missing PR result title: %s", bodies[0])
+	}
+	if text := lastBodyText(t, bodies[0]); !strings.Contains(text, "<https://github.com/owner/name/pull/123|PR #123>") {
+		t.Errorf("closed-with-PR body missing unescaped PR link: %s", text)
+	} else if !strings.Contains(text, "*Session:* fix the flake") || !strings.Contains(text, "*Kind:* solve") {
+		t.Errorf("closed-with-PR body missing name/kind context: %s", text)
+	}
+}
+
+func TestClosedWithoutPRPlainTitle(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "owner/name",
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	if !strings.Contains(bodies[0], "Session closed") {
+		t.Errorf("closed body missing plain title: %s", bodies[0])
+	}
+	if strings.Contains(bodies[0], "pull/") || strings.Contains(bodies[0], "PR #") {
+		t.Errorf("closed-without-PR body should not carry a PR line: %s", bodies[0])
+	}
+}
+
+func TestClosedWithPRNonGithubRepoRendersPlain(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "not-a-slug",
+			"pr_number": 123,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	if !strings.Contains(bodies[0], "PR #123") {
+		t.Errorf("non-slug repo body missing plain PR text: %s", bodies[0])
+	}
+	if strings.Contains(bodies[0], "https://github.com/") {
+		t.Errorf("non-slug repo must not render a PR link: %s", bodies[0])
+	}
+}
+
+func TestClosedContextLinesRender(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "o/r",
+			"session_name": "planner run", "session_kind": "interactive",
+			"branch": "feat/x", "issue_numbers": []int{510, 511},
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	for _, want := range []string{
+		"*Session:* planner run",
+		"*Branch:* feat/x",
+		"*Issue:* #510",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("closed body missing %q: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "*Kind:*") {
+		t.Errorf("interactive kind must be omitted: %s", text)
+	}
+}
+
+func TestNeedsAttentionTitleShowsEndReason(t *testing.T) {
+	cases := []struct {
+		name string
+		sess map[string]any
+		want string
+	}{
+		{"end_reason", map[string]any{"end_reason": "max turns exceeded (100)"}, "max turns exceeded (100)"},
+		{"error fallback", map[string]any{"error": "daemon crashed"}, "daemon crashed"},
+		{"end_reason wins over error", map[string]any{"end_reason": "timeout", "error": "x"}, "timeout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			evtLog := events.NewMemoryEventLog(64)
+			rec, ts := newRecorder(t)
+			n := newTestNotifier(t, evtLog, ts.URL, "needs-attention")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n.Start(ctx)
+			sess := map[string]any{"session_id": "s1", "status": "needs-attention", "repo": "o/r"}
+			for k, v := range tc.sess {
+				sess[k] = v
+			}
+			mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: richSessionPayload(t, sess)})
+			bodies := rec.waitForPosts(t, 1)
+			if !strings.Contains(bodies[0], "Session needs-attention") || !strings.Contains(bodies[0], tc.want) {
+				t.Errorf("needs-attention body missing title/reason %q: %s", tc.want, bodies[0])
+			}
+		})
+	}
+}
+
+func TestSessionUpdatedMrkdwnInjectionEscaped(t *testing.T) {
+	// mrkdwn-injecting session_name/error values must not render as live
+	// Slack links/mentions; the constructed PR link stays unescaped.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention,closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "needs-attention", "repo": "o/r",
+			"session_name": "<!channel>", "error": "boom <@U123> & co\nsecond line",
+		}),
+	})
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s2",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s2", "status": "closed", "repo": "o/r",
+			"session_name": "<@U999>", "pr_number": 7,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 2)
+	headers := make([]string, len(bodies))
+	for i, b := range bodies {
+		text := lastBodyText(t, b)
+		if strings.Contains(text, "<!channel>") || strings.Contains(text, "<@U123>") || strings.Contains(text, "<@U999>") {
+			t.Errorf("body %d contains unescaped mrkdwn injection: %s", i, text)
+		}
+		// The title (header block) carries the error flattened to one line.
+		var p struct {
+			Blocks []struct {
+				Type string `json:"type"`
+				Text struct {
+					Text string `json:"text"`
+				} `json:"text"`
+			} `json:"blocks"`
+		}
+		if err := json.Unmarshal([]byte(b), &p); err != nil {
+			t.Fatalf("body %d: %v", i, err)
+		}
+		if len(p.Blocks) > 0 {
+			headers[i] = p.Blocks[0].Text.Text
+			if strings.Contains(headers[i], "\n") {
+				t.Errorf("body %d title is multi-line, want one line: %q", i, headers[i])
+			}
+		}
+	}
+	if !strings.Contains(lastBodyText(t, bodies[0]), "&lt;!channel&gt;") || !strings.Contains(headers[0], "boom &lt;@U123&gt; &amp; co") {
+		t.Errorf("needs-attention post missing escaped name/error: body=%q title=%q", lastBodyText(t, bodies[0]), headers[0])
+	}
+	if text := lastBodyText(t, bodies[1]); !strings.Contains(text, "<https://github.com/o/r/pull/7|PR #7>") {
+		t.Errorf("closed-with-PR body missing live PR link: %s", text)
+	}
+	if strings.Contains(lastBodyText(t, bodies[1]), "<@U999>") {
+		t.Errorf("closed body has unescaped session name: %s", bodies[1])
+	}
+}
+
+func TestOneLineAndShortSessionID(t *testing.T) {
+	if got := oneLine("a\nb\t c\n\nd", 10); got != "a b c d" {
+		t.Errorf("oneLine flatten = %q", got)
+	}
+	if got := oneLine(strings.Repeat("x", 200), 160); len([]rune(got)) != 160 || !strings.HasSuffix(got, "\u2026") {
+		t.Errorf("oneLine truncation = %q", got)
+	}
+	if got := shortSessionID("s1"); got != "s1" {
+		t.Errorf("shortSessionID short id = %q", got)
+	}
+	if got := shortSessionID("abcdefghijklmno"); got != "abcdefghijkl\u2026" {
+		t.Errorf("shortSessionID long id = %q", got)
+	}
+}
+
 func mustPublish(t *testing.T, ctx context.Context, log events.EventLog, ev events.Event) {
 	t.Helper()
 	if _, err := log.Publish(ctx, ev); err != nil {

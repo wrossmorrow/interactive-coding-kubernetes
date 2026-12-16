@@ -31,6 +31,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,10 @@ const (
 	maxDedupKeys                  = 4096
 	maxLoggedBodyBytes      int64 = 4 << 10
 )
+
+// notifyRepoPattern mirrors pkg/hub boardRepoPattern: an "owner/name" repo
+// slug safe to interpolate into a github.com URL (the hub is GitHub-only).
+var notifyRepoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 // LeaderLock is the notifier's view of hub.BoardPollLeaderLock (the sticky
 // cross-replica board-poll claim): when set, only the leader replica posts,
@@ -240,13 +245,20 @@ func (n *Notifier) run(ctx context.Context, ch <-chan events.Event) {
 // fields are the parsed event details rendered into the Slack message and
 // the dedup key.
 type fields struct {
-	sessionID  string
-	repo       string
-	status     string // session status (session_updated) or deployment status
-	host       string // egress denial host
-	reason     string // egress denial reason code
-	deployment string // deployment tag/environment summary
-	link       string // hub session deep link (empty when no PublicURL/session)
+	sessionID   string
+	sessionName string // human-friendly session name (session_updated)
+	kind        string // session kind (session_updated)
+	branch      string
+	repo        string
+	status      string // session status (session_updated) or deployment status
+	prNumber    int    // linked pull request number (session_updated)
+	issueNumber int    // first linked issue number (session_updated)
+	endReason   string // why the session ended (session_updated)
+	sessionErr  string // session failure detail (session_updated)
+	host        string // egress denial host
+	reason      string // egress denial reason code
+	deployment  string // deployment tag/environment summary
+	link        string // hub session deep link (empty when no PublicURL/session)
 }
 
 // handle processes one event: filter first (cheap), then the leader gate,
@@ -304,11 +316,16 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 	case "session_updated":
 		var p struct {
 			Session struct {
-				SessionID   string `json:"session_id"`
-				SessionName string `json:"session_name"`
-				Status      string `json:"status"`
-				Repo        string `json:"repo"`
-				Branch      string `json:"branch"`
+				SessionID    string `json:"session_id"`
+				SessionName  string `json:"session_name"`
+				Status       string `json:"status"`
+				Repo         string `json:"repo"`
+				Branch       string `json:"branch"`
+				Kind         string `json:"session_kind"`
+				PRNumber     int    `json:"pr_number"`
+				IssueNumbers []int  `json:"issue_numbers"`
+				EndReason    string `json:"end_reason"`
+				Error        string `json:"error"`
 			} `json:"session"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
@@ -327,9 +344,18 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			return fields{}, false
 		}
 		f := fields{
-			sessionID: firstNonEmpty(p.Session.SessionID, ev.SessionID),
-			repo:      firstNonEmpty(p.Session.Repo, ev.Repo),
-			status:    p.Session.Status,
+			sessionID:   firstNonEmpty(p.Session.SessionID, ev.SessionID),
+			sessionName: p.Session.SessionName,
+			kind:        p.Session.Kind,
+			branch:      p.Session.Branch,
+			repo:        firstNonEmpty(p.Session.Repo, ev.Repo),
+			status:      p.Session.Status,
+			prNumber:    p.Session.PRNumber,
+			endReason:   p.Session.EndReason,
+			sessionErr:  p.Session.Error,
+		}
+		if len(p.Session.IssueNumbers) > 0 {
+			f.issueNumber = p.Session.IssueNumbers[0]
 		}
 		f.link = n.sessionLink(f.sessionID)
 		return f, true
@@ -645,8 +671,43 @@ func slackPayload(eventType string, f fields) map[string]any {
 	var lines []string
 	switch eventType {
 	case "session_updated":
-		title = fmt.Sprintf("Session %s", slackEscape(f.status))
-		lines = append(lines, fmt.Sprintf("*Status:* %s", slackEscape(f.status)))
+		// Title conveys the outcome, not just the state change (issue #510):
+		// a closed run reads as a result (with its PR when there is one), and
+		// a needs-attention run surfaces the end reason inline.
+		switch f.status {
+		case "closed":
+			if f.prNumber > 0 {
+				title = fmt.Sprintf("Session closed \u2014 PR #%d ready for review", f.prNumber)
+			} else {
+				title = "Session closed"
+			}
+		case "needs-attention":
+			title = "Session needs-attention"
+			if why := oneLine(firstNonEmpty(strings.TrimSpace(f.endReason), f.sessionErr), 160); why != "" {
+				title += " \u2014 " + slackEscape(why)
+			}
+		default:
+			title = fmt.Sprintf("Session %s", slackEscape(f.status))
+		}
+		name := strings.TrimSpace(f.sessionName)
+		if name == "" && f.sessionID != "" {
+			name = shortSessionID(f.sessionID)
+		}
+		if name != "" {
+			lines = append(lines, fmt.Sprintf("*Session:* %s", slackEscape(name)))
+		}
+		if f.kind != "" && f.kind != "interactive" {
+			lines = append(lines, fmt.Sprintf("*Kind:* %s", slackEscape(f.kind)))
+		}
+		if f.branch != "" {
+			lines = append(lines, fmt.Sprintf("*Branch:* %s", slackEscape(f.branch)))
+		}
+		if f.issueNumber > 0 {
+			lines = append(lines, fmt.Sprintf("*Issue:* #%d", f.issueNumber))
+		}
+		if f.prNumber > 0 {
+			lines = append(lines, prLine(f.repo, f.prNumber))
+		}
 	case "egress_denied":
 		title = "Egress denied"
 		if f.host != "" {
@@ -666,7 +727,7 @@ func slackPayload(eventType string, f fields) map[string]any {
 	default:
 		title = eventType
 	}
-	if f.sessionID != "" {
+	if eventType != "session_updated" && f.sessionID != "" {
 		lines = append(lines, fmt.Sprintf("*Session:* %s", slackEscape(f.sessionID)))
 	}
 	if f.repo != "" {
@@ -683,6 +744,53 @@ func slackPayload(eventType string, f fields) map[string]any {
 			{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": body}},
 		},
 	}
+}
+
+// prLine renders the linked pull request: a live <url|label> link when the
+// repo is an "owner/name" slug (the board is GitHub-only), otherwise plain
+// "PR #n" text. The URL is constructed only from a validated slug and an
+// int, so nothing dynamic reaches the mrkdwn unescaped.
+func prLine(repo string, prNumber int) string {
+	if validRepoSlug(repo) {
+		return fmt.Sprintf("<https://github.com/%s/pull/%d|PR #%d>", repo, prNumber, prNumber)
+	}
+	return fmt.Sprintf("PR #%d", prNumber)
+}
+
+// validRepoSlug reports whether repo is an "owner/name" slug (mirrors
+// pkg/hub validBoardRepo; duplicated because pkg/hub imports pkg/hub/notify
+// and cannot be imported back).
+func validRepoSlug(repo string) bool {
+	if !notifyRepoPattern.MatchString(repo) {
+		return false
+	}
+	for _, part := range strings.Split(repo, "/") {
+		if part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// shortSessionID abbreviates a long session id for the Session line: full
+// ids stay readable, ids over 12 runes get a trailing ellipsis.
+func shortSessionID(id string) string {
+	r := []rune(id)
+	if len(r) <= 12 {
+		return id
+	}
+	return string(r[:12]) + "\u2026"
+}
+
+// oneLine flattens s to a single truncated line (newlines/extra whitespace
+// collapsed, capped at max runes with an ellipsis) so an end reason or
+// error string cannot blow up the title.
+func oneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > max {
+		return string(r[:max-1]) + "\u2026"
+	}
+	return s
 }
 
 func firstNonEmpty(vals ...string) string {
