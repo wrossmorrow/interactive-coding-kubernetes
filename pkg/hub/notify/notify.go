@@ -232,7 +232,12 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 	if n.suppressed(key) {
 		return
 	}
-	n.deliver(ctx, ev, f)
+	// Record the dedup key only after a successful post: a failed delivery
+	// must not burn the cooldown, or a Slack outage would silently swallow
+	// the alert until the cooldown expires.
+	if n.deliver(ctx, ev, f) {
+		n.markDelivered(key)
+	}
 }
 
 // dedupIdentity prefers the session id, falling back to the repo so
@@ -356,7 +361,13 @@ func (n *Notifier) ensureLeader(ctx context.Context) bool {
 		return true
 	}
 	if !claimed {
-		n.heldRelease = nil
+		// Leadership lost: release the held claim before dropping the
+		// reference (mirrors taskwatcher.go). The release func returns the
+		// pinned pool connection; it is idempotent via sync.Once.
+		if n.heldRelease != nil {
+			n.heldRelease()
+			n.heldRelease = nil
+		}
 		return false
 	}
 	n.leaderErrLogged = false
@@ -367,8 +378,9 @@ func (n *Notifier) ensureLeader(ctx context.Context) bool {
 }
 
 // suppressed reports whether the key was already delivered within the
-// cooldown, recording it otherwise. Expired entries are pruned when the map
-// grows past its bound so a busy hub cannot leak keys.
+// cooldown. Expired entries are pruned when the map grows past its bound so
+// a busy hub cannot leak keys. The key is recorded (markDelivered) only
+// after a successful post, so failed deliveries can retry on the next event.
 func (n *Notifier) suppressed(key string) bool {
 	now := n.now()
 	n.dedupMu.Lock()
@@ -380,22 +392,29 @@ func (n *Notifier) suppressed(key string) bool {
 			}
 		}
 	}
-	if last, ok := n.dedup[key]; ok && now.Sub(last) < n.cooldown {
-		return true
-	}
-	n.dedup[key] = now
-	return false
+	last, ok := n.dedup[key]
+	return ok && now.Sub(last) < n.cooldown
+}
+
+// markDelivered records a successfully delivered key so repeats within the
+// cooldown are suppressed. Called only after deliver reports success.
+func (n *Notifier) markDelivered(key string) {
+	n.dedupMu.Lock()
+	defer n.dedupMu.Unlock()
+	n.dedup[key] = n.now()
 }
 
 // deliver POSTs the Slack payload with a bounded per-attempt timeout and
 // bounded retries (maxDeliverAttempts with exponential backoff), then drops
-// the event. It only ever runs on the notifier goroutine and never surfaces
-// an error to hub request handling. The webhook URL never appears in logs.
-func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields) {
+// the event. It reports whether delivery succeeded so the caller records the
+// dedup key only on success. It only ever runs on the notifier goroutine and
+// never surfaces an error to hub request handling. The webhook URL never
+// appears in logs.
+func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields) bool {
 	body, err := json.Marshal(slackPayload(ev.Type, f))
 	if err != nil {
 		log.Printf("notify: marshal slack payload for %s: %v", ev.Type, err)
-		return
+		return false
 	}
 	var lastErr error
 	for attempt := 1; attempt <= maxDeliverAttempts; attempt++ {
@@ -403,16 +422,17 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields) {
 			backoff := n.retryDelay * time.Duration(1<<(attempt-2))
 			select {
 			case <-ctx.Done():
-				return
+				return false
 			case <-time.After(backoff):
 			}
 		}
 		lastErr = n.post(ctx, body)
 		if lastErr == nil {
-			return
+			return true
 		}
 	}
 	log.Printf("notify: dropping %s event after %d attempts: %v", ev.Type, maxDeliverAttempts, lastErr)
+	return false
 }
 
 // post performs one bounded delivery attempt. Non-2xx counts as a failure.
@@ -421,11 +441,21 @@ func (n *Notifier) post(ctx context.Context, body []byte) error {
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodPost, n.webhookURL, bytes.NewReader(body))
 	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			return uerr.Err
+		}
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := n.client.Do(req)
 	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			// url.Error embeds the full request URL (the secret webhook);
+			// unwrap it so failure logs never carry the secret.
+			return uerr.Err
+		}
 		return err
 	}
 	defer func() {

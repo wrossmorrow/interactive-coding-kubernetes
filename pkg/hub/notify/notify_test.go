@@ -309,9 +309,10 @@ func TestSinkFailureIsolatedAndDroppedAfterRetries(t *testing.T) {
 
 // fakeLock is a programmable LeaderLock for the gating tests.
 type fakeLock struct {
-	claimed atomic.Bool
-	claims  atomic.Int64
-	err     error
+	claimed  atomic.Bool
+	claims   atomic.Int64
+	releases atomic.Int64
+	err      error
 }
 
 func (l *fakeLock) TryClaim(ctx context.Context) (func(), bool, error) {
@@ -322,7 +323,7 @@ func (l *fakeLock) TryClaim(ctx context.Context) (func(), bool, error) {
 	if !l.claimed.Load() {
 		return nil, false, nil
 	}
-	return func() {}, true, nil
+	return func() { l.releases.Add(1) }, true, nil
 }
 
 func TestLeaderLockGatesDelivery(t *testing.T) {
@@ -352,28 +353,139 @@ func TestLeaderLockGatesDelivery(t *testing.T) {
 	rec.expectQuiet(t)
 }
 
-func TestLeaderLockErrorFailsOpen(t *testing.T) {
-	log := events.NewMemoryEventLog(64)
+func TestLeadershipLossReleasesHeldClaim(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
-	lock := &fakeLock{err: context.DeadlineExceeded}
-	n := newTestNotifier(t, log, ts.URL, "egress_denied", func(c *Config) { c.LeaderLock = lock })
+	lock := &fakeLock{}
+	lock.claimed.Store(true)
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied", func(c *Config) { c.LeaderLock = lock })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n.Start(ctx)
-	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+
+	// Leader claim is held across events.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 1)
+
+	// Leadership lost: the next event triggers the !claimed path, which must
+	// call the held release func (returning the pinned pool connection) before
+	// dropping the reference.
+	lock.claimed.Store(false)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s2", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.expectQuiet(t)
+	if lock.releases.Load() != 1 {
+		t.Fatalf("held release not called on leadership loss (releases = %d, want 1)", lock.releases.Load())
+	}
+}
+
+// funcWriter adapts a func to io.Writer (for the leak-test log capture).
+type funcWriter struct{ fn func([]byte) (int, error) }
+
+func (f funcWriter) Write(p []byte) (int, error) { return f.fn(p) }
+
+func TestTransportFailureLogsDoNotLeakWebhookURL(t *testing.T) {
+	// Point the notifier at a closed server with a secret-looking path: the
+	// client.Do failure is a *url.Error whose string embeds the full request
+	// URL (the secret webhook). The final-failure log line must carry only
+	// the underlying cause, never the URL/secret.
+	evtLog := events.NewMemoryEventLog(64)
+	_, ts := newRecorder(t)
+	webhookURL := ts.URL + "/services/T123/B456/supersecret-token"
+	ts.Close() // connection refused on every attempt
+
+	var mu sync.Mutex
+	var logs strings.Builder
+	oldOut := log.Writer()
+	log.SetOutput(funcWriter{fn: func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return logs.Write(p)
+	}})
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+
+	n := newTestNotifier(t, evtLog, webhookURL, "egress_denied")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	deadline := time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		snapshot := logs.String()
+		mu.Unlock()
+		if strings.Contains(snapshot, "dropping") {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for drop log line, got logs: %q", snapshot)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	mu.Lock()
+	snapshot := logs.String()
+	mu.Unlock()
+	if strings.Contains(snapshot, webhookURL) || strings.Contains(snapshot, "supersecret-token") {
+		t.Errorf("failure log leaked the webhook URL/secret: %q", snapshot)
+	}
+}
+
+func TestFailedDeliveryDoesNotBurnDedupCooldown(t *testing.T) {
+	// A delivery that fails all retries must NOT record the dedup key: an
+	// identical event posted later (after the sink recovers) must still
+	// deliver, rather than being silently suppressed for the cooldown.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	rec.setStatus(http.StatusInternalServerError)
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	payload := egressDeniedPayload("a.example", "DENY")
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: payload})
+	// Wait for the bounded retries to exhaust, then let the drop log land.
+	deadline := time.After(5 * time.Second)
+	for rec.count() < maxDeliverAttempts {
+		select {
+		case <-rec.arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d attempts, got %d", maxDeliverAttempts, rec.count())
+		}
+	}
+
+	// Sink recovers; the identical event (same key) must still post.
+	rec.setStatus(0)
+	rec.mu.Lock()
+	rec.bodies = nil
+	rec.mu.Unlock()
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: payload})
+	rec.waitForPosts(t, 1)
+}
+
+func TestLeaderLockErrorFailsOpen(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	lock := &fakeLock{err: context.DeadlineExceeded}
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied", func(c *Config) { c.LeaderLock = lock })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
 	rec.waitForPosts(t, 1)
 }
 
 func TestSessionLinkIncludedWhenPublicURLSet(t *testing.T) {
-	log := events.NewMemoryEventLog(64)
+	evtLog := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
-	n := newTestNotifier(t, log, ts.URL, "needs-attention", func(c *Config) {
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
 		c.PublicURL = "https://agents.example.com/"
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n.Start(ctx)
-	mustPublish(t, ctx, log, events.Event{Type: "session_updated", SessionID: "s9", Payload: sessionUpdatedPayload(t, "s9", "needs-attention")})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s9", Payload: sessionUpdatedPayload(t, "s9", "needs-attention")})
 	bodies := rec.waitForPosts(t, 1)
 	if !strings.Contains(bodies[0], "https://agents.example.com/#s/s9") {
 		t.Errorf("session deep link missing from post: %s", bodies[0])
