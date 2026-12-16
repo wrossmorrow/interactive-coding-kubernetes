@@ -1,0 +1,23 @@
+{{- /* In-cluster endpoint the web replicas' --ingestor-url loop targets
+       (issue #521): POST /webhooks/github on any web replica is reverse-
+       proxied here so the ingestor's own HMAC verification runs. Cluster-IP
+       only; deliberately not labeled with the hub Service's selector labels
+       (see k8s-agents.ingestorName in _helpers.tpl). */}}
+{{- if (((.Values.hub).ingestor).enabled | default false) }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "k8s-agents.ingestorName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "k8s-agents.ingestorLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "k8s-agents.ingestorSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

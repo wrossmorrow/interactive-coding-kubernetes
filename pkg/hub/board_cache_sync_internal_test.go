@@ -12,83 +12,30 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
-// gatedSinceStore blocks the FIRST LoadBoardCacheSince caller inside the
-// load until the test releases it, letting every later caller pass straight
-// through. It deterministically reproduces the concurrent-caller
-// interleaving of refreshUnclaimedRepos (per-sweep PollOnce + board_updated
-// peer-sync catch-up): caller X computes an earlier mark and parks inside
-// the store, caller Y computes a strictly later mark and completes, and the
-// test then releases X so its earlier mark is stored last.
-type gatedSinceStore struct {
-	state.BoardCacheStore
-	gate    chan struct{}
-	entered chan struct{}
-	release chan struct{}
-}
-
-func newGatedSinceStore(base state.BoardCacheStore) *gatedSinceStore {
-	return &gatedSinceStore{
-		BoardCacheStore: base,
-		gate:            make(chan struct{}, 1),
-		entered:         make(chan struct{}),
-		release:         make(chan struct{}),
-	}
-}
-
-func (s *gatedSinceStore) LoadBoardCacheSince(ctx context.Context, since time.Time) (*state.BoardCacheSnapshot, error) {
-	select {
-	case s.gate <- struct{}{}:
-		// First caller: claim the gate, signal entry, and block until
-		// released. Later callers find the gate taken and pass through.
-		close(s.entered)
-		<-s.release
-	default:
-	}
-	return s.BoardCacheStore.LoadBoardCacheSince(ctx, since)
-}
-
-// TestRefreshUnclaimedReposWatermarkMonotonic guards the high-water mark
-// against the concurrent-caller race: refreshUnclaimedRepos has two callers
-// (the PollOnce sweep and the peer-sync catch-up loop), and if an out-of-
-// order store leaves the caller with the EARLIER mark storing last, the
-// watermark regresses — every later refresh then re-decodes the overlap
-// window until the marks re-converge, and monotonicity-dependent callers
-// break silently. The mark must only ever advance.
-func TestRefreshUnclaimedReposWatermarkMonotonic(t *testing.T) {
-	t.Parallel()
-	store := newGatedSinceStore(state.NewMemoryBoardCacheStore())
-	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+// reloadFromStore re-reads the shared board cache store and applies the
+// snapshot to w through the production decode path (applyBoardSnapshotLocked
+// + flushReleaseInvalidation). It replaces the deleted cross-replica
+// refreshUnclaimedRepos re-read (issue #521): the propagation tests below
+// drive the snapshot-apply machinery that survives as the warm-hydration and
+// web-reader decode paths, so they exercise the same guards/merges it did.
+func reloadFromStore(t *testing.T, w *TaskWatcher) bool {
+	t.Helper()
 	ctx := context.Background()
-
-	// Caller X enters the load first and parks inside the store; its mark
-	// (captured before the store call) is strictly earlier than any mark
-	// computed after this point.
-	doneX := make(chan struct{})
-	go func() {
-		defer close(doneX)
-		w.refreshUnclaimedRepos(ctx, nil)
-	}()
-	<-store.entered
-
-	// Caller Y (peer-sync catch-up) computes its strictly later mark and
-	// runs to completion while X is still inside the store.
-	w.refreshUnclaimedRepos(ctx, nil)
 	w.mu.Lock()
-	afterY := w.boardWatermark
+	store := w.boardCache
 	w.mu.Unlock()
-	if afterY.IsZero() {
-		t.Fatal("watermark did not advance after the completed caller")
+	if store == nil {
+		return false
 	}
-
-	// Release X: its earlier mark must not regress the watermark.
-	close(store.release)
-	<-doneX
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
 	w.mu.Lock()
-	final := w.boardWatermark
+	changed := w.applyBoardSnapshotLocked(snap)
 	w.mu.Unlock()
-	if final.Before(afterY) {
-		t.Fatalf("watermark regressed: %v after the out-of-order store, want monotonic (>= %v)", final, afterY)
-	}
+	w.flushReleaseInvalidation(ctx)
+	return changed
 }
 
 // mustMarshalJSON is a test helper: marshals v or fails the test.
@@ -107,7 +54,7 @@ func mustMarshalJSON(t *testing.T, v any) []byte {
 // its store-assigned changed_at stamp against the replica's last local
 // repo-row write (repoLocalAt). A row stamped at or before that write is
 // older than the local state and must never overwrite the local tags or
-// automerge policy — even outside a sweep, where the peer-sync catch-up has
+// automerge policy — even outside a sweep, where no other writer does the
 // no fetchTags/fetchPolicy repair path. ETags are never imported from the
 // store at all (#454): they are token-scoped per process.
 func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
@@ -145,7 +92,7 @@ func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 		AutomergePolicy: stalePolicy,
 		ChangedAt:       local.Add(-time.Hour),
 	}}}
-	if w.applyBoardSnapshotLocked(stale, nil) {
+	if w.applyBoardSnapshotLocked(stale) {
 		t.Error("stale repo row reported a change; it must be skipped")
 	}
 	w.mu.Lock()
@@ -166,7 +113,7 @@ func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 		Repo: "o/r", Forge: boardCacheForge, Number: 1,
 		Data: mustMarshalJSON(t, &IssueInfo{Number: 1, State: "open"}),
 	}}}
-	if !w.applyBoardSnapshotLocked(issueSnap, nil) {
+	if !w.applyBoardSnapshotLocked(issueSnap) {
 		t.Error("issue record must apply despite the stale repo row guard")
 	}
 	w.mu.Lock()
@@ -184,7 +131,7 @@ func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 		AutomergePolicy: stalePolicy,
 		ChangedAt:       local.Add(time.Minute),
 	}}}
-	if !w.applyBoardSnapshotLocked(fresh, nil) {
+	if !w.applyBoardSnapshotLocked(fresh) {
 		t.Error("fresh repo row must apply and report the payload change")
 	}
 	w.mu.Lock()
@@ -205,7 +152,7 @@ func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 		Forge: boardCacheForge,
 		Tags:  mustMarshalJSON(t, []BoardRelease{{Tag: "v0.0.1"}}),
 	}}}
-	if !w.applyBoardSnapshotLocked(zero, nil) {
+	if !w.applyBoardSnapshotLocked(zero) {
 		t.Error("zero-changed_at repo row must apply (no stamp to age-check)")
 	}
 
@@ -217,7 +164,7 @@ func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 		Tags:      mustMarshalJSON(t, []BoardRelease{{Tag: "v2.0.0"}}),
 		ChangedAt: local.Add(-24 * time.Hour),
 	}}}
-	if !w.applyBoardSnapshotLocked(unfetched, nil) {
+	if !w.applyBoardSnapshotLocked(unfetched) {
 		t.Error("repo row for a never-locally-fetched repo must apply")
 	}
 	w.mu.Lock()
@@ -230,7 +177,7 @@ func TestApplyBoardSnapshotRepoRowStaleGuard(t *testing.T) {
 // TestApplyBoardSnapshotRepoAppliedHighWaterMark pins the applied-row
 // high-water-mark guard (#441 review follow-up): repoLocalAt only covers
 // this replica's own write-throughs, so concurrent refreshers (PollOnce and
-// the peer-sync catch-up) loading v1/v2 of the same repo row outside w.mu
+// store reloads) loading v1/v2 of the same repo row outside w.mu
 // could apply them out of order and regress tags/policy. Each applied
 // stamped store row must advance repoAppliedAt, and a row not strictly
 // newer than that mark must be skipped.
@@ -252,7 +199,7 @@ func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 	// v2 applies first (the newer store commit wins the apply race).
 	v2At := base
 	v1At := base.Add(-time.Minute)
-	if !w.applyBoardSnapshotLocked(repoSnap("v2.0.0", `W/"v2"`, v2At), nil) {
+	if !w.applyBoardSnapshotLocked(repoSnap("v2.0.0", `W/"v2"`, v2At)) {
 		t.Fatal("v2 repo row must apply")
 	}
 	w.mu.Lock()
@@ -269,7 +216,7 @@ func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 	// The out-of-order v1 apply (an older row loaded before v2 committed,
 	// applied after) must be skipped: no tag/policy regression and no
 	// reported change.
-	if w.applyBoardSnapshotLocked(repoSnap("v1.0.0", `W/"v1"`, v1At), nil) {
+	if w.applyBoardSnapshotLocked(repoSnap("v1.0.0", `W/"v1"`, v1At)) {
 		t.Error("out-of-order v1 repo row reported a change; it must be skipped")
 	}
 	w.mu.Lock()
@@ -283,12 +230,12 @@ func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 
 	// A re-read of the SAME row (the overlap-window idempotent re-load) is
 	// skipped too: it is not strictly newer than the mark.
-	if w.applyBoardSnapshotLocked(repoSnap("v2.0.0", `W/"v2"`, v2At), nil) {
+	if w.applyBoardSnapshotLocked(repoSnap("v2.0.0", `W/"v2"`, v2At)) {
 		t.Error("duplicate re-read of the same repo row must be skipped")
 	}
 
 	// A strictly newer row still applies and advances the mark.
-	if !w.applyBoardSnapshotLocked(repoSnap("v3.0.0", `W/"v3"`, v2At.Add(time.Minute)), nil) {
+	if !w.applyBoardSnapshotLocked(repoSnap("v3.0.0", `W/"v3"`, v2At.Add(time.Minute))) {
 		t.Fatal("newer repo row must apply")
 	}
 	w.mu.Lock()
@@ -302,7 +249,7 @@ func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 
 	// An unstamped (zero changed_at) row always applies and never moves the
 	// mark: without a store stamp there is no ordering claim.
-	if !w.applyBoardSnapshotLocked(repoSnap("v0.0.1", "", time.Time{}), nil) {
+	if !w.applyBoardSnapshotLocked(repoSnap("v0.0.1", "", time.Time{})) {
 		t.Fatal("zero-changed_at repo row must apply (no stamp to age-check)")
 	}
 	w.mu.Lock()
@@ -318,7 +265,7 @@ func TestApplyBoardSnapshotRepoAppliedHighWaterMark(t *testing.T) {
 		Forge:     boardCacheForge,
 		Tags:      mustMarshalJSON(t, []BoardRelease{{Tag: "v1.5.0"}}),
 		ChangedAt: v1At,
-	}}}, nil) {
+	}}}) {
 		t.Fatal("first row for a fresh repo must apply")
 	}
 }
@@ -375,7 +322,7 @@ func TestApplyBoardSnapshotNeverImportsPeerETags(t *testing.T) {
 	t.Parallel()
 	t.Run("direct apply", func(t *testing.T) {
 		w := NewTaskWatcher(nil, nil, 0, WithBoardCache(state.NewMemoryBoardCacheStore()))
-		if !w.applyBoardSnapshotLocked(peerETagSnapshot(t), nil) {
+		if !w.applyBoardSnapshotLocked(peerETagSnapshot(t)) {
 			t.Fatal("snapshot with new payloads must report a change")
 		}
 		w.mu.Lock()
@@ -494,8 +441,8 @@ func TestBoardCacheETagsNotExchangedBetweenWatchers(t *testing.T) {
 	b.mu.Unlock()
 	b.upsertRepoCache(ctx, "o/r")
 
-	// A's refresh applies B's row (B stamped later): payloads propagate...
-	a.refreshUnclaimedRepos(ctx, nil)
+	// A's reload applies B's row (B stamped later): payloads propagate...
+	reloadFromStore(t, a)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if got := a.tagsData["o/r"]; len(got) != 1 || got[0].Tag != "v2.0.0" {
@@ -516,7 +463,7 @@ func TestBoardCacheETagsNotExchangedBetweenWatchers(t *testing.T) {
 // replicaTestFetcher is a minimal BoardFetcher for the multi-replica release
 // propagation tests: only FetchTags and FetchCompare serve real data; every
 // other method is a zero-value stub (the paths under test — fetchTags,
-// resolveRelease, hydrateBoardCache, refreshUnclaimedRepos, upsertPRCache —
+// resolveRelease, hydrateBoardCache, upsertPRCache —
 // never reach the rest).
 type replicaTestFetcher struct {
 	mu           sync.Mutex
@@ -681,10 +628,10 @@ func TestBoardCacheSyncClearedReleaseResolvedPropagates(t *testing.T) {
 		t.Fatalf("store row after A's invalidation = (%q, %v), want (\"\", false)", tag, resolved)
 	}
 
-	// B's cross-replica refresh applies the new tag row + cleared PR row: its
+	// B's reload applies the new tag row + cleared PR row: its
 	// releaseDone must be cleared (both by the applied tag-set invalidation and
 	// the two-way PR projection).
-	if !wb.refreshUnclaimedRepos(ctx, nil) {
+	if !reloadFromStore(t, wb) {
 		t.Error("refresh must report the tag-set/projection change")
 	}
 	wb.mu.Lock()
@@ -755,10 +702,10 @@ func TestBoardCacheSyncOutOfOrderTagPushClearsPeerChips(t *testing.T) {
 		t.Fatalf("A kept a chip after full invalidation: %+v", waChip)
 	}
 
-	// B's refresh applies the new tag row (prev differs ⇒ invalidation drops
+	// B's reload applies the new tag row (prev differs ⇒ invalidation drops
 	// B's chip + releaseDone) and the cleared PR row.
-	if !wb.refreshUnclaimedRepos(ctx, nil) {
-		t.Error("refresh must report the tag-set/projection change")
+	if !reloadFromStore(t, wb) {
+		t.Error("reload must report the tag-set/projection change")
 	}
 	wb.mu.Lock()
 	bChip := wb.releaseData["o/r#9"]
@@ -904,11 +851,11 @@ func TestBoardCacheSyncInvalidatedKeyNotResurrectedByPeerRow(t *testing.T) {
 		t.Fatalf("lagging peer's write-through did not re-stamp the row: (%q, %v)", tag, resolved)
 	}
 
-	// B's refresh loads A's tag row + C's stale row in ONE snapshot: the
+	// B's reload loads A's tag row + C's stale row in ONE snapshot: the
 	// repos loop invalidates B's chip and queues PR 9, and the PRs loop
 	// must NOT re-apply C's stale resolved projection — the flush then
 	// persists the clear, not the resurrected state.
-	if !wb.refreshUnclaimedRepos(ctx, nil) {
+	if !reloadFromStore(t, wb) {
 		t.Error("refresh must report the tag-set change")
 	}
 	wb.mu.Lock()
@@ -925,8 +872,7 @@ func TestBoardCacheSyncInvalidatedKeyNotResurrectedByPeerRow(t *testing.T) {
 
 // TestBoardCacheSyncConcurrentApplySkipsKeyPendingFlush is the #445 review
 // follow-up regression: releaseInvalidatedKeys is FLUSH-scoped, not
-// apply-scoped. Both refreshUnclaimedRepos callers run concurrently (the
-// PollOnce sweep and the peer-sync catch-up), so a second
+// apply-scoped. Apply sources can overlap, so a second
 // applyBoardSnapshotLocked whose snapshot loaded BEFORE the first apply's
 // flushReleaseInvalidation lands must still skip the pending keys —
 // otherwise it re-applies the lagging peer's stale resolved projection (not
@@ -966,17 +912,17 @@ func TestBoardCacheSyncConcurrentApplySkipsKeyPendingFlush(t *testing.T) {
 		PRs:   []state.PRCacheRecord{stalePR},
 	}
 	wb.mu.Lock()
-	if !wb.applyBoardSnapshotLocked(snap1, nil) {
+	if !wb.applyBoardSnapshotLocked(snap1) {
 		t.Fatal("tag-set invalidation apply did not report a change")
 	}
 	wb.mu.Unlock()
-	// Apply 2 (the concurrent peer-sync catch-up) loads a snapshot that
+	// Apply 2 (an overlapping apply source) loads a snapshot that
 	// carries ONLY the lagging peer's stale resolved row and lands before
 	// flushReleaseInvalidation: the flush-scoped skip set must still honor
 	// the pending key.
 	snap2 := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{stalePR}}
 	wb.mu.Lock()
-	wb.applyBoardSnapshotLocked(snap2, nil)
+	wb.applyBoardSnapshotLocked(snap2)
 	chip, done, kept := wb.releaseData["o/r#9"], wb.releaseDone["o/r#9"], wb.releaseInvalidatedKeys["o/r#9"]
 	wb.mu.Unlock()
 	if chip != nil || done {
@@ -1001,7 +947,7 @@ func TestBoardCacheSyncConcurrentApplySkipsKeyPendingFlush(t *testing.T) {
 		ReleaseTag: "v1.0.1", ReleaseResolved: true, Data: envData}
 	snap3 := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{resolvedPR}}
 	wb.mu.Lock()
-	wb.applyBoardSnapshotLocked(snap3, nil)
+	wb.applyBoardSnapshotLocked(snap3)
 	chip, done = wb.releaseData["o/r#9"], wb.releaseDone["o/r#9"]
 	wb.mu.Unlock()
 	if chip == nil || chip.Tag != "v1.0.1" || !done {
@@ -1012,7 +958,7 @@ func TestBoardCacheSyncConcurrentApplySkipsKeyPendingFlush(t *testing.T) {
 // TestBoardCacheSyncResolvedUnreleasedChipDeleteMarksChanged covers the
 // review nit: an applied resolved-unreleased row that DELETES an in-memory
 // chip must mark the apply changed (like the unresolved branch and the
-// chip-setting branch), or the peer-sync catch-up path suppresses the
+// chip-setting branch), or an overlapping apply suppresses the
 // board_updated re-broadcast and connected browsers keep rendering the chip.
 func TestBoardCacheSyncResolvedUnreleasedChipDeleteMarksChanged(t *testing.T) {
 	t.Parallel()
@@ -1032,7 +978,7 @@ func TestBoardCacheSyncResolvedUnreleasedChipDeleteMarksChanged(t *testing.T) {
 		Repo: "o/r", Number: 9, Forge: boardCacheForge,
 		ReleaseResolved: true, Data: envData,
 	}}}
-	if !wb.applyBoardSnapshotLocked(snap, nil) {
+	if !wb.applyBoardSnapshotLocked(snap) {
 		t.Fatal("resolved-unreleased row deleting an in-memory chip did not mark the apply changed")
 	}
 	wb.mu.Lock()
@@ -1113,7 +1059,7 @@ func TestBoardCacheSyncFlushKeepsPendingOnStoreFailure(t *testing.T) {
 	wb.mu.Lock()
 	wb.applyBoardSnapshotLocked(&state.BoardCacheSnapshot{Repos: []state.RepoCacheRecord{{
 		Repo: "o/r", Forge: boardCacheForge, Tags: tagsJSON,
-	}}}, nil)
+	}}})
 	wb.mu.Unlock()
 
 	// The write-through FAILS (transient store outage): the flush must keep
@@ -1212,14 +1158,14 @@ func TestBoardCacheSyncFetchTagsInvalidationQueuesSkipKeys(t *testing.T) {
 		t.Fatalf("store row changed despite the failed write-through: (%q, %v)", tag, resolved)
 	}
 
-	// A concurrent peer-sync catch-up / sweep refresh on THIS replica loads a
+	// A concurrent apply / sweep reload on THIS replica loads a
 	// snapshot carrying only the lagging peer's stale resolved row while the
 	// keys are still pending: the skip set must block the resurrection even
 	// though the invalidation originated in fetchTags, not in an apply.
 	stalePR := state.PRCacheRecord{Repo: "o/r", Number: 9, Forge: boardCacheForge,
 		ReleaseTag: "v1.0.0", ReleaseResolved: true}
 	wa.mu.Lock()
-	wa.applyBoardSnapshotLocked(&state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{stalePR}}, nil)
+	wa.applyBoardSnapshotLocked(&state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{stalePR}})
 	staleChip, staleDone := wa.releaseData["o/r#9"], wa.releaseDone["o/r#9"]
 	wa.mu.Unlock()
 	if staleChip != nil || staleDone {

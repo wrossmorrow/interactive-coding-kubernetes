@@ -1,0 +1,159 @@
+{{- /* Opt-in ingestor topology (issue #521): the single GitHub-side writer.
+       One replica (--role=ingestor) runs the board sweep with write-through
+       to the shared Postgres board cache, receives webhook deliveries
+       (POST /webhooks/github, HMAC-verified locally), and runs the outbound
+       Slack notifier. Its HTTP surface is the webhook receiver plus /healthz
+       and /readyz only; web replicas proxy deliveries here (hub Deployment's
+       --ingestor-url loop). Wake-up sweeps do NOT run here or in the web
+       replicas: wake delivery needs a Spawner, which neither split role
+       builds (the hub logs a startup warning). The render only exists with
+       hub.ingestor.enabled=true (guarded in deployment.yaml). */}}
+{{- if (((.Values.hub).ingestor).enabled | default false) }}
+{{- $ingestorImageRepo := (.Values.hub.ingestor).image | default dict -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "k8s-agents.ingestorName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "k8s-agents.ingestorLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.hub.ingestor.replicas | default 1 }}
+  {{- /* Recreate, not the default RollingUpdate: with 1 replica maxSurge
+         rounds up to 1, so every rollout would briefly run TWO ingestors —
+         both sweeping GitHub and consuming the Postgres LISTEN/NOTIFY
+         stream (duplicate Slack messages, doubled write-through traffic),
+         exactly what the single-writer invariant forbids. */}}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "k8s-agents.ingestorSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "k8s-agents.ingestorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "k8s-agents.serviceAccountName" . }}
+      {{- /* The ingestor role builds no k8s client (it breaks out of the
+             spawner switch and constructs no informers): do not mount the
+             hub ServiceAccount token, which holds sandbox-namespace pod /
+             secret / networkpolicy verbs this role never uses. The probes
+             are kubelet HTTP GETs and need no token. */}}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 6 }}
+      {{- end }}
+      containers:
+        - name: session-hub-ingestor
+          image: "{{ $ingestorImageRepo.repository | default .Values.image.repository }}:{{ $ingestorImageRepo.tag | default .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --addr=0.0.0.0:{{ .Values.service.port }}
+            - --role=ingestor
+          env:
+            {{- if .Values.postgres.enabled }}
+            {{- if .Values.postgres.existingSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret }}
+                  key: uri
+            {{- else if .Values.postgres.url }}
+            - name: DATABASE_URL
+              value: {{ .Values.postgres.url | quote }}
+            {{- end }}
+            {{- end }}
+            {{- /* GitHub App/token for the board sweep: same values the
+                   single-process hub consumes (wakeup.* wiring reused). */}}
+            {{- if .Values.wakeup.githubAppSecretName }}
+            - name: GITHUB_APP_ID
+              value: {{ required "sandbox.githubApp.appId is required when wakeup.githubAppSecretName is set" .Values.sandbox.githubApp.appId | quote }}
+            - name: GITHUB_APP_INSTALLATION_ID
+              value: {{ required "sandbox.githubApp.installationId is required when wakeup.githubAppSecretName is set" .Values.sandbox.githubApp.installationId | quote }}
+            - name: GITHUB_APP_PRIVATE_KEY_PATH
+              value: "/run/secrets/gh-app/{{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}"
+            {{- else if .Values.wakeup.githubTokenSecretName }}
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.wakeup.githubTokenSecretName }}
+                  key: {{ .Values.wakeup.githubTokenSecretKey | default "token" }}
+            {{- end }}
+            {{- /* Webhook receiver (HMAC verification runs on the ingestor;
+                   the web replicas proxy deliveries here verbatim). */}}
+            {{- if .Values.githubWebhook.existingSecret }}
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.githubWebhook.existingSecret }}
+                  key: {{ .Values.githubWebhook.secretKey | default "secret" }}
+            {{- end }}
+            {{- /* Outbound Slack notifier: runs on the single writer. */}}
+            {{- if or .Values.notify.slackWebhookUrl .Values.notify.existingSecret }}
+            - name: SESSION_NOTIFY_SLACK_WEBHOOK_URL
+              {{- if .Values.notify.existingSecret }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.notify.existingSecret }}
+                  key: {{ .Values.notify.secretKey | default "webhook-url" }}
+                  optional: {{ .Values.notify.optional | default true }}
+              {{- else }}
+              value: {{ .Values.notify.slackWebhookUrl | quote }}
+              {{- end }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          {{- if .Values.hub.startupProbe.enabled }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: {{ .Values.hub.startupProbe.failureThreshold | default 30 }}
+            periodSeconds: {{ .Values.hub.startupProbe.periodSeconds | default 5 }}
+          {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        {{- if .Values.wakeup.githubAppSecretName }}
+        - name: gh-app-key
+          secret:
+            secretName: {{ .Values.wakeup.githubAppSecretName }}
+            items:
+              - key: {{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}
+                path: {{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

@@ -529,18 +529,6 @@ func main() {
 		}
 	}
 
-	// Sticky board-poll leader claim (issue #504): when Postgres is
-	// configured, the SAME lock instance pins both the board sweep and the
-	// outbound Slack notifier to a single leader replica (holder-idempotent
-	// TryClaim, so both loops share the one claim). Nil without Postgres:
-	// both consumers stay always-leader, as before. Role-split deploys
-	// (issue #520) never claim it: the single ingestor writer runs both
-	// loops unconditionally and web replicas run neither.
-	var boardPollLock hub.BoardPollLeaderLock
-	if pgStore != nil && hubRole == "all" {
-		boardPollLock = state.NewPostgresBoardPollLeaderLock(pgStore)
-	}
-
 	// Slack thread correlation store (issue #505): Postgres-backed when
 	// --database-url is configured, so a session's Slack thread survives hub
 	// restarts and is shared across replicas. Nil without Postgres: the
@@ -610,7 +598,6 @@ func main() {
 		DeploymentIngestToken:    *deploymentIngestToken,
 		NotifySlackWebhookURL:    notifySlackURL,
 		NotifyFilters:            strings.TrimSpace(*notifyFilters),
-		NotifyLeaderLock:         boardPollLock,
 		NotifyThreadStore:        notifyThreads,
 		// Role-split surfaces (issue #520): stateless web readers serve the
 		// board from the shared store; webhook deliveries proxy to the
@@ -688,18 +675,6 @@ func main() {
 				log.Printf("PR board cache persisted to Postgres (shared --database-url pool)")
 			}
 			board := hub.NewTaskWatcher(srv, fetcher, time.Duration(*boardInterval)*time.Second, boardOpts...)
-			if pgStore != nil && hubRole == "all" {
-				// Sticky cross-replica board-poll leader claim (role=all only):
-				// one replica runs every GitHub board sweep; peers stay fresh via
-				// the shared board cache (fail-open on lock errors — a duplicate
-				// poller only burns rate limit, a stuck follower never refreshes
-				// the board). The same claim instance also pins the outbound
-				// notifier (issue #504) to the leader replica. The role-split
-				// deploy (issue #520) has exactly one writer (ingestor), so no
-				// leader lock is claimed there.
-				board.SetBoardPollLeaderLock(boardPollLock)
-				log.Printf("PR board polling pinned to a single leader replica via Postgres advisory lock")
-			}
 			srv.SetTaskWatcher(board)
 			// Wire parsed webhook events into the watcher's caches for
 			// sub-second board updates (zero GitHub polling for data events).
@@ -708,17 +683,6 @@ func main() {
 			srv.SetGitHubWebhookHandler(board.HandleGitHubWebhookEvent)
 			stopBoard := board.Start(context.Background())
 			defer stopBoard()
-			// Multi-replica peer sync (role=all only): on each board_updated
-			// event (webhook or peer poll sweep), catch this replica's in-memory
-			// board cache up from the shared board cache store so GET /api/board
-			// stops waffling between fresh and stale replicas between poll ticks.
-			// The role-split deploy has no peer RAM mirrors to converge: the
-			// single ingestor writer never needs the catch-up loop, and web
-			// replicas run no watcher at all (issue #520).
-			if hubRole == "all" {
-				stopPeerSync := board.StartPeerSync(context.Background())
-				defer stopPeerSync()
-			}
 		}
 	}
 
@@ -729,6 +693,14 @@ func main() {
 	// panic in TriggerWakeup (nil-interface s.spawner.Endpoint) on the first
 	// actionable review on any session with a linked PR, taking down the
 	// single ingestor. Role=all is the only role that constructs a spawner.
+	//
+	// Review #523: docs once claimed wake-up sweeps move to the ingestor —
+	// they cannot (delivery needs a Spawner). Make the loss loud instead of
+	// silent: any split-role process still carrying a non-zero wake
+	// interval warns at startup that PR-review wake-ups are off.
+	if hubRole != "all" && *wakeupInterval > 0 {
+		log.Printf("WARNING: --role=%s runs no PR-review wake-up polling: wake delivery needs a Spawner, which web/ingestor roles never build; PR-review wake-ups are disabled in this split topology (run a --role=all hub to keep them)", hubRole)
+	}
 	if *wakeupInterval > 0 && spawner != nil {
 		var fetcher *hub.GitHubReviewFetcher
 		staticTok := strings.TrimSpace(*githubToken)
@@ -744,15 +716,6 @@ func main() {
 		}
 		if fetcher != nil {
 			watcher := hub.NewWakeWatcher(srv, fetcher, time.Duration(*wakeupInterval)*time.Second)
-			if pgStore != nil && hubRole == "all" {
-				// Cross-replica per-tick claim on the shared Postgres pool: only
-				// one replica sweeps per tick (peers skip; fail-open on claim
-				// errors — the TriggerWakeup idempotency guard carries
-				// correctness). The role-split deploy has a single writer
-				// (issue #520), so no tick claim is needed there.
-				watcher.SetTickLock(state.NewPostgresWakeupTickLock(pgStore))
-				log.Printf("PR review wake-up tick claims shared via Postgres advisory lock")
-			}
 			stopWatcher := watcher.Start(context.Background())
 			defer stopWatcher()
 		}

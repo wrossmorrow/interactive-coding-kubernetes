@@ -221,12 +221,20 @@ GCS/Postgres, not in-process:
   partitioned `PostgresEventLog` (`hub_events`) that fans out with
   LISTEN/NOTIFY plus a bounded fallback poll, deduplicated against a shared
   LISTEN loop, and replays from a `Last-Event-ID` reconnect cursor.
-- **Board leader** (`pkg/hub/board_leader.go`, issue #457): GitHub board
-  polling is pinned to one replica via a sticky Postgres advisory-lock claim
-  (`BoardPollLeaderLock`). The leader re-confirms the claim each tick (which
-  doubles as a liveness check); followers skip GitHub fetches and stay fresh
-  via the shared board cache. A nil lock (single-replica, `just dev`) keeps
-  the always-leader default.
+- **Ingestor/web role split** (issue #521): GitHub-side work (board
+  polling, webhook reconciliation, notifications) runs in a single
+  `--role=ingestor` replica (wake-up sweeps do NOT run in this topology:
+  wake delivery needs a Spawner, which neither the ingestor nor the web
+  replicas build, and the hub logs a startup warning); `--role=web`
+  replicas serve the UI/API and read the shared board cache. Because
+  exactly one process writes each GitHub-derived surface, the
+  cross-replica board-sync layer (leader locks, peer catch-up sync,
+  incremental refresh) is gone — web replicas simply render the shared
+  store and proxy webhook deliveries to the ingestor. Multi-replica
+  therefore requires the split: N `--role=all` replicas would duplicate
+  GitHub sweeps and Slack notifications (the notifier dedups per
+  process), so the chart fails `hub.replicas > 1` unless
+  `hub.ingestor.enabled`.
 - **Stateless auth**: `SESSION_TOKEN_SIGNING_KEY` makes per-session tokens
   verifiable across replicas.
 

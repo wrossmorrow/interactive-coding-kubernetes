@@ -117,12 +117,17 @@ type Config struct {
 	// above. The outbound notifier (issue #504): NotifySlackWebhookURL is a
 	// Slack incoming-webhook URL (secret; never logged). Empty (default) =
 	// feature fully inert: no notifier goroutine, no outbound traffic.
-	// NotifyFilters is the comma-separated filter allowlist and
-	// NotifyLeaderLock pins delivery to a single replica (the board-poll
-	// leader lock; nil = always the leader).
+	// NotifyFilters is the comma-separated filter allowlist. Delivery is
+	// single-writer by construction (only the ingestor, or the
+	// single-process hub, runs the notifier — issue #520/#521), so no
+	// cross-replica leader lock pins it. Caveat (review #523): N
+	// --role=all replicas would each deliver every notification — dedup
+	// is per-process in-memory and the Postgres ThreadStore only
+	// correlates threads, it does not dedup sends — so multi-replica
+	// requires the split topology; the chart fails hub.replicas > 1
+	// unless hub.ingestor.enabled.
 	NotifySlackWebhookURL string
 	NotifyFilters         string
-	NotifyLeaderLock      BoardPollLeaderLock
 	// NotifyThreadStore persists the Slack thread correlation mapping
 	// (issue #505): session-scoped events thread into one root message per
 	// session. Nil (default) = the notifier's in-memory per-replica map (a
@@ -370,8 +375,10 @@ func NewServer(cfg Config) *Server {
 			SlackWebhookURL: webhook,
 			Filters:         cfg.NotifyFilters,
 			PublicURL:       cfg.PublicURL,
-			LeaderLock:      cfg.NotifyLeaderLock,
-			ThreadStore:     cfg.NotifyThreadStore,
+			// LeaderLock stays unset: the notifier runs only on the single
+			// writer (ingestor / role=all), so there is no cross-replica
+			// delivery to pin (issue #521).
+			ThreadStore: cfg.NotifyThreadStore,
 		})
 		if nerr != nil {
 			log.Printf("hub notifier disabled (config: %v)", nerr)

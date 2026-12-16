@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1579,90 +1578,6 @@ func TestTriggerWakeupIdempotentForProcessedReview(t *testing.T) {
 	updated = readStoredMetadata(t, store, seed.SessionID)
 	if updated.WakeupsSinceHumanTurn != 2 || updated.LastProcessedReviewID != 102 {
 		t.Fatalf("new review did not advance bookkeeping: %+v", updated)
-	}
-}
-
-// stubWakeupTickLock is a test double for hub.WakeupTickLock.
-type stubWakeupTickLock struct {
-	claimed   bool
-	err       error
-	released  int
-	claimRuns int
-}
-
-func (l *stubWakeupTickLock) TryClaim(_ context.Context) (func(), bool, error) {
-	l.claimRuns++
-	if l.err != nil {
-		return nil, false, l.err
-	}
-	if !l.claimed {
-		return nil, false, nil
-	}
-	return func() { l.released++ }, true, nil
-}
-
-func newDedupeTestServer(t *testing.T) (*hub.Server, sessions.Store, *fakeReviewFetcher) {
-	t.Helper()
-	store, err := sessions.NewDirStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := hub.NewServer(hub.Config{Store: store})
-	seedSessionMeta(t, store, sessions.Metadata{
-		SessionID:   "sess-tick-claim",
-		SessionKind: sessions.KindInteractive,
-		Status:      sessions.StatusPaused,
-		Repo:        "wrossmorrow/k8s-agents",
-		PRNumber:    42,
-		HeadSHA:     "abc123",
-	})
-	fetcher := &fakeReviewFetcher{etag: `"etag-1"`}
-	return srv, store, fetcher
-}
-
-// TestWakeWatcherTickClaimSkipsSweepWhenPeerHoldsClaim pins that a watcher
-// with a claim-denying lock skips the sweep entirely (zero ListReviews calls,
-// so zero GitHub rate-limit cost for that tick).
-func TestWakeWatcherTickClaimSkipsSweepWhenPeerHoldsClaim(t *testing.T) {
-	t.Parallel()
-	srv, _, fetcher := newDedupeTestServer(t)
-	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
-	lock := &stubWakeupTickLock{claimed: false}
-	watcher.SetTickLock(lock)
-
-	watcher.PollOnce(context.Background())
-
-	if lock.claimRuns != 1 {
-		t.Fatalf("TryClaim calls = %d, want 1", lock.claimRuns)
-	}
-	if fetcher.calls != 0 {
-		t.Fatalf("fetcher calls = %d, want 0 (sweep must be skipped)", fetcher.calls)
-	}
-}
-
-// TestWakeWatcherTickClaimFailOpenOnClaimError pins that a claim error does
-// not wedge the watcher: the sweep proceeds (fail-open), and a granted claim
-// is released after the sweep completes.
-func TestWakeWatcherTickClaimFailOpenOnClaimError(t *testing.T) {
-	t.Parallel()
-	srv, _, fetcher := newDedupeTestServer(t)
-	watcher := hub.NewWakeWatcher(srv, fetcher, 0)
-
-	errLock := &stubWakeupTickLock{err: errors.New("postgres unavailable")}
-	watcher.SetTickLock(errLock)
-	watcher.PollOnce(context.Background())
-	if fetcher.calls != 1 {
-		t.Fatalf("fetcher calls after claim error = %d, want 1 (fail-open sweep)", fetcher.calls)
-	}
-
-	okLock := &stubWakeupTickLock{claimed: true}
-	watcher.SetTickLock(okLock)
-	watcher.PollOnce(context.Background())
-	if fetcher.calls != 2 {
-		t.Fatalf("fetcher calls with granted claim = %d, want 2", fetcher.calls)
-	}
-	if okLock.released != 1 {
-		t.Fatalf("claim releases = %d, want 1 (held across the sweep, then released)", okLock.released)
 	}
 }
 

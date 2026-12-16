@@ -17,18 +17,6 @@ import (
 // on read means the same thing (pre-label records).
 const boardCacheForge = "github"
 
-// boardCacheClockOverlap is the safety margin subtracted from the
-// high-water mark before it is passed to LoadBoardCacheSince. The mark is
-// the hub pod's clock; every store upsert stamps changed_at with the DB
-// clock (now()). If the app clock leads the DB clock by more than the load
-// query's latency, a peer's upsert committing after a load's snapshot but
-// numerically before the captured mark would be invisible to that load and
-// fail changed_at > mark for every later load — stranded stale until the
-// row changes again. Re-reading the overlap window is cheap and idempotent:
-// applyBoardSnapshotLocked dedupes via jsonDeepEqual and only real payload
-// diffs count as changes.
-const boardCacheClockOverlap = 2 * time.Second
-
 // prNotifyMark is the per-PR notification watermark (issue #518): which PR
 // lifecycle events have already been announced (or were observed without
 // ever being announced, via the silent first-seed). Persisted on
@@ -109,19 +97,18 @@ func parseCacheTime(s string) time.Time {
 func forgeIsGitHub(forge string) bool { return forge == "" || forge == boardCacheForge }
 
 // hydrateBoardCache seeds the in-memory board cache from boardCache exactly
-// once, at the top of the first PollOnce (the per-sweep cross-replica
-// re-read of unclaimed repos lives in refreshUnclaimedRepos). Fail-open: a
-// LoadBoardCache error
-// is logged and the sweep proceeds with today's empty-cache behavior.
-// Hydration never marks the sweep changed — the same sweep's fetches drive
-// change detection. Hydration imports payload records only: stored ETags
-// belong to other processes' auth tokens and are never imported (see
-// applyBoardSnapshotLocked's token-scoped ETag note), so the first sweep
-// after hydration cold-fetches rather than burning 200s on dead ETags.
-// Returns whether any applied payload record differed from the in-memory
-// state: the first-PollOnce caller ignores it (sweep change detection is
-// fetch-driven), while the peer-sync catch-up uses it to gate its
-// board_updated rebroadcast.
+// once, at the top of the first PollOnce (issue #521: the single writer's
+// in-memory cache is authoritative and the store is its write-through
+// output, so hydration restores this writer's OWN prior rows after a
+// restart — there is no cross-replica re-read). Fail-open: a
+// LoadBoardCache error is logged and the sweep proceeds with today's
+// empty-cache behavior. Hydration never marks the sweep changed — the same
+// sweep's fetches drive change detection. Hydration imports payload records
+// only: stored ETags belong to other processes' auth tokens and are never
+// imported (see applyBoardSnapshotLocked's token-scoped ETag note), so the
+// first sweep after hydration cold-fetches rather than burning 200s on dead
+// ETags. Returns whether any applied payload record differed from the
+// in-memory state.
 func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 	w.mu.Lock()
 	if w.hydrated {
@@ -134,96 +121,32 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 	if store == nil {
 		return false
 	}
-	// Capture the high-water mark BEFORE the query (same as
-	// refreshUnclaimedRepos): a row written concurrently with the load is
-	// guaranteed changed_at > mark (within the app/DB clock skew), so the
-	// first incremental refresh re-reads it even though the hydration
-	// snapshot was already taken without it — its LoadBoardCacheSince call
-	// subtracts boardCacheClockOverlap so writes near the mark (or stamped
-	// slightly before it by a lagging DB clock) are re-read too. A failed
-	// load leaves the mark zero, so every later refresh falls back to a
-	// full load until one succeeds.
-	mark := time.Now()
 	snap, err := store.LoadBoardCache(ctx)
 	if err != nil {
 		log.Printf("board poll: load board cache failed (cold start): %v", err)
 		return false
 	}
 	w.mu.Lock()
-	if w.boardWatermark.IsZero() {
-		w.boardWatermark = mark
-	}
-	changed := w.applyBoardSnapshotLocked(snap, nil)
-	w.mu.Unlock()
-	w.flushReleaseInvalidation(ctx)
-	return changed
-}
-
-// refreshUnclaimedRepos re-reads the shared board cache store and applies
-// its records for every repo NOT in skip. This is the cross-replica refresh
-// path: a peer's webhook write-through (or its claim sweep) is the only way
-// this replica's in-memory board view for a repo it never fetches stays
-// fresh. All current callers pass nil: claimed repos are applied too, so a
-// peer's webhook write to a repo this replica just claimed is not dropped —
-// the stale-record guards and merge semantics in applyBoardSnapshotLocked
-// keep a peer's older record from regressing this replica's newer in-memory
-// state (see the skip parameter's contract below and the PollOnce call
-// site). The read is incremental (LoadBoardCacheSince with
-// the boardWatermark high-water mark): only rows changed since the previous
-// refresh are decoded and compared, so steady-state cost is O(delta) instead
-// of a full-table reload per sweep. Fail-open: a load error is logged and
-// the sweep proceeds on the current in-memory data without advancing the
-// mark (the next refresh re-reads the same window). Returns whether any
-// applied payload record differed from the in-memory state (ETag-only
-// changes do not count), so the caller can mark the sweep changed and
-// broadcast.
-func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string]bool) bool {
-	w.mu.Lock()
-	store := w.boardCache
-	watermark := w.boardWatermark
-	w.mu.Unlock()
-	if store == nil {
-		return false
-	}
-	// Capture the mark BEFORE the query: rows changed after it are picked
-	// up by the next refresh, rows changed before it were covered by this
-	// one (changed_at > previous watermark). No gap between sweeps within
-	// one clock domain. The query subtracts boardCacheClockOverlap: the
-	// mark is app-clock while changed_at is the DB clock, so without the
-	// margin a peer upsert whose changed_at lands numerically before the
-	// mark (DB clock behind app clock) would be skipped by every future
-	// load. The re-read overlap window is idempotent.
-	mark := time.Now()
-	snap, err := store.LoadBoardCacheSince(ctx, watermark.Add(-boardCacheClockOverlap))
-	if err != nil {
-		log.Printf("board poll: refresh board cache failed: %v", err)
-		return false
-	}
-	w.mu.Lock()
-	// Only ever advance the mark: refreshUnclaimedRepos has concurrent
-	// callers (the per-sweep PollOnce path and the board_updated peer-sync
-	// catch-up), and out-of-order stores — caller A computing a later mark,
-	// caller B an earlier one storing last — would regress the high-water
-	// mark, making every later refresh re-decode the overlap window until
-	// the marks re-converge (and silently breaking any future caller that
-	// relies on monotonicity). No row is lost either way: the query window
-	// only grows and applyBoardSnapshotLocked is idempotent.
-	if mark.After(w.boardWatermark) {
-		w.boardWatermark = mark
-	}
-	changed := w.applyBoardSnapshotLocked(snap, skip)
+	changed := w.applyBoardSnapshotLocked(snap)
 	w.mu.Unlock()
 	w.flushReleaseInvalidation(ctx)
 	return changed
 }
 
 // applyBoardSnapshotLocked applies a loaded snapshot to the in-memory board
-// cache, skipping records whose repo is in skip (nil skips nothing). The
-// caller must hold w.mu. Returns whether any applied payload record
-// (tags, policy, issue info, PR pull/files/reviews/checks/runs, release
-// chip) differed from the current in-memory state; ETag-only changes do not
-// count. On one-shot hydration the result is deliberately ignored: the same
-// sweep's fetches drive change detection.
+// cache. The caller must hold w.mu. Returns whether any applied payload
+// record (tags, policy, issue info, PR pull/files/reviews/checks/runs,
+// release chip) differed from the current in-memory state; ETag-only
+// changes do not count. Callers: the one-shot warm hydration (issue #521:
+// the single writer restores its own write-through rows after a restart;
+// its result deliberately does not mark the sweep changed) and the
+// store-backed web reader's throwaway view decode (board_store_reader.go).
+//
+// The stale-record guards and merge semantics below stay because the
+// store is shared OUTPUT: a webhook write-through can land newer than a
+// poll row (or a pre-restart row), and the guards/merges keep an older
+// record from regressing the newer in-memory state during hydration or
+// decode.
 //
 // Token-scoped ETags (#454): w.etags is strictly process-local — ETags are
 // NEVER imported from the shared store, here or on warm hydration. GitHub's
@@ -270,20 +193,19 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // a row stamped at or before this replica's last local repo-row write
 // (repoLocalAt, stamped by upsertRepoCache) is older than the local state
 // and never applies. In-sweep this matters less (the claimed repo's
-// fetchTags/fetchPolicy repair runs right after the refresh), but the
-// StartPeerSync catch-up runs outside any sweep, so the guard is the only
-// protection there. Rows with a zero changed_at (never upserted through the
-// store) and repos this replica never fetched/wrote locally always apply.
-// The changed_at stamp is the store's DB clock while repoLocalAt is the
-// app clock; the comparison assumes the bounded skew that LoadBoardCacheSince's
-// boardCacheClockOverlap margin already tolerates.
+// fetchTags/fetchPolicy repair runs right after the reload), so the guard
+// primarily protects the out-of-sweep apply paths. Rows with a zero
+// changed_at (never upserted through the store) and repos this replica never
+// fetched/wrote locally always apply. The changed_at stamp is the store's DB
+// clock while repoLocalAt is the app clock; the comparison assumes bounded
+// clock skew between them.
 //
 // Applied-row high-water mark (#441 review follow-up): repoLocalAt only
 // covers this replica's OWN write-throughs, so it does not order two store
-// rows against each other. refreshUnclaimedRepos loads outside w.mu, so
-// with two concurrent callers (the PollOnce sweep and the peer-sync
-// catch-up) one can load v1 of a repo row while another loads v2 (a commit
-// landing between the two loads); if v1's apply lands after v2's, tags/
+// rows against each other. Snapshot loads happen outside w.mu, so an apply
+// source can hand the loop v1 of a repo row after a newer v2 has applied (a
+// commit landing between the two loads); if v1's apply lands after v2's,
+// tags/
 // policy regress to v1 with no payload-level guard behind them
 // (unlike issues/PRs' updated_at or checks/runs' max-Id/CreatedAt merges).
 // Track the newest applied store row's changed_at per repo (repoAppliedAt,
@@ -307,24 +229,23 @@ func (w *TaskWatcher) refreshUnclaimedRepos(ctx context.Context, skip map[string
 // survive in the store, or warm hydration resurrects it on restart.
 //
 // releaseInvalidatedKeys is FLUSH-scoped, not apply-scoped (#445 review):
-// a lagging peer whose stale resolved=true webhook write-through is not
+// a lagging writer whose stale resolved=true webhook write-through is not
 // newer by the payload updated_at guard (the webhook never changed the PR
 // payload) would resurrect the exact state the invalidation just cleared in
 // memory, and the flush would re-persist it cluster-wide with a fresh
 // changed_at — so the PRs loop skips the release projections of every key
-// in releaseInvalidatedKeys. Both refreshUnclaimedRepos callers run
-// concurrently (the PollOnce sweep and the peer-sync catch-up), and a
-// concurrent apply whose snapshot loaded before the flush lands would
-// otherwise resurrect the stale row between the apply unlock and
-// flushReleaseInvalidation; the keep set therefore survives across applies
+// in releaseInvalidatedKeys. Apply sources can overlap (a snapshot loaded
+// before the flush lands), and such an apply would otherwise resurrect the
+// stale row between the apply unlock and flushReleaseInvalidation; the keep
+// set therefore survives across applies
 // and is only pruned at the END of flushReleaseInvalidation (once the
 // cleared state is persisted), so a post-invalidation resolution can
 // re-apply on the next sweep after the flush drains.
-func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, skip map[string]bool) bool {
+func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot) bool {
 	changed := false
 	now := time.Now()
 	for _, rec := range snap.Repos {
-		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
+		if !forgeIsGitHub(rec.Forge) {
 			continue
 		}
 		// Repo-row stale guards (see the doc comments): skip a store row
@@ -397,7 +318,7 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		}
 	}
 	for _, rec := range snap.Issues {
-		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) || len(rec.Data) == 0 {
+		if !forgeIsGitHub(rec.Forge) || len(rec.Data) == 0 {
 			continue
 		}
 		var info IssueInfo
@@ -421,7 +342,7 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		w.issueData[key] = &info
 	}
 	for _, rec := range snap.PRs {
-		if skip[rec.Repo] || !forgeIsGitHub(rec.Forge) {
+		if !forgeIsGitHub(rec.Forge) {
 			continue
 		}
 		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
@@ -553,10 +474,9 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 		// payload, so their updated_at ties with the cached record) —
 		// re-applying it here would resurrect the cleared state and
 		// flushReleaseInvalidation would re-persist it cluster-wide with a
-		// fresh changed_at. The flush-scoped keep set also covers CONCURRENT
+		// fresh changed_at. The flush-scoped keep set also covers overlapping
 		// applies: a second applyBoardSnapshotLocked whose snapshot loaded
-		// before this invalidation's flush lands (both refreshUnclaimedRepos
-		// callers are explicitly concurrent) must skip the key until the
+		// before this invalidation's flush lands must skip the key until the
 		// flush has drained it. The genuine resolution re-marks the
 		// projection on the sweep after the flush.
 		if w.releaseInvalidatedKeys[key] {
@@ -629,7 +549,7 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot, s
 // webhook write-through (board_webhooks.go / taskwatcher.go call
 // upsertPRCache, which always re-persists the peer's
 // ReleaseTag/ReleaseDone) can land in the store after this prune and be
-// re-applied by the next refreshUnclaimedRepos — the updated_at stale guard
+// re-applied by the next store reload — the updated_at stale guard
 // cannot tell it apart (the invalidation write-throughs preserve the PR
 // payload, so the timestamps tie), releaseData/releaseDone come back, and
 // releaseDone blocks re-resolution until the next tag-set change. Fully
@@ -964,10 +884,10 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	w.mu.Unlock()
 	// Watermark merge (issue #518): the read/apply side merges watermarks
 	// max-wise (applyBoardSnapshotLocked), so the write side must too. A
-	// replica whose peer catch-up (peer-sync is drop-on-slow) has not
-	// applied a peer's newer row yet would otherwise persist its older (or
-	// zero) mark verbatim and silently regress the shared row; the next
-	// restart would hydrate the regressed mark and could re-notify.
+	// writer that has not applied a peer's newer row yet would otherwise
+	// persist its older (or zero) mark verbatim and silently regress the
+	// shared row; the next restart would hydrate the regressed mark and
+	// could re-notify.
 	// UpdatePR performs the merge atomically at the store: mutate runs
 	// between a locked read of the stored row and the write, under one row
 	// lock (Postgres transaction; memory-store mutex), so no other replica

@@ -228,8 +228,8 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 		invalidated = w.invalidateReleaseCacheForRepoLocked(repo, prev, tags)
 		// Queue the affected keys in the flush-scoped skip set UNDER THE SAME
 		// LOCK HOLD as the invalidation (#445 review): between the unlock and
-		// the write-throughs, a concurrent peer-sync catch-up / sweep refresh
-		// could load this replica's changed_at window, re-apply the stored
+		// the write-throughs, a concurrent apply source could load this
+		// replica's changed_at window, re-apply the stored
 		// resolved=true row (its payload updated_at ties with the cached
 		// record, so the stale guard cannot tell it apart), and the write-
 		// through below would persist the resurrected projection

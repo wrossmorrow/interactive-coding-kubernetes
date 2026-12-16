@@ -59,6 +59,212 @@ func networkPolicyBlock(t *testing.T, output string) string {
 	return ""
 }
 
+// ingestorDoc splits a multi-document helm render and returns the first doc
+// of the given kind whose body mentions nameNeedle verbatim.
+func ingestorDoc(t *testing.T, out, kind, nameNeedle string) string {
+	t.Helper()
+	for _, doc := range strings.Split(out, "\n---\n") {
+		if !strings.Contains(doc, "kind: "+kind+"\n") {
+			continue
+		}
+		if strings.Contains(doc, nameNeedle) {
+			return doc
+		}
+	}
+	t.Fatalf("no %s matching %q in render:\n%s", kind, nameNeedle, out)
+	return ""
+}
+
+// TestIngestorDisabledByDefault proves the opt-in ingestor topology
+// (issue #521) leaves the default render untouched: no --role flags, no
+// --ingestor-url, and no ingestor Deployment/Service manifests at all, so
+// existing installs upgrade byte-identically.
+func TestIngestorDisabledByDefault(t *testing.T) {
+	out := renderChart(t)
+	for _, banned := range []string{"--role=web", "--role=ingestor", "--ingestor-url", "session-hub-ingestor"} {
+		if strings.Contains(out, banned) {
+			t.Errorf("default render must not contain %q, got:\n%s", banned, out)
+		}
+	}
+}
+
+// TestIngestorEnabledTopology proves the split render: with
+// hub.ingestor.enabled the render carries exactly one ingestor Deployment
+// (replicas 1, --role=ingestor, the GitHub/webhook/Slack wiring) plus the
+// scaled hub Deployment as a web replica (--role=web, --ingestor-url loop,
+// no GitHub polling/wake/notifier wiring), and a Cluster-IP ingestor
+// Service. The hub Deployment must not match ingestor pods.
+func TestIngestorEnabledTopology(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "hub.replicas=3",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+		"--set", "githubWebhook.existingSecret=gh-wh",
+		"--set", "notify.existingSecret=slack-hook",
+	)
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+	_ = ingestorDoc(t, out, "Service", "name: session-hub-ingestor\n")
+
+	// Web replica shape: scaled freely, pinned to the web role with the
+	// ingestor loop URL, and no GitHub-side loops or notifier wiring.
+	if !strings.Contains(hub, "replicas: 3") {
+		t.Errorf("hub Deployment must render hub.replicas=3, got:\n%s", hub)
+	}
+	if !strings.Contains(hub, "--role=web") || !strings.Contains(hub, "--ingestor-url=http://session-hub-ingestor:8787") {
+		t.Errorf("hub Deployment missing --role=web/--ingestor-url, got:\n%s", hub)
+	}
+	for _, banned := range []string{"--wakeup-interval", "GITHUB_APP_ID", "SESSION_NOTIFY_SLACK_WEBHOOK_URL", "gh-app-key", "GITHUB_WEBHOOK_SECRET"} {
+		if strings.Contains(hub, banned) {
+			t.Errorf("web replica must not carry %q (the ingestor owns it), got:\n%s", banned, hub)
+		}
+	}
+	if strings.Contains(hub, "component: ingestor") {
+		t.Errorf("hub must not carry the ingestor component label (selector overlap), got:\n%s", hub)
+	}
+
+	// Single ingestor writer: replicas pinned to 1 with the ingestor role and
+	// the full GitHub/webhook/Slack wiring.
+	if !strings.Contains(ing, "replicas: 1") {
+		t.Errorf("ingestor Deployment must render replicas: 1, got:\n%s", ing)
+	}
+	// Review #523: Recreate strategy (RollingUpdate maxSurge would briefly
+	// run two ingestors, breaking the single-writer invariant) and no
+	// ServiceAccount token (the role builds no k8s client).
+	if !strings.Contains(ing, "strategy:\n    type: Recreate") {
+		t.Errorf("ingestor Deployment must pin strategy.type: Recreate, got:\n%s", ing)
+	}
+	if !strings.Contains(ing, "automountServiceAccountToken: false") {
+		t.Errorf("ingestor Deployment must not mount the hub ServiceAccount token, got:\n%s", ing)
+	}
+	if strings.Contains(hub, "automountServiceAccountToken") {
+		t.Errorf("web replicas keep the ServiceAccount token (the spawner path needs it), got:\n%s", hub)
+	}
+	for _, want := range []string{
+		"--role=ingestor",
+		"name: DATABASE_URL",
+		"name: GITHUB_APP_ID",
+		"name: GITHUB_APP_INSTALLATION_ID",
+		"name: GITHUB_APP_PRIVATE_KEY_PATH",
+		"name: GITHUB_WEBHOOK_SECRET",
+		"name: SESSION_NOTIFY_SLACK_WEBHOOK_URL",
+		"name: gh-app-key",
+	} {
+		if !strings.Contains(ing, want) {
+			t.Errorf("ingestor Deployment missing %q, got:\n%s", want, ing)
+		}
+	}
+	if strings.Contains(ing, "--role=web") || strings.Contains(ing, "--ingestor-url") {
+		t.Errorf("ingestor must not carry web-role wiring, got:\n%s", ing)
+	}
+}
+
+// TestIngestorRequiresPostgres proves the split topology fails the render
+// without the shared Postgres board cache store (the web role's read path).
+func TestIngestorRequiresPostgres(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "hub.ingestor.enabled=true").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render without postgres.enabled to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "hub.ingestor.enabled requires postgres.enabled") {
+		t.Errorf("expected postgres guard error, got:\n%s", out)
+	}
+}
+
+// TestIngestorReplicasMustBeOne pins the single-writer invariant at render
+// time: two ingestors would duplicate every board sweep and webhook fan-in.
+func TestIngestorReplicasMustBeOne(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "hub.ingestor.replicas=2",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://x").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with hub.ingestor.replicas=2 to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "hub.ingestor.replicas must be 1") {
+		t.Errorf("expected replicas guard error, got:\n%s", out)
+	}
+}
+
+// TestIngestorImageOverride proves the ingestor image override applies to the
+// ingestor Deployment only; the hub keeps its own image.
+func TestIngestorImageOverride(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://x",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "hub.ingestor.image.repository=registry.example/ingestor",
+		"--set", "hub.ingestor.image.tag=v9.9.9",
+	)
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+	if !strings.Contains(ing, "image: \"registry.example/ingestor:v9.9.9\"") {
+		t.Errorf("ingestor image override not applied, got:\n%s", ing)
+	}
+	if strings.Contains(hub, "registry.example/ingestor") {
+		t.Errorf("hub image must not pick up the ingestor override, got:\n%s", hub)
+	}
+}
+
+// TestIngestorNetworkPolicy proves review #523's defense-in-depth: with
+// networkPolicy.enabled + the split topology, the ingestor is covered by
+// its own NetworkPolicy (the hub policy's selector never matches ingestor
+// pods) allowing ingress on the service port only from the release
+// namespace (the web -> ingestor webhook proxy).
+func TestIngestorNetworkPolicy(t *testing.T) {
+	out := renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://x",
+		"--set", "hub.ingestor.enabled=true",
+	)
+	var hubPolicy, ingPolicy string
+	for _, doc := range strings.Split(out, "---") {
+		if !strings.Contains(doc, "kind: NetworkPolicy") {
+			continue
+		}
+		switch {
+		case strings.Contains(doc, "\n  name: session-hub\n"):
+			hubPolicy = doc
+		case strings.Contains(doc, "\n  name: session-hub-ingestor\n"):
+			ingPolicy = doc
+		}
+	}
+	if hubPolicy == "" {
+		t.Errorf("missing the hub NetworkPolicy, got:\n%s", out)
+	}
+	if ingPolicy == "" {
+		t.Fatalf("missing the ingestor NetworkPolicy, got:\n%s", out)
+	}
+	for _, want := range []string{
+		"app.kubernetes.io/name: session-hub-ingestor",
+		"app.kubernetes.io/component: ingestor",
+		"kubernetes.io/metadata.name: session-system",
+		"port: 8787",
+	} {
+		if !strings.Contains(ingPolicy, want) {
+			t.Errorf("ingestor NetworkPolicy missing %q, got:\n%s", want, ingPolicy)
+		}
+	}
+	if strings.Contains(hubPolicy, "ingestor") {
+		t.Errorf("hub NetworkPolicy must not select ingestor pods, got:\n%s", hubPolicy)
+	}
+}
+
 func TestNetworkPolicyDisabledByDefault(t *testing.T) {
 	out := renderChart(t)
 	if strings.Contains(out, "kind: NetworkPolicy") {
@@ -259,14 +465,43 @@ func TestPostgresEnabledRequiresSecretOrURL(t *testing.T) {
 	}
 }
 
+// TestHubReplicasDefaultAndOverride pins the review #523 HA contract:
+// hub.replicas defaults to 1, hub.replicas > 1 is only supported through
+// the ingestor split topology (web replicas scale freely), and >1 without
+// the ingestor fails the render (N role=all replicas duplicate GitHub
+// sweeps and Slack notifications — per-process notifier dedup).
 func TestHubReplicasDefaultAndOverride(t *testing.T) {
 	out := renderChart(t)
 	if !strings.Contains(out, "replicas: 1") {
 		t.Errorf("default render missing `replicas: 1`, got:\n%s", out)
 	}
-	out = renderChart(t, "--set", "hub.replicas=3")
+	out = renderChart(t,
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://x",
+		"--set", "hub.replicas=3",
+	)
 	if !strings.Contains(out, "replicas: 3") {
-		t.Errorf("hub.replicas=3 render missing `replicas: 3`, got:\n%s", out)
+		t.Errorf("hub.replicas=3 (with ingestor) render missing `replicas: 3`, got:\n%s", out)
+	}
+}
+
+// TestHubReplicasMultiRequiresIngestor proves the render fails
+// hub.replicas > 1 without hub.ingestor.enabled: with the leader locks
+// gone (issue #521) N role=all replicas duplicate every GitHub sweep and
+// every Slack notification (the notifier dedups only per process).
+func TestHubReplicasMultiRequiresIngestor(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "hub.replicas=3").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with hub.replicas=3 and no ingestor to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "hub.replicas > 1 requires hub.ingestor.enabled=true") {
+		t.Errorf("expected multi-replica guard error, got:\n%s", out)
 	}
 }
 
