@@ -118,7 +118,22 @@ func TestIngestorEnabledTopology(t *testing.T) {
 	if !strings.Contains(hub, "--role=web") || !strings.Contains(hub, "--ingestor-url=http://session-hub-ingestor:8787") {
 		t.Errorf("hub Deployment missing --role=web/--ingestor-url, got:\n%s", hub)
 	}
-	for _, banned := range []string{"--wakeup-interval", "GITHUB_APP_ID", "SESSION_NOTIFY_SLACK_WEBHOOK_URL", "gh-app-key", "GITHUB_WEBHOOK_SECRET"} {
+	// Issue #525: the GitHub App credentials stay on web — they mint the
+	// installation tokens for the UI surfaces (GET /api/repos, PR diff), not
+	// polling. The minted tokens carry the App's full permission set (the App
+	// itself must be configured read-only for a safe web tier). Only the
+	// polling/webhook/notifier wiring stays strictly ingestor-side.
+	for _, want := range []string{
+		"name: GITHUB_APP_ID",
+		"name: GITHUB_APP_INSTALLATION_ID",
+		"name: GITHUB_APP_PRIVATE_KEY_PATH",
+		"name: gh-app-key",
+	} {
+		if !strings.Contains(hub, want) {
+			t.Errorf("web Deployment missing %q (installation-token minting for UI surfaces, issue #525), got:\n%s", want, hub)
+		}
+	}
+	for _, banned := range []string{"--wakeup-interval", "SESSION_NOTIFY_SLACK_WEBHOOK_URL", "GITHUB_WEBHOOK_SECRET"} {
 		if strings.Contains(hub, banned) {
 			t.Errorf("web replica must not carry %q (the ingestor owns it), got:\n%s", banned, hub)
 		}
@@ -141,6 +156,19 @@ func TestIngestorEnabledTopology(t *testing.T) {
 	if !strings.Contains(ing, "automountServiceAccountToken: false") {
 		t.Errorf("ingestor Deployment must not mount the hub ServiceAccount token, got:\n%s", ing)
 	}
+	// Least-privilege ingestor identity (issue #526 review): the ingestor
+	// renders on a dedicated ServiceAccount with zero RBAC bindings, never on
+	// the shared hub SA bound to the sandbox-manager Role.
+	sa := ingestorDoc(t, out, "ServiceAccount", "name: session-hub-ingestor\n")
+	if strings.Contains(sa, "secrets") || strings.Contains(sa, "networkpolicies") {
+		t.Errorf("ingestor ServiceAccount must carry no RBAC bindings, got:\n%s", sa)
+	}
+	if !strings.Contains(ing, "serviceAccountName: session-hub-ingestor\n") {
+		t.Errorf("ingestor Deployment must run on the dedicated session-hub-ingestor SA, got:\n%s", ing)
+	}
+	if strings.Contains(ing, "serviceAccountName: session-hub\n") {
+		t.Errorf("ingestor Deployment must not run on the shared hub SA, got:\n%s", ing)
+	}
 	if strings.Contains(hub, "automountServiceAccountToken") {
 		t.Errorf("web replicas keep the ServiceAccount token (the spawner path needs it), got:\n%s", hub)
 	}
@@ -153,6 +181,10 @@ func TestIngestorEnabledTopology(t *testing.T) {
 		"name: GITHUB_WEBHOOK_SECRET",
 		"name: SESSION_NOTIFY_SLACK_WEBHOOK_URL",
 		"name: gh-app-key",
+		// Review #526: the App key volume alone is not enough — the
+		// container must actually mount it, or GITHUB_APP_PRIVATE_KEY_PATH
+		// points at a missing file and App auth fails at startup.
+		"mountPath: /run/secrets/gh-app",
 	} {
 		if !strings.Contains(ing, want) {
 			t.Errorf("ingestor Deployment missing %q, got:\n%s", want, ing)

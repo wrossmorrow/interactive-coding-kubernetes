@@ -88,6 +88,25 @@ func (s *Server) runningSet(ctx context.Context, metas []sessions.Metadata) map[
 	return out
 }
 
+// runningSetStrict is runningSet for destructive reconcilers that must not
+// mistake "apiserver is unreachable" for "sandbox is gone". On a
+// RunningSetProvider spawner a RunningSet failure returns ok=false instead of
+// falling back to per-session probes: those probe the same API and read false
+// on transient errors too, so an apiserver brownout would mass-flip every
+// active session to paused. The per-session fallback is kept only for
+// spawners that do not implement RunningSet (LocalSpawner, tests).
+func (s *Server) runningSetStrict(ctx context.Context) (map[string]bool, bool) {
+	rs, ok := s.spawner.(RunningSetProvider)
+	if !ok {
+		return nil, true
+	}
+	set, err := rs.RunningSet(ctx)
+	if err != nil {
+		return nil, false
+	}
+	return set, true
+}
+
 // LocalSpawnerConfig configures LocalSpawner for local dev and E2E tests.
 type LocalSpawnerConfig struct {
 	SessiondBin         string

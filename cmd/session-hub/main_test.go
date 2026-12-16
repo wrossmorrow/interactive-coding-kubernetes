@@ -7,11 +7,18 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 // TestValidateStoreFlags covers the PR #483 review finding: partial ABS
@@ -534,6 +541,258 @@ func TestParseHubRole(t *testing.T) {
 	for _, bad := range []string{"readers", "writer", "web-ingestor", "none"} {
 		if got, err := parseHubRole(bad); err == nil {
 			t.Errorf("parseHubRole(%q) = %q, nil; want error", bad, got)
+		}
+	}
+}
+
+// offlineK8sClients builds throwaway (never-dialed) typed + dynamic clients
+// so the k8s-mode role wiring is testable without a cluster.
+func offlineK8sClients(t *testing.T) func() (*kubernetes.Clientset, dynamic.Interface, error) {
+	t.Helper()
+	return func() (*kubernetes.Clientset, dynamic.Interface, error) {
+		cfg := &rest.Config{Host: "http://127.0.0.1:1"}
+		clientset, err := kubernetes.NewForConfig(cfg)
+		if err != nil {
+			t.Fatalf("build typed client: %v", err)
+		}
+		dyn, err := dynamic.NewForConfig(cfg)
+		if err != nil {
+			t.Fatalf("build dynamic client: %v", err)
+		}
+		return clientset, dyn, nil
+	}
+}
+
+// TestRoleWiringSpawnerAndEgress covers the issue-#525 role gate: --role=web
+// is the interactive-session + live-proxy tier and wires a non-nil Spawner
+// plus the EgressGrant client (k8s mode), while --role=ingestor wires
+// neither (no Spawner, no k8s clients, no grant decisions); --role=all is
+// unchanged. The token lookups and grant namespaces follow the same gate.
+func TestRoleWiringSpawnerAndEgress(t *testing.T) {
+	t.Parallel()
+	onlyValidPodCfg := func() (k8s.PodConfig, error) {
+		return k8s.PodConfig{Namespace: "sessions", ImageRepository: "reg/img", EgressBackend: "envoy"}, nil
+	}
+
+	t.Run("local mode", func(t *testing.T) {
+		localCfg := hub.LocalSpawnerConfig{SessiondBin: "pi-sessiond", WorkRoot: t.TempDir()}
+		for _, role := range []string{"all", "web"} {
+			wiring, err := buildSpawnerAndEgress(role, "local", localCfg, nil, nil, nil, "", "sessions")
+			if err != nil {
+				t.Fatalf("role=%s: %v", role, err)
+			}
+			if wiring.spawner == nil {
+				t.Fatalf("role=%s: must build a LocalSpawner (web serves the interactive surface, issue #525)", role)
+			}
+			if _, ok := wiring.spawner.(*hub.LocalSpawner); !ok {
+				t.Errorf("role=%s: want *hub.LocalSpawner, got %T", role, wiring.spawner)
+			}
+			// Local mode wires no k8s clients and no EgressGrant surface.
+			if wiring.clientset != nil || wiring.egressGrantClient != nil || wiring.egressGrantNSs != nil {
+				t.Errorf("role=%s: local mode must wire no k8s/egress surfaces, got %+v", role, wiring)
+			}
+			if wiring.tokenLookup != nil || wiring.rpcTokenLookup != nil || wiring.analystTokenLookup != nil {
+				t.Errorf("role=%s: local mode must wire no token lookups", role)
+			}
+		}
+		wiring, err := buildSpawnerAndEgress("ingestor", "local", localCfg, nil, nil, nil, "", "sessions")
+		if err != nil {
+			t.Fatalf("role=ingestor: %v", err)
+		}
+		if wiring.spawner != nil || wiring.clientset != nil || wiring.egressGrantClient != nil ||
+			wiring.tokenLookup != nil || wiring.rpcTokenLookup != nil || wiring.analystTokenLookup != nil || wiring.egressGrantNSs != nil {
+			t.Errorf("role=ingestor must wire neither a Spawner nor k8s/egress surfaces, got %+v", wiring)
+		}
+	})
+
+	t.Run("k8s mode", func(t *testing.T) {
+		for _, role := range []string{"all", "web"} {
+			wiring, err := buildSpawnerAndEgress(role, "k8s", hub.LocalSpawnerConfig{}, offlineK8sClients(t), onlyValidPodCfg, func(string) {}, "grant-a , grant-b ,,", "sessions")
+			if err != nil {
+				t.Fatalf("role=%s: %v", role, err)
+			}
+			if wiring.spawner == nil {
+				t.Fatalf("role=%s: must build a PodSpawner (web serves the interactive surface, issue #525)", role)
+			}
+			if wiring.clientset == nil || wiring.egressGrantClient == nil {
+				t.Fatalf("role=%s: must wire the k8s client + EgressGrant client, got clientset=%v dyn=%v", role, wiring.clientset != nil, wiring.egressGrantClient != nil)
+			}
+			if wiring.tokenLookup == nil || wiring.rpcTokenLookup == nil || wiring.analystTokenLookup == nil {
+				t.Errorf("role=%s: must wire the token lookups (token=%v rpc=%v analyst=%v)", role, wiring.tokenLookup != nil, wiring.rpcTokenLookup != nil, wiring.analystTokenLookup != nil)
+			}
+			if len(wiring.egressGrantNSs) != 2 || wiring.egressGrantNSs[0] != "grant-a" || wiring.egressGrantNSs[1] != "grant-b" {
+				t.Errorf("role=%s: want egress namespaces [grant-a grant-b], got %v", role, wiring.egressGrantNSs)
+			}
+		}
+		// Empty grant-namespace list defaults to the sandbox namespace.
+		wiring, err := buildSpawnerAndEgress("web", "k8s", hub.LocalSpawnerConfig{}, offlineK8sClients(t), onlyValidPodCfg, nil, "  ", "sessions")
+		if err != nil {
+			t.Fatalf("role=web: %v", err)
+		}
+		if len(wiring.egressGrantNSs) != 1 || wiring.egressGrantNSs[0] != "sessions" {
+			t.Errorf("empty grant namespaces must default to [sessions], got %v", wiring.egressGrantNSs)
+		}
+		// The ingestor must not build any client: the client builder must
+		// never even be called.
+		buildCalled := false
+		podCalled := false
+		wiring, err = buildSpawnerAndEgress("ingestor", "k8s", hub.LocalSpawnerConfig{},
+			func() (*kubernetes.Clientset, dynamic.Interface, error) {
+				buildCalled = true
+				return offlineK8sClients(t)()
+			},
+			func() (k8s.PodConfig, error) { podCalled = true; return onlyValidPodCfg() },
+			nil, "grant-a", "sessions")
+		if err != nil {
+			t.Fatalf("role=ingestor: %v", err)
+		}
+		if buildCalled || podCalled {
+			t.Errorf("role=ingestor must not construct k8s clients or pod config (client=%t pod=%t)", buildCalled, podCalled)
+		}
+		if wiring.spawner != nil || wiring.clientset != nil || wiring.egressGrantClient != nil ||
+			wiring.tokenLookup != nil || wiring.rpcTokenLookup != nil || wiring.analystTokenLookup != nil || wiring.egressGrantNSs != nil {
+			t.Errorf("role=ingestor must wire neither a Spawner nor k8s/egress surfaces, got %+v", wiring)
+		}
+	})
+
+	t.Run("unsupported spawner mode fails", func(t *testing.T) {
+		if _, err := buildSpawnerAndEgress("all", "docker", hub.LocalSpawnerConfig{}, nil, nil, nil, "", "sessions"); err == nil {
+			t.Fatal("expected an error for an unsupported --spawner value")
+		}
+		if _, err := buildSpawnerAndEgress("web", "", hub.LocalSpawnerConfig{}, nil, nil, nil, "", "sessions"); err == nil {
+			t.Fatal("expected an error for an empty --spawner value")
+		}
+	})
+}
+
+// TestStartReconcileLoop covers the issue-#525 review finding: a role=web
+// replica that crashes mid-provision would otherwise strand sessions at
+// "starting" until a later boot settles them, so web re-runs the
+// grace-windowed sweep on a timer. The loop must invoke the sweep with the
+// configured grace on every tick and stop when the stop channel closes.
+func TestStartReconcileLoop(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotGraces []time.Duration
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		startReconcileLoop(func(grace time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			gotGraces = append(gotGraces, grace)
+		}, 5*time.Millisecond, webReconcileGrace, stop)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(gotGraces)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reconcile loop only ran %d sweep(s) in 2s, want >= 2", n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startReconcileLoop did not return after the stop channel closed")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, g := range gotGraces {
+		if g != webReconcileGrace {
+			t.Fatalf("sweep invoked with grace %v, want webReconcileGrace (%v)", g, webReconcileGrace)
+		}
+	}
+}
+
+// sweepSpawner is a minimal hub.Spawner whose liveness is set per session id;
+// it backs the newReconcileSweep test.
+type sweepSpawner struct {
+	mu      sync.Mutex
+	running map[string]bool
+}
+
+func (s *sweepSpawner) Spawn(context.Context, hub.SpawnSpec) (string, error) {
+	return "", errors.New("not implemented")
+}
+func (s *sweepSpawner) Endpoint(id string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running[id] {
+		return "http://127.0.0.1:9", true
+	}
+	return "", false
+}
+func (s *sweepSpawner) Running(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running[id]
+}
+func (s *sweepSpawner) WaitExit(context.Context, string) {}
+func (s *sweepSpawner) Stop(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.running, id)
+	return nil
+}
+func (s *sweepSpawner) CloseAll() error { return nil }
+func (s *sweepSpawner) setRunning(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running[id] = true
+}
+
+// TestNewReconcileSweep pins the wiring the boot path and the periodic
+// role=web loop share (issue #525 review): one closure must run BOTH the
+// stranded-"starting" settle and the live-session ("active" with no sandbox)
+// downgrade, each with the same grace window.
+func TestNewReconcileSweep(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := state.NewBlobStateStore(store)
+	sp := &sweepSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, StateStore: st})
+
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+	for id, status := range map[string]sessions.Status{
+		"stale-starting": sessions.StatusStarting,
+		"orphan-active":  sessions.StatusActive,
+		"live-active":    sessions.StatusActive,
+	} {
+		meta := &sessions.Metadata{SessionID: id, Status: status, StartedAt: old, UpdatedAt: old}
+		if err := st.Save(ctx, meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sp.setRunning("live-active")
+
+	newReconcileSweep(srv)(0)
+
+	for id, want := range map[string]sessions.Status{
+		"stale-starting": sessions.StatusPaused,
+		"orphan-active":  sessions.StatusPaused,
+		"live-active":    sessions.StatusActive,
+	} {
+		meta, err := st.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Status != want {
+			t.Fatalf("%s reconciled to %q, want %q", id, meta.Status, want)
 		}
 	}
 }

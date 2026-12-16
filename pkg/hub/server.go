@@ -873,11 +873,13 @@ const defaultProvisionTimeout = 5 * time.Minute
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if s.spawner == nil {
-		// --role=web (issue #520): a web replica runs no Spawner, so it cannot
-		// own a new session's lifecycle. Fail closed with 503 before the
-		// "starting" row is persisted, rather than nil-dereferencing the
-		// provisioning path.
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session creation is unavailable on this replica (role=web runs no spawner)"})
+		// Server-level fail-closed contract (issue #520): a server built without
+		// a Spawner (e.g. --role=ingestor, or a web deployment that failed to
+		// wire one) cannot own a new session's lifecycle. Fail closed with 503
+		// before the "starting" row is persisted, rather than nil-dereferencing
+		// the provisioning path. Defense-in-depth even though role=web now ships
+		// a spawner (issue #525).
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session creation is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	var req struct {
@@ -1086,13 +1088,24 @@ func (s *Server) provisionSession(spec SpawnSpec) {
 // at startup: each starting session is flipped to active when the spawner
 // still reports a live sandbox (e.g. a k8s pod that survived the hub restart),
 // otherwise settled as paused with Error set. Fail-open on store errors.
-func (s *Server) ReconcileStartingSessions() {
+//
+// minAge guards the role-split restart race (issue #525): when > 0, starting
+// sessions whose UpdatedAt is newer than minAge are skipped — a restarting
+// web replica must not settle a session a peer replica may still be actively
+// provisioning (the detached spawn goroutine lives in the peer). 0 settles
+// every starting session (the single-process role=all behavior).
+func (s *Server) ReconcileStartingSessions(minAge time.Duration) {
 	ctx := context.Background()
 	metas := s.listSessionMetas(ctx)
 	settled := 0
 	for i := range metas {
 		if metas[i].Status != sessions.StatusStarting {
 			continue
+		}
+		if minAge > 0 && metas[i].UpdatedAt != "" {
+			if ts, terr := time.Parse(time.RFC3339, metas[i].UpdatedAt); terr == nil && time.Since(ts) < minAge {
+				continue
+			}
 		}
 		id := metas[i].SessionID
 		updated, err := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
@@ -1120,6 +1133,100 @@ func (s *Server) ReconcileStartingSessions() {
 	}
 	if settled > 0 {
 		log.Printf("hub reconcile: re-settled %d starting session(s) from the previous run", settled)
+	}
+}
+
+// ReconcileActiveSandboxes persists the active → paused downgrade for
+// interactive sessions whose sandbox is gone (issue #525 review): only the
+// replica that spawned a sandbox runs that session's exit watcher
+// (Spawner.WaitExit → NotifyExit), so when that replica crashes or is rolled
+// no other replica ever observes the exit. The read paths (list/detail)
+// already downgrade the display copy at render time, but nothing was
+// persisted and nothing was broadcast: subscribed clients never saw the
+// session_updated event and the shared store drifted at "active" until the
+// next daemon flush or reconcile. This sweep closes the gap symmetric to
+// ReconcileStartingSessions: it resolves liveness cluster-wide via
+// Spawner.RunningSet (one pod List) with a per-session Running fallback
+// downgrades interactive "active" sessions with no live sandbox,
+// publishes the transition and revokes this replica's session tokens
+// (mirroring NotifyExit). Automated (ARC) sessions are excluded — their
+// daemons are not hub-managed — as is every session on a replica with no
+// Spawner.
+//
+// The sweep is fail-open like the read paths: when the spawner implements
+// RunningSetProvider and RunningSet fails, the tick is skipped rather than
+// falling back to per-session probes. Those probe the same API and read false
+// on transient errors too, so during an apiserver brownout/rollout the sweep
+// would otherwise persist+broadcast a mass active→paused downgrade and revoke
+// tokens for perfectly live sessions. The per-session fallback remains only
+// for spawners without RunningSet (LocalSpawner).
+//
+// minAge mirrors ReconcileStartingSessions: when > 0, sessions whose
+// UpdatedAt is newer than minAge are left alone so a restarting web replica
+// does not race a peer that is still provisioning (or a pod still
+// materializing right after its spawn settled). 0 settles everything.
+func (s *Server) ReconcileActiveSandboxes(minAge time.Duration) {
+	if s.spawner == nil {
+		return
+	}
+	ctx := context.Background()
+	metas := s.listSessionMetas(ctx)
+	// Fail open: a failed cluster-wide liveness probe means "cannot tell",
+	// not "sandbox is gone" (see the method doc).
+	liveSet, ok := s.runningSetStrict(ctx)
+	if !ok {
+		log.Printf("hub reconcile active: liveness probe failed; skipping sweep (apiserver unreachable is not sandbox-gone)")
+		return
+	}
+	// Spawners without RunningSetProvider keep the per-session fallback;
+	// runningSetStrict only returns a nil set in that case.
+	running := liveSet
+	if running == nil {
+		running = s.runningSet(ctx, metas)
+	}
+	downgraded := 0
+	for i := range metas {
+		if metas[i].Status != sessions.StatusActive || metas[i].SessionKind.IsAutomated() {
+			continue
+		}
+		if running[metas[i].SessionID] {
+			continue
+		}
+		if minAge > 0 && metas[i].UpdatedAt != "" {
+			if ts, terr := time.Parse(time.RFC3339, metas[i].UpdatedAt); terr == nil && time.Since(ts) < minAge {
+				continue
+			}
+		}
+		id := metas[i].SessionID
+		updated, err := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil || existing.Status != sessions.StatusActive || existing.SessionKind.IsAutomated() {
+				return nil, nil
+			}
+			// Liveness is re-checked inside the guarded update: the listing above
+			// is a snapshot, and pausing a sandbox that came back (or that a peer
+			// just finished spawning) would take a live agent down. The per-session
+			// probe is cheap because it only runs for the few candidates.
+			if s.spawner.Running(existing.SessionID) {
+				return nil, nil
+			}
+			existing.Status = sessions.StatusPaused
+			existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			return existing, nil
+		})
+		if err != nil {
+			log.Printf("hub reconcile active %s: %v", id, err)
+			continue
+		}
+		if updated == nil {
+			continue
+		}
+		s.tokens.Revoke(id)
+		updated.Running = false
+		s.broadcastSessionUpdate(updated)
+		downgraded++
+	}
+	if downgraded > 0 {
+		log.Printf("hub reconcile: downgraded %d active session(s) whose sandbox is no longer running", downgraded)
 	}
 }
 
@@ -1215,7 +1322,7 @@ func (s *Server) handleRejoinSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.spawner == nil {
 		// --role=web (issue #520): fail closed instead of nil-dereferencing.
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session rejoin is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session rejoin is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	if s.spawner.Running(id) {
@@ -1564,7 +1671,7 @@ func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if s.spawner == nil {
 		// --role=web (issue #520): fail closed instead of nil-dereferencing.
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session pause is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session pause is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	if ep, ok := s.spawner.Endpoint(id); ok {
@@ -1590,7 +1697,7 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if s.spawner == nil {
 		// --role=web (issue #520): fail closed instead of nil-dereferencing.
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session close is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session close is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	if ep, ok := s.spawner.Endpoint(id); ok {
@@ -1650,7 +1757,7 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	if s.spawner == nil {
 		// --role=web (issue #520): a fork must spawn a sandbox; fail closed
 		// instead of nil-dereferencing before anything is persisted.
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session fork is unavailable on this replica (role=web runs no spawner)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session fork is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
 	srcID := r.PathValue("id")

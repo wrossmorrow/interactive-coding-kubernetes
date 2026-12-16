@@ -4,9 +4,10 @@
        (POST /webhooks/github, HMAC-verified locally), and runs the outbound
        Slack notifier. Its HTTP surface is the webhook receiver plus /healthz
        and /readyz only; web replicas proxy deliveries here (hub Deployment's
-       --ingestor-url loop). Wake-up sweeps do NOT run here or in the web
-       replicas: wake delivery needs a Spawner, which neither split role
-       builds (the hub logs a startup warning). The render only exists with
+       --ingestor-url loop). Wake-up polling does NOT run in the split
+       topology: the ingestor builds no Spawner, and web replicas build one
+       but N of them would duplicate every wake-up (deferred to a follow-up;
+       the hub logs a startup warning). The render only exists with
        hub.ingestor.enabled=true (guarded in deployment.yaml). */}}
 {{- if (((.Values.hub).ingestor).enabled | default false) }}
 {{- $ingestorImageRepo := (.Values.hub.ingestor).image | default dict -}}
@@ -38,12 +39,13 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "k8s-agents.serviceAccountName" . }}
-      {{- /* The ingestor role builds no k8s client (it breaks out of the
-             spawner switch and constructs no informers): do not mount the
-             hub ServiceAccount token, which holds sandbox-namespace pod /
-             secret / networkpolicy verbs this role never uses. The probes
-             are kubelet HTTP GETs and need no token. */}}
+      {{- /* Dedicated zero-permission ServiceAccount (see serviceaccount.yaml):
+             the ingestor role builds no k8s client (it breaks out of the
+             spawner switch and constructs no informers), so it references
+             neither the hub ServiceAccount — which holds sandbox-namespace
+             pod / secret / networkpolicy verbs it never uses — nor a token at
+             all. The probes are kubelet HTTP GETs and need no token. */}}
+      serviceAccountName: {{ include "k8s-agents.ingestorName" . }}
       automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -111,6 +113,15 @@ spec:
             - name: http
               containerPort: {{ .Values.service.port }}
               protocol: TCP
+          {{- /* GitHub App key mount: the board sweep mints installation
+                 tokens from this key; without the mount the env var above
+                 points at a missing file and App auth fails at startup. */}}
+          {{- if .Values.wakeup.githubAppSecretName }}
+          volumeMounts:
+            - name: gh-app-key
+              mountPath: /run/secrets/gh-app
+              readOnly: true
+          {{- end }}
           {{- if .Values.hub.startupProbe.enabled }}
           startupProbe:
             httpGet:
@@ -135,15 +146,15 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      {{- if .Values.wakeup.githubAppSecretName }}
       volumes:
-        {{- if .Values.wakeup.githubAppSecretName }}
         - name: gh-app-key
           secret:
             secretName: {{ .Values.wakeup.githubAppSecretName }}
             items:
               - key: {{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}
                 path: {{ .Values.wakeup.githubAppKeyFile | default "private-key.pem" }}
-        {{- end }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

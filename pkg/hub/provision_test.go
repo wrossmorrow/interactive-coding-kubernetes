@@ -437,6 +437,9 @@ func TestProvisionTimeoutStillSettlesSession(t *testing.T) {
 // TestBootReconcileStartingSessions verifies the startup sweep re-settles
 // sessions stranded at "starting" by a previous hub run: a surviving live
 // sandbox becomes active, an orphaned session becomes paused with Error set.
+// It also pins the issue-#525 grace window: with minAge > 0, a starting
+// session whose UpdatedAt is inside the window is left untouched (a
+// restarting web replica must not race a peer's in-flight provisioning).
 func TestBootReconcileStartingSessions(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
@@ -448,15 +451,29 @@ func TestBootReconcileStartingSessions(t *testing.T) {
 
 	ctx := context.Background()
 	now := time.Now().UTC().Format(time.RFC3339)
+	old := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
 	for _, id := range []string{"orphan-starting", "survivor-starting"} {
-		meta := &sessions.Metadata{SessionID: id, Status: sessions.StatusStarting, StartedAt: now, UpdatedAt: now}
+		meta := &sessions.Metadata{SessionID: id, Status: sessions.StatusStarting, StartedAt: old, UpdatedAt: old}
 		if err := srv.state.Save(ctx, meta); err != nil {
 			t.Fatal(err)
 		}
 	}
 	sp.setRunning("survivor-starting")
+	// A session updated within the grace window must survive a minAge sweep.
+	fresh := &sessions.Metadata{SessionID: "fresh-starting", Status: sessions.StatusStarting, StartedAt: now, UpdatedAt: now}
+	if err := srv.state.Save(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
 
-	srv.ReconcileStartingSessions()
+	srv.ReconcileStartingSessions(time.Minute)
+
+	freshMeta, err := srv.state.Get(ctx, "fresh-starting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if freshMeta.Status != sessions.StatusStarting {
+		t.Fatalf("fresh starting session was settled to %q inside the grace window, want starting", freshMeta.Status)
+	}
 
 	orphan, err := srv.state.Get(ctx, "orphan-starting")
 	if err != nil {
@@ -474,6 +491,17 @@ func TestBootReconcileStartingSessions(t *testing.T) {
 	}
 	if survivor.Status != sessions.StatusActive {
 		t.Fatalf("surviving starting session reconciled to %q, want active", survivor.Status)
+	}
+
+	// minAge = 0 is the immediate single-process sweep: the fresh session is
+	// settled too (orphaned — the gated spawner reports nothing running).
+	srv.ReconcileStartingSessions(0)
+	freshMeta, err = srv.state.Get(ctx, "fresh-starting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if freshMeta.Status != sessions.StatusPaused {
+		t.Fatalf("fresh starting session with minAge=0 reconciled to %q, want paused", freshMeta.Status)
 	}
 }
 
