@@ -10603,6 +10603,66 @@ test("buildFlowDAG merges the record + live overlay into one deployed node and o
   assert.equal(rel.live.running, "2.0.0", "the live running_version is the matched running version");
 });
 
+test("buildFlowDAG links a live-only v-less image tag to its v-prefixed release (issue #508)", async () => {
+  const env = await flowModelEnv();
+  const board = flowDeployBoard();
+  board.deployments = { "alpha/repo": [{
+    environment: "prod", version: "2.0.0", image_tag: "2.0.0",
+    namespace: "apps", kind: "deployment", name: "alpha-repo",
+    ready_replicas: 1, desired_replicas: 1, health: "healthy",
+    observed_at: "2025-01-21T00:05:00Z",
+  }] };
+  const d = flowDAG(env, board, "alpha/repo");
+  const dep = flowNodesOf(d, "deployed");
+  assert.equal(dep.length, 1, "the v-less image tag resolves to the v-prefixed release");
+  assert.equal(dep[0].id, "deployed:prod:v2.0.0");
+  assert.equal(dep[0].epoch, flowNodesOf(d, "release")[0].epoch, "the node lands in the resolved release band");
+  const edges = flowEdgesOf(d, "release_to_deployed");
+  assert.equal(edges.length, 1);
+  assert.equal(edges[0].from, "release:v2.0.0");
+  assert.equal(edges[0].to, "deployed:prod:v2.0.0");
+  const rel = flowNodesOf(d, "release")[0];
+  assert.equal(rel.live.tone, "ok", "LIVE pill lands on the resolved release");
+  assert.equal(rel.live.running, "2.0.0", "the pill names the observed running version");
+});
+
+test("buildFlowDAG matches a live-only summary by version alone, tolerating the v prefix (issue #508)", async () => {
+  const env = await flowModelEnv();
+  const board = flowDeployBoard();
+  board.deployments = { "alpha/repo": [{
+    environment: "prod", version: "v2.0.0", health: "progressing",
+    ready_replicas: 1, desired_replicas: 2, observed_at: "2025-01-21T00:05:00Z",
+  }] };
+  const d = flowDAG(env, board, "alpha/repo");
+  const dep = flowNodesOf(d, "deployed");
+  assert.equal(dep.length, 1, "the running version alone links the node");
+  assert.equal(dep[0].id, "deployed:prod:v2.0.0");
+  assert.equal(dep[0].status, "progressing");
+  assert.equal(flowEdgesOf(d, "release_to_deployed").length, 1);
+});
+
+test("buildFlowDAG drops a v-prefix-only mismatch from the deployed node title (issue #508)", async () => {
+  const env = await flowModelEnv();
+  const board = flowDeployBoard();
+  board.deployments = { "alpha/repo": [{
+    tag: "v0.0.74", version: "0.0.74", environment: "prod", status: "verified",
+    health: "healthy", ready_replicas: 1, desired_replicas: 1,
+    image_tag: "0.0.74", observed_at: "2025-01-21T00:05:00Z",
+  }] };
+  // No v0.0.74 release in this board: nothing to link, but the title helper
+  // must not render a redundant "· running" suffix for a v-only difference.
+  assert.equal(env.context.flowDeployTitle(board.deployments["alpha/repo"][0], "v0.0.74"), "v0.0.74 → prod");
+  assert.equal(env.context.flowDeployTitle({ version: "1.4.0" }, "v1.2.3"), "v1.2.3 · running 1.4.0");
+  // The same summary against a matching release renders one deployed node
+  // with the tag's representation and a LIVE pill.
+  board.tags["alpha/repo"].push({ tag: "v0.0.74", name: "v0.0.74", published_at: "", html_url: "" });
+  const d = flowDAG(env, board, "alpha/repo");
+  const dep = flowNodesOf(d, "deployed").find((n) => n.id === "deployed:prod:v0.0.74");
+  assert.ok(dep, "the record links to its v-prefixed release");
+  assert.equal(flowEdgesOf(d, "release_to_deployed").some((e) => e.to === "deployed:prod:v0.0.74"), true);
+  assert.equal(JSON.parse(JSON.stringify(flowNodesOf(d, "release").find((n) => n.label === "v0.0.74"))).live.running, "0.0.74");
+});
+
 test("buildFlowDAG emits zero deployed nodes/edges and byte-identical output without deployment data (issue #498)", async () => {
   const env = await flowModelEnv();
   const board = flowDeployBoard();

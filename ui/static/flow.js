@@ -81,12 +81,40 @@ function flowDeployIsLive(d) {
   return Boolean(String((d && d.health) || "").trim() || String((d && d.observed_at) || "").trim());
 }
 
+// flowStripV: drop one leading "v" so a GitHub release tag ("v0.0.74") and
+// the v-less Kubernetes image tag / Helm app.kubernetes.io/version value
+// ("0.0.74") compare equal (issue #508).
+function flowStripV(v) {
+  return String(v || "").trim().replace(/^v/, "");
+}
+
+// flowResolveTag: resolve a deployment summary's candidate tag strings
+// against a release-tag-keyed Map, tolerating the v-prefix mismatch between
+// release tags and Kubernetes image tags (issue #508). For each candidate
+// (d.tag, d.version, d.image_tag — in the caller's order, empties skipped)
+// try the string verbatim, then "v"+cand, then cand with its leading "v"
+// stripped; return the matched Map key (the real release tag) or "". Exact
+// matches always win, so payloads that already line up render unchanged.
+function flowResolveTag(cands, index) {
+  for (const raw of cands || []) {
+    const cand = String(raw || "").trim();
+    if (!cand) continue;
+    for (const key of [cand, `v${cand}`, cand.replace(/^v/, "")]) {
+      if (key && index.has(key)) return key;
+    }
+  }
+  return "";
+}
+
 // flowDeployTitle: the deployed node's second line — "<tag> → <env>",
-// naming the running version when it differs from the tag.
+// naming the running version when it genuinely differs from the tag. The
+// comparison ignores a leading "v" (issue #508) so a tag "v0.0.74" merged
+// with the live running_version "0.0.74" renders as one version, never a
+// redundant "v0.0.74 · running 0.0.74" mismatch.
 function flowDeployTitle(d, tag) {
   const env = String((d && d.environment) || "").trim();
   const running = String((d && (d.version || d.image_tag)) || "").trim();
-  const base = running && running !== tag ? `${tag} · running ${running}` : tag;
+  const base = running && flowStripV(running) !== flowStripV(tag) ? `${tag} · running ${running}` : tag;
   return env ? `${base} → ${env}` : base;
 }
 
@@ -523,12 +551,11 @@ function buildFlowDAG(boardData, repo, opts) {
   const seenDeployed = new Set();
   for (const d of depSummaries) {
     if (!d || typeof d !== "object") continue;
-    let tag = String(d.tag || "").trim();
-    if (!tag) {
-      const it = String(d.image_tag || "").trim();
-      if (it && epochIdxByTag.has(it)) tag = it;
-    }
-    if (!tag || !releaseNodeByTag.has(tag)) continue;
+    // The stored tag, live running_version and observed image tag are all
+    // candidate release identities; the v-prefix of the release tag wins
+    // (issue #508), so the node id and the release edge use the resolved tag.
+    const tag = flowResolveTag([d.tag, d.version, d.image_tag], releaseNodeByTag);
+    if (!tag) continue;
     const env = String(d.environment || "").trim();
     if (!env) continue;
     const id = `deployed:${env}:${tag}`;
@@ -554,10 +581,10 @@ function buildFlowDAG(boardData, repo, opts) {
   // health, falling back to the record status (flowDeployTone).
   for (const d of depSummaries) {
     if (!d || typeof d !== "object") continue;
-    const tag = String(d.tag || "").trim();
     const running = String(d.version || "").trim();
     const image = String(d.image_tag || "").trim();
-    const node = releaseNodeByTag.get(tag) || (running && releaseNodeByTag.get(running)) || (image && releaseNodeByTag.get(image));
+    const tag = flowResolveTag([d.tag, running, image], releaseNodeByTag);
+    const node = tag ? releaseNodeByTag.get(tag) : null;
     if (!node || node.live) continue;
     node.live = {
       tone: flowDeployTone(d),

@@ -305,3 +305,141 @@ func TestBoardWorkloadMerge(t *testing.T) {
 		}
 	}
 }
+
+// TestWorkloadVersionVPrefixNormalization pins issue #508: a live workload
+// reporting a v-less running_version ("0.0.74") against a stored release tag
+// ("v0.0.74") must not split one release across two representations — the
+// merged payload keeps the tag's representation on the version field, while
+// a genuinely different running version still wins verbatim. Live-only
+// entries (no stored record, hence no tag to contradict) keep the live
+// version as-is, and the nil-source records-only path is untouched.
+func TestWorkloadVersionVPrefixNormalization(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	if err := store.Save(context.Background(), "org/repo", "v0.0.74", "prod", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v0.0.74", Environment: "prod", Status: "verified",
+		Version: "0.0.74", RunURL: "https://ci.example.com/run/1", UpdatedAt: "2026-12-15T10:00:00Z",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			// Same release as the stored tag, v-prefix dropped by the image tag.
+			Repo: "org/repo", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "0.0.74", ImageTag: "0.0.74", ReadyReplicas: 1, DesiredReplicas: 1,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+		{
+			// Live-only: no stored record, so no tag to align with.
+			Repo: "org/live-only", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "live",
+			RunningVersion: "0.10.2", ImageTag: "0.10.2", ReadyReplicas: 2, DesiredReplicas: 2,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, store, src)
+
+	get := func(path string) []byte {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "localhost"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: got %d: %s", path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+
+	// GET /api/deployments: merged view carries the stored tag's version.
+	var body struct {
+		Deployments []hub.DeploymentView `json:"deployments"`
+	}
+	if err := json.Unmarshal(get("/api/deployments"), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Deployments) < 1 {
+		t.Fatalf("expected at least the merged view, got %d views", len(body.Deployments))
+	}
+	var merged *hub.DeploymentView
+	for i := range body.Deployments {
+		if body.Deployments[i].Repo == "org/repo" {
+			merged = &body.Deployments[i]
+		}
+	}
+	if merged == nil {
+		t.Fatal("org/repo view missing")
+	}
+	if merged.Version != "v0.0.74" {
+		t.Errorf("v-prefix-only difference must keep the tag representation, got version %q", merged.Version)
+	}
+	if merged.Workload == nil || merged.Workload.RunningVersion != "0.0.74" {
+		t.Errorf("the live overlay keeps the observed running_version, got %+v", merged.Workload)
+	}
+
+	// GET /api/board: the summary aligns the same way.
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(get("/api/board"), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != 1 || sums[0].Tag != "v0.0.74" || sums[0].Version != "v0.0.74" {
+		t.Fatalf("board summary must align version with the tag, got %+v", sums)
+	}
+	liveOnly := board.Deployments["org/live-only"]
+	if len(liveOnly) != 1 || liveOnly[0].Version != "0.10.2" || liveOnly[0].Tag != "" {
+		t.Fatalf("live-only summary keeps the live version, got %+v", liveOnly)
+	}
+}
+
+// TestWorkloadVersionVPrefixNormalizationInverse covers the other direction
+// (issue #508): a stored v-less tag ("0.0.74") merged with a live
+// running_version carrying the prefix ("v0.0.74") stays on the stored
+// representation, and a genuinely different running version still overrides.
+func TestWorkloadVersionVPrefixNormalizationInverse(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	if err := store.Save(context.Background(), "org/vless", "0.0.74", "prod", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/vless", Tag: "0.0.74", Environment: "prod", Status: "verified",
+		Version: "0.0.74", UpdatedAt: "2026-12-15T10:00:00Z",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(context.Background(), "org/other", "v1.0.0", "prod", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/other", Tag: "v1.0.0", Environment: "prod", Status: "verified",
+		Version: "1.0.0", UpdatedAt: "2026-12-15T10:00:00Z",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{Repo: "org/vless", Environment: "prod", RunningVersion: "v0.0.74", ImageTag: "v0.0.74",
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z"},
+		{Repo: "org/other", Environment: "prod", RunningVersion: "1.2.0", ImageTag: "v1.2.0",
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z"},
+	}}
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/deployments", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Deployments []hub.DeploymentView `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	byRepo := map[string]hub.DeploymentView{}
+	for _, v := range body.Deployments {
+		byRepo[v.Repo] = v
+	}
+	if got := byRepo["org/vless"].Version; got != "0.0.74" {
+		t.Errorf("v-less tag must keep its representation, got version %q", got)
+	}
+	if got := byRepo["org/other"].Version; got != "1.2.0" {
+		t.Errorf("a genuinely different running version still wins, got %q", got)
+	}
+}
