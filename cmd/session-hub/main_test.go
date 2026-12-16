@@ -13,7 +13,9 @@ import (
 
 	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -709,6 +711,88 @@ func TestStartReconcileLoop(t *testing.T) {
 	for _, g := range gotGraces {
 		if g != webReconcileGrace {
 			t.Fatalf("sweep invoked with grace %v, want webReconcileGrace (%v)", g, webReconcileGrace)
+		}
+	}
+}
+
+// sweepSpawner is a minimal hub.Spawner whose liveness is set per session id;
+// it backs the newReconcileSweep test.
+type sweepSpawner struct {
+	mu      sync.Mutex
+	running map[string]bool
+}
+
+func (s *sweepSpawner) Spawn(context.Context, hub.SpawnSpec) (string, error) {
+	return "", errors.New("not implemented")
+}
+func (s *sweepSpawner) Endpoint(id string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running[id] {
+		return "http://127.0.0.1:9", true
+	}
+	return "", false
+}
+func (s *sweepSpawner) Running(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running[id]
+}
+func (s *sweepSpawner) WaitExit(context.Context, string) {}
+func (s *sweepSpawner) Stop(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.running, id)
+	return nil
+}
+func (s *sweepSpawner) CloseAll() error { return nil }
+func (s *sweepSpawner) setRunning(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running[id] = true
+}
+
+// TestNewReconcileSweep pins the wiring the boot path and the periodic
+// role=web loop share (issue #525 review): one closure must run BOTH the
+// stranded-"starting" settle and the live-session ("active" with no sandbox)
+// downgrade, each with the same grace window.
+func TestNewReconcileSweep(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := state.NewBlobStateStore(store)
+	sp := &sweepSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, StateStore: st})
+
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+	for id, status := range map[string]sessions.Status{
+		"stale-starting": sessions.StatusStarting,
+		"orphan-active":  sessions.StatusActive,
+		"live-active":    sessions.StatusActive,
+	} {
+		meta := &sessions.Metadata{SessionID: id, Status: status, StartedAt: old, UpdatedAt: old}
+		if err := st.Save(ctx, meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sp.setRunning("live-active")
+
+	newReconcileSweep(srv)(0)
+
+	for id, want := range map[string]sessions.Status{
+		"stale-starting": sessions.StatusPaused,
+		"orphan-active":  sessions.StatusPaused,
+		"live-active":    sessions.StatusActive,
+	} {
+		meta, err := st.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Status != want {
+			t.Fatalf("%s reconciled to %q, want %q", id, meta.Status, want)
 		}
 	}
 }

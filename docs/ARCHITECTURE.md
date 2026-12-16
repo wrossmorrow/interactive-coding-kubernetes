@@ -242,6 +242,18 @@ GCS/Postgres, not in-process:
   `hub.ingestor.enabled`.
 - **Stateless auth**: `SESSION_TOKEN_SIGNING_KEY` makes per-session tokens
   verifiable across replicas.
+- **Crash reconcile sweep** (`Server.ReconcileStartingSessions` +
+  `Server.ReconcileActiveSandboxes`, issues #520/#525): sandbox lifecycle
+  transitions are replica-local — only the replica that spawned a sandbox
+  runs its `Spawner.WaitExit` → `NotifyExit` watcher — so a crashed or rolled
+  replica would otherwise leave the shared store claiming `active` for a
+  sandbox nobody watches (the read paths downgrade only their own response
+  copy). Every role that builds a Spawner therefore runs a grace-windowed
+  sweep (`--role=web` re-runs it on a timer) that re-settles stranded
+  `starting` rows and persists the `active` → `paused` downgrade for
+  interactive sessions with no live sandbox, resolved cluster-wide via
+  `Spawner.RunningSet`, publishing `session_updated` and revoking the
+  replica's session tokens on the transition.
 
 ## Kubernetes event surface
 

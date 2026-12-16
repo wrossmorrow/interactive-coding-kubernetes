@@ -630,13 +630,25 @@ func main() {
 	// until some later boot or peer settles them, so web also re-runs the
 	// sweep on a timer (the conditional Update in the settle path makes
 	// repeated sweeps race-safe).
+	//
+	// The symmetric gap for live sessions is swept by the same loop
+	// (ReconcileActiveSandboxes, issue #525 review): only the replica that
+	// spawned a sandbox runs its exit watcher (Spawner.WaitExit →
+	// NotifyExit), so if that replica crashes or is rolled while its sandbox
+	// is running no replica ever persisted the transition or broadcast
+	// session_updated — the store stayed at "active" and subscribers never
+	// heard about the exit, while each replica's read paths silently
+	// downgraded only their own response copy. The sweep resolves liveness
+	// cluster-wide (RunningSet = one pod List) and persists/broadcasts the
+	// active → paused downgrade, revoking this replica's session tokens.
+	reconcile := newReconcileSweep(srv)
 	switch hubRole {
 	case "all":
-		srv.ReconcileStartingSessions(0)
+		reconcile(0)
 	case "web":
-		srv.ReconcileStartingSessions(webReconcileGrace)
+		reconcile(webReconcileGrace)
 		// Never-closed stop channel: the sweep lives for the process lifetime.
-		go startReconcileLoop(srv.ReconcileStartingSessions, webReconcileSweepInterval, webReconcileGrace, make(chan struct{}))
+		go startReconcileLoop(reconcile, webReconcileSweepInterval, webReconcileGrace, make(chan struct{}))
 	}
 
 	// Explicit 0 disables caching; a zero hub value defaults to 15m, so the
@@ -1120,6 +1132,19 @@ func envDuration(key string, def time.Duration) time.Duration {
 	return d
 }
 
+// newReconcileSweep bundles the two crash-reconcile sweeps behind one closure
+// so the boot sweep and the periodic web sweep (startReconcileLoop) run the
+// same pair: stranded "starting" rows are re-settled and interactive "active"
+// rows whose sandbox is gone cluster-wide are downgraded, persisted and
+// broadcast (issue #525 review). minAge is the grace window: > 0 skips rows
+// updated inside it (a restarting web replica must not race a peer).
+func newReconcileSweep(srv *hub.Server) func(minAge time.Duration) {
+	return func(minAge time.Duration) {
+		srv.ReconcileStartingSessions(minAge)
+		srv.ReconcileActiveSandboxes(minAge)
+	}
+}
+
 // webReconcileGrace is how old a "starting" session must be before a
 // restarting role=web replica settles it (issue #525): within the window a
 // peer replica may still be running the detached provisioning goroutine, so
@@ -1127,15 +1152,17 @@ func envDuration(key string, def time.Duration) time.Duration {
 const webReconcileGrace = 5 * time.Minute
 
 // webReconcileSweepInterval is how often a role=web replica re-runs the
-// grace-windowed starting-session sweep: a replica that crashes between the
-// 201 and the provisioning goroutine flipping the session off "starting"
-// would otherwise strand the row at "starting" indefinitely (no later boot
-// happens to settle it), so peers settle it on their next tick.
+// grace-windowed reconcile sweep: a replica that crashes between the 201 and
+// the provisioning goroutine flipping the session off "starting" would
+// otherwise strand the row at "starting" indefinitely (no later boot happens
+// to settle it), and a replica holding an exit watcher would never report the
+// exit of its sandbox — so peers settle both on their next tick.
 const webReconcileSweepInterval = time.Minute
 
-// startReconcileLoop re-runs the starting-session sweep on a timer until stop
-// is closed (issue #525 review): sweep is typically
-// (*hub.Server).ReconcileStartingSessions, invoked with grace each tick.
+// startReconcileLoop re-runs the reconcile sweep on a timer until stop is
+// closed (issue #525 review): sweep is the boot-time sweep closure (both
+// ReconcileStartingSessions and ReconcileActiveSandboxes), invoked with the
+// grace window each tick.
 func startReconcileLoop(sweep func(minAge time.Duration), interval, grace time.Duration, stop <-chan struct{}) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

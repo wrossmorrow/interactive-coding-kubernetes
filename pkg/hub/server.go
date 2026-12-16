@@ -1136,6 +1136,79 @@ func (s *Server) ReconcileStartingSessions(minAge time.Duration) {
 	}
 }
 
+// ReconcileActiveSandboxes persists the active → paused downgrade for
+// interactive sessions whose sandbox is gone (issue #525 review): only the
+// replica that spawned a sandbox runs that session's exit watcher
+// (Spawner.WaitExit → NotifyExit), so when that replica crashes or is rolled
+// no other replica ever observes the exit. The read paths (list/detail)
+// already downgrade the display copy at render time, but nothing was
+// persisted and nothing was broadcast: subscribed clients never saw the
+// session_updated event and the shared store drifted at "active" until the
+// next daemon flush or reconcile. This sweep closes the gap symmetric to
+// ReconcileStartingSessions: it resolves liveness cluster-wide via
+// Spawner.RunningSet (one pod List) with a per-session Running fallback,
+// downgrades interactive "active" sessions with no live sandbox, publishes
+// the transition and revokes this replica's session tokens (mirroring
+// NotifyExit). Automated (ARC) sessions are excluded — their daemons are not
+// hub-managed — as is every session on a replica with no Spawner.
+//
+// minAge mirrors ReconcileStartingSessions: when > 0, sessions whose
+// UpdatedAt is newer than minAge are left alone so a restarting web replica
+// does not race a peer that is still provisioning (or a pod still
+// materializing right after its spawn settled). 0 settles everything.
+func (s *Server) ReconcileActiveSandboxes(minAge time.Duration) {
+	if s.spawner == nil {
+		return
+	}
+	ctx := context.Background()
+	metas := s.listSessionMetas(ctx)
+	running := s.runningSet(ctx, metas)
+	downgraded := 0
+	for i := range metas {
+		if metas[i].Status != sessions.StatusActive || metas[i].SessionKind.IsAutomated() {
+			continue
+		}
+		if running[metas[i].SessionID] {
+			continue
+		}
+		if minAge > 0 && metas[i].UpdatedAt != "" {
+			if ts, terr := time.Parse(time.RFC3339, metas[i].UpdatedAt); terr == nil && time.Since(ts) < minAge {
+				continue
+			}
+		}
+		id := metas[i].SessionID
+		updated, err := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil || existing.Status != sessions.StatusActive || existing.SessionKind.IsAutomated() {
+				return nil, nil
+			}
+			// Liveness is re-checked inside the guarded update: the listing above
+			// is a snapshot, and pausing a sandbox that came back (or that a peer
+			// just finished spawning) would take a live agent down. The per-session
+			// probe is cheap because it only runs for the few candidates.
+			if s.spawner.Running(existing.SessionID) {
+				return nil, nil
+			}
+			existing.Status = sessions.StatusPaused
+			existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			return existing, nil
+		})
+		if err != nil {
+			log.Printf("hub reconcile active %s: %v", id, err)
+			continue
+		}
+		if updated == nil {
+			continue
+		}
+		s.tokens.Revoke(id)
+		updated.Running = false
+		s.broadcastSessionUpdate(updated)
+		downgraded++
+	}
+	if downgraded > 0 {
+		log.Printf("hub reconcile: downgraded %d active session(s) whose sandbox is no longer running", downgraded)
+	}
+}
+
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	meta, err := s.loadMetadata(r.Context(), id)
