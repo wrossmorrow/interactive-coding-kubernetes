@@ -259,6 +259,7 @@ type fields struct {
 	reason      string // egress denial reason code
 	deployment  string // deployment tag/environment summary
 	link        string // hub session deep link (empty when no PublicURL/session)
+	taskLink    string // hub board task deep link (empty when no PublicURL/repo/PR/issue)
 }
 
 // handle processes one event: filter first (cheap), then the leader gate,
@@ -358,6 +359,7 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			f.issueNumber = p.Session.IssueNumbers[0]
 		}
 		f.link = n.sessionLink(f.sessionID)
+		f.taskLink = n.taskLink(f.repo, f.prNumber, f.issueNumber)
 		return f, true
 	case "egress_denied":
 		if !n.filters[FilterEgressDenied] {
@@ -413,6 +415,25 @@ func (n *Notifier) sessionLink(sessionID string) string {
 		return ""
 	}
 	return n.publicURL + "/#s/" + sessionID
+}
+
+// taskLink builds the hub deep link to a board task card (the SPA opens
+// tasks at <publicURL>/#task/<repo>/pr:<N> or .../issue:<N>) when a public
+// URL is configured and the session carries a PR or issue anchor. PR wins
+// over issue to mirror cardKey() precedence in ui/static/board.js, otherwise
+// the anchor would never match a card and the view would silently fall back
+// to the list. The repo is validated before it reaches the URL.
+func (n *Notifier) taskLink(repo string, prNumber, issueNumber int) string {
+	if n.publicURL == "" || !validRepoSlug(repo) {
+		return ""
+	}
+	if prNumber > 0 {
+		return fmt.Sprintf("%s/#task/%s/pr:%d", n.publicURL, repo, prNumber)
+	}
+	if issueNumber > 0 {
+		return fmt.Sprintf("%s/#task/%s/issue:%d", n.publicURL, repo, issueNumber)
+	}
+	return ""
 }
 
 // ensureLeader reports whether this replica may post. No lock = always the
@@ -759,6 +780,15 @@ func slackPayload(eventType string, f fields) map[string]any {
 		// daemon state without a length cap (only the request body limit
 		// applies), so cap it like the other dynamic section lines.
 		lines = append(lines, fmt.Sprintf("*Repo:* %s", oneLine(slackEscape(f.repo), 256)))
+	}
+	if f.taskLink != "" {
+		label := "Open task"
+		if f.prNumber <= 0 && f.issueNumber > 0 {
+			label = fmt.Sprintf("Open issue #%d", f.issueNumber)
+		} else if f.prNumber > 0 {
+			label = fmt.Sprintf("Open task #%d", f.prNumber)
+		}
+		lines = append(lines, fmt.Sprintf("<%s|%s>", f.taskLink, label))
 	}
 	if f.link != "" {
 		lines = append(lines, fmt.Sprintf("<%s|Open session>", f.link))
