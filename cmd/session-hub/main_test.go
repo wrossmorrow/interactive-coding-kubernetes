@@ -508,3 +508,32 @@ func TestParseDeployWatchSpecs(t *testing.T) {
 		}
 	})
 }
+
+// TestParseHubRole covers the --role flag parsing/validation (issue #520):
+// the default/empty value preserves today's single-process startup path
+// ("all"), the two split roles parse case-insensitively with surrounding
+// whitespace tolerated, and anything else is a startup error.
+func TestParseHubRole(t *testing.T) {
+	t.Parallel()
+	valid := []struct {
+		raw  string
+		want string
+	}{
+		{"", "all"},                // flag default: today's behavior, unchanged
+		{"all", "all"},             // explicit all
+		{"  ALL  ", "all"},         // case-insensitive + trimmed
+		{"web", "web"},             // stateless reader role
+		{" ingEstor ", "ingestor"}, // writer role
+	}
+	for _, tc := range valid {
+		got, err := parseHubRole(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("parseHubRole(%q) = %q, %v; want %q, nil", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"readers", "writer", "web-ingestor", "none"} {
+		if got, err := parseHubRole(bad); err == nil {
+			t.Errorf("parseHubRole(%q) = %q, nil; want error", bad, got)
+		}
+	}
+}

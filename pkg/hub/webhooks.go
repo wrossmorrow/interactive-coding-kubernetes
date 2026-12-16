@@ -335,6 +335,14 @@ func parseGitHubWebhookEvent(eventType string, raw []byte) (GitHubWebhookEvent, 
 // parsing happens. Unknown events are acknowledged with 200 so GitHub does
 // not retry them.
 func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	if s.ingestorURL != "" {
+		// --role=web (issue #520): forward the delivery verbatim to the
+		// ingestor writer replica so its own HMAC verification runs on the
+		// exact raw body bytes GitHub signed (no re-signing here; see
+		// proxyGitHubWebhook).
+		s.proxyGitHubWebhook(w, r)
+		return
+	}
 	secret := s.githubWebhookSecret
 	if secret == "" {
 		// Fail closed: the route is registered but inert until a secret
@@ -404,5 +412,13 @@ func (s *Server) dispatchGitHubWebhook(r *http.Request, ev GitHubWebhookEvent) {
 	log.Printf("github webhook: event=%s delivery=%s repo=%s", ev.Type, ev.DeliveryID, ev.Repo)
 	if s.githubWebhookHandler != nil {
 		s.githubWebhookHandler(r.Context(), ev)
+		return
 	}
+	// No handler (issue #520): this replica cannot ingest the delivery — a
+	// --role=web replica runs no TaskWatcher, so a secret-configured local
+	// receiver without --ingestor-url would HMAC-verify, ack 200, and
+	// silently discard the event while GitHub stops retrying (board goes
+	// stale). Log loudly: cmd/session-hub fails that misconfiguration at
+	// startup, but ad-hoc server configs can still land here.
+	log.Printf("WARNING: github webhook delivery %s (event=%s repo=%s) ACKed but DISCARDED: no webhook handler is configured on this replica (web replicas need --ingestor-url)", ev.DeliveryID, ev.Type, ev.Repo)
 }

@@ -41,6 +41,8 @@ import (
 func main() {
 	var (
 		addr                     = flag.String("addr", envOr("SESSION_HUB_ADDR", "127.0.0.1:8787"), "HTTP listen address")
+		role                     = flag.String("role", envOr("SESSION_HUB_ROLE", "all"), "process role (issue #520): all = single-process hub (today's behavior, unchanged); web = stateless reader (UI, /api/*, /internal/*, /mcp, SSE; GET /api/board cards come from the shared board cache store — no TaskWatcher/WakeWatcher/notifier/Spawner, no board RAM mirror; spawner-dependent mutations — session create/fork/pause/close/rejoin and the /s/{id} live proxy — answer 503; requires --database-url); ingestor = the single GitHub-side writer (board sweep write-through to the board cache store, POST /webhooks/github, deploy-watch, Slack notifier; no Spawner and therefore no wake polling — wake delivery needs daemon endpoints only a spawner role holds; HTTP surface is the webhook receiver plus /healthz and /readyz only; requires --database-url)")
+		ingestorURL              = flag.String("ingestor-url", os.Getenv("SESSION_HUB_INGESTOR_URL"), "ingestor webhook endpoint for --role=web: POST /webhooks/github is reverse-proxied verbatim (raw body + X-Hub-Signature-256, no re-signing) to this http(s) URL so the ingestor's own HMAC verification runs; --role=web with --github-webhook-secret requires this (fail fast at startup, otherwise web acks deliveries it cannot handle); ignored unless --role=web")
 		internalAddr             = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
 		hubURL                   = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<internal-addr> in split mode, else http://<addr>); in split mode this MUST point at the internal listener")
 		spawnerMode              = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
@@ -130,6 +132,30 @@ func main() {
 		k8sDPSA                = flag.String("k8s-decision-point-serviceaccount", envOr("K8S_DECISION_POINT_SERVICEACCOUNT", k8s.DecisionPointServiceAccountName), "ServiceAccount name sandbox pods run under in envoy mode (created by the chart; override to avoid cross-release name collisions)")
 	)
 	flag.Parse()
+
+	hubRole, rerr := parseHubRole(*role)
+	if rerr != nil {
+		log.Fatalf("%v", rerr)
+	}
+	// --ingestor-url only participates in the web role's webhook proxy
+	// (issue #520): validate its shape up front and ignore it elsewhere.
+	ingestorURLTrimmed := strings.TrimSpace(*ingestorURL)
+	if hubRole == "web" && ingestorURLTrimmed != "" {
+		if _, uerr := hub.ParseIngestorURL(ingestorURLTrimmed); uerr != nil {
+			log.Fatalf("invalid --ingestor-url: %v", uerr)
+		}
+	} else if ingestorURLTrimmed != "" && hubRole != "web" {
+		log.Printf("WARNING: --ingestor-url is only used with --role=web; ignoring it (role=%s)", hubRole)
+	}
+	// --role=web runs no TaskWatcher (issue #520), so it has no local webhook
+	// handler: a delivery reaching the secret-configured local receiver would
+	// be HMAC-verified and acked 200, then silently discarded while GitHub
+	// stops retrying (stale board, no signal anywhere). Fail fast: a web
+	// replica must proxy deliveries to the ingestor, or not accept webhooks
+	// at all (no secret).
+	if hubRole == "web" && ingestorURLTrimmed == "" && strings.TrimSpace(*githubWebhookSecret) != "" {
+		log.Fatalf("--role=web with --github-webhook-secret requires --ingestor-url: web replicas run no local webhook handler, and deliveries acked locally would be silently discarded")
+	}
 
 	if mode := strings.ToLower(strings.TrimSpace(*authMode)); mode != "" && mode != "none" && mode != "proxy-headers" {
 		log.Fatalf("invalid --auth-mode=%q (want none or proxy-headers)", *authMode)
@@ -266,6 +292,13 @@ func main() {
 			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention disabled)")
 		}
 	}
+	// Role requirements (issue #520): web and ingestor replicas both live on
+	// the shared Postgres state (session metadata + the board cache store the
+	// web board reader loads); without --database-url there is nothing for
+	// them to read or write, so fail fast instead of serving an empty board.
+	if hubRole != "all" && pgStore == nil {
+		log.Fatalf("--role=%s requires --database-url (the shared board cache and session state live in Postgres)", hubRole)
+	}
 
 	// Post-release deployment records (issue #496): Postgres-backed on the
 	// shared --database-url pool when configured. Otherwise a JSON-file
@@ -320,19 +353,26 @@ func main() {
 
 	switch strings.ToLower(strings.TrimSpace(*spawnerMode)) {
 	case "local":
-		spawner = hub.NewLocalSpawner(hub.LocalSpawnerConfig{
-			SessiondBin:         *sessiondBin,
-			WorkRoot:            *workDir,
-			PiBin:               *piBin,
-			PiArgs:              *piArgs,
-			AgentsMDPath:        *agentsMD,
-			AnalystAgentsMDPath: *analystAgentsMD,
-			PlannerAgentsMDPath: *plannerAgentsMD,
-			ModelCatalogPath:    *modelCatalog,
-			FlushIntervalSec:    *flushIntervalSec,
-			OnExit:              onExit,
-		})
+		if hubRole == "all" {
+			spawner = hub.NewLocalSpawner(hub.LocalSpawnerConfig{
+				SessiondBin:         *sessiondBin,
+				WorkRoot:            *workDir,
+				PiBin:               *piBin,
+				PiArgs:              *piArgs,
+				AgentsMDPath:        *agentsMD,
+				AnalystAgentsMDPath: *analystAgentsMD,
+				PlannerAgentsMDPath: *plannerAgentsMD,
+				ModelCatalogPath:    *modelCatalog,
+				FlushIntervalSec:    *flushIntervalSec,
+				OnExit:              onExit,
+			})
+		}
 	case "k8s":
+		if hubRole == "ingestor" {
+			// Writer role (issue #520): no spawner and no k8s client — the
+			// ingestor serves only the webhook receiver + probes.
+			break
+		}
 		restCfg, rerr := buildKubeRESTConfig()
 		if rerr != nil {
 			log.Fatalf("init kubernetes client: %v", rerr)
@@ -341,114 +381,96 @@ func main() {
 		if cerr != nil {
 			log.Fatalf("init kubernetes client: %v", cerr)
 		}
-		// EgressGrant escalation surface (issue #363): same rest config as
-		// the typed clientset the PodSpawner uses; the CRs are decoded as
-		// unstructured in pkg/hub.
-		dyn, derr := dynamic.NewForConfig(restCfg)
-		if derr != nil {
-			log.Fatalf("init kubernetes dynamic client: %v", derr)
-		}
-		egressGrantClient = dyn
-		for _, ns := range strings.Split(*k8sEgressGrantNS, ",") {
-			if trimmed := strings.TrimSpace(ns); trimmed != "" {
-				egressGrantNSs = append(egressGrantNSs, trimmed)
+		if hubRole == "all" {
+			// EgressGrant escalation surface (issue #363): same rest config as
+			// the typed clientset the PodSpawner uses; the CRs are decoded as
+			// unstructured in pkg/hub. Web replicas run no spawner and no
+			// grant decisions (issue #520), so none of this is wired for them.
+			dyn, derr := dynamic.NewForConfig(restCfg)
+			if derr != nil {
+				log.Fatalf("init kubernetes dynamic client: %v", derr)
+			}
+			egressGrantClient = dyn
+			for _, ns := range strings.Split(*k8sEgressGrantNS, ",") {
+				if trimmed := strings.TrimSpace(ns); trimmed != "" {
+					egressGrantNSs = append(egressGrantNSs, trimmed)
+				}
+			}
+			if len(egressGrantNSs) == 0 {
+				egressGrantNSs = []string{*k8sNamespace} // default: the sandbox namespace, as before
 			}
 		}
-		if len(egressGrantNSs) == 0 {
-			egressGrantNSs = []string{*k8sNamespace} // default: the sandbox namespace, as before
-		}
-		// Kubernetes event surface (issue #426): per-replica bounded
-		// in-memory informer view behind GET /api/k8s-events. Opt-in only:
-		// empty --k8s-event-namespaces keeps K8sEvents nil so existing
-		// installs gain no informer/RBAC and the endpoint soft-disables.
-		var k8sEventNSs []string
-		for _, ns := range strings.Split(*k8sEventNamespaces, ",") {
-			if trimmed := strings.TrimSpace(ns); trimmed != "" {
-				k8sEventNSs = append(k8sEventNSs, trimmed)
+		// Read-only Kubernetes surfaces (GET /api/k8s-events informer and the
+		// --k8s-deploy-watch workload observer): shared by role=all and
+		// role=web, which both serve the read API.
+		var stopReadOnlySources func()
+		k8sEventsSource, workloadSource, stopReadOnlySources = buildK8sReadOnlySources(clientset, *k8sEventNamespaces, *k8sDeployWatch)
+		defer stopReadOnlySources()
+		if hubRole == "all" {
+			var apiCIDRs []string
+			for _, c := range strings.Split(*k8sAPIEgressCIDRs, ",") {
+				if trimmed := strings.TrimSpace(c); trimmed != "" {
+					apiCIDRs = append(apiCIDRs, trimmed)
+				}
 			}
-		}
-		if len(k8sEventNSs) > 0 {
-			watcher := k8s.NewK8sEventWatcher(clientset, k8sEventNSs)
-			k8sEventsSource = watcher
-			defer watcher.Stop()
-			log.Printf("kubernetes event surface enabled (GET /api/k8s-events, namespaces=%s)", strings.Join(watcher.Namespaces(), ","))
-		}
-		// Read-only workload observer (issue #497): bounded apps/v1
-		// informer over configured Deployments/StatefulSets merged into the
-		// board/deployments payloads. Opt-in only: empty --k8s-deploy-watch
-		// keeps WorkloadSource nil so existing installs gain no informer or
-		// RBAC and the payloads stay records-only.
-		if raw := strings.TrimSpace(*k8sDeployWatch); raw != "" {
-			deploySpecs, werr := parseDeployWatchSpecs(raw)
-			if werr != nil {
-				log.Fatalf("invalid --k8s-deploy-watch: %v", werr)
+			// Egress-gate (EGR-01) flags (issue #394): fail fast on partial gate
+			// configuration at startup (PodConfig.Validate below re-checks the
+			// host:port / IPv4-literal shapes for non-chart deploys).
+			gateDNSServers, gateCA, gateAud, gerr := parseEgressGateFlags(*k8sEgressGateAddr, *k8sEgressGateCA, *k8sEgressGateAud, *k8sEgressGateDNS)
+			if gerr != nil {
+				log.Fatalf("invalid egress-gate flags: %v", gerr)
 			}
-			if len(deploySpecs) > 0 {
-				workloadWatcher := k8s.NewWorkloadWatcher(clientset, deploySpecs)
-				workloadSource = workloadWatcher
-				defer workloadWatcher.Stop()
-				log.Printf("kubernetes deploy watch enabled (GET /api/deployments overlay, %d workload(s) in %s)", len(deploySpecs), strings.Join(workloadWatcher.Namespaces(), ","))
+			podCfg := k8s.PodConfig{
+				Namespace:                               *k8sNamespace,
+				ImageRepository:                         *k8sImageRepo,
+				ImageTag:                                *k8sImageTag,
+				EgressBackend:                           *k8sEgressBackend,
+				DynamicGrants:                           *k8sEgressDynamicGrants,
+				EnvoyImage:                              *k8sEnvoyImage,
+				DecisionPointImage:                      *k8sDecisionPointImage,
+				EgressProctorAddress:                    *k8sEgressProctorAddr,
+				EgressProctorCAConfigMap:                *k8sEgressProctorCA,
+				EgressProctorTokenAudience:              *k8sEgressProctorAud,
+				KubernetesAPIEgressCIDRs:                apiCIDRs,
+				EgressGateAddress:                       *k8sEgressGateAddr,
+				EgressGateCAConfigMap:                   gateCA,
+				EgressGateTokenAudience:                 gateAud,
+				EgressGateDNSServers:                    gateDNSServers,
+				EgressSinkAddress:                       *k8sEgressSinkAddr,
+				EgressSinkNamespace:                     *k8sEgressSinkNS,
+				GatewayEndpoint:                         *k8sGatewayURL,
+				GatewaySecretName:                       *k8sGatewaySecret,
+				GitHubAppSecretName:                     *k8sGitHubSecret,
+				GitHubAppConfigMapName:                  *k8sGitHubCM,
+				GitHubBroker:                            *k8sGitHubBroker,
+				ModelCatalogConfigMap:                   *k8sModelCatalogCM,
+				IdlePauseSeconds:                        *k8sIdlePauseSec,
+				ActiveDeadlineSeconds:                   *k8sActiveDeadlineSec,
+				FlushIntervalSeconds:                    *flushIntervalSec,
+				EnvoyBootstrapConfigMapName:             *k8sEnvoyBootstrapCM,
+				DecisionPointServerOptionsConfigMapName: *k8sDPOptionsCM,
+				DecisionPointServiceAccountName:         *k8sDPSA,
 			}
-		}
-		var apiCIDRs []string
-		for _, c := range strings.Split(*k8sAPIEgressCIDRs, ",") {
-			if trimmed := strings.TrimSpace(c); trimmed != "" {
-				apiCIDRs = append(apiCIDRs, trimmed)
+			if err := podCfg.Validate(); err != nil {
+				log.Fatalf("invalid k8s pod config: %v", err)
 			}
+			k8sSpawner := k8s.NewPodSpawner(clientset, podCfg, onExit)
+			spawner = k8sSpawner
+			tokenLookup = k8sSpawner.LookupToken
+			// The daemon-RPC bearer is the per-session Secret's rpc-token key
+			// (EGR-14a, issue #407): the archive-upload bearer no longer rides the
+			// agent container, so the hub must not present it to pi-sessiond.
+			rpcTokenLookup = k8sSpawner.LookupRPCToken
+			analystTokenLookup = k8sSpawner.LookupAnalystToken
 		}
-		// Egress-gate (EGR-01) flags (issue #394): fail fast on partial gate
-		// configuration at startup (PodConfig.Validate below re-checks the
-		// host:port / IPv4-literal shapes for non-chart deploys).
-		gateDNSServers, gateCA, gateAud, gerr := parseEgressGateFlags(*k8sEgressGateAddr, *k8sEgressGateCA, *k8sEgressGateAud, *k8sEgressGateDNS)
-		if gerr != nil {
-			log.Fatalf("invalid egress-gate flags: %v", gerr)
-		}
-		podCfg := k8s.PodConfig{
-			Namespace:                               *k8sNamespace,
-			ImageRepository:                         *k8sImageRepo,
-			ImageTag:                                *k8sImageTag,
-			EgressBackend:                           *k8sEgressBackend,
-			DynamicGrants:                           *k8sEgressDynamicGrants,
-			EnvoyImage:                              *k8sEnvoyImage,
-			DecisionPointImage:                      *k8sDecisionPointImage,
-			EgressProctorAddress:                    *k8sEgressProctorAddr,
-			EgressProctorCAConfigMap:                *k8sEgressProctorCA,
-			EgressProctorTokenAudience:              *k8sEgressProctorAud,
-			KubernetesAPIEgressCIDRs:                apiCIDRs,
-			EgressGateAddress:                       *k8sEgressGateAddr,
-			EgressGateCAConfigMap:                   gateCA,
-			EgressGateTokenAudience:                 gateAud,
-			EgressGateDNSServers:                    gateDNSServers,
-			EgressSinkAddress:                       *k8sEgressSinkAddr,
-			EgressSinkNamespace:                     *k8sEgressSinkNS,
-			GatewayEndpoint:                         *k8sGatewayURL,
-			GatewaySecretName:                       *k8sGatewaySecret,
-			GitHubAppSecretName:                     *k8sGitHubSecret,
-			GitHubAppConfigMapName:                  *k8sGitHubCM,
-			GitHubBroker:                            *k8sGitHubBroker,
-			ModelCatalogConfigMap:                   *k8sModelCatalogCM,
-			IdlePauseSeconds:                        *k8sIdlePauseSec,
-			ActiveDeadlineSeconds:                   *k8sActiveDeadlineSec,
-			FlushIntervalSeconds:                    *flushIntervalSec,
-			EnvoyBootstrapConfigMapName:             *k8sEnvoyBootstrapCM,
-			DecisionPointServerOptionsConfigMapName: *k8sDPOptionsCM,
-			DecisionPointServiceAccountName:         *k8sDPSA,
-		}
-		if err := podCfg.Validate(); err != nil {
-			log.Fatalf("invalid k8s pod config: %v", err)
-		}
-		k8sSpawner := k8s.NewPodSpawner(clientset, podCfg, onExit)
-		spawner = k8sSpawner
-		tokenLookup = k8sSpawner.LookupToken
-		// The daemon-RPC bearer is the per-session Secret's rpc-token key
-		// (EGR-14a, issue #407): the archive-upload bearer no longer rides the
-		// agent container, so the hub must not present it to pi-sessiond.
-		rpcTokenLookup = k8sSpawner.LookupRPCToken
-		analystTokenLookup = k8sSpawner.LookupAnalystToken
 	default:
 		log.Fatalf("unsupported --spawner=%q (want local or k8s)", *spawnerMode)
 	}
-	defer func() { _ = spawner.CloseAll() }()
+	defer func() {
+		if spawner != nil {
+			_ = spawner.CloseAll()
+		}
+	}()
 
 	internalAddrTrimmed := strings.TrimSpace(*internalAddr)
 
@@ -511,9 +533,11 @@ func main() {
 	// configured, the SAME lock instance pins both the board sweep and the
 	// outbound Slack notifier to a single leader replica (holder-idempotent
 	// TryClaim, so both loops share the one claim). Nil without Postgres:
-	// both consumers stay always-leader, as before.
+	// both consumers stay always-leader, as before. Role-split deploys
+	// (issue #520) never claim it: the single ingestor writer runs both
+	// loops unconditionally and web replicas run neither.
 	var boardPollLock hub.BoardPollLeaderLock
-	if pgStore != nil {
+	if pgStore != nil && hubRole == "all" {
 		boardPollLock = state.NewPostgresBoardPollLeaderLock(pgStore)
 	}
 
@@ -525,6 +549,25 @@ func main() {
 	var notifyThreads notify.ThreadStore
 	if pgStore != nil {
 		notifyThreads = state.NewPostgresNotifyThreadStore(pgStore, notify.DefaultThreadTTL)
+	}
+
+	// Slack notifier (issue #504): web replicas run no notifier (issue
+	// #520) — only the single ingestor writer (role=ingestor) or the
+	// single-process hub (role=all) does, and the writer runs it
+	// unconditionally (no leader lock, issue #520).
+	notifySlackURL := strings.TrimSpace(*notifySlackWebhookURL)
+	if hubRole == "web" {
+		notifySlackURL = ""
+	}
+	// Store-backed board read path for --role=web (issue #520): GET
+	// /api/board builds cards directly from the shared Postgres board cache
+	// store; web replicas keep no board RAM mirror. The --ingestor-url proxy
+	// target likewise only participates in the web role.
+	var boardCacheReaderStore state.BoardCacheStore
+	ingestorURLEndpoint := ""
+	if hubRole == "web" {
+		boardCacheReaderStore = state.NewPostgresBoardCacheStore(pgStore)
+		ingestorURLEndpoint = ingestorURLTrimmed
 	}
 
 	srv = hub.NewServer(hub.Config{
@@ -565,12 +608,17 @@ func main() {
 		WorkloadSource:           workloadSource,
 		DeploymentStore:          deploymentStore,
 		DeploymentIngestToken:    *deploymentIngestToken,
-		NotifySlackWebhookURL:    strings.TrimSpace(*notifySlackWebhookURL),
+		NotifySlackWebhookURL:    notifySlackURL,
 		NotifyFilters:            strings.TrimSpace(*notifyFilters),
 		NotifyLeaderLock:         boardPollLock,
 		NotifyThreadStore:        notifyThreads,
+		// Role-split surfaces (issue #520): stateless web readers serve the
+		// board from the shared store; webhook deliveries proxy to the
+		// ingestor. Both are inert unless --role=web (see the guards above).
+		BoardCache:  boardCacheReaderStore,
+		IngestorURL: ingestorURLEndpoint,
 	})
-	if strings.TrimSpace(*notifySlackWebhookURL) != "" {
+	if notifySlackURL != "" {
 		log.Printf("hub outbound notifier enabled (Slack webhook, filters=%q)", strings.TrimSpace(*notifyFilters))
 	}
 	if strings.TrimSpace(*deploymentIngestToken) != "" {
@@ -579,14 +627,28 @@ func main() {
 	if strings.TrimSpace(*githubWebhookSecret) != "" {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")
 	}
+	if ingestorURLEndpoint != "" {
+		log.Printf("webhook proxy enabled (POST /webhooks/github -> %s)", ingestorURLEndpoint)
+	}
+	if hubRole == "web" {
+		log.Printf("role=web: stateless reader (board from the shared board cache store, no TaskWatcher/WakeWatcher/notifier/Spawner)")
+	} else if hubRole == "ingestor" {
+		log.Printf("role=ingestor: single GitHub-side writer (webhook receiver + probes only)")
+	}
 
 	// Re-settle any sessions stranded at "starting" by a previous hub run
 	// (issue #348): the detached provisioning goroutine did not survive the
 	// restart, so without this sweep the 201-final "starting" status would be
 	// the terminal persisted truth. Deliberately not inside NewServer: an
 	// earlier attempt there pinned the blob state index before out-of-band
-	// seeded sessions could be added.
-	srv.ReconcileStartingSessions()
+	// seeded sessions could be added. In a role-split deploy (issue #520) the
+	// single ingestor writer runs the sweep — with no spawner of its own, any
+	// still-"starting" session is by definition stranded and settles as
+	// paused; the N stateless web replicas skip it so they never race the
+	// same stranded sessions.
+	if hubRole != "web" {
+		srv.ReconcileStartingSessions()
+	}
 
 	// Explicit 0 disables caching; a zero hub value defaults to 15m, so the
 	// disabled state is passed as an explicit negative sentinel.
@@ -597,7 +659,10 @@ func main() {
 		board404CacheTTL = -time.Nanosecond
 	}
 
-	if *boardInterval > 0 {
+	// Role split (issue #520): web replicas run no TaskWatcher — they read
+	// the shared board cache store per request instead. The ingestor writer
+	// (or role=all) runs the sweep.
+	if *boardInterval > 0 && hubRole != "web" {
 		var fetcher *hub.GitHubBoardFetcher
 		staticTok := strings.TrimSpace(*githubToken)
 		switch {
@@ -623,13 +688,15 @@ func main() {
 				log.Printf("PR board cache persisted to Postgres (shared --database-url pool)")
 			}
 			board := hub.NewTaskWatcher(srv, fetcher, time.Duration(*boardInterval)*time.Second, boardOpts...)
-			if pgStore != nil {
-				// Sticky cross-replica board-poll leader claim: one replica runs
-				// every GitHub board sweep; peers stay fresh via the shared board
-				// cache (fail-open on lock errors — a duplicate poller only burns
-				// rate limit, a stuck follower never refreshes the board). The
-				// same claim instance also pins the outbound notifier (issue
-				// #504) to the leader replica.
+			if pgStore != nil && hubRole == "all" {
+				// Sticky cross-replica board-poll leader claim (role=all only):
+				// one replica runs every GitHub board sweep; peers stay fresh via
+				// the shared board cache (fail-open on lock errors — a duplicate
+				// poller only burns rate limit, a stuck follower never refreshes
+				// the board). The same claim instance also pins the outbound
+				// notifier (issue #504) to the leader replica. The role-split
+				// deploy (issue #520) has exactly one writer (ingestor), so no
+				// leader lock is claimed there.
 				board.SetBoardPollLeaderLock(boardPollLock)
 				log.Printf("PR board polling pinned to a single leader replica via Postgres advisory lock")
 			}
@@ -641,16 +708,28 @@ func main() {
 			srv.SetGitHubWebhookHandler(board.HandleGitHubWebhookEvent)
 			stopBoard := board.Start(context.Background())
 			defer stopBoard()
-			// Multi-replica peer sync: on each board_updated event (webhook or
-			// peer poll sweep), catch this replica's in-memory board cache up
-			// from the shared board cache store so GET /api/board stops
-			// waffling between fresh and stale replicas between poll ticks.
-			stopPeerSync := board.StartPeerSync(context.Background())
-			defer stopPeerSync()
+			// Multi-replica peer sync (role=all only): on each board_updated
+			// event (webhook or peer poll sweep), catch this replica's in-memory
+			// board cache up from the shared board cache store so GET /api/board
+			// stops waffling between fresh and stale replicas between poll ticks.
+			// The role-split deploy has no peer RAM mirrors to converge: the
+			// single ingestor writer never needs the catch-up loop, and web
+			// replicas run no watcher at all (issue #520).
+			if hubRole == "all" {
+				stopPeerSync := board.StartPeerSync(context.Background())
+				defer stopPeerSync()
+			}
 		}
 	}
 
-	if *wakeupInterval > 0 {
+	// Role split (issue #520): the WakeWatcher runs only where a Spawner
+	// exists. Wake delivery targets a sandbox daemon endpoint via the
+	// spawner, and the ingestor (and web replicas) build no Spawner: with the
+	// old hubRole != "web" gate the ingestor would start wake polling and
+	// panic in TriggerWakeup (nil-interface s.spawner.Endpoint) on the first
+	// actionable review on any session with a linked PR, taking down the
+	// single ingestor. Role=all is the only role that constructs a spawner.
+	if *wakeupInterval > 0 && spawner != nil {
 		var fetcher *hub.GitHubReviewFetcher
 		staticTok := strings.TrimSpace(*githubToken)
 		switch {
@@ -665,10 +744,12 @@ func main() {
 		}
 		if fetcher != nil {
 			watcher := hub.NewWakeWatcher(srv, fetcher, time.Duration(*wakeupInterval)*time.Second)
-			if pgStore != nil {
-				// Cross-replica per-tick claim on the shared Postgres pool: only one
-				// replica sweeps per tick (peers skip; fail-open on claim errors —
-				// the TriggerWakeup idempotency guard carries correctness).
+			if pgStore != nil && hubRole == "all" {
+				// Cross-replica per-tick claim on the shared Postgres pool: only
+				// one replica sweeps per tick (peers skip; fail-open on claim
+				// errors — the TriggerWakeup idempotency guard carries
+				// correctness). The role-split deploy has a single writer
+				// (issue #520), so no tick claim is needed there.
 				watcher.SetTickLock(state.NewPostgresWakeupTickLock(pgStore))
 				log.Printf("PR review wake-up tick claims shared via Postgres advisory lock")
 			}
@@ -679,7 +760,12 @@ func main() {
 
 	httpHandler := http.Handler(srv.Routes())
 	var internalSrv *http.Server
-	if internalAddrTrimmed != "" {
+	if hubRole == "ingestor" {
+		// Minimal writer surface (issue #520): the webhook receiver plus the
+		// /healthz and /readyz probes — no UI, no /api, no /internal ingest,
+		// no MCP, and no public/internal listener split.
+		httpHandler = srv.IngestorRoutes()
+	} else if internalAddrTrimmed != "" {
 		// Split listener mode: public listener serves UI/API/WS only and
 		// internal routes (/internal/*, /mcp) move to the private listener,
 		// which also serves the /healthz and /readyz probes.
@@ -717,7 +803,9 @@ func main() {
 		if internalSrv != nil {
 			_ = internalSrv.Shutdown(ctx)
 		}
-		_ = spawner.CloseAll()
+		if spawner != nil {
+			_ = spawner.CloseAll()
+		}
 	}()
 
 	if strings.ToLower(strings.TrimSpace(*authMode)) == "proxy-headers" {
@@ -776,6 +864,71 @@ func awaitInternalFailure(internalErrCh <-chan error) error {
 		return err
 	default:
 		return nil
+	}
+}
+
+// parseHubRole normalizes and validates the --role flag value (issue #520).
+// The empty value (and the flag default) is "all": today's single-process
+// behavior, unchanged. "web" and "ingestor" select the role-split startup
+// paths; any other value is a startup error.
+func parseHubRole(raw string) (string, error) {
+	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+	case "", "all":
+		return "all", nil
+	case "web":
+		return "web", nil
+	case "ingestor":
+		return "ingestor", nil
+	default:
+		return "", fmt.Errorf("invalid --role=%q (want all, web or ingestor)", raw)
+	}
+}
+
+// buildK8sReadOnlySources wires the optional read-only Kubernetes surfaces
+// shared by --role=all and --role=web (both serve the read API; the
+// ingestor writer role never builds the k8s client at all, issue #520):
+//
+//   - Kubernetes event surface (issue #426): per-replica bounded in-memory
+//     informer view behind GET /api/k8s-events. Opt-in only: empty
+//     eventNamespaces keeps K8sEvents nil so installs gain no informer/RBAC
+//     and the endpoint soft-disables.
+//   - Read-only workload observer (issue #497): bounded apps/v1 informer
+//     over configured Deployments/StatefulSets merged into the
+//     board/deployments payloads. Opt-in only: empty deployWatch keeps
+//     WorkloadSource nil so installs gain no informer or RBAC and the
+//     payloads stay records-only.
+//
+// The returned stop func tears down any started informer.
+func buildK8sReadOnlySources(clientset *kubernetes.Clientset, eventNamespaces, deployWatch string) (k8sEventsSource hub.K8sEventSource, workloadSource hub.WorkloadSource, stop func()) {
+	var stoppers []func()
+	var k8sEventNSs []string
+	for _, ns := range strings.Split(eventNamespaces, ",") {
+		if trimmed := strings.TrimSpace(ns); trimmed != "" {
+			k8sEventNSs = append(k8sEventNSs, trimmed)
+		}
+	}
+	if len(k8sEventNSs) > 0 {
+		watcher := k8s.NewK8sEventWatcher(clientset, k8sEventNSs)
+		k8sEventsSource = watcher
+		stoppers = append(stoppers, watcher.Stop)
+		log.Printf("kubernetes event surface enabled (GET /api/k8s-events, namespaces=%s)", strings.Join(watcher.Namespaces(), ","))
+	}
+	if raw := strings.TrimSpace(deployWatch); raw != "" {
+		deploySpecs, werr := parseDeployWatchSpecs(raw)
+		if werr != nil {
+			log.Fatalf("invalid --k8s-deploy-watch: %v", werr)
+		}
+		if len(deploySpecs) > 0 {
+			workloadWatcher := k8s.NewWorkloadWatcher(clientset, deploySpecs)
+			workloadSource = workloadWatcher
+			stoppers = append(stoppers, workloadWatcher.Stop)
+			log.Printf("kubernetes deploy watch enabled (GET /api/deployments overlay, %d workload(s) in %s)", len(deploySpecs), strings.Join(workloadWatcher.Namespaces(), ","))
+		}
+	}
+	return k8sEventsSource, workloadSource, func() {
+		for i := len(stoppers) - 1; i >= 0; i-- {
+			stoppers[i]()
+		}
 	}
 }
 
