@@ -428,9 +428,10 @@ func (n *Notifier) sessionLink(sessionID string) string {
 // taskLink builds the hub deep link to a board task card (the SPA opens
 // tasks at <publicURL>/#task/<repo>/pr:<N> or .../issue:<N>) when a public
 // URL is configured and the session carries a PR or issue anchor. PR wins
-// over issue to mirror cardKey() precedence in ui/static/board.js, otherwise
-// the anchor would never match a card and the view would silently fall back
-// to the list. The repo is validated before it reaches the URL. Note: the
+// over issue for the common case (it is the canonical cardKey() anchor in
+// ui/static/board.js); findBoardCardByHash() is deliberately tolerant, also
+// matching an issue:<N> anchor against a PR-keyed card whose issue_number
+// is N, so a session anchored on the issue still resolves the card. The repo is validated before it reaches the URL. Note: the
 // #task/ hash is only honored on the factory/flow views (bootView routes a
 // boot-time hash there); a hashchange landing elsewhere toasts
 // (warnTaskHashUnsupported) and switching views opens the card.
