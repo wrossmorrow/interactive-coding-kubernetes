@@ -660,6 +660,504 @@ func TestSessionLinkIncludedWhenPublicURLSet(t *testing.T) {
 	}
 }
 
+// richSessionPayload builds a session_updated payload with arbitrary extra
+// session fields (name, kind, branch, pr_number, issue_numbers, end_reason,
+// error) for the issue-#510 enrichment tests.
+func richSessionPayload(t *testing.T, session map[string]any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"type":    "session_updated",
+		"session": session,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// lastBodyText extracts the mrkdwn section text from a delivered Block Kit
+// body (json.Marshal HTML-escapes & in raw wire bytes, so decode first).
+func lastBodyText(t *testing.T, body string) string {
+	t.Helper()
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(body), &p); err != nil || len(p.Blocks) == 0 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, body)
+	}
+	return p.Blocks[len(p.Blocks)-1].Text.Text
+}
+
+func TestClosedWithPRRendersTitleAndLink(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "owner/name",
+			"pr_number": 123, "session_name": "fix the flake", "session_kind": "solve",
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	if !strings.Contains(bodies[0], "PR #123 ready for review") {
+		t.Errorf("closed-with-PR body missing PR result title: %s", bodies[0])
+	}
+	if text := lastBodyText(t, bodies[0]); !strings.Contains(text, "<https://github.com/owner/name/pull/123|PR #123>") {
+		t.Errorf("closed-with-PR body missing unescaped PR link: %s", text)
+	} else if !strings.Contains(text, "*Session:* fix the flake") || !strings.Contains(text, "*Kind:* solve") {
+		t.Errorf("closed-with-PR body missing name/kind context: %s", text)
+	}
+}
+
+func TestClosedWithoutPRPlainTitle(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "owner/name",
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	if !strings.Contains(bodies[0], "Session closed") {
+		t.Errorf("closed body missing plain title: %s", bodies[0])
+	}
+	if strings.Contains(bodies[0], "pull/") || strings.Contains(bodies[0], "PR #") {
+		t.Errorf("closed-without-PR body should not carry a PR line: %s", bodies[0])
+	}
+}
+
+func TestClosedWithPRNonGithubRepoRendersPlain(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "not-a-slug",
+			"pr_number": 123,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	if !strings.Contains(bodies[0], "PR #123") {
+		t.Errorf("non-slug repo body missing plain PR text: %s", bodies[0])
+	}
+	if strings.Contains(bodies[0], "https://github.com/") {
+		t.Errorf("non-slug repo must not render a PR link: %s", bodies[0])
+	}
+}
+
+func TestClosedWithPRGiantRepoSlugFallsBackToPlain(t *testing.T) {
+	// repo is stored verbatim from the create request / daemon flush with
+	// no length cap; a charset-valid but multi-KB slug must not reach the
+	// PR link (it would push the mrkdwn section past Slack's 3000-char
+	// limit and the whole alert would be dropped as invalid_blocks). The
+	// length cap in validRepoSlug must fall back to plain "PR #n".
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed",
+			"repo": "o/" + strings.Repeat("r", 4000), "pr_number": 123,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	section := lastBodyText(t, bodies[0])
+	if !strings.Contains(section, "PR #123") {
+		t.Errorf("giant-slug repo body missing plain PR text: %s", bodies[0])
+	}
+	if strings.Contains(section, "https://github.com/") || strings.Contains(section, strings.Repeat("r", 300)) {
+		t.Errorf("giant-slug repo must not render a PR link: %s", bodies[0])
+	}
+	if n := len([]rune(section)); n > 3000 {
+		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
+	}
+}
+
+func TestClosedContextLinesRender(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "o/r",
+			"session_name": "planner run", "session_kind": "interactive",
+			"branch": "feat/x", "issue_numbers": []int{510, 511},
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	text := lastBodyText(t, bodies[0])
+	for _, want := range []string{
+		"*Session:* planner run",
+		"*Branch:* feat/x",
+		"*Issue:* #510",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("closed body missing %q: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "*Kind:*") {
+		t.Errorf("interactive kind must be omitted: %s", text)
+	}
+}
+
+func TestNeedsAttentionTitleShowsEndReason(t *testing.T) {
+	cases := []struct {
+		name string
+		sess map[string]any
+		want string
+	}{
+		{"end_reason", map[string]any{"end_reason": "max turns exceeded (100)"}, "max turns exceeded (100)"},
+		{"error fallback", map[string]any{"error": "daemon crashed"}, "daemon crashed"},
+		{"end_reason wins over error", map[string]any{"end_reason": "timeout", "error": "x"}, "timeout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			evtLog := events.NewMemoryEventLog(64)
+			rec, ts := newRecorder(t)
+			n := newTestNotifier(t, evtLog, ts.URL, "needs-attention")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n.Start(ctx)
+			sess := map[string]any{"session_id": "s1", "status": "needs-attention", "repo": "o/r"}
+			for k, v := range tc.sess {
+				sess[k] = v
+			}
+			mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: richSessionPayload(t, sess)})
+			bodies := rec.waitForPosts(t, 1)
+			if !strings.Contains(bodies[0], "Session needs-attention") || !strings.Contains(bodies[0], tc.want) {
+				t.Errorf("needs-attention body missing title/reason %q: %s", tc.want, bodies[0])
+			}
+		})
+	}
+}
+
+func TestNeedsAttentionTitleFitsSlackHeaderLimit(t *testing.T) {
+	// Slack rejects header blocks whose plain_text exceeds 150 chars, which
+	// would silently drop the needs-attention alert. A long end_reason must
+	// be truncated so the title always fits.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: richSessionPayload(t, map[string]any{
+		"session_id": "s1", "status": "needs-attention", "repo": "o/r", "end_reason": strings.Repeat("x", 300),
+	})})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(p.Blocks) == 0 || p.Blocks[0].Type != "header" {
+		t.Fatalf("first block is not a header: %s", bodies[0])
+	}
+	title := p.Blocks[0].Text.Text
+	if n := len([]rune(title)); n > 150 {
+		t.Errorf("header plain_text is %d runes, exceeds Slack's 150-char limit: %q", n, title)
+	}
+	if !strings.Contains(title, "\u2026") || !strings.Contains(title, strings.Repeat("x", 123)) {
+		t.Errorf("header does not carry the truncated reason: %q", title)
+	}
+}
+
+func TestNeedsAttentionTitleFitsSlackHeaderLimitWithEscapers(t *testing.T) {
+	// slackEscape expands &/< /> into longer entities; if escaping happens
+	// after the rune cap, escaper-dense reasons overflow the 150-char header
+	// and Slack drops the whole payload (invalid_blocks). Escaping before
+	// truncation must keep the header bounded for any content.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: richSessionPayload(t, map[string]any{
+		"session_id": "s1", "status": "needs-attention", "repo": "o/r", "end_reason": strings.Repeat("&", 200),
+	})})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(p.Blocks) == 0 || p.Blocks[0].Type != "header" {
+		t.Fatalf("first block is not a header: %s", bodies[0])
+	}
+	title := p.Blocks[0].Text.Text
+	if n := len([]rune(title)); n > 150 {
+		t.Errorf("header plain_text is %d runes, exceeds Slack's 150-char limit: %q", n, title)
+	}
+	// The reason must be escaped (not passed through raw) and truncated.
+	if !strings.Contains(title, "&amp;&amp;") || strings.Contains(title, strings.Repeat("&", 100)) {
+		t.Errorf("header does not carry the escaped, truncated reason: %q", title)
+	}
+}
+
+func TestSessionUpdatedMrkdwnInjectionEscaped(t *testing.T) {
+	// mrkdwn-injecting session_name/error values must not render as live
+	// Slack links/mentions; the constructed PR link stays unescaped.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention,closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "needs-attention", "repo": "o/r",
+			"session_name": "<!channel>", "error": "boom <@U123> & co\nsecond line",
+		}),
+	})
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s2",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s2", "status": "closed", "repo": "o/r",
+			"session_name": "<@U999>", "pr_number": 7,
+		}),
+	})
+	bodies := rec.waitForPosts(t, 2)
+	headers := make([]string, len(bodies))
+	for i, b := range bodies {
+		text := lastBodyText(t, b)
+		if strings.Contains(text, "<!channel>") || strings.Contains(text, "<@U123>") || strings.Contains(text, "<@U999>") {
+			t.Errorf("body %d contains unescaped mrkdwn injection: %s", i, text)
+		}
+		// The title (header block) carries the error flattened to one line.
+		var p struct {
+			Blocks []struct {
+				Type string `json:"type"`
+				Text struct {
+					Text string `json:"text"`
+				} `json:"text"`
+			} `json:"blocks"`
+		}
+		if err := json.Unmarshal([]byte(b), &p); err != nil {
+			t.Fatalf("body %d: %v", i, err)
+		}
+		if len(p.Blocks) > 0 {
+			headers[i] = p.Blocks[0].Text.Text
+			if strings.Contains(headers[i], "\n") {
+				t.Errorf("body %d title is multi-line, want one line: %q", i, headers[i])
+			}
+		}
+	}
+	if !strings.Contains(lastBodyText(t, bodies[0]), "&lt;!channel&gt;") || !strings.Contains(headers[0], "boom &lt;@U123&gt; &amp; co") {
+		t.Errorf("needs-attention post missing escaped name/error: body=%q title=%q", lastBodyText(t, bodies[0]), headers[0])
+	}
+	if text := lastBodyText(t, bodies[1]); !strings.Contains(text, "<https://github.com/o/r/pull/7|PR #7>") {
+		t.Errorf("closed-with-PR body missing live PR link: %s", text)
+	}
+	if strings.Contains(lastBodyText(t, bodies[1]), "<@U999>") {
+		t.Errorf("closed body has unescaped session name: %s", bodies[1])
+	}
+}
+
+func TestSessionNameCappedInSectionBody(t *testing.T) {
+	// A user-controlled session_name flows into the mrkdwn section text;
+	// Slack rejects section blocks over 3000 chars (invalid_blocks), which
+	// silently drops the notification. The escaped name must be truncated
+	// so the section stays bounded regardless of name length or escaper
+	// density.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention,closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "needs-attention", "repo": "o/r",
+			"session_name": strings.Repeat("&", 5000),
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var section string
+	for _, b := range p.Blocks {
+		if b.Type == "section" && b.Text.Type == "mrkdwn" {
+			section = b.Text.Text
+		}
+	}
+	if section == "" {
+		t.Fatalf("no mrkdwn section block: %s", bodies[0])
+	}
+	if n := len([]rune(section)); n > 3000 {
+		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
+	}
+	if !strings.Contains(section, "*Session:* &amp;&amp;") || strings.Contains(section, strings.Repeat("&", 500)) {
+		t.Errorf("section does not carry the escaped, truncated session name: %q", section)
+	}
+}
+
+func TestBranchAndRepoCappedInSectionBody(t *testing.T) {
+	// branch (daemon-reported via git rev-parse) and repo (create request,
+	// unvalidated beyond the body limit) flow into the mrkdwn section with
+	// no length cap; a >3000-rune value pushes the section past Slack's
+	// limit and the alert is dropped (invalid_blocks). Both lines must get
+	// the same oneLine(slackEscape(...), 256) treatment as Session.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "o/" + strings.Repeat("r", 5000),
+			"branch": strings.Repeat("b", 5000),
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var section string
+	for _, b := range p.Blocks {
+		if b.Type == "section" && b.Text.Type == "mrkdwn" {
+			section = b.Text.Text
+		}
+	}
+	if section == "" {
+		t.Fatalf("no mrkdwn section block: %s", bodies[0])
+	}
+	if n := len([]rune(section)); n > 3000 {
+		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
+	}
+	if !strings.Contains(section, "*Branch:* "+strings.Repeat("b", 255)+"\u2026") || strings.Contains(section, strings.Repeat("b", 300)) {
+		t.Errorf("section does not carry the escaped, truncated branch: %q", section)
+	}
+	if !strings.Contains(section, "*Repo:* o/"+strings.Repeat("r", 253)+"\u2026") || strings.Contains(section, strings.Repeat("r", 300)) {
+		t.Errorf("section does not carry the escaped, truncated repo: %q", section)
+	}
+}
+
+func TestEgressDeniedHostAndReasonCappedInSectionBody(t *testing.T) {
+	// host and reason come from egressdetect over the ingested
+	// transcript (sandbox-agent-controlled, unbounded regex matches); a
+	// multi-KB single token pushes the mrkdwn section past Slack's
+	// 3000-char limit and the egress-denial alert is dropped
+	// (invalid_blocks). Both lines must get the same
+	// oneLine(slackEscape(...), 256) treatment as Session/Branch/Repo.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "s1",
+		Payload: egressDeniedPayload(strings.Repeat("h", 5000), strings.Repeat("r", 5000)),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var section string
+	for _, b := range p.Blocks {
+		if b.Type == "section" && b.Text.Type == "mrkdwn" {
+			section = b.Text.Text
+		}
+	}
+	if section == "" {
+		t.Fatalf("no mrkdwn section block: %s", bodies[0])
+	}
+	if n := len([]rune(section)); n > 3000 {
+		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
+	}
+	if !strings.Contains(section, "*Host:* "+strings.Repeat("h", 255)+"\u2026") || strings.Contains(section, strings.Repeat("h", 300)) {
+		t.Errorf("section does not carry the escaped, truncated host: %q", section)
+	}
+	if !strings.Contains(section, "*Reason:* "+strings.Repeat("r", 255)+"\u2026") || strings.Contains(section, strings.Repeat("r", 300)) {
+		t.Errorf("section does not carry the escaped, truncated reason: %q", section)
+	}
+}
+
+func TestOneLineAndShortSessionID(t *testing.T) {
+	if got := oneLine("a\nb\t c\n\nd", 10); got != "a b c d" {
+		t.Errorf("oneLine flatten = %q", got)
+	}
+	if got := oneLine(strings.Repeat("x", 200), 160); len([]rune(got)) != 160 || !strings.HasSuffix(got, "\u2026") {
+		t.Errorf("oneLine truncation = %q", got)
+	}
+	if got := shortSessionID("s1"); got != "s1" {
+		t.Errorf("shortSessionID short id = %q", got)
+	}
+	if got := shortSessionID("abcdefghijklmno"); got != "abcdefghijkl\u2026" {
+		t.Errorf("shortSessionID long id = %q", got)
+	}
+}
+
 func mustPublish(t *testing.T, ctx context.Context, log events.EventLog, ev events.Event) {
 	t.Helper()
 	if _, err := log.Publish(ctx, ev); err != nil {
