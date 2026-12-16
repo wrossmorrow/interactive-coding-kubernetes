@@ -715,7 +715,11 @@ func slackPayload(eventType string, f fields) map[string]any {
 			lines = append(lines, fmt.Sprintf("*Kind:* %s", slackEscape(f.kind)))
 		}
 		if f.branch != "" {
-			lines = append(lines, fmt.Sprintf("*Branch:* %s", slackEscape(f.branch)))
+			// branch is daemon-reported (git rev-parse) and merged on
+			// ingest with no length cap; same treatment as Session above
+			// so a giant branch name cannot push the section past
+			// Slack's 3000-char limit (invalid_blocks).
+			lines = append(lines, fmt.Sprintf("*Branch:* %s", oneLine(slackEscape(f.branch), 256)))
 		}
 		if f.issueNumber > 0 {
 			lines = append(lines, fmt.Sprintf("*Issue:* #%d", f.issueNumber))
@@ -746,7 +750,10 @@ func slackPayload(eventType string, f fields) map[string]any {
 		lines = append(lines, fmt.Sprintf("*Session:* %s", slackEscape(f.sessionID)))
 	}
 	if f.repo != "" {
-		lines = append(lines, fmt.Sprintf("*Repo:* %s", slackEscape(f.repo)))
+		// repo arrives from the create request (handleCreateSession) or
+		// daemon state without a length cap (only the request body limit
+		// applies), so cap it like the other dynamic section lines.
+		lines = append(lines, fmt.Sprintf("*Repo:* %s", oneLine(slackEscape(f.repo), 256)))
 	}
 	if f.link != "" {
 		lines = append(lines, fmt.Sprintf("<%s|Open session>", f.link))

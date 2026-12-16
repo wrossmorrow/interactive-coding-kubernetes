@@ -1009,6 +1009,58 @@ func TestSessionNameCappedInSectionBody(t *testing.T) {
 	}
 }
 
+func TestBranchAndRepoCappedInSectionBody(t *testing.T) {
+	// branch (daemon-reported via git rev-parse) and repo (create request,
+	// unvalidated beyond the body limit) flow into the mrkdwn section with
+	// no length cap; a >3000-rune value pushes the section past Slack's
+	// limit and the alert is dropped (invalid_blocks). Both lines must get
+	// the same oneLine(slackEscape(...), 256) treatment as Session.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "closed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "s1",
+		Payload: richSessionPayload(t, map[string]any{
+			"session_id": "s1", "status": "closed", "repo": "o/" + strings.Repeat("r", 5000),
+			"branch": strings.Repeat("b", 5000),
+		}),
+	})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var section string
+	for _, b := range p.Blocks {
+		if b.Type == "section" && b.Text.Type == "mrkdwn" {
+			section = b.Text.Text
+		}
+	}
+	if section == "" {
+		t.Fatalf("no mrkdwn section block: %s", bodies[0])
+	}
+	if n := len([]rune(section)); n > 3000 {
+		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
+	}
+	if !strings.Contains(section, "*Branch:* "+strings.Repeat("b", 255)+"\u2026") || strings.Contains(section, strings.Repeat("b", 300)) {
+		t.Errorf("section does not carry the escaped, truncated branch: %q", section)
+	}
+	if !strings.Contains(section, "*Repo:* o/"+strings.Repeat("r", 253)+"\u2026") || strings.Contains(section, strings.Repeat("r", 300)) {
+		t.Errorf("section does not carry the escaped, truncated repo: %q", section)
+	}
+}
+
 func TestOneLineAndShortSessionID(t *testing.T) {
 	if got := oneLine("a\nb\t c\n\nd", 10); got != "a b c d" {
 		t.Errorf("oneLine flatten = %q", got)
