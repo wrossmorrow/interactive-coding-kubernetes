@@ -97,3 +97,6 @@ jobs:
       resume-run-id: ${{ inputs.resume_run_id }}
       fix-mode: ${{ inputs.fix_mode || 'review' }}
       max-conflict-rounds: ${{ inputs.max_conflict_rounds || '2' }}
+      escalation-rounds: "3"
+      escalation-runner: interactive-coding-kubernetes-review
+      escalation-review-model: gemini-4-neon
