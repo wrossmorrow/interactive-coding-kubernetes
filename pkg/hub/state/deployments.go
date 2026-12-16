@@ -133,6 +133,10 @@ func updateDeploymentTx(ctx context.Context, tx pgx.Tx, repo, tag, environment s
 	// parameters (SQLSTATE 22021), which made the old NUL-joined text key
 	// fail every Update against real Postgres (issue #527). Collisions only
 	// cause extra serialization across different keys (never incorrectness).
+	// No transitional legacy double-lock is needed here: the old NUL-joined
+	// key was always rejected by Postgres, so pre-#530 replicas never held
+	// the deployment lock and there is no old key domain to double-lock
+	// against (see advisoryLockKey doc).
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(repo, tag, environment)); err != nil {
 		return fmt.Errorf("state: advisory lock deployment %s/%s/%s: %w", repo, tag, environment, err)
 	}

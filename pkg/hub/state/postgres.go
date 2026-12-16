@@ -136,6 +136,12 @@ func updateSessionTx(ctx context.Context, tx pgx.Tx, id string, fn func(existing
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(id)); err != nil {
 		return nil, fmt.Errorf("state: advisory lock session %s: %w", id, err)
 	}
+	// Transitional double-lock: also hold the pre-#530 hashtextextended
+	// lock so mixed-version hub replicas keep mutually excluding during a
+	// rolling upgrade (see advisoryLockKey doc).
+	if err := legacyAdvisoryLockTx(ctx, tx, id); err != nil {
+		return nil, fmt.Errorf("state: advisory lock session %s (legacy key): %w", id, err)
+	}
 	var doc []byte
 	err := tx.QueryRow(ctx, `SELECT metadata FROM sessions WHERE session_id = $1 FOR UPDATE`, id).Scan(&doc)
 	switch {
@@ -540,15 +546,16 @@ const migrationLockKey = "k8s-agents:state:migrations"
 // tuples are possible (64-bit hash) but only cause extra serialization of
 // unrelated keys, never incorrectness.
 //
-// Rolling-upgrade caveat: the lock-key domain changed from Postgres
-// hashtextextended to this Go-side FNV-1a, so during a rolling upgrade
-// old and new hub replicas compute different keys for the same logical
-// resource and briefly do not mutually serialize on advisory locks.
-// Exposure is narrow and self-resolving once the rollout completes:
-// updates to existing rows stay serialized by SELECT ... FOR UPDATE,
-// upserts are last-write-wins, and migration DDL is idempotent and
-// transactional. Schedule rollouts so hub replicas are not mixed-version
-// while writes are in flight when this matters.
+// Rolling-upgrade transition: the lock-key domain changed from Postgres
+// hashtextextended to this Go-side FNV-1a. To keep old and new hub
+// replicas mutually excluding while both versions are live, every
+// session/migration lock transaction also takes the pre-#530
+// hashtextextended lock alongside this int64 lock (see
+// legacyAdvisoryLockTx), so mixed-version replicas still serialize on the
+// old key domain during the rollout. Deployment locks need no legacy
+// double-lock: the old NUL-joined key was always rejected by Postgres
+// (issue #527), so pre-#530 replicas never held the deployment lock.
+// legacyAdvisoryLockTx can be dropped in a release after this one.
 func advisoryLockKey(parts ...string) int64 {
 	h := fnv.New64a()
 	var lenBuf [8]byte
@@ -558,6 +565,21 @@ func advisoryLockKey(parts ...string) int64 {
 		_, _ = h.Write([]byte(p))
 	}
 	return int64(h.Sum64())
+}
+
+// legacyAdvisoryLockTx takes the pre-#530 advisory lock — Postgres
+// hashtextextended over the raw text key — so that during a rolling
+// upgrade new and old hub replicas mutually exclude on the old key domain
+// as well as the new one (transitional double-lock; see advisoryLockKey
+// doc). Keys containing NUL bytes are skipped: the old code path rejected
+// them with SQLSTATE 22021 too (issue #527), so pre-#530 replicas never
+// held a lock for them and there is no exclusion to preserve.
+func legacyAdvisoryLockTx(ctx context.Context, tx pgx.Tx, key string) error {
+	if strings.ContainsRune(key, 0) {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key)
+	return err
 }
 
 // runMigrations applies every unapplied embedded migration in version order.
@@ -605,6 +627,12 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 func applyMigrationsTx(ctx context.Context, tx pgx.Tx, migrations []migration) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(migrationLockKey)); err != nil {
 		return fmt.Errorf("state: advisory lock migrations: %w", err)
+	}
+	// Transitional double-lock: also hold the pre-#530 hashtextextended
+	// lock so mixed-version hub replicas keep mutually excluding during a
+	// rolling upgrade (see advisoryLockKey doc).
+	if err := legacyAdvisoryLockTx(ctx, tx, migrationLockKey); err != nil {
+		return fmt.Errorf("state: advisory lock migrations (legacy key): %w", err)
 	}
 	applied := map[int]bool{}
 	rows, err := tx.Query(ctx, `SELECT version FROM schema_migrations`)

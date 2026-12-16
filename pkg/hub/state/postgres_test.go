@@ -382,6 +382,52 @@ func TestUpdateSessionTxAcquiresAdvisoryLock(t *testing.T) {
 	}
 }
 
+// TestUpdateSessionTxLegacyDoubleLock pins the transitional double-lock: a
+// NUL-free session key must take both the new Go-hashed int64 lock and the
+// pre-#530 hashtextextended lock, so mixed-version hub replicas keep
+// mutually excluding during a rolling upgrade.
+func TestUpdateSessionTxLegacyDoubleLock(t *testing.T) {
+	tx := &fakeTx{row: &fakeRow{err: pgx.ErrNoRows}}
+	_, err := updateSessionTx(context.Background(), tx, "s-double", func(e *sessions.Metadata) (*sessions.Metadata, error) {
+		return &sessions.Metadata{SessionID: "s-double"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.stmts) < 2 ||
+		!strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock($1)") ||
+		!strings.HasPrefix(tx.stmts[1], "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))") {
+		t.Fatalf("expected new int64 lock then legacy hashtextextended lock, got %v", tx.stmts)
+	}
+	if _, ok := tx.args[0][0].(int64); !ok {
+		t.Errorf("new lock arg must be int64, got %T (%v)", tx.args[0][0], tx.args[0][0])
+	}
+	if len(tx.args[1]) != 1 || tx.args[1][0] != any("s-double") {
+		t.Errorf("legacy lock must pass the raw text key, got %v", tx.args[1])
+	}
+}
+
+// TestLegacyAdvisoryLockTxNulSkipped: keys containing NUL bytes are skipped.
+// The pre-#530 code rejected them with SQLSTATE 22021 too (issue #527), so
+// no old replica ever held a lock for them and there is no exclusion to
+// preserve — issuing the legacy statement would only re-introduce the
+// encoding failure.
+func TestLegacyAdvisoryLockTxNulSkipped(t *testing.T) {
+	tx := &fakeTx{}
+	if err := legacyAdvisoryLockTx(context.Background(), tx, "repo\x00tag\x00env"); err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.stmts) != 0 {
+		t.Fatalf("NUL-bearing key must not take the legacy lock, got %v", tx.stmts)
+	}
+	if err := legacyAdvisoryLockTx(context.Background(), tx, "plain-key"); err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.stmts) != 1 || !strings.Contains(tx.stmts[0], "hashtextextended") {
+		t.Fatalf("plain key must take the hashtextextended lock, got %v", tx.stmts)
+	}
+}
+
 func TestUpdateSessionTxAdvisoryLockError(t *testing.T) {
 	// A lock failure must abort before any read/write/commit: fn must not run.
 	tx := &lockErrTx{err: errors.New("lock boom")}
@@ -521,19 +567,20 @@ func TestRunMigrationsTxAdvisoryLockFirst(t *testing.T) {
 			t.Errorf("expected exactly one schema_migrations read, got %d", tx.queries)
 		}
 		// Every unapplied migration contributes a DDL + record pair, in
-		// version order, after the lock.
+		// version order, after the two lock statements (new int64 key +
+		// transitional legacy hashtextextended key).
 		for i, m := range migrations {
-			ddl := tx.stmts[1+2*i]
-			rec := tx.stmts[2+2*i]
+			ddl := tx.stmts[2+2*i]
+			rec := tx.stmts[3+2*i]
 			if ddl != m.sql {
-				t.Errorf("stmt %d = migration DDL of %s? got %q", 1+2*i, m.name, ddl)
+				t.Errorf("stmt %d = migration DDL of %s? got %q", 2+2*i, m.name, ddl)
 			}
 			if !strings.HasPrefix(rec, "INSERT INTO schema_migrations") {
-				t.Errorf("stmt %d = record of %s, got %q", 2+2*i, m.name, rec)
+				t.Errorf("stmt %d = record of %s, got %q", 3+2*i, m.name, rec)
 			}
 		}
-		if len(tx.stmts) != 1+2*len(migrations) {
-			t.Errorf("expected lock + %d DDL/record pairs, got %d statements", len(migrations), len(tx.stmts))
+		if len(tx.stmts) != 2+2*len(migrations) {
+			t.Errorf("expected 2 locks + %d DDL/record pairs, got %d statements", len(migrations), len(tx.stmts))
 		}
 	})
 	t.Run("already-migrated database no-ops", func(t *testing.T) {
@@ -545,8 +592,10 @@ func TestRunMigrationsTxAdvisoryLockFirst(t *testing.T) {
 		if err := applyMigrationsTx(context.Background(), tx, migrations); err != nil {
 			t.Fatal(err)
 		}
-		if len(tx.stmts) != 1 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
-			t.Fatalf("expected only the advisory lock, got %v", tx.stmts)
+		if len(tx.stmts) != 2 ||
+			!strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") ||
+			!strings.HasPrefix(tx.stmts[1], "SELECT pg_advisory_xact_lock") {
+			t.Fatalf("expected only the two advisory locks, got %v", tx.stmts)
 		}
 	})
 }

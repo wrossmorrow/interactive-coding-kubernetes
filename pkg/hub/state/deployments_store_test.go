@@ -337,6 +337,14 @@ func TestUpdateDeploymentTxAdvisoryLockIsInt64(t *testing.T) {
 	if deploymentUpserts(tx) != 1 || tx.commits != 1 {
 		t.Errorf("expected 1 upsert + 1 commit, got upserts=%d commits=%d", deploymentUpserts(tx), tx.commits)
 	}
+	// No transitional legacy double-lock: the old NUL-joined key was always
+	// rejected by Postgres (issue #527), so pre-#530 replicas never held
+	// the deployment lock — hashtextextended must not appear at all.
+	for _, s := range tx.stmts {
+		if strings.Contains(s, "hashtextextended") {
+			t.Fatalf("deployment lock must not take the legacy hashtextextended lock, got %q", s)
+		}
+	}
 }
 
 // TestUpdateDeploymentTxReadMergeWrite covers the updateDeploymentTx
