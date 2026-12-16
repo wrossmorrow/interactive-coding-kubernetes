@@ -109,6 +109,12 @@ spec:
               value: {{ .Values.notify.slackWebhookUrl | quote }}
               {{- end }}
             {{- end }}
+            {{- /* Deep links in Slack notifications need the hub public
+                   base URL, same guard as the main deployment. */}}
+            {{- if .Values.publicUrl }}
+            - name: SESSION_PUBLIC_URL
+              value: {{ .Values.publicUrl | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
