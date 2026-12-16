@@ -378,6 +378,174 @@ func TestLeadershipLossReleasesHeldClaim(t *testing.T) {
 	}
 }
 
+// genLock hands out a FRESH release closure on every successful claim
+// (mirroring the board-poll lock's generation-based re-claims) and counts
+// how many times each generation's closure was called.
+type genLock struct {
+	mu      sync.Mutex
+	claimed bool
+	calls   []int
+}
+
+func (l *genLock) TryClaim(ctx context.Context) (func(), bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.claimed {
+		return nil, false, nil
+	}
+	gen := len(l.calls)
+	l.calls = append(l.calls, 0)
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.calls[gen]++
+	}, true, nil
+}
+
+func (l *genLock) snapshot() []int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]int(nil), l.calls...)
+}
+
+func TestHeldReleaseAdoptsFreshestClosureAcrossReclaim(t *testing.T) {
+	// The lock is sticky with generation-based re-claims: after leadership is
+	// lost and re-acquired, TryClaim returns a NEW release closure bound to
+	// the new pinned conn. The notifier must adopt the fresh closure
+	// (releasing it on the next leadership loss), never the stale
+	// already-executed one (mirrors taskwatcher.go re-assigning its release).
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	lock := &genLock{claimed: true}
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied", func(c *Config) { c.LeaderLock = lock })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Generation 0: acquire + deliver.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 1)
+
+	// Leadership lost: the held release (generation 0) is executed once.
+	lock.mu.Lock()
+	lock.claimed = false
+	lock.mu.Unlock()
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s2", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.expectQuiet(t)
+
+	// Re-claimed as generation 1: acquire + deliver again.
+	lock.mu.Lock()
+	lock.claimed = true
+	lock.mu.Unlock()
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s3", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.waitForPosts(t, 2)
+
+	// Leadership lost again: the release executed must be the FRESH
+	// generation-1 closure, not the stale generation-0 one.
+	lock.mu.Lock()
+	lock.claimed = false
+	lock.mu.Unlock()
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s4", Payload: egressDeniedPayload("a.example", "DENY")})
+	rec.expectQuiet(t)
+
+	calls := lock.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 claim generations, got %d", len(calls))
+	}
+	if calls[0] != 1 {
+		t.Errorf("generation-0 release calls = %d, want 1", calls[0])
+	}
+	if calls[1] != 1 {
+		t.Errorf("generation-1 release calls = %d, want 1 (stale closure kept instead of the fresh one)", calls[1])
+	}
+}
+
+func TestSlackMrkdwnInjectionEscaped(t *testing.T) {
+	// User-influenced strings (repo, egress host/reason) must not render as
+	// live Slack mrkdwn (links/mentions/broadcasts) in the ops channel.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "egress_denied,deployment_updated")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "<!channel>",
+		Repo:    "o/<@U123>",
+		Payload: egressDeniedPayload("<!channel>", "deny<here>&more"),
+	})
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type:    "deployment_updated",
+		Repo:    "o/r",
+		Payload: deploymentUpdatedPayload("v<!channel>", "<@U123>", "verified"),
+	})
+
+	bodies := rec.waitForPosts(t, 2)
+	// Decode the mrkdwn text out of the Block Kit payload (json.Marshal
+	// HTML-escapes & in the raw wire bytes, so assert on decoded text).
+	for i, b := range bodies {
+		var p struct {
+			Blocks []struct {
+				Text struct {
+					Text string `json:"text"`
+				} `json:"text"`
+			} `json:"blocks"`
+		}
+		if err := json.Unmarshal([]byte(b), &p); err != nil || len(p.Blocks) == 0 {
+			t.Fatalf("body %d is not a Block Kit payload: %v (%s)", i, err, b)
+		}
+		text := p.Blocks[len(p.Blocks)-1].Text.Text
+		if strings.Contains(text, "<!channel>") || strings.Contains(text, "<@U123>") {
+			t.Errorf("body %d contains unescaped mrkdwn injection: %s", i, text)
+		}
+		bodies[i] = text
+	}
+	if !strings.Contains(bodies[0], "&lt;!channel&gt;") {
+		t.Errorf("egress body missing escaped host: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[0], "deny&lt;here&gt;&amp;more") {
+		t.Errorf("egress body missing escaped reason: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[0], "o/&lt;@U123&gt;") {
+		t.Errorf("egress body missing escaped repo: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[0], "*Session:* &lt;!channel&gt;") {
+		t.Errorf("egress body missing escaped session id: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[1], "v&lt;!channel&gt; &lt;@U123&gt;") {
+		t.Errorf("deployment body missing escaped tag/environment: %s", bodies[1])
+	}
+}
+
+func TestSessionLinkNotEscaped(t *testing.T) {
+	// The constructed <link|Open session> URL stays a live link even though
+	// the session-id value line itself is escaped.
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "needs-attention")})
+	bodies := rec.waitForPosts(t, 1)
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) == 0 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[0])
+	}
+	if !strings.Contains(p.Blocks[len(p.Blocks)-1].Text.Text, "<https://agents.example.com/#s/s1|Open session>") {
+		t.Errorf("session link not kept as a live link: %s", p.Blocks[len(p.Blocks)-1].Text.Text)
+	}
+}
+
 // funcWriter adapts a func to io.Writer (for the leak-test log capture).
 type funcWriter struct{ fn func([]byte) (int, error) }
 

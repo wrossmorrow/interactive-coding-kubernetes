@@ -371,9 +371,13 @@ func (n *Notifier) ensureLeader(ctx context.Context) bool {
 		return false
 	}
 	n.leaderErrLogged = false
-	if n.heldRelease == nil {
-		n.heldRelease = rel
-	}
+	// Always adopt the freshest release closure: the lock is sticky with
+	// generation-based re-claims, and after a lost/re-acquired leadership
+	// transition TryClaim hands out a NEW closure bound to the new pinned
+	// conn. Keeping a stale (possibly already-executed) one would both leak
+	// that fresh connection and turn the next release into a no-op
+	// (mirrors taskwatcher.go, which re-assigns its release every tick).
+	n.heldRelease = rel
 	return true
 }
 
@@ -468,38 +472,49 @@ func (n *Notifier) post(ctx context.Context, body []byte) error {
 	return nil
 }
 
+// slackEscape escapes Slack's mrkdwn control characters (& -> &amp;,
+// < -> &lt;, > -> &gt;) so user-influenced values (repo, egress host/reason,
+// deployment tag, session id) cannot inject live links or mentions like
+// <!channel> or <@U123> into the ops channel. Applied to every dynamic
+// value; the constructed <link|label> URL is left unescaped on purpose.
+func slackEscape(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	return strings.ReplaceAll(s, ">", "&gt;")
+}
+
 // slackPayload builds the JSON Block Kit body for one event.
 func slackPayload(eventType string, f fields) map[string]any {
 	var title string
 	var lines []string
 	switch eventType {
 	case "session_updated":
-		title = fmt.Sprintf("Session %s", f.status)
-		lines = append(lines, fmt.Sprintf("*Status:* %s", f.status))
+		title = fmt.Sprintf("Session %s", slackEscape(f.status))
+		lines = append(lines, fmt.Sprintf("*Status:* %s", slackEscape(f.status)))
 	case "egress_denied":
 		title = "Egress denied"
 		if f.host != "" {
-			lines = append(lines, fmt.Sprintf("*Host:* %s", f.host))
+			lines = append(lines, fmt.Sprintf("*Host:* %s", slackEscape(f.host)))
 		}
 		if f.reason != "" {
-			lines = append(lines, fmt.Sprintf("*Reason:* %s", f.reason))
+			lines = append(lines, fmt.Sprintf("*Reason:* %s", slackEscape(f.reason)))
 		}
 	case "deployment_updated":
 		title = "Deployment updated"
 		if f.deployment != "" {
-			lines = append(lines, fmt.Sprintf("*Deployment:* %s", f.deployment))
+			lines = append(lines, fmt.Sprintf("*Deployment:* %s", slackEscape(f.deployment)))
 		}
 		if f.status != "" {
-			lines = append(lines, fmt.Sprintf("*Status:* %s", f.status))
+			lines = append(lines, fmt.Sprintf("*Status:* %s", slackEscape(f.status)))
 		}
 	default:
 		title = eventType
 	}
 	if f.sessionID != "" {
-		lines = append(lines, fmt.Sprintf("*Session:* %s", f.sessionID))
+		lines = append(lines, fmt.Sprintf("*Session:* %s", slackEscape(f.sessionID)))
 	}
 	if f.repo != "" {
-		lines = append(lines, fmt.Sprintf("*Repo:* %s", f.repo))
+		lines = append(lines, fmt.Sprintf("*Repo:* %s", slackEscape(f.repo)))
 	}
 	if f.link != "" {
 		lines = append(lines, fmt.Sprintf("<%s|Open session>", f.link))
