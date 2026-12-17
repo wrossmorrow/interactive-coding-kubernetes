@@ -1873,6 +1873,7 @@ func TestSlackBotTokenSplitPlacement(t *testing.T) {
 		"--set", "notify.slack.channel=C123",
 		"--set", "notify.slack.appTokenSecret=slack-app",
 		"--set", `notify.slack.allowedUsers=U1\,U2`,
+		"--set", "service.internalPort=8788",
 		"--set", "webInternalUrl=http://session-hub-web:8788",
 		"--set", "webInternalDispatchTokenSecret=dispatch-token",
 	)
@@ -1936,6 +1937,7 @@ func TestSlackBotTokenSplitPlacement(t *testing.T) {
 		"--set", "notify.slack.channel=C123",
 		"--set", "notify.slack.appTokenSecret=slack-app",
 		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "service.internalPort=8788",
 		"--set", "webInternalUrl=http://session-hub-web:8788",
 		"--set", "webInternalDispatchTokenSecret=dispatch-token",
 	)
@@ -2167,11 +2169,41 @@ func TestWebInternalUrlGuardRequiresDispatchToken(t *testing.T) {
 		t.Skip("helm not found on PATH; skipping chart render test")
 	}
 	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "service.internalPort=8788",
 		"--set", "webInternalUrl=http://session-hub-web:8788").CombinedOutput()
 	if err == nil {
 		t.Fatalf("expected render with webInternalUrl and no dispatch secret to fail, got:\n%s", out)
 	}
 	if !strings.Contains(string(out), "webInternalUrl requires webInternalDispatchTokenSecret") {
 		t.Errorf("expected webInternalUrl/dispatch-token guard error, got:\n%s", out)
+	}
+}
+
+// TestWebInternalUrlGuardRequiresInternalPort proves the #538 re-review fix:
+// webInternalUrl targets the web tier's *internal* listener, which only exists
+// when service.internalPort is set — without it every ingestor dispatch fails
+// (the public listener 404s /internal/*) and the NetworkPolicy internal-ingress
+// auto-include would fall back to the public service port, so the render
+// must fail like the sibling half-configuration guards.
+func TestWebInternalUrlGuardRequiresInternalPort(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch").CombinedOutput()
+	if err != nil {
+		t.Fatalf("webInternalUrl with internalPort + dispatch secret should render cleanly: %v\n%s", err, out)
+	}
+	out, err = exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with webInternalUrl and no internalPort to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "webInternalUrl requires service.internalPort") {
+		t.Errorf("expected webInternalUrl/internalPort guard error, got:\n%s", out)
 	}
 }

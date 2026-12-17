@@ -249,7 +249,8 @@ notify:
 # SESSION_HUB_WEB_INTERNAL_URL, rendered only on the ingestor Deployment when
 # set — the ingestor dispatches session create/prompt to a web replica because
 # it builds no Spawner of its own. The URL must target the web tier's internal
-# listener port, which only exists when service.internalPort is set. Setting
+# listener port, which only exists when service.internalPort is set — setting
+# webInternalUrl without service.internalPort fails the render. Setting
 # webInternalUrl requires webInternalDispatchTokenSecret (render fails
 # otherwise): the DispatchClient presents SESSION_INTERNAL_DISPATCH_TOKEN and
 # the web replica serves /internal/sessions only when its own copy matches.

@@ -179,6 +179,14 @@
        ingestor→web dispatch fail — the ingestor's DispatchClient presents
        SESSION_INTERNAL_DISPATCH_TOKEN and the web replica only serves
        /internal/sessions when its own copy is set. Refuse the half wiring. */}}
+{{- /* #538 re-review: webInternalUrl targets the web tier's *internal*
+       listener, which only exists when service.internalPort is set — without
+       it every ingestor dispatch 404s and the NetworkPolicy internal-ingress
+       auto-include falls back to the public service port. Enforce the
+       documented prerequisite. */}}
+{{- if and .Values.webInternalUrl (not .Values.service.internalPort) }}
+{{ fail "webInternalUrl requires service.internalPort: the web tier serves /internal/* only on its internal listener, which exists only when service.internalPort is set (without it every ingestor dispatch fails and the internal-ingress rule falls back to the public service port)" }}
+{{- end }}
 {{- if and .Values.webInternalUrl (not .Values.webInternalDispatchTokenSecret) }}
 {{ fail "webInternalUrl requires webInternalDispatchTokenSecret: the ingestor and the web tier must share the SESSION_INTERNAL_DISPATCH_TOKEN bearer or every /plan, /solve and /fix dispatch fails (404/401 on /internal/sessions)" }}
 {{- end }}
