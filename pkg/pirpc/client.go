@@ -16,6 +16,7 @@ import (
 	"io"
 	"log"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -61,6 +62,10 @@ type Client struct {
 	mu        sync.Mutex
 	dead      bool
 	streaming bool
+
+	// agentEndHook, when set, runs on every pi turn end (agent_end event).
+	hookMu     sync.Mutex
+	onAgentEnd func(lastAssistantText string)
 
 	pendingMu sync.Mutex
 	pending   map[string]chan CommandResult
@@ -167,6 +172,16 @@ func (c *Client) IsStreaming() bool {
 	return c.streaming
 }
 
+// SetAgentEndHook registers fn to run whenever a pi turn ends (an
+// agent_end event, issue #554). fn receives the best-effort final assistant
+// message text captured from the event ("" when the event carries no
+// assistant text). fn runs on the read-loop goroutine: keep it non-blocking.
+func (c *Client) SetAgentEndHook(fn func(lastAssistantText string)) {
+	c.hookMu.Lock()
+	c.onAgentEnd = fn
+	c.hookMu.Unlock()
+}
+
 // SubscriberCount reports the number of currently attached event subscribers.
 func (c *Client) SubscriberCount() int {
 	c.subsMu.Lock()
@@ -253,7 +268,42 @@ func (c *Client) trackStreaming(ev Event) {
 		c.mu.Lock()
 		c.streaming = false
 		c.mu.Unlock()
+		if ev["type"] == "agent_end" {
+			c.hookMu.Lock()
+			fn := c.onAgentEnd
+			c.hookMu.Unlock()
+			if fn != nil {
+				fn(lastAssistantText(ev))
+			}
+		}
 	}
+}
+
+// lastAssistantText extracts the best-effort final assistant message text
+// from an agent_end event's messages array (newest assistant message wins),
+// returning "" when the event carries no usable assistant text.
+func lastAssistantText(ev Event) string {
+	msgs, _ := ev["messages"].([]any)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m, ok := msgs[i].(map[string]any)
+		if !ok || m["role"] != "assistant" {
+			continue
+		}
+		blocks, _ := m["content"].([]any)
+		var parts []string
+		for _, b := range blocks {
+			bm, ok := b.(map[string]any)
+			if ok && bm["type"] == "text" {
+				if t, _ := bm["text"].(string); t != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	return ""
 }
 
 func (c *Client) resolve(id string, res CommandResult) {

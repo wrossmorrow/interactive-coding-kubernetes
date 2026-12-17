@@ -621,6 +621,9 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/sessions/{id}/objects/{path...}", s.handleInternalGetObject)
 	mux.HandleFunc("GET /internal/sessions/{id}/objects", s.handleInternalListObjects)
 	mux.HandleFunc("POST /internal/sessions/{id}/compose", s.handleInternalCompose)
+	// Turn-end signal from pi-sessiond (issue #554): daemon-token gated, the
+	// hub publishes planner_turn_end for planner sessions only.
+	mux.HandleFunc("POST /internal/sessions/{id}/turn-end", s.handleInternalTurnEnd)
 }
 
 // publicHandler returns the browser-facing control plane + live session proxy

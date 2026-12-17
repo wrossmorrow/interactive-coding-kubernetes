@@ -2518,3 +2518,177 @@ func TestSolveStartedThreadsUnderIssueKey(t *testing.T) {
 		t.Fatalf("second solve_started thread_ts = (%q, %v), want (%q, true) — the issue's own root", ts, ok, tsAt(3))
 	}
 }
+
+// ---------- planner_turn_end events (issue #554) ----------
+
+func plannerTurnEndPayload(sessionID, summary string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type":       "planner_turn_end",
+		"repo":       "o/r",
+		"session_id": sessionID,
+		"summary":    summary,
+	})
+	return b
+}
+
+// TestPlannerTurnEndFilterGating: planner_turn_end posts only when the
+// filter is enabled (explicit token or the empty-filters default set).
+func TestPlannerTurnEndFilterGating(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Filter list without planner_turn_end: silent.
+	recOff, tsOff := newRecorder(t)
+	newTestNotifier(t, log, tsOff.URL, "needs-attention,solve_started").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "planner_turn_end", Repo: "o/r", Payload: plannerTurnEndPayload("s1", "turn one done")})
+	recOff.expectQuiet(t)
+
+	// Explicit planner_turn_end: posts.
+	recOn, tsOn := newRecorder(t)
+	newTestNotifier(t, log, tsOn.URL, "planner_turn_end").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "planner_turn_end", Repo: "o/r", Payload: plannerTurnEndPayload("s1", "turn one done")})
+	recOn.waitForPosts(t, 1)
+
+	// Empty filters enable planner_turn_end too (default set after upgrade).
+	recAll, tsAll := newRecorder(t)
+	newTestNotifier(t, log, tsAll.URL, "").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "planner_turn_end", Repo: "o/r", Payload: plannerTurnEndPayload("s1", "turn one done")})
+	recAll.waitForPosts(t, 1)
+}
+
+// TestPlannerTurnEndPayloadRender: header "Planner turn complete", the
+// summary and session lines in the section, and no post for unparseable
+// payloads.
+func TestPlannerTurnEndPayloadRender(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "planner_turn_end", func(c *Config) {
+		c.PublicURL = "https://hub.example"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", "Drafted issue #1: fix the flake.")})
+	mustPublish(t, ctx, log, events.Event{Type: "planner_turn_end", Repo: "o/r", Payload: json.RawMessage(`{`)})
+
+	bodies := rec.waitForPosts(t, 1)
+	rec.expectQuiet(t) // the malformed payload must never post
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[0])
+	}
+	if p.Blocks[0].Text.Text != "Planner turn complete" {
+		t.Errorf("header = %q", p.Blocks[0].Text.Text)
+	}
+	section := p.Blocks[1].Text.Text
+	if !strings.Contains(section, "Drafted issue #1: fix the flake.") {
+		t.Errorf("section missing summary: %q", section)
+	}
+	if !strings.Contains(section, "*Session:* s1") {
+		t.Errorf("section missing session line: %q", section)
+	}
+	if !strings.Contains(section, "<https://hub.example/#s/s1|Open session>") {
+		t.Errorf("section missing session deep link: %q", section)
+	}
+}
+
+// TestPlannerTurnEndThreadsUnderSessionRoot: with the /plan root recorded for
+// the session (slackbot.runPlan), the turn summary replies into it; without a
+// mapping it roots (and records itself under the session key).
+func TestPlannerTurnEndThreadsUnderSessionRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	ctx := context.Background()
+	if err := threads.Put(ctx, "s1", "C1", tsAt(1)); err != nil {
+		t.Fatal(err)
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "planner_turn_end", func(c *Config) {
+		c.ThreadStore = threads
+	})
+	cancel, done := context.WithCancel(context.Background())
+	defer done()
+	n.Start(cancel)
+
+	mustPublish(t, cancel, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", "turn one done")})
+	stub.waitForPosts(t, 1)
+	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != tsAt(1) {
+		t.Fatalf("planner_turn_end thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(1))
+	}
+
+	// Unmapped session: roots instead of threading.
+	mustPublish(t, cancel, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s2",
+		Payload: plannerTurnEndPayload("s2", "turn one done")})
+	stub.waitForPosts(t, 2)
+	if _, ok := stub.threadTSOf(t, 1); ok {
+		t.Fatal("unmapped session must open a root without thread_ts")
+	}
+	waitForMapping(t, threads, "s2", "C1", tsAt(2))
+}
+
+// TestPlannerTurnEndConsecutiveTurnsBothPost: two consecutive turns of the
+// same session with different summaries must both deliver (the dedup key
+// carries the summary discriminator); an exact repeat still dedups.
+func TestPlannerTurnEndConsecutiveTurnsBothPost(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	newTestNotifier(t, log, ts.URL, "planner_turn_end").Start(context.Background())
+
+	mustPublish(t, context.Background(), log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", "turn one done")})
+	mustPublish(t, context.Background(), log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", "turn two: drafted issue #1")})
+	rec.waitForPosts(t, 2)
+
+	// Same summary again: suppressed by the dedup cooldown.
+	mustPublish(t, context.Background(), log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", "turn one done")})
+	rec.expectQuiet(t)
+	if n := rec.count(); n != 2 {
+		t.Fatalf("posts = %d, want 2 (exact repeat must dedup)", n)
+	}
+}
+
+// TestPlannerTurnEndOversizedSummaryCapped: a summary above Slack's 3000-char
+// section limit is escaped, flattened, and capped before the Slack marshal.
+func TestPlannerTurnEndOversizedSummaryCapped(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	newTestNotifier(t, log, ts.URL, "planner_turn_end").Start(context.Background())
+
+	long := strings.Repeat("<!channel>x", 1200) // 14,400 chars, mention-shaped
+	mustPublish(t, context.Background(), log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", long)})
+
+	body := rec.waitForPosts(t, 1)[0]
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(body), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, body)
+	}
+	section := p.Blocks[1].Text.Text
+	if strings.Contains(section, "<!channel>") {
+		t.Error("unescaped mention reached the section text")
+	}
+	if len([]rune(section)) > 3000 {
+		t.Errorf("section over Slack's 3000-rune limit: %d runes", len([]rune(section)))
+	}
+	if !strings.HasSuffix(p.Blocks[1].Text.Text, "\u2026") && !strings.Contains(section, "\u2026") {
+		t.Errorf("capped summary missing ellipsis: %q", section[:min(len(section), 200)])
+	}
+}
