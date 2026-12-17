@@ -246,14 +246,42 @@ async function writeClipboard(text) {
   if (!ok) throw new Error("clipboard write failed");
 }
 
+// Issue #564: the copy affordances are icon-only. Build the two-overlapping-
+// rects copy glyph as inline SVG (zero-build: no asset files) with
+// stroke="currentColor", so it inherits the .mini-btn color and both themes
+// with no theme-specific rules.
+function copyIcon() {
+  const NS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    return n;
+  };
+  const svg = svgEl("svg", {
+    viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2",
+    "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
+  });
+  svg.append(
+    svgEl("rect", { x: "9", y: "9", width: "11", height: "11", rx: "2" }),
+    svgEl("rect", { x: "4", y: "4", width: "11", height: "11", rx: "2" }),
+  );
+  return svg;
+}
+
 function copyButton(get, label = "copy") {
-  const b = el("button", "mini-btn", label);
+  const b = el("button", "mini-btn icon-btn");
   b.type = "button";
+  // Issue #564: state feedback lives in title/aria-label (no visible text),
+  // which also serves as the accessible name of the icon-only button and
+  // keeps the flash observable in tests without DOM snapshotting.
+  const setState = (s) => { b.title = s; b.setAttribute("aria-label", s); };
+  setState(label);
+  b.append(copyIcon());
   b.addEventListener("click", async (e) => {
     e.stopPropagation();
-    try { await writeClipboard(get()); b.textContent = "copied"; }
-    catch { b.textContent = "failed"; }
-    const timer = setTimeout(() => (b.textContent = label), 1200);
+    try { await writeClipboard(get()); setState("copied"); }
+    catch { setState("copy failed"); }
+    const timer = setTimeout(() => setState(label), 1200);
     // node:test env: never hold the test event loop open for the label reset.
     if (timer && typeof timer.unref === "function") timer.unref();
   });

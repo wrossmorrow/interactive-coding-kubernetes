@@ -391,6 +391,14 @@ button, input, select { font: inherit; color: inherit; }
   font-size: 11px; padding: 0 6px; line-height: 18px; cursor: pointer;
 }
 .mini-btn:hover { color: var(--fg); border-color: var(--border); }
+/* Issue #564: icon-only copy buttons — flex-centered square ~22×22 hit area
+   so code-head/thinking/tool rows keep their heights; the inline SVG icon
+   strokes with currentColor, inheriting the button color. */
+.mini-btn.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; padding: 0; line-height: 1; flex: none;
+}
+.icon-btn svg { width: 12px; height: 12px; }
 
 /* markdown */
 .md { word-break: break-word; }
