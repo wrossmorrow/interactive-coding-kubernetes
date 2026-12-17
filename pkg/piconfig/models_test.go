@@ -111,6 +111,56 @@ func TestWriteConfigDirTokenlessGatewayShape(t *testing.T) {
 	}
 }
 
+// TestWriteConfigDirSanitizesAttributionHeaders pins issue #547: session
+// names can carry non-ASCII codepoints (smart quotes, ellipsis) from prompt
+// text or UI renames; JS fetch rejects header values with codepoints > 0xFF,
+// so provider headers must carry a sanitized, printable-ASCII value.
+func TestWriteConfigDirSanitizesAttributionHeaders(t *testing.T) {
+	dir := t.TempDir()
+	cat := DefaultCatalog()
+	err := WriteConfigDir(dir, WriteOptions{
+		Catalog:      cat,
+		GatewayToken: "gw-secret",
+		Attribution: Attribution{
+			SessionID:   "sess-\u201c123\u201d",
+			SessionName: "fix \u201csmart\u201d issue \u2026",
+			SessionKind: "interactive\n",
+			GitHubRepo:  "org/repo",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc piModelsFile
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	p, ok := doc.Providers["gateway"]
+	if !ok {
+		t.Fatalf("missing gateway provider: %+v", doc.Providers)
+	}
+	if got := p.Headers["x-session-name"]; got != "fix smart issue" {
+		t.Fatalf("x-session-name = %q, want %q", got, "fix smart issue")
+	}
+	if got := p.Headers["x-session-id"]; got != "sess-123" {
+		t.Fatalf("x-session-id = %q, want %q", got, "sess-123")
+	}
+	if got := p.Headers["x-session-kind"]; got != "interactive" {
+		t.Fatalf("x-session-kind = %q, want %q", got, "interactive")
+	}
+	for k, v := range p.Headers {
+		for i := 0; i < len(v); i++ {
+			if v[i] < 0x20 || v[i] > 0x7E {
+				t.Fatalf("header %s = %q contains non-printable-ASCII byte %d", k, v, v[i])
+			}
+		}
+	}
+}
+
 func TestScrubEnvRemovesSecrets(t *testing.T) {
 	in := []string{
 		"PATH=/usr/bin",

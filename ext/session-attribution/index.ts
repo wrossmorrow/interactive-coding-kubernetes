@@ -13,6 +13,29 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+/**
+ * Header-boundary sanitizer (mirrors sessions.SanitizeHTTPHeaderValue in
+ * Go): drops control characters and anything outside printable ASCII
+ * (0x20–0x7E), collapses whitespace runs to single spaces, trims, and
+ * caps at 120 runes. Session names are free-form/Unicode for display; JS
+ * fetch rejects header values containing codepoints > 0xFF (ByteString
+ * TypeError), so anything stamped onto x-session-name must pass through
+ * here first. Returns null when nothing printable-ASCII survives so the
+ * caller can omit the header.
+ */
+function sanitizeHeaderValue(s: string | null | undefined): string | null {
+  if (!s) return null;
+  let out = "";
+  for (const ch of s) {
+    const code = ch.codePointAt(0)!;
+    out += code >= 0x20 && code <= 0x7e ? ch : "";
+  }
+  out = out.replace(/\s+/g, " ").trim();
+  const runes = Array.from(out);
+  if (runes.length > 120) out = runes.slice(0, 120).join("").trimEnd();
+  return out || null;
+}
+
 export default function (pi: ExtensionAPI) {
   let baseSessionId: string | null = process.env.SESSION_ID || null;
 
@@ -43,7 +66,7 @@ export default function (pi: ExtensionAPI) {
     if (sessionId) {
       event.headers["x-session-id"] = sessionId;
     }
-    const name = pi.getSessionName() || process.env.SESSION_NAME;
+    const name = sanitizeHeaderValue(pi.getSessionName() || process.env.SESSION_NAME);
     if (name) {
       event.headers["x-session-name"] = name;
     }
