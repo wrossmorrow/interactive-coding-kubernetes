@@ -1948,3 +1948,208 @@ func TestWebhookTransportSendsNoAuthorizationHeader(t *testing.T) {
 		}
 	}
 }
+
+// ---------- issue_created events (issue #550) ----------
+
+func issueCreatedPayload(number int, title, sessionID string, solve, queueSolve bool) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type":         "issue_created",
+		"repo":         "o/r",
+		"issue_number": number,
+		"html_url":     fmt.Sprintf("https://github.com/o/r/issues/%d", number),
+		"title":        title,
+		"session_id":   sessionID,
+		"solve":        solve,
+		"queue_solve":  queueSolve,
+	})
+	return b
+}
+
+// TestIssueCreatedFilterGating: issue_created posts only when the filter is
+// enabled (explicit token or the empty-filters default set).
+func TestIssueCreatedFilterGating(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Filter list without issue_created: silent.
+	recOff, tsOff := newRecorder(t)
+	newTestNotifier(t, log, tsOff.URL, "needs-attention,pr_opened").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", Payload: issueCreatedPayload(7, "T", "", false, false)})
+	recOff.expectQuiet(t)
+
+	// Explicit issue_created: posts.
+	recOn, tsOn := newRecorder(t)
+	newTestNotifier(t, log, tsOn.URL, "issue_created").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", Payload: issueCreatedPayload(8, "T", "", false, false)})
+	recOn.waitForPosts(t, 1)
+
+	// Empty filters enable issue_created too (default set after upgrade).
+	recAll, tsAll := newRecorder(t)
+	newTestNotifier(t, log, tsAll.URL, "").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", Payload: issueCreatedPayload(9, "T", "", false, false)})
+	recAll.waitForPosts(t, 1)
+}
+
+// TestIssueCreatedDedupIsPerIssue: two issues submitted from the SAME
+// planner session within the dedup cooldown both notify (the dedup identity
+// carries repo#issueNumber, not the bare session id), while a repeat of the
+// same issue's event is suppressed. Without the per-issue identity the
+// session-scoped dedupIdentity would swallow the second alert entirely.
+func TestIssueCreatedDedupIsPerIssue(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "issue_created")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Same session, two distinct issues: both post.
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(7, "A", "s1", false, false)})
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(8, "B", "s1", false, false)})
+	rec.waitForPosts(t, 2)
+
+	// Repeat of either issue: suppressed by the cooldown.
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(7, "A", "s1", false, false)})
+	rec.expectQuiet(t)
+}
+
+// TestIssueCreatedPayloadRender: header "Issue created", a repo#N link line,
+// the escaped title, and the solve / queue-solve notes; unparseable payloads
+// are dropped.
+func TestIssueCreatedPayloadRender(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "issue_created")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(7, "<b>Fix</b> & ship", "s1", true, false)})
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(8, "Queued", "", false, true)})
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", Payload: json.RawMessage(`{`)})
+
+	bodies := rec.waitForPosts(t, 2)
+	rec.expectQuiet(t) // the malformed third payload must never post
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[0])
+	}
+	if p.Blocks[0].Text.Text != "Issue created" {
+		t.Errorf("header = %q", p.Blocks[0].Text.Text)
+	}
+	section := p.Blocks[1].Text.Text
+	if !strings.Contains(section, "<https://github.com/o/r/issues/7|o/r#7>") {
+		t.Errorf("section missing repo#N link: %q", section)
+	}
+	if !strings.Contains(section, "&lt;b&gt;Fix&lt;/b&gt; &amp; ship") {
+		t.Errorf("title not escaped: %q", section)
+	}
+	if !strings.Contains(section, "solve queued") {
+		t.Errorf("solve note missing: %q", section)
+	}
+	if err := json.Unmarshal([]byte(bodies[1]), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[1])
+	}
+	if !strings.Contains(p.Blocks[1].Text.Text, "solve queue requested") {
+		t.Errorf("queue-solve note missing: %q", p.Blocks[1].Text.Text)
+	}
+	if strings.Contains(p.Blocks[1].Text.Text, "solve queued\n") {
+		t.Errorf("queue_solve must not render the solve note: %q", p.Blocks[1].Text.Text)
+	}
+}
+
+// TestIssueCreatedSessionIDIsCapped: the *Session:* line is fed by a
+// client-controlled session_id on issue_created events (issue #550 review),
+// so a multiline or oversized id must be flattened and length-capped like
+// the neighboring dynamic lines — otherwise it forges mrkdwn lines or trips
+// a Slack invalid_blocks rejection that silently drops the whole alert.
+func TestIssueCreatedSessionIDIsCapped(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "issue_created")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	long := strings.Repeat("x", 3000)
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(7, "T", "s1\n*Session:* forged line "+long, false, false)})
+
+	body := rec.waitForPosts(t, 1)[0]
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(body), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, body)
+	}
+	section := p.Blocks[1].Text.Text
+	// A non-flattened session_id would inject its embedded newline, giving a
+	// second line-starting "*Session:*"; flattening keeps exactly one.
+	if n := strings.Count(section, "\n*Session:*"); n != 1 {
+		t.Errorf("session_id forged %d extra mrkdwn lines: %q", n-1, section)
+	}
+	if idx := strings.Index(section, "*Session:* "); idx >= 0 {
+		rest := section[idx+len("*Session:* "):]
+		line := rest
+		if strings.Contains(line, "\n") {
+			line = line[:strings.Index(line, "\n")]
+		}
+		if len(line) > 260 {
+			t.Errorf("session line not length-capped (%d bytes): %q", len(line), line)
+		}
+	} else {
+		t.Errorf("session line missing: %q", section)
+	}
+}
+
+// TestIssueCreatedThreadsUnderSessionRoot: with the planner session's thread
+// already mapped, the issue_created alert replies into it; without a mapping
+// it roots (and records itself for the session key).
+func TestIssueCreatedThreadsUnderSessionRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	ctx := context.Background()
+	// The /plan root was recorded for the session (e.g. by the slackbot
+	// listener or a prior notifier event).
+	if err := threads.Put(ctx, "s1", "C1", tsAt(1)); err != nil {
+		t.Fatal(err)
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "issue_created", func(c *Config) {
+		c.ThreadStore = threads
+	})
+	cancel, done := context.WithCancel(context.Background())
+	defer done()
+	n.Start(cancel)
+
+	mustPublish(t, cancel, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(7, "T", "s1", false, false)})
+	stub.waitForPosts(t, 1)
+	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != tsAt(1) {
+		t.Fatalf("issue_created thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(1))
+	}
+
+	// Unmapped session: roots instead of threading.
+	mustPublish(t, cancel, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s2",
+		Payload: issueCreatedPayload(8, "T", "s2", false, false)})
+	stub.waitForPosts(t, 2)
+	if _, ok := stub.threadTSOf(t, 1); ok {
+		t.Fatal("unmapped session must open a root without thread_ts")
+	}
+}

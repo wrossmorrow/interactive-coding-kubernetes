@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -365,6 +367,24 @@ func TestBoardCreateIssueQueueSolveLabel(t *testing.T) {
 	if _, hasComment := created["solve_comment_url"]; hasComment {
 		t.Fatalf("expected no solve_comment_url, got %s", rec.Body.String())
 	}
+	// The successful label application publishes the event WITH queue_solve
+	// (mirrors the label-failure test below, which must omit it).
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) < 1 {
+		t.Fatalf("issue_created events = %d, want >= 1", len(evs))
+	}
+	var first struct {
+		QueueSolve bool `json:"queue_solve"`
+	}
+	if err := json.Unmarshal(evs[0].Payload, &first); err != nil {
+		t.Fatal(err)
+	}
+	if !first.QueueSolve {
+		t.Fatalf("queue_solve must be published when the label succeeded: %s", evs[0].Payload)
+	}
 
 	// queue_solve: false sends no labels call (issue creation only).
 	rec = boardPost(t, h, "/api/board/issues", map[string]any{
@@ -456,6 +476,30 @@ func TestBoardCreateIssueQueueSolveLabelFailureIsWarning(t *testing.T) {
 	reqs := gh.recorded()
 	if len(reqs) != 2 || reqs[1].Path != "/repos/owner/name/issues/42/labels" {
 		t.Fatalf("expected create + labels requests, got %+v", reqs)
+	}
+
+	// The event is still published, but must omit queue_solve: the
+	// queued-solve label never landed, so Slack must not announce
+	// "solve queue requested" (issue #550 review).
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("issue_created events = %d, want 1: %+v", len(evs), evs)
+	}
+	var p struct {
+		IssueNumber int  `json:"issue_number"`
+		QueueSolve  bool `json:"queue_solve"`
+	}
+	if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.IssueNumber != 42 {
+		t.Fatalf("issue_number = %d, want 42", p.IssueNumber)
+	}
+	if p.QueueSolve {
+		t.Fatalf("queue_solve must be omitted when the label call failed: %s", evs[0].Payload)
 	}
 }
 
@@ -1334,5 +1378,179 @@ func TestBoardPRMergeConflictPassthroughAndRedaction(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "ghp_secret_token_value") {
 		t.Fatalf("upstream error echoed the access token: %s", rec.Body.String())
+	}
+}
+
+// ---------- issue_created event (issue #550) ----------
+
+// TestBoardCreateIssuePublishesIssueCreated: a successful POST
+// /api/board/issues publishes exactly one issue_created event carrying the
+// repo/issue_number/html_url/title/session_id and the solve flag.
+func TestBoardCreateIssuePublishesIssueCreated(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	rec := boardPost(t, srv.Routes(), "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "body": "world", "solve": true, "session_id": "s-1",
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("issue_created events = %d, want 1: %+v", len(evs), evs)
+	}
+	ev := evs[0]
+	if ev.Repo != "owner/name" || ev.SessionID != "s-1" {
+		t.Fatalf("event repo/session_id = %q/%q", ev.Repo, ev.SessionID)
+	}
+	var p struct {
+		Type        string `json:"type"`
+		Repo        string `json:"repo"`
+		IssueNumber int    `json:"issue_number"`
+		HTMLURL     string `json:"html_url"`
+		Title       string `json:"title"`
+		SessionID   string `json:"session_id"`
+		Solve       bool   `json:"solve"`
+		QueueSolve  bool   `json:"queue_solve"`
+	}
+	if err := json.Unmarshal(ev.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Type != "issue_created" || p.Repo != "owner/name" || p.IssueNumber != 42 ||
+		p.HTMLURL != "https://github.com/owner/name/issues/42" || p.Title != "hello" ||
+		p.SessionID != "s-1" || !p.Solve || p.QueueSolve {
+		t.Fatalf("unexpected issue_created payload: %s", ev.Payload)
+	}
+}
+
+// TestBoardCreateIssueUpstreamFailurePublishesNothing: when issue creation
+// fails upstream, no issue_created event is published.
+func TestBoardCreateIssueUpstreamFailurePublishesNothing(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Status: http.StatusInternalServerError}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	rec := boardPost(t, srv.Routes(), "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "session_id": "s-1",
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code == http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want upstream failure", rec.Code)
+	}
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("issue_created events on failure = %d, want 0: %+v", len(evs), evs)
+	}
+}
+
+// TestBoardCreateIssueKeepsThreadStoreForwardable: creating an issue for a
+// planner session whose /plan thread is recorded must not write any extra
+// thread-store key: the reverse lookup (LookupByThread, used by
+// slackbot.forwardThreadReply) has to keep resolving the thread to the
+// session key, and "#"-containing keys are silently dropped by the forwarder
+// (issue #550 review: the former "issue:<repo>#<N>" alias broke that
+// invariant without any consumer).
+func TestBoardCreateIssueKeepsThreadStoreForwardable(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	threads := notify.NewMemoryThreadStore(time.Hour)
+	ctx := context.Background()
+	if err := threads.Put(ctx, "s-1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:             store,
+		Spawner:           &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		Auth:              hub.AuthConfig{Mode: "proxy-headers"},
+		GitHubAPIBaseURL:  ghServer.URL,
+		NotifyThreadStore: threads,
+	})
+
+	rec := boardPost(t, srv.Routes(), "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "session_id": "s-1",
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// No issue-scoped alias may exist, and the reverse lookup must keep
+	// resolving the /plan thread to the session key (repeat: the memory
+	// store iterates randomized map order).
+	if _, _, ok, err := threads.Lookup(ctx, "issue:owner/name#42"); err != nil || ok {
+		t.Fatalf("issue alias must not be written: ok=%v, err=%v", ok, err)
+	}
+	for i := 0; i < 20; i++ {
+		key, ok, err := threads.LookupByThread(ctx, "C1", "100.0001")
+		if err != nil || !ok || key != "s-1" || strings.Contains(key, "#") {
+			t.Fatalf("reverse lookup = (%q, %v, %v), want (s-1, true, nil) without '#'", key, ok, err)
+		}
+	}
+	evs, err := srv.EventLog().List(ctx, events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("issue_created events = %d, want 1", len(evs))
+	}
+}
+
+// TestBoardCreateIssueSolveCommentFailurePublishesNothing: when the
+// /solve comment POST fails after issue creation, the handler returns an
+// error to the client; the issue_created event must NOT be published (it is
+// emitted only after the follow-ups succeed), so Slack can never claim
+// "solve queued" for an issue whose /solve comment was never posted.
+func TestBoardCreateIssueSolveCommentFailurePublishesNothing(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		Body:       map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"},
+		PathStatus: map[string]int{"POST /repos/owner/name/issues/42/comments": http.StatusInternalServerError},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	rec := boardPost(t, srv.Routes(), "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "solve": true, "session_id": "s-1",
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code == http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want solve-comment failure", rec.Code)
+	}
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("issue_created events on solve-comment failure = %d, want 0: %+v", len(evs), evs)
 	}
 }
