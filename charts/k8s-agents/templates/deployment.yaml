@@ -154,6 +154,17 @@
 {{- if and (not $ingestorEnabled) (gt (int (.Values.hub.replicas | default 1)) 1) }}
 {{ fail "hub.replicas > 1 requires hub.ingestor.enabled=true: multiple --role=all replicas duplicate GitHub sweeps and Slack notifications (the notifier dedups per process); use a single hub replica or the ingestor/web split topology" }}
 {{- end }}
+{{- /* Issue #534: the render refuses a half-configured Bot Token transport or
+       Socket Mode listener instead of shipping one that the Go side would only
+       reject at startup (it fails closed too, but not visibly from the chart). */}}
+{{- with .Values.notify.slack }}
+{{- if and .botTokenSecret (not .channel) }}
+{{ fail "notify.slack.botTokenSecret requires notify.slack.channel: the Bot Token notifier posts via chat.postMessage, which needs a target channel" }}
+{{- end }}
+{{- if and .appTokenSecret (not .allowedUsers) }}
+{{ fail "notify.slack.appTokenSecret requires notify.slack.allowedUsers: the Socket Mode listener is fail-closed and rejects every command without an allowlist" }}
+{{- end }}
+{{- end }}
 {{- $ingestorName := include "k8s-agents.ingestorName" . -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -410,6 +421,36 @@ spec:
               {{- else }}
               value: {{ .Values.notify.slackWebhookUrl | quote }}
               {{- end }}
+            {{- end }}
+            {{- /* Slack Bot Token transport + Socket Mode listener (issues
+                   #531/#533): rendered on the single-process hub only; with the
+                   ingestor deployed the notifier/listener run on the ingestor
+                   (ingestor-deployment.yaml) and the web replica drops them. */}}
+            {{- if and (not $ingestorEnabled) .Values.notify.slack }}
+            {{- with .Values.notify.slack }}
+            {{- if .botTokenSecret }}
+            - name: SESSION_NOTIFY_SLACK_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .botTokenSecret }}
+                  key: {{ .botTokenSecretKey | default "bot-token" }}
+            {{- end }}
+            {{- if .channel }}
+            - name: SESSION_NOTIFY_SLACK_CHANNEL
+              value: {{ .channel | quote }}
+            {{- end }}
+            {{- if .appTokenSecret }}
+            - name: SLACK_APP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .appTokenSecret }}
+                  key: {{ .appTokenSecretKey | default "app-token" }}
+            {{- end }}
+            {{- if .allowedUsers }}
+            - name: SLACK_ALLOWED_USERS
+              value: {{ .allowedUsers | quote }}
+            {{- end }}
+            {{- end }}
             {{- end }}
             {{- if .Values.sessionSink.secretName }}
             - name: SESSION_SINK_TOKEN

@@ -1857,3 +1857,136 @@ func TestNotifySlackWebhookInlineURLFallback(t *testing.T) {
 		t.Errorf("existingSecret should win when both set, got:\n%s", out)
 	}
 }
+
+// TestSlackBotTokenSplitPlacement pins issue #534: in the split topology the
+// Bot Token / App Token / channel / allowlist / webInternalUrl wiring lands on
+// the ingestor Deployment only — the web replica runs no notifier and no
+// command listener — and the webhook fallback keeps rendering untouched.
+func TestSlackBotTokenSplitPlacement(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "notify.slackWebhookUrl=https://hooks.example/x",
+		"--set", "notify.slack.botTokenSecret=slack-bot",
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", `notify.slack.allowedUsers=U1\,U2`,
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+	)
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+
+	for _, want := range []string{
+		"name: SESSION_NOTIFY_SLACK_BOT_TOKEN",
+		"name: slack-bot",
+		"key: bot-token",
+		"name: SESSION_NOTIFY_SLACK_CHANNEL",
+		`value: "C123"`,
+		"name: SLACK_APP_TOKEN",
+		"name: slack-app",
+		"key: app-token",
+		"name: SLACK_ALLOWED_USERS",
+		`value: "U1,U2"`,
+		"name: SESSION_HUB_WEB_INTERNAL_URL",
+		`value: "http://session-hub-web:8788"`,
+	} {
+		if !strings.Contains(ing, want) {
+			t.Errorf("ingestor Deployment missing %q, got:\n%s", want, ing)
+		}
+	}
+	// The web replica carries none of it — not even the new Bot Token / Socket
+	// Mode vars, while the legacy webhook notifier still belongs to the ingestor.
+	for _, banned := range []string{
+		"SESSION_NOTIFY_SLACK_BOT_TOKEN",
+		"SESSION_NOTIFY_SLACK_CHANNEL",
+		"SLACK_APP_TOKEN",
+		"SLACK_ALLOWED_USERS",
+		"SESSION_HUB_WEB_INTERNAL_URL",
+		"SESSION_NOTIFY_SLACK_WEBHOOK_URL",
+	} {
+		if strings.Contains(hub, banned) {
+			t.Errorf("web Deployment must not carry %q (the ingestor owns it), got:\n%s", banned, hub)
+		}
+	}
+	// Fallback unchanged: the webhook URL still renders on the ingestor when
+	// the new values are also set.
+	if !strings.Contains(ing, `value: "https://hooks.example/x"`) {
+		t.Errorf("webhook fallback must still render on the ingestor, got:\n%s", ing)
+	}
+
+	// role=all (ingestor disabled): the wiring lands on the main Deployment.
+	out = renderChart(t,
+		"--set", "notify.slack.botTokenSecret=slack-bot",
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+	)
+	hub = ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	for _, want := range []string{
+		"name: SESSION_NOTIFY_SLACK_BOT_TOKEN",
+		"name: SESSION_NOTIFY_SLACK_CHANNEL",
+		"name: SLACK_APP_TOKEN",
+		"name: SLACK_ALLOWED_USERS",
+	} {
+		if !strings.Contains(hub, want) {
+			t.Errorf("role=all Deployment missing %q, got:\n%s", want, hub)
+		}
+	}
+	// webInternalUrl is ingestor-only wiring; role=all dispatches in-process.
+	if strings.Contains(out, "SESSION_HUB_WEB_INTERNAL_URL") {
+		t.Errorf("webInternalUrl must not render without the ingestor, got:\n%s", out)
+	}
+
+	// Disabled by default: unset values render none of the new env vars.
+	out = renderChart(t)
+	for _, banned := range []string{
+		"SESSION_NOTIFY_SLACK_BOT_TOKEN",
+		"SESSION_NOTIFY_SLACK_CHANNEL",
+		"SLACK_APP_TOKEN",
+		"SLACK_ALLOWED_USERS",
+		"SESSION_HUB_WEB_INTERNAL_URL",
+	} {
+		if strings.Contains(out, banned) {
+			t.Errorf("default render must not contain %q, got:\n%s", banned, out)
+		}
+	}
+}
+
+// TestSlackGuardBotTokenRequiresChannel proves the render refuses
+// notify.slack.botTokenSecret without notify.slack.channel instead of
+// shipping a Bot Token notifier with no chat.postMessage target (issue #534).
+func TestSlackGuardBotTokenRequiresChannel(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.botTokenSecret=slack-bot").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with botTokenSecret and no channel to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "notify.slack.botTokenSecret requires notify.slack.channel") {
+		t.Errorf("expected bot-token/channel guard error, got:\n%s", out)
+	}
+}
+
+// TestSlackGuardAppTokenRequiresAllowedUsers proves the render refuses
+// notify.slack.appTokenSecret without notify.slack.allowedUsers: the Socket
+// Mode listener is fail-closed and rejects every command without an allowlist
+// (issue #534), so a half-configured listener must not ship.
+func TestSlackGuardAppTokenRequiresAllowedUsers(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.appTokenSecret=slack-app").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with appTokenSecret and no allowedUsers to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "notify.slack.appTokenSecret requires notify.slack.allowedUsers") {
+		t.Errorf("expected app-token/allowedUsers guard error, got:\n%s", out)
+	}
+}

@@ -109,6 +109,40 @@ spec:
               value: {{ .Values.notify.slackWebhookUrl | quote }}
               {{- end }}
             {{- end }}
+            {{- /* Slack Bot Token transport + Socket Mode listener (issues
+                   #531/#533): runs on the single writer in the split topology;
+                   the web replicas carry none of it (web runs no notifier and
+                   no command listener). Pairing guards live in deployment.yaml. */}}
+            {{- with .Values.notify.slack }}
+            {{- if .botTokenSecret }}
+            - name: SESSION_NOTIFY_SLACK_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .botTokenSecret }}
+                  key: {{ .botTokenSecretKey | default "bot-token" }}
+            {{- end }}
+            {{- if .channel }}
+            - name: SESSION_NOTIFY_SLACK_CHANNEL
+              value: {{ .channel | quote }}
+            {{- end }}
+            {{- if .appTokenSecret }}
+            - name: SLACK_APP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .appTokenSecret }}
+                  key: {{ .appTokenSecretKey | default "app-token" }}
+            {{- end }}
+            {{- if .allowedUsers }}
+            - name: SLACK_ALLOWED_USERS
+              value: {{ .allowedUsers | quote }}
+            {{- end }}
+            {{- end }}
+            {{- /* Web-tier internal listener (issue #532): the ingestor
+                   dispatches create/prompt to a web replica over this URL. */}}
+            {{- if .Values.webInternalUrl }}
+            - name: SESSION_HUB_WEB_INTERNAL_URL
+              value: {{ .Values.webInternalUrl | quote }}
+            {{- end }}
             {{- /* Deep links in Slack notifications need the hub public
                    base URL, same guard as the main deployment. */}}
             {{- if .Values.publicUrl }}

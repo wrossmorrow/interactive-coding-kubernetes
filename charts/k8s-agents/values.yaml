@@ -213,6 +213,35 @@ notify:
   existingSecret: ""
   secretKey: webhook-url
   optional: true
+  # Slack Bot Token transport + Socket Mode command listener (issues #531/#533).
+  # The Bot Token (xoxb-) enables chat.postMessage with real thread_ts threading
+  # and wins over the webhook fallback; the App Token (xapp-) enables the inbound
+  # Socket Mode listener (/plan, /solve, /fix + planner-thread replies) over an
+  # outbound WebSocket — no Ingress needed. Both fail closed when unset. With
+  # hub.ingestor.enabled the wiring lands only on the ingestor Deployment; with
+  # role=all it lands on the main Deployment; it never renders on web replicas.
+  slack:
+    # Name of an existing Secret whose botTokenSecretKey holds SESSION_NOTIFY_SLACK_BOT_TOKEN (xoxb-…).
+    botTokenSecret: ""
+    botTokenSecretKey: bot-token
+    # Name of an existing Secret whose appTokenSecretKey holds SLACK_APP_TOKEN (xapp-, Socket Mode).
+    appTokenSecret: ""
+    appTokenSecretKey: app-token
+    # Target channel for chat.postMessage (e.g. C0123456789 or #ops); required
+    # with botTokenSecret (render fails otherwise).
+    channel: ""
+    # Comma-separated Slack member-ID allowlist for the Socket Mode listener
+    # (SLACK_ALLOWED_USERS). Member IDs are not secrets — plaintext is fine;
+    # required with appTokenSecret (render fails otherwise; the listener is
+    # fail-closed and rejects every command without an allowlist).
+    allowedUsers: ""
+
+# Base URL of the web tier's internal listener (e.g.
+# http://session-hub-web.ns.svc:8788) for --role=ingestor (issue #532):
+# SESSION_HUB_WEB_INTERNAL_URL, rendered only on the ingestor Deployment when
+# set — the ingestor dispatches session create/prompt to a web replica because
+# it builds no Spawner of its own.
+webInternalUrl: ""
 
 # Optional outbound conditional-ETag GitHub PR review wake-up poller.
 # Preferred: sync the interactive GitHub App PEM into the release namespace as
