@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // ModelSpec describes a single model exposed through an OpenAI-compatible
@@ -157,18 +159,19 @@ func WriteConfigDir(dir string, opts WriteOptions) error {
 		authHeader = true
 		baseHeaders["Authorization"] = "Bearer " + token
 	}
-	if opts.Attribution.SessionID != "" {
-		baseHeaders["x-session-id"] = opts.Attribution.SessionID
+	// Attribution values can carry user-influenced Unicode (session names
+	// come from prompt text or UI renames). JS fetch rejects header values
+	// containing codepoints > 0xFF, so sanitize at the header boundary and
+	// omit the header entirely if nothing printable-ASCII survives.
+	setHeader := func(key, value string) {
+		if v := sessions.SanitizeHTTPHeaderValue(value); v != "" {
+			baseHeaders[key] = v
+		}
 	}
-	if opts.Attribution.SessionName != "" {
-		baseHeaders["x-session-name"] = opts.Attribution.SessionName
-	}
-	if opts.Attribution.SessionKind != "" {
-		baseHeaders["x-session-kind"] = opts.Attribution.SessionKind
-	}
-	if opts.Attribution.GitHubRepo != "" {
-		baseHeaders["x-github-repo"] = opts.Attribution.GitHubRepo
-	}
+	setHeader("x-session-id", opts.Attribution.SessionID)
+	setHeader("x-session-name", opts.Attribution.SessionName)
+	setHeader("x-session-kind", opts.Attribution.SessionKind)
+	setHeader("x-github-repo", opts.Attribution.GitHubRepo)
 	if opts.Attribution.GitHubPR > 0 {
 		baseHeaders["x-github-pr"] = strconv.Itoa(opts.Attribution.GitHubPR)
 	}

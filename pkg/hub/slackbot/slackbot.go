@@ -826,7 +826,9 @@ func slackEscape(s string) string {
 func oneLine(s string, max int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if r := []rune(s); len(r) > max {
-		return string(r[:max-1]) + "…"
+		// "..." instead of the unicode ellipsis so Slack-derived session
+		// names (stamped onto x-session-name header values) stay ASCII-safe.
+		return string(r[:max-3]) + "..."
 	}
 	return s
 }

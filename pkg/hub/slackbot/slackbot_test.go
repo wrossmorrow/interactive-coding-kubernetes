@@ -1031,3 +1031,29 @@ func TestThreadReplyPostFailureIsLogged(t *testing.T) {
 		return false
 	})
 }
+
+// TestOneLineTruncationIsASCIISafe pins the source of Slack-derived session
+// names (issue #547): oneLine must flatten whitespace and, when truncating,
+// use "..." instead of the unicode ellipsis (U+2026) so names stamped onto
+// x-session-name provider headers start out ASCII-safe.
+func TestOneLineTruncationIsASCIISafe(t *testing.T) {
+	long := strings.Repeat("x", 100)
+	got := oneLine(long, 20)
+	if got != strings.Repeat("x", 17)+"..." {
+		t.Fatalf("oneLine truncation = %q, want %q", got, strings.Repeat("x", 17)+"...")
+	}
+	if len(got) != 20 {
+		t.Fatalf("truncated length = %d, want 20", len(got))
+	}
+	for i := 0; i < len(got); i++ {
+		if got[i] < 0x20 || got[i] > 0x7E {
+			t.Fatalf("truncated name contains non-ASCII byte %d: %q", got[i], got)
+		}
+	}
+	if got := oneLine("  fix\tthe \n bug  ", 60); got != "fix the bug" {
+		t.Fatalf("oneLine flattening = %q, want %q", got, "fix the bug")
+	}
+	if got := oneLine("short", 60); got != "short" {
+		t.Fatalf("oneLine passthrough = %q", got)
+	}
+}
