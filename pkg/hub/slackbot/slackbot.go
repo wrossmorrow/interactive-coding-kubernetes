@@ -1,7 +1,8 @@
 // Package slackbot implements the opt-in Slack Socket Mode inbound listener
-// (issue #533): /plan, /solve and /fix slash commands plus planner-thread
-// reply forwarding and in-thread !solve/!fix commands (issue #570: Slack
-// never delivers slash commands typed inside a thread), layered on the
+// (issue #533): /plan, /solve, /fix and /create slash commands plus
+// planner-thread reply forwarding and in-thread !solve/!fix/!create
+// commands (issue #570: Slack never delivers slash commands typed inside a
+// thread), layered on the
 // plumbing the outbound side already built
 // (notify.ThreadStore reverse lookup, hub.DispatchClient, the GitHub App
 // installation token provider, and the board comment shapes).
@@ -375,8 +376,8 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 			// Fail-closed: an empty allowlist lands here too.
 			l.logf("slackbot: rejecting /%s from non-allowlisted user", name)
 			slashAck("not authorized")
-		case name != "plan" && name != "solve" && name != "fix":
-			slashAck("unknown command; supported: /plan, /solve, /fix")
+		case name != "plan" && name != "solve" && name != "fix" && name != "create":
+			slashAck("unknown command; supported: /plan, /solve, /fix, /create")
 		default:
 			// Ack immediately (Slack's 3s deadline): the async work below
 			// reports progress via the root thread / response_url.
@@ -401,9 +402,9 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 		if !l.allowed[ev.User] {
 			return
 		}
-		// In-thread !solve/!fix (issue #570): Slack blocks slash commands in
-		// threads, so these two commands are typed as plain messages here.
-		// Everything else keeps forwarding as a planner prompt.
+		// In-thread !solve/!fix/!create (issue #570): Slack blocks slash
+		// commands in threads, so these commands are typed as plain messages
+		// here. Everything else keeps forwarding as a planner prompt.
 		if action, text, ok := bangCommand(ev.Text); ok {
 			go l.runBangCommand(ctx, ev, action, text)
 			return
@@ -416,9 +417,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 	}
 }
 
-// bangCommand extracts an in-thread "!solve"/"!fix" command from message
-// text (issue #570): the first whitespace-delimited token must be exactly
-// "!solve" or "!fix"; any other text is a plain planner prompt.
+// bangCommand extracts an in-thread "!solve"/"!fix"/"!create" command from
+// message text (issue #570): the first whitespace-delimited token must be
+// exactly one of the three; any other text (including "!createish") is a
+// plain planner prompt.
 func bangCommand(text string) (action, rest string, ok bool) {
 	text = strings.TrimSpace(text)
 	cmd, rest := text, ""
@@ -430,25 +432,33 @@ func bangCommand(text string) (action, rest string, ok bool) {
 		return "solve", rest, true
 	case "!fix":
 		return "fix", rest, true
+	case "!create":
+		return "create", rest, true
 	}
 	return "", "", false
 }
 
-// runBangCommand implements the in-thread !solve/!fix message commands:
-// the same runSolveFix pipeline the slash commands use. Message events
-// carry no response_url, so failure notices post into the thread via
-// postChat (mirroring forwardThreadReply's reply helper) instead of an
-// ephemeral reply.
+// runBangCommand implements the in-thread !solve/!fix/!create message
+// commands: the same pipelines the slash commands use (!solve/!fix share
+// runSolveFix; !create uses runCreate). Message events carry no
+// response_url, so failure notices post into the thread via postChat
+// (mirroring forwardThreadReply's reply helper) instead of an ephemeral
+// reply.
 func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, text string) {
 	threadTS := ev.ThreadTS
 	if threadTS == "" {
 		threadTS = ev.TS
 	}
-	l.runSolveFix(ctx, ev.Channel, threadTS, action, text, func(msg string) {
+	fail := func(msg string) {
 		if _, _, perr := l.postChat(ctx, map[string]any{"channel": ev.Channel, "thread_ts": threadTS, "text": msg}); perr != nil {
 			l.logf("slackbot: !%s error reply failed: %v", action, perr)
 		}
-	})
+	}
+	if action == "create" {
+		l.runCreate(ctx, ev.Channel, threadTS, text, fail)
+		return
+	}
+	l.runSolveFix(ctx, ev.Channel, threadTS, action, text, fail)
 }
 
 // isBotMessage reports whether a message event is bot-originated (app bot
@@ -465,6 +475,10 @@ func (l *Listener) runSlashCommand(ctx context.Context, sp slashPayload, name st
 		l.runPlan(ctx, sp, strings.TrimSpace(sp.Text))
 	case "solve", "fix":
 		l.runSolveFix(ctx, sp.ChannelID, sp.ThreadTS, name, strings.TrimSpace(sp.Text), func(msg string) {
+			l.replyEphemeral(ctx, sp, msg)
+		})
+	case "create":
+		l.runCreate(ctx, sp.ChannelID, sp.ThreadTS, strings.TrimSpace(sp.Text), func(msg string) {
 			l.replyEphemeral(ctx, sp, msg)
 		})
 	}
@@ -614,6 +628,92 @@ func (l *Listener) runSolveFix(ctx context.Context, channel, threadTS, action, t
 	}
 	if _, _, err := l.postChat(ctx, payload); err != nil {
 		l.logf("slackbot: /%s comment-url reply failed: %v", action, err)
+	}
+}
+
+// runCreate implements /create and its in-thread !create message form:
+// resolve the target repo (explicit <owner/repo> first token, or the
+// pr:/issue-correlated thread via the reverse lookup), split the remaining
+// text into a title (first non-empty line) and an optional body (the rest),
+// open the issue with POST /repos/<repo>/issues, and reply with the new
+// issue's html_url in-thread (message form) or ephemerally on errors (slash
+// form), reusing runSolveFix's payload shape. fail delivers user-facing
+// error notices: the slash path replies ephemerally via response_url, the
+// message-event path posts into the thread (no response_url exists there).
+func (l *Listener) runCreate(ctx context.Context, channel, threadTS, text string, fail func(string)) {
+	const usage = "usage: !create <owner/repo> <title\u2026>, or run it inside a pr:/issue-correlated thread"
+	if l.tokens == nil {
+		fail("/create requires a GitHub App installation token (none is configured on this hub)")
+		return
+	}
+	if channel == "" {
+		channel = l.channel
+	}
+	repo := ""
+	text = strings.TrimSpace(text)
+	if text != "" {
+		first, rest := text, ""
+		if i := strings.IndexAny(text, " \t\n"); i >= 0 {
+			first, rest = text[:i], strings.TrimSpace(text[i:])
+		}
+		if validRepo(first) {
+			repo, text = first, rest
+		}
+	}
+	if repo == "" {
+		if threadTS == "" || l.threads == nil {
+			fail(usage)
+			return
+		}
+		key, ok, lerr := l.threads.LookupByThread(ctx, channel, threadTS)
+		if lerr != nil {
+			fail("thread lookup failed: " + lerr.Error())
+			return
+		}
+		if !ok {
+			fail(usage)
+			return
+		}
+		// Only pr:/issue:/repo#N-shaped keys are a repo target; a
+		// session-keyed thread (a /plan root) is not, so it falls to usage.
+		r, _, ok := parseRepoKey(key)
+		if !ok {
+			fail(usage)
+			return
+		}
+		repo = r
+	}
+	lines := strings.Split(text, "\n")
+	i := 0
+	for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
+		i++
+	}
+	if i == len(lines) {
+		fail(usage)
+		return
+	}
+	title := strings.TrimSpace(lines[i])
+	body := strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
+	tok, err := l.tokens.Token(ctx)
+	if err != nil {
+		l.logf("slackbot: /create token mint failed: %v", err)
+		fail("could not mint a GitHub App token: " + err.Error())
+		return
+	}
+	var issue struct {
+		HTMLURL string `json:"html_url"`
+	}
+	if err := l.githubCreateIssue(ctx, tok, repo, title, body, &issue); err != nil {
+		l.logf("slackbot: /create issue create failed for %s: %v", repo, err)
+		fail("github issue create failed: " + err.Error())
+		return
+	}
+	payload := map[string]any{"channel": channel, "text": issue.HTMLURL}
+	if threadTS != "" {
+		payload["thread_ts"] = threadTS
+	}
+	if _, _, err := l.postChat(ctx, payload); err != nil {
+		l.logf("slackbot: /create issue-url reply failed: %v", err)
 	}
 }
 
@@ -810,13 +910,27 @@ func (l *Listener) postChat(ctx context.Context, payload map[string]any) (channe
 }
 
 // githubPostComment posts one issue/PR comment with the given installation
-// token (the exact board comment shape: {"body": …} → {"html_url": …}).
+// token (the exact board comment shape: {"body": \u2026} \u2192 {"html_url": \u2026}).
 func (l *Listener) githubPostComment(ctx context.Context, token, repo string, num int, body string, out any) error {
+	u := fmt.Sprintf("%s/repos/%s/issues/%d/comments", l.githubURL, repo, num)
+	return l.githubPost(ctx, token, u, map[string]string{"body": body}, out)
+}
+
+// githubCreateIssue opens a new issue on the repo with the given
+// installation token ({"title": \u2026, "body": \u2026} \u2192 the issue object).
+func (l *Listener) githubCreateIssue(ctx context.Context, token, repo, title, body string, out any) error {
+	u := fmt.Sprintf("%s/repos/%s/issues", l.githubURL, repo)
+	return l.githubPost(ctx, token, u, map[string]string{"title": title, "body": body}, out)
+}
+
+// githubPost issues one authenticated GitHub API POST to url and decodes the
+// response into out (when non-nil). The error path redacts the token so it
+// never rides an error message into logs or Slack replies.
+func (l *Listener) githubPost(ctx context.Context, token, url string, payload, out any) error {
 	rctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
 	defer cancel()
-	u := fmt.Sprintf("%s/repos/%s/issues/%d/comments", l.githubURL, repo, num)
-	payload, _ := json.Marshal(map[string]string{"body": body})
-	req, err := http.NewRequestWithContext(rctx, http.MethodPost, u, bytes.NewReader(payload))
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
