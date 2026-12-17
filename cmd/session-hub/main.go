@@ -658,12 +658,13 @@ func main() {
 			Threads:      notifyThreads,
 			Dispatch:     srv.Dispatch(),
 			Tokens:       githubAppTokenProvider,
+			LatestTag:    func(repo string) (string, bool) { return srv.LatestTag(repo) },
 		})
 		if lerr != nil {
 			log.Printf("slackbot disabled (config: %v)", lerr)
 		} else if l != nil {
 			l.Start(context.Background())
-			log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create)")
+			log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit)")
 		}
 	}
 	if strings.TrimSpace(*deploymentIngestToken) != "" {

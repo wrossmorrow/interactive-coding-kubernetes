@@ -1,5 +1,5 @@
 // Package slackbot implements the opt-in Slack Socket Mode inbound listener
-// (issue #533): /plan, /solve, /fix and /create slash commands plus
+// (issue #533): /plan, /solve, /fix, /create and /audit slash commands plus
 // planner-thread reply forwarding and in-thread !solve/!fix/!create
 // commands (issue #570: Slack never delivers slash commands typed inside a
 // thread), layered on the
@@ -116,6 +116,10 @@ type Config struct {
 	// Tokens mints GitHub App installation tokens for /solve and /fix
 	// comments; nil disables those two commands with a clear error.
 	Tokens TokenProvider
+	// LatestTag resolves a repo's newest known release tag (the same
+	// semver-aware value the board reports; issue #578). Nil or a
+	// ("", false) result leaves /audit on HEAD-scope naming.
+	LatestTag func(repo string) (string, bool)
 	// SlackAPIBaseURL overrides the Slack Web API base (tests).
 	SlackAPIBaseURL string
 	// GitHubAPIBaseURL overrides the GitHub API base (tests).
@@ -143,6 +147,7 @@ type Listener struct {
 	threads   notify.ThreadStore
 	dispatch  Dispatcher
 	tokens    TokenProvider
+	latestTag func(repo string) (string, bool)
 	chatURL   string // chat.postMessage endpoint
 	openURL   string // apps.connections.open endpoint
 	githubURL string // GitHub API base (comments are appended)
@@ -233,6 +238,7 @@ func New(cfg Config) (*Listener, error) {
 		threads:     threads,
 		dispatch:    cfg.Dispatch,
 		tokens:      cfg.Tokens,
+		latestTag:   cfg.LatestTag,
 		chatURL:     base + "/chat.postMessage",
 		openURL:     base + "/apps.connections.open",
 		githubURL:   strings.TrimRight(ghBase, "/"),
@@ -376,8 +382,8 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 			// Fail-closed: an empty allowlist lands here too.
 			l.logf("slackbot: rejecting /%s from non-allowlisted user", name)
 			slashAck("not authorized")
-		case name != "plan" && name != "solve" && name != "fix" && name != "create":
-			slashAck("unknown command; supported: /plan, /solve, /fix, /create")
+		case name != "plan" && name != "solve" && name != "fix" && name != "create" && name != "audit":
+			slashAck("unknown command; supported: /plan, /solve, /fix, /create, /audit")
 		default:
 			// Ack immediately (Slack's 3s deadline): the async work below
 			// reports progress via the root thread / response_url.
@@ -481,6 +487,8 @@ func (l *Listener) runSlashCommand(ctx context.Context, sp slashPayload, name st
 		l.runCreate(ctx, sp.ChannelID, sp.ThreadTS, strings.TrimSpace(sp.Text), func(msg string) {
 			l.replyEphemeral(ctx, sp, msg)
 		})
+	case "audit":
+		l.runAudit(ctx, sp, strings.TrimSpace(sp.Text))
 	}
 }
 
@@ -580,6 +588,75 @@ func (l *Listener) waitForDaemonAndPrompt(ctx context.Context, id, prompt string
 			continue
 		}
 		return err
+	}
+}
+
+// runAudit implements /audit <owner/repo> [extra guidance]: the Slack twin
+// of the UI's pre-release audit modal (issue #578). It resolves the latest
+// tag via the Config.LatestTag seam (""/absent → HEAD-scope naming), posts
+// the root message, creates the planner session under the exact name the UI
+// keys on ("Pre-release audit (<tag>..HEAD)" / "Pre-release audit (HEAD)"),
+// records the thread mapping before the daemon wait (runPlan's ordering),
+// delivers the mirrored audit prompt via waitForDaemonAndPrompt, and replies
+// in-thread with the deep link. No GitHub writes, so no Tokens requirement.
+func (l *Listener) runAudit(ctx context.Context, sp slashPayload, args string) {
+	const usage = "usage: /audit <owner/repo> [extra guidance]"
+	repo, guidance := args, ""
+	if i := strings.IndexAny(args, " \t\n"); i >= 0 {
+		repo, guidance = args[:i], strings.TrimSpace(args[i:])
+	}
+	if repo == "" || !validRepo(repo) {
+		l.replyEphemeral(ctx, sp, usage)
+		return
+	}
+	lastTag := ""
+	if l.latestTag != nil {
+		if tag, ok := l.latestTag(repo); ok {
+			lastTag = strings.TrimSpace(tag)
+		}
+	}
+	name := "Pre-release audit (HEAD)"
+	if lastTag != "" {
+		name = fmt.Sprintf("Pre-release audit (%s..HEAD)", lastTag)
+	}
+	rootChannel, rootTS, err := l.postChat(ctx, map[string]any{
+		"channel": l.channel,
+		"text":    fmt.Sprintf("Pre-release audit — *%s* (%s)", slackEscape(repo), slackEscape(name)),
+	})
+	if err != nil {
+		l.logf("slackbot: /audit root post failed: %v", err)
+		l.replyEphemeral(ctx, sp, "could not start the audit: "+err.Error())
+		return
+	}
+	prompt := auditPromptText(repo, lastTag)
+	if guidance != "" {
+		prompt += "\n\nAdditional guidance: " + guidance
+	}
+	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner"})
+	if err != nil {
+		l.logf("slackbot: /audit session create failed for %s: %v", repo, err)
+		l.replyEphemeral(ctx, sp, "could not create audit session: "+err.Error())
+		return
+	}
+	if meta == nil {
+		l.logf("slackbot: /audit session create returned no metadata for %s", repo)
+		l.replyEphemeral(ctx, sp, "could not create audit session: empty response")
+		return
+	}
+	id := meta.SessionID
+	// Record the mapping before the daemon wait, mirroring runPlan: a
+	// notified event in that window must never orphan the /audit root.
+	if perr := l.threads.Put(ctx, id, rootChannel, rootTS); perr != nil {
+		l.logf("slackbot: /audit thread record failed for %s: %v", id, perr)
+	}
+	promptErr := l.waitForDaemonAndPrompt(ctx, id, prompt)
+	text := l.sessionLink(id)
+	if promptErr != nil {
+		l.logf("slackbot: /audit initial prompt failed for %s: %v", id, promptErr)
+		text += "\n⚠️ initial prompt failed: " + promptErr.Error()
+	}
+	if _, _, perr := l.postChat(ctx, map[string]any{"channel": rootChannel, "thread_ts": rootTS, "text": text}); perr != nil {
+		l.logf("slackbot: /audit in-thread link reply failed for %s: %v", id, perr)
 	}
 }
 
