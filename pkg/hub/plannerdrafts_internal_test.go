@@ -1,0 +1,393 @@
+package hub
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// ── draft-chain parser (port of ui/static/board.js) ──
+
+func TestExtractMarkedDraftsParsesBlocks(t *testing.T) {
+	t.Parallel()
+	text := "Sure, here is the chain:\n" +
+		"<!-- BEGIN issue-draft -->\n" +
+		"Title: First issue\n" +
+		"Depends on: Second issue\n" +
+		"## Problem\n" +
+		"Problem one body.\n" +
+		"<!-- END issue-draft -->\n" +
+		"and\n" +
+		"<!-- BEGIN issue-draft -->\n" +
+		"# Second issue\n" +
+		"## Problem\n" +
+		"Problem two body.\n" +
+		"<!-- END issue-draft -->\n"
+	drafts := extractMarkedDrafts(text)
+	if len(drafts) != 2 {
+		t.Fatalf("drafts = %d, want 2: %+v", len(drafts), drafts)
+	}
+	if drafts[0].Title != "First issue" {
+		t.Fatalf("draft[0].Title = %q", drafts[0].Title)
+	}
+	// Draft-level metadata between the Title line and ## Problem survives
+	// (issue #375 semantics) so dependency resolution sees it.
+	if !strings.Contains(drafts[0].Body, "Depends on: Second issue") || !strings.Contains(drafts[0].Body, "## Problem") {
+		t.Fatalf("draft[0].Body lost head metadata: %q", drafts[0].Body)
+	}
+	if drafts[1].Title != "Second issue" {
+		t.Fatalf("draft[1].Title = %q", drafts[1].Title)
+	}
+	if drafts[1].Body != "## Problem\nProblem two body." {
+		t.Fatalf("draft[1].Body = %q", drafts[1].Body)
+	}
+}
+
+func TestExtractMarkedDraftsEdgeCases(t *testing.T) {
+	t.Parallel()
+	// Marked blocks inside fenced code blocks are ignored.
+	fenced := "```markdown\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Fake\n<!-- END issue-draft -->\n```\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Real\n<!-- END issue-draft -->\n"
+	if drafts := extractMarkedDrafts(fenced); len(drafts) != 1 || drafts[0].Title != "Real" {
+		t.Fatalf("fenced = %+v, want only the Real draft", drafts)
+	}
+	// An unterminated block is ignored (board.js: the scan stops).
+	unterminated := "<!-- BEGIN issue-draft -->\nTitle: One\nmore prose"
+	if drafts := extractMarkedDrafts(unterminated); len(drafts) != 0 {
+		t.Fatalf("unterminated = %+v, want none", drafts)
+	}
+	// Blocks without usable content are skipped.
+	empty := "<!-- BEGIN issue-draft -->\n   \n<!-- END issue-draft -->"
+	if drafts := extractMarkedDrafts(empty); len(drafts) != 0 {
+		t.Fatalf("empty block = %+v, want none", drafts)
+	}
+}
+
+func TestExtractPlannerDraftsTakesLatestMarkedAssistantMessage(t *testing.T) {
+	t.Parallel()
+	msgs := []map[string]any{
+		{"role": "user", "content": "plan it"},
+		{"role": "assistant", "content": "<!-- BEGIN issue-draft -->\nTitle: Stale\n<!-- END issue-draft -->"},
+		{"role": "user", "content": "revise"},
+		{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": "no drafts here"}}},
+		{"role": "assistant", "content": "<!-- BEGIN issue-draft -->\nTitle: Fresh\n<!-- END issue-draft -->"},
+	}
+	drafts := extractPlannerDrafts(msgs)
+	if len(drafts) != 1 || drafts[0].Title != "Fresh" {
+		t.Fatalf("drafts = %+v, want the Fresh draft", drafts)
+	}
+	// No marked blocks anywhere: nil (submission requires explicit drafts).
+	if got := extractPlannerDrafts([]map[string]any{{"role": "assistant", "content": "plain text"}}); got != nil {
+		t.Fatalf("fallback drafts = %+v, want nil", got)
+	}
+}
+
+func TestResolveDraftDependenciesRewritesBatchTitles(t *testing.T) {
+	t.Parallel()
+	resolved := map[string]int{"first issue": 12}
+	body := "- Depends on: First Issue\nBlocked by: first issue\nDepends on: #9\nDepends on: Unknown\n" +
+		"```\nDepends on: first issue\n```\n"
+	got := resolveDraftDependencies(body, resolved)
+	want := "- Depends on #12\nBlocked by #12\nDepends on: #9\nDepends on: Unknown\n" +
+		"```\nDepends on: first issue\n```\n"
+	if got != want {
+		t.Fatalf("resolved body:\n%q\nwant:\n%q", got, want)
+	}
+	// Idempotent: a second pass is a no-op.
+	if again := resolveDraftDependencies(got, resolved); again != got {
+		t.Fatalf("second pass changed the body: %q", again)
+	}
+}
+
+// ── SubmitPlannerDrafts ──
+
+// draftFakeGH is a fake GitHub API for the draft submission tests: it
+// records issue creations (title/body in order) plus comments and label
+// posts per issue number.
+type draftFakeGH struct {
+	t        *testing.T
+	issues   []struct{ Title, Body string }
+	comments map[int][]string
+	labels   map[int][]string
+	labelErr int // when non-zero, the label POSTs fail with this status
+}
+
+func (g *draftFakeGH) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.t.Helper()
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		// repos/<owner>/<repo>/issues[...] (the repo is owner/name).
+		repoPrefix := 3
+		rest := parts[repoPrefix:]
+		switch {
+		case r.Method == http.MethodPost && len(rest) == 1 && rest[0] == "issues":
+			var payload struct{ Title, Body string }
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &payload)
+			g.issues = append(g.issues, struct{ Title, Body string }{payload.Title, payload.Body})
+			n := len(g.issues)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"number":%d,"html_url":"https://github.com/o/r/issues/%d"}`, n, n)
+		case r.Method == http.MethodPost && len(rest) == 3 && rest[0] == "issues" && rest[2] == "comments":
+			n := parseTestIssueNum(g.t, rest[1])
+			var payload struct{ Body string }
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &payload)
+			g.comments[n] = append(g.comments[n], payload.Body)
+			fmt.Fprintf(w, `{"html_url":"https://github.com/o/r/issues/%d#comment"}`, n)
+		case r.Method == http.MethodPost && len(rest) == 3 && rest[0] == "issues" && rest[2] == "labels":
+			n := parseTestIssueNum(g.t, rest[1])
+			if g.labelErr != 0 {
+				w.WriteHeader(g.labelErr)
+				fmt.Fprint(w, `{"message":"Validation Failed"}`)
+				return
+			}
+			g.labels[n] = append(g.labels[n], "queued-solve")
+			w.WriteHeader(http.StatusOK)
+		default:
+			g.t.Fatalf("unexpected github request: %s %s", r.Method, r.URL.Path)
+		}
+	})
+}
+
+func parseTestIssueNum(t *testing.T, s string) int {
+	t.Helper()
+	n := 0
+	if _, err := fmt.Sscanf(s, "%d", &n); err != nil || n <= 0 {
+		t.Fatalf("bad issue number segment %q", s)
+	}
+	return n
+}
+
+type draftFakeTokens struct{}
+
+func (draftFakeTokens) Token(context.Context) (string, error) { return "test-token", nil }
+
+// seedPlannerDraftSession seeds a planner session with metadata and a
+// transcript part carrying the given assistant message text.
+func seedPlannerDraftSession(t *testing.T, store sessions.Store, id, text string) {
+	t.Helper()
+	meta := sessions.Metadata{
+		SessionID:   id,
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "o/r",
+	}
+	b, _ := json.Marshal(meta)
+	if err := store.Put(context.Background(), sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	seedTranscriptText(t, store, id, text)
+}
+
+func seedTranscriptText(t *testing.T, store sessions.Store, id, text string) {
+	t.Helper()
+	quoted, err := json.Marshal(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := fmt.Sprintf(`{"role":"assistant","content":[{"type":"text","text":%s}]}`, quoted)
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write([]byte(rec + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key := sessions.PartsPrefix(id) + "part-000000000000.jsonl.gz"
+	if err := store.Put(context.Background(), key, gz.Bytes(), sessions.PartContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newDraftSubmitServer(t *testing.T, gh http.Handler) (*Server, sessions.Store) {
+	t.Helper()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{
+		Store:                  store,
+		GitHubAPIBaseURL:       "http://unused.invalid", // replaced by ghSrv in tests that need it
+		GitHubAppTokenProvider: draftFakeTokens{},
+	})
+	if gh != nil {
+		ghSrv := httptest.NewServer(gh)
+		t.Cleanup(ghSrv.Close)
+		srv.githubAPIBaseURL = strings.TrimRight(ghSrv.URL, "/")
+	}
+	return srv, store
+}
+
+func draftChainText() string {
+	return "Here is the chain:\n" +
+		"<!-- BEGIN issue-draft -->\n" +
+		"Title: Child issue\n" +
+		"Depends on: Parent issue\n" +
+		"## Problem\n" +
+		"Child body.\n" +
+		"<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\n" +
+		"Title: Parent issue\n" +
+		"## Problem\n" +
+		"Parent body.\n" +
+		"<!-- END issue-draft -->\n"
+}
+
+func TestSubmitPlannerDraftsCreatesChainInOrderWithSolve(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	// The child draft comes first in the transcript: its dependency on
+	// "Parent issue" cannot resolve yet (the parent is not created first in
+	// this chain), so it stays a title reference. The second draft has no
+	// dependencies.
+	seedPlannerDraftSession(t, store, "sess-drafts", draftChainText())
+
+	subs, err := srv.SubmitPlannerDrafts(context.Background(), "sess-drafts", PlannerDraftModeSolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 2 {
+		t.Fatalf("subs = %+v, want 2", subs)
+	}
+	// Dependency rewrite: the child (draft order first) references the
+	// parent title before the parent exists — the UI has the same behavior
+	// for out-of-order chains, so the title stays. But when the dependency
+	// comes first (reverse chain), the rewrite applies. Verify creations:
+	if gh.issues[0].Title != "Child issue" || gh.issues[1].Title != "Parent issue" {
+		t.Fatalf("creation order = %+v", gh.issues)
+	}
+	// Every issue got its /solve comment.
+	for n := 1; n <= 2; n++ {
+		if len(gh.comments[n]) != 1 || gh.comments[n][0] != "/solve" {
+			t.Fatalf("issue #%d comments = %v, want [/solve]", n, gh.comments[n])
+		}
+	}
+	for _, sub := range subs {
+		if !sub.Solve || sub.IssueNumber <= 0 || !strings.Contains(sub.HTMLURL, "github.com/o/r/issues/") {
+			t.Fatalf("sub = %+v", sub)
+		}
+	}
+	// Each submission linked back to the session (IssueRefs + legacy
+	// IssueNumbers).
+	meta, err := store.Get(context.Background(), sessions.MetadataKey("sess-drafts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(meta, &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.IssueRefs) != 2 || len(m.IssueNumbers) != 2 {
+		t.Fatalf("links = refs %v numbers %v", m.IssueRefs, m.IssueNumbers)
+	}
+}
+
+func TestSubmitPlannerDraftsRewritesEarlierDependency(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	// Parent first (correct dependency order): the child's
+	// "Depends on: Parent issue" must rewrite to the parent's real number.
+	text := "<!-- BEGIN issue-draft -->\nTitle: Parent issue\n## Problem\nP.\n<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Child issue\nDepends on: Parent issue\n## Problem\nC.\n<!-- END issue-draft -->\n"
+	seedPlannerDraftSession(t, store, "sess-order", text)
+
+	if _, err := srv.SubmitPlannerDrafts(context.Background(), "sess-order", ""); err != nil {
+		t.Fatal(err)
+	}
+	if gh.issues[1].Body == "" || !strings.Contains(gh.issues[1].Body, "Depends on #1") {
+		t.Fatalf("child body missing rewritten dependency: %q", gh.issues[1].Body)
+	}
+	if strings.Contains(gh.issues[1].Body, "Depends on: Parent issue") {
+		t.Fatalf("child body kept the title reference: %q", gh.issues[1].Body)
+	}
+}
+
+func TestSubmitPlannerDraftsQueueModeAndLabelFailure(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	seedPlannerDraftSession(t, store, "sess-q", "<!-- BEGIN issue-draft -->\nTitle: Q\n<!-- END issue-draft -->\n")
+
+	subs, err := srv.SubmitPlannerDrafts(context.Background(), "sess-q", PlannerDraftModeQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 || !subs[0].Queued || subs[0].Solve {
+		t.Fatalf("subs = %+v, want one queued", subs)
+	}
+	if len(gh.labels[1]) != 1 || gh.labels[1][0] != "queued-solve" {
+		t.Fatalf("labels = %v", gh.labels)
+	}
+	if len(gh.comments) != 0 {
+		t.Fatalf("queue mode posted comments: %v", gh.comments)
+	}
+
+	// A failing label application is best-effort: the issue stays created,
+	// Queued is off, and no error surfaces (web-flow parity).
+	ghFail := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}, labelErr: http.StatusUnprocessableEntity}
+	srvFail, storeFail := newDraftSubmitServer(t, ghFail.handler())
+	seedPlannerDraftSession(t, storeFail, "sess-q2", "<!-- BEGIN issue-draft -->\nTitle: Q2\n<!-- END issue-draft -->\n")
+	subs, err = srvFail.SubmitPlannerDrafts(context.Background(), "sess-q2", PlannerDraftModeQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 || subs[0].Queued || subs[0].IssueNumber != 1 {
+		t.Fatalf("label-failure subs = %+v, want one created, not queued, no error", subs)
+	}
+}
+
+func TestSubmitPlannerDraftsErrorPaths(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	ctx := context.Background()
+
+	if _, err := srv.SubmitPlannerDrafts(ctx, "sess-x", "bogus"); err == nil {
+		t.Fatal("invalid mode accepted")
+	}
+	if _, err := srv.SubmitPlannerDrafts(ctx, "  ", ""); err == nil {
+		t.Fatal("empty session accepted")
+	}
+	if _, err := srv.SubmitPlannerDrafts(ctx, "missing", ""); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("missing session err = %v", err)
+	}
+	// Session without a valid repo.
+	seedPlannerDraftSession(t, store, "sess-norepo", draftChainText())
+	meta, _ := store.Get(ctx, sessions.MetadataKey("sess-norepo"))
+	var m sessions.Metadata
+	_ = json.Unmarshal(meta, &m)
+	m.Repo = ""
+	b, _ := json.Marshal(m)
+	_ = store.Put(ctx, sessions.MetadataKey("sess-norepo"), b, sessions.JSONContentType)
+	if _, err := srv.SubmitPlannerDrafts(ctx, "sess-norepo", ""); err == nil {
+		t.Fatal("repo-less session accepted")
+	}
+	// Session without drafts.
+	seedPlannerDraftSession(t, store, "sess-plain", "just prose, no markers")
+	if _, err := srv.SubmitPlannerDrafts(ctx, "sess-plain", ""); err == nil || !strings.Contains(err.Error(), "issue-draft") {
+		t.Fatalf("no-drafts err = %v", err)
+	}
+	// Draft without a Title line rejects the whole batch before any
+	// creation.
+	seedPlannerDraftSession(t, store, "sess-untitled", "<!-- BEGIN issue-draft -->\n## Problem\nbody only\n<!-- END issue-draft -->\n")
+	if _, err := srv.SubmitPlannerDrafts(ctx, "sess-untitled", ""); err == nil || !strings.Contains(err.Error(), "Title") {
+		t.Fatalf("untitled err = %v", err)
+	}
+	if len(gh.issues) != 0 {
+		t.Fatalf("error paths created issues: %+v", gh.issues)
+	}
+}

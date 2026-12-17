@@ -1,0 +1,353 @@
+package hub
+
+// Planner issue-draft submission (issue #594): a Go port of the UI's draft
+// chain parser (extractMarkedDrafts / resolveDraftDependencies in
+// ui/static/board.js) plus SubmitPlannerDrafts, the single submission path
+// the Slack !submit command drives. A planner session drafts issues as
+// <!-- BEGIN issue-draft --> … <!-- END issue-draft --> blocks (often a
+// multi-issue chain whose bodies carry "Depends on: <title>" lines); this
+// file reads the latest assistant message of a planner transcript, creates
+// the drafted issues in dependency order (rewriting "Depends on: <title>"
+// lines to the real "Depends on #N" numbers of earlier drafts in the same
+// batch), links each issue back to the session, publishes issue_created, and
+// dispatches "/solve" comments or the queued-solve label per mode.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// Planner draft submission modes: the follow-up each created issue gets
+// after creation (mirroring POST /api/board/issues' solve / queue_solve
+// flags).
+const (
+	// PlannerDraftModeSolve posts the "/solve" comment on each created
+	// issue, dispatching an immediate solve.
+	PlannerDraftModeSolve = "solve"
+	// PlannerDraftModeQueue applies the "queued-solve" label (best-effort,
+	// same as the UI) so the queued-solve workflow dispatches /solve once
+	// each issue's open dependencies close.
+	PlannerDraftModeQueue = "queue"
+)
+
+// validPlannerDraftMode reports whether mode is a supported submission mode.
+func validPlannerDraftMode(mode string) bool {
+	switch mode {
+	case "", PlannerDraftModeSolve, PlannerDraftModeQueue:
+		return true
+	}
+	return false
+}
+
+// IssueDraft is one planner-drafted issue parsed from a marked issue-draft
+// block (board.js's { title, body }).
+type IssueDraft struct {
+	Title string
+	Body  string
+}
+
+// PlannerDraftSubmission records one issue SubmitPlannerDrafts created.
+// Solve/Queued report which follow-up actually succeeded on that issue (a
+// queued-solve label failure is logged, not fatal — matching the web flow).
+type PlannerDraftSubmission struct {
+	Title       string `json:"title"`
+	IssueNumber int    `json:"issue_number"`
+	HTMLURL     string `json:"html_url"`
+	Solve       bool   `json:"solve,omitempty"`
+	Queued      bool   `json:"queued,omitempty"`
+}
+
+// Marker comments wrapping a planner draft block (board.js
+// ISSUE_DRAFT_BEGIN / ISSUE_DRAFT_END).
+const (
+	issueDraftBeginMarker = "<!-- BEGIN issue-draft -->"
+	issueDraftEndMarker   = "<!-- END issue-draft -->"
+)
+
+// Draft-block title patterns (board.js extractIssueDraft): the planner
+// writes "Title: <title>" (case-insensitive, any indent) or a leading
+// "# Heading"; the body starts at "## Problem" when present.
+var (
+	draftTitleRegex   = regexp.MustCompile(`(?mi)^\s*Title\s*:\s*(.+?)\s*$`)
+	draftHeadingRegex = regexp.MustCompile(`(?m)^#\s+(.+?)\s*$`)
+	draftProblemRegex = regexp.MustCompile(`(?m)^##\s+Problem\s*$`)
+)
+
+// draftDepLineRegex matches a "Depends on:" / "Blocked by:" dependency line
+// (board.js DEP_LINE_RE, case-insensitive): group 1 is the label prefix
+// (including any list-bullet prefix and trailing space), group 2 the raw
+// target title (possibly empty or already carrying #N).
+var draftDepLineRegex = regexp.MustCompile(`(?i)^([ \t]*(?:[-*][ \t]+)?(?:depends[ \t]+on|blocked[ \t]+by)[ \t]*:?[ \t]*)(.*)$`)
+
+// draftFenceLineRegex toggles fenced-code tracking line-by-line in
+// dependency rewriting (board.js parseDependencyLines).
+var draftFenceLineRegex = regexp.MustCompile(`^[ \t]*(` + "`" + `{3,}|~{3,})`)
+
+// extractIssueDraftFromBlock parses one marked issue-draft block's raw text
+// into an IssueDraft (board.js extractIssueDraft). Draft-level metadata
+// between the title line and "## Problem" (e.g. "Depends on: <title>") is
+// kept in the body so dependency resolution still sees it.
+func extractIssueDraftFromBlock(raw string) IssueDraft {
+	raw = strings.TrimSpace(raw)
+	titleMatch := draftTitleRegex.FindStringSubmatchIndex(raw)
+	headingMatch := draftHeadingRegex.FindStringSubmatchIndex(raw)
+	title := ""
+	if titleMatch != nil {
+		title = strings.TrimSpace(raw[titleMatch[2]:titleMatch[3]])
+	} else if headingMatch != nil {
+		title = strings.TrimSpace(raw[headingMatch[2]:headingMatch[3]])
+	}
+	titleLocate := titleMatch
+	if titleLocate == nil {
+		titleLocate = headingMatch
+	}
+	problemLocate := draftProblemRegex.FindStringSubmatchIndex(raw)
+	if problemLocate != nil {
+		head := ""
+		if titleLocate != nil {
+			if after := titleLocate[1]; after < problemLocate[0] {
+				head = strings.TrimSpace(raw[after:problemLocate[0]])
+			}
+		}
+		problemBody := strings.TrimSpace(raw[problemLocate[0]:])
+		if head != "" {
+			return IssueDraft{Title: title, Body: head + "\n" + problemBody}
+		}
+		return IssueDraft{Title: title, Body: problemBody}
+	}
+	body := raw
+	if titleLocate != nil {
+		body = strings.TrimSpace(raw[:titleLocate[0]] + "\n" + raw[titleLocate[1]:])
+	}
+	return IssueDraft{Title: title, Body: body}
+}
+
+// extractMarkedDrafts scans one message's text for marked issue-draft blocks
+// (board.js extractMarkedDrafts). Blocks with no usable content are skipped;
+// an unterminated block ends the scan (blocks after it are not considered).
+// Marked blocks inside fenced code blocks are ignored.
+func extractMarkedDrafts(text string) []IssueDraft {
+	stripped := issueDepFenceRegex.ReplaceAllString(text, "")
+	var drafts []IssueDraft
+	idx := 0
+	for {
+		begin := strings.Index(stripped[idx:], issueDraftBeginMarker)
+		if begin < 0 {
+			break
+		}
+		begin += idx + len(issueDraftBeginMarker)
+		end := strings.Index(stripped[begin:], issueDraftEndMarker)
+		if end < 0 {
+			break // unterminated block: ignored, and stops the scan
+		}
+		if block := strings.TrimSpace(stripped[begin : begin+end]); block != "" {
+			drafts = append(drafts, extractIssueDraftFromBlock(block))
+		}
+		idx = begin + end + len(issueDraftEndMarker)
+	}
+	return drafts
+}
+
+// extractPlannerDrafts returns the marked issue drafts of the LATEST
+// assistant message of a transcript that carries at least one marked
+// issue-draft block (board.js extractIssueDrafts semantics, without the
+// unstructured single-draft fallback: submission requires explicit marked
+// drafts). Returns nil when no assistant message carries a marked block.
+func extractPlannerDrafts(msgs []map[string]any) []IssueDraft {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		role, _ := msgs[i]["role"].(string)
+		if role != "assistant" {
+			continue
+		}
+		txt := extractMessageText(msgs[i])
+		if strings.TrimSpace(txt) == "" {
+			continue
+		}
+		if drafts := extractMarkedDrafts(txt); len(drafts) > 0 {
+			return drafts
+		}
+	}
+	return nil
+}
+
+// draftDepTarget is one dependency line found in a draft body.
+type draftDepTarget struct {
+	line   int
+	prefix string
+	target string
+}
+
+// parseDependencyLines scans a draft body for "Depends on:" / "Blocked by:"
+// lines (board.js parseDependencyLines; lines inside fenced code blocks are
+// skipped) and returns one entry per match in document order.
+func parseDependencyLines(body string) []draftDepTarget {
+	if body == "" {
+		return nil
+	}
+	var out []draftDepTarget
+	inFence := false
+	for i, line := range strings.Split(body, "\n") {
+		if draftFenceLineRegex.MatchString(line) {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if m := draftDepLineRegex.FindStringSubmatch(line); m != nil {
+			out = append(out, draftDepTarget{line: i, prefix: m[1], target: strings.TrimSpace(m[2])})
+		}
+	}
+	return out
+}
+
+// resolveDraftDependencies rewrites "Depends on: <title>" lines in a draft
+// body to "Depends on #<n>" using resolvedByTitle (lowercased exact title →
+// issue number, from earlier drafts of the same submission batch). Lines
+// that already carry a #N reference, lines whose title is not in the map,
+// and lines inside fenced code blocks are left untouched. Pure: applying it
+// twice is a no-op the second time (board.js resolveDraftDependencies).
+func resolveDraftDependencies(body string, resolvedByTitle map[string]int) string {
+	if body == "" || len(resolvedByTitle) == 0 {
+		return body
+	}
+	deps := parseDependencyLines(body)
+	if len(deps) == 0 {
+		return body
+	}
+	lines := strings.Split(body, "\n")
+	for _, dep := range deps {
+		if dep.target == "" || strings.Contains(dep.target, "#") {
+			continue
+		}
+		n, ok := resolvedByTitle[strings.ToLower(dep.target)]
+		if !ok {
+			continue
+		}
+		prefix := strings.TrimRight(dep.prefix, " \t")
+		prefix = strings.TrimSuffix(prefix, ":")
+		lines[dep.line] = prefix + " #" + strconv.Itoa(n)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// SubmitPlannerDrafts creates the drafted issues of a planner session as
+// GitHub issues, in draft (dependency) order, and reports each one. It is
+// the Go twin of the UI's draft-chain submission (issue #594):
+//
+//   - reads the planner transcript with sessions.ReadTranscript (the same
+//     read handleGetTranscript serves) and extracts the marked drafts of the
+//     latest assistant message carrying them;
+//   - creates each draft in order on the session's home repo, resolving
+//     intra-batch "Depends on: <title>" lines to the real "Depends on #N"
+//     numbers of the drafts already created;
+//   - records each issue on the session via linkIssueToSession (IssueRefs +
+//     legacy IssueNumbers) and publishes issue_created (the Slack thread
+//     alert);
+//   - mode ""/solve/queue selects the follow-up: plain create, a "/solve"
+//     comment (dispatch), or the best-effort "queued-solve" label — the same
+//     semantics as POST /api/board/issues' solve / queue_solve flags.
+//
+// On a GitHub failure the issues created so far are returned with the
+// error (a partial batch leaves those issues linked; the caller decides
+// whether to retry the rest). Token-redaction of error messages is handled
+// by githubPost.
+func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string) ([]PlannerDraftSubmission, error) {
+	if !validPlannerDraftMode(mode) {
+		return nil, fmt.Errorf("invalid submit mode %q: want one of \"\" (create only), %q, %q", mode, PlannerDraftModeSolve, PlannerDraftModeQueue)
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, errors.New("session id is required")
+	}
+	meta, err := s.state.Get(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			return nil, fmt.Errorf("session %s not found", sessionID)
+		}
+		return nil, fmt.Errorf("read session metadata: %w", err)
+	}
+	repo := strings.TrimSpace(meta.Repo)
+	if !validBoardRepo(repo) {
+		return nil, fmt.Errorf("session %s has no valid repo; cannot submit its drafts", sessionID)
+	}
+	if s.githubAppTokenProvider == nil {
+		return nil, errors.New("hub has no GitHub App token provider configured; cannot submit drafts")
+	}
+	msgs, err := sessions.ReadTranscript(ctx, s.store, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("read transcript: %w", err)
+	}
+	drafts := extractPlannerDrafts(msgs)
+	if len(drafts) == 0 {
+		return nil, errors.New("no <!-- BEGIN issue-draft --> drafts found in the planner's latest transcript message")
+	}
+	// Validate every title before creating anything: a half-titled batch
+	// would leave the chain partially created on a GitHub 422 anyway.
+	for _, d := range drafts {
+		if strings.TrimSpace(d.Title) == "" {
+			return nil, errors.New("an issue draft has no Title line; fix the planner transcript and retry")
+		}
+	}
+	tok, err := s.githubAppTokenProvider.Token(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("mint GitHub App token: %w", err)
+	}
+	// Intra-batch dependency resolution: lowercased draft title → created
+	// issue number, so a later draft's "Depends on: <earlier title>" line
+	// rewrites to the real issue number (board.js resolvedDraftIssues).
+	resolved := map[string]int{}
+	var subs []PlannerDraftSubmission
+	for _, d := range drafts {
+		title := strings.TrimSpace(d.Title)
+		body := resolveDraftDependencies(d.Body, resolved)
+		var created struct {
+			Number  int    `json:"number"`
+			HTMLURL string `json:"html_url"`
+		}
+		if err := s.githubPost(ctx, tok, s.githubPath(repo, "issues"), map[string]any{
+			"title": title,
+			"body":  body,
+		}, &created); err != nil {
+			return subs, fmt.Errorf("create issue %q: %w", title, err)
+		}
+		resolved[strings.ToLower(title)] = created.Number
+		// Best-effort, fail-open: an unknown session or store hiccup must
+		// not fail the submission (linkIssueToSession logs internally).
+		s.linkIssueToSession(ctx, sessionID, created.Number, repo)
+		sub := PlannerDraftSubmission{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}
+		switch mode {
+		case PlannerDraftModeSolve:
+			var comment struct {
+				HTMLURL string `json:"html_url"`
+			}
+			if err := s.githubPost(ctx, tok, s.githubPath(repo, "issues", strconv.Itoa(created.Number), "comments"), map[string]any{
+				"body": "/solve",
+			}, &comment); err != nil {
+				return append(subs, sub), fmt.Errorf("issue #%d created but /solve comment failed: %w", created.Number, err)
+			}
+			sub.Solve = true
+		case PlannerDraftModeQueue:
+			// Best-effort (mirrors POST /api/board/issues): a label
+			// failure (notably a 422 for a missing label) is logged and
+			// leaves Queued off; the issue stays created and linked.
+			if err := s.githubPost(ctx, tok, s.githubPath(repo, "issues", strconv.Itoa(created.Number), "labels"), map[string]any{
+				"labels": []string{"queued-solve"},
+			}, nil); err != nil {
+				log.Printf("planner drafts: add queued-solve label to %s issue #%d: %v", repo, created.Number, err)
+			} else {
+				sub.Queued = true
+			}
+		}
+		s.publishIssueCreated(repo, created.Number, sub.HTMLURL, title, sessionID, sub.Solve, sub.Queued)
+		subs = append(subs, sub)
+	}
+	return subs, nil
+}
