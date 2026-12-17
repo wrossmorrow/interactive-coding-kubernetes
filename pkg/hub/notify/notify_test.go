@@ -2070,6 +2070,54 @@ func TestIssueCreatedPayloadRender(t *testing.T) {
 	}
 }
 
+// TestIssueCreatedSessionIDIsCapped: the *Session:* line is fed by a
+// client-controlled session_id on issue_created events (issue #550 review),
+// so a multiline or oversized id must be flattened and length-capped like
+// the neighboring dynamic lines — otherwise it forges mrkdwn lines or trips
+// a Slack invalid_blocks rejection that silently drops the whole alert.
+func TestIssueCreatedSessionIDIsCapped(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "issue_created")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	long := strings.Repeat("x", 3000)
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(7, "T", "s1\n*Session:* forged line "+long, false, false)})
+
+	body := rec.waitForPosts(t, 1)[0]
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(body), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, body)
+	}
+	section := p.Blocks[1].Text.Text
+	// A non-flattened session_id would inject its embedded newline, giving a
+	// second line-starting "*Session:*"; flattening keeps exactly one.
+	if n := strings.Count(section, "\n*Session:*"); n != 1 {
+		t.Errorf("session_id forged %d extra mrkdwn lines: %q", n-1, section)
+	}
+	if idx := strings.Index(section, "*Session:* "); idx >= 0 {
+		rest := section[idx+len("*Session:* "):]
+		line := rest
+		if strings.Contains(line, "\n") {
+			line = line[:strings.Index(line, "\n")]
+		}
+		if len(line) > 260 {
+			t.Errorf("session line not length-capped (%d bytes): %q", len(line), line)
+		}
+	} else {
+		t.Errorf("session line missing: %q", section)
+	}
+}
+
 // TestIssueCreatedThreadsUnderSessionRoot: with the planner session's thread
 // already mapped, the issue_created alert replies into it; without a mapping
 // it roots (and records itself for the session key).

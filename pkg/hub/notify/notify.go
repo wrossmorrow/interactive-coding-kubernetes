@@ -370,8 +370,11 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 // session id, so their notifications thread into one root message per
 // session. PR lifecycle events (issue #511) thread under one root per
 // repo#N, so a PR's opened/review/merged notifications share a conversation.
-// Hub-global events without session or PR context (deployment_updated,
-// board_updated) return "": they always post as roots.
+// issue_created (issue #550) also maps to the session key so the alert roots
+// in the planner's thread; a sessionless issue_created falls through to ""
+// and roots as a top-level message. Hub-global events without session or PR
+// context (deployment_updated, board_updated) return "": they always post as
+// roots.
 func threadKey(ev events.Event, f fields) string {
 	switch ev.Type {
 	case "session_updated", "egress_denied":
@@ -1061,7 +1064,11 @@ func slackPayload(eventType string, f fields) map[string]any {
 		title = eventType
 	}
 	if eventType != "session_updated" && f.sessionID != "" {
-		lines = append(lines, fmt.Sprintf("*Session:* %s", slackEscape(f.sessionID)))
+		// session_id can arrive client-controlled (e.g. the board
+		// create-issue request body), so cap/flatten it like the other
+		// dynamic section lines to prevent mrkdwn line forgery or Slack
+		// invalid_blocks rejections.
+		lines = append(lines, fmt.Sprintf("*Session:* %s", oneLine(slackEscape(f.sessionID), 256)))
 	}
 	if f.repo != "" {
 		// repo arrives from the create request (handleCreateSession) or

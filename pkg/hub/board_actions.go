@@ -233,6 +233,7 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		respBody["solve_comment_url"] = comment.HTMLURL
 		solveCommentOK = true
 	}
+	var queueSolveOK bool
 	if req.QueueSolve {
 		respBody["queued_solve"] = true
 		// Best-effort: label the issue so the queued-solve GitHub Actions
@@ -246,18 +247,22 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		if err != nil {
 			log.Printf("board issues: add queued-solve label to %s issue #%d: %v", req.Repo, created.Number, err)
 			respBody["queued_solve_warning"] = err.Error()
+		} else {
+			queueSolveOK = true
 		}
 	}
 	// Report the submission to the outbound notifier (issue #550): the
 	// notifier renders it into the planner's /plan Slack thread when the
 	// session has a mapped thread. Published AFTER the solve/queue_solve
-	// follow-ups and with the solve flag conditioned on the /solve comment
-	// POST actually succeeding, so Slack never announces "solve queued" for
-	// an issue whose follow-up failed (a failed follow-up returns before
-	// this point, in which case nothing is announced at all). publishEvent
-	// is non-blocking and fail-open (mirrors the egress_denied emission),
-	// so it never delays or fails the 201.
-	s.publishIssueCreated(req.Repo, created.Number, created.HTMLURL, req.Title, req.SessionID, solveCommentOK, req.QueueSolve)
+	// follow-ups, with the solve and queue_solve flags conditioned on the
+	// corresponding follow-up actually succeeding: a failed /solve comment
+	// POST returns before this point (nothing is announced), while a failed
+	// queued-solve label application still returns 201 but omits
+	// queue_solve, so Slack never announces a solve (queued or queued-later)
+	// that will not fire. publishEvent is non-blocking and fail-open
+	// (mirrors the egress_denied emission), so it never delays or fails the
+	// 201.
+	s.publishIssueCreated(req.Repo, created.Number, created.HTMLURL, req.Title, req.SessionID, solveCommentOK, queueSolveOK)
 
 	writeJSON(w, http.StatusCreated, respBody)
 }

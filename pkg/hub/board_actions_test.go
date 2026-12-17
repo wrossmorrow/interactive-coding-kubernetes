@@ -367,6 +367,24 @@ func TestBoardCreateIssueQueueSolveLabel(t *testing.T) {
 	if _, hasComment := created["solve_comment_url"]; hasComment {
 		t.Fatalf("expected no solve_comment_url, got %s", rec.Body.String())
 	}
+	// The successful label application publishes the event WITH queue_solve
+	// (mirrors the label-failure test below, which must omit it).
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) < 1 {
+		t.Fatalf("issue_created events = %d, want >= 1", len(evs))
+	}
+	var first struct {
+		QueueSolve bool `json:"queue_solve"`
+	}
+	if err := json.Unmarshal(evs[0].Payload, &first); err != nil {
+		t.Fatal(err)
+	}
+	if !first.QueueSolve {
+		t.Fatalf("queue_solve must be published when the label succeeded: %s", evs[0].Payload)
+	}
 
 	// queue_solve: false sends no labels call (issue creation only).
 	rec = boardPost(t, h, "/api/board/issues", map[string]any{
@@ -458,6 +476,30 @@ func TestBoardCreateIssueQueueSolveLabelFailureIsWarning(t *testing.T) {
 	reqs := gh.recorded()
 	if len(reqs) != 2 || reqs[1].Path != "/repos/owner/name/issues/42/labels" {
 		t.Fatalf("expected create + labels requests, got %+v", reqs)
+	}
+
+	// The event is still published, but must omit queue_solve: the
+	// queued-solve label never landed, so Slack must not announce
+	// "solve queue requested" (issue #550 review).
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("issue_created events = %d, want 1: %+v", len(evs), evs)
+	}
+	var p struct {
+		IssueNumber int  `json:"issue_number"`
+		QueueSolve  bool `json:"queue_solve"`
+	}
+	if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.IssueNumber != 42 {
+		t.Fatalf("issue_number = %d, want 42", p.IssueNumber)
+	}
+	if p.QueueSolve {
+		t.Fatalf("queue_solve must be omitted when the label call failed: %s", evs[0].Payload)
 	}
 }
 
