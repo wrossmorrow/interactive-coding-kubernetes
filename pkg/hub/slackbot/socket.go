@@ -40,8 +40,14 @@ const (
 	maxReconnectDelay  = 30 * time.Second
 )
 
+// minHealthyConn is the connection lifetime after which the reconnect
+// backoff resets to baseBackoff; a socket that dies before it keeps the
+// escalating backoff. A Listener field (test seam) overrides it.
+const minHealthyConn = time.Minute
+
 // run is the connection loop: dial, serve, reconnect with bounded
-// exponential backoff (reset after a connection that lived past its hello).
+// exponential backoff (reset only after a connection that lived at least
+// minHealthy; a socket that dies instantly keeps escalating).
 func (l *Listener) run(ctx context.Context) {
 	backoff := l.baseBackoff
 	for ctx.Err() == nil {
@@ -54,11 +60,11 @@ func (l *Listener) run(ctx context.Context) {
 			if !sleepCtx(ctx, backoff) {
 				return
 			}
-			backoff = min(backoff*2, maxReconnectDelay)
+			backoff = l.nextBackoff(backoff, 0)
 			continue
 		}
 		l.logf("slackbot: socket mode connected")
-		backoff = l.baseBackoff
+		connectedAt := time.Now()
 		err = l.serve(ctx, ws)
 		_ = ws.Close()
 		if ctx.Err() != nil {
@@ -68,8 +74,20 @@ func (l *Listener) run(ctx context.Context) {
 		if !sleepCtx(ctx, backoff) {
 			return
 		}
-		backoff = min(backoff*2, maxReconnectDelay)
+		backoff = l.nextBackoff(backoff, time.Since(connectedAt))
 	}
+}
+
+// nextBackoff returns the backoff to wait before the next dial. A
+// connection that lived at least minHealthy resets the backoff to
+// baseBackoff; one that died instantly (lived < minHealthy, including a
+// failed dial's lived == 0) keeps the escalating backoff, capped at
+// maxReconnectDelay.
+func (l *Listener) nextBackoff(backoff, lived time.Duration) time.Duration {
+	if lived >= l.minHealthyDuration() {
+		backoff = l.baseBackoff
+	}
+	return min(backoff*2, maxReconnectDelay)
 }
 
 // dial opens one Socket Mode connection: POST apps.connections.open with
@@ -132,6 +150,15 @@ func (l *Listener) serve(ctx context.Context, ws *wsConn) error {
 			}
 		})
 	}
+}
+
+// minHealthyDuration returns the connection lifetime after which the
+// reconnect backoff resets (zero field = minHealthyConn default).
+func (l *Listener) minHealthyDuration() time.Duration {
+	if l.minHealthy > 0 {
+		return l.minHealthy
+	}
+	return minHealthyConn
 }
 
 // sleepCtx sleeps for d or until ctx is done; false means the context fired.

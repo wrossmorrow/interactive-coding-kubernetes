@@ -153,6 +153,10 @@ type Listener struct {
 	// seam so the reconnect path is exercised quickly.
 	baseBackoff time.Duration
 
+	// minHealthy overrides the connection lifetime after which the
+	// reconnect backoff resets (zero = minHealthyConn); a test seam.
+	minHealthy time.Duration
+
 	// seenMu guards the redelivery-dedup set (Slack retries unacked
 	// envelopes).
 	seenMu sync.Mutex
@@ -346,13 +350,18 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 			ack(map[string]any{"envelope_id": env.EnvelopeID, "response_type": "ephemeral", "text": "/" + name + ": working on it…"})
 			go l.runSlashCommand(ctx, sp, name)
 		}
-	case "message":
-		var ev messageEvent
-		if json.Unmarshal(env.Payload, &ev) != nil {
+	case "events_api":
+		// Socket Mode wraps Events API payloads: the inner event lives
+		// under payload.event (there is no top-level "message" envelope).
+		var wrapper struct {
+			Event *messageEvent `json:"event"`
+		}
+		if json.Unmarshal(env.Payload, &wrapper) != nil || wrapper.Event == nil {
 			ack(map[string]any{"envelope_id": env.EnvelopeID})
 			return
 		}
 		ack(map[string]any{"envelope_id": env.EnvelopeID})
+		ev := *wrapper.Event
 		if isBotMessage(ev) {
 			return // no self-talk loops
 		}
@@ -360,6 +369,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 			return
 		}
 		go l.forwardThreadReply(ctx, ev)
+	default:
+		// Unknown envelope type: ack it so Slack stops retrying (an
+		// unacked envelope is redelivered until its retry budget runs out).
+		ack(map[string]any{"envelope_id": env.EnvelopeID})
 	}
 }
 
@@ -407,9 +420,15 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 	}
 	name := "Slack /plan: " + oneLine(prompt, 60)
 	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner"})
-	if err != nil || meta == nil {
+	if err != nil {
 		l.logf("slackbot: /plan session create failed for %s: %v", repo, err)
 		l.replyEphemeral(ctx, sp, "could not create planner session: "+err.Error())
+		return
+	}
+	if meta == nil {
+		// Defensive: a (nil, nil) create must not panic the command goroutine.
+		l.logf("slackbot: /plan session create returned no metadata for %s", repo)
+		l.replyEphemeral(ctx, sp, "could not create planner session: empty response")
 		return
 	}
 	id := meta.SessionID

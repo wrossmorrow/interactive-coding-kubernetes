@@ -282,6 +282,37 @@ func TestSocketModeReconnects(t *testing.T) {
 	waitFor(t, "command on the reconnected socket", func() bool { return len(gh.snapshot()) == 1 })
 }
 
+// TestNextBackoffEscalatesUnlessConnectionLived pins the bounded-backoff
+// contract: a socket that dies instantly (or a failed dial) keeps the
+// escalating backoff; only a connection that lived at least minHealthy
+// resets to baseBackoff.
+func TestNextBackoffEscalatesUnlessConnectionLived(t *testing.T) {
+	l, err := New(Config{AppToken: "xapp-test", Channel: "C1", Dispatch: &fakeDispatch{}})
+	if err != nil || l == nil {
+		t.Fatalf("New = (%v, %v)", l, err)
+	}
+	l.baseBackoff = time.Second
+	l.minHealthy = 30 * time.Second
+	cases := []struct {
+		name     string
+		backoff  time.Duration
+		lived    time.Duration
+		wantNext time.Duration
+	}{
+		{"failed dial escalates", time.Second, 0, 2 * time.Second},
+		{"instant death escalates", time.Second, time.Millisecond, 2 * time.Second},
+		{"healthy connection resets", 8 * time.Second, time.Minute, 2 * time.Second},
+		{"escalation caps at maxReconnectDelay", maxReconnectDelay, 0, maxReconnectDelay},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := l.nextBackoff(tc.backoff, tc.lived); got != tc.wantNext {
+				t.Fatalf("nextBackoff(%v, %v) = %v, want %v", tc.backoff, tc.lived, got, tc.wantNext)
+			}
+		})
+	}
+}
+
 // TestSocketModeDialFailureRetries pins the fail-closed connect path: a
 // rejected apps.connections.open is logged (not fatal) and retried with
 // backoff.

@@ -28,6 +28,7 @@ type fakeDispatch struct {
 	creates     []hub.DispatchCreateRequest
 	prompts     []promptCall
 	createErr   error
+	createNil   bool    // return (nil, nil): the defensive no-metadata path
 	promptErrs  []error // consumed in order; the last entry repeats
 	nextSession string
 }
@@ -38,6 +39,9 @@ func (f *fakeDispatch) CreateSession(_ context.Context, req hub.DispatchCreateRe
 	f.creates = append(f.creates, req)
 	if f.createErr != nil {
 		return nil, f.createErr
+	}
+	if f.createNil {
+		return nil, nil
 	}
 	id := f.nextSession
 	if id == "" {
@@ -269,6 +273,13 @@ func slashPayloadFor(userID, command, text, threadTS string) map[string]any {
 	return p
 }
 
+// eventsAPI wraps a message event into the nested payload shape Socket
+// Mode actually delivers: envelope type "events_api" carries the event
+// under payload.event ({"type":"event_callback","event":{...}}).
+func eventsAPI(ev messageEvent) map[string]any {
+	return map[string]any{"type": "event_callback", "event": ev}
+}
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -384,9 +395,9 @@ func TestBotMessagesIgnored(t *testing.T) {
 	th := newMemThreads()
 	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, "U1")
-	acks := drive(t, l, "message", "e-bot", messageEvent{
+	acks := drive(t, l, "events_api", "e-bot", eventsAPI(messageEvent{
 		BotID: "B1", User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "self talk",
-	})
+	}))
 	if len(acks) != 1 {
 		t.Fatalf("bot message was not acked: %v", acks)
 	}
@@ -606,9 +617,9 @@ func TestThreadReplyForwarding(t *testing.T) {
 	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
-	drive(t, l, "message", "e-reply", messageEvent{
+	drive(t, l, "events_api", "e-reply", eventsAPI(messageEvent{
 		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "go ahead with the plan",
-	})
+	}))
 	waitFor(t, "prompt forward", func() bool {
 		_, p := d.snapshot()
 		return len(p) == 1 && p[0].id == "sess-9" && p[0].prompt == "go ahead with the plan"
@@ -630,9 +641,9 @@ func TestThreadReplyPausedSessionGetsResumeLink(t *testing.T) {
 	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
 	d := &fakeDispatch{promptErrs: []error{&hub.DispatchError{Status: http.StatusConflict, Message: "session is paused; resume it before prompting"}}}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
-	drive(t, l, "message", "e-paused", messageEvent{
+	drive(t, l, "events_api", "e-paused", eventsAPI(messageEvent{
 		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "more work",
-	})
+	}))
 	waitFor(t, "resume link reply", func() bool {
 		for _, p := range slack.snapshot() {
 			if strings.Contains(p.Text, "hub.example.com/#s/sess-9") && p.ThreadTS == "333.444" {
@@ -651,19 +662,78 @@ func TestThreadReplyIgnoredForPRThreadsAndUnknownUsers(t *testing.T) {
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	// PR-keyed thread: never forwarded to a session.
-	drive(t, l, "message", "e-pr-thread", messageEvent{
+	drive(t, l, "events_api", "e-pr-thread", eventsAPI(messageEvent{
 		User: "U1", Channel: "C1", ThreadTS: "444.555", TS: "444.556", Text: "hello",
-	})
+	}))
 	// Non-allowlisted user in an unknown thread: ignored.
-	drive(t, l, "message", "e-unknown", messageEvent{
+	drive(t, l, "events_api", "e-unknown", eventsAPI(messageEvent{
 		User: "U2", Channel: "C1", ThreadTS: "777.888", TS: "777.889", Text: "hello",
-	})
+	}))
 	time.Sleep(100 * time.Millisecond)
 	if _, p := d.snapshot(); len(p) != 0 {
 		t.Fatalf("unexpected prompts: %v", p)
 	}
 	if got := slack.snapshot(); len(got) != 0 {
 		t.Fatalf("unexpected posts: %v", got)
+	}
+}
+
+// TestPlanCreateNilMetaIsDefensive pins the (nil, nil) CreateSession path:
+// the listener must reply with an "empty response" error, not panic on a
+// nil metadata dereference.
+func TestPlanCreateNilMetaIsDefensive(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{createNil: true}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{token: "ghs"}, "U1")
+	payload := slashPayloadFor("U1", "/plan", "o/r fix the flaky test", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-plan-nil", payload)
+	waitFor(t, "empty-response error reply", func() bool {
+		slack.mu.Lock()
+		defer slack.mu.Unlock()
+		for _, e := range slack.ephem {
+			if strings.Contains(e, "empty response") {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(100 * time.Millisecond)
+	if _, prompts := d.snapshot(); len(prompts) != 0 {
+		t.Fatalf("unexpected prompts after a nil-metadata create: %v", prompts)
+	}
+}
+
+// TestEventsAPIEnvelopeAckShapes pins the envelope ack contract for the
+// Events API shape (and its degenerate cases): every envelope gets an ack
+// so Slack stops redelivering it.
+func TestEventsAPIEnvelopeAckShapes(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{}, "U1")
+	// Malformed payload: still acked, nothing forwarded.
+	acks := drive(t, l, "events_api", "e-bad-payload", "not-an-object")
+	if len(acks) != 1 || acks[0]["envelope_id"] != "e-bad-payload" {
+		t.Fatalf("malformed events_api acks = %v, want a single envelope_id ack", acks)
+	}
+	// Payload without an event object: acked, nothing forwarded.
+	acks = drive(t, l, "events_api", "e-no-event", map[string]any{"type": "event_callback"})
+	if len(acks) != 1 || acks[0]["envelope_id"] != "e-no-event" {
+		t.Fatalf("eventless events_api acks = %v, want a single envelope_id ack", acks)
+	}
+	// Unknown envelope type: acked instead of silently dropped.
+	acks = drive(t, l, "reaction_added", "e-unknown-type", map[string]any{})
+	if len(acks) != 1 || acks[0]["envelope_id"] != "e-unknown-type" {
+		t.Fatalf("unknown envelope acks = %v, want a single envelope_id ack", acks)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, prompts := d.snapshot(); len(prompts) != 0 {
+		t.Fatalf("unexpected prompts from non-message envelopes: %v", prompts)
+	}
+	if got := slack.snapshot(); len(got) != 0 {
+		t.Fatalf("unexpected posts from non-message envelopes: %v", got)
 	}
 }
 
