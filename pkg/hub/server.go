@@ -115,7 +115,10 @@ type Config struct {
 	DeploymentIngestToken string
 	// EgressGrantNamespaces/EgressGrantDecisionMode selector (issue #389)
 	// above. The outbound notifier (issue #504): NotifySlackWebhookURL is a
-	// Slack incoming-webhook URL (secret; never logged). Empty (default) =
+	// Slack incoming-webhook URL (secret; never logged) and
+	// NotifySlackBotToken + NotifySlackChannel select the Slack Web API
+	// transport (chat.postMessage, issue #531; the token is a secret; when
+	// both are configured the Bot Token wins). Empty (default) =
 	// feature fully inert: no notifier goroutine, no outbound traffic.
 	// NotifyFilters is the comma-separated filter allowlist. Delivery is
 	// single-writer by construction (only the ingestor, or the
@@ -127,6 +130,8 @@ type Config struct {
 	// requires the split topology; the chart fails hub.replicas > 1
 	// unless hub.ingestor.enabled.
 	NotifySlackWebhookURL string
+	NotifySlackBotToken   string
+	NotifySlackChannel    string
 	NotifyFilters         string
 	// NotifyThreadStore persists the Slack thread correlation mapping
 	// (issue #505): session-scoped events thread into one root message per
@@ -363,16 +368,18 @@ func NewServer(cfg Config) *Server {
 	}
 	srv.k8sEvents = cfg.K8sEvents
 	srv.workloadSource = cfg.WorkloadSource
-	// Outbound Slack notifier (issue #504): opt-in only — an empty webhook
-	// URL leaves the feature fully inert (no subscription, no goroutine).
-	// The sink is process-scoped like the event log itself; a misconfigured
+	// Outbound Slack notifier (issue #504): opt-in only — neither a webhook
+	// URL nor a bot token leaves the feature fully inert (no subscription,
+	// no goroutine). The sink is process-scoped like the event log itself; a misconfigured
 	// sink is logged and never blocks startup (fail-open, matching the
-	// other optional hub surfaces). The webhook URL is a secret: only the
-	// failure reason is ever logged.
-	if webhook := strings.TrimSpace(cfg.NotifySlackWebhookURL); webhook != "" {
+	// other optional hub surfaces). The webhook URL and the bot token are
+	// secrets: only the failure reason is ever logged.
+	if webhook, botToken, channel := strings.TrimSpace(cfg.NotifySlackWebhookURL), strings.TrimSpace(cfg.NotifySlackBotToken), strings.TrimSpace(cfg.NotifySlackChannel); webhook != "" || botToken != "" || channel != "" {
 		n, nerr := notify.New(notify.Config{
 			EventLog:        eventLog,
 			SlackWebhookURL: webhook,
+			SlackBotToken:   botToken,
+			SlackChannel:    channel,
 			Filters:         cfg.NotifyFilters,
 			PublicURL:       cfg.PublicURL,
 			// LeaderLock stays unset: the notifier runs only on the single
@@ -383,9 +390,13 @@ func NewServer(cfg Config) *Server {
 		if nerr != nil {
 			log.Printf("hub notifier disabled (config: %v)", nerr)
 		} else {
+			transport := "slack webhook"
+			if botToken != "" {
+				transport = "slack bot token"
+			}
+			log.Printf("hub outbound notifier enabled (%s; filters=%q)", transport, strings.TrimSpace(cfg.NotifyFilters))
 			srv.notifier = n
 			n.Start(context.Background())
-			log.Printf("hub outbound notifier enabled (slack webhook; filters=%q)", strings.TrimSpace(cfg.NotifyFilters))
 		}
 	}
 	return srv

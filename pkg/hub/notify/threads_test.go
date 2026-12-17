@@ -30,6 +30,8 @@ type slackStub struct {
 	mu      sync.Mutex
 	resps   []string // canned bodies consumed in order; beyond that: default ok response
 	bodies  []map[string]any
+	auths   []string // per-request Authorization header (Bot Token transport check, issue #531)
+	paths   []string // per-request URL path (chat.postMessage endpoint check)
 	n       int
 	arrived chan struct{}
 }
@@ -43,6 +45,8 @@ func newSlackStub(t *testing.T, resps ...string) (*slackStub, *httptest.Server) 
 		_ = json.Unmarshal(body, &parsed)
 		s.mu.Lock()
 		s.bodies = append(s.bodies, parsed)
+		s.auths = append(s.auths, req.Header.Get("Authorization"))
+		s.paths = append(s.paths, req.URL.Path)
 		resp := ""
 		if s.n < len(s.resps) {
 			resp = s.resps[s.n]
@@ -65,6 +69,28 @@ func newSlackStub(t *testing.T, resps ...string) (*slackStub, *httptest.Server) 
 
 // tsAt returns the synthetic ts of the n-th (1-based) default response.
 func tsAt(n int) string { return fmt.Sprintf("100.%04d", n) }
+
+// authOf returns the Authorization header of the i-th recorded request.
+func (s *slackStub) authOf(t *testing.T, i int) string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i >= len(s.auths) {
+		t.Fatalf("only %d posts recorded, want > %d", len(s.auths), i)
+	}
+	return s.auths[i]
+}
+
+// pathOf returns the URL path of the i-th recorded request.
+func (s *slackStub) pathOf(t *testing.T, i int) string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i >= len(s.paths) {
+		t.Fatalf("only %d posts recorded, want > %d", len(s.paths), i)
+	}
+	return s.paths[i]
+}
 
 func (s *slackStub) threadTSOf(t *testing.T, i int) (string, bool) {
 	t.Helper()

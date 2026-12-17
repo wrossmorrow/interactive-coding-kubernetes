@@ -92,6 +92,8 @@ func main() {
 		absInsecureHTTP          = flag.Bool("abs-insecure-http", envBool("SESSION_ABS_INSECURE_HTTP", false), "permit bearer-token requests over plaintext HTTP for --abs-container (local Azurite testing only; never enable against real Azure Storage)")
 		githubWebhookSecret      = flag.String("github-webhook-secret", envOr("GITHUB_WEBHOOK_SECRET", ""), "optional HMAC-SHA256 secret (raw bytes, no decoding) for the GitHub webhook receiver at POST /webhooks/github; empty disables the receiver (route answers 404)")
 		notifySlackWebhookURL    = flag.String("notify-slack-webhook-url", os.Getenv("SESSION_NOTIFY_SLACK_WEBHOOK_URL"), "optional Slack incoming-webhook URL for the outbound hub notifier (issue #504): filtered hub events (needs-attention/closed sessions, egress denials, deployment updates) are POSTed by a single leader replica; the URL is a secret and never logged; empty (default) = feature fully inert (no goroutine, no outbound traffic)")
+		notifySlackBotToken      = flag.String("notify-slack-bot-token", os.Getenv("SESSION_NOTIFY_SLACK_BOT_TOKEN"), "optional Slack bot token (xoxb-…) for the outbound hub notifier (issue #531): when set (with --notify-slack-channel), events post through the Slack Web API (chat.postMessage) instead of an incoming webhook, enabling real thread_ts threading; wins over --notify-slack-webhook-url when both are configured; the token is a secret and never logged")
+		notifySlackChannel       = flag.String("notify-slack-channel", os.Getenv("SESSION_NOTIFY_SLACK_CHANNEL"), "optional Slack channel (e.g. C0123456789 or #ops) required with --notify-slack-bot-token (issue #531): chat.postMessage target for the outbound hub notifier; a channel without a bot token is a startup config error")
 		notifyFilters            = flag.String("notify-filters", envOr("SESSION_NOTIFY_FILTERS", "needs-attention,closed,egress_denied,deployment_updated,pr_opened,pr_review,pr_merged"), "comma-separated allowlist for the outbound hub notifier (issue #504): needs-attention/closed filter session_updated by status, egress_denied/deployment_updated gate those event types, pr_opened/pr_review/pr_merged gate the PR lifecycle events (issue #511); unrecognized tokens are ignored at startup")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
@@ -532,8 +534,12 @@ func main() {
 	// single-process hub (role=all) does, and the writer runs it
 	// unconditionally (no leader lock, issue #520).
 	notifySlackURL := strings.TrimSpace(*notifySlackWebhookURL)
+	notifyBotToken := strings.TrimSpace(*notifySlackBotToken)
+	notifyChannel := strings.TrimSpace(*notifySlackChannel)
 	if hubRole == "web" {
 		notifySlackURL = ""
+		notifyBotToken = ""
+		notifyChannel = ""
 	}
 	// Store-backed board read path for --role=web (issue #520): GET
 	// /api/board builds cards directly from the shared Postgres board cache
@@ -585,6 +591,8 @@ func main() {
 		DeploymentStore:          deploymentStore,
 		DeploymentIngestToken:    *deploymentIngestToken,
 		NotifySlackWebhookURL:    notifySlackURL,
+		NotifySlackBotToken:      notifyBotToken,
+		NotifySlackChannel:       notifyChannel,
 		NotifyFilters:            strings.TrimSpace(*notifyFilters),
 		NotifyThreadStore:        notifyThreads,
 		// Role-split surfaces (issue #520): stateless web readers serve the
@@ -593,8 +601,8 @@ func main() {
 		BoardCache:  boardCacheReaderStore,
 		IngestorURL: ingestorURLEndpoint,
 	})
-	if notifySlackURL != "" {
-		log.Printf("hub outbound notifier enabled (Slack webhook, filters=%q)", strings.TrimSpace(*notifyFilters))
+	if notifySlackURL != "" || notifyBotToken != "" {
+		log.Printf("hub outbound notifier enabled (Slack %s, filters=%q)", map[bool]string{true: "bot token", false: "webhook"}[notifyBotToken != ""], strings.TrimSpace(*notifyFilters))
 	}
 	if strings.TrimSpace(*deploymentIngestToken) != "" {
 		log.Printf("deployment ingest enabled (POST /internal/deployments)")

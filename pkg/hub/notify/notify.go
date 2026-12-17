@@ -1,24 +1,29 @@
 // Package notify implements the opt-in hub outbound notifier (issue #504,
 // extended by issue #505): a bounded background loop that subscribes to the
 // hub event log, filters events through a configured allowlist, suppresses
-// repeats within a cooldown, and delivers the survivors to a Slack
-// incoming-webhook sink. Session-scoped events are correlated into Slack
+// repeats within a cooldown, and delivers the survivors to a Slack sink.
+// Two transports are supported (issue #531): a Slack incoming webhook
+// (SlackWebhookURL) or the Slack Web API via chat.postMessage (SlackBotToken
+// + SlackChannel); when both are configured the Bot Token transport wins.
+// Session-scoped events are correlated into Slack
 // threads (issue #505): the first event for a session opens a root message
 // and later filtered events for the same session reply into it via thread_ts,
 // with the mapping persisted through an optional ThreadStore (Postgres
 // backing survives restarts; the default is an in-memory per-replica map).
 // Threading requires the sink's success response to carry a message ts: it
-// does when the webhook response is JSON {ok, channel, ts}, but a plain
+// does when the webhook response is JSON {ok, channel, ts} and always with
+// the Web API (chat.postMessage answers {ok, channel, ts}), but a plain
 // Slack incoming webhook replies with text/plain "ok" and no ts — with a
 // plain webhook threading is inert (one root per event, the pre-#505
 // behavior) and the missing ts is logged once.
 //
 // The notifier is inert unless a sink is configured (hub.Config
-// NotifySlackWebhookURL): hub.Server then starts exactly one goroutine per
+// NotifySlackWebhookURL or NotifySlackBotToken + NotifySlackChannel):
+// hub.Server then starts exactly one goroutine per
 // replica. A failing sink never affects hub request handling — delivery
 // happens on the notifier's own goroutine with a bounded per-attempt
-// timeout, bounded retries, and drop-after semantics. The webhook URL is a
-// secret and is never included in log output or errors.
+// timeout, bounded retries, and drop-after semantics. The webhook URL and
+// the bot token are secrets and are never included in log output or errors.
 package notify
 
 import (
@@ -46,20 +51,24 @@ import (
 // match); egress_denied, deployment_updated, pr_opened, pr_review, and
 // pr_merged gate whole event types.
 const (
-	FilterNeedsAttention          = "needs-attention"
-	FilterClosed                  = "closed"
-	FilterEgressDenied            = "egress_denied"
-	FilterDeploymentUpdated       = "deployment_updated"
-	FilterPROpened                = "pr_opened"
-	FilterPRReview                = "pr_review"
-	FilterPRMerged                = "pr_merged"
-	DefaultDedupCooldown          = 10 * time.Minute
-	DefaultDeliverTimeout         = 10 * time.Second
-	DefaultRetryBaseDelay         = 1 * time.Second
-	DefaultThreadTTL              = 7 * 24 * time.Hour
-	maxDeliverAttempts            = 3
-	maxDedupKeys                  = 4096
-	maxLoggedBodyBytes      int64 = 4 << 10
+	FilterNeedsAttention    = "needs-attention"
+	FilterClosed            = "closed"
+	FilterEgressDenied      = "egress_denied"
+	FilterDeploymentUpdated = "deployment_updated"
+	FilterPROpened          = "pr_opened"
+	FilterPRReview          = "pr_review"
+	FilterPRMerged          = "pr_merged"
+	DefaultDedupCooldown    = 10 * time.Minute
+	DefaultDeliverTimeout   = 10 * time.Second
+	DefaultRetryBaseDelay   = 1 * time.Second
+	DefaultThreadTTL        = 7 * 24 * time.Hour
+	// DefaultSlackAPIBaseURL is the Slack Web API base the Bot Token
+	// transport posts to (chat.postMessage is appended); tests override it
+	// with Config.SlackAPIBaseURL to point at an httptest server.
+	DefaultSlackAPIBaseURL       = "https://slack.com/api/"
+	maxDeliverAttempts           = 3
+	maxDedupKeys                 = 4096
+	maxLoggedBodyBytes     int64 = 4 << 10
 )
 
 // notifyRepoPattern mirrors pkg/hub boardRepoPattern: an "owner/name" repo
@@ -76,12 +85,28 @@ type LeaderLock interface {
 	TryClaim(ctx context.Context) (release func(), claimed bool, err error)
 }
 
-// Config configures a Notifier. SlackWebhookURL is required (New rejects
-// empty values so the feature is fully inert until configured); EventLog is
-// required. All other fields are optional with documented defaults.
+// Config configures a Notifier. Exactly one Slack transport must be
+// configured — either SlackWebhookURL (incoming webhook) or SlackBotToken +
+// SlackChannel (Web API chat.postMessage; when both transports are set the
+// Bot Token wins and the webhook URL is ignored) — otherwise New fails (the
+// feature is fully inert until configured); EventLog is required. All other
+// fields are optional with documented defaults.
 type Config struct {
-	EventLog        events.EventLog
+	EventLog events.EventLog
+	// SlackWebhookURL is the Slack incoming-webhook transport. It is a
+	// secret: New's errors and all logs never quote it.
 	SlackWebhookURL string
+	// SlackBotToken (xoxb-…) and SlackChannel select the Slack Web API
+	// transport (chat.postMessage, issue #531): responses carry
+	// {ok, channel, ts}, so thread correlation is active. SlackBotToken is
+	// a secret: New's errors and all logs never quote it. A Bot Token
+	// without a channel (or a channel without a token) is a startup error.
+	SlackBotToken string
+	SlackChannel  string
+	// SlackAPIBaseURL overrides the Slack Web API base for the Bot Token
+	// transport (default DefaultSlackAPIBaseURL); tests point it at an
+	// httptest server (mirrors the HTTPClient seam).
+	SlackAPIBaseURL string
 	// Filters is the comma-separated allowlist ("needs-attention",
 	// "closed", "egress_denied", "deployment_updated", "pr_opened",
 	// "pr_review", "pr_merged"). Empty = all recognized filters;
@@ -119,7 +144,10 @@ type Config struct {
 // mutex-guarded dedup map.
 type Notifier struct {
 	eventLog   events.EventLog
-	webhookURL string
+	webhookURL string // incoming-webhook transport (empty when the Bot Token transport won)
+	botToken   string // Slack Web API transport (xoxb-…); non-empty = Bot Token transport active
+	channel    string // target channel for the Bot Token transport
+	apiURL     string // chat.postMessage endpoint derived from SlackAPIBaseURL
 	publicURL  string
 	client     *http.Client
 	filters    map[string]bool
@@ -139,21 +167,52 @@ type Notifier struct {
 	dedup   map[string]time.Time
 }
 
-// New validates the configuration and builds a Notifier. It returns an
-// error (never including the webhook URL) when the sink is missing or the
+// New validates the configuration and builds a Notifier. Exactly one Slack
+// transport must be configured (issue #531): SlackWebhookURL, or
+// SlackBotToken + SlackChannel (a Bot Token requires a channel and vice
+// versa; when both transports are set the Bot Token wins and the webhook
+// URL is ignored, logged once). It returns an error (never including the
+// webhook URL or the bot token) when no valid transport is configured or a
 // URL is unusable.
 func New(cfg Config) (*Notifier, error) {
 	if cfg.EventLog == nil {
 		return nil, errors.New("notify: EventLog is required")
 	}
 	webhook := strings.TrimSpace(cfg.SlackWebhookURL)
-	if webhook == "" {
-		return nil, errors.New("notify: SlackWebhookURL is required (empty = feature inert)")
-	}
-	u, err := url.Parse(webhook)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		// Deliberately does not quote the URL: it is a secret.
-		return nil, errors.New("notify: SlackWebhookURL must be an absolute http(s) URL")
+	botToken := strings.TrimSpace(cfg.SlackBotToken)
+	channel := strings.TrimSpace(cfg.SlackChannel)
+	var apiURL string
+	switch {
+	case botToken != "":
+		if webhook != "" {
+			// Both transports configured (issue #531): the Bot Token wins
+			// and the webhook URL is ignored. Logged once at startup;
+			// the URL/token themselves are never quoted.
+			log.Printf("notify: both SlackWebhookURL and SlackBotToken configured; using the Slack Bot Token transport (webhook ignored)")
+		}
+		if channel == "" {
+			return nil, errors.New("notify: SlackChannel is required with SlackBotToken")
+		}
+		base := strings.TrimSpace(cfg.SlackAPIBaseURL)
+		if base == "" {
+			base = DefaultSlackAPIBaseURL
+		}
+		bu, berr := url.Parse(base)
+		if berr != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
+			return nil, errors.New("notify: SlackAPIBaseURL must be an absolute http(s) URL")
+		}
+		apiURL = strings.TrimRight(base, "/") + "/chat.postMessage"
+	case channel != "":
+		return nil, errors.New("notify: SlackChannel requires SlackBotToken")
+	case webhook == "":
+		return nil, errors.New("notify: one of SlackWebhookURL or SlackBotToken + SlackChannel is required (empty = feature inert)")
+	default:
+		// webhook-only transport (pre-#531 behavior).
+		u, err := url.Parse(webhook)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			// Deliberately does not quote the URL: it is a secret.
+			return nil, errors.New("notify: SlackWebhookURL must be an absolute http(s) URL")
+		}
 	}
 	cooldown := cfg.DedupCooldown
 	if cooldown <= 0 {
@@ -182,6 +241,9 @@ func New(cfg Config) (*Notifier, error) {
 	return &Notifier{
 		eventLog:   cfg.EventLog,
 		webhookURL: webhook,
+		botToken:   botToken,
+		channel:    channel,
+		apiURL:     apiURL,
 		publicURL:  strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		client:     client,
 		filters:    parseFilters(cfg.Filters),
@@ -605,6 +667,12 @@ func (n *Notifier) markDelivered(key string) {
 // The webhook URL never appears in logs.
 func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key string) bool {
 	payload := slackPayload(ev.Type, f)
+	if n.botToken != "" {
+		// Web API transport (issue #531): chat.postMessage requires an
+		// explicit channel (a plain incoming webhook posts to its bound
+		// channel instead). Validation guarantees channel is set here.
+		payload["channel"] = n.channel
+	}
 	threaded := false
 	if key != "" {
 		// The stored channel is informational (an incoming webhook always
@@ -665,10 +733,12 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 }
 
 // recordThread persists the root mapping after a successful ROOT post: when
-// the webhook response carries {ok, channel, ts}, later events for the same
-// key reply into ts. Keys without session context (hub-global events) and
-// threaded replies leave the mapping untouched. A 2xx response without a ts
-// (a plain Slack incoming webhook replies with text/plain "ok" and no ts;
+// the response carries {ok, channel, ts}, later events for the same
+// key reply into ts. The Web API transport (chat.postMessage) always
+// answers with a ts, so thread correlation is active there; a plain Slack
+// incoming webhook replies with text/plain "ok" and no ts. Keys without
+// session context (hub-global events) and threaded replies leave the mapping
+// untouched. A 2xx response without a ts (a plain Slack incoming webhook;
 // only some gateway/sink shapes include it) leaves the mapping unset: the
 // feature degrades to one root per event (the pre-#505 behavior), and the
 // missing ts is logged once so silent no-op threading is observable in
@@ -712,16 +782,24 @@ type slackPostResult struct {
 // not_in_channel): the caller re-roots with a fresh root message.
 var errStaleThread = errors.New("notify: slack rejected the stored thread_ts")
 
-// post performs one bounded delivery attempt. Non-2xx counts as a failure;
-// a 2xx response carrying ok:false is a failure too (webhook errors can
-// arrive with 200). A body naming msg_ts/not_in_channel maps to
-// errStaleThread regardless of status. An empty or unparseable body (e.g.
-// the plain incoming webhook's text/plain "ok") is treated as success
-// without a recorded ts — delivery succeeds, threading stays inactive.
+// post performs one bounded delivery attempt against the configured
+// transport: the Slack Web API (chat.postMessage with
+// Authorization: Bearer <token>, issue #531) when a Bot Token is set, else
+// the incoming webhook. Non-2xx counts as a failure; a 2xx response carrying
+// ok:false is a failure too (webhook and Web API errors can both arrive with
+// 200). A body naming msg_ts/not_in_channel maps to errStaleThread
+// regardless of status. An empty or unparseable body (e.g. the plain
+// incoming webhook's text/plain "ok") is treated as success without a
+// recorded ts — delivery succeeds, threading stays inactive. Neither the
+// webhook URL nor the bot token appears in errors or logs.
 func (n *Notifier) post(ctx context.Context, body []byte) (slackPostResult, error) {
 	rctx, cancel := context.WithTimeout(ctx, DefaultDeliverTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(rctx, http.MethodPost, n.webhookURL, bytes.NewReader(body))
+	target, sink := n.webhookURL, "slack webhook"
+	if n.botToken != "" {
+		target, sink = n.apiURL, "slack api"
+	}
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		var uerr *url.Error
 		if errors.As(err, &uerr) {
@@ -730,6 +808,9 @@ func (n *Notifier) post(ctx context.Context, body []byte) (slackPostResult, erro
 		return slackPostResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if n.botToken != "" {
+		req.Header.Set("Authorization", "Bearer "+n.botToken)
+	}
 	resp, err := n.client.Do(req)
 	if err != nil {
 		var uerr *url.Error
@@ -757,10 +838,10 @@ func (n *Notifier) post(ctx context.Context, body []byte) (slackPostResult, erro
 		return res, errStaleThread
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return res, fmt.Errorf("slack webhook returned status %d", resp.StatusCode)
+		return res, fmt.Errorf("%s returned status %d", sink, resp.StatusCode)
 	}
 	if parsed.OK != nil && !*parsed.OK {
-		return res, fmt.Errorf("slack webhook rejected payload: %s", parsed.Error)
+		return res, fmt.Errorf("%s rejected payload: %s", sink, parsed.Error)
 	}
 	return res, nil
 }

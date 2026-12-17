@@ -1533,3 +1533,293 @@ func TestPREventsThreadPerPR(t *testing.T) {
 		t.Fatal("a different PR must open its own root, not thread into #7's")
 	}
 }
+
+// ---------- Slack Bot Token transport (issue #531) ----------
+
+// newBotTestNotifier builds a notifier on the Web API (chat.postMessage)
+// transport pointed at baseURL (an httptest server), with no webhook.
+func newBotTestNotifier(t *testing.T, log events.EventLog, baseURL, filters string, mut ...func(*Config)) *Notifier {
+	t.Helper()
+	return newTestNotifier(t, log, "", filters, append([]func(*Config){
+		func(c *Config) {
+			c.SlackBotToken = "xoxb-test-token"
+			c.SlackChannel = "C123"
+			c.SlackAPIBaseURL = baseURL
+		},
+	}, mut...)...)
+}
+
+// TestNewTransportValidationMatrix pins the issue #531 transport validation:
+// exactly one transport must be configured; a Bot Token requires a channel
+// and a channel requires a Bot Token; with both transports the Bot Token
+// wins. Error messages never quote the webhook URL or the bot token.
+func TestNewTransportValidationMatrix(t *testing.T) {
+	log := events.NewMemoryEventLog(16)
+	secretToken := "xoxb-supersecret"
+	secretWebhook := "https://hooks.slack.com/services/T1/B2/secretsecret"
+	tests := []struct {
+		name    string
+		cfg     Config
+		wantErr bool
+		bot     bool // expect the Bot Token transport active
+	}{
+		{"none", Config{EventLog: log}, true, false},
+		{"webhook only", Config{EventLog: log, SlackWebhookURL: secretWebhook}, false, false},
+		{"token without channel", Config{EventLog: log, SlackBotToken: secretToken}, true, false},
+		{"channel without token", Config{EventLog: log, SlackChannel: "C1"}, true, false},
+		{"token with channel", Config{EventLog: log, SlackBotToken: secretToken, SlackChannel: "C1"}, false, true},
+		{"both transports: bot wins", Config{EventLog: log, SlackWebhookURL: secretWebhook, SlackBotToken: secretToken, SlackChannel: "C1"}, false, true},
+		{"bad api base", Config{EventLog: log, SlackBotToken: secretToken, SlackChannel: "C1", SlackAPIBaseURL: "not-a-url"}, true, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			n, err := New(tc.cfg)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("New = nil error, want error")
+				}
+				// Secrets never appear in validation errors.
+				if strings.Contains(err.Error(), secretToken) || strings.Contains(err.Error(), secretWebhook) {
+					t.Fatalf("error leaks a secret: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if tc.bot != (n.botToken != "") {
+				t.Fatalf("botToken active = %v, want %v", n.botToken != "", tc.bot)
+			}
+		})
+	}
+}
+
+// TestBotTokenTransportThreadsViaChatPostMessage is the issue #531 core
+// behavior: the Bot Token transport posts to <base>chat.postMessage with an
+// Authorization: Bearer header and a channel in the payload; the response
+// ts is persisted through ThreadStore.Put and the next event for the same
+// thread key carries thread_ts.
+func TestBotTokenTransportThreadsViaChatPostMessage(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := &recordingThreadStore{memory: newMemoryThreadStore(DefaultThreadTTL, time.Now)}
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "needs-attention,egress_denied",
+		func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "needs-attention")})
+	stub.waitForPosts(t, 1)
+	if got := stub.authOf(t, 0); got != "Bearer xoxb-test-token" {
+		t.Errorf("Authorization = %q, want the Bearer bot token", got)
+	}
+	if got := stub.pathOf(t, 0); got != "/api/chat.postMessage" {
+		t.Errorf("path = %q, want /api/chat.postMessage", got)
+	}
+	if got, _ := stub.bodies[0]["channel"].(string); got != "C123" {
+		t.Errorf("payload channel = %q, want C123", got)
+	}
+	if _, ok := stub.threadTSOf(t, 0); ok {
+		t.Fatal("first event must open the root without thread_ts")
+	}
+	// recordThread runs after the HTTP handler returns: wait for the Put.
+	putsDeadline := time.After(5 * time.Second)
+	for threads.puts.Load() == 0 {
+		select {
+		case <-putsDeadline:
+			t.Fatal("timed out waiting for ThreadStore.Put (root ts persisted)")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if threads.puts.Load() != 1 {
+		t.Fatalf("ThreadStore.Put calls = %d, want 1 (root ts persisted)", threads.puts.Load())
+	}
+	if ch, ts, ok, err := threads.memory.Lookup(ctx, "s1"); err != nil || !ok || ts != tsAt(1) || ch != "C1" {
+		t.Fatalf("thread mapping = (%q, %q, %v, %v), want (%q, %q, true, nil)", ch, ts, ok, err, "C1", tsAt(1))
+	}
+
+	// Second event for the same session threads into the root.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("example.com", "fqDENY")})
+	stub.waitForPosts(t, 2)
+	if ts, ok := stub.threadTSOf(t, 1); !ok || ts != tsAt(1) {
+		t.Fatalf("threaded reply thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(1))
+	}
+	if threads.puts.Load() != 1 {
+		t.Fatalf("ThreadStore.Put calls = %d, want 1 (a threaded reply must not refresh the mapping)", threads.puts.Load())
+	}
+}
+
+// TestBotTokenOKFalseFailsAndDedupNotBurned: chat.postMessage answers
+// HTTP 200 with ok:false on errors — that is a delivery failure (retried
+// then dropped) and must not burn the dedup cooldown, so a repeat of the
+// same event after the sink recovers posts successfully.
+func TestBotTokenOKFalseFailsAndDedupNotBurned(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	var mu sync.Mutex
+	healthy := false
+	var posts atomic.Int64
+	arrived := make(chan struct{}, 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		posts.Add(1)
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		mu.Lock()
+		ok := healthy
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if !ok {
+			_, _ = w.Write([]byte(`{"ok":false,"error":"channel_not_found"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"channel":"C123","ts":"100.0009"}`))
+	}))
+	t.Cleanup(srv.Close)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "needs-attention")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	payload := sessionUpdatedPayload(t, "s1", "needs-attention")
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: payload})
+	// The failure exhausts the retry budget (maxDeliverAttempts) then drops.
+	for i := 0; i < maxDeliverAttempts; i++ {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for attempt %d", i+1)
+		}
+	}
+	select {
+	case <-arrived:
+		t.Fatal("delivery must stop after maxDeliverAttempts")
+	case <-time.After(150 * time.Millisecond):
+	}
+	// Sink recovers; the same event must not be dedup-suppressed.
+	mu.Lock()
+	healthy = true
+	mu.Unlock()
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: payload})
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the retry-after-recovery post")
+	}
+}
+
+// TestBotTokenStaleThreadReRoot: a msg_ts rejection of the stored thread_ts
+// (HTTP 200 with ok:false, the Web API shape) triggers a single re-root
+// with a fresh root message; the refreshed ts then threads later events.
+func TestBotTokenStaleThreadReRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	// Request-aware Web API stub: every request answers {ok, channel, ts}
+	// with a synthetic increasing ts, except the first request that carries
+	// thread_ts — it is rejected with the stale-thread msg_ts error (HTTP
+	// 200 with ok:false, the Web API shape).
+	var mu sync.Mutex
+	var bodies []map[string]any
+	var reqs int
+	arrived := make(chan struct{}, 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(body, &parsed)
+		mu.Lock()
+		reqs++
+		bodies = append(bodies, parsed)
+		mu.Unlock()
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, threaded := parsed["thread_ts"]; threaded {
+			mu.Lock()
+			first := reqs == 2
+			mu.Unlock()
+			if first {
+				_, _ = w.Write([]byte(`{"ok":false,"error":"msg_ts"}`))
+				return
+			}
+		}
+		mu.Lock()
+		cur := reqs
+		mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"ok":true,"channel":"C123","ts":"100.%04d"}`, cur)
+	}))
+	t.Cleanup(srv.Close)
+	waitFor := func(count int) []map[string]any {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			mu.Lock()
+			got := len(bodies)
+			mu.Unlock()
+			if got >= count {
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]map[string]any(nil), bodies...)
+			}
+			select {
+			case <-arrived:
+			case <-deadline:
+				t.Fatalf("timed out waiting for %d posts, got %d", count, got)
+			}
+		}
+	}
+	threadTSOf := func(bs []map[string]any, i int) (string, bool) {
+		v, ok := bs[i]["thread_ts"].(string)
+		return v, ok
+	}
+
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "needs-attention,egress_denied")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "needs-attention")})
+	bs := waitFor(1) // root, ts recorded
+	if _, ok := threadTSOf(bs, 0); ok {
+		t.Fatal("first event must open the root without thread_ts")
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("stale.example", "fqDENY")})
+	bs = waitFor(3) // threaded reply rejected with msg_ts, then a single re-root
+	if ts, ok := threadTSOf(bs, 1); !ok || ts != "100.0001" {
+		t.Fatalf("threaded reply thread_ts = (%q, %v), want (\"100.0001\", true)", ts, ok)
+	}
+	if _, ok := threadTSOf(bs, 2); ok {
+		t.Fatal("re-root must post without thread_ts")
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("fresh.example", "fqDENY")})
+	bs = waitFor(4)
+	if ts, ok := threadTSOf(bs, 3); !ok || ts != "100.0003" {
+		t.Fatalf("post-re-root thread_ts = (%q, %v), want (\"100.0003\", true)", ts, ok)
+	}
+}
+
+// TestWebhookTransportSendsNoAuthorizationHeader pins the fallback: a
+// webhook-only deployment posts to the webhook URL with no Authorization
+// header — byte-identical to the pre-#531 behavior.
+func TestWebhookTransportSendsNoAuthorizationHeader(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	n := newTestNotifier(t, evtLog, srv.URL, "needs-attention")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "needs-attention")})
+	stub.waitForPosts(t, 1)
+	if got := stub.authOf(t, 0); got != "" {
+		t.Errorf("webhook transport Authorization = %q, want empty", got)
+	}
+	if got := stub.pathOf(t, 0); got != "/" {
+		t.Errorf("webhook transport path = %q, want / (the webhook URL itself)", got)
+	}
+	if _, ok := stub.bodies[0]["channel"]; ok {
+		t.Error("webhook transport payload must not carry a channel key")
+	}
+}
