@@ -417,6 +417,13 @@ const auditSessionNamePrefix = "Pre-release audit"
 // owns its root message).
 const slackPlanNamePrefix = "Slack /plan"
 
+// slackOriginMarker is the create-origin marker the slackbot dispatch path
+// sets on /plan and /audit session creates (hub.DispatchOriginSlack, spelled
+// out to avoid a notify → hub import): a planner_session_started payload
+// carrying it is Slack-originated and never rooted by the notifier — the
+// deterministic origin-skip (the name guards above stay as defense-in-depth).
+const slackOriginMarker = "slack"
+
 // rootPlannerSession auto-roots a UI-created planner session (issues
 // #586/#589): planner_session_started carries the session id, name, and
 // repo, and the notifier posts one root message — the /audit-shaped
@@ -429,19 +436,25 @@ const slackPlanNamePrefix = "Slack /plan"
 // picks it up for free: noteIssueCreated/noteSessionUpdated key on the
 // session id and updateRoot chat.updates the recorded root.
 //
-// Origin skip: a Slack-originated session (/plan, /audit) already has its
-// root recorded by slackbot under the session id before the notifier can
-// process the event, so an existing thread mapping means "already rooted"
-// and nothing is posted (the /plan name prefix is a secondary guard for
-// the same race). Dedup is per session id: a repeat event within the
-// cooldown posts nothing. Best-effort: a root-post failure logs and drops
-// (matching the alert path's drop-after semantics) — session creation in
-// the hub never depends on it.
+// Origin skip: Slack-originated sessions (/plan, /audit) carry an explicit
+// origin marker on the create request (DispatchCreateRequest.Origin,
+// DispatchOriginSlack), surfaced in this event payload — a Slack-originated
+// session is never rooted by the notifier regardless of scheduling: the
+// slackbot thread record is written strictly after the event is published,
+// so its presence is a racy signal and the marker is the deterministic one
+// (the /plan name prefix stays as defense-in-depth). An existing thread
+// mapping under the session id is a secondary guard for the same skip, and
+// a thread-store Lookup error fails closed (posting anyway would
+// deterministically duplicate slackbot's root on a transient store hiccup).
+// Dedup is per session id: a repeat event within the cooldown posts nothing.
+// Best-effort: a root-post failure logs and drops (matching the alert path's
+// drop-after semantics) — session creation in the hub never depends on it.
 func (n *Notifier) rootPlannerSession(ctx context.Context, ev events.Event) {
 	var p struct {
 		SessionID   string `json:"session_id"`
 		SessionName string `json:"session_name"`
 		Repo        string `json:"repo"`
+		Origin      string `json:"origin"`
 	}
 	if json.Unmarshal(ev.Payload, &p) != nil {
 		return
@@ -455,13 +468,20 @@ func (n *Notifier) rootPlannerSession(ctx context.Context, ev events.Event) {
 		return
 	}
 	name := strings.TrimSpace(p.SessionName)
+	if strings.TrimSpace(p.Origin) == slackOriginMarker {
+		return // Slack-originated (/plan, /audit): slackbot owns the root
+	}
 	if strings.HasPrefix(name, slackPlanNamePrefix) {
-		return // /plan-originated: slackbot owns the root
+		return // /plan-originated (name guard): slackbot owns the root
 	}
 	if _, ts, ok, err := n.threads.Lookup(ctx, sessionID); err != nil {
+		// Fail closed: the origin is undeterminable while the store is
+		// erroring; posting a root anyway would guarantee a duplicate for a
+		// Slack-originated session that slackbot has not mapped yet.
 		n.logThreadErr("thread lookup", err)
+		return
 	} else if ok && ts != "" {
-		return // Slack-originated (/plan, /audit): already rooted by slackbot
+		return // already rooted (slackbot mapping): skip
 	}
 	text := plannerSessionRootText(name, firstNonEmpty(p.Repo, ev.Repo))
 	payload := map[string]any{

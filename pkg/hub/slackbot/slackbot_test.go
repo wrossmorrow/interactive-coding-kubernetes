@@ -495,6 +495,9 @@ func TestPlanHappyPath(t *testing.T) {
 	if creates[0].Repo != "o/r" || creates[0].Kind != "planner" {
 		t.Fatalf("create = %+v, want repo o/r kind planner", creates[0])
 	}
+	if creates[0].Origin != hub.DispatchOriginSlack {
+		t.Fatalf("create origin = %q, want %q — the notifier's deterministic origin-skip marker", creates[0].Origin, hub.DispatchOriginSlack)
+	}
 	waitFor(t, "initial prompt dispatch", func() bool {
 		_, p := d.snapshot()
 		return len(p) == 1

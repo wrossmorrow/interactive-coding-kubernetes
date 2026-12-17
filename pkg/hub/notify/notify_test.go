@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -2810,12 +2811,17 @@ func TestPlannerSlackTextLengthCapped(t *testing.T) {
 // ---------- planner_session_started auto-rooting (issues #586/#589) ----------
 
 func plannerSessionStartedPayload(sessionID, name, repo string) json.RawMessage {
+	return plannerSessionStartedOriginPayload(sessionID, name, repo, "")
+}
+
+func plannerSessionStartedOriginPayload(sessionID, name, repo, origin string) json.RawMessage {
 	b, _ := json.Marshal(map[string]any{
 		"type":         "planner_session_started",
 		"session_id":   sessionID,
 		"session_name": name,
 		"session_kind": "planner",
 		"repo":         repo,
+		"origin":       origin,
 	})
 	return b
 }
@@ -2919,9 +2925,11 @@ func TestPlannerSessionStartedGenericRoot(t *testing.T) {
 }
 
 // TestPlannerSessionStartedSlackOriginSkipped: a Slack-originated session
-// (/plan, /audit) must not be rooted again — an existing thread mapping
-// under the session id (slackbot's Put, or the /plan name prefix guard)
-// means slackbot owns the root.
+// (/plan, /audit) must not be rooted again. The deterministic guard is the
+// explicit origin marker on the create request (DispatchOriginSlack, issue
+// #591 review): even with no thread mapping yet — the notifier-wins-the-race
+// order — a marked event posts nothing. The existing thread mapping and the
+// /plan name prefix are secondary guards for the same skip.
 func TestPlannerSessionStartedSlackOriginSkipped(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, srv := newSlackStub(t)
@@ -2940,11 +2948,50 @@ func TestPlannerSessionStartedSlackOriginSkipped(t *testing.T) {
 	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-9",
 		Payload: plannerSessionStartedPayload("audit-9", "Pre-release audit (HEAD)", "o/r")})
 
+	// Slack-audit session with the explicit origin marker and NO thread
+	// mapping (the notifier-wins-the-race order): the marker skips
+	// deterministically — no duplicate root.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-8",
+		Payload: plannerSessionStartedOriginPayload("audit-8", "Pre-release audit (HEAD)", "o/r", "slack")})
+
 	// /plan-originated session (name prefix guard, no mapping yet): nothing posts.
 	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "p9",
 		Payload: plannerSessionStartedPayload("p9", "Slack /plan: do the thing", "o/r")})
 	stub.expectQuiet(t)
 }
+
+// TestPlannerSessionStartedThreadLookupErrorSkipsRoot: a thread-store Lookup
+// error fails closed — the origin is undeterminable while the store is
+// erroring, and posting anyway would guarantee a duplicate root for any
+// Slack-originated session whose slackbot mapping has not landed yet.
+func TestPlannerSessionStartedThreadLookupErrorSkipsRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	n := newTestNotifier(t, evtLog, srv.URL, "", func(c *Config) {
+		c.ThreadStore = errThreadStore{err: errors.New("store down")}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-7",
+		Payload: plannerSessionStartedPayload("audit-7", "Pre-release audit (HEAD)", "o/r")})
+	stub.expectQuiet(t)
+}
+
+// errThreadStore is a ThreadStore whose every operation fails (issue #591
+// review): it drives the notifier's fail-closed Lookup-error path.
+type errThreadStore struct{ err error }
+
+func (e errThreadStore) Lookup(context.Context, string) (string, string, bool, error) {
+	return "", "", false, e.err
+}
+
+func (e errThreadStore) LookupByThread(context.Context, string, string) (string, bool, error) {
+	return "", false, e.err
+}
+
+func (e errThreadStore) Put(context.Context, string, string, string) error { return e.err }
 
 // TestPlannerSessionStartedUnconfiguredNotifierInert: with no sink
 // configured the notifier cannot even be constructed — a UI audit never
