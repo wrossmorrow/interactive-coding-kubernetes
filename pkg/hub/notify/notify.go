@@ -17,6 +17,12 @@
 // plain webhook threading is inert (one root per event, the pre-#505
 // behavior) and the missing ts is logged once.
 //
+// The /plan root message doubles as a live summary (issue #574, see
+// rootsummary.go): the notifier tracks the issues each planner session
+// produced from the event stream and rewrites the root via chat.update
+// (Web API transport only) when a bullet's state changes. Without a bot
+// token the feature is inert.
+//
 // The notifier is inert unless a sink is configured (hub.Config
 // NotifySlackWebhookURL or NotifySlackBotToken + NotifySlackChannel):
 // hub.Server then starts exactly one goroutine per
@@ -159,6 +165,7 @@ type Notifier struct {
 	webhookURL string // incoming-webhook transport (empty when the Bot Token transport won)
 	botToken   string // Slack Web API transport (xoxb-…); non-empty = Bot Token transport active
 	channel    string // target channel for the Bot Token transport
+	apiBase    string // Slack Web API base (chat.update is appended; issue #574)
 	apiURL     string // chat.postMessage endpoint derived from SlackAPIBaseURL
 	publicURL  string
 	client     *http.Client
@@ -168,12 +175,14 @@ type Notifier struct {
 	retryDelay time.Duration
 	now        func() time.Time
 	threads    ThreadStore
+	summaries  *rootSummary // /plan root live summary state (issue #574)
 
 	// leader state: run-goroutine only (no lock needed).
 	heldRelease      func()
 	leaderErrLogged  bool
 	threadErrLogged  bool
 	threadNoTsLogged bool
+	rootErrLogged    bool
 
 	dedupMu sync.Mutex
 	dedup   map[string]time.Time
@@ -193,7 +202,7 @@ func New(cfg Config) (*Notifier, error) {
 	webhook := strings.TrimSpace(cfg.SlackWebhookURL)
 	botToken := strings.TrimSpace(cfg.SlackBotToken)
 	channel := strings.TrimSpace(cfg.SlackChannel)
-	var apiURL string
+	var apiURL, apiBase string
 	switch {
 	case botToken != "":
 		if webhook != "" {
@@ -213,7 +222,8 @@ func New(cfg Config) (*Notifier, error) {
 		if berr != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
 			return nil, errors.New("notify: SlackAPIBaseURL must be an absolute http(s) URL")
 		}
-		apiURL = strings.TrimRight(base, "/") + "/chat.postMessage"
+		apiBase = strings.TrimRight(base, "/")
+		apiURL = apiBase + "/chat.postMessage"
 	case channel != "":
 		return nil, errors.New("notify: SlackChannel requires SlackBotToken")
 	case webhook == "":
@@ -255,6 +265,7 @@ func New(cfg Config) (*Notifier, error) {
 		webhookURL: webhook,
 		botToken:   botToken,
 		channel:    channel,
+		apiBase:    apiBase,
 		apiURL:     apiURL,
 		publicURL:  strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		client:     client,
@@ -264,6 +275,7 @@ func New(cfg Config) (*Notifier, error) {
 		retryDelay: retryDelay,
 		now:        now,
 		threads:    threads,
+		summaries:  newRootSummary(),
 		dedup:      map[string]time.Time{},
 	}, nil
 }
@@ -356,14 +368,21 @@ type fields struct {
 	queueSolve bool   // queued-solve was requested with the submission
 }
 
-// handle processes one event: filter first (cheap), then the leader gate,
-// then dedup, then delivery.
+// handle processes one event: the leader gate first, then root-summary
+// maintenance (issue #574, every event — it is not alert filtering), then
+// the alert filter, then dedup, then delivery.
 func (n *Notifier) handle(ctx context.Context, ev events.Event) {
-	f, ok := n.evaluate(ev)
-	if !ok {
+	if !n.ensureLeader(ctx) {
 		return
 	}
-	if !n.ensureLeader(ctx) {
+	// Root-summary maintenance (issue #574) runs after the leader gate but
+	// independent of the alert filter allowlist and dedup: root accuracy is
+	// not alert filtering. chat.update is idempotent and only fires when the
+	// rendered body changed; failures are logged best-effort (one-shot) and
+	// never drop or delay the alert path below.
+	n.maintainRootSummary(ctx, ev)
+	f, ok := n.evaluate(ev)
+	if !ok {
 		return
 	}
 	key := strings.Join([]string{dedupIdentity(ev, f), ev.Type, f.status, f.host, f.reason, f.deployment, prDedupIdentity(ev, f)}, "|")
@@ -1035,12 +1054,14 @@ var errStaleThread = errors.New("notify: slack rejected the stored thread_ts")
 // thread_ts is unusable (deleted / aged out / not visible). The vocabulary
 // differs by transport: incoming webhooks historically reported msg_ts /
 // not_in_channel, while the Web API (chat.postMessage, issue #531) reports
-// thread_not_found / cant_see_thread for the same conditions.
+// thread_not_found / cant_see_thread for the same conditions; chat.update
+// on a deleted message (root summary, issue #574) reports message_not_found.
 func isStaleThreadError(slackErr string) bool {
 	return strings.Contains(slackErr, "msg_ts") ||
 		strings.Contains(slackErr, "not_in_channel") ||
 		strings.Contains(slackErr, "thread_not_found") ||
-		strings.Contains(slackErr, "cant_see_thread")
+		strings.Contains(slackErr, "cant_see_thread") ||
+		strings.Contains(slackErr, "message_not_found")
 }
 
 // post performs one bounded delivery attempt against the configured

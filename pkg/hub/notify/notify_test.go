@@ -2055,6 +2055,7 @@ func TestIsStaleThreadErrorCodes(t *testing.T) {
 		"not_in_channel",
 		"thread_not_found",
 		"cant_see_thread",
+		"message_not_found", // chat.update on a deleted message (issue #574)
 	}
 	fresh := []string{
 		"",

@@ -1,0 +1,503 @@
+package notify
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+)
+
+// ---------- /plan root live summary (issue #574) ----------
+
+// rootChatUpdatePath is the Web API endpoint the root summary updates via.
+const rootChatUpdatePath = "/api/chat.update"
+
+// waitForUpdates blocks until at least n requests to path arrived and
+// returns their decoded bodies in arrival order. Alerts and root updates
+// share the notifier goroutine and the stub's arrival channel, so the poll
+// loop tolerates interleaved posts of either kind.
+func waitForUpdates(t *testing.T, s *slackStub, path string, n int) []map[string]any {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		s.mu.Lock()
+		var got []map[string]any
+		for i, p := range s.paths {
+			if p == path {
+				got = append(got, s.bodies[i])
+			}
+		}
+		s.mu.Unlock()
+		if len(got) >= n {
+			return got
+		}
+		select {
+		case <-s.arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d requests to %s, got %d", n, path, len(got))
+		}
+	}
+}
+
+// expectNoUpdates fails if any request to path was ever recorded.
+func expectNoUpdates(t *testing.T, s *slackStub, path string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, p := range s.paths {
+		if p == path {
+			t.Fatalf("unexpected request to %s: %v", path, s.bodies[i])
+		}
+	}
+}
+
+// countUpdates counts the recorded requests to path.
+func (s *slackStub) countUpdates(path string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, p := range s.paths {
+		if p == path {
+			n++
+		}
+	}
+	return n
+}
+
+// pathsOf returns a copy of the recorded request paths.
+func (s *slackStub) pathsOf() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.paths...)
+}
+
+func prHeadPayload(prNumber int, action, head string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type":      "pr_merged",
+		"repo":      "o/r",
+		"pr_number": prNumber,
+		"title":     "solve PR",
+		"html_url":  fmt.Sprintf("https://github.com/o/r/pull/%d", prNumber),
+		"action":    action,
+		"head":      head,
+	})
+	return b
+}
+
+// sessionUpdatedWithIssue builds a session_updated payload carrying an
+// issue_number (the fallback match for the root summary).
+func sessionUpdatedWithIssue(t *testing.T, sessionID, status string, issueNumber int) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"type":    "session_updated",
+		"session": map[string]any{"session_id": sessionID, "status": status, "repo": "o/r", "issue_number": issueNumber},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// newRootSummaryHarness wires a bot-token notifier on the httptest Slack
+// API with one pre-recorded /plan root for planner session "s1"
+// (C1 @ 100.0001), mirroring what slackbot.runPlan records.
+func newRootSummaryHarness(t *testing.T, evtLog events.EventLog) (*Notifier, *slackStub) {
+	t.Helper()
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(context.Background(), "s1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	return n, stub
+}
+
+func TestRootSummaryIssueCreatedUpdatesRootWithBullet(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix the widget", "s1", false, false),
+	})
+	ups := waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	u := ups[0]
+	if got := u["ts"]; got != "100.0001" {
+		t.Errorf("chat.update ts = %v, want the /plan root ts 100.0001", got)
+	}
+	if got := u["channel"]; got != "C1" {
+		t.Errorf("chat.update channel = %v, want C1", got)
+	}
+	if v, ok := u["unfurl_links"].(bool); !ok || v {
+		t.Errorf("chat.update unfurl_links = %v (%T), want false", u["unfurl_links"], u["unfurl_links"])
+	}
+	text, _ := u["text"].(string)
+	// The number is the link; the title rides along after it.
+	for _, want := range []string{
+		"*Planning o/r*",
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fix the widget",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("root text %q missing %q", text, want)
+		}
+	}
+	// The alert path is unaffected: exactly one chat.update alongside the
+	// issue_created alert post.
+	if stub.countUpdates(rootChatUpdatePath) != 1 {
+		t.Errorf("chat.update count = %d, want 1", stub.countUpdates(rootChatUpdatePath))
+	}
+}
+
+func TestRootSummarySecondIssueAppendsBulletInOneUpdate(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "First", "s1", false, false),
+	})
+	waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(6, "Second", "s1", false, false),
+	})
+	ups := waitForUpdates(t, stub, rootChatUpdatePath, 2)
+	text, _ := ups[1]["text"].(string)
+	if got := strings.Count(text, "\u2022 "); got != 2 {
+		t.Errorf("second root update has %d bullets, want 2: %q", got, text)
+	}
+	for _, want := range []string{"<https://github.com/o/r/issues/5|#5>", "<https://github.com/o/r/issues/6|#6>"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("root update missing bullet %q: %q", want, text)
+		}
+	}
+	// The order is the planning order: #5's bullet precedes #6's.
+	if i5, i6 := strings.Index(text, "#5>"), strings.Index(text, "#6>"); i5 < 0 || i5 > i6 {
+		t.Errorf("bullets out of order: %q", text)
+	}
+}
+
+func TestRootSummaryStateEmojiFlips(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
+	})
+	if u := waitForUpdates(t, stub, rootChatUpdatePath, 1)[0]; strings.Contains(u["text"].(string), emojiSolving) {
+		t.Fatalf("fresh bullet must not carry a state emoji: %v", u["text"])
+	}
+
+	// solve_started flips the bullet to the solving emoji and records the
+	// solve session for the session_updated match.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "solve_started", Repo: "o/r", SessionID: "solve1",
+		Payload: solveStartedPayload(5, "solve1"),
+	})
+	if u := waitForUpdates(t, stub, rootChatUpdatePath, 2)[1]; !strings.Contains(u["text"].(string), "\u2022 "+emojiSolving+" <https://github.com/o/r/issues/5|#5>") {
+		t.Errorf("solve_started must flip the bullet to %s: %v", emojiSolving, u["text"])
+	}
+
+	// session_updated needs-attention for the recorded solve session → ❌.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "solve1",
+		Payload: sessionUpdatedPayload(t, "solve1", "needs-attention"),
+	})
+	if u := waitForUpdates(t, stub, rootChatUpdatePath, 3)[2]; !strings.Contains(u["text"].(string), emojiFailed) {
+		t.Errorf("needs-attention solve session must flip the bullet to %s: %v", emojiFailed, u["text"])
+	}
+
+	// pr_merged with a bot/issue-<N> head stitches to the issue → ✅.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "pr_merged", Repo: "o/r",
+		Payload: prHeadPayload(9, "merged", "bot/issue-5"),
+	})
+	if u := waitForUpdates(t, stub, rootChatUpdatePath, 4)[3]; !strings.Contains(u["text"].(string), emojiDone) {
+		t.Errorf("pr_merged bot/issue-5 must flip the bullet to %s: %v", emojiDone, u["text"])
+	}
+}
+
+func TestRootSummaryClosedSessionFlipsToDone(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
+	})
+	waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	// Fallback match: no solve session recorded — the session_updated's
+	// issue_number (5) resolves the bullet instead.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "other",
+		Payload: sessionUpdatedWithIssue(t, "other", "closed", 5),
+	})
+	if u := waitForUpdates(t, stub, rootChatUpdatePath, 2)[1]; !strings.Contains(u["text"].(string), emojiDone) {
+		t.Errorf("closed session must flip the bullet to %s: %v", emojiDone, u["text"])
+	}
+}
+
+func TestRootSummaryNoUpdateWhenBodyUnchanged(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
+	})
+	waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	// A repeat of the same issue_created (dedup suppresses the alert, but
+	// the summary maintenance still runs) must not re-update: the body is
+	// unchanged. An unrelated event whose alert still delivers proves the
+	// observation point: after its post arrived, no extra update may exist.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
+	})
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "s1",
+		Payload: egressDeniedPayload("example.com", "fqDENY"),
+	})
+	// The egress alert posts after the repeat's summary maintenance ran,
+	// so exactly one chat.update may exist by then.
+	stub.waitForPosts(t, 2)
+	if ups := stub.countUpdates(rootChatUpdatePath); ups != 1 {
+		t.Fatalf("chat.update count = %d, want 1 (unchanged body must not re-update)", ups)
+	}
+}
+
+func TestRootSummaryNoThreadMappingSkipsUpdate(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	// Empty thread store: session "s2" has no /plan root recorded.
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s2",
+		Payload: issueCreatedPayload(5, "Fix it", "s2", false, false),
+	})
+	// The alert roots normally via chat.postMessage…
+	stub.waitForPosts(t, 1)
+	// …but with no thread mapping for s2 no chat.update fires.
+	expectNoUpdates(t, stub, rootChatUpdatePath)
+}
+
+func TestRootSummaryInertWithoutBotToken(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	// Webhook-only transport: no bot token, so chat.update is impossible.
+	n := newTestNotifier(t, evtLog, srv.URL, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
+	})
+	stub.waitForPosts(t, 1) // the webhook alert still delivers
+	expectNoUpdates(t, stub, "/chat.update")
+	for _, p := range stub.pathsOf() {
+		if strings.Contains(p, "chat.update") {
+			t.Fatalf("webhook-only transport must never call chat.update (saw %q)", p)
+		}
+	}
+}
+
+func TestRootSummaryChatUpdateSkipsStaleRoot(t *testing.T) {
+	for _, slackErr := range []string{"msg_ts", "message_not_found"} {
+		t.Run(slackErr, func(t *testing.T) {
+			evtLog := events.NewMemoryEventLog(64)
+			// The stub rejects every request with the stale-thread vocabulary
+			// (deleted/aged-out root, incl. chat.update's message_not_found):
+			// the update is skipped, not retried.
+			stub, srv := newSlackStub(t, `{"ok":false,"error":"`+slackErr+`"}`)
+			threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+			if err := threads.Put(context.Background(), "s1", "C1", "100.0001"); err != nil {
+				t.Fatal(err)
+			}
+			n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n.Start(ctx)
+
+			mustPublish(t, ctx, evtLog, events.Event{
+				Type: "issue_created", Repo: "o/r", SessionID: "s1",
+				Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
+			})
+			waitForUpdates(t, stub, rootChatUpdatePath, 1)
+			// The root is gone: the body is recorded as rendered so a later
+			// event with an unchanged body does not re-attempt a doomed
+			// chat.update (review on #576). Poll until the attempt has
+			// landed (the stub never answers ok, so changed flips to false
+			// only via the stale-path markRendered).
+			deadline := time.After(5 * time.Second)
+			for {
+				if _, changed := n.summaries.render("s1"); !changed {
+					break
+				}
+				select {
+				case <-deadline:
+					t.Fatal("a stale-rejected root must be marked rendered to stop doomed retries")
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+			// A repeat of the same issue_created (dedup suppresses the alert,
+			// the summary maintenance still runs) must not re-update.
+			mustPublish(t, ctx, evtLog, events.Event{
+				Type: "issue_created", Repo: "o/r", SessionID: "s1",
+				Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
+			})
+			mustPublish(t, ctx, evtLog, events.Event{
+				Type: "egress_denied", SessionID: "s1",
+				Payload: egressDeniedPayload("example.com", "fqDENY"),
+			})
+			stub.waitForPosts(t, 2) // the alert posts after maintenance ran
+			if ups := stub.countUpdates(rootChatUpdatePath); ups != 1 {
+				t.Errorf("chat.update count = %d, want 1 (a vanished root must not be retried)", ups)
+			}
+		})
+	}
+}
+
+// ---------- rootSummary tracker unit tests ----------
+
+func TestRootSummaryBulletEscapesAndCapsTitle(t *testing.T) {
+	s := newRootSummary()
+	long := strings.Repeat("x", 400)
+	s.noteIssueCreated("s1", "o/r", 5, "https://github.com/o/r/issues/5", "<b>"+long)
+	text, changed := s.render("s1")
+	if !changed {
+		t.Fatal("fresh session must render as changed")
+	}
+	if !strings.Contains(text, "&lt;b&gt;") {
+		t.Errorf("bullet title must be escaped: %q", text)
+	}
+	if strings.Contains(text, "<b>") {
+		t.Errorf("unescaped mrkdwn leaked into the bullet: %q", text)
+	}
+	// Title capped like the issue_created alert line (256 runes).
+	if !strings.Contains(text, "\u2026") {
+		t.Errorf("giant title must be capped with an ellipsis: %q", text)
+	}
+	// Session name (recorded via session_updated) wins the header.
+	s.noteSessionUpdated("s1", "Slack /plan: do the thing", "closed", "o/r", 0)
+	text, _ = s.render("s1")
+	if !strings.Contains(text, "*Slack /plan: do the thing* \u2014 o/r") {
+		t.Errorf("header must use the recorded session name: %q", text)
+	}
+}
+
+func TestRootSummaryBounds(t *testing.T) {
+	s := newRootSummary()
+	// Bullet cap: the oldest bullet is dropped past maxRootBullets, and its
+	// solve-session index entry goes with it (review on #576).
+	s.noteIssueCreated("s1", "o/r", 1, "", "issue")
+	s.noteSolveStarted("o/r", 1, "solveEvicted")
+	for i := 1; i <= maxRootBullets+5; i++ {
+		s.noteIssueCreated("s1", "o/r", i, "", "issue")
+	}
+	s.mu.Lock()
+	n := len(s.sessions["s1"].bullets)
+	if _, gone := s.byIssue[issueIndexKey("o/r", 1)]; gone {
+		t.Error("evicted bullet must be removed from the issue index")
+	}
+	if _, gone := s.bySolve["solveEvicted"]; gone {
+		t.Error("evicted bullet must be removed from the solve-session index")
+	}
+	s.mu.Unlock()
+	if key := s.noteSessionUpdated("solveEvicted", "", "closed", "o/r", 1); key != "" {
+		t.Errorf("session_updated for an evicted bullet's solve session returned %q, want \"\"", key)
+	}
+	if n != maxRootBullets {
+		t.Errorf("bullet count = %d, want the cap %d", n, maxRootBullets)
+	}
+	// Session cap: the oldest session is evicted past maxRootSummaries.
+	for i := 0; i < maxRootSummaries+5; i++ {
+		s.noteIssueCreated(fmt.Sprintf("s%d", i), "o/r", 1000+i, "", "issue")
+	}
+	s.mu.Lock()
+	if _, gone := s.sessions["s1"]; gone {
+		t.Error("oldest session must be evicted")
+	}
+	if _, gone := s.byIssue[issueIndexKey("o/r", 1001)]; gone {
+		t.Error("evicted session's bullets must leave the issue index")
+	}
+	s.mu.Unlock()
+	// Issue indexing still resolves for a surviving session after eviction.
+	if key := s.noteSolveStarted("o/r", 1000+maxRootSummaries+4, "sx"); key != fmt.Sprintf("s%d", maxRootSummaries+4) {
+		t.Errorf("solve for a surviving bullet returned %q, want the newest session key", key)
+	}
+	if key := s.noteSolveStarted("o/r", 999999, "sy"); key != "" {
+		t.Errorf("solve for an untracked issue returned %q, want \"\"", key)
+	}
+}
+
+func TestRootSummaryBodyBudgetElidesOverflow(t *testing.T) {
+	s := newRootSummary()
+	// 80 max-width bullets are far past Slack's mrkdwn limit; the body
+	// must stop at the budget and elide the rest into one "and N more"
+	// line instead (review on #576).
+	long := strings.Repeat("x", rootBulletTitleCap)
+	for i := 1; i <= 80; i++ {
+		s.noteIssueCreated("s1", "o/r", i, "", long)
+	}
+	text, changed := s.render("s1")
+	if !changed {
+		t.Fatal("fresh session must render as changed")
+	}
+	if len(text) > rootBodyBudget+200 {
+		t.Errorf("rendered body = %d bytes, want within %d+%d", len(text), rootBodyBudget, 200)
+	}
+	if bullets := strings.Count(text, "\u2022 "); bullets >= 80 {
+		t.Errorf("body must elide overflow bullets, saw %d of 80", bullets)
+	}
+	if !strings.Contains(text, "more issue(s)") {
+		t.Errorf("elided body must carry the overflow line: %q", text)
+	}
+	if !strings.Contains(text, "<https://github.com/o/r/issues/1|#1>") {
+		t.Error("the oldest bullet (kept first) must be #1")
+	}
+}
+
+func TestRootSummaryNoMatchIsNoop(t *testing.T) {
+	s := newRootSummary()
+	if text, changed := s.render("nope"); text != "" || changed {
+		t.Errorf("unmapped session render = (%q, %v), want (\"\", false)", text, changed)
+	}
+	if key := s.noteSolveStarted("o/r", 1, "sx"); key != "" {
+		t.Errorf("solve for an untracked issue returned %q, want \"\"", key)
+	}
+	if key := s.noteSessionUpdated("sx", "", "closed", "o/r", 1); key != "" {
+		t.Errorf("session update for an untracked issue returned %q, want \"\"", key)
+	}
+	if key := s.noteIssueCreated("", "o/r", 1, "", "t"); key != "" {
+		t.Errorf("issue_created without a session returned %q, want \"\"", key)
+	}
+	if key := s.notePREvent("o/r", 0); key != "" {
+		t.Errorf("PR event without an issue returned %q, want \"\"", key)
+	}
+}
