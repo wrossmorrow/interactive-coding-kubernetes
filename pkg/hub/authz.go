@@ -47,10 +47,13 @@ func (p RepoPermission) String() string {
 // RepoAuthorizer answers which GitHub repository permission a user holds on a
 // repository, for opt-in per-user scoping of multi-user hubs.
 //
-// The bool result reports that the answer is authoritative. Every
-// implementation is fail-closed: any doubt (upstream error, unknown
-// permission, missing configuration) must resolve to (PermNone, false) — an
-// error is never read as a grant.
+// The bool result reports a *positive, authoritative* grant: true only when
+// the permission was determined with confidence and is at least PermRead.
+// Definitive denials (e.g. a 200 "none" permission response) and transient
+// failures (upstream error, timeout) are indistinguishable to callers and
+// both resolve to (PermNone, false). Every implementation is fail-closed:
+// any doubt (upstream error, unknown permission, missing configuration) must
+// resolve to (PermNone, false) — an error is never read as a grant.
 type RepoAuthorizer interface {
 	AuthorizeRepo(ctx context.Context, username, owner, repo string) (RepoPermission, bool)
 }
@@ -156,7 +159,8 @@ var _ RepoAuthorizer = (*GitHubRepoAuthorizer)(nil)
 
 // AuthorizeRepo returns the user's permission on owner/repo. Every failure
 // mode (nil token provider, token error, 404/403/5xx, network error,
-// unknown permission string) resolves to (PermNone, false).
+// unknown permission string, caller context cancellation while waiting on
+// a concurrent lookup) resolves to (PermNone, false).
 func (a *GitHubRepoAuthorizer) AuthorizeRepo(ctx context.Context, username, owner, repo string) (RepoPermission, bool) {
 	username = strings.TrimSpace(username)
 	owner = strings.TrimSpace(owner)
@@ -173,10 +177,16 @@ func (a *GitHubRepoAuthorizer) AuthorizeRepo(ctx context.Context, username, owne
 	}
 	if c, ok := a.inflight[key]; ok {
 		// Another goroutine is already fetching this key; wait on it
-		// instead of stampeding the upstream API.
+		// instead of stampeding the upstream API — but honor our own
+		// context so a cancelled caller (e.g. a disconnected HTTP client)
+		// is not held for the leader's upstream round-trip. Fail closed.
 		a.mu.Unlock()
-		<-c.done
-		return c.perm, c.allow
+		select {
+		case <-ctx.Done():
+			return PermNone, false
+		case <-c.done:
+			return c.perm, c.allow
+		}
 	}
 	c := &authzCall{done: make(chan struct{})}
 	a.inflight[key] = c
@@ -189,13 +199,35 @@ func (a *GitHubRepoAuthorizer) AuthorizeRepo(ctx context.Context, username, owne
 	if perm == PermNone {
 		ttl = a.negTTL
 	}
-	a.cache[key] = &authzEntry{perm: perm, allow: allow, expiresAt: time.Now().Add(ttl)}
+	now := time.Now()
+	a.pruneAuthzCacheLocked(now)
+	a.cache[key] = &authzEntry{perm: perm, allow: allow, expiresAt: now.Add(ttl)}
 	delete(a.inflight, key)
 	a.mu.Unlock()
 
 	c.perm, c.allow = perm, allow
 	close(c.done)
 	return perm, allow
+}
+
+// maxAuthzCacheEntries bounds the in-memory cache so a long-lived hub
+// serving many distinct (user, repo) keys cannot grow it without limit.
+const maxAuthzCacheEntries = 4096
+
+// pruneAuthzCacheLocked drops expired cache entries so one-off keys (e.g.
+// typo'd or inaccessible repos) do not accumulate, and hard-clears the map
+// if entry churn exceeds maxAuthzCacheEntries. Clearing is safe: the cache
+// is purely an optimization and every lookup path is fail-closed. Caller
+// holds a.mu.
+func (a *GitHubRepoAuthorizer) pruneAuthzCacheLocked(now time.Time) {
+	for k, e := range a.cache {
+		if !now.Before(e.expiresAt) {
+			delete(a.cache, k)
+		}
+	}
+	if len(a.cache) > maxAuthzCacheEntries {
+		clear(a.cache)
+	}
 }
 
 // fetch performs the upstream collaborator-permission lookup. It never
