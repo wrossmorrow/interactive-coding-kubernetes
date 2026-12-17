@@ -398,6 +398,9 @@ button, input, select { font: inherit; color: inherit; }
   display: inline-flex; align-items: center; justify-content: center;
   width: 22px; height: 22px; padding: 0; line-height: 1; flex: none;
 }
+/* Author display rules override the UA [hidden] rule; keep the
+   hidden-until-content toggling in app.js working. */
+.mini-btn.icon-btn[hidden] { display: none; }
 .icon-btn svg { width: 12px; height: 12px; }
 
 /* markdown */
