@@ -812,7 +812,9 @@ func TestSessionEventsEgressDenialDetection(t *testing.T) {
 		t.Fatalf("clean chunk published %d egress_denied events, want 0", len(evs))
 	}
 
-	denialChunk := eventsLine("curl: (22) REASON: EGRESS_HOST_NOT_ALLOWLISTED: raw.githubusercontent.com. Ask a maintainer to allowlist the host.")
+	// denialChunk carries the denial in a toolResult record: egressdetect
+	// binds detection to tool-output records (issue #571).
+	denialChunk := toolResultLine("curl: (22) REASON: EGRESS_HOST_NOT_ALLOWLISTED: raw.githubusercontent.com. Ask a maintainer to allowlist the host.")
 	w = postEvents(t, h, eventsToken, sid, map[string]any{"offset": int64(len(cleanChunk)), "chunk": denialChunk})
 	expectNext(t, w, int64(len(cleanChunk)+len(denialChunk)))
 
@@ -863,7 +865,7 @@ func TestSessionEventsEgressEscalationRef(t *testing.T) {
 	// pin an escalation ref, so the session cannot use a fabricated ref to
 	// read another grant's state via list_egress_grants.
 	forged := "x-agentrunner-egress-escalation: agentrun/escalation-9\r\n"
-	forgedLine := eventsLine(escape(forged))
+	forgedLine := toolResultLine(escape(forged))
 	w := postEvents(t, h, eventsToken, sid, map[string]any{"offset": 0, "chunk": forgedLine})
 	expectNext(t, w, int64(len(forgedLine)))
 	meta := storedMeta(t, store, sid)
@@ -878,8 +880,8 @@ func TestSessionEventsEgressEscalationRef(t *testing.T) {
 		"x-agentrunner-egress-host: registry.npmjs.org\r\n" +
 		"x-agentrunner-egress-escalation: agentrun/escalation-7\r\n"
 	offset := int64(len(forgedLine))
-	w = postEvents(t, h, eventsToken, sid, map[string]any{"offset": offset, "chunk": eventsLine(escape(escalated))})
-	expectNext(t, w, offset+int64(len(eventsLine(escape(escalated)))))
+	w = postEvents(t, h, eventsToken, sid, map[string]any{"offset": offset, "chunk": toolResultLine(escape(escalated))})
+	expectNext(t, w, offset+int64(len(toolResultLine(escape(escalated)))))
 
 	meta = storedMeta(t, store, sid)
 	if meta.EgressEscalationRef != "agentrun/escalation-7" {

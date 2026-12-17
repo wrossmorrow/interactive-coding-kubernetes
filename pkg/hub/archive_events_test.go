@@ -86,6 +86,13 @@ func eventsLine(text string) string {
 	return `{"type":"message","message":{"role":"user","content":[{"type":"text","text":"` + text + `"}]}}` + "\n"
 }
 
+// toolResultLine wraps text into a toolResult transcript record — the shape
+// real egress denials arrive in; egressdetect binds detection to these
+// (issue #571), so denial fixtures must use this shape, not eventsLine.
+func toolResultLine(text string) string {
+	return `{"type":"message","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"` + text + `"}]}}` + "\n"
+}
+
 func TestSessionEventsChunkedIngest(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
