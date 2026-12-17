@@ -49,16 +49,29 @@ type Config struct {
 	// token, exactly as before.
 	RPCTokenLookup          func(sessionID string) (string, bool)
 	AllowedHosts            []string
-	GitHubAppTokenProvider  TokenProvider           // GitHub App installation token provider for GET /api/repos (may be nil)
-	RepoListCacheTTL        time.Duration           // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
-	Auth                    AuthConfig              // trusted-proxy identity header contract (zero = none)
-	PublicURL               string                  // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
-	StreamKeepaliveInterval time.Duration           // interval for SSE keepalive comments on active streams (zero = default 25s)
-	GitHubAPIBaseURL        string                  // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
-	StateStore              state.SessionStateStore // optional override for the session-metadata state layer (tests); nil = state.NewBlobStateStore(Store)
-	EventLog                events.EventLog         // optional hub event log behind GET /api/hub/events SSE; nil = in-memory ring buffer
-	GitHubWebhookSecret     string                  // HMAC-SHA256 secret (raw bytes, no decoding) for POST /webhooks/github; empty = receiver disabled (route answers 404)
-	GitHubWebhookHandler    GitHubWebhookHandler    // optional hook invoked for verified/parsed webhook events; nil = no-op
+	GitHubAppTokenProvider  TokenProvider // GitHub App installation token provider for GET /api/repos (may be nil)
+	RepoListCacheTTL        time.Duration // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
+	Auth                    AuthConfig    // trusted-proxy identity header contract (zero = none)
+	PublicURL               string        // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
+	StreamKeepaliveInterval time.Duration // interval for SSE keepalive comments on active streams (zero = default 25s)
+	GitHubAPIBaseURL        string        // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
+	// AutoRerunKinds enables the auto-rerun feature (issue #556): when a
+	// hard-failed automated session finalizes through POST /internal/archive
+	// (missing verdict / error set / non-zero exit code), the hub asks GitHub
+	// to re-run the workflow run. Comma-split session kind values (e.g.
+	// "review", "suggest"); empty (default) disables the feature. Requires a
+	// non-nil GitHubAppTokenProvider: without one the feature is disabled with
+	// a startup warning.
+	AutoRerunKinds []string
+	// AutoRerunMaxAttempts is the total GitHub Actions attempt count (the
+	// original attempt plus every hub-issued rerun) allowed per run before the
+	// auto-rerun gives up (issue #556); <= 0 falls back to
+	// defaultAutoRerunMaxAttempts.
+	AutoRerunMaxAttempts int
+	StateStore           state.SessionStateStore // optional override for the session-metadata state layer (tests); nil = state.NewBlobStateStore(Store)
+	EventLog             events.EventLog         // optional hub event log behind GET /api/hub/events SSE; nil = in-memory ring buffer
+	GitHubWebhookSecret  string                  // HMAC-SHA256 secret (raw bytes, no decoding) for POST /webhooks/github; empty = receiver disabled (route answers 404)
+	GitHubWebhookHandler GitHubWebhookHandler    // optional hook invoked for verified/parsed webhook events; nil = no-op
 	// BoardCache is the shared board-cache store behind GET /api/board for
 	// stateless reader replicas (--role=web, issue #520): cards are built
 	// directly from its snapshots (short-TTL singleflight-coalesced loads,
@@ -193,6 +206,16 @@ type Server struct {
 	repoListCache          []string
 	repoListCacheAt        time.Time
 	reposFetchMu           sync.Mutex
+
+	// auto-rerun (issue #556): bounded, fire-and-forget evaluator for
+	// hard-failed automated sessions finalized through the archive endpoint.
+	// A nil autoRerunCancel means the feature is disabled (no kinds
+	// configured, or no token provider).
+	autoRerunKinds       map[sessions.Kind]bool
+	autoRerunMaxAttempts int
+	autoRerunCtx         context.Context
+	autoRerunCancel      context.CancelFunc
+	autoRerunSem         chan struct{}
 
 	// GitHub webhook receiver (POST /webhooks/github): empty secret =
 	// disabled (404); handler nil = no-op.
@@ -373,6 +396,24 @@ func NewServer(cfg Config) *Server {
 		deploymentIngestToken:    strings.TrimSpace(cfg.DeploymentIngestToken),
 		internalDispatchToken:    strings.TrimSpace(cfg.InternalDispatchToken),
 		webInternalURL:           strings.TrimRight(strings.TrimSpace(cfg.WebInternalURL), "/"),
+	}
+	if kinds := parseAutoRerunKinds(cfg.AutoRerunKinds); len(kinds) > 0 {
+		switch {
+		case cfg.GitHubAppTokenProvider == nil:
+			// Fail-closed like the rest of the GitHub write surfaces: without a
+			// hub-side token there is no way to ask GitHub to re-run.
+			log.Printf("WARNING: auto-rerun configured (kinds=%v) but no GitHub App token provider is set; auto-rerun disabled", cfg.AutoRerunKinds)
+		default:
+			maxAttempts := cfg.AutoRerunMaxAttempts
+			if maxAttempts <= 0 {
+				maxAttempts = defaultAutoRerunMaxAttempts
+			}
+			srv.autoRerunKinds = kinds
+			srv.autoRerunMaxAttempts = maxAttempts
+			srv.autoRerunCtx, srv.autoRerunCancel = context.WithCancel(context.Background())
+			srv.autoRerunSem = make(chan struct{}, autoRerunConcurrency)
+			log.Printf("auto-rerun enabled for kinds %v (max attempts=%d)", sortedAutoRerunKinds(kinds), maxAttempts)
+		}
 	}
 	if cfg.EgressGrantClient != nil {
 		if st := newEgressGrantStore(cfg.EgressGrantClient, cfg.EgressGrantNamespaces); len(st.namespaces) > 0 {

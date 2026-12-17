@@ -208,6 +208,13 @@ type Metadata struct {
 	// daemon flushes never carry it.
 	Archived   bool   `json:"archived,omitempty"`
 	ArchivedAt string `json:"archived_at,omitempty"`
+	// AutoRerunAt records when the hub claimed a GitHub Actions auto-rerun
+	// for a hard-failed automated session (issue #556): the RFC3339 timestamp
+	// of the claim written before the rerun POST fires. Hub-owned and sticky:
+	// daemon flushes never carry it, and mergeHubMetadata plus the archive
+	// ingest path keep it preserved so a repeated finalize cannot re-arm the
+	// rerun.
+	AutoRerunAt string `json:"auto_rerun_at,omitempty"`
 	// Running is a transient runtime flag populated by session-hub responses.
 	Running bool `json:"running,omitempty"`
 }
