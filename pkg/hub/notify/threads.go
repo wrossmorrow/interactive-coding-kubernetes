@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -87,10 +88,18 @@ func (s *memoryThreadStore) Lookup(_ context.Context, key string) (string, strin
 
 // LookupByThread implements the reverse lookup: scan the (small) map for
 // the entry matching (channel, thread_ts) with the same TTL semantics as
-// Lookup (expired entries are dropped and read as absent).
+// Lookup (expired entries are dropped and read as absent). When several keys
+// map to the same thread — the issue:/pr: planner-thread aliases (#553)
+// duplicate the session key's forward mapping by design — the least
+// "#"-containing key wins, deterministically (lexicographic smallest within
+// each class): "#" keys are notification roots that
+// slackbot.forwardThreadReply silently drops, so a planner-thread reply must
+// never resolve to one while a session key also maps to the thread.
 func (s *memoryThreadStore) LookupByThread(_ context.Context, channel, threadTS string) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var best string
+	bestPref, found := 0, false
 	for k, e := range s.m {
 		if e.channel != channel || e.threadTS != threadTS {
 			continue
@@ -99,9 +108,20 @@ func (s *memoryThreadStore) LookupByThread(_ context.Context, channel, threadTS 
 			delete(s.m, k)
 			continue
 		}
-		return k, true, nil
+		// Least "#"-containing key wins: pref 0 = session key (preferred),
+		// 1 = "#" notification-root key.
+		pref := 1
+		if !strings.Contains(k, "#") {
+			pref = 0
+		}
+		if !found || pref < bestPref || (pref == bestPref && k < best) {
+			best, bestPref, found = k, pref, true
+		}
 	}
-	return "", false, nil
+	if !found {
+		return "", false, nil
+	}
+	return best, true, nil
 }
 
 func (s *memoryThreadStore) Put(_ context.Context, key, channel, threadTS string) error {

@@ -750,10 +750,13 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 		payload["channel"] = n.channel
 	}
 	threaded := false
+	var threadChannel, threadTS string
 	if key != "" {
 		// The stored channel is informational (an incoming webhook always
 		// posts to its bound channel); thread_ts drives the reply.
-		_, threadTS, ok, err := n.threads.Lookup(ctx, key)
+		var ok bool
+		var err error
+		threadChannel, threadTS, ok, err = n.threads.Lookup(ctx, key)
 		switch {
 		case err != nil:
 			n.logThreadErr("thread lookup", err)
@@ -803,6 +806,11 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			// root's TTL must not be perpetually extended by activity.
 			if !threaded {
 				n.recordThread(ctx, key, res)
+				n.mirrorIssueThread(ctx, ev, f, res.Channel, res.TS)
+			} else {
+				// A threaded post replies into the root the existing mapping
+				// points at; mirror the issue alias onto that same root.
+				n.mirrorIssueThread(ctx, ev, f, threadChannel, threadTS)
 			}
 			return true
 		}
@@ -831,9 +839,10 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 // branch stitched to issue <M>, look up the issue's thread mapping
 // ("issue:<repo>#<M>") and, on a hit, copy it under the PR key so later
 // lifecycle events (pr_review/pr_merged) thread into the same /plan thread
-// without re-deriving. Returns the aliased (channel, ts) on a hit; on a
-// miss (the issue was never planned via a mapped session, or the alias entry
-// expired) nothing is recorded and the caller falls through to its own
+// without re-deriving. The issue mapping is written by mirrorIssueThread on
+// every issue_created delivery. Returns the aliased (channel, ts) on a hit;
+// on a miss (the issue was never planned via a mapped session, or the alias
+// entry expired) nothing is recorded and the caller falls through to its own
 // root.
 func (n *Notifier) aliasIssueThread(ctx context.Context, key string, ev events.Event, f fields) (string, string, bool) {
 	if ev.Type != "pr_opened" || f.linkedIssue <= 0 || !strings.HasPrefix(key, "pr:") {
@@ -857,6 +866,31 @@ func (n *Notifier) aliasIssueThread(ctx context.Context, key string, ev events.E
 		n.logThreadErr("thread record", err)
 	}
 	return ch, ts, true
+}
+
+// mirrorIssueThread records the planner-thread alias for issue_created
+// events (issue #553): under "issue:<repo>#<N>", the same (channel,
+// thread_ts) the event just established — its fresh root when it rooted (a
+// sessionless issue_created, or a session without a prior mapping), or the
+// root it threaded into when it replied into the planner's /plan thread.
+// This is the production writer of the issue key aliasIssueThread reads:
+// without it a solve PR stitched to a planned issue could never thread into
+// the issue's /plan thread. The entry deliberately duplicates the forward
+// mapping for the same thread_ts; the reverse lookup (LookupByThread, in
+// both the memory and Postgres stores) deterministically prefers non-"#"
+// session keys, so slackbot.forwardThreadReply never resolves a
+// planner-thread reply to a dropped "#" key (the #555 review invariant).
+func (n *Notifier) mirrorIssueThread(ctx context.Context, ev events.Event, f fields, channel, ts string) {
+	if ev.Type != "issue_created" || channel == "" || ts == "" || f.issueNumber <= 0 {
+		return
+	}
+	repo := firstNonEmpty(f.repo, ev.Repo)
+	if repo == "" {
+		return
+	}
+	if err := n.threads.Put(ctx, "issue:"+repo+"#"+strconv.Itoa(f.issueNumber), channel, ts); err != nil {
+		n.logThreadErr("thread record", err)
+	}
 }
 
 // recordThread persists the root mapping after a successful ROOT post: when

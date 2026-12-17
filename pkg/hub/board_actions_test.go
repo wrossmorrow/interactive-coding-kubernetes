@@ -1466,8 +1466,11 @@ func TestBoardCreateIssueUpstreamFailurePublishesNothing(t *testing.T) {
 // thread-store key: the reverse lookup (LookupByThread, used by
 // slackbot.forwardThreadReply) has to keep resolving the thread to the
 // session key, and "#"-containing keys are silently dropped by the forwarder
-// (issue #550 review: the former "issue:<repo>#<N>" alias broke that
-// invariant without any consumer).
+// (issue #550 review). Issue #553 now writes the "issue:<repo>#<N>" alias
+// from the notifier's issue_created delivery (notify.mirrorIssueThread), not
+// from this handler — this test pins that separation, and the stores' reverse
+// lookup deterministically prefers the session key when the alias does share
+// the thread.
 func TestBoardCreateIssueKeepsThreadStoreForwardable(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}

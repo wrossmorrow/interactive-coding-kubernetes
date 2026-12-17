@@ -77,7 +77,15 @@ func lookupNotifyThread(ctx context.Context, q notifyThreadQuerier, key string, 
 // correlated key. Same TTL-cutoff pattern as the forward lookup: the cutoff
 // is computed by the caller (never the DB clock). Served by the
 // (channel, thread_ts) index from migrations/008_notify_threads_reverse_idx.sql.
-const notifyThreadByThreadSQL = `SELECT thread_key FROM notify_threads WHERE channel = $1 AND thread_ts = $2 AND updated_at >= $3`
+// The ORDER BY is deliberate (issue #553): when several keys map to the same
+// thread (issue:/pr: planner-thread aliases duplicate the session key's
+// forward mapping by design), a non-"#" session key wins deterministically
+// (lexicographic smallest within each class), so slackbot.forwardThreadReply
+// never resolves a planner-thread reply to a "#" key it would drop. Mirror of
+// memoryThreadStore.LookupByThread.
+const notifyThreadByThreadSQL = `SELECT thread_key FROM notify_threads WHERE channel = $1 AND thread_ts = $2 AND updated_at >= $3
+ORDER BY (thread_key LIKE '%#%'), thread_key
+LIMIT 1`
 
 // LookupByThread implements the notify.ThreadStore reverse lookup: an
 // expired or absent row scans as ok=false with a nil error.

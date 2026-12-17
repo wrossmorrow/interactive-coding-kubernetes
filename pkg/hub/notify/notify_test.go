@@ -1531,6 +1531,96 @@ func TestPREventIssueAliasMissRootsNormally(t *testing.T) {
 	}
 }
 
+// TestPREventIssueAliasEndToEndFromIssueCreatedEvent: the #553 flow with a
+// store nothing hand-seeds. The issue_created delivery mirrors the
+// "issue:<repo>#<N>" alias itself (mirrorIssueThread); the pr_opened on
+// branch bot/issue-<N> then threads into that thread, pr_review reuses the
+// recorded PR alias, and the reverse lookup keeps resolving the shared
+// thread to the session key so planner replies are never dropped.
+func TestPREventIssueAliasEndToEndFromIssueCreatedEvent(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	n := newTestNotifier(t, evtLog, srv.URL, "issue_created,pr_opened,pr_review", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// issue_created for session s-9 roots its own thread and mirrors the
+	// issue alias onto the same root — no hand-seeded store entries.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(7, "Fix the thing", "s-9", false, false)})
+	stub.waitForPosts(t, 1)
+	waitForMapping(t, store, "issue:o/r#7", "C1", tsAt(1))
+
+	// pr_opened stitched to issue 7 threads into the issue's thread.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_opened", Repo: "o/r",
+		Payload: prLifecyclePayloadHead(42, "Fix", "bot/issue-7")})
+	stub.waitForPosts(t, 2)
+	if ts, ok := stub.threadTSOf(t, 1); !ok || ts != tsAt(1) {
+		t.Fatalf("pr_opened thread_ts = (%q, %v), want (%q, true) — the issue's thread", ts, ok, tsAt(1))
+	}
+	waitForMapping(t, store, "pr:o/r#42", "C1", tsAt(1))
+
+	// pr_review finds the recorded PR alias and threads into the same root.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_review", Repo: "o/r",
+		Payload: prLifecyclePayload(42, "approved", "Fix", "rev")})
+	stub.waitForPosts(t, 3)
+	if ts, ok := stub.threadTSOf(t, 2); !ok || ts != tsAt(1) {
+		t.Fatalf("pr_review thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(1))
+	}
+
+	// Reverse-lookup invariant under the aliased state: the session, issue:
+	// and pr: keys all map to the same (channel, thread_ts); the reverse
+	// lookup must deterministically resolve the session key so a planner
+	// reply is never dropped (memory map iteration order is randomized).
+	for i := 0; i < 20; i++ {
+		key, ok, err := store.LookupByThread(ctx, "C1", tsAt(1))
+		if err != nil || !ok || key != "s-9" {
+			t.Fatalf("LookupByThread = (%q, %v, %v), want (s-9, true, nil) — the session key must win", key, ok, err)
+		}
+	}
+}
+
+// TestIssueCreatedMirrorsIssueAliasWhenThreaded: an issue_created that
+// replies into an existing session root (the planner's /plan thread) mirrors
+// the issue alias onto that same root via the mapping it threaded under.
+func TestIssueCreatedMirrorsIssueAliasWhenThreaded(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	n := newTestNotifier(t, evtLog, srv.URL, "needs-attention,issue_created", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// The session's first event roots under the session key.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s-9",
+		Payload: sessionUpdatedPayload(t, "s-9", "needs-attention")})
+	stub.waitForPosts(t, 1)
+	waitForMapping(t, store, "s-9", "C1", tsAt(1))
+
+	// issue_created for the same session replies into that root; the issue
+	// alias must mirror the root the event threaded into.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(7, "Fix the thing", "s-9", false, false)})
+	stub.waitForPosts(t, 2)
+	if ts, ok := stub.threadTSOf(t, 1); !ok || ts != tsAt(1) {
+		t.Fatalf("issue_created thread_ts = (%q, %v), want (%q, true) — the session root", ts, ok, tsAt(1))
+	}
+	waitForMapping(t, store, "issue:o/r#7", "C1", tsAt(1))
+
+	// The session key still wins the reverse lookup for the shared thread.
+	key, ok, err := store.LookupByThread(ctx, "C1", tsAt(1))
+	if err != nil || !ok || key != "s-9" {
+		t.Fatalf("LookupByThread = (%q, %v, %v), want (s-9, true, nil)", key, ok, err)
+	}
+}
+
 // TestPREventFiltersGateEachType: each new filter token gates exactly its
 // event type; unlisted PR tokens produce no posts.
 func TestPREventFiltersGateEachType(t *testing.T) {

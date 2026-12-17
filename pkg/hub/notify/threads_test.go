@@ -634,3 +634,39 @@ func TestMemoryThreadStoreLookupByThread(t *testing.T) {
 		t.Fatalf("expired reverse lookup = (%q, %v, %v), want (\"\", false, nil)", key, ok, err)
 	}
 }
+
+// TestMemoryThreadStoreLookupByThreadPrefersSessionKey: the #553 aliases
+// duplicate the forward mapping for one thread (session, issue: and pr: keys
+// all map to the same channel/thread_ts). The reverse lookup must
+// deterministically prefer the non-"#" session key — forwardThreadReply
+// drops "#" keys, so resolving a planner-thread reply to one would swallow
+// it. With only "#" keys the lexicographically smallest wins.
+func TestMemoryThreadStoreLookupByThreadPrefersSessionKey(t *testing.T) {
+	s := newMemoryThreadStore(time.Hour, time.Now)
+	ctx := context.Background()
+	for _, k := range []string{"pr:o/r#42", "issue:o/r#7", "sess-9"} {
+		if err := s.Put(ctx, k, "C1", "111.222"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 50; i++ {
+		key, ok, err := s.LookupByThread(ctx, "C1", "111.222")
+		if err != nil || !ok || key != "sess-9" {
+			t.Fatalf("reverse lookup = (%q, %v, %v), want (sess-9, true, nil) — the session key must win", key, ok, err)
+		}
+	}
+
+	s2 := newMemoryThreadStore(time.Hour, time.Now)
+	if err := s2.Put(ctx, "pr:o/r#42", "C1", "111.222"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Put(ctx, "issue:o/r#7", "C1", "111.222"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		key, ok, err := s2.LookupByThread(ctx, "C1", "111.222")
+		if err != nil || !ok || key != "issue:o/r#7" {
+			t.Fatalf("reverse lookup = (%q, %v, %v), want (issue:o/r#7, true, nil) — deterministic among '#' keys", key, ok, err)
+		}
+	}
+}
