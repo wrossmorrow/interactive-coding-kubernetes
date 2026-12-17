@@ -83,22 +83,25 @@ func Detect(text string) []Denial {
 	if len(text) > MaxScanBytes {
 		text = text[:MaxScanBytes]
 	}
+	// Bind detection to denial-carrying records (issue #571): transcript
+	// records whose role is not a tool-output role (assistant, user, ...) are
+	// stripped before the header-suite scan, the Squid whole-text prefilter,
+	// and the per-line pass run, so echoed convention text cannot fabricate
+	// a denial. Non-JSONL lines and unparseable lines are kept untouched
+	// (fail-open).
+	text = filterNonToolRecords(text)
+
 	lowAll := strings.ToLower(text)
 	// Squid error pages span multiple lines (a <TITLE>Access Denied</TITLE>
 	// line and a "Generated … by squid" line are separate), so the Squid
-	// heuristic is a whole-text prefilter; per-line attribution below still
-	// requires a proxy-denial marker on the line itself.
+	// heuristic is a whole-text prefilter over the provenance-filtered text;
+	// per-line attribution below still requires a proxy-denial marker on the
+	// line itself. Genuine Squid deny pages carry their own markers inside
+	// the tool-output record, so filtering first never hides a real denial.
 	squidLikely := strings.Contains(lowAll, "tunnel connection failed") ||
 		strings.Contains(lowAll, "err_access_denied") ||
 		(strings.Contains(lowAll, "access denied") &&
 			(strings.Contains(lowAll, "403") || strings.Contains(lowAll, "squid") || strings.Contains(lowAll, "proxy")))
-
-	// Bind detection to denial-carrying records (issue #571): transcript
-	// records whose role is not a tool-output role (assistant, user, ...) are
-	// stripped before either the header-suite scan or the per-line pass runs,
-	// so echoed convention text cannot fabricate a denial. Non-JSONL lines
-	// and unparseable lines are kept untouched (fail-open).
-	text = filterNonToolRecords(text)
 
 	var out []Denial
 	seen := map[string]bool{}
@@ -200,9 +203,15 @@ func detectLine(line string, squidLikely bool) (Denial, bool) {
 
 // carriesDenialMarker reports whether a line contains any substring that
 // detectLine or the header-suite regexes could ever match. It gates the
-// per-line JSON provenance parse so filtering stays cheap on chunks whose
-// lines could not carry a denial anyway (the markers are strict supersets
-// of the prefilter conditions used below).
+// whole-chunk filter work so chunks whose lines could not carry a denial
+// anyway skip the per-line JSON provenance parse (the markers are strict
+// supersets of the prefilter conditions used below).
+//
+// Note this gate is per-CHUNK only. Within a filtered chunk, EVERY
+// parseable non-tool JSON record is stripped, even one carrying no marker
+// itself: corroboration-only echo text ("the proxy gave a 403 earlier")
+// must not qualify a bare tool-output "Access Denied" line via the Squid
+// whole-text prefilter either.
 func carriesDenialMarker(low string) bool {
 	return strings.Contains(low, "reason: egress_") ||
 		strings.Contains(low, "x-agentrunner-egress-") ||
@@ -251,9 +260,6 @@ func isNonToolRecord(line string) bool {
 	if len(s) < 2 || s[0] != '{' {
 		return false
 	}
-	if !carriesDenialMarker(strings.ToLower(s)) {
-		return false
-	}
 	var rec struct {
 		Role    string `json:"role"`
 		Message struct {
@@ -271,6 +277,12 @@ func isNonToolRecord(line string) bool {
 	case "toolResult", "bashExecution":
 		return false
 	default:
+		// Deliberate asymmetry with the fail-open parse-error branch above:
+		// a parseable JSON record with no role at either level is a
+		// well-formed transcript record that is not a tool-output record, so
+		// it is stripped. Only unparseable/non-JSON lines (where we cannot
+		// tell) fail open; pi's transcript shapes always carry a role on
+		// tool output, so this never hides a real denial.
 		return true
 	}
 }
