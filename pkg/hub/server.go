@@ -985,6 +985,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Model         string        `json:"model"`
 		ThinkingLevel string        `json:"thinking_level"`
 		Kind          sessions.Kind `json:"kind"`
+		Origin        string        `json:"origin"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
@@ -1090,6 +1091,33 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	go s.provisionSession(spec)
 
 	s.broadcastSessionUpdate(meta)
+	if req.Kind == sessions.KindPlanner {
+		// planner_session_started (issues #586/#589): the Slack notifier
+		// auto-roots UI-created planner sessions (a pre-release audit name
+		// gets the /audit-shaped root). Slack-originated sessions (/plan,
+		// /audit) emit this too and carry the request's explicit origin
+		// marker: their slackbot thread record is written strictly AFTER
+		// this event is published, so the notifier skips on the marker
+		// deterministically rather than racing the mapping's presence.
+		// Best-effort: a publish failure logs inside publishEvent and never
+		// fails the create.
+		if b, err := json.Marshal(map[string]any{
+			"type":         "planner_session_started",
+			"session_id":   meta.SessionID,
+			"session_name": meta.SessionName,
+			"session_kind": string(meta.SessionKind),
+			"repo":         meta.Repo,
+			"author":       meta.Author,
+			"origin":       strings.TrimSpace(req.Origin),
+		}); err == nil {
+			s.publishEvent(events.Event{
+				Type:      "planner_session_started",
+				Repo:      meta.Repo,
+				SessionID: meta.SessionID,
+				Payload:   b,
+			})
+		}
+	}
 	writeJSON(w, http.StatusCreated, meta)
 }
 

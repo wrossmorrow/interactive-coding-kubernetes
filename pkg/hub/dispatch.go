@@ -307,7 +307,18 @@ type DispatchCreateRequest struct {
 	// for /plan; handleCreateSession accepts the same values as the browser
 	// path.
 	Kind string `json:"kind,omitempty"`
+	// Origin is an explicit create-origin marker (DispatchOriginSlack for
+	// Slack-dispatched sessions, issue #591 review): handleCreateSession
+	// surfaces it in the planner_session_started event payload so the Slack
+	// notifier can skip re-rooting Slack-originated sessions (/plan, /audit)
+	// deterministically — their slackbot thread record is written after the
+	// event is published, so the mapping's presence is a racy skip signal.
+	Origin string `json:"origin,omitempty"`
 }
+
+// DispatchOriginSlack is the DispatchCreateRequest.Origin marker the slackbot
+// dispatch path sets on /plan and /audit session creates.
+const DispatchOriginSlack = "slack"
 
 // DispatchClient is the small client for the internal dispatch endpoints
 // (issue #532): CreateSession/PromptSession run over HTTP against the web
