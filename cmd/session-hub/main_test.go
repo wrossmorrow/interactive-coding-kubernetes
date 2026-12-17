@@ -13,6 +13,7 @@ import (
 
 	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/slackbot"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -794,5 +795,74 @@ func TestNewReconcileSweep(t *testing.T) {
 		if meta.Status != want {
 			t.Fatalf("%s reconciled to %q, want %q", id, meta.Status, want)
 		}
+	}
+}
+
+// TestSlackSocketEnabledWiring covers the issue #533 activation gate: the
+// Slack Socket Mode inbound listener must be inert unless BOTH the app token
+// and a target channel are configured, and must never run on --role=web
+// (multiple web replicas would each open a socket and duplicate commands).
+// With nothing configured the listener is not merely quiet — New returns no
+// listener at all, so no goroutine and no outbound traffic can start.
+func TestSlackSocketEnabledWiring(t *testing.T) {
+	cases := []struct {
+		name     string
+		role     string
+		appToken string
+		channel  string
+		want     bool
+	}{
+		{"unset env defaults stay inert", "all", "", "", false},
+		{"whitespace env values stay inert", "all", "  ", " ", false},
+		{"app token alone is not enough", "all", "xapp-x", "", false},
+		{"channel alone is not enough", "all", "", "C1", false},
+		{"role=all enables", "all", "xapp-x", "C1", true},
+		{"role=ingestor enables", "ingestor", "xapp-x", "C1", true},
+		{"role=web never enables", "web", "xapp-x", "C1", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := slackSocketEnabled(tc.role, tc.appToken, tc.channel); got != tc.want {
+				t.Fatalf("slackSocketEnabled(%q, %q, %q) = %v, want %v", tc.role, tc.appToken, tc.channel, got, tc.want)
+			}
+		})
+	}
+	// The inert default is airtight: even with a transport wired, an
+	// unconfigured listener cannot be built.
+	l, err := slackbot.New(slackbot.Config{})
+	if err != nil || l != nil {
+		t.Fatalf("slackbot.New(unconfigured) = (%v, %v), want (nil, nil)", l, err)
+	}
+}
+
+// TestSlackThreadRoutingWarning covers the issue #533/#504 integration gap:
+// when the Slack Socket Mode inbound listener shares the notifier's thread
+// store, a webhook-only notifier or a mismatched --notify-slack-channel
+// makes the notifier re-root /plan threads and overwrite the mapping. The
+// startup warning must fire for those configurations and stay quiet for
+// coherent ones.
+func TestSlackThreadRoutingWarning(t *testing.T) {
+	cases := []struct {
+		name          string
+		listener      string
+		webhookURL    string
+		botToken      string
+		notifyChannel string
+		wantWarn      bool
+	}{
+		{"no notifier configured", "C1", "", "", "", false},
+		{"aligned bot-token notifier", "C1", "", "xoxb-x", "C1", false},
+		{"bot token without channel stays quiet", "C1", "", "xoxb-x", "", false},
+		{"mismatched channels warn", "C1", "", "xoxb-x", "C2", true},
+		{"whitespace-tolerant match", " C1 ", "", "xoxb-x", "C1", false},
+		{"webhook-only notifier warns", "C1", "https://hooks.slack.example/x", "", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			warn := slackThreadRoutingWarning(tc.listener, tc.webhookURL, tc.botToken, tc.notifyChannel)
+			if (warn != "") != tc.wantWarn {
+				t.Fatalf("slackThreadRoutingWarning(%q, %q, %q, %q) = %q, wantWarn=%v", tc.listener, tc.webhookURL, tc.botToken, tc.notifyChannel, warn, tc.wantWarn)
+			}
+		})
 	}
 }

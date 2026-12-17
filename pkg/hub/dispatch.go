@@ -199,6 +199,11 @@ type DispatchCreateRequest struct {
 	Provider      string `json:"provider,omitempty"`
 	Model         string `json:"model,omitempty"`
 	ThinkingLevel string `json:"thinking_level,omitempty"`
+	// Kind is the session kind ("" = the hub default, interactive). The
+	// Slack Socket Mode listener (issue #533) dispatches "planner" sessions
+	// for /plan; handleCreateSession accepts the same values as the browser
+	// path.
+	Kind string `json:"kind,omitempty"`
 }
 
 // DispatchClient is the small client for the internal dispatch endpoints
