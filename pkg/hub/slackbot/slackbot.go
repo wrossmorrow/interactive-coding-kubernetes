@@ -317,6 +317,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 		l.seenMu.Lock()
 		if l.seen[env.EnvelopeID] {
 			l.seenMu.Unlock()
+			// Redelivery: side effects already ran exactly once, but Slack
+			// still has the envelope outstanding — ack it so it stops being
+			// retried until its retry budget runs out.
+			ack(map[string]any{"envelope_id": env.EnvelopeID})
 			return
 		}
 		if len(l.seen) > maxSeenKeys {
@@ -621,7 +625,9 @@ func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 		return
 	}
 	reply := func(text string) {
-		l.postChat(ctx, map[string]any{"channel": ev.Channel, "thread_ts": threadTS, "text": text})
+		if _, _, perr := l.postChat(ctx, map[string]any{"channel": ev.Channel, "thread_ts": threadTS, "text": text}); perr != nil {
+			l.logf("slackbot: thread reply failed for %s: %v", key, perr)
+		}
 	}
 	perr := l.dispatch.PromptSession(ctx, key, prompt)
 	if perr == nil {

@@ -128,6 +128,7 @@ type slackFake struct {
 	mu    sync.Mutex
 	posts []chatPost
 	ephem []string
+	fail  bool // serve chat.postMessage failures (e.g. invalid bot token)
 }
 
 func (s *slackFake) record(p chatPost) {
@@ -153,6 +154,10 @@ func newFakeServer(t *testing.T, slack *slackFake) *httptest.Server {
 		}
 		var p chatPost
 		_ = json.NewDecoder(r.Body).Decode(&p)
+		if slack.fail {
+			_, _ = w.Write([]byte(`{"ok":false,"error":"invalid_token"}`))
+			return
+		}
 		slack.record(p)
 		_, _ = fmt.Fprintf(w, `{"ok":true,"channel":"%s","ts":"111.222"}`, p.Channel)
 	})
@@ -772,7 +777,8 @@ func TestEventsAPIEnvelopeAckShapes(t *testing.T) {
 }
 
 // TestEnvelopeDedup pins the redelivery guard: a resent envelope (same
-// envelope_id) is handled exactly once.
+// envelope_id) is handled exactly once, and the duplicate is still acked so
+// Slack stops retrying it.
 func TestEnvelopeDedup(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
@@ -782,10 +788,49 @@ func TestEnvelopeDedup(t *testing.T) {
 	l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, newMemThreads(), &fakeTokens{token: "ghs_test"}, "U1")
 	payload := slashPayloadFor("U1", "/solve", "o/r#5", "")
 	drive(t, l, "slash_commands", "dup-1", payload)
-	drive(t, l, "slash_commands", "dup-1", payload) // redelivery: must be ignored
+	acks := drive(t, l, "slash_commands", "dup-1", payload) // redelivery: must be deduped but acked
+	if len(acks) != 1 || acks[0]["envelope_id"] != "dup-1" {
+		t.Fatalf("redelivered envelope acks = %v, want a single envelope_id ack", acks)
+	}
 	waitFor(t, "one github comment for one envelope", func() bool { return len(gh.snapshot()) == 1 })
 	time.Sleep(100 * time.Millisecond)
 	if got := len(gh.snapshot()); got != 1 {
 		t.Fatalf("github comments = %d, want 1 (redelivered envelope must be deduped)", got)
 	}
+}
+
+// TestThreadReplyPostFailureIsLogged pins that a failing chat.postMessage in
+// the thread-reply forward path is logged instead of silently dropped, so a
+// dead/missing bot token stays diagnosable.
+func TestThreadReplyPostFailureIsLogged(t *testing.T) {
+	slack := &slackFake{fail: true}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	var mu sync.Mutex
+	var logs []string
+	l.logf = func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	drive(t, l, "events_api", "e-reply-fail", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "go ahead",
+	}))
+	waitFor(t, "prompt forward", func() bool {
+		_, p := d.snapshot()
+		return len(p) == 1 && p[0].id == "sess-9"
+	})
+	waitFor(t, "logged reply failure", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, line := range logs {
+			if strings.Contains(line, "thread reply failed") {
+				return true
+			}
+		}
+		return false
+	})
 }
