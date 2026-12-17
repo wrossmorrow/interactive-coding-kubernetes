@@ -104,6 +104,24 @@ type Config struct {
 	// AllowedUsers is the comma-separated Slack member-ID allowlist
 	// (SLACK_ALLOWED_USERS). Empty = every command is rejected.
 	AllowedUsers string
+	// UserMap is the comma-separated Slack member-ID → GitHub login mapping
+	// (SLACK_USER_MAP), e.g. "U0123ABC:alice,U0456DEF:bob". Neither side is a
+	// secret (same plaintext precedent as AllowedUsers). Malformed entries
+	// (missing colon, empty member-ID or login) fail New so the
+	// misconfiguration surfaces at startup, not at the first command.
+	UserMap string
+	// Authorizer enforces per-user GitHub repository permissions when set
+	// (the --auth-repo-scope=true wiring): mapped senders must hold at least
+	// PermRead (read commands) or PermWrite (solve/fix/create/thread-reply)
+	// on the target repo, and unmapped senders are denied every command.
+	// Nil = repo-scope enforcement off — today's allowlist-only behavior,
+	// zero regression for existing deployments.
+	Authorizer hub.RepoAuthorizer
+	// SessionRepo resolves a session's repo from its id (wired to
+	// hub.Server.SessionRepo); the planner-thread reply gate checks
+	// PermWrite+ on the mapped session's repo. Required (fail-closed denial)
+	// for thread-reply forwarding when enforcement is on.
+	SessionRepo func(ctx context.Context, sessionID string) (string, bool)
 	// PublicURL is the hub public base URL; session deep links render as
 	// <publicURL>/#s/<id> (the notifier's link format).
 	PublicURL string
@@ -139,19 +157,23 @@ type Config struct {
 // socket-mode goroutine; all command handling happens either on that
 // goroutine (fast acks) or on short-lived per-command goroutines.
 type Listener struct {
-	appToken  string
-	botToken  string
-	channel   string
-	allowed   map[string]bool
-	publicURL string
-	threads   notify.ThreadStore
-	dispatch  Dispatcher
-	tokens    TokenProvider
-	latestTag func(repo string) (string, bool)
-	chatURL   string // chat.postMessage endpoint
-	openURL   string // apps.connections.open endpoint
-	githubURL string // GitHub API base (comments are appended)
-	client    *http.Client
+	appToken   string
+	botToken   string
+	channel    string
+	allowed    map[string]bool
+	userMap    map[string]string
+	authorizer hub.RepoAuthorizer
+	// sessionRepo resolves a session's repo from its id (thread-reply gate).
+	sessionRepo func(ctx context.Context, sessionID string) (string, bool)
+	publicURL   string
+	threads     notify.ThreadStore
+	dispatch    Dispatcher
+	tokens      TokenProvider
+	latestTag   func(repo string) (string, bool)
+	chatURL     string // chat.postMessage endpoint
+	openURL     string // apps.connections.open endpoint
+	githubURL   string // GitHub API base (comments are appended)
+	client      *http.Client
 
 	retryEvery  time.Duration
 	waitTimeout time.Duration
@@ -228,12 +250,34 @@ func New(cfg Config) (*Listener, error) {
 			allowed[u] = true
 		}
 	}
+	// Slack member-ID → GitHub login map (issue #584): strict parsing so a
+	// malformed entry (missing colon or an empty side) fails at startup.
+	userMap := map[string]string{}
+	for _, entry := range strings.Split(cfg.UserMap, ",") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		uid, login, found := strings.Cut(entry, ":")
+		uid, login = strings.TrimSpace(uid), strings.TrimSpace(login)
+		if !found || uid == "" || login == "" {
+			return nil, fmt.Errorf("slackbot: invalid UserMap entry %q (want slackMemberId:githubLogin pairs)", entry)
+		}
+		userMap[uid] = login
+	}
+	if cfg.Authorizer != nil && len(userMap) == 0 {
+		// Fail-closed, but flag the footgun: with enforcement on and no
+		// mapping, every allowlisted sender is denied every command.
+		logf("slackbot: WARNING: repo-scope enforcement is enabled but no Slack user→GitHub login map is configured; every command will be denied")
+	}
 	base = strings.TrimRight(base, "/")
 	return &Listener{
 		appToken:    appToken,
 		botToken:    strings.TrimSpace(cfg.BotToken),
 		channel:     channel,
 		allowed:     allowed,
+		userMap:     userMap,
+		authorizer:  cfg.Authorizer,
+		sessionRepo: cfg.SessionRepo,
 		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		threads:     threads,
 		dispatch:    cfg.Dispatch,
@@ -255,6 +299,48 @@ func New(cfg Config) (*Listener, error) {
 // non-nil Listener (New returns nil for the disabled configuration).
 func (l *Listener) Start(ctx context.Context) {
 	go l.run(ctx)
+}
+
+// githubLoginFor maps a Slack member ID to its configured GitHub login
+// (Config.UserMap). ok is false when the sender has no mapping — callers
+// with repo-scope enforcement on treat an unmapped sender as unauthorized.
+func (l *Listener) githubLoginFor(userID string) (string, bool) {
+	login, ok := l.userMap[userID]
+	return login, ok
+}
+
+// authCheck is the fail-closed per-user repo-scope gate (issue #584), run
+// after the allowlist gate and before any session creation, thread record,
+// or GitHub call. With no Authorizer configured (repo-scope enforcement
+// off) it always allows and reports no login. With enforcement on: an
+// unmapped sender is denied every command ("no GitHub login mapped"), and a
+// mapped sender must hold at least minPerm on repo or the reply is the
+// existence-hiding "not authorized for <repo>".
+func (l *Listener) authCheck(ctx context.Context, userID, repo string, minPerm hub.RepoPermission) (login, deny string) {
+	if l.authorizer == nil {
+		return "", ""
+	}
+	login, mapped := l.githubLoginFor(userID)
+	if !mapped {
+		return "", "not authorized: no GitHub login mapped for your Slack user"
+	}
+	return login, l.checkRepoPermission(ctx, login, repo, minPerm)
+}
+
+// checkRepoPermission verifies login's GitHub permission on repo is at
+// least minPerm. An unresolvable repo fails closed with a generic denial
+// (nothing repo-shaped to reveal); a determined denial reveals only the
+// repo the caller already named.
+func (l *Listener) checkRepoPermission(ctx context.Context, login, repo string, minPerm hub.RepoPermission) string {
+	if !validRepo(repo) {
+		return "not authorized"
+	}
+	owner, name, _ := strings.Cut(repo, "/")
+	perm, allowed := l.authorizer.AuthorizeRepo(ctx, login, owner, name)
+	if !allowed || perm < minPerm {
+		return "not authorized for " + repo
+	}
+	return ""
 }
 
 // slashPayload is the slash-command envelope payload (Socket Mode delivers
@@ -461,10 +547,10 @@ func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, 
 		}
 	}
 	if action == "create" {
-		l.runCreate(ctx, ev.Channel, threadTS, text, fail)
+		l.runCreate(ctx, ev.User, ev.Channel, threadTS, text, fail)
 		return
 	}
-	l.runSolveFix(ctx, ev.Channel, threadTS, action, text, fail)
+	l.runSolveFix(ctx, ev.User, ev.Channel, threadTS, action, text, fail)
 }
 
 // isBotMessage reports whether a message event is bot-originated (app bot
@@ -480,11 +566,11 @@ func (l *Listener) runSlashCommand(ctx context.Context, sp slashPayload, name st
 	case "plan":
 		l.runPlan(ctx, sp, strings.TrimSpace(sp.Text))
 	case "solve", "fix":
-		l.runSolveFix(ctx, sp.ChannelID, sp.ThreadTS, name, strings.TrimSpace(sp.Text), func(msg string) {
+		l.runSolveFix(ctx, sp.UserID, sp.ChannelID, sp.ThreadTS, name, strings.TrimSpace(sp.Text), func(msg string) {
 			l.replyEphemeral(ctx, sp, msg)
 		})
 	case "create":
-		l.runCreate(ctx, sp.ChannelID, sp.ThreadTS, strings.TrimSpace(sp.Text), func(msg string) {
+		l.runCreate(ctx, sp.UserID, sp.ChannelID, sp.ThreadTS, strings.TrimSpace(sp.Text), func(msg string) {
 			l.replyEphemeral(ctx, sp, msg)
 		})
 	case "audit":
@@ -507,6 +593,11 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 	repo, prompt := args[:i], strings.TrimSpace(args[i:])
 	if !validRepo(repo) || prompt == "" {
 		l.replyEphemeral(ctx, sp, "usage: /plan <repo> <prompt> (repo as owner/name)")
+		return
+	}
+	if _, deny := l.authCheck(ctx, sp.UserID, repo, hub.PermRead); deny != "" {
+		l.logf("slackbot: /plan denied for repo %s: %s", repo, deny)
+		l.replyEphemeral(ctx, sp, deny)
 		return
 	}
 	rootChannel, rootTS, err := l.postChat(ctx, map[string]any{
@@ -609,6 +700,11 @@ func (l *Listener) runAudit(ctx context.Context, sp slashPayload, args string) {
 		l.replyEphemeral(ctx, sp, usage)
 		return
 	}
+	if _, deny := l.authCheck(ctx, sp.UserID, repo, hub.PermRead); deny != "" {
+		l.logf("slackbot: /audit denied for repo %s: %s", repo, deny)
+		l.replyEphemeral(ctx, sp, deny)
+		return
+	}
 	lastTag := ""
 	if l.latestTag != nil {
 		if tag, ok := l.latestTag(repo); ok {
@@ -662,13 +758,14 @@ func (l *Listener) runAudit(ctx context.Context, sp slashPayload, args string) {
 
 // runSolveFix implements /solve, /fix and their in-thread !solve/!fix
 // message forms: resolve the target (explicit <repo>#<n> [guidance], or
-// bare in-thread via the reverse thread lookup), then post the
-// board-shaped comment ("/solve" or "/fix" + optional guidance) through the
-// GitHub App installation token and reply in-thread with the comment URL.
-// fail delivers user-facing error notices: the slash path replies
+// bare in-thread via the reverse thread lookup), enforce PermWrite+ on the
+// *resolved* repo (not the requester's assumption, issue #584), then post
+// the board-shaped comment ("/solve" or "/fix" + optional guidance) through
+// the GitHub App installation token and reply in-thread with the comment
+// URL. fail delivers user-facing error notices: the slash path replies
 // ephemerally via response_url, the message-event path posts into the
 // thread (no response_url exists there).
-func (l *Listener) runSolveFix(ctx context.Context, channel, threadTS, action, text string, fail func(string)) {
+func (l *Listener) runSolveFix(ctx context.Context, userID, channel, threadTS, action, text string, fail func(string)) {
 	if l.tokens == nil {
 		fail("/" + action + " requires a GitHub App installation token (none is configured on this hub)")
 		return
@@ -681,9 +778,22 @@ func (l *Listener) runSolveFix(ctx context.Context, channel, threadTS, action, t
 		fail(err.Error())
 		return
 	}
+	if _, deny := l.authCheck(ctx, userID, repo, hub.PermWrite); deny != "" {
+		l.logf("slackbot: /%s denied for repo %s: %s", action, repo, deny)
+		fail(deny)
+		return
+	}
 	body := "/" + action
 	if guidance != "" {
 		body += "\n" + guidance
+	}
+	// Attribution (issue #584): when the sender maps to a GitHub login,
+	// name them in the GitHub-facing payload so downstream PR attribution
+	// reflects the human who asked. Append rather than prepend: in-repo
+	// workflow gates match startsWith(body, "/solve") / startsWith(body, "/fix"),
+	// so the command token must stay first.
+	if login, mapped := l.githubLoginFor(userID); mapped && login != "" {
+		body += fmt.Sprintf("\n\nRequested by @%s via Slack.", login)
 	}
 	tok, err := l.tokens.Token(ctx)
 	if err != nil {
@@ -717,7 +827,7 @@ func (l *Listener) runSolveFix(ctx context.Context, channel, threadTS, action, t
 // form), reusing runSolveFix's payload shape. fail delivers user-facing
 // error notices: the slash path replies ephemerally via response_url, the
 // message-event path posts into the thread (no response_url exists there).
-func (l *Listener) runCreate(ctx context.Context, channel, threadTS, text string, fail func(string)) {
+func (l *Listener) runCreate(ctx context.Context, userID, channel, threadTS, text string, fail func(string)) {
 	const usage = "usage: !create <owner/repo> <title\u2026>, or run it inside a pr:/issue-correlated thread"
 	if l.tokens == nil {
 		fail("/create requires a GitHub App installation token (none is configured on this hub)")
@@ -759,6 +869,11 @@ func (l *Listener) runCreate(ctx context.Context, channel, threadTS, text string
 			return
 		}
 		repo = r
+	}
+	if _, deny := l.authCheck(ctx, userID, repo, hub.PermWrite); deny != "" {
+		l.logf("slackbot: /create denied for repo %s: %s", repo, deny)
+		fail(deny)
+		return
 	}
 	lines := strings.Split(text, "\n")
 	i := 0
@@ -891,6 +1006,30 @@ func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 	// parseRepoKey, which understands the pr:/issue: prefixes).
 	if strings.HasPrefix(key, "pr:") || strings.HasPrefix(key, "issue:") || strings.Contains(key, "#") {
 		return
+	}
+	// Repo-scope gate (issue #584): forwarding a prompt into a planner
+	// session drives GitHub-facing work, so require PermWrite+ on the
+	// session's repo (fail-closed when the repo cannot be resolved).
+	if l.authorizer != nil {
+		reply := func(text string) {
+			if _, _, perr := l.postChat(ctx, map[string]any{"channel": ev.Channel, "thread_ts": threadTS, "text": text}); perr != nil {
+				l.logf("slackbot: thread reply denied-notice failed for %s: %v", key, perr)
+			}
+		}
+		login, mapped := l.githubLoginFor(ev.User)
+		if !mapped {
+			reply("not authorized: no GitHub login mapped for your Slack user")
+			return
+		}
+		repo := ""
+		if l.sessionRepo != nil {
+			repo, _ = l.sessionRepo(ctx, key)
+		}
+		if deny := l.checkRepoPermission(ctx, login, repo, hub.PermWrite); deny != "" {
+			l.logf("slackbot: thread reply denied for session %s: %s", key, deny)
+			reply(deny)
+			return
+		}
 	}
 	prompt := strings.TrimSpace(ev.Text)
 	if prompt == "" {

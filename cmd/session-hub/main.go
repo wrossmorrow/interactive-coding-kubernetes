@@ -80,6 +80,7 @@ func main() {
 		authEmailHeader          = flag.String("auth-email-header", envOr("SESSION_AUTH_EMAIL_HEADER", "X-Forwarded-Email"), "fallback email header (proxy-headers mode)")
 		authAccessTokenHeader    = flag.String("auth-access-token-header", envOr("SESSION_AUTH_ACCESS_TOKEN_HEADER", "X-Forwarded-Access-Token"), "header carrying the logged-in user's GitHub access token (proxy-headers mode)")
 		authAllowedUsersFlag     = flag.String("auth-allowed-users", os.Getenv("SESSION_AUTH_ALLOWED_USERS"), "comma-separated allowlist matching user or email (proxy-headers mode; empty = allow all authenticated)")
+		authRepoScope            = flag.Bool("auth-repo-scope", envBool("SESSION_AUTH_REPO_SCOPE", false), "enforce per-user GitHub repository permissions on the inbound Slack command listener (issue #584): allowlisted senders must hold at least read (write for /solve, /fix, /create and planner-thread replies) on the target repo per their --slack-user-map GitHub login; requires --slack-user-map mappings; false (default) = allowlist-only behavior, unchanged")
 		authLogoutURL            = flag.String("auth-logout-url", os.Getenv("SESSION_AUTH_LOGOUT_URL"), "sign-out URL surfaced to the UI (e.g. /oauth2/sign_out)")
 		flushIntervalSec         = flag.Int("flush-interval", 30, "periodic flush interval (seconds) for spawned daemons")
 		wakeupInterval           = flag.Int("wakeup-interval", 60, "GitHub PR wake-up poll interval in seconds (0 disables polling)")
@@ -102,6 +103,7 @@ func main() {
 		notifyFilters            = flag.String("notify-filters", envOr("SESSION_NOTIFY_FILTERS", "needs-attention,closed,egress_denied,deployment_updated,pr_opened,pr_review,pr_merged,issue_created,solve_started,planner_turn_end"), "comma-separated allowlist for the outbound hub notifier (issue #504): needs-attention/closed filter session_updated by status, egress_denied/deployment_updated gate those event types, pr_opened/pr_review/pr_merged gate the PR lifecycle events (issue #511), issue_created gates the Submit-as-Issue report (issue #550), solve_started gates the write-branch solve-start report (issue #551), planner_turn_end gates the /plan per-turn summary report (issue #554); unrecognized tokens are ignored at startup")
 		slackAppToken            = flag.String("slack-app-token", os.Getenv("SLACK_APP_TOKEN"), "optional Slack Socket Mode app token (xapp-…) for the inbound Slack command listener (issue #533): /plan, /solve and /fix slash commands plus planner-thread reply forwarding over an outbound WebSocket (no Ingress needed); runs only on --role=all/ingestor (never web); empty (default) = listener fully inert (no goroutine, no outbound traffic); the token is a secret and never logged")
 		slackAllowedUsers        = flag.String("slack-allowed-users", os.Getenv("SLACK_ALLOWED_USERS"), "comma-separated Slack member-ID allowlist (e.g. U0123…,U0456…) for the inbound Slack command listener (issue #533); fail-closed: every command is rejected with 'not authorized' unless the sender is listed; empty = all commands rejected")
+		slackUserMap             = flag.String("slack-user-map", os.Getenv("SLACK_USER_MAP"), "comma-separated Slack member-ID to GitHub login mapping (e.g. U0123ABC:alice,U0456DEF:bob) for the inbound Slack command listener (issue #584); required for --auth-repo-scope enforcement and for @login attribution on /solve and /fix; neither side is a secret; malformed entries (missing colon or empty side) fail startup")
 		slackChannel             = flag.String("slack-channel", os.Getenv("SLACK_CHANNEL"), "optional Slack channel (ID or #name) that the inbound listener's /plan root messages post to (issue #533); required to enable the listener alongside --slack-app-token")
 		slackBotToken            = flag.String("slack-bot-token", envOr("SESSION_SLACK_BOT_TOKEN", os.Getenv("SESSION_NOTIFY_SLACK_BOT_TOKEN")), "optional Slack bot token (xoxb-…) for the inbound listener's chat.postMessage replies (issue #533); defaults to the outbound notifier's bot token; without one, error replies fall back to the slash command's response_url")
 
@@ -641,6 +643,13 @@ func main() {
 	// oauth2-proxy changes are needed and the sandbox no-new-egress invariant
 	// is untouched (the hub itself, not a sandbox, dials Slack's API host).
 	if slackSocketEnabled(hubRole, *slackAppToken, *slackChannel) {
+		// Repo-scope enforcement (issue #584): opt-in via --auth-repo-scope;
+		// the nil authorizer leaves the listener's allowlist-only behavior
+		// untouched.
+		var slackAuthorizer hub.RepoAuthorizer
+		if *authRepoScope {
+			slackAuthorizer = hub.NewGitHubRepoAuthorizer(githubAppTokenProvider, "", 0, 0)
+		}
 		// The inbound listener roots /plan threads in --slack-channel while
 		// the outbound notifier posts session events with its own transport:
 		// mismatched channels (or a webhook-only notifier, which cannot reply
@@ -654,6 +663,9 @@ func main() {
 			BotToken:     *slackBotToken,
 			Channel:      *slackChannel,
 			AllowedUsers: *slackAllowedUsers,
+			UserMap:      *slackUserMap,
+			Authorizer:   slackAuthorizer,
+			SessionRepo:  srv.SessionRepo,
 			PublicURL:    strings.TrimSpace(*publicURL),
 			Threads:      notifyThreads,
 			Dispatch:     srv.Dispatch(),
