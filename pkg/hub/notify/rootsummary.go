@@ -144,6 +144,43 @@ func (s *rootSummary) noteIssueCreated(sessionID, repo string, number int, htmlU
 	return sessionID
 }
 
+// noteSessionStarted seeds (or refreshes) the tracked planner root for a
+// planner_session_started event (issue #586): the session name and repo
+// land in the header so bullets appended later render under the same
+// "Planning …" header a /plan root gets, and UI-rooted planner sessions
+// flip issue bullets/solve state like /plan roots. The name and repo are
+// client-supplied and unvalidated upstream (handleCreateSession bounds them
+// only by the request body cap), so they are flattened and capped here —
+// header() renders both and rootBodyBudget truncates only bullets, so an
+// uncapped seed could push every chat.update past Slack's payload limits
+// (the live summary would silently stop updating for that session). The
+// caps mirror the header's name handling (200 runes) and the repo cap used
+// on the planner_session_started post path (256 runes). Returns the planner
+// session key ("" when the id is empty).
+func (s *rootSummary) noteSessionStarted(sessionID, name, repo string) string {
+	if sessionID == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.sessions[sessionID]
+	if p == nil {
+		p = &plannerRoot{}
+		s.sessions[sessionID] = p
+		s.order = append(s.order, sessionID)
+		for len(s.order) > maxRootSummaries {
+			s.evictOldest()
+		}
+	}
+	if p.name == "" {
+		p.name = oneLine(name, 200)
+	}
+	if p.repo == "" {
+		p.repo = oneLine(repo, 256)
+	}
+	return sessionID
+}
+
 // noteSolveStarted flips the repo#N bullet to the solving emoji and records
 // the solve session id (session_updated matches on it); returns the planner
 // session key to update, or "" when the issue has no tracked bullet.
@@ -351,6 +388,24 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 		return // feature inert without the Web API transport; log nothing
 	}
 	switch ev.Type {
+	case "planner_session_started":
+		// Issue #586: seed the tracker for a planner session so its later
+		// issue bullets render under the same "Planning …" header the root
+		// was posted with. No bullets exist yet, so updateRoot is a no-op
+		// push guard; the seed matters for the first issue_created.
+		var p struct {
+			SessionID   string `json:"session_id"`
+			SessionName string `json:"session_name"`
+			Repo        string `json:"repo"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return
+		}
+		key := n.summaries.noteSessionStarted(
+			firstNonEmpty(p.SessionID, ev.SessionID), p.SessionName,
+			firstNonEmpty(p.Repo, ev.Repo),
+		)
+		n.updateRoot(ctx, key)
 	case "issue_created":
 		var p struct {
 			Repo        string `json:"repo"`

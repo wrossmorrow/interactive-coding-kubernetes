@@ -616,3 +616,97 @@ func TestAuditRootGoesThroughSummaryPath(t *testing.T) {
 		t.Fatalf("chat.update ts = %q, want %q — the audit root", ts, tsAt(1))
 	}
 }
+
+// ---------- planner_session_started seeding (issue #586) ----------
+
+// TestRootSummaryPlannerStartedSeedsHeader: a planner_session_started event
+// seeds the tracker so the first issue_created bullet renders under the
+// planner session's name (the /plan-shaped header), and the bullet update
+// lands on the root the notifier posted for that session.
+func TestRootSummaryPlannerStartedSeedsHeader(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "planner_session_started", Repo: "o/r", SessionID: "pl-1",
+		Payload: plannerSessionStartedPayload("pl-1", "plan the work", "o/r"),
+	})
+	// Wait for the root post (and its thread mapping) before the issue
+	// event: the chat.update below targets the ts the root post recorded.
+	waitForMapping(t, threads, "pl-1", "C1", tsAt(1))
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(7, "Do the thing", "pl-1", false, false),
+	})
+	ups := waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	text, _ := ups[0]["text"].(string)
+	for _, want := range []string{
+		"*plan the work* \u2014 o/r",
+		"\u2022 <https://github.com/o/r/issues/7|#7> \u2014 Do the thing",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("root text %q missing %q", text, want)
+		}
+	}
+}
+
+// TestNoteSessionStartedUnit: noteSessionStarted seeds (or refreshes) the
+// tracked planner root without touching bullets, and caps the client-
+// supplied name/repo (issue #586 review): header() renders both uncapped
+// elsewhere in the budget (rootBodyBudget truncates only bullets), so an
+// oversized seed must not reach the rendered body.
+func TestNoteSessionStartedUnit(t *testing.T) {
+	s := newRootSummary()
+	if key := s.noteSessionStarted("", "x", "o/r"); key != "" {
+		t.Errorf("empty session id returned %q, want \"\"", key)
+	}
+	key := s.noteSessionStarted("pl-1", "Plan the work", "o/r")
+	if key != "pl-1" {
+		t.Fatalf("key = %q, want pl-1", key)
+	}
+	if text, changed := s.render("pl-1"); text != "" || changed {
+		t.Errorf("a bullet-less seeded session must not render, got (%q, %v)", text, changed)
+	}
+	s.noteIssueCreated("pl-1", "o/r", 7, "", "Do the thing")
+	text, changed := s.render("pl-1")
+	if !changed {
+		t.Fatal("render after issue_created = unchanged, want changed")
+	}
+	for _, want := range []string{"*Plan the work* \u2014 o/r", "#7> \u2014 Do the thing"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("rendered text %q missing %q", text, want)
+		}
+	}
+	// A repeat seed keeps the first-observed name (matching the
+	// session_updated name rule) and the repo, without duplicating entries.
+	s.noteSessionStarted("pl-1", "renamed", "other/r")
+	if text, _ := s.render("pl-1"); !strings.Contains(text, "*Plan the work* \u2014 o/r") {
+		t.Errorf("repeat seed changed the header, got %q", text)
+	}
+}
+
+// TestNoteSessionStartedCapsSeedValues: a create request carrying a
+// multi-KB repo (the 1MB body cap is the only bound) must not push the
+// rendered header past Slack's limits — the seed flattens and caps the
+// name (200 runes) and repo (256 runes) like the header's other values.
+func TestNoteSessionStartedCapsSeedValues(t *testing.T) {
+	s := newRootSummary()
+	s.noteSessionStarted("pl-1", strings.Repeat("n", 3000), strings.Repeat("r\n", 3000))
+	s.noteIssueCreated("pl-1", "o/r", 1, "", "issue")
+	text, changed := s.render("pl-1")
+	if !changed {
+		t.Fatal("render after issue_created = unchanged, want changed")
+	}
+	if r := []rune(strings.SplitN(text, "\n", 2)[0]); len(r) > 470 {
+		t.Errorf("header line = %d runes, want the seeded name/repo capped", len(r))
+	}
+	if !strings.Contains(text, "\u2026") {
+		t.Error("oversized seed must be truncated with an ellipsis")
+	}
+}

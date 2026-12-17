@@ -964,6 +964,19 @@ func (s *Server) modelSupportsReasoning(provider, modelID string) bool {
 // pod readiness) bounds the actual wait inside this budget.
 const defaultProvisionTimeout = 5 * time.Minute
 
+// internalDispatchTrustedKey marks a request context as having entered via
+// the authenticated internal dispatch route (POST /internal/sessions, or the
+// in-process DispatchClient equivalent): handleCreateSession honors the
+// create body's origin marker only under this key, so the public /api/
+// sessions route cannot accept a client-supplied origin.
+type internalDispatchTrustedKey struct{}
+
+// withInternalDispatchTrust marks ctx as an authenticated internal dispatch
+// call.
+func withInternalDispatchTrust(ctx context.Context) context.Context {
+	return context.WithValue(ctx, internalDispatchTrustedKey{}, true)
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if s.spawner == nil {
 		// Server-level fail-closed contract (issue #520): a server built without
@@ -985,7 +998,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Model         string        `json:"model"`
 		ThinkingLevel string        `json:"thinking_level"`
 		Kind          sessions.Kind `json:"kind"`
-		Origin        string        `json:"origin"`
+		// Origin is the create-origin marker (slackbot's /plan and /audit
+		// planner creates, hub.DispatchOriginSlack). It is only echoed into
+		// the planner_session_started event below; the notifier uses it to
+		// skip Slack-originated sessions (it roots them itself). It is
+		// honored only on the authenticated internal dispatch path (see
+		// internalDispatchTrustedKey): a browser client could otherwise set
+		// it on POST /api/sessions and suppress the notifier's planner root
+		// for its own session.
+		Origin string `json:"origin"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
@@ -1091,6 +1112,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	go s.provisionSession(spec)
 
 	s.broadcastSessionUpdate(meta)
+
+	// Honor the origin marker only from the trusted internal dispatch path
+	// (issue #586 review): the public /api/sessions route drops it so a
+	// browser client cannot self-suppress the notifier's planner root.
+	origin := ""
+	if trusted, _ := r.Context().Value(internalDispatchTrustedKey{}).(bool); trusted {
+		origin = strings.TrimSpace(req.Origin)
+	}
 	if req.Kind == sessions.KindPlanner {
 		// planner_session_started (issues #586/#589): the Slack notifier
 		// auto-roots UI-created planner sessions (a pre-release audit name
@@ -1098,7 +1127,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		// /audit) emit this too and carry the request's explicit origin
 		// marker: their slackbot thread record is written strictly AFTER
 		// this event is published, so the notifier skips on the marker
-		// deterministically rather than racing the mapping's presence.
+		// deterministically rather than racing the mapping's presence. The
+		// marker is only threaded from the trusted internal dispatch path;
+		// anything else (including a browser-supplied "slack") becomes "".
 		// Best-effort: a publish failure logs inside publishEvent and never
 		// fails the create.
 		if b, err := json.Marshal(map[string]any{
@@ -1108,7 +1139,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			"session_kind": string(meta.SessionKind),
 			"repo":         meta.Repo,
 			"author":       meta.Author,
-			"origin":       strings.TrimSpace(req.Origin),
+			"origin":       origin,
 		}); err == nil {
 			s.publishEvent(events.Event{
 				Type:      "planner_session_started",

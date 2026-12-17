@@ -60,7 +60,10 @@ func (s *Server) handleInternalDispatchCreate(w http.ResponseWriter, r *http.Req
 	if !s.authorizeInternalDispatch(w, r) {
 		return
 	}
-	s.handleCreateSession(w, r)
+	// Mark the request as internally dispatched so handleCreateSession
+	// honors the body's origin marker (issue #586): only the
+	// bearer-gated dispatch path may suppress the notifier's planner root.
+	s.handleCreateSession(w, r.WithContext(withInternalDispatchTrust(r.Context())))
 }
 
 // handleInternalDispatchPrompt forwards {prompt} to the session's live
@@ -357,9 +360,12 @@ func (c *DispatchClient) CreateSession(ctx context.Context, req DispatchCreateRe
 	const path = "/internal/sessions"
 	if c.base == "" {
 		// In-process parity: same core handler, no bearer gate (the HTTP
-		// hop's auth exists for cross-process callers).
+		// hop's auth exists for cross-process callers). The dispatch trust
+		// marker matches what the HTTP path sets in
+		// handleInternalDispatchCreate: this caller is the dispatch
+		// surface itself, so the origin marker is honored here too.
 		rec := c.runInProcess(ctx, path, body, func(rec *dispatchRecorder, req *http.Request) {
-			c.srv.handleCreateSession(rec, req)
+			c.srv.handleCreateSession(rec, req.WithContext(withInternalDispatchTrust(req.Context())))
 		})
 		if rec.Code == http.StatusCreated {
 			var meta sessions.Metadata
