@@ -62,7 +62,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("before_provider_headers", (event, ctx) => {
-    const sessionId = resolveSessionId() ?? ctx.sessionManager.getSessionId();
+    const sessionId = sanitizeHeaderValue(resolveSessionId() ?? ctx.sessionManager.getSessionId());
     if (sessionId) {
       event.headers["x-session-id"] = sessionId;
     }
@@ -70,14 +70,20 @@ export default function (pi: ExtensionAPI) {
     if (name) {
       event.headers["x-session-name"] = name;
     }
-    const kind = process.env.SESSION_KIND || "interactive";
+    // All env-derived attribution headers pass through the sanitizer: any of
+    // them may carry free-text/codepoints > 0xFF (e.g. smart quotes pasted
+    // into the repo field), which makes fetch throw ByteString TypeError on
+    // every provider request.
+    const kind = sanitizeHeaderValue(process.env.SESSION_KIND) || "interactive";
     event.headers["x-session-kind"] = kind;
 
-    if (process.env.GITHUB_REPO) {
-      event.headers["x-github-repo"] = process.env.GITHUB_REPO;
+    const repo = sanitizeHeaderValue(process.env.GITHUB_REPO);
+    if (repo) {
+      event.headers["x-github-repo"] = repo;
     }
-    if (process.env.GITHUB_PR) {
-      event.headers["x-github-pr"] = process.env.GITHUB_PR;
+    const pr = sanitizeHeaderValue(process.env.GITHUB_PR);
+    if (pr) {
+      event.headers["x-github-pr"] = pr;
     }
   });
 }
