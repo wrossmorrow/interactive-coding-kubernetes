@@ -1054,12 +1054,14 @@ var errStaleThread = errors.New("notify: slack rejected the stored thread_ts")
 // thread_ts is unusable (deleted / aged out / not visible). The vocabulary
 // differs by transport: incoming webhooks historically reported msg_ts /
 // not_in_channel, while the Web API (chat.postMessage, issue #531) reports
-// thread_not_found / cant_see_thread for the same conditions.
+// thread_not_found / cant_see_thread for the same conditions; chat.update
+// on a deleted message (root summary, issue #574) reports message_not_found.
 func isStaleThreadError(slackErr string) bool {
 	return strings.Contains(slackErr, "msg_ts") ||
 		strings.Contains(slackErr, "not_in_channel") ||
 		strings.Contains(slackErr, "thread_not_found") ||
-		strings.Contains(slackErr, "cant_see_thread")
+		strings.Contains(slackErr, "cant_see_thread") ||
+		strings.Contains(slackErr, "message_not_found")
 }
 
 // post performs one bounded delivery attempt against the configured

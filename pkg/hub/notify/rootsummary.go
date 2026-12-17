@@ -29,9 +29,14 @@ const (
 	// maxDedupKeys/maxThreadKeys); the oldest session is evicted on overflow.
 	maxRootSummaries = 4096
 	// maxRootBullets bounds the issue bullets of one planner session; the
-	// oldest bullet is dropped on overflow so a runaway board cannot grow
-	// the body past Slack's limits.
+	// oldest bullet is dropped on overflow.
 	maxRootBullets = 100
+	// rootBodyBudget caps the total rendered body length: 100 max-width
+	// bullets are ~30KB of mrkdwn, far past the 3000-char Slack limit the
+	// alert path enforces (invalid_blocks). Once the body reaches the
+	// budget the remaining bullets are elided into an "… and N more" line
+	// so a busy planner cannot push a chat.update Slack will reject.
+	rootBodyBudget = 3000
 	// rootBulletTitleCap caps the mrkdwn-escaped bullet title, mirroring
 	// the issue_created alert line (oneLine(slackEscape(title), 256)).
 	rootBulletTitleCap = 256
@@ -123,6 +128,9 @@ func (s *rootSummary) noteIssueCreated(sessionID, repo string, number int, htmlU
 			old := p.bullets[0]
 			p.bullets = p.bullets[1:]
 			delete(s.byIssue, issueIndexKey(old.repo, old.number))
+			if old.solveSessionID != "" {
+				delete(s.bySolve, old.solveSessionID)
+			}
 		}
 	}
 	b.title = title
@@ -258,9 +266,21 @@ func (s *rootSummary) evictOldest() {
 // repo when known) followed by the ordered issue bullets. mrkdwn, dynamic
 // values escaped and capped.
 func (p *plannerRoot) text() string {
-	lines := []string{p.header()}
+	header := p.header()
+	lines := []string{header}
+	size := len(header) + 1 // header + its newline
+	elided := 0
 	for _, b := range p.bullets {
-		lines = append(lines, b.line())
+		line := b.line()
+		if size+len(line)+1 > rootBodyBudget {
+			elided = len(p.bullets) - len(lines) + 1
+			break
+		}
+		lines = append(lines, line)
+		size += len(line) + 1
+	}
+	if elided > 0 {
+		lines = append(lines, fmt.Sprintf("\u2026 and %d more issue(s) \u2014 see the thread", elided))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -397,7 +417,9 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 // /plan root via chat.update (issue #574): it skips silently when the body
 // did not change (chat.update is not a per-event broadcast), when the
 // session has no thread mapping (no /plan root exists), and when Slack
-// rejects the stored ts as stale (the root is gone).
+// rejects the stored ts as stale (the root is gone; the body is still
+// recorded as rendered so a vanished root stops re-attempting a doomed
+// update on every later event).
 func (n *Notifier) updateRoot(ctx context.Context, key string) {
 	text, changed := n.summaries.render(key)
 	if !changed {
@@ -424,7 +446,11 @@ func (n *Notifier) updateRoot(ctx context.Context, key string) {
 	}
 	if err := n.chatUpdate(ctx, body); err != nil {
 		if errors.Is(err, errStaleThread) {
-			return // the root is gone; skip the update
+			// The root is gone; record the body as rendered so a vanished
+			// root stops re-attempting a doomed chat.update on every later
+			// event (a new bullet still changes the body and retries once).
+			n.summaries.markRendered(key, text)
+			return
 		}
 		n.logRootErr("chat.update", err)
 		return

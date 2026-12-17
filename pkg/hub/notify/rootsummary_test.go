@@ -328,28 +328,58 @@ func TestRootSummaryInertWithoutBotToken(t *testing.T) {
 }
 
 func TestRootSummaryChatUpdateSkipsStaleRoot(t *testing.T) {
-	evtLog := events.NewMemoryEventLog(64)
-	// The stub rejects every request with the stale-thread vocabulary
-	// (deleted/aged-out root): the update is skipped, not retried.
-	stub, srv := newSlackStub(t, `{"ok":false,"error":"msg_ts"}`)
-	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-	if err := threads.Put(context.Background(), "s1", "C1", "100.0001"); err != nil {
-		t.Fatal(err)
-	}
-	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	n.Start(ctx)
+	for _, slackErr := range []string{"msg_ts", "message_not_found"} {
+		t.Run(slackErr, func(t *testing.T) {
+			evtLog := events.NewMemoryEventLog(64)
+			// The stub rejects every request with the stale-thread vocabulary
+			// (deleted/aged-out root, incl. chat.update's message_not_found):
+			// the update is skipped, not retried.
+			stub, srv := newSlackStub(t, `{"ok":false,"error":"`+slackErr+`"}`)
+			threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+			if err := threads.Put(context.Background(), "s1", "C1", "100.0001"); err != nil {
+				t.Fatal(err)
+			}
+			n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n.Start(ctx)
 
-	mustPublish(t, ctx, evtLog, events.Event{
-		Type: "issue_created", Repo: "o/r", SessionID: "s1",
-		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
-	})
-	waitForUpdates(t, stub, rootChatUpdatePath, 1)
-	// The root is gone: the summary stays unrendered and no further
-	// updates fire (the alert path retried/dropped independently).
-	if _, changed := n.summaries.render("s1"); !changed {
-		t.Error("a rejected stale root must not mark the summary as rendered")
+			mustPublish(t, ctx, evtLog, events.Event{
+				Type: "issue_created", Repo: "o/r", SessionID: "s1",
+				Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
+			})
+			waitForUpdates(t, stub, rootChatUpdatePath, 1)
+			// The root is gone: the body is recorded as rendered so a later
+			// event with an unchanged body does not re-attempt a doomed
+			// chat.update (review on #576). Poll until the attempt has
+			// landed (the stub never answers ok, so changed flips to false
+			// only via the stale-path markRendered).
+			deadline := time.After(5 * time.Second)
+			for {
+				if _, changed := n.summaries.render("s1"); !changed {
+					break
+				}
+				select {
+				case <-deadline:
+					t.Fatal("a stale-rejected root must be marked rendered to stop doomed retries")
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+			// A repeat of the same issue_created (dedup suppresses the alert,
+			// the summary maintenance still runs) must not re-update.
+			mustPublish(t, ctx, evtLog, events.Event{
+				Type: "issue_created", Repo: "o/r", SessionID: "s1",
+				Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
+			})
+			mustPublish(t, ctx, evtLog, events.Event{
+				Type: "egress_denied", SessionID: "s1",
+				Payload: egressDeniedPayload("example.com", "fqDENY"),
+			})
+			stub.waitForPosts(t, 2) // the alert posts after maintenance ran
+			if ups := stub.countUpdates(rootChatUpdatePath); ups != 1 {
+				t.Errorf("chat.update count = %d, want 1 (a vanished root must not be retried)", ups)
+			}
+		})
 	}
 }
 
@@ -383,7 +413,10 @@ func TestRootSummaryBulletEscapesAndCapsTitle(t *testing.T) {
 
 func TestRootSummaryBounds(t *testing.T) {
 	s := newRootSummary()
-	// Bullet cap: the oldest bullet is dropped past maxRootBullets.
+	// Bullet cap: the oldest bullet is dropped past maxRootBullets, and its
+	// solve-session index entry goes with it (review on #576).
+	s.noteIssueCreated("s1", "o/r", 1, "", "issue")
+	s.noteSolveStarted("o/r", 1, "solveEvicted")
 	for i := 1; i <= maxRootBullets+5; i++ {
 		s.noteIssueCreated("s1", "o/r", i, "", "issue")
 	}
@@ -392,7 +425,13 @@ func TestRootSummaryBounds(t *testing.T) {
 	if _, gone := s.byIssue[issueIndexKey("o/r", 1)]; gone {
 		t.Error("evicted bullet must be removed from the issue index")
 	}
+	if _, gone := s.bySolve["solveEvicted"]; gone {
+		t.Error("evicted bullet must be removed from the solve-session index")
+	}
 	s.mu.Unlock()
+	if key := s.noteSessionUpdated("solveEvicted", "", "closed", "o/r", 1); key != "" {
+		t.Errorf("session_updated for an evicted bullet's solve session returned %q, want \"\"", key)
+	}
 	if n != maxRootBullets {
 		t.Errorf("bullet count = %d, want the cap %d", n, maxRootBullets)
 	}
@@ -414,6 +453,33 @@ func TestRootSummaryBounds(t *testing.T) {
 	}
 	if key := s.noteSolveStarted("o/r", 999999, "sy"); key != "" {
 		t.Errorf("solve for an untracked issue returned %q, want \"\"", key)
+	}
+}
+
+func TestRootSummaryBodyBudgetElidesOverflow(t *testing.T) {
+	s := newRootSummary()
+	// 80 max-width bullets are far past Slack's mrkdwn limit; the body
+	// must stop at the budget and elide the rest into one "and N more"
+	// line instead (review on #576).
+	long := strings.Repeat("x", rootBulletTitleCap)
+	for i := 1; i <= 80; i++ {
+		s.noteIssueCreated("s1", "o/r", i, "", long)
+	}
+	text, changed := s.render("s1")
+	if !changed {
+		t.Fatal("fresh session must render as changed")
+	}
+	if len(text) > rootBodyBudget+200 {
+		t.Errorf("rendered body = %d bytes, want within %d+%d", len(text), rootBodyBudget, 200)
+	}
+	if bullets := strings.Count(text, "\u2022 "); bullets >= 80 {
+		t.Errorf("body must elide overflow bullets, saw %d of 80", bullets)
+	}
+	if !strings.Contains(text, "more issue(s)") {
+		t.Errorf("elided body must carry the overflow line: %q", text)
+	}
+	if !strings.Contains(text, "<https://github.com/o/r/issues/1|#1>") {
+		t.Error("the oldest bullet (kept first) must be #1")
 	}
 }
 
