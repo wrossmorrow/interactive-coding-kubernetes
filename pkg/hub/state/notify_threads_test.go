@@ -139,6 +139,11 @@ func TestNotifyThreadLookupByThreadSQLShape(t *testing.T) {
 		q.args[0][0] != any("C1") || q.args[0][1] != any("111.222") || q.args[0][2] != any(cutoff) {
 		t.Fatalf("reverse-lookup args = %v, want [C1 111.222 cutoff]", q.args[0])
 	}
+	// The #553 preference: a non-"#" session key must win over the
+	// issue:/pr: alias keys sharing the same thread, deterministically.
+	if !strings.Contains(q.sqls[0], "ORDER BY (thread_key LIKE '%#%'), thread_key") || !strings.Contains(q.sqls[0], "LIMIT 1") {
+		t.Fatalf("reverse-lookup SQL must deterministically prefer non-'#' keys: %v", q.sqls)
+	}
 
 	// An expired/absent row (pgx.ErrNoRows) is ok=false, never an error.
 	q2 := &fakeNotifyQuerier{row: &fakeKeyRow{err: pgx.ErrNoRows}}
