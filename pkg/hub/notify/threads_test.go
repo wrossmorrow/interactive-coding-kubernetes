@@ -137,6 +137,9 @@ type brokenThreadStore struct{}
 func (brokenThreadStore) Lookup(context.Context, string) (string, string, bool, error) {
 	return "", "", false, errors.New("store down")
 }
+func (brokenThreadStore) LookupByThread(context.Context, string, string) (string, bool, error) {
+	return "", false, errors.New("store down")
+}
 func (brokenThreadStore) Put(context.Context, string, string, string) error {
 	return errors.New("store down")
 }
@@ -149,6 +152,10 @@ type recordingThreadStore struct {
 
 func (s *recordingThreadStore) Lookup(ctx context.Context, key string) (string, string, bool, error) {
 	return s.memory.Lookup(ctx, key)
+}
+
+func (s *recordingThreadStore) LookupByThread(ctx context.Context, channel, threadTS string) (string, bool, error) {
+	return s.memory.LookupByThread(ctx, channel, threadTS)
 }
 
 func (s *recordingThreadStore) Put(ctx context.Context, key, channel, threadTS string) error {
@@ -592,5 +599,38 @@ func TestMemoryThreadStoreTTLAndBound(t *testing.T) {
 	big.mu.Unlock()
 	if got > 1 {
 		t.Fatalf("post-overflow map size = %d, want 1 (expired entries pruned)", got)
+	}
+}
+
+// TestMemoryThreadStoreLookupByThread exercises the reverse lookup
+// (issue #532): a (channel, thread_ts) pair resolves to its correlated key,
+// an unknown pair reads as absent, and an expired entry reads as absent
+// with the same TTL semantics as the forward Lookup.
+func TestMemoryThreadStoreLookupByThread(t *testing.T) {
+	var clock atomic.Int64
+	now := func() time.Time { return time.Unix(clock.Load(), 0).UTC() }
+	s := newMemoryThreadStore(time.Hour, now)
+	ctx := context.Background()
+
+	if key, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || ok || key != "" {
+		t.Fatalf("absent reverse lookup = (%q, %v, %v), want (\"\", false, nil)", key, ok, err)
+	}
+	if err := s.Put(ctx, "k1", "C1", "111.222"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, "k2", "C2", "999.888"); err != nil {
+		t.Fatal(err)
+	}
+	if key, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || !ok || key != "k1" {
+		t.Fatalf("reverse lookup = (%q, %v, %v), want (k1, true, nil)", key, ok, err)
+	}
+	// A thread_ts from another channel (or vice versa) must not match.
+	if key, ok, err := s.LookupByThread(ctx, "C2", "111.222"); err != nil || ok || key != "" {
+		t.Fatalf("cross-channel reverse lookup = (%q, %v, %v), want (\"\", false, nil)", key, ok, err)
+	}
+	// TTL expiry: the entry reads as absent, exactly like Lookup.
+	clock.Add(int64(2 * time.Hour / time.Second))
+	if key, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || ok || key != "" {
+		t.Fatalf("expired reverse lookup = (%q, %v, %v), want (\"\", false, nil)", key, ok, err)
 	}
 }

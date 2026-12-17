@@ -23,6 +23,13 @@ type ThreadStore interface {
 	// one exists and is within its TTL. ok=false with a nil error means no
 	// (or expired) entry.
 	Lookup(ctx context.Context, key string) (channel, threadTS string, ok bool, err error)
+	// LookupByThread is the reverse lookup (issue #532): an inbound Slack
+	// thread reply arrives as (channel, thread_ts) and must be resolved to
+	// the correlated session/PR key. Same TTL semantics as Lookup: an
+	// expired or absent entry is ok=false with a nil error. Plain strings
+	// keep this implementable outside the package (pkg/hub/state
+	// satisfies it structurally without importing notify).
+	LookupByThread(ctx context.Context, channel, threadTS string) (key string, ok bool, err error)
 	// Put upserts the reference for key, (re)starting its TTL.
 	Put(ctx context.Context, key, channel, threadTS string) error
 }
@@ -64,6 +71,25 @@ func (s *memoryThreadStore) Lookup(_ context.Context, key string) (string, strin
 		return "", "", false, nil
 	}
 	return e.channel, e.threadTS, true, nil
+}
+
+// LookupByThread implements the reverse lookup: scan the (small) map for
+// the entry matching (channel, thread_ts) with the same TTL semantics as
+// Lookup (expired entries are dropped and read as absent).
+func (s *memoryThreadStore) LookupByThread(_ context.Context, channel, threadTS string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, e := range s.m {
+		if e.channel != channel || e.threadTS != threadTS {
+			continue
+		}
+		if s.now().Sub(e.at) >= s.ttl {
+			delete(s.m, k)
+			continue
+		}
+		return k, true, nil
+	}
+	return "", false, nil
 }
 
 func (s *memoryThreadStore) Put(_ context.Context, key, channel, threadTS string) error {

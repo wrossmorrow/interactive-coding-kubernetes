@@ -1,0 +1,366 @@
+// Internal session-dispatch surface (issue #532): bearer-gated
+// POST /internal/sessions and POST /internal/sessions/{id}/prompt on the
+// internal listener, letting the --role=ingestor tier (which owns no
+// Spawner and no K8s credentials) ask a --role=web replica's internal
+// listener to create or prompt sessions. hub.DispatchClient wraps the pair
+// with one code path: HTTP against the web tier's internal listener when a
+// web URL is configured, in-process against this Server otherwise (role=all
+// parity — matching the Spawner-parity invariant).
+package hub
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// internalDispatchMaxBodyBytes bounds the dispatch request bodies (create +
+// prompt): session specs and Slack-sourced prompts are small.
+const internalDispatchMaxBodyBytes = 1 << 20
+
+// dispatchCommandTimeout bounds a forwarded prompt: pi RPC prompts run for
+// minutes, so this mirrors the daemon's own long-command budget rather than
+// the create path (which answers 201 immediately).
+const dispatchCommandTimeout = 35 * time.Minute
+
+// authorizeInternalDispatch gates the internal dispatch endpoints with the
+// dedicated --internal-dispatch-token bearer secret (issue #532), mirroring
+// the --deployment-ingest-token precedent: an empty token leaves the feature
+// inert and the routes answer 404 (as if not mounted); a present-but-wrong
+// bearer is rejected 401 under the constant-time compare used by the
+// archive sink.
+func (s *Server) authorizeInternalDispatch(w http.ResponseWriter, r *http.Request) bool {
+	if s.internalDispatchToken == "" {
+		http.NotFound(w, r)
+		return false
+	}
+	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(got), []byte(s.internalDispatchToken)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "unauthorized"})
+		return false
+	}
+	return true
+}
+
+// handleInternalDispatchCreate creates a session by delegating to the
+// existing handleCreateSession core: identical validation, identical
+// response (201 + metadata), and the same fail-closed 503 contract when no
+// Spawner is wired for this replica.
+func (s *Server) handleInternalDispatchCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternalDispatch(w, r) {
+		return
+	}
+	s.handleCreateSession(w, r)
+}
+
+// handleInternalDispatchPrompt forwards {prompt} to the session's live
+// pi-sessiond: it resolves the daemon endpoint via the wired Spawner and the
+// per-session RPC bearer (tokens.daemonToken, which prefers the
+// RPCTokenLookup secret) and proxies a pi "prompt" command to the daemon's
+// POST /api/cmd. Unknown sessions answer 404; paused/closed sessions (or
+// any session whose sandbox is not live) answer 409 so the caller can reply
+// with the resume link instead.
+func (s *Server) handleInternalDispatchPrompt(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternalDispatch(w, r) {
+		return
+	}
+	s.promptDaemonSession(w, r)
+}
+
+// promptDaemonSession is the prompt core shared by the HTTP handler and the
+// in-process DispatchClient path.
+func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		// In-process dispatch path: ServeMux never populated the path value
+		// (there is no mux hop), so recover the session id from the URL.
+		id = dispatchPathID(r.URL.Path)
+	}
+	if id == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+		return
+	}
+	if s.spawner == nil {
+		// Fail closed like every session-mutation surface on a replica
+		// without a Spawner (issue #520 contract): the daemon endpoint is
+		// only resolvable through one.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session prompting is unavailable on this replica (no spawner is wired for this role)"})
+		return
+	}
+	var req struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, internalDispatchMaxBodyBytes)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "prompt must not be empty"})
+		return
+	}
+	meta, err := s.loadMetadata(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if meta.Status == sessions.StatusPaused || meta.Status == sessions.StatusClosed {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "session is " + string(meta.Status) + "; resume it before prompting", "status": meta.Status})
+		return
+	}
+	endpoint, ok := s.spawner.Endpoint(id)
+	if !ok {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "session is not active", "status": meta.Status})
+		return
+	}
+	cmd, err := json.Marshal(map[string]any{"type": "prompt", "content": req.Prompt})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	daemonReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint+"/api/cmd", bytes.NewReader(cmd))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": "invalid daemon endpoint"})
+		return
+	}
+	daemonReq.Header.Set("Content-Type", "application/json")
+	if tok, ok := s.tokens.daemonToken(id); ok && tok != "" {
+		daemonReq.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := (&http.Client{Timeout: dispatchCommandTimeout}).Do(daemonReq)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, internalDispatchMaxBodyBytes))
+	if resp.StatusCode >= 300 {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": fmt.Sprintf("daemon returned status %d", resp.StatusCode)})
+		return
+	}
+	// A dispatched prompt is a human turn: reset the anti-ping-pong wake-up
+	// counter exactly like a prompt through the browser live proxy.
+	go s.resetHumanTurn(id)
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "session_id": id})
+}
+
+// Dispatch returns the client for the internal dispatch surface (issue
+// #532): remote against s.webInternalURL (set via --web-internal-url,
+// --role=ingestor split wiring) or in-process when no web URL is configured
+// (role=all parity).
+func (s *Server) Dispatch() *DispatchClient {
+	return NewDispatchClient(s, s.webInternalURL, s.internalDispatchToken)
+}
+
+// dispatchPathID extracts the session id from an internal dispatch prompt
+// path (/internal/sessions/{id}/prompt) for the in-process DispatchClient
+// path, where ServeMux does not populate path values.
+func dispatchPathID(path string) string {
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions" && segs[3] == "prompt" {
+		return segs[2]
+	}
+	return ""
+}
+
+// DispatchError reports a non-2xx response from the internal dispatch
+// surface; callers branch on Status (404 unknown session, 409 paused/closed)
+// and surface Message.
+type DispatchError struct {
+	Status  int
+	Message string
+}
+
+func (e *DispatchError) Error() string {
+	return fmt.Sprintf("dispatch failed with status %d: %s", e.Status, e.Message)
+}
+
+// DispatchCreateRequest mirrors the POST /api/sessions create body consumed
+// by the handleCreateSession core (all fields optional; the hub applies the
+// same defaults as the browser path).
+type DispatchCreateRequest struct {
+	Name          string `json:"name,omitempty"`
+	Repo          string `json:"repo,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	Size          string `json:"size,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+	Model         string `json:"model,omitempty"`
+	ThinkingLevel string `json:"thinking_level,omitempty"`
+}
+
+// DispatchClient is the small client for the internal dispatch endpoints
+// (issue #532): CreateSession/PromptSession run over HTTP against the web
+// tier's internal listener (--web-internal-url) with the bearer
+// --internal-dispatch-token, or — when no web URL is configured — call the
+// server in-process (role=all parity: the same handler code, no HTTP hop
+// and no bearer gate, matching the Spawner-parity one-code-path invariant).
+type DispatchClient struct {
+	srv   *Server // in-process target when base is empty
+	base  string  // web tier internal listener base URL (empty = in-process)
+	token string
+	http  *http.Client
+}
+
+// NewDispatchClient builds a dispatch client bound to srv. webInternalURL
+// is the web tier's internal listener base URL (e.g.
+// http://session-hub-web.ns.svc:8788); empty selects the in-process path
+// (role=all). dispatchToken is the shared --internal-dispatch-token bearer
+// used on the remote path.
+func NewDispatchClient(srv *Server, webInternalURL, dispatchToken string) *DispatchClient {
+	c := &DispatchClient{srv: srv, token: strings.TrimSpace(dispatchToken)}
+	if u := strings.TrimRight(strings.TrimSpace(webInternalURL), "/"); u != "" {
+		c.base = u
+		c.http = &http.Client{Timeout: dispatchCommandTimeout}
+	}
+	return c
+}
+
+// CreateSession creates a session through the dispatch surface and returns
+// the 201 metadata (status "starting"; provisioning is request-detached).
+func (c *DispatchClient) CreateSession(ctx context.Context, req DispatchCreateRequest) (*sessions.Metadata, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, &DispatchError{Message: err.Error()}
+	}
+	const path = "/internal/sessions"
+	if c.base == "" {
+		// In-process parity: same core handler, no bearer gate (the HTTP
+		// hop's auth exists for cross-process callers).
+		rec := c.runInProcess(ctx, path, body, func(rec *dispatchRecorder, req *http.Request) {
+			c.srv.handleCreateSession(rec, req)
+		})
+		if rec.Code == http.StatusCreated {
+			var meta sessions.Metadata
+			if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+				return nil, &DispatchError{Status: rec.Code, Message: err.Error()}
+			}
+			return &meta, nil
+		}
+		return nil, dispatchErrorFrom(rec.Code, rec.Body.Bytes())
+	}
+	status, respBody, err := c.do(ctx, path, body)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusCreated {
+		var meta sessions.Metadata
+		if err := json.Unmarshal(respBody, &meta); err != nil {
+			return nil, &DispatchError{Status: status, Message: err.Error()}
+		}
+		return &meta, nil
+	}
+	return nil, dispatchErrorFrom(status, respBody)
+}
+
+// PromptSession forwards prompt to the session's live daemon through the
+// dispatch surface. A nil error means the daemon accepted the prompt; a
+// *DispatchError carries the HTTP status (404 unknown, 409 paused/closed).
+func (c *DispatchClient) PromptSession(ctx context.Context, id, prompt string) error {
+	body, err := json.Marshal(map[string]string{"prompt": prompt})
+	if err != nil {
+		return &DispatchError{Message: err.Error()}
+	}
+	path := "/internal/sessions/" + url.PathEscape(id) + "/prompt"
+	if c.base == "" {
+		rec := c.runInProcess(ctx, path, body, func(rec *dispatchRecorder, req *http.Request) {
+			c.srv.promptDaemonSession(rec, req)
+		})
+		if rec.Code >= 200 && rec.Code < 300 {
+			return nil
+		}
+		return dispatchErrorFrom(rec.Code, rec.Body.Bytes())
+	}
+	status, respBody, err := c.do(ctx, path, body)
+	if err != nil {
+		return err
+	}
+	if status >= 200 && status < 300 {
+		return nil
+	}
+	return dispatchErrorFrom(status, respBody)
+}
+
+// runInProcess runs fn against a synthetic request/response pair (the
+// role=all one-code-path route: no listener, no HTTP serialization).
+func (c *DispatchClient) runInProcess(ctx context.Context, path string, body []byte, fn func(*dispatchRecorder, *http.Request)) *dispatchRecorder {
+	rec := &dispatchRecorder{}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://internal"+path, bytes.NewReader(body))
+	if err != nil {
+		rec.Code = http.StatusBadRequest
+		return rec
+	}
+	req.Header.Set("Content-Type", "application/json")
+	fn(rec, req)
+	return rec
+}
+
+// do performs one bearer-authenticated POST against the web tier's internal
+// listener and returns the status + bounded body.
+func (c *DispatchClient) do(ctx context.Context, path string, body []byte) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, &DispatchError{Message: err.Error()}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, &DispatchError{Message: err.Error()}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, internalDispatchMaxBodyBytes))
+	return resp.StatusCode, respBody, nil
+}
+
+// dispatchErrorFrom maps a non-2xx dispatch response to a DispatchError,
+// preferring the JSON "error" message the hub writes.
+func dispatchErrorFrom(status int, body []byte) *DispatchError {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err == nil && payload.Error != "" {
+		return &DispatchError{Status: status, Message: payload.Error}
+	}
+	return &DispatchError{Status: status, Message: http.StatusText(status)}
+}
+
+// dispatchRecorder is the minimal http.ResponseWriter the in-process
+// DispatchClient path runs handler cores against.
+type dispatchRecorder struct {
+	Code int
+	hdr  http.Header
+	Body bytes.Buffer
+}
+
+func (rec *dispatchRecorder) Header() http.Header {
+	if rec.hdr == nil {
+		rec.hdr = http.Header{}
+	}
+	return rec.hdr
+}
+
+func (rec *dispatchRecorder) Write(p []byte) (int, error) {
+	if rec.Code == 0 {
+		rec.Code = http.StatusOK
+	}
+	return rec.Body.Write(p)
+}
+
+func (rec *dispatchRecorder) WriteHeader(code int) {
+	rec.Code = code
+}

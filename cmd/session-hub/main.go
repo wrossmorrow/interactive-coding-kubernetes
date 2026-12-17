@@ -43,6 +43,8 @@ func main() {
 		addr                     = flag.String("addr", envOr("SESSION_HUB_ADDR", "127.0.0.1:8787"), "HTTP listen address")
 		role                     = flag.String("role", envOr("SESSION_HUB_ROLE", "all"), "process role (issues #520/#525): all = single-process hub (today's behavior, unchanged); web = stateless UI + interactive-session + live-proxy tier (UI, /api/*, /internal/*, /mcp, SSE; builds a stateless Spawner + token lookups so session create/fork/pause/close/rejoin, the /s/{id} live proxy and the EgressGrant list/decision surface all work; GET /api/board cards come from the shared board cache store — no TaskWatcher/WakeWatcher/notifier, no direct webhook ingest, no board RAM mirror; requires --database-url); ingestor = the single GitHub-side writer (board sweep write-through to the board cache store, POST /webhooks/github, deploy-watch, Slack notifier; no Spawner, no k8s client and therefore no wake polling — wake delivery needs daemon endpoints only a spawner role holds; HTTP surface is the webhook receiver plus /healthz and /readyz only; requires --database-url)")
 		ingestorURL              = flag.String("ingestor-url", os.Getenv("SESSION_HUB_INGESTOR_URL"), "ingestor webhook endpoint for --role=web: POST /webhooks/github is reverse-proxied verbatim (raw body + X-Hub-Signature-256, no re-signing) to this http(s) URL so the ingestor's own HMAC verification runs; --role=web with --github-webhook-secret requires this (fail fast at startup, otherwise web acks deliveries it cannot handle); ignored unless --role=web")
+		webInternalURL           = flag.String("web-internal-url", os.Getenv("SESSION_HUB_WEB_INTERNAL_URL"), "base URL of the web tier's internal listener (e.g. http://session-hub-web.ns.svc:8788) for --role=ingestor (issue #532): the base hub.DispatchClient targets to create/prompt sessions on a web replica, since the ingestor builds no Spawner of its own; ignored unless --role=ingestor (role=all dispatches in-process)")
+		internalDispatchToken    = flag.String("internal-dispatch-token", os.Getenv("SESSION_INTERNAL_DISPATCH_TOKEN"), "bearer token accepted on the internal dispatch endpoints POST /internal/sessions and POST /internal/sessions/{id}/prompt (issue #532), used by ingestor-side features to dispatch session create/prompt to a web replica's internal listener; empty (default) makes both routes answer 404 (feature inert); mirroring the --deployment-ingest-token precedent")
 		internalAddr             = flag.String("internal-addr", os.Getenv("INTERNAL_LISTEN_ADDR"), "optional internal HTTP listen address (e.g. 0.0.0.0:8788); when set, /internal/*, /mcp and /healthz, /readyz are served on this listener instead of the public one")
 		hubURL                   = flag.String("hub-url", os.Getenv("SESSION_HUB_URL"), "internal URL passed to spawned sandboxes (defaults to http://<internal-addr> in split mode, else http://<addr>); in split mode this MUST point at the internal listener")
 		spawnerMode              = flag.String("spawner", envOr("SESSION_SPAWNER", "local"), "sandbox spawner mode: local or k8s")
@@ -148,6 +150,18 @@ func main() {
 		}
 	} else if ingestorURLTrimmed != "" && hubRole != "web" {
 		log.Printf("WARNING: --ingestor-url is only used with --role=web; ignoring it (role=%s)", hubRole)
+	}
+	// --web-internal-url only participates in the ingestor role's dispatch
+	// wiring (issue #532): role=all dispatches in-process and role=web is
+	// the dispatch target, never the caller.
+	webInternalURLTrimmed := strings.TrimSpace(*webInternalURL)
+	if hubRole == "ingestor" && webInternalURLTrimmed != "" {
+		if u, uerr := url.Parse(webInternalURLTrimmed); uerr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			log.Fatalf("invalid --web-internal-url: must be an absolute http(s) URL (e.g. http://session-hub-web.ns.svc:8788)")
+		}
+	} else if webInternalURLTrimmed != "" {
+		log.Printf("WARNING: --web-internal-url is only used with --role=ingestor; ignoring it (role=%s)", hubRole)
+		webInternalURLTrimmed = ""
 	}
 	// --role=web runs no TaskWatcher (issue #520), so it has no local webhook
 	// handler: a delivery reaching the secret-configured local receiver would
@@ -590,6 +604,8 @@ func main() {
 		WorkloadSource:           workloadSource,
 		DeploymentStore:          deploymentStore,
 		DeploymentIngestToken:    *deploymentIngestToken,
+		InternalDispatchToken:    *internalDispatchToken,
+		WebInternalURL:           webInternalURLTrimmed,
 		NotifySlackWebhookURL:    notifySlackURL,
 		NotifySlackBotToken:      notifyBotToken,
 		NotifySlackChannel:       notifyChannel,
@@ -606,6 +622,9 @@ func main() {
 	}
 	if strings.TrimSpace(*deploymentIngestToken) != "" {
 		log.Printf("deployment ingest enabled (POST /internal/deployments)")
+	}
+	if strings.TrimSpace(*internalDispatchToken) != "" {
+		log.Printf("internal dispatch enabled (POST /internal/sessions, POST /internal/sessions/{id}/prompt)")
 	}
 	if strings.TrimSpace(*githubWebhookSecret) != "" {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")

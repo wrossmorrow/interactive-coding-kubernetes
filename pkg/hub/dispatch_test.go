@@ -1,0 +1,350 @@
+package hub_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// dispatchAuth posts a JSON body to the internal dispatch surface with the
+// given bearer token.
+func dispatchPost(t *testing.T, h http.Handler, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	r.Host = "127.0.0.1:8787"
+	r.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+// TestInternalDispatchInertWithoutToken pins the issue #532 inert default:
+// with no --internal-dispatch-token configured, both dispatch routes answer
+// 404 (as if not mounted) even with a plausible bearer, and no session is
+// created.
+func TestInternalDispatchInertWithoutToken(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	h := srv.Routes()
+
+	if w := dispatchPost(t, h, "/internal/sessions", "", `{"size":"small"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("create without token = %d, want 404 (inert)", w.Code)
+	}
+	if w := dispatchPost(t, h, "/internal/sessions/whatever/prompt", "anything", `{"prompt":"hi"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("prompt without token = %d, want 404 (inert)", w.Code)
+	}
+	spawner.mu.Lock()
+	spawns := spawner.spawns
+	spawner.mu.Unlock()
+	if spawns != 0 {
+		t.Fatalf("spawns = %d, want 0 (dispatch routes must stay inert)", spawns)
+	}
+}
+
+// TestInternalDispatchUnauthorized pins the bearer gate: with a token
+// configured, a missing or wrong bearer answers 401 (fail-closed, constant-
+// time compare per the --deployment-ingest-token precedent).
+func TestInternalDispatchUnauthorized(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	for _, tc := range []struct {
+		name, path, token string
+		body              string
+	}{
+		{"create without bearer", "/internal/sessions", "", `{"size":"small"}`},
+		{"create wrong bearer", "/internal/sessions", "wrong", `{"size":"small"}`},
+		{"prompt without bearer", "/internal/sessions/x/prompt", "", `{"prompt":"hi"}`},
+		{"prompt wrong bearer", "/internal/sessions/x/prompt", "wrong", `{"prompt":"hi"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if w := dispatchPost(t, h, tc.path, tc.token, tc.body); w.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", w.Code)
+			}
+		})
+	}
+}
+
+// TestInternalDispatchCreateHappyPath drives the authorized create endpoint:
+// same validation and 201+metadata response as POST /api/sessions, backed by
+// the fake Spawner (issue #532 web/ingestor split dispatch).
+func TestInternalDispatchCreateHappyPath(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	w := dispatchPost(t, h, "/internal/sessions", "dispatch-secret", `{"name":"slack-follow-up","repo":"o/r","branch":"main","size":"small"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d: %s", w.Code, w.Body.String())
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.SessionID == "" || meta.Status != sessions.StatusStarting || meta.Repo != "o/r" {
+		t.Fatalf("unexpected metadata: %+v", meta)
+	}
+	spec := spawner.waitSpawned(t, meta.SessionID)
+	if spec.Repo != "o/r" || spec.SessionName != "slack-follow-up" {
+		t.Fatalf("spawn spec = %+v", spec)
+	}
+
+	// Invalid sizes reuse the create-core validation (400, not 503).
+	if w := dispatchPost(t, h, "/internal/sessions", "dispatch-secret", `{"size":"huge"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid size = %d, want 400", w.Code)
+	}
+}
+
+// fakeCmdDaemon is a pi-sessiond stub that records the /api/cmd commands it
+// receives.
+type fakeCmdDaemon struct {
+	mu       sync.Mutex
+	commands []map[string]any
+	auths    []string
+}
+
+func (d *fakeCmdDaemon) handler(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var cmd map[string]any
+		_ = json.Unmarshal(body, &cmd)
+		d.mu.Lock()
+		d.commands = append(d.commands, cmd)
+		d.auths = append(d.auths, r.Header.Get("Authorization"))
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"success":true}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func (d *fakeCmdDaemon) last(t *testing.T) (map[string]any, string) {
+	t.Helper()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.commands) == 0 {
+		t.Fatal("daemon received no /api/cmd commands")
+	}
+	return d.commands[len(d.commands)-1], d.auths[len(d.auths)-1]
+}
+
+// seedClosedSession persists a closed-session metadata object straight into
+// the store (before the server's first read), the deterministic way to pin
+// the closed-session 409 without a real daemon exit.
+func seedClosedSession(t *testing.T, store sessions.Store, id string) {
+	t.Helper()
+	meta := sessions.Metadata{
+		SessionID: id,
+		Status:    sessions.StatusClosed,
+		StartedAt: "2026-01-01T00:00:00Z",
+		UpdatedAt: "2026-01-01T00:01:00Z",
+	}
+	b, _ := json.Marshal(meta)
+	if err := store.Put(context.Background(), sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestInternalDispatchPromptForwarding drives the authorized prompt
+// endpoint end-to-end: an active session's prompt is forwarded to the fake
+// daemon's POST /api/cmd as a pi "prompt" command with the session bearer.
+func TestInternalDispatchPromptForwarding(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := &fakeCmdDaemon{}
+	daemonSrv := daemon.handler(t)
+	spawner := &fakeSpawner{endpoint: daemonSrv.URL, running: map[string]bool{}}
+	seedClosedSession(t, store, "closed-1")
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	// Create + settle an active session through the public API.
+	w := dispatchPost(t, h, "/api/sessions", "", `{"name":"prompted","size":"small"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d: %s", w.Code, w.Body.String())
+	}
+	var meta sessions.Metadata
+	_ = json.Unmarshal(w.Body.Bytes(), &meta)
+	waitForProvisioned(t, h, meta.SessionID, sessions.StatusActive)
+
+	wp := dispatchPost(t, h, "/internal/sessions/"+meta.SessionID+"/prompt", "dispatch-secret", `{"prompt":"please re-run the tests"}`)
+	if wp.Code != http.StatusOK {
+		t.Fatalf("prompt status = %d: %s", wp.Code, wp.Body.String())
+	}
+	cmd, auth := daemon.last(t)
+	if cmd["type"] != "prompt" || cmd["content"] != "please re-run the tests" {
+		t.Fatalf("forwarded command = %+v, want a pi prompt", cmd)
+	}
+	if !strings.HasPrefix(auth, "Bearer ") {
+		t.Fatalf("forwarded Authorization = %q, want the session bearer", auth)
+	}
+
+	// Unknown session: 404.
+	if w := dispatchPost(t, h, "/internal/sessions/nope/prompt", "dispatch-secret", `{"prompt":"hi"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown session prompt = %d, want 404", w.Code)
+	}
+	// Closed session: 409 (the caller replies with the resume link).
+	if w := dispatchPost(t, h, "/internal/sessions/closed-1/prompt", "dispatch-secret", `{"prompt":"hi"}`); w.Code != http.StatusConflict {
+		t.Fatalf("closed session prompt = %d, want 409", w.Code)
+	}
+	// Sandbox gone (paused): 409 as well.
+	spawner.mu.Lock()
+	delete(spawner.running, meta.SessionID)
+	spawner.mu.Unlock()
+	if w := dispatchPost(t, h, "/internal/sessions/"+meta.SessionID+"/prompt", "dispatch-secret", `{"prompt":"hi"}`); w.Code != http.StatusConflict {
+		t.Fatalf("paused session prompt = %d, want 409", w.Code)
+	}
+	// Empty prompt is rejected before touching the daemon.
+	if w := dispatchPost(t, h, "/internal/sessions/nope/prompt", "dispatch-secret", `{"prompt":"  "}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty prompt = %d, want 400", w.Code)
+	}
+}
+
+// TestInternalDispatchCreateNoSpawner503 pins the fail-closed contract: a
+// server without a Spawner (the ingestor's own wiring shape) answers 503 on
+// the dispatch create endpoint rather than persisting a "starting" row.
+func TestInternalDispatchCreateNoSpawner503(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+	if w := dispatchPost(t, h, "/internal/sessions", "dispatch-secret", `{"size":"small"}`); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("create without spawner = %d, want 503", w.Code)
+	}
+}
+
+// TestDispatchClientInProcess covers the role=all parity path: with no web
+// URL configured, DispatchClient runs the same handler cores in-process
+// (create + prompt + error mapping), with no HTTP hop and no bearer gate.
+func TestDispatchClientInProcess(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := &fakeCmdDaemon{}
+	daemonSrv := daemon.handler(t)
+	spawner := &fakeSpawner{endpoint: daemonSrv.URL, running: map[string]bool{}}
+	seedClosedSession(t, store, "closed-1")
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	h := srv.Routes()
+	client := srv.Dispatch()
+
+	meta, err := client.CreateSession(context.Background(), hub.DispatchCreateRequest{
+		Name: "in-process", Repo: "o/r", Branch: "main", Size: "small",
+	})
+	if err != nil {
+		t.Fatalf("in-process create: %v", err)
+	}
+	if meta.SessionID == "" || meta.Status != sessions.StatusStarting {
+		t.Fatalf("unexpected metadata: %+v", meta)
+	}
+	spawner.waitSpawned(t, meta.SessionID)
+	waitForProvisioned(t, h, meta.SessionID, sessions.StatusActive)
+
+	if err := client.PromptSession(context.Background(), meta.SessionID, "ship it"); err != nil {
+		t.Fatalf("in-process prompt: %v", err)
+	}
+	cmd, _ := daemon.last(t)
+	if cmd["type"] != "prompt" || cmd["content"] != "ship it" {
+		t.Fatalf("forwarded command = %+v, want a pi prompt", cmd)
+	}
+
+	// Error mapping: unknown session and closed session surface the HTTP
+	// statuses the callers branch on.
+	var de *hub.DispatchError
+	err = client.PromptSession(context.Background(), "nope", "hi")
+	if !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("unknown session err = %v, want a 404 DispatchError", err)
+	}
+	err = client.PromptSession(context.Background(), "closed-1", "hi")
+	if !errors.As(err, &de) || de.Status != http.StatusConflict {
+		t.Fatalf("closed session err = %v, want a 409 DispatchError", err)
+	}
+}
+
+// TestDispatchClientRemote drives the split-topology path: DispatchClient
+// pointed at a web-tier internal listener authenticates with the dispatch
+// token and relays the hub's JSON errors as DispatchError.
+func TestDispatchClientRemote(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+	webSrv := httptest.NewServer(srv.Routes())
+	t.Cleanup(webSrv.Close)
+
+	client := hub.NewDispatchClient(srv, webSrv.URL, "dispatch-secret")
+	meta, err := client.CreateSession(context.Background(), hub.DispatchCreateRequest{Name: "remote", Size: "small"})
+	if err != nil {
+		t.Fatalf("remote create: %v", err)
+	}
+	if meta.SessionID == "" {
+		t.Fatalf("missing session id: %+v", meta)
+	}
+	spawner.waitSpawned(t, meta.SessionID)
+
+	// Wrong token on the remote path: 401 DispatchError.
+	bad := hub.NewDispatchClient(srv, webSrv.URL, "wrong")
+	_, err = bad.CreateSession(context.Background(), hub.DispatchCreateRequest{Size: "small"})
+	var de *hub.DispatchError
+	if !errors.As(err, &de) || de.Status != http.StatusUnauthorized {
+		t.Fatalf("remote wrong-token err = %v, want a 401 DispatchError", err)
+	}
+	// Empty dispatch token against a token-configured web tier: the client
+	// sends no bearer and the gate rejects 401.
+	empty := hub.NewDispatchClient(srv, webSrv.URL, "")
+	_, err = empty.CreateSession(context.Background(), hub.DispatchCreateRequest{Size: "small"})
+	if !errors.As(err, &de) || de.Status != http.StatusUnauthorized {
+		t.Fatalf("remote empty-token err = %v, want a 401 DispatchError", err)
+	}
+	// An inert web tier (no dispatch token configured): both dispatch
+	// routes answer 404, and the client relays that as a DispatchError.
+	inertSrv := hub.NewServer(hub.Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}})
+	inertWeb := httptest.NewServer(inertSrv.Routes())
+	t.Cleanup(inertWeb.Close)
+	inert := hub.NewDispatchClient(inertSrv, inertWeb.URL, "whatever")
+	_, err = inert.CreateSession(context.Background(), hub.DispatchCreateRequest{Size: "small"})
+	if !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("remote inert-web err = %v, want a 404 DispatchError", err)
+	}
+}

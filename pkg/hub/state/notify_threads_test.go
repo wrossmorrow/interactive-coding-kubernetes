@@ -44,6 +44,24 @@ func (f *fakeNotifyQuerier) QueryRow(_ context.Context, sql string, args ...any)
 	return f.row
 }
 
+// fakeKeyRow is a pgx.Row serving a single thread_key scan target (the
+// reverse lookup selects one column).
+type fakeKeyRow struct {
+	key string
+	err error
+}
+
+func (r *fakeKeyRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if len(dest) != 1 {
+		return errors.New("fakeKeyRow: expected one scan target")
+	}
+	*dest[0].(*string) = r.key
+	return nil
+}
+
 // fakeNotifyExecer records the SQL/args the upsert path sends.
 type fakeNotifyExecer struct {
 	sqls []string
@@ -94,6 +112,45 @@ func TestNotifyThreadLookupSQLShape(t *testing.T) {
 	q3 := &fakeNotifyQuerier{row: &fakeNotifyRow{err: boom}}
 	if _, _, _, err := lookupNotifyThread(ctx, q3, "sess-1", cutoff); !errors.Is(err, boom) {
 		t.Fatalf("lookup err = %v, want %v", err, boom)
+	}
+}
+
+// TestNotifyThreadLookupByThreadSQLShape pins the reverse lookup (issue
+// #532) without a live database: the query filters on (channel, thread_ts)
+// AND the caller-computed updated_at cutoff, an expired or absent row scans
+// as ok=false with a nil error, and real errors surface to the caller.
+func TestNotifyThreadLookupByThreadSQLShape(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cutoff := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	q := &fakeNotifyQuerier{row: &fakeKeyRow{key: "sess-1"}}
+	key, ok, err := lookupNotifyThreadByThread(ctx, q, "C1", "111.222", cutoff)
+	if err != nil || !ok || key != "sess-1" {
+		t.Fatalf("reverse lookup = (%q, %v, %v); want (sess-1, true, nil)", key, ok, err)
+	}
+	if len(q.sqls) != 1 || !strings.Contains(q.sqls[0], "notify_threads") ||
+		!strings.Contains(q.sqls[0], "thread_key") ||
+		!strings.Contains(q.sqls[0], "channel = $1") || !strings.Contains(q.sqls[0], "thread_ts = $2") ||
+		!strings.Contains(q.sqls[0], "updated_at >= $3") {
+		t.Fatalf("unexpected reverse-lookup SQL: %v", q.sqls)
+	}
+	if len(q.args) != 1 || len(q.args[0]) != 3 ||
+		q.args[0][0] != any("C1") || q.args[0][1] != any("111.222") || q.args[0][2] != any(cutoff) {
+		t.Fatalf("reverse-lookup args = %v, want [C1 111.222 cutoff]", q.args[0])
+	}
+
+	// An expired/absent row (pgx.ErrNoRows) is ok=false, never an error.
+	q2 := &fakeNotifyQuerier{row: &fakeKeyRow{err: pgx.ErrNoRows}}
+	if _, ok, err := lookupNotifyThreadByThread(ctx, q2, "C1", "111.222", cutoff); err != nil || ok {
+		t.Fatalf("absent reverse lookup = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+
+	// Query failures surface (the caller fails open).
+	boom := errors.New("boom")
+	q3 := &fakeNotifyQuerier{row: &fakeKeyRow{err: boom}}
+	if _, _, err := lookupNotifyThreadByThread(ctx, q3, "C1", "111.222", cutoff); !errors.Is(err, boom) {
+		t.Fatalf("reverse-lookup err = %v, want %v", err, boom)
 	}
 }
 
@@ -154,6 +211,32 @@ func TestMigration007CreatesNotifyThreads(t *testing.T) {
 	}
 }
 
+// TestMigration008CreatesReverseIndex pins the reverse-lookup migration's
+// identity (issue #532): version 8 exists among the embedded migrations and
+// creates the (channel, thread_ts) index on notify_threads (runMigrations
+// applies it alongside 001–007).
+func TestMigration008CreatesReverseIndex(t *testing.T) {
+	t.Parallel()
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, m := range migrations {
+		if m.version != 8 {
+			continue
+		}
+		found = true
+		if !strings.Contains(m.sql, "CREATE INDEX IF NOT EXISTS") ||
+			!strings.Contains(m.sql, "ON notify_threads (channel, thread_ts)") {
+			t.Errorf("migration %s does not create the (channel, thread_ts) index: %s", m.name, m.sql)
+		}
+	}
+	if !found {
+		t.Fatal("no migration version 8 found")
+	}
+}
+
 // TestNewPostgresNotifyThreadStoreSharesPool mirrors the board lock /
 // deployment store pool-sharing tests: the thread store must reuse the state
 // store's pool (pointer identity), fall back to the 7-day default TTL on
@@ -187,6 +270,9 @@ func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
 	if _, _, ok, err := s.Lookup(ctx, key); err != nil || ok {
 		t.Fatalf("absent Lookup = (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
+	if key2, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || ok || key2 != "" {
+		t.Fatalf("absent LookupByThread = (%q, %v, %v), want (\"\", false, nil)", key2, ok, err)
+	}
 	if err := s.Put(ctx, key, "C1", "111.222"); err != nil {
 		t.Fatal(err)
 	}
@@ -194,9 +280,22 @@ func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
 	if err != nil || !ok || channel != "C1" || ts != "111.222" {
 		t.Fatalf("Lookup = (%q, %q, %v, %v), want (C1, 111.222, true, nil)", channel, ts, ok, err)
 	}
+	// Reverse lookup (issue #532): the same (channel, thread_ts) pair
+	// resolves back to the correlation key.
+	if key2, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || !ok || key2 != key {
+		t.Fatalf("LookupByThread = (%q, %v, %v), want (%q, true, nil)", key2, ok, err, key)
+	}
 	// Upsert on the same key overwrites (re-root refresh), never duplicates.
 	if err := s.Put(ctx, key, "C2", "333.444"); err != nil {
 		t.Fatal(err)
+	}
+	// The re-root overwrote the row: the OLD (channel, thread_ts) pair no
+	// longer resolves (the reverse lookup follows the live mapping).
+	if key2, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || ok || key2 != "" {
+		t.Fatalf("stale-pair LookupByThread = (%q, %v, %v), want (\"\", false, nil)", key2, ok, err)
+	}
+	if key2, ok, err := s.LookupByThread(ctx, "C2", "333.444"); err != nil || !ok || key2 != key {
+		t.Fatalf("LookupByThread = (%q, %v, %v), want (%q, true, nil)", key2, ok, err, key)
 	}
 	channel, ts, ok, err = s.Lookup(ctx, key)
 	if err != nil || !ok || channel != "C2" || ts != "333.444" {
@@ -217,5 +316,8 @@ func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
 	}
 	if _, _, ok, err := s.Lookup(ctx, key); err != nil || ok {
 		t.Fatalf("expired Lookup = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+	if _, ok, err := s.LookupByThread(ctx, "C2", "333.444"); err != nil || ok {
+		t.Fatalf("expired LookupByThread = (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
 }
