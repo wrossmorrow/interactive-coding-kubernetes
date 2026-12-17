@@ -140,6 +140,9 @@ func (brokenThreadStore) Lookup(context.Context, string) (string, string, bool, 
 func (brokenThreadStore) LookupByThread(context.Context, string, string) (string, bool, error) {
 	return "", false, errors.New("store down")
 }
+func (brokenThreadStore) LookupAllByThread(context.Context, string, string) ([]string, error) {
+	return nil, errors.New("store down")
+}
 func (brokenThreadStore) Put(context.Context, string, string, string) error {
 	return errors.New("store down")
 }
@@ -156,6 +159,10 @@ func (s *recordingThreadStore) Lookup(ctx context.Context, key string) (string, 
 
 func (s *recordingThreadStore) LookupByThread(ctx context.Context, channel, threadTS string) (string, bool, error) {
 	return s.memory.LookupByThread(ctx, channel, threadTS)
+}
+
+func (s *recordingThreadStore) LookupAllByThread(ctx context.Context, channel, threadTS string) ([]string, error) {
+	return s.memory.LookupAllByThread(ctx, channel, threadTS)
 }
 
 func (s *recordingThreadStore) Put(ctx context.Context, key, channel, threadTS string) error {
@@ -632,6 +639,55 @@ func TestMemoryThreadStoreLookupByThread(t *testing.T) {
 	clock.Add(int64(2 * time.Hour / time.Second))
 	if key, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || ok || key != "" {
 		t.Fatalf("expired reverse lookup = (%q, %v, %v), want (\"\", false, nil)", key, ok, err)
+	}
+}
+
+// TestMemoryThreadStoreLookupAllByThread: the issue #593 variant of the
+// reverse lookup returns every live key mapped to the thread newest-first,
+// while LookupByThread keeps preferring the session key (#553 regression
+// pin). TTL semantics are shared: an expired entry is absent from both.
+func TestMemoryThreadStoreLookupAllByThread(t *testing.T) {
+	var clock atomic.Int64
+	now := func() time.Time { return time.Unix(clock.Load(), 0).UTC() }
+	s := newMemoryThreadStore(time.Hour, now)
+	ctx := context.Background()
+
+	if keys, err := s.LookupAllByThread(ctx, "C1", "111.222"); err != nil || len(keys) != 0 {
+		t.Fatalf("absent LookupAllByThread = (%v, %v), want (empty, nil)", keys, err)
+	}
+	// The issue #593 shape: planner session key, then the issue:/pr:
+	// planner-thread aliases, in that write order.
+	for _, k := range []string{"s-1", "issue:o/r#1", "pr:o/r#2"} {
+		if err := s.Put(ctx, k, "C1", "111.222"); err != nil {
+			t.Fatal(err)
+		}
+		clock.Add(60)
+	}
+	keys, err := s.LookupAllByThread(ctx, "C1", "111.222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"pr:o/r#2", "issue:o/r#1", "s-1"}
+	if len(keys) != len(want) {
+		t.Fatalf("LookupAllByThread = %v, want %v (newest-first)", keys, want)
+	}
+	for i := range want {
+		if keys[i] != want[i] {
+			t.Fatalf("LookupAllByThread = %v, want %v (newest-first)", keys, want)
+		}
+	}
+	// Regression pin (#553): the plain reverse lookup still returns the
+	// session key, so forwardThreadReply keeps working unchanged.
+	if key, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || !ok || key != "s-1" {
+		t.Fatalf("LookupByThread = (%q, %v, %v), want (s-1, true, nil)", key, ok, err)
+	}
+	// TTL expiry: expired entries drop out of both lookups.
+	clock.Add(int64(2 * time.Hour / time.Second))
+	if keys, err := s.LookupAllByThread(ctx, "C1", "111.222"); err != nil || len(keys) != 0 {
+		t.Fatalf("expired LookupAllByThread = (%v, %v), want (empty, nil)", keys, err)
+	}
+	if key, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || ok || key != "" {
+		t.Fatalf("expired LookupByThread = (%q, %v, %v), want (\"\", false, nil)", key, ok, err)
 	}
 }
 

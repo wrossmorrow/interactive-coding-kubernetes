@@ -105,6 +105,44 @@ func lookupNotifyThreadByThread(ctx context.Context, q notifyThreadQuerier, chan
 	return key, true, nil
 }
 
+// notifyThreadRowsQuerier is the multi-row read half of the pool surface
+// (*pgxpool.Pool and *pgxpool.Conn satisfy it); used by LookupAllByThread.
+type notifyThreadRowsQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// notifyThreadAllByThreadSQL is the issue #593 variant of the reverse
+// lookup: every live (unexpired) key mapped to (channel, thread_ts),
+// newest-first by updated_at. Target consumers (!solve/!fix/!create in
+// pkg/hub/slackbot) resolve the newest pr:/issue:/repo#N-shaped alias on a
+// /plan thread, where the plain LookupByThread deliberately returns the
+// session key. Same caller-computed TTL cutoff (never the DB clock) and the
+// same (channel, thread_ts) index from migrations/008_notify_threads_reverse_idx.sql.
+const notifyThreadAllByThreadSQL = `SELECT thread_key FROM notify_threads WHERE channel = $1 AND thread_ts = $2 AND updated_at >= $3
+ORDER BY updated_at DESC`
+
+// LookupAllByThread implements notify.ThreadStore's issue #593 reverse
+// lookup: an expired or absent thread yields an empty slice with a nil
+// error; real errors surface to the caller (which fails open).
+func (s *PostgresNotifyThreadStore) LookupAllByThread(ctx context.Context, channel, threadTS string) ([]string, error) {
+	return lookupNotifyThreadsByThread(ctx, s.pool, channel, threadTS, time.Now().Add(-s.ttl))
+}
+
+func lookupNotifyThreadsByThread(ctx context.Context, q notifyThreadRowsQuerier, channel, threadTS string, cutoff time.Time) ([]string, error) {
+	rows, err := q.Query(ctx, notifyThreadAllByThreadSQL, channel, threadTS, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	if keys == nil {
+		keys = []string{}
+	}
+	return keys, nil
+}
+
 // notifyThreadUpsertSQL is the trivially-keyed upsert: one row per
 // correlation key, last-write-wins on (channel, thread_ts), updated_at
 // bumped so the row's TTL restarts with every re-root.

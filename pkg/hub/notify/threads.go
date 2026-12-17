@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,15 @@ type ThreadStore interface {
 	// keep this implementable outside the package (pkg/hub/state
 	// satisfies it structurally without importing notify).
 	LookupByThread(ctx context.Context, channel, threadTS string) (key string, ok bool, err error)
+	// LookupAllByThread returns every live (unexpired) key mapped to the
+	// (channel, thread_ts) thread, newest-first by updated_at (ties broken
+	// lexicographically for determinism). Same TTL semantics as Lookup:
+	// expired or absent entries are excluded and errors never carry the
+	// webhook URL. Issue #593: a /plan thread accumulates a session key
+	// plus issue:/pr: alias keys; target consumers (!solve/!fix/!create)
+	// need the newest target-shaped key while LookupByThread deliberately
+	// keeps preferring the session key for reply forwarding.
+	LookupAllByThread(ctx context.Context, channel, threadTS string) (keys []string, err error)
 	// Put upserts the reference for key, (re)starting its TTL.
 	Put(ctx context.Context, key, channel, threadTS string) error
 }
@@ -122,6 +132,42 @@ func (s *memoryThreadStore) LookupByThread(_ context.Context, channel, threadTS 
 		return "", false, nil
 	}
 	return best, true, nil
+}
+
+// LookupAllByThread implements the issue #593 reverse lookup: every live key
+// mapped to (channel, thread_ts), newest-first by entry time (ties broken by
+// key for determinism). Expired entries are dropped on read, exactly like
+// LookupByThread; a thread with no live keys yields an empty slice and a nil
+// error.
+func (s *memoryThreadStore) LookupAllByThread(_ context.Context, channel, threadTS string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	type live struct {
+		key string
+		at  time.Time
+	}
+	var found []live
+	for k, e := range s.m {
+		if e.channel != channel || e.threadTS != threadTS {
+			continue
+		}
+		if s.now().Sub(e.at) >= s.ttl {
+			delete(s.m, k)
+			continue
+		}
+		found = append(found, live{key: k, at: e.at})
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].at.Equal(found[j].at) {
+			return found[i].key < found[j].key
+		}
+		return found[i].at.After(found[j].at)
+	})
+	keys := make([]string, 0, len(found))
+	for _, e := range found {
+		keys = append(keys, e.key)
+	}
+	return keys, nil
 }
 
 func (s *memoryThreadStore) Put(_ context.Context, key, channel, threadTS string) error {

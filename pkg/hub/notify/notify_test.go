@@ -3028,6 +3028,10 @@ func (e errThreadStore) LookupByThread(context.Context, string, string) (string,
 	return "", false, e.err
 }
 
+func (e errThreadStore) LookupAllByThread(context.Context, string, string) ([]string, error) {
+	return nil, e.err
+}
+
 func (e errThreadStore) Put(context.Context, string, string, string) error { return e.err }
 
 // TestPlannerSessionStartedUnconfiguredNotifierInert: with no sink

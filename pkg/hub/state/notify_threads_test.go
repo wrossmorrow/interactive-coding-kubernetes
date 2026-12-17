@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // fakeNotifyRow is a pgx.Row serving a canned (channel, thread_ts) pair.
@@ -73,6 +74,135 @@ func (f *fakeNotifyExecer) Exec(_ context.Context, sql string, args ...any) (pgc
 	f.sqls = append(f.sqls, sql)
 	f.args = append(f.args, args)
 	return pgconn.NewCommandTag("INSERT 0 1"), f.err
+}
+
+// fakeNotifyRows is a pgx.Rows serving canned single-column rows (the
+// LookupAllByThread SELECT thread_key result set).
+type fakeNotifyRows struct {
+	rows [][]any
+	idx  int
+	err  error
+}
+
+func (r *fakeNotifyRows) Next() bool {
+	if r.err != nil || r.idx >= len(r.rows) {
+		return false
+	}
+	r.idx++
+	return true
+}
+
+func (r *fakeNotifyRows) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if r.idx == 0 || r.idx > len(r.rows) {
+		return errors.New("fakeNotifyRows: Scan without a current row")
+	}
+	row := r.rows[r.idx-1]
+	if len(row) != len(dest) {
+		return errors.New("fakeNotifyRows: column count mismatch")
+	}
+	for i, d := range dest {
+		switch dst := d.(type) {
+		case *string:
+			v, ok := row[i].(string)
+			if !ok {
+				return errors.New("fakeNotifyRows: value is not a string")
+			}
+			*dst = v
+		default:
+			return errors.New("fakeNotifyRows: unsupported scan target")
+		}
+	}
+	return nil
+}
+
+func (r *fakeNotifyRows) Values() ([]any, error)        { return r.rows[r.idx-1], nil }
+func (r *fakeNotifyRows) RawValues() [][]byte           { return nil }
+func (r *fakeNotifyRows) Close()                        {}
+func (r *fakeNotifyRows) Err() error                    { return r.err }
+func (r *fakeNotifyRows) CommandTag() pgconn.CommandTag { return pgconn.NewCommandTag("SELECT 1") }
+func (r *fakeNotifyRows) FieldDescriptions() []pgconn.FieldDescription {
+	return nil
+}
+func (r *fakeNotifyRows) Conn() *pgx.Conn      { return nil }
+func (r *fakeNotifyRows) TypeMap() *pgtype.Map { return nil }
+
+// fakeNotifyRowQuerier records the SQL/args the LookupAllByThread path
+// sends and serves a canned row set (zero-infra substitute for
+// *pgxpool.Pool.Query).
+type fakeNotifyRowQuerier struct {
+	sqls     []string
+	args     [][]any
+	rows     [][]any
+	queryErr error
+	rowsErr  error
+}
+
+func (f *fakeNotifyRowQuerier) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.sqls = append(f.sqls, sql)
+	f.args = append(f.args, args)
+	if f.queryErr != nil {
+		return nil, f.queryErr
+	}
+	return &fakeNotifyRows{rows: f.rows, err: f.rowsErr}, nil
+}
+
+// TestNotifyThreadAllByThreadSQLShape pins the issue #593 reverse lookup
+// without a live database: the query filters on (channel, thread_ts) AND the
+// caller-computed updated_at cutoff, orders newest-first (ORDER BY
+// updated_at DESC — no LIMIT), an expired/absent thread yields an empty
+// result with a nil error, and query failures surface to the caller (which
+// fails open).
+func TestNotifyThreadAllByThreadSQLShape(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cutoff := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	q := &fakeNotifyRowQuerier{rows: [][]any{{"pr:o/r#2"}, {"issue:o/r#1"}, {"s-1"}}}
+	keys, err := lookupNotifyThreadsByThread(ctx, q, "C1", "111.222", cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"pr:o/r#2", "issue:o/r#1", "s-1"}
+	if len(keys) != len(want) {
+		t.Fatalf("LookupAllByThread rows = %v, want %v", keys, want)
+	}
+	for i := range want {
+		if keys[i] != want[i] {
+			t.Fatalf("LookupAllByThread rows = %v, want %v (result order preserved)", keys, want)
+		}
+	}
+	if len(q.sqls) != 1 || !strings.Contains(q.sqls[0], "notify_threads") ||
+		!strings.Contains(q.sqls[0], "SELECT thread_key") ||
+		!strings.Contains(q.sqls[0], "channel = $1") || !strings.Contains(q.sqls[0], "thread_ts = $2") ||
+		!strings.Contains(q.sqls[0], "updated_at >= $3") ||
+		!strings.Contains(q.sqls[0], "ORDER BY updated_at DESC") {
+		t.Fatalf("unexpected LookupAllByThread SQL: %v", q.sqls)
+	}
+	if len(q.args) != 1 || len(q.args[0]) != 3 ||
+		q.args[0][0] != any("C1") || q.args[0][1] != any("111.222") || q.args[0][2] != any(cutoff) {
+		t.Fatalf("LookupAllByThread args = %v, want [C1 111.222 cutoff]", q.args[0])
+	}
+
+	// An expired/absent thread yields an empty slice, never an error.
+	q2 := &fakeNotifyRowQuerier{}
+	keys2, err := lookupNotifyThreadsByThread(ctx, q2, "C1", "111.222", cutoff)
+	if err != nil || len(keys2) != 0 {
+		t.Fatalf("absent LookupAllByThread = (%v, %v), want (empty, nil)", keys2, err)
+	}
+
+	// Query and row-stream failures surface (the caller fails open).
+	boom := errors.New("boom")
+	q3 := &fakeNotifyRowQuerier{queryErr: boom}
+	if _, err := lookupNotifyThreadsByThread(ctx, q3, "C1", "111.222", cutoff); !errors.Is(err, boom) {
+		t.Fatalf("LookupAllByThread query err = %v, want %v", err, boom)
+	}
+	q4 := &fakeNotifyRowQuerier{rowsErr: boom}
+	if _, err := lookupNotifyThreadsByThread(ctx, q4, "C1", "111.222", cutoff); !errors.Is(err, boom) {
+		t.Fatalf("LookupAllByThread row err = %v, want %v", err, boom)
+	}
 }
 
 // TestNotifyThreadLookupSQLShape pins the lookup path without a live
