@@ -280,6 +280,21 @@ wakeup:
   githubTokenSecretName: ""
   githubTokenSecretKey: token
 
+# Auto-rerun of hard-failed automated sessions (issue #556 hub flags,
+# wired here): kinds lists the comma-separated session kinds whose
+# hard-failed automated sessions (missing verdict / error set / non-zero
+# exit code on the final archive) the hub re-runs via the GitHub Actions
+# rerun API. Empty kinds (default) disables the feature and keeps the
+# rendered args byte-identical; the render fails if kinds is set without
+# wakeup.githubAppSecretName, because the hub disables auto-rerun without a
+# GitHub App token provider. The GitHub App installation must also have
+# Actions: write permission on the target repos. maxAttempts is the total
+# GitHub Actions attempt count (original + hub-issued reruns) allowed per
+# run; 0 (or empty) leaves the hub flag default (2) in place.
+autoRerun:
+  kinds: ""
+  maxAttempts: 2
+
 # Sandbox Pod configuration passed to session-hub's K8sPodSpawner.
 sandbox:
   imageRepository: ghcr.io/wrossmorrow

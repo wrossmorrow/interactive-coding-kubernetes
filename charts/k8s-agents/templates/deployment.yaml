@@ -329,6 +329,24 @@ spec:
             {{- with ((.Values.sandbox.egress).sinkNamespace) }}
             - --k8s-egress-sink-namespace={{ . }}
             {{- end }}
+            {{- /* Auto-rerun (issue #561, hub flags from #557): kinds renders
+                   only when non-empty (kinds-off keeps the arg list
+                   byte-identical, the hub default) and max-attempts only
+                   when non-zero so the hub flag default applies. The hub
+                   disables auto-rerun without a GitHub App token provider,
+                   so kinds without wakeup.githubAppSecretName fails the
+                   render like the other misconfig guards above. */}}
+            {{- $autoRerunKinds := (((.Values.autoRerun).kinds) | default "") -}}
+            {{- if $autoRerunKinds }}
+            {{- if not ((.Values.wakeup).githubAppSecretName) }}
+            {{ fail "autoRerun.kinds requires wakeup.githubAppSecretName: the hub disables auto-rerun without a GitHub App token provider (the App installation must also have Actions: write on the target repos)" }}
+            {{- end }}
+            - --auto-rerun-kinds={{ $autoRerunKinds }}
+            {{- $autoRerunMaxAttempts := ((.Values.autoRerun).maxAttempts | default 0) | int }}
+            {{- if ne $autoRerunMaxAttempts 0 }}
+            - --auto-rerun-max-attempts={{ $autoRerunMaxAttempts }}
+            {{- end }}
+            {{- end }}
             {{- /* Wake polling stays single-process: the ingestor builds no
                    Spawner (delivery is impossible) and although web does build
                    one, N web replicas would duplicate every wake-up until
