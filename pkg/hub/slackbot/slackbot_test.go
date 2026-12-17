@@ -3,6 +3,7 @@ package slackbot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -821,6 +822,13 @@ func TestThreadReplyForwarding(t *testing.T) {
 	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	var logMu sync.Mutex
+	var logs []string
+	l.logf = func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
 	drive(t, l, "events_api", "e-reply", eventsAPI(messageEvent{
 		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "go ahead with the plan",
 	}))
@@ -828,14 +836,25 @@ func TestThreadReplyForwarding(t *testing.T) {
 		_, p := d.snapshot()
 		return len(p) == 1 && p[0].id == "sess-9" && p[0].prompt == "go ahead with the plan"
 	})
-	waitFor(t, "forward ack reply", func() bool {
-		for _, p := range slack.snapshot() {
-			if strings.Contains(p.Text, "Forwarded prompt") && p.ThreadTS == "333.444" {
+	waitFor(t, "forward logged", func() bool {
+		logMu.Lock()
+		defer logMu.Unlock()
+		for _, line := range logs {
+			if strings.Contains(line, "forwarded prompt to planner session sess-9") {
 				return true
 			}
 		}
 		return false
 	})
+	// The successful forward must not post a visible in-thread ack (issue
+	// #565): settle, then assert no "Forwarded prompt" chat.postMessage
+	// landed in the thread.
+	time.Sleep(100 * time.Millisecond)
+	for _, p := range slack.snapshot() {
+		if strings.Contains(p.Text, "Forwarded prompt") {
+			t.Fatalf("unexpected forward ack posted to Slack: %v", p)
+		}
+	}
 }
 
 func TestThreadReplyPausedSessionGetsResumeLink(t *testing.T) {
@@ -1018,13 +1037,15 @@ func TestEnvelopeDedupFIFOEviction(t *testing.T) {
 
 // TestThreadReplyPostFailureIsLogged pins that a failing chat.postMessage in
 // the thread-reply forward path is logged instead of silently dropped, so a
-// dead/missing bot token stays diagnosable.
+// dead/missing bot token stays diagnosable. The success path no longer posts
+// an ack (issue #565), so the failure path is exercised via a failed forward
+// whose error reply also cannot be posted.
 func TestThreadReplyPostFailureIsLogged(t *testing.T) {
 	slack := &slackFake{fail: true}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
 	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
-	d := &fakeDispatch{}
+	d := &fakeDispatch{promptErrs: []error{errors.New("daemon unavailable")}}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	var mu sync.Mutex
 	var logs []string
