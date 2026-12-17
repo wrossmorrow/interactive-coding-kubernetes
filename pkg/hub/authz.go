@@ -26,7 +26,9 @@ const (
 	PermRead
 	// PermWrite covers GitHub "write" collaboration.
 	PermWrite
-	// PermAdmin covers GitHub "admin"/"maintain" collaboration.
+	// PermAdmin covers GitHub "admin" collaboration ("maintain" maps to
+	// PermWrite: maintainers hold every write capability but not admin
+	// capabilities such as deleting the repository).
 	PermAdmin
 )
 
@@ -104,6 +106,9 @@ const (
 // Results are cached in memory per (username, owner, repo) with TTL for
 // positive results and a shorter TTL for denials. Concurrent cache misses
 // for the same key coalesce into a single upstream call (singleflight).
+// Denials caused by the leader caller's own context cancellation are not
+// cached (they say nothing about GitHub's answer), though the result is
+// still published to concurrent followers.
 type GitHubRepoAuthorizer struct {
 	tokens  TokenProvider
 	baseURL string
@@ -201,7 +206,13 @@ func (a *GitHubRepoAuthorizer) AuthorizeRepo(ctx context.Context, username, owne
 	}
 	now := time.Now()
 	a.pruneAuthzCacheLocked(now)
-	a.cache[key] = &authzEntry{perm: perm, allow: allow, expiresAt: now.Add(ttl)}
+	if ctx.Err() == nil {
+		// The leader's context was cancelled mid-fetch (e.g. an HTTP
+		// client disconnected). The resulting PermNone says nothing about
+		// GitHub's answer, so do not cache the denial — but still publish
+		// it to concurrent followers below (fail-closed either way).
+		a.cache[key] = &authzEntry{perm: perm, allow: allow, expiresAt: now.Add(ttl)}
+	}
 	delete(a.inflight, key)
 	a.mu.Unlock()
 
@@ -271,13 +282,16 @@ func (a *GitHubRepoAuthorizer) fetch(ctx context.Context, username, owner, repo 
 }
 
 // mapGitHubRepoPermission maps GitHub's permission strings:
-// admin/maintain → PermAdmin, write → PermWrite, triage/read → PermRead,
-// none/empty/unknown → PermNone.
+// admin → PermAdmin, maintain/write → PermWrite, triage/read → PermRead,
+// none/empty/unknown → PermNone. "maintain" is the second-highest tier:
+// maintainers hold every write capability but cannot delete the repo,
+// change visibility, or perform admin actions, so it maps to PermWrite
+// (least privilege) rather than PermAdmin.
 func mapGitHubRepoPermission(s string) RepoPermission {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "admin", "maintain":
+	case "admin":
 		return PermAdmin
-	case "write":
+	case "maintain", "write":
 		return PermWrite
 	case "triage", "read":
 		return PermRead

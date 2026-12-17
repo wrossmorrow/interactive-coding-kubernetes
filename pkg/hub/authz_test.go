@@ -106,7 +106,9 @@ func TestAuthzGitHubPermissionMapping(t *testing.T) {
 		want hub.RepoPermission
 	}{
 		{"admin", hub.PermAdmin},
-		{"maintain", hub.PermAdmin},
+		// "maintain" is least-privilege mapped to PermWrite: maintainers
+		// hold every write capability but no admin capabilities.
+		{"maintain", hub.PermWrite},
 		{"write", hub.PermWrite},
 		{"triage", hub.PermRead},
 		{"read", hub.PermRead},
@@ -296,6 +298,37 @@ func TestAuthzGitHubNegativeTTLShorterThanPositive(t *testing.T) {
 	_, _ = a.AuthorizeRepo(context.Background(), "alice", "o", "r")
 	if n := f.pathCalls(path); n != 2 {
 		t.Fatalf("calls after negative-TTL expiry = %d, want 2", n)
+	}
+}
+
+func TestAuthzLeaderCancellationNotCached(t *testing.T) {
+	t.Parallel()
+	f := newAuthzFakeGitHub(t)
+	f.mu.Lock()
+	f.delay = 200 * time.Millisecond
+	f.mu.Unlock()
+	// Long negative TTL: if a cancelled-leader denial were cached, the
+	// follow-up lookup would be served from it and never reach upstream.
+	a := hub.NewGitHubRepoAuthorizer(&authzFakeTokens{token: "ghs_test"}, f.server.URL, time.Minute, time.Hour)
+	const path = "/repos/o/r/collaborators/alice/permission"
+
+	// The leader cancels its own context mid-fetch (e.g. an HTTP client
+	// disconnect): fail closed for this caller.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+	if perm, ok := a.AuthorizeRepo(ctx, "alice", "o", "r"); perm != hub.PermNone || ok {
+		t.Fatalf("cancelled AuthorizeRepo = (%v, %v), want (PermNone, false)", perm, ok)
+	}
+	// The cancellation denial must NOT be cached: an unrelated caller
+	// with a fresh context still reaches upstream and gets the real grant.
+	if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermRead || !ok {
+		t.Fatalf("follow-up AuthorizeRepo = (%v, %v), want (PermRead, true)", perm, ok)
+	}
+	if n := f.pathCalls(path); n != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (cancellation must not be cached)", n)
 	}
 }
 
