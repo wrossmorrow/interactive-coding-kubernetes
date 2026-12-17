@@ -80,8 +80,9 @@ func (f *fakeTokens) Token(context.Context) (string, error) { return f.token, f.
 
 // memThreads is a test ThreadStore (same shape the real stores implement).
 type memThreads struct {
-	mu sync.Mutex
-	m  map[string][2]string // key -> (channel, threadTS)
+	mu    sync.Mutex
+	order []string             // first-insertion order (oldest first); re-Put does not reorder
+	m     map[string][2]string // key -> (channel, threadTS)
 }
 
 func newMemThreads() *memThreads { return &memThreads{m: map[string][2]string{}} }
@@ -89,6 +90,9 @@ func newMemThreads() *memThreads { return &memThreads{m: map[string][2]string{}}
 func (s *memThreads) Put(_ context.Context, key, channel, threadTS string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.m[key]; !ok {
+		s.order = append(s.order, key)
+	}
 	s.m[key] = [2]string{channel, threadTS}
 	return nil
 }
@@ -103,12 +107,41 @@ func (s *memThreads) Lookup(_ context.Context, key string) (string, string, bool
 func (s *memThreads) LookupByThread(_ context.Context, channel, threadTS string) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Mirror the real stores (issue #553): the least "#"-containing key
+	// wins, lexicographic smallest within each class.
+	var best string
+	bestPref, found := 0, false
 	for k, e := range s.m {
-		if e[0] == channel && e[1] == threadTS {
-			return k, true, nil
+		if e[0] != channel || e[1] != threadTS {
+			continue
+		}
+		pref := 1
+		if !strings.Contains(k, "#") {
+			pref = 0
+		}
+		if !found || pref < bestPref || (pref == bestPref && k < best) {
+			best, bestPref, found = k, pref, true
 		}
 	}
-	return "", false, nil
+	if !found {
+		return "", false, nil
+	}
+	return best, true, nil
+}
+
+// LookupAllByThread returns every key mapped to the thread newest-first
+// (reverse insertion order: the fake's Put order stands in for updated_at).
+func (s *memThreads) LookupAllByThread(_ context.Context, channel, threadTS string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var keys []string
+	for i := len(s.order) - 1; i >= 0; i-- {
+		k := s.order[i]
+		if e, ok := s.m[k]; ok && e[0] == channel && e[1] == threadTS {
+			keys = append(keys, k)
+		}
+	}
+	return keys, nil
 }
 
 func (s *memThreads) get(key string) ([2]string, bool) {
@@ -1088,6 +1121,117 @@ func TestBangCreateUnresolvableThreadUsage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBangCommandsOnAliasedPlanThread pins issue #593: a /plan thread that
+// accumulates the planner session key plus issue:/pr: alias keys (the shape
+// notify.mirrorIssueThread and PR mirroring produce) must resolve bare
+// !solve/!fix/!create via the NEWEST target key (pr:o/r#2), while a plain
+// reply still forwards to the planner session (s-1) unchanged.
+func TestBangCommandsOnAliasedPlanThread(t *testing.T) {
+	newAliasedThreads := func(t *testing.T) *memThreads {
+		t.Helper()
+		th := newMemThreads()
+		// Insertion order stands in for updated_at: oldest first.
+		for _, k := range []string{"s-1", "issue:o/r#1", "pr:o/r#2"} {
+			if err := th.Put(context.Background(), k, "C1", "222.333"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return th
+	}
+
+	t.Run("plain reply still forwards to planner session", func(t *testing.T) {
+		slack := &slackFake{}
+		srv := newFakeServer(t, slack)
+		gh := &githubFake{}
+		ghSrv := httptest.NewServer(gh.handler(t))
+		defer ghSrv.Close()
+		d := &fakeDispatch{}
+		l := newTestListener(t, srv.URL, ghSrv.URL, d, newAliasedThreads(t), &fakeTokens{token: "ghs_test"}, "U1")
+		drive(t, l, "events_api", "e-aliased-plain", eventsAPI(messageEvent{
+			User: "U1", Channel: "C1", ThreadTS: "222.333", TS: "222.334", Text: "sounds good, go ahead",
+		}))
+		waitFor(t, "prompt forward to planner session", func() bool {
+			_, p := d.snapshot()
+			return len(p) == 1 && p[0].id == "s-1" && p[0].prompt == "sounds good, go ahead"
+		})
+		if got := gh.snapshot(); len(got) != 0 {
+			t.Fatalf("plain reply posted github comments: %v", got)
+		}
+	})
+
+	for _, tc := range []struct{ name, text, wantBody string }{
+		{"solve", "!solve do it", "/solve\ndo it"},
+		{"fix", "!fix do it", "/fix\ndo it"},
+	} {
+		t.Run("bare "+tc.name+" resolves the newest target key", func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			gh := &githubFake{}
+			ghSrv := httptest.NewServer(gh.handler(t))
+			defer ghSrv.Close()
+			d := &fakeDispatch{}
+			l := newTestListener(t, srv.URL, ghSrv.URL, d, newAliasedThreads(t), &fakeTokens{token: "ghs_test"}, "U1")
+			drive(t, l, "events_api", "e-aliased-bang-"+tc.name, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "222.333", TS: "222.334", Text: tc.text,
+			}))
+			waitFor(t, "github comment from bare bang command", func() bool { return len(gh.snapshot()) == 1 })
+			c := gh.snapshot()[0]
+			// The newest target key (pr:o/r#2) wins, not the session key
+			// (unresolvable) nor the older issue:o/r#1 alias.
+			want := ghComment{Repo: "o/r", Num: 2, Body: tc.wantBody}
+			if c != want {
+				t.Fatalf("comment = %+v, want %+v", c, want)
+			}
+			if _, p := d.snapshot(); len(p) != 0 {
+				t.Fatalf("bare bang command forwarded planner prompts: %v", p)
+			}
+		})
+	}
+
+	t.Run("bare create resolves repo from the alias", func(t *testing.T) {
+		slack := &slackFake{}
+		srv := newFakeServer(t, slack)
+		gh := &githubFake{}
+		ghSrv := httptest.NewServer(gh.handler(t))
+		defer ghSrv.Close()
+		l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, newAliasedThreads(t), &fakeTokens{token: "ghs_test"}, "U1")
+		drive(t, l, "events_api", "e-aliased-create", eventsAPI(messageEvent{
+			User: "U1", Channel: "C1", ThreadTS: "222.333", TS: "222.334", Text: "!create Title from alias",
+		}))
+		waitFor(t, "github issue create", func() bool { return len(gh.snapshotIssues()) == 1 })
+		iss := gh.snapshotIssues()[0]
+		want := ghIssue{Repo: "o/r", Num: 1, Title: "Title from alias"}
+		if iss != want {
+			t.Fatalf("issue = %+v, want %+v", iss, want)
+		}
+	})
+
+	t.Run("session-only thread still cannot resolve !solve", func(t *testing.T) {
+		slack := &slackFake{}
+		srv := newFakeServer(t, slack)
+		gh := &githubFake{}
+		ghSrv := httptest.NewServer(gh.handler(t))
+		defer ghSrv.Close()
+		th := newMemThreads()
+		_ = th.Put(context.Background(), "s-1", "C1", "777.888")
+		l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
+		drive(t, l, "events_api", "e-session-only-solve", eventsAPI(messageEvent{
+			User: "U1", Channel: "C1", ThreadTS: "777.888", TS: "777.889", Text: "!solve do it",
+		}))
+		waitFor(t, "not-correlated notice in thread", func() bool {
+			for _, p := range slack.snapshot() {
+				if strings.Contains(p.Text, "not correlated to a repo#N") && p.ThreadTS == "777.888" {
+					return true
+				}
+			}
+			return false
+		})
+		if got := gh.snapshot(); len(got) != 0 {
+			t.Fatalf("session-only !solve posted github comments: %v", got)
+		}
+	})
 }
 
 // TestSlashCreateForm: /create works like the bang form; the synchronous ack

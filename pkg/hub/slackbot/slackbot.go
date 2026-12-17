@@ -852,17 +852,14 @@ func (l *Listener) runCreate(ctx context.Context, userID, channel, threadTS, tex
 			fail(usage)
 			return
 		}
-		key, ok, lerr := l.threads.LookupByThread(ctx, channel, threadTS)
+		key, _, lerr := l.targetThreadKey(ctx, channel, threadTS)
 		if lerr != nil {
 			fail("thread lookup failed: " + lerr.Error())
 			return
 		}
-		if !ok {
-			fail(usage)
-			return
-		}
 		// Only pr:/issue:/repo#N-shaped keys are a repo target; a
-		// session-keyed thread (a /plan root) is not, so it falls to usage.
+		// session-keyed thread (a /plan root) has no target key, so it
+		// falls to usage.
 		r, _, ok := parseRepoKey(key)
 		if !ok {
 			fail(usage)
@@ -923,11 +920,11 @@ func (l *Listener) resolveTarget(ctx context.Context, channel, threadTS, action,
 	if threadTS == "" || l.threads == nil {
 		return "", 0, "", errors.New(usage)
 	}
-	key, ok, lerr := l.threads.LookupByThread(ctx, channel, threadTS)
+	key, anyKey, lerr := l.targetThreadKey(ctx, channel, threadTS)
 	if lerr != nil {
 		return "", 0, "", fmt.Errorf("thread lookup failed: %w", lerr)
 	}
-	if !ok {
+	if !anyKey {
 		return "", 0, "", errors.New(usage)
 	}
 	r, n, ok := parseRepoKey(key)
@@ -935,6 +932,27 @@ func (l *Listener) resolveTarget(ctx context.Context, channel, threadTS, action,
 		return "", 0, "", errors.New("this thread is not correlated to a repo#N; use /" + action + " <repo>#<n> [guidance]")
 	}
 	return r, n, text, nil
+}
+
+// targetThreadKey resolves the newest target key (pr:/issue:/repo#N shape)
+// among every live key mapped to (channel, threadTS) (issue #593): a /plan
+// thread accumulates the planner session key plus issue:/pr: alias keys, and
+// LookupByThread deliberately prefers the session key for reply forwarding —
+// !solve/!fix/!create must instead pick the newest key parseRepoKey accepts.
+// The returned key is "" and anyKey reports whether the thread maps to any
+// live key at all, so callers can tell "uncorrelated" (usage) from
+// "session-keyed only" (not a repo target).
+func (l *Listener) targetThreadKey(ctx context.Context, channel, threadTS string) (key string, anyKey bool, err error) {
+	keys, err := l.threads.LookupAllByThread(ctx, channel, threadTS)
+	if err != nil {
+		return "", false, err
+	}
+	for _, k := range keys { // newest-first
+		if _, _, ok := parseRepoKey(k); ok {
+			return k, true, nil
+		}
+	}
+	return "", len(keys) > 0, nil
 }
 
 // parseTarget parses "<repo>#<n> [guidance]" (the number token must be
