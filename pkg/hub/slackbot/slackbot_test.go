@@ -265,7 +265,15 @@ func (g *githubFake) snapshotIssues() []ghIssue {
 // newTestListener wires a Listener against the fakes with short wait budgets.
 func newTestListener(t *testing.T, slackURL, ghURL string, d Dispatcher, th notify.ThreadStore, tokens TokenProvider, allowed string) *Listener {
 	t.Helper()
-	l, err := New(Config{
+	return newTestListenerCfg(t, slackURL, ghURL, d, th, tokens, allowed, nil)
+}
+
+// newTestListenerCfg is newTestListener with a hook for extra Config fields
+// (user map, repo-scope authorizer, session-repo seam) used by the
+// issue-#584 authz tests.
+func newTestListenerCfg(t *testing.T, slackURL, ghURL string, d Dispatcher, th notify.ThreadStore, tokens TokenProvider, allowed string, extra func(*Config)) *Listener {
+	t.Helper()
+	cfg := Config{
 		AppToken:            "xapp-test",
 		BotToken:            "xoxb-test",
 		Channel:             "C1",
@@ -279,7 +287,11 @@ func newTestListener(t *testing.T, slackURL, ghURL string, d Dispatcher, th noti
 		PromptRetryInterval: 5 * time.Millisecond,
 		PromptWaitTimeout:   500 * time.Millisecond,
 		Logf:                func(string, ...any) {},
-	})
+	}
+	if extra != nil {
+		extra(&cfg)
+	}
+	l, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1524,5 +1536,307 @@ func TestOneLineTruncationIsASCIISafe(t *testing.T) {
 	}
 	if got := oneLine("short", 60); got != "short" {
 		t.Fatalf("oneLine passthrough = %q", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// repo-scope enforcement (issue #584): Slack user→GitHub login mapping +
+// RepoAuthorizer gating of every command form
+// ---------------------------------------------------------------------------
+
+// fakeAuthorizer is a test RepoAuthorizer serving a fixed verdict and
+// recording every (user, repo) lookup.
+type fakeAuthorizer struct {
+	mu    sync.Mutex
+	perm  hub.RepoPermission
+	ok    bool
+	calls []string
+}
+
+func (f *fakeAuthorizer) AuthorizeRepo(_ context.Context, username, owner, repo string) (hub.RepoPermission, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, username+" "+owner+"/"+repo)
+	return f.perm, f.ok
+}
+
+func (f *fakeAuthorizer) snapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+// authzHarness wires a listener with the user-map/authorizer/session-repo
+// seams against the shared fakes: "pr:o/r#7" resolves thread 222.333 for
+// bare !solve/!fix, and session "sess-9" (thread 333.444) maps to repo o/r.
+type authzHarness struct {
+	l     *Listener
+	d     *fakeDispatch
+	th    *memThreads
+	slack *slackFake
+	gh    *githubFake
+	az    *fakeAuthorizer
+	srv   string
+}
+
+func newAuthzHarness(t *testing.T, userMap string, az *fakeAuthorizer) *authzHarness {
+	t.Helper()
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	gh := &githubFake{}
+	ghSrv := httptest.NewServer(gh.handler(t))
+	t.Cleanup(ghSrv.Close)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "222.333")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{nextSession: "sess-new"}
+	h := &authzHarness{d: d, th: th, slack: slack, gh: gh, az: az, srv: srv.URL}
+	h.l = newTestListenerCfg(t, srv.URL, ghSrv.URL, d, th, &fakeTokens{token: "ghs_test"}, "U1,U2", func(c *Config) {
+		c.UserMap = userMap
+		if az != nil {
+			// Leave the interface nil (not a typed nil) when enforcement is off.
+			c.Authorizer = az
+		}
+		c.SessionRepo = func(_ context.Context, id string) (string, bool) {
+			if id == "sess-9" {
+				return "o/r", true
+			}
+			return "", false
+		}
+	})
+	return h
+}
+
+// slash drives one slash command with the response_url pointed at the fake
+// (so ephemeral denial replies are recorded).
+func (h *authzHarness) slash(t *testing.T, user, cmd, text string) {
+	p := slashPayloadFor(user, cmd, text, "")
+	p["response_url"] = h.srv + "/ephemeral"
+	drive(t, h.l, "slash_commands", "e-slash-"+cmd+strings.ReplaceAll(text, " ", "-"), p)
+}
+
+// message drives one in-thread message event (bang commands / thread replies).
+func (h *authzHarness) message(t *testing.T, user, threadTS, text string) {
+	drive(t, h.l, "events_api", "e-msg-"+threadTS+"-"+strings.ReplaceAll(text, " ", "-"), eventsAPI(messageEvent{
+		User: user, Channel: "C1", ThreadTS: threadTS, TS: "999.001", Text: text,
+	}))
+}
+
+// awaitDeny waits for the denial notice (ephemeral on the slash paths, an
+// in-thread post on the message paths) and then pins that no session was
+// created, no prompt dispatched, and no GitHub call fired.
+func (h *authzHarness) awaitDeny(t *testing.T, want string) {
+	t.Helper()
+	waitFor(t, "denial notice "+strconv.Quote(want), func() bool {
+		h.slack.mu.Lock()
+		defer h.slack.mu.Unlock()
+		for _, e := range h.slack.ephem {
+			if e == want {
+				return true
+			}
+		}
+		for _, p := range h.slack.posts {
+			if p.Text == want {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(50 * time.Millisecond) // let any (forbidden) side effects land
+	creates, prompts := h.d.snapshot()
+	if len(creates) != 0 || len(prompts) != 0 {
+		t.Fatalf("denied command fired dispatch: creates=%v prompts=%v", creates, prompts)
+	}
+	if got := h.gh.snapshot(); len(got) != 0 {
+		t.Fatalf("denied command posted github comments: %v", got)
+	}
+	if got := h.gh.snapshotIssues(); len(got) != 0 {
+		t.Fatalf("denied command created github issues: %v", got)
+	}
+	for _, p := range h.slack.snapshot() {
+		if p.Text != want {
+			t.Fatalf("unexpected chat post after denial: %+v", p)
+		}
+	}
+}
+
+const unmappedDenyMsg = "not authorized: no GitHub login mapped for your Slack user"
+
+// authzCmd is one command form driven through the harness.
+type authzCmd struct {
+	name string
+	run  func(t *testing.T, h *authzHarness, user string)
+}
+
+var authzCmds = []authzCmd{
+	{"/plan", func(t *testing.T, h *authzHarness, u string) { h.slash(t, u, "/plan", "o/r fix the flaky test") }},
+	{"/solve", func(t *testing.T, h *authzHarness, u string) { h.slash(t, u, "/solve", "o/r#42 please hurry") }},
+	{"/fix", func(t *testing.T, h *authzHarness, u string) { h.slash(t, u, "/fix", "o/r#42") }},
+	{"!solve", func(t *testing.T, h *authzHarness, u string) {
+		h.message(t, u, "222.333", "!solve o/r#42 please hurry")
+	}},
+	{"/create", func(t *testing.T, h *authzHarness, u string) { h.slash(t, u, "/create", "o/r a title") }},
+	{"/audit", func(t *testing.T, h *authzHarness, u string) { h.slash(t, u, "/audit", "o/r") }},
+	{"thread reply", func(t *testing.T, h *authzHarness, u string) { h.message(t, u, "333.444", "keep going on the plan") }},
+}
+
+// TestRepoScopeUnmappedDeniedEveryCommand: with enforcement on, an unmapped
+// allowlisted sender is denied every command form before any session
+// creation, thread recording, or GitHub/authorizer call.
+func TestRepoScopeUnmappedDeniedEveryCommand(t *testing.T) {
+	for _, tc := range authzCmds {
+		t.Run(tc.name, func(t *testing.T) {
+			az := &fakeAuthorizer{perm: hub.PermAdmin, ok: true} // would allow if consulted
+			h := newAuthzHarness(t, "", az)
+			tc.run(t, h, "U2")
+			h.awaitDeny(t, unmappedDenyMsg)
+			if got := az.snapshot(); len(got) != 0 {
+				t.Fatalf("authorizer consulted for unmapped sender: %v", got)
+			}
+		})
+	}
+}
+
+// TestRepoScopeMappedDeniedEveryCommand: a mapped sender without the
+// required permission is denied every command form with the
+// existence-hiding "not authorized for <repo>" reply.
+func TestRepoScopeMappedDeniedEveryCommand(t *testing.T) {
+	for _, tc := range authzCmds {
+		t.Run(tc.name, func(t *testing.T) {
+			az := &fakeAuthorizer{perm: hub.PermNone, ok: false}
+			h := newAuthzHarness(t, "U1:alice", az)
+			tc.run(t, h, "U1")
+			h.awaitDeny(t, "not authorized for o/r")
+		})
+	}
+}
+
+// TestRepoScopeReadonlyCanPlanNotWrite: a PermRead grant satisfies the
+// read commands (/plan, /audit) but not the write commands (/solve, /fix,
+// !solve, /create, thread replies).
+func TestRepoScopeReadonlyCanPlanNotWrite(t *testing.T) {
+	t.Run("/plan proceeds", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermRead, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		h.slash(t, "U1", "/plan", "o/r fix the flaky test")
+		waitFor(t, "planner session creation", func() bool {
+			creates, _ := h.d.snapshot()
+			return len(creates) == 1
+		})
+		if got := az.snapshot(); len(got) == 0 || got[0] != "alice o/r" {
+			t.Fatalf("authorizer calls = %v, want one 'alice o/r' lookup", got)
+		}
+	})
+	t.Run("/audit proceeds", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermRead, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		h.slash(t, "U1", "/audit", "o/r")
+		waitFor(t, "audit session creation", func() bool {
+			creates, _ := h.d.snapshot()
+			return len(creates) == 1
+		})
+	})
+	for _, tc := range []authzCmd{
+		authzCmds[1], // /solve
+		authzCmds[2], // /fix
+		authzCmds[3], // !solve
+		authzCmds[4], // /create
+		authzCmds[6], // thread reply
+	} {
+		t.Run(tc.name+" denied", func(t *testing.T) {
+			az := &fakeAuthorizer{perm: hub.PermRead, ok: true}
+			h := newAuthzHarness(t, "U1:alice", az)
+			tc.run(t, h, "U1")
+			h.awaitDeny(t, "not authorized for o/r")
+		})
+	}
+}
+
+// TestRepoScopeOffKeepsCurrentBehavior: with no authorizer configured,
+// unmapped senders keep today's allowlist-only behavior, and the GitHub
+// payload carries no attribution for unmapped senders.
+func TestRepoScopeOffKeepsCurrentBehavior(t *testing.T) {
+	t.Run("unmapped solves without attribution", func(t *testing.T) {
+		h := newAuthzHarness(t, "U1:alice", nil)
+		h.slash(t, "U2", "/solve", "o/r#42 please hurry")
+		waitFor(t, "github comment", func() bool { return len(h.gh.snapshot()) == 1 })
+		c := h.gh.snapshot()[0]
+		if c.Body != "/solve\nplease hurry" {
+			t.Fatalf("comment body = %q, want the unattributed body", c.Body)
+		}
+	})
+	t.Run("mapped solves with attribution", func(t *testing.T) {
+		h := newAuthzHarness(t, "U1:alice", nil)
+		h.slash(t, "U1", "/solve", "o/r#42 please hurry")
+		waitFor(t, "github comment", func() bool { return len(h.gh.snapshot()) == 1 })
+		c := h.gh.snapshot()[0]
+		want := "Requested by @alice via Slack.\n\n/solve\nplease hurry"
+		if c.Body != want {
+			t.Fatalf("comment body = %q, want %q", c.Body, want)
+		}
+	})
+	t.Run("mapped fix attributes without guidance", func(t *testing.T) {
+		h := newAuthzHarness(t, "U1:alice", nil)
+		h.message(t, "U1", "222.333", "!fix")
+		waitFor(t, "github comment", func() bool { return len(h.gh.snapshot()) == 1 })
+		c := h.gh.snapshot()[0]
+		want := "Requested by @alice via Slack.\n\n/fix"
+		if c.Body != want {
+			t.Fatalf("comment body = %q, want %q", c.Body, want)
+		}
+	})
+}
+
+// TestRepoScopeAllowedWriteProceeds: a mapped sender with PermWrite runs
+// /solve through to the GitHub comment, with @login attribution.
+func TestRepoScopeAllowedWriteProceeds(t *testing.T) {
+	az := &fakeAuthorizer{perm: hub.PermWrite, ok: true}
+	h := newAuthzHarness(t, "U1:alice", az)
+	h.slash(t, "U1", "/solve", "o/r#42 please hurry")
+	waitFor(t, "github comment", func() bool { return len(h.gh.snapshot()) == 1 })
+	c := h.gh.snapshot()[0]
+	want := "Requested by @alice via Slack.\n\n/solve\nplease hurry"
+	if c.Body != want {
+		t.Fatalf("comment body = %q, want %q", c.Body, want)
+	}
+	if got := az.snapshot(); len(got) == 0 || got[0] != "alice o/r" {
+		t.Fatalf("authorizer calls = %v, want one 'alice o/r' lookup", got)
+	}
+}
+
+// TestRepoScopeThreadReplyProceeds: a mapped PermWrite sender's plain reply
+// in a planner session thread forwards to the daemon as today.
+func TestRepoScopeThreadReplyProceeds(t *testing.T) {
+	az := &fakeAuthorizer{perm: hub.PermWrite, ok: true}
+	h := newAuthzHarness(t, "U1:alice", az)
+	h.message(t, "U1", "333.444", "keep going on the plan")
+	waitFor(t, "prompt forwarded", func() bool {
+		_, prompts := h.d.snapshot()
+		return len(prompts) == 1 && prompts[0].id == "sess-9"
+	})
+}
+
+// TestNewUserMapParsing pins the startup validation: malformed entries
+// (missing colon, empty member ID or empty login) fail New, well-formed
+// entries (with whitespace padding and an empty trailing entry) parse.
+func TestNewUserMapParsing(t *testing.T) {
+	d := &fakeDispatch{}
+	for _, bad := range []string{"alice", "U1:", ":alice", "U1:  ,U2:bob"} {
+		if _, err := New(Config{AppToken: "xapp-test", Channel: "C1", Dispatch: d, UserMap: bad}); err == nil {
+			t.Fatalf("New accepted malformed UserMap %q", bad)
+		}
+	}
+	l, err := New(Config{AppToken: "xapp-test", Channel: "C1", Dispatch: d, UserMap: " U1 : alice ,U2:bob,"})
+	if err != nil || l == nil {
+		t.Fatalf("New = (%v, %v), want a listener", l, err)
+	}
+	if login, ok := l.githubLoginFor("U1"); !ok || login != "alice" {
+		t.Fatalf("githubLoginFor(U1) = (%q, %v), want (alice, true)", login, ok)
+	}
+	if login, ok := l.githubLoginFor("U2"); !ok || login != "bob" {
+		t.Fatalf("githubLoginFor(U2) = (%q, %v), want (bob, true)", login, ok)
+	}
+	if _, ok := l.githubLoginFor("U9"); ok {
+		t.Fatal("githubLoginFor(U9) = ok, want unmapped")
 	}
 }

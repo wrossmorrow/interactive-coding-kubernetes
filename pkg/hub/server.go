@@ -897,6 +897,18 @@ func (s *Server) LatestTag(repo string) (string, bool) {
 	return strings.TrimSpace(tag), ok && strings.TrimSpace(tag) != ""
 }
 
+// SessionRepo resolves the repository a session targets ("" / false for an
+// unknown session or a zero-repo session). The Slack listener's repo-scope
+// enforcement (issue #584) checks planner-thread reply forwarding against
+// the mapped session's repo.
+func (s *Server) SessionRepo(ctx context.Context, id string) (string, bool) {
+	meta, err := s.loadMetadata(ctx, id)
+	if err != nil || meta == nil {
+		return "", false
+	}
+	return strings.TrimSpace(meta.Repo), strings.TrimSpace(meta.Repo) != ""
+}
+
 // SetGitHubWebhookHandler attaches the webhook event hook (the seam a board
 // push-path consumer uses to receive verified GitHub webhook events).
 // Safe to call with nil.
