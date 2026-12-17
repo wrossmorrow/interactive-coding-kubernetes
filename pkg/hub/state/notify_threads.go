@@ -113,13 +113,15 @@ type notifyThreadRowsQuerier interface {
 
 // notifyThreadAllByThreadSQL is the issue #593 variant of the reverse
 // lookup: every live (unexpired) key mapped to (channel, thread_ts),
-// newest-first by updated_at. Target consumers (!solve/!fix/!create in
+// newest-first by updated_at (ties broken lexicographically by thread_key
+// for determinism, matching the memory store and the ThreadStore contract).
+// Target consumers (!solve/!fix/!create in
 // pkg/hub/slackbot) resolve the newest pr:/issue:/repo#N-shaped alias on a
 // /plan thread, where the plain LookupByThread deliberately returns the
 // session key. Same caller-computed TTL cutoff (never the DB clock) and the
 // same (channel, thread_ts) index from migrations/008_notify_threads_reverse_idx.sql.
 const notifyThreadAllByThreadSQL = `SELECT thread_key FROM notify_threads WHERE channel = $1 AND thread_ts = $2 AND updated_at >= $3
-ORDER BY updated_at DESC`
+ORDER BY updated_at DESC, thread_key`
 
 // LookupAllByThread implements notify.ThreadStore's issue #593 reverse
 // lookup: an expired or absent thread yields an empty slice with a nil

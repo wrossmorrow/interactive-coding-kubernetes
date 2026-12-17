@@ -81,7 +81,7 @@ func (f *fakeTokens) Token(context.Context) (string, error) { return f.token, f.
 // memThreads is a test ThreadStore (same shape the real stores implement).
 type memThreads struct {
 	mu    sync.Mutex
-	order []string             // insertion order (oldest first), refreshed on re-Put
+	order []string             // first-insertion order (oldest first); re-Put does not reorder
 	m     map[string][2]string // key -> (channel, threadTS)
 }
 

@@ -151,8 +151,9 @@ func (f *fakeNotifyRowQuerier) Query(_ context.Context, sql string, args ...any)
 
 // TestNotifyThreadAllByThreadSQLShape pins the issue #593 reverse lookup
 // without a live database: the query filters on (channel, thread_ts) AND the
-// caller-computed updated_at cutoff, orders newest-first (ORDER BY
-// updated_at DESC — no LIMIT), an expired/absent thread yields an empty
+// caller-computed updated_at cutoff, orders newest-first with a
+// deterministic tie-break (ORDER BY updated_at DESC, thread_key — no
+// LIMIT), an expired/absent thread yields an empty
 // result with a nil error, and query failures surface to the caller (which
 // fails open).
 func TestNotifyThreadAllByThreadSQLShape(t *testing.T) {
@@ -178,7 +179,7 @@ func TestNotifyThreadAllByThreadSQLShape(t *testing.T) {
 		!strings.Contains(q.sqls[0], "SELECT thread_key") ||
 		!strings.Contains(q.sqls[0], "channel = $1") || !strings.Contains(q.sqls[0], "thread_ts = $2") ||
 		!strings.Contains(q.sqls[0], "updated_at >= $3") ||
-		!strings.Contains(q.sqls[0], "ORDER BY updated_at DESC") {
+		!strings.Contains(q.sqls[0], "ORDER BY updated_at DESC, thread_key") {
 		t.Fatalf("unexpected LookupAllByThread SQL: %v", q.sqls)
 	}
 	if len(q.args) != 1 || len(q.args[0]) != 3 ||
