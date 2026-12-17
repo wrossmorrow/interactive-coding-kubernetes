@@ -657,7 +657,7 @@ func (n *Notifier) markDelivered(key string) {
 // bounded retries (maxDeliverAttempts with exponential backoff), then drops
 // the event. When key is non-empty and a thread mapping exists, the post
 // carries thread_ts so the event replies into the session's root message
-// (issue #505); a stale-ts rejection from Slack (msg_ts/not_in_channel)
+// (issue #505); a stale-ts rejection from Slack (see isStaleThreadError)
 // re-roots exactly once with a fresh root message — the re-root gets its own
 // attempt, never consuming the retry budget — whose ts then refreshes the
 // mapping. On success the response's channel/ts are recorded (when present)
@@ -778,16 +778,28 @@ type slackPostResult struct {
 	TS      string
 }
 
-// errStaleThread marks a Slack rejection of the stored thread_ts (msg_ts /
-// not_in_channel): the caller re-roots with a fresh root message.
+// errStaleThread marks a Slack rejection of the stored thread_ts: the
+// caller re-roots with a fresh root message.
 var errStaleThread = errors.New("notify: slack rejected the stored thread_ts")
+
+// isStaleThreadError reports whether a Slack error string means the stored
+// thread_ts is unusable (deleted / aged out / not visible). The vocabulary
+// differs by transport: incoming webhooks historically reported msg_ts /
+// not_in_channel, while the Web API (chat.postMessage, issue #531) reports
+// thread_not_found / cant_see_thread for the same conditions.
+func isStaleThreadError(slackErr string) bool {
+	return strings.Contains(slackErr, "msg_ts") ||
+		strings.Contains(slackErr, "not_in_channel") ||
+		strings.Contains(slackErr, "thread_not_found") ||
+		strings.Contains(slackErr, "cant_see_thread")
+}
 
 // post performs one bounded delivery attempt against the configured
 // transport: the Slack Web API (chat.postMessage with
 // Authorization: Bearer <token>, issue #531) when a Bot Token is set, else
 // the incoming webhook. Non-2xx counts as a failure; a 2xx response carrying
 // ok:false is a failure too (webhook and Web API errors can both arrive with
-// 200). A body naming msg_ts/not_in_channel maps to errStaleThread
+// 200). A body naming a stale-thread error code maps to errStaleThread
 // regardless of status. An empty or unparseable body (e.g. the plain
 // incoming webhook's text/plain "ok") is treated as success without a
 // recorded ts — delivery succeeds, threading stays inactive. Neither the
@@ -834,7 +846,7 @@ func (n *Notifier) post(ctx context.Context, body []byte) (slackPostResult, erro
 	}
 	_ = json.Unmarshal(raw, &parsed) // best effort: tolerate non-JSON bodies
 	res := slackPostResult{Channel: parsed.Channel, TS: parsed.TS}
-	if strings.Contains(parsed.Error, "msg_ts") || strings.Contains(parsed.Error, "not_in_channel") {
+	if isStaleThreadError(parsed.Error) {
 		return res, errStaleThread
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

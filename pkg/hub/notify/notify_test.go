@@ -1800,6 +1800,119 @@ func TestBotTokenStaleThreadReRoot(t *testing.T) {
 	}
 }
 
+// TestIsStaleThreadErrorCodes pins the stale-thread matcher's vocabulary:
+// the incoming-webhook-era codes (msg_ts/not_in_channel) AND the Web API
+// (chat.postMessage) codes (thread_not_found/cant_see_thread) must all map
+// to the re-root path (review on #535: the Web API codes were unmatched and
+// would silently burn the retry budget instead of re-rooting).
+func TestIsStaleThreadErrorCodes(t *testing.T) {
+	stale := []string{
+		"msg_ts",
+		"msg_ts_not_found in channel or not found",
+		"not_in_channel",
+		"thread_not_found",
+		"cant_see_thread",
+	}
+	fresh := []string{
+		"",
+		"channel_not_found",
+		"ratelimited",
+		"invalid_arguments",
+	}
+	for _, e := range stale {
+		if !isStaleThreadError(e) {
+			t.Errorf("isStaleThreadError(%q) = false, want true", e)
+		}
+	}
+	for _, e := range fresh {
+		if isStaleThreadError(e) {
+			t.Errorf("isStaleThreadError(%q) = true, want false", e)
+		}
+	}
+}
+
+// TestBotTokenStaleThreadReRootWebApiCodes verifies end-to-end on the
+// Bot Token (chat.postMessage) transport that the Web API's stale-thread
+// error codes (thread_not_found, cant_see_thread) trigger the same single
+// re-root as the webhook-era codes.
+func TestBotTokenStaleThreadReRootWebApiCodes(t *testing.T) {
+	for _, code := range []string{"thread_not_found", "cant_see_thread"} {
+		t.Run(code, func(t *testing.T) {
+			evtLog := events.NewMemoryEventLog(64)
+			var mu sync.Mutex
+			var bodies []map[string]any
+			var reqs int
+			arrived := make(chan struct{}, 64)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				body, _ := io.ReadAll(req.Body)
+				var parsed map[string]any
+				_ = json.Unmarshal(body, &parsed)
+				mu.Lock()
+				reqs++
+				threaded := reqs == 2 // the first threaded reply hits the stale mapping
+				bodies = append(bodies, parsed)
+				cur := reqs
+				mu.Unlock()
+				select {
+				case arrived <- struct{}{}:
+				default:
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if threaded {
+					_, _ = fmt.Fprintf(w, `{"ok":false,"error":%q}`, code)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"ok":true,"channel":"C123","ts":"100.%04d"}`, cur)
+			}))
+			t.Cleanup(srv.Close)
+
+			n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "needs-attention,egress_denied")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n.Start(ctx)
+
+			waitForPosts := func(count int) []map[string]any {
+				t.Helper()
+				deadline := time.After(5 * time.Second)
+				for {
+					mu.Lock()
+					got := len(bodies)
+					mu.Unlock()
+					if got >= count {
+						mu.Lock()
+						defer mu.Unlock()
+						return append([]map[string]any(nil), bodies...)
+					}
+					select {
+					case <-arrived:
+					case <-deadline:
+						t.Fatalf("timed out waiting for %d posts, got %d", count, got)
+					}
+				}
+			}
+
+			mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1", Payload: sessionUpdatedPayload(t, "s1", "needs-attention")})
+			bs := waitForPosts(1) // root, ts recorded
+			if _, ok := bs[0]["thread_ts"]; ok {
+				t.Fatal("first event must open the root without thread_ts")
+			}
+			mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("stale.example", "fqDENY")})
+			bs = waitForPosts(3) // threaded reply rejected as stale, then a single re-root
+			if ts, ok := bs[1]["thread_ts"].(string); !ok || ts != "100.0001" {
+				t.Fatalf("threaded reply thread_ts = (%v, %T), want (\"100.0001\", string)", bs[1]["thread_ts"], bs[1]["thread_ts"])
+			}
+			if _, ok := bs[2]["thread_ts"]; ok {
+				t.Fatal("re-root must post without thread_ts")
+			}
+			mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1", Payload: egressDeniedPayload("fresh.example", "fqDENY")})
+			bs = waitForPosts(4)
+			if ts, ok := bs[3]["thread_ts"].(string); !ok || ts != "100.0003" {
+				t.Fatalf("post-re-root thread_ts = (%v, %T), want (\"100.0003\", string)", bs[3]["thread_ts"], bs[3]["thread_ts"])
+			}
+		})
+	}
+}
+
 // TestWebhookTransportSendsNoAuthorizationHeader pins the fallback: a
 // webhook-only deployment posts to the webhook URL with no Authorization
 // header — byte-identical to the pre-#531 behavior.
