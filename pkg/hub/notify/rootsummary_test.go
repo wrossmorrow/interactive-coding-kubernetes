@@ -68,6 +68,30 @@ func (s *slackStub) countUpdates(path string) int {
 	return n
 }
 
+// totalRequests returns the total number of recorded requests (posts and
+// chat.updates alike) — a barrier baseline for ordering-sensitive checks.
+func (s *slackStub) totalRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.paths)
+}
+
+// noBodyContainsDone fails if any recorded request body to path contains
+// the done emoji ✅ (used to prove no chat.update ever renders a bullet as
+// done — issue #581).
+func noBodyContainsDone(t *testing.T, s *slackStub, path string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, p := range s.paths {
+		if p == path {
+			if text, _ := s.bodies[i]["text"].(string); strings.Contains(text, emojiDone) {
+				t.Fatalf("request to %s rendered the done emoji %s: %v", path, emojiDone, s.bodies[i]["text"])
+			}
+		}
+	}
+}
+
 // pathsOf returns a copy of the recorded request paths.
 func (s *slackStub) pathsOf() []string {
 	s.mu.Lock()
@@ -212,6 +236,26 @@ func TestRootSummaryStateEmojiFlips(t *testing.T) {
 		t.Errorf("solve_started must flip the bullet to %s: %v", emojiSolving, u["text"])
 	}
 
+	// pr_opened with a bot/issue-<N> head stitches to the issue but must
+	// NOT flip the bullet to ✅ (issue #581): the PR is unreviewed and
+	// unmerged, so the bullet keeps 🔄 and no body change is pushed.
+	barrier := stub.totalRequests()
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "pr_opened", Repo: "o/r",
+		Payload: prHeadPayload(9, "opened", "bot/issue-5"),
+	})
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "s1",
+		Payload: egressDeniedPayload("example.com", "fqPR581"),
+	})
+	// The egress alert posts after pr_opened's summary maintenance ran,
+	// so the barrier proves the pr_opened step is done.
+	stub.waitForPosts(t, barrier+1)
+	if ups := stub.countUpdates(rootChatUpdatePath); ups != 2 {
+		t.Errorf("chat.update count after pr_opened = %d, want 2 (pr_opened must not change the body)", ups)
+	}
+	noBodyContainsDone(t, stub, rootChatUpdatePath)
+
 	// session_updated needs-attention for the recorded solve session → ❌.
 	mustPublish(t, ctx, evtLog, events.Event{
 		Type: "session_updated", SessionID: "solve1",
@@ -221,7 +265,8 @@ func TestRootSummaryStateEmojiFlips(t *testing.T) {
 		t.Errorf("needs-attention solve session must flip the bullet to %s: %v", emojiFailed, u["text"])
 	}
 
-	// pr_merged with a bot/issue-<N> head stitches to the issue → ✅.
+	// pr_merged with a bot/issue-<N> head stitches to the issue → ✅ (the
+	// only merge-gated flip, issue #581).
 	mustPublish(t, ctx, evtLog, events.Event{
 		Type: "pr_merged", Repo: "o/r",
 		Payload: prHeadPayload(9, "merged", "bot/issue-5"),
@@ -231,7 +276,11 @@ func TestRootSummaryStateEmojiFlips(t *testing.T) {
 	}
 }
 
-func TestRootSummaryClosedSessionFlipsToDone(t *testing.T) {
+// TestRootSummaryClosedSessionKeepsEmoji covers issue #581: a closed solve
+// session only means the agent run finished — it must NOT flip the bullet
+// to ✅. Both match paths (recorded solve session and the issue_number
+// fallback) leave the body unchanged, so no chat.update is pushed.
+func TestRootSummaryClosedSessionKeepsEmoji(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	n, stub := newRootSummaryHarness(t, evtLog)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -243,14 +292,39 @@ func TestRootSummaryClosedSessionFlipsToDone(t *testing.T) {
 		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
 	})
 	waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	// solve_started records the solve session and flips to 🔄.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "solve_started", Repo: "o/r", SessionID: "solve1",
+		Payload: solveStartedPayload(5, "solve1"),
+	})
+	if u := waitForUpdates(t, stub, rootChatUpdatePath, 2)[1]; !strings.Contains(u["text"].(string), emojiSolving) {
+		t.Fatalf("solve_started must flip the bullet to %s: %v", emojiSolving, u["text"])
+	}
+
+	barrier := stub.totalRequests()
+	// Solve-session match: the recorded solve session closes — the bullet
+	// keeps 🔄 (a finished run is not a merged change, issue #581).
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "solve1",
+		Payload: sessionUpdatedPayload(t, "solve1", "closed"),
+	})
 	// Fallback match: no solve session recorded — the session_updated's
-	// issue_number (5) resolves the bullet instead.
+	// issue_number (5) resolves the bullet instead; still no ✅.
 	mustPublish(t, ctx, evtLog, events.Event{
 		Type: "session_updated", SessionID: "other",
 		Payload: sessionUpdatedWithIssue(t, "other", "closed", 5),
 	})
-	if u := waitForUpdates(t, stub, rootChatUpdatePath, 2)[1]; !strings.Contains(u["text"].(string), emojiDone) {
-		t.Errorf("closed session must flip the bullet to %s: %v", emojiDone, u["text"])
+	// An egress alert posts after both closed events' summary maintenance
+	// ran, proving they were processed: no extra chat.update may exist and
+	// no pushed body may carry the done emoji.
+	stub.waitForPosts(t, barrier+1)
+	if ups := stub.countUpdates(rootChatUpdatePath); ups != 2 {
+		t.Errorf("chat.update count = %d, want 2 (closed sessions must not change the body)", ups)
+	}
+	noBodyContainsDone(t, stub, rootChatUpdatePath)
+	// Sanity: the solve session's name/emoji state stays 🔄 in the tracker.
+	if text, _ := n.summaries.render("s1"); strings.Contains(text, emojiDone) || !strings.Contains(text, emojiSolving) {
+		t.Errorf("bullet must keep %s after a closed session: %q", emojiSolving, text)
 	}
 }
 
