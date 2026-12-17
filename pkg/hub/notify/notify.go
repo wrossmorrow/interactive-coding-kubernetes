@@ -48,8 +48,8 @@ import (
 // Recognized filter tokens (comma-separated configuration surface, e.g.
 // "needs-attention,egress_denied,deployment_updated"). needs-attention and
 // closed are predicates on session_updated events (the session status must
-// match); egress_denied, deployment_updated, pr_opened, pr_review, and
-// pr_merged gate whole event types.
+// match); egress_denied, deployment_updated, pr_opened, pr_review, pr_merged,
+// and issue_created gate whole event types.
 const (
 	FilterNeedsAttention    = "needs-attention"
 	FilterClosed            = "closed"
@@ -58,6 +58,7 @@ const (
 	FilterPROpened          = "pr_opened"
 	FilterPRReview          = "pr_review"
 	FilterPRMerged          = "pr_merged"
+	FilterIssueCreated      = "issue_created"
 	DefaultDedupCooldown    = 10 * time.Minute
 	DefaultDeliverTimeout   = 10 * time.Second
 	DefaultRetryBaseDelay   = 1 * time.Second
@@ -109,7 +110,7 @@ type Config struct {
 	SlackAPIBaseURL string
 	// Filters is the comma-separated allowlist ("needs-attention",
 	// "closed", "egress_denied", "deployment_updated", "pr_opened",
-	// "pr_review", "pr_merged"). Empty = all recognized filters;
+	// "pr_review", "pr_merged", "issue_created"). Empty = all recognized filters;
 	// unrecognized tokens are ignored (logged).
 	Filters string
 	// PublicURL is the hub public base URL (SESSION_PUBLIC_URL); when set,
@@ -263,7 +264,7 @@ func parseFilters(raw string) map[string]bool {
 	f := map[string]bool{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged} {
+		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated} {
 			f[tok] = true
 		}
 		return f
@@ -274,7 +275,7 @@ func parseFilters(raw string) map[string]bool {
 			continue
 		}
 		switch tok {
-		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged:
+		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated:
 			f[tok] = true
 		default:
 			log.Printf("notify: ignoring unrecognized filter %q", tok)
@@ -334,6 +335,12 @@ type fields struct {
 	changed     int    // changed files (pr_merged)
 	additions   int    // added lines (pr_merged)
 	deletions   int    // deleted lines (pr_merged)
+
+	// issue_created fields (issue #550)
+	issueTitle string // issue title
+	issueURL   string // issue html_url
+	solve      bool   // /solve was requested with the submission
+	queueSolve bool   // queued-solve was requested with the submission
 }
 
 // handle processes one event: filter first (cheap), then the leader gate,
@@ -375,6 +382,12 @@ func threadKey(ev events.Event, f fields) string {
 		if repo := firstNonEmpty(f.repo, ev.Repo); repo != "" && f.prNumber > 0 {
 			return "pr:" + repo + "#" + strconv.Itoa(f.prNumber)
 		}
+	case "issue_created":
+		// Map to the session key so the alert replies into the planner's
+		// /plan thread (issue #550); without a session it roots.
+		if f.sessionID != "" {
+			return f.sessionID
+		}
 	}
 	return ""
 }
@@ -398,14 +411,19 @@ func prDedupIdentity(ev events.Event, f fields) string {
 	return ""
 }
 
-// dedupIdentity prefers the session id, falling back to the repo so
-// session-less events (deployment_updated) dedup per repo.
+// dedupIdentity prefers the session id, falling back to the issue number
+// (issue #550: distinct session-less issue_created events in the same repo
+// must not suppress each other), then the repo so session-less events
+// (deployment_updated) dedup per repo.
 func dedupIdentity(ev events.Event, f fields) string {
 	if id := f.sessionID; id != "" {
 		return id
 	}
 	if ev.SessionID != "" {
 		return ev.SessionID
+	}
+	if f.issueNumber > 0 && ev.Repo != "" {
+		return ev.Repo + "#i" + strconv.Itoa(f.issueNumber)
 	}
 	return ev.Repo
 }
@@ -549,6 +567,32 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			changed:   p.ChangedFiles,
 			additions: p.Additions,
 			deletions: p.Deletions,
+		}
+		return f, true
+	case "issue_created":
+		if !n.filters[FilterIssueCreated] {
+			return fields{}, false
+		}
+		var p struct {
+			Repo        string `json:"repo"`
+			IssueNumber int    `json:"issue_number"`
+			HTMLURL     string `json:"html_url"`
+			Title       string `json:"title"`
+			SessionID   string `json:"session_id"`
+			Solve       bool   `json:"solve"`
+			QueueSolve  bool   `json:"queue_solve"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return fields{}, false
+		}
+		f := fields{
+			repo:        firstNonEmpty(p.Repo, ev.Repo),
+			issueNumber: p.IssueNumber,
+			issueURL:    p.HTMLURL,
+			issueTitle:  p.Title,
+			sessionID:   firstNonEmpty(p.SessionID, ev.SessionID),
+			solve:       p.Solve,
+			queueSolve:  p.QueueSolve,
 		}
 		return f, true
 	default:
@@ -980,6 +1024,31 @@ func slackPayload(eventType string, f fields) map[string]any {
 				lines = append(lines, fmt.Sprintf("%d files +%d/\u2212%d", f.changed, f.additions, f.deletions))
 			}
 		}
+	case "issue_created":
+		title = "Issue created"
+		// repo#N identity line: a live <url|repo#N> link when the html_url
+		// matches the strict issue pattern (or is constructible from a
+		// validated repo slug), else plain text (mirrors prEventLine).
+		ref := fmt.Sprintf("Issue #%d", f.issueNumber)
+		if validRepoSlug(f.repo) {
+			ref = fmt.Sprintf("%s#%d", f.repo, f.issueNumber)
+		}
+		if issueURLPattern.MatchString(f.issueURL) {
+			lines = append(lines, fmt.Sprintf("<%s|%s>", f.issueURL, ref))
+		} else if validRepoSlug(f.repo) {
+			lines = append(lines, fmt.Sprintf("<https://github.com/%s/issues/%d|%s>", f.repo, f.issueNumber, ref))
+		} else {
+			lines = append(lines, ref)
+		}
+		if t := oneLine(slackEscape(strings.TrimSpace(f.issueTitle)), 256); t != "" {
+			lines = append(lines, t)
+		}
+		switch {
+		case f.solve:
+			lines = append(lines, "solve queued")
+		case f.queueSolve:
+			lines = append(lines, "solve queue requested")
+		}
 	default:
 		title = eventType
 	}
@@ -1013,6 +1082,10 @@ func slackPayload(eventType string, f fields) map[string]any {
 		},
 	}
 }
+
+// issueURLPattern mirrors prURLPattern for issues: the strict github.com
+// issue URL an event's html_url must match to reach the mrkdwn unescaped.
+var issueURLPattern = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$`)
 
 // prEventLine renders the PR identity line for pr_opened/pr_review/
 // pr_merged events (issue #511): a live <url|title (#N)> link, falling back

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -1334,5 +1336,150 @@ func TestBoardPRMergeConflictPassthroughAndRedaction(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "ghp_secret_token_value") {
 		t.Fatalf("upstream error echoed the access token: %s", rec.Body.String())
+	}
+}
+
+// ---------- issue_created event (issue #550) ----------
+
+// TestBoardCreateIssuePublishesIssueCreated: a successful POST
+// /api/board/issues publishes exactly one issue_created event carrying the
+// repo/issue_number/html_url/title/session_id and the solve flag.
+func TestBoardCreateIssuePublishesIssueCreated(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	rec := boardPost(t, srv.Routes(), "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "body": "world", "solve": true, "session_id": "s-1",
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("issue_created events = %d, want 1: %+v", len(evs), evs)
+	}
+	ev := evs[0]
+	if ev.Repo != "owner/name" || ev.SessionID != "s-1" {
+		t.Fatalf("event repo/session_id = %q/%q", ev.Repo, ev.SessionID)
+	}
+	var p struct {
+		Type        string `json:"type"`
+		Repo        string `json:"repo"`
+		IssueNumber int    `json:"issue_number"`
+		HTMLURL     string `json:"html_url"`
+		Title       string `json:"title"`
+		SessionID   string `json:"session_id"`
+		Solve       bool   `json:"solve"`
+		QueueSolve  bool   `json:"queue_solve"`
+	}
+	if err := json.Unmarshal(ev.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Type != "issue_created" || p.Repo != "owner/name" || p.IssueNumber != 42 ||
+		p.HTMLURL != "https://github.com/owner/name/issues/42" || p.Title != "hello" ||
+		p.SessionID != "s-1" || !p.Solve || p.QueueSolve {
+		t.Fatalf("unexpected issue_created payload: %s", ev.Payload)
+	}
+}
+
+// TestBoardCreateIssueUpstreamFailurePublishesNothing: when issue creation
+// fails upstream, no issue_created event is published.
+func TestBoardCreateIssueUpstreamFailurePublishesNothing(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Status: http.StatusInternalServerError}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	rec := boardPost(t, srv.Routes(), "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "session_id": "s-1",
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code == http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want upstream failure", rec.Code)
+	}
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("issue_created events on failure = %d, want 0: %+v", len(evs), evs)
+	}
+}
+
+// TestBoardCreateIssueAliasesIssueThreadKey: after the planner session's
+// /plan thread is recorded, the create-issue flow aliases
+// "issue:<repo>#<N>" to the same (channel, ts); with no mapped thread the
+// alias is skipped (documented #505 limitation).
+func TestBoardCreateIssueAliasesIssueThreadKey(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	threads := notify.NewMemoryThreadStore(time.Hour)
+	ctx := context.Background()
+	if err := threads.Put(ctx, "s-1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:             store,
+		Spawner:           &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		Auth:              hub.AuthConfig{Mode: "proxy-headers"},
+		GitHubAPIBaseURL:  ghServer.URL,
+		NotifyThreadStore: threads,
+	})
+
+	// Mapped session: the issue key aliases to the /plan thread.
+	rec := boardPost(t, srv.Routes(), "/api/board/issues", map[string]any{
+		"repo": "owner/name", "title": "hello", "session_id": "s-1",
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	ch, ts, ok, err := threads.Lookup(ctx, "issue:owner/name#42")
+	if err != nil || !ok || ch != "C1" || ts != "100.0001" {
+		t.Fatalf("issue key lookup = (%q, %q, %v, %v), want (C1, 100.0001, true, nil)", ch, ts, ok, err)
+	}
+
+	// Unmapped session: no alias is written (same #505 limitation as
+	// unrecorded roots). A second repo keeps the issue key distinct.
+	rec = boardPost(t, srv.Routes(), "/api/board/issues", map[string]any{
+		"repo": "owner/two", "title": "hello", "session_id": "s-unmapped",
+	}, map[string]string{
+		"X-Forwarded-User":         "alice",
+		"X-Forwarded-Access-Token": "ghp_test_token",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/board/issues status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if _, _, ok, err := threads.Lookup(ctx, "issue:owner/two#42"); err != nil || ok {
+		t.Fatalf("unmapped session must not write an issue alias: ok=%v, err=%v", ok, err)
+	}
+	evs, err := srv.EventLog().List(ctx, events.EventFilter{Type: "issue_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 2 {
+		t.Fatalf("issue_created events = %d, want 2", len(evs))
 	}
 }

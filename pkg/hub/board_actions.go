@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -211,7 +212,14 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	// fail-open on metadata link errors (logged, never blocks the 201).
 	if req.SessionID != "" {
 		s.linkIssueToSession(r.Context(), req.SessionID, created.Number, req.Repo)
+		s.aliasIssueThread(r.Context(), req.SessionID, req.Repo, created.Number)
 	}
+	// Report the submission to the outbound notifier (issue #550): the
+	// notifier renders it into the planner's /plan Slack thread when the
+	// session has a mapped thread. publishEvent is non-blocking and
+	// fail-open (mirrors the egress_denied emission), so it never delays
+	// or fails the 201.
+	s.publishIssueCreated(req.Repo, created.Number, created.HTMLURL, req.Title, req.SessionID, req.Solve, req.QueueSolve)
 
 	respBody := map[string]any{
 		"issue_number": created.Number,
@@ -348,6 +356,58 @@ func (s *Server) linkIssueToSession(ctx context.Context, sessionID string, issue
 	}
 	meta.Running = s.spawner != nil && s.spawner.Running(meta.SessionID)
 	s.broadcastSessionUpdate(meta)
+}
+
+// publishIssueCreated publishes the issue_created hub event (issue #550)
+// after a successful POST /api/board/issues. The solve/queue_solve flags
+// ride along so the Slack message can say "solve queued". Publishing goes
+// through publishEvent (bounded background context, fail-open, logged on
+// error) — like the egress_denied emission it never blocks the request.
+func (s *Server) publishIssueCreated(repo string, issueNumber int, htmlURL, title, sessionID string, solve, queueSolve bool) {
+	payload := map[string]any{
+		"type":         "issue_created",
+		"repo":         repo,
+		"issue_number": issueNumber,
+		"html_url":     htmlURL,
+		"title":        title,
+		"session_id":   sessionID,
+	}
+	if solve {
+		payload["solve"] = true
+	}
+	if queueSolve {
+		payload["queue_solve"] = true
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	s.publishEvent(events.Event{Type: "issue_created", Repo: repo, SessionID: sessionID, Payload: json.RawMessage(b)})
+}
+
+// aliasIssueThread maps the "issue:<repo>#<N>" thread key (issue #550;
+// alongside the notifier's "pr:<repo>#<N>" convention) to the planner
+// session's mapped Slack thread, so later issue-scoped notifications resolve
+// to the same /plan root. Strictly best-effort: when the session has no
+// thread mapping yet the alias is skipped (the same documented #505
+// limitation as unrecorded roots). Keys containing "#" are ignored by
+// slackbot.forwardThreadReply, so issue:-keyed threads stay non-forwardable.
+func (s *Server) aliasIssueThread(ctx context.Context, sessionID, repo string, issueNumber int) {
+	if s.notifyThreads == nil || sessionID == "" || issueNumber <= 0 || !validBoardRepo(repo) {
+		return
+	}
+	key := "issue:" + repo + "#" + strconv.Itoa(issueNumber)
+	channel, ts, ok, err := s.notifyThreads.Lookup(ctx, sessionID)
+	if err != nil {
+		log.Printf("board issues: thread lookup for session %s: %v", sessionID, err)
+		return
+	}
+	if !ok || ts == "" {
+		return
+	}
+	if err := s.notifyThreads.Put(ctx, key, channel, ts); err != nil {
+		log.Printf("board issues: alias %s to session %s thread: %v", key, sessionID, err)
+	}
 }
 
 // handleBoardSolve serves POST /api/board/solve: posts a "/solve" (or
