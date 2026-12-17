@@ -3,8 +3,10 @@ package hub_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,6 +16,10 @@ import (
 )
 
 // ── issue #497: read-only workload observer merge ──
+
+// boardTestRepoCap mirrors hub.boardDeploymentsPerRepoCap (unexported):
+// the per-repo window of board deployment summaries.
+const boardTestRepoCap = 10
 
 // fakeWorkloadSource is a static hub.WorkloadSource standing in for the
 // pkg/k8s informer watcher.
@@ -109,16 +115,17 @@ func TestDeploymentWorkloadNilSourceParity(t *testing.T) {
 }
 
 // TestDeploymentWorkloadLivePrecedence proves the merge: a stored record
-// keeps run_url/helm_revision/checks, the live running_version wins on the
-// version field, and the observed workload rides as the "workload"
-// overlay. A workload with no stored record (a manual upgrade CI never
-// posted) appears as a live-only entry.
+// whose tag matches the workload's running version or image tag (issue
+// #549) keeps run_url/helm_revision/checks and rides the "workload"
+// overlay, with the stored tag's representation winning the version field
+// (mergeLiveVersion, issue #508). A workload with no stored record (a
+// manual upgrade CI never posted) appears as a live-only entry.
 func TestDeploymentWorkloadLivePrecedence(t *testing.T) {
 	t.Parallel()
 	store := newFakeDeploymentStore()
-	if err := store.Save(context.Background(), "org/repo", "v1.0.0", "production", mustJSON(t, hub.DeploymentRecord{
-		Repo: "org/repo", Tag: "v1.0.0", Environment: "production", Status: "verified",
-		Version: "1.0.0", RunURL: "https://ci.example.com/run/1", HelmRevision: 7,
+	if err := store.Save(context.Background(), "org/repo", "v1.2.0", "production", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/repo", Tag: "v1.2.0", Environment: "production", Status: "verified",
+		Version: "1.2.0", RunURL: "https://ci.example.com/run/1", HelmRevision: 7,
 		Checks:    []hub.DeploymentCheck{{Name: "smoke", OK: true}},
 		UpdatedAt: "2026-12-15T10:00:00Z",
 	})); err != nil {
@@ -161,8 +168,8 @@ func TestDeploymentWorkloadLivePrecedence(t *testing.T) {
 	if merged.Repo != "org/repo" || merged.Workload == nil {
 		t.Fatalf("expected merged record first, got: %+v", merged)
 	}
-	if merged.Version != "1.2.0" {
-		t.Errorf("live running_version must win on version, got %q", merged.Version)
+	if merged.Version != "v1.2.0" {
+		t.Errorf("v-prefix-only difference must keep the tag representation, got %q", merged.Version)
 	}
 	if merged.RunURL != "https://ci.example.com/run/1" || merged.HelmRevision != 7 || len(merged.Checks) != 1 {
 		t.Errorf("record must supply run_url/helm_revision/checks, got: %+v", merged.DeploymentRecord)
@@ -192,7 +199,7 @@ func TestDeploymentWorkloadRepoFilter(t *testing.T) {
 	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
 		{
 			Repo: "org/repo", Environment: "production", Namespace: "prod", Kind: "deployment", Name: "org-repo",
-			RunningVersion: "1.2.0", ReadyReplicas: 2, DesiredReplicas: 2,
+			RunningVersion: "1.0.0", ReadyReplicas: 2, DesiredReplicas: 2,
 			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
 		},
 		{
@@ -221,7 +228,7 @@ func TestDeploymentWorkloadRepoFilter(t *testing.T) {
 		t.Fatalf("repo filter must exclude other repos' workloads, got: %s", rec.Body.String())
 	}
 	view := body.Deployments[0]
-	if view.Repo != "org/repo" || view.Workload == nil || view.Version != "1.2.0" {
+	if view.Repo != "org/repo" || view.Workload == nil || view.Version != "v1.0.0" {
 		t.Fatalf("expected merged org/repo view, got: %+v", view)
 	}
 	if strings.Contains(rec.Body.String(), "other/live-only") {
@@ -229,10 +236,12 @@ func TestDeploymentWorkloadRepoFilter(t *testing.T) {
 	}
 }
 
-// TestBoardWorkloadMerge proves the board path: matching summaries take
-// the live version and carry the workload overlay fields; live-only
-// workloads appear as summaries; a nil source keeps the pre-#497 summary
-// shape (no overlay fields serialized).
+// TestBoardWorkloadMerge proves the version-matched board merge
+// (issue #549): a record whose tag matches the workload's running version
+// gets the overlay; a record for a DIFFERENT version (v1.0.0 vs a running
+// 1.2.0) stays records-only and the workload falls through to the live-only
+// append path; live-only workloads appear as summaries; a nil source keeps
+// the pre-#497 summary shape (no overlay fields serialized).
 func TestBoardWorkloadMerge(t *testing.T) {
 	t.Parallel()
 	store := newFakeDeploymentStore()
@@ -242,9 +251,21 @@ func TestBoardWorkloadMerge(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.Save(context.Background(), "org/rel", "v1.2.0", "production", mustJSON(t, hub.DeploymentRecord{
+		Repo: "org/rel", Tag: "v1.2.0", Environment: "production", Status: "verified",
+		Version: "1.2.0", RunURL: "https://ci.example.com/run/2", UpdatedAt: "2026-12-15T11:00:00Z",
+	})); err != nil {
+		t.Fatal(err)
+	}
 	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
 		{
+			// Running 1.2.0: matches org/rel's tag, NOT org/repo's v1.0.0 record.
 			Repo: "org/repo", Environment: "production", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "1.2.0", ImageTag: "v1.2.0", ReadyReplicas: 2, DesiredReplicas: 2,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
+		},
+		{
+			Repo: "org/rel", Environment: "production", Namespace: "prod", Kind: "deployment", Name: "org-rel",
 			RunningVersion: "1.2.0", ImageTag: "v1.2.0", ReadyReplicas: 2, DesiredReplicas: 2,
 			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-16T09:00:00Z",
 		},
@@ -268,15 +289,43 @@ func TestBoardWorkloadMerge(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
 		t.Fatal(err)
 	}
-	sums := board.Deployments["org/repo"]
-	if len(sums) != 1 {
-		t.Fatalf("expected 1 summary for org/repo, got %+v", board.Deployments)
+	// org/repo: the v1.0.0 record stays records-only (no overlay) and the
+	// 1.2.0 workload falls through to a live-only appended summary.
+	orgRepo := board.Deployments["org/repo"]
+	if len(orgRepo) != 2 {
+		t.Fatalf("expected 2 summaries for org/repo (record + live-only), got %+v", orgRepo)
 	}
-	if sums[0].Version != "1.2.0" || sums[0].Health != hub.WorkloadHealthHealthy || sums[0].Kind != "deployment" {
-		t.Errorf("merged summary: %+v", sums[0])
+	var recordOnly, appended *hub.DeploymentSummary
+	for i := range orgRepo {
+		if orgRepo[i].Tag == "v1.0.0" {
+			recordOnly = &orgRepo[i]
+		} else {
+			appended = &orgRepo[i]
+		}
 	}
-	if sums[0].RunURL != "https://ci.example.com/run/1" {
-		t.Errorf("record must supply run_url: %+v", sums[0])
+	if recordOnly == nil || appended == nil {
+		t.Fatalf("missing record-only or live-only summary: %+v", orgRepo)
+	}
+	if recordOnly.Version != "1.0.0" || recordOnly.Health != "" || recordOnly.ObservedAt != "" || recordOnly.ImageTag != "" {
+		t.Errorf("mismatched record must stay records-only: %+v", *recordOnly)
+	}
+	if recordOnly.RunURL != "https://ci.example.com/run/1" {
+		t.Errorf("record must supply run_url: %+v", *recordOnly)
+	}
+	if appended.Version != "1.2.0" || appended.Health != hub.WorkloadHealthHealthy || appended.Tag != "" {
+		t.Errorf("live-only appended summary: %+v", *appended)
+	}
+	// org/rel: the v1.2.0 tag matches the running version — overlay applied,
+	// the tag's representation kept on the version field (issue #508).
+	orgRel := board.Deployments["org/rel"]
+	if len(orgRel) != 1 {
+		t.Fatalf("expected 1 summary for org/rel, got %+v", orgRel)
+	}
+	if orgRel[0].Version != "v1.2.0" || orgRel[0].Health != hub.WorkloadHealthHealthy || orgRel[0].Kind != "deployment" {
+		t.Errorf("merged summary: %+v", orgRel[0])
+	}
+	if orgRel[0].RunURL != "https://ci.example.com/run/2" {
+		t.Errorf("record must supply run_url: %+v", orgRel[0])
 	}
 	liveOnly := board.Deployments["other/live-only"]
 	if len(liveOnly) != 1 || liveOnly[0].Health != hub.WorkloadHealthDegraded || liveOnly[0].Version != "0.1.0" {
@@ -306,11 +355,92 @@ func TestBoardWorkloadMerge(t *testing.T) {
 	}
 }
 
+// TestBoardWorkloadMultipleRecordsSingleOverlay is the issue #549
+// regression: a repo posting a deployment record per release (v0.0.78…
+// v0.0.81, all verified in prod) with ONE healthy workload running
+// v0.0.81 must not stamp the live overlay onto every historical record —
+// exactly one summary carries health/observed_at, and the older three
+// keep their own versions with no overlay fields on the wire.
+func TestBoardWorkloadMultipleRecordsSingleOverlay(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	tags := []string{"v0.0.78", "v0.0.79", "v0.0.80", "v0.0.81"}
+	for i, tag := range tags {
+		rec := hub.DeploymentRecord{
+			Repo: "org/repo", Tag: tag, Environment: "prod", Status: "verified",
+			Version:   strings.TrimPrefix(tag, "v"),
+			UpdatedAt: "2026-12-1" + string(rune('0'+i)) + "T09:00:00Z",
+		}
+		if err := store.Save(context.Background(), "org/repo", tag, "prod", mustJSON(t, rec)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			Repo: "org/repo", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "0.0.81", ImageTag: "0.0.81", ReadyReplicas: 2, DesiredReplicas: 2,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-20T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("board: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != 4 {
+		t.Fatalf("expected 4 summaries (one per record, no live-only append), got %+v", sums)
+	}
+	var overlaid int
+	for _, s := range sums {
+		if s.Health != "" || s.ObservedAt != "" {
+			overlaid++
+			if s.Tag != "v0.0.81" || s.Version != "v0.0.81" || s.Health != hub.WorkloadHealthHealthy {
+				t.Errorf("only the running version may carry the overlay, got %+v", s)
+			}
+		} else if s.Version == "" || s.Version != strings.TrimPrefix(s.Tag, "v") {
+			t.Errorf("historical summary must keep its own version, got %+v", s)
+		}
+	}
+	if overlaid != 1 {
+		t.Errorf("exactly one summary may carry the live overlay, got %d", overlaid)
+	}
+	// Byte-parity: on the wire the older records emit no overlay keys.
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &probe); err != nil {
+		t.Fatal(err)
+	}
+	var byRepo map[string][]map[string]json.RawMessage
+	if err := json.Unmarshal(probe["deployments"], &byRepo); err != nil {
+		t.Fatal(err)
+	}
+	var keys int
+	for _, sum := range byRepo["org/repo"] {
+		if _, ok := sum["health"]; ok {
+			keys++
+		}
+		if _, ok := sum["observed_at"]; ok {
+			keys++
+		}
+	}
+	if keys != 2 {
+		t.Errorf("exactly the overlaid summary may emit health/observed_at keys, got %d", keys)
+	}
+}
+
 // TestWorkloadVersionVPrefixNormalization pins issue #508: a live workload
 // reporting a v-less running_version ("0.0.74") against a stored release tag
 // ("v0.0.74") must not split one release across two representations — the
-// merged payload keeps the tag's representation on the version field, while
-// a genuinely different running version still wins verbatim. Live-only
+// merged payload keeps the tag's representation on the version field. Live-only
 // entries (no stored record, hence no tag to contradict) keep the live
 // version as-is, and the nil-source records-only path is untouched.
 func TestWorkloadVersionVPrefixNormalization(t *testing.T) {
@@ -396,7 +526,9 @@ func TestWorkloadVersionVPrefixNormalization(t *testing.T) {
 // TestWorkloadVersionVPrefixNormalizationInverse covers the other direction
 // (issue #508): a stored v-less tag ("0.0.74") merged with a live
 // running_version carrying the prefix ("v0.0.74") stays on the stored
-// representation, and a genuinely different running version still overrides.
+// representation, and a genuinely different running version no longer
+// overrides a mismatched record (issue #549) — it rides as a live-only
+// entry instead.
 func TestWorkloadVersionVPrefixNormalizationInverse(t *testing.T) {
 	t.Parallel()
 	store := newFakeDeploymentStore()
@@ -433,13 +565,165 @@ func TestWorkloadVersionVPrefixNormalizationInverse(t *testing.T) {
 		t.Fatal(err)
 	}
 	byRepo := map[string]hub.DeploymentView{}
-	for _, v := range body.Deployments {
+	var otherLive *hub.DeploymentView
+	for i := range body.Deployments {
+		v := body.Deployments[i]
+		if v.Status == "" && v.Workload != nil {
+			// Live-only appended entry (no stored record behind it).
+			if v.Repo == "org/other" {
+				live := v
+				otherLive = &live
+			}
+			continue
+		}
 		byRepo[v.Repo] = v
 	}
 	if got := byRepo["org/vless"].Version; got != "0.0.74" {
 		t.Errorf("v-less tag must keep its representation, got version %q", got)
 	}
-	if got := byRepo["org/other"].Version; got != "1.2.0" {
-		t.Errorf("a genuinely different running version still wins, got %q", got)
+	// Issue #549: a genuinely different running version no longer overrides
+	// the historical record — the v1.0.0 record stays records-only and the
+	// 1.2.0 workload falls through to a live-only entry.
+	if got := byRepo["org/other"].Version; got != "1.0.0" || byRepo["org/other"].Workload != nil {
+		t.Errorf("a mismatched record must stay records-only, got %+v", byRepo["org/other"])
+	}
+	if otherLive == nil || otherLive.Version != "1.2.0" {
+		t.Errorf("the running version falls through to a live-only entry, got %+v", otherLive)
+	}
+}
+
+// TestBoardWorkloadCapEvictsOldestForLive pins the review #552 cap policy:
+// when a repo's summary window is already full (boardTestRepoCap
+// records) and the running workload matches none of them, the live-only
+// summary must still reach GET /api/board — the oldest records-only entry is
+// evicted to reserve the slot instead of the running deployment silently
+// vanishing from the board.
+func TestBoardWorkloadCapEvictsOldestForLive(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	// 10 records fills the per-repo window exactly; none matches 9.9.9.
+	for i := range boardTestRepoCap {
+		tag := fmt.Sprintf("v0.0.%02d", i)
+		rec := hub.DeploymentRecord{
+			Repo: "org/repo", Tag: tag, Environment: "prod", Status: "verified",
+			Version: strings.TrimPrefix(tag, "v"), RunURL: "https://ci.example.com/run/" + tag,
+			UpdatedAt: fmt.Sprintf("2026-12-%02dT09:00:00Z", i+1),
+		}
+		if err := store.Save(context.Background(), "org/repo", tag, "prod", mustJSON(t, rec)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			Repo: "org/repo", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "9.9.9", ImageTag: "v9.9.9", ReadyReplicas: 2, DesiredReplicas: 2,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-20T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("board: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != boardTestRepoCap {
+		t.Fatalf("cap must hold at %d summaries, got %d", boardTestRepoCap, len(sums))
+	}
+	var live *hub.DeploymentSummary
+	var recordTags []string
+	for i := range sums {
+		s := &sums[i]
+		if s.ObservedAt != "" {
+			live = s
+			continue
+		}
+		recordTags = append(recordTags, s.Tag)
+	}
+	if live == nil {
+		t.Fatalf("running workload vanished behind the full per-repo window: %+v", sums)
+	}
+	if live.Version != "9.9.9" || live.Health != hub.WorkloadHealthHealthy || live.Tag != "" {
+		t.Errorf("live-only summary must carry the running state, got %+v", *live)
+	}
+	// Exactly the oldest record (v0.0.00, list is newest-first) is evicted.
+	if slices.Contains(recordTags, "v0.0.00") {
+		t.Errorf("oldest records-only entry should have been evicted for the live summary, got %v", recordTags)
+	}
+	if len(recordTags) != boardTestRepoCap-1 {
+		t.Errorf("expected 9 record-only summaries beside the live one, got %v", recordTags)
+	}
+}
+
+// TestBoardWorkloadCapDropWhenWindowAllOverlaid pins the residual drop path:
+// when every entry in the full per-repo window already carries a live
+// overlay there is no records-only entry left to evict, so the unmatched
+// live-only summary is dropped (and logged) rather than growing the window
+// past the cap.
+func TestBoardWorkloadCapDropWhenWindowAllOverlaid(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	envs := make([]string, boardTestRepoCap)
+	for i := range envs {
+		envs[i] = fmt.Sprintf("env-%02d", i)
+		tag := fmt.Sprintf("v1.%02d.0", i)
+		rec := hub.DeploymentRecord{
+			Repo: "org/repo", Tag: tag, Environment: envs[i], Status: "verified",
+			Version:   strings.TrimPrefix(tag, "v"),
+			UpdatedAt: fmt.Sprintf("2026-12-%02dT09:00:00Z", i+1),
+		}
+		if err := store.Save(context.Background(), "org/repo", tag, envs[i], mustJSON(t, rec)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{}}
+	for i, env := range envs {
+		src.workloads = append(src.workloads, hub.WorkloadStatus{
+			Repo: "org/repo", Environment: env, Namespace: env, Kind: "deployment", Name: "org-repo",
+			RunningVersion: fmt.Sprintf("1.%02d.0", i), ImageTag: fmt.Sprintf("v1.%02d.0", i),
+			ReadyReplicas: 1, DesiredReplicas: 1,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-20T09:00:00Z",
+		})
+	}
+	// An extra workload with no stored record at all: with the full window
+	// entirely overlaid, its live-only summary has nowhere to go.
+	src.workloads = append(src.workloads, hub.WorkloadStatus{
+		Repo: "org/repo", Environment: "canary", Namespace: "canary", Kind: "deployment", Name: "org-repo",
+		RunningVersion: "9.9.9", ReadyReplicas: 1, DesiredReplicas: 1,
+		Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-20T09:00:00Z",
+	})
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("board: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != boardTestRepoCap {
+		t.Fatalf("window must stay at the cap, got %d summaries", len(sums))
+	}
+	if strings.Contains(rec.Body.String(), "canary") {
+		t.Errorf("unmatched live-only summary must be dropped when the full window is overlaid: %s", rec.Body.String())
+	}
+	for _, s := range sums {
+		if s.ObservedAt == "" {
+			t.Errorf("expected fully overlaid window, got records-only %+v", s)
+		}
 	}
 }

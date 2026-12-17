@@ -575,23 +575,50 @@ function buildFlowDAG(boardData, repo, opts) {
     addEdge(`release:${tag}`, id, "release_to_deployed");
   }
 
-  // LIVE pill (issue #498): a release whose tag is the currently running
-  // cluster version — matched via the live running_version/image_tag or a
-  // stored record for the tag — carries the pill; the tone maps the live
-  // health, falling back to the record status (flowDeployTone).
+  // LIVE pill (issues #498/#549): at most one pill per environment. A
+  // summary carrying the live workload overlay (flowDeployIsLive) may pill
+  // its release node; a records-only summary may pill only when the payload
+  // carries no live summary for that (repo, environment) and it is the
+  // newest record for that environment (summaries arrive newest-first from
+  // listDeploymentRecords) — historical records never pill. The tone maps
+  // the live health, falling back to the record status (flowDeployTone).
+  const liveEnvs = new Set();
   for (const d of depSummaries) {
-    if (!d || typeof d !== "object") continue;
+    if (d && typeof d === "object" && flowDeployIsLive(d)) liveEnvs.add(String(d.environment || "").trim());
+  }
+  const pilledEnvs = new Set();
+  // Two-pass ordering (#552 review): live overlays first. A live summary is
+  // authoritative for the release currently running, so pill pass runs before
+  // records-only pass — otherwise another env's records-only summary on the
+  // same release (records interleave across envs by updated_at) could pill
+  // the node first and silently drop the live pill. An occupied node then
+  // claims the env slot: an env whose newest summary resolves to a taken node
+  // shows no pill rather than falling through to older in-window records and
+  // painting a wrong-release pill. Only an unresolvable node (no release in
+  // the window) falls through without burning the slot.
+  const pillSummary = (d, isLive) => {
+    const env = String(d.environment || "").trim();
+    if (!env) return;
+    if (!isLive && (liveEnvs.has(env) || pilledEnvs.has(env))) return;
     const running = String(d.version || "").trim();
     const image = String(d.image_tag || "").trim();
     const tag = flowResolveTag([d.tag, running, image], releaseNodeByTag);
     const node = tag ? releaseNodeByTag.get(tag) : null;
-    if (!node || node.live) continue;
+    if (!node) return;
+    if (!isLive) pilledEnvs.add(env);
+    if (node.live) return;
     node.live = {
       tone: flowDeployTone(d),
       running: running || image,
-      environment: String(d.environment || "").trim(),
-      live: flowDeployIsLive(d),
+      environment: env,
+      live: isLive,
     };
+  };
+  for (const d of depSummaries) {
+    if (d && typeof d === "object" && flowDeployIsLive(d)) pillSummary(d, true);
+  }
+  for (const d of depSummaries) {
+    if (d && typeof d === "object" && !flowDeployIsLive(d)) pillSummary(d, false);
   }
 
   // Merged PRs fan into their epoch's audit node when one exists, else
@@ -908,8 +935,9 @@ function flowNodeEl(n) {
   if (n.cardKey) node.setAttribute("data-card-key", n.cardKey);
   const top = el("div", "flow-node-top");
   top.append(el("span", "flow-node-label", n.label), el("span", "flow-dot " + flowDotClass(n), ""));
-  // LIVE pill (issue #498): release nodes whose tag is the version running
-  // in a watched environment; tone maps live health, else the record status.
+  // LIVE pill (issues #498/#549): release nodes carrying the pill state —
+  // set at most once per environment in buildFlowDAG; tone maps live
+  // health, else the record status.
   if (n.live) {
     top.append(el("span", `flow-live-pill flow-live-pill-${n.live.tone}`, "LIVE"));
   }
