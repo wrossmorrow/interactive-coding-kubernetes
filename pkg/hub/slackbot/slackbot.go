@@ -484,9 +484,25 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 }
 
 // waitForDaemonAndPrompt sends the initial prompt once the freshly spawned
-// daemon is live: a 409 ("session is not active" — the spawner has no
-// endpoint yet) retries on PromptRetryInterval until PromptWaitTimeout;
-// any other error (or the timeout) is returned.
+// daemon is live: retryable only while DispatchError.StartupTransient holds
+// — 503 (prompting is unavailable on this replica), 502 (daemon not
+// reachable yet: the hub's connect failure while pi-sessiond has not bound
+// its port, or the daemon's own pre-delivery write failure — the prompt
+// never reached pi), or a hub 409 with the endpoint_pending code (the
+// spawner has no endpoint yet) — on PromptRetryInterval until
+// PromptWaitTimeout; any other error (or the timeout) is returned.
+// Fail-fast on everything StartupTransient rejects: a daemon-answered error
+// (the daemon_answered code — e.g. its 504 pi-ack timeout, where pi may
+// already be executing the prompt, or its paused/closed 409 guard) and a
+// hub paused/closed 409 (the session_inactive code) are not retried, so a
+// prompt already delivered is never duplicated and a terminal session never
+// burns the wait window. Accepted caveat on 502: the hub's transport 502
+// cannot cleanly distinguish connect-refused (pre-delivery) from a
+// reset/timeout after the request may have been delivered, so a retry can
+// duplicate the initial prompt in that rare delivered-then-lost case; it
+// only targets the startup-window failure (daemon not yet bound) this loop
+// exists for. If duplication must be impossible, the hub transport path
+// needs a distinct typed error for "connect refused before delivery".
 func (l *Listener) waitForDaemonAndPrompt(ctx context.Context, id, prompt string) error {
 	deadline := time.Now().Add(l.waitTimeout)
 	for {
@@ -495,7 +511,7 @@ func (l *Listener) waitForDaemonAndPrompt(ctx context.Context, id, prompt string
 			return nil
 		}
 		var de *hub.DispatchError
-		if errors.As(err, &de) && de.Status == http.StatusConflict && time.Now().Before(deadline) {
+		if errors.As(err, &de) && de.StartupTransient() && time.Now().Before(deadline) {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

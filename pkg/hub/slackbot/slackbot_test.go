@@ -510,6 +510,133 @@ func TestPlanWaitsForDaemonThenPrompts(t *testing.T) {
 	})
 }
 
+// TestPlanRetriesThrough502DuringDaemonStartup covers the pod-startup
+// window where the endpoint resolves but pi-sessiond has not bound its
+// port yet: the hub answers 502, and the wait loop must retry like 409.
+func TestPlanRetriesThrough502DuringDaemonStartup(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{promptErrs: []error{
+		&hub.DispatchError{Status: http.StatusBadGateway, Message: "daemon unreachable"},
+	}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{}, "U1")
+	l.waitTimeout = 10 * time.Second
+	drive(t, l, "slash_commands", "e-plan-502", slashPayloadFor("U1", "/plan", "o/r go", ""))
+	waitFor(t, "prompt retries through 502 until the daemon is live", func() bool {
+		_, p := d.snapshot()
+		return len(p) >= 2
+	})
+}
+
+// TestPlanRetriesThrough503DuringDaemonStartup covers the
+// "prompting is unavailable on this replica" 503, which must be absorbed
+// the same way as 409/502.
+func TestPlanRetriesThrough503DuringDaemonStartup(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{promptErrs: []error{
+		&hub.DispatchError{Status: http.StatusServiceUnavailable, Message: "no spawner is wired"},
+	}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{}, "U1")
+	l.waitTimeout = 10 * time.Second
+	drive(t, l, "slash_commands", "e-plan-503", slashPayloadFor("U1", "/plan", "o/r go", ""))
+	waitFor(t, "prompt retries through 503 until the daemon is live", func() bool {
+		_, p := d.snapshot()
+		return len(p) >= 2
+	})
+}
+
+// TestPlanPromptNonRetryableStatusReturnsImmediately pins that only
+// 409/502/503 retry: any other dispatch status (e.g. 404) fails on the
+// first attempt without burning the wait window.
+func TestPlanPromptNonRetryableStatusReturnsImmediately(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{promptErrs: []error{
+		&hub.DispatchError{Status: http.StatusNotFound, Message: "session not found"},
+	}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{}, "U1")
+	// A long wait window proves the loop is not spinning on a 404.
+	l.waitTimeout = 10 * time.Second
+	drive(t, l, "slash_commands", "e-plan-404", slashPayloadFor("U1", "/plan", "o/r go", ""))
+	waitFor(t, "in-thread failure note for non-retryable status", func() bool {
+		for _, p := range slack.snapshot() {
+			if strings.Contains(p.Text, "initial prompt failed") && p.ThreadTS == "111.222" {
+				return true
+			}
+		}
+		return false
+	})
+	_, p := d.snapshot()
+	if len(p) != 1 {
+		t.Fatalf("prompt calls = %d, want 1 (no retries on 404)", len(p))
+	}
+}
+
+// TestPlanPromptTerminal409FailsFast pins that a daemon-answered 409 (the
+// daemon's own paused/closed guard, passed through by the hub with the
+// daemon_answered code) and a hub paused/closed 409 (session_inactive code)
+// are NOT retried: the request reached the daemon (a retry could duplicate
+// a delivered turn) or the session will not become active on its own, so
+// the loop must fail on the first attempt instead of burning the 2-minute
+// wait window.
+func TestPlanPromptTerminal409FailsFast(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"daemon answered paused", &hub.DispatchError{Status: http.StatusConflict, Code: hub.DispatchCodeDaemonAnswered, Message: "daemon returned status 409"}},
+		{"session paused", &hub.DispatchError{Status: http.StatusConflict, Code: hub.DispatchCodeSessionInactive, Message: "session is paused; resume it before prompting"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			d := &fakeDispatch{promptErrs: []error{tc.err}}
+			l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{}, "U1")
+			// A long wait window proves the loop is not spinning on a terminal 409.
+			l.waitTimeout = 10 * time.Second
+			drive(t, l, "slash_commands", "e-plan-terminal-409-"+tc.name[:6], slashPayloadFor("U1", "/plan", "o/r go", ""))
+			waitFor(t, "in-thread failure note for terminal 409", func() bool {
+				for _, p := range slack.snapshot() {
+					if strings.Contains(p.Text, "initial prompt failed") && p.ThreadTS == "111.222" {
+						return true
+					}
+				}
+				return false
+			})
+			_, p := d.snapshot()
+			if len(p) != 1 {
+				t.Fatalf("prompt calls = %d, want 1 (no retries on terminal 409)", len(p))
+			}
+		})
+	}
+}
+
+// TestPlanPromptAckTimeoutFailsFast pins that the daemon's post-delivery
+// pi-ack timeout (504, passed through with the daemon_answered code) is not
+// retried: pi may already be executing the prompt, so a retry risks a
+// duplicated user turn.
+func TestPlanPromptAckTimeoutFailsFast(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{promptErrs: []error{&hub.DispatchError{Status: http.StatusGatewayTimeout, Code: hub.DispatchCodeDaemonAnswered, Message: "daemon returned status 504"}}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{}, "U1")
+	l.waitTimeout = 10 * time.Second
+	drive(t, l, "slash_commands", "e-plan-504", slashPayloadFor("U1", "/plan", "o/r go", ""))
+	waitFor(t, "in-thread failure note for 504", func() bool {
+		for _, p := range slack.snapshot() {
+			if strings.Contains(p.Text, "initial prompt failed") && p.ThreadTS == "111.222" {
+				return true
+			}
+		}
+		return false
+	})
+	_, p := d.snapshot()
+	if len(p) != 1 {
+		t.Fatalf("prompt calls = %d, want 1 (no retries on daemon 504 ack timeout)", len(p))
+	}
+}
+
 // TestPlanRecordsThreadBeforeDaemonWait pins the TOCTOU fix: the
 // session -> root mapping must be recorded before the daemon wait, so a
 // notified event for the fresh session in that window can never Lookup-miss,

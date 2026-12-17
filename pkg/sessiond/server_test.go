@@ -61,6 +61,46 @@ func TestCommandAllowlistRejectsExportHTML(t *testing.T) {
 	}
 }
 
+// TestCommandSendFailureKinds pins the daemon's pre- vs post-delivery split
+// on /api/cmd send failures that the hub's dispatch passthrough (and the
+// Slack /plan retry loop behind it) relies on: a pre-delivery failure (pi
+// process never started; nothing written to stdin) answers 502 — safe to
+// retry — while a pi-ack timeout (the command WAS written to stdin but its
+// ack never arrived, so pi may already be processing it) answers 504 — the
+// caller must not retry it, or the turn would be duplicated.
+func TestCommandSendFailureKinds(t *testing.T) {
+	// Pre-delivery: the rpc client's stdin was never opened (pi not
+	// started), so nothing reached pi.
+	s := NewServer(pirpc.NewClient("", nil, nil, ""), Config{SessionID: "sess-pre"})
+	r := httptest.NewRequest("POST", "/api/cmd", strings.NewReader(`{"type":"prompt","content":"hi"}`))
+	w := httptest.NewRecorder()
+	s.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("pre-delivery send failure = %d, want 502 (%s)", w.Code, w.Body.String())
+	}
+
+	// Post-delivery: a stand-in pi reads stdin but never answers; the
+	// request context is already expired when Send waits for the ack, so
+	// the command was delivered but the ack was not — 504, not 502.
+	rpc := pirpc.NewClient("/bin/sh", []string{"-c", "exec cat > /dev/null"}, nil, "")
+	if err := rpc.Start(); err != nil {
+		t.Skipf("cannot start stand-in pi: %v", err)
+	}
+	defer func() { _ = rpc.Stop() }()
+	s2 := NewServer(rpc, Config{SessionID: "sess-post"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r2 := httptest.NewRequest("POST", "/api/cmd", strings.NewReader(`{"type":"prompt","content":"hi"}`)).WithContext(ctx)
+	w2 := httptest.NewRecorder()
+	s2.Routes().ServeHTTP(w2, r2)
+	if w2.Code != http.StatusGatewayTimeout {
+		t.Fatalf("post-delivery ack timeout = %d, want 504 (%s)", w2.Code, w2.Body.String())
+	}
+	if !strings.Contains(w2.Body.String(), "ack not received") {
+		t.Fatalf("ack-timeout body = %s, want the ack-timeout marker", w2.Body.String())
+	}
+}
+
 func TestEventsKeepaliveCommentAndSubscriberCleanup(t *testing.T) {
 	rpc := pirpc.NewClient("", nil, nil, "")
 	s := NewServer(rpc, Config{

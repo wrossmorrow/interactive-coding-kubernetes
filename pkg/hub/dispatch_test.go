@@ -158,6 +158,61 @@ func (d *fakeCmdDaemon) last(t *testing.T) (map[string]any, string) {
 	return d.commands[len(d.commands)-1], d.auths[len(d.auths)-1]
 }
 
+// answeringCmdDaemon is a pi-sessiond stub that answers every /api/cmd with
+// a fixed non-2xx status, for pinning how the hub surfaces daemon-answered
+// prompt failures.
+type answeringCmdDaemon struct {
+	status int
+}
+
+func (d *answeringCmdDaemon) handler(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(d.status)
+		_, _ = io.WriteString(w, `{"success":false}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// bodyCmdDaemon is a pi-sessiond stub that answers /api/cmd with a fixed
+// status and body, for pinning how the hub surfaces daemon 2xx rejections
+// (pi rejected the prompt or died before acking it).
+type bodyCmdDaemon struct {
+	status int
+	body   string
+}
+
+func (d *bodyCmdDaemon) handler(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(d.status)
+		_, _ = io.WriteString(w, d.body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// spawnerEndpoint is a minimal hub.Spawner for failure-kind tests: every
+// session is live at the one configured endpoint string. gone=true
+// simulates a sandbox whose pi died while its stub endpoint still answers
+// (the 2xx success:false rejection case): Endpoint keeps resolving so the
+// prompt reaches the daemon, while Running reports the sandbox gone.
+type spawnerEndpoint struct {
+	endpoint string
+	gone     bool
+}
+
+func (f *spawnerEndpoint) Spawn(context.Context, hub.SpawnSpec) (string, error) {
+	return f.endpoint, nil
+}
+func (f *spawnerEndpoint) Endpoint(string) (string, bool)     { return f.endpoint, true }
+func (f *spawnerEndpoint) Running(string) bool                { return !f.gone }
+func (f *spawnerEndpoint) WaitExit(context.Context, string)   {}
+func (f *spawnerEndpoint) Stop(context.Context, string) error { return nil }
+func (f *spawnerEndpoint) CloseAll() error                    { return nil }
+
 // seedClosedSession persists a closed-session metadata object straight into
 // the store (before the server's first read), the deterministic way to pin
 // the closed-session 409 without a real daemon exit.
@@ -230,6 +285,228 @@ func TestInternalDispatchPromptForwarding(t *testing.T) {
 	// Empty prompt is rejected before touching the daemon.
 	if w := dispatchPost(t, h, "/internal/sessions/nope/prompt", "dispatch-secret", `{"prompt":"  "}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("empty prompt = %d, want 400", w.Code)
+	}
+}
+
+// TestInternalDispatchPromptFailureKinds pins the failure-kind split on the
+// prompt path: daemon-answered errors keep the daemon's own status (never a
+// collapsed 502), and a malformed daemon endpoint answers 422 — so callers
+// like the Slack /plan wait loop can retry only the genuinely transient
+// startup failures (see TestInternalDispatchPromptFailureCodes for the
+// classification codes that drive the decision).
+func TestInternalDispatchPromptFailureKinds(t *testing.T) {
+	t.Parallel()
+	newSrv := func(endpoint string) *hub.Server {
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hub.NewServer(hub.Config{Store: store, Spawner: &spawnerEndpoint{endpoint: endpoint}, InternalDispatchToken: "dispatch-secret"})
+	}
+	seed := func(h http.Handler) string {
+		w := dispatchPost(t, h, "/api/sessions", "", `{"name":"failure-kinds","size":"small"}`)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create status = %d: %s", w.Code, w.Body.String())
+		}
+		var meta sessions.Metadata
+		_ = json.Unmarshal(w.Body.Bytes(), &meta)
+		waitForProvisioned(t, h, meta.SessionID, sessions.StatusActive)
+		return meta.SessionID
+	}
+
+	// Daemon answers 500: the hub must surface the daemon's status as-is,
+	// not collapse it into 502.
+	answered := &answeringCmdDaemon{status: http.StatusInternalServerError}
+	srv := newSrv(answered.handler(t).URL)
+	h := srv.Routes()
+	if w := dispatchPost(t, h, "/internal/sessions/"+seed(h)+"/prompt", "dispatch-secret", `{"prompt":"hi"}`); w.Code != http.StatusInternalServerError {
+		t.Fatalf("daemon-answered 500 prompt = %d, want 500 (not a collapsed 502)", w.Code)
+	}
+
+	// Connect refused (port bound, nothing listening): 502 — the
+	// transient startup-window status callers retry.
+	srv = newSrv("http://127.0.0.1:9")
+	h = srv.Routes()
+	if w := dispatchPost(t, h, "/internal/sessions/"+seed(h)+"/prompt", "dispatch-secret", `{"prompt":"hi"}`); w.Code != http.StatusBadGateway {
+		t.Fatalf("connect-refused prompt = %d, want 502", w.Code)
+	}
+
+	// Malformed endpoint: permanent, so it must answer 422 (not 502),
+	// keeping callers' 502 retries clear of a permanent failure.
+	srv = newSrv("http://bad endpoint\x7f/x")
+	h = srv.Routes()
+	w := dispatchPost(t, h, "/internal/sessions/"+seed(h)+"/prompt", "dispatch-secret", `{"prompt":"hi"}`)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid-endpoint prompt = %d, want 422", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "invalid daemon endpoint") {
+		t.Fatalf("invalid-endpoint body = %s", w.Body.String())
+	}
+}
+
+// dispatchCodeOf extracts the "code" field of a dispatch response body.
+func dispatchCodeOf(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	var payload struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode dispatch body %s: %v", w.Body.String(), err)
+	}
+	return payload.Code
+}
+
+// TestInternalDispatchPromptFailureCodes pins the classification codes the
+// wait loop (Slack /plan) branches on, plus the DispatchError.StartupTransient
+// verdict for each kind: only the startup-window transients (endpoint-pending
+// 409, hub transport 502, no-spawner 503) are retryable; daemon-answered
+// errors (which may arrive AFTER delivery, e.g. the daemon's 504 pi-ack
+// timeout) and paused/closed 409s fail fast.
+func TestInternalDispatchPromptFailureCodes(t *testing.T) {
+	t.Parallel()
+	newSrv := func(sp hub.Spawner) *hub.Server {
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hub.NewServer(hub.Config{Store: store, Spawner: sp, InternalDispatchToken: "dispatch-secret"})
+	}
+	seed := func(h http.Handler) string {
+		w := dispatchPost(t, h, "/api/sessions", "", `{"name":"failure-codes","size":"small"}`)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create status = %d: %s", w.Code, w.Body.String())
+		}
+		var meta sessions.Metadata
+		_ = json.Unmarshal(w.Body.Bytes(), &meta)
+		waitForProvisioned(t, h, meta.SessionID, sessions.StatusActive)
+		return meta.SessionID
+	}
+
+	// Daemon-answered 504 (its pi-ack timeout, possibly after delivery):
+	// passthrough status + daemon_answered code, never startup-transient.
+	answered := &answeringCmdDaemon{status: http.StatusGatewayTimeout}
+	sp := &spawnerEndpoint{endpoint: answered.handler(t).URL}
+	h := newSrv(sp).Routes()
+	w := dispatchPost(t, h, "/internal/sessions/"+seed(h)+"/prompt", "dispatch-secret", `{"prompt":"hi"}`)
+	if w.Code != http.StatusGatewayTimeout || dispatchCodeOf(t, w) != hub.DispatchCodeDaemonAnswered {
+		t.Fatalf("daemon-answered 504 prompt = %d %s, want 504 with code %s", w.Code, w.Body.String(), hub.DispatchCodeDaemonAnswered)
+	}
+	if (&hub.DispatchError{Status: w.Code, Code: hub.DispatchCodeDaemonAnswered}).StartupTransient() {
+		t.Fatal("daemon-answered error must not be startup-transient (post-delivery duplicate risk)")
+	}
+
+	// Hub transport connect-refused 502: daemon_unreachable code, retryable.
+	h = newSrv(&spawnerEndpoint{endpoint: "http://127.0.0.1:9"}).Routes()
+	w = dispatchPost(t, h, "/internal/sessions/"+seed(h)+"/prompt", "dispatch-secret", `{"prompt":"hi"}`)
+	if w.Code != http.StatusBadGateway || dispatchCodeOf(t, w) != hub.DispatchCodeDaemonUnreachable {
+		t.Fatalf("connect-refused prompt = %d %s, want 502 with code %s", w.Code, w.Body.String(), hub.DispatchCodeDaemonUnreachable)
+	}
+	if !(&hub.DispatchError{Status: w.Code, Code: hub.DispatchCodeDaemonUnreachable}).StartupTransient() {
+		t.Fatal("hub transport 502 must be startup-transient")
+	}
+
+	// Spawner has no endpoint yet (startup window): endpoint_pending code,
+	// retryable.
+	fs := &fakeSpawner{endpoint: "http://127.0.0.1:9", running: map[string]bool{}}
+	h = newSrv(fs).Routes()
+	id := seed(h)
+	fs.mu.Lock()
+	delete(fs.running, id)
+	fs.mu.Unlock()
+	w = dispatchPost(t, h, "/internal/sessions/"+id+"/prompt", "dispatch-secret", `{"prompt":"hi"}`)
+	if w.Code != http.StatusConflict || dispatchCodeOf(t, w) != hub.DispatchCodeEndpointPending {
+		t.Fatalf("endpoint-pending prompt = %d %s, want 409 with code %s", w.Code, w.Body.String(), hub.DispatchCodeEndpointPending)
+	}
+	if !(&hub.DispatchError{Status: w.Code, Code: hub.DispatchCodeEndpointPending}).StartupTransient() {
+		t.Fatal("endpoint-pending 409 must be startup-transient")
+	}
+
+	// Paused/closed 409: session_inactive code, terminal (fail fast, no spin).
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedClosedSession(t, store, "closed-code")
+	h = hub.NewServer(hub.Config{Store: store, Spawner: &spawnerEndpoint{endpoint: "http://127.0.0.1:9"}, InternalDispatchToken: "dispatch-secret"}).Routes()
+	w = dispatchPost(t, h, "/internal/sessions/closed-code/prompt", "dispatch-secret", `{"prompt":"hi"}`)
+	if w.Code != http.StatusConflict || dispatchCodeOf(t, w) != hub.DispatchCodeSessionInactive {
+		t.Fatalf("closed prompt = %d %s, want 409 with code %s", w.Code, w.Body.String(), hub.DispatchCodeSessionInactive)
+	}
+	if (&hub.DispatchError{Status: w.Code, Code: hub.DispatchCodeSessionInactive}).StartupTransient() {
+		t.Fatal("paused/closed 409 must not be startup-transient (fail fast)")
+	}
+
+	// Daemon 200 with {"success": false} (pi rejected the prompt, e.g.
+	// "Agent is streaming", and pi is still running): passthrough
+	// 502 with the daemon_rejected code — a busy rejection can clear on
+	// its own, so the daemon-startup retry loop may retry it, and the
+	// caller never sees a false "forwarded prompt".
+	busy := &bodyCmdDaemon{status: http.StatusOK, body: `{"success":false,"error":"Agent is streaming"}`}
+	h = newSrv(&spawnerEndpoint{endpoint: busy.handler(t).URL}).Routes()
+	w = dispatchPost(t, h, "/internal/sessions/"+seed(h)+"/prompt", "dispatch-secret", `{"prompt":"hi"}`)
+	if w.Code != http.StatusBadGateway || dispatchCodeOf(t, w) != hub.DispatchCodeDaemonRejected {
+		t.Fatalf("daemon-rejected prompt = %d %s, want 502 with code %s", w.Code, w.Body.String(), hub.DispatchCodeDaemonRejected)
+	}
+	if !strings.Contains(w.Body.String(), "Agent is streaming") {
+		t.Fatalf("daemon-rejected body = %s, want the daemon's error message", w.Body.String())
+	}
+	if !(&hub.DispatchError{Status: w.Code, Code: dispatchCodeOf(t, w)}).StartupTransient() {
+		t.Fatal("daemon_rejected 502 must be startup-transient: the prompt was rejected (pi is running), so retrying cannot duplicate the turn")
+	}
+
+	if !(&hub.DispatchError{Status: http.StatusConflict, Message: "session is not active"}).StartupTransient() {
+		t.Fatal("uncoded 409 must stay startup-transient (wire compat)")
+	}
+	if (&hub.DispatchError{Status: http.StatusNotFound}).StartupTransient() {
+		t.Fatal("404 must not be startup-transient")
+	}
+}
+
+// TestInternalDispatchPromptDaemonRejectedSandboxGone pins the terminal
+// leg of the 2xx-rejection split: a daemon 200 with success:false while
+// the sandbox is no longer running (pi died mid-ack, handleExit resolving
+// the pending Send as a failure) answers 409 with the daemon_rejected
+// code — terminal, so the Slack loop fails fast instead of retrying.
+func TestInternalDispatchPromptDaemonRejectedSandboxGone(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := &bodyCmdDaemon{status: http.StatusOK, body: `{"success":false,"error":"pi rpc process exited"}`}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: &spawnerEndpoint{endpoint: dead.handler(t).URL, gone: true}, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+	// Seed active metadata directly: the gone spawner reports the sandbox
+	// down from the first read, so the create path settles the session as
+	// paused before the prompt could ever reach the daemon.
+	seedActiveSession(t, store, "dead-mid-ack")
+
+	wp := dispatchPost(t, h, "/internal/sessions/dead-mid-ack/prompt", "dispatch-secret", `{"prompt":"hi"}`)
+	if wp.Code != http.StatusConflict || dispatchCodeOf(t, wp) != hub.DispatchCodeDaemonRejected {
+		t.Fatalf("daemon-rejected (sandbox gone) prompt = %d %s, want 409 with code %s", wp.Code, wp.Body.String(), hub.DispatchCodeDaemonRejected)
+	}
+	if !strings.Contains(wp.Body.String(), "pi rpc process exited") {
+		t.Fatalf("daemon-rejected body = %s, want the daemon's error message", wp.Body.String())
+	}
+	if (&hub.DispatchError{Status: wp.Code, Code: dispatchCodeOf(t, wp)}).StartupTransient() {
+		t.Fatal("daemon_rejected with the sandbox gone must not be startup-transient")
+	}
+}
+
+// seedActiveSession persists active-session metadata straight into the
+// store, the deterministic way to pin a live-session prompt without a real
+// spawner lifecycle.
+func seedActiveSession(t *testing.T, store sessions.Store, id string) {
+	t.Helper()
+	meta := sessions.Metadata{
+		SessionID: id,
+		Status:    sessions.StatusActive,
+		StartedAt: "2026-01-01T00:00:00Z",
+		UpdatedAt: "2026-01-01T00:01:00Z",
+	}
+	b, _ := json.Marshal(meta)
+	if err := store.Put(context.Background(), sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
 	}
 }
 

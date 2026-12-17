@@ -77,6 +77,62 @@ func (s *Server) handleInternalDispatchPrompt(w http.ResponseWriter, r *http.Req
 	s.promptDaemonSession(w, r)
 }
 
+// Dispatch failure classification codes, written as the "code" JSON field
+// on non-2xx dispatch responses and surfaced on DispatchError.Code so
+// callers (e.g. the Slack /plan daemon-wait loop) can distinguish failure
+// kinds beyond the HTTP status alone.
+const (
+	// DispatchCodeEndpointPending: the Spawner has not resolved a daemon
+	// endpoint yet — a transient daemon-startup window failure.
+	DispatchCodeEndpointPending = "endpoint_pending"
+	// DispatchCodeSessionInactive: the session is paused/closed —
+	// terminal for prompting until resumed (retrying would just spin).
+	DispatchCodeSessionInactive = "session_inactive"
+	// DispatchCodeDaemonAnswered: the daemon itself answered the prompt
+	// request with an error; Status is the daemon's own status (502 =
+	// its pre-delivery write failure, 504 = a post-delivery ack
+	// timeout, 409 = its paused/closed guard), not a hub transport
+	// failure.
+	DispatchCodeDaemonAnswered = "daemon_answered"
+	// DispatchCodeDaemonUnreachable: the hub's transport failure
+	// connecting to the daemon (connect refused while the port is not
+	// bound yet, or a reset/timeout where the request may already have
+	// been delivered).
+	DispatchCodeDaemonUnreachable = "daemon_unreachable"
+	// DispatchCodeDaemonRejected: the daemon answered 2xx but its
+	// pi-sessiond rpc result carries success=false — pi rejected the
+	// prompt (e.g. "Agent is streaming" on a busy planner) or died
+	// before acking it, so the turn never ran. The hub maps this to 502
+	// while the sandbox is still running (a busy rejection can clear on
+	// its own) or 409 when it is gone (terminal).
+	DispatchCodeDaemonRejected = "daemon_rejected"
+)
+
+// StartupTransient reports whether the failure is a startup-window
+// transient that a daemon-wait retry loop may retry: 503 (this replica has
+// no Spawner wired), 502 (daemon not reachable yet — hub connect failure,
+// or the daemon's own pre-delivery write failure), or a hub 409 whose code
+// is DispatchCodeEndpointPending (the Spawner has no endpoint yet). A
+// daemon-answered error (DispatchCodeDaemonAnswered) or a paused/closed 409
+// (DispatchCodeSessionInactive) is NOT transient: the request reached the
+// daemon — which may already be processing the prompt — or the session will
+// not become active on its own, so retrying risks a duplicated turn or
+// spins the whole wait window.
+func (e *DispatchError) StartupTransient() bool {
+	if e == nil {
+		return false
+	}
+	switch e.Status {
+	case http.StatusServiceUnavailable, http.StatusBadGateway:
+		return true
+	case http.StatusConflict:
+		// Empty code keeps older/wire-compat responses ("session is not
+		// active") retryable; terminal and daemon-answered codes fail fast.
+		return e.Code == "" || e.Code == DispatchCodeEndpointPending
+	}
+	return false
+}
+
 // promptDaemonSession is the prompt core shared by the HTTP handler and the
 // in-process DispatchClient path.
 func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
@@ -118,12 +174,12 @@ func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if meta.Status == sessions.StatusPaused || meta.Status == sessions.StatusClosed {
-		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "session is " + string(meta.Status) + "; resume it before prompting", "status": meta.Status})
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "session is " + string(meta.Status) + "; resume it before prompting", "status": meta.Status, "code": DispatchCodeSessionInactive})
 		return
 	}
 	endpoint, ok := s.spawner.Endpoint(id)
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "session is not active", "status": meta.Status})
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "session is not active", "status": meta.Status, "code": DispatchCodeEndpointPending})
 		return
 	}
 	cmd, err := json.Marshal(map[string]any{"type": "prompt", "content": req.Prompt})
@@ -133,7 +189,10 @@ func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
 	}
 	daemonReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint+"/api/cmd", bytes.NewReader(cmd))
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": "invalid daemon endpoint"})
+		// Permanent failure (the endpoint string itself is malformed): a
+		// distinct status so callers can tell it apart from the transient
+		// connect/daemon statuses below and not retry it.
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": "invalid daemon endpoint"})
 		return
 	}
 	daemonReq.Header.Set("Content-Type", "application/json")
@@ -142,13 +201,55 @@ func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := (&http.Client{Timeout: dispatchCommandTimeout}).Do(daemonReq)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
+		// 502 covers the daemon-startup connect failures callers retry
+		// (e.g. the pod has its IP but pi-sessiond has not bound its port
+		// yet). Caveat: this also covers timeouts/resets where the request
+		// may already have been delivered — a retry can duplicate the
+		// prompt; callers accepting that trade-off must say so. Daemon-
+		// answered post-delivery failures carry the daemon's own 504 and
+		// the daemon_answered code instead (see below).
+		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error(), "code": DispatchCodeDaemonUnreachable})
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, internalDispatchMaxBodyBytes))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, internalDispatchMaxBodyBytes))
 	if resp.StatusCode >= 300 {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": fmt.Sprintf("daemon returned status %d", resp.StatusCode)})
+		// The daemon answered: the request reached it (for statuses like
+		// its 504 ack timeout it may even have processed the prompt
+		// already), so this is not a retryable connect failure — surface
+		// the daemon's own status as-is (e.g. a daemon 409 stays a 409
+		// here) with the daemon_answered code so callers can tell it
+		// apart from the hub's own transient statuses instead of
+		// collapsing it into 502.
+		writeJSON(w, resp.StatusCode, map[string]any{"success": false, "error": fmt.Sprintf("daemon returned status %d", resp.StatusCode), "code": DispatchCodeDaemonAnswered})
+		return
+	}
+	// The daemon answered 2xx, but pi-sessiond writes the rpc result
+	// verbatim: a 200 with {"success": false} means pi rejected the
+	// prompt (e.g. "Agent is streaming" on a busy planner) or died before
+	// acking it — the turn never ran. Same delivered-vs-accepted
+	// invariant as the 504 path: propagate the rejection (with the
+	// daemon's error message) instead of reporting success:
+	//   - no Spawner running: terminal — the daemon is gone (e.g. pi died
+	//     mid-ack); retrying would spin.
+	//   - Spawner still running: 502 with the daemon_rejected code — a
+	//     busy-rejection can clear on its own during the daemon-startup
+	//     window, so the retry loop may retry it; the prompt was rejected
+	//     (not merely lost in transit), so a retry cannot duplicate it.
+	var result struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &result); err == nil && !result.Success {
+		msg := strings.TrimSpace(result.Error)
+		if msg == "" {
+			msg = "prompt was rejected by the session"
+		}
+		if s.spawner.Running(id) {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": msg, "code": DispatchCodeDaemonRejected})
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": msg, "code": DispatchCodeDaemonRejected})
 		return
 	}
 	// A dispatched prompt is a human turn: reset the anti-ping-pong wake-up
@@ -178,9 +279,11 @@ func dispatchPathID(path string) string {
 
 // DispatchError reports a non-2xx response from the internal dispatch
 // surface; callers branch on Status (404 unknown session, 409 paused/closed)
-// and surface Message.
+// and surface Message. Code carries the response's classification code (see
+// the DispatchCode* constants); StartupTransient decides retry safety.
 type DispatchError struct {
 	Status  int
+	Code    string
 	Message string
 }
 
@@ -337,9 +440,10 @@ func (c *DispatchClient) do(ctx context.Context, path string, body []byte) (int,
 func dispatchErrorFrom(status int, body []byte) *DispatchError {
 	var payload struct {
 		Error string `json:"error"`
+		Code  string `json:"code"`
 	}
 	if err := json.Unmarshal(body, &payload); err == nil && payload.Error != "" {
-		return &DispatchError{Status: status, Message: payload.Error}
+		return &DispatchError{Status: status, Code: payload.Code, Message: payload.Error}
 	}
 	return &DispatchError{Status: status, Message: http.StatusText(status)}
 }
