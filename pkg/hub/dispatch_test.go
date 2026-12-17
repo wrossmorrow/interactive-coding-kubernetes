@@ -260,8 +260,11 @@ func TestInternalDispatchPromptForwarding(t *testing.T) {
 		t.Fatalf("prompt status = %d: %s", wp.Code, wp.Body.String())
 	}
 	cmd, auth := daemon.last(t)
-	if cmd["type"] != "prompt" || cmd["content"] != "please re-run the tests" {
-		t.Fatalf("forwarded command = %+v, want a pi prompt", cmd)
+	if cmd["type"] != "prompt" || cmd["message"] != "please re-run the tests" || cmd["streamingBehavior"] != "followUp" {
+		t.Fatalf("forwarded command = %+v, want a pi prompt with followUp streaming behavior", cmd)
+	}
+	if _, ok := cmd["content"]; ok {
+		t.Fatalf("forwarded command carries a legacy %q key: %+v", "content", cmd)
 	}
 	if !strings.HasPrefix(auth, "Bearer ") {
 		t.Fatalf("forwarded Authorization = %q, want the session bearer", auth)
@@ -559,7 +562,7 @@ func TestDispatchClientInProcess(t *testing.T) {
 		t.Fatalf("in-process prompt: %v", err)
 	}
 	cmd, _ := daemon.last(t)
-	if cmd["type"] != "prompt" || cmd["content"] != "ship it" {
+	if cmd["type"] != "prompt" || cmd["message"] != "ship it" || cmd["streamingBehavior"] != "followUp" {
 		t.Fatalf("forwarded command = %+v, want a pi prompt", cmd)
 	}
 

@@ -182,7 +182,7 @@ func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "session is not active", "status": meta.Status, "code": DispatchCodeEndpointPending})
 		return
 	}
-	cmd, err := json.Marshal(map[string]any{"type": "prompt", "content": req.Prompt})
+	cmd, err := json.Marshal(map[string]any{"type": "prompt", "message": req.Prompt, "streamingBehavior": "followUp"})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
