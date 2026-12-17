@@ -76,6 +76,13 @@ const (
 // slug safe to interpolate into a github.com URL (the hub is GitHub-only).
 var notifyRepoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
+// prHeadIssueRegex mirrors pkg/hub's branchIssueRegex (the head-branch half
+// of stitchIssueNumber): a solve PR's head branch "bot/issue-<N>" stitches
+// back to the planned issue number. Only the branch rule is reused —
+// PRLifecycleEvent carries no PR body, so body-based stitching does not
+// apply here (issue #553).
+var prHeadIssueRegex = regexp.MustCompile(`^bot/issue-([0-9]+)$`)
+
 // LeaderLock is the notifier's view of hub.BoardPollLeaderLock (the sticky
 // cross-replica board-poll claim): when set, only the leader replica posts,
 // matching how the other background loops avoid duplication.
@@ -335,6 +342,7 @@ type fields struct {
 	changed     int    // changed files (pr_merged)
 	additions   int    // added lines (pr_merged)
 	deletions   int    // deleted lines (pr_merged)
+	linkedIssue int    // issue number stitched from pr_opened's head branch bot/issue-<N> (issue #553; 0 = none)
 
 	// issue_created fields (issue #550)
 	issueTitle string // issue title
@@ -374,7 +382,10 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 // in the planner's thread; a sessionless issue_created falls through to ""
 // and roots as a top-level message. Hub-global events without session or PR
 // context (deployment_updated, board_updated) return "": they always post as
-// roots.
+// roots. PR lifecycle keys additionally carry the self-healing planner-thread
+// alias (issue #553): a pr_opened whose head branch stitches to a planned
+// issue threads into the issue's /plan thread when the alias exists (see
+// aliasIssueThread).
 func threadKey(ev events.Event, f fields) string {
 	switch ev.Type {
 	case "session_updated", "egress_denied":
@@ -579,6 +590,16 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			additions: p.Additions,
 			deletions: p.Deletions,
 		}
+		if ev.Type == "pr_opened" {
+			// Only pr_opened derives the stitched issue number (issue #553):
+			// pr_review/pr_merged benefit from the alias pr_opened records,
+			// so re-deriving on every lifecycle event is unnecessary.
+			if m := prHeadIssueRegex.FindStringSubmatch(strings.TrimSpace(p.Head)); m != nil {
+				if num, err := strconv.Atoi(m[1]); err == nil && num > 0 {
+					f.linkedIssue = num
+				}
+			}
+		}
 		return f, true
 	case "issue_created":
 		if !n.filters[FilterIssueCreated] {
@@ -740,6 +761,19 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			threaded = true
 			payload["thread_ts"] = threadTS
 		}
+		if !threaded {
+			// Self-healing planner-thread alias (issue #553): a solve PR
+			// whose head stitches to a planned issue threads its whole
+			// lifecycle into the issue's /plan thread instead of a fresh PR
+			// root. The alias is recorded under the PR key so pr_review and
+			// pr_merged for the same PR find it directly (and a restart with
+			// a Postgres-backed store keeps it); a miss falls through to
+			// today's behavior — the PR roots under its own key.
+			if _, ts, aok := n.aliasIssueThread(ctx, key, ev, f); aok {
+				threaded = true
+				payload["thread_ts"] = ts
+			}
+		}
 	}
 	// Disable link unfurling on both transports (issue #540): session links
 	// sit behind OAuth-gated hub auth and unfurl as giant billboards.
@@ -790,6 +824,39 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 	}
 	log.Printf("notify: dropping %s event after %d attempts: %v", ev.Type, maxDeliverAttempts, lastErr)
 	return false
+}
+
+// aliasIssueThread resolves the planner-thread alias for a pr_opened event
+// (issue #553): when the thread key is a pr:<repo>#<N> key and the head
+// branch stitched to issue <M>, look up the issue's thread mapping
+// ("issue:<repo>#<M>") and, on a hit, copy it under the PR key so later
+// lifecycle events (pr_review/pr_merged) thread into the same /plan thread
+// without re-deriving. Returns the aliased (channel, ts) on a hit; on a
+// miss (the issue was never planned via a mapped session, or the alias entry
+// expired) nothing is recorded and the caller falls through to its own
+// root.
+func (n *Notifier) aliasIssueThread(ctx context.Context, key string, ev events.Event, f fields) (string, string, bool) {
+	if ev.Type != "pr_opened" || f.linkedIssue <= 0 || !strings.HasPrefix(key, "pr:") {
+		return "", "", false
+	}
+	repo := firstNonEmpty(f.repo, ev.Repo)
+	if repo == "" {
+		return "", "", false
+	}
+	issueKey := "issue:" + repo + "#" + strconv.Itoa(f.linkedIssue)
+	ch, ts, ok, err := n.threads.Lookup(ctx, issueKey)
+	if err != nil {
+		n.logThreadErr("thread lookup", err)
+		return "", "", false
+	}
+	if !ok || ts == "" {
+		// Alias miss: root the PR normally; never record a bogus alias.
+		return "", "", false
+	}
+	if err := n.threads.Put(ctx, key, ch, ts); err != nil {
+		n.logThreadErr("thread record", err)
+	}
+	return ch, ts, true
 }
 
 // recordThread persists the root mapping after a successful ROOT post: when
