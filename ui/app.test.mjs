@@ -9987,10 +9987,15 @@ test("archived transcript: per-tool copy button copies the exact tool output", a
   const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
   const btn = findChildrenByClass(tool, "mini-btn")[0];
   assert.ok(btn, "tool header carries a copy button");
-  assert.equal(btn.textContent, "copy");
+  // Issue #564: icon-only button — no visible text, state via title/aria-label.
+  assert.equal(btn.textContent, "", "copy button renders no visible text");
+  assert.equal(btn.children[0].tagName, "SVG", "copy button renders the inline SVG icon");
+  assert.equal(btn.title, "copy");
+  assert.equal(btn.getAttribute("aria-label"), "copy");
   assert.equal(btn.hidden, false, "copy button visible once output exists");
   btn.click();
-  await waitFor(() => btn.textContent === "copied", { what: "tool copy confirms" });
+  await waitFor(() => btn.title === "copied", { what: "tool copy confirms" });
+  assert.equal(btn.getAttribute("aria-label"), "copied", "confirm state also on aria-label");
   assert.deepEqual(env.clipboardWrites, ["ok  \tpkg/test  0.2s\nPASS"], "writeText got the exact tool output");
 });
 
@@ -10007,7 +10012,7 @@ test("archived transcript: thinking block copy button copies the thinking text",
   // Clicking the copy button must not toggle the block open/closed (the fake
   // DOM does not bubble, so assert via the label text staying untouched).
   btn.click();
-  await waitFor(() => btn.textContent === "copied", { what: "thinking copy confirms" });
+  await waitFor(() => btn.title === "copied", { what: "thinking copy confirms" });
   assert.deepEqual(env.clipboardWrites, ["pondering the failing test"], "writeText got the exact thinking text");
   assert.equal(findChildrenByClass(think, "thinking-label")[0].textContent.includes("thought"), true, "head label still rendered");
 });
@@ -10023,7 +10028,7 @@ test("entry-level copy button is hidden for text-less assistant messages, shown 
   assert.equal(firstBtn.hidden, true, "entry copy hidden for a text-less (thinking/toolCall) message");
   assert.equal(secondBtn.hidden, false, "entry copy visible for a text message");
   secondBtn.click();
-  await waitFor(() => secondBtn.textContent === "copied", { what: "entry copy confirms" });
+  await waitFor(() => secondBtn.title === "copied", { what: "entry copy confirms" });
   assert.deepEqual(env.clipboardWrites, ["all green now"], "entry copy still copies the message text");
 });
 
@@ -10037,7 +10042,7 @@ test("copy falls back to execCommand when navigator.clipboard is unavailable (no
   const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
   const btn = findChildrenByClass(tool, "mini-btn")[0];
   btn.click();
-  await waitFor(() => btn.textContent === "copied", { what: "fallback copy confirms" });
+  await waitFor(() => btn.title === "copied", { what: "fallback copy confirms" });
   assert.deepEqual(execCalls, ["copy"], "execCommand('copy') fallback ran");
   const ta = env.document.body.children.find((c) => c instanceof FakeElement && c.tagName === "TEXTAREA");
   assert.ok(ta, "fallback textarea created on <body>");
@@ -10052,7 +10057,7 @@ test("copy reports failed only when both the clipboard API and execCommand fail"
   const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
   const btn = findChildrenByClass(tool, "mini-btn")[0];
   btn.click();
-  await waitFor(() => btn.textContent === "failed", { what: "both paths failed" });
+  await waitFor(() => btn.title === "copy failed", { what: "both paths failed" });
 });
 
 // ── issue #363: EgressGrant escalation panel + session cross-link ──
