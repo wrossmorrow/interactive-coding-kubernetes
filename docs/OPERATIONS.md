@@ -133,10 +133,16 @@ legacy webhook fallback (`notify.slackWebhookUrl` / `notify.existingSecret`):
    `chat.postMessage` (real `thread_ts` threading) instead of an incoming
    webhook. Wins over the webhook URL when both are configured.
 2. **Socket Mode command listener** (`notify.slack.appTokenSecret` +
-   `notify.slack.allowedUsers`): inbound `/plan`, `/solve` and `/fix` slash
-   commands plus planner-thread reply forwarding over an outbound WebSocket.
-   No Ingress needed (outbound to the Slack API only). Fail-closed: every
-   command from a member outside the allowlist is rejected.
+   `notify.slack.allowedUsers` + a channel): inbound `/plan`, `/solve` and
+   `/fix` slash commands plus planner-thread reply forwarding over an
+   outbound WebSocket. No Ingress needed (outbound to the Slack API only).
+   Fail-closed: every command from a member outside the allowlist is
+   rejected. The listener also needs a channel binding — the Go side enables
+   it only when `SLACK_CHANNEL` is set, so the chart renders `SLACK_CHANNEL`
+   from `notify.slack.listenerChannel` (falling back to
+   `notify.slack.channel`) and the render fails when `appTokenSecret` is set
+   without `channel` or `listenerChannel`. Invite the app (bot user) to that
+   channel too — `/plan` root messages post there.
 
 **Slack app setup.** Create one Slack app with:
 
@@ -167,8 +173,8 @@ kubectl -n session-system create secret generic slack-app \
 Key names default to `bot-token` / `app-token` and are configurable via
 `notify.slack.botTokenSecretKey` / `notify.slack.appTokenSecretKey`. The
 render fails when `botTokenSecret` is set without `channel`, or
-`appTokenSecret` without `allowedUsers` — the half-configured listener is
-never shipped.
+`appTokenSecret` without `allowedUsers` or without `channel`/
+`listenerChannel` — the half-configured listener is never shipped.
 
 **Split-topology placement rule.** The wiring lands on the **ingestor**
 Deployment when `hub.ingestor.enabled: true` (the notifier and the command
@@ -179,7 +185,15 @@ needs no NetworkPolicy/Ingress changes: Socket Mode is outbound to the
 Slack API through the existing egress path. Related: `webInternalUrl`
 (`SESSION_HUB_WEB_INTERNAL_URL`, issue #532) renders on the ingestor only —
 the ingestor dispatches create/prompt to a web replica because it builds no
-Spawner of its own.
+Spawner of its own. Those dispatches authenticate with a shared bearer:
+set `webInternalDispatchTokenSecret` (an existing Secret whose
+`webInternalDispatchTokenKey`, default `token`, holds the value) and the
+chart renders `SESSION_INTERNAL_DISPATCH_TOKEN` on **both** the web and the
+ingestor tier — the ingestor presents it, the web replica only serves
+`/internal/sessions` when its own copy matches. `webInternalUrl` without the
+secret fails the render, and the URL must target the web tier's internal
+listener port, which only exists when `service.internalPort` is set (the
+`:8788` example above assumes `service.internalPort: 8788`).
 
 ## agentrunner-egress-proctor v0.8.0 CRD upgrade runbook
 

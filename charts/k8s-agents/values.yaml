@@ -230,6 +230,12 @@ notify:
     # Target channel for chat.postMessage (e.g. C0123456789 or #ops); required
     # with botTokenSecret (render fails otherwise).
     channel: ""
+    # Channel the Socket Mode command listener binds to (SLACK_CHANNEL, the
+    # Go --slack-channel flag — distinct from SESSION_NOTIFY_SLACK_CHANNEL).
+    # The listener is fully inert without it; defaults to `channel` when
+    # empty. appTokenSecret requires channel or listenerChannel (render fails
+    # otherwise).
+    listenerChannel: ""
     # Comma-separated Slack member-ID allowlist for the Socket Mode listener
     # (SLACK_ALLOWED_USERS). Member IDs are not secrets — plaintext is fine;
     # required with appTokenSecret (render fails otherwise; the listener is
@@ -240,8 +246,17 @@ notify:
 # http://session-hub-web.ns.svc:8788) for --role=ingestor (issue #532):
 # SESSION_HUB_WEB_INTERNAL_URL, rendered only on the ingestor Deployment when
 # set — the ingestor dispatches session create/prompt to a web replica because
-# it builds no Spawner of its own.
+# it builds no Spawner of its own. The URL must target the web tier's internal
+# listener port, which only exists when service.internalPort is set. Setting
+# webInternalUrl requires webInternalDispatchTokenSecret (render fails
+# otherwise): the DispatchClient presents SESSION_INTERNAL_DISPATCH_TOKEN and
+# the web replica serves /internal/sessions only when its own copy matches.
 webInternalUrl: ""
+# Name of an existing Secret whose webInternalDispatchTokenKey holds the
+# bearer shared by BOTH tiers as SESSION_INTERNAL_DISPATCH_TOKEN (web tier
+# accepts it, ingestor presents it). Key defaults to "token".
+webInternalDispatchTokenSecret: ""
+webInternalDispatchTokenKey: token
 
 # Optional outbound conditional-ETag GitHub PR review wake-up poller.
 # Preferred: sync the interactive GitHub App PEM into the release namespace as

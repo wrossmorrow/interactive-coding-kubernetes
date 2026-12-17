@@ -131,6 +131,12 @@ spec:
                 secretKeyRef:
                   name: {{ .appTokenSecret }}
                   key: {{ .appTokenSecretKey | default "app-token" }}
+            {{- /* SLACK_CHANNEL is the listener's own channel binding
+                   (--slack-channel), distinct from SESSION_NOTIFY_SLACK_CHANNEL;
+                   the Go listener is inert without it. listenerChannel overrides
+                   the notifier channel for this binding. */}}
+            - name: SLACK_CHANNEL
+              value: {{ .listenerChannel | default .channel | quote }}
             {{- end }}
             {{- if .allowedUsers }}
             - name: SLACK_ALLOWED_USERS
@@ -138,16 +144,28 @@ spec:
             {{- end }}
             {{- end }}
             {{- /* Web-tier internal listener (issue #532): the ingestor
-                   dispatches create/prompt to a web replica over this URL. */}}
+                   dispatches create/prompt to a web replica over this URL.
+                   The shared dispatch bearer (issue #534 review) authenticates
+                   those POSTs; the web tier must carry the same secret. */}}
             {{- if .Values.webInternalUrl }}
             - name: SESSION_HUB_WEB_INTERNAL_URL
               value: {{ .Values.webInternalUrl | quote }}
+            {{- end }}
+            {{- if .Values.webInternalDispatchTokenSecret }}
+            - name: SESSION_INTERNAL_DISPATCH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.webInternalDispatchTokenSecret }}
+                  key: {{ .Values.webInternalDispatchTokenKey | default "token" }}
             {{- end }}
             {{- /* Deep links in Slack notifications need the hub public
                    base URL, same guard as the main deployment. */}}
             {{- if .Values.publicUrl }}
             - name: SESSION_PUBLIC_URL
               value: {{ .Values.publicUrl | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           ports:
             - name: http

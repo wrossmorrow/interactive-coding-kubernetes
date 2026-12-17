@@ -164,6 +164,16 @@
 {{- if and .appTokenSecret (not .allowedUsers) }}
 {{ fail "notify.slack.appTokenSecret requires notify.slack.allowedUsers: the Socket Mode listener is fail-closed and rejects every command without an allowlist" }}
 {{- end }}
+{{- if and .appTokenSecret (not (or .channel .listenerChannel)) }}
+{{ fail "notify.slack.appTokenSecret requires notify.slack.channel (or notify.slack.listenerChannel): the Go listener binds its channel to SLACK_CHANNEL and stays fully inert without one" }}
+{{- end }}
+{{- end }}
+{{- /* Issue #534 review: SESSION_HUB_WEB_INTERNAL_URL alone makes every
+       ingestor→web dispatch fail — the ingestor's DispatchClient presents
+       SESSION_INTERNAL_DISPATCH_TOKEN and the web replica only serves
+       /internal/sessions when its own copy is set. Refuse the half wiring. */}}
+{{- if and .Values.webInternalUrl (not .Values.webInternalDispatchTokenSecret) }}
+{{ fail "webInternalUrl requires webInternalDispatchTokenSecret: the ingestor and the web tier must share the SESSION_INTERNAL_DISPATCH_TOKEN bearer or every /plan, /solve and /fix dispatch fails (404/401 on /internal/sessions)" }}
 {{- end }}
 {{- $ingestorName := include "k8s-agents.ingestorName" . -}}
 apiVersion: apps/v1
@@ -445,12 +455,28 @@ spec:
                 secretKeyRef:
                   name: {{ .appTokenSecret }}
                   key: {{ .appTokenSecretKey | default "app-token" }}
+            {{- /* SLACK_CHANNEL is the listener's own channel binding
+                   (--slack-channel), distinct from SESSION_NOTIFY_SLACK_CHANNEL;
+                   the Go listener is inert without it. listenerChannel overrides
+                   the notifier channel for this binding. */}}
+            - name: SLACK_CHANNEL
+              value: {{ .listenerChannel | default .channel | quote }}
             {{- end }}
             {{- if .allowedUsers }}
             - name: SLACK_ALLOWED_USERS
               value: {{ .allowedUsers | quote }}
             {{- end }}
             {{- end }}
+            {{- end }}
+            {{- /* Internal dispatch bearer (issues #532/#534): shared with the
+                   ingestor tier — the web replica accepts this bearer on
+                   POST /internal/sessions and the ingestor presents it. */}}
+            {{- if .Values.webInternalDispatchTokenSecret }}
+            - name: SESSION_INTERNAL_DISPATCH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.webInternalDispatchTokenSecret }}
+                  key: {{ .Values.webInternalDispatchTokenKey | default "token" }}
             {{- end }}
             {{- if .Values.sessionSink.secretName }}
             - name: SESSION_SINK_TOKEN
