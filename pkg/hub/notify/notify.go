@@ -21,7 +21,10 @@
 // rootsummary.go): the notifier tracks the issues each planner session
 // produced from the event stream and rewrites the root via chat.update
 // (Web API transport only) when a bullet's state changes. Without a bot
-// token the feature is inert.
+// token the feature is inert. Start rehydrates the tracker from the
+// persisted event log (issue #597) so a rollout does not strand the
+// /plan root: the pre-restart bullets and state emojis are rebuilt and
+// pushed once before the notifier goes live.
 //
 // The notifier is inert unless a sink is configured (hub.Config
 // NotifySlackWebhookURL or NotifySlackBotToken + NotifySlackChannel):
@@ -307,11 +310,33 @@ func parseFilters(raw string) map[string]bool {
 	return f
 }
 
-// Start subscribes to the event log (live-only) and spawns the single
-// bounded notifier goroutine. A subscribe failure is logged and leaves the
-// hub untouched (the notifier stays inert for this process).
+// Start rehydrates the /plan root summary from the persisted event log
+// (issue #597; Bot Token transport only — the tracker is inert without the
+// Web API transport), pushes each rebuilt root once, then subscribes to the
+// event log from the replay cursor and spawns the single bounded notifier
+// goroutine. A subscribe failure is logged and leaves the hub untouched (the
+// notifier stays inert for this process); a rehydrate failure is logged once
+// and falls back to the pre-#597 live-only behavior (never fatal).
 func (n *Notifier) Start(ctx context.Context) {
-	ch, err := n.eventLog.Subscribe(ctx, "")
+	cursor := ""
+	if n.botToken != "" {
+		// Rehydrate before going live (issue #597): replay the persisted
+		// root-summary events so a rollout does not strand the /plan root,
+		// then push each rebuilt root once (a no-op without a thread
+		// mapping — fresh installs and non-Slack sessions). Everything
+		// after the replay cursor streams through the Subscribe below, so
+		// no event between the List and the Subscribe is lost or applied
+		// twice.
+		var err error
+		if cursor, err = n.rehydrateRootSummaries(ctx); err != nil {
+			n.logRootErr("root summary rehydrate", err)
+			cursor = "" // best-effort: fall back to live-only
+		}
+		for _, key := range n.summaries.keysWithBullets() {
+			n.updateRoot(ctx, key)
+		}
+	}
+	ch, err := n.eventLog.Subscribe(ctx, cursor)
 	if err != nil {
 		log.Printf("notify: event log subscribe failed (notifier inert): %v", err)
 		return
