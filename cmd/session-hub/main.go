@@ -83,6 +83,8 @@ func main() {
 		authLogoutURL            = flag.String("auth-logout-url", os.Getenv("SESSION_AUTH_LOGOUT_URL"), "sign-out URL surfaced to the UI (e.g. /oauth2/sign_out)")
 		flushIntervalSec         = flag.Int("flush-interval", 30, "periodic flush interval (seconds) for spawned daemons")
 		wakeupInterval           = flag.Int("wakeup-interval", 60, "GitHub PR wake-up poll interval in seconds (0 disables polling)")
+		autoRerunKindsFlag       = flag.String("auto-rerun-kinds", envOr("SESSION_HUB_AUTO_RERUN_KINDS", ""), "comma-separated session kinds whose hard-failed automated sessions (missing verdict / error set / non-zero exit code on the final archive) are auto-re-run by the hub via the GitHub Actions rerun API (issue #556), e.g. review,suggest; empty (default) disables the feature; requires the GitHub App installation to have Actions write on the target repos")
+		autoRerunMaxAttemptsFlag = flag.Int("auto-rerun-max-attempts", 2, "total GitHub Actions attempts (the original attempt plus every hub-issued rerun) allowed per run before auto-rerun gives up (issue #556)")
 		boardInterval            = flag.Int("board-interval", 30, "PR board poll interval in seconds (0 disables polling)")
 		githubToken              = flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "optional static GitHub token for PR wake-up polling")
 		githubAppID              = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID for PR wake-up polling (preferred over static token)")
@@ -621,6 +623,8 @@ func main() {
 		NotifySlackChannel:       notifyChannel,
 		NotifyFilters:            strings.TrimSpace(*notifyFilters),
 		NotifyThreadStore:        notifyThreads,
+		AutoRerunKinds:           strings.Split(*autoRerunKindsFlag, ","),
+		AutoRerunMaxAttempts:     *autoRerunMaxAttemptsFlag,
 		// Role-split surfaces (issue #520): stateless web readers serve the
 		// board from the shared store; webhook deliveries proxy to the
 		// ingestor. Both are inert unless --role=web (see the guards above).
@@ -857,6 +861,7 @@ func main() {
 		if spawner != nil {
 			_ = spawner.CloseAll()
 		}
+		srv.ShutdownAutoRerun()
 	}()
 
 	if strings.ToLower(strings.TrimSpace(*authMode)) == "proxy-headers" {

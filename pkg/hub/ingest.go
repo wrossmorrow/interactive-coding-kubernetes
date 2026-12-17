@@ -171,6 +171,9 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if existing.MaxWakeupsPerHumanTurn > 0 {
 		incoming.MaxWakeupsPerHumanTurn = existing.MaxWakeupsPerHumanTurn
 	}
+	// Hub-owned auto-rerun claim (issue #556) is authoritative: daemon
+	// flushes never carry it, so an existing claim must survive every flush.
+	incoming.AutoRerunAt = existing.AutoRerunAt
 	incoming.WakeupsSinceHumanTurn = existing.WakeupsSinceHumanTurn
 	incoming.LastProcessedReviewID = existing.LastProcessedReviewID
 	incoming.LastReviewSessionID = existing.LastReviewSessionID

@@ -402,6 +402,13 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			meta.ForkedFrom = existing.ForkedFrom
 		}
 
+		// The hub-owned auto-rerun claim (issue #556) is sticky: the archive
+		// payload never carries it, and a re-finalize must not clear it so a
+		// repeated terminal upload cannot re-arm the rerun.
+		if existing != nil && existing.AutoRerunAt != "" {
+			meta.AutoRerunAt = existing.AutoRerunAt
+		}
+
 		// Hub-owned egress denial/escalation fields (issue #362/#363) are
 		// authoritative: recordEgressDenials and clearEgressEscalationRef
 		// write them, and the archive payload carries none of them, so the
@@ -555,6 +562,11 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.broadcastSessionUpdate(meta)
+	// Auto-rerun hook (issue #556): hand the finalized metadata to the
+	// fire-and-forget evaluator. The hook never blocks or fails the archive
+	// response, and is a no-op when the feature is disabled or the session is
+	// not a configured hard-failed automated kind.
+	s.maybeAutoRerun(meta)
 	resp := map[string]any{
 		"success":   true,
 		"sessionId": sessionID,
