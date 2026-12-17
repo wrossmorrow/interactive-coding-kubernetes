@@ -239,6 +239,11 @@ func TestRootSummaryStateEmojiFlips(t *testing.T) {
 	// pr_opened with a bot/issue-<N> head stitches to the issue but must
 	// NOT flip the bullet to ✅ (issue #581): the PR is unreviewed and
 	// unmerged, so the bullet keeps 🔄 and no body change is pushed.
+	// The solve_started alert (4th request) must land before the barrier:
+	// otherwise the barrier can read 3 and waitForPosts(barrier+1) below is
+	// satisfied by the solve_started alert itself, before pr_opened's
+	// maintenance has run (vacuous pass).
+	stub.waitForPosts(t, 4)
 	barrier := stub.totalRequests()
 	mustPublish(t, ctx, evtLog, events.Event{
 		Type: "pr_opened", Repo: "o/r",
@@ -301,6 +306,11 @@ func TestRootSummaryClosedSessionKeepsEmoji(t *testing.T) {
 		t.Fatalf("solve_started must flip the bullet to %s: %v", emojiSolving, u["text"])
 	}
 
+	// The solve_started alert (4th request) must land before the barrier:
+	// otherwise the barrier can read 3 and waitForPosts(barrier+1) below is
+	// satisfied by the solve_started alert itself, before the closed
+	// events' maintenance has run (vacuous pass).
+	stub.waitForPosts(t, 4)
 	barrier := stub.totalRequests()
 	// Solve-session match: the recorded solve session closes — the bullet
 	// keeps 🔄 (a finished run is not a merged change, issue #581).
