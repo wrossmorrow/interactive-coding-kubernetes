@@ -72,6 +72,31 @@ func lookupNotifyThread(ctx context.Context, q notifyThreadQuerier, key string, 
 	return channel, ts, true, nil
 }
 
+// notifyThreadByThreadSQL is the reverse lookup (issue #532): an inbound
+// Slack thread reply arrives as (channel, thread_ts) and must resolve to the
+// correlated key. Same TTL-cutoff pattern as the forward lookup: the cutoff
+// is computed by the caller (never the DB clock). Served by the
+// (channel, thread_ts) index from migrations/008_notify_threads_reverse_idx.sql.
+const notifyThreadByThreadSQL = `SELECT thread_key FROM notify_threads WHERE channel = $1 AND thread_ts = $2 AND updated_at >= $3`
+
+// LookupByThread implements the notify.ThreadStore reverse lookup: an
+// expired or absent row scans as ok=false with a nil error.
+func (s *PostgresNotifyThreadStore) LookupByThread(ctx context.Context, channel, threadTS string) (string, bool, error) {
+	return lookupNotifyThreadByThread(ctx, s.pool, channel, threadTS, time.Now().Add(-s.ttl))
+}
+
+func lookupNotifyThreadByThread(ctx context.Context, q notifyThreadQuerier, channel, threadTS string, cutoff time.Time) (string, bool, error) {
+	var key string
+	err := q.QueryRow(ctx, notifyThreadByThreadSQL, channel, threadTS, cutoff).Scan(&key)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return key, true, nil
+}
+
 // notifyThreadUpsertSQL is the trivially-keyed upsert: one row per
 // correlation key, last-write-wins on (channel, thread_ts), updated_at
 // bumped so the row's TTL restarts with every re-root.

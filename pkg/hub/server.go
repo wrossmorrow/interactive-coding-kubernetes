@@ -113,6 +113,18 @@ type Config struct {
 	// POST /internal/deployments (issue #496). Empty (default) rejects
 	// every request: the ingest feature is inert until configured.
 	DeploymentIngestToken string
+	// InternalDispatchToken is the dedicated bearer secret accepted on the
+	// internal dispatch endpoints POST /internal/sessions and
+	// POST /internal/sessions/{id}/prompt (issue #532): the ingestor tier
+	// (no Spawner) asks a web replica's internal listener to create or
+	// prompt sessions. Empty (default) answers 404 on both routes: the
+	// dispatch feature is inert until configured.
+	InternalDispatchToken string
+	// WebInternalURL is the web tier's internal listener base URL for
+	// --role=ingestor (issue #532): the base hub.DispatchClient targets
+	// when dispatching to a web replica. Empty (the default, and always
+	// for role=all/web) keeps dispatch in-process.
+	WebInternalURL string
 	// EgressGrantNamespaces/EgressGrantDecisionMode selector (issue #389)
 	// above. The outbound notifier (issue #504): NotifySlackWebhookURL is a
 	// Slack incoming-webhook URL (secret; never logged) and
@@ -216,6 +228,13 @@ type Server struct {
 	// /api/deployments soft-disables).
 	deployments           state.DeploymentStore
 	deploymentIngestToken string
+
+	// internal dispatch surface (issue #532): bearer-gated
+	// POST /internal/sessions + POST /internal/sessions/{id}/prompt on the
+	// internal listener, and the ingestor-side web internal listener base
+	// URL the DispatchClient targets (empty = in-process, role=all parity).
+	internalDispatchToken string
+	webInternalURL        string
 
 	// notifier is the opt-in outbound Slack notifier (issue #504); nil =
 	// disabled (no sink configured: no goroutine, no outbound traffic).
@@ -352,6 +371,8 @@ func NewServer(cfg Config) *Server {
 		ingestorClient:           ingestorClient,
 		deployments:              cfg.DeploymentStore,
 		deploymentIngestToken:    strings.TrimSpace(cfg.DeploymentIngestToken),
+		internalDispatchToken:    strings.TrimSpace(cfg.InternalDispatchToken),
+		webInternalURL:           strings.TrimRight(strings.TrimSpace(cfg.WebInternalURL), "/"),
 	}
 	if cfg.EgressGrantClient != nil {
 		if st := newEgressGrantStore(cfg.EgressGrantClient, cfg.EgressGrantNamespaces); len(st.namespaces) > 0 {
@@ -547,6 +568,10 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/archive", s.handleInternalArchive)
 	mux.HandleFunc("POST /internal/deployments", s.handleInternalDeployment)
 	mux.HandleFunc("POST /internal/sessions/{id}/events", s.handleInternalSessionEvents)
+	// Internal session dispatch (issue #532): bearer-gated create/prompt
+	// for the ingestor tier; inert (404) without --internal-dispatch-token.
+	mux.HandleFunc("POST /internal/sessions", s.handleInternalDispatchCreate)
+	mux.HandleFunc("POST /internal/sessions/{id}/prompt", s.handleInternalDispatchPrompt)
 	mux.HandleFunc("GET /internal/analyst/sessions", s.handleAnalystListSessions)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/transcript", s.handleAnalystGetTranscript)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/metrics", s.handleAnalystGetMetrics)
