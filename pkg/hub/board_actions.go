@@ -212,19 +212,13 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	// fail-open on metadata link errors (logged, never blocks the 201).
 	if req.SessionID != "" {
 		s.linkIssueToSession(r.Context(), req.SessionID, created.Number, req.Repo)
-		s.aliasIssueThread(r.Context(), req.SessionID, req.Repo, created.Number)
 	}
-	// Report the submission to the outbound notifier (issue #550): the
-	// notifier renders it into the planner's /plan Slack thread when the
-	// session has a mapped thread. publishEvent is non-blocking and
-	// fail-open (mirrors the egress_denied emission), so it never delays
-	// or fails the 201.
-	s.publishIssueCreated(req.Repo, created.Number, created.HTMLURL, req.Title, req.SessionID, req.Solve, req.QueueSolve)
 
 	respBody := map[string]any{
 		"issue_number": created.Number,
 		"html_url":     created.HTMLURL,
 	}
+	var solveCommentOK bool
 	if req.Solve {
 		var comment struct {
 			HTMLURL string `json:"html_url"`
@@ -237,6 +231,7 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		respBody["solve_comment_url"] = comment.HTMLURL
+		solveCommentOK = true
 	}
 	if req.QueueSolve {
 		respBody["queued_solve"] = true
@@ -253,6 +248,17 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 			respBody["queued_solve_warning"] = err.Error()
 		}
 	}
+	// Report the submission to the outbound notifier (issue #550): the
+	// notifier renders it into the planner's /plan Slack thread when the
+	// session has a mapped thread. Published AFTER the solve/queue_solve
+	// follow-ups and with the solve flag conditioned on the /solve comment
+	// POST actually succeeding, so Slack never announces "solve queued" for
+	// an issue whose follow-up failed (a failed follow-up returns before
+	// this point, in which case nothing is announced at all). publishEvent
+	// is non-blocking and fail-open (mirrors the egress_denied emission),
+	// so it never delays or fails the 201.
+	s.publishIssueCreated(req.Repo, created.Number, created.HTMLURL, req.Title, req.SessionID, solveCommentOK, req.QueueSolve)
+
 	writeJSON(w, http.StatusCreated, respBody)
 }
 
@@ -383,31 +389,6 @@ func (s *Server) publishIssueCreated(repo string, issueNumber int, htmlURL, titl
 		return
 	}
 	s.publishEvent(events.Event{Type: "issue_created", Repo: repo, SessionID: sessionID, Payload: json.RawMessage(b)})
-}
-
-// aliasIssueThread maps the "issue:<repo>#<N>" thread key (issue #550;
-// alongside the notifier's "pr:<repo>#<N>" convention) to the planner
-// session's mapped Slack thread, so later issue-scoped notifications resolve
-// to the same /plan root. Strictly best-effort: when the session has no
-// thread mapping yet the alias is skipped (the same documented #505
-// limitation as unrecorded roots). Keys containing "#" are ignored by
-// slackbot.forwardThreadReply, so issue:-keyed threads stay non-forwardable.
-func (s *Server) aliasIssueThread(ctx context.Context, sessionID, repo string, issueNumber int) {
-	if s.notifyThreads == nil || sessionID == "" || issueNumber <= 0 || !validBoardRepo(repo) {
-		return
-	}
-	key := "issue:" + repo + "#" + strconv.Itoa(issueNumber)
-	channel, ts, ok, err := s.notifyThreads.Lookup(ctx, sessionID)
-	if err != nil {
-		log.Printf("board issues: thread lookup for session %s: %v", sessionID, err)
-		return
-	}
-	if !ok || ts == "" {
-		return
-	}
-	if err := s.notifyThreads.Put(ctx, key, channel, ts); err != nil {
-		log.Printf("board issues: alias %s to session %s thread: %v", key, sessionID, err)
-	}
 }
 
 // handleBoardSolve serves POST /api/board/solve: posts a "/solve" (or

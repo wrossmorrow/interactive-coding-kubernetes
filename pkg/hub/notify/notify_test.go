@@ -1991,6 +1991,32 @@ func TestIssueCreatedFilterGating(t *testing.T) {
 	recAll.waitForPosts(t, 1)
 }
 
+// TestIssueCreatedDedupIsPerIssue: two issues submitted from the SAME
+// planner session within the dedup cooldown both notify (the dedup identity
+// carries repo#issueNumber, not the bare session id), while a repeat of the
+// same issue's event is suppressed. Without the per-issue identity the
+// session-scoped dedupIdentity would swallow the second alert entirely.
+func TestIssueCreatedDedupIsPerIssue(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "issue_created")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Same session, two distinct issues: both post.
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(7, "A", "s1", false, false)})
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(8, "B", "s1", false, false)})
+	rec.waitForPosts(t, 2)
+
+	// Repeat of either issue: suppressed by the cooldown.
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(7, "A", "s1", false, false)})
+	rec.expectQuiet(t)
+}
+
 // TestIssueCreatedPayloadRender: header "Issue created", a repo#N link line,
 // the escaped title, and the solve / queue-solve notes; unparseable payloads
 // are dropped.
