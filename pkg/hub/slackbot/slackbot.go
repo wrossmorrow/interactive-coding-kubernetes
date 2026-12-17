@@ -485,8 +485,13 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 
 // waitForDaemonAndPrompt sends the initial prompt once the freshly spawned
 // daemon is live: a 409 ("session is not active" — the spawner has no
-// endpoint yet) retries on PromptRetryInterval until PromptWaitTimeout;
-// any other error (or the timeout) is returned.
+// endpoint yet), a 502 (daemon connection failed, e.g. the pod has its IP
+// but pi-sessiond has not bound its port yet), or a 503 (prompting is
+// unavailable on this replica) retries on PromptRetryInterval until
+// PromptWaitTimeout; any other error (or the timeout) is returned. A 503
+// can be permanent (no spawner is wired on this replica), in which case
+// the loop retries until the wait timeout and then returns the error as
+// before.
 func (l *Listener) waitForDaemonAndPrompt(ctx context.Context, id, prompt string) error {
 	deadline := time.Now().Add(l.waitTimeout)
 	for {
@@ -495,7 +500,9 @@ func (l *Listener) waitForDaemonAndPrompt(ctx context.Context, id, prompt string
 			return nil
 		}
 		var de *hub.DispatchError
-		if errors.As(err, &de) && de.Status == http.StatusConflict && time.Now().Before(deadline) {
+		if errors.As(err, &de) && (de.Status == http.StatusConflict ||
+			de.Status == http.StatusBadGateway ||
+			de.Status == http.StatusServiceUnavailable) && time.Now().Before(deadline) {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
