@@ -123,6 +123,86 @@ read from `sandbox.githubApp.secretName`):
 | `createConfigMap` | `true` | Chart renders the ConfigMap; set false to manage it yourself. |
 | `appId` / `installationId` | `""` | Also reused by the `wakeup` watcher when it points at this App. |
 
+## Slack notifier: Bot Token + Socket Mode secrets (issues #531/#533)
+
+The chart wires two Slack integrations, both opt-in and independent of the
+legacy webhook fallback (`notify.slackWebhookUrl` / `notify.existingSecret`):
+
+1. **Bot Token transport** (`notify.slack.botTokenSecret` +
+   `notify.slack.channel`): the outbound hub notifier posts via
+   `chat.postMessage` (real `thread_ts` threading) instead of an incoming
+   webhook. Wins over the webhook URL when both are configured.
+2. **Socket Mode command listener** (`notify.slack.appTokenSecret` +
+   `notify.slack.allowedUsers` + a channel): inbound `/plan`, `/solve` and
+   `/fix` slash commands plus planner-thread reply forwarding over an
+   outbound WebSocket. No Ingress needed (outbound to the Slack API only).
+   Fail-closed: every command from a member outside the allowlist is
+   rejected. The listener also needs a channel binding — the Go side enables
+   it only when `SLACK_CHANNEL` is set, so the chart renders `SLACK_CHANNEL`
+   from `notify.slack.listenerChannel` (falling back to
+   `notify.slack.channel`) and the render fails when `appTokenSecret` is set
+   without `channel` or `listenerChannel`. Invite the app (bot user) to that
+   channel too — `/plan` root messages post there.
+
+**Slack app setup.** Create one Slack app with:
+
+- Bot Token Scopes: `chat:write` (posting events and command replies).
+- **Socket Mode enabled**, which mints the App-Level Token with the
+  `connections:write` scope (`xapp-…`).
+- Event Subscriptions → *Bot events* not required for command listeners;
+  enable the interactivity/shortcut events you use and subscribe the bot to
+  the target channel.
+- Invite the app (bot user) to `notify.slack.channel` (e.g. `C0123456789` or
+  `#ops`).
+
+**Allowed-users allowlist.** `notify.slack.allowedUsers` is a
+comma-separated list of Slack member IDs (`U0123…,U0456…`), rendered as
+`SLACK_ALLOWED_USERS`. Member IDs are not secrets, so plaintext is fine;
+empty means every command is rejected.
+
+**Secret layout.** Create the secrets yourself (the chart never creates
+them):
+
+```bash
+kubectl -n session-system create secret generic slack-bot \
+  --from-literal=bot-token='xoxb-…'
+kubectl -n session-system create secret generic slack-app \
+  --from-literal=app-token='xapp-…'
+```
+
+Key names default to `bot-token` / `app-token` and are configurable via
+`notify.slack.botTokenSecretKey` / `notify.slack.appTokenSecretKey`. The
+render fails when `botTokenSecret` is set without `channel`, `channel` is set
+with no token secret at all (the Go notifier rejects a channel without a bot
+token), or `appTokenSecret` without `allowedUsers` or without `channel`/
+`listenerChannel` — the half-configured listener is never shipped.
+
+**Split-topology placement rule.** The wiring lands on the **ingestor**
+Deployment when `hub.ingestor.enabled: true` (the notifier and the command
+listener run on the single writer), and on the **main hub** Deployment with
+`role=all` when the ingestor is disabled. It **never** renders on `web`
+replicas in split mode (web runs no notifier and no command listener) and
+needs no NetworkPolicy/Ingress changes: Socket Mode is outbound to the
+Slack API through the existing egress path. Related: `webInternalUrl`
+(`SESSION_HUB_WEB_INTERNAL_URL`, issue #532) renders on the ingestor only —
+the ingestor dispatches create/prompt to a web replica because it builds no
+Spawner of its own. Those dispatches authenticate with a shared bearer:
+set `webInternalDispatchTokenSecret` (an existing Secret whose
+`webInternalDispatchTokenKey`, default `token`, holds the value) and the
+chart renders `SESSION_INTERNAL_DISPATCH_TOKEN` on **both** the web and the
+ingestor tier — the ingestor presents it, the web replica only serves
+`/internal/sessions` when its own copy matches. `webInternalUrl` without the
+secret fails the render, and the URL must target the web tier's internal
+listener port, which only exists when `service.internalPort` is set (the
+`:8788` example above assumes `service.internalPort: 8788`). The ingestor
+Deployment runs in the **release namespace**, so with
+`networkPolicy.enabled: true` that namespace must be allowed on the web
+pods' internal port; the chart auto-includes it in the internal-ingress rule
+whenever `webInternalUrl` is set (mirroring the sandboxNamespace
+auto-include). Without the auto-include you would need
+`networkPolicy.internalIngressNamespaces` to name the release namespace
+yourself, or every ingestor→web dispatch is silently dropped.
+
 ## agentrunner-egress-proctor v0.8.0 CRD upgrade runbook
 
 One-time but permanent: an install that skips any step below fails closed

@@ -154,6 +154,42 @@
 {{- if and (not $ingestorEnabled) (gt (int (.Values.hub.replicas | default 1)) 1) }}
 {{ fail "hub.replicas > 1 requires hub.ingestor.enabled=true: multiple --role=all replicas duplicate GitHub sweeps and Slack notifications (the notifier dedups per process); use a single hub replica or the ingestor/web split topology" }}
 {{- end }}
+{{- /* Issue #534: the render refuses a half-configured Bot Token transport or
+       Socket Mode listener instead of shipping one that the Go side would only
+       reject at startup (it fails closed too, but not visibly from the chart). */}}
+{{- with .Values.notify.slack }}
+{{- if and .botTokenSecret (not .channel) }}
+{{ fail "notify.slack.botTokenSecret requires notify.slack.channel: the Bot Token notifier posts via chat.postMessage, which needs a target channel" }}
+{{- end }}
+{{- if and .appTokenSecret (not .allowedUsers) }}
+{{ fail "notify.slack.appTokenSecret requires notify.slack.allowedUsers: the Socket Mode listener is fail-closed and rejects every command without an allowlist" }}
+{{- end }}
+{{- if and .appTokenSecret (not (or .channel .listenerChannel)) }}
+{{ fail "notify.slack.appTokenSecret requires notify.slack.channel (or notify.slack.listenerChannel): the Go listener binds its channel to SLACK_CHANNEL and stays fully inert without one" }}
+{{- end }}
+{{- /* #538 review: the symmetric guard. A channel with no token secret at all
+       renders SESSION_NOTIFY_SLACK_CHANNEL that no notifier can consume — the
+       Go side rejects channel-without-bot-token, and the flag help calls it a
+       startup config error — so fail at render like the sibling guards. */}}
+{{- if and .channel (not .botTokenSecret) (not .appTokenSecret) }}
+{{ fail "notify.slack.channel requires notify.slack.botTokenSecret (the --notify-slack-channel flag treats a channel without a bot token as a startup config error; set appTokenSecret if the channel only feeds the Socket Mode listener fallback)" }}
+{{- end }}
+{{- end }}
+{{- /* Issue #534 review: SESSION_HUB_WEB_INTERNAL_URL alone makes every
+       ingestor→web dispatch fail — the ingestor's DispatchClient presents
+       SESSION_INTERNAL_DISPATCH_TOKEN and the web replica only serves
+       /internal/sessions when its own copy is set. Refuse the half wiring. */}}
+{{- /* #538 re-review: webInternalUrl targets the web tier's *internal*
+       listener, which only exists when service.internalPort is set — without
+       it every ingestor dispatch 404s and the NetworkPolicy internal-ingress
+       auto-include falls back to the public service port. Enforce the
+       documented prerequisite. */}}
+{{- if and .Values.webInternalUrl (not .Values.service.internalPort) }}
+{{ fail "webInternalUrl requires service.internalPort: the web tier serves /internal/* only on its internal listener, which exists only when service.internalPort is set (without it every ingestor dispatch fails and the internal-ingress rule falls back to the public service port)" }}
+{{- end }}
+{{- if and .Values.webInternalUrl (not .Values.webInternalDispatchTokenSecret) }}
+{{ fail "webInternalUrl requires webInternalDispatchTokenSecret: the ingestor and the web tier must share the SESSION_INTERNAL_DISPATCH_TOKEN bearer or every /plan, /solve and /fix dispatch fails (404/401 on /internal/sessions)" }}
+{{- end }}
 {{- $ingestorName := include "k8s-agents.ingestorName" . -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -410,6 +446,52 @@ spec:
               {{- else }}
               value: {{ .Values.notify.slackWebhookUrl | quote }}
               {{- end }}
+            {{- end }}
+            {{- /* Slack Bot Token transport + Socket Mode listener (issues
+                   #531/#533): rendered on the single-process hub only; with the
+                   ingestor deployed the notifier/listener run on the ingestor
+                   (ingestor-deployment.yaml) and the web replica drops them. */}}
+            {{- if and (not $ingestorEnabled) .Values.notify.slack }}
+            {{- with .Values.notify.slack }}
+            {{- if .botTokenSecret }}
+            - name: SESSION_NOTIFY_SLACK_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .botTokenSecret }}
+                  key: {{ .botTokenSecretKey | default "bot-token" }}
+            {{- end }}
+            {{- if .channel }}
+            - name: SESSION_NOTIFY_SLACK_CHANNEL
+              value: {{ .channel | quote }}
+            {{- end }}
+            {{- if .appTokenSecret }}
+            - name: SLACK_APP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .appTokenSecret }}
+                  key: {{ .appTokenSecretKey | default "app-token" }}
+            {{- /* SLACK_CHANNEL is the listener's own channel binding
+                   (--slack-channel), distinct from SESSION_NOTIFY_SLACK_CHANNEL;
+                   the Go listener is inert without it. listenerChannel overrides
+                   the notifier channel for this binding. */}}
+            - name: SLACK_CHANNEL
+              value: {{ .listenerChannel | default .channel | quote }}
+            {{- end }}
+            {{- if .allowedUsers }}
+            - name: SLACK_ALLOWED_USERS
+              value: {{ .allowedUsers | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- /* Internal dispatch bearer (issues #532/#534): shared with the
+                   ingestor tier — the web replica accepts this bearer on
+                   POST /internal/sessions and the ingestor presents it. */}}
+            {{- if .Values.webInternalDispatchTokenSecret }}
+            - name: SESSION_INTERNAL_DISPATCH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.webInternalDispatchTokenSecret }}
+                  key: {{ .Values.webInternalDispatchTokenKey | default "token" }}
             {{- end }}
             {{- if .Values.sessionSink.secretName }}
             - name: SESSION_SINK_TOKEN

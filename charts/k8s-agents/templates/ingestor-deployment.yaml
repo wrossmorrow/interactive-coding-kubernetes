@@ -109,11 +109,63 @@ spec:
               value: {{ .Values.notify.slackWebhookUrl | quote }}
               {{- end }}
             {{- end }}
+            {{- /* Slack Bot Token transport + Socket Mode listener (issues
+                   #531/#533): runs on the single writer in the split topology;
+                   the web replicas carry none of it (web runs no notifier and
+                   no command listener). Pairing guards live in deployment.yaml. */}}
+            {{- with .Values.notify.slack }}
+            {{- if .botTokenSecret }}
+            - name: SESSION_NOTIFY_SLACK_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .botTokenSecret }}
+                  key: {{ .botTokenSecretKey | default "bot-token" }}
+            {{- end }}
+            {{- if .channel }}
+            - name: SESSION_NOTIFY_SLACK_CHANNEL
+              value: {{ .channel | quote }}
+            {{- end }}
+            {{- if .appTokenSecret }}
+            - name: SLACK_APP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .appTokenSecret }}
+                  key: {{ .appTokenSecretKey | default "app-token" }}
+            {{- /* SLACK_CHANNEL is the listener's own channel binding
+                   (--slack-channel), distinct from SESSION_NOTIFY_SLACK_CHANNEL;
+                   the Go listener is inert without it. listenerChannel overrides
+                   the notifier channel for this binding. */}}
+            - name: SLACK_CHANNEL
+              value: {{ .listenerChannel | default .channel | quote }}
+            {{- end }}
+            {{- if .allowedUsers }}
+            - name: SLACK_ALLOWED_USERS
+              value: {{ .allowedUsers | quote }}
+            {{- end }}
+            {{- end }}
+            {{- /* Web-tier internal listener (issue #532): the ingestor
+                   dispatches create/prompt to a web replica over this URL.
+                   The shared dispatch bearer (issue #534 review) authenticates
+                   those POSTs; the web tier must carry the same secret. */}}
+            {{- if .Values.webInternalUrl }}
+            - name: SESSION_HUB_WEB_INTERNAL_URL
+              value: {{ .Values.webInternalUrl | quote }}
+            {{- end }}
+            {{- if .Values.webInternalDispatchTokenSecret }}
+            - name: SESSION_INTERNAL_DISPATCH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.webInternalDispatchTokenSecret }}
+                  key: {{ .Values.webInternalDispatchTokenKey | default "token" }}
+            {{- end }}
             {{- /* Deep links in Slack notifications need the hub public
                    base URL, same guard as the main deployment. */}}
             {{- if .Values.publicUrl }}
             - name: SESSION_PUBLIC_URL
               value: {{ .Values.publicUrl | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           ports:
             - name: http

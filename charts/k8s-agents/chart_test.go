@@ -1857,3 +1857,353 @@ func TestNotifySlackWebhookInlineURLFallback(t *testing.T) {
 		t.Errorf("existingSecret should win when both set, got:\n%s", out)
 	}
 }
+
+// TestSlackBotTokenSplitPlacement pins issue #534: in the split topology the
+// Bot Token / App Token / channel / allowlist / webInternalUrl wiring lands on
+// the ingestor Deployment only — the web replica runs no notifier and no
+// command listener — while the shared dispatch bearer renders on both tiers,
+// and the webhook fallback keeps rendering untouched.
+func TestSlackBotTokenSplitPlacement(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "notify.slackWebhookUrl=https://hooks.example/x",
+		"--set", "notify.slack.botTokenSecret=slack-bot",
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", `notify.slack.allowedUsers=U1\,U2`,
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch-token",
+	)
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+
+	for _, want := range []string{
+		"name: SESSION_NOTIFY_SLACK_BOT_TOKEN",
+		"name: slack-bot",
+		"key: bot-token",
+		"name: SESSION_NOTIFY_SLACK_CHANNEL",
+		`value: "C123"`,
+		"name: SLACK_APP_TOKEN",
+		"name: slack-app",
+		"key: app-token",
+		// Review #538: the listener's own channel binding (SLACK_CHANNEL)
+		// rides alongside the App Token, defaulting to the notifier channel.
+		"name: SLACK_CHANNEL",
+		"name: SLACK_ALLOWED_USERS",
+		`value: "U1,U2"`,
+		"name: SESSION_HUB_WEB_INTERNAL_URL",
+		`value: "http://session-hub-web:8788"`,
+		// Review #538: the shared dispatch bearer renders on the ingestor.
+		"name: SESSION_INTERNAL_DISPATCH_TOKEN",
+		"name: dispatch-token",
+		"key: token",
+	} {
+		if !strings.Contains(ing, want) {
+			t.Errorf("ingestor Deployment missing %q, got:\n%s", want, ing)
+		}
+	}
+	// The web replica carries none of the notifier/listener vars, but it does
+	// carry its side of the shared dispatch bearer (the /internal/sessions
+	// routes only serve when SESSION_INTERNAL_DISPATCH_TOKEN is set). The
+	// legacy webhook notifier still belongs to the ingestor.
+	if !strings.Contains(hub, "name: SESSION_INTERNAL_DISPATCH_TOKEN") || !strings.Contains(hub, "name: dispatch-token") {
+		t.Errorf("web Deployment missing the shared dispatch bearer, got:\n%s", hub)
+	}
+	for _, banned := range []string{
+		"SESSION_NOTIFY_SLACK_BOT_TOKEN",
+		"SESSION_NOTIFY_SLACK_CHANNEL",
+		"SLACK_APP_TOKEN",
+		"name: SLACK_CHANNEL",
+		"SLACK_ALLOWED_USERS",
+		"SESSION_HUB_WEB_INTERNAL_URL",
+		"SESSION_NOTIFY_SLACK_WEBHOOK_URL",
+	} {
+		if strings.Contains(hub, banned) {
+			t.Errorf("web Deployment must not carry %q (the ingestor owns it), got:\n%s", banned, hub)
+		}
+	}
+	// Fallback unchanged: the webhook URL still renders on the ingestor when
+	// the new values are also set.
+	if !strings.Contains(ing, `value: "https://hooks.example/x"`) {
+		t.Errorf("webhook fallback must still render on the ingestor, got:\n%s", ing)
+	}
+
+	// role=all (ingestor disabled): the wiring lands on the main Deployment.
+	out = renderChart(t,
+		"--set", "notify.slack.botTokenSecret=slack-bot",
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch-token",
+	)
+	hub = ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	for _, want := range []string{
+		"name: SESSION_NOTIFY_SLACK_BOT_TOKEN",
+		"name: SESSION_NOTIFY_SLACK_CHANNEL",
+		"name: SLACK_APP_TOKEN",
+		"name: SLACK_CHANNEL",
+		"name: SLACK_ALLOWED_USERS",
+		"name: SESSION_INTERNAL_DISPATCH_TOKEN",
+	} {
+		if !strings.Contains(hub, want) {
+			t.Errorf("role=all Deployment missing %q, got:\n%s", want, hub)
+		}
+	}
+	// webInternalUrl is ingestor-only wiring; role=all dispatches in-process.
+	if strings.Contains(out, "SESSION_HUB_WEB_INTERNAL_URL") {
+		t.Errorf("webInternalUrl must not render without the ingestor, got:\n%s", out)
+	}
+
+	// Disabled by default: unset values render none of the new env vars.
+	out = renderChart(t)
+	for _, banned := range []string{
+		"SESSION_NOTIFY_SLACK_BOT_TOKEN",
+		"SESSION_NOTIFY_SLACK_CHANNEL",
+		"SLACK_APP_TOKEN",
+		"name: SLACK_CHANNEL",
+		"SLACK_ALLOWED_USERS",
+		"SESSION_HUB_WEB_INTERNAL_URL",
+		"SESSION_INTERNAL_DISPATCH_TOKEN",
+	} {
+		if strings.Contains(out, banned) {
+			t.Errorf("default render must not contain %q, got:\n%s", banned, out)
+		}
+	}
+}
+
+// TestSlackListenerChannelBinding pins the #538 review fix: SLACK_CHANNEL
+// (the Go --slack-channel binding) renders alongside SLACK_APP_TOKEN, defaults
+// to notify.slack.channel, and notify.slack.listenerChannel overrides it.
+func TestSlackListenerChannelBinding(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	base := []string{
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+	}
+	// Without listenerChannel, SLACK_CHANNEL falls back to the notify channel.
+	cmdArgs := append([]string{"template", "k8s-agents", ".", "--namespace", "session-system"}, base...)
+	out, err := exec.Command(helm, cmdArgs...).Output()
+	if err != nil {
+		t.Fatalf("helm template: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "name: SLACK_CHANNEL") || !strings.Contains(string(out), `value: "C123"`) {
+		t.Errorf("SLACK_CHANNEL should default to notify.slack.channel, got:\n%s", out)
+	}
+	// notify.slack.listenerChannel overrides the binding.
+	cmdArgs = append(cmdArgs, "--set", "notify.slack.listenerChannel=C999")
+	out, err = exec.Command(helm, cmdArgs...).Output()
+	if err != nil {
+		t.Fatalf("helm template: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "name: SLACK_CHANNEL") || !strings.Contains(string(out), `value: "C999"`) {
+		t.Errorf("listenerChannel should override SLACK_CHANNEL, got:\n%s", out)
+	}
+	// No App Token → no SLACK_CHANNEL (the binding is listener-only).
+	out, err = exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.botTokenSecret=slack-bot",
+		"--set", "notify.slack.channel=C123").Output()
+	if err != nil {
+		t.Fatalf("helm template: %v\n%s", err, out)
+	}
+	if strings.Contains(string(out), "name: SLACK_CHANNEL") {
+		t.Errorf("SLACK_CHANNEL must not render without appTokenSecret, got:\n%s", out)
+	}
+}
+
+// TestSlackGuardBotTokenRequiresChannel proves the render refuses
+// notify.slack.botTokenSecret without notify.slack.channel instead of
+// shipping a Bot Token notifier with no chat.postMessage target (issue #534).
+func TestSlackGuardBotTokenRequiresChannel(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.botTokenSecret=slack-bot").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with botTokenSecret and no channel to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "notify.slack.botTokenSecret requires notify.slack.channel") {
+		t.Errorf("expected bot-token/channel guard error, got:\n%s", out)
+	}
+}
+
+// TestSlackGuardAppTokenRequiresAllowedUsers proves the render refuses
+// notify.slack.appTokenSecret without notify.slack.allowedUsers: the Socket
+// Mode listener is fail-closed and rejects every command without an allowlist
+// (issue #534), so a half-configured listener must not ship.
+func TestSlackGuardAppTokenRequiresAllowedUsers(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.appTokenSecret=slack-app").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with appTokenSecret and no allowedUsers to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "notify.slack.appTokenSecret requires notify.slack.allowedUsers") {
+		t.Errorf("expected app-token/allowedUsers guard error, got:\n%s", out)
+	}
+}
+
+// TestSlackGuardAppTokenRequiresChannel proves the render refuses
+// notify.slack.appTokenSecret without a channel: the Go listener binds its
+// channel to SLACK_CHANNEL and stays fully inert (no log, no error) without
+// one, so the half-configured listener must not ship (#538 review fix).
+func TestSlackGuardAppTokenRequiresChannel(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with appTokenSecret, allowedUsers and no channel to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "notify.slack.appTokenSecret requires notify.slack.channel") {
+		t.Errorf("expected app-token/channel guard error, got:\n%s", out)
+	}
+	// listenerChannel alone satisfies the guard.
+	out, err = exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "notify.slack.listenerChannel=C999").CombinedOutput()
+	if err != nil {
+		t.Fatalf("listenerChannel alone should satisfy the appTokenSecret guard: %v\n%s", err, out)
+	}
+}
+
+// TestNetworkPolicyWebInternalUrlAutoIncludesReleaseNamespace proves the
+// ingestor→web dispatch path (webInternalUrl) is not silently dropped when
+// networkPolicy.enabled=true: the web pods' internal-ingress rule auto-
+// includes the release namespace, where the ingestor Deployment runs
+// (#538 review fix, mirroring the sandboxNamespace auto-include).
+func TestNetworkPolicyWebInternalUrlAutoIncludesReleaseNamespace(t *testing.T) {
+	out := renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "networkPolicy.publicIngressNamespaces={envoy-gateway-system}",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch",
+	)
+	block := networkPolicyBlock(t, out)
+	if !strings.Contains(block, "kubernetes.io/metadata.name: session-system") {
+		t.Errorf("webInternalUrl should auto-include the release namespace in the internal rule, got:\n%s", block)
+	}
+	if !strings.Contains(block, "port: 8788") {
+		t.Errorf("expected internal port 8788 in the NetworkPolicy, got:\n%s", block)
+	}
+	// Without webInternalUrl the release namespace must NOT be auto-included
+	// (behavior stays untouched for installs that do not use the dispatch).
+	out = renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "service.internalPort=8788",
+	)
+	block = networkPolicyBlock(t, out)
+	if strings.Contains(block, "kubernetes.io/metadata.name: session-system") {
+		t.Errorf("release namespace should not be auto-included without webInternalUrl, got:\n%s", block)
+	}
+}
+
+// TestSlackGuardChannelRequiresTokenSecret proves the symmetric render guard:
+// notify.slack.channel with neither botTokenSecret nor appTokenSecret ships a
+// SESSION_NOTIFY_SLACK_CHANNEL no notifier can consume (the Go side rejects a
+// channel without a bot token), so the render must fail like the sibling
+// half-configuration guards (#538 review fix).
+func TestSlackGuardChannelRequiresTokenSecret(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.channel=C123").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with channel and no token secret to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "notify.slack.channel requires notify.slack.botTokenSecret") {
+		t.Errorf("expected channel/token-secret guard error, got:\n%s", out)
+	}
+	// botTokenSecret with the channel is the valid pairing (no guard).
+	out, err = exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.botTokenSecret=slack-bot",
+		"--set", "notify.slack.channel=C123").CombinedOutput()
+	if err != nil {
+		t.Fatalf("botTokenSecret + channel should render cleanly: %v\n%s", err, out)
+	}
+	// appTokenSecret + channel is also valid (the listener falls back to the
+	// notify channel), even without a bot token.
+	_, err = exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "notify.slack.channel=C123").CombinedOutput()
+	if err != nil {
+		t.Fatalf("appTokenSecret + channel should render cleanly: %v", err)
+	}
+}
+
+// TestWebInternalUrlGuardRequiresDispatchToken proves the render refuses
+// webInternalUrl without webInternalDispatchTokenSecret: SESSION_HUB_WEB_INTERNAL_URL
+// alone makes every ingestor→web dispatch fail (the DispatchClient bearer and
+// the web tier's authorizeInternalDispatch must match), so the half wiring
+// must not ship (#538 review fix).
+func TestWebInternalUrlGuardRequiresDispatchToken(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web:8788").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with webInternalUrl and no dispatch secret to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "webInternalUrl requires webInternalDispatchTokenSecret") {
+		t.Errorf("expected webInternalUrl/dispatch-token guard error, got:\n%s", out)
+	}
+}
+
+// TestWebInternalUrlGuardRequiresInternalPort proves the #538 re-review fix:
+// webInternalUrl targets the web tier's *internal* listener, which only exists
+// when service.internalPort is set — without it every ingestor dispatch fails
+// (the public listener 404s /internal/*) and the NetworkPolicy internal-ingress
+// auto-include would fall back to the public service port, so the render
+// must fail like the sibling half-configuration guards.
+func TestWebInternalUrlGuardRequiresInternalPort(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch").CombinedOutput()
+	if err != nil {
+		t.Fatalf("webInternalUrl with internalPort + dispatch secret should render cleanly: %v\n%s", err, out)
+	}
+	out, err = exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with webInternalUrl and no internalPort to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "webInternalUrl requires service.internalPort") {
+		t.Errorf("expected webInternalUrl/internalPort guard error, got:\n%s", out)
+	}
+}
