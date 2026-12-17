@@ -1266,12 +1266,15 @@ func slackPayload(eventType string, f fields) map[string]any {
 		title = "Planner turn complete"
 		// The turn summary is the final assistant message excerpt: daemon-
 		// capped at 2 KB and hub-capped again, but still user/model-
-		// controlled — escape before capping and keep it well under Slack's
-		// 3000-char section limit. Flattened to one line like the other
-		// dynamic section lines (no mrkdwn line forgery). The shared tail
-		// adds the *Session:*/*Repo:* lines and the session deep link.
+		// controlled. Rendered readably (issue #569): plannerSlackText
+		// keeps the line structure, collapses issue-draft blocks to title
+		// bullets, converts minimal GFM to mrkdwn, and escapes dynamic
+		// text before any controlled mrkdwn marker is inserted (no line
+		// forgery, no forged links/mentions), capped well under Slack's
+		// 3000-char section limit. The shared tail adds the *Session:*/
+		// *Repo:* lines and the session deep link.
 		if s := strings.TrimSpace(f.summary); s != "" {
-			lines = append(lines, oneLine(slackEscape(s), 2000))
+			lines = append(lines, plannerSlackText(s))
 		}
 	default:
 		title = eventType
@@ -1379,6 +1382,112 @@ func shortSessionID(id string) string {
 		return id
 	}
 	return string(r[:12]) + "\u2026"
+}
+
+// issue-draft block markers: the same HTML-comment markers the planner
+// prompt (agents/planner.md) and the UI draft extractor (ui/static/board.js
+// extractMarkedDrafts) use for Submit-as-Issue drafts.
+const (
+	issueDraftBegin = "<!-- BEGIN issue-draft -->"
+	issueDraftEnd   = "<!-- END issue-draft -->"
+)
+
+var (
+	// issueDraftTitleRe extracts the "Title:" line of an issue-draft block
+	// (mirrors board.js extractIssueDraft's title match, which also allows
+	// spacing around the colon).
+	issueDraftTitleRe = regexp.MustCompile(`(?im)^[ \t]*Title[ \t]*:[ \t]*(.+?)[ \t]*$`)
+	// headingLineRe matches a GFM heading line (## heading); Slack mrkdwn
+	// has no heading syntax.
+	headingLineRe = regexp.MustCompile(`^\s*#{1,6}\s+(.*)$`)
+	// doubleBoldRe matches GFM **bold** spans (Slack mrkdwn bold is a
+	// single asterisk; single-asterisk bold needs no conversion).
+	doubleBoldRe = regexp.MustCompile(`\*\*(.+?)\*\*`)
+)
+
+// plannerSlackText renders the planner_turn_end summary for a Slack mrkdwn
+// section (issue #569), replacing the old oneLine flattening while keeping
+// its escaping guarantees:
+//   - issue-draft blocks (BEGIN/END issue-draft marker pairs) are collapsed
+//     to one bullet per block's "Title:" line — the raw Problem/Requested
+//     Changes/Verification bodies are never emitted — with any non-draft
+//     prose (converted below) kept above the bullet list;
+//   - newline structure is preserved (Slack mrkdwn sections support
+//     newlines);
+//   - dynamic text is escaped via slackEscape BEFORE the controlled mrkdwn
+//     markers (*bold*, headings) are inserted, so forged asterisks, angle
+//     brackets, or mention syntax cannot inject live links/mentions, and no
+//     url-pipe-label link can reach Slack from summary text;
+//   - the result is capped at 2000 runes (escape-then-cap, matching the
+//     header-fix pattern), well under Slack's 3000-char mrkdwn limit.
+func plannerSlackText(summary string) string {
+	var prose, bullets []string
+	rest := summary
+	for {
+		b := strings.Index(rest, issueDraftBegin)
+		if b < 0 {
+			break
+		}
+		tail := rest[b+len(issueDraftBegin):]
+		e := strings.Index(tail, issueDraftEnd)
+		if e < 0 {
+			// Unterminated block (mirrors board.js: ignored as a draft):
+			// keep the remaining text as ordinary prose.
+			prose = append(prose, rest)
+			rest = ""
+			break
+		}
+		prose = append(prose, rest[:b])
+		if m := issueDraftTitleRe.FindStringSubmatch(tail[:e]); m != nil {
+			if t := strings.TrimSpace(m[1]); t != "" {
+				bullets = append(bullets, "\u2022 "+plannerMarkdownLine(t))
+			}
+		}
+		rest = tail[e+len(issueDraftEnd):]
+	}
+	prose = append(prose, rest)
+	out := plannerMarkdown(strings.Join(prose, ""))
+	if len(bullets) > 0 {
+		out = strings.TrimRight(out, " \t\n")
+		if out != "" {
+			out += "\n"
+		}
+		out += strings.Join(bullets, "\n")
+	}
+	// Escape-then-cap: bound the final text regardless of entity-heavy
+	// content (slackEscape may expand the length); truncation may split an
+	// entity, which is harmless in mrkdwn (mirrors oneLine's cap).
+	if r := []rune(out); len(r) > 2000 {
+		out = string(r[:1999]) + "\u2026"
+	}
+	return out
+}
+
+// plannerMarkdown converts GFM-flavored planner prose to Slack mrkdwn with
+// minimal, safe conversions (see plannerSlackText): per-line, "## heading"
+// becomes a bold all-caps line and **bold** becomes *bold*; bullets pass
+// through untouched. Newlines are preserved.
+func plannerMarkdown(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = plannerMarkdownLine(line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// plannerMarkdownLine applies the minimal GFM → mrkdwn conversion to one
+// line: slackEscape runs FIRST on the dynamic text, and only the controlled
+// markers (*bold*, heading lines) are inserted afterwards.
+func plannerMarkdownLine(line string) string {
+	if m := headingLineRe.FindStringSubmatch(line); m != nil {
+		// Slack mrkdwn has no heading syntax: render as a bold all-caps
+		// line. Uppercase and escape the raw heading text, then wrap in the
+		// controlled *bold* markers.
+		return "*" + slackEscape(strings.ToUpper(strings.TrimSpace(m[1]))) + "*"
+	}
+	// Escape first (so <, >, & are inert), then collapse GFM **bold** to
+	// mrkdwn *bold*. Single-asterisk spans are already mrkdwn bold.
+	return doubleBoldRe.ReplaceAllString(slackEscape(line), "*$1*")
 }
 
 // oneLine flattens s to a single truncated line (newlines/extra whitespace
