@@ -324,10 +324,11 @@ func TestRootSummaryClosedSessionKeepsEmoji(t *testing.T) {
 		Type: "session_updated", SessionID: "other",
 		Payload: sessionUpdatedWithIssue(t, "other", "closed", 5),
 	})
-	// An egress alert posts after both closed events' summary maintenance
-	// ran, proving they were processed: no extra chat.update may exist and
-	// no pushed body may carry the done emoji.
-	stub.waitForPosts(t, barrier+1)
+	// The second (fallback-match) closed event's own alert post is recorded
+	// only after both closed events' summary maintenance ran (maintenance
+	// precedes delivery), proving they were processed: no extra chat.update
+	// may exist and no pushed body may carry the done emoji.
+	stub.waitForPosts(t, barrier+2)
 	if ups := stub.countUpdates(rootChatUpdatePath); ups != 2 {
 		t.Errorf("chat.update count = %d, want 2 (closed sessions must not change the body)", ups)
 	}
