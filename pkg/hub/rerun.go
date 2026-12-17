@@ -147,6 +147,7 @@ func (s *Server) evalAutoRerun(ctx context.Context, meta *sessions.Metadata) {
 	}
 	var run struct {
 		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
 		RunAttempt int    `json:"run_attempt"`
 	}
 	if err := s.githubRequest(ctx, token, http.MethodGet, runURL, nil, &run); err != nil {
@@ -155,6 +156,15 @@ func (s *Server) evalAutoRerun(ctx context.Context, meta *sessions.Metadata) {
 	}
 	if !strings.EqualFold(run.Status, "completed") {
 		log.Printf("auto-rerun: %s: run %s status %q is not completed; skipping", sessionID, meta.RunID, run.Status)
+		return
+	}
+	// A deliberately cancelled run (hub cancel endpoint, or a workflow's
+	// concurrency cancel-in-progress) is not a hard failure: the archive
+	// payload from the runner is not guaranteed to carry EndReason, so the
+	// authoritative GitHub-side conclusion is the reliable check. Re-running
+	// would waste CI spend and post a stale verdict against an old head SHA.
+	if strings.EqualFold(run.Conclusion, "cancelled") {
+		log.Printf("auto-rerun: %s: run %s was cancelled; skipping", sessionID, meta.RunID)
 		return
 	}
 	if run.RunAttempt >= s.autoRerunMaxAttempts {
@@ -196,10 +206,42 @@ func (s *Server) evalAutoRerun(ctx context.Context, meta *sessions.Metadata) {
 			log.Printf("auto-rerun: %s: run %s not re-runnable (409); skipping", sessionID, meta.RunID)
 			return
 		}
-		log.Printf("auto-rerun: %s: rerun request for run %s failed: %v", sessionID, meta.RunID, err)
+		// The POST never definitively fired (transient 5xx, network error, or
+		// the shutdown cancel landing between claim and POST): release the
+		// claim so the one allowed rerun is not silently consumed.
+		log.Printf("auto-rerun: %s: rerun request for run %s failed: %v; releasing claim", sessionID, meta.RunID, err)
+		s.releaseAutoRerunClaim(sessionID, claimed.AutoRerunAt)
 		return
 	}
 	log.Printf("auto-rerun: %s: rerun requested for run %s (attempt %d -> %d)", sessionID, meta.RunID, run.RunAttempt, run.RunAttempt+1)
 	claimed.Running = s.spawner != nil && s.spawner.Running(sessionID)
 	s.broadcastSessionUpdate(claimed)
+}
+
+// releaseAutoRerunClaim clears the AutoRerunAt claim when the rerun POST did
+// not definitively fire, so a transient GitHub error (or the shutdown context
+// cancel between claim and POST) does not permanently consume the one allowed
+// rerun. It only clears the claim when it still matches the timestamp this
+// evaluator stamped (never clobbering a concurrent replica's claim) and runs
+// on a context independent of the caller's — which may already be canceled at
+// shutdown — so the release itself succeeds. Best-effort: a failed release is
+// logged and the claim stands (no rerun, no retry storm).
+func (s *Server) releaseAutoRerunClaim(sessionID, claimedAt string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), autoRerunRequestTimeout)
+	defer cancel()
+	if _, err := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, sessions.ErrNotFound
+		}
+		if existing.AutoRerunAt != claimedAt {
+			// A different (concurrent) claim: keep the committed value.
+			return nil, nil
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		existing.AutoRerunAt = ""
+		existing.UpdatedAt = now
+		return existing, nil
+	}); err != nil {
+		log.Printf("auto-rerun: %s: claim release failed: %v", sessionID, err)
+	}
 }

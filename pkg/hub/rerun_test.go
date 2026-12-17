@@ -272,6 +272,54 @@ func TestAutoRerunConflictSkipsWithoutRetry(t *testing.T) {
 	}
 }
 
+func TestAutoRerunCancelledConclusionSkips(t *testing.T) {
+	// A deliberately cancelled run (hub cancel endpoint or a workflow's
+	// concurrency cancel-in-progress) must not look like a hard failure:
+	// the authoritative GitHub-side conclusion gates the rerun.
+	gh := &fakeGitHub{GETBodies: map[string]any{
+		"GET " + rerunRunPath: map[string]any{"status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+	}}
+	srv, store := newAutoRerunServer(t, newRerunFakeGitHub(t, gh), []string{"review"}, 2)
+	postAutoRerunArchive(t, srv, map[string]any{"verdict": ""})
+	if !waitForAutoRerunRequest(t, gh, http.MethodGet, rerunRunPath) {
+		t.Fatal("run lookup never issued")
+	}
+	noAutoRerunRequest(t, gh)
+	meta := readRerunStoredMetadata(t, store, rerunSessionID)
+	if meta.AutoRerunAt != "" {
+		t.Fatalf("unexpected AutoRerunAt claim for a cancelled run: %+v", meta)
+	}
+}
+
+func TestAutoRerunNon409FailureReleasesClaim(t *testing.T) {
+	// A transient (non-409) rerun POST failure must release the AutoRerunAt
+	// claim: the POST never definitively fired, so the one allowed rerun
+	// must not be silently consumed.
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET " + rerunRunPath: map[string]any{"status": "completed", "run_attempt": 1},
+		},
+		PathStatus: map[string]int{
+			"POST " + rerunRerunPath: http.StatusInternalServerError,
+		},
+	}
+	srv, store := newAutoRerunServer(t, newRerunFakeGitHub(t, gh), []string{"review"}, 2)
+	postAutoRerunArchive(t, srv, map[string]any{"verdict": ""})
+	if !waitForAutoRerunRequest(t, gh, http.MethodPost, rerunRerunPath) {
+		t.Fatal("rerun POST never issued")
+	}
+	// Let the claim-release settle, then assert the claim was cleared.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		meta := readRerunStoredMetadata(t, store, rerunSessionID)
+		if meta.AutoRerunAt == "" {
+			return // claim released
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("AutoRerunAt claim not released after a non-409 rerun failure")
+}
+
 func TestAutoRerunExistingClaimSkips(t *testing.T) {
 	gh := &fakeGitHub{GETBodies: map[string]any{
 		"GET " + rerunRunPath: map[string]any{"status": "completed", "run_attempt": 1},
