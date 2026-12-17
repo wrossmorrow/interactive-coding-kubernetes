@@ -2924,6 +2924,43 @@ func TestPlannerSessionStartedGenericRoot(t *testing.T) {
 	waitForMapping(t, threads, "p1", "C1", tsAt(1))
 }
 
+// TestPlannerSessionStartedRepoCapped: the planner root's repo is
+// client-supplied and never validated upstream (handleCreateSession bounds
+// it only by the request body cap). It is escape-then-capped (256 runes,
+// mirroring the rootsummary tracker's seed cap) like the other dynamic
+// values, so an oversized repo cannot push the root text past Slack's
+// payload limits (a rejected post would drop the root and its thread
+// mapping).
+func TestPlannerSessionStartedRepoCapped(t *testing.T) {
+	t.Parallel()
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	n := newTestNotifier(t, evtLog, srv.URL, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	bigRepo := strings.Repeat("a&", 4000) // slackEscape expands & to &amp;
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "planner_session_started", Repo: bigRepo, SessionID: "pl-1",
+		Payload: plannerSessionStartedPayload("pl-1", "plan", bigRepo),
+	})
+	stub.waitForPosts(t, 1)
+	text := rootTextOf(t, stub, 0)
+	if r := []rune(text); len(r) > 3000 {
+		t.Errorf("planner root text too long for a Slack message: %d runes", len(r))
+	}
+	if !strings.Contains(text, "\u2026") {
+		t.Error("planner root with an oversized repo missing the truncation ellipsis")
+	}
+
+	// The cap holds in both render branches: the /audit shape caps its
+	// "*<repo>*" segment the same way.
+	if got := plannerSessionRootText("Pre-release audit (HEAD)", bigRepo); len([]rune(got)) > 500 || !strings.Contains(got, "\u2026") {
+		t.Errorf("audit root text = %q (%d runes), want the repo segment escape-then-capped with an ellipsis", got, len([]rune(got)))
+	}
+}
+
 // TestPlannerSessionStartedSlackOriginSkipped: a Slack-originated session
 // (/plan, /audit) must not be rooted again. The deterministic guard is the
 // explicit origin marker on the create request (DispatchOriginSlack, issue

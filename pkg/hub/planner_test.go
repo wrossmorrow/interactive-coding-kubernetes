@@ -1,7 +1,6 @@
 package hub_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -778,10 +777,13 @@ func TestPlannerSessionStartedEventEmitted(t *testing.T) {
 	}
 }
 
-// TestPlannerSessionStartedOriginSurfaced: a planner create carrying the
-// explicit origin marker (slackbot's DispatchCreateRequest.Origin, issue
-// #591 review) surfaces it verbatim in the planner_session_started payload —
-// the notifier's deterministic origin-skip signal.
+// TestPlannerSessionStartedOriginSurfaced: the origin marker on a planner
+// create surfaces in the planner_session_started payload — the notifier's
+// deterministic origin-skip signal — only on the authenticated internal
+// dispatch path (slackbot's DispatchCreateRequest.Origin, issue #591
+// review). The public /api/sessions route strips a browser-supplied origin
+// (issue #586 review) so a client cannot self-suppress the notifier's
+// planner root: both halves are pinned here.
 func TestPlannerSessionStartedOriginSurfaced(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
@@ -790,7 +792,7 @@ func TestPlannerSessionStartedOriginSurfaced(t *testing.T) {
 	}
 	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
 	log := events.NewMemoryEventLog(64)
-	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, EventLog: log})
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, EventLog: log, InternalDispatchToken: "dispatch-secret"})
 	h := srv.Routes()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -804,11 +806,23 @@ func TestPlannerSessionStartedOriginSurfaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest(http.MethodPost, "/api/sessions", bytes.NewReader(body))
-	r.Host = "127.0.0.1:8787"
-	r.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
+
+	// Browser-supplied origin on the public route: stripped (the notifier
+	// still roots this session).
+	w := dispatchPost(t, h, "/api/sessions", "", string(body))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create browser planner session = %d: %s", w.Code, w.Body.String())
+	}
+	var browser sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &browser); err != nil {
+		t.Fatal(err)
+	}
+	waitForOrigin(t, ch, browser.SessionID, "")
+	waitForProvisioned(t, h, browser.SessionID, sessions.StatusActive)
+
+	// The internal dispatch path (bearer-gated, as slackbot drives it):
+	// the marker threads verbatim.
+	w = dispatchPost(t, h, "/internal/sessions", "dispatch-secret", string(body))
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create slack-originated planner session = %d: %s", w.Code, w.Body.String())
 	}
@@ -816,12 +830,19 @@ func TestPlannerSessionStartedOriginSurfaced(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
+	waitForOrigin(t, ch, created.SessionID, hub.DispatchOriginSlack)
+	waitForProvisioned(t, h, created.SessionID, sessions.StatusActive)
+}
 
+// waitForOrigin waits for the planner_session_started event of one session
+// and asserts its origin field equals want.
+func waitForOrigin(t *testing.T, ch <-chan events.Event, sessionID, want string) {
+	t.Helper()
 	deadline := time.After(5 * time.Second)
 	for {
 		select {
 		case ev := <-ch:
-			if ev.Type != "planner_session_started" {
+			if ev.Type != "planner_session_started" || ev.SessionID != sessionID {
 				continue
 			}
 			var p struct {
@@ -830,13 +851,12 @@ func TestPlannerSessionStartedOriginSurfaced(t *testing.T) {
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
 				t.Fatalf("planner_session_started payload: %v", err)
 			}
-			if p.Origin != hub.DispatchOriginSlack {
-				t.Fatalf("planner_session_started origin = %q, want %q", p.Origin, hub.DispatchOriginSlack)
+			if p.Origin != want {
+				t.Fatalf("planner_session_started origin for %s = %q, want %q", sessionID, p.Origin, want)
 			}
-			waitForProvisioned(t, h, created.SessionID, sessions.StatusActive)
 			return
 		case <-deadline:
-			t.Fatal("timed out waiting for planner_session_started event")
+			t.Fatalf("timed out waiting for the planner_session_started event of %s", sessionID)
 		}
 	}
 }

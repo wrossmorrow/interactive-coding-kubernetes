@@ -513,21 +513,25 @@ func (n *Notifier) rootPlannerSession(ctx context.Context, ev events.Event) {
 // segment omitted when the repo is empty rather than printing empty bold
 // (issue #589). Generic planner sessions get "Planning *<repo>* — <name>"
 // (mirroring slackbot.runPlan's root); empty segments are omitted. All
-// dynamic values are slackEscape'd and capped before any controlled mrkdwn
-// marker is inserted (mirroring plannerSlackText's escape-first rule).
+// dynamic values are escape-then-capped (256 runes for the repo, mirroring
+// the rootsummary tracker's seed cap; 200 for the name) before any
+// controlled mrkdwn marker is inserted (mirroring plannerSlackText's
+// escape-first rule): the repo is client-supplied and unvalidated upstream
+// (handleCreateSession bounds it only by the request body cap), so an
+// uncapped value could push the root past Slack's payload limits.
 func plannerSessionRootText(sessionName, repo string) string {
 	name := strings.TrimSpace(sessionName)
 	nameEsc := slackEscape(oneLine(name, 200))
-	repo = strings.TrimSpace(repo)
+	repoEsc := oneLine(slackEscape(strings.TrimSpace(repo)), 256)
 	if strings.HasPrefix(name, auditSessionNamePrefix) {
-		if repo != "" {
-			return fmt.Sprintf("Pre-release audit — *%s* (%s)", slackEscape(repo), nameEsc)
+		if repoEsc != "" {
+			return fmt.Sprintf("Pre-release audit — *%s* (%s)", repoEsc, nameEsc)
 		}
 		return fmt.Sprintf("Pre-release audit (%s)", nameEsc)
 	}
 	head := "Planning"
-	if repo != "" {
-		head += " *" + slackEscape(repo) + "*"
+	if repoEsc != "" {
+		head += " *" + repoEsc + "*"
 	}
 	if name != "" {
 		head += " — " + nameEsc
