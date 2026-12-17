@@ -757,6 +757,26 @@ func TestSolveBareThreadResolution(t *testing.T) {
 	}
 }
 
+// TestSolveBareIssueThreadResolution: a bare /solve inside a solve_started
+// thread (thread key "issue:<repo>#<N>") resolves through parseRepoKey's
+// issue: prefix, mirroring the pr: thread behavior.
+func TestSolveBareIssueThreadResolution(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	gh := &githubFake{}
+	ghSrv := httptest.NewServer(gh.handler(t))
+	defer ghSrv.Close()
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "issue:o/r#7", "C1", "333.222")
+	l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
+	drive(t, l, "slash_commands", "e-bare-issue", slashPayloadFor("U1", "/solve", "", "333.222"))
+	waitFor(t, "thread-resolved github comment", func() bool { return len(gh.snapshot()) == 1 })
+	c := gh.snapshot()[0]
+	if c.Repo != "o/r" || c.Num != 7 || c.Body != "/solve" {
+		t.Fatalf("comment = %+v", c)
+	}
+}
+
 func TestSolveWithoutGitHubApp(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)

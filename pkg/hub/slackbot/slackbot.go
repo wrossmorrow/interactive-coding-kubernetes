@@ -621,9 +621,9 @@ func parseTarget(text string) (repo string, num int, guidance string, ok bool) {
 }
 
 // parseRepoKey parses a notify thread key ("repo#N", optionally prefixed
-// with "pr:") into its repo/number parts.
+// with "pr:" or "issue:") into its repo/number parts.
 func parseRepoKey(key string) (repo string, num int, ok bool) {
-	key = strings.TrimPrefix(key, "pr:")
+	key = strings.TrimPrefix(strings.TrimPrefix(key, "pr:"), "issue:")
 	hash := strings.LastIndex(key, "#")
 	if hash <= 0 {
 		return "", 0, false
@@ -658,9 +658,11 @@ func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 	if !ok {
 		return
 	}
-	// Only session-keyed threads forward; PR/repo-keyed threads ("pr:…",
-	// "repo#N") are notification roots, not planner sessions.
-	if strings.HasPrefix(key, "pr:") || strings.Contains(key, "#") {
+	// Only session-keyed threads forward; PR/issue/repo-keyed threads
+	// ("pr:…", "issue:…", "repo#N") are notification roots, not planner
+	// sessions (their in-band /solve and /fix targets resolve via
+	// parseRepoKey, which understands the pr:/issue: prefixes).
+	if strings.HasPrefix(key, "pr:") || strings.HasPrefix(key, "issue:") || strings.Contains(key, "#") {
 		return
 	}
 	prompt := strings.TrimSpace(ev.Text)

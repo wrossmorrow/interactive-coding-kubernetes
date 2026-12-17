@@ -49,7 +49,7 @@ import (
 // "needs-attention,egress_denied,deployment_updated"). needs-attention and
 // closed are predicates on session_updated events (the session status must
 // match); egress_denied, deployment_updated, pr_opened, pr_review, pr_merged,
-// and issue_created gate whole event types.
+// and issue_created, and solve_started gate whole event types.
 const (
 	FilterNeedsAttention    = "needs-attention"
 	FilterClosed            = "closed"
@@ -59,6 +59,7 @@ const (
 	FilterPRReview          = "pr_review"
 	FilterPRMerged          = "pr_merged"
 	FilterIssueCreated      = "issue_created"
+	FilterSolveStarted      = "solve_started"
 	DefaultDedupCooldown    = 10 * time.Minute
 	DefaultDeliverTimeout   = 10 * time.Second
 	DefaultRetryBaseDelay   = 1 * time.Second
@@ -117,7 +118,7 @@ type Config struct {
 	SlackAPIBaseURL string
 	// Filters is the comma-separated allowlist ("needs-attention",
 	// "closed", "egress_denied", "deployment_updated", "pr_opened",
-	// "pr_review", "pr_merged", "issue_created"). Empty = all recognized filters;
+	// "pr_review", "pr_merged", "issue_created", "solve_started"). Empty = all recognized filters;
 	// unrecognized tokens are ignored (logged).
 	Filters string
 	// PublicURL is the hub public base URL (SESSION_PUBLIC_URL); when set,
@@ -271,7 +272,7 @@ func parseFilters(raw string) map[string]bool {
 	f := map[string]bool{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated} {
+		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted} {
 			f[tok] = true
 		}
 		return f
@@ -282,7 +283,7 @@ func parseFilters(raw string) map[string]bool {
 			continue
 		}
 		switch tok {
-		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated:
+		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted:
 			f[tok] = true
 		default:
 			log.Printf("notify: ignoring unrecognized filter %q", tok)
@@ -380,7 +381,14 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 // repo#N, so a PR's opened/review/merged notifications share a conversation.
 // issue_created (issue #550) also maps to the session key so the alert roots
 // in the planner's thread; a sessionless issue_created falls through to ""
-// and roots as a top-level message. Hub-global events without session or PR
+// and roots as a top-level message. solve_started (issue #551) maps to the
+// issue key "issue:<repo>#<N>", the same key mirrorIssueThread records on
+// every issue_created delivery (issue #553): a solve for an issue whose
+// creation was reported through the notifier threads into that conversation
+// (the planner's /plan thread when the issue came from a planner session);
+// an unmapped key roots the post and recordThread stores its root under the
+// same key, so subsequent solves for that issue thread beneath it. Hub-global
+// events without session or PR
 // context (deployment_updated, board_updated) return "": they always post as
 // roots. PR lifecycle keys additionally carry the self-healing planner-thread
 // alias (issue #553): a pr_opened whose head branch stitches to a planned
@@ -401,6 +409,16 @@ func threadKey(ev events.Event, f fields) string {
 		// /plan thread (issue #550); without a session it roots.
 		if f.sessionID != "" {
 			return f.sessionID
+		}
+	case "solve_started":
+		// Thread under the issue key (issue #551): mirrorIssueThread records
+		// "issue:<repo>#<N>" when the issue_created was delivered, so the
+		// solve replies into the issue's conversation; unmapped, it roots and
+		// recordThread stores the root under the same key for later solves.
+		if f.issueNumber > 0 {
+			if repo := firstNonEmpty(f.repo, ev.Repo); repo != "" {
+				return "issue:" + repo + "#" + strconv.Itoa(f.issueNumber)
+			}
 		}
 	}
 	return ""
@@ -426,6 +444,12 @@ func prDedupIdentity(ev events.Event, f fields) string {
 			return id + "#" + strconv.Itoa(f.prNumber) + "|" + f.reviewer
 		}
 	case "issue_created":
+		if id := firstNonEmpty(f.repo, ev.Repo); id != "" && f.issueNumber > 0 {
+			return id + "#i" + strconv.Itoa(f.issueNumber)
+		}
+	case "solve_started":
+		// Same per-issue identity as issue_created: a session that starts
+		// solving two issues within the dedup cooldown delivers both.
 		if id := firstNonEmpty(f.repo, ev.Repo); id != "" && f.issueNumber > 0 {
 			return id + "#i" + strconv.Itoa(f.issueNumber)
 		}
@@ -626,6 +650,25 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			solve:       p.Solve,
 			queueSolve:  p.QueueSolve,
 		}
+		return f, true
+	case "solve_started":
+		if !n.filters[FilterSolveStarted] {
+			return fields{}, false
+		}
+		var p struct {
+			Repo        string `json:"repo"`
+			IssueNumber int    `json:"issue_number"`
+			SessionID   string `json:"session_id"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return fields{}, false
+		}
+		f := fields{
+			repo:        firstNonEmpty(p.Repo, ev.Repo),
+			issueNumber: p.IssueNumber,
+			sessionID:   firstNonEmpty(p.SessionID, ev.SessionID),
+		}
+		f.link = n.sessionLink(f.sessionID)
 		return f, true
 	default:
 		return fields{}, false
@@ -873,9 +916,10 @@ func (n *Notifier) aliasIssueThread(ctx context.Context, key string, ev events.E
 // thread_ts) the event just established — its fresh root when it rooted (a
 // sessionless issue_created, or a session without a prior mapping), or the
 // root it threaded into when it replied into the planner's /plan thread.
-// This is the production writer of the issue key aliasIssueThread reads:
-// without it a solve PR stitched to a planned issue could never thread into
-// the issue's /plan thread. The entry deliberately duplicates the forward
+// This is the production writer of the issue key both aliasIssueThread (a
+// pr_opened stitched to a planned issue) and the solve_started thread key
+// (issue #551) read: without it neither could ever thread into the issue's
+// /plan thread. The entry deliberately duplicates the forward
 // mapping for the same thread_ts; the reverse lookup (LookupByThread, in
 // both the memory and Postgres stores) deterministically prefers non-"#"
 // session keys, so slackbot.forwardThreadReply never resolves a
@@ -1160,6 +1204,19 @@ func slackPayload(eventType string, f fields) map[string]any {
 			lines = append(lines, "solve queued")
 		case f.queueSolve:
 			lines = append(lines, "solve queue requested")
+		}
+	case "solve_started":
+		title = "Solve started"
+		// repo#N identity line: a live link constructed from the validated
+		// repo slug (mirrors the issue_created fallback), else plain text.
+		// The shared tail adds the *Repo:*/*Session:* lines and the session
+		// deep link.
+		if f.issueNumber > 0 {
+			if validRepoSlug(f.repo) {
+				lines = append(lines, fmt.Sprintf("<https://github.com/%s/issues/%d|%s#%d>", f.repo, f.issueNumber, f.repo, f.issueNumber))
+			} else {
+				lines = append(lines, fmt.Sprintf("Issue #%d", f.issueNumber))
+			}
 		}
 	default:
 		title = eventType

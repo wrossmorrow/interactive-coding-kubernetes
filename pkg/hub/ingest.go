@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -45,6 +46,30 @@ func (s *Server) authenticateInternalFor(w http.ResponseWriter, r *http.Request,
 	}
 	writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "unauthorized"})
 	return false
+}
+
+// publishSolveStarted emits the solve_started hub event (issue #551) the
+// first time an automated write-branch session's record is created for an
+// issue-linked repo, so the outbound notifier can tell the channel "solve
+// started" between the issue link and the eventual pr_opened. The only
+// production call site is handleInternalArchive's record-creation branch:
+// issue-linked write-branch (CI solve) sessions reach the hub exclusively
+// via POST /internal/archive (the sink token is not accepted on the
+// metadata.json PUT path), so that is where the announcement must live.
+// Payload shape mirrors the other hub events (type/repo/issue_number/session_id).
+// Publishing goes through publishEvent (bounded background context,
+// fail-open, logged on error) — it never blocks or fails the upload.
+func (s *Server) publishSolveStarted(meta *sessions.Metadata) {
+	b, err := json.Marshal(map[string]any{
+		"type":         "solve_started",
+		"repo":         meta.Repo,
+		"issue_number": meta.IssueNumber,
+		"session_id":   meta.SessionID,
+	})
+	if err != nil {
+		return
+	}
+	s.publishEvent(events.Event{Type: "solve_started", Repo: meta.Repo, SessionID: meta.SessionID, Payload: json.RawMessage(b)})
 }
 
 func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request) {
