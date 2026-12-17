@@ -884,6 +884,19 @@ func (s *Server) SetTaskWatcher(w *TaskWatcher) {
 	s.taskWatcher = w
 }
 
+// LatestTag returns the newest known tag for repo — the same semver-aware
+// value the board reports — reporting ok=false when the tag watcher is
+// absent (role=web/ingestor) or the repo's latest tag is unknown. The Slack
+// /audit seam (issue #578) uses it to name the audit scope and falls back
+// to HEAD-scope naming when ok is false.
+func (s *Server) LatestTag(repo string) (string, bool) {
+	if s.taskWatcher == nil {
+		return "", false
+	}
+	tag, ok := s.taskWatcher.LatestTags()[repo]
+	return strings.TrimSpace(tag), ok && strings.TrimSpace(tag) != ""
+}
+
 // SetGitHubWebhookHandler attaches the webhook event hook (the seam a board
 // push-path consumer uses to receive verified GitHub webhook events).
 // Safe to call with nil.

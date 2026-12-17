@@ -134,8 +134,9 @@ legacy webhook fallback (`notify.slackWebhookUrl` / `notify.existingSecret`):
    webhook. Wins over the webhook URL when both are configured.
 2. **Socket Mode command listener** (`notify.slack.appTokenSecret` +
    `notify.slack.allowedUsers` + a channel): inbound `/plan`, `/solve`,
-   `/fix` and `/create` slash commands (plus their in-thread `!solve`/
-   `!fix`/`!create` message forms) plus planner-thread reply forwarding
+   `/fix`, `/create` and `/audit` slash commands (plus their in-thread
+   `!solve`/`!fix`/`!create` message forms) plus planner-thread reply
+   forwarding
    over an outbound WebSocket. No Ingress needed (outbound to the Slack API
    only). Fail-closed: every command from a member outside the allowlist is
    rejected. `/create` opens a new GitHub issue, so the GitHub App
