@@ -11074,3 +11074,104 @@ test("k8s events: a scoped modal open survives a still-in-flight boot check (iss
   env.element("#k8s-events-modal-close").click();
   assert.equal(env.element("#k8s-events-modal").hidden, true, "modal closed");
 });
+
+// ---------------------------------------------------------------- issue #563: raw JSON verdict pre-pass
+
+test("fenceRawJson wraps an unfenced multi-line JSON verdict in a pretty fenced json block (issue #563)", () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const fenceRawJson = env.context.fenceRawJson;
+  const verdict = [
+    "{",
+    '  "summary": "two *issues* found",',
+    '  "verdict": "changes_requested"',
+    "}",
+  ].join("\n");
+  const compact = '{"summary": "two *issues* found", "verdict": "changes_requested"}';
+  const wrapped = fenceRawJson(verdict);
+  assert.ok(wrapped.startsWith("```json\n"), "verdict run fenced with a ```json opener");
+  assert.ok(wrapped.endsWith("\n```"), "verdict run fenced with a closing ```");
+  const body = wrapped.slice("```json\n".length, -"\n```".length);
+  assert.deepEqual(JSON.parse(body), JSON.parse(compact), "fenced body parses to the same value");
+  assert.equal(body, JSON.stringify(JSON.parse(compact), null, 2), "fenced body is canonically pretty-printed");
+  // Compact (single-line) input is one non-blank line: NOT a verdict run.
+  assert.equal(fenceRawJson(compact), compact, "single-line {...} is left verbatim");
+});
+
+test("fenceRawJson leaves prose and prose-embedded {...} mentions untouched (issue #563)", () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const fenceRawJson = env.context.fenceRawJson;
+  const prose = "See the verdict field `{\"verdict\": \"ok\"}` in the config, and review it.";
+  assert.equal(fenceRawJson(prose), prose, "inline {...} mention in prose passes through verbatim");
+  const multiProse = "The reviewer found *issues*.\nOverall it looks fine to me.";
+  assert.equal(fenceRawJson(multiProse), multiProse, "multi-line prose that is not JSON passes through verbatim");
+  const broken = '{"summary": "oops",}\n"verdict": "ok",}';
+  assert.equal(fenceRawJson(broken), broken, "failing JSON.parse fails open (no rewrite)");
+  const blank = "before\n\n{\n  \"a\": 1\n}\n\nafter";
+  const blankOut = fenceRawJson(blank);
+  assert.ok(blankOut.includes("```\n\nafter") || blankOut.includes("```\nafter"), "blank lines still separate runs");
+  assert.ok(blankOut.startsWith("before\n\n"), "text before the run untouched");
+  assert.ok(blankOut.endsWith("\n\nafter"), "text after the run untouched");
+});
+
+test("fenceRawJson never touches already-fenced blocks (issue #563)", () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const fenceRawJson = env.context.fenceRawJson;
+  const fenced = ["```json", "{", '  "already": "fenced *as-is*"', "}", "```"].join("\n");
+  assert.equal(fenceRawJson(fenced), fenced, "already-fenced json block passes through verbatim");
+  const plain = ["Here is the code:", "```", "{", '  "raw": true', "}", "```", "Done."].join("\n");
+  assert.equal(fenceRawJson(plain), plain, "unlabeled fenced block passes through verbatim");
+  const tilde = ["~~~", "{", '  "a": 1', "}", "~~~"].join("\n");
+  assert.equal(fenceRawJson(tilde), tilde, "~~~ fenced block passes through verbatim");
+});
+
+test("renderMarkdown paints a raw JSON verdict as a copyable json code block (issue #563)", async () => {
+  const env = await bootApp();
+  // Stub marked/DOMPurify: renderMarkdown gates on window.marked/window.DOMPurify
+  // and calls bare marked.parse; capture what it hands to marked.
+  let handedToMarked = null;
+  env.context.window.marked = { use() {}, parse: (src) => { handedToMarked = src; return ""; } };
+  env.context.window.DOMPurify = { sanitize: (h) => h };
+  env.context.marked = env.context.window.marked;
+  env.context.DOMPurify = env.context.window.DOMPurify;
+
+  // Minimal stand-in for marked's DOM output: one <pre><code class="language-json">.
+  const target = new FakeElement("div");
+  const pre = new FakeElement("pre");
+  const code = new FakeElement("code");
+  code.className = "language-json";
+  pre.querySelector = (sel) => (sel === "code" ? code : null);
+  // Fake replaceWith: reinsert the wrapper where the <pre> lived (the fake
+  // DOM does not parse innerHTML, so pre is not actually a child of target).
+  pre.replaceWith = (node) => { target.append(node); };
+  target.querySelectorAll = (sel) => (sel === "pre" ? [pre] : []);
+
+  const raw = ['{', '  "summary": "two *issues* found",', '  "verdict": "changes_requested"', "}"].join("\n");
+  env.context.renderMarkdown(target, raw);
+
+  assert.ok(handedToMarked.includes("```json\n"), "raw verdict was fenced before marked.parse");
+  const body = handedToMarked.slice(handedToMarked.indexOf("```json\n") + "```json\n".length);
+  assert.equal(body.slice(0, body.indexOf("\n```")), JSON.stringify(JSON.parse(raw), null, 2),
+    "fenced body is the canonical pretty-printed JSON (no markdown-emphasis mangling)");
+
+  // renderMarkdown wrapped the pre in the .code shell with a language label + copy button.
+  assert.equal(target.children.length, 1, "the <pre> was replaced by the .code wrapper");
+  const wrap = target.children[0];
+  assert.ok(wrap.classList.contains("code"), "wrapped in the .code block shell");
+  const head = wrap.children[0];
+  assert.equal(head.children[0].textContent, "json", "code header shows the json language label");
+  const copyBtn = head.children[1];
+  code.textContent = JSON.stringify(JSON.parse(raw), null, 2);
+  copyBtn.click();
+  await drainMicrotasks();
+  assert.equal(env.clipboardWrites.length, 1, "copy button wrote to the clipboard");
+  assert.equal(env.clipboardWrites[0], JSON.stringify(JSON.parse(raw), null, 2), "copied text is the clean JSON verdict");
+  JSON.parse(env.clipboardWrites[0]); // must parse as JSON
+
+  // Prose containing an inline {...} mention reaches marked unchanged.
+  const prose = 'Set "verdict": {"ok": true} inline in the config.';
+  env.context.renderMarkdown(target, prose);
+  assert.equal(handedToMarked, prose, "prose with an inline {...} mention is untouched");
+});

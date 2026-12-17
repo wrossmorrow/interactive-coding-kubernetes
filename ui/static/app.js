@@ -159,13 +159,60 @@ if (window.DOMPurify) {
   });
 }
 
+// Issue #563: CI sessions (review/suggest/release-draft/write-branch) often
+// end with an unfenced JSON verdict blob in the final assistant message.
+// Without fences, marked collapses its newlines and applies emphasis INSIDE
+// the JSON (e.g. "two *issues* found" → <em>), corrupting both readability
+// and the copy payload. This pre-pass scans the source line-by-line and
+// wraps each run of ≥2 consecutive non-blank lines that parses via
+// JSON.parse as an object/array (and has at least one clearly structural
+// line) in a fenced ```json block, pretty-printed via JSON.stringify so the
+// block is readable and the copy payload canonical. Pure function of the
+// text: anything that fails JSON.parse, single-line {...} mentions in prose,
+// or already-fenced content passes through verbatim (fail-open on any
+// ambiguity).
+function fenceRawJson(src) {
+  if (!src) return src;
+  const lines = src.split("\n");
+  const out = [];
+  let run = [];
+  let inFence = false;
+  const flushRun = () => {
+    if (run.length >= 2) {
+      const text = run.map((l) => l.trim()).join("\n");
+      const structural = run.some((l) => /^[{[]/.test(l.trim()) || /^"[^"]*"\s*:/.test(l.trim()));
+      let value = null;
+      if (structural) {
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed !== null && typeof parsed === "object") value = parsed;
+        } catch { /* not JSON: pass the run through verbatim */ }
+      }
+      if (value !== null) {
+        out.push("```json", JSON.stringify(value, null, 2), "```");
+        run = [];
+        return;
+      }
+    }
+    for (const l of run) out.push(l);
+    run = [];
+  };
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) { flushRun(); inFence = !inFence; out.push(line); continue; }
+    if (inFence || line.trim() === "") { flushRun(); out.push(line); continue; }
+    run.push(line);
+  }
+  flushRun();
+  return out.join("\n");
+}
+
 function renderMarkdown(target, src) {
   if (!window.marked || !window.DOMPurify) {
     target.textContent = src || "";
     return;
   }
   let html;
-  try { html = marked.parse(src || ""); } catch { html = ""; }
+  try { html = marked.parse(fenceRawJson(src || "")); } catch { html = ""; }
   target.innerHTML = DOMPurify.sanitize(html, { FORBID_TAGS: ["style", "img", "form", "input"] });
   for (const pre of target.querySelectorAll("pre")) {
     const code = pre.querySelector("code");
