@@ -3,8 +3,10 @@ package hub_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,6 +16,10 @@ import (
 )
 
 // ── issue #497: read-only workload observer merge ──
+
+// boardTestRepoCap mirrors hub.boardDeploymentsPerRepoCap (unexported):
+// the per-repo window of board deployment summaries.
+const boardTestRepoCap = 10
 
 // fakeWorkloadSource is a static hub.WorkloadSource standing in for the
 // pkg/k8s informer watcher.
@@ -583,5 +589,141 @@ func TestWorkloadVersionVPrefixNormalizationInverse(t *testing.T) {
 	}
 	if otherLive == nil || otherLive.Version != "1.2.0" {
 		t.Errorf("the running version falls through to a live-only entry, got %+v", otherLive)
+	}
+}
+
+// TestBoardWorkloadCapEvictsOldestForLive pins the review #552 cap policy:
+// when a repo's summary window is already full (boardTestRepoCap
+// records) and the running workload matches none of them, the live-only
+// summary must still reach GET /api/board — the oldest records-only entry is
+// evicted to reserve the slot instead of the running deployment silently
+// vanishing from the board.
+func TestBoardWorkloadCapEvictsOldestForLive(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	// 10 records fills the per-repo window exactly; none matches 9.9.9.
+	for i := range boardTestRepoCap {
+		tag := fmt.Sprintf("v0.0.%02d", i)
+		rec := hub.DeploymentRecord{
+			Repo: "org/repo", Tag: tag, Environment: "prod", Status: "verified",
+			Version: strings.TrimPrefix(tag, "v"), RunURL: "https://ci.example.com/run/" + tag,
+			UpdatedAt: fmt.Sprintf("2026-12-%02dT09:00:00Z", i+1),
+		}
+		if err := store.Save(context.Background(), "org/repo", tag, "prod", mustJSON(t, rec)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+		{
+			Repo: "org/repo", Environment: "prod", Namespace: "prod", Kind: "deployment", Name: "org-repo",
+			RunningVersion: "9.9.9", ImageTag: "v9.9.9", ReadyReplicas: 2, DesiredReplicas: 2,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-20T09:00:00Z",
+		},
+	}}
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("board: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != boardTestRepoCap {
+		t.Fatalf("cap must hold at %d summaries, got %d", boardTestRepoCap, len(sums))
+	}
+	var live *hub.DeploymentSummary
+	var recordTags []string
+	for i := range sums {
+		s := &sums[i]
+		if s.ObservedAt != "" {
+			live = s
+			continue
+		}
+		recordTags = append(recordTags, s.Tag)
+	}
+	if live == nil {
+		t.Fatalf("running workload vanished behind the full per-repo window: %+v", sums)
+	}
+	if live.Version != "9.9.9" || live.Health != hub.WorkloadHealthHealthy || live.Tag != "" {
+		t.Errorf("live-only summary must carry the running state, got %+v", *live)
+	}
+	// Exactly the oldest record (v0.0.00, list is newest-first) is evicted.
+	if slices.Contains(recordTags, "v0.0.00") {
+		t.Errorf("oldest records-only entry should have been evicted for the live summary, got %v", recordTags)
+	}
+	if len(recordTags) != boardTestRepoCap-1 {
+		t.Errorf("expected 9 record-only summaries beside the live one, got %v", recordTags)
+	}
+}
+
+// TestBoardWorkloadCapDropWhenWindowAllOverlaid pins the residual drop path:
+// when every entry in the full per-repo window already carries a live
+// overlay there is no records-only entry left to evict, so the unmatched
+// live-only summary is dropped (and logged) rather than growing the window
+// past the cap.
+func TestBoardWorkloadCapDropWhenWindowAllOverlaid(t *testing.T) {
+	t.Parallel()
+	store := newFakeDeploymentStore()
+	envs := make([]string, boardTestRepoCap)
+	for i := range envs {
+		envs[i] = fmt.Sprintf("env-%02d", i)
+		tag := fmt.Sprintf("v1.%02d.0", i)
+		rec := hub.DeploymentRecord{
+			Repo: "org/repo", Tag: tag, Environment: envs[i], Status: "verified",
+			Version:   strings.TrimPrefix(tag, "v"),
+			UpdatedAt: fmt.Sprintf("2026-12-%02dT09:00:00Z", i+1),
+		}
+		if err := store.Save(context.Background(), "org/repo", tag, envs[i], mustJSON(t, rec)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := fakeWorkloadSource{workloads: []hub.WorkloadStatus{}}
+	for i, env := range envs {
+		src.workloads = append(src.workloads, hub.WorkloadStatus{
+			Repo: "org/repo", Environment: env, Namespace: env, Kind: "deployment", Name: "org-repo",
+			RunningVersion: fmt.Sprintf("1.%02d.0", i), ImageTag: fmt.Sprintf("v1.%02d.0", i),
+			ReadyReplicas: 1, DesiredReplicas: 1,
+			Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-20T09:00:00Z",
+		})
+	}
+	// An extra workload with no stored record at all: with the full window
+	// entirely overlaid, its live-only summary has nowhere to go.
+	src.workloads = append(src.workloads, hub.WorkloadStatus{
+		Repo: "org/repo", Environment: "canary", Namespace: "canary", Kind: "deployment", Name: "org-repo",
+		RunningVersion: "9.9.9", ReadyReplicas: 1, DesiredReplicas: 1,
+		Health: hub.WorkloadHealthHealthy, ObservedAt: "2026-12-20T09:00:00Z",
+	})
+	_, h := newWorkloadTestServer(t, store, src)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("board: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var board struct {
+		Deployments map[string][]hub.DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatal(err)
+	}
+	sums := board.Deployments["org/repo"]
+	if len(sums) != boardTestRepoCap {
+		t.Fatalf("window must stay at the cap, got %d summaries", len(sums))
+	}
+	if strings.Contains(rec.Body.String(), "canary") {
+		t.Errorf("unmatched live-only summary must be dropped when the full window is overlaid: %s", rec.Body.String())
+	}
+	for _, s := range sums {
+		if s.ObservedAt == "" {
+			t.Errorf("expected fully overlaid window, got records-only %+v", s)
+		}
 	}
 }

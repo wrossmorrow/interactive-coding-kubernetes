@@ -214,8 +214,11 @@ func mergeDeploymentWorkloads(records []DeploymentRecord, workloads []WorkloadSt
 // running_version and carries the live workload fields. Non-matching
 // summaries (historical releases) stay records-only, with their own
 // version/status and no overlay fields. Observed workloads with no
-// matching stored summary are appended as live-only summaries (per-repo
-// cap respected).
+// matching stored summary are appended as live-only summaries. The per-repo
+// cap is respected by evicting the oldest records-only entry when the repo's
+// window is already full, so a running workload never vanishes from the
+// board; the live-only entry is only dropped (logged, never silent) when
+// every capped entry already carries a live overlay.
 func applyWorkloadSummaries(summaries map[string][]DeploymentSummary, workloads []WorkloadStatus) map[string][]DeploymentSummary {
 	if len(workloads) == 0 {
 		return summaries
@@ -261,10 +264,7 @@ func applyWorkloadSummaries(summaries map[string][]DeploymentSummary, workloads 
 	sort.Strings(keys)
 	for _, k := range keys {
 		wl := idx[k]
-		if len(summaries[wl.Repo]) >= boardDeploymentsPerRepoCap {
-			continue
-		}
-		summaries[wl.Repo] = append(summaries[wl.Repo], DeploymentSummary{
+		live := DeploymentSummary{
 			Environment:     wl.Environment,
 			Version:         wl.RunningVersion,
 			Namespace:       wl.Namespace,
@@ -276,7 +276,28 @@ func applyWorkloadSummaries(summaries map[string][]DeploymentSummary, workloads 
 			Health:          wl.Health,
 			Message:         wl.Message,
 			ObservedAt:      wl.ObservedAt,
-		})
+		}
+		if len(summaries[wl.Repo]) < boardDeploymentsPerRepoCap {
+			summaries[wl.Repo] = append(summaries[wl.Repo], live)
+			continue
+		}
+		// Repo window full: the running workload must not silently
+		// disappear from the board, so reserve the slot by replacing
+		// the oldest records-only entry (the list is newest-first).
+		// Only when every capped entry already carries a live overlay
+		// is the live-only summary dropped — and then it is logged.
+		list := summaries[wl.Repo]
+		replaced := false
+		for i := len(list) - 1; i >= 0; i-- {
+			if list[i].ObservedAt == "" {
+				list[i] = live
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			log.Printf("board: dropping live-only summary for %s (%s): per-repo summary cap (%d) reached with no records-only entry to evict", wl.Repo, wl.Environment, boardDeploymentsPerRepoCap)
+		}
 	}
 	return summaries
 }
