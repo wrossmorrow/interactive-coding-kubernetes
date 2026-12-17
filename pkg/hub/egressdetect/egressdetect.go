@@ -23,6 +23,15 @@
 // nothing Detect does can fail the caller's ingest path. A plain "403
 // Forbidden" from an *allowed* origin (an ordinary curl error) must NOT
 // match — the historical Squid heuristic requires a proxy-specific marker.
+//
+// Detection is additionally bound to record provenance (issue #571): real
+// denials arrive inside tool-output transcript records (role toolResult or
+// bashExecution), so a DenyBody match, a Squid marker line, or the
+// x-agentrunner-egress header envelope is only counted when it appears on a
+// tool-output record. Text in assistant/user records — the model merely
+// echoing the convention — never produces a denial or an escalation ref.
+// Lines that are not parseable JSONL records keep the historical
+// whole-chunk behavior so real denials are never lost on non-JSONL shapes.
 package egressdetect
 
 import (
@@ -84,11 +93,18 @@ func Detect(text string) []Denial {
 		(strings.Contains(lowAll, "access denied") &&
 			(strings.Contains(lowAll, "403") || strings.Contains(lowAll, "squid") || strings.Contains(lowAll, "proxy")))
 
+	// Bind detection to denial-carrying records (issue #571): transcript
+	// records whose role is not a tool-output role (assistant, user, ...) are
+	// stripped before either the header-suite scan or the per-line pass runs,
+	// so echoed convention text cannot fabricate a denial. Non-JSONL lines
+	// and unparseable lines are kept untouched (fail-open).
+	text = filterNonToolRecords(text)
+
 	var out []Denial
 	seen := map[string]bool{}
 	// The x-agentrunner-egress-* header suite spans several header lines, so
-	// it is parsed once over the whole (bounded) text, before the per-line
-	// DenyBody pass.
+	// it is parsed once over the whole (bounded, provenance-filtered) text,
+	// before the per-line DenyBody pass.
 	if d, ok := envoyHeaderSuite(text); ok {
 		seen[d.Source+"|"+d.ReasonCode+"|"+d.Host] = true
 		out = append(out, d)
@@ -180,6 +196,83 @@ func detectLine(line string, squidLikely bool) (Denial, bool) {
 		return d, true
 	}
 	return Denial{}, false
+}
+
+// carriesDenialMarker reports whether a line contains any substring that
+// detectLine or the header-suite regexes could ever match. It gates the
+// per-line JSON provenance parse so filtering stays cheap on chunks whose
+// lines could not carry a denial anyway (the markers are strict supersets
+// of the prefilter conditions used below).
+func carriesDenialMarker(low string) bool {
+	return strings.Contains(low, "reason: egress_") ||
+		strings.Contains(low, "x-agentrunner-egress-") ||
+		strings.Contains(low, "access denied") ||
+		strings.Contains(low, "tunnel connection failed") ||
+		strings.Contains(low, "err_access_denied")
+}
+
+// filterNonToolRecords strips transcript JSONL records that are not
+// tool-output records from text: a line that parses as a JSON object with a
+// role other than toolResult/bashExecution cannot carry a real denial (it is
+// the model or a user echoing text), so it is dropped. Lines that are not
+// JSONL records — or that fail to parse as JSON — are kept unchanged so the
+// historical whole-chunk matching still applies (fail-open).
+func filterNonToolRecords(text string) string {
+	if !carriesDenialMarker(strings.ToLower(text)) {
+		return text // nothing in the chunk could match anyway
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	rest := text
+	for rest != "" {
+		var line string
+		if i := strings.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			line, rest = rest, ""
+		}
+		if !isNonToolRecord(line) {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// isNonToolRecord reports whether line is a transcript JSONL record whose
+// role is not a tool-output role. The role may sit at the top level (flat
+// bashExecution/toolResult records) or inside the message envelope
+// ({"type":"message","message":{"role":...}} transcript records). Non-JSON
+// lines, unparseable lines, and records without a denial-shaped marker all
+// report false (kept: the provenance binding only ever removes matches, never
+// adds them, and fail-open behavior must be preserved).
+func isNonToolRecord(line string) bool {
+	s := strings.TrimSpace(line)
+	if len(s) < 2 || s[0] != '{' {
+		return false
+	}
+	if !carriesDenialMarker(strings.ToLower(s)) {
+		return false
+	}
+	var rec struct {
+		Role    string `json:"role"`
+		Message struct {
+			Role string `json:"role"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(s), &rec); err != nil {
+		return false
+	}
+	role := rec.Role
+	if role == "" {
+		role = rec.Message.Role
+	}
+	switch role {
+	case "toolResult", "bashExecution":
+		return false
+	default:
+		return true
+	}
 }
 
 // toolNameOf attributes a denial to the tool of the transcript JSONL line
