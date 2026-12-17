@@ -1,0 +1,255 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// RepoPermission is an ordered GitHub repository permission level. Levels are
+// ordered so a permission grant satisfies any check at or below it:
+// PermNone < PermRead < PermWrite < PermAdmin. A PermAdmin grant therefore
+// satisfies a PermWrite+ check.
+type RepoPermission int
+
+const (
+	// PermNone means no access: not a collaborator, the repository is not
+	// visible, or the permission could not be determined (fail-closed).
+	PermNone RepoPermission = iota
+	// PermRead covers GitHub "read"/"triage" collaboration.
+	PermRead
+	// PermWrite covers GitHub "write" collaboration.
+	PermWrite
+	// PermAdmin covers GitHub "admin"/"maintain" collaboration.
+	PermAdmin
+)
+
+// String renders the permission for logs and tests.
+func (p RepoPermission) String() string {
+	switch p {
+	case PermRead:
+		return "read"
+	case PermWrite:
+		return "write"
+	case PermAdmin:
+		return "admin"
+	default:
+		return "none"
+	}
+}
+
+// RepoAuthorizer answers which GitHub repository permission a user holds on a
+// repository, for opt-in per-user scoping of multi-user hubs.
+//
+// The bool result reports that the answer is authoritative. Every
+// implementation is fail-closed: any doubt (upstream error, unknown
+// permission, missing configuration) must resolve to (PermNone, false) — an
+// error is never read as a grant.
+type RepoAuthorizer interface {
+	AuthorizeRepo(ctx context.Context, username, owner, repo string) (RepoPermission, bool)
+}
+
+// AllowAllAuthorizer is the default, opt-out authorizer: it grants
+// PermAdmin/true for every user and repository and makes zero GitHub API
+// calls. Hubs that do not configure per-user scoping (auth.mode=none,
+// auth.mode=proxy-headers, `just dev`) use it, so their behavior is
+// unchanged.
+type AllowAllAuthorizer struct{}
+
+var _ RepoAuthorizer = AllowAllAuthorizer{}
+
+// AuthorizeRepo always returns (PermAdmin, true).
+func (AllowAllAuthorizer) AuthorizeRepo(context.Context, string, string, string) (RepoPermission, bool) {
+	return PermAdmin, true
+}
+
+// Default TTLs for GitHubRepoAuthorizer results. Negative results
+// (PermNone) cache for NegativeTTL so a permission *grant* propagates
+// quickly while denials stay cheap.
+const (
+	// DefaultAuthzTTL is the positive-result cache TTL.
+	DefaultAuthzTTL = 5 * time.Minute
+	// DefaultAuthzNegativeTTL is the PermNone (deny) cache TTL.
+	DefaultAuthzNegativeTTL = time.Minute
+)
+
+// GitHubRepoAuthorizer resolves repository permissions against the GitHub
+// collaborator-permission endpoint:
+//
+//	GET {baseURL}/repos/{owner}/{repo}/collaborators/{username}/permission
+//
+// using the hub's existing TokenProvider / GitHubAppTokenProvider
+// installation-token mechanism (the same one the board fetcher and wake
+// watcher use). No user OAuth tokens are stored or forwarded.
+//
+// The GitHub App must hold the "Members: read" repository permission for
+// this endpoint to answer 200 for installation tokens. A misconfigured App
+// fails closed: 403 responses resolve to PermNone (deny-all), which is safe.
+//
+// Fail-closed rules: HTTP 404 (no repository access / not a collaborator),
+// HTTP 403 (App lacks Members: read), any other non-200 status (including
+// 5xx), network errors, token errors, a nil TokenProvider, or an
+// empty/unknown permission string all resolve to (PermNone, false). An
+// upstream error never grants access.
+//
+// Results are cached in memory per (username, owner, repo) with TTL for
+// positive results and a shorter TTL for denials. Concurrent cache misses
+// for the same key coalesce into a single upstream call (singleflight).
+type GitHubRepoAuthorizer struct {
+	tokens  TokenProvider
+	baseURL string
+	client  *http.Client
+	ttl     time.Duration
+	negTTL  time.Duration
+
+	mu       sync.Mutex
+	cache    map[string]*authzEntry
+	inflight map[string]*authzCall
+}
+
+type authzEntry struct {
+	perm      RepoPermission
+	allow     bool
+	expiresAt time.Time
+}
+
+// authzCall is one in-flight upstream lookup that concurrent callers wait on.
+type authzCall struct {
+	done  chan struct{}
+	perm  RepoPermission
+	allow bool
+}
+
+// NewGitHubRepoAuthorizer returns an authorizer backed by the GitHub
+// collaborator-permission endpoint. tokens mints installation tokens (nil →
+// deny-all, fail-closed); baseURL is the GitHub API root ("" →
+// https://api.github.com); ttl and negTTL are the positive/negative cache
+// TTLs (zero → DefaultAuthzTTL / DefaultAuthzNegativeTTL).
+func NewGitHubRepoAuthorizer(tokens TokenProvider, baseURL string, ttl, negTTL time.Duration) *GitHubRepoAuthorizer {
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = "https://api.github.com"
+	}
+	if ttl <= 0 {
+		ttl = DefaultAuthzTTL
+	}
+	if negTTL <= 0 {
+		negTTL = DefaultAuthzNegativeTTL
+	}
+	return &GitHubRepoAuthorizer{
+		tokens:   tokens,
+		baseURL:  strings.TrimRight(baseURL, "/"),
+		client:   &http.Client{Timeout: 15 * time.Second},
+		ttl:      ttl,
+		negTTL:   negTTL,
+		cache:    make(map[string]*authzEntry),
+		inflight: make(map[string]*authzCall),
+	}
+}
+
+var _ RepoAuthorizer = (*GitHubRepoAuthorizer)(nil)
+
+// AuthorizeRepo returns the user's permission on owner/repo. Every failure
+// mode (nil token provider, token error, 404/403/5xx, network error,
+// unknown permission string) resolves to (PermNone, false).
+func (a *GitHubRepoAuthorizer) AuthorizeRepo(ctx context.Context, username, owner, repo string) (RepoPermission, bool) {
+	username = strings.TrimSpace(username)
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if username == "" || owner == "" || repo == "" {
+		return PermNone, false
+	}
+	key := username + "|" + owner + "/" + repo
+
+	a.mu.Lock()
+	if e, ok := a.cache[key]; ok && time.Now().Before(e.expiresAt) {
+		a.mu.Unlock()
+		return e.perm, e.allow
+	}
+	if c, ok := a.inflight[key]; ok {
+		// Another goroutine is already fetching this key; wait on it
+		// instead of stampeding the upstream API.
+		a.mu.Unlock()
+		<-c.done
+		return c.perm, c.allow
+	}
+	c := &authzCall{done: make(chan struct{})}
+	a.inflight[key] = c
+	a.mu.Unlock()
+
+	perm, allow := a.fetch(ctx, username, owner, repo)
+
+	a.mu.Lock()
+	ttl := a.ttl
+	if perm == PermNone {
+		ttl = a.negTTL
+	}
+	a.cache[key] = &authzEntry{perm: perm, allow: allow, expiresAt: time.Now().Add(ttl)}
+	delete(a.inflight, key)
+	a.mu.Unlock()
+
+	c.perm, c.allow = perm, allow
+	close(c.done)
+	return perm, allow
+}
+
+// fetch performs the upstream collaborator-permission lookup. It never
+// returns an error: every failure resolves to (PermNone, false).
+func (a *GitHubRepoAuthorizer) fetch(ctx context.Context, username, owner, repo string) (RepoPermission, bool) {
+	if a.tokens == nil {
+		// Fail closed when no token provider is configured (matching the
+		// slackbot.Config.Tokens nil-provider precedent).
+		return PermNone, false
+	}
+	tok, err := a.tokens.Token(ctx)
+	if err != nil || strings.TrimSpace(tok) == "" {
+		return PermNone, false
+	}
+	u := fmt.Sprintf("%s/repos/%s/%s/collaborators/%s/permission",
+		a.baseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(username))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return PermNone, false
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return PermNone, false
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK {
+		// 404 (no repo access / not a collaborator), 403 (App missing
+		// Members: read), 5xx, and anything else: fail closed.
+		return PermNone, false
+	}
+	var out struct {
+		Permission string `json:"permission"`
+	}
+	// A malformed body leaves Permission empty, which maps to PermNone.
+	_ = json.Unmarshal(body, &out)
+	perm := mapGitHubRepoPermission(out.Permission)
+	return perm, perm != PermNone
+}
+
+// mapGitHubRepoPermission maps GitHub's permission strings:
+// admin/maintain → PermAdmin, write → PermWrite, triage/read → PermRead,
+// none/empty/unknown → PermNone.
+func mapGitHubRepoPermission(s string) RepoPermission {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "admin", "maintain":
+		return PermAdmin
+	case "write":
+		return PermWrite
+	case "triage", "read":
+		return PermRead
+	default:
+		return PermNone
+	}
+}
