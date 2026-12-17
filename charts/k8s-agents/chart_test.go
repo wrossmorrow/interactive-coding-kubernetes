@@ -1416,6 +1416,79 @@ func TestEgressSinkValuesRenderHubArgs(t *testing.T) {
 	}
 }
 
+// TestAutoRerunUnsetRenderUnchanged proves (issue #561) the gate-off
+// guarantee: with no autoRerun* values set, no --auto-rerun-* arg appears in
+// the rendered Deployment, so the arg list stays byte-identical to the
+// pre-#561 chart (auto-rerun off, matching the hub default).
+func TestAutoRerunUnsetRenderUnchanged(t *testing.T) {
+	out := renderChart(t)
+	for _, banned := range []string{
+		"--auto-rerun-kinds",
+		"--auto-rerun-max-attempts",
+	} {
+		if strings.Contains(out, banned) {
+			t.Errorf("gate-off render must not contain %q, got:\n%s", banned, out)
+		}
+	}
+}
+
+// TestAutoRerunValuesRenderHubArgs asserts (issue #561) that with
+// autoRerun.kinds set (plus the required wakeup.githubAppSecretName App
+// token provider), the session-hub Deployment carries --auto-rerun-kinds and
+// --auto-rerun-max-attempts; maxAttempts=0 drops only the max-attempts arg so
+// the hub flag default applies.
+func TestAutoRerunValuesRenderHubArgs(t *testing.T) {
+	out := renderChart(t,
+		"--set", `autoRerun.kinds=review\,suggest`,
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+	)
+	for _, want := range []string{
+		"--auto-rerun-kinds=review,suggest",
+		"--auto-rerun-max-attempts=2",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("auto-rerun-set render missing %q, got:\n%s", want, out)
+		}
+	}
+
+	// maxAttempts=0: only the max-attempts arg drops (hub flag default
+	// applies); the kinds arg still renders.
+	partial := renderChart(t,
+		"--set", "autoRerun.kinds=review",
+		"--set", "autoRerun.maxAttempts=0",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+	)
+	if !strings.Contains(partial, "--auto-rerun-kinds=review") {
+		t.Errorf("maxAttempts=0 render missing the kinds arg, got:\n%s", partial)
+	}
+	if strings.Contains(partial, "--auto-rerun-max-attempts") {
+		t.Errorf("maxAttempts=0 render must not emit the max-attempts arg (hub default applies), got:\n%s", partial)
+	}
+}
+
+// TestAutoRerunKindsRequireGitHubApp proves the render-time guard (issue
+// #561): the hub disables auto-rerun without a GitHub App token provider, so
+// kinds without wakeup.githubAppSecretName must fail the render instead of
+// shipping an inert wiring.
+func TestAutoRerunKindsRequireGitHubApp(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "autoRerun.kinds=review").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected kinds without wakeup.githubAppSecretName to fail the render, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "autoRerun.kinds requires wakeup.githubAppSecretName") {
+		t.Errorf("expected auto-rerun guard error, got:\n%s", out)
+	}
+}
+
 // TestStorageBackendEnvDefaultAbsent asserts (issue #481) that the default
 // render emits no session-storage backend env vars: gcs/s3/abs are all empty
 // and the hub falls back to its local DirStore.
