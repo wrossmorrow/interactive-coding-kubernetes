@@ -2692,3 +2692,116 @@ func TestPlannerTurnEndOversizedSummaryCapped(t *testing.T) {
 		t.Errorf("capped summary missing ellipsis: %q", section[:min(len(section), 200)])
 	}
 }
+
+// ---------- planner_slack_text rendering (issue #569) ----------
+
+// plannerTurnSection posts one planner_turn_end event and returns the
+// rendered mrkdwn section text of its Slack payload.
+func plannerTurnSection(t *testing.T, summary string) string {
+	t.Helper()
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	newTestNotifier(t, log, ts.URL, "planner_turn_end").Start(context.Background())
+	mustPublish(t, context.Background(), log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", summary)})
+	body := rec.waitForPosts(t, 1)[0]
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(body), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, body)
+	}
+	return p.Blocks[1].Text.Text
+}
+
+// TestPlannerSlackTextIssueDraftTitles: a summary carrying two issue-draft
+// blocks posts one bullet per block Title line only — never the raw
+// Problem/Requested Changes/Verification bodies — with the non-draft prose
+// kept above the bullet list.
+func TestPlannerSlackTextIssueDraftTitles(t *testing.T) {
+	summary := "Investigation complete. Two follow-ups:\n"
+	for _, d := range [][2]string{{"Fix flaky TestWidget in pkg/x", "the widget path races"}, {"Bump CI Go version", "CI still pins 1.24"}} {
+		summary += "\n<!-- BEGIN issue-draft -->\n"
+		summary += "Title: " + d[0] + "\n"
+		summary += "## Problem\n" + d[1] + "\n"
+		summary += "## Requested Changes\n"
+		summary += "Do the thing.\n"
+		summary += "## Verification\n"
+		summary += "just check\n"
+		summary += "<!-- END issue-draft -->\n"
+	}
+	section := plannerTurnSection(t, summary)
+	if !strings.Contains(section, "\u2022 Fix flaky TestWidget in pkg/x") || !strings.Contains(section, "\u2022 Bump CI Go version") {
+		t.Errorf("section missing draft title bullets: %q", section)
+	}
+	for _, raw := range []string{"the widget path races", "CI still pins", "Requested Changes", "Problem", "Verification", "Do the thing.", "issue-draft"} {
+		if strings.Contains(section, raw) {
+			t.Errorf("raw draft content %q leaked into the section: %q", raw, section)
+		}
+	}
+	if !strings.Contains(section, "Investigation complete") {
+		t.Errorf("prose dropped from the section: %q", section)
+	}
+	// Prose above the bullets.
+	if strings.Index(section, "Investigation complete") > strings.Index(section, "\u2022 Fix flaky") {
+		t.Errorf("prose must sit above the draft bullets: %q", section)
+	}
+}
+
+// TestPlannerSlackTextPreservesNewlines: multi-line summaries keep their
+// newline breaks (no oneLine flattening).
+func TestPlannerSlackTextPreservesNewlines(t *testing.T) {
+	section := plannerTurnSection(t, "first line\nsecond line\nthird line")
+	if !strings.Contains(section, "first line\nsecond line") {
+		t.Errorf("newlines flattened into one line: %q", section)
+	}
+}
+
+// TestPlannerSlackTextMarkdownConversion: GFM **bold** and "## heading"
+// lines convert to Slack mrkdwn (single-asterisk bold, bold all-caps
+// heading line); bullets pass through untouched.
+func TestPlannerSlackTextMarkdownConversion(t *testing.T) {
+	section := plannerTurnSection(t, "this is **important** text\n## Summary\n- keep this bullet")
+	if !strings.Contains(section, "*important*") || strings.Contains(section, "**important**") {
+		t.Errorf("**bold** not converted to mrkdwn bold: %q", section)
+	}
+	if !strings.Contains(section, "*SUMMARY*") || strings.Contains(section, "## Summary") {
+		t.Errorf("heading not converted to bold all-caps line: %q", section)
+	}
+	if !strings.Contains(section, "- keep this bullet") {
+		t.Errorf("bullet line not preserved: %q", section)
+	}
+}
+
+// TestPlannerSlackTextEscapesForgedMentions: forged mention/link syntax in
+// the summary arrives escaped — no live mention or url-pipe-label link can
+// reach Slack from summary text.
+func TestPlannerSlackTextEscapesForgedMentions(t *testing.T) {
+	summary := "hello <@U123456> and <!channel> plus <https://evil.example|click here>\n**bold forged** <@U7>"
+	section := plannerTurnSection(t, summary)
+	for _, forged := range []string{"<@U123456>", "<!channel>", "<https://evil.example|click here>", "<@U7>"} {
+		if strings.Contains(section, forged) {
+			t.Errorf("forged mrkdwn %q reached the section unescaped: %q", forged, section)
+		}
+	}
+	if !strings.Contains(section, "&lt;@U123456&gt;") || !strings.Contains(section, "&lt;@U7&gt;") {
+		t.Errorf("escaped text missing from the section: %q", section)
+	}
+}
+
+// TestPlannerSlackTextLengthCapped: an oversized summary is capped at the
+// 2000-rune summary limit (escape-then-cap) with an ellipsis, keeping the
+// section well under Slack's 3000-char mrkdwn limit.
+func TestPlannerSlackTextLengthCapped(t *testing.T) {
+	section := plannerTurnSection(t, strings.Repeat("a&", 4000)) // escape doubles the & length
+	if r := []rune(section); len(r) > 2100 {
+		t.Errorf("section too long: %d runes", len(r))
+	}
+	if !strings.Contains(section, "\u2026") {
+		t.Error("capped section missing ellipsis")
+	}
+}
