@@ -10802,6 +10802,31 @@ test("buildFlowDAG paints exactly one LIVE pill across four verified records (is
   assert.equal(pilled2[0].label, "v0.0.81", "the newest record for the environment is the pill");
 });
 
+// issue #552 review: the records-only fallback must claim the env pill slot
+// only when a pill is actually painted. The newest record for an environment
+// whose tag resolves to no release node in the window (e.g. a since-deleted
+// release) must not consume the slot and suppress older in-window records.
+test("buildFlowDAG pills the newest in-window records-only record when the newest record is out-of-window (#552 review)", async () => {
+  const env = await flowModelEnv();
+  const tags = ["v1.2.0", "v1.1.0"];
+  const board = {
+    cards: [
+      flowMerged(31, "2025-01-02T00:00:00Z", "v1.2.0"),
+      flowMerged(30, "2025-01-01T00:00:00Z", "v1.1.0"),
+    ],
+    tags: { "alpha/repo": tags.map((t) => ({ tag: t, name: t, published_at: "", html_url: "" })) },
+    deployments: { "alpha/repo": [
+      flowDeploySummary({ tag: "v-unreleased", version: "unreleased", updated_at: "2025-01-23T00:00:00Z" }),
+      flowDeploySummary({ tag: "v1.2.0", version: "1.2.0", updated_at: "2025-01-22T00:00:00Z" }),
+      flowDeploySummary({ tag: "v1.1.0", version: "1.1.0", updated_at: "2025-01-21T00:00:00Z" }),
+    ] },
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const pilled = flowNodesOf(d, "release").filter((n) => n.live);
+  assert.equal(pilled.length, 1, "exactly one pill painted despite the unresolvable newest record");
+  assert.equal(pilled[0].label, "v1.2.0", "the pill lands on the newest in-window record for the environment");
+});
+
 test("flow board renders exactly one .flow-live-pill element for four verified records (issue #549)", async () => {
   const env = await bootApp({ storedView: "flow", boardResponse: flowHistoricalBoard() });
   await waitFor(() => flowNodeEls(env).filter((n) => n.getAttribute("data-node-kind") === "deployed").length === 4, { what: "flow nodes" });

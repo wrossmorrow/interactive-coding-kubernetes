@@ -593,12 +593,14 @@ function buildFlowDAG(boardData, repo, opts) {
     if (!env) continue;
     const isLive = flowDeployIsLive(d);
     if (!isLive && (liveEnvs.has(env) || pilledEnvs.has(env))) continue;
-    if (!isLive) pilledEnvs.add(env);
     const running = String(d.version || "").trim();
     const image = String(d.image_tag || "").trim();
     const tag = flowResolveTag([d.tag, running, image], releaseNodeByTag);
     const node = tag ? releaseNodeByTag.get(tag) : null;
     if (!node || node.live) continue;
+    // Claim the env slot only once a pill is actually painted, so an
+    // unresolvable record does not suppress older in-window records (#552 review).
+    if (!isLive) pilledEnvs.add(env);
     node.live = {
       tone: flowDeployTone(d),
       running: running || image,
