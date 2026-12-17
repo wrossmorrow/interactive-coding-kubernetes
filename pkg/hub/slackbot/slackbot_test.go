@@ -487,6 +487,40 @@ func TestPlanWaitsForDaemonThenPrompts(t *testing.T) {
 	})
 }
 
+// TestPlanRecordsThreadBeforeDaemonWait pins the TOCTOU fix: the
+// session -> root mapping must be recorded before the daemon wait, so a
+// notified event for the fresh session in that window can never Lookup-miss,
+// post its own root, and overwrite the mapping with an orphaned thread.
+func TestPlanRecordsThreadBeforeDaemonWait(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{nextSession: "sess-early", promptErrs: []error{
+		&hub.DispatchError{Status: http.StatusConflict, Message: "session is not active"},
+	}}
+	th := newMemThreads()
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	// Keep the daemon wait open long enough to observe the mapping landing
+	// while the wait is still in flight.
+	l.waitTimeout = 10 * time.Second
+	drive(t, l, "slash_commands", "e-plan-early", slashPayloadFor("U1", "/plan", "o/r go", ""))
+	waitFor(t, "thread mapping during daemon wait", func() bool {
+		_, ok := th.get("sess-early")
+		return ok
+	})
+	entry, _ := th.get("sess-early")
+	if entry != [2]string{"C1", "111.222"} {
+		t.Fatalf("thread mapping = %v, want (C1, 111.222)", entry)
+	}
+	// The in-thread outcome reply can only land after the daemon wait ends
+	// (10s away), so its absence proves the mapping preceded the wait.
+	time.Sleep(200 * time.Millisecond)
+	for _, p := range slack.snapshot() {
+		if p.ThreadTS == "111.222" {
+			t.Fatal("in-thread reply landed while the daemon wait was still in flight")
+		}
+	}
+}
+
 func TestPlanPromptTimeoutRepliesInThread(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)

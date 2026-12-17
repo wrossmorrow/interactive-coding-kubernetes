@@ -394,10 +394,11 @@ func (l *Listener) runSlashCommand(ctx context.Context, sp slashPayload, name st
 }
 
 // runPlan implements /plan <repo> <prompt>: post the root message in the
-// configured channel, create a planner session, wait for the daemon and send
-// the initial prompt, record the (channel, root ts) ↔ session mapping under
-// the notifier's session-key convention, then reply in-thread with the deep
-// link.
+// configured channel, create a planner session, record the (channel, root ts)
+// ↔ session mapping under the notifier's session-key convention (before the
+// daemon wait, so notified events in that window can never orphan the
+// /plan root), wait for the daemon and send the initial prompt, then reply
+// in-thread with the deep link.
 func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 	i := strings.IndexAny(args, " \t\n")
 	if i <= 0 {
@@ -432,13 +433,15 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 		return
 	}
 	id := meta.SessionID
-	promptErr := l.waitForDaemonAndPrompt(ctx, id, prompt)
-	// Record the mapping regardless of the prompt outcome so the session's
-	// later notify events thread under this root (notifier session-key
-	// convention: the key IS the session id).
+	// Record the mapping before the daemon wait: the notifier can emit a
+	// notified event as soon as the session exists, and its Lookup miss would
+	// post its own root whose recordThread Put could land after and overwrite
+	// this one (session-key convention: the key IS the session id). Recorded
+	// regardless of the prompt outcome.
 	if perr := l.threads.Put(ctx, id, rootChannel, rootTS); perr != nil {
 		l.logf("slackbot: /plan thread record failed for %s: %v", id, perr)
 	}
+	promptErr := l.waitForDaemonAndPrompt(ctx, id, prompt)
 	text := l.sessionLink(id)
 	if promptErr != nil {
 		l.logf("slackbot: /plan initial prompt failed for %s: %v", id, promptErr)

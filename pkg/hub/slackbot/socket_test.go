@@ -313,6 +313,57 @@ func TestNextBackoffEscalatesUnlessConnectionLived(t *testing.T) {
 	}
 }
 
+// TestWsDialStalledHandshakeTimesOut pins the handshake deadline: a peer
+// that accepts TCP but never answers the upgrade (the 101 read) must not
+// wedge the reconnect goroutine forever — wsDial returns an error within the
+// handshake timeout, so run() can reconnect.
+func TestWsDialStalledHandshakeTimesOut(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var mu sync.Mutex
+	var conns []net.Conn
+	defer func() {
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+			go func() {
+				// Read and discard, never answer: the client must stall on
+				// the http.ReadResponse of the 101.
+				buf := make([]byte, 256)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	start := time.Now()
+	_, err = wsDial(context.Background(), "ws://"+ln.Addr().String()+"/socket", 250*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("wsDial against a stalled peer returned no error")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("wsDial blocked %v against a stalled peer; want an error near the handshake timeout", elapsed)
+	}
+}
+
 // TestSocketModeDialFailureRetries pins the fail-closed connect path: a
 // rejected apps.connections.open is logged (not fatal) and retried with
 // backoff.

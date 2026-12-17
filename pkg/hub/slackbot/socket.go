@@ -124,7 +124,7 @@ func (l *Listener) dial(ctx context.Context) (*wsConn, error) {
 	if !opened.OK || opened.URL == "" {
 		return nil, fmt.Errorf("apps.connections.open rejected: %s", opened.Error)
 	}
-	return wsDial(dctx, opened.URL)
+	return wsDial(dctx, opened.URL, wsHandshakeTimeout)
 }
 
 // serve reads envelopes from the connection and acks/routing each one until
@@ -185,8 +185,11 @@ func (c *wsConn) Close() error { return c.conn.Close() }
 
 // wsDial performs the RFC 6455 opening handshake against rawURL (ws:// or
 // wss://). No subprotocols or extensions are negotiated; the listener only
-// needs single text frames in each direction.
-func wsDial(ctx context.Context, rawURL string) (*wsConn, error) {
+// needs single text frames in each direction. handshakeTimeout bounds the
+// whole window (dial, TLS, handshake write, 101 read): without a read
+// deadline, a peer that accepts TCP/TLS but never answers would wedge this
+// goroutine on http.ReadResponse forever.
+func wsDial(ctx context.Context, rawURL string, handshakeTimeout time.Duration) (*wsConn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("slackbot: invalid socket mode url")
@@ -207,7 +210,7 @@ func wsDial(ctx context.Context, rawURL string) (*wsConn, error) {
 			host += ":80"
 		}
 	}
-	d := net.Dialer{Timeout: wsHandshakeTimeout}
+	d := net.Dialer{Timeout: handshakeTimeout}
 	var conn net.Conn
 	if secure {
 		tc, derr := d.DialContext(ctx, "tcp", host)
@@ -226,6 +229,14 @@ func wsDial(ctx context.Context, rawURL string) (*wsConn, error) {
 			return nil, derr
 		}
 		conn = c
+	}
+	// Bound the handshake window: after the connect/TLS steps return, the
+	// upgrade write and the http.ReadResponse of the 101 answer are otherwise
+	// unbounded (the context deadline no longer guards the raw conn read),
+	// so a stalled peer would block the reconnect goroutine forever.
+	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 	keyBytes := make([]byte, 16)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -261,6 +272,11 @@ func wsDial(ctx context.Context, rawURL string) (*wsConn, error) {
 	if resp.Header.Get("Sec-WebSocket-Accept") != base64.StdEncoding.EncodeToString(sum[:]) {
 		_ = conn.Close()
 		return nil, errors.New("slackbot: websocket handshake: bad accept token")
+	}
+	// Clear the handshake deadline; serve() re-arms a read deadline per frame.
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 	return &wsConn{conn: conn, r: r, w: bufio.NewWriter(conn)}, nil
 }
