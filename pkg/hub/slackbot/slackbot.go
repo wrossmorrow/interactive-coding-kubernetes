@@ -676,7 +676,11 @@ func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 	}
 	perr := l.dispatch.PromptSession(ctx, key, prompt)
 	if perr == nil {
-		reply("Forwarded prompt to planner session " + l.sessionLink(key))
+		// Log the forward instead of acking in-thread: the forwarded prompt
+		// lands visibly in the session, so a bot message on every exchange is
+		// noise. The log line stays as the internal trace when a reply goes
+		// missing downstream (issue #565).
+		l.logf("slackbot: forwarded prompt to planner session %s", key)
 		return
 	}
 	var de *hub.DispatchError
