@@ -2467,38 +2467,54 @@ func TestSolveStartedPayloadRender(t *testing.T) {
 	}
 }
 
-// TestSolveStartedThreadsUnderIssueKey: with the issue:<repo>#<N> alias
-// already mapped (issue created from a planner session), the solve_started
-// alert replies into the /plan thread; without the mapping it roots (the
-// documented degradation for issues created outside a planner session).
+// TestSolveStartedThreadsUnderIssueKey: solve_started threads under the
+// issue:<repo>#<N> key, which mirrorIssueThread records when the issue's
+// issue_created delivery is posted (issue #553) — no hand-seeded store
+// entries. With no prior issue_created delivery the key is unmapped: the
+// alert roots (the documented degradation for issues created outside the
+// notifier) and recordThread stores its root under the same key, so a later
+// solve for the same issue threads beneath it.
 func TestSolveStartedThreadsUnderIssueKey(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, srv := newSlackStub(t)
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-	ctx := context.Background()
-	// The /plan root was aliased to the issue key (issue #550/#555 surface).
-	if err := threads.Put(ctx, "issue:o/r#7", "C1", tsAt(1)); err != nil {
-		t.Fatal(err)
-	}
-	n := newTestNotifier(t, evtLog, srv.URL, "solve_started", func(c *Config) {
+	n := newTestNotifier(t, evtLog, srv.URL, "issue_created,solve_started", func(c *Config) {
 		c.ThreadStore = threads
 	})
 	cancel, done := context.WithCancel(context.Background())
 	defer done()
 	n.Start(cancel)
 
+	// issue_created for issue 7 roots its own thread and mirrors the
+	// "issue:o/r#7" alias; the solve for that issue threads into the same
+	// conversation.
+	mustPublish(t, cancel, evtLog, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(7, "Fix the thing", "s-9", false, false)})
+	stub.waitForPosts(t, 1)
+	waitForMapping(t, threads, "issue:o/r#7", "C1", tsAt(1))
+
 	mustPublish(t, cancel, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "s1",
 		Payload: solveStartedPayload(7, "s1")})
-	stub.waitForPosts(t, 1)
-	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != tsAt(1) {
-		t.Fatalf("solve_started thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(1))
+	stub.waitForPosts(t, 2)
+	if ts, ok := stub.threadTSOf(t, 1); !ok || ts != tsAt(1) {
+		t.Fatalf("solve_started thread_ts = (%q, %v), want (%q, true) — the issue's thread", ts, ok, tsAt(1))
 	}
 
-	// Unmapped issue key: roots instead of threading.
+	// Unmapped issue key (issue 8 was never reported via issue_created):
+	// roots instead of threading, and the root becomes the key's mapping.
 	mustPublish(t, cancel, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "s2",
 		Payload: solveStartedPayload(8, "s2")})
-	stub.waitForPosts(t, 2)
-	if _, ok := stub.threadTSOf(t, 1); ok {
+	stub.waitForPosts(t, 3)
+	if _, ok := stub.threadTSOf(t, 2); ok {
 		t.Fatal("unmapped issue key must open a root without thread_ts")
+	}
+	waitForMapping(t, threads, "issue:o/r#8", "C1", tsAt(3))
+
+	// A later solve for the same issue threads under that root.
+	mustPublish(t, cancel, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "s3",
+		Payload: solveStartedPayload(8, "s3")})
+	stub.waitForPosts(t, 4)
+	if ts, ok := stub.threadTSOf(t, 3); !ok || ts != tsAt(3) {
+		t.Fatalf("second solve_started thread_ts = (%q, %v), want (%q, true) — the issue's own root", ts, ok, tsAt(3))
 	}
 }

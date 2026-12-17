@@ -382,10 +382,13 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 // issue_created (issue #550) also maps to the session key so the alert roots
 // in the planner's thread; a sessionless issue_created falls through to ""
 // and roots as a top-level message. solve_started (issue #551) maps to the
-// issue key "issue:<repo>#<N>": when the issue was created from a planner
-// session the "issue:<repo>#<N>" alias resolves to the /plan thread, and an
-// unmapped key roots the post (the documented degradation for issues created
-// outside a planner session). Hub-global events without session or PR
+// issue key "issue:<repo>#<N>", the same key mirrorIssueThread records on
+// every issue_created delivery (issue #553): a solve for an issue whose
+// creation was reported through the notifier threads into that conversation
+// (the planner's /plan thread when the issue came from a planner session);
+// an unmapped key roots the post and recordThread stores its root under the
+// same key, so subsequent solves for that issue thread beneath it. Hub-global
+// events without session or PR
 // context (deployment_updated, board_updated) return "": they always post as
 // roots. PR lifecycle keys additionally carry the self-healing planner-thread
 // alias (issue #553): a pr_opened whose head branch stitches to a planned
@@ -408,8 +411,10 @@ func threadKey(ev events.Event, f fields) string {
 			return f.sessionID
 		}
 	case "solve_started":
-		// Thread under the issue key (issue #551): an aliased
-		// "issue:<repo>#<N>" key finds the /plan thread; unmapped, it roots.
+		// Thread under the issue key (issue #551): mirrorIssueThread records
+		// "issue:<repo>#<N>" when the issue_created was delivered, so the
+		// solve replies into the issue's conversation; unmapped, it roots and
+		// recordThread stores the root under the same key for later solves.
 		if f.issueNumber > 0 {
 			if repo := firstNonEmpty(f.repo, ev.Repo); repo != "" {
 				return "issue:" + repo + "#" + strconv.Itoa(f.issueNumber)
@@ -911,9 +916,10 @@ func (n *Notifier) aliasIssueThread(ctx context.Context, key string, ev events.E
 // thread_ts) the event just established — its fresh root when it rooted (a
 // sessionless issue_created, or a session without a prior mapping), or the
 // root it threaded into when it replied into the planner's /plan thread.
-// This is the production writer of the issue key aliasIssueThread reads:
-// without it a solve PR stitched to a planned issue could never thread into
-// the issue's /plan thread. The entry deliberately duplicates the forward
+// This is the production writer of the issue key both aliasIssueThread (a
+// pr_opened stitched to a planned issue) and the solve_started thread key
+// (issue #551) read: without it neither could ever thread into the issue's
+// /plan thread. The entry deliberately duplicates the forward
 // mapping for the same thread_ts; the reverse lookup (LookupByThread, in
 // both the memory and Postgres stores) deterministically prefers non-"#"
 // session keys, so slackbot.forwardThreadReply never resolves a
