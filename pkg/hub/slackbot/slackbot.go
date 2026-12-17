@@ -789,9 +789,11 @@ func (l *Listener) runSolveFix(ctx context.Context, userID, channel, threadTS, a
 	}
 	// Attribution (issue #584): when the sender maps to a GitHub login,
 	// name them in the GitHub-facing payload so downstream PR attribution
-	// reflects the human who asked.
+	// reflects the human who asked. Append rather than prepend: in-repo
+	// workflow gates match startsWith(body, "/solve") / startsWith(body, "/fix"),
+	// so the command token must stay first.
 	if login, mapped := l.githubLoginFor(userID); mapped && login != "" {
-		body = fmt.Sprintf("Requested by @%s via Slack.\n\n", login) + body
+		body += fmt.Sprintf("\n\nRequested by @%s via Slack.", login)
 	}
 	tok, err := l.tokens.Token(ctx)
 	if err != nil {

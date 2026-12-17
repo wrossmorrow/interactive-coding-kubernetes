@@ -1770,7 +1770,7 @@ func TestRepoScopeOffKeepsCurrentBehavior(t *testing.T) {
 		h.slash(t, "U1", "/solve", "o/r#42 please hurry")
 		waitFor(t, "github comment", func() bool { return len(h.gh.snapshot()) == 1 })
 		c := h.gh.snapshot()[0]
-		want := "Requested by @alice via Slack.\n\n/solve\nplease hurry"
+		want := "/solve\nplease hurry\n\nRequested by @alice via Slack."
 		if c.Body != want {
 			t.Fatalf("comment body = %q, want %q", c.Body, want)
 		}
@@ -1780,7 +1780,7 @@ func TestRepoScopeOffKeepsCurrentBehavior(t *testing.T) {
 		h.message(t, "U1", "222.333", "!fix")
 		waitFor(t, "github comment", func() bool { return len(h.gh.snapshot()) == 1 })
 		c := h.gh.snapshot()[0]
-		want := "Requested by @alice via Slack.\n\n/fix"
+		want := "/fix\n\nRequested by @alice via Slack."
 		if c.Body != want {
 			t.Fatalf("comment body = %q, want %q", c.Body, want)
 		}
@@ -1795,7 +1795,7 @@ func TestRepoScopeAllowedWriteProceeds(t *testing.T) {
 	h.slash(t, "U1", "/solve", "o/r#42 please hurry")
 	waitFor(t, "github comment", func() bool { return len(h.gh.snapshot()) == 1 })
 	c := h.gh.snapshot()[0]
-	want := "Requested by @alice via Slack.\n\n/solve\nplease hurry"
+	want := "/solve\nplease hurry\n\nRequested by @alice via Slack."
 	if c.Body != want {
 		t.Fatalf("comment body = %q, want %q", c.Body, want)
 	}
