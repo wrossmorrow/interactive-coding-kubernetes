@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -510,5 +511,148 @@ func TestLateActiveUpdateSerializesAgainstConcurrentFinalize(t *testing.T) {
 	}
 	if _, err := store.Get(ctx, sessions.ClosedKey(sessionID)); err != nil {
 		t.Fatalf("_closed must be written after finalize: %v", err)
+	}
+}
+
+// TestArchivePublishesSolveStarted verifies the solve_started emission (issue
+// #551): the event fires exactly once when POST /internal/archive creates the
+// session record — the only production path that creates issue-linked
+// write-branch (CI solve) sessions, since the sink token is not accepted on
+// the metadata.json PUT path — whether the first archive is an active resync
+// or the final terminal upload. Re-archiving a known session stays silent,
+// and other session kinds or issue-less write-branches emit nothing.
+func TestArchivePublishesSolveStarted(t *testing.T) {
+	t.Parallel()
+
+	const sinkToken = "sink-solve-token"
+
+	postArchive := func(t *testing.T, h http.Handler, meta map[string]any) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, buildArchiveMultipart(t, sinkToken, meta, ""))
+		if w.Code != http.StatusOK {
+			t.Fatalf("archive status = %d: %s", w.Code, w.Body.String())
+		}
+	}
+	listSolveStarted := func(t *testing.T, srv *hub.Server) []events.Event {
+		t.Helper()
+		evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "solve_started", Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return evs
+	}
+	newArchiveServer := func(t *testing.T) (*hub.Server, http.Handler) {
+		t.Helper()
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := hub.NewServer(hub.Config{Store: store, ArchiveSinkToken: sinkToken})
+		return srv, srv.Routes()
+	}
+
+	t.Run("active first archive emits once, re-archive silent", func(t *testing.T) {
+		t.Parallel()
+		srv, h := newArchiveServer(t)
+		meta := map[string]any{
+			"session_id":   "sess-solve-start-1",
+			"session_kind": sessions.KindWriteBranch,
+			"status":       "active",
+			"repo":         "wrossmorrow/k8s-agents",
+			"issue_number": 42,
+		}
+		postArchive(t, h, meta)
+
+		evs := listSolveStarted(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("solve_started events after first archive = %d, want 1: %+v", len(evs), evs)
+		}
+		if evs[0].Repo != "wrossmorrow/k8s-agents" || evs[0].SessionID != "sess-solve-start-1" {
+			t.Fatalf("event repo/session_id = %q/%q", evs[0].Repo, evs[0].SessionID)
+		}
+		var p struct {
+			Type        string `json:"type"`
+			Repo        string `json:"repo"`
+			IssueNumber int    `json:"issue_number"`
+			SessionID   string `json:"session_id"`
+		}
+		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Type != "solve_started" || p.Repo != "wrossmorrow/k8s-agents" ||
+			p.IssueNumber != 42 || p.SessionID != "sess-solve-start-1" {
+			t.Fatalf("unexpected solve_started payload: %s", evs[0].Payload)
+		}
+
+		// A later terminal archive of the now-known session: no second event.
+		final := map[string]any{
+			"session_id":   "sess-solve-start-1",
+			"session_kind": sessions.KindWriteBranch,
+			"status":       "closed",
+			"repo":         "wrossmorrow/k8s-agents",
+			"issue_number": 42,
+			"end_reason":   "closed",
+		}
+		postArchive(t, h, final)
+		if evs := listSolveStarted(t, srv); len(evs) != 1 {
+			t.Fatalf("solve_started events after terminal archive = %d, want 1: %+v", len(evs), evs)
+		}
+	})
+
+	t.Run("terminal first archive emits once", func(t *testing.T) {
+		t.Parallel()
+		srv, h := newArchiveServer(t)
+		// The predicate must also fire when the first contact is the final
+		// archive (no prior active resync).
+		meta := map[string]any{
+			"session_id":   "sess-solve-start-2",
+			"session_kind": sessions.KindWriteBranch,
+			"status":       "closed",
+			"repo":         "wrossmorrow/k8s-agents",
+			"issue_number": 42,
+			"end_reason":   "closed",
+		}
+		postArchive(t, h, meta)
+		if evs := listSolveStarted(t, srv); len(evs) != 1 {
+			t.Fatalf("solve_started events after terminal archive = %d, want 1: %+v", len(evs), evs)
+		}
+	})
+
+	cases := []struct {
+		name string
+		meta map[string]any
+	}{
+		{
+			name: "planner session emits nothing",
+			meta: map[string]any{
+				"session_id": "s", "session_kind": sessions.KindPlanner,
+				"status": "active", "repo": "wrossmorrow/k8s-agents", "issue_number": 42,
+			},
+		},
+		{
+			name: "review session emits nothing",
+			meta: map[string]any{
+				"session_id": "s", "session_kind": sessions.KindReview,
+				"status": "active", "repo": "wrossmorrow/k8s-agents", "pr_number": 7,
+			},
+		},
+		{
+			name: "write-branch without issue number emits nothing",
+			meta: map[string]any{
+				"session_id": "s", "session_kind": sessions.KindWriteBranch,
+				"status": "active", "repo": "wrossmorrow/k8s-agents",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, h := newArchiveServer(t)
+			postArchive(t, h, tc.meta)
+			if evs := listSolveStarted(t, srv); len(evs) != 0 {
+				t.Fatalf("solve_started events = %d, want 0: %+v", len(evs), evs)
+			}
+		})
 	}
 }

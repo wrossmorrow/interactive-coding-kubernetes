@@ -328,7 +328,11 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	// has already committed.
 	var lateActive bool
 	var badTranscript bool
+	var fresh bool
 	_, uerr := s.state.Update(r.Context(), sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			fresh = true
+		}
 		if len(patchBytes) == 0 && existing != nil && existing.HasWipPatch {
 			// Preserve hub/archive-owned patch linkage across updates that omit the patch part.
 			meta.HasWipPatch = true
@@ -562,6 +566,17 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.broadcastSessionUpdate(meta)
+	// Solve-started hook (issue #551): /internal/archive is the only
+	// production path that creates records for issue-linked write-branch
+	// (CI solve) sessions — the sink token is not accepted on the
+	// metadata.json PUT path, and no hub-spawned path creates a
+	// write-branch record — so the first archive that creates the record
+	// (whether an active resync or the final terminal upload) is where
+	// "solve started" is announced. Re-archives of a known session never
+	// re-emit (fresh is only set when the state layer saw no prior record).
+	if fresh && meta.SessionKind == sessions.KindWriteBranch && meta.IssueNumber > 0 {
+		s.publishSolveStarted(meta)
+	}
 	// Auto-rerun hook (issue #556): hand the finalized metadata to the
 	// fire-and-forget evaluator. The hook never blocks or fails the archive
 	// response, and is a no-op when the feature is disabled or the session is

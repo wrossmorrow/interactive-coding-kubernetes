@@ -49,10 +49,14 @@ func (s *Server) authenticateInternalFor(w http.ResponseWriter, r *http.Request,
 }
 
 // publishSolveStarted emits the solve_started hub event (issue #551) the
-// first time an automated write-branch session ingests metadata for an
+// first time an automated write-branch session's record is created for an
 // issue-linked repo, so the outbound notifier can tell the channel "solve
-// started" between the issue link and the eventual pr_opened. Payload shape
-// mirrors the other hub events (type/repo/issue_number/session_id).
+// started" between the issue link and the eventual pr_opened. The only
+// production call site is handleInternalArchive's record-creation branch:
+// issue-linked write-branch (CI solve) sessions reach the hub exclusively
+// via POST /internal/archive (the sink token is not accepted on the
+// metadata.json PUT path), so that is where the announcement must live.
+// Payload shape mirrors the other hub events (type/repo/issue_number/session_id).
 // Publishing goes through publishEvent (bounded background context,
 // fail-open, logged on error) — it never blocks or fails the upload.
 func (s *Server) publishSolveStarted(meta *sessions.Metadata) {
@@ -105,11 +109,8 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 			incoming.SessionID = id
 			// The state layer serializes the load and the save under one lock,
 			// so the merge below cannot race a concurrent hub write.
-			var fresh bool
 			_, err = s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
-				if existing == nil {
-					fresh = true
-				} else {
+				if existing != nil {
 					mergeHubMetadata(&incoming, existing)
 				}
 				return &incoming, nil
@@ -120,14 +121,6 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 			}
 			incoming.Running = s.spawner != nil && s.spawner.Running(id)
 			s.broadcastSessionUpdate(&incoming)
-			if fresh && incoming.SessionKind == sessions.KindWriteBranch && incoming.IssueNumber > 0 {
-				// Issue #551: the runner's first metadata.json write is the
-				// single choke point every solve path passes through, so this
-				// is where "solve started" is announced. Re-ingests of a known
-				// session never re-emit (fresh is only set when the state
-				// layer saw no prior record).
-				s.publishSolveStarted(&incoming)
-			}
 			writeJSON(w, http.StatusOK, map[string]any{"success": true, "key": key})
 			return
 		}
