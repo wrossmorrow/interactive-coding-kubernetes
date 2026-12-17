@@ -447,6 +447,13 @@ spec:
               value: {{ .Values.notify.slackWebhookUrl | quote }}
               {{- end }}
             {{- end }}
+            {{- /* Notifier event allowlist (issue #544): rendered only when
+                   notify.filters is set; empty keeps the binary's built-in
+                   default (SESSION_NOTIFY_FILTERS unset). */}}
+            {{- if and (not $ingestorEnabled) .Values.notify.filters }}
+            - name: SESSION_NOTIFY_FILTERS
+              value: {{ .Values.notify.filters | quote }}
+            {{- end }}
             {{- /* Slack Bot Token transport + Socket Mode listener (issues
                    #531/#533): rendered on the single-process hub only; with the
                    ingestor deployed the notifier/listener run on the ingestor

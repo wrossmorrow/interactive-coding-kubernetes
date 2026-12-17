@@ -109,6 +109,12 @@ spec:
               value: {{ .Values.notify.slackWebhookUrl | quote }}
               {{- end }}
             {{- end }}
+            {{- /* Notifier event allowlist (issue #544): runs on the single
+                   writer; empty keeps the binary's built-in default. */}}
+            {{- if .Values.notify.filters }}
+            - name: SESSION_NOTIFY_FILTERS
+              value: {{ .Values.notify.filters | quote }}
+            {{- end }}
             {{- /* Slack Bot Token transport + Socket Mode listener (issues
                    #531/#533): runs on the single writer in the split topology;
                    the web replicas carry none of it (web runs no notifier and

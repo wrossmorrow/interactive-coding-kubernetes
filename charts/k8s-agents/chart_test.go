@@ -133,7 +133,7 @@ func TestIngestorEnabledTopology(t *testing.T) {
 			t.Errorf("web Deployment missing %q (installation-token minting for UI surfaces, issue #525), got:\n%s", want, hub)
 		}
 	}
-	for _, banned := range []string{"--wakeup-interval", "SESSION_NOTIFY_SLACK_WEBHOOK_URL", "GITHUB_WEBHOOK_SECRET"} {
+	for _, banned := range []string{"--wakeup-interval", "SESSION_NOTIFY_SLACK_WEBHOOK_URL", "SESSION_NOTIFY_FILTERS", "GITHUB_WEBHOOK_SECRET"} {
 		if strings.Contains(hub, banned) {
 			t.Errorf("web replica must not carry %q (the ingestor owns it), got:\n%s", banned, hub)
 		}
@@ -1858,6 +1858,41 @@ func TestNotifySlackWebhookInlineURLFallback(t *testing.T) {
 	}
 }
 
+// TestNotifyFilters pins issue #544: SESSION_NOTIFY_FILTERS renders as a plain
+// env only when notify.filters is set — on the main Deployment for role=all,
+// on the ingestor Deployment (the single writer) in the split topology, and
+// never on web replicas. Unset keeps the binary's built-in default allowlist.
+func TestNotifyFilters(t *testing.T) {
+	// Default render: no SESSION_NOTIFY_FILTERS (built-in default preserved).
+	out := renderChart(t)
+	if strings.Contains(out, "SESSION_NOTIFY_FILTERS") {
+		t.Errorf("default render must not contain SESSION_NOTIFY_FILTERS, got:\n%s", out)
+	}
+
+	// role=all (ingestor disabled): the allowlist lands on the main Deployment.
+	out = renderChart(t, "--set", "notify.filters=needs-attention")
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	if !strings.Contains(hub, "name: SESSION_NOTIFY_FILTERS") || !strings.Contains(hub, `value: "needs-attention"`) {
+		t.Errorf("role=all Deployment missing SESSION_NOTIFY_FILTERS, got:\n%s", hub)
+	}
+
+	// Split topology: the allowlist moves to the ingestor Deployment only.
+	out = renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "notify.filters=needs-attention",
+	)
+	hub = ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+	if !strings.Contains(ing, "name: SESSION_NOTIFY_FILTERS") || !strings.Contains(ing, `value: "needs-attention"`) {
+		t.Errorf("ingestor Deployment missing SESSION_NOTIFY_FILTERS, got:\n%s", ing)
+	}
+	if strings.Contains(hub, "SESSION_NOTIFY_FILTERS") {
+		t.Errorf("web replica must not carry SESSION_NOTIFY_FILTERS (the ingestor runs the notifier), got:\n%s", hub)
+	}
+}
+
 // TestSlackBotTokenSplitPlacement pins issue #534: in the split topology the
 // Bot Token / App Token / channel / allowlist / webInternalUrl wiring lands on
 // the ingestor Deployment only — the web replica runs no notifier and no
@@ -1920,6 +1955,7 @@ func TestSlackBotTokenSplitPlacement(t *testing.T) {
 		"SLACK_ALLOWED_USERS",
 		"SESSION_HUB_WEB_INTERNAL_URL",
 		"SESSION_NOTIFY_SLACK_WEBHOOK_URL",
+		"SESSION_NOTIFY_FILTERS",
 	} {
 		if strings.Contains(hub, banned) {
 			t.Errorf("web Deployment must not carry %q (the ingestor owns it), got:\n%s", banned, hub)
@@ -1969,6 +2005,7 @@ func TestSlackBotTokenSplitPlacement(t *testing.T) {
 		"SLACK_ALLOWED_USERS",
 		"SESSION_HUB_WEB_INTERNAL_URL",
 		"SESSION_INTERNAL_DISPATCH_TOKEN",
+		"SESSION_NOTIFY_FILTERS",
 	} {
 		if strings.Contains(out, banned) {
 			t.Errorf("default render must not contain %q, got:\n%s", banned, out)

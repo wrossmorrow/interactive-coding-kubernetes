@@ -144,6 +144,14 @@ legacy webhook fallback (`notify.slackWebhookUrl` / `notify.existingSecret`):
    without `channel` or `listenerChannel`. Invite the app (bot user) to that
    channel too — `/plan` root messages post there.
 
+**Event allowlist (`notify.filters`).** By default the notifier posts every
+recognized hub event. To narrow (or widen) the set, set `notify.filters` to a
+comma-separated allowlist (rendered as `SESSION_NOTIFY_FILTERS`); recognized
+tokens are `needs-attention`, `closed`, `egress_denied`, `deployment_updated`,
+`pr_opened`, `pr_review` and `pr_merged` — unrecognized tokens are ignored at
+startup. Empty (the default) preserves the binary's built-in default
+allowlist: the chart renders no env at all when unset.
+
 **Slack app setup.** Create one Slack app with:
 
 - Bot Token Scopes: `chat:write` (posting events and command replies).

@@ -207,6 +207,12 @@ githubWebhook:
 # recommended) fallback. Empty on both leaves SESSION_NOTIFY_SLACK_WEBHOOK_URL
 # unset and the notifier fully inert (no goroutine, no outbound traffic).
 notify:
+  # Comma-separated allowlist for the outbound notifier (SESSION_NOTIFY_FILTERS).
+  # Recognized tokens: needs-attention, closed, egress_denied, deployment_updated,
+  # pr_opened, pr_review, pr_merged (unrecognized tokens are ignored at startup).
+  # Empty (default) keeps the binary's built-in default allowlist — the chart
+  # renders no env when unset (no behavior change for existing installs).
+  filters: ""
   # Inline incoming-webhook URL (plaintext; prefer existingSecret).
   slackWebhookUrl: ""
   # Name of an existing Secret holding the webhook URL (wins over slackWebhookUrl).
