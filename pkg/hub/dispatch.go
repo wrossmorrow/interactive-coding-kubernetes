@@ -60,7 +60,10 @@ func (s *Server) handleInternalDispatchCreate(w http.ResponseWriter, r *http.Req
 	if !s.authorizeInternalDispatch(w, r) {
 		return
 	}
-	s.handleCreateSession(w, r)
+	// Mark the request as internally dispatched so handleCreateSession
+	// honors the body's origin marker (issue #586): only the
+	// bearer-gated dispatch path may suppress the notifier's planner root.
+	s.handleCreateSession(w, r.WithContext(withInternalDispatchTrust(r.Context())))
 }
 
 // handleInternalDispatchPrompt forwards {prompt} to the session's live
@@ -307,7 +310,18 @@ type DispatchCreateRequest struct {
 	// for /plan; handleCreateSession accepts the same values as the browser
 	// path.
 	Kind string `json:"kind,omitempty"`
+	// Origin is an explicit create-origin marker (DispatchOriginSlack for
+	// Slack-dispatched sessions, issue #591 review): handleCreateSession
+	// surfaces it in the planner_session_started event payload so the Slack
+	// notifier can skip re-rooting Slack-originated sessions (/plan, /audit)
+	// deterministically — their slackbot thread record is written after the
+	// event is published, so the mapping's presence is a racy skip signal.
+	Origin string `json:"origin,omitempty"`
 }
+
+// DispatchOriginSlack is the DispatchCreateRequest.Origin marker the slackbot
+// dispatch path sets on /plan and /audit session creates.
+const DispatchOriginSlack = "slack"
 
 // DispatchClient is the small client for the internal dispatch endpoints
 // (issue #532): CreateSession/PromptSession run over HTTP against the web
@@ -346,9 +360,12 @@ func (c *DispatchClient) CreateSession(ctx context.Context, req DispatchCreateRe
 	const path = "/internal/sessions"
 	if c.base == "" {
 		// In-process parity: same core handler, no bearer gate (the HTTP
-		// hop's auth exists for cross-process callers).
+		// hop's auth exists for cross-process callers). The dispatch trust
+		// marker matches what the HTTP path sets in
+		// handleInternalDispatchCreate: this caller is the dispatch
+		// surface itself, so the origin marker is honored here too.
 		rec := c.runInProcess(ctx, path, body, func(rec *dispatchRecorder, req *http.Request) {
-			c.srv.handleCreateSession(rec, req)
+			c.srv.handleCreateSession(rec, req.WithContext(withInternalDispatchTrust(req.Context())))
 		})
 		if rec.Code == http.StatusCreated {
 			var meta sessions.Metadata

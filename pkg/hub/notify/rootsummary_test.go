@@ -68,6 +68,30 @@ func (s *slackStub) countUpdates(path string) int {
 	return n
 }
 
+// totalRequests returns the total number of recorded requests (posts and
+// chat.updates alike) — a barrier baseline for ordering-sensitive checks.
+func (s *slackStub) totalRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.paths)
+}
+
+// noBodyContainsDone fails if any recorded request body to path contains
+// the done emoji ✅ (used to prove no chat.update ever renders a bullet as
+// done — issue #581).
+func noBodyContainsDone(t *testing.T, s *slackStub, path string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, p := range s.paths {
+		if p == path {
+			if text, _ := s.bodies[i]["text"].(string); strings.Contains(text, emojiDone) {
+				t.Fatalf("request to %s rendered the done emoji %s: %v", path, emojiDone, s.bodies[i]["text"])
+			}
+		}
+	}
+}
+
 // pathsOf returns a copy of the recorded request paths.
 func (s *slackStub) pathsOf() []string {
 	s.mu.Lock()
@@ -212,6 +236,31 @@ func TestRootSummaryStateEmojiFlips(t *testing.T) {
 		t.Errorf("solve_started must flip the bullet to %s: %v", emojiSolving, u["text"])
 	}
 
+	// pr_opened with a bot/issue-<N> head stitches to the issue but must
+	// NOT flip the bullet to ✅ (issue #581): the PR is unreviewed and
+	// unmerged, so the bullet keeps 🔄 and no body change is pushed.
+	// The solve_started alert (4th request) must land before the barrier:
+	// otherwise the barrier can read 3 and waitForPosts(barrier+1) below is
+	// satisfied by the solve_started alert itself, before pr_opened's
+	// maintenance has run (vacuous pass).
+	stub.waitForPosts(t, 4)
+	barrier := stub.totalRequests()
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "pr_opened", Repo: "o/r",
+		Payload: prHeadPayload(9, "opened", "bot/issue-5"),
+	})
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "s1",
+		Payload: egressDeniedPayload("example.com", "fqPR581"),
+	})
+	// The egress alert posts after pr_opened's summary maintenance ran,
+	// so the barrier proves the pr_opened step is done.
+	stub.waitForPosts(t, barrier+1)
+	if ups := stub.countUpdates(rootChatUpdatePath); ups != 2 {
+		t.Errorf("chat.update count after pr_opened = %d, want 2 (pr_opened must not change the body)", ups)
+	}
+	noBodyContainsDone(t, stub, rootChatUpdatePath)
+
 	// session_updated needs-attention for the recorded solve session → ❌.
 	mustPublish(t, ctx, evtLog, events.Event{
 		Type: "session_updated", SessionID: "solve1",
@@ -221,7 +270,8 @@ func TestRootSummaryStateEmojiFlips(t *testing.T) {
 		t.Errorf("needs-attention solve session must flip the bullet to %s: %v", emojiFailed, u["text"])
 	}
 
-	// pr_merged with a bot/issue-<N> head stitches to the issue → ✅.
+	// pr_merged with a bot/issue-<N> head stitches to the issue → ✅ (the
+	// only merge-gated flip, issue #581).
 	mustPublish(t, ctx, evtLog, events.Event{
 		Type: "pr_merged", Repo: "o/r",
 		Payload: prHeadPayload(9, "merged", "bot/issue-5"),
@@ -231,7 +281,11 @@ func TestRootSummaryStateEmojiFlips(t *testing.T) {
 	}
 }
 
-func TestRootSummaryClosedSessionFlipsToDone(t *testing.T) {
+// TestRootSummaryClosedSessionKeepsEmoji covers issue #581: a closed solve
+// session only means the agent run finished — it must NOT flip the bullet
+// to ✅. Both match paths (recorded solve session and the issue_number
+// fallback) leave the body unchanged, so no chat.update is pushed.
+func TestRootSummaryClosedSessionKeepsEmoji(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	n, stub := newRootSummaryHarness(t, evtLog)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -243,14 +297,45 @@ func TestRootSummaryClosedSessionFlipsToDone(t *testing.T) {
 		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false),
 	})
 	waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	// solve_started records the solve session and flips to 🔄.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "solve_started", Repo: "o/r", SessionID: "solve1",
+		Payload: solveStartedPayload(5, "solve1"),
+	})
+	if u := waitForUpdates(t, stub, rootChatUpdatePath, 2)[1]; !strings.Contains(u["text"].(string), emojiSolving) {
+		t.Fatalf("solve_started must flip the bullet to %s: %v", emojiSolving, u["text"])
+	}
+
+	// The solve_started alert (4th request) must land before the barrier:
+	// otherwise the barrier can read 3 and waitForPosts(barrier+1) below is
+	// satisfied by the solve_started alert itself, before the closed
+	// events' maintenance has run (vacuous pass).
+	stub.waitForPosts(t, 4)
+	barrier := stub.totalRequests()
+	// Solve-session match: the recorded solve session closes — the bullet
+	// keeps 🔄 (a finished run is not a merged change, issue #581).
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", SessionID: "solve1",
+		Payload: sessionUpdatedPayload(t, "solve1", "closed"),
+	})
 	// Fallback match: no solve session recorded — the session_updated's
-	// issue_number (5) resolves the bullet instead.
+	// issue_number (5) resolves the bullet instead; still no ✅.
 	mustPublish(t, ctx, evtLog, events.Event{
 		Type: "session_updated", SessionID: "other",
 		Payload: sessionUpdatedWithIssue(t, "other", "closed", 5),
 	})
-	if u := waitForUpdates(t, stub, rootChatUpdatePath, 2)[1]; !strings.Contains(u["text"].(string), emojiDone) {
-		t.Errorf("closed session must flip the bullet to %s: %v", emojiDone, u["text"])
+	// The second (fallback-match) closed event's own alert post is recorded
+	// only after both closed events' summary maintenance ran (maintenance
+	// precedes delivery), proving they were processed: no extra chat.update
+	// may exist and no pushed body may carry the done emoji.
+	stub.waitForPosts(t, barrier+2)
+	if ups := stub.countUpdates(rootChatUpdatePath); ups != 2 {
+		t.Errorf("chat.update count = %d, want 2 (closed sessions must not change the body)", ups)
+	}
+	noBodyContainsDone(t, stub, rootChatUpdatePath)
+	// Sanity: the solve session's name/emoji state stays 🔄 in the tracker.
+	if text, _ := n.summaries.render("s1"); strings.Contains(text, emojiDone) || !strings.Contains(text, emojiSolving) {
+		t.Errorf("bullet must keep %s after a closed session: %q", emojiSolving, text)
 	}
 }
 
@@ -499,5 +584,129 @@ func TestRootSummaryNoMatchIsNoop(t *testing.T) {
 	}
 	if key := s.notePREvent("o/r", 0); key != "" {
 		t.Errorf("PR event without an issue returned %q, want \"\"", key)
+	}
+}
+
+// TestAuditRootGoesThroughSummaryPath: the planner_session_started root
+// for a pre-release audit session (issue #589) is recorded under the
+// session id by the notifier itself, so a HOLD issue_created for the same
+// session then updates that root through the same noteIssueCreated /
+// chat.update path as a /plan root — no separate audit summary shape.
+func TestAuditRootGoesThroughSummaryPath(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-1",
+		Payload: plannerSessionStartedPayload("audit-1", "Pre-release audit (v1.2.3..HEAD)", "o/r")})
+	waitForMapping(t, threads, "audit-1", "C1", tsAt(1))
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(9, "Fix the flake", "audit-1", false, false)})
+	updates := waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	body, _ := updates[0]["text"].(string)
+	if !strings.Contains(body, "Fix the flake") || !strings.Contains(body, "\u2022") {
+		t.Fatalf("chat.update body missing the issue bullet: %q", body)
+	}
+	if ts, _ := updates[0]["ts"].(string); ts != tsAt(1) {
+		t.Fatalf("chat.update ts = %q, want %q — the audit root", ts, tsAt(1))
+	}
+}
+
+// ---------- planner_session_started seeding (issue #586) ----------
+
+// TestRootSummaryPlannerStartedSeedsHeader: a planner_session_started event
+// seeds the tracker so the first issue_created bullet renders under the
+// planner session's name (the /plan-shaped header), and the bullet update
+// lands on the root the notifier posted for that session.
+func TestRootSummaryPlannerStartedSeedsHeader(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "planner_session_started", Repo: "o/r", SessionID: "pl-1",
+		Payload: plannerSessionStartedPayload("pl-1", "plan the work", "o/r"),
+	})
+	// Wait for the root post (and its thread mapping) before the issue
+	// event: the chat.update below targets the ts the root post recorded.
+	waitForMapping(t, threads, "pl-1", "C1", tsAt(1))
+
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(7, "Do the thing", "pl-1", false, false),
+	})
+	ups := waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	text, _ := ups[0]["text"].(string)
+	for _, want := range []string{
+		"*plan the work* \u2014 o/r",
+		"\u2022 <https://github.com/o/r/issues/7|#7> \u2014 Do the thing",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("root text %q missing %q", text, want)
+		}
+	}
+}
+
+// TestNoteSessionStartedUnit: noteSessionStarted seeds (or refreshes) the
+// tracked planner root without touching bullets, and caps the client-
+// supplied name/repo (issue #586 review): header() renders both uncapped
+// elsewhere in the budget (rootBodyBudget truncates only bullets), so an
+// oversized seed must not reach the rendered body.
+func TestNoteSessionStartedUnit(t *testing.T) {
+	s := newRootSummary()
+	if key := s.noteSessionStarted("", "x", "o/r"); key != "" {
+		t.Errorf("empty session id returned %q, want \"\"", key)
+	}
+	key := s.noteSessionStarted("pl-1", "Plan the work", "o/r")
+	if key != "pl-1" {
+		t.Fatalf("key = %q, want pl-1", key)
+	}
+	if text, changed := s.render("pl-1"); text != "" || changed {
+		t.Errorf("a bullet-less seeded session must not render, got (%q, %v)", text, changed)
+	}
+	s.noteIssueCreated("pl-1", "o/r", 7, "", "Do the thing")
+	text, changed := s.render("pl-1")
+	if !changed {
+		t.Fatal("render after issue_created = unchanged, want changed")
+	}
+	for _, want := range []string{"*Plan the work* \u2014 o/r", "#7> \u2014 Do the thing"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("rendered text %q missing %q", text, want)
+		}
+	}
+	// A repeat seed keeps the first-observed name (matching the
+	// session_updated name rule) and the repo, without duplicating entries.
+	s.noteSessionStarted("pl-1", "renamed", "other/r")
+	if text, _ := s.render("pl-1"); !strings.Contains(text, "*Plan the work* \u2014 o/r") {
+		t.Errorf("repeat seed changed the header, got %q", text)
+	}
+}
+
+// TestNoteSessionStartedCapsSeedValues: a create request carrying a
+// multi-KB repo (the 1MB body cap is the only bound) must not push the
+// rendered header past Slack's limits — the seed flattens and caps the
+// name (200 runes) and repo (256 runes) like the header's other values.
+func TestNoteSessionStartedCapsSeedValues(t *testing.T) {
+	s := newRootSummary()
+	s.noteSessionStarted("pl-1", strings.Repeat("n", 3000), strings.Repeat("r\n", 3000))
+	s.noteIssueCreated("pl-1", "o/r", 1, "", "issue")
+	text, changed := s.render("pl-1")
+	if !changed {
+		t.Fatal("render after issue_created = unchanged, want changed")
+	}
+	if r := []rune(strings.SplitN(text, "\n", 2)[0]); len(r) > 470 {
+		t.Errorf("header line = %d runes, want the seeded name/repo capped", len(r))
+	}
+	if !strings.Contains(text, "\u2026") {
+		t.Error("oversized seed must be truncated with an ellipsis")
 	}
 }

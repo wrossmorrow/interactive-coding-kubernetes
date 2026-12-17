@@ -7,8 +7,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -683,5 +685,178 @@ func TestIssueNumberSettingsRejectsBadInputAndKinds(t *testing.T) {
 	}
 	if combined.IssueNumber != 9 || combined.WakePolicy != sessions.WakePolicyOff {
 		t.Fatalf("combined update = issue %d / policy %q, want 9 / off", combined.IssueNumber, combined.WakePolicy)
+	}
+}
+
+// TestPlannerSessionStartedEventEmitted: creating a planner session (the
+// UI's new-session dialog, including its pre-release-audit modal) publishes
+// a planner_session_started event carrying session id, name, repo, kind,
+// and the explicit origin marker so the Slack notifier can auto-root
+// UI-created sessions and deterministically skip Slack-originated ones
+// (issues #586/#589, #591 review). Interactive sessions emit no such event.
+func TestPlannerSessionStartedEventEmitted(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	log := events.NewMemoryEventLog(64)
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, EventLog: log})
+	h := srv.Routes()
+
+	// Interactive creates must never emit planner_session_started.
+	ir := httptest.NewRequest(http.MethodPost, "/api/sessions", strings.NewReader(`{"kind":"interactive","name":"chat"}`))
+	ir.Host = "127.0.0.1:8787"
+	ir.Header.Set("Content-Type", "application/json")
+	iw := httptest.NewRecorder()
+	h.ServeHTTP(iw, ir)
+	if iw.Code != http.StatusCreated {
+		t.Fatalf("create interactive session = %d: %s", iw.Code, iw.Body.String())
+	}
+	var interactive sessions.Metadata
+	if err := json.Unmarshal(iw.Body.Bytes(), &interactive); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subscribe before the planner create so the event cannot be missed.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ch, err := log.Subscribe(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/api/sessions", strings.NewReader(`{"kind":"planner","name":"Pre-release audit (v1.2.3..HEAD)","repo":"o/r"}`))
+	r.Host = "127.0.0.1:8787"
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create planner session = %d: %s", w.Code, w.Body.String())
+	}
+	var created sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type != "planner_session_started" {
+				continue
+			}
+			var p struct {
+				Type        string `json:"type"`
+				SessionID   string `json:"session_id"`
+				SessionName string `json:"session_name"`
+				SessionKind string `json:"session_kind"`
+				Repo        string `json:"repo"`
+				Origin      string `json:"origin"`
+			}
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				t.Fatalf("planner_session_started payload: %v", err)
+			}
+			if p.SessionID != created.SessionID || p.SessionName != "Pre-release audit (v1.2.3..HEAD)" ||
+				p.SessionKind != "planner" || p.Repo != "o/r" {
+				t.Fatalf("planner_session_started payload = %+v, want session %s (planner, Pre-release audit…, o/r)", p, created.SessionID)
+			}
+			if ev.SessionID != created.SessionID || ev.Repo != "o/r" {
+				t.Fatalf("event envelope = (%q, %q), want (%q, %q)", ev.SessionID, ev.Repo, created.SessionID, "o/r")
+			}
+			if p.Origin != "" {
+				t.Fatalf("UI create origin = %q, want empty", p.Origin)
+			}
+			// Let the detached provisioning settle before the test ends.
+			waitForProvisioned(t, h, created.SessionID, sessions.StatusActive)
+			return
+		case <-deadline:
+			t.Fatal("timed out waiting for planner_session_started event")
+		}
+	}
+}
+
+// TestPlannerSessionStartedOriginSurfaced: the origin marker on a planner
+// create surfaces in the planner_session_started payload — the notifier's
+// deterministic origin-skip signal — only on the authenticated internal
+// dispatch path (slackbot's DispatchCreateRequest.Origin, issue #591
+// review). The public /api/sessions route strips a browser-supplied origin
+// (issue #586 review) so a client cannot self-suppress the notifier's
+// planner root: both halves are pinned here.
+func TestPlannerSessionStartedOriginSurfaced(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	log := events.NewMemoryEventLog(64)
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, EventLog: log, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ch, err := log.Subscribe(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := json.Marshal(hub.DispatchCreateRequest{Name: "Pre-release audit (HEAD)", Repo: "o/r", Kind: "planner", Origin: hub.DispatchOriginSlack})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Browser-supplied origin on the public route: stripped (the notifier
+	// still roots this session).
+	w := dispatchPost(t, h, "/api/sessions", "", string(body))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create browser planner session = %d: %s", w.Code, w.Body.String())
+	}
+	var browser sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &browser); err != nil {
+		t.Fatal(err)
+	}
+	waitForOrigin(t, ch, browser.SessionID, "")
+	waitForProvisioned(t, h, browser.SessionID, sessions.StatusActive)
+
+	// The internal dispatch path (bearer-gated, as slackbot drives it):
+	// the marker threads verbatim.
+	w = dispatchPost(t, h, "/internal/sessions", "dispatch-secret", string(body))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create slack-originated planner session = %d: %s", w.Code, w.Body.String())
+	}
+	var created sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	waitForOrigin(t, ch, created.SessionID, hub.DispatchOriginSlack)
+	waitForProvisioned(t, h, created.SessionID, sessions.StatusActive)
+}
+
+// waitForOrigin waits for the planner_session_started event of one session
+// and asserts its origin field equals want.
+func waitForOrigin(t *testing.T, ch <-chan events.Event, sessionID, want string) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type != "planner_session_started" || ev.SessionID != sessionID {
+				continue
+			}
+			var p struct {
+				Origin string `json:"origin"`
+			}
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				t.Fatalf("planner_session_started payload: %v", err)
+			}
+			if p.Origin != want {
+				t.Fatalf("planner_session_started origin for %s = %q, want %q", sessionID, p.Origin, want)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("timed out waiting for the planner_session_started event of %s", sessionID)
+		}
 	}
 }

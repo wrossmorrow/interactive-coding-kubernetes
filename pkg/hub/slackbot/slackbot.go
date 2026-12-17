@@ -519,7 +519,7 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 		return
 	}
 	name := "Slack /plan: " + oneLine(prompt, 60)
-	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner"})
+	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner", Origin: hub.DispatchOriginSlack})
 	if err != nil {
 		l.logf("slackbot: /plan session create failed for %s: %v", repo, err)
 		l.replyEphemeral(ctx, sp, "could not create planner session: "+err.Error())
@@ -632,7 +632,7 @@ func (l *Listener) runAudit(ctx context.Context, sp slashPayload, args string) {
 	if guidance != "" {
 		prompt += "\n\nAdditional guidance: " + guidance
 	}
-	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner"})
+	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner", Origin: hub.DispatchOriginSlack})
 	if err != nil {
 		l.logf("slackbot: /audit session create failed for %s: %v", repo, err)
 		l.replyEphemeral(ctx, sp, "could not create audit session: "+err.Error())

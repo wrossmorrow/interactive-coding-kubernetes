@@ -18,8 +18,11 @@ import (
 )
 
 // Root-summary live status emojis (issue #574): solve_started flips a
-// bullet to "solving", a needs-attention session to "failed", and a closed
-// session or a merged solve PR to "done".
+// bullet to "solving" and a needs-attention session to "failed". Only a
+// merged solve PR flips it to "done" — green means fully complete
+// (issue #581): a closed solve session or an opened PR is still in flight
+// (unreviewed, unapproved, or abandoned), so the bullet keeps its solving
+// emoji until the merge.
 const (
 	emojiSolving = "\U0001F504" // 🔄
 	emojiFailed  = "\u274C"     // ❌
@@ -66,9 +69,10 @@ type plannerRoot struct {
 
 // rootSummary tracks the per-planner-session issue bullets that make the
 // /plan root message a live summary (issue #574): issue_created appends a
-// bullet, solve_started/session_updated/pr_opened/pr_merged flip its state
-// emoji, and the Notifier re-renders + chat.update's the root only when the
-// rendered body changed.
+// bullet, solve_started flips it to the solving emoji, a needs-attention
+// session_updated to the failed emoji, and only pr_merged to done
+// (issue #581); the Notifier re-renders + chat.update's the root only when
+// the rendered body changed.
 //
 // In-memory only (no persistence): a hub restart or replica change loses
 // the bullet list — the same per-replica limitation memoryThreadStore
@@ -140,6 +144,43 @@ func (s *rootSummary) noteIssueCreated(sessionID, repo string, number int, htmlU
 	return sessionID
 }
 
+// noteSessionStarted seeds (or refreshes) the tracked planner root for a
+// planner_session_started event (issue #586): the session name and repo
+// land in the header so bullets appended later render under the same
+// "Planning …" header a /plan root gets, and UI-rooted planner sessions
+// flip issue bullets/solve state like /plan roots. The name and repo are
+// client-supplied and unvalidated upstream (handleCreateSession bounds them
+// only by the request body cap), so they are flattened and capped here —
+// header() renders both and rootBodyBudget truncates only bullets, so an
+// uncapped seed could push every chat.update past Slack's payload limits
+// (the live summary would silently stop updating for that session). The
+// caps mirror the header's name handling (200 runes) and the repo cap used
+// on the planner_session_started post path (256 runes). Returns the planner
+// session key ("" when the id is empty).
+func (s *rootSummary) noteSessionStarted(sessionID, name, repo string) string {
+	if sessionID == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.sessions[sessionID]
+	if p == nil {
+		p = &plannerRoot{}
+		s.sessions[sessionID] = p
+		s.order = append(s.order, sessionID)
+		for len(s.order) > maxRootSummaries {
+			s.evictOldest()
+		}
+	}
+	if p.name == "" {
+		p.name = oneLine(name, 200)
+	}
+	if p.repo == "" {
+		p.repo = oneLine(repo, 256)
+	}
+	return sessionID
+}
+
 // noteSolveStarted flips the repo#N bullet to the solving emoji and records
 // the solve session id (session_updated matches on it); returns the planner
 // session key to update, or "" when the issue has no tracked bullet.
@@ -162,18 +203,23 @@ func (s *rootSummary) noteSolveStarted(repo string, number int, solveSessionID s
 }
 
 // noteSessionUpdated applies a terminal session status to the summary: a
-// needs-attention session flips the matched bullet to ❌, a closed session
-// to ✅. The match is the recorded solveSessionID first (solve_started),
-// falling back to the session's linked issue number. The planner session's
-// name is recorded for the header when seen, even without a bullet flip.
-// Returns the planner session key to update, or "" when nothing matched.
+// needs-attention session flips the matched bullet to ❌. A closed solve
+// session deliberately does NOT flip to ✅ (issue #581): a finished agent
+// run may still be unreviewed, unapproved, or never merged — only a merged
+// solve PR (notePREvent) marks the bullet done — so the bullet keeps its
+// current emoji (e.g. 🔄). The match is the recorded solveSessionID first
+// (solve_started), falling back to the session's linked issue number. The
+// planner session's name is recorded for the header when seen, even
+// without a bullet flip. Returns the planner session key to update, or ""
+// when nothing matched.
 func (s *rootSummary) noteSessionUpdated(sessionID, name, status, repo string, issueNumber int) string {
 	var emoji string
 	switch status {
 	case "needs-attention":
 		emoji = emojiFailed
 	case "closed":
-		emoji = emojiDone
+		// A closed solve session only means the run finished; leave the
+		// bullet's emoji untouched until its PR merges (issue #581).
 	default:
 		return ""
 	}
@@ -194,13 +240,17 @@ func (s *rootSummary) noteSessionUpdated(sessionID, name, status, repo string, i
 	if b == nil {
 		return ""
 	}
-	b.emoji = emoji
+	if emoji != "" {
+		b.emoji = emoji
+	}
 	return b.owner
 }
 
-// notePREvent flips the repo#N bullet to ✅ when a PR lifecycle event
-// stitches to the issue (pr_opened/pr_merged with a bot/issue-<N> head);
-// returns the planner session key to update, or "" on no match.
+// notePREvent flips the repo#N bullet to ✅ when a merged PR (pr_merged)
+// stitches to the issue with a bot/issue-<N> head — the only signal the
+// work is fully complete (issue #581; a pr_opened must not flip it, since
+// the change is still unreviewed/unmerged); returns the planner session
+// key to update, or "" on no match.
 func (s *rootSummary) notePREvent(repo string, number int) string {
 	if number <= 0 {
 		return ""
@@ -338,6 +388,24 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 		return // feature inert without the Web API transport; log nothing
 	}
 	switch ev.Type {
+	case "planner_session_started":
+		// Issue #586: seed the tracker for a planner session so its later
+		// issue bullets render under the same "Planning …" header the root
+		// was posted with. No bullets exist yet, so updateRoot is a no-op
+		// push guard; the seed matters for the first issue_created.
+		var p struct {
+			SessionID   string `json:"session_id"`
+			SessionName string `json:"session_name"`
+			Repo        string `json:"repo"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return
+		}
+		key := n.summaries.noteSessionStarted(
+			firstNonEmpty(p.SessionID, ev.SessionID), p.SessionName,
+			firstNonEmpty(p.Repo, ev.Repo),
+		)
+		n.updateRoot(ctx, key)
 	case "issue_created":
 		var p struct {
 			Repo        string `json:"repo"`
@@ -388,7 +456,7 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 			firstNonEmpty(p.Session.Repo, ev.Repo), p.Session.IssueNumber,
 		)
 		n.updateRoot(ctx, key)
-	case "pr_opened", "pr_merged":
+	case "pr_merged":
 		var p struct {
 			Repo string `json:"repo"`
 			Head string `json:"head"`
@@ -397,8 +465,9 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 			return
 		}
 		// The head branch stitches to the issue number the same way
-		// pr_opened's linkedIssue is derived (issue #553); extending the
-		// stitching to pr_merged lets a merged solve PR flip its bullet.
+		// pr_opened's linkedIssue is derived (issue #553); only the merge
+		// flips the bullet to ✅ — a pr_opened leaves it in flight
+		// (unreviewed/unapproved/unmerged) per issue #581.
 		number := 0
 		if m := prHeadIssueRegex.FindStringSubmatch(strings.TrimSpace(p.Head)); m != nil {
 			if num, err := strconv.Atoi(m[1]); err == nil {
