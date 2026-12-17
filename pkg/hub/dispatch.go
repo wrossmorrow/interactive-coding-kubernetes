@@ -133,7 +133,10 @@ func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
 	}
 	daemonReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint+"/api/cmd", bytes.NewReader(cmd))
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": "invalid daemon endpoint"})
+		// Permanent failure (the endpoint string itself is malformed): a
+		// distinct status so callers can tell it apart from the transient
+		// connect/daemon statuses below and not retry it.
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": "invalid daemon endpoint"})
 		return
 	}
 	daemonReq.Header.Set("Content-Type", "application/json")
@@ -142,13 +145,22 @@ func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := (&http.Client{Timeout: dispatchCommandTimeout}).Do(daemonReq)
 	if err != nil {
+		// 502 covers the daemon-startup connect failures callers retry
+		// (e.g. the pod has its IP but pi-sessiond has not bound its port
+		// yet). Caveat: this also covers timeouts/resets where the request
+		// may already have been delivered — a retry can duplicate the
+		// prompt; callers accepting that trade-off must say so.
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, internalDispatchMaxBodyBytes))
 	if resp.StatusCode >= 300 {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": fmt.Sprintf("daemon returned status %d", resp.StatusCode)})
+		// The daemon answered: the request reached it (it may even have
+		// processed the prompt before erroring), so this is not a retryable
+		// connect failure — surface the daemon's own status as-is (e.g. a
+		// daemon 409 stays a 409 here) instead of collapsing it into 502.
+		writeJSON(w, resp.StatusCode, map[string]any{"success": false, "error": fmt.Sprintf("daemon returned status %d", resp.StatusCode)})
 		return
 	}
 	// A dispatched prompt is a human turn: reset the anti-ping-pong wake-up

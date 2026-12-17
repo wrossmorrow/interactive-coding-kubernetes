@@ -491,7 +491,15 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 // PromptWaitTimeout; any other error (or the timeout) is returned. A 503
 // can be permanent (no spawner is wired on this replica), in which case
 // the loop retries until the wait timeout and then returns the error as
-// before.
+// before. Accepted caveat on 502: the hub collapses transport failures
+// that cannot be cleanly classified (connect refused vs. a reset/timeout
+// after the request may have been delivered) into one 502, so a retry can
+// duplicate the initial prompt in the rare delivered-then-lost case; it
+// only retries the startup-window failure (daemon not yet bound) this loop
+// targets. Daemon-answered errors keep the daemon's own status (not 502),
+// and a permanently invalid daemon endpoint answers 422 (not retried).
+// If duplication must be impossible, the hub needs a distinct typed error
+// for "connection refused before delivery" rather than this status match.
 func (l *Listener) waitForDaemonAndPrompt(ctx context.Context, id, prompt string) error {
 	deadline := time.Now().Add(l.waitTimeout)
 	for {
