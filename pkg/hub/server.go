@@ -1090,6 +1090,30 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	go s.provisionSession(spec)
 
 	s.broadcastSessionUpdate(meta)
+	if req.Kind == sessions.KindPlanner {
+		// planner_session_started (issues #586/#589): the Slack notifier
+		// auto-roots UI-created planner sessions (a pre-release audit name
+		// gets the /audit-shaped root). Slack-originated sessions (/plan,
+		// /audit) emit this too — their slackbot root is already recorded
+		// under the session id by the time the notifier processes it, which
+		// is the notifier's origin-skip criterion. Best-effort: a publish
+		// failure logs inside publishEvent and never fails the create.
+		if b, err := json.Marshal(map[string]any{
+			"type":         "planner_session_started",
+			"session_id":   meta.SessionID,
+			"session_name": meta.SessionName,
+			"session_kind": string(meta.SessionKind),
+			"repo":         meta.Repo,
+			"author":       meta.Author,
+		}); err == nil {
+			s.publishEvent(events.Event{
+				Type:      "planner_session_started",
+				Repo:      meta.Repo,
+				SessionID: meta.SessionID,
+				Payload:   b,
+			})
+		}
+	}
 	writeJSON(w, http.StatusCreated, meta)
 }
 

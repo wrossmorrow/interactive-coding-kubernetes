@@ -501,3 +501,33 @@ func TestRootSummaryNoMatchIsNoop(t *testing.T) {
 		t.Errorf("PR event without an issue returned %q, want \"\"", key)
 	}
 }
+
+// TestAuditRootGoesThroughSummaryPath: the planner_session_started root
+// for a pre-release audit session (issue #589) is recorded under the
+// session id by the notifier itself, so a HOLD issue_created for the same
+// session then updates that root through the same noteIssueCreated /
+// chat.update path as a /plan root — no separate audit summary shape.
+func TestAuditRootGoesThroughSummaryPath(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-1",
+		Payload: plannerSessionStartedPayload("audit-1", "Pre-release audit (v1.2.3..HEAD)", "o/r")})
+	waitForMapping(t, threads, "audit-1", "C1", tsAt(1))
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(9, "Fix the flake", "audit-1", false, false)})
+	updates := waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	body, _ := updates[0]["text"].(string)
+	if !strings.Contains(body, "Fix the flake") || !strings.Contains(body, "\u2022") {
+		t.Fatalf("chat.update body missing the issue bullet: %q", body)
+	}
+	if ts, _ := updates[0]["ts"].(string); ts != tsAt(1) {
+		t.Fatalf("chat.update ts = %q, want %q — the audit root", ts, tsAt(1))
+	}
+}

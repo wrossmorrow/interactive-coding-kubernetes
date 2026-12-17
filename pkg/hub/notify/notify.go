@@ -381,6 +381,13 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 	// rendered body changed; failures are logged best-effort (one-shot) and
 	// never drop or delay the alert path below.
 	n.maintainRootSummary(ctx, ev)
+	if ev.Type == "planner_session_started" {
+		// A freshly created planner session (issues #586/#589): root it in
+		// Slack instead of letting the first per-key event scatter detached
+		// roots. Not an alert: no filter token, and the root is best-effort.
+		n.rootPlannerSession(ctx, ev)
+		return
+	}
 	f, ok := n.evaluate(ev)
 	if !ok {
 		return
@@ -395,6 +402,117 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 	if n.deliver(ctx, ev, f, threadKey(ev, f)) {
 		n.markDelivered(key)
 	}
+}
+
+// auditSessionNamePrefix is the canonical marker of a pre-release audit
+// session name: slackbot.runAudit creates "Pre-release audit (<tag>..HEAD)"
+// / "Pre-release audit (HEAD)" and the UI keys isAuditSessionMeta on the
+// same prefix (ui/static/app.js). A planner session whose name carries it
+// gets the /audit-shaped root (issue #589).
+const auditSessionNamePrefix = "Pre-release audit"
+
+// slackPlanNamePrefix is the session-name marker slackbot.runPlan uses
+// ("Slack /plan: <prompt>"): a secondary origin guard for the /plan path
+// (a Slack-originated session is never rooted by the notifier — slackbot
+// owns its root message).
+const slackPlanNamePrefix = "Slack /plan"
+
+// rootPlannerSession auto-roots a UI-created planner session (issues
+// #586/#589): planner_session_started carries the session id, name, and
+// repo, and the notifier posts one root message — the /audit-shaped
+// "Pre-release audit — *<repo>* (<name>)" for audit sessions (session-name
+// prefix match, issue #589), the generic "Planning …" text otherwise — and
+// records it via recordThread under the session id, the same key
+// threadKey maps session_updated/planner_turn_end/issue_created to. Every
+// later notification for the session (turn summaries, HOLD issue drafts)
+// then threads under that one root, and the root-summary tracker (#574)
+// picks it up for free: noteIssueCreated/noteSessionUpdated key on the
+// session id and updateRoot chat.updates the recorded root.
+//
+// Origin skip: a Slack-originated session (/plan, /audit) already has its
+// root recorded by slackbot under the session id before the notifier can
+// process the event, so an existing thread mapping means "already rooted"
+// and nothing is posted (the /plan name prefix is a secondary guard for
+// the same race). Dedup is per session id: a repeat event within the
+// cooldown posts nothing. Best-effort: a root-post failure logs and drops
+// (matching the alert path's drop-after semantics) — session creation in
+// the hub never depends on it.
+func (n *Notifier) rootPlannerSession(ctx context.Context, ev events.Event) {
+	var p struct {
+		SessionID   string `json:"session_id"`
+		SessionName string `json:"session_name"`
+		Repo        string `json:"repo"`
+	}
+	if json.Unmarshal(ev.Payload, &p) != nil {
+		return
+	}
+	sessionID := firstNonEmpty(p.SessionID, ev.SessionID)
+	if sessionID == "" {
+		return
+	}
+	key := sessionID + "|planner_session_started"
+	if n.suppressed(key) {
+		return
+	}
+	name := strings.TrimSpace(p.SessionName)
+	if strings.HasPrefix(name, slackPlanNamePrefix) {
+		return // /plan-originated: slackbot owns the root
+	}
+	if _, ts, ok, err := n.threads.Lookup(ctx, sessionID); err != nil {
+		n.logThreadErr("thread lookup", err)
+	} else if ok && ts != "" {
+		return // Slack-originated (/plan, /audit): already rooted by slackbot
+	}
+	text := plannerSessionRootText(name, firstNonEmpty(p.Repo, ev.Repo))
+	payload := map[string]any{
+		"text":         text,
+		"unfurl_links": false,
+		"unfurl_media": false,
+	}
+	if n.botToken != "" {
+		payload["channel"] = n.channel
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("notify: marshal planner_session_started root for %s: %v", sessionID, err)
+		return
+	}
+	res, err := n.post(ctx, body)
+	if err != nil {
+		log.Printf("notify: dropping planner_session_started root for %s: %v", sessionID, err)
+		return
+	}
+	n.recordThread(ctx, sessionID, res)
+	n.markDelivered(key)
+}
+
+// plannerSessionRootText renders the root message text for a freshly
+// started planner session. Audit sessions (session-name prefix "Pre-release
+// audit") get the /audit twin's shape "Pre-release audit — *<repo>*
+// (<name>)" — matching slackbot.runAudit's root, with the "*<repo>*"
+// segment omitted when the repo is empty rather than printing empty bold
+// (issue #589). Generic planner sessions get "Planning *<repo>* — <name>"
+// (mirroring slackbot.runPlan's root); empty segments are omitted. All
+// dynamic values are slackEscape'd and capped before any controlled mrkdwn
+// marker is inserted (mirroring plannerSlackText's escape-first rule).
+func plannerSessionRootText(sessionName, repo string) string {
+	name := strings.TrimSpace(sessionName)
+	nameEsc := slackEscape(oneLine(name, 200))
+	repo = strings.TrimSpace(repo)
+	if strings.HasPrefix(name, auditSessionNamePrefix) {
+		if repo != "" {
+			return fmt.Sprintf("Pre-release audit — *%s* (%s)", slackEscape(repo), nameEsc)
+		}
+		return fmt.Sprintf("Pre-release audit (%s)", nameEsc)
+	}
+	head := "Planning"
+	if repo != "" {
+		head += " *" + slackEscape(repo) + "*"
+	}
+	if name != "" {
+		head += " — " + nameEsc
+	}
+	return head
 }
 
 // threadKey returns the Slack thread correlation key for an event (issue

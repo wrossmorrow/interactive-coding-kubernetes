@@ -2806,3 +2806,152 @@ func TestPlannerSlackTextLengthCapped(t *testing.T) {
 		t.Error("capped section missing ellipsis")
 	}
 }
+
+// ---------- planner_session_started auto-rooting (issues #586/#589) ----------
+
+func plannerSessionStartedPayload(sessionID, name, repo string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type":         "planner_session_started",
+		"session_id":   sessionID,
+		"session_name": name,
+		"session_kind": "planner",
+		"repo":         repo,
+	})
+	return b
+}
+
+// rootTextOf returns the "text" field of the i-th recorded stub post.
+func rootTextOf(t *testing.T, s *slackStub, i int) string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i >= len(s.bodies) {
+		t.Fatalf("only %d posts recorded, want > %d", len(s.bodies), i)
+	}
+	v, _ := s.bodies[i]["text"].(string)
+	return v
+}
+
+// TestPlannerSessionStartedAuditRoot: a pre-release audit session (name
+// prefix "Pre-release audit", issue #589) roots with the /audit-shaped
+// text — not the generic "Planning …" text — records the thread under the
+// session id, dedups a repeat event, and later session events thread under
+// the single root.
+func TestPlannerSessionStartedAuditRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newTestNotifier(t, evtLog, srv.URL, "", func(c *Config) {
+		c.ThreadStore = threads
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-1",
+		Payload: plannerSessionStartedPayload("audit-1", "Pre-release audit (v1.2.3..HEAD)", "o/r")})
+	stub.waitForPosts(t, 1)
+	want := "Pre-release audit — *o/r* (Pre-release audit (v1.2.3..HEAD))"
+	if got := rootTextOf(t, stub, 0); got != want {
+		t.Fatalf("audit root text = %q, want %q", got, want)
+	}
+	if _, ok := stub.threadTSOf(t, 0); ok {
+		t.Fatal("the root post must not carry thread_ts")
+	}
+	waitForMapping(t, threads, "audit-1", "C1", tsAt(1))
+
+	// Dedup by session id: a repeat planner_session_started posts nothing.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-1",
+		Payload: plannerSessionStartedPayload("audit-1", "Pre-release audit (v1.2.3..HEAD)", "o/r")})
+	stub.expectQuiet(t)
+
+	// Later session events thread under the single audit root.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r",
+		Payload: plannerTurnEndPayload("audit-1", "turn one done")})
+	stub.waitForPosts(t, 2)
+	if ts, ok := stub.threadTSOf(t, 1); !ok || ts != tsAt(1) {
+		t.Fatalf("planner_turn_end thread_ts = (%q, %v), want (%q, true) — the audit root", ts, ok, tsAt(1))
+	}
+}
+
+// TestPlannerSessionStartedAuditRootNoRepo: an audit session without a repo
+// omits the "*<repo>*" segment rather than printing empty bold.
+func TestPlannerSessionStartedAuditRootNoRepo(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	n := newTestNotifier(t, evtLog, srv.URL, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started",
+		Payload: plannerSessionStartedPayload("audit-2", "Pre-release audit (HEAD)", "")})
+	stub.waitForPosts(t, 1)
+	if got, want := rootTextOf(t, stub, 0), "Pre-release audit (Pre-release audit (HEAD))"; got != want {
+		t.Fatalf("audit root text = %q, want %q", got, want)
+	}
+	if strings.Contains(rootTextOf(t, stub, 0), "* *") {
+		t.Error("root must not print an empty bold repo segment")
+	}
+}
+
+// TestPlannerSessionStartedGenericRoot: a non-audit planner session roots
+// with the generic "Planning …" text (runPlan's shape), escaping dynamic
+// values before the controlled mrkdwn markers.
+func TestPlannerSessionStartedGenericRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newTestNotifier(t, evtLog, srv.URL, "", func(c *Config) {
+		c.ThreadStore = threads
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "p1",
+		Payload: plannerSessionStartedPayload("p1", "plan-issue", "o/r")})
+	stub.waitForPosts(t, 1)
+	if got, want := rootTextOf(t, stub, 0), "Planning *o/r* — plan-issue"; got != want {
+		t.Fatalf("generic root text = %q, want %q", got, want)
+	}
+	waitForMapping(t, threads, "p1", "C1", tsAt(1))
+}
+
+// TestPlannerSessionStartedSlackOriginSkipped: a Slack-originated session
+// (/plan, /audit) must not be rooted again — an existing thread mapping
+// under the session id (slackbot's Put, or the /plan name prefix guard)
+// means slackbot owns the root.
+func TestPlannerSessionStartedSlackOriginSkipped(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newTestNotifier(t, evtLog, srv.URL, "", func(c *Config) {
+		c.ThreadStore = threads
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Audit session with a recorded slackbot root: nothing posts.
+	if err := threads.Put(ctx, "audit-9", "C1", tsAt(1)); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-9",
+		Payload: plannerSessionStartedPayload("audit-9", "Pre-release audit (HEAD)", "o/r")})
+
+	// /plan-originated session (name prefix guard, no mapping yet): nothing posts.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "p9",
+		Payload: plannerSessionStartedPayload("p9", "Slack /plan: do the thing", "o/r")})
+	stub.expectQuiet(t)
+}
+
+// TestPlannerSessionStartedUnconfiguredNotifierInert: with no sink
+// configured the notifier cannot even be constructed — a UI audit never
+// reaches Slack and creation never fails (issue #589 best-effort rule).
+func TestPlannerSessionStartedUnconfiguredNotifierInert(t *testing.T) {
+	log := events.NewMemoryEventLog(16)
+	if _, err := New(Config{EventLog: log}); err == nil {
+		t.Fatal("New with no sink = nil error, want error (notifier inert)")
+	}
+}
