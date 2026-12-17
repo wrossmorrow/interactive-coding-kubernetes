@@ -316,7 +316,18 @@ func TestAuthzLeaderCancellationNotCached(t *testing.T) {
 	// disconnect): fail closed for this caller.
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(30 * time.Millisecond)
+		// Cancel only after the fake server has actually received the
+		// leader's request (counter increments at handler entry, before
+		// the delay); a fixed sleep could race on a loaded runner and let
+		// cancel() win before client.Do even contacts the server.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if f.pathCalls(path) >= 1 {
+				cancel()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		cancel()
 	}()
 	if perm, ok := a.AuthorizeRepo(ctx, "alice", "o", "r"); perm != hub.PermNone || ok {
