@@ -59,6 +59,18 @@ func newMemoryThreadStore(ttl time.Duration, now func() time.Time) *memoryThread
 	return &memoryThreadStore{ttl: ttl, now: now, m: map[string]memoryThread{}}
 }
 
+// NewMemoryThreadStore returns a fresh in-memory per-replica ThreadStore.
+// It is exported so sibling hub surfaces (e.g. the pkg/hub/slackbot inbound
+// listener, issue #533) can share the exact same mapping instance with a
+// Notifier when no Postgres-backed store is configured: /plan roots recorded
+// by the listener must be visible to the notifier's thread correlation.
+func NewMemoryThreadStore(ttl time.Duration) ThreadStore {
+	if ttl <= 0 {
+		ttl = DefaultThreadTTL
+	}
+	return newMemoryThreadStore(ttl, time.Now)
+}
+
 func (s *memoryThreadStore) Lookup(_ context.Context, key string) (string, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

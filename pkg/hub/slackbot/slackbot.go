@@ -1,0 +1,766 @@
+// Package slackbot implements the opt-in Slack Socket Mode inbound listener
+// (issue #533): /plan, /solve and /fix slash commands plus planner-thread
+// reply forwarding, layered on the plumbing the outbound side already built
+// (notify.ThreadStore reverse lookup, hub.DispatchClient, the GitHub App
+// installation token provider, and the board comment shapes).
+//
+// The listener is fail-closed and inert by default: it runs only when a
+// Socket Mode app token (xapp-…) and a target channel are configured, and
+// every command is rejected with a "not authorized" reply unless the sender
+// is in the SLACK_ALLOWED_USERS allowlist. Bot-originated events (bot_id /
+// bot_message / any subtype) are ignored so the bot never talks to itself.
+// Socket Mode is an outbound WebSocket dialed through apps.connections.open,
+// so the listener needs no Ingress and no new egress beyond Slack's API host.
+//
+// Replies reuse the notifier's chat.postMessage transport (issue #531) and
+// the notifier's thread-key conventions (session id for session threads,
+// "pr:<repo>#<N>" for PR threads), so a session's later notify events thread
+// under the root message this package posts.
+package slackbot
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// Configuration defaults and bounds.
+const (
+	// DefaultSlackAPIBaseURL is the Slack Web API base the listener posts to
+	// (chat.postMessage + apps.connections.open are appended); tests override
+	// it via Config.SlackAPIBaseURL, mirroring the notify seam.
+	DefaultSlackAPIBaseURL = "https://slack.com/api/"
+	// DefaultGitHubAPIBaseURL is the GitHub REST API base the /solve and /fix
+	// comment posts target; tests override it via Config.GitHubAPIBaseURL.
+	DefaultGitHubAPIBaseURL = "https://api.github.com"
+	// defaultHTTPTimeout bounds every outbound Slack/GitHub call.
+	defaultHTTPTimeout = 15 * time.Second
+	// defaultPromptRetryInterval / defaultPromptWaitTimeout bound the
+	// /plan wait for the freshly spawned daemon to come up before the
+	// initial prompt is dispatched.
+	defaultPromptRetryInterval = 2 * time.Second
+	defaultPromptWaitTimeout   = 2 * time.Minute
+	// maxResponseBytes caps every response body the listener reads.
+	maxResponseBytes int64 = 1 << 20
+	// maxSeenKeys bounds the envelope-dedup map.
+	maxSeenKeys = 8192
+)
+
+// repoPattern matches "owner/name" repo slugs (mirrors pkg/hub
+// validBoardRepo; duplicated to avoid an export change in a hot file).
+var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// Dispatcher is the listener's view of the internal session dispatch
+// surface: *hub.DispatchClient satisfies it (split mode posts to the web
+// tier's internal listener, role=all runs in-process).
+type Dispatcher interface {
+	CreateSession(ctx context.Context, req hub.DispatchCreateRequest) (*sessions.Metadata, error)
+	PromptSession(ctx context.Context, id, prompt string) error
+}
+
+// TokenProvider mints GitHub API tokens; *hub.GitHubAppTokenProvider
+// satisfies it. A nil provider leaves /solve and /fix disabled (they reply
+// with a clear error), while /plan and thread forwarding keep working.
+type TokenProvider interface {
+	Token(ctx context.Context) (string, error)
+}
+
+// Config configures a Listener. AppToken and Channel are required for the
+// listener to be enabled at all — New returns (nil, nil) otherwise (the
+// feature is fully inert: no goroutine, no outbound traffic). An empty
+// AllowedUsers list keeps the listener running but rejects every command
+// with "not authorized" (fail-closed). Dispatch is required. Threads
+// defaults to a fresh in-memory store; wire the notifier's store
+// (notify.NewMemoryThreadStore or the Postgres-backed one) so /plan roots
+// and notify events share one mapping.
+type Config struct {
+	// AppToken is the Socket Mode app token (xapp-…). A secret: never logged.
+	AppToken string
+	// BotToken is the bot token (xoxb-…) used for chat.postMessage replies;
+	// optional (error replies then fall back to the slash command's
+	// response_url, which needs no token). A secret: never logged.
+	BotToken string
+	// Channel is the Slack channel (ID or #name) that /plan root messages
+	// post to (SLACK_CHANNEL).
+	Channel string
+	// AllowedUsers is the comma-separated Slack member-ID allowlist
+	// (SLACK_ALLOWED_USERS). Empty = every command is rejected.
+	AllowedUsers string
+	// PublicURL is the hub public base URL; session deep links render as
+	// <publicURL>/#s/<id> (the notifier's link format).
+	PublicURL string
+	// Threads persists the (channel, root ts) ↔ key mapping. Should be the
+	// same store instance the notifier uses. Nil = a private in-memory store
+	// (thread correlation then only covers this listener's own roots).
+	Threads notify.ThreadStore
+	// Dispatch creates/prompt sessions (required when enabled).
+	Dispatch Dispatcher
+	// Tokens mints GitHub App installation tokens for /solve and /fix
+	// comments; nil disables those two commands with a clear error.
+	Tokens TokenProvider
+	// SlackAPIBaseURL overrides the Slack Web API base (tests).
+	SlackAPIBaseURL string
+	// GitHubAPIBaseURL overrides the GitHub API base (tests).
+	GitHubAPIBaseURL string
+	// HTTPClient overrides the outbound client (tests); the default carries
+	// defaultHTTPTimeout.
+	HTTPClient *http.Client
+	// PromptRetryInterval / PromptWaitTimeout bound the /plan wait for the
+	// daemon to come up; zero = the defaults above.
+	PromptRetryInterval time.Duration
+	PromptWaitTimeout   time.Duration
+	// Logf redirects logs (tests); nil = log.Printf.
+	Logf func(format string, args ...any)
+}
+
+// Listener is the inbound Slack command handler. Start launches the single
+// socket-mode goroutine; all command handling happens either on that
+// goroutine (fast acks) or on short-lived per-command goroutines.
+type Listener struct {
+	appToken  string
+	botToken  string
+	channel   string
+	allowed   map[string]bool
+	publicURL string
+	threads   notify.ThreadStore
+	dispatch  Dispatcher
+	tokens    TokenProvider
+	chatURL   string // chat.postMessage endpoint
+	openURL   string // apps.connections.open endpoint
+	githubURL string // GitHub API base (comments are appended)
+	client    *http.Client
+
+	retryEvery  time.Duration
+	waitTimeout time.Duration
+	logf        func(string, ...any)
+
+	// baseBackoff is the first reconnect backoff (doubles to a cap); a test
+	// seam so the reconnect path is exercised quickly.
+	baseBackoff time.Duration
+
+	// seenMu guards the redelivery-dedup set (Slack retries unacked
+	// envelopes).
+	seenMu sync.Mutex
+	seen   map[string]bool
+}
+
+// New validates the configuration and builds a Listener. It returns
+// (nil, nil) when the listener is disabled (no app token or no channel):
+// callers must then start nothing, so an unconfigured deployment issues no
+// goroutine and no outbound traffic. An error (never quoting the app token)
+// means a misconfigured-but-enabled listener.
+func New(cfg Config) (*Listener, error) {
+	appToken := strings.TrimSpace(cfg.AppToken)
+	channel := strings.TrimSpace(cfg.Channel)
+	if appToken == "" || channel == "" {
+		// Inert: missing Socket Mode app token or target channel.
+		return nil, nil
+	}
+	if cfg.Dispatch == nil {
+		return nil, errors.New("slackbot: Dispatch is required")
+	}
+	base := strings.TrimSpace(cfg.SlackAPIBaseURL)
+	if base == "" {
+		base = DefaultSlackAPIBaseURL
+	}
+	if bu, err := url.Parse(base); err != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
+		return nil, errors.New("slackbot: SlackAPIBaseURL must be an absolute http(s) URL")
+	}
+	ghBase := strings.TrimSpace(cfg.GitHubAPIBaseURL)
+	if ghBase == "" {
+		ghBase = DefaultGitHubAPIBaseURL
+	}
+	if bu, err := url.Parse(ghBase); err != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
+		return nil, errors.New("slackbot: GitHubAPIBaseURL must be an absolute http(s) URL")
+	}
+	retryEvery := cfg.PromptRetryInterval
+	if retryEvery <= 0 {
+		retryEvery = defaultPromptRetryInterval
+	}
+	waitTimeout := cfg.PromptWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = defaultPromptWaitTimeout
+	}
+	logf := cfg.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	threads := cfg.Threads
+	if threads == nil {
+		threads = notify.NewMemoryThreadStore(notify.DefaultThreadTTL)
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	allowed := map[string]bool{}
+	for _, u := range strings.Split(cfg.AllowedUsers, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			allowed[u] = true
+		}
+	}
+	base = strings.TrimRight(base, "/")
+	return &Listener{
+		appToken:    appToken,
+		botToken:    strings.TrimSpace(cfg.BotToken),
+		channel:     channel,
+		allowed:     allowed,
+		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		threads:     threads,
+		dispatch:    cfg.Dispatch,
+		tokens:      cfg.Tokens,
+		chatURL:     base + "/chat.postMessage",
+		openURL:     base + "/apps.connections.open",
+		githubURL:   strings.TrimRight(ghBase, "/"),
+		client:      client,
+		retryEvery:  retryEvery,
+		waitTimeout: waitTimeout,
+		logf:        logf,
+		baseBackoff: time.Second,
+		seen:        map[string]bool{},
+	}, nil
+}
+
+// Start launches the socket-mode connection loop. Call once, only on a
+// non-nil Listener (New returns nil for the disabled configuration).
+func (l *Listener) Start(ctx context.Context) {
+	go l.run(ctx)
+}
+
+// slashPayload is the slash-command envelope payload (Socket Mode delivers
+// slash commands as envelope type "slash_commands").
+type slashPayload struct {
+	UserID      string          `json:"user_id"`
+	Command     json.RawMessage `json:"command"`
+	Text        string          `json:"text"`
+	ChannelID   string          `json:"channel_id"`
+	ThreadTS    string          `json:"thread_ts"`
+	ResponseURL string          `json:"response_url"`
+}
+
+// messageEvent is the message-event envelope payload.
+type messageEvent struct {
+	BotID      string `json:"bot_id"`
+	Subtype    string `json:"subtype"`
+	User       string `json:"user"`
+	Channel    string `json:"channel"`
+	ThreadTS   string `json:"thread_ts"`
+	TS         string `json:"ts"`
+	Text       string `json:"text"`
+	BotMessage string `json:"bot_message"`
+}
+
+// commandName extracts the slash-command name ("/plan" → "plan") from the
+// payload's command field, which Slack delivers either as a string or as an
+// object depending on the app registration.
+func commandName(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimPrefix(strings.TrimSpace(s), "/")
+	}
+	var obj struct {
+		Name       string `json:"name"`
+		CallbackID string `json:"callback_id"`
+		Title      string `json:"title"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	for _, v := range []string{obj.Name, obj.CallbackID, obj.Title} {
+		if v = strings.TrimPrefix(strings.TrimSpace(v), "/"); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// handleEnvelope processes one Socket Mode envelope: parse, dedup, ack, and
+// route. It runs on the connection goroutine and returns promptly — the
+// slow work (session creation, GitHub posts) runs on per-command
+// goroutines. ack writes the envelope response (a slash-command ack may
+// carry an ephemeral response_type/text for the immediate reply Slack
+// requires within 3s).
+func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v any)) {
+	var env struct {
+		Type       string          `json:"type"`
+		EnvelopeID string          `json:"envelope_id"`
+		Payload    json.RawMessage `json:"payload"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return
+	}
+	// Dedup Slack redeliveries (an ack lost to a dropped connection can make
+	// Slack resend the same envelope).
+	if env.EnvelopeID != "" {
+		l.seenMu.Lock()
+		if l.seen[env.EnvelopeID] {
+			l.seenMu.Unlock()
+			return
+		}
+		if len(l.seen) > maxSeenKeys {
+			l.seen = map[string]bool{}
+		}
+		l.seen[env.EnvelopeID] = true
+		l.seenMu.Unlock()
+	}
+	switch env.Type {
+	case "hello", "interactive":
+		// hello: connection established (nothing to do). interactive: not
+		// used by the v1 command set.
+		ack(map[string]any{"envelope_id": env.EnvelopeID})
+	case "slash_commands":
+		var sp slashPayload
+		if json.Unmarshal(env.Payload, &sp) != nil {
+			ack(map[string]any{"envelope_id": env.EnvelopeID})
+			return
+		}
+		name := commandName(sp.Command)
+		switch {
+		case !l.allowed[sp.UserID]:
+			// Fail-closed: an empty allowlist lands here too.
+			l.logf("slackbot: rejecting /%s from non-allowlisted user", name)
+			ack(map[string]any{"envelope_id": env.EnvelopeID, "response_type": "ephemeral", "text": "not authorized"})
+		case name != "plan" && name != "solve" && name != "fix":
+			ack(map[string]any{"envelope_id": env.EnvelopeID, "response_type": "ephemeral", "text": "unknown command; supported: /plan, /solve, /fix"})
+		default:
+			// Ack immediately (Slack's 3s deadline): the async work below
+			// reports progress via the root thread / response_url.
+			ack(map[string]any{"envelope_id": env.EnvelopeID, "response_type": "ephemeral", "text": "/" + name + ": working on it…"})
+			go l.runSlashCommand(ctx, sp, name)
+		}
+	case "message":
+		var ev messageEvent
+		if json.Unmarshal(env.Payload, &ev) != nil {
+			ack(map[string]any{"envelope_id": env.EnvelopeID})
+			return
+		}
+		ack(map[string]any{"envelope_id": env.EnvelopeID})
+		if isBotMessage(ev) {
+			return // no self-talk loops
+		}
+		if !l.allowed[ev.User] {
+			return
+		}
+		go l.forwardThreadReply(ctx, ev)
+	}
+}
+
+// isBotMessage reports whether a message event is bot-originated (app bot
+// messages carry bot_id; legacy integrations carry bot_message; subtypes are
+// non-user events like channel_join/bot_message).
+func isBotMessage(ev messageEvent) bool {
+	return ev.BotID != "" || ev.BotMessage != "" || ev.Subtype != ""
+}
+
+// runSlashCommand dispatches one allowlisted slash command.
+func (l *Listener) runSlashCommand(ctx context.Context, sp slashPayload, name string) {
+	switch name {
+	case "plan":
+		l.runPlan(ctx, sp, strings.TrimSpace(sp.Text))
+	case "solve", "fix":
+		l.runSolveFix(ctx, sp, name, strings.TrimSpace(sp.Text))
+	}
+}
+
+// runPlan implements /plan <repo> <prompt>: post the root message in the
+// configured channel, create a planner session, wait for the daemon and send
+// the initial prompt, record the (channel, root ts) ↔ session mapping under
+// the notifier's session-key convention, then reply in-thread with the deep
+// link.
+func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
+	i := strings.IndexAny(args, " \t\n")
+	if i <= 0 {
+		l.replyEphemeral(ctx, sp, "usage: /plan <repo> <prompt> (repo as owner/name)")
+		return
+	}
+	repo, prompt := args[:i], strings.TrimSpace(args[i:])
+	if !validRepo(repo) || prompt == "" {
+		l.replyEphemeral(ctx, sp, "usage: /plan <repo> <prompt> (repo as owner/name)")
+		return
+	}
+	rootChannel, rootTS, err := l.postChat(ctx, map[string]any{
+		"channel": l.channel,
+		"text":    fmt.Sprintf("Planning *%s* — %s", slackEscape(repo), slackEscape(oneLine(prompt, 300))),
+	})
+	if err != nil {
+		l.logf("slackbot: /plan root post failed: %v", err)
+		l.replyEphemeral(ctx, sp, "could not start planning: "+err.Error())
+		return
+	}
+	name := "Slack /plan: " + oneLine(prompt, 60)
+	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner"})
+	if err != nil || meta == nil {
+		l.logf("slackbot: /plan session create failed for %s: %v", repo, err)
+		l.replyEphemeral(ctx, sp, "could not create planner session: "+err.Error())
+		return
+	}
+	id := meta.SessionID
+	promptErr := l.waitForDaemonAndPrompt(ctx, id, prompt)
+	// Record the mapping regardless of the prompt outcome so the session's
+	// later notify events thread under this root (notifier session-key
+	// convention: the key IS the session id).
+	if perr := l.threads.Put(ctx, id, rootChannel, rootTS); perr != nil {
+		l.logf("slackbot: /plan thread record failed for %s: %v", id, perr)
+	}
+	text := l.sessionLink(id)
+	if promptErr != nil {
+		l.logf("slackbot: /plan initial prompt failed for %s: %v", id, promptErr)
+		text += "\n⚠️ initial prompt failed: " + promptErr.Error()
+	}
+	if _, _, perr := l.postChat(ctx, map[string]any{"channel": rootChannel, "thread_ts": rootTS, "text": text}); perr != nil {
+		l.logf("slackbot: /plan in-thread link reply failed for %s: %v", id, perr)
+	}
+}
+
+// waitForDaemonAndPrompt sends the initial prompt once the freshly spawned
+// daemon is live: a 409 ("session is not active" — the spawner has no
+// endpoint yet) retries on PromptRetryInterval until PromptWaitTimeout;
+// any other error (or the timeout) is returned.
+func (l *Listener) waitForDaemonAndPrompt(ctx context.Context, id, prompt string) error {
+	deadline := time.Now().Add(l.waitTimeout)
+	for {
+		err := l.dispatch.PromptSession(ctx, id, prompt)
+		if err == nil {
+			return nil
+		}
+		var de *hub.DispatchError
+		if errors.As(err, &de) && de.Status == http.StatusConflict && time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(l.retryEvery):
+			}
+			continue
+		}
+		return err
+	}
+}
+
+// runSolveFix implements /solve and /fix: resolve the target (explicit
+// <repo>#<n> [guidance], or bare in-thread via the reverse thread lookup),
+// then post the board-shaped comment ("/solve" or "/fix" + optional
+// guidance) through the GitHub App installation token and reply in-thread
+// with the comment URL.
+func (l *Listener) runSolveFix(ctx context.Context, sp slashPayload, action, text string) {
+	if l.tokens == nil {
+		l.replyEphemeral(ctx, sp, "/"+action+" requires a GitHub App installation token (none is configured on this hub)")
+		return
+	}
+	channel := sp.ChannelID
+	if channel == "" {
+		channel = l.channel
+	}
+	repo, num, guidance, err := l.resolveTarget(ctx, sp, channel, action, text)
+	if err != nil {
+		l.replyEphemeral(ctx, sp, err.Error())
+		return
+	}
+	body := "/" + action
+	if guidance != "" {
+		body += "\n" + guidance
+	}
+	tok, err := l.tokens.Token(ctx)
+	if err != nil {
+		l.logf("slackbot: /%s token mint failed: %v", action, err)
+		l.replyEphemeral(ctx, sp, "could not mint a GitHub App token: "+err.Error())
+		return
+	}
+	var comment struct {
+		HTMLURL string `json:"html_url"`
+	}
+	if err := l.githubPostComment(ctx, tok, repo, num, body, &comment); err != nil {
+		l.logf("slackbot: /%s comment post failed for %s#%d: %v", action, repo, num, err)
+		l.replyEphemeral(ctx, sp, "github comment failed: "+err.Error())
+		return
+	}
+	payload := map[string]any{"channel": channel, "text": comment.HTMLURL}
+	if sp.ThreadTS != "" {
+		payload["thread_ts"] = sp.ThreadTS
+	}
+	if _, _, err := l.postChat(ctx, payload); err != nil {
+		l.logf("slackbot: /%s comment-url reply failed: %v", action, err)
+	}
+}
+
+// resolveTarget resolves the repo/number/guidance triple for /solve and
+// /fix: an explicit "<repo>#<n> [guidance]" wins; otherwise the whole text
+// is guidance and the target comes from the reverse thread lookup.
+func (l *Listener) resolveTarget(ctx context.Context, sp slashPayload, channel, action, text string) (repo string, num int, guidance string, err error) {
+	usage := fmt.Sprintf("usage: /%s <repo>#<n> [guidance], or run it inside a correlated thread", action)
+	if text != "" {
+		if r, n, g, ok := parseTarget(text); ok {
+			return r, n, g, nil
+		}
+	}
+	if sp.ThreadTS == "" || l.threads == nil {
+		return "", 0, "", errors.New(usage)
+	}
+	key, ok, lerr := l.threads.LookupByThread(ctx, channel, sp.ThreadTS)
+	if lerr != nil {
+		return "", 0, "", fmt.Errorf("thread lookup failed: %w", lerr)
+	}
+	if !ok {
+		return "", 0, "", errors.New(usage)
+	}
+	r, n, ok := parseRepoKey(key)
+	if !ok {
+		return "", 0, "", errors.New("this thread is not correlated to a repo#N; use /" + action + " <repo>#<n> [guidance]")
+	}
+	return r, n, text, nil
+}
+
+// parseTarget parses "<repo>#<n> [guidance]" (the number token must be
+// digits; anything else is not an explicit target).
+func parseTarget(text string) (repo string, num int, guidance string, ok bool) {
+	hash := strings.Index(text, "#")
+	if hash <= 0 {
+		return "", 0, "", false
+	}
+	repo = strings.TrimSpace(text[:hash])
+	rest := strings.TrimSpace(text[hash+1:])
+	if repo == "" || rest == "" {
+		return "", 0, "", false
+	}
+	space := strings.IndexAny(rest, " \t\n")
+	numTok, guidance := rest, ""
+	if space >= 0 {
+		numTok, guidance = rest[:space], strings.TrimSpace(rest[space:])
+	}
+	n, cerr := strconv.Atoi(numTok)
+	if cerr != nil || n <= 0 || !validRepo(repo) {
+		return "", 0, "", false
+	}
+	return repo, n, guidance, true
+}
+
+// parseRepoKey parses a notify thread key ("repo#N", optionally prefixed
+// with "pr:") into its repo/number parts.
+func parseRepoKey(key string) (repo string, num int, ok bool) {
+	key = strings.TrimPrefix(key, "pr:")
+	hash := strings.LastIndex(key, "#")
+	if hash <= 0 {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(key[hash+1:])
+	if err != nil || n <= 0 {
+		return "", 0, false
+	}
+	repo = key[:hash]
+	if !validRepo(repo) {
+		return "", 0, false
+	}
+	return repo, n, true
+}
+
+// forwardThreadReply forwards a text reply inside a correlated planner
+// thread as a prompt to the live planner session. Paused/closed/unknown
+// sessions get the resume deep link in-thread instead.
+func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
+	threadTS := ev.ThreadTS
+	if threadTS == "" {
+		threadTS = ev.TS
+	}
+	if threadTS == "" || l.threads == nil {
+		return
+	}
+	key, ok, err := l.threads.LookupByThread(ctx, ev.Channel, threadTS)
+	if err != nil {
+		l.logf("slackbot: thread lookup failed: %v", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	// Only session-keyed threads forward; PR/repo-keyed threads ("pr:…",
+	// "repo#N") are notification roots, not planner sessions.
+	if strings.HasPrefix(key, "pr:") || strings.Contains(key, "#") {
+		return
+	}
+	prompt := strings.TrimSpace(ev.Text)
+	if prompt == "" {
+		return
+	}
+	reply := func(text string) {
+		l.postChat(ctx, map[string]any{"channel": ev.Channel, "thread_ts": threadTS, "text": text})
+	}
+	perr := l.dispatch.PromptSession(ctx, key, prompt)
+	if perr == nil {
+		reply("Forwarded prompt to planner session " + l.sessionLink(key))
+		return
+	}
+	var de *hub.DispatchError
+	if errors.As(perr, &de) && (de.Status == http.StatusConflict || de.Status == http.StatusNotFound) {
+		reply("The planner session is not accepting prompts (" + de.Message + "). Resume it: " + l.sessionLink(key))
+		return
+	}
+	l.logf("slackbot: thread reply forward failed for %s: %v", key, perr)
+	reply("Could not forward the prompt: " + perr.Error())
+}
+
+// replyEphemeral posts an ephemeral reply through the slash command's
+// response_url (no bot token needed). Best-effort: failures are logged.
+func (l *Listener) replyEphemeral(ctx context.Context, sp slashPayload, text string) {
+	if sp.ResponseURL == "" {
+		l.logf("slackbot: no response_url for ephemeral reply: %s", text)
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
+	defer cancel()
+	body, _ := json.Marshal(map[string]string{"response_type": "ephemeral", "text": text})
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, sp.ResponseURL, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := l.client.Do(req)
+	if err != nil {
+		l.logf("slackbot: ephemeral reply failed: %v", unwrapURLError(err))
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+}
+
+// postChat posts a chat.postMessage payload with the bot token (reusing the
+// notifier's Bot Token transport, issue #531) and returns the response
+// channel/ts for thread correlation.
+func (l *Listener) postChat(ctx context.Context, payload map[string]any) (channel, ts string, err error) {
+	if l.botToken == "" {
+		return "", "", errors.New("slack bot token is not configured (replies need chat.postMessage)")
+	}
+	rctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
+	defer cancel()
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, l.chatURL, bytes.NewReader(body))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+l.botToken)
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return "", "", unwrapURLError(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	var parsed struct {
+		OK      *bool  `json:"ok"`
+		Channel string `json:"channel"`
+		TS      string `json:"ts"`
+		Error   string `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return parsed.Channel, parsed.TS, fmt.Errorf("slack api returned status %d", resp.StatusCode)
+	}
+	if parsed.OK != nil && !*parsed.OK {
+		return parsed.Channel, parsed.TS, fmt.Errorf("slack rejected post: %s", parsed.Error)
+	}
+	return parsed.Channel, parsed.TS, nil
+}
+
+// githubPostComment posts one issue/PR comment with the given installation
+// token (the exact board comment shape: {"body": …} → {"html_url": …}).
+func (l *Listener) githubPostComment(ctx context.Context, token, repo string, num int, body string, out any) error {
+	rctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
+	defer cancel()
+	u := fmt.Sprintf("%s/repos/%s/issues/%d/comments", l.githubURL, repo, num)
+	payload, _ := json.Marshal(map[string]string{"body": body})
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, u, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "k8s-agents-session-hub")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return unwrapURLError(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(raw))
+		if len(msg) > 256 {
+			msg = msg[:256]
+		}
+		if msg == "" {
+			msg = resp.Status
+		}
+		// Never let a token leak into the error path.
+		return fmt.Errorf("github api error (%d): %s", resp.StatusCode, strings.ReplaceAll(msg, token, "[redacted]"))
+	}
+	if out != nil {
+		return json.Unmarshal(raw, out)
+	}
+	return nil
+}
+
+// sessionLink builds the hub deep link to a session (the notifier's link
+// format), falling back to the bare id when no public URL is configured.
+func (l *Listener) sessionLink(id string) string {
+	if l.publicURL == "" || id == "" {
+		return id
+	}
+	return l.publicURL + "/#s/" + id
+}
+
+// validRepo reports whether repo is an "owner/name" slug without dot
+// segments (mirrors pkg/hub validBoardRepo).
+func validRepo(repo string) bool {
+	if len(repo) > 140 || !repoPattern.MatchString(repo) {
+		return false
+	}
+	for _, part := range strings.Split(repo, "/") {
+		if part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// slackEscape escapes Slack mrkdwn control characters so user-influenced
+// values cannot inject live links or mentions.
+func slackEscape(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	return strings.ReplaceAll(s, ">", "&gt;")
+}
+
+// oneLine flattens and caps s to a single truncated line.
+func oneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > max {
+		return string(r[:max-1]) + "…"
+	}
+	return s
+}
+
+// unwrapURLError strips url.Error so a failing URL (which can embed secrets)
+// never rides an error message.
+func unwrapURLError(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return uerr.Err
+	}
+	return err
+}

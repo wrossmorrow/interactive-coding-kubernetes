@@ -31,6 +31,7 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/slackbot"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
@@ -97,6 +98,10 @@ func main() {
 		notifySlackBotToken      = flag.String("notify-slack-bot-token", os.Getenv("SESSION_NOTIFY_SLACK_BOT_TOKEN"), "optional Slack bot token (xoxb-…) for the outbound hub notifier (issue #531): when set (with --notify-slack-channel), events post through the Slack Web API (chat.postMessage) instead of an incoming webhook, enabling real thread_ts threading; wins over --notify-slack-webhook-url when both are configured; the token is a secret and never logged")
 		notifySlackChannel       = flag.String("notify-slack-channel", os.Getenv("SESSION_NOTIFY_SLACK_CHANNEL"), "optional Slack channel (e.g. C0123456789 or #ops) required with --notify-slack-bot-token (issue #531): chat.postMessage target for the outbound hub notifier; a channel without a bot token is a startup config error")
 		notifyFilters            = flag.String("notify-filters", envOr("SESSION_NOTIFY_FILTERS", "needs-attention,closed,egress_denied,deployment_updated,pr_opened,pr_review,pr_merged"), "comma-separated allowlist for the outbound hub notifier (issue #504): needs-attention/closed filter session_updated by status, egress_denied/deployment_updated gate those event types, pr_opened/pr_review/pr_merged gate the PR lifecycle events (issue #511); unrecognized tokens are ignored at startup")
+		slackAppToken            = flag.String("slack-app-token", os.Getenv("SLACK_APP_TOKEN"), "optional Slack Socket Mode app token (xapp-…) for the inbound Slack command listener (issue #533): /plan, /solve and /fix slash commands plus planner-thread reply forwarding over an outbound WebSocket (no Ingress needed); runs only on --role=all/ingestor (never web); empty (default) = listener fully inert (no goroutine, no outbound traffic); the token is a secret and never logged")
+		slackAllowedUsers        = flag.String("slack-allowed-users", os.Getenv("SLACK_ALLOWED_USERS"), "comma-separated Slack member-ID allowlist (e.g. U0123…,U0456…) for the inbound Slack command listener (issue #533); fail-closed: every command is rejected with 'not authorized' unless the sender is listed; empty = all commands rejected")
+		slackChannel             = flag.String("slack-channel", os.Getenv("SLACK_CHANNEL"), "optional Slack channel (ID or #name) that the inbound listener's /plan root messages post to (issue #533); required to enable the listener alongside --slack-app-token")
+		slackBotToken            = flag.String("slack-bot-token", envOr("SESSION_SLACK_BOT_TOKEN", os.Getenv("SESSION_NOTIFY_SLACK_BOT_TOKEN")), "optional Slack bot token (xoxb-…) for the inbound listener's chat.postMessage replies (issue #533); defaults to the outbound notifier's bot token; without one, error replies fall back to the slash command's response_url")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace           = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
@@ -541,6 +546,11 @@ func main() {
 	var notifyThreads notify.ThreadStore
 	if pgStore != nil {
 		notifyThreads = state.NewPostgresNotifyThreadStore(pgStore, notify.DefaultThreadTTL)
+	} else if slackSocketEnabled(hubRole, *slackAppToken, *slackChannel) {
+		// Share one in-memory store between the notifier and the inbound
+		// listener (issue #533): /plan roots recorded by the listener must be
+		// visible to the notifier's thread correlation (and vice versa).
+		notifyThreads = notify.NewMemoryThreadStore(notify.DefaultThreadTTL)
 	}
 
 	// Slack notifier (issue #504): web replicas run no notifier (issue
@@ -619,6 +629,30 @@ func main() {
 	})
 	if notifySlackURL != "" || notifyBotToken != "" {
 		log.Printf("hub outbound notifier enabled (Slack %s, filters=%q)", map[bool]string{true: "bot token", false: "webhook"}[notifyBotToken != ""], strings.TrimSpace(*notifyFilters))
+	}
+	// Slack Socket Mode inbound listener (issue #533): opt-in and fail-closed.
+	// Runs only on role=all or role=ingestor — the single-replica tier, so
+	// zero duplicate command deliveries — and never on web. Socket Mode is an
+	// outbound WebSocket dialed via apps.connections.open, so no Ingress /
+	// oauth2-proxy changes are needed and the sandbox no-new-egress invariant
+	// is untouched (the hub itself, not a sandbox, dials Slack's API host).
+	if slackSocketEnabled(hubRole, *slackAppToken, *slackChannel) {
+		l, lerr := slackbot.New(slackbot.Config{
+			AppToken:     *slackAppToken,
+			BotToken:     *slackBotToken,
+			Channel:      *slackChannel,
+			AllowedUsers: *slackAllowedUsers,
+			PublicURL:    strings.TrimSpace(*publicURL),
+			Threads:      notifyThreads,
+			Dispatch:     srv.Dispatch(),
+			Tokens:       githubAppTokenProvider,
+		})
+		if lerr != nil {
+			log.Printf("slackbot disabled (config: %v)", lerr)
+		} else if l != nil {
+			l.Start(context.Background())
+			log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix)")
+		}
 	}
 	if strings.TrimSpace(*deploymentIngestToken) != "" {
 		log.Printf("deployment ingest enabled (POST /internal/deployments)")
@@ -891,6 +925,15 @@ func parseHubRole(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("invalid --role=%q (want all, web or ingestor)", raw)
 	}
+}
+
+// slackSocketEnabled reports whether the Slack Socket Mode inbound listener
+// (issue #533) may run for this configuration: it needs the app token and a
+// target channel, and never runs on --role=web (N web replicas would each
+// open their own socket and duplicate every command; the single-replica
+// role=all / role=ingestor tiers deliver each command exactly once).
+func slackSocketEnabled(role, appToken, channel string) bool {
+	return role != "web" && strings.TrimSpace(appToken) != "" && strings.TrimSpace(channel) != ""
 }
 
 // buildK8sReadOnlySources wires the optional read-only Kubernetes surfaces

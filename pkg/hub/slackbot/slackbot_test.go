@@ -1,0 +1,687 @@
+package slackbot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// ---------------------------------------------------------------------------
+// fakes
+// ---------------------------------------------------------------------------
+
+type promptCall struct{ id, prompt string }
+
+type fakeDispatch struct {
+	mu          sync.Mutex
+	creates     []hub.DispatchCreateRequest
+	prompts     []promptCall
+	createErr   error
+	promptErrs  []error // consumed in order; the last entry repeats
+	nextSession string
+}
+
+func (f *fakeDispatch) CreateSession(_ context.Context, req hub.DispatchCreateRequest) (*sessions.Metadata, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.creates = append(f.creates, req)
+	if f.createErr != nil {
+		return nil, f.createErr
+	}
+	id := f.nextSession
+	if id == "" {
+		id = "sess-42"
+	}
+	return &sessions.Metadata{SessionID: id}, nil
+}
+
+func (f *fakeDispatch) PromptSession(_ context.Context, id, prompt string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prompts = append(f.prompts, promptCall{id, prompt})
+	if len(f.promptErrs) == 0 {
+		return nil
+	}
+	err := f.promptErrs[0]
+	if len(f.promptErrs) > 1 {
+		f.promptErrs = f.promptErrs[1:]
+	}
+	return err
+}
+
+func (f *fakeDispatch) snapshot() ([]hub.DispatchCreateRequest, []promptCall) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]hub.DispatchCreateRequest(nil), f.creates...), append([]promptCall(nil), f.prompts...)
+}
+
+type fakeTokens struct {
+	token string
+	err   error
+}
+
+func (f *fakeTokens) Token(context.Context) (string, error) { return f.token, f.err }
+
+// memThreads is a test ThreadStore (same shape the real stores implement).
+type memThreads struct {
+	mu sync.Mutex
+	m  map[string][2]string // key -> (channel, threadTS)
+}
+
+func newMemThreads() *memThreads { return &memThreads{m: map[string][2]string{}} }
+
+func (s *memThreads) Put(_ context.Context, key, channel, threadTS string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[key] = [2]string{channel, threadTS}
+	return nil
+}
+
+func (s *memThreads) Lookup(_ context.Context, key string) (string, string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.m[key]
+	return e[0], e[1], ok, nil
+}
+
+func (s *memThreads) LookupByThread(_ context.Context, channel, threadTS string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, e := range s.m {
+		if e[0] == channel && e[1] == threadTS {
+			return k, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (s *memThreads) get(key string) ([2]string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.m[key]
+	return e, ok
+}
+
+// chatPost is one recorded chat.postMessage payload.
+type chatPost struct {
+	Channel  string `json:"channel"`
+	ThreadTS string `json:"thread_ts"`
+	Text     string `json:"text"`
+}
+
+type slackFake struct {
+	mu    sync.Mutex
+	posts []chatPost
+	ephem []string
+}
+
+func (s *slackFake) record(p chatPost) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.posts = append(s.posts, p)
+}
+
+func (s *slackFake) snapshot() []chatPost {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]chatPost(nil), s.posts...)
+}
+
+// newFakeServer serves the Slack Web API seams (chat.postMessage) plus the
+// slash-command response_url sink.
+func newFakeServer(t *testing.T, slack *slackFake) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/chat.postMessage", func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer xoxb-test" {
+			t.Errorf("chat.postMessage auth = %q", got)
+		}
+		var p chatPost
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		slack.record(p)
+		_, _ = fmt.Fprintf(w, `{"ok":true,"channel":"%s","ts":"111.222"}`, p.Channel)
+	})
+	mux.HandleFunc("/ephemeral", func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		slack.mu.Lock()
+		slack.ephem = append(slack.ephem, p.Text)
+		slack.mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+type ghComment struct {
+	Repo string
+	Num  int
+	Body string
+}
+
+type githubFake struct {
+	mu       sync.Mutex
+	comments []ghComment
+}
+
+func (g *githubFake) handler(t *testing.T) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Expected path: /repos/<owner>/<name>/issues/<n>/comments
+		segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(segs) != 6 || segs[0] != "repos" || segs[3] != "issues" || segs[5] != "comments" {
+			t.Errorf("unexpected github path %q", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var body struct {
+			Body string `json:"body"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n, err := strconv.Atoi(segs[4])
+		if err != nil {
+			t.Errorf("non-numeric issue number in %q", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		g.mu.Lock()
+		g.comments = append(g.comments, ghComment{Repo: segs[1] + "/" + segs[2], Num: n, Body: body.Body})
+		g.mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"html_url":"https://github.com/%s/%s/issues/%s#issuecomment-1"}`, segs[1], segs[2], segs[4])
+	})
+}
+
+func (g *githubFake) snapshot() []ghComment {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]ghComment(nil), g.comments...)
+}
+
+// newTestListener wires a Listener against the fakes with short wait budgets.
+func newTestListener(t *testing.T, slackURL, ghURL string, d Dispatcher, th notify.ThreadStore, tokens TokenProvider, allowed string) *Listener {
+	t.Helper()
+	l, err := New(Config{
+		AppToken:            "xapp-test",
+		BotToken:            "xoxb-test",
+		Channel:             "C1",
+		AllowedUsers:        allowed,
+		PublicURL:           "https://hub.example.com",
+		SlackAPIBaseURL:     slackURL + "/api/",
+		GitHubAPIBaseURL:    ghURL,
+		Threads:             th,
+		Dispatch:            d,
+		Tokens:              tokens,
+		PromptRetryInterval: 5 * time.Millisecond,
+		PromptWaitTimeout:   500 * time.Millisecond,
+		Logf:                func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if l == nil {
+		t.Fatal("New returned nil listener for an enabled config")
+	}
+	return l
+}
+
+// drive feeds one envelope through the listener synchronously and collects
+// the ack bodies.
+func drive(t *testing.T, l *Listener, envType, envelopeID string, payload any) []map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"type": envType, "envelope_id": envelopeID, "payload": payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var acks []map[string]any
+	l.handleEnvelope(context.Background(), raw, func(v any) {
+		m, _ := json.Marshal(v)
+		var out map[string]any
+		_ = json.Unmarshal(m, &out)
+		acks = append(acks, out)
+	})
+	return acks
+}
+
+func slashPayloadFor(userID, command, text, threadTS string) map[string]any {
+	p := map[string]any{
+		"user_id":      userID,
+		"command":      command,
+		"text":         text,
+		"channel_id":   "C1",
+		"response_url": "http://unused.invalid/ephemeral",
+	}
+	if threadTS != "" {
+		p["thread_ts"] = threadTS
+	}
+	return p
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// activation
+// ---------------------------------------------------------------------------
+
+func TestNewDisabledWithoutAppTokenOrChannel(t *testing.T) {
+	d := &fakeDispatch{}
+	for name, cfg := range map[string]Config{
+		"no app token":      {Channel: "C1", Dispatch: d},
+		"no channel":        {AppToken: "xapp-test", Dispatch: d},
+		"empty everything":  {},
+		"whitespace tokens": {AppToken: "  ", Channel: "  ", Dispatch: d},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, err := New(cfg)
+			if err != nil || l != nil {
+				t.Fatalf("New = (%v, %v), want (nil, nil) (inert)", l, err)
+			}
+		})
+	}
+}
+
+func TestNewRequiresDispatch(t *testing.T) {
+	if _, err := New(Config{AppToken: "xapp-test", Channel: "C1"}); err == nil {
+		t.Fatal("New accepted a config without Dispatch")
+	}
+}
+
+func TestNewRejectsBadBaseURLs(t *testing.T) {
+	d := &fakeDispatch{}
+	if _, err := New(Config{AppToken: "xapp-test", Channel: "C1", Dispatch: d, SlackAPIBaseURL: "not-a-url"}); err == nil {
+		t.Fatal("New accepted a bad SlackAPIBaseURL")
+	}
+	if _, err := New(Config{AppToken: "xapp-test", Channel: "C1", Dispatch: d, GitHubAPIBaseURL: "ftp://x"}); err == nil {
+		t.Fatal("New accepted a bad GitHubAPIBaseURL")
+	}
+}
+
+// TestDisabledListenerHasNoTraffic pins the inert default asserted in the
+// issue's verification list: without SLACK_APP_TOKEN / SLACK_ALLOWED_USERS
+// there is no listener at all (New returns nil), so no goroutine exists and
+// no outbound traffic can be produced.
+func TestDisabledListenerHasNoTraffic(t *testing.T) {
+	var hits int
+	var mu sync.Mutex
+	block := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	ts := httptest.NewServer(block)
+	defer ts.Close()
+	l, err := New(Config{HTTPClient: ts.Client()}) // disabled: no app token
+	if err != nil || l != nil {
+		t.Fatalf("New = (%v, %v), want (nil, nil)", l, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("outbound hits = %d, want 0", hits)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// allowlist (fail-closed)
+// ---------------------------------------------------------------------------
+
+func TestAllowlistRejection(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	for _, tc := range []struct {
+		name    string
+		allowed string
+		user    string
+	}{
+		{"empty allowlist", "", "U1"},
+		{"non-allowlisted user", "U1,U2", "U3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &fakeDispatch{}
+			th := newMemThreads()
+			l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, tc.allowed)
+			acks := drive(t, l, "slash_commands", "e-"+tc.name, slashPayloadFor(tc.user, "/plan", "o/r do it", ""))
+			if len(acks) != 1 || acks[0]["text"] != "not authorized" {
+				t.Fatalf("acks = %v, want a single 'not authorized' ephemeral", acks)
+			}
+			creates, prompts := d.snapshot()
+			if len(creates) != 0 || len(prompts) != 0 {
+				t.Fatalf("dispatch fired: creates=%v prompts=%v", creates, prompts)
+			}
+			if got := slack.snapshot(); len(got) != 0 {
+				t.Fatalf("unexpected chat posts: %v", got)
+			}
+		})
+	}
+}
+
+func TestBotMessagesIgnored(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{}
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, "U1")
+	acks := drive(t, l, "message", "e-bot", messageEvent{
+		BotID: "B1", User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "self talk",
+	})
+	if len(acks) != 1 {
+		t.Fatalf("bot message was not acked: %v", acks)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, prompts := d.snapshot(); len(prompts) != 0 {
+		t.Fatalf("bot message produced prompts: %v", prompts)
+	}
+	if got := slack.snapshot(); len(got) != 0 {
+		t.Fatalf("bot message produced posts: %v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// /plan happy path
+// ---------------------------------------------------------------------------
+
+func TestPlanHappyPath(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{nextSession: "sess-42"}
+	th := newMemThreads()
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, "U1")
+
+	payload := slashPayloadFor("U1", "/plan", "o/r fix the flaky test", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	acks := drive(t, l, "slash_commands", "e-plan-1", payload)
+	// The ack is synchronous (Slack's <3s deadline): it must already be on
+	// the wire before the async work runs.
+	if len(acks) != 1 || acks[0]["response_type"] != "ephemeral" {
+		t.Fatalf("acks = %v, want an immediate ephemeral ack", acks)
+	}
+
+	waitFor(t, "planner session creation", func() bool {
+		creates, _ := d.snapshot()
+		return len(creates) == 1
+	})
+	creates, _ := d.snapshot()
+	if creates[0].Repo != "o/r" || creates[0].Kind != "planner" {
+		t.Fatalf("create = %+v, want repo o/r kind planner", creates[0])
+	}
+	waitFor(t, "initial prompt dispatch", func() bool {
+		_, p := d.snapshot()
+		return len(p) == 1
+	})
+	_, prompts := d.snapshot()
+	if prompts[0].id != "sess-42" || prompts[0].prompt != "fix the flaky test" {
+		t.Fatalf("prompt = %+v", prompts[0])
+	}
+	waitFor(t, "thread mapping record", func() bool {
+		_, ok := th.get("sess-42")
+		return ok
+	})
+	entry, _ := th.get("sess-42")
+	if entry != [2]string{"C1", "111.222"} {
+		t.Fatalf("thread mapping = %v, want (C1, 111.222)", entry)
+	}
+	waitFor(t, "in-thread link reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "111.222" && strings.Contains(p.Text, "hub.example.com/#s/sess-42") {
+				return true
+			}
+		}
+		return false
+	})
+	posts := slack.snapshot()
+	if posts[0].ThreadTS != "" || !strings.Contains(posts[0].Text, "o/r") {
+		t.Fatalf("root post missing/wrong: %v", posts)
+	}
+}
+
+func TestPlanWaitsForDaemonThenPrompts(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	// 409 twice (daemon not live yet), then success.
+	d := &fakeDispatch{promptErrs: []error{
+		&hub.DispatchError{Status: http.StatusConflict, Message: "session is not active"},
+		&hub.DispatchError{Status: http.StatusConflict, Message: "session is not active"},
+	}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{}, "U1")
+	// Widen the daemon-wait window so a loaded CI machine cannot burn the
+	// whole 500ms budget between the first prompt and the retry.
+	l.waitTimeout = 10 * time.Second
+	drive(t, l, "slash_commands", "e-plan-2", slashPayloadFor("U1", "/plan", "o/r go", ""))
+	waitFor(t, "prompt retries until the daemon is live", func() bool {
+		_, p := d.snapshot()
+		return len(p) >= 3
+	})
+}
+
+func TestPlanPromptTimeoutRepliesInThread(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{promptErrs: []error{&hub.DispatchError{Status: http.StatusConflict}}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{}, "U1")
+	// Keep the wait short for this test only.
+	l.waitTimeout = 20 * time.Millisecond
+	l.retryEvery = 5 * time.Millisecond
+	drive(t, l, "slash_commands", "e-plan-3", slashPayloadFor("U1", "/plan", "o/r go", ""))
+	waitFor(t, "in-thread failure note", func() bool {
+		for _, p := range slack.snapshot() {
+			if strings.Contains(p.Text, "initial prompt failed") && p.ThreadTS == "111.222" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestPlanBadUsage(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, newMemThreads(), &fakeTokens{}, "U1")
+	payload := slashPayloadFor("U1", "/plan", "not-a-repo", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-plan-4", payload)
+	waitFor(t, "usage error reply", func() bool {
+		slack.mu.Lock()
+		defer slack.mu.Unlock()
+		return len(slack.ephem) == 1 && strings.Contains(slack.ephem[0], "usage: /plan")
+	})
+}
+
+// ---------------------------------------------------------------------------
+// /solve and /fix
+// ---------------------------------------------------------------------------
+
+func TestSolveFixExplicitTarget(t *testing.T) {
+	for _, tc := range []struct{ cmd, text, wantBody string }{
+		{"/solve", "o/r#42 please hurry", "/solve\nplease hurry"},
+		{"/fix", "o/r#42", "/fix"},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			gh := &githubFake{}
+			ghSrv := httptest.NewServer(gh.handler(t))
+			defer ghSrv.Close()
+			l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, newMemThreads(), &fakeTokens{token: "ghs_test"}, "U1")
+			drive(t, l, "slash_commands", "e-"+tc.cmd, slashPayloadFor("U1", tc.cmd, tc.text, "999.111"))
+			waitFor(t, "github comment", func() bool { return len(gh.snapshot()) == 1 })
+			c := gh.snapshot()[0]
+			want := ghComment{Repo: "o/r", Num: 42, Body: tc.wantBody}
+			if c != want {
+				t.Fatalf("comment = %+v, want %+v", c, want)
+			}
+			waitFor(t, "comment-url reply", func() bool {
+				for _, p := range slack.snapshot() {
+					if strings.Contains(p.Text, "github.com/o/r") && p.ThreadTS == "999.111" {
+						return true
+					}
+				}
+				return false
+			})
+		})
+	}
+}
+
+func TestSolveBareThreadResolution(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	gh := &githubFake{}
+	ghSrv := httptest.NewServer(gh.handler(t))
+	defer ghSrv.Close()
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "222.333")
+	l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
+	drive(t, l, "slash_commands", "e-bare", slashPayloadFor("U1", "/solve", "", "222.333"))
+	waitFor(t, "thread-resolved github comment", func() bool { return len(gh.snapshot()) == 1 })
+	c := gh.snapshot()[0]
+	if c.Repo != "o/r" || c.Num != 7 || c.Body != "/solve" {
+		t.Fatalf("comment = %+v", c)
+	}
+}
+
+func TestSolveWithoutGitHubApp(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, newMemThreads(), nil, "U1")
+	payload := slashPayloadFor("U1", "/solve", "o/r#1", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-nogha", payload)
+	waitFor(t, "github-app-missing reply", func() bool {
+		slack.mu.Lock()
+		defer slack.mu.Unlock()
+		for _, e := range slack.ephem {
+			if strings.Contains(e, "GitHub App") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestSolveUnresolvableTarget(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, newMemThreads(), &fakeTokens{token: "ghs"}, "U1")
+	payload := slashPayloadFor("U1", "/solve", "", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-unsolved", payload)
+	waitFor(t, "usage error reply", func() bool {
+		slack.mu.Lock()
+		defer slack.mu.Unlock()
+		return len(slack.ephem) == 1 && strings.Contains(slack.ephem[0], "usage: /solve")
+	})
+}
+
+// ---------------------------------------------------------------------------
+// thread reply forwarding
+// ---------------------------------------------------------------------------
+
+func TestThreadReplyForwarding(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "message", "e-reply", messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "go ahead with the plan",
+	})
+	waitFor(t, "prompt forward", func() bool {
+		_, p := d.snapshot()
+		return len(p) == 1 && p[0].id == "sess-9" && p[0].prompt == "go ahead with the plan"
+	})
+	waitFor(t, "forward ack reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if strings.Contains(p.Text, "Forwarded prompt") && p.ThreadTS == "333.444" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestThreadReplyPausedSessionGetsResumeLink(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{promptErrs: []error{&hub.DispatchError{Status: http.StatusConflict, Message: "session is paused; resume it before prompting"}}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "message", "e-paused", messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "more work",
+	})
+	waitFor(t, "resume link reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if strings.Contains(p.Text, "hub.example.com/#s/sess-9") && p.ThreadTS == "333.444" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestThreadReplyIgnoredForPRThreadsAndUnknownUsers(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "pr:o/r#3", "C1", "444.555")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	// PR-keyed thread: never forwarded to a session.
+	drive(t, l, "message", "e-pr-thread", messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "444.555", TS: "444.556", Text: "hello",
+	})
+	// Non-allowlisted user in an unknown thread: ignored.
+	drive(t, l, "message", "e-unknown", messageEvent{
+		User: "U2", Channel: "C1", ThreadTS: "777.888", TS: "777.889", Text: "hello",
+	})
+	time.Sleep(100 * time.Millisecond)
+	if _, p := d.snapshot(); len(p) != 0 {
+		t.Fatalf("unexpected prompts: %v", p)
+	}
+	if got := slack.snapshot(); len(got) != 0 {
+		t.Fatalf("unexpected posts: %v", got)
+	}
+}
+
+// TestEnvelopeDedup pins the redelivery guard: a resent envelope (same
+// envelope_id) is handled exactly once.
+func TestEnvelopeDedup(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	gh := &githubFake{}
+	ghSrv := httptest.NewServer(gh.handler(t))
+	defer ghSrv.Close()
+	l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, newMemThreads(), &fakeTokens{token: "ghs_test"}, "U1")
+	payload := slashPayloadFor("U1", "/solve", "o/r#5", "")
+	drive(t, l, "slash_commands", "dup-1", payload)
+	drive(t, l, "slash_commands", "dup-1", payload) // redelivery: must be ignored
+	waitFor(t, "one github comment for one envelope", func() bool { return len(gh.snapshot()) == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if got := len(gh.snapshot()); got != 1 {
+		t.Fatalf("github comments = %d, want 1 (redelivered envelope must be deduped)", got)
+	}
+}
