@@ -778,6 +778,152 @@ func TestSolveBareIssueThreadResolution(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// in-thread !solve / !fix message commands (issue #570)
+// ---------------------------------------------------------------------------
+
+// TestBangSolveExplicitTarget: a "!solve repo#N guidance" message event
+// posts the same GitHub comment body as the slash path and replies with the
+// comment URL in the thread.
+func TestBangSolveExplicitTarget(t *testing.T) {
+	for _, tc := range []struct{ cmd, text, wantBody string }{
+		{"!solve", "!solve o/r#42 please hurry", "/solve\nplease hurry"},
+		{"!fix", "!fix o/r#42", "/fix"},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			gh := &githubFake{}
+			ghSrv := httptest.NewServer(gh.handler(t))
+			defer ghSrv.Close()
+			l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, newMemThreads(), &fakeTokens{token: "ghs_test"}, "U1")
+			fields := strings.Fields(tc.text)
+			drive(t, l, "events_api", "e-"+tc.cmd, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "999.111", TS: "999.112", Text: strings.Join(fields, " "),
+			}))
+			waitFor(t, "github comment from bang command", func() bool { return len(gh.snapshot()) == 1 })
+			c := gh.snapshot()[0]
+			want := ghComment{Repo: "o/r", Num: 42, Body: tc.wantBody}
+			if c != want {
+				t.Fatalf("comment = %+v, want %+v", c, want)
+			}
+			waitFor(t, "comment-url reply in thread", func() bool {
+				for _, p := range slack.snapshot() {
+					if strings.Contains(p.Text, "github.com/o/r") && p.ThreadTS == "999.111" {
+						return true
+					}
+				}
+				return false
+			})
+		})
+	}
+}
+
+// TestBangSolveBareThreadResolution: a bare "!solve guidance" resolves via
+// the reverse thread lookup, on both issue: and pr: keyed correlation roots
+// (the shape solve/fix notifications create; Slack blocks slash commands in
+// those threads, which is why the message form exists).
+func TestBangSolveBareThreadResolution(t *testing.T) {
+	for _, tc := range []struct{ name, key string }{
+		{"issue key", "issue:o/r#7"},
+		{"pr key", "pr:o/r#8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			gh := &githubFake{}
+			ghSrv := httptest.NewServer(gh.handler(t))
+			defer ghSrv.Close()
+			th := newMemThreads()
+			_ = th.Put(context.Background(), tc.key, "C1", "222.333")
+			l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
+			drive(t, l, "events_api", "e-bang-"+tc.key, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "222.333", TS: "222.334", Text: "!solve please hurry",
+			}))
+			waitFor(t, "thread-resolved github comment", func() bool { return len(gh.snapshot()) == 1 })
+			c := gh.snapshot()[0]
+			wantNum := 7
+			if tc.key == "pr:o/r#8" {
+				wantNum = 8
+			}
+			if c.Repo != "o/r" || c.Num != wantNum || c.Body != "/solve\nplease hurry" {
+				t.Fatalf("comment = %+v, want o/r#%d with /solve+guidance body", c, wantNum)
+			}
+		})
+	}
+}
+
+// TestBangSolveRejectedForNonAllowlistedUser: the fail-closed posture holds
+// for the message form too — a non-allowlisted user's !solve produces no
+// GitHub post, no planner prompt, and no Slack reply.
+func TestBangSolveRejectedForNonAllowlistedUser(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	gh := &githubFake{}
+	ghSrv := httptest.NewServer(gh.handler(t))
+	defer ghSrv.Close()
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "issue:o/r#7", "C1", "222.333")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, ghSrv.URL, d, th, &fakeTokens{token: "ghs_test"}, "U1")
+	acks := drive(t, l, "events_api", "e-bang-deny", eventsAPI(messageEvent{
+		User: "U2", Channel: "C1", ThreadTS: "222.333", TS: "222.334", Text: "!solve o/r#7 do it",
+	}))
+	if len(acks) != 1 || acks[0]["envelope_id"] != "e-bang-deny" {
+		t.Fatalf("acks = %v, want a single envelope ack", acks)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := gh.snapshot(); len(got) != 0 {
+		t.Fatalf("non-allowlisted !solve posted github comments: %v", got)
+	}
+	if _, prompts := d.snapshot(); len(prompts) != 0 {
+		t.Fatalf("non-allowlisted !solve produced prompts: %v", prompts)
+	}
+	if got := slack.snapshot(); len(got) != 0 {
+		t.Fatalf("non-allowlisted !solve produced posts: %v", got)
+	}
+}
+
+// TestBangCommandRegressionPlainTextForwards pins that messages without a
+// !solve/!fix first token keep forwarding to the planner session unchanged
+// (issue #570 must not swallow normal thread replies).
+func TestBangCommandRegressionPlainTextForwards(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "events_api", "e-plain", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "not a solve but !solveish? keep going",
+	}))
+	waitFor(t, "prompt forward", func() bool {
+		_, p := d.snapshot()
+		return len(p) == 1 && p[0].id == "sess-9" && p[0].prompt == "not a solve but !solveish? keep going"
+	})
+}
+
+// TestBangSolveUnresolvableThreadRepliesInThread: a bare !solve in a thread
+// that is not correlated to a repo#N cannot reply ephemerally (message
+// events carry no response_url), so the usage notice must land as a regular
+// in-thread postChat reply instead.
+func TestBangSolveUnresolvableThreadRepliesInThread(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, newMemThreads(), &fakeTokens{token: "ghs"}, "U1")
+	drive(t, l, "events_api", "e-bang-usage", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "555.666", TS: "555.667", Text: "!solve do it",
+	}))
+	waitFor(t, "usage error reply in thread", func() bool {
+		for _, p := range slack.snapshot() {
+			if strings.Contains(p.Text, "usage: /solve") && p.ThreadTS == "555.666" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 func TestSolveWithoutGitHubApp(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)

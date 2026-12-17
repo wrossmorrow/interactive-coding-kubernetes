@@ -1,6 +1,8 @@
 // Package slackbot implements the opt-in Slack Socket Mode inbound listener
 // (issue #533): /plan, /solve and /fix slash commands plus planner-thread
-// reply forwarding, layered on the plumbing the outbound side already built
+// reply forwarding and in-thread !solve/!fix commands (issue #570: Slack
+// never delivers slash commands typed inside a thread), layered on the
+// plumbing the outbound side already built
 // (notify.ThreadStore reverse lookup, hub.DispatchClient, the GitHub App
 // installation token provider, and the board comment shapes).
 //
@@ -399,12 +401,54 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 		if !l.allowed[ev.User] {
 			return
 		}
+		// In-thread !solve/!fix (issue #570): Slack blocks slash commands in
+		// threads, so these two commands are typed as plain messages here.
+		// Everything else keeps forwarding as a planner prompt.
+		if action, text, ok := bangCommand(ev.Text); ok {
+			go l.runBangCommand(ctx, ev, action, text)
+			return
+		}
 		go l.forwardThreadReply(ctx, ev)
 	default:
 		// Unknown envelope type: ack it so Slack stops retrying (an
 		// unacked envelope is redelivered until its retry budget runs out).
 		ackEnvelope(map[string]any{"envelope_id": env.EnvelopeID})
 	}
+}
+
+// bangCommand extracts an in-thread "!solve"/"!fix" command from message
+// text (issue #570): the first whitespace-delimited token must be exactly
+// "!solve" or "!fix"; any other text is a plain planner prompt.
+func bangCommand(text string) (action, rest string, ok bool) {
+	text = strings.TrimSpace(text)
+	cmd, rest := text, ""
+	if i := strings.IndexAny(text, " \t\n"); i >= 0 {
+		cmd, rest = text[:i], strings.TrimSpace(text[i:])
+	}
+	switch cmd {
+	case "!solve":
+		return "solve", rest, true
+	case "!fix":
+		return "fix", rest, true
+	}
+	return "", "", false
+}
+
+// runBangCommand implements the in-thread !solve/!fix message commands:
+// the same runSolveFix pipeline the slash commands use. Message events
+// carry no response_url, so failure notices post into the thread via
+// postChat (mirroring forwardThreadReply's reply helper) instead of an
+// ephemeral reply.
+func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, text string) {
+	threadTS := ev.ThreadTS
+	if threadTS == "" {
+		threadTS = ev.TS
+	}
+	l.runSolveFix(ctx, ev.Channel, threadTS, action, text, func(msg string) {
+		if _, _, perr := l.postChat(ctx, map[string]any{"channel": ev.Channel, "thread_ts": threadTS, "text": msg}); perr != nil {
+			l.logf("slackbot: !%s error reply failed: %v", action, perr)
+		}
+	})
 }
 
 // isBotMessage reports whether a message event is bot-originated (app bot
@@ -420,7 +464,9 @@ func (l *Listener) runSlashCommand(ctx context.Context, sp slashPayload, name st
 	case "plan":
 		l.runPlan(ctx, sp, strings.TrimSpace(sp.Text))
 	case "solve", "fix":
-		l.runSolveFix(ctx, sp, name, strings.TrimSpace(sp.Text))
+		l.runSolveFix(ctx, sp.ChannelID, sp.ThreadTS, name, strings.TrimSpace(sp.Text), func(msg string) {
+			l.replyEphemeral(ctx, sp, msg)
+		})
 	}
 }
 
@@ -523,23 +569,25 @@ func (l *Listener) waitForDaemonAndPrompt(ctx context.Context, id, prompt string
 	}
 }
 
-// runSolveFix implements /solve and /fix: resolve the target (explicit
-// <repo>#<n> [guidance], or bare in-thread via the reverse thread lookup),
-// then post the board-shaped comment ("/solve" or "/fix" + optional
-// guidance) through the GitHub App installation token and reply in-thread
-// with the comment URL.
-func (l *Listener) runSolveFix(ctx context.Context, sp slashPayload, action, text string) {
+// runSolveFix implements /solve, /fix and their in-thread !solve/!fix
+// message forms: resolve the target (explicit <repo>#<n> [guidance], or
+// bare in-thread via the reverse thread lookup), then post the
+// board-shaped comment ("/solve" or "/fix" + optional guidance) through the
+// GitHub App installation token and reply in-thread with the comment URL.
+// fail delivers user-facing error notices: the slash path replies
+// ephemerally via response_url, the message-event path posts into the
+// thread (no response_url exists there).
+func (l *Listener) runSolveFix(ctx context.Context, channel, threadTS, action, text string, fail func(string)) {
 	if l.tokens == nil {
-		l.replyEphemeral(ctx, sp, "/"+action+" requires a GitHub App installation token (none is configured on this hub)")
+		fail("/" + action + " requires a GitHub App installation token (none is configured on this hub)")
 		return
 	}
-	channel := sp.ChannelID
 	if channel == "" {
 		channel = l.channel
 	}
-	repo, num, guidance, err := l.resolveTarget(ctx, sp, channel, action, text)
+	repo, num, guidance, err := l.resolveTarget(ctx, channel, threadTS, action, text)
 	if err != nil {
-		l.replyEphemeral(ctx, sp, err.Error())
+		fail(err.Error())
 		return
 	}
 	body := "/" + action
@@ -549,7 +597,7 @@ func (l *Listener) runSolveFix(ctx context.Context, sp slashPayload, action, tex
 	tok, err := l.tokens.Token(ctx)
 	if err != nil {
 		l.logf("slackbot: /%s token mint failed: %v", action, err)
-		l.replyEphemeral(ctx, sp, "could not mint a GitHub App token: "+err.Error())
+		fail("could not mint a GitHub App token: " + err.Error())
 		return
 	}
 	var comment struct {
@@ -557,32 +605,33 @@ func (l *Listener) runSolveFix(ctx context.Context, sp slashPayload, action, tex
 	}
 	if err := l.githubPostComment(ctx, tok, repo, num, body, &comment); err != nil {
 		l.logf("slackbot: /%s comment post failed for %s#%d: %v", action, repo, num, err)
-		l.replyEphemeral(ctx, sp, "github comment failed: "+err.Error())
+		fail("github comment failed: " + err.Error())
 		return
 	}
 	payload := map[string]any{"channel": channel, "text": comment.HTMLURL}
-	if sp.ThreadTS != "" {
-		payload["thread_ts"] = sp.ThreadTS
+	if threadTS != "" {
+		payload["thread_ts"] = threadTS
 	}
 	if _, _, err := l.postChat(ctx, payload); err != nil {
 		l.logf("slackbot: /%s comment-url reply failed: %v", action, err)
 	}
 }
 
-// resolveTarget resolves the repo/number/guidance triple for /solve and
-// /fix: an explicit "<repo>#<n> [guidance]" wins; otherwise the whole text
-// is guidance and the target comes from the reverse thread lookup.
-func (l *Listener) resolveTarget(ctx context.Context, sp slashPayload, channel, action, text string) (repo string, num int, guidance string, err error) {
+// resolveTarget resolves the repo/number/guidance triple for /solve, /fix
+// and the !solve/!fix message forms: an explicit "<repo>#<n> [guidance]"
+// wins; otherwise the whole text is guidance and the target comes from the
+// reverse thread lookup (pr:/issue: keyed correlation roots included).
+func (l *Listener) resolveTarget(ctx context.Context, channel, threadTS, action, text string) (repo string, num int, guidance string, err error) {
 	usage := fmt.Sprintf("usage: /%s <repo>#<n> [guidance], or run it inside a correlated thread", action)
 	if text != "" {
 		if r, n, g, ok := parseTarget(text); ok {
 			return r, n, g, nil
 		}
 	}
-	if sp.ThreadTS == "" || l.threads == nil {
+	if threadTS == "" || l.threads == nil {
 		return "", 0, "", errors.New(usage)
 	}
-	key, ok, lerr := l.threads.LookupByThread(ctx, channel, sp.ThreadTS)
+	key, ok, lerr := l.threads.LookupByThread(ctx, channel, threadTS)
 	if lerr != nil {
 		return "", 0, "", fmt.Errorf("thread lookup failed: %w", lerr)
 	}
@@ -639,8 +688,9 @@ func parseRepoKey(key string) (repo string, num int, ok bool) {
 	return repo, n, true
 }
 
-// forwardThreadReply forwards a text reply inside a correlated planner
-// thread as a prompt to the live planner session. Paused/closed/unknown
+// forwardThreadReply forwards a plain text reply inside a correlated
+// planner thread as a prompt to the live planner session (the !solve/!fix
+// message commands are intercepted before this; issue #570). Paused/closed/unknown
 // sessions get the resume deep link in-thread instead.
 func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 	threadTS := ev.ThreadTS
@@ -660,7 +710,7 @@ func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 	}
 	// Only session-keyed threads forward; PR/issue/repo-keyed threads
 	// ("pr:…", "issue:…", "repo#N") are notification roots, not planner
-	// sessions (their in-band /solve and /fix targets resolve via
+	// sessions (their in-band !solve and !fix targets resolve via
 	// parseRepoKey, which understands the pr:/issue: prefixes).
 	if strings.HasPrefix(key, "pr:") || strings.HasPrefix(key, "issue:") || strings.Contains(key, "#") {
 		return
