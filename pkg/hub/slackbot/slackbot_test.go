@@ -264,6 +264,14 @@ func drive(t *testing.T, l *Listener, envType, envelopeID string, payload any) [
 	return acks
 }
 
+// ackEphemeral returns the "payload" object of a slash-command ack (Socket
+// Mode acks must nest response_type/text under "payload"; nil when absent —
+// e.g. on a redelivery ack, which carries only envelope_id).
+func ackEphemeral(ack map[string]any) map[string]any {
+	p, _ := ack["payload"].(map[string]any)
+	return p
+}
+
 func slashPayloadFor(userID, command, text, threadTS string) map[string]any {
 	p := map[string]any{
 		"user_id":      userID,
@@ -379,8 +387,8 @@ func TestAllowlistRejection(t *testing.T) {
 			th := newMemThreads()
 			l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, tc.allowed)
 			acks := drive(t, l, "slash_commands", "e-"+tc.name, slashPayloadFor(tc.user, "/plan", "o/r do it", ""))
-			if len(acks) != 1 || acks[0]["text"] != "not authorized" {
-				t.Fatalf("acks = %v, want a single 'not authorized' ephemeral", acks)
+			if len(acks) != 1 || ackEphemeral(acks[0])["text"] != "not authorized" {
+				t.Fatalf("acks = %v, want a single 'not authorized' ephemeral ack nested under payload", acks)
 			}
 			creates, prompts := d.snapshot()
 			if len(creates) != 0 || len(prompts) != 0 {
@@ -430,9 +438,10 @@ func TestPlanHappyPath(t *testing.T) {
 	payload["response_url"] = srv.URL + "/ephemeral"
 	acks := drive(t, l, "slash_commands", "e-plan-1", payload)
 	// The ack is synchronous (Slack's <3s deadline): it must already be on
-	// the wire before the async work runs.
-	if len(acks) != 1 || acks[0]["response_type"] != "ephemeral" {
-		t.Fatalf("acks = %v, want an immediate ephemeral ack", acks)
+	// the wire before the async work runs, and the ephemeral response must
+	// be nested under "payload" or Slack ignores it.
+	if len(acks) != 1 || ackEphemeral(acks[0])["response_type"] != "ephemeral" {
+		t.Fatalf("acks = %v, want an immediate ephemeral ack nested under payload", acks)
 	}
 
 	waitFor(t, "planner session creation", func() bool {
@@ -796,6 +805,58 @@ func TestEnvelopeDedup(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if got := len(gh.snapshot()); got != 1 {
 		t.Fatalf("github comments = %d, want 1 (redelivered envelope must be deduped)", got)
+	}
+}
+
+// TestHelloEnvelopeNotAcked pins the Socket Mode protocol rule: "hello"
+// frames carry no envelope_id, and acking them would send a malformed frame
+// with an empty envelope_id — so nothing may be acked.
+func TestHelloEnvelopeNotAcked(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, newMemThreads(), &fakeTokens{}, "U1")
+	acks := drive(t, l, "hello", "", map[string]any{})
+	if len(acks) != 0 {
+		t.Fatalf("hello envelope acks = %v, want none (no envelope_id to ack)", acks)
+	}
+}
+
+// TestEnvelopeDedupFIFOEviction pins the bounded dedup set: at maxSeenKeys
+// the OLDEST envelope ids are evicted FIFO so the newest ones always
+// survive — a wholesale reset would let an in-flight redelivery of a recent
+// envelope re-run its side effects.
+func TestEnvelopeDedupFIFOEviction(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, newMemThreads(), &fakeTokens{}, "U1")
+	// Fill the dedup set to capacity with distinct envelope ids.
+	for i := 0; i < maxSeenKeys; i++ {
+		drive(t, l, "reaction_added", fmt.Sprintf("e-%d", i), map[string]any{})
+	}
+	// One more envelope forces the oldest (e-0) out; e-maxSeenKeys stays.
+	lastID := fmt.Sprintf("e-%d", maxSeenKeys)
+	drive(t, l, "reaction_added", lastID, map[string]any{})
+	l.seenMu.Lock()
+	oldest := l.seenOrder[0] // e-0 evicted first, so e-1 is now the head
+	size := len(l.seen)
+	l.seenMu.Unlock()
+	if size != maxSeenKeys {
+		t.Fatalf("dedup set size = %d, want %d (bounded)", size, maxSeenKeys)
+	}
+	if oldest != "e-1" {
+		t.Fatalf("oldest dedup key = %q, want e-1 (e-0 evicted first, FIFO)", oldest)
+	}
+	// The newest key must still dedup: a redelivery acks with only
+	// envelope_id (no payload) and re-runs nothing.
+	acks := drive(t, l, "slash_commands", lastID, slashPayloadFor("U2", "/plan", "o/r do it", ""))
+	if len(acks) != 1 || ackEphemeral(acks[0]) != nil {
+		t.Fatalf("recent envelope acks = %v, want a bare envelope_id (deduped) ack", acks)
+	}
+	// The evicted oldest key is no longer deduped: it is re-processed as a
+	// fresh envelope (the ephemeral rejection ack comes back nested).
+	acks = drive(t, l, "slash_commands", "e-0", slashPayloadFor("U2", "/plan", "o/r do it", ""))
+	if len(acks) != 1 || ackEphemeral(acks[0])["text"] != "not authorized" {
+		t.Fatalf("evicted envelope acks = %v, want a fresh (non-deduped) ephemeral ack", acks)
 	}
 }
 

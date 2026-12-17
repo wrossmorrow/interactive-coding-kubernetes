@@ -388,12 +388,17 @@ func wsReadFrame(r *bufio.Reader) (bool, int, []byte, error) {
 		if _, err := io.ReadFull(r, b[:]); err != nil {
 			return false, 0, nil, err
 		}
-		if b[0] != 0 {
+		// RFC 6455 §5.2: the MSB of the first extended-length byte must be
+		// zero; a set bit means the length does not fit and must be
+		// rejected, not just large.
+		if b[0]&0x80 != 0 {
 			return false, 0, nil, errors.New("slackbot: websocket frame too large")
 		}
+		var size uint64 // extended length accumulates from zero, never from the 7-bit header value
 		for _, v := range b {
-			n = n<<8 | uint64(v)
+			size = size<<8 | uint64(v)
 		}
+		n = size
 	}
 	if n > maxWSFrameBytes {
 		return false, 0, nil, errors.New("slackbot: websocket frame too large")

@@ -834,3 +834,35 @@ func TestSlackSocketEnabledWiring(t *testing.T) {
 		t.Fatalf("slackbot.New(unconfigured) = (%v, %v), want (nil, nil)", l, err)
 	}
 }
+
+// TestSlackThreadRoutingWarning covers the issue #533/#504 integration gap:
+// when the Slack Socket Mode inbound listener shares the notifier's thread
+// store, a webhook-only notifier or a mismatched --notify-slack-channel
+// makes the notifier re-root /plan threads and overwrite the mapping. The
+// startup warning must fire for those configurations and stay quiet for
+// coherent ones.
+func TestSlackThreadRoutingWarning(t *testing.T) {
+	cases := []struct {
+		name          string
+		listener      string
+		webhookURL    string
+		botToken      string
+		notifyChannel string
+		wantWarn      bool
+	}{
+		{"no notifier configured", "C1", "", "", "", false},
+		{"aligned bot-token notifier", "C1", "", "xoxb-x", "C1", false},
+		{"bot token without channel stays quiet", "C1", "", "xoxb-x", "", false},
+		{"mismatched channels warn", "C1", "", "xoxb-x", "C2", true},
+		{"whitespace-tolerant match", " C1 ", "", "xoxb-x", "C1", false},
+		{"webhook-only notifier warns", "C1", "https://hooks.slack.example/x", "", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			warn := slackThreadRoutingWarning(tc.listener, tc.webhookURL, tc.botToken, tc.notifyChannel)
+			if (warn != "") != tc.wantWarn {
+				t.Fatalf("slackThreadRoutingWarning(%q, %q, %q, %q) = %q, wantWarn=%v", tc.listener, tc.webhookURL, tc.botToken, tc.notifyChannel, warn, tc.wantWarn)
+			}
+		})
+	}
+}

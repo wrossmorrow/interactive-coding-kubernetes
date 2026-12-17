@@ -637,6 +637,14 @@ func main() {
 	// oauth2-proxy changes are needed and the sandbox no-new-egress invariant
 	// is untouched (the hub itself, not a sandbox, dials Slack's API host).
 	if slackSocketEnabled(hubRole, *slackAppToken, *slackChannel) {
+		// The inbound listener roots /plan threads in --slack-channel while
+		// the outbound notifier posts session events with its own transport:
+		// mismatched channels (or a webhook-only notifier, which cannot reply
+		// in-thread at all) make the notifier re-root /plan threads and
+		// overwrite the shared thread mapping — warn loudly at startup.
+		if warn := slackThreadRoutingWarning(*slackChannel, notifySlackURL, notifyBotToken, notifyChannel); warn != "" {
+			log.Printf("WARNING: %s", warn)
+		}
 		l, lerr := slackbot.New(slackbot.Config{
 			AppToken:     *slackAppToken,
 			BotToken:     *slackBotToken,
@@ -934,6 +942,33 @@ func parseHubRole(raw string) (string, error) {
 // role=all / role=ingestor tiers deliver each command exactly once).
 func slackSocketEnabled(role, appToken, channel string) bool {
 	return role != "web" && strings.TrimSpace(appToken) != "" && strings.TrimSpace(channel) != ""
+}
+
+// slackThreadRoutingWarning returns a startup warning for a Slack Socket
+// Mode configuration (issue #533) where the inbound listener and the
+// outbound notifier cannot share planner threads: the listener roots /plan
+// threads in --slack-channel, and the notifier threads session events onto
+// those roots via the shared notify.ThreadStore. If the notifier uses an
+// incoming webhook (no bot token) it cannot reply in-thread at all, and if
+// its channel differs, Slack rejects the foreign thread_ts and the
+// notifier re-roots — overwriting the mapping and silently breaking
+// planner-thread forwarding. Returns "" when the configuration is coherent
+// (no notifier configured, or an aligned bot-token notifier channel).
+func slackThreadRoutingWarning(listenerChannel, webhookURL, botToken, notifyChannel string) string {
+	listenerChannel = strings.TrimSpace(listenerChannel)
+	webhookURL = strings.TrimSpace(webhookURL)
+	botToken = strings.TrimSpace(botToken)
+	notifyChannel = strings.TrimSpace(notifyChannel)
+	if botToken == "" && webhookURL == "" {
+		return "" // no outbound notifier configured: nothing to collide with
+	}
+	if botToken == "" {
+		return fmt.Sprintf("slack socket-mode listener enabled but the outbound notifier uses an incoming webhook (set --notify-slack-bot-token): webhooks cannot reply in-thread, so the notifier will re-root /plan threads posted in %q and overwrite the shared thread mapping, breaking planner-thread forwarding", listenerChannel)
+	}
+	if notifyChannel != "" && notifyChannel != listenerChannel {
+		return fmt.Sprintf("slack socket-mode listener channel %q differs from --notify-slack-channel %q: the notifier posts session events in %q, cannot see the listener's /plan thread roots there, and will re-root them (Slack rejects the foreign thread_ts), breaking planner-thread forwarding; align the two channels", listenerChannel, notifyChannel, notifyChannel)
+	}
+	return ""
 }
 
 // buildK8sReadOnlySources wires the optional read-only Kubernetes surfaces

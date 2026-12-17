@@ -2,9 +2,11 @@ package slackbot
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -147,10 +149,10 @@ func TestSocketModeEndToEnd(t *testing.T) {
 			if op == wsOpText && fin {
 				var ack map[string]any
 				if json.Unmarshal(payloadBytes, &ack) == nil {
-					// Message envelopes ack as {"envelope_id":...}; slash
-					// commands ack as {"response_type":...,"text":...} —
+					// Message envelopes ack as {"envelope_id":...}; slash commands
+					// ack as {"envelope_id":...,"payload":{"response_type":...}} —
 					// accept either shape for this envelope.
-					if _, ok := ack["response_type"]; ok {
+					if _, ok := ack["payload"]; ok {
 						acked = true
 					}
 					if id, _ := ack["envelope_id"].(string); id == "s1" {
@@ -396,4 +398,29 @@ func TestSocketModeDialFailureRetries(t *testing.T) {
 		return opens >= 3
 	})
 	cancel()
+}
+
+// TestWsReadFrameExtendedLength pins the 64-bit extended-length decoding:
+// the length must accumulate from zero over the 8 extended bytes (not from
+// the 7-bit header value), and RFC 6455 requires rejecting the frame when
+// the MSB of the first extended-length byte is set.
+func TestWsReadFrameExtendedLength(t *testing.T) {
+	payload := bytes.Repeat([]byte("x"), 300)
+	frame := []byte{0x81, 127}
+	var lenBytes [8]byte
+	binary.BigEndian.PutUint64(lenBytes[:], uint64(len(payload)))
+	frame = append(frame, lenBytes[:]...)
+	frame = append(frame, payload...)
+	fin, op, got, err := wsReadFrame(bufio.NewReader(bytes.NewReader(frame)))
+	if err != nil {
+		t.Fatalf("wsReadFrame: %v", err)
+	}
+	if !fin || op != wsOpText || string(got) != string(payload) {
+		t.Fatalf("wsReadFrame = (fin=%v, op=%d, %d bytes), want (true, %d, %d)", fin, op, len(got), wsOpText, len(payload))
+	}
+	// MSB set in the first extended-length byte: reject per RFC 6455.
+	bad := []byte{0x81, 127, 0x80, 0, 0, 0, 0, 0, 0, 1}
+	if _, _, _, err := wsReadFrame(bufio.NewReader(bytes.NewReader(bad))); err == nil {
+		t.Fatal("wsReadFrame accepted a frame with the extended-length MSB set")
+	}
 }

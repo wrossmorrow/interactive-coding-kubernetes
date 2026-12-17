@@ -158,9 +158,11 @@ type Listener struct {
 	minHealthy time.Duration
 
 	// seenMu guards the redelivery-dedup set (Slack retries unacked
-	// envelopes).
-	seenMu sync.Mutex
-	seen   map[string]bool
+	// envelopes). seenOrder tracks insertion order so eviction drops the
+	// oldest envelope ids first (FIFO): the newest ids always survive.
+	seenMu    sync.Mutex
+	seen      map[string]bool
+	seenOrder []string
 }
 
 // New validates the configuration and builds a Listener. It returns
@@ -299,9 +301,10 @@ func commandName(raw json.RawMessage) string {
 // handleEnvelope processes one Socket Mode envelope: parse, dedup, ack, and
 // route. It runs on the connection goroutine and returns promptly — the
 // slow work (session creation, GitHub posts) runs on per-command
-// goroutines. ack writes the envelope response (a slash-command ack may
-// carry an ephemeral response_type/text for the immediate reply Slack
-// requires within 3s).
+// goroutines. ack writes the envelope response (a slash-command ack nests
+// the ephemeral response_type/text under "payload" for the immediate reply
+// Slack requires within 3s). Envelopes without an envelope_id ("hello")
+// are never acked.
 func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v any)) {
 	var env struct {
 		Type       string          `json:"type"`
@@ -323,35 +326,59 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 			ack(map[string]any{"envelope_id": env.EnvelopeID})
 			return
 		}
-		if len(l.seen) > maxSeenKeys {
-			l.seen = map[string]bool{}
+		if len(l.seen) >= maxSeenKeys {
+			// FIFO eviction: drop the oldest envelope id so the newest ids
+			// always survive. A wholesale reset would discard recent ids and
+			// let an in-flight redelivery re-run side effects (duplicate
+			// GitHub comments / planner prompts).
+			delete(l.seen, l.seenOrder[0])
+			l.seenOrder = l.seenOrder[1:]
 		}
 		l.seen[env.EnvelopeID] = true
+		l.seenOrder = append(l.seenOrder, env.EnvelopeID)
 		l.seenMu.Unlock()
+	}
+	// ackEnvelope sends the envelope response. Envelopes without an
+	// envelope_id ("hello" frames) must NOT be acked: the response would
+	// carry an empty envelope_id, which Slack rejects.
+	ackEnvelope := func(v any) {
+		if env.EnvelopeID != "" {
+			ack(v)
+		}
 	}
 	switch env.Type {
 	case "hello", "interactive":
-		// hello: connection established (nothing to do). interactive: not
-		// used by the v1 command set.
-		ack(map[string]any{"envelope_id": env.EnvelopeID})
+		// hello: connection established (nothing to do — and no envelope_id
+		// to ack). interactive: not used by the v1 command set.
+		ackEnvelope(map[string]any{"envelope_id": env.EnvelopeID})
 	case "slash_commands":
 		var sp slashPayload
 		if json.Unmarshal(env.Payload, &sp) != nil {
-			ack(map[string]any{"envelope_id": env.EnvelopeID})
+			ackEnvelope(map[string]any{"envelope_id": env.EnvelopeID})
 			return
+		}
+		// Slash-command acks must nest the response under "payload"
+		// ({"envelope_id": …, "payload": {"response_type": …, "text": …}}):
+		// a top-level response_type/text is ignored by Slack, so the
+		// user-visible ephemeral reply would never render.
+		slashAck := func(text string) {
+			ackEnvelope(map[string]any{
+				"envelope_id": env.EnvelopeID,
+				"payload":     map[string]any{"response_type": "ephemeral", "text": text},
+			})
 		}
 		name := commandName(sp.Command)
 		switch {
 		case !l.allowed[sp.UserID]:
 			// Fail-closed: an empty allowlist lands here too.
 			l.logf("slackbot: rejecting /%s from non-allowlisted user", name)
-			ack(map[string]any{"envelope_id": env.EnvelopeID, "response_type": "ephemeral", "text": "not authorized"})
+			slashAck("not authorized")
 		case name != "plan" && name != "solve" && name != "fix":
-			ack(map[string]any{"envelope_id": env.EnvelopeID, "response_type": "ephemeral", "text": "unknown command; supported: /plan, /solve, /fix"})
+			slashAck("unknown command; supported: /plan, /solve, /fix")
 		default:
 			// Ack immediately (Slack's 3s deadline): the async work below
 			// reports progress via the root thread / response_url.
-			ack(map[string]any{"envelope_id": env.EnvelopeID, "response_type": "ephemeral", "text": "/" + name + ": working on it…"})
+			slashAck("/" + name + ": working on it…")
 			go l.runSlashCommand(ctx, sp, name)
 		}
 	case "events_api":
@@ -361,10 +388,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 			Event *messageEvent `json:"event"`
 		}
 		if json.Unmarshal(env.Payload, &wrapper) != nil || wrapper.Event == nil {
-			ack(map[string]any{"envelope_id": env.EnvelopeID})
+			ackEnvelope(map[string]any{"envelope_id": env.EnvelopeID})
 			return
 		}
-		ack(map[string]any{"envelope_id": env.EnvelopeID})
+		ackEnvelope(map[string]any{"envelope_id": env.EnvelopeID})
 		ev := *wrapper.Event
 		if isBotMessage(ev) {
 			return // no self-talk loops
@@ -376,7 +403,7 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 	default:
 		// Unknown envelope type: ack it so Slack stops retrying (an
 		// unacked envelope is redelivered until its retry budget runs out).
-		ack(map[string]any{"envelope_id": env.EnvelopeID})
+		ackEnvelope(map[string]any{"envelope_id": env.EnvelopeID})
 	}
 }
 
