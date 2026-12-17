@@ -68,6 +68,14 @@ type Config struct {
 	// StreamKeepaliveInterval is the interval for SSE keepalive comments
 	// emitted on active /api/events streams. Zero means the default (25s).
 	StreamKeepaliveInterval time.Duration
+	// TurnReportURL is the session-hub base URL the daemon POSTs turn-end
+	// signals to on every pi RPC turn end (issue #554): one attempt at
+	// {TurnReportURL}/internal/sessions/{SessionID}/turn-end with the
+	// per-session daemon token. Empty disables the signal entirely.
+	TurnReportURL string
+	// TurnReportToken is the bearer for turn-end signals (the per-session
+	// daemon token, same value the hub verifies on the ingest paths).
+	TurnReportToken string
 }
 
 // Server serves the headless per-sandbox HTTP/SSE API consumed by session-hub.
@@ -90,6 +98,11 @@ type Server struct {
 	history   []sessions.ResourceSample
 	unblessed []sessions.ResourceSample
 	seen      map[string]bool
+
+	// turnReportMu guards the one-shot turn-end failure log (issue #554).
+	turnReportMu        sync.Mutex
+	turnReportErrLogged bool
+	turnHTTPClient      *http.Client
 }
 
 // NewServer constructs a headless sessiond Server.
@@ -104,13 +117,15 @@ func NewServer(rpc *pirpc.Client, cfg Config) *Server {
 		cfg.StreamKeepaliveInterval = defaultStreamKeepaliveInterval
 	}
 	s := &Server{
-		rpc:        rpc,
-		cfg:        cfg,
-		startedAt:  time.Now(),
-		onShutdown: cfg.OnShutdown,
+		rpc:            rpc,
+		cfg:            cfg,
+		startedAt:      time.Now(),
+		onShutdown:     cfg.OnShutdown,
+		turnHTTPClient: &http.Client{Timeout: turnEndTimeout},
 	}
 	cfg.Uploader.SetSource(s.SessionRef)
 	cfg.Uploader.SetWorkDir(cfg.WorkDir)
+	s.wireAgentEndHook()
 	return s
 }
 

@@ -253,6 +253,11 @@ func main() {
 		Uploader:    uploader,
 		OnShutdown:  triggerShutdown,
 		Metrics:     metrics,
+		// Turn-end signals (issue #554) ride the same hub ingest path and
+		// per-session daemon bearer (PI_SESSIOND_TOKEN, or the
+		// pre-#407 SESSION_HUB_TOKEN fallback in local/dev mode).
+		TurnReportURL:   hubURL,
+		TurnReportToken: authToken,
 	})
 
 	if uploader.Enabled() {

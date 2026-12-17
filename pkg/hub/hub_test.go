@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 	"github.com/wrossmorrow/k8s-agents/ui"
@@ -531,4 +532,106 @@ func TestThinkingLevelCreateSpawnFlush(t *testing.T) {
 	// Let the detached spawn settle so its daemon is fully up (and later
 	// stopped by CloseAll) before TempDir cleanup runs (issue #348).
 	waitForActive(t, ts.URL, offCreated.SessionID)
+}
+
+// TestPlannerTurnEndEventE2E verifies the full daemon → hub turn-end signal
+// chain (issue #554): a planner session running fake-pi (which emits
+// agent_end at turn end) makes pi-sessiond POST the turn-end signal to the
+// hub's internal ingest path, and the hub publishes a planner_turn_end event
+// carrying the session id and repo.
+func TestPlannerTurnEndEventE2E(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	sessiondBin := buildSessiondBin(t)
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workRoot := t.TempDir()
+	fakePi := filepath.Join(repoRoot(t), "testdata", "fake-pi.mjs")
+
+	var hubSrv *hub.Server
+	spawner := hub.NewLocalSpawner(hub.LocalSpawnerConfig{
+		SessiondBin:      sessiondBin,
+		WorkRoot:         workRoot,
+		PiBin:            "node",
+		PiArgs:           fakePi,
+		FlushIntervalSec: 60,
+		OnExit: func(id string) {
+			if hubSrv != nil {
+				hubSrv.NotifyExit(id)
+			}
+		},
+	})
+	defer func() { _ = spawner.CloseAll() }()
+
+	hubSrv = hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		Catalog: piconfig.DefaultCatalog(),
+		UIFS:    ui.FS(),
+	})
+	ts := httptest.NewServer(hubSrv.Routes())
+	defer ts.Close()
+	hubSrv.SetHubBaseURL(ts.URL)
+
+	// 1. CREATE a planner session.
+	resp := postJSON(t, ts.URL+"/api/sessions", map[string]any{
+		"kind":      "planner",
+		"name":      "plan-e2e",
+		"repo":      "wrossmorrow/k8s-agents",
+		"toolchain": "golang",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create status = %d: %s", resp.StatusCode, string(b))
+	}
+	var created sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	id := created.SessionID
+	waitForActive(t, ts.URL, id)
+
+	// 2. Run one turn; fake-pi ends it with agent_end, which must reach the
+	// event log as planner_turn_end.
+	cmdResp := postJSON(t, ts.URL+"/s/"+id+"/api/cmd", map[string]any{"type": "prompt", "message": "plan the thing"})
+	if cmdResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(cmdResp.Body)
+		t.Fatalf("prompt status = %d: %s", cmdResp.StatusCode, string(b))
+	}
+	_ = cmdResp.Body.Close()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		evs, err := hubSrv.EventLog().List(context.Background(), events.EventFilter{
+			Type: "planner_turn_end", SessionID: id, Limit: 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs) >= 1 {
+			var p struct {
+				Type      string `json:"type"`
+				Repo      string `json:"repo"`
+				SessionID string `json:"session_id"`
+			}
+			if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+				t.Fatal(err)
+			}
+			if p.Type != "planner_turn_end" || p.SessionID != id || p.Repo != "wrossmorrow/k8s-agents" {
+				t.Fatalf("unexpected planner_turn_end payload: %s", evs[0].Payload)
+			}
+			if evs[0].Repo != "wrossmorrow/k8s-agents" {
+				t.Fatalf("event repo = %q, want wrossmorrow/k8s-agents", evs[0].Repo)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for planner_turn_end for session %s", id)
 }

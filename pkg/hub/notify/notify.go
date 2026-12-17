@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"net/http"
@@ -49,7 +50,7 @@ import (
 // "needs-attention,egress_denied,deployment_updated"). needs-attention and
 // closed are predicates on session_updated events (the session status must
 // match); egress_denied, deployment_updated, pr_opened, pr_review, pr_merged,
-// and issue_created, and solve_started gate whole event types.
+// issue_created, solve_started, and planner_turn_end gate whole event types.
 const (
 	FilterNeedsAttention    = "needs-attention"
 	FilterClosed            = "closed"
@@ -60,6 +61,7 @@ const (
 	FilterPRMerged          = "pr_merged"
 	FilterIssueCreated      = "issue_created"
 	FilterSolveStarted      = "solve_started"
+	FilterPlannerTurnEnd    = "planner_turn_end"
 	DefaultDedupCooldown    = 10 * time.Minute
 	DefaultDeliverTimeout   = 10 * time.Second
 	DefaultRetryBaseDelay   = 1 * time.Second
@@ -118,8 +120,9 @@ type Config struct {
 	SlackAPIBaseURL string
 	// Filters is the comma-separated allowlist ("needs-attention",
 	// "closed", "egress_denied", "deployment_updated", "pr_opened",
-	// "pr_review", "pr_merged", "issue_created", "solve_started"). Empty = all recognized filters;
-	// unrecognized tokens are ignored (logged).
+	// "pr_review", "pr_merged", "issue_created", "solve_started",
+	// "planner_turn_end"). Empty = all recognized filters; unrecognized
+	// tokens are ignored (logged).
 	Filters string
 	// PublicURL is the hub public base URL (SESSION_PUBLIC_URL); when set,
 	// session events carry a deep link to the hub session view.
@@ -272,7 +275,7 @@ func parseFilters(raw string) map[string]bool {
 	f := map[string]bool{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted} {
+		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd} {
 			f[tok] = true
 		}
 		return f
@@ -283,7 +286,7 @@ func parseFilters(raw string) map[string]bool {
 			continue
 		}
 		switch tok {
-		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted:
+		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd:
 			f[tok] = true
 		default:
 			log.Printf("notify: ignoring unrecognized filter %q", tok)
@@ -344,6 +347,7 @@ type fields struct {
 	additions   int    // added lines (pr_merged)
 	deletions   int    // deleted lines (pr_merged)
 	linkedIssue int    // issue number stitched from pr_opened's head branch bot/issue-<N> (issue #553; 0 = none)
+	summary     string // final-assistant-message excerpt (planner_turn_end, issue #554)
 
 	// issue_created fields (issue #550)
 	issueTitle string // issue title
@@ -420,6 +424,14 @@ func threadKey(ev events.Event, f fields) string {
 				return "issue:" + repo + "#" + strconv.Itoa(f.issueNumber)
 			}
 		}
+	case "planner_turn_end":
+		// Thread under the planner session key (issue #554): the /plan root
+		// slackbot.runPlan records for the session, so every turn summary
+		// replies into the conversation the /plan started; unmapped (no root
+		// recorded), it roots like the other session keys.
+		if f.sessionID != "" {
+			return f.sessionID
+		}
 	}
 	return ""
 }
@@ -453,8 +465,21 @@ func prDedupIdentity(ev events.Event, f fields) string {
 		if id := firstNonEmpty(f.repo, ev.Repo); id != "" && f.issueNumber > 0 {
 			return id + "#i" + strconv.Itoa(f.issueNumber)
 		}
+	case "planner_turn_end":
+		// Issue #554: a short summary discriminator keeps two consecutive
+		// planner turns (distinct final messages) from collapsing onto one
+		// dedup key within the cooldown; identical repeats still dedup.
+		return turnSummaryDiscriminator(f.summary)
 	}
 	return ""
+}
+
+// turnSummaryDiscriminator hashes the turn summary into a short hex token for
+// the dedup key (issue #554).
+func turnSummaryDiscriminator(summary string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(summary))
+	return strconv.FormatUint(h.Sum64(), 16)
 }
 
 // dedupIdentity prefers the session id, falling back to the issue number
@@ -667,6 +692,25 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			repo:        firstNonEmpty(p.Repo, ev.Repo),
 			issueNumber: p.IssueNumber,
 			sessionID:   firstNonEmpty(p.SessionID, ev.SessionID),
+		}
+		f.link = n.sessionLink(f.sessionID)
+		return f, true
+	case "planner_turn_end":
+		if !n.filters[FilterPlannerTurnEnd] {
+			return fields{}, false
+		}
+		var p struct {
+			Repo      string `json:"repo"`
+			SessionID string `json:"session_id"`
+			Summary   string `json:"summary"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return fields{}, false
+		}
+		f := fields{
+			repo:      firstNonEmpty(p.Repo, ev.Repo),
+			sessionID: firstNonEmpty(p.SessionID, ev.SessionID),
+			summary:   p.Summary,
 		}
 		f.link = n.sessionLink(f.sessionID)
 		return f, true
@@ -1217,6 +1261,17 @@ func slackPayload(eventType string, f fields) map[string]any {
 			} else {
 				lines = append(lines, fmt.Sprintf("Issue #%d", f.issueNumber))
 			}
+		}
+	case "planner_turn_end":
+		title = "Planner turn complete"
+		// The turn summary is the final assistant message excerpt: daemon-
+		// capped at 2 KB and hub-capped again, but still user/model-
+		// controlled — escape before capping and keep it well under Slack's
+		// 3000-char section limit. Flattened to one line like the other
+		// dynamic section lines (no mrkdwn line forgery). The shared tail
+		// adds the *Session:*/*Repo:* lines and the session deep link.
+		if s := strings.TrimSpace(f.summary); s != "" {
+			lines = append(lines, oneLine(slackEscape(s), 2000))
 		}
 	default:
 		title = eventType

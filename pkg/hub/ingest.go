@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -310,4 +311,95 @@ func (s *Server) handleInternalCompose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+// maxTurnEndBodyBytes caps the turn-end signal body (issue #554): the payload
+// is a tiny fixed-shape object plus a ≤2 KB summary, so 8 KB leaves generous
+// headroom while keeping the daemon-facing surface from growing unbounded.
+const maxTurnEndBodyBytes = 8 << 10
+
+// maxTurnEndSummaryBytes defensively caps the daemon-reported summary before
+// it enters the event payload; pi-sessiond caps at the same bound, and the
+// notifier caps once more before Slack.
+const maxTurnEndSummaryBytes = 2 << 10
+
+// turnEndRequest is the body of POST /internal/sessions/{id}/turn-end
+// (issue #554): pi-sessiond's per-turn signal. Summary is the best-effort
+// excerpt of the final assistant message (empty when the daemon could not
+// capture it).
+type turnEndRequest struct {
+	Type    string `json:"type"`
+	Summary string `json:"summary"`
+}
+
+// handleInternalTurnEnd accepts pi-sessiond's turn-end signal
+// (POST /internal/sessions/{id}/turn-end, issue #554) and publishes a
+// planner_turn_end hub event — but only for planner sessions, so interactive
+// sessions never touch the event log. The daemon is the uploader, the hub is
+// the sole event-log writer (the ingest invariant). Auth mirrors
+// authenticateInternal (per-session daemon token); the endpoint is inert for
+// unknown sessions (404, never creating records), and publishing is
+// fail-open via publishEvent.
+func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.authenticateInternal(w, r, id) {
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTurnEndBodyBytes))
+	if err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	var req turnEndRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid json body: " + err.Error()})
+		return
+	}
+	if req.Type != "turn_end" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "unsupported event type"})
+		return
+	}
+	meta, err := s.state.Get(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if meta == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if meta.SessionKind != sessions.KindPlanner {
+		// The signal is accepted but inert: only planner turns post to Slack.
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "published": false})
+		return
+	}
+	b, err := json.Marshal(map[string]any{
+		"type":       "planner_turn_end",
+		"repo":       meta.Repo,
+		"session_id": id,
+		"summary":    capTurnEndSummary(req.Summary),
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	s.publishEvent(events.Event{Type: "planner_turn_end", Repo: meta.Repo, SessionID: id, Payload: json.RawMessage(b)})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "published": true})
+}
+
+// capTurnEndSummary truncates a daemon-reported turn summary to
+// maxTurnEndSummaryBytes on a rune boundary.
+func capTurnEndSummary(s string) string {
+	if len(s) <= maxTurnEndSummaryBytes {
+		return s
+	}
+	cut := maxTurnEndSummaryBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
