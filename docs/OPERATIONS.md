@@ -172,8 +172,9 @@ kubectl -n session-system create secret generic slack-app \
 
 Key names default to `bot-token` / `app-token` and are configurable via
 `notify.slack.botTokenSecretKey` / `notify.slack.appTokenSecretKey`. The
-render fails when `botTokenSecret` is set without `channel`, or
-`appTokenSecret` without `allowedUsers` or without `channel`/
+render fails when `botTokenSecret` is set without `channel`, `channel` is set
+with no token secret at all (the Go notifier rejects a channel without a bot
+token), or `appTokenSecret` without `allowedUsers` or without `channel`/
 `listenerChannel` — the half-configured listener is never shipped.
 
 **Split-topology placement rule.** The wiring lands on the **ingestor**
@@ -193,7 +194,14 @@ ingestor tier — the ingestor presents it, the web replica only serves
 `/internal/sessions` when its own copy matches. `webInternalUrl` without the
 secret fails the render, and the URL must target the web tier's internal
 listener port, which only exists when `service.internalPort` is set (the
-`:8788` example above assumes `service.internalPort: 8788`).
+`:8788` example above assumes `service.internalPort: 8788`). The ingestor
+Deployment runs in the **release namespace**, so with
+`networkPolicy.enabled: true` that namespace must be allowed on the web
+pods' internal port; the chart auto-includes it in the internal-ingress rule
+whenever `webInternalUrl` is set (mirroring the sandboxNamespace
+auto-include). Without the auto-include you would need
+`networkPolicy.internalIngressNamespaces` to name the release namespace
+yourself, or every ingestor→web dispatch is silently dropped.
 
 ## agentrunner-egress-proctor v0.8.0 CRD upgrade runbook
 

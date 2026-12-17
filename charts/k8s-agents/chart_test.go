@@ -2082,6 +2082,80 @@ func TestSlackGuardAppTokenRequiresChannel(t *testing.T) {
 	}
 }
 
+// TestNetworkPolicyWebInternalUrlAutoIncludesReleaseNamespace proves the
+// ingestor→web dispatch path (webInternalUrl) is not silently dropped when
+// networkPolicy.enabled=true: the web pods' internal-ingress rule auto-
+// includes the release namespace, where the ingestor Deployment runs
+// (#538 review fix, mirroring the sandboxNamespace auto-include).
+func TestNetworkPolicyWebInternalUrlAutoIncludesReleaseNamespace(t *testing.T) {
+	out := renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "networkPolicy.publicIngressNamespaces={envoy-gateway-system}",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch",
+	)
+	block := networkPolicyBlock(t, out)
+	if !strings.Contains(block, "kubernetes.io/metadata.name: session-system") {
+		t.Errorf("webInternalUrl should auto-include the release namespace in the internal rule, got:\n%s", block)
+	}
+	if !strings.Contains(block, "port: 8788") {
+		t.Errorf("expected internal port 8788 in the NetworkPolicy, got:\n%s", block)
+	}
+	// Without webInternalUrl the release namespace must NOT be auto-included
+	// (behavior stays untouched for installs that do not use the dispatch).
+	out = renderChart(t,
+		"--set", "networkPolicy.enabled=true",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "service.internalPort=8788",
+	)
+	block = networkPolicyBlock(t, out)
+	if strings.Contains(block, "kubernetes.io/metadata.name: session-system") {
+		t.Errorf("release namespace should not be auto-included without webInternalUrl, got:\n%s", block)
+	}
+}
+
+// TestSlackGuardChannelRequiresTokenSecret proves the symmetric render guard:
+// notify.slack.channel with neither botTokenSecret nor appTokenSecret ships a
+// SESSION_NOTIFY_SLACK_CHANNEL no notifier can consume (the Go side rejects a
+// channel without a bot token), so the render must fail like the sibling
+// half-configuration guards (#538 review fix).
+func TestSlackGuardChannelRequiresTokenSecret(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.channel=C123").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with channel and no token secret to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "notify.slack.channel requires notify.slack.botTokenSecret") {
+		t.Errorf("expected channel/token-secret guard error, got:\n%s", out)
+	}
+	// botTokenSecret with the channel is the valid pairing (no guard).
+	out, err = exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.botTokenSecret=slack-bot",
+		"--set", "notify.slack.channel=C123").CombinedOutput()
+	if err != nil {
+		t.Fatalf("botTokenSecret + channel should render cleanly: %v\n%s", err, out)
+	}
+	// appTokenSecret + channel is also valid (the listener falls back to the
+	// notify channel), even without a bot token.
+	_, err = exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "notify.slack.channel=C123").CombinedOutput()
+	if err != nil {
+		t.Fatalf("appTokenSecret + channel should render cleanly: %v", err)
+	}
+}
+
 // TestWebInternalUrlGuardRequiresDispatchToken proves the render refuses
 // webInternalUrl without webInternalDispatchTokenSecret: SESSION_HUB_WEB_INTERNAL_URL
 // alone makes every ingestor→web dispatch fail (the DispatchClient bearer and

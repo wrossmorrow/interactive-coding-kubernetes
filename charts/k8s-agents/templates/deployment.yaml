@@ -167,6 +167,13 @@
 {{- if and .appTokenSecret (not (or .channel .listenerChannel)) }}
 {{ fail "notify.slack.appTokenSecret requires notify.slack.channel (or notify.slack.listenerChannel): the Go listener binds its channel to SLACK_CHANNEL and stays fully inert without one" }}
 {{- end }}
+{{- /* #538 review: the symmetric guard. A channel with no token secret at all
+       renders SESSION_NOTIFY_SLACK_CHANNEL that no notifier can consume — the
+       Go side rejects channel-without-bot-token, and the flag help calls it a
+       startup config error — so fail at render like the sibling guards. */}}
+{{- if and .channel (not .botTokenSecret) (not .appTokenSecret) }}
+{{ fail "notify.slack.channel requires notify.slack.botTokenSecret (the --notify-slack-channel flag treats a channel without a bot token as a startup config error; set appTokenSecret if the channel only feeds the Socket Mode listener fallback)" }}
+{{- end }}
 {{- end }}
 {{- /* Issue #534 review: SESSION_HUB_WEB_INTERNAL_URL alone makes every
        ingestor→web dispatch fail — the ingestor's DispatchClient presents

@@ -228,7 +228,9 @@ notify:
     appTokenSecret: ""
     appTokenSecretKey: app-token
     # Target channel for chat.postMessage (e.g. C0123456789 or #ops); required
-    # with botTokenSecret (render fails otherwise).
+    # with botTokenSecret (render fails otherwise). A channel with neither
+    # botTokenSecret nor appTokenSecret also fails the render: the Go notifier
+    # rejects a channel without a bot token (#538 review).
     channel: ""
     # Channel the Socket Mode command listener binds to (SLACK_CHANNEL, the
     # Go --slack-channel flag — distinct from SESSION_NOTIFY_SLACK_CHANNEL).
@@ -251,6 +253,9 @@ notify:
 # webInternalUrl requires webInternalDispatchTokenSecret (render fails
 # otherwise): the DispatchClient presents SESSION_INTERNAL_DISPATCH_TOKEN and
 # the web replica serves /internal/sessions only when its own copy matches.
+# With networkPolicy.enabled the release namespace (where the ingestor runs)
+# is auto-included in the web pods' internal-ingress rule so the dispatch
+# path is never silently dropped.
 webInternalUrl: ""
 # Name of an existing Secret whose webInternalDispatchTokenKey holds the
 # bearer shared by BOTH tiers as SESSION_INTERNAL_DISPATCH_TOKEN (web tier

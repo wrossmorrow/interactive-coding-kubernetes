@@ -4,6 +4,14 @@
 {{- if .Values.sandboxNamespace }}
 {{- $internalNamespaces = concat $internalNamespaces (list .Values.sandboxNamespace) }}
 {{- end }}
+{{- /* Review #538: the ingestor→web dispatch (webInternalUrl, issue #532) POSTs
+       from the ingestor Deployment — which runs in the release namespace — to
+       the web tier's internal port. The release namespace must therefore be
+       covered by the internal rule, so auto-include it whenever webInternalUrl
+       is set (deduplicated, mirroring the sandboxNamespace auto-include). */}}
+{{- if .Values.webInternalUrl }}
+{{- $internalNamespaces = concat $internalNamespaces (list .Release.Namespace) }}
+{{- end }}
 {{- $internalNamespaces = uniq $internalNamespaces }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
