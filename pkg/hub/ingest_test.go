@@ -1023,3 +1023,154 @@ func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
 		t.Fatalf("after daemon flush: LastEgressEscalationRef=%q; want agentrun/escalation-0", got.LastEgressEscalationRef)
 	}
 }
+
+// ---------- solve_started event (issue #551) ----------
+
+// TestIngestPublishesSolveStarted verifies the solve_started emission on the
+// first metadata.json ingest of a write-branch session: exactly one event
+// for a newly seen issue-linked write-branch session, none on re-ingest of a
+// known session, and none for other session kinds or issue-less write-branches.
+func TestIngestPublishesSolveStarted(t *testing.T) {
+	t.Parallel()
+
+	putMeta := func(t *testing.T, base, sid, tok string, meta map[string]any) {
+		t.Helper()
+		b, _ := json.Marshal(meta)
+		req, _ := http.NewRequest(http.MethodPut, base+"/internal/sessions/"+sid+"/objects/metadata.json", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ingest status = %d", resp.StatusCode)
+		}
+	}
+
+	t.Run("write-branch first ingest emits once, re-ingest silent", func(t *testing.T) {
+		t.Parallel()
+		const sid = "sess-solve-start-1"
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := hub.NewServer(hub.Config{
+			Store: store,
+			TokenLookup: func(id string) (string, bool) {
+				if id == sid {
+					return "tok-solve-start", true
+				}
+				return "", false
+			},
+		})
+		ts := httptest.NewServer(srv.Routes())
+		defer ts.Close()
+
+		meta := map[string]any{
+			"session_id":   sid,
+			"session_kind": sessions.KindWriteBranch,
+			"status":       sessions.StatusActive,
+			"repo":         "wrossmorrow/k8s-agents",
+			"branch":       "agentrunner/solve-1",
+			"issue_number": 42,
+		}
+		putMeta(t, ts.URL, sid, "tok-solve-start", meta)
+
+		evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "solve_started", Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs) != 1 {
+			t.Fatalf("solve_started events after first ingest = %d, want 1: %+v", len(evs), evs)
+		}
+		if evs[0].Repo != "wrossmorrow/k8s-agents" || evs[0].SessionID != sid {
+			t.Fatalf("event repo/session_id = %q/%q", evs[0].Repo, evs[0].SessionID)
+		}
+		var p struct {
+			Type        string `json:"type"`
+			Repo        string `json:"repo"`
+			IssueNumber int    `json:"issue_number"`
+			SessionID   string `json:"session_id"`
+		}
+		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Type != "solve_started" || p.Repo != "wrossmorrow/k8s-agents" ||
+			p.IssueNumber != 42 || p.SessionID != sid {
+			t.Fatalf("unexpected solve_started payload: %s", evs[0].Payload)
+		}
+
+		// Re-ingest (a periodic flush of the now-known session): no second event.
+		putMeta(t, ts.URL, sid, "tok-solve-start", meta)
+		evs, err = srv.EventLog().List(context.Background(), events.EventFilter{Type: "solve_started", Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs) != 1 {
+			t.Fatalf("solve_started events after re-ingest = %d, want 1: %+v", len(evs), evs)
+		}
+	})
+
+	cases := []struct {
+		name string
+		kind sessions.Kind
+		meta map[string]any
+	}{
+		{
+			name: "planner session emits nothing",
+			kind: sessions.KindPlanner,
+			meta: map[string]any{
+				"session_id": "s", "session_kind": "planner", "status": "active",
+				"repo": "wrossmorrow/k8s-agents", "issue_number": 42,
+			},
+		},
+		{
+			name: "interactive session emits nothing",
+			kind: sessions.KindInteractive,
+			meta: map[string]any{
+				"session_id": "s", "session_kind": "interactive", "status": "active",
+				"repo": "wrossmorrow/k8s-agents", "issue_number": 42,
+			},
+		},
+		{
+			name: "write-branch without issue number emits nothing",
+			kind: sessions.KindWriteBranch,
+			meta: map[string]any{
+				"session_id": "s", "session_kind": "write-branch", "status": "active",
+				"repo": "wrossmorrow/k8s-agents",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sid := tc.meta["session_id"].(string)
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := hub.NewServer(hub.Config{
+				Store: store,
+				TokenLookup: func(id string) (string, bool) {
+					if id == sid {
+						return "tok-solve-neg", true
+					}
+					return "", false
+				},
+			})
+			ts := httptest.NewServer(srv.Routes())
+			defer ts.Close()
+			putMeta(t, ts.URL, sid, "tok-solve-neg", tc.meta)
+
+			evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "solve_started", Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(evs) != 0 {
+				t.Fatalf("solve_started events = %d, want 0: %+v", len(evs), evs)
+			}
+		})
+	}
+}
