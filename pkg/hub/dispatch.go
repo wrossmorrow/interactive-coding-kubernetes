@@ -99,6 +99,13 @@ const (
 	// bound yet, or a reset/timeout where the request may already have
 	// been delivered).
 	DispatchCodeDaemonUnreachable = "daemon_unreachable"
+	// DispatchCodeDaemonRejected: the daemon answered 2xx but its
+	// pi-sessiond rpc result carries success=false — pi rejected the
+	// prompt (e.g. "Agent is streaming" on a busy planner) or died
+	// before acking it, so the turn never ran. The hub maps this to 502
+	// while the sandbox is still running (a busy rejection can clear on
+	// its own) or 409 when it is gone (terminal).
+	DispatchCodeDaemonRejected = "daemon_rejected"
 )
 
 // StartupTransient reports whether the failure is a startup-window
@@ -205,7 +212,7 @@ func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, internalDispatchMaxBodyBytes))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, internalDispatchMaxBodyBytes))
 	if resp.StatusCode >= 300 {
 		// The daemon answered: the request reached it (for statuses like
 		// its 504 ack timeout it may even have processed the prompt
@@ -215,6 +222,34 @@ func (s *Server) promptDaemonSession(w http.ResponseWriter, r *http.Request) {
 		// apart from the hub's own transient statuses instead of
 		// collapsing it into 502.
 		writeJSON(w, resp.StatusCode, map[string]any{"success": false, "error": fmt.Sprintf("daemon returned status %d", resp.StatusCode), "code": DispatchCodeDaemonAnswered})
+		return
+	}
+	// The daemon answered 2xx, but pi-sessiond writes the rpc result
+	// verbatim: a 200 with {"success": false} means pi rejected the
+	// prompt (e.g. "Agent is streaming" on a busy planner) or died before
+	// acking it — the turn never ran. Same delivered-vs-accepted
+	// invariant as the 504 path: propagate the rejection (with the
+	// daemon's error message) instead of reporting success:
+	//   - no Spawner running: terminal — the daemon is gone (e.g. pi died
+	//     mid-ack); retrying would spin.
+	//   - Spawner still running: 502 with the daemon_rejected code — a
+	//     busy-rejection can clear on its own during the daemon-startup
+	//     window, so the retry loop may retry it; the prompt was rejected
+	//     (not merely lost in transit), so a retry cannot duplicate it.
+	var result struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &result); err == nil && !result.Success {
+		msg := strings.TrimSpace(result.Error)
+		if msg == "" {
+			msg = "prompt was rejected by the session"
+		}
+		if s.spawner.Running(id) {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": msg, "code": DispatchCodeDaemonRejected})
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": msg, "code": DispatchCodeDaemonRejected})
 		return
 	}
 	// A dispatched prompt is a human turn: reset the anti-ping-pong wake-up
