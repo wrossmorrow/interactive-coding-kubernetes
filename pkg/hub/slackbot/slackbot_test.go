@@ -192,34 +192,61 @@ type ghComment struct {
 	Body string
 }
 
+type ghIssue struct {
+	Repo  string
+	Num   int
+	Title string
+	Body  string
+}
+
 type githubFake struct {
-	mu       sync.Mutex
-	comments []ghComment
+	mu        sync.Mutex
+	comments  []ghComment
+	issues    []ghIssue
+	errStatus int    // non-zero: serve every request with this status
+	errBody   string // error body for errStatus responses
 }
 
 func (g *githubFake) handler(t *testing.T) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Expected path: /repos/<owner>/<name>/issues/<n>/comments
+		if g.errStatus != 0 {
+			w.WriteHeader(g.errStatus)
+			_, _ = w.Write([]byte(g.errBody))
+			return
+		}
+		// Expected paths: /repos/<owner>/<name>/issues/<n>/comments and
+		// /repos/<owner>/<name>/issues (issue create).
 		segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-		if len(segs) != 6 || segs[0] != "repos" || segs[3] != "issues" || segs[5] != "comments" {
+		switch {
+		case len(segs) == 6 && segs[0] == "repos" && segs[3] == "issues" && segs[5] == "comments":
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			n, err := strconv.Atoi(segs[4])
+			if err != nil {
+				t.Errorf("non-numeric issue number in %q", r.URL.Path)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			g.mu.Lock()
+			g.comments = append(g.comments, ghComment{Repo: segs[1] + "/" + segs[2], Num: n, Body: body.Body})
+			g.mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"html_url":"https://github.com/%s/%s/issues/%s#issuecomment-1"}`, segs[1], segs[2], segs[4])
+		case len(segs) == 4 && segs[0] == "repos" && segs[3] == "issues":
+			var body struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			g.mu.Lock()
+			g.issues = append(g.issues, ghIssue{Repo: segs[1] + "/" + segs[2], Num: 1, Title: body.Title, Body: body.Body})
+			g.mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"html_url":"https://github.com/%s/%s/issues/1"}`, segs[1], segs[2])
+		default:
 			t.Errorf("unexpected github path %q", r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
-			return
 		}
-		var body struct {
-			Body string `json:"body"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		n, err := strconv.Atoi(segs[4])
-		if err != nil {
-			t.Errorf("non-numeric issue number in %q", r.URL.Path)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		g.mu.Lock()
-		g.comments = append(g.comments, ghComment{Repo: segs[1] + "/" + segs[2], Num: n, Body: body.Body})
-		g.mu.Unlock()
-		_, _ = fmt.Fprintf(w, `{"html_url":"https://github.com/%s/%s/issues/%s#issuecomment-1"}`, segs[1], segs[2], segs[4])
 	})
 }
 
@@ -227,6 +254,12 @@ func (g *githubFake) snapshot() []ghComment {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return append([]ghComment(nil), g.comments...)
+}
+
+func (g *githubFake) snapshotIssues() []ghIssue {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]ghIssue(nil), g.issues...)
 }
 
 // newTestListener wires a Listener against the fakes with short wait budgets.
@@ -922,6 +955,252 @@ func TestBangSolveUnresolvableThreadRepliesInThread(t *testing.T) {
 		}
 		return false
 	})
+}
+
+// ---------------------------------------------------------------------------
+// in-thread !create / /create issue filing (issue #577)
+// ---------------------------------------------------------------------------
+
+func TestBangCommandCreateTokenMatch(t *testing.T) {
+	for _, tc := range []struct {
+		text, action, rest string
+		ok                 bool
+	}{
+		{"!create o/r Title here", "create", "o/r Title here", true},
+		{"!create", "create", "", true},
+		{"!createish o/r Title", "", "", false},
+		{"!create-ish o/r Title", "", "", false},
+	} {
+		action, rest, ok := bangCommand(tc.text)
+		if action != tc.action || rest != tc.rest || ok != tc.ok {
+			t.Fatalf("bangCommand(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.text, action, rest, ok, tc.action, tc.rest, tc.ok)
+		}
+	}
+}
+
+// TestBangCreateExplicitTarget: "!create <owner/repo> <title>\n<body>"
+// posts POST /repos/<repo>/issues with the split title/body and replies with
+// the new issue's html_url in the thread.
+func TestBangCreateExplicitTarget(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	gh := &githubFake{}
+	ghSrv := httptest.NewServer(gh.handler(t))
+	defer ghSrv.Close()
+	l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, newMemThreads(), &fakeTokens{token: "ghs_test"}, "U1")
+	drive(t, l, "events_api", "e-create", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "999.111", TS: "999.112",
+		Text: "!create o/r flaky ingest\nbody detail here",
+	}))
+	waitFor(t, "github issue create", func() bool { return len(gh.snapshotIssues()) == 1 })
+	iss := gh.snapshotIssues()[0]
+	want := ghIssue{Repo: "o/r", Num: 1, Title: "flaky ingest", Body: "body detail here"}
+	if iss != want {
+		t.Fatalf("issue = %+v, want %+v", iss, want)
+	}
+	waitFor(t, "issue-url reply in thread", func() bool {
+		for _, p := range slack.snapshot() {
+			if strings.Contains(p.Text, "github.com/o/r/issues/1") && p.ThreadTS == "999.111" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestBangCreateBareThreadResolution: a bare "!create Title" resolves the
+// repo via the reverse thread lookup on pr:/issue: keyed correlation roots;
+// session-keyed and uncorrelated threads get the usage error.
+func TestBangCreateBareThreadResolution(t *testing.T) {
+	for _, tc := range []struct{ name, key string }{
+		{"pr key", "pr:o/r#8"},
+		{"issue key", "issue:o/r#7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			gh := &githubFake{}
+			ghSrv := httptest.NewServer(gh.handler(t))
+			defer ghSrv.Close()
+			th := newMemThreads()
+			_ = th.Put(context.Background(), tc.key, "C1", "222.333")
+			l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
+			drive(t, l, "events_api", "e-bang-create-"+tc.key, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "222.333", TS: "222.334", Text: "!create Title from thread",
+			}))
+			waitFor(t, "thread-resolved github issue", func() bool { return len(gh.snapshotIssues()) == 1 })
+			iss := gh.snapshotIssues()[0]
+			want := ghIssue{Repo: "o/r", Num: 1, Title: "Title from thread"}
+			if iss != want {
+				t.Fatalf("issue = %+v, want %+v", iss, want)
+			}
+		})
+	}
+}
+
+// TestBangCreateUnresolvableThreadUsage: a bare !create in a session-keyed
+// or uncorrelated thread cannot resolve a repo, so the usage notice lands as
+// an in-thread postChat reply (message events carry no response_url).
+func TestBangCreateUnresolvableThreadUsage(t *testing.T) {
+	for _, tc := range []struct{ name, threadKey string }{
+		{"session-keyed thread", "sess-42"},
+		{"uncorrelated thread", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			gh := &githubFake{}
+			ghSrv := httptest.NewServer(gh.handler(t))
+			defer ghSrv.Close()
+			th := newMemThreads()
+			if tc.threadKey != "" {
+				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666")
+			}
+			l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
+			drive(t, l, "events_api", "e-create-usage-"+tc.threadKey, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "555.666", TS: "555.667", Text: "!create Title",
+			}))
+			waitFor(t, "usage error reply in thread", func() bool {
+				for _, p := range slack.snapshot() {
+					if strings.Contains(p.Text, "usage: !create") && p.ThreadTS == "555.666" {
+						return true
+					}
+				}
+				return false
+			})
+			if got := gh.snapshotIssues(); len(got) != 0 {
+				t.Fatalf("usage-error path created issues: %v", got)
+			}
+		})
+	}
+}
+
+// TestSlashCreateForm: /create works like the bang form; the synchronous ack
+// matches the working-on-it pattern and the created issue URL is replied
+// in-thread.
+func TestSlashCreateForm(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	gh := &githubFake{}
+	ghSrv := httptest.NewServer(gh.handler(t))
+	defer ghSrv.Close()
+	l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, newMemThreads(), &fakeTokens{token: "ghs_test"}, "U1")
+	payload := slashPayloadFor("U1", "/create", "o/r Title via slash", "999.111")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	acks := drive(t, l, "slash_commands", "e-slash-create", payload)
+	if len(acks) != 1 || ackEphemeral(acks[0])["text"] != "/create: working on it\u2026" {
+		t.Fatalf("acks = %v, want the working-on-it ephemeral ack", acks)
+	}
+	waitFor(t, "github issue create", func() bool { return len(gh.snapshotIssues()) == 1 })
+	waitFor(t, "issue-url reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if strings.Contains(p.Text, "github.com/o/r/issues/1") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestBangCreateRejectedForNonAllowlistedUser: the fail-closed posture holds
+// for the message form too — a non-allowlisted user's !create produces no
+// GitHub post, no planner prompt, and no Slack reply.
+func TestBangCreateRejectedForNonAllowlistedUser(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	gh := &githubFake{}
+	ghSrv := httptest.NewServer(gh.handler(t))
+	defer ghSrv.Close()
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "issue:o/r#7", "C1", "222.333")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, ghSrv.URL, d, th, &fakeTokens{token: "ghs_test"}, "U1")
+	acks := drive(t, l, "events_api", "e-create-deny", eventsAPI(messageEvent{
+		User: "U2", Channel: "C1", ThreadTS: "222.333", TS: "222.334", Text: "!create o/r Title",
+	}))
+	if len(acks) != 1 || acks[0]["envelope_id"] != "e-create-deny" {
+		t.Fatalf("acks = %v, want a single envelope ack", acks)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := gh.snapshotIssues(); len(got) != 0 {
+		t.Fatalf("non-allowlisted !create created issues: %v", got)
+	}
+	if _, prompts := d.snapshot(); len(prompts) != 0 {
+		t.Fatalf("non-allowlisted !create produced prompts: %v", prompts)
+	}
+	if got := slack.snapshot(); len(got) != 0 {
+		t.Fatalf("non-allowlisted !create produced posts: %v", got)
+	}
+}
+
+// TestBangCreateishForwardsAsPrompt: "!createish" is not the exact !create
+// token, so it keeps forwarding as a plain planner prompt.
+func TestBangCreateishForwardsAsPrompt(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "events_api", "e-createish", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "!createish o/r keep going",
+	}))
+	waitFor(t, "prompt forward", func() bool {
+		_, p := d.snapshot()
+		return len(p) == 1 && p[0].id == "sess-9" && p[0].prompt == "!createish o/r keep going"
+	})
+}
+
+func TestCreateWithoutGitHubApp(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, newMemThreads(), nil, "U1")
+	payload := slashPayloadFor("U1", "/create", "o/r Title", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-nogha-create", payload)
+	waitFor(t, "github-app-missing reply", func() bool {
+		slack.mu.Lock()
+		defer slack.mu.Unlock()
+		for _, e := range slack.ephem {
+			if strings.Contains(e, "requires a GitHub App installation token") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestCreateGitHubErrorRedactsToken: a GitHub API error whose body echoes
+// the installation token must surface redacted, never leaking the token
+// into the Slack reply.
+func TestCreateGitHubErrorRedactsToken(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	token := "gh" + "s_test_redaction" // assembled so no token-shaped literal lands in the fixture
+	gh := &githubFake{errStatus: http.StatusUnprocessableEntity, errBody: fmt.Sprintf(`{"message":"bad credentials %s"}`, token)}
+	ghSrv := httptest.NewServer(gh.handler(t))
+	defer ghSrv.Close()
+	l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, newMemThreads(), &fakeTokens{token: token}, "U1")
+	payload := slashPayloadFor("U1", "/create", "o/r Title", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-create-redact", payload)
+	waitFor(t, "redacted error reply", func() bool {
+		slack.mu.Lock()
+		defer slack.mu.Unlock()
+		for _, e := range slack.ephem {
+			if strings.Contains(e, "github issue create failed") && strings.Contains(e, "[redacted]") {
+				return true
+			}
+		}
+		return false
+	})
+	slack.mu.Lock()
+	defer slack.mu.Unlock()
+	for _, e := range slack.ephem {
+		if strings.Contains(e, token) {
+			t.Fatalf("token leaked into the error reply: %q", e)
+		}
+	}
 }
 
 func TestSolveWithoutGitHubApp(t *testing.T) {

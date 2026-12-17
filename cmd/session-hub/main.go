@@ -663,7 +663,7 @@ func main() {
 			log.Printf("slackbot disabled (config: %v)", lerr)
 		} else if l != nil {
 			l.Start(context.Background())
-			log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix)")
+			log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create)")
 		}
 	}
 	if strings.TrimSpace(*deploymentIngestToken) != "" {

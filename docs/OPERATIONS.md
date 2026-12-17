@@ -133,11 +133,14 @@ legacy webhook fallback (`notify.slackWebhookUrl` / `notify.existingSecret`):
    `chat.postMessage` (real `thread_ts` threading) instead of an incoming
    webhook. Wins over the webhook URL when both are configured.
 2. **Socket Mode command listener** (`notify.slack.appTokenSecret` +
-   `notify.slack.allowedUsers` + a channel): inbound `/plan`, `/solve` and
-   `/fix` slash commands plus planner-thread reply forwarding over an
-   outbound WebSocket. No Ingress needed (outbound to the Slack API only).
-   Fail-closed: every command from a member outside the allowlist is
-   rejected. The listener also needs a channel binding — the Go side enables
+   `notify.slack.allowedUsers` + a channel): inbound `/plan`, `/solve`,
+   `/fix` and `/create` slash commands (plus their in-thread `!solve`/
+   `!fix`/`!create` message forms) plus planner-thread reply forwarding
+   over an outbound WebSocket. No Ingress needed (outbound to the Slack API
+   only). Fail-closed: every command from a member outside the allowlist is
+   rejected. `/create` opens a new GitHub issue, so the GitHub App
+   installation must hold the `issues: write` permission for that command;
+   the listener also needs a channel binding — the Go side enables
    it only when `SLACK_CHANNEL` is set, so the chart renders `SLACK_CHANNEL`
    from `notify.slack.listenerChannel` (falling back to
    `notify.slack.channel`) and the render fails when `appTokenSecret` is set
