@@ -239,13 +239,6 @@ type Server struct {
 	// notifier is the opt-in outbound Slack notifier (issue #504); nil =
 	// disabled (no sink configured: no goroutine, no outbound traffic).
 	notifier *notify.Notifier
-
-	// notifyThreads is the Slack thread correlation mapping (issue #505)
-	// kept on the Server so request handlers can write aliases: POST
-	// /api/board/issues maps "issue:<repo>#<N>" to the planner session's
-	// /plan thread (issue #550). Nil = no store configured (alias writes
-	// are skipped).
-	notifyThreads notify.ThreadStore
 }
 
 // NewServer creates a session-hub Server.
@@ -402,9 +395,6 @@ func NewServer(cfg Config) *Server {
 	// sink is logged and never blocks startup (fail-open, matching the
 	// other optional hub surfaces). The webhook URL and the bot token are
 	// secrets: only the failure reason is ever logged.
-	// Keep the thread mapping on the Server regardless of sink config: the
-	// issue_created alias (issue #550) only needs the store, not a notifier.
-	srv.notifyThreads = cfg.NotifyThreadStore
 	if webhook, botToken, channel := strings.TrimSpace(cfg.NotifySlackWebhookURL), strings.TrimSpace(cfg.NotifySlackBotToken), strings.TrimSpace(cfg.NotifySlackChannel); webhook != "" || botToken != "" || channel != "" {
 		n, nerr := notify.New(notify.Config{
 			EventLog:        eventLog,
