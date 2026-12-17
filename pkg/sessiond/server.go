@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -341,6 +342,19 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, cmd map[string]any)
 	defer cancel()
 	res, err := s.rpc.Send(ctx, cmd)
 	if err != nil {
+		// Split Send failures into two classes the hub's dispatch
+		// passthrough can tell apart:
+		//   - deadline/cancel: the command WAS written to pi's stdin
+		//     but its ack never arrived — pi may already be
+		//     processing it, so a retry could duplicate the turn.
+		//     504 marks this post-delivery failure: never retry it.
+		//   - anything else (pi process not running, stdin write
+		//     error): the command never reached pi, so 502 marks this
+		//     pre-delivery failure as safe to retry.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			writeJSON(w, http.StatusGatewayTimeout, map[string]any{"success": false, "error": "pi rpc ack not received: " + err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
