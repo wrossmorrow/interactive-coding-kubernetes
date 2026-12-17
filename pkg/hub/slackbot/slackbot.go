@@ -703,6 +703,11 @@ func (l *Listener) postChat(ctx context.Context, payload map[string]any) (channe
 	}
 	rctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
 	defer cancel()
+	// Disable link unfurling (issue #540): session links posted here sit
+	// behind OAuth-gated hub auth, and Slack's unfurl previews render as
+	// giant billboards in the channel.
+	payload["unfurl_links"] = false
+	payload["unfurl_media"] = false
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(rctx, http.MethodPost, l.chatURL, bytes.NewReader(body))
 	if err != nil {

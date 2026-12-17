@@ -686,6 +686,11 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			payload["thread_ts"] = threadTS
 		}
 	}
+	// Disable link unfurling on both transports (issue #540): session links
+	// sit behind OAuth-gated hub auth and unfurl as giant billboards.
+	// chat.postMessage and incoming webhooks both accept these flags.
+	payload["unfurl_links"] = false
+	payload["unfurl_media"] = false
 	body, err := json.Marshal(payload)
 	if err != nil {
 		log.Printf("notify: marshal slack payload for %s: %v", ev.Type, err)

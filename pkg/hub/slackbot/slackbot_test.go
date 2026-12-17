@@ -119,9 +119,11 @@ func (s *memThreads) get(key string) ([2]string, bool) {
 
 // chatPost is one recorded chat.postMessage payload.
 type chatPost struct {
-	Channel  string `json:"channel"`
-	ThreadTS string `json:"thread_ts"`
-	Text     string `json:"text"`
+	Channel     string `json:"channel"`
+	ThreadTS    string `json:"thread_ts"`
+	Text        string `json:"text"`
+	UnfurlLinks *bool  `json:"unfurl_links"`
+	UnfurlMedia *bool  `json:"unfurl_media"`
 }
 
 type slackFake struct {
@@ -154,6 +156,13 @@ func newFakeServer(t *testing.T, slack *slackFake) *httptest.Server {
 		}
 		var p chatPost
 		_ = json.NewDecoder(r.Body).Decode(&p)
+		// Every slackbot post must disable link unfurling (issue #540).
+		if p.UnfurlLinks == nil || *p.UnfurlLinks {
+			t.Errorf("chat.postMessage unfurl_links = %v, want false", p.UnfurlLinks)
+		}
+		if p.UnfurlMedia == nil || *p.UnfurlMedia {
+			t.Errorf("chat.postMessage unfurl_media = %v, want false", p.UnfurlMedia)
+		}
 		if slack.fail {
 			_, _ = w.Write([]byte(`{"ok":false,"error":"invalid_token"}`))
 			return

@@ -1620,6 +1620,12 @@ func TestBotTokenTransportThreadsViaChatPostMessage(t *testing.T) {
 	if got, _ := stub.bodies[0]["channel"].(string); got != "C123" {
 		t.Errorf("payload channel = %q, want C123", got)
 	}
+	// Link unfurling must be disabled on the Bot Token transport (issue #540).
+	for _, k := range []string{"unfurl_links", "unfurl_media"} {
+		if v, ok := stub.bodies[0][k].(bool); !ok || v {
+			t.Errorf("payload %s = %v (%T), want false", k, stub.bodies[0][k], stub.bodies[0][k])
+		}
+	}
 	if _, ok := stub.threadTSOf(t, 0); ok {
 		t.Fatal("first event must open the root without thread_ts")
 	}
@@ -1934,5 +1940,11 @@ func TestWebhookTransportSendsNoAuthorizationHeader(t *testing.T) {
 	}
 	if _, ok := stub.bodies[0]["channel"]; ok {
 		t.Error("webhook transport payload must not carry a channel key")
+	}
+	// The incoming-webhook transport also disables link unfurling (issue #540).
+	for _, k := range []string{"unfurl_links", "unfurl_media"} {
+		if v, ok := stub.bodies[0][k].(bool); !ok || v {
+			t.Errorf("payload %s = %v (%T), want false", k, stub.bodies[0][k], stub.bodies[0][k])
+		}
 	}
 }
