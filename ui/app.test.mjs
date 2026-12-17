@@ -10827,6 +10827,67 @@ test("buildFlowDAG pills the newest in-window records-only record when the newes
   assert.equal(pilled[0].label, "v1.2.0", "the pill lands on the newest in-window record for the environment");
 });
 
+// #552 review follow-up: two environments deployed on the same release. A
+// live overlay must not lose its release node to another env's records-only
+// summary sorted earlier (records interleave across envs by updated_at), and
+// a records-only env whose newest record resolves to a taken node must show
+// no pill rather than falling through to an older in-window release.
+test("buildFlowDAG gives the live overlay pill priority over a same-release records-only pill (#552 review)", async () => {
+  const env = await flowModelEnv();
+  const tags = ["v1.1.0", "v1.0.0"];
+  const board = {
+    cards: [
+      flowMerged(31, "2025-01-02T00:00:00Z", "v1.1.0"),
+      flowMerged(30, "2025-01-01T00:00:00Z", "v1.0.0"),
+    ],
+    tags: { "alpha/repo": tags.map((t) => ({ tag: t, name: t, published_at: "", html_url: "" })) },
+    // staging's records-only entry on the shared release sorts BEFORE prod's
+    // live overlay; staging also has an older record that must stay unpilled.
+    deployments: { "alpha/repo": [
+      flowDeploySummary({ environment: "staging", tag: "v1.1.0", version: "1.1.0", updated_at: "2025-01-23T00:00:00Z" }),
+      flowDeploySummary({ environment: "staging", tag: "v1.0.0", version: "1.0.0", updated_at: "2025-01-21T00:00:00Z" }),
+      {
+        environment: "prod", version: "1.1.0", image_tag: "v1.1.0",
+        namespace: "apps", kind: "deployment", name: "alpha-repo",
+        ready_replicas: 1, desired_replicas: 1, health: "healthy",
+        observed_at: "2025-01-22T00:05:00Z",
+      },
+    ] },
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const pilled = flowNodesOf(d, "release").filter((n) => n.live);
+  assert.equal(pilled.length, 1, "exactly one pill despite the same-release records-only entry");
+  assert.equal(pilled[0].label, "v1.1.0", "the pill lands on the live overlay's release");
+  assert.equal(JSON.parse(JSON.stringify(pilled[0].live)).environment, "prod", "the live overlay keeps the pill");
+  const older = flowNodesOf(d, "release").find((n) => n.label === "v1.0.0");
+  assert.equal(older.live, undefined, "staging does not fall through to its older in-window record");
+});
+
+test("buildFlowDAG shows no pill for a records-only env whose newest record's node is already taken (#552 review)", async () => {
+  const env = await flowModelEnv();
+  const tags = ["v1.1.0", "v1.0.0"];
+  const board = {
+    cards: [
+      flowMerged(31, "2025-01-02T00:00:00Z", "v1.1.0"),
+      flowMerged(30, "2025-01-01T00:00:00Z", "v1.0.0"),
+    ],
+    tags: { "alpha/repo": tags.map((t) => ({ tag: t, name: t, published_at: "", html_url: "" })) },
+    // alpha pills v1.1.0 first; beta's newest record is the same node, so beta
+    // must claim its slot and show no pill instead of pilling v1.0.0.
+    deployments: { "alpha/repo": [
+      flowDeploySummary({ environment: "alpha", tag: "v1.1.0", version: "1.1.0", updated_at: "2025-01-23T00:00:00Z" }),
+      flowDeploySummary({ environment: "beta", tag: "v1.1.0", version: "1.1.0", updated_at: "2025-01-22T00:00:00Z" }),
+      flowDeploySummary({ environment: "beta", tag: "v1.0.0", version: "1.0.0", updated_at: "2025-01-21T00:00:00Z" }),
+    ] },
+  };
+  const d = flowDAG(env, board, "alpha/repo");
+  const pilled = flowNodesOf(d, "release").filter((n) => n.live);
+  assert.equal(pilled.length, 1, "exactly one pill painted");
+  assert.equal(pilled[0].label, "v1.1.0", "the first env to reach the node paints the pill");
+  const older = flowNodesOf(d, "release").find((n) => n.label === "v1.0.0");
+  assert.equal(older.live, undefined, "the losing env shows no pill rather than an older-release pill");
+});
+
 test("flow board renders exactly one .flow-live-pill element for four verified records (issue #549)", async () => {
   const env = await bootApp({ storedView: "flow", boardResponse: flowHistoricalBoard() });
   await waitFor(() => flowNodeEls(env).filter((n) => n.getAttribute("data-node-kind") === "deployed").length === 4, { what: "flow nodes" });

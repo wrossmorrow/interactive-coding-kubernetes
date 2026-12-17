@@ -587,26 +587,38 @@ function buildFlowDAG(boardData, repo, opts) {
     if (d && typeof d === "object" && flowDeployIsLive(d)) liveEnvs.add(String(d.environment || "").trim());
   }
   const pilledEnvs = new Set();
-  for (const d of depSummaries) {
-    if (!d || typeof d !== "object") continue;
+  // Two-pass ordering (#552 review): live overlays first. A live summary is
+  // authoritative for the release currently running, so pill pass runs before
+  // records-only pass — otherwise another env's records-only summary on the
+  // same release (records interleave across envs by updated_at) could pill
+  // the node first and silently drop the live pill. An occupied node then
+  // claims the env slot: an env whose newest summary resolves to a taken node
+  // shows no pill rather than falling through to older in-window records and
+  // painting a wrong-release pill. Only an unresolvable node (no release in
+  // the window) falls through without burning the slot.
+  const pillSummary = (d, isLive) => {
     const env = String(d.environment || "").trim();
-    if (!env) continue;
-    const isLive = flowDeployIsLive(d);
-    if (!isLive && (liveEnvs.has(env) || pilledEnvs.has(env))) continue;
+    if (!env) return;
+    if (!isLive && (liveEnvs.has(env) || pilledEnvs.has(env))) return;
     const running = String(d.version || "").trim();
     const image = String(d.image_tag || "").trim();
     const tag = flowResolveTag([d.tag, running, image], releaseNodeByTag);
     const node = tag ? releaseNodeByTag.get(tag) : null;
-    if (!node || node.live) continue;
-    // Claim the env slot only once a pill is actually painted, so an
-    // unresolvable record does not suppress older in-window records (#552 review).
+    if (!node) return;
     if (!isLive) pilledEnvs.add(env);
+    if (node.live) return;
     node.live = {
       tone: flowDeployTone(d),
       running: running || image,
       environment: env,
       live: isLive,
     };
+  };
+  for (const d of depSummaries) {
+    if (d && typeof d === "object" && flowDeployIsLive(d)) pillSummary(d, true);
+  }
+  for (const d of depSummaries) {
+    if (d && typeof d === "object" && !flowDeployIsLive(d)) pillSummary(d, false);
   }
 
   // Merged PRs fan into their epoch's audit node when one exists, else
