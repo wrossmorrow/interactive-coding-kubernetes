@@ -10748,6 +10748,75 @@ test("buildFlowDAG drops a v-prefix-only mismatch from the deployed node title (
   assert.equal(JSON.parse(JSON.stringify(flowNodesOf(d, "release").find((n) => n.label === "v0.0.74"))).live.running, "0.0.74");
 });
 
+// issue #549: a repo posting a deployment record per release (four verified
+// records, v0.0.78…v0.0.81, env prod) with a live overlay on the newest
+// record must paint exactly one LIVE pill — historical records neither pill
+// nor render readiness badges / "· running" suffixes.
+const flowHistoricalBoard = () => {
+  const tags = ["v0.0.81", "v0.0.80", "v0.0.79", "v0.0.78"];
+  const board = {
+    cards: tags.map((t, i) => flowMerged(41 + i, `2025-01-0${i + 1}T00:00:00Z`, t)),
+    tags: { "alpha/repo": tags.map((t) => ({ tag: t, name: t, published_at: "", html_url: "" })) },
+    deployments: { "alpha/repo": tags.map((t, i) => flowDeploySummary({
+      tag: t, version: t.slice(1), updated_at: `2025-01-2${5 - i}T00:00:00Z`,
+    })) },
+  };
+  board.deployments["alpha/repo"][0] = flowDeploySummary({
+    tag: "v0.0.81", version: "0.0.81", image_tag: "0.0.81",
+    health: "healthy", ready_replicas: 2, desired_replicas: 2,
+    namespace: "apps", kind: "deployment", name: "alpha-repo",
+    observed_at: "2025-01-22T00:00:00Z", updated_at: "2025-01-22T00:00:00Z",
+  });
+  return board;
+};
+
+test("buildFlowDAG paints exactly one LIVE pill across four verified records (issue #549)", async () => {
+  const env = await flowModelEnv();
+  const board = flowHistoricalBoard();
+  const d = flowDAG(env, board, "alpha/repo");
+  const rels = flowNodesOf(d, "release");
+  assert.equal(rels.length, 4, "four release bands");
+  const pilled = rels.filter((n) => n.live);
+  assert.equal(pilled.length, 1, "exactly one release node carries the pill");
+  assert.equal(pilled[0].label, "v0.0.81", "the pill lands on the running release");
+  const dep = flowNodesOf(d, "deployed");
+  assert.equal(dep.length, 4, "four deployed nodes");
+  for (const node of dep) {
+    const tag = node.id.split(":").pop();
+    if (tag === "v0.0.81") {
+      assert.equal(node.badge, "2/2", "the live overlay keeps the readiness badge");
+      assert.equal(node.title, "v0.0.81 → prod", "v-prefix-only difference drops the suffix");
+      continue;
+    }
+    assert.equal(node.badge, "", "historical nodes carry no readiness badge");
+    assert.equal(node.title, `${tag} → prod`, `historical node title has no "· running" suffix: ${node.title}`);
+    assert.equal(node.live, undefined, "deployed nodes never carry pill state");
+  }
+  // Records-only fallback: strip the live overlay — the NEWEST record for
+  // the environment pills, the older three stay unpilled.
+  const recordsOnly = flowHistoricalBoard();
+  recordsOnly.deployments["alpha/repo"][0] = flowDeploySummary({ tag: "v0.0.81", version: "0.0.81" });
+  const d2 = flowDAG(env, recordsOnly, "alpha/repo");
+  const pilled2 = flowNodesOf(d2, "release").filter((n) => n.live);
+  assert.equal(pilled2.length, 1, "the newest records-only summary pills");
+  assert.equal(pilled2[0].label, "v0.0.81", "the newest record for the environment is the pill");
+});
+
+test("flow board renders exactly one .flow-live-pill element for four verified records (issue #549)", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: flowHistoricalBoard() });
+  await waitFor(() => flowNodeEls(env).filter((n) => n.getAttribute("data-node-kind") === "deployed").length === 4, { what: "flow nodes" });
+  const pills = [];
+  const walk = (n) => {
+    if (n.getAttribute && n.classList && n.classList.contains("flow-live-pill")) pills.push(n);
+    for (const c of n.children || []) if (c && c.tagName) walk(c);
+  };
+  walk(env.element("#flow-view"));
+  assert.equal(pills.length, 1, "exactly one LIVE pill painted");
+  const pillNode = pills[0].closest(".flow-node");
+  assert.equal(pillNode.getAttribute("data-node-kind"), "release", "the pill sits on the running release node");
+  assert.ok(pillNode.getAttribute("data-node-id").endsWith("v0.0.81"), "the pill names the running release");
+});
+
 test("buildFlowDAG emits zero deployed nodes/edges and byte-identical output without deployment data (issue #498)", async () => {
   const env = await flowModelEnv();
   const board = flowDeployBoard();

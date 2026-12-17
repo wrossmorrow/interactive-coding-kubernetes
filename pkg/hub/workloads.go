@@ -88,6 +88,17 @@ func mergeLiveVersion(tag, running string) string {
 	return running
 }
 
+// workloadMatchesTag reports whether an observed workload actually runs
+// the release named by a stored record/summary tag: its running version or
+// observed image tag equals the tag, tolerating the leading-"v" mismatch
+// (issue #549). Without this version check the single live workload of a
+// (repo, environment) would stamp every historical deployment summary
+// with the live overlay — the flow board would then paint a LIVE pill on
+// every release ever deployed.
+func workloadMatchesTag(wl WorkloadStatus, tag string) bool {
+	return sameReleaseTag(tag, wl.RunningVersion) || sameReleaseTag(tag, wl.ImageTag)
+}
+
 // workloadMergeKey is the (repo, environment) join key shared by stored
 // DeploymentRecords and observed WorkloadStatus entries.
 func workloadMergeKey(repo, environment string) string {
@@ -132,7 +143,9 @@ func indexWorkloads(workloads []WorkloadStatus) map[string]WorkloadStatus {
 // DeploymentView is the GET /api/deployments merge output (issue #497): a
 // stored DeploymentRecord (supplying run_url/helm_revision/checks) paired
 // with the live WorkloadStatus observed for the same (repo, environment),
-// if any. The record's Version is overridden by the live running_version
+// if any, only when the record's tag matches the workload's running
+// version or image tag (issue #549). The record's Version is overridden
+// by the live running_version
 // (live data takes precedence on version/health, except when the running
 // version differs from the stored tag only by its leading "v" — see
 // mergeLiveVersion, issue #508); Workload is omitted
@@ -145,12 +158,15 @@ type DeploymentView struct {
 
 // mergeDeploymentWorkloads overlays live workload state on stored
 // deployment records: for each record whose (repo, environment) has an
-// observed workload, the live running_version overrides the stored
-// version and the workload rides as the "workload" overlay. Observed
+// observed workload AND whose tag matches the workload's running version
+// or image tag (issue #549), the live running_version overrides the
+// stored version and the workload rides as the "workload" overlay.
+// Records for other versions keep view.Workload nil and their stored
+// version — historical records never inherit a live overlay. Observed
 // workloads with no matching record (a manual helm upgrade or kubectl
-// rollout the CI never posted) are appended as view-only entries
-// carrying just the live fields, sorted by repo/environment for a stable
-// payload.
+// rollout the CI never posted, or a version with no stored record) are
+// appended as view-only entries carrying just the live fields, sorted by
+// repo/environment for a stable payload.
 func mergeDeploymentWorkloads(records []DeploymentRecord, workloads []WorkloadStatus) []DeploymentView {
 	idx := indexWorkloads(workloads)
 	matched := make(map[string]bool, len(workloads))
@@ -158,7 +174,7 @@ func mergeDeploymentWorkloads(records []DeploymentRecord, workloads []WorkloadSt
 	for _, rec := range records {
 		view := DeploymentView{DeploymentRecord: rec}
 		key := workloadMergeKey(rec.Repo, rec.Environment)
-		if wl, ok := idx[key]; ok {
+		if wl, ok := idx[key]; ok && workloadMatchesTag(wl, rec.Tag) {
 			if wl.RunningVersion != "" {
 				view.Version = mergeLiveVersion(rec.Tag, wl.RunningVersion)
 			}
@@ -192,11 +208,14 @@ func mergeDeploymentWorkloads(records []DeploymentRecord, workloads []WorkloadSt
 }
 
 // applyWorkloadSummaries merges observed workloads into the per-repo board
-// summaries (issue #497): matching (repo, environment) summaries take the
-// live running_version and carry the live workload fields; observed
-// workloads with no stored record are appended as live-only summaries
-// (per-repo cap respected). Summaries whose record is kept provide
-// run_url/status untouched.
+// summaries (issue #497): a summary is overlaid only when its (repo,
+// environment) has an observed workload AND its tag matches the workload's
+// running version or image tag (issue #549) — then it takes the live
+// running_version and carries the live workload fields. Non-matching
+// summaries (historical releases) stay records-only, with their own
+// version/status and no overlay fields. Observed workloads with no
+// matching stored summary are appended as live-only summaries (per-repo
+// cap respected).
 func applyWorkloadSummaries(summaries map[string][]DeploymentSummary, workloads []WorkloadStatus) map[string][]DeploymentSummary {
 	if len(workloads) == 0 {
 		return summaries
@@ -213,7 +232,7 @@ func applyWorkloadSummaries(summaries map[string][]DeploymentSummary, workloads 
 		for i := range list {
 			key := workloadMergeKey(repo, list[i].Environment)
 			wl, ok := idx[key]
-			if !ok {
+			if !ok || !workloadMatchesTag(wl, list[i].Tag) {
 				continue
 			}
 			if wl.RunningVersion != "" {

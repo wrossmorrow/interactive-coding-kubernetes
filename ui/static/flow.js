@@ -575,12 +575,25 @@ function buildFlowDAG(boardData, repo, opts) {
     addEdge(`release:${tag}`, id, "release_to_deployed");
   }
 
-  // LIVE pill (issue #498): a release whose tag is the currently running
-  // cluster version — matched via the live running_version/image_tag or a
-  // stored record for the tag — carries the pill; the tone maps the live
-  // health, falling back to the record status (flowDeployTone).
+  // LIVE pill (issues #498/#549): at most one pill per environment. A
+  // summary carrying the live workload overlay (flowDeployIsLive) may pill
+  // its release node; a records-only summary may pill only when the payload
+  // carries no live summary for that (repo, environment) and it is the
+  // newest record for that environment (summaries arrive newest-first from
+  // listDeploymentRecords) — historical records never pill. The tone maps
+  // the live health, falling back to the record status (flowDeployTone).
+  const liveEnvs = new Set();
+  for (const d of depSummaries) {
+    if (d && typeof d === "object" && flowDeployIsLive(d)) liveEnvs.add(String(d.environment || "").trim());
+  }
+  const pilledEnvs = new Set();
   for (const d of depSummaries) {
     if (!d || typeof d !== "object") continue;
+    const env = String(d.environment || "").trim();
+    if (!env) continue;
+    const isLive = flowDeployIsLive(d);
+    if (!isLive && (liveEnvs.has(env) || pilledEnvs.has(env))) continue;
+    if (!isLive) pilledEnvs.add(env);
     const running = String(d.version || "").trim();
     const image = String(d.image_tag || "").trim();
     const tag = flowResolveTag([d.tag, running, image], releaseNodeByTag);
@@ -589,8 +602,8 @@ function buildFlowDAG(boardData, repo, opts) {
     node.live = {
       tone: flowDeployTone(d),
       running: running || image,
-      environment: String(d.environment || "").trim(),
-      live: flowDeployIsLive(d),
+      environment: env,
+      live: isLive,
     };
   }
 
@@ -908,8 +921,9 @@ function flowNodeEl(n) {
   if (n.cardKey) node.setAttribute("data-card-key", n.cardKey);
   const top = el("div", "flow-node-top");
   top.append(el("span", "flow-node-label", n.label), el("span", "flow-dot " + flowDotClass(n), ""));
-  // LIVE pill (issue #498): release nodes whose tag is the version running
-  // in a watched environment; tone maps live health, else the record status.
+  // LIVE pill (issues #498/#549): release nodes carrying the pill state —
+  // set at most once per environment in buildFlowDAG; tone maps live
+  // health, else the record status.
   if (n.live) {
     top.append(el("span", `flow-live-pill flow-live-pill-${n.live.tone}`, "LIVE"));
   }
