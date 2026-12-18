@@ -752,9 +752,14 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 		l.replyEphemeral(ctx, sp, deny)
 		return
 	}
+	// Issue #664: the root posts the same "*Issue Planning* — <prompt> —
+	// <repo>" header the root-summary tracker's chat.update refresh renders
+	// (shared helper, so the two paths cannot drift). The stored session
+	// name keeps the "Slack /plan: <prompt>" token (the origin guards and
+	// the hub UI key on it); only the rendered header changes.
 	rootChannel, rootTS, err := l.postChat(ctx, map[string]any{
 		"channel": l.channel,
-		"text":    fmt.Sprintf("Planning *%s* — %s", slackEscape(repo), slackEscape(oneLine(prompt, 300))),
+		"text":    notify.SlackPlanRootHeader(prompt, repo),
 	})
 	if err != nil {
 		l.logf("slackbot: /plan root post failed: %v", err)

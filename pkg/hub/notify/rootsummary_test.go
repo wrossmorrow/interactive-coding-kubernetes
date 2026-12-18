@@ -952,11 +952,17 @@ func TestRootSummaryBulletEscapesAndCapsTitle(t *testing.T) {
 	if !strings.Contains(text, "\u2026") {
 		t.Errorf("giant title must be capped with an ellipsis: %q", text)
 	}
-	// Session name (recorded via session_updated) wins the header.
+	// Session name (recorded via session_updated) wins the header — and a
+	// "Slack /plan" name renders the issue #664 shape: the stored name's
+	// token becomes the bold "*Issue Planning*" title, the prompt and repo
+	// follow unbolded, and the raw token never appears.
 	s.noteSessionUpdated("s1", "Slack /plan: do the thing", "closed", "o/r", 0)
 	text, _ = s.render("s1")
-	if !strings.Contains(text, "*Slack /plan: do the thing* \u2014 o/r") {
-		t.Errorf("header must use the recorded session name: %q", text)
+	if !strings.Contains(text, "*Issue Planning* \u2014 do the thing \u2014 o/r") {
+		t.Errorf("header must render the Slack /plan session name as the Issue Planning title: %q", text)
+	}
+	if strings.Contains(text, "Slack /plan") {
+		t.Errorf("the internal session-name token must not appear in the root: %q", text)
 	}
 }
 
@@ -1123,6 +1129,51 @@ func TestRootSummaryPlannerStartedSeedsHeader(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("root text %q missing %q", text, want)
 		}
+	}
+}
+
+// TestSlackPlanRootHeader pins the shared /plan root render (issue #664):
+// "*Issue Planning* — <prompt> — <repo>", the repo segment omitted when
+// empty, and escape-then-capped dynamic values (200 runes prompt, 256 repo).
+func TestSlackPlanRootHeader(t *testing.T) {
+	if got, want := SlackPlanRootHeader("do the thing", "o/r"), "*Issue Planning* \u2014 do the thing \u2014 o/r"; got != want {
+		t.Errorf("header = %q, want %q", got, want)
+	}
+	if got, want := SlackPlanRootHeader("do the thing", ""), "*Issue Planning* \u2014 do the thing"; got != want {
+		t.Errorf("empty repo = %q, want the repo segment omitted: %q", got, want)
+	}
+	got := SlackPlanRootHeader("<b>"+strings.Repeat("x", 400), strings.Repeat("<r>", 400))
+	if strings.Contains(got, "<b>") || strings.Contains(got, "<r>") {
+		t.Errorf("dynamic values must be escaped: %q", got)
+	}
+	if !strings.Contains(got, "\u2026") {
+		t.Errorf("oversized prompt/repo must be capped with an ellipsis: %q", got)
+	}
+}
+
+// TestRootSummarySlackPlanRootHeader pins issue #664 end to end: a Slack
+// /plan session (stored name "Slack /plan: <prompt>") seeded via
+// planner_session_started and given a bullet renders its chat.update body
+// with the "*Issue Planning* — <prompt> — <repo>" header — the same shape
+// slackbot.runPlan posts — and never the internal "Slack /plan" token.
+func TestRootSummarySlackPlanRootHeader(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "s1",
+		Payload: plannerSessionStartedPayload("s1", "Slack /plan: do the thing", "o/r")})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix the widget", "s1", false, false)})
+	ups := waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	text, _ := ups[0]["text"].(string)
+	if !strings.HasPrefix(text, "*Issue Planning* \u2014 do the thing \u2014 o/r\n") {
+		t.Errorf("chat.update body = %q, want the *Issue Planning* header", text)
+	}
+	if strings.Contains(text, "Slack /plan") {
+		t.Errorf("the internal session-name token must not appear in the root: %q", text)
 	}
 }
 

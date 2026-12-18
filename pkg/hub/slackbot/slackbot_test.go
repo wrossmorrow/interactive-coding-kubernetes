@@ -587,6 +587,12 @@ func TestPlanHappyPath(t *testing.T) {
 	if creates[0].Repo != "o/r" || creates[0].Kind != "planner" {
 		t.Fatalf("create = %+v, want repo o/r kind planner", creates[0])
 	}
+	// Issue #664: the stored session name keeps the "Slack /plan" token
+	// (the origin guards and the hub UI key on it); only the rendered root
+	// header changes.
+	if creates[0].Name != "Slack /plan: fix the flaky test" {
+		t.Fatalf("create name = %q, want the stored session name unchanged", creates[0].Name)
+	}
 	if creates[0].Origin != hub.DispatchOriginSlack {
 		t.Fatalf("create origin = %q, want %q — the notifier's deterministic origin-skip marker", creates[0].Origin, hub.DispatchOriginSlack)
 	}
@@ -615,8 +621,13 @@ func TestPlanHappyPath(t *testing.T) {
 		return false
 	})
 	posts := slack.snapshot()
-	if posts[0].ThreadTS != "" || !strings.Contains(posts[0].Text, "o/r") {
-		t.Fatalf("root post missing/wrong: %v", posts)
+	if posts[0].ThreadTS != "" {
+		t.Fatalf("root post carries a thread_ts: %v", posts)
+	}
+	// Issue #664: the root posts the shared "*Issue Planning* — <prompt> —
+	// <repo>" header (same render as the tracker's chat.update refresh).
+	if want := "*Issue Planning* \u2014 fix the flaky test \u2014 o/r"; posts[0].Text != want {
+		t.Fatalf("root post text = %q, want %q", posts[0].Text, want)
 	}
 }
 

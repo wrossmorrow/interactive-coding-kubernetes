@@ -597,8 +597,32 @@ const auditSessionNamePrefix = "Pre-release audit"
 // slackPlanNamePrefix is the session-name marker slackbot.runPlan uses
 // ("Slack /plan: <prompt>"): a secondary origin guard for the /plan path
 // (a Slack-originated session is never rooted by the notifier — slackbot
-// owns its root message).
+// owns its root message) and the name guard for the shared /plan root
+// header (SlackPlanRootHeader, issue #664).
 const slackPlanNamePrefix = "Slack /plan"
+
+// SlackPlanRootHeader renders the top-of-thread header for a Slack /plan
+// planner root (issue #664), shared by slackbot.runPlan's initial post and
+// the root-summary tracker's chat.update refresh so the two cannot drift:
+// "*Issue Planning* — <prompt> — <repo>". The internal session-name token
+// ("Slack /plan") never appears; "Issue Planning" replaces it in bold and
+// the prompt and repo follow unbolded. Empty segments are omitted (the
+// " — <repo>" segment when the repo is empty). Both dynamic values are
+// escape-then-capped — the existing rules for the paths this replaces
+// (200 runes for the prompt, 256 for the repo) — before the controlled
+// mrkdwn markers are inserted.
+func SlackPlanRootHeader(prompt, repo string) string {
+	promptEsc := slackEscape(oneLine(strings.TrimSpace(prompt), 200))
+	repoEsc := oneLine(slackEscape(strings.TrimSpace(repo)), 256)
+	h := "*Issue Planning*"
+	if promptEsc != "" {
+		h += " \u2014 " + promptEsc
+	}
+	if repoEsc != "" {
+		h += " \u2014 " + repoEsc
+	}
+	return h
+}
 
 // slackOriginMarker is the create-origin marker the slackbot dispatch path
 // sets on /plan and /audit session creates (hub.DispatchOriginSlack, spelled
