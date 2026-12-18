@@ -2189,3 +2189,83 @@ func TestBangSubmitishForwardsAsPrompt(t *testing.T) {
 		return len(p) == 1 && p[0].id == "sess-3" && p[0].prompt == "!submitish keep drafting"
 	})
 }
+
+// TestBangSubmitEnforcesRepoWriteScope pins the issue #584 gate on !submit:
+// creating issues (and /solve-dispatching them) with the hub's GitHub App
+// token requires PermWrite+ on the session's repo, so an unmapped or
+// read-only sender is denied before the submitter is ever called, while a
+// PermWrite sender proceeds.
+func TestBangSubmitEnforcesRepoWriteScope(t *testing.T) {
+	t.Run("read-only denied", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermRead, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+			{Title: "Should not happen", IssueNumber: 1, HTMLURL: "https://github.com/o/r/issues/1"},
+		}}
+		h.l.drafts = d
+		h.message(t, "U1", "333.444", "!submit solve")
+		h.awaitDeny(t, "not authorized for o/r")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if len(d.calls) != 0 {
+			t.Fatalf("read-only sender reached the submitter: %v", d.calls)
+		}
+		if got := az.snapshot(); len(got) == 0 || got[0] != "alice o/r" {
+			t.Fatalf("authorizer calls = %v, want one 'alice o/r' lookup", got)
+		}
+	})
+	t.Run("unmapped denied", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermAdmin, ok: true} // would allow if consulted
+		h := newAuthzHarness(t, "", az)
+		d := &fakeDraftSubmitter{}
+		h.l.drafts = d
+		h.message(t, "U2", "333.444", "!submit")
+		h.awaitDeny(t, unmappedDenyMsg)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if len(d.calls) != 0 {
+			t.Fatalf("unmapped sender reached the submitter: %v", d.calls)
+		}
+	})
+	t.Run("write allowed", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermWrite, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+			{Title: "Queued issue", IssueNumber: 4, HTMLURL: "https://github.com/o/r/issues/4", Queued: true},
+		}}
+		h.l.drafts = d
+		h.message(t, "U1", "333.444", "!submit queue")
+		waitFor(t, "draft submission", func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			return len(d.calls) == 1 && d.calls[0].id == "sess-9" && d.calls[0].mode == "queue"
+		})
+	})
+}
+
+// TestBangSubmitReportsReusedIssues: an issue an earlier submission already
+// created (a retried partial batch) is reported as already submitted instead
+// of being shown as newly created.
+func TestBangSubmitReportsReusedIssues(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-4", "C1", "444.555")
+	d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+		{Title: "Parent issue", IssueNumber: 7, HTMLURL: "https://github.com/o/r/issues/7", Reused: true},
+	}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
+	l.drafts = d
+	drive(t, l, "events_api", "e-submit-reused", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "444.555", TS: "444.556", Text: "!submit",
+	}))
+	waitFor(t, "reused summary reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "444.555" && strings.Contains(p.Text, "#7 Parent issue") &&
+				strings.Contains(p.Text, "already submitted") {
+				return true
+			}
+		}
+		return false
+	})
+}

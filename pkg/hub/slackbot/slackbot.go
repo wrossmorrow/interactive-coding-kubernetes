@@ -567,7 +567,7 @@ func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, 
 	case "create":
 		l.runCreate(ctx, ev.User, ev.Channel, threadTS, text, fail)
 	case "submit":
-		l.runSubmit(ctx, ev.Channel, threadTS, text, fail)
+		l.runSubmit(ctx, ev.User, ev.Channel, threadTS, text, fail)
 	default:
 		l.runSolveFix(ctx, ev.User, ev.Channel, threadTS, action, text, fail)
 	}
@@ -928,13 +928,14 @@ func (l *Listener) runCreate(ctx context.Context, userID, channel, threadTS, tex
 
 // runSubmit implements the in-thread !submit [solve|queue] command
 // (issue #594): resolve the planner session from the thread mapping (only
-// session-keyed /plan threads qualify), then submit its drafted issue chain
-// through the DraftSubmitter seam in dependency order — rewriting
+// session-keyed /plan threads qualify), enforce PermWrite+ on the session's
+// repo (issue #584), then submit its drafted issue chain through the
+// DraftSubmitter seam in dependency order — rewriting
 // "Depends on: <title>" lines to real issue numbers, linking each issue to
 // the session, publishing issue_created, and dispatching "/solve" (mode
-// "solve") or the queued-solve label (mode "queue") per the argument.
-// The reply summarizes the created issues in-thread.
-func (l *Listener) runSubmit(ctx context.Context, channel, threadTS, text string, fail func(string)) {
+// "solve") or the queued-solve label (mode "queue") per the argument. The
+// reply summarizes the created issues in-thread.
+func (l *Listener) runSubmit(ctx context.Context, userID, channel, threadTS, text string, fail func(string)) {
 	const usage = "usage: !submit [solve|queue], run inside a /plan thread with drafted issue drafts"
 	if l.drafts == nil {
 		fail("!submit requires the hub's planner draft submission surface (not configured on this hub)")
@@ -970,11 +971,27 @@ func (l *Listener) runSubmit(ctx context.Context, channel, threadTS, text string
 		fail("!submit only works inside a /plan session thread")
 		return
 	}
+	// Repo-scope gate (issue #584): !submit creates issues and (in solve mode)
+	// dispatches the solve automation with the hub's GitHub App token, so it
+	// requires PermWrite+ on the session's repo — fail closed when the repo
+	// cannot be resolved, exactly like forwardThreadReply. With no Authorizer
+	// configured authCheck always allows (repo-scope enforcement off).
+	repo := ""
+	if l.sessionRepo != nil {
+		repo, _ = l.sessionRepo(ctx, key)
+	}
+	if _, deny := l.authCheck(ctx, userID, repo, hub.PermWrite); deny != "" {
+		l.logf("slackbot: !submit denied for session %s: %s", key, deny)
+		fail(deny)
+		return
+	}
 	subs, err := l.drafts.SubmitPlannerDrafts(ctx, key, mode)
 	var b strings.Builder
 	for _, sub := range subs {
 		suffix := ""
 		switch {
+		case sub.Reused:
+			suffix = " \u00b7 already submitted"
 		case sub.Solve:
 			suffix = " \u00b7 /solve"
 		case sub.Queued:

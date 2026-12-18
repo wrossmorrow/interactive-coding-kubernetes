@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -120,6 +121,9 @@ type draftFakeGH struct {
 	comments map[int][]string
 	labels   map[int][]string
 	labelErr int // when non-zero, the label POSTs fail with this status
+	// failTitles rejects issue creations whose title is listed (the partial-
+	// batch retry test, issue #594).
+	failTitles map[string]bool
 }
 
 func (g *draftFakeGH) handler() http.Handler {
@@ -135,6 +139,12 @@ func (g *draftFakeGH) handler() http.Handler {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &payload)
 			g.issues = append(g.issues, struct{ Title, Body string }{payload.Title, payload.Body})
+			if g.failTitles[payload.Title] {
+				g.issues = g.issues[:len(g.issues)-1]
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				fmt.Fprint(w, `{"message":"Validation Failed"}`)
+				return
+			}
 			n := len(g.issues)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"number":%d,"html_url":"https://github.com/o/r/issues/%d"}`, n, n)
@@ -389,5 +399,128 @@ func TestSubmitPlannerDraftsErrorPaths(t *testing.T) {
 	}
 	if len(gh.issues) != 0 {
 		t.Fatalf("error paths created issues: %+v", gh.issues)
+	}
+}
+
+// ── flush-before-read and idempotent retries (issue #594 review) ──
+
+// draftFlushSpawner reports a fixed daemon endpoint for every session so
+// SubmitPlannerDrafts' best-effort pre-read flush can be observed.
+type draftFlushSpawner struct{ endpoint string }
+
+func (f draftFlushSpawner) Spawn(context.Context, SpawnSpec) (string, error) { return f.endpoint, nil }
+func (f draftFlushSpawner) Endpoint(string) (string, bool)                   { return f.endpoint, f.endpoint != "" }
+func (f draftFlushSpawner) Running(string) bool                              { return f.endpoint != "" }
+func (f draftFlushSpawner) WaitExit(context.Context, string)                 {}
+func (f draftFlushSpawner) Stop(context.Context, string) error               { return nil }
+func (f draftFlushSpawner) CloseAll() error                                  { return nil }
+
+// TestSubmitPlannerDraftsFlushesLiveDaemonBeforeReading: a running session
+// gets a best-effort POST /api/flush before its transcript is read, so a
+// !submit typed right after the planner printed its chain sees the drafts.
+func TestSubmitPlannerDraftsFlushesLiveDaemonBeforeReading(t *testing.T) {
+	t.Parallel()
+	var flushed atomic.Int64
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/flush" || r.Method != http.MethodPost {
+			t.Errorf("unexpected daemon request: %s %s", r.Method, r.URL.Path)
+		}
+		flushed.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(daemon.Close)
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	srv.spawner = draftFlushSpawner{endpoint: daemon.URL}
+	seedPlannerDraftSession(t, store, "sess-flush", "<!-- BEGIN issue-draft -->\nTitle: Flushed\n<!-- END issue-draft -->\n")
+
+	if _, err := srv.SubmitPlannerDrafts(context.Background(), "sess-flush", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := flushed.Load(); got != 1 {
+		t.Fatalf("daemon flush posts = %d, want 1", got)
+	}
+	if len(gh.issues) != 1 || gh.issues[0].Title != "Flushed" {
+		t.Fatalf("issues = %+v, want the flushed draft created", gh.issues)
+	}
+
+	// No endpoint (paused/closed session) skips the flush entirely.
+	srvNoSpawner, storeNoSpawner := newDraftSubmitServer(t, gh.handler())
+	seedPlannerDraftSession(t, storeNoSpawner, "sess-nospawn", "<!-- BEGIN issue-draft -->\nTitle: NoSpawner\n<!-- END issue-draft -->\n")
+	if _, err := srvNoSpawner.SubmitPlannerDrafts(context.Background(), "sess-nospawn", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSubmitPlannerDraftsNoDraftsErrorMentionsRetry: the no-drafts error tells
+// the user the transcript may not be flushed yet, so an active planner's first
+// !submit does not look broken.
+func TestSubmitPlannerDraftsNoDraftsErrorMentionsRetry(t *testing.T) {
+	t.Parallel()
+	srv, store := newDraftSubmitServer(t, nil)
+	seedPlannerDraftSession(t, store, "sess-lag", "just prose, no markers")
+	_, err := srv.SubmitPlannerDrafts(context.Background(), "sess-lag", "")
+	if err == nil || !strings.Contains(err.Error(), "retry") {
+		t.Fatalf("no-drafts err = %v, want a retry hint", err)
+	}
+}
+
+// TestSubmitPlannerDraftsRetrySkipsAlreadyCreatedIssues: a partial failure
+// records the created issues in the session's submission ledger, so retrying
+// after the failure creates only the remaining drafts (no duplicates) and
+// still resolves dependencies onto the earlier issues.
+func TestSubmitPlannerDraftsRetrySkipsAlreadyCreatedIssues(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}, failTitles: map[string]bool{"Child issue": true}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	text := "<!-- BEGIN issue-draft -->\nTitle: Parent issue\n## Problem\nP.\n<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Child issue\nDepends on: Parent issue\n## Problem\nC.\n<!-- END issue-draft -->\n"
+	seedPlannerDraftSession(t, store, "sess-retry", text)
+
+	subs, err := srv.SubmitPlannerDrafts(context.Background(), "sess-retry", "")
+	if err == nil {
+		t.Fatal("expected the Child issue create to fail")
+	}
+	if len(subs) != 1 || subs[0].Title != "Parent issue" {
+		t.Fatalf("partial subs = %+v, want the parent only", subs)
+	}
+	// Retry with the failure cleared: the parent must not be re-created.
+	delete(gh.failTitles, "Child issue")
+	subs, err = srv.SubmitPlannerDrafts(context.Background(), "sess-retry", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.issues) != 2 || gh.issues[0].Title != "Parent issue" || gh.issues[1].Title != "Child issue" {
+		t.Fatalf("issues after retry = %+v, want parent then child (no duplicate parent)", gh.issues)
+	}
+	if !strings.Contains(gh.issues[1].Body, "Depends on #1") {
+		t.Fatalf("retried child body lost the ledger-resolved dependency: %q", gh.issues[1].Body)
+	}
+	if len(subs) != 2 || !subs[0].Reused || subs[0].IssueNumber != 1 || subs[1].Reused {
+		t.Fatalf("retry subs = %+v, want a reused parent and a created child", subs)
+	}
+
+	// A third, fully-succeeded run creates nothing: every draft is reused.
+	before := len(gh.issues)
+	subs, err = srv.SubmitPlannerDrafts(context.Background(), "sess-retry", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.issues) != before {
+		t.Fatalf("repeat submission created issues: %+v", gh.issues[before:])
+	}
+	if len(subs) != 2 || !subs[0].Reused || !subs[1].Reused {
+		t.Fatalf("repeat subs = %+v, want both reused", subs)
+	}
+	meta, err := store.Get(context.Background(), sessions.MetadataKey("sess-retry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(meta, &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.SubmittedDrafts) != 2 || m.SubmittedDrafts[0].IssueNumber != 1 || m.SubmittedDrafts[1].IssueNumber != 2 {
+		t.Fatalf("ledger = %+v, want two entries numbered 1 and 2", m.SubmittedDrafts)
 	}
 }

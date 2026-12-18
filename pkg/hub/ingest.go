@@ -191,6 +191,13 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if len(incoming.IssueRefs) == 0 && len(existing.IssueRefs) > 0 {
 		incoming.IssueRefs = existing.IssueRefs
 	}
+	// Same invariant for the planner draft-submission ledger (issue #594):
+	// a daemon flush carries none, so it must not wipe the record of the
+	// issues an earlier !submit already created (which makes a retry
+	// idempotent instead of duplicating them).
+	if len(incoming.SubmittedDrafts) == 0 && len(existing.SubmittedDrafts) > 0 {
+		incoming.SubmittedDrafts = existing.SubmittedDrafts
+	}
 	if existing.WakePolicy != "" {
 		incoming.WakePolicy = existing.WakePolicy
 	}

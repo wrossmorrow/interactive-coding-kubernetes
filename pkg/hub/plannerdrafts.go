@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -53,15 +54,20 @@ type IssueDraft struct {
 	Body  string
 }
 
-// PlannerDraftSubmission records one issue SubmitPlannerDrafts created.
-// Solve/Queued report which follow-up actually succeeded on that issue (a
-// queued-solve label failure is logged, not fatal — matching the web flow).
+// PlannerDraftSubmission records one issue SubmitPlannerDrafts created (or
+// reused from the session's submission ledger). Solve/Queued report which
+// follow-up actually succeeded on that issue (a queued-solve label failure is
+// logged, not fatal — matching the web flow).
 type PlannerDraftSubmission struct {
 	Title       string `json:"title"`
 	IssueNumber int    `json:"issue_number"`
 	HTMLURL     string `json:"html_url"`
 	Solve       bool   `json:"solve,omitempty"`
 	Queued      bool   `json:"queued,omitempty"`
+	// Reused marks an issue an earlier submission of this session already
+	// created (the ledger in sessions.Metadata.SubmittedDrafts): a retry after
+	// a partial failure reports it without re-creating or re-dispatching it.
+	Reused bool `json:"reused,omitempty"`
 }
 
 // Marker comments wrapping a planner draft block (board.js
@@ -256,9 +262,9 @@ func resolveDraftDependencies(body string, resolvedByTitle map[string]int) strin
 //     semantics as POST /api/board/issues' solve / queue_solve flags.
 //
 // On a GitHub failure the issues created so far are returned with the
-// error (a partial batch leaves those issues linked; the caller decides
-// whether to retry the rest). Token-redaction of error messages is handled
-// by githubPost.
+// error (a partial batch leaves those issues linked and recorded in the
+// session's submission ledger, so retrying skips them instead of creating
+// duplicates). Token-redaction of error messages is handled by githubPost.
 func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string) ([]PlannerDraftSubmission, error) {
 	if !validPlannerDraftMode(mode) {
 		return nil, fmt.Errorf("invalid submit mode %q: want one of \"\" (create only), %q, %q", mode, PlannerDraftModeSolve, PlannerDraftModeQueue)
@@ -281,13 +287,20 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 	if s.githubAppTokenProvider == nil {
 		return nil, errors.New("hub has no GitHub App token provider configured; cannot submit drafts")
 	}
+	// Flush the live daemon first (issue #594 review): daemons only upload on
+	// their ~30s interval, so a !submit typed right after the planner printed
+	// its chain would otherwise read a store that lags the running session and
+	// report "no drafts found". The web flow does the same best-effort flush
+	// (loadLatestAssistantText in ui/static/board.js) before reading.
+	s.flushPlannerSession(ctx, sessionID)
 	msgs, err := sessions.ReadTranscript(ctx, s.store, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("read transcript: %w", err)
 	}
 	drafts := extractPlannerDrafts(msgs)
 	if len(drafts) == 0 {
-		return nil, errors.New("no <!-- BEGIN issue-draft --> drafts found in the planner's latest transcript message")
+		return nil, errors.New("no <!-- BEGIN issue-draft --> drafts found in the planner's latest transcript message " +
+			"(the session may not have flushed its transcript yet; retry once the planner has finished drafting)")
 	}
 	// Validate every title before creating anything: a half-titled batch
 	// would leave the chain partially created on a GitHub 422 anyway.
@@ -302,11 +315,34 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 	}
 	// Intra-batch dependency resolution: lowercased draft title → created
 	// issue number, so a later draft's "Depends on: <earlier title>" line
-	// rewrites to the real issue number (board.js resolvedDraftIssues).
+	// rewrites to the real issue number (board.js resolvedDraftIssues). It is
+	// seeded from the session's submission ledger so a retried chain still
+	// resolves dependencies onto the issues an earlier attempt created.
 	resolved := map[string]int{}
+	ledger := map[string]sessions.SubmittedDraft{}
+	for _, sub := range meta.SubmittedDrafts {
+		if t := strings.ToLower(strings.TrimSpace(sub.Title)); t != "" && sub.IssueNumber > 0 {
+			resolved[t] = sub.IssueNumber
+			ledger[t] = sub
+		}
+	}
 	var subs []PlannerDraftSubmission
 	for _, d := range drafts {
 		title := strings.TrimSpace(d.Title)
+		key := strings.ToLower(title)
+		if prior, ok := ledger[key]; ok && prior.IssueNumber > 0 {
+			// Idempotent retry (issue #594 review): this draft's issue already
+			// exists from an earlier submission of the same session. Report it
+			// without re-creating the issue or re-posting /solve (a second
+			// comment would double-dispatch the solve automation).
+			subs = append(subs, PlannerDraftSubmission{
+				Title:       prior.Title,
+				IssueNumber: prior.IssueNumber,
+				HTMLURL:     prior.HTMLURL,
+				Reused:      true,
+			})
+			continue
+		}
 		body := resolveDraftDependencies(d.Body, resolved)
 		var created struct {
 			Number  int    `json:"number"`
@@ -318,10 +354,14 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 		}, &created); err != nil {
 			return subs, fmt.Errorf("create issue %q: %w", title, err)
 		}
-		resolved[strings.ToLower(title)] = created.Number
+		resolved[key] = created.Number
 		// Best-effort, fail-open: an unknown session or store hiccup must
 		// not fail the submission (linkIssueToSession logs internally).
 		s.linkIssueToSession(ctx, sessionID, created.Number, repo)
+		// Record the created issue in the submission ledger BEFORE the mode
+		// follow-up, so a failure here (or in the follow-up) still makes a
+		// retry idempotent for this draft.
+		s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL)
 		sub := PlannerDraftSubmission{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}
 		switch mode {
 		case PlannerDraftModeSolve:
@@ -350,4 +390,61 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 		subs = append(subs, sub)
 	}
 	return subs, nil
+}
+
+// plannerFlushTimeout bounds the best-effort pre-read daemon flush: a hung
+// uploader must not stall the submission (the stale-store read that follows
+// is the fallback, and its error tells the user to retry).
+const plannerFlushTimeout = 20 * time.Second
+
+// flushPlannerSession asks a running session's daemon to flush its transcript
+// to the store before SubmitPlannerDrafts reads it (issue #594 review). It is
+// strictly best-effort and mirrors the web flow's POST /s/{id}/api/flush
+// (loadLatestAssistantText in ui/static/board.js): daemons upload on a ~30s
+// interval by default, so without this a planner session asked to !submit its
+// freshly printed draft chain would read a lagging store. No endpoint (a
+// paused/closed session, a spawner-less replica, or a daemon without an
+// uploader) simply means "read whatever the store has".
+func (s *Server) flushPlannerSession(ctx context.Context, sessionID string) {
+	if s.spawner == nil {
+		return
+	}
+	endpoint, ok := s.spawner.Endpoint(sessionID)
+	if !ok || endpoint == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, plannerFlushTimeout)
+	defer cancel()
+	if err := s.postDaemonJSON(ctx, sessionID, strings.TrimRight(endpoint, "/")+"/api/flush", map[string]any{}); err != nil {
+		log.Printf("planner drafts: best-effort flush of session %s failed: %v", sessionID, err)
+	}
+}
+
+// recordSubmittedDraft appends one created issue to the session's submission
+// ledger (sessions.Metadata.SubmittedDrafts) so a retry of the same submission
+// skips it instead of duplicating the issue (issue #594 review). Best-effort:
+// an unknown session or a store hiccup is logged and never fails the
+// submission (the issue exists either way).
+func (s *Server) recordSubmittedDraft(ctx context.Context, sessionID, title string, issueNumber int, htmlURL string) {
+	title = strings.TrimSpace(title)
+	if title == "" || issueNumber <= 0 {
+		return
+	}
+	if _, err := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, nil
+		}
+		key := strings.ToLower(title)
+		for _, prior := range existing.SubmittedDrafts {
+			if strings.ToLower(strings.TrimSpace(prior.Title)) == key {
+				return existing, nil // already recorded: no duplicate ledger entry
+			}
+		}
+		existing.SubmittedDrafts = append(existing.SubmittedDrafts, sessions.SubmittedDraft{
+			Title: title, IssueNumber: issueNumber, HTMLURL: htmlURL,
+		})
+		return existing, nil
+	}); err != nil {
+		log.Printf("planner drafts: record submitted draft %q (#%d) on session %s: %v", title, issueNumber, sessionID, err)
+	}
 }
