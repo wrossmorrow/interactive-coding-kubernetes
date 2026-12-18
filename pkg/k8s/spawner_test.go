@@ -1861,6 +1861,21 @@ func TestPlannerAgentsMDDocumentsReadOnlyHandoff(t *testing.T) {
 	}
 }
 
+func TestPlannerAgentsMDRequiresAnswersBeforeDrafts(t *testing.T) {
+	// The planner must not emit speculative issue-draft blocks in the same
+	// turn as open questions that affect scope or design (issue #649); it
+	// should ask first, wait for the answer, then draft.
+	body, err := os.ReadFile(filepath.Join("..", "..", "agents", "planner.md"))
+	if err != nil {
+		t.Fatalf("read agents/planner.md: %v", err)
+	}
+	normalized := strings.Join(strings.Fields(string(body)), " ")
+	const want = "If open questions would change the scope or design of the draft(s), *stop and ask them first \u2014 do not emit speculative `issue-draft` blocks in the same turn.* Wait for the user's answer, then emit the final drafts."
+	if !strings.Contains(normalized, want) {
+		t.Fatalf("agents/planner.md must require the planner to stop and ask scope/design questions before emitting issue-draft blocks (issue #649)")
+	}
+}
+
 func TestPodSpawnerRunningSet(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
