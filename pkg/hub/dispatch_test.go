@@ -115,6 +115,9 @@ func TestInternalDispatchCreateHappyPath(t *testing.T) {
 	if spec.Repo != "o/r" || spec.SessionName != "slack-follow-up" {
 		t.Fatalf("spawn spec = %+v", spec)
 	}
+	// Drain the detached provisioning goroutine (issue #602) before the
+	// t.TempDir store removal: its settle write must not race cleanup.
+	srv.WaitProvisions()
 
 	// Invalid sizes reuse the create-core validation (400, not 503).
 	if w := dispatchPost(t, h, "/internal/sessions", "dispatch-secret", `{"size":"huge"}`); w.Code != http.StatusBadRequest {
@@ -602,6 +605,9 @@ func TestDispatchClientRemote(t *testing.T) {
 		t.Fatalf("missing session id: %+v", meta)
 	}
 	spawner.waitSpawned(t, meta.SessionID)
+	// Drain the detached provisioning goroutine before t.TempDir cleanup
+	// (issue #602): the settle write must not race directory removal.
+	srv.WaitProvisions()
 
 	// Wrong token on the remote path: 401 DispatchError.
 	bad := hub.NewDispatchClient(srv, webSrv.URL, "wrong")
