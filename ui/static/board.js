@@ -1370,7 +1370,7 @@ function renderCardSessionRun(s) {
   };
   run.append(open);
   // Cancel the GitHub Actions run for an active automated session (issue
-  // #294). cancelAutomatedSession lives in app.js (loaded first, same global
+  // #294). cancelAutomatedSession lives in sessionactions.js (same global
   // scope); the shared canCancelAutomatedRun gate applies the same rules as
   // the sessions-view topbar. Once a cancel is accepted (202) this button
   // locks into a disabled "Cancelling…" state (and renders that way on any
