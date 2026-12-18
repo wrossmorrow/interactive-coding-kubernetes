@@ -22,6 +22,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -103,17 +104,34 @@ func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields) fields {
 		// obliged to comply; never post an audit digest without it — the
 		// verdict is the release-gating signal this feature exists to
 		// surface. Containment (not strict precedence) is deliberate so a
-		// compliant digest is not doubled; the verdict is matched in its
-		// escaped, uppercased form — the shape auditVerdictLine renders and
-		// plannerMarkdown (which the digest passed through) would emit.
-		// The added line is ≤76 runes over the 1200-rune digest cap, far
-		// under Slack's 3000-char mrkdwn limit.
-		if token := strings.TrimSpace(strings.TrimPrefix(v, "*Verdict:* ")); !strings.Contains(strings.ToUpper(digest), token) {
+		// compliant digest is not doubled, but the token must appear on word
+		// boundaries: raw substring containment lets ordinary English
+		// silently drop the anchor ("ALREADY" contains READY, "THRESHOLD"
+		// contains HOLD). The verdict is matched in its escaped, uppercased
+		// form — the shape auditVerdictLine renders and plannerMarkdown
+		// (which the digest passed through) would emit. The added line is
+		// ≤76 runes over the 1200-rune digest cap, far under Slack's
+		// 3000-char mrkdwn limit.
+		if token := strings.TrimSpace(strings.TrimPrefix(v, "*Verdict:* ")); !digestMentionsVerdict(digest, token) {
 			digest = v + "\n" + digest
 		}
 	}
 	f.digest = digest
 	return f
+}
+
+// digestMentionsVerdict reports whether the digest carries the verdict
+// token on word boundaries, so raw substring hits inside ordinary words
+// ("ALREADY" contains READY, "THRESHOLD" contains HOLD) never silently
+// suppress the mandatory verdict anchor. The token is matched over the
+// uppercased digest — the shape auditVerdictLine renders; the token itself
+// is always a bare word (auditVerdictFromText yields only READY/HOLD), so
+// \b boundaries are exact.
+func digestMentionsVerdict(digest, token string) bool {
+	if token == "" {
+		return true
+	}
+	return regexp.MustCompile(`\b` + regexp.QuoteMeta(token) + `\b`).MatchString(strings.ToUpper(digest))
 }
 
 // slackifierDigest makes one bounded 1-shot chat.completions call and

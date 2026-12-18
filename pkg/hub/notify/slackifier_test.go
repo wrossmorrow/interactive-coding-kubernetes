@@ -329,11 +329,32 @@ func TestSlackifierAuditDigestAnchoredVerdict(t *testing.T) {
 		section := slackifierAuditSection(t, summary, "HOLD", llmConfig(llm.URL, "m"))
 		// Containment (not strict precedence) is deliberate: a digest that
 		// carries the verdict in passing is not doubled with the controlled
-		// line, whatever case the model used.
+		// line, whatever case the model used. "HOLD" here is a standalone
+		// word, so the word-boundary match counts it.
 		if n := strings.Count(section, "*Verdict:*"); n != 0 {
 			t.Errorf("compliant-in-passing digest got an anchored verdict line (appears %d times): %q", n, section)
 		}
 		if !strings.Contains(section, "verdict: hold") {
+			t.Errorf("digest body lost from the section: %q", section)
+		}
+	})
+	t.Run("verdict only inside other words does not suppress the anchor", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		// "ALREADY" contains READY and "THRESHOLD" contains HOLD as raw
+		// substrings; only word-boundary matches count, so the mandatory
+		// verdict anchor must survive ordinary English prose.
+		f.content = "The release threshold is already met, but CI is red.\nNext: review the blockers."
+		f.mu.Unlock()
+		summary := "Audited the unreleased diff. 1 commit, blocking."
+		section := slackifierAuditSection(t, summary, "HOLD", llmConfig(llm.URL, "m"))
+		if !strings.HasPrefix(section, "*Verdict:* HOLD\n") {
+			t.Errorf("section does not lead with the anchored verdict line: %q", section)
+		}
+		if n := strings.Count(section, "*Verdict:*"); n != 1 {
+			t.Errorf("verdict line appears %d times, want exactly 1: %q", n, section)
+		}
+		if !strings.Contains(section, "threshold") {
 			t.Errorf("digest body lost from the section: %q", section)
 		}
 	})
