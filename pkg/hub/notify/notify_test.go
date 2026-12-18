@@ -2808,6 +2808,143 @@ func TestPlannerSlackTextLengthCapped(t *testing.T) {
 	}
 }
 
+// ---------- audit verdict rendering (issue #639) ----------
+
+func plannerTurnEndAuditPayload(sessionID, summary, verdict string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type":       "planner_turn_end",
+		"repo":       "o/r",
+		"session_id": sessionID,
+		"summary":    summary,
+		"verdict":    verdict,
+	})
+	return b
+}
+
+// auditTurnSection posts one verdict-bearing planner_turn_end event and
+// returns the rendered mrkdwn section text (deterministic render, no LLM).
+func auditTurnSection(t *testing.T, summary, verdict string) string {
+	t.Helper()
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	newTestNotifier(t, log, ts.URL, "planner_turn_end").Start(context.Background())
+	mustPublish(t, context.Background(), log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndAuditPayload("s1", summary, verdict)})
+	body := rec.waitForPosts(t, 1)[0]
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(body), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, body)
+	}
+	return p.Blocks[1].Text.Text
+}
+
+// TestAuditVerdictFirstFallback: when the payload carries a verdict, the
+// deterministic render leads with a plain "*Verdict:* …" line before the
+// summary body (READY and HOLD), which still renders below it.
+func TestAuditVerdictFirstFallback(t *testing.T) {
+	summary := "Investigated the widget path.\nCut a patch release."
+	for _, verdict := range []string{"READY", "HOLD"} {
+		section := auditTurnSection(t, summary, verdict)
+		want := "*Verdict:* " + verdict + "\n"
+		if !strings.HasPrefix(section, want) {
+			t.Errorf("section for %s does not lead with the verdict line %q: %q", verdict, want, section[:min(len(section), 120)])
+		}
+		if !strings.Contains(section, "Investigated the widget path") || !strings.Contains(section, "*Session:* s1") {
+			t.Errorf("summary body / session line dropped from the %s section: %q", verdict, section)
+		}
+	}
+}
+
+// TestAuditVerdictLineEscapedAndCapped: the verdict is payload-controlled:
+// forged mrkdwn is escaped and an over-long verdict is capped like the
+// other controlled section lines.
+func TestAuditVerdictLineEscapedAndCapped(t *testing.T) {
+	section := auditTurnSection(t, "audit body", "HOLD <@U123> <https://evil.example|x> & "+strings.Repeat("y", 200))
+	for _, forged := range []string{"<@U123>", "<https://evil.example|x>"} {
+		if strings.Contains(section, forged) {
+			t.Errorf("forged mrkdwn %q reached the section unescaped: %q", forged, section)
+		}
+	}
+	if !strings.Contains(section, "*Verdict:* HOLD") {
+		t.Errorf("verdict line missing: %q", section[:min(len(section), 160)])
+	}
+	// oneLine caps the verdict value at 64 runes after escaping.
+	if i := strings.Index(section, "*Verdict:* "); i >= 0 {
+		line, _, _ := strings.Cut(section[i:], "\n")
+		if r := []rune(line); len(r) > 90 {
+			t.Errorf("verdict line too long: %d runes (%q)", len(r), line)
+		}
+	}
+}
+
+// TestAuditDraftBulletsSubmitReady: an audit turn renders draft-block
+// bullets as !submit-ready follow-ups (title plus the !submit hint) with
+// the raw draft bodies still absent; the same summary without a verdict
+// keeps the bare-title bullets.
+func TestAuditDraftBulletsSubmitReady(t *testing.T) {
+	summary := "Audit complete.\n<!-- BEGIN issue-draft -->\nTitle: Fix widget & race\n## Problem\nthe path races\n<!-- END issue-draft -->"
+	section := auditTurnSection(t, summary, "HOLD")
+	if !strings.Contains(section, "\u2022 Fix widget &amp; race \u2014 reply `!submit` to create this issue") {
+		t.Errorf("missing !submit-ready bullet: %q", section)
+	}
+	if strings.Contains(section, "the path races") || strings.Contains(section, "issue-draft") {
+		t.Errorf("raw draft content leaked into the audit section: %q", section)
+	}
+	plain := plannerTurnSection(t, summary)
+	if strings.Contains(plain, "!submit") || !strings.Contains(plain, "\u2022 Fix widget &amp; race") {
+		t.Errorf("non-audit bullets changed from the bare-title render: %q", plain)
+	}
+}
+
+// TestAuditVerdictFirstWithDrafts: a verdict-bearing audit turn with draft
+// blocks leads with the verdict line and renders every draft bullet
+// !submit-ready in the same section.
+func TestAuditVerdictFirstWithDrafts(t *testing.T) {
+	summary := "Release audit: 1 blocker.\n<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version\nDepends on: #100\n<!-- END issue-draft -->"
+	section := auditTurnSection(t, summary, "HOLD")
+	if !strings.HasPrefix(section, "*Verdict:* HOLD\n") {
+		t.Errorf("audit section does not lead with the verdict: %q", section[:min(len(section), 120)])
+	}
+	if !strings.Contains(section, "\u2022 Bump CI Go version \u2014 reply `!submit` to create this issue") {
+		t.Errorf("missing !submit-ready bullet: %q", section)
+	}
+}
+
+// TestAuditVerdictEmptyRendersAsBefore: a payload whose verdict field is
+// empty (or absent) renders byte-for-byte like a non-audit planner turn —
+// no verdict line, bare-title bullets.
+func TestAuditVerdictEmptyRendersAsBefore(t *testing.T) {
+	summary := "Plan turn done.\n<!-- BEGIN issue-draft -->\nTitle: Some follow-up\n<!-- END issue-draft -->"
+	empty := auditTurnSection(t, summary, "  ")
+	absent := plannerTurnSection(t, summary)
+	if empty != absent {
+		t.Errorf("empty verdict changed the render:\n got: %q\nwant: %q", empty, absent)
+	}
+	if strings.Contains(empty, "*Verdict:*") || strings.Contains(empty, "!submit") {
+		t.Errorf("empty-verdict payload gained audit-only content: %q", empty)
+	}
+}
+
+// TestAuditVerdictLineUnit: auditVerdictLine uppercases/escapes/caps the
+// verdict and returns "" for an empty one.
+func TestAuditVerdictLineUnit(t *testing.T) {
+	if got := auditVerdictLine(""); got != "" {
+		t.Errorf("auditVerdictLine(\"\") = %q, want \"\"", got)
+	}
+	if got := auditVerdictLine("  ready  "); got != "*Verdict:* READY" {
+		t.Errorf("auditVerdictLine(ready) = %q", got)
+	}
+	if got := auditVerdictLine("hold <b>"); got != "*Verdict:* HOLD &lt;B&gt;" {
+		t.Errorf("auditVerdictLine escaping = %q", got)
+	}
+}
+
 // ---------- planner_session_started auto-rooting (issues #586/#589) ----------
 
 func plannerSessionStartedPayload(sessionID, name, repo string) json.RawMessage {
