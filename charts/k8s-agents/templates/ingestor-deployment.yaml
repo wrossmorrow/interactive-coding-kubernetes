@@ -151,10 +151,9 @@ spec:
             {{- /* Issue #585: the member-ID → GitHub-login mapping only
                    matters where the Socket Mode listener runs (the ingestor
                    in the split topology), so it renders with appTokenSecret.
-                   #608 review: in the split topology the map feeds @login
-                   attribution only — Slack-side repo-scope enforcement is
-                   single-process-only and the render fails
-                   auth.repoScope=true + hub.ingestor.enabled=true. */}}
+                   Issue #627: with auth.repoScope the ingestor carries
+                   SESSION_AUTH_REPO_SCOPE below, so the map feeds real
+                   per-user enforcement there, not just @login attribution. */}}
             {{- if and .appTokenSecret .userMap }}
             - name: SLACK_USER_MAP
               value: {{ .userMap | quote }}
@@ -174,6 +173,23 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.webInternalDispatchTokenSecret }}
                   key: {{ .Values.webInternalDispatchTokenKey | default "token" }}
+            {{- end }}
+            {{- /* Issue #627: per-user repo-scope enforcement (issue #585)
+                   on the split topology: the Socket Mode listener runs here,
+                   and the repo-scope identities come from SLACK_USER_MAP
+                   (no browser traffic, so no proxy-headers precondition —
+                   the Go binary exempts --role=ingestor). Same conditional
+                   shapes as the web Deployment. SESSION_AUTH_ADMIN_USERS is
+                   deliberately NOT wired here: the admin escape hatch applies
+                   to browser/cluster-wide surfaces only, and the ingestor
+                   serves neither. */}}
+            {{- if .Values.auth.repoScope }}
+            - name: SESSION_AUTH_REPO_SCOPE
+              value: "true"
+            {{- end }}
+            {{- if and .Values.auth.repoScope .Values.auth.repoCacheTTL }}
+            - name: SESSION_AUTH_REPO_CACHE_TTL
+              value: {{ .Values.auth.repoCacheTTL | quote }}
             {{- end }}
             {{- /* Deep links in Slack notifications need the hub public
                    base URL, same guard as the main deployment. */}}

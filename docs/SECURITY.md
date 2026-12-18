@@ -95,14 +95,19 @@ The hub's authorization story has two modes; both live in `pkg/hub` (`authz.go`,
   the Socket Mode listener (`notify.slack.appTokenSecret`) is configured
   without `notify.slack.userMap` — otherwise the listener would render cleanly
   yet deny every command at runtime.
-- **Slack-side repo-scope enforcement is single-process-only.** Per-user
+- **Slack-side repo-scope enforcement covers both topologies.** Per-user
   repo-scope checks on inbound Slack commands run wherever the Socket Mode
   listener shares the process with the Authorizer: the single-process
-  (`--role=all`) deployment. In the opt-in split topology
-  (`hub.ingestor.enabled=true`) the listener runs on the ingestor, which has
-  no repo-scope wiring, so the Helm chart **fails the render** when
-  `auth.repoScope=true` is combined with the split topology — the
-  `notify.slack.userMap` on the ingestor is @login attribution only there.
+  (`--role=all`) deployment **and** the opt-in split topology
+  (`hub.ingestor.enabled=true`), whose ingestor carries the same
+  `SESSION_AUTH_REPO_SCOPE` / `SESSION_AUTH_REPO_CACHE_TTL` wiring from
+  `auth.repoScope` / `auth.repoCacheTTL` (issue #627). The Go binary exempts
+  `--role=ingestor` from the `--auth-mode=proxy-headers` precondition because
+  the ingestor serves no browser traffic — its repo-scope identities come
+  from `notify.slack.userMap` (`SLACK_USER_MAP`), not proxy headers — while
+  the fail-closed deny semantics and the `userMap` render guard (a Socket
+  Mode listener without a map fails the render when repo scope is on) are
+  unchanged.
 - **What is *not* covered by per-user authz.** `/mcp` remains a service-token
   endpoint (machine callers, outside browser identity) and is not gated by
   repo scope; internal and CI bearers — `SESSION_SINK_TOKEN`, the deployment

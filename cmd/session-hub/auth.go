@@ -64,10 +64,10 @@ func validateAuthStartupFlags(authMode, publicURL string) {
 // constructs the shared repo-scope authorizer (moved verbatim from main()).
 // Returns nil (AllowAll in the hub, allowlist-only in Slack) when
 // --auth-repo-scope is off.
-func buildRepoScopeAuth(tokenProvider hub.TokenProvider, authRepoScope bool, authMode string, repoCacheTTL time.Duration) hub.RepoAuthorizer {
+func buildRepoScopeAuth(tokenProvider hub.TokenProvider, authRepoScope bool, hubRole string, authMode string, repoCacheTTL time.Duration) hub.RepoAuthorizer {
 	// Repo-scope fail-fast (issues #583/#584): refuse to boot misconfigured
 	// rather than run unenforced.
-	if err := validateRepoScopeFlags(authRepoScope, authMode, tokenProvider != nil); err != nil {
+	if err := validateRepoScopeFlags(authRepoScope, hubRole, authMode, tokenProvider != nil); err != nil {
 		log.Fatalf("%v", err)
 	}
 
@@ -139,11 +139,18 @@ func buildGitHubAppTokenProvider(appID, installID, keyPath string) hub.TokenProv
 // installation token provider the authorizer fails closed for everyone.
 // Refuse to boot misconfigured rather than run a hub whose authz silently
 // denies (or, worse, cannot resolve identities).
-func validateRepoScopeFlags(repoScope bool, authMode string, hasTokenProvider bool) error {
+//
+// The proxy-headers requirement is exempted for hubRole == "ingestor" (issue
+// #627): the ingestor serves no browser traffic (its HTTP surface is the
+// webhook receiver plus probes), so there is no authenticated-HTTP-identity
+// path to protect — its repo-scope identities come from SLACK_USER_MAP, not
+// proxy headers. The GitHub App token-provider requirement stays for every
+// role (the Slack-side authorizer mints installation tokens regardless).
+func validateRepoScopeFlags(repoScope bool, hubRole string, authMode string, hasTokenProvider bool) error {
 	if !repoScope {
 		return nil
 	}
-	if !strings.EqualFold(strings.TrimSpace(authMode), "proxy-headers") {
+	if hubRole != "ingestor" && !strings.EqualFold(strings.TrimSpace(authMode), "proxy-headers") {
 		return errors.New("--auth-repo-scope=true requires --auth-mode=proxy-headers (no authenticated identities to enforce repo scope against)")
 	}
 	if !hasTokenProvider {

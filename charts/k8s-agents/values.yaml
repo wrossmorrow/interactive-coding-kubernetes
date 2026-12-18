@@ -255,11 +255,11 @@ notify:
     # on /solve and /fix. Member IDs and GitHub logins are not secrets —
     # plaintext is fine (same rationale as allowedUsers). Renders only when
     # set; on the ingestor it lands only with the Socket Mode listener
-    # (appTokenSecret), matching where the listener runs. Note: auth.repoScope
-    # enforcement on the Slack listener is single-process-only — the render
-    # fails auth.repoScope=true with hub.ingestor.enabled=true (see auth) —
-    # and appTokenSecret without userMap fails the render when repoScope is on
-    # (the listener would otherwise deny every Slack command at runtime).
+    # (appTokenSecret), matching where the listener runs. auth.repoScope
+    # enforcement covers the split-topology listener too (the ingestor renders
+    # SESSION_AUTH_REPO_SCOPE + cache TTL, issue #627), and appTokenSecret
+    # without userMap fails the render when repoScope is on (the listener would
+    # otherwise deny every Slack command at runtime).
     userMap: ""
 
 # Base URL of the web tier's internal listener (e.g.
@@ -553,10 +553,13 @@ auth:
   # SESSION_AUTH_ADMIN_USERS) lists GitHub logins with the repo-less /
   # cluster-wide admin escape. repoCacheTTL overrides the collaborator-
   # permission cache TTL (empty = hub default 5m → SESSION_AUTH_REPO_CACHE_TTL).
-  # Slack-side enforcement covers the Socket Mode listener in single-process
-  # (--role=all) deployments only: repoScope=true with hub.ingestor.enabled=true
-  # fails the render, because the split-topology listener runs on the ingestor,
-  # which carries no repo-scope wiring (its userMap is @login attribution only).
+  # Slack-side enforcement covers the Socket Mode listener in both topologies:
+  # single-process (--role=all) and the split topology, whose ingestor renders
+  # SESSION_AUTH_REPO_SCOPE + cache TTL from these same values (issue #627) —
+  # the listener's SLACK_USER_MAP feeds real per-user enforcement there, not
+  # just @login attribution. (The Go binary exempts --role=ingestor from the
+  # proxy-headers precondition: the ingestor serves no browser traffic; its
+  # repo-scope identities come from SLACK_USER_MAP.)
   # Defaults render no authz env at all (byte-identical upgrade).
   repoScope: false
   adminUsers: []
