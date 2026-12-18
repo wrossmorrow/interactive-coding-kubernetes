@@ -1242,7 +1242,7 @@ func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 	// submit_drafts classification handled in-thread; every other outcome
 	// (disabled, registry error, classifier failure, "chat") falls through
 	// to forwarding the prompt exactly as before.
-	if l.routeSubmitIntent(ctx, key, prompt) {
+	if l.routeSubmitIntent(ctx, key, prompt, ev.Channel, threadTS) {
 		return
 	}
 	reply := func(text string) {

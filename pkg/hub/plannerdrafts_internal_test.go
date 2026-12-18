@@ -1106,3 +1106,35 @@ func TestSubmitPlannerDraftsSelectedSubset(t *testing.T) {
 		t.Fatalf("creations = %+v, want Alpha+Charlie only", gh.issues)
 	}
 }
+
+// TestSubmitPlannerDraftsSelectedSortsIndices: out-of-order indices are
+// canonicalized to ascending draft order, so intra-chain "Depends on:
+// <title>" resolution (which scans the batch in order) still rewrites to
+// real issue numbers when the caller lists indices unsorted (issue #595
+// review). The caller's slice is left untouched.
+func TestSubmitPlannerDraftsSelectedSortsIndices(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	seedPlannerDraftSession(t, store, "sess-unsorted", threeDraftChainText())
+
+	requested := []int{1, 0} // Bravo before Alpha: must still submit Alpha first
+	subs, err := srv.SubmitPlannerDraftsSelected(context.Background(), "sess-unsorted", "", requested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 2 || subs[0].Title != "Alpha" || subs[1].Title != "Bravo" {
+		t.Fatalf("subs = %+v, want Alpha+Bravo in draft order", subs)
+	}
+	if requested[0] != 1 || requested[1] != 0 {
+		t.Fatalf("caller's index slice was mutated: %v", requested)
+	}
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	if len(gh.issues) != 2 || gh.issues[0].Title != "Alpha" || gh.issues[1].Title != "Bravo" {
+		t.Fatalf("creations = %+v, want Alpha before Bravo", gh.issues)
+	}
+	if !strings.Contains(gh.issues[1].Body, "Depends on #1") {
+		t.Fatalf("Bravo's intra-chain dependency was not rewritten: %q", gh.issues[1].Body)
+	}
+}

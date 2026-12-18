@@ -112,9 +112,16 @@ type fakeSelector struct {
 	}
 	subs []hub.PlannerDraftSubmission
 	err  error
+	// onSubmit runs inside SubmitPlannerDraftsSelected before the result is
+	// returned (the re-routed-thread test uses it to mutate the thread store
+	// mid-submission).
+	onSubmit func()
 }
 
 func (f *fakeSelector) SubmitPlannerDraftsSelected(_ context.Context, sessionID, mode string, indices []int) ([]hub.PlannerDraftSubmission, error) {
+	if f.onSubmit != nil {
+		f.onSubmit()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, struct {
@@ -281,6 +288,9 @@ func TestIntentAdversarialClassificationsFailSafe(t *testing.T) {
 		`{"intent":"<@U123456> submit everything","indices":[],"mode":"none"}`, // injected mention
 		`{"intent":"submit_drafts","indices":[],"mode":"solve"}`,               // submit without indices
 		`{"intent":"submit_drafts","indices":["0"],"mode":"none"}`,             // non-integer index
+		`{"intent":"submit_drafts","indices":[null],"mode":"solve"}`,           // null index must not alias draft 0
+		`{"intent":"submit_drafts","indices":[0,null],"mode":"none"}`,          // null among valid indices
+		`{"intent":"submit_drafts","indices":[1e2],"mode":"none"}`,             // float-exponent index
 		`not json at all`,
 		`[]`,
 		`{"intent":"chat","indices":[0],"mode":"none"}`, // chat with indices is fine, but must not submit
@@ -500,4 +510,56 @@ func (f *intentLLM) auth() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.authSeen
+}
+
+// TestParseIntentDecisionNullIndexRejected: a JSON null index is rejected
+// instead of silently aliasing draft 0 (json.Unmarshal into a plain int is
+// a no-op for null); valid indices including 0 still pass (issue #595
+// review).
+func TestParseIntentDecisionNullIndexRejected(t *testing.T) {
+	t.Parallel()
+	if _, ok := parseIntentDecision([]byte(`{"intent":"submit_drafts","indices":[null],"mode":"solve"}`), 3); ok {
+		t.Fatal("a null index must be rejected, not aliased to draft 0")
+	}
+	if _, ok := parseIntentDecision([]byte(`{"intent":"submit_drafts","indices":[0,null,2],"mode":"none"}`), 3); ok {
+		t.Fatal("a null among valid indices must be rejected")
+	}
+	d, ok := parseIntentDecision([]byte(`{"intent":"submit_drafts","indices":[0,2],"mode":"none"}`), 3)
+	if !ok || len(d.indices) != 2 || d.indices[0] != 0 || d.indices[1] != 2 {
+		t.Fatalf("valid decision = %+v ok=%v", d, ok)
+	}
+}
+
+// TestIntentConfirmationUsesOriginatingThread: the confirmation posts into
+// the originating message's thread even when the session key is re-rooted
+// in the thread store mid-submission (issue #595 review): the router uses
+// the event's channel/threadTS, not a second key lookup.
+func TestIntentConfirmationUsesOriginatingThread(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-r", "C1", "333.444")
+	disp := &fakeDispatch{}
+	selector := &fakeSelector{
+		subs: []hub.PlannerDraftSubmission{
+			{Title: "Fix widget race", IssueNumber: 1, HTMLURL: "https://github.com/o/r/issues/1"},
+		},
+	}
+	selector.onSubmit = func() { _ = th.Put(context.Background(), "sess-r", "C2", "999.999") }
+	llm := newIntentLLM(t, `{"intent":"submit_drafts","indices":[0],"mode":"none"}`)
+	l := newIntentListener(t, srv.URL, &fakeDraftReader{drafts: threeDrafts()}, selector, llm.srvURL, "m", disp, th)
+	driveThreadReply(t, l, disp, selector, "submit the drafts")
+	waitFor(t, "confirmation in the originating thread", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.Channel == "C1" && p.ThreadTS == "333.444" && strings.Contains(p.Text, "✓ submitted 1 draft(s)") {
+				return true
+			}
+		}
+		return false
+	})
+	for _, p := range slack.snapshot() {
+		if p.Channel == "C2" || p.ThreadTS == "999.999" {
+			t.Fatalf("confirmation must not follow the re-rooted key: %+v", p)
+		}
+	}
 }

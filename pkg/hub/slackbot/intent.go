@@ -71,8 +71,10 @@ type intentDecision struct {
 // submit_drafts intent (a confirmation/error was posted in-thread and the
 // planner prompt was NOT forwarded), false when the message must keep
 // forwarding as today (router disabled, no drafts, classifier failure, or
-// a "chat" answer).
-func (l *Listener) routeSubmitIntent(ctx context.Context, key, text string) bool {
+// a "chat" answer). channel/threadTS are the originating message's thread
+// (not a re-resolved key lookup): the confirmation must land in the thread
+// the user wrote in even if the session key is re-rooted in the interim.
+func (l *Listener) routeSubmitIntent(ctx context.Context, key, text, channel, threadTS string) bool {
 	if l.llmURL == "" || l.draftReader == nil || l.draftSelector == nil {
 		return false
 	}
@@ -80,6 +82,12 @@ func (l *Listener) routeSubmitIntent(ctx context.Context, key, text string) bool
 	if runes >= intentMaxRunes && !intentActionWordRe.MatchString(text) {
 		return false // long non-action message: never even classify
 	}
+	// TOCTOU caveat (issue #595 review): the indices the classifier decides
+	// on are resolved by SubmitPlannerDraftsSelected against the LATEST
+	// transcript, not this snapshot — if the planner appends marked drafts
+	// during the classifier round-trip, the same indices select different
+	// drafts. Bounded by the allowlisted sender and PermWrite gate; accepted
+	// for the opt-in path rather than threading a snapshot through #594.
 	drafts, err := l.draftReader.PlannerDrafts(ctx, key)
 	if err != nil {
 		// Fail open: a registry hiccup must not break plain forwarding.
@@ -105,13 +113,13 @@ func (l *Listener) routeSubmitIntent(ctx context.Context, key, text string) bool
 		mode = hub.PlannerDraftModeQueue
 	}
 	subs, serr := l.draftSelector.SubmitPlannerDraftsSelected(ctx, key, mode, decision.indices)
-	l.postIntentResult(ctx, key, subs, serr)
+	l.postIntentResult(ctx, key, channel, threadTS, subs, serr)
 	return true
 }
 
 // postIntentResult posts the one-line in-thread confirmation (or the
 // submission error), mirroring runSubmit's summary conventions.
-func (l *Listener) postIntentResult(ctx context.Context, key string, subs []hub.PlannerDraftSubmission, serr error) {
+func (l *Listener) postIntentResult(ctx context.Context, key, channel, threadTS string, subs []hub.PlannerDraftSubmission, serr error) {
 	var b strings.Builder
 	for _, sub := range subs {
 		if b.Len() > 0 {
@@ -124,26 +132,21 @@ func (l *Listener) postIntentResult(ctx context.Context, key string, subs []hub.
 		if b.Len() > 0 {
 			text = "✓ " + b.String() + "\n" + text
 		}
-		l.replyInThread(ctx, key, text)
+		l.replyInThread(ctx, key, channel, threadTS, text)
 		return
 	}
 	if b.Len() == 0 {
-		l.replyInThread(ctx, key, "⚠️ no drafted issues were submitted")
+		l.replyInThread(ctx, key, channel, threadTS, "⚠️ no drafted issues were submitted")
 		return
 	}
-	l.replyInThread(ctx, key, "✓ submitted "+fmt.Sprint(len(subs))+" draft(s): "+b.String())
+	l.replyInThread(ctx, key, channel, threadTS, "✓ submitted "+fmt.Sprint(len(subs))+" draft(s): "+b.String())
 }
 
-// replyInThread posts a best-effort in-thread message to the thread keyed
-// to session key (same conventions as forwardThreadReply's reply helper).
-func (l *Listener) replyInThread(ctx context.Context, key, text string) {
-	// The thread lookup returns the root mapping for the session key; post
-	// into its root thread so the confirmation lands where the drafts are.
-	channel, threadTS, ok, err := l.threads.Lookup(ctx, key)
-	if err != nil || !ok {
-		l.logf("slackbot: intent result thread lookup failed for %s (ok=%v): %v", key, ok, err)
-		return
-	}
+// replyInThread posts a best-effort in-thread message into the caller's
+// originating thread (same conventions as forwardThreadReply's reply
+// helper): the event's own channel/threadTS, not a session-key lookup, so
+// a re-rooted key cannot redirect or drop the confirmation.
+func (l *Listener) replyInThread(ctx context.Context, key, channel, threadTS, text string) {
 	if _, _, perr := l.postChat(ctx, map[string]any{"channel": channel, "thread_ts": threadTS, "text": text}); perr != nil {
 		l.logf("slackbot: intent result reply failed for %s: %v", key, perr)
 	}
@@ -212,7 +215,12 @@ func (l *Listener) classifySubmitIntent(ctx context.Context, text string, drafts
 const intentSystemPrompt = `You classify one Slack reply in a planning thread. Answer with STRICT JSON only, no prose, no code fences, exactly: {"intent":"chat"|"submit_drafts","indices":[<int>,...],"mode":"none"|"solve"|"queue"}. intent is "submit_drafts" only when the sender asks to create/submit the drafted issues (as GitHub issues) or to start working on them; every other message is "chat". indices are 0-based positions into the numbered draft list (all of them when the sender means "all", some when they name a subset); empty [] unless intent is "submit_drafts". mode is "solve" when the sender wants solving started, "queue" when they want the work queued, else "none".`
 
 // intentUserPrompt renders the classifier's user message: the sender's text
-// plus the numbered draft list bounding the legal index space.
+// plus the numbered draft list bounding the legal index space. Trust note
+// (issue #595 review): draft titles are model output that may quote
+// untrusted repo content, so they are a prompt-injection surface into the
+// classifier; the blast radius is bounded (allowlisted sender, PermWrite
+// gate, indices confined to the registry, submission is issue creation only)
+// and the sender's own message still drives the decision.
 func intentUserPrompt(text string, drafts []hub.IssueDraft) string {
 	var b strings.Builder
 	b.WriteString("Drafted issues in this thread:\n")
@@ -274,17 +282,19 @@ func parseIntentDecision(raw []byte, draftCount int) (intentDecision, bool) {
 		}
 		seen := map[int]bool{}
 		for _, rawIndex := range rawList {
-			// Unmarshalling into int rejects non-integers ("1.5"), quoted
-			// strings, and nulls.
-			var idx int
-			if err := json.Unmarshal(rawIndex, &idx); err != nil {
+			// Unmarshalling into *int and rejecting a nil pointer rejects
+			// non-integers ("1.5"), quoted strings, AND nulls: json null
+			// unmarshalled into a plain int is a silent no-op (idx stays 0
+			// with err == nil), which would otherwise alias draft 0.
+			var idx *int
+			if err := json.Unmarshal(rawIndex, &idx); err != nil || idx == nil {
 				return fallback, false
 			}
-			if idx < 0 || idx >= draftCount || seen[idx] {
+			if *idx < 0 || *idx >= draftCount || seen[*idx] {
 				return fallback, false
 			}
-			seen[idx] = true
-			decision.indices = append(decision.indices, idx)
+			seen[*idx] = true
+			decision.indices = append(decision.indices, *idx)
 		}
 	}
 	if decision.intent == "submit_drafts" && len(decision.indices) == 0 {

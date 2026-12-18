@@ -332,8 +332,10 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 // (issue #595: the natural-language submit-intent router routes "create #1
 // and #2"-style requests through the same deterministic primitive). indices
 // must be unique and in range or the call fails before creating anything;
-// a draft depending on a non-selected title keeps its literal "Depends on:
-// <title>" line (unresolvable within the selected subset). This is the
+// the selected drafts are submitted in ascending index (draft) order, so
+// unsorted indices still resolve intra-chain "Depends on: <title>" lines
+// correctly. A draft depending on a non-selected title keeps its literal
+// "Depends on: <title>" line (unresolvable within the selected subset). This is the
 // slackbot.DraftSubsetSubmitter seam.
 func (s *Server) SubmitPlannerDraftsSelected(ctx context.Context, sessionID, mode string, indices []int) ([]PlannerDraftSubmission, error) {
 	return s.submitPlannerDrafts(ctx, sessionID, mode, indices)
@@ -420,7 +422,12 @@ func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string
 	}
 	if indices != nil {
 		// Subset validation up front: out-of-range or duplicated indices fail
-		// before any issue is created (issue #595).
+		// before any issue is created (issue #595). Submit in ascending draft
+		// order so intra-chain "Depends on: <title>" resolution (which scans
+		// the batch in order) rewrites to real issue numbers even when the
+		// caller (e.g. the LLM submit-intent router) listed indices unsorted.
+		indices = slices.Clone(indices)
+		slices.Sort(indices)
 		seen := map[int]bool{}
 		selected := make([]IssueDraft, 0, len(indices))
 		for _, idx := range indices {
