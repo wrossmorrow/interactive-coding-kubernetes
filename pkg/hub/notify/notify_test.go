@@ -2915,6 +2915,30 @@ func TestThreadedPlannerTurnEmptyBodyFallback(t *testing.T) {
 	if text, _ := withBody["text"].(string); !strings.Contains(text, "turn one done") || strings.Contains(text, "*Session:*") {
 		t.Errorf("threaded turn with body text gained/lost lines: %q", text)
 	}
+
+	// Whitespace-only body (review): a summary consisting solely of
+	// untitled issue-draft blocks renders all-whitespace (no bullets from
+	// untitled blocks; the inter-block whitespace is the entire prose), so
+	// len(lines) == 0 would miss it and the section would post empty — the
+	// invalid_blocks failure the fallback exists to prevent. The fallback
+	// keys on the trimmed body instead.
+	wsSummary := "<!-- BEGIN issue-draft -->\n## Problem\nx\n<!-- END issue-draft -->\n\n" +
+		"<!-- BEGIN issue-draft -->\n## Problem\ny\n<!-- END issue-draft -->"
+	if out := plannerSlackText(wsSummary, false, true); strings.TrimSpace(out) != "" {
+		t.Fatalf("untitled-draft summary did not render whitespace-only: %q", out)
+	}
+	wsTurn := slackPayload("planner_turn_end", fields{sessionID: "s1", summary: wsSummary}, false, true)
+	if text, _ := wsTurn["text"].(string); !strings.Contains(text, "*Session:* s1") {
+		t.Errorf("whitespace-only threaded turn body missing the *Session:* fallback: %q", text)
+	}
+
+	// The fallback is not gated on the threaded turn: an unthreaded
+	// sessionless/repo-less turn renders the same empty section and must
+	// also get the placeholder.
+	wsRoot := slackPayload("planner_turn_end", fields{}, false, false)
+	if text, _ := wsRoot["text"].(string); !strings.HasSuffix(text, "\nPlanner turn ended") {
+		t.Errorf("unthreaded whitespace-only turn fallback text = %q, want the placeholder body", text)
+	}
 }
 
 // TestPlannerTurnEndConsecutiveTurnsBothPost: two consecutive turns of the

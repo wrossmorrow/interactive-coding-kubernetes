@@ -1864,14 +1864,18 @@ func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) ma
 	if !threadedTurn && f.link != "" {
 		lines = append(lines, fmt.Sprintf("<%s|Open session>", f.link))
 	}
-	if threadedTurn && len(lines) == 0 {
-		// Empty-body fallback (issue #672 review): the threaded turn drops
-		// the shared tail above, so a turn that produced no text at all
-		// (empty digest/verdict/summary — the turn summary is documented as
-		// omittable) would leave the section empty and Slack would reject
-		// the payload with invalid_blocks, failing every retry. Keep one
-		// minimal line so the body is never empty: the *Session:* line
-		// when a session id exists, else a bare placeholder.
+	if strings.TrimSpace(strings.Join(lines, "\n")) == "" {
+		// Empty-body fallback (issue #672 review): key on the trimmed body,
+		// not len(lines) == 0 — plannerSlackText can return an
+		// all-whitespace string (e.g. a summary consisting solely of
+		// untitled issue-draft blocks yields only inter-block whitespace),
+		// which would slip past a length check and still leave the section
+		// empty; Slack rejects the payload with invalid_blocks, failing
+		// every retry. The threaded turn drops the shared tail above, and
+		// an unthreaded turn without session id or repo renders the same
+		// empty body, so the gate covers both. Keep one minimal line so the
+		// body is never empty: the *Session:* line when a session id exists,
+		// else a bare placeholder.
 		if f.sessionID != "" {
 			lines = append(lines, fmt.Sprintf("*Session:* %s", oneLine(slackEscape(f.sessionID), 256)))
 		} else {
