@@ -567,7 +567,41 @@ func TestSlackifierTokenNeverLogged(t *testing.T) {
 		t.Errorf("expected a slackifier fallback log line, got %q", logged)
 	}
 	if strings.Contains(section, "sk-super-secret-token") {
-		t.Error("LLM token leaked into the Slack section")
+		t.Errorf("token leaked into the section: %q", section)
+	}
+}
+
+// TestSlackifierComposedDigestBudget: the composed digest (verdict line +
+// fact block + gloss) is budgeted as one total (PR #648 review): when the
+// gloss alone sits at its 1200-rune cap and the deterministic fact block
+// pushes the composition past slackifierTotalMaxRunes, the digest fails
+// open to the deterministic render instead of posting a section Slack
+// would reject with invalid_blocks.
+func TestSlackifierComposedDigestBudget(t *testing.T) {
+	// Audit verdict + ~15 draft titles each under the "— !submit" suffix
+	// push a 1200-rune gloss composition over slackifierTotalMaxRunes.
+	var sb strings.Builder
+	sb.WriteString(strings.Repeat("long turn prose ", 100)) // >800 runes: candidate
+	for i := range 15 {
+		sb.WriteString("\n<!-- BEGIN issue-draft -->\nTitle: Draft issue ")
+		sb.WriteString(strings.Repeat("x", 70))
+		sb.WriteString(fmt.Sprintf(" %d\n<!-- END issue-draft -->", i))
+	}
+	input := sb.String()
+	baseline := slackifierSectionPayload(t, plannerTurnEndAuditPayload("s1", input, "HOLD")) // deterministic render
+	if baseline == "" {
+		t.Fatal("empty deterministic baseline")
+	}
+	f, llm := newLLMFake(t)
+	f.mu.Lock()
+	f.content = strings.Repeat("gloss sentence one two three. ", 60) // ~1200 runes
+	f.mu.Unlock()
+	section := slackifierAuditSection(t, input, "HOLD", llmConfig(llm.URL, "m"))
+	if f.numCalls() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
+	}
+	if section != baseline {
+		t.Errorf("over-budget composed digest did not fall back to the deterministic render:\n got: %q\nwant: %q", section[:min(len(section), 200)], baseline[:min(len(baseline), 200)])
 	}
 }
 
@@ -763,6 +797,22 @@ func TestExtractSlackifierDraftFacts(t *testing.T) {
 	t.Run("no drafts yields no facts", func(t *testing.T) {
 		if facts := extractSlackifierDraftFacts("plain prose, no markers"); facts != nil {
 			t.Errorf("facts = %+v, want nil", facts)
+		}
+	})
+	t.Run("colon-less dependency lines match the hub regex", func(t *testing.T) {
+		// pkg/hub draftDepLineRegex makes the colon optional, so a line like
+		// "Depends on Foo" is a dependency at submit time and must render.
+		text := "<!-- BEGIN issue-draft -->\nTitle: No-colon draft\nDepends on Other issue\n<!-- END issue-draft -->"
+		facts := extractSlackifierDraftFacts(text)
+		if len(facts) != 1 || len(facts[0].deps) != 1 || facts[0].deps[0] != "Depends on Other issue" {
+			t.Fatalf("facts = %+v, want one 'Depends on Other issue' dep", facts)
+		}
+	})
+	t.Run("fenced dependency examples are skipped like parseDependencyLines", func(t *testing.T) {
+		text := "<!-- BEGIN issue-draft -->\nTitle: Fence draft\nDepends on: Real dep\n```text\nDepends on: Fenced example\n```\n<!-- END issue-draft -->"
+		facts := extractSlackifierDraftFacts(text)
+		if len(facts) != 1 || len(facts[0].deps) != 1 || facts[0].deps[0] != "Depends on: Real dep" {
+			t.Fatalf("facts = %+v, want only the unfenced 'Depends on: Real dep'", facts)
 		}
 	})
 }

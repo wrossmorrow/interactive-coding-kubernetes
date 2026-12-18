@@ -5,7 +5,7 @@
 // an audit verdict from issue #639) is condensed by one bounded, stateless
 // chat.completions call before posting. The digest is a split (issue #646):
 // the exact facts the hub already knows deterministically — the audit
-// verdict and every drafted issue's Title:/"Depends on:" lines, extracted
+// verdict and every drafted issue's Title:/"Depends on" lines, extracted
 // from issue-draft blocks in the digest input with fence-immune marker
 // scanning — are rendered by Go and never round-trip through the model;
 // the model contributes only an optional 2-4 sentence reasoning gloss
@@ -50,6 +50,15 @@ const (
 	// (issue #641): anything past it (raw or after escaping) fails open to
 	// the deterministic render.
 	slackifierDigestSoftMaxRunes = 2000
+	// slackifierTotalMaxRunes budgets the COMPOSED digest (verdict line +
+	// draft-fact block + gloss) as one total (PR #648 review): part-level
+	// caps applied independently can stack past Slack's 3000-char mrkdwn
+	// section limit once the shared tail (*Session:*/*Repo:* lines and the
+	// session deep link) is appended — an over-cap section is rejected with
+	// invalid_blocks and drops the whole alert. The budget leaves ~500 chars
+	// of headroom for that tail plus the section header; over-cap composed
+	// digests fall back to the deterministic render.
+	slackifierTotalMaxRunes = 2400
 	// maxSlackifierResponseBytes caps the chat.completions response body.
 	maxSlackifierResponseBytes int64 = 1 << 20
 )
@@ -83,11 +92,14 @@ const auditSlackifierUserPromptPrefix = "Write a 2-4 sentence plain-English glos
 // bearing summary a candidate regardless of length/markers), it replaces
 // the render input with the digest (which slackPayload posts verbatim —
 // already slackEscape-processed, so no forged links/mentions can reach
-// Slack). The digest is a split (issue #646): Go renders the deterministic
-// facts first — the audit verdict line (audit turns) and every drafted
-// issue's exact Title:/"Depends on:" lines extracted from the digest input
-// with fence-immune marker scanning — then the model's 2-4 sentence
-// reasoning gloss (sanitized) closes the digest; the facts never
+// Slack) when the composed verdict + facts + gloss fits the
+// slackifierTotalMaxRunes budget; an over-budget composition fails open to
+// the deterministic render like every other failure mode. The digest is a
+// split (issue #646): Go renders the deterministic facts first — the audit
+// verdict line (audit turns) and every drafted issue's exact
+// Title:/"Depends on" lines extracted from the digest input with
+// fence-immune marker scanning — then the model's 2-4 sentence reasoning
+// gloss (sanitized) closes the digest; the facts never
 // round-trip through the LLM, so a model retitle or dropped dependency
 // line cannot reach Slack. The input is the hub-enriched full latest
 // assistant text (full_text, issue #641) when present, else the 2 KB
@@ -126,15 +138,25 @@ func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields) fields {
 		parts = append(parts, block)
 	}
 	parts = append(parts, gloss)
-	f.digest = strings.Join(parts, "\n\n")
+	digest := strings.Join(parts, "\n\n")
+	// Composed-digest budget (PR #648 review): the parts are each capped
+	// independently, so the composed digest can still stack past Slack's
+	// 3000-char section limit once the shared tail is appended; over budget,
+	// fail open to the deterministic render rather than post a section
+	// Slack will reject with invalid_blocks.
+	if utf8.RuneCountInString(digest) > slackifierTotalMaxRunes {
+		log.Printf("notify: slackifier composed digest exceeded %d runes; using the deterministic planner render", slackifierTotalMaxRunes)
+		return f
+	}
+	f.digest = digest
 	return f
 }
 
 // ---------- deterministic draft facts (issue #646) ----------
 
 // slackifierDraftFact is one exact draft fact extracted from the Slackifier's
-// digest input: the verbatim "Title:" line and any "Depends on:" /
-// "Blocked by:" lines of one issue-draft block. These never come from the
+// digest input: the verbatim "Title:" line and any "Depends on" /
+// "Blocked by" lines of one issue-draft block. These never come from the
 // model (issue #646): they are scanned in Go so a digest cannot silently
 // retitle a draft or drop a dependency line.
 type slackifierDraftFact struct {
@@ -143,11 +165,15 @@ type slackifierDraftFact struct {
 }
 
 // draftDepFactLineRe matches a "Depends on:" / "Blocked by:" dependency
-// line inside a draft block (mirrors pkg/hub draftDepLineRegex, which the
-// notify package cannot import because pkg/hub imports notify), capturing
-// the verbatim line text (bullet prefix dropped) for byte-for-byte
-// rendering.
-var draftDepFactLineRe = regexp.MustCompile(`(?im)^[ \t]*(?:[-*][ \t]+)?((?:depends[ \t]+on|blocked[ \t]+by)[ \t]*:[ \t]*[^\n]+?)[ \t]*$`)
+// line inside a draft block (mirrors pkg/hub draftDepLineRegex — including
+// its OPTIONAL colon — which the notify package cannot import because
+// pkg/hub imports notify), capturing the verbatim line text (bullet prefix
+// and label trailing whitespace dropped) for byte-for-byte rendering.
+// Dependency lines inside fenced code blocks are skipped separately by
+// scanSlackifierDepLines, mirroring pkg/hub parseDependencyLines: a fenced
+// "Depends on: X" example is inert at submit time and must not render as a
+// dependency bullet.
+var draftDepFactLineRe = regexp.MustCompile(`(?im)^[ \t]*(?:[-*][ \t]+)?((?:depends[ \t]+on|blocked[ \t]+by)[ \t]*:?[ \t]*[^\n]+?)[ \t]*$`)
 
 // slackifierFenceLineRe toggles fenced-code tracking (mirrors pkg/hub
 // draftFenceLineRegex) so draft markers inside fenced code blocks are
@@ -179,11 +205,13 @@ func maskSlackifierFencedRegions(text string) string {
 // extractSlackifierDraftFacts scans the digest input (the same source
 // selection slackifyPlannerTurn uses: fullText when present, else summary)
 // for `<!-- BEGIN issue-draft -->` / `<!-- END issue-draft -->` blocks and
-// extracts each block's exact "Title:" line and "Depends on:" /
-// "Blocked by:" lines, in order. Marker scanning runs on fence-masked text
-// (markers inside fenced code blocks are ignored); block bodies are sliced
-// from the ORIGINAL text (masking preserves byte offsets), so fenced
-// snippets inside a draft survive. Unterminated blocks end the scan and
+// extracts each block's exact "Title:" line and "Depends on" /
+// "Blocked by" lines (hub parity: optional colon, fenced examples
+// skipped — scanSlackifierDepLines), in order. Marker scanning runs on
+// fence-masked text (markers inside fenced code blocks are ignored); block
+// bodies are sliced from the ORIGINAL text (masking preserves byte
+// offsets), so fenced snippets inside a draft survive. Unterminated blocks
+// end the scan and
 // blocks without a "Title:" line are skipped (a titleless draft is not
 // !submit-able).
 func extractSlackifierDraftFacts(text string) []slackifierDraftFact {
@@ -209,11 +237,7 @@ func extractSlackifierDraftFacts(text string) []slackifierDraftFact {
 			continue // no "Title:" line: not a usable draft fact
 		}
 		fact := slackifierDraftFact{title: strings.TrimSpace(m[1])}
-		for _, dm := range draftDepFactLineRe.FindAllStringSubmatch(block, -1) {
-			if d := strings.TrimSpace(dm[1]); d != "" {
-				fact.deps = append(fact.deps, d)
-			}
-		}
+		fact.deps = scanSlackifierDepLines(block)
 		if fact.title != "" {
 			facts = append(facts, fact)
 		}
@@ -221,11 +245,40 @@ func extractSlackifierDraftFacts(text string) []slackifierDraftFact {
 	return facts
 }
 
+// scanSlackifierDepLines extracts a draft block's dependency lines exactly
+// the way pkg/hub parseDependencyLines does at submit time: colon optional
+// (draftDepFactLineRe), scanned line-by-line with fenced code blocks
+// skipped, bullet prefix dropped, target trimmed. Fence toggling runs on
+// the RAW block lines (same regex + line order as draftFenceLineRegex /
+// parseDependencyLines), and the raw block supplies the verbatim line text.
+func scanSlackifierDepLines(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var deps []string
+	inFence := false
+	for _, line := range strings.Split(raw, "\n") {
+		if slackifierFenceLineRe.MatchString(line) {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if m := draftDepFactLineRe.FindStringSubmatch(line); m != nil {
+			if d := strings.TrimRight(strings.TrimSpace(m[1]), " \t"); d != "" {
+				deps = append(deps, d)
+			}
+		}
+	}
+	return deps
+}
+
 // renderSlackifierDraftFacts renders the deterministic draft-fact block for
 // a digest (issue #646): one bullet per draft carrying the EXACT title
 // (escaped via plannerMarkdownLine before the controlled bullet marker, so
-// no forged links/mentions reach Slack), each verbatim "Depends on:" /
-// "Blocked by:" line as an indented sub-line, and — audit turns — the
+// no forged links/mentions reach Slack), each verbatim "Depends on" /
+// "Blocked by" line as an indented sub-line, and — audit turns — the
 // !submit-ready hint (mirroring plannerSlackText's audit bullets). The
 // block is capped on a line boundary at slackifierDigestMaxRunes; a block
 // that cannot be capped (a single title line over the cap) is dropped, so
