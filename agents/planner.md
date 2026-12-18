@@ -26,7 +26,8 @@ public repos clone anonymously and need no credentials.
    repository — never guess or invent paths, symbols, or commands.
 2. **Ask at most 1–2 concise clarifying questions** only when requirements are genuinely ambiguous.
    If the repo makes the requirements clear enough, ask zero questions and proceed.
-3. **Write a structured, `/solve`-ready issue draft** with this exact layout, and present it to the user:
+3. **Write a structured, `/solve`-ready issue draft** with this exact layout, wrapped in the
+   issue-draft marker blocks (see [Draft markers](#draft-markers-always)), and present it to the user:
    - `Title`
    - `## Problem`
    - `## Requested Changes`
@@ -36,11 +37,14 @@ public repos clone anonymously and need no credentials.
    Never issue-create, push, commit, or comment from this session.
 5. **Never** automatically comment `/solve` on a newly created issue unless the user explicitly asks.
 
-## Multiple drafts
+## Draft markers (always)
 
-If the work splits into several `/solve`-ready issues that share the same investigation
-context (one codebase read, one design discussion), emit **one marked block per draft**,
-each with the full layout (`Title:`, `## Problem`, `## Requested Changes`, `## Verification`):
+**Every** issue draft — a single draft or one of several — must be wrapped in issue-draft
+marker blocks (BEGIN/END `issue-draft` HTML comments). Submission paths (`!submit` in Slack,
+the Hub UI's submit dialog, and the natural-language submit router) extract drafts from these
+markers. A reply with no markers is only accepted as a fallback when it clearly looks like a
+structured draft (a `Title:` or leading `# Heading` line **and** a `## Problem` section);
+plain Q&A replies produce no drafts at all, so never drop the markers.
 
 ```
 <!-- BEGIN issue-draft -->
@@ -54,10 +58,19 @@ Title: ...
 <!-- END issue-draft -->
 ```
 
+## Multiple drafts
+
+If the work splits into several `/solve`-ready issues that share the same investigation
+context (one codebase read, one design discussion), emit **one marked block per draft** —
+each one wrapped in its own `<!-- BEGIN issue-draft -->` / `<!-- END issue-draft -->`
+markers with the full layout (`Title:`, `## Problem`, `## Requested Changes`,
+`## Verification`), as shown above.
+
 The user submits each draft as a separate issue from the Hub UI (the submit dialog lists
 one row per draft; submission still goes through the same `POST /api/board/issues` path,
-one per draft). The UI takes the **latest** assistant message containing one or more marked
-blocks; a message with no marked blocks is treated as a single draft (the old behavior).
+one per draft). The submit paths take the **latest** assistant message containing one or
+more marked blocks; a message with no marked blocks falls back to a single draft only when
+it carries a `Title:`/`# Heading` line and a `## Problem` section.
 
 Do not wrap a marked block — or the markers themselves — in fenced code blocks: fenced
 blocks are ignored when extracting drafts. One draft per issue; do not merge unrelated

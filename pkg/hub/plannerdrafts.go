@@ -197,11 +197,23 @@ func extractMarkedDrafts(text string) []IssueDraft {
 	return drafts
 }
 
-// extractPlannerDrafts returns the marked issue drafts of the LATEST
-// assistant message of a transcript that carries at least one marked
-// issue-draft block (board.js extractIssueDrafts semantics, without the
-// unstructured single-draft fallback: submission requires explicit marked
-// drafts). Returns nil when no assistant message carries a marked block.
+// extractPlannerDrafts returns the issue drafts of a planner transcript
+// (board.js extractIssueDrafts semantics), keeping marked blocks
+// authoritative (issue #640):
+//
+//  1. the LATEST assistant message carrying at least one marked issue-draft
+//     block wins — marked drafts always take precedence, even when a later
+//     assistant message looks structured;
+//  2. otherwise, the latest non-empty assistant message is accepted as a
+//     single unmarked IssueDraft only when it looks structured — a title
+//     line ("Title: …" or a leading "# Heading") AND a "## Problem" heading,
+//     both checked on maskFencedRegions-masked text so titles/"## Problem"
+//     inside fenced code blocks do not count. The body is sliced from the
+//     ORIGINAL message text (extractIssueDraftFromBlock) so fenced content
+//     inside the draft survives, the same rule extractMarkedDrafts follows.
+//
+// Plain Q&A / open-question turns (no title + no "## Problem" section) yield
+// nil, so !submit on a chatty planner session never creates junk issues.
 func extractPlannerDrafts(msgs []map[string]any) []IssueDraft {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		role, _ := msgs[i]["role"].(string)
@@ -215,6 +227,24 @@ func extractPlannerDrafts(msgs []map[string]any) []IssueDraft {
 		if drafts := extractMarkedDrafts(txt); len(drafts) > 0 {
 			return drafts
 		}
+	}
+	// Unmarked single-draft fallback (board.js extractIssueDraft): the latest
+	// non-empty assistant message, gated on the structured draft shape.
+	for i := len(msgs) - 1; i >= 0; i-- {
+		role, _ := msgs[i]["role"].(string)
+		if role != "assistant" {
+			continue
+		}
+		txt := extractMessageText(msgs[i])
+		if strings.TrimSpace(txt) == "" {
+			continue
+		}
+		masked := maskFencedRegions(txt)
+		titled := draftTitleRegex.MatchString(masked) || draftHeadingRegex.MatchString(masked)
+		if titled && draftProblemRegex.MatchString(masked) {
+			return []IssueDraft{extractIssueDraftFromBlock(txt)}
+		}
+		break // only the latest non-empty assistant message is considered
 	}
 	return nil
 }
@@ -341,8 +371,9 @@ func (s *Server) SubmitPlannerDraftsSelected(ctx context.Context, sessionID, mod
 	return s.submitPlannerDrafts(ctx, sessionID, mode, indices)
 }
 
-// PlannerDrafts returns the marked issue drafts of a planner session's
-// latest assistant message (issue #595's draft registry): the read-only
+// PlannerDrafts returns the issue drafts of a planner session's latest
+// assistant message (marked blocks, or the unmarked single-draft fallback —
+// see extractPlannerDrafts; issue #595's draft registry): the read-only
 // listing the Slack intent router consults to decide whether a thread's
 // freeform message can even be a submit request, and to bound the
 // classifier's index space. Same best-effort pre-read daemon flush as
@@ -417,8 +448,10 @@ func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string
 	}
 	drafts := extractPlannerDrafts(msgs)
 	if len(drafts) == 0 {
-		return nil, errors.New("no <!-- BEGIN issue-draft --> drafts found in the planner's latest transcript message " +
-			"(the session may not have flushed its transcript yet; retry once the planner has finished drafting)")
+		return nil, errors.New("no issue-draft drafts found in the planner's latest transcript message " +
+			"(no <!-- BEGIN issue-draft --> marked blocks and no unmarked single draft with a " +
+			"Title/# Heading line and a ## Problem section; the session may not have flushed its " +
+			"transcript yet; retry once the planner has finished drafting)")
 	}
 	if indices != nil {
 		// Subset validation up front: out-of-range or duplicated indices fail
