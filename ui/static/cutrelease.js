@@ -145,3 +145,72 @@ $("#cr-cancel").onclick = () => {
   cutReleaseTagCreated = false;
   dismissModal();
 };
+
+$("#cut-release-modal").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errBox = $("#cr-error");
+  const showError = (msg) => {
+    if (!errBox) return;
+    errBox.hidden = false;
+    errBox.textContent = msg;
+  };
+  if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+  const repo = (cutReleaseRepo || $("#cr-repo").value || "").trim();
+  const tagName = ($("#cr-tag").value || "").trim();
+  if (!repo || !tagName) {
+    showError("Repo and tag are required");
+    return;
+  }
+  try {
+    if (cutReleaseDispatchMode()) {
+      const ref = ($("#cr-ref").value || "").trim() || "main";
+      const dryRun = !!($("#cr-dry-run") && $("#cr-dry-run").checked);
+      // dry_run is the string "true"/"false" per the GitHub dispatch contract.
+      await postBoardAction("/api/board/workflow-dispatches", {
+        repo,
+        workflow: cutReleaseWorkflow.workflow,
+        ref,
+        inputs: { version: tagName, dry_run: dryRun ? "true" : "false" },
+      });
+      $("#cut-release-modal").hidden = true;
+      $("#modal-backdrop").hidden = true;
+      notice("info", `release workflow dispatched for ${repo} (${tagName})`);
+      return;
+    }
+    const commitish = ($("#cr-commitish").value || "").trim();
+    // Tag-first default: create only the lightweight tag (POST /api/board/tags),
+    // so the tag push fires on: push: tags: workflows with no duplicate
+    // release draft. Optionally follow with a GitHub Release on the existing
+    // tag (no target_commitish — the tag already exists). Two sequential
+    // user-token calls keep each failure individually visible; on a retry
+    // after a partial failure the tag step is skipped (cutReleaseTagCreated)
+    // so the release is re-attempted instead of hitting 422 "Reference
+    // already exists" on the tag.
+    if (!cutReleaseTagCreated) {
+      await postBoardAction("/api/board/tags", { repo, tag_name: tagName, target_commitish: commitish });
+      cutReleaseTagCreated = true;
+    }
+    const also = $("#cr-also-release");
+    let releaseData = null;
+    if (also && also.checked) {
+      releaseData = await postBoardAction("/api/board/releases", { repo, tag_name: tagName });
+    }
+    cutReleaseTagCreated = false;
+    $("#cut-release-modal").hidden = true;
+    $("#modal-backdrop").hidden = true;
+    const n = notice("info", releaseData ? `release ${tagName} created for ${repo}` : `tag ${tagName} created for ${repo}`);
+    const url = releaseData && releaseData.html_url ? String(releaseData.html_url) : "";
+    if (url) {
+      const a = el("a", "", url);
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      n.append(a);
+    }
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    // Surface the already-created tag so the user knows the retry re-attempts
+    // only the failed follow-up step, never the tag.
+    showError(cutReleaseTagCreated ? `tag ${tagName} was created; the follow-up step failed: ${msg}` : msg);
+  }
+});
