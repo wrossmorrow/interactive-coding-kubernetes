@@ -213,6 +213,13 @@ type Server struct {
 	public                  *publicOrigin // parsed publicUrl (nil when unset)
 	streamKeepaliveInterval time.Duration
 
+	// Browser-facing route-policy declarations (issue #604): every /api
+	// route registered through registerRoute records its declared policy
+	// here (key "METHOD pattern"). Read-only test introspection via
+	// RoutePolicyDeclarations; never consulted in the request path.
+	routesMu       sync.Mutex
+	declaredRoutes map[string]routePolicy
+
 	// state is the session-metadata state layer: indexed, copy-returning
 	// persistence over cfg.Store with the load→mutate→save serialization
 	// lock (pkg/hub/state). All metadata mutations go through
@@ -697,58 +704,165 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/sessions/{id}/turn-end", s.handleInternalTurnEnd)
 }
 
+// routePolicy names the authorization policy a browser-facing route declares
+// (issue #604). Every /api route registered in publicHandler() goes through
+// registerRoute with exactly one of these policies, so the authz surface is
+// recorded in one place instead of scattered across handler bodies.
+//
+// The declaration documents and pins the *intended* policy; enforcement
+// stays where it lives today (no request-time behavior change): the
+// registration-time wrapper for policySessionWrite, in-handler gates for the
+// rest. pkg/hub/route_policies_test.go pins the route→policy fixture table.
+type routePolicy string
+
+const (
+	// policyPublic: any authenticated caller; no repo-scope or admin gate
+	// (identity comes from the auth middleware).
+	policyPublic routePolicy = "public"
+	// policyAdmin: cluster-wide admin surface; requireAdmin gate inside the
+	// handler (e.g. k8s events, unmapped egress-grant listing).
+	policyAdmin routePolicy = "admin"
+	// policyRepoRead: repo-scoped read surface; PermRead+ on the target
+	// repo(s), enforced in-handler (filters or existence-hiding 404s).
+	policyRepoRead routePolicy = "repo-read"
+	// policyRepoWrite: repo-scoped write surface; PermWrite+ on the target
+	// repo, enforced in-handler.
+	policyRepoWrite routePolicy = "repo-write"
+	// policySessionWrite: session action surface; the repo-scope write gate
+	// on the session's repo, applied at registration via guardSessionWrite.
+	policySessionWrite routePolicy = "session-write"
+)
+
+// RoutePolicyDeclaration records one browser-facing route registration
+// (method + ServeMux pattern) and the authorization policy it declares.
+type RoutePolicyDeclaration struct {
+	Method  string
+	Pattern string
+	Policy  string // a routePolicy value: "public", "admin", "repo-read", "repo-write", "session-write"
+}
+
+// RoutePolicyDeclarations returns the browser-facing route table recorded by
+// registerRoute in publicHandler() (issue #604), for test introspection that
+// pins the /api surface and its declared policies. The result is a copy,
+// ordered by method+pattern.
+func (s *Server) RoutePolicyDeclarations() []RoutePolicyDeclaration {
+	s.routesMu.Lock()
+	defer s.routesMu.Unlock()
+	out := make([]RoutePolicyDeclaration, 0, len(s.declaredRoutes))
+	for key, policy := range s.declaredRoutes {
+		method, pattern, _ := strings.Cut(key, " ")
+		out = append(out, RoutePolicyDeclaration{Method: method, Pattern: pattern, Policy: string(policy)})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		return out[i].Pattern < out[j].Pattern
+	})
+	return out
+}
+
+// registerRoute registers one browser-facing route on pub and records its
+// declared authorization policy on the server (RoutePolicyDeclarations), so
+// every /api route carries an explicit authz decision (issue #604). It:
+//
+//   - rejects empty or unknown policies at startup (panic): a route must
+//     declare exactly one of the five routePolicy values;
+//   - applies the registration-time session-write gate for policySessionWrite
+//     (s.guardSessionWrite), preserving today's wiring;
+//   - otherwise registers the handler as-is — the admin/repoRead/repoWrite
+//     gates that live inside handler bodies stay there, unchanged.
+//
+// Only the browser-facing /api surface goes through this helper. The live
+// session proxy (/s/{id}/{rest...}) and the static-UI fallback are
+// deliberately exempt: the proxy's gate is method-dependent inside
+// handleSessionProxy (GET/HEAD → repo read, mutating → session write) and
+// the UI fallback carries no API authz.
+func (s *Server) registerRoute(pub *http.ServeMux, method, pattern string, policy routePolicy, h http.HandlerFunc) {
+	switch policy {
+	case policyPublic, policyAdmin, policyRepoRead, policyRepoWrite, policySessionWrite:
+	default:
+		panic(fmt.Sprintf("hub: route %s %s declares unknown route policy %q", method, pattern, policy))
+	}
+	handler := h
+	if policy == policySessionWrite {
+		handler = s.guardSessionWrite(h)
+	}
+	pub.HandleFunc(method+" "+pattern, handler)
+	s.routesMu.Lock()
+	defer s.routesMu.Unlock()
+	if s.declaredRoutes == nil {
+		s.declaredRoutes = map[string]routePolicy{}
+	}
+	s.declaredRoutes[method+" "+pattern] = policy
+}
+
 // publicHandler returns the browser-facing control plane + live session proxy
 // + decoupled SPA, wrapped in the Host/Origin guard.
+//
+// Every /api route is registered through s.registerRoute with its declared
+// authz policy (issue #604); see registerRoute for the exempt surfaces
+// (session proxy, static UI).
 func (s *Server) publicHandler() http.Handler {
 	pub := http.NewServeMux()
-	pub.HandleFunc("GET /api/me", s.handleMe)
-	pub.HandleFunc("GET /api/models", s.handleModels)
-	pub.HandleFunc("GET /api/repos", s.handleRepos)
-	pub.HandleFunc("GET /api/hub/events", s.handleHubEvents)
-	pub.HandleFunc("GET /api/sessions", s.handleListSessions)
-	pub.HandleFunc("GET /api/board", s.handleBoard)
-	pub.HandleFunc("POST /api/board/issues", s.handleBoardCreateIssue)
-	pub.HandleFunc("POST /api/board/solve", s.handleBoardSolve)
-	pub.HandleFunc("POST /api/board/fix", s.handleBoardFix)
-	pub.HandleFunc("GET /api/board/pr-diff", s.handleBoardPRDiff)
-	pub.HandleFunc("POST /api/board/pr/review", s.handleBoardPRReview)
-	pub.HandleFunc("POST /api/board/pr/automerge", s.handleBoardPRAutomerge)
-	pub.HandleFunc("POST /api/board/pr/merge", s.handleBoardPRMerge)
-	pub.HandleFunc("POST /api/board/releases", s.handleBoardCreateRelease)
-	pub.HandleFunc("POST /api/board/tags", s.handleBoardCreateTag)
-	pub.HandleFunc("GET /api/board/workflow-dispatch-target", s.handleBoardWorkflowDispatchTarget)
-	pub.HandleFunc("POST /api/board/workflow-dispatches", s.handleBoardWorkflowDispatch)
-	pub.HandleFunc("POST /api/sessions", s.handleCreateSession)
-	pub.HandleFunc("GET /api/sessions/{id}", s.handleGetSession)
-	pub.HandleFunc("GET /api/sessions/{id}/transcript", s.handleGetTranscript)
-	pub.HandleFunc("GET /api/sessions/{id}/metrics", s.handleGetMetrics)
-	pub.HandleFunc("GET /api/sessions/{id}/patch", s.handleGetPatch)
+	s.registerRoute(pub, "GET", "/api/me", policyPublic, s.handleMe)
+	s.registerRoute(pub, "GET", "/api/models", policyPublic, s.handleModels)
+	// Repo listing filters to repos the caller may read (repos.go).
+	s.registerRoute(pub, "GET", "/api/repos", policyRepoRead, s.handleRepos)
+	// Hub SSE stream: repo-carrying events are filtered per subscriber
+	// (filterEventsForUser); repo-less events pass through.
+	s.registerRoute(pub, "GET", "/api/hub/events", policyRepoRead, s.handleHubEvents)
+	s.registerRoute(pub, "GET", "/api/sessions", policyRepoRead, s.handleListSessions)
+	s.registerRoute(pub, "GET", "/api/board", policyRepoRead, s.handleBoard)
+	s.registerRoute(pub, "POST", "/api/board/issues", policyRepoWrite, s.handleBoardCreateIssue)
+	s.registerRoute(pub, "POST", "/api/board/solve", policyRepoWrite, s.handleBoardSolve)
+	s.registerRoute(pub, "POST", "/api/board/fix", policyRepoWrite, s.handleBoardFix)
+	s.registerRoute(pub, "GET", "/api/board/pr-diff", policyRepoRead, s.handleBoardPRDiff)
+	s.registerRoute(pub, "POST", "/api/board/pr/review", policyRepoWrite, s.handleBoardPRReview)
+	s.registerRoute(pub, "POST", "/api/board/pr/automerge", policyRepoWrite, s.handleBoardPRAutomerge)
+	s.registerRoute(pub, "POST", "/api/board/pr/merge", policyRepoWrite, s.handleBoardPRMerge)
+	s.registerRoute(pub, "POST", "/api/board/releases", policyRepoWrite, s.handleBoardCreateRelease)
+	s.registerRoute(pub, "POST", "/api/board/tags", policyRepoWrite, s.handleBoardCreateTag)
+	// Workflow-target detection is a repo-scoped read; repo scope is enforced
+	// by the fail-closed user-token GitHub call inside the handler.
+	s.registerRoute(pub, "GET", "/api/board/workflow-dispatch-target", policyRepoRead, s.handleBoardWorkflowDispatchTarget)
+	s.registerRoute(pub, "POST", "/api/board/workflow-dispatches", policyRepoWrite, s.handleBoardWorkflowDispatch)
+	// Create requires PermWrite+ on the target repo (repo-less creates are
+	// allowed; the caller becomes the session's Author).
+	s.registerRoute(pub, "POST", "/api/sessions", policyRepoWrite, s.handleCreateSession)
+	s.registerRoute(pub, "GET", "/api/sessions/{id}", policyRepoRead, s.handleGetSession)
+	s.registerRoute(pub, "GET", "/api/sessions/{id}/transcript", policyRepoRead, s.handleGetTranscript)
+	s.registerRoute(pub, "GET", "/api/sessions/{id}/metrics", policyRepoRead, s.handleGetMetrics)
+	s.registerRoute(pub, "GET", "/api/sessions/{id}/patch", policyRepoRead, s.handleGetPatch)
 	// Session action endpoints ride the repo-scope write gate (issue #583):
 	// PermWrite+ on the session's repo (repo-less: author/admin) or 403.
-	pub.HandleFunc("POST /api/sessions/{id}/rejoin", s.guardSessionWrite(s.handleRejoinSession))
-	pub.HandleFunc("POST /api/sessions/{id}/pause", s.guardSessionWrite(s.handlePauseSession))
-	pub.HandleFunc("POST /api/sessions/{id}/close", s.guardSessionWrite(s.handleCloseSession))
-	pub.HandleFunc("POST /api/sessions/{id}/cancel", s.guardSessionWrite(s.handleCancelSession))
-	pub.HandleFunc("POST /api/sessions/{id}/fork", s.guardSessionWrite(s.handleForkSession))
-	pub.HandleFunc("POST /api/sessions/{id}/settings", s.guardSessionWrite(s.handleUpdateSettings))
-	pub.HandleFunc("POST /api/sessions/{id}/archive", s.guardSessionWrite(s.handleSetArchived(true)))
-	pub.HandleFunc("POST /api/sessions/{id}/unarchive", s.guardSessionWrite(s.handleSetArchived(false)))
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/rejoin", policySessionWrite, s.handleRejoinSession)
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/pause", policySessionWrite, s.handlePauseSession)
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/close", policySessionWrite, s.handleCloseSession)
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/cancel", policySessionWrite, s.handleCancelSession)
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/fork", policySessionWrite, s.handleForkSession)
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/settings", policySessionWrite, s.handleUpdateSettings)
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/archive", policySessionWrite, s.handleSetArchived(true))
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/unarchive", policySessionWrite, s.handleSetArchived(false))
 
-	// EgressGrant escalation surface (issue #363): list pending envoy
-	// egress escalations and approve/deny them attributably.
-	pub.HandleFunc("GET /api/egress-grants", s.handleListEgressGrants)
-	pub.HandleFunc("POST /api/egress-grants/{ns}/{name}/approve", s.handleEgressGrantDecision("approve"))
-	pub.HandleFunc("POST /api/egress-grants/{ns}/{name}/deny", s.handleEgressGrantDecision("deny"))
+	// EgressGrant escalation surface (issue #363): the cluster-wide listing
+	// is admin-gated; approve/deny decisions keep their per-grant repo write
+	// gate (admin-only fallback when the grant maps to no session repo).
+	s.registerRoute(pub, "GET", "/api/egress-grants", policyAdmin, s.handleListEgressGrants)
+	s.registerRoute(pub, "POST", "/api/egress-grants/{ns}/{name}/approve", policyRepoWrite, s.handleEgressGrantDecision("approve"))
+	s.registerRoute(pub, "POST", "/api/egress-grants/{ns}/{name}/deny", policyRepoWrite, s.handleEgressGrantDecision("deny"))
 
 	// Kubernetes event surface (issue #426): read-only per-namespace
-	// core/v1 events explaining slow/failed sandbox provisioning.
-	pub.HandleFunc("GET /api/k8s-events", s.handleListK8sEvents)
+	// core/v1 events explaining slow/failed sandbox provisioning (admin-gated).
+	s.registerRoute(pub, "GET", "/api/k8s-events", policyAdmin, s.handleListK8sEvents)
 
 	// Deployment record surface (issue #496): read-only post-release
-	// deployment records posted by CI via POST /internal/deployments.
-	pub.HandleFunc("GET /api/deployments", s.handleListDeployments)
+	// deployment records posted by CI via POST /internal/deployments;
+	// listing filters to repos the caller may read.
+	s.registerRoute(pub, "GET", "/api/deployments", policyRepoRead, s.handleListDeployments)
 
-	// Live session proxy to active pi-sessiond.
+	// Live session proxy to active pi-sessiond (method-dependent gate inside
+	// handleSessionProxy; exempt from registerRoute, see its doc comment).
 	pub.HandleFunc("GET /s/{id}/{rest...}", s.handleSessionProxy)
 	pub.HandleFunc("POST /s/{id}/{rest...}", s.handleSessionProxy)
 
