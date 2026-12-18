@@ -172,8 +172,9 @@ func (s *recordingThreadStore) Put(ctx context.Context, key, channel, threadTS s
 
 // TestSessionEventsThreadIntoRoot is the core issue #505 behavior: the first
 // filtered event for a session posts a root message; every later filtered
-// event for the same session replies into it via thread_ts. Hub-global events
-// (deployment_updated, no session context) always post as roots.
+// event for the same session replies into it via thread_ts. A deployment
+// event carries its own per-(repo, tag) key (issue #666), so it roots
+// separately from the session conversation.
 func TestSessionEventsThreadIntoRoot(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, srv := newSlackStub(t)
@@ -201,12 +202,12 @@ func TestSessionEventsThreadIntoRoot(t *testing.T) {
 		t.Fatalf("third post thread_ts = (%q, %v), want (%q, true) — replies keep the original root ts", ts, ok, tsAt(1))
 	}
 
-	// Hub-global event: deployment_updated posts as a fresh root even with
-	// the session thread open.
+	// First event for a (repo, tag) deployment key (issue #666): it posts as
+	// a fresh root under its own key even with the session thread open.
 	mustPublish(t, ctx, evtLog, events.Event{Type: "deployment_updated", Repo: "o/r", Payload: deploymentUpdatedPayload("v1.2.3", "prod", "verified")})
 	stub.waitForPosts(t, 4)
 	if _, ok := stub.threadTSOf(t, 3); ok {
-		t.Fatal("deployment_updated (hub-global) must post as a root without thread_ts")
+		t.Fatal("a first deployment_updated (repo, tag) must post as a root without thread_ts")
 	}
 
 	// A different session opens its OWN root.
