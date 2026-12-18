@@ -36,14 +36,30 @@ const (
 )
 
 // plannerDraftFanOut runs the deterministic fence-immune draft extraction
-// over the same input selection slackifyPlannerTurn uses (the hub-enriched
-// full text when present, else the summary). Zero drafts means the caller
-// keeps today's single-message behavior byte-for-byte.
+// over the hub-enriched full text (full_text, issue #641) — the same
+// transcript-derived text the hub's own draft indexing is built from.
+// Zero drafts means the caller keeps today's single-message behavior
+// byte-for-byte.
+//
+// Fail closed on the summary fallback (PR #651 review): f.summary is the
+// TAIL 2KB of the final assistant message (capTurnSummary keeps the tail;
+// fullText is the front 24KB), so facts extracted from a tail excerpt
+// restart hub-ordinal numbering at the first VISIBLE block — seam keys
+// "<session>#draft:<i>" would silently point at the wrong
+// SubmitPlannerDraftsSelected slots and the "Draft i/N" labels would
+// misstate the chain position, the same misindex class the hub-ordinal
+// seam-key invariant forbids. When fullText is absent (the hub's
+// transcript read failed at turn-end — the logged, fail-open path) the
+// deterministic ordinal contract cannot be honored on a tail excerpt, so
+// no drafts (and therefore no seam keys) are extracted; the event degrades
+// to the pre-#647 single-message render of the summary. Seam keys are only
+// ever emitted on the fullText path.
 func plannerDraftFanOut(f fields) []slackifierDraftFact {
-	if s := strings.TrimSpace(f.fullText); s != "" {
-		return extractSlackifierDraftFacts(s)
+	s := strings.TrimSpace(f.fullText)
+	if s == "" {
+		return nil
 	}
-	return extractSlackifierDraftFacts(strings.TrimSpace(f.summary))
+	return extractSlackifierDraftFacts(s)
 }
 
 // addDraftOverviewHint appends the one-line fan-out hint to an overview
@@ -98,9 +114,8 @@ func renderDraftMessage(display, total int, fact slackifierDraftFact, gloss stri
 }
 
 // postDraftMessages posts one compact message per drafted issue as thread
-// replies into key's Slack thread (issue #647), returning each posted
-// message's ts in draft order ("" for a draft that failed or whose sink
-// response carried no ts). The overview is already posted by the caller;
+// replies into key's Slack thread (issue #647). The overview is already
+// posted by the caller;
 // every draft message carries the resolved thread_ts when the key has a
 // live mapping (a stale ts degrades to a top-level post, mirroring
 // deliver's re-root) plus the optional per-index LLM gloss from
@@ -124,14 +139,16 @@ func renderDraftMessage(display, total int, fact slackifierDraftFact, gloss stri
 // Scope: the fan-out and the seam cover MARKED issue-draft blocks only; the
 // hub's unmarked single-draft fallback (extractPlannerDrafts index 0) has
 // no draft message here and therefore no seam. Seam keys are skipped when
-// the event carries no session id and for the overflow note.
+// the event carries no session id and for the overflow note, and are only
+// ever emitted on the fullText path (plannerDraftFanOut fails closed on the
+// summary fallback, PR #651 review).
 //
 // The whole fan-out shares one bounded deadline (maxDraftFanOutDuration), so
 // a brownout Slack degrades the draft fan-out instead of the whole notifier.
 // Every post goes through the bounded n.post retry path; a failure of any
 // one draft message logs and drops (matching the alert path's drop-after
 // semantics) without affecting the other drafts or the overview.
-func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, drafts []slackifierDraftFact) []string {
+func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, drafts []slackifierDraftFact) {
 	// One total deadline for the whole fan-out (issue #647 review): a Slack
 	// brownout must not hold the single notifier goroutine for the full
 	// retry budget of every draft message.
@@ -154,8 +171,7 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 	if n.llmURL != "" {
 		glosses = n.draftGlosses(ctx, drafts)
 	}
-	posted := make([]string, 0, min(len(drafts), maxDraftMessages)+1)
-	post := func(text, seamKey string) string {
+	post := func(text, seamKey string) {
 		payload := map[string]any{
 			"text":         text,
 			"unfurl_links": false,
@@ -173,7 +189,7 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 		body, err := json.Marshal(payload)
 		if err != nil {
 			log.Printf("notify: marshal planner draft message: %v", err)
-			return ""
+			return
 		}
 		var lastErr error
 		for attempt := 1; attempt <= maxDeliverAttempts; attempt++ {
@@ -181,7 +197,7 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 				backoff := n.retryDelay * time.Duration(1<<(attempt-2))
 				select {
 				case <-ctx.Done():
-					return ""
+					return
 				case <-time.After(backoff):
 				}
 			}
@@ -196,8 +212,7 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 						n.logThreadErr("thread record", perr)
 					}
 				}
-				posted = append(posted, res.TS)
-				return res.TS
+				return
 			}
 			if errors.Is(err, errStaleThread) && threadTS != "" {
 				// The stored root is unusable: drop thread_ts and let the
@@ -208,12 +223,11 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 				body, err = json.Marshal(payload)
 				if err != nil {
 					log.Printf("notify: marshal planner draft message: %v", err)
-					return ""
+					return
 				}
 			}
 		}
 		log.Printf("notify: dropping planner draft message after %d attempts: %v", maxDeliverAttempts, lastErr)
-		return ""
 	}
 	for i, d := range drafts {
 		if i >= maxDraftMessages {
@@ -231,7 +245,6 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 	if len(drafts) > maxDraftMessages {
 		post(fmt.Sprintf("\u2026and %d more drafts \u2014 full chain lives in the session transcript", len(drafts)-maxDraftMessages), "")
 	}
-	return posted
 }
 
 // draftGlossSystemPrompt / draftGlossUserPromptPrefix instruct the model to

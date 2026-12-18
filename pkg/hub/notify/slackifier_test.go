@@ -98,6 +98,30 @@ func slackifierAuditSection(t *testing.T, summary, verdict string, mut ...func(*
 	return slackifierSectionPayload(t, plannerTurnEndAuditPayload("s1", summary, verdict), mut...)
 }
 
+// plannerTurnEndAuditFullPayload is plannerTurnEndAuditPayload carrying
+// full_text as well: the draft fan-out reads full_text only (PR #651
+// review), so a draft-bearing audit turn needs it to fan out.
+func plannerTurnEndAuditFullPayload(sessionID, summary, verdict string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type":       "planner_turn_end",
+		"repo":       "o/r",
+		"session_id": sessionID,
+		"summary":    summary,
+		"full_text":  summary,
+		"verdict":    verdict,
+	})
+	return b
+}
+
+// slackifierAuditSectionFull posts one verdict-bearing planner_turn_end
+// event carrying BOTH the summary and the hub-enriched full_text (issue
+// #641): the draft fan-out reads full_text only (PR #651 review), so a
+// draft-bearing audit turn needs it to reach the per-index gloss call.
+func slackifierAuditSectionFull(t *testing.T, summary, verdict string, mut ...func(*Config)) string {
+	t.Helper()
+	return slackifierSectionPayload(t, plannerTurnEndAuditFullPayload("s1", summary, verdict), mut...)
+}
+
 // slackifierSectionPayload posts one raw planner_turn_end payload and
 // returns the rendered mrkdwn section.
 func slackifierSectionPayload(t *testing.T, payload json.RawMessage, mut ...func(*Config)) string {
@@ -188,7 +212,9 @@ func TestSlackifierDigestsDraftBearingShortSummary(t *testing.T) {
 	f.content = "1. Bump CI Go version\nNext: !submit queue"
 	f.mu.Unlock()
 	summary := "Done.\n<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version\n<!-- END issue-draft -->"
-	section := slackifierSection(t, summary, llmConfig(llm.URL, "m"))
+	// full_text carries the same text: the draft fan-out reads full_text
+	// only (PR #651 review), so it makes the second LLM call.
+	section := slackifierSectionFull(t, summary, summary, llmConfig(llm.URL, "m"))
 	// Two LLM calls (issue #647): the overview digest plus the per-index
 	// draft gloss fan-out call.
 	waitForLLMCalls(t, f, 2)
@@ -642,7 +668,9 @@ func TestSlackifierComposedDigestBudget(t *testing.T) {
 		fmt.Fprintf(&gloss, "g%02d %s", i, strings.Repeat("x", 36))
 	}
 
-	baseline := slackifierSectionPayload(t, plannerTurnEndAuditPayload("s1", in, "HOLD")) // deterministic render
+	// The baseline carries full_text too: both renders see the same
+	// draft fan-out hint (plannerDraftFanOut reads full_text only).
+	baseline := slackifierSectionPayload(t, plannerTurnEndAuditFullPayload("s1", in, "HOLD")) // deterministic render
 	if baseline == "" {
 		t.Fatal("empty deterministic baseline")
 	}
@@ -654,7 +682,7 @@ func TestSlackifierComposedDigestBudget(t *testing.T) {
 	capture := &syncLog{}
 	log.SetOutput(capture)
 	t.Cleanup(func() { log.SetOutput(orig) })
-	section := slackifierAuditSection(t, in, "HOLD", llmConfig(llm.URL, "m"))
+	section := slackifierAuditSectionFull(t, in, "HOLD", llmConfig(llm.URL, "m"))
 	// Two LLM calls (issue #647): the overview digest plus the per-index
 	// draft gloss fan-out call.
 	waitForLLMCalls(t, f, 2)

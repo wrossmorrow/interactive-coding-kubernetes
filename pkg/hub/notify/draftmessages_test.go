@@ -30,6 +30,21 @@ func draftChainSummary(n int) string {
 	return b.String()
 }
 
+// plannerTurnEndFullPayload builds a planner_turn_end payload carrying text
+// in BOTH summary and full_text: the hub enriches planner_turn_end with the
+// full latest assistant text (issue #641) and the draft fan-out reads
+// full_text only (plannerDraftFanOut fails closed on the summary tail).
+func plannerTurnEndFullPayload(sessionID, text string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type":       "planner_turn_end",
+		"repo":       "o/r",
+		"session_id": sessionID,
+		"summary":    text,
+		"full_text":  text,
+	})
+	return b
+}
+
 // draftSectionText decodes a posted body's mrkdwn section text.
 func draftSectionText(t *testing.T, body string) string {
 	t.Helper()
@@ -88,7 +103,7 @@ func TestDraftFanOutOverviewPlusOneMessagePerDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
-		Payload: plannerTurnEndPayload("s1", draftChainSummary(3))})
+		Payload: plannerTurnEndFullPayload("s1", draftChainSummary(3))})
 	stub.waitForPosts(t, 4)
 	if s := draftSectionText(t, draftStubBody(t, stub, 0)); !strings.Contains(s, "3 drafts below \u2014 reply `!submit [solve|queue]` to create them") {
 		t.Errorf("overview missing the fan-out hint: %q", s)
@@ -140,7 +155,7 @@ func TestDraftFanOutCapFoldsOverflow(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, _ := draftStubNotifier(t, evtLog, "planner_turn_end")
 	mustPublish(t, context.Background(), evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
-		Payload: plannerTurnEndPayload("s1", draftChainSummary(13))})
+		Payload: plannerTurnEndFullPayload("s1", draftChainSummary(13))})
 	stub.waitForPosts(t, 12)
 	time.Sleep(150 * time.Millisecond) // no further posts allowed
 	stub.mu.Lock()
@@ -163,7 +178,7 @@ func TestDraftFanOutTitleOnlyWithoutLLM(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, _ := draftStubNotifier(t, evtLog, "planner_turn_end")
 	mustPublish(t, context.Background(), evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
-		Payload: plannerTurnEndPayload("s1", draftChainSummary(1))})
+		Payload: plannerTurnEndFullPayload("s1", draftChainSummary(1))})
 	stub.waitForPosts(t, 2)
 	s := draftSectionText(t, draftStubBody(t, stub, 1))
 	if !strings.Contains(s, "*Draft 1/1*") || !strings.Contains(s, "Draft issue 1") {
@@ -183,7 +198,7 @@ func TestDraftFanOutLLMGlossPerIndex(t *testing.T) {
 	f.mu.Unlock()
 	stub, _ := draftStubNotifier(t, evtLog, "planner_turn_end", llmConfig(llm.URL, "m"))
 	mustPublish(t, context.Background(), evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
-		Payload: plannerTurnEndPayload("s1", draftChainSummary(3))})
+		Payload: plannerTurnEndFullPayload("s1", draftChainSummary(3))})
 	stub.waitForPosts(t, 4)
 	one := draftSectionText(t, draftStubBody(t, stub, 1))
 	two := draftSectionText(t, draftStubBody(t, stub, 2))
@@ -211,7 +226,7 @@ func TestDraftFanOutSeamKeysRecorded(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, threads := draftStubNotifier(t, evtLog, "planner_turn_end")
 	mustPublish(t, context.Background(), evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
-		Payload: plannerTurnEndPayload("s1", draftChainSummary(2))})
+		Payload: plannerTurnEndFullPayload("s1", draftChainSummary(2))})
 	stub.waitForPosts(t, 3)
 	// Requests in order: overview root (tsAt(1)), draft 0 (tsAt(2)),
 	// draft 1 (tsAt(3)); the seam entries point at the draft messages' own
@@ -239,7 +254,7 @@ func TestDraftFanOutSeamKeysFollowHubOrdinals(t *testing.T) {
 		"\n<!-- BEGIN issue-draft -->\nTitle: First titled\n<!-- END issue-draft -->\n" +
 		"\n<!-- BEGIN issue-draft -->\nTitle: Second titled\n<!-- END issue-draft -->"
 	mustPublish(t, context.Background(), evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
-		Payload: plannerTurnEndPayload("s1", text)})
+		Payload: plannerTurnEndFullPayload("s1", text)})
 	// Overview + the two titled drafts; the untitled block never renders.
 	stub.waitForPosts(t, 3)
 	if s := draftSectionText(t, draftStubBody(t, stub, 1)); !strings.Contains(s, "First titled") {
@@ -263,16 +278,44 @@ func TestPostDraftMessagesHonorsDeadline(t *testing.T) {
 	stub, srv := newSlackStub(t)
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
 	n := newTestNotifier(t, evtLog, srv.URL, "planner_turn_end", func(c *Config) { c.ThreadStore = threads })
-	drafts := plannerDraftFanOut(fields{summary: draftChainSummary(3)})
+	drafts := plannerDraftFanOut(fields{fullText: draftChainSummary(3)})
 	if len(drafts) != 3 {
 		t.Fatalf("fan-out drafts = %d, want 3", len(drafts))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if ts := n.postDraftMessages(ctx, "s1", fields{sessionID: "s1"}, drafts); len(ts) != 0 {
-		t.Fatalf("cancelled fan-out posted %d messages: %v", len(ts), ts)
-	}
+	n.postDraftMessages(ctx, "s1", fields{sessionID: "s1"}, drafts)
 	stub.expectQuiet(t)
+}
+
+// TestDraftFanOutSummaryOnlyFailsClosed: a planner_turn_end whose full_text
+// is missing (the hub's transcript read failed at turn-end — the logged,
+// fail-open path) must NOT fan out from the 2KB summary tail: ordinals on a
+// tail excerpt restart at the first visible block, so seam keys would point
+// at the wrong SubmitPlannerDraftsSelected slots (PR #651 review). The event
+// degrades to the single summary message with no fan-out hint and no
+// "#draft:" seam entries.
+func TestDraftFanOutSummaryOnlyFailsClosed(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, threads := draftStubNotifier(t, evtLog, "planner_turn_end")
+	mustPublish(t, context.Background(), evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", draftChainSummary(3))}) // summary only, no full_text
+	stub.waitForPosts(t, 1)
+	time.Sleep(150 * time.Millisecond) // no fan-out posts allowed
+	stub.mu.Lock()
+	n := len(stub.bodies)
+	stub.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("posts = %d, want exactly 1 (summary-only turns must not fan out)", n)
+	}
+	if s := draftSectionText(t, draftStubBody(t, stub, 0)); strings.Contains(s, "drafts below") {
+		t.Errorf("summary-only turn gained a fan-out hint: %q", s)
+	}
+	for i := 0; i < 3; i++ {
+		if _, _, ok, err := threads.Lookup(context.Background(), "s1#draft:"+strconv.Itoa(i)); ok || err != nil {
+			t.Fatalf("summary-only turn recorded a seam entry: ok=%v err=%v", ok, err)
+		}
+	}
 }
 
 // TestRenderDraftMessageUnit pins the pure render: label, exact title
