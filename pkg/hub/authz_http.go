@@ -29,9 +29,6 @@ import (
 //   - Cluster-wide surfaces (k8s events, unmapped egress grants) are
 //     admin-only when enforcement is on.
 
-// authzEnabled reports whether per-user repo-scope enforcement is active.
-func (s *Server) authzEnabled() bool { return s.enforceAuthz }
-
 // authzIsAdmin reports whether user is listed in --auth-admin-users
 // (case-insensitive; GitHub logins are case-insensitive). Meaningful only
 // when enforcement is active.

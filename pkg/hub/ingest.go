@@ -112,7 +112,7 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 			// so the merge below cannot race a concurrent hub write.
 			_, err = s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 				if existing != nil {
-					mergeHubMetadata(&incoming, existing)
+					mergeHubMetadata(&incoming, existing, s.enforceAuthz)
 				} else {
 					// Hub-owned ledger (issue #594): on a first flush with no
 					// stored metadata there is no hub record to preserve, so any
@@ -149,7 +149,10 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 
 // mergeHubMetadata preserves hub-owned control-plane fields on incoming daemon
 // metadata flushes. Daemon-driven transitions to paused or closed still win.
-func mergeHubMetadata(incoming, existing *sessions.Metadata) {
+// When pinRepo is true (--auth-repo-scope=true), Repo is unconditionally
+// hub-owned so a daemon flush cannot re-home a session across authorization
+// boundaries.
+func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	if incoming.SessionID == "" {
 		incoming.SessionID = existing.SessionID
 	}
@@ -169,10 +172,13 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	}
 	// Same guard for Repo (issue #487): a flush with an empty repo (e.g. one
 	// that beat the sandbox clone, so workspace.Inspect had no remote to read)
-	// must not wipe the repo recorded at session creation. A non-empty
-	// incoming repo still updates it — the daemon stays authoritative on live
-	// git state, per the Branch semantics above.
-	if incoming.Repo == "" {
+	// must not wipe the repo recorded at session creation. When --auth-repo-scope
+	// is active (pinRepo), Repo is the authorization boundary and stays
+	// unconditionally hub-owned so a prompt-injected or buggy daemon cannot
+	// re-home a session via git remote set-url (retargeting goes through
+	// POST /api/sessions/{id}/settings). When enforcement is off, a non-empty
+	// incoming repo still updates it per the Branch semantics above.
+	if pinRepo || incoming.Repo == "" {
 		incoming.Repo = existing.Repo
 	}
 	// Hub-owned creator metadata (issue #583): Author is stamped from the
