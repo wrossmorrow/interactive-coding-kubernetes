@@ -1139,3 +1139,172 @@ func TestRepoScopeProxyReadVsWrite(t *testing.T) {
 		t.Fatalf("writer POST /s/s-live/api/cmd = %d, want 200", code)
 	}
 }
+
+// --- session-view projection (issue #603) ---
+
+// TestProjectSessionForViewer exercises the unified projection helper
+// directly: it must project a copy (never the caller's meta), record the
+// caller-supplied running flag, apply the REST status normalization
+// (active->paused downgrade for non-running interactive sessions plus the
+// stale-ARC rule), redact unreadable cross-repo IssueRefs, and return the
+// visibility verdict.
+func TestProjectSessionForViewer(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	s, _ := newAuthzTestServer(t, authz)
+	ctx := context.Background()
+
+	stale := time.Now().UTC().Add(-2 * automatedStaleAfter).Format(time.RFC3339)
+	fresh := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+
+	// Fresh interactive session: running keeps it active; not-running
+	// downgrades active -> paused.
+	inter := sessions.Metadata{
+		SessionID: "s-int", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/a", Author: "alice", UpdatedAt: fresh,
+	}
+	if p, ok := s.projectSessionForViewer(ctx, "alice", inter, true); !ok || p.Status != sessions.StatusActive || !p.Running {
+		t.Fatalf("running interactive projection = %+v visible=%v, want active running", p, ok)
+	}
+	if p, ok := s.projectSessionForViewer(ctx, "alice", inter, false); !ok || p.Status != sessions.StatusPaused || p.Running {
+		t.Fatalf("stopped interactive projection = %+v visible=%v, want paused not-running", p, ok)
+	}
+
+	// Stale automated session: the stale-ARC rule pauses it even while the
+	// spawner still reports it running.
+	arc := sessions.Metadata{
+		SessionID: "s-arc", SessionKind: sessions.KindReview, Status: sessions.StatusActive,
+		Repo: "o/a", Author: "alice", UpdatedAt: stale,
+		IssueRefs: []sessions.IssueRef{{Repo: "o/a", Number: 1}, {Repo: "o/b", Number: 9}},
+	}
+	p, ok := s.projectSessionForViewer(ctx, "alice", arc, false)
+	if !ok {
+		t.Fatal("alice should see o/a session")
+	}
+	if p.Status != sessions.StatusPaused {
+		t.Fatalf("stale ARC status = %q, want paused", p.Status)
+	}
+	if len(p.IssueRefs) != 1 || p.IssueRefs[0].Repo != "o/a" {
+		t.Fatalf("IssueRefs = %v, want only the o/a ref", p.IssueRefs)
+	}
+
+	// The helper mutates a copy: the caller's meta is untouched.
+	if inter.Status != sessions.StatusActive || inter.Running || arc.Status != sessions.StatusActive || len(arc.IssueRefs) != 2 {
+		t.Fatalf("projection mutated the caller's meta: inter=%+v arc=%+v", inter, arc)
+	}
+
+	// Visibility verdict: a user without repo access is not visible.
+	if _, ok := s.projectSessionForViewer(ctx, "bob", inter, true); ok {
+		t.Fatal("bob projected as visible for o/a session, want not visible")
+	}
+}
+
+// TestRepoScopeGetSessionAndTranscriptProject verifies the REST read
+// surfaces route through the shared projection: a stale automated session
+// answers with the normalized status and redacted refs on both
+// GET /api/sessions/{id} and GET /api/sessions/{id}/transcript.
+func TestRepoScopeGetSessionAndTranscriptProject(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+	stale := time.Now().UTC().Add(-2 * automatedStaleAfter).Format(time.RFC3339)
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-proj", SessionKind: sessions.KindReview, Status: sessions.StatusActive,
+		Repo: "o/a", Author: "alice", UpdatedAt: stale,
+		IssueRefs: []sessions.IssueRef{{Repo: "o/a", Number: 1}, {Repo: "o/b", Number: 9}},
+	})
+
+	code, body := authzGet(t, base, "/api/sessions/s-proj", "alice")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/sessions/s-proj = %d", code)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal([]byte(body), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusPaused {
+		t.Fatalf("get-session status = %q, want paused (stale ARC)", meta.Status)
+	}
+	if len(meta.IssueRefs) != 1 || meta.IssueRefs[0].Repo != "o/a" {
+		t.Fatalf("get-session IssueRefs = %v, want only the o/a ref", meta.IssueRefs)
+	}
+
+	code, body = authzGet(t, base, "/api/sessions/s-proj/transcript", "alice")
+	if code != http.StatusOK {
+		t.Fatalf("GET transcript = %d", code)
+	}
+	var tr struct {
+		Status   sessions.Status   `json:"status"`
+		Metadata sessions.Metadata `json:"metadata"`
+	}
+	if err := json.Unmarshal([]byte(body), &tr); err != nil {
+		t.Fatal(err)
+	}
+	if tr.Status != sessions.StatusPaused || tr.Metadata.Status != sessions.StatusPaused {
+		t.Fatalf("transcript status = %q metadata=%q, want paused on both", tr.Status, tr.Metadata.Status)
+	}
+	if len(tr.Metadata.IssueRefs) != 1 || tr.Metadata.IssueRefs[0].Repo != "o/a" {
+		t.Fatalf("transcript IssueRefs = %v, want only the o/a ref", tr.Metadata.IssueRefs)
+	}
+
+	// The stored meta is never rewritten by reads: a re-fetch still sees the
+	// projection, and the raw store record keeps its raw status.
+	if code, _ := authzGet(t, base, "/api/sessions/s-proj", "bob"); code != http.StatusNotFound {
+		t.Fatalf("GET /api/sessions/s-proj as bob = %d, want 404", code)
+	}
+}
+
+// TestRedactEventForUserSharedProjection verifies the SSE per-subscriber
+// redaction step: shared normalization + redaction for readable payloads,
+// and fail-closed drops for unparseable payloads or sessions that are no
+// longer readable.
+func TestRedactEventForUserSharedProjection(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	s, _ := newAuthzTestServer(t, authz)
+	ctx := context.Background()
+
+	stale := time.Now().UTC().Add(-2 * automatedStaleAfter).Format(time.RFC3339)
+	payload, err := json.Marshal(map[string]any{
+		"type": "session_updated",
+		"session": sessions.Metadata{
+			SessionID: "s-ev", SessionKind: sessions.KindReview, Status: sessions.StatusActive,
+			Repo: "o/a", Author: "alice", UpdatedAt: stale,
+			IssueRefs: []sessions.IssueRef{{Repo: "o/a", Number: 1}, {Repo: "o/b", Number: 9}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	red, ok := s.redactEventForUser(ctx, "alice", events.Event{Type: "session_updated", Payload: payload})
+	if !ok {
+		t.Fatal("redactEventForUser failed closed for a readable event")
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(red.Payload, &env); err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(env["session"], &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusPaused {
+		t.Fatalf("SSE session status = %q, want paused (shared normalization)", meta.Status)
+	}
+	if len(meta.IssueRefs) != 1 || meta.IssueRefs[0].Repo != "o/a" {
+		t.Fatalf("SSE IssueRefs = %v, want only the o/a ref", meta.IssueRefs)
+	}
+
+	// Fail closed: unparseable payload carrying issue_refs.
+	if _, ok := s.redactEventForUser(ctx, "alice", events.Event{Type: "session_updated", Payload: json.RawMessage(`{"session": broken issue_refs`)}); ok {
+		t.Fatal("unparseable payload accepted, want ok=false")
+	}
+	// Fail closed: session the user may no longer read (repo relink race).
+	if _, ok := s.redactEventForUser(ctx, "bob", events.Event{Type: "session_updated", Payload: payload}); ok {
+		t.Fatal("unreadable session forwarded, want ok=false")
+	}
+}

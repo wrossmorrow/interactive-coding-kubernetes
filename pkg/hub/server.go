@@ -556,6 +556,21 @@ func normalizeAutomatedStatus(meta *sessions.Metadata) {
 	}
 }
 
+// normalizeSessionStatus applies the status normalization shared by every
+// REST-facing session-view surface (issue #603): an active interactive
+// (non-automated) session that is not running is downgraded to paused (the
+// hub does not manage their daemons), and active automated sessions go
+// through normalizeAutomatedStatus (stale-ARC rule). The caller owning a
+// spawner/runningSet in scope sets meta.Running before calling; the SSE
+// surfaces deliberately skip the downgrade and use normalizeAutomatedStatus
+// alone (see projectSessionForViewer).
+func normalizeSessionStatus(meta *sessions.Metadata) {
+	if meta.Status == sessions.StatusActive && !meta.Running && !meta.SessionKind.IsAutomated() {
+		meta.Status = sessions.StatusPaused
+	}
+	normalizeAutomatedStatus(meta)
+}
+
 // NotifyExit should be called by the spawner when a session daemon exits so
 // connected inbox clients see the updated paused/closed state promptly.
 func (s *Server) NotifyExit(sessionID string) {
@@ -830,15 +845,18 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	kindFilter := strings.TrimSpace(r.URL.Query().Get("kind"))
 	repoFilter := strings.TrimSpace(r.URL.Query().Get("repo"))
 
-	running := s.runningSet(r.Context(), metas)
+	ctx := r.Context()
+	running := s.runningSet(ctx, metas)
+	user := ActorFromContext(ctx)
 	list := make([]sessions.Metadata, 0, len(metas))
 	for i := range metas {
-		meta := metas[i]
-		meta.Running = running[meta.SessionID]
-		if meta.Status == sessions.StatusActive && !meta.Running && !meta.SessionKind.IsAutomated() {
-			meta.Status = sessions.StatusPaused
+		// Per-session viewer projection (issues #583/#603): running flag,
+		// status normalization, repo-scope visibility and IssueRef redaction.
+		// Sessions the user may not read drop off the list.
+		meta, visible := s.projectSessionForViewer(ctx, user, metas[i], running[metas[i].SessionID])
+		if !visible {
+			continue
 		}
-		normalizeAutomatedStatus(&meta)
 		if statusFilter != "" && string(meta.Status) != statusFilter {
 			continue
 		}
@@ -850,9 +868,6 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		list = append(list, meta)
 	}
-	// Repo-scope read filter (issue #583): drop sessions the user may not
-	// read and redact cross-repo IssueRefs the user may not read.
-	list = s.visibleSessionMetas(r.Context(), ActorFromContext(r.Context()), list)
 
 	sort.Slice(list, func(i, j int) bool {
 		ti := list[i].UpdatedAt
@@ -868,18 +883,47 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
 }
 
-// normalizeSessions applies the same running-flag / automated-state normalization
-// used by the session list and returns a fresh, updated-desc-sorted slice.
+// projectSessionForViewer returns the per-viewer projection of a copy of
+// meta for REST session reads (issue #603), composing, in order:
+//
+//  1. running flag: running (sourced from the spawner or runningSet by the
+//     caller, which has it in scope) is recorded on the projected copy.
+//  2. status normalization: normalizeSessionStatus — the active->paused
+//     downgrade for non-running interactive sessions, then the stale-ARC
+//     rule from normalizeAutomatedStatus.
+//  3. repo-scope visibility: sessionVisibleTo (issue #583).
+//  4. cross-repo IssueRef redaction: redactIssueRefs.
+//
+// The bool return is the visibility verdict: handleGetSession and
+// handleGetTranscript use it to answer the existence-hiding 404
+// (hideUnreadableSession). The projection mutates a copy and never the
+// caller's meta, so JSON output shape stays exactly sessions.Metadata.
+//
+// Per surface: the list, get-session, get-transcript and board pipelines
+// (normalizeSessions, via normalizeSessionStatus) apply all steps. The SSE
+// path deliberately diverges: broadcastSessionUpdate emits with
+// normalizeAutomatedStatus only, and redactEventForUser applies
+// normalizeAutomatedStatus + redaction without the active->paused downgrade
+// or a visibility drop (event visibility is eventVisibleTo's job); applying
+// the downgrade to SSE payloads is follow-up work, not this issue.
+func (s *Server) projectSessionForViewer(ctx context.Context, user string, meta sessions.Metadata, running bool) (sessions.Metadata, bool) {
+	out := meta
+	out.Running = running
+	normalizeSessionStatus(&out)
+	return out, s.projectSessionRead(ctx, user, &out)
+}
+
+// normalizeSessions applies the shared status normalization (normalizeSessionStatus)
+// used by every session-view surface and returns a fresh, updated-desc-sorted
+// slice. Repo-scope visibility is applied separately by the board pipeline
+// (visibleSessionMetas); this helper is viewer-agnostic.
 func (s *Server) normalizeSessions(ctx context.Context, metas []sessions.Metadata) []sessions.Metadata {
 	running := s.runningSet(ctx, metas)
 	list := make([]sessions.Metadata, 0, len(metas))
 	for i := range metas {
 		meta := metas[i]
 		meta.Running = running[meta.SessionID]
-		if meta.Status == sessions.StatusActive && !meta.Running && !meta.SessionKind.IsAutomated() {
-			meta.Status = sessions.StatusPaused
-		}
-		normalizeAutomatedStatus(&meta)
+		normalizeSessionStatus(&meta)
 		list = append(list, meta)
 	}
 	sort.Slice(list, func(i, j int) bool {
@@ -1498,18 +1542,15 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
-	meta.Running = s.spawner != nil && s.spawner.Running(id)
-	if meta.Status == sessions.StatusActive && !meta.Running && !meta.SessionKind.IsAutomated() {
-		meta.Status = sessions.StatusPaused
-	}
-	normalizeAutomatedStatus(meta)
-	// Repo-scope read gate (issue #583): 404 (not 403) for sessions the
-	// user may not see, so existence is not leaked.
-	if !s.hideUnreadableSession(w, r, meta) {
+	// Viewer projection (issues #583/#603): running flag, status
+	// normalization, repo-scope read gate and IssueRef redaction.
+	// Unreadable sessions 404 (not 403) so existence is not leaked.
+	projected, visible := s.projectSessionForViewer(r.Context(), ActorFromContext(r.Context()), *meta, s.spawner != nil && s.spawner.Running(id))
+	if !visible {
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
 		return
 	}
-	s.redactIssueRefs(r.Context(), ActorFromContext(r.Context()), meta)
-	writeJSON(w, http.StatusOK, meta)
+	writeJSON(w, http.StatusOK, projected)
 }
 
 func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
@@ -1523,11 +1564,14 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
-	// Repo-scope read gate (issue #583), same existence-hiding 404 rule.
-	if !s.hideUnreadableSession(w, r, meta) {
+	// Viewer projection (issues #583/#603), same existence-hiding 404 rule
+	// as handleGetSession: running flag, status normalization, repo-scope
+	// read gate and IssueRef redaction.
+	projected, visible := s.projectSessionForViewer(r.Context(), ActorFromContext(r.Context()), *meta, s.spawner != nil && s.spawner.Running(id))
+	if !visible {
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
 		return
 	}
-	s.redactIssueRefs(r.Context(), ActorFromContext(r.Context()), meta)
 	msgs, err := sessions.ReadTranscript(r.Context(), s.store, id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
@@ -1535,8 +1579,8 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sessionId": id,
-		"status":    meta.Status,
-		"metadata":  meta,
+		"status":    projected.Status,
+		"metadata":  projected,
 		"messages":  msgs,
 	})
 }
@@ -2273,8 +2317,9 @@ func (s *Server) broadcastSessionUpdate(meta *sessions.Metadata) {
 	if meta == nil {
 		return
 	}
-	// Normalize automated (ARC) sessions the same way the list/detail/analyst
-	// views do, so an already-open UI agrees with a re-fetch of the session.
+	// SSE normalization core (issue #603): normalizeAutomatedStatus only —
+	// deliberately no active->paused interactive downgrade on the wire (the
+	// REST-only downgrade lives in normalizeSessionStatus/projectSessionForViewer).
 	// Marshal a copy so callers keep the persisted (raw) status.
 	evMeta := *meta
 	normalizeAutomatedStatus(&evMeta)
