@@ -1919,7 +1919,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	// aborts — stopping the orphaned sandbox — instead of writing
 	// Status=active back over the closed row.
 	updatedAt := time.Now().UTC().Format(time.RFC3339)
-	updated, err := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+	updated, err := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil {
 			return nil, &rejoinError{status: http.StatusNotFound, msg: "session not found"}
 		}
@@ -1936,8 +1936,9 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 		if errors.As(err, &re) {
 			// The just-spawned sandbox has no live metadata row to serve
 			// (deleted, or closed during the spawn window): don't leave it
-			// running orphaned.
-			_ = s.spawner.Stop(ctx, id)
+			// running orphaned. Detach from the request context so a
+			// canceled client request can't leave the sandbox running.
+			_ = s.spawner.Stop(context.WithoutCancel(ctx), id)
 		}
 		return nil, err
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -909,6 +910,86 @@ func TestRejoinAbortsIfClosedDuringSpawn(t *testing.T) {
 	}
 	if sp.Running("close-mid-spawn") {
 		t.Fatal("sandbox left running after the aborted rejoin; expected it stopped")
+	}
+}
+
+// cancelStrictStateStore simulates a ctx-aware store backend (the real
+// PostgresStateStore begins its transaction with the caller's ctx): an
+// already-cancelled ctx aborts the update instead of succeeding like the
+// blob store does. Used to pin that the rejoin's final commit is detached
+// from request cancellation (PR #635 follow-up review).
+type cancelStrictStateStore struct {
+	state.SessionStateStore
+}
+
+func (c cancelStrictStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.SessionStateStore.Update(ctx, id, fn)
+}
+
+// TestRejoinCommitsActiveDespiteClientCancel pins the PR #635 follow-up
+// review fix: the final post-Spawn active transition (and the orphan-stop
+// abort branch) commit on a context detached from the request, so an HTTP
+// client that disconnects mid-Spawn cannot fail the guarded Update — which
+// would otherwise strand the freshly spawned sandbox with stale 'paused'
+// metadata (and no Stop, since a canceled ctx is not a rejoinError).
+func TestRejoinCommitsActiveDespiteClientCancel(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &gatedSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		firstSeen:   make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                 store,
+		StateStore:            cancelStrictStateStore{state.NewBlobStateStore(store)},
+		Spawner:               sp,
+		InternalDispatchToken: "dispatch-secret",
+	})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "cancel-mid-spawn")
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	req := httptest.NewRequest(http.MethodPost, "/internal/sessions/cancel-mid-spawn/rejoin", strings.NewReader("")).WithContext(reqCtx)
+	req.Host = "127.0.0.1:8787"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer dispatch-secret")
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(w, req)
+	}()
+
+	<-sp.firstSeen // rejoin is inside Spawn; the HTTP client disconnects now
+	cancelReq()
+	close(sp.release)
+	<-done
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("rejoin after client disconnect status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("cancel-mid-spawn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("persisted status = %s, want active (client disconnect must not strand the spawned sandbox at paused)", meta.Status)
+	}
+	if !sp.Running("cancel-mid-spawn") {
+		t.Fatal("sandbox not running after successful rejoin")
 	}
 }
 
