@@ -846,3 +846,131 @@ func TestConcurrentRejoinSerializesSpawn(t *testing.T) {
 		t.Fatalf("Spawn calls = %d, want 1 (second rejoin must observe the running session, not race it)", calls)
 	}
 }
+
+// TestRejoinAbortsIfClosedDuringSpawn pins the guarded rejoin transition
+// (PR #635 review): a close that commits while the rejoin's Spawn is in
+// flight must not be overwritten by a blind Status=active upsert. The
+// rejoin aborts with 409, the closed row survives, and the sandbox spawned
+// during the window is stopped instead of left orphaned.
+func TestRejoinAbortsIfClosedDuringSpawn(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &gatedSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		firstSeen:   make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "close-mid-spawn")
+
+	type result struct {
+		code int
+		body string
+	}
+	done := make(chan result, 1)
+	go func() {
+		w := dispatchPost(t, h, "/internal/sessions/close-mid-spawn/rejoin", "dispatch-secret", ``)
+		done <- result{w.Code, w.Body.String()}
+	}()
+	<-sp.firstSeen // rejoin is inside Spawn; close now commits underneath it
+
+	// A paused session has no live endpoint, so close finalizes the row
+	// directly through the state layer.
+	creq := httptest.NewRequest(http.MethodPost, "/api/sessions/close-mid-spawn/close", nil)
+	creq.Host = "localhost"
+	creq.Header.Set("Content-Type", "application/json")
+	cw := httptest.NewRecorder()
+	h.ServeHTTP(cw, creq)
+	if cw.Code != http.StatusOK {
+		t.Fatalf("close during spawn window status = %d, want 200: %s", cw.Code, cw.Body.String())
+	}
+
+	close(sp.release)
+
+	r := <-done
+	if r.code != http.StatusConflict {
+		t.Fatalf("rejoin status = %d, want 409: %s", r.code, r.body)
+	}
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("close-mid-spawn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusClosed {
+		t.Fatalf("persisted status = %s, want closed (rejoin must not resurrect a session closed during its spawn window)", meta.Status)
+	}
+	if sp.Running("close-mid-spawn") {
+		t.Fatal("sandbox left running after the aborted rejoin; expected it stopped")
+	}
+}
+
+// TestRejoinPreservesConcurrentMetadataUpdate pins the read-modify-write
+// final transition (PR #635 review): metadata committed during the
+// multi-second Spawn window (here a linkage-only settings PATCH) must
+// survive the active transition instead of being reverted to the rejoin's
+// stale snapshot.
+func TestRejoinPreservesConcurrentMetadataUpdate(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &gatedSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		firstSeen:   make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "patch-mid-spawn")
+
+	type result struct {
+		code int
+		body string
+	}
+	done := make(chan result, 1)
+	go func() {
+		w := dispatchPost(t, h, "/internal/sessions/patch-mid-spawn/rejoin", "dispatch-secret", ``)
+		done <- result{w.Code, w.Body.String()}
+	}()
+	<-sp.firstSeen // rejoin is inside Spawn; a settings PATCH lands underneath it
+
+	sreq := httptest.NewRequest(http.MethodPost, "/api/sessions/patch-mid-spawn/settings", strings.NewReader(`{"issue_number":42}`))
+	sreq.Host = "localhost"
+	sreq.Header.Set("Content-Type", "application/json")
+	sw := httptest.NewRecorder()
+	h.ServeHTTP(sw, sreq)
+	if sw.Code != http.StatusOK {
+		t.Fatalf("settings PATCH during spawn window status = %d, want 200: %s", sw.Code, sw.Body.String())
+	}
+
+	close(sp.release)
+
+	r := <-done
+	if r.code != http.StatusOK {
+		t.Fatalf("rejoin status = %d, want 200: %s", r.code, r.body)
+	}
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("patch-mid-spawn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.IssueNumber != 42 {
+		t.Fatalf("persisted issue_number = %d, want 42 (rejoin reverted a concurrent metadata update)", meta.IssueNumber)
+	}
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("persisted status = %s, want active", meta.Status)
+	}
+}

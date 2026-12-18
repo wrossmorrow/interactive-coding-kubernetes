@@ -1801,11 +1801,27 @@ func (s *Server) rejoinDaemonSession(w http.ResponseWriter, r *http.Request) {
 
 	rejoined, err := s.rejoinSession(r.Context(), meta)
 	if err != nil {
+		var re *rejoinError
+		if errors.As(err, &re) {
+			writeJSON(w, re.status, map[string]any{"success": false, "error": re.msg})
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, rejoined)
 }
+
+// rejoinError is a rejoin eligibility failure detected inside the locked
+// rejoin critical section (metadata changed after the handler's initial
+// snapshot): it carries the HTTP status the handler should surface instead
+// of the generic 502 used for Spawn/IO failures.
+type rejoinError struct {
+	status int
+	msg    string
+}
+
+func (e *rejoinError) Error() string { return e.msg }
 
 // lockRejoin acquires the per-session rejoin mutex for id and returns its
 // release func. Concurrent rejoins of the same session (public API, internal
@@ -1831,6 +1847,27 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	// see "not running" and both reach Spawn.
 	unlock := s.lockRejoin(id)
 	defer unlock()
+	// Re-validate under the lock (PR #635 review): callers load their
+	// metadata snapshot before their own guards run, so a close or another
+	// metadata write may have committed since. Reload the row and re-check
+	// eligibility so this critical section can't spawn for a session that
+	// closed (or became automated/starting) in the interim.
+	fresh, err := s.loadMetadata(ctx, id)
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			return nil, &rejoinError{status: http.StatusNotFound, msg: "session not found"}
+		}
+		return nil, err
+	}
+	meta = fresh
+	switch {
+	case meta.Status == sessions.StatusClosed:
+		return nil, &rejoinError{status: http.StatusConflict, msg: "cannot rejoin closed session; fork it instead"}
+	case meta.SessionKind.IsAutomated():
+		return nil, &rejoinError{status: http.StatusConflict, msg: "cannot rejoin automated CI session; fork it instead"}
+	case meta.Status == sessions.StatusStarting:
+		return nil, &rejoinError{status: http.StatusConflict, msg: "session is still provisioning; wait for it to become active or paused"}
+	}
 	if s.spawner.Running(id) {
 		meta.Status = sessions.StatusActive
 		meta.Running = true
@@ -1875,12 +1912,37 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	// and proxied requests must verify against what the pod presents.
 	s.tokens.Reconcile(id)
 
-	meta.Status = sessions.StatusActive
-	meta.Running = true
-	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	_ = s.saveMetadata(ctx, meta)
-	s.broadcastSessionUpdate(meta)
-	return meta, nil
+	// Commit the transition with a read-modify-write Update instead of a
+	// blind Save of the snapshot (PR #635 review): metadata fields committed
+	// during the multi-second Spawn window (a UI settings PATCH, wake
+	// bookkeeping) survive, and if the session closed mid-spawn the rejoin
+	// aborts — stopping the orphaned sandbox — instead of writing
+	// Status=active back over the closed row.
+	updatedAt := time.Now().UTC().Format(time.RFC3339)
+	updated, err := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, &rejoinError{status: http.StatusNotFound, msg: "session not found"}
+		}
+		if existing.Status == sessions.StatusClosed {
+			return nil, &rejoinError{status: http.StatusConflict, msg: "session was closed while the sandbox was spawning"}
+		}
+		existing.Status = sessions.StatusActive
+		existing.Running = true
+		existing.UpdatedAt = updatedAt
+		return existing, nil
+	})
+	if err != nil {
+		var re *rejoinError
+		if errors.As(err, &re) {
+			// The just-spawned sandbox has no live metadata row to serve
+			// (deleted, or closed during the spawn window): don't leave it
+			// running orphaned.
+			_ = s.spawner.Stop(ctx, id)
+		}
+		return nil, err
+	}
+	s.broadcastSessionUpdate(updated)
+	return updated, nil
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
