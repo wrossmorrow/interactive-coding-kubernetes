@@ -3122,6 +3122,31 @@ func TestPlannerSlackTextIgnoresFencedDraftMarkers(t *testing.T) {
 	}
 }
 
+// TestPlannerSlackTextUnterminatedDraftKeepsProse (issue #653 review): a
+// BEGIN issue-draft marker without a matching END (fullText head-capped
+// mid-draft, or a model emitting BEGIN without END) must not drop the prose
+// preceding the dangling marker — the whole remaining text is kept as
+// ordinary prose.
+func TestPlannerSlackTextUnterminatedDraftKeepsProse(t *testing.T) {
+	summary := "Head prose\n"
+	summary += "<!-- BEGIN issue-draft -->\nTitle: One\n<!-- END issue-draft -->\n"
+	summary += "MIDDLE PROSE\n"
+	summary += "<!-- BEGIN issue-draft -->\nTitle: Two (truncated"
+	section := plannerTurnSection(t, summary)
+	if !strings.Contains(section, "Head prose") {
+		t.Errorf("leading prose dropped: %q", section)
+	}
+	if !strings.Contains(section, "\u2022 One") {
+		t.Errorf("completed draft bullet missing: %q", section)
+	}
+	if !strings.Contains(section, "MIDDLE PROSE") {
+		t.Errorf("prose before the unterminated marker dropped: %q", section)
+	}
+	if strings.Contains(section, "\u2022 Two") {
+		t.Errorf("unterminated block rendered as a title bullet: %q", section)
+	}
+}
+
 // ---------- planner_session_started auto-rooting (issues #586/#589) ----------
 
 func plannerSessionStartedPayload(sessionID, name, repo string) json.RawMessage {

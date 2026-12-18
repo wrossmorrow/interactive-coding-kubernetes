@@ -1854,8 +1854,11 @@ func plannerSlackText(summary string, audit bool) string {
 		e := strings.Index(tail, issueDraftEnd)
 		if e < 0 {
 			// Unterminated block (mirrors board.js: ignored as a draft):
-			// keep the remaining text as ordinary prose.
-			prose = append(prose, raw[b:])
+			// keep the remaining text as ordinary prose — including the
+			// prose before the dangling marker (issue #653 review: an
+			// earlier fix appended only raw[b:], silently dropping the
+			// text between the last complete draft and the marker).
+			prose = append(prose, raw)
 			raw = ""
 			break
 		}
