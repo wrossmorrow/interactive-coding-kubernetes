@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -84,12 +85,17 @@ func (f *llmFake) numCalls() int {
 // slackifierSection posts one planner_turn_end event through a notifier
 // configured with the given muts and returns the rendered mrkdwn section.
 func slackifierSection(t *testing.T, summary string, mut ...func(*Config)) string {
+	return slackifierSectionPayload(t, plannerTurnEndPayload("s1", summary), mut...)
+}
+
+// slackifierSectionPayload posts one raw planner_turn_end payload and
+// returns the rendered mrkdwn section.
+func slackifierSectionPayload(t *testing.T, payload json.RawMessage, mut ...func(*Config)) string {
 	t.Helper()
 	log := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
 	newTestNotifier(t, log, ts.URL, "planner_turn_end", mut...).Start(context.Background())
-	mustPublish(t, context.Background(), log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
-		Payload: plannerTurnEndPayload("s1", summary)})
+	mustPublish(t, context.Background(), log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1", Payload: payload})
 	body := rec.waitForPosts(t, 1)[0]
 	var p struct {
 		Blocks []struct {
@@ -215,6 +221,15 @@ func TestSlackifierFallsBackOnLLMFailures(t *testing.T) {
 		f, llm := newLLMFake(t)
 		f.mu.Lock()
 		f.content = strings.Repeat("x", slackifierDigestMaxRunes+1)
+		f.mu.Unlock()
+		assertFallback(t, summary, baseline, llmConfig(llm.URL, "m"))
+	})
+	// Issue #641: a multi-line digest past the 2000-rune soft cap still
+	// falls back (only the 1200–2000 band is softly truncated).
+	t.Run("digest over soft cap", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.content = strings.Repeat("digest line with plenty of content here\n", 70) // ~2520 runes, multi-line
 		f.mu.Unlock()
 		assertFallback(t, summary, baseline, llmConfig(llm.URL, "m"))
 	})
@@ -345,5 +360,112 @@ func TestSlackifierMalformedEndpointDegradesOnly(t *testing.T) {
 	}
 	if !strings.Contains(capture.get(), "slackifier disabled") {
 		t.Errorf("missing degradation warning log: %q", capture.get())
+	}
+}
+
+// slackifierSectionFull posts one planner_turn_end event carrying both the
+// summary and the hub-enriched full_text (issue #641).
+func slackifierSectionFull(t *testing.T, summary, fullText string, mut ...func(*Config)) string {
+	b, _ := json.Marshal(map[string]any{
+		"type":       "planner_turn_end",
+		"repo":       "o/r",
+		"session_id": "s1",
+		"summary":    summary,
+		"full_text":  fullText,
+	})
+	return slackifierSectionPayload(t, b, mut...)
+}
+
+// TestSlackifierDigestsFromFullText: a >2 KB multi-draft turn is digested
+// from the hub-enriched FULL text (issue #641) — the late draft title,
+// which the 2 KB summary excerpt cannot contain, reaches the LLM and digest.
+func TestSlackifierDigestsFromFullText(t *testing.T) {
+	f, llm := newLLMFake(t)
+	f.mu.Lock()
+	f.content = "Open question: none\n1. Issue One\n2. Issue Two\n3. LATE DRAFT TITLE ZULU\nDepends on chains resolved\nNext: !submit all"
+	f.mu.Unlock()
+	var b strings.Builder
+	b.WriteString("Investigated. Drafting three issues:\n")
+	for i, title := range []string{"Issue One", "Issue Two", "LATE DRAFT TITLE ZULU"} {
+		fmt.Fprintf(&b, "\n<!-- BEGIN issue-draft -->\nTitle: %s\nDepends on: Issue %d\n## Problem\n%s\n<!-- END issue-draft -->\n",
+			title, i, strings.Repeat("problem prose ", 60))
+	}
+	full := strings.TrimRight(b.String(), "\n")
+	if len(full) <= 2<<10 {
+		t.Fatalf("test bug: full text = %d bytes, want > 2 KB", len(full))
+	}
+	// The summary stands in for the daemon's 2 KB excerpt: a prefix cut
+	// before the late draft, so only full_text can carry it.
+	runes := []rune(full)
+	summary := string(runes[:min(len(runes), 1500)])
+	if strings.Contains(summary, "LATE DRAFT TITLE ZULU") {
+		t.Fatal("test bug: summary prefix contains the late draft title")
+	}
+	section := slackifierSectionFull(t, summary, full, llmConfig(llm.URL, "m"))
+	if f.numCalls() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
+	}
+	f.mu.Lock()
+	userMsg := f.userMsg
+	f.mu.Unlock()
+	if !strings.Contains(userMsg, "LATE DRAFT TITLE ZULU") {
+		t.Errorf("digest input missed the late draft title (fed %d bytes, full text is %d)", len(userMsg), len(full))
+	}
+	if !strings.Contains(section, "LATE DRAFT TITLE ZULU") || !strings.Contains(section, "!submit all") {
+		t.Errorf("section missing the digest: %q", section)
+	}
+}
+
+// TestSlackifierSoftTruncatesOverCapDigest: a digest over 1200 but under
+// 2000 runes is truncated on a line boundary and POSTED as the digest —
+// never discarded in favor of the deterministic render (issue #641).
+func TestSlackifierSoftTruncatesOverCapDigest(t *testing.T) {
+	f, llm := newLLMFake(t)
+	var lines []string
+	for i := range 30 { // ~57 runes/line => ~1710 runes total: over the 1200 cap, under the 2000 soft cap
+		lines = append(lines, fmt.Sprintf("digest line %03d %s", i, strings.Repeat("x", 40)))
+	}
+	f.mu.Lock()
+	f.content = strings.Join(lines, "\n") + "\nTRUNCATED-AWAY-LINE"
+	f.mu.Unlock()
+	summary := strings.Repeat("turn prose ", 200) // >800 runes: digest candidate
+	baseline := plannerTurnSection(t, summary)
+	if baseline == "" {
+		t.Fatal("empty baseline section")
+	}
+	section := slackifierSection(t, summary, llmConfig(llm.URL, "m"))
+	if section == baseline {
+		t.Fatal("over-cap digest fell back to the deterministic render; want a line-boundary-truncated digest")
+	}
+	if !strings.Contains(section, "digest line 000") || !strings.Contains(section, "digest line 020") {
+		t.Errorf("truncated digest missing the kept head lines: %q", section[:min(len(section), 300)])
+	}
+	for _, gone := range []string{"TRUNCATED-AWAY-LINE", "digest line 025", "digest line 029"} {
+		if strings.Contains(section, gone) {
+			t.Errorf("truncated digest leaked %q past the line boundary", gone)
+		}
+	}
+}
+
+// TestSlackifierTruncatesEscapedDigest: escaping pushes a sub-1200-rune
+// digest past the cap but under the soft cap — the escaped text is
+// line-boundary-truncated and still posted (issue #641).
+func TestSlackifierTruncatesEscapedDigest(t *testing.T) {
+	f, llm := newLLMFake(t)
+	var lines []string
+	for i := range 20 { // raw ~48 runes/line (960 total), escaped ~81 (1620): only the escaped pass overflows
+		lines = append(lines, fmt.Sprintf("escaped line %03d %s", i, strings.Repeat("<a> ", 8)))
+	}
+	f.mu.Lock()
+	f.content = strings.Join(lines, "\n") + "\nESCAPED-TRUNCATED-AWAY"
+	f.mu.Unlock()
+	section := slackifierSection(t, strings.Repeat("turn prose ", 200), llmConfig(llm.URL, "m"))
+	if !strings.Contains(section, "escaped line 000") {
+		t.Errorf("escaped digest missing the kept head: %q", section[:min(len(section), 300)])
+	}
+	for _, gone := range []string{"ESCAPED-TRUNCATED-AWAY", "escaped line 019"} {
+		if strings.Contains(section, gone) {
+			t.Errorf("escaped digest leaked %q past the line boundary", gone)
+		}
 	}
 }

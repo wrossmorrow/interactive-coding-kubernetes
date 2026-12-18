@@ -354,6 +354,12 @@ const maxTurnEndBodyBytes = 8 << 10
 // notifier caps once more before Slack.
 const maxTurnEndSummaryBytes = 2 << 10
 
+// maxTurnEndFullTextBytes caps the hub-enriched full latest assistant text
+// in the planner_turn_end payload (issue #641): the 2 KB summary is only an
+// excerpt, so downstream consumers (the LLM Slackifier digest) get up to
+// 24 KB of the complete final message.
+const maxTurnEndFullTextBytes = 24 << 10
+
 // turnEndRequest is the body of POST /internal/sessions/{id}/turn-end
 // (issue #554): pi-sessiond's per-turn signal. Summary is the best-effort
 // excerpt of the final assistant message (empty when the daemon could not
@@ -432,15 +438,26 @@ func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Enrichment (issue #641): pi-sessiond flushes the transcript before
+	// POSTing the turn-end signal, so the hub reads the complete latest
+	// assistant message from the store. Best-effort fail-open: a read error
+	// leaves full_text empty (the 2 KB summary still ships) and never fails
+	// the 200 response.
+	fullText := ""
+	if msgs, err := sessions.ReadTranscript(r.Context(), s.store, id); err != nil {
+		log.Printf("hub: turn-end transcript read for session %s failed (%v); publishing summary-only planner_turn_end", id, err)
+	} else {
+		fullText = latestAssistantText(msgs)
+	}
 	payload := map[string]any{
 		"type":       "planner_turn_end",
 		"repo":       meta.Repo,
 		"session_id": id,
 		"summary":    capTurnEndSummary(req.Summary),
+		"full_text":  fullText,
 	}
 	if verdict != "" {
-		// Audit turns only: the verdict key is omitted for every other payload,
-		// keeping non-audit planner_turn_end payloads byte-identical.
+		// Audit turns only: the verdict key is omitted for every other payload.
 		payload["verdict"] = verdict
 	}
 	b, err := json.Marshal(payload)
@@ -455,12 +472,34 @@ func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
 // capTurnEndSummary truncates a daemon-reported turn summary to
 // maxTurnEndSummaryBytes on a rune boundary.
 func capTurnEndSummary(s string) string {
-	if len(s) <= maxTurnEndSummaryBytes {
+	return capOnRuneBoundary(s, maxTurnEndSummaryBytes)
+}
+
+// capOnRuneBoundary truncates s to at most max bytes without splitting a
+// UTF-8 rune.
+func capOnRuneBoundary(s string, max int) string {
+	if len(s) <= max {
 		return s
 	}
-	cut := maxTurnEndSummaryBytes
+	cut := max
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
 	return s[:cut]
+}
+
+// latestAssistantText returns the text of the latest non-empty assistant
+// message in the transcript, capped at maxTurnEndFullTextBytes on a rune
+// boundary (issue #641), or "" when the transcript holds no assistant text.
+func latestAssistantText(msgs []map[string]any) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		role, _ := msgs[i]["role"].(string)
+		if role != "assistant" {
+			continue
+		}
+		if txt := strings.TrimSpace(extractMessageText(msgs[i])); txt != "" {
+			return capOnRuneBoundary(txt, maxTurnEndFullTextBytes)
+		}
+	}
+	return ""
 }

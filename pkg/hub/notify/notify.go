@@ -520,6 +520,7 @@ type fields struct {
 	deletions   int    // deleted lines (pr_merged)
 	linkedIssue int    // issue number stitched from pr_opened's head branch bot/issue-<N> (issue #553; 0 = none)
 	summary     string // final-assistant-message excerpt (planner_turn_end, issue #554)
+	fullText    string // full latest assistant message, when the hub enriched the event (planner_turn_end, issue #641; empty = summary only)
 	digest      string // sanitized LLM digest replacing the summary render (planner_turn_end, issue #595; empty = deterministic render)
 
 	// issue_created fields (issue #550)
@@ -1033,6 +1034,7 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			Repo      string `json:"repo"`
 			SessionID string `json:"session_id"`
 			Summary   string `json:"summary"`
+			FullText  string `json:"full_text"` // issue #641: hub-enriched full latest assistant text
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
 			return fields{}, false
@@ -1041,6 +1043,7 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			repo:      firstNonEmpty(p.Repo, ev.Repo),
 			sessionID: firstNonEmpty(p.SessionID, ev.SessionID),
 			summary:   p.Summary,
+			fullText:  p.FullText,
 		}
 		f.link = n.sessionLink(f.sessionID)
 		return f, true
