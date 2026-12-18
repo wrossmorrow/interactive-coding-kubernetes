@@ -1,8 +1,11 @@
 package hub_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -326,6 +329,167 @@ func TestTurnEndAuditVerdict(t *testing.T) {
 		}
 		if got := storedMeta(t, store, "sess-turn-n1"); got.Verdict != "" {
 			t.Fatalf("recorded verdict = %q, want empty", got.Verdict)
+		}
+	})
+}
+
+// seedTurnEndTranscript writes a single assistant transcript record with the
+// given text into the store's transcript parts.
+func seedTurnEndTranscript(t *testing.T, store sessions.Store, id, text string) {
+	t.Helper()
+	quoted, err := json.Marshal(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := fmt.Sprintf(`{"role":"assistant","content":[{"type":"text","text":%s}]}`, quoted)
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write([]byte(rec + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key := sessions.PartsPrefix(id) + "part-000000000000.jsonl.gz"
+	if err := store.Put(context.Background(), key, gz.Bytes(), sessions.PartContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// transcriptFailStore fails transcript reads (parts/compacted keys) while
+// metadata reads keep working — the turn-end fail-open path.
+type transcriptFailStore struct{ sessions.Store }
+
+func (f transcriptFailStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if strings.Contains(key, "/parts/") || strings.HasSuffix(key, "compacted.jsonl.gz") {
+		return nil, errors.New("transcript unavailable")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// TestTurnEndFullTextEnrichment verifies issue #641: planner_turn_end
+// carries full_text with the complete latest assistant message (>2 KB, 24 KB
+// rune-boundary cap), and a transcript read failure still yields a 200 with
+// the summary-only payload. Non-planner inertness is covered by
+// TestTurnEndPublishesPlannerTurnEnd.
+func TestTurnEndFullTextEnrichment(t *testing.T) {
+	t.Parallel()
+
+	planner := sessions.Metadata{
+		SessionID:   "sess-turn-ft",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "wrossmorrow/k8s-agents",
+	}
+	multiDraftText := func() string {
+		var b strings.Builder
+		b.WriteString("Investigated. Drafting three issues:\n")
+		for i, title := range []string{"Issue One", "Issue Two", "LATE DRAFT TITLE ZULU"} {
+			fmt.Fprintf(&b, "\n<!-- BEGIN issue-draft -->\nTitle: %s\nDepends on: Issue %d\n## Problem\n%s\n<!-- END issue-draft -->\n", title, i, strings.Repeat("problem prose ", 60))
+		}
+		return strings.TrimRight(b.String(), "\n")
+	}
+
+	t.Run("full latest assistant text rides in the payload", func(t *testing.T) {
+		t.Parallel()
+		srv, ts, store := newTurnEndServer(t, planner)
+		text := multiDraftText()
+		if len(text) <= 2<<10 {
+			t.Fatalf("test bug: text = %d bytes, want > 2 KB", len(text))
+		}
+		seedTurnEndTranscript(t, store, planner.SessionID, text)
+		resp := postTurnEnd(t, ts.URL, planner.SessionID, "tok-turn",
+			`{"type":"turn_end","summary":"Drafted issue #1: Issue One."}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("turn-end status = %d, want 200", resp.StatusCode)
+		}
+		evs := listPlannerTurnEnd(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("planner_turn_end events = %d, want 1", len(evs))
+		}
+		var p struct {
+			Summary  string `json:"summary"`
+			FullText string `json:"full_text"`
+		}
+		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Summary != "Drafted issue #1: Issue One." || p.FullText != text {
+			t.Fatalf("payload summary/full_text = %q/%d bytes, want the excerpt + full %d-byte text (incl. the late draft title)", p.Summary, len(p.FullText), len(text))
+		}
+	})
+
+	t.Run("full_text is capped at 24 KB", func(t *testing.T) {
+		t.Parallel()
+		m := planner
+		m.SessionID = "sess-turn-ft2"
+		srv, ts, store := newTurnEndServer(t, m)
+		huge := strings.Repeat("a\u00e9", 16<<10) // 48 KB of multi-byte runes
+		seedTurnEndTranscript(t, store, m.SessionID, huge)
+		resp := postTurnEnd(t, ts.URL, m.SessionID, "tok-turn", `{"type":"turn_end","summary":"s"}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("turn-end status = %d, want 200", resp.StatusCode)
+		}
+		evs := listPlannerTurnEnd(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("planner_turn_end events = %d, want 1", len(evs))
+		}
+		var p struct {
+			FullText string `json:"full_text"`
+		}
+		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.FullText) == 0 || len(p.FullText) > 24<<10 {
+			t.Errorf("full_text = %d bytes, want the capped text (1..24 KB, multi-byte-rune-safe)", len(p.FullText))
+		}
+	})
+
+	t.Run("transcript read failure still publishes summary-only", func(t *testing.T) {
+		t.Parallel()
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := json.Marshal(planner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(context.Background(), sessions.MetadataKey(planner.SessionID), meta, sessions.JSONContentType); err != nil {
+			t.Fatal(err)
+		}
+		srv := hub.NewServer(hub.Config{
+			Store: transcriptFailStore{Store: store},
+			TokenLookup: func(id string) (string, bool) {
+				return "tok-turn", true
+			},
+		})
+		ts := httptest.NewServer(srv.Routes())
+		t.Cleanup(ts.Close)
+		resp := postTurnEnd(t, ts.URL, planner.SessionID, "tok-turn", `{"type":"turn_end","summary":"Drafted issue #1."}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("turn-end status = %d, want 200 (fail-open)", resp.StatusCode)
+		}
+		var out struct {
+			Success   bool `json:"success"`
+			Published bool `json:"published"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || !out.Success || !out.Published {
+			t.Fatalf("turn-end response = %+v (err %v)", out, err)
+		}
+		evs := listPlannerTurnEnd(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("planner_turn_end events = %d, want 1", len(evs))
+		}
+		var p struct {
+			Summary  string `json:"summary"`
+			FullText string `json:"full_text"`
+		}
+		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Summary != "Drafted issue #1." || p.FullText != "" {
+			t.Fatalf("payload = %+v, want summary-only (full_text empty)", p)
 		}
 	})
 }

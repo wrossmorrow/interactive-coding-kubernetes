@@ -1,13 +1,15 @@
 // The opt-in stateless LLM Slackifier (issue #595): when
 // SlackLlmEndpoint + SlackLlmModel are configured, a long planner_turn_end
-// summary (>800 runes or carrying issue-draft blocks) is condensed by one
-// bounded, stateless chat.completions call into a concise Slack mrkdwn
-// digest before posting. Everything fails open: any error, timeout,
-// malformed body, empty content, or over-cap digest falls back to the
-// existing deterministic plannerSlackText render, and an unconfigured
-// endpoint leaves every code path byte-for-byte unchanged (no goroutine
-// work, no outbound HTTP). The token is a secret: never logged, never
-// quoted in errors.
+// input (the hub-enriched full_text when present, else the summary; >800
+// runes or carrying issue-draft blocks) is condensed by one bounded,
+// stateless chat.completions call into a concise Slack mrkdwn digest before
+// posting. Everything fails open: any error, timeout, malformed body, empty
+// content, or digest past the 2000-rune soft cap (issue #641) falls back to
+// the deterministic plannerSlackText render, while a digest between the
+// 1200-rune cap and the soft cap is truncated on a line boundary instead of
+// discarded. An unconfigured endpoint leaves every code path byte-for-byte
+// unchanged (no goroutine work, no outbound HTTP). The token is a secret:
+// never logged, never quoted in errors.
 package notify
 
 import (
@@ -31,11 +33,14 @@ const (
 	// slackifierTriggerRunes is the rune threshold above which a planner
 	// turn summary is a digest candidate (long turns bury the signal).
 	slackifierTriggerRunes = 800
-	// slackifierDigestMaxRunes caps the digest text the model returns; an
-	// over-cap digest is rejected (fail-open to the deterministic render)
-	// rather than truncated, matching the issue's "digest exceeding the cap
-	// → fall back" rule.
+	// slackifierDigestMaxRunes caps the digest text the model returns; a
+	// digest over this cap is softly truncated on a line boundary up to
+	// slackifierDigestSoftMaxRunes (issue #641) instead of being rejected.
 	slackifierDigestMaxRunes = 1200
+	// slackifierDigestSoftMaxRunes is the acceptance bound for digest text
+	// (issue #641): anything past it (raw or after escaping) fails open to
+	// the deterministic render.
+	slackifierDigestSoftMaxRunes = 2000
 	// maxSlackifierResponseBytes caps the chat.completions response body.
 	maxSlackifierResponseBytes int64 = 1 << 20
 )
@@ -51,20 +56,23 @@ const slackifierUserPromptPrefix = "Summarize this planner turn into a Slack dig
 
 // slackifyPlannerTurn applies the opt-in Slackifier (issue #595) to one
 // planner_turn_end event's fields: when the LLM path is configured and the
-// summary is a digest candidate (>800 runes or containing issue-draft
+// digest input is a candidate (>800 runes or containing issue-draft
 // markers), it replaces the render input with the sanitized digest (f.digest,
 // which slackPayload posts verbatim — already slackEscape-processed, so no
-// forged links/mentions can reach Slack). Every failure mode — disabled,
-// timeout, non-200, malformed JSON, empty content, over-cap digest — leaves
-// f untouched so the deterministic plannerSlackText fallback renders. It
+// forged links/mentions can reach Slack). The input is the hub-enriched full
+// latest assistant text (full_text, issue #641) when present, else the 2 KB
+// summary. The deterministic plannerSlackText render and the
+// turnSummaryDiscriminator dedup key stay on summary. Every failure mode —
+// disabled, timeout, non-200, malformed JSON, empty content, over-soft-cap
+// digest — leaves f untouched so the deterministic fallback renders. It
 // never blocks or drops the event beyond the bounded LLM call itself.
 func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields) fields {
 	if n.llmURL == "" {
 		return f
 	}
-	s := strings.TrimSpace(f.summary)
+	s := strings.TrimSpace(f.fullText)
 	if s == "" {
-		return f
+		s = strings.TrimSpace(f.summary)
 	}
 	candidate := utf8.RuneCountInString(s) > slackifierTriggerRunes || strings.Contains(s, issueDraftBegin)
 	if !candidate {
@@ -137,18 +145,64 @@ func (n *Notifier) slackifierDigest(ctx context.Context, summary string) (string
 		log.Printf("notify: slackifier digest response empty; using the deterministic planner render")
 		return "", false
 	}
-	if utf8.RuneCountInString(content) > slackifierDigestMaxRunes {
-		log.Printf("notify: slackifier digest exceeded %d runes; using the deterministic planner render", slackifierDigestMaxRunes)
+	if utf8.RuneCountInString(content) > slackifierDigestSoftMaxRunes {
+		log.Printf("notify: slackifier digest exceeded %d runes; using the deterministic planner render", slackifierDigestSoftMaxRunes)
 		return "", false
+	}
+	if utf8.RuneCountInString(content) > slackifierDigestMaxRunes {
+		cut, ok := softTruncateDigest(content)
+		if !ok {
+			log.Printf("notify: slackifier digest exceeded %d runes with no line boundary within the cap; using the deterministic planner render", slackifierDigestMaxRunes)
+			return "", false
+		}
+		log.Printf("notify: slackifier digest exceeded %d runes; truncated on a line boundary", slackifierDigestMaxRunes)
+		content = cut
 	}
 	// The digest is model output (untrusted): run it through the same
 	// escape-then-convert path as plannerSlackText's prose so forged links
 	// (<url|label>), mentions (<@…>), and angle brackets are inert before
 	// the controlled mrkdwn markers exist.
 	sanitized := plannerMarkdown(content)
-	if utf8.RuneCountInString(sanitized) > slackifierDigestMaxRunes {
-		log.Printf("notify: slackifier digest escaped past %d runes; using the deterministic planner render", slackifierDigestMaxRunes)
+	if utf8.RuneCountInString(sanitized) > slackifierDigestSoftMaxRunes {
+		log.Printf("notify: slackifier digest escaped past %d runes; using the deterministic planner render", slackifierDigestSoftMaxRunes)
 		return "", false
 	}
+	if utf8.RuneCountInString(sanitized) > slackifierDigestMaxRunes {
+		cut, ok := softTruncateDigest(sanitized)
+		if !ok {
+			log.Printf("notify: slackifier digest escaped past %d runes with no line boundary within the cap; using the deterministic planner render", slackifierDigestMaxRunes)
+			return "", false
+		}
+		log.Printf("notify: slackifier digest escaped past %d runes; truncated on a line boundary", slackifierDigestMaxRunes)
+		sanitized = cut
+	}
 	return sanitized, true
+}
+
+// softTruncateDigest softly caps digest text over slackifierDigestMaxRunes
+// (issue #641): it cuts on a line boundary — at the last newline at or below
+// the 1200-rune cap, never mid-line or mid-rune — so a slightly-over digest
+// is kept instead of discarded. ok=false means truncation was needed but no
+// line boundary exists within the cap (a single line longer than the cap):
+// the caller must fail open to the deterministic render. Text within
+// slackifierDigestMaxRunes passes through unchanged (ok=true).
+func softTruncateDigest(s string) (string, bool) {
+	if utf8.RuneCountInString(s) <= slackifierDigestMaxRunes {
+		return s, true
+	}
+	cut := -1
+	runes := 0
+	for i, r := range s {
+		if r == '\n' {
+			cut = i + 1
+		}
+		runes++
+		if runes >= slackifierDigestMaxRunes {
+			break
+		}
+	}
+	if cut <= 0 {
+		return "", false
+	}
+	return s[:cut], true
 }
