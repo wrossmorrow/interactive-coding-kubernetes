@@ -31,7 +31,7 @@ func dispatchPost(t *testing.T, h http.Handler, path, token, body string) *httpt
 }
 
 // TestInternalDispatchInertWithoutToken pins the issue #532 inert default:
-// with no --internal-dispatch-token configured, both dispatch routes answer
+// with no --internal-dispatch-token configured, all dispatch routes answer
 // 404 (as if not mounted) even with a plausible bearer, and no session is
 // created.
 func TestInternalDispatchInertWithoutToken(t *testing.T) {
@@ -49,6 +49,9 @@ func TestInternalDispatchInertWithoutToken(t *testing.T) {
 	}
 	if w := dispatchPost(t, h, "/internal/sessions/whatever/prompt", "anything", `{"prompt":"hi"}`); w.Code != http.StatusNotFound {
 		t.Fatalf("prompt without token = %d, want 404 (inert)", w.Code)
+	}
+	if w := dispatchPost(t, h, "/internal/sessions/whatever/rejoin", "anything", ``); w.Code != http.StatusNotFound {
+		t.Fatalf("rejoin without token = %d, want 404 (inert)", w.Code)
 	}
 	spawner.mu.Lock()
 	spawns := spawner.spawns
@@ -78,6 +81,8 @@ func TestInternalDispatchUnauthorized(t *testing.T) {
 		{"create wrong bearer", "/internal/sessions", "wrong", `{"size":"small"}`},
 		{"prompt without bearer", "/internal/sessions/x/prompt", "", `{"prompt":"hi"}`},
 		{"prompt wrong bearer", "/internal/sessions/x/prompt", "wrong", `{"prompt":"hi"}`},
+		{"rejoin without bearer", "/internal/sessions/x/rejoin", "", ``},
+		{"rejoin wrong bearer", "/internal/sessions/x/rejoin", "wrong", ``},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if w := dispatchPost(t, h, tc.path, tc.token, tc.body); w.Code != http.StatusUnauthorized {
@@ -350,6 +355,106 @@ func TestInternalDispatchPromptFailureKinds(t *testing.T) {
 	}
 }
 
+// seedPausedSession persists paused-session metadata straight into the
+// store, the deterministic way to pin the resume path (issue #631) without
+// a real idle-pause cycle.
+func seedPausedSession(t *testing.T, store sessions.Store, id string) {
+	t.Helper()
+	meta := sessions.Metadata{
+		SessionID: id,
+		Status:    sessions.StatusPaused,
+		StartedAt: "2026-01-01T00:00:00Z",
+		UpdatedAt: "2026-01-01T00:01:00Z",
+	}
+	b, _ := json.Marshal(meta)
+	if err := store.Put(context.Background(), sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestInternalDispatchRejoinHappyPath drives the authorized rejoin endpoint
+// (issue #631): a paused session is respawned through the Spawner and flips
+// back to active (the persisted metadata update drives the SSE broadcast,
+// exactly like the public rejoin route).
+func TestInternalDispatchRejoinHappyPath(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "paused-1")
+	w := dispatchPost(t, h, "/internal/sessions/paused-1/rejoin", "dispatch-secret", ``)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rejoin status = %d: %s", w.Code, w.Body.String())
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("rejoined metadata = %+v, want status active", meta)
+	}
+	spec := spawner.waitSpawned(t, "paused-1")
+	if spec.SessionID != "paused-1" {
+		t.Fatalf("spawn spec = %+v, want the paused session id", spec)
+	}
+	// The active transition is persisted (what broadcastSessionUpdate emits).
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("paused-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved sessions.Metadata
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Status != sessions.StatusActive {
+		t.Fatalf("saved metadata = %+v, want status active after rejoin", saved)
+	}
+
+	// Unknown session: 404.
+	if w := dispatchPost(t, h, "/internal/sessions/nope/rejoin", "dispatch-secret", ``); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown session rejoin = %d, want 404", w.Code)
+	}
+	// Closed session: 409 (fork it instead).
+	seedClosedSession(t, store, "closed-rejoin")
+	if w := dispatchPost(t, h, "/internal/sessions/closed-rejoin/rejoin", "dispatch-secret", ``); w.Code != http.StatusConflict {
+		t.Fatalf("closed session rejoin = %d, want 409", w.Code)
+	}
+	// Automated CI session: 409.
+	automated, err := json.Marshal(sessions.Metadata{SessionID: "ci-rejoin", Status: sessions.StatusPaused, SessionKind: sessions.KindReview})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey("ci-rejoin"), automated, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	if w := dispatchPost(t, h, "/internal/sessions/ci-rejoin/rejoin", "dispatch-secret", ``); w.Code != http.StatusConflict {
+		t.Fatalf("automated session rejoin = %d, want 409", w.Code)
+	}
+}
+
+// TestInternalDispatchRejoinNoSpawner503 pins the fail-closed contract on
+// the rejoin dispatch route: a server without a Spawner (the ingestor's own
+// wiring shape with no --web-internal-url) answers 503, which the Slack
+// auto-resume path falls back to the resume link on.
+func TestInternalDispatchRejoinNoSpawner503(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+	seedPausedSession(t, store, "paused-no-spawner")
+	if w := dispatchPost(t, h, "/internal/sessions/paused-no-spawner/rejoin", "dispatch-secret", ``); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("rejoin without spawner = %d, want 503", w.Code)
+	}
+}
+
 // dispatchCodeOf extracts the "code" field of a dispatch response body.
 func dispatchCodeOf(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
@@ -580,6 +685,25 @@ func TestDispatchClientInProcess(t *testing.T) {
 	if !errors.As(err, &de) || de.Status != http.StatusConflict {
 		t.Fatalf("closed session err = %v, want a 409 DispatchError", err)
 	}
+	if !errors.As(err, &de) || de.SessionStatus != string(sessions.StatusClosed) {
+		t.Fatalf("closed session err = %v, want SessionStatus %q (issue #631 resume gate)", err, sessions.StatusClosed)
+	}
+
+	// Auto-resume parity (issue #631): a paused session resumes in-process
+	// (respawned and active again); error mapping matches the HTTP path.
+	seedPausedSession(t, store, "paused-inproc")
+	if err := client.ResumeSession(context.Background(), "paused-inproc"); err != nil {
+		t.Fatalf("in-process resume: %v", err)
+	}
+	spawner.waitSpawned(t, "paused-inproc")
+	err = client.ResumeSession(context.Background(), "nope")
+	if !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("unknown session resume err = %v, want a 404 DispatchError", err)
+	}
+	err = client.ResumeSession(context.Background(), "closed-1")
+	if !errors.As(err, &de) || de.Status != http.StatusConflict {
+		t.Fatalf("closed session resume err = %v, want a 409 DispatchError", err)
+	}
 }
 
 // TestDispatchClientRemote drives the split-topology path: DispatchClient
@@ -609,10 +733,22 @@ func TestDispatchClientRemote(t *testing.T) {
 	// (issue #602): the settle write must not race directory removal.
 	srv.WaitProvisions()
 
+	// Auto-resume over the remote path (issue #631): a paused session
+	// resumes through the bearer-authenticated rejoin hop; unknown sessions
+	// relay the hub's 404.
+	seedPausedSession(t, store, "paused-remote")
+	if err := client.ResumeSession(context.Background(), "paused-remote"); err != nil {
+		t.Fatalf("remote resume: %v", err)
+	}
+	spawner.waitSpawned(t, "paused-remote")
+	var de *hub.DispatchError
+	if err := client.ResumeSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("remote unknown resume err = %v, want a 404 DispatchError", err)
+	}
+
 	// Wrong token on the remote path: 401 DispatchError.
 	bad := hub.NewDispatchClient(srv, webSrv.URL, "wrong")
 	_, err = bad.CreateSession(context.Background(), hub.DispatchCreateRequest{Size: "small"})
-	var de *hub.DispatchError
 	if !errors.As(err, &de) || de.Status != http.StatusUnauthorized {
 		t.Fatalf("remote wrong-token err = %v, want a 401 DispatchError", err)
 	}

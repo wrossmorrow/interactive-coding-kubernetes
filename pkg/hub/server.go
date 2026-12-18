@@ -687,10 +687,11 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/archive", s.handleInternalArchive)
 	mux.HandleFunc("POST /internal/deployments", s.handleInternalDeployment)
 	mux.HandleFunc("POST /internal/sessions/{id}/events", s.handleInternalSessionEvents)
-	// Internal session dispatch (issue #532): bearer-gated create/prompt
+	// Internal session dispatch (issue #532): bearer-gated create/prompt/rejoin
 	// for the ingestor tier; inert (404) without --internal-dispatch-token.
 	mux.HandleFunc("POST /internal/sessions", s.handleInternalDispatchCreate)
 	mux.HandleFunc("POST /internal/sessions/{id}/prompt", s.handleInternalDispatchPrompt)
+	mux.HandleFunc("POST /internal/sessions/{id}/rejoin", s.handleInternalDispatchRejoin)
 	mux.HandleFunc("GET /internal/analyst/sessions", s.handleAnalystListSessions)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/transcript", s.handleAnalystGetTranscript)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/metrics", s.handleAnalystGetMetrics)
@@ -1734,7 +1735,24 @@ func (s *Server) handleGetPatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRejoinSession(w http.ResponseWriter, r *http.Request) {
+	s.rejoinDaemonSession(w, r)
+}
+
+// rejoinDaemonSession is the rejoin core shared by the public
+// /api/sessions/{id}/rejoin handler and the internal dispatch surface
+// (issue #631): same guards (closed/automated 409, starting 409, no-spawner
+// 503), same rejoinSession spawn + active transition + broadcast.
+func (s *Server) rejoinDaemonSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if id == "" {
+		// In-process dispatch path: ServeMux never populated the path value
+		// (there is no mux hop), so recover the session id from the URL.
+		id = dispatchPathID(r.URL.Path)
+	}
+	if id == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+		return
+	}
 	meta, err := s.loadMetadata(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, sessions.ErrNotFound) {

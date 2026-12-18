@@ -1,11 +1,12 @@
 // Internal session-dispatch surface (issue #532): bearer-gated
-// POST /internal/sessions and POST /internal/sessions/{id}/prompt on the
-// internal listener, letting the --role=ingestor tier (which owns no
-// Spawner and no K8s credentials) ask a --role=web replica's internal
-// listener to create or prompt sessions. hub.DispatchClient wraps the pair
-// with one code path: HTTP against the web tier's internal listener when a
-// web URL is configured, in-process against this Server otherwise (role=all
-// parity — matching the Spawner-parity invariant).
+// POST /internal/sessions, POST /internal/sessions/{id}/prompt, and
+// POST /internal/sessions/{id}/rejoin on the internal listener, letting the
+// --role=ingestor tier (which owns no Spawner and no K8s credentials) ask a
+// --role=web replica's internal listener to create, prompt, or resume
+// sessions. hub.DispatchClient wraps the trio with one code path: HTTP
+// against the web tier's internal listener when a web URL is configured,
+// in-process against this Server otherwise (role=all parity — matching the
+// Spawner-parity invariant).
 package hub
 
 import (
@@ -78,6 +79,19 @@ func (s *Server) handleInternalDispatchPrompt(w http.ResponseWriter, r *http.Req
 		return
 	}
 	s.promptDaemonSession(w, r)
+}
+
+// handleInternalDispatchRejoin resumes a paused session through the
+// dispatch surface (issue #631): it delegates to the handleRejoinSession
+// core, so a Slack /plan thread reply on a paused session can bring the
+// sandbox back without a human clicking Resume. Same failure contract as
+// the public rejoin route: 404 unknown, 409 closed/automated/starting, 503
+// when no Spawner is wired for this replica.
+func (s *Server) handleInternalDispatchRejoin(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternalDispatch(w, r) {
+		return
+	}
+	s.rejoinDaemonSession(w, r)
 }
 
 // Dispatch failure classification codes, written as the "code" JSON field
@@ -269,12 +283,13 @@ func (s *Server) Dispatch() *DispatchClient {
 	return NewDispatchClient(s, s.webInternalURL, s.internalDispatchToken)
 }
 
-// dispatchPathID extracts the session id from an internal dispatch prompt
-// path (/internal/sessions/{id}/prompt) for the in-process DispatchClient
-// path, where ServeMux does not populate path values.
+// dispatchPathID extracts the session id from an internal dispatch path
+// (/internal/sessions/{id}/prompt or /internal/sessions/{id}/rejoin) for the
+// in-process DispatchClient path, where ServeMux does not populate path
+// values.
 func dispatchPathID(path string) string {
 	segs := strings.Split(strings.Trim(path, "/"), "/")
-	if len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions" && segs[3] == "prompt" {
+	if len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions" && (segs[3] == "prompt" || segs[3] == "rejoin") {
 		return segs[2]
 	}
 	return ""
@@ -283,11 +298,15 @@ func dispatchPathID(path string) string {
 // DispatchError reports a non-2xx response from the internal dispatch
 // surface; callers branch on Status (404 unknown session, 409 paused/closed)
 // and surface Message. Code carries the response's classification code (see
-// the DispatchCode* constants); StartupTransient decides retry safety.
+// the DispatchCode* constants) and SessionStatus the session's status field
+// from the response body ("paused" vs "closed" on a session_inactive 409 —
+// issue #631 lets the Slack auto-resume path resume only paused sessions).
+// StartupTransient decides retry safety.
 type DispatchError struct {
-	Status  int
-	Code    string
-	Message string
+	Status        int
+	Code          string
+	SessionStatus string
+	Message       string
 }
 
 func (e *DispatchError) Error() string {
@@ -390,6 +409,31 @@ func (c *DispatchClient) CreateSession(ctx context.Context, req DispatchCreateRe
 	return nil, dispatchErrorFrom(status, respBody)
 }
 
+// ResumeSession resumes a paused session through the dispatch surface
+// (issue #631): a nil error means the session is active again; a
+// *DispatchError carries the HTTP status (404 unknown, 409
+// closed/automated/starting, 503 no Spawner on this replica).
+func (c *DispatchClient) ResumeSession(ctx context.Context, id string) error {
+	path := "/internal/sessions/" + url.PathEscape(id) + "/rejoin"
+	if c.base == "" {
+		rec := c.runInProcess(ctx, path, nil, func(rec *dispatchRecorder, req *http.Request) {
+			c.srv.rejoinDaemonSession(rec, req)
+		})
+		if rec.Code >= 200 && rec.Code < 300 {
+			return nil
+		}
+		return dispatchErrorFrom(rec.Code, rec.Body.Bytes())
+	}
+	status, respBody, err := c.do(ctx, path, nil)
+	if err != nil {
+		return err
+	}
+	if status >= 200 && status < 300 {
+		return nil
+	}
+	return dispatchErrorFrom(status, respBody)
+}
+
 // PromptSession forwards prompt to the session's live daemon through the
 // dispatch surface. A nil error means the daemon accepted the prompt; a
 // *DispatchError carries the HTTP status (404 unknown, 409 paused/closed).
@@ -456,11 +500,12 @@ func (c *DispatchClient) do(ctx context.Context, path string, body []byte) (int,
 // preferring the JSON "error" message the hub writes.
 func dispatchErrorFrom(status int, body []byte) *DispatchError {
 	var payload struct {
-		Error string `json:"error"`
-		Code  string `json:"code"`
+		Error  string `json:"error"`
+		Code   string `json:"code"`
+		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(body, &payload); err == nil && payload.Error != "" {
-		return &DispatchError{Status: status, Code: payload.Code, Message: payload.Error}
+		return &DispatchError{Status: status, Code: payload.Code, SessionStatus: payload.Status, Message: payload.Error}
 	}
 	return &DispatchError{Status: status, Message: http.StatusText(status)}
 }
