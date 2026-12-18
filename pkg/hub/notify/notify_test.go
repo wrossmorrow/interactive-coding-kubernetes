@@ -3066,6 +3066,62 @@ func TestDeterministicRenderAuditPrefersFullText(t *testing.T) {
 	}
 }
 
+// TestPlannerSlackTextBulletsSurviveLongProse (issue #653 review): with a
+// 24 KB-scale fullText input, the draft-title bullets must NOT be truncated
+// away by the 2000-rune cap (the bullet list gets budget reserved before
+// the cap), and long prose is capped by keeping its TAIL (the turn's
+// concluding lines), not its head.
+func TestPlannerSlackTextBulletsSurviveLongProse(t *testing.T) {
+	prose := "HEADSENTINEL\n" + strings.Repeat("word ", 600) + "CONCLUSION LINE"
+	fullText := prose + "\n<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version\n<!-- END issue-draft -->\n"
+	section := fullTextSection(t, plannerTurnEndFullTextPayload("s1", "", fullText))
+	if !strings.Contains(section, "\u2022 Bump CI Go version") {
+		t.Errorf("draft bullet dropped on long prose (budget not reserved): %q", section)
+	}
+	if !strings.Contains(section, "CONCLUSION LINE") {
+		t.Errorf("prose tail (the turn's conclusion) dropped by head-keeping: %q", section)
+	}
+	if strings.Contains(section, "HEADSENTINEL") {
+		t.Error("long prose was head-kept instead of tail-elided")
+	}
+	if !strings.Contains(section, "\u2026") {
+		t.Error("elided prose missing the ellipsis")
+	}
+	if r := []rune(section); len(r) > 2100 {
+		t.Errorf("section exceeds the cap: %d runes", len(r))
+	}
+}
+
+// TestPlannerSlackTextIgnoresFencedDraftMarkers (issue #653 review): the
+// deterministic render's marker scan is fence-aware — a BEGIN/END issue-draft
+// pair inside a fenced code example must not collapse into a bogus title
+// bullet, and the fenced body stays in the prose (mirroring
+// extractSlackifierDraftFacts' maskSlackifierFencedRegions scan).
+func TestPlannerSlackTextIgnoresFencedDraftMarkers(t *testing.T) {
+	fullText := "Meta-planning: here is the draft format example:\n"
+	fullText += "```\n"
+	fullText += "<!-- BEGIN issue-draft -->\n"
+	fullText += "Title: Fenced example title\n"
+	fullText += "fenced-body-sentinel\n"
+	fullText += "<!-- END issue-draft -->\n"
+	fullText += "```\n"
+	fullText += "End of example. Real follow-up:\n"
+	fullText += "<!-- BEGIN issue-draft -->\nTitle: Real draft\n<!-- END issue-draft -->\n"
+	section := fullTextSection(t, plannerTurnEndFullTextPayload("s1", "", fullText))
+	if strings.Contains(section, "\u2022 Fenced example title") {
+		t.Errorf("fenced draft masqueraded as a title bullet: %q", section)
+	}
+	if !strings.Contains(section, "\u2022 Real draft") {
+		t.Errorf("real draft bullet missing: %q", section)
+	}
+	if !strings.Contains(section, "End of example") {
+		t.Errorf("prose between the fence and the real draft dropped: %q", section)
+	}
+	if !strings.Contains(section, "fenced-body-sentinel") {
+		t.Errorf("fenced body dropped from the prose instead of passing through: %q", section)
+	}
+}
+
 // ---------- planner_session_started auto-rooting (issues #586/#589) ----------
 
 func plannerSessionStartedPayload(sessionID, name, repo string) json.RawMessage {
