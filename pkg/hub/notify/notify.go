@@ -162,6 +162,19 @@ type Config struct {
 	// ThreadTTL is how long a thread mapping stays valid before a fresh
 	// root is opened; zero = DefaultThreadTTL (7 days).
 	ThreadTTL time.Duration
+	// Slackifier (issue #595): the opt-in stateless LLM digest for long
+	// planner_turn_end replies. SlackLlmEndpoint is an OpenAI-compatible
+	// base URL (…/v1; /chat/completions is appended) and SlackLlmModel the
+	// model name; SlackLlmToken is a bearer secret (Authorization header;
+	// never logged, never quoted in errors). Empty endpoint (or endpoint
+	// without model) = feature fully disabled: no outbound calls and the
+	// deterministic plannerSlackText render is unchanged.
+	SlackLlmEndpoint string
+	SlackLlmModel    string
+	SlackLlmToken    string
+	// SlackLlmClient overrides the digest LLM client (tests); the default
+	// carries DefaultSlackifierTimeout and is independent of HTTPClient.
+	SlackLlmClient *http.Client
 }
 
 // Notifier subscribes to the hub event log and delivers filtered events to
@@ -193,6 +206,13 @@ type Notifier struct {
 	// re-alert or re-root. Written once in Start before the notifier
 	// goroutine starts; read-only afterwards.
 	horizon string
+
+	// slackifier state (issue #595): written once in New, read-only after.
+	// Empty llmURL = feature disabled (no outbound calls).
+	llmURL    string // <endpoint>/chat/completions
+	llmModel  string
+	llmToken  string // bearer secret: never logged, never quoted in errors
+	llmClient *http.Client
 
 	// leader state: run-goroutine only (no lock needed).
 	heldRelease      func()
@@ -277,6 +297,35 @@ func New(cfg Config) (*Notifier, error) {
 	if threads == nil {
 		threads = newMemoryThreadStore(threadTTL, now)
 	}
+	// Slackifier (issue #595): opt-in and inert unless both an endpoint and
+	// a model are configured. The endpoint itself is not a secret (only
+	// SlackLlmToken is), so the URL shape may be quoted in the degradation
+	// log line.
+	var llmURL, llmModel, llmToken string
+	var llmClient *http.Client
+	if endpoint := strings.TrimSpace(cfg.SlackLlmEndpoint); endpoint != "" {
+		if model := strings.TrimSpace(cfg.SlackLlmModel); model != "" {
+			bu, berr := url.Parse(endpoint)
+			if berr != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
+				// Degrade, do not abort (issue #595 review): the Slackifier is an
+				// opt-in add-on, so one bad endpoint typo must not silence every
+				// outbound alert — disable just the digest, like the
+				// endpoint-without-model case below. The endpoint itself is not a
+				// secret, so its shape may be quoted in the log line.
+				log.Printf("notify: WARNING: SlackLlmEndpoint %q is not an absolute http(s) URL; slackifier disabled", endpoint)
+			} else {
+				llmURL = strings.TrimRight(endpoint, "/") + "/chat/completions"
+				llmModel = model
+				llmToken = strings.TrimSpace(cfg.SlackLlmToken)
+				llmClient = cfg.SlackLlmClient
+				if llmClient == nil {
+					llmClient = &http.Client{Timeout: DefaultSlackifierTimeout}
+				}
+			}
+		} else {
+			log.Printf("notify: SlackLlmEndpoint set without SlackLlmModel; slackifier disabled")
+		}
+	}
 	return &Notifier{
 		eventLog:   cfg.EventLog,
 		webhookURL: webhook,
@@ -293,6 +342,10 @@ func New(cfg Config) (*Notifier, error) {
 		now:        now,
 		threads:    threads,
 		summaries:  newRootSummary(),
+		llmURL:     llmURL,
+		llmModel:   llmModel,
+		llmToken:   llmToken,
+		llmClient:  llmClient,
 		dedup:      map[string]time.Time{},
 	}, nil
 }
@@ -467,6 +520,7 @@ type fields struct {
 	deletions   int    // deleted lines (pr_merged)
 	linkedIssue int    // issue number stitched from pr_opened's head branch bot/issue-<N> (issue #553; 0 = none)
 	summary     string // final-assistant-message excerpt (planner_turn_end, issue #554)
+	digest      string // sanitized LLM digest replacing the summary render (planner_turn_end, issue #595; empty = deterministic render)
 
 	// issue_created fields (issue #550)
 	issueTitle string // issue title
@@ -1105,6 +1159,11 @@ func (n *Notifier) markDelivered(key string) {
 // the notifier goroutine and never surfaces an error to hub request handling.
 // The webhook URL never appears in logs.
 func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key string) bool {
+	if ev.Type == "planner_turn_end" {
+		// Opt-in stateless LLM digest (issue #595): fail-open, deterministic
+		// render unchanged when disabled or on any LLM failure.
+		f = n.slackifyPlannerTurn(ctx, f)
+	}
 	payload := slackPayload(ev.Type, f)
 	if n.botToken != "" {
 		// Web API transport (issue #531): chat.postMessage requires an
@@ -1551,7 +1610,12 @@ func slackPayload(eventType string, f fields) map[string]any {
 		// forgery, no forged links/mentions), capped well under Slack's
 		// 3000-char section limit. The shared tail adds the *Session:*/
 		// *Repo:* lines and the session deep link.
-		if s := strings.TrimSpace(f.summary); s != "" {
+		if d := strings.TrimSpace(f.digest); d != "" {
+			// Slackifier digest (issue #595): model output, already run through
+			// the escape-then-convert path (plannerMarkdown) and capped below,
+			// so it is posted verbatim like the deterministic render.
+			lines = append(lines, d)
+		} else if s := strings.TrimSpace(f.summary); s != "" {
 			lines = append(lines, plannerSlackText(s))
 		}
 	default:
