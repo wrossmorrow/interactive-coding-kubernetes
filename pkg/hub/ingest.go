@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
@@ -248,11 +249,10 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 		incoming.Status = sessions.StatusNeedsAttention
 	}
 	// Hub-recorded pre-release audit verdict (issue #638) is authoritative:
-	// planner daemon flushes never carry a verdict, so an empty incoming value
-	// must not wipe the verdict recorded at turn-end ingest.
-	if incoming.Verdict == "" && existing.Verdict != "" {
-		incoming.Verdict = existing.Verdict
-	}
+	// the daemon never computes it and is seeded from hub metadata on
+	// (re)start, so it can round-trip a stale verdict in every later flush.
+	// The hub wins unconditionally (mirror SubmittedDrafts/AutoRerunAt).
+	incoming.Verdict = existing.Verdict
 	// Hub/archive-owned wip-patch linkage is authoritative: a later daemon
 	// flush must not drop it off the session record.
 	if existing.HasWipPatch {
@@ -416,14 +416,19 @@ func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(meta.SessionName, auditSessionNamePrefix) {
 		verdict = auditVerdictFromText(req.Summary)
 		if verdict != "" {
+			var updated *sessions.Metadata
 			if _, uerr := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 				if existing == nil {
 					return nil, nil
 				}
 				existing.Verdict = verdict
+				existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				updated = existing
 				return existing, nil
 			}); uerr != nil {
 				log.Printf("WARNING: turn-end audit verdict record failed for session %s: %v", id, uerr)
+			} else if updated != nil {
+				s.broadcastSessionUpdate(updated)
 			}
 		}
 	}

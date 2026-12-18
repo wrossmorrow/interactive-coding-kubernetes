@@ -303,3 +303,45 @@ func TestTurnEndFlushErrorFailsOpen(t *testing.T) {
 	default:
 	}
 }
+
+// TestCapTurnSummaryKeepsTail verifies the issue #638 fix: when the final
+// assistant message exceeds maxTurnSummaryBytes, the excerpt keeps the TAIL
+// (on a rune boundary) so a verdict line at the end of a long audit report
+// still reaches the hub, which parses it at turn-end ingest.
+func TestCapTurnSummaryKeepsTail(t *testing.T) {
+	t.Parallel()
+
+	// Under the cap: returned verbatim.
+	if got := capTurnSummary("short verdict: READY"); got != "short verdict: READY" {
+		t.Fatalf("under-cap summary = %q, want verbatim", got)
+	}
+
+	// Over the cap: the tail survives, the head is dropped, and the result is
+	// valid UTF-8 within the byte budget.
+	verdict := "End your final message with a verdict line: READY"
+	long := strings.Repeat("audit report body filler. ", 300) + verdict
+	if len(long) <= maxTurnSummaryBytes {
+		t.Fatal("test fixture must exceed the cap to exercise the cut")
+	}
+	got := capTurnSummary(long)
+	if len(got) > maxTurnSummaryBytes {
+		t.Fatalf("capped summary is %d bytes, want <= %d", len(got), maxTurnSummaryBytes)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatal("capped summary is not valid UTF-8 (cut mid-rune)")
+	}
+	if !strings.HasSuffix(got, verdict) {
+		t.Fatalf("capped summary lost the tail verdict line (ends %q)", got[max(0, len(got)-40):])
+	}
+
+	// Rune-boundary cut: a multi-byte rune straddling the cap boundary must be
+	// dropped entirely, not half-kept.
+	straddle := strings.Repeat("x", maxTurnSummaryBytes-1) + "é" + strings.Repeat("y", 100)
+	got = capTurnSummary(straddle)
+	if !utf8.ValidString(got) {
+		t.Fatal("rune-straddling cut produced invalid UTF-8")
+	}
+	if got[0] == 0xC3 { // lead byte of é without its continuation
+		t.Fatal("cut kept a lone rune lead byte")
+	}
+}
