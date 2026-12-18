@@ -98,6 +98,30 @@ func slackifierAuditSection(t *testing.T, summary, verdict string, mut ...func(*
 	return slackifierSectionPayload(t, plannerTurnEndAuditPayload("s1", summary, verdict), mut...)
 }
 
+// plannerTurnEndAuditFullPayload is plannerTurnEndAuditPayload carrying
+// full_text as well: the draft fan-out reads full_text only (PR #651
+// review), so a draft-bearing audit turn needs it to fan out.
+func plannerTurnEndAuditFullPayload(sessionID, summary, verdict string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type":       "planner_turn_end",
+		"repo":       "o/r",
+		"session_id": sessionID,
+		"summary":    summary,
+		"full_text":  summary,
+		"verdict":    verdict,
+	})
+	return b
+}
+
+// slackifierAuditSectionFull posts one verdict-bearing planner_turn_end
+// event carrying BOTH the summary and the hub-enriched full_text (issue
+// #641): the draft fan-out reads full_text only (PR #651 review), so a
+// draft-bearing audit turn needs it to reach the per-index gloss call.
+func slackifierAuditSectionFull(t *testing.T, summary, verdict string, mut ...func(*Config)) string {
+	t.Helper()
+	return slackifierSectionPayload(t, plannerTurnEndAuditFullPayload("s1", summary, verdict), mut...)
+}
+
 // slackifierSectionPayload posts one raw planner_turn_end payload and
 // returns the rendered mrkdwn section.
 func slackifierSectionPayload(t *testing.T, payload json.RawMessage, mut ...func(*Config)) string {
@@ -124,6 +148,21 @@ func llmConfig(endpoint, model string) func(*Config) {
 	return func(c *Config) {
 		c.SlackLlmEndpoint = endpoint
 		c.SlackLlmModel = model
+	}
+}
+
+// waitForLLMCalls polls until the fake LLM has seen n calls (or fails the
+// test): the issue-#647 per-draft gloss call lands after the overview
+// posts, so asserting numCalls right after the first Slack post races it.
+func waitForLLMCalls(t *testing.T, f *llmFake, n int) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for f.numCalls() < n {
+		select {
+		case <-deadline:
+			t.Fatalf("LLM calls = %d, want %d", f.numCalls(), n)
+		case <-time.After(2 * time.Millisecond):
+		}
 	}
 }
 
@@ -173,9 +212,14 @@ func TestSlackifierDigestsDraftBearingShortSummary(t *testing.T) {
 	f.content = "1. Bump CI Go version\nNext: !submit queue"
 	f.mu.Unlock()
 	summary := "Done.\n<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version\n<!-- END issue-draft -->"
-	section := slackifierSection(t, summary, llmConfig(llm.URL, "m"))
-	if f.numCalls() != 1 {
-		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
+	// full_text carries the same text: the draft fan-out reads full_text
+	// only (PR #651 review), so it makes the second LLM call.
+	section := slackifierSectionFull(t, summary, summary, llmConfig(llm.URL, "m"))
+	// Two LLM calls (issue #647): the overview digest plus the per-index
+	// draft gloss fan-out call.
+	waitForLLMCalls(t, f, 2)
+	if f.numCalls() != 2 {
+		t.Fatalf("LLM calls = %d, want 2", f.numCalls())
 	}
 	if !strings.Contains(section, "Bump CI Go version") || !strings.Contains(section, "!submit queue") {
 		t.Errorf("section missing the digest: %q", section)
@@ -624,7 +668,9 @@ func TestSlackifierComposedDigestBudget(t *testing.T) {
 		fmt.Fprintf(&gloss, "g%02d %s", i, strings.Repeat("x", 36))
 	}
 
-	baseline := slackifierSectionPayload(t, plannerTurnEndAuditPayload("s1", in, "HOLD")) // deterministic render
+	// The baseline carries full_text too: both renders see the same
+	// draft fan-out hint (plannerDraftFanOut reads full_text only).
+	baseline := slackifierSectionPayload(t, plannerTurnEndAuditFullPayload("s1", in, "HOLD")) // deterministic render
 	if baseline == "" {
 		t.Fatal("empty deterministic baseline")
 	}
@@ -636,9 +682,12 @@ func TestSlackifierComposedDigestBudget(t *testing.T) {
 	capture := &syncLog{}
 	log.SetOutput(capture)
 	t.Cleanup(func() { log.SetOutput(orig) })
-	section := slackifierAuditSection(t, in, "HOLD", llmConfig(llm.URL, "m"))
-	if f.numCalls() != 1 {
-		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
+	section := slackifierAuditSectionFull(t, in, "HOLD", llmConfig(llm.URL, "m"))
+	// Two LLM calls (issue #647): the overview digest plus the per-index
+	// draft gloss fan-out call.
+	waitForLLMCalls(t, f, 2)
+	if f.numCalls() != 2 {
+		t.Fatalf("LLM calls = %d, want 2", f.numCalls())
 	}
 	if section != baseline {
 		t.Errorf("over-budget composed digest did not fall back to the deterministic render:\n got: %q\nwant: %q", section[:min(len(section), 200)], baseline[:min(len(baseline), 200)])
@@ -717,8 +766,11 @@ func TestSlackifierDigestsFromFullText(t *testing.T) {
 		t.Fatal("test bug: summary prefix contains the late draft title")
 	}
 	section := slackifierSectionFull(t, summary, full, llmConfig(llm.URL, "m"))
-	if f.numCalls() != 1 {
-		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
+	// Two LLM calls (issue #647): the overview digest plus the per-index
+	// draft gloss fan-out call.
+	waitForLLMCalls(t, f, 2)
+	if f.numCalls() != 2 {
+		t.Fatalf("LLM calls = %d, want 2", f.numCalls())
 	}
 	f.mu.Lock()
 	userMsg := f.userMsg
@@ -838,6 +890,26 @@ func TestExtractSlackifierDraftFacts(t *testing.T) {
 		facts := extractSlackifierDraftFacts(text)
 		if len(facts) != 1 || facts[0].title != "Kept Draft" {
 			t.Fatalf("facts = %+v, want only the Kept Draft", facts)
+		}
+	})
+	t.Run("title-less blocks consume their hub ordinal without rendering", func(t *testing.T) {
+		// Hub parity (issue #647 review): pkg/hub extractMarkedDrafts counts
+		// every non-empty marked block, so a title-less block still consumes
+		// its index in SubmitPlannerDraftsSelected's space — the rendered
+		// fact's ordinal must skip that slot instead of closing ranks.
+		text := "<!-- BEGIN issue-draft -->\nDepends on: no title\n<!-- END issue-draft -->\n" +
+			"<!-- BEGIN issue-draft -->\nTitle: Second slot\n<!-- END issue-draft -->\n" +
+			"<!-- BEGIN issue-draft -->\n\n<!-- END issue-draft -->\n" + // empty: skipped, uncounted
+			"<!-- BEGIN issue-draft -->\nTitle: Third slot\n<!-- END issue-draft -->"
+		facts := extractSlackifierDraftFacts(text)
+		if len(facts) != 2 {
+			t.Fatalf("facts = %d (%+v), want 2 titled facts", len(facts), facts)
+		}
+		if facts[0].title != "Second slot" || facts[0].ordinal != 1 {
+			t.Errorf("fact 0 = %+v, want 'Second slot' at hub ordinal 1", facts[0])
+		}
+		if facts[1].title != "Third slot" || facts[1].ordinal != 2 {
+			t.Errorf("fact 1 = %+v, want 'Third slot' at hub ordinal 2", facts[1])
 		}
 	})
 	t.Run("a heading-only draft falls back to the # Heading title like extractIssueDraft", func(t *testing.T) {

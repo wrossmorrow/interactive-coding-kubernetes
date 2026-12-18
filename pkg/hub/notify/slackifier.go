@@ -160,8 +160,17 @@ func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields) fields {
 // model (issue #646): they are scanned in Go so a digest cannot silently
 // retitle a draft or drop a dependency line.
 type slackifierDraftFact struct {
-	title string
-	deps  []string
+	// ordinal is this fact's 0-based index in the hub's draft list — the
+	// same index space Server.SubmitPlannerDraftsSelected takes. Every
+	// non-empty marked block counts (mirroring pkg/hub extractMarkedDrafts),
+	// so a title-less block that is not rendered still consumes its ordinal:
+	// an ordinal gap in the rendered facts means the hub has an untitled
+	// draft at that slot. The Slackifier digest render ignores it (issue
+	// #647 review: the fan-out seam keys must not silently point one slot
+	// too early when a block lacks a title).
+	ordinal int
+	title   string
+	deps    []string
 }
 
 // draftHeadingFactRe matches a "# Heading" line as a fallback draft title
@@ -222,11 +231,15 @@ func maskSlackifierFencedRegions(text string) string {
 // bodies are sliced from the ORIGINAL text (masking preserves byte
 // offsets), so fenced snippets inside a draft survive. Unterminated
 // blocks end the scan; blocks with neither a "Title:" line nor a
-// "# Heading" line are skipped. The title is taken from the ORIGINAL
-// block text so casing stays exact.
+// "# Heading" line are not rendered but STILL consume a hub ordinal
+// (hub parity: pkg/hub extractMarkedDrafts counts every non-empty marked
+// block, titled or not), so a later fact's ordinal can skip slots. Empty
+// blocks are skipped without consuming an ordinal, mirroring extractMarkedDrafts.
+// The title is taken from the ORIGINAL block text so casing stays exact.
 func extractSlackifierDraftFacts(text string) []slackifierDraftFact {
 	masked := maskSlackifierFencedRegions(text)
 	var facts []slackifierDraftFact
+	hubIdx := 0
 	rest, rawRest := masked, text
 	for {
 		b := strings.Index(rest, issueDraftBegin)
@@ -242,6 +255,11 @@ func extractSlackifierDraftFacts(text string) []slackifierDraftFact {
 		block := rawRest[begin : begin+e]
 		rest = tail[e+len(issueDraftEnd):]
 		rawRest = rawRest[begin+e+len(issueDraftEnd):]
+		if strings.TrimSpace(block) == "" {
+			continue // hub parity: extractMarkedDrafts skips empty blocks, uncounted
+		}
+		ordinal := hubIdx
+		hubIdx++
 		m := issueDraftTitleRe.FindStringSubmatch(block)
 		if m == nil {
 			// Hub fallback (extractIssueDraft): a "# Heading" line is the
@@ -250,9 +268,11 @@ func extractSlackifierDraftFacts(text string) []slackifierDraftFact {
 			m = draftHeadingFactRe.FindStringSubmatch(block)
 		}
 		if m == nil {
-			continue // no "Title:" line and no "# Heading" line: not a usable draft
+			// No "Title:" line and no "# Heading" line: not rendered, but the
+			// hub still counts this block as a draft, so its ordinal is spent.
+			continue
 		}
-		fact := slackifierDraftFact{title: strings.TrimSpace(m[1])}
+		fact := slackifierDraftFact{ordinal: ordinal, title: strings.TrimSpace(m[1])}
 		fact.deps = scanSlackifierDepLines(block)
 		if fact.title != "" {
 			facts = append(facts, fact)
