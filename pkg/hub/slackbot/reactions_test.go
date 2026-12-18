@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/draftseam"
 )
 
 // reactionAPI wraps a reaction event into the nested payload shape Socket
@@ -26,12 +27,14 @@ func reactionAPI(eventType, user, reaction, channel, ts, itemType string) map[st
 	}
 }
 
-// seamThreads maps the draft-message seam key "sess-9#draft:1" to thread
-// 444.555 plus a few non-seam keys that reactions must ignore.
+// seamThreads maps the draft-message seam key for draft 1 (hub ordinal 1,
+// title "Bump CI Go version" — threeDrafts()[1]) to thread 444.555 plus a
+// few non-seam keys that reactions must ignore. The fingerprinted key
+// (issue #656 review) matches the draft registry the submit tests wire up.
 func seamThreads(t *testing.T) *memThreads {
 	t.Helper()
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9#draft:1", "C1", "444.555")
+	_ = th.Put(context.Background(), draftseam.Key("sess-9", 1, draftseam.TitleFingerprint(threeDrafts()[1].Title)), "C1", "444.555")
 	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
 	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "222.333")
 	return th
@@ -54,6 +57,7 @@ func TestReactionCreateIssue(t *testing.T) {
 	}}
 	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", disp, seamThreads(t), &fakeTokens{}, "U1", func(c *Config) {
 		c.DraftSelector = selector
+		c.DraftRegistry = &fakeDraftReader{drafts: threeDrafts()}
 	})
 	driveReaction(t, l, "e-react-plus", "+1")
 	waitFor(t, "reaction submission", func() bool { return selector.numCalls() == 1 })
@@ -83,6 +87,7 @@ func TestReactionCreateAndSolve(t *testing.T) {
 	}}
 	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, seamThreads(t), &fakeTokens{}, "U1", func(c *Config) {
 		c.DraftSelector = selector
+		c.DraftRegistry = &fakeDraftReader{drafts: threeDrafts()}
 	})
 	driveReaction(t, l, "e-react-check", "white_check_mark")
 	waitFor(t, "reaction solve submission", func() bool { return selector.numCalls() == 1 })
@@ -251,6 +256,7 @@ func TestReactionSubmitErrorSurfaced(t *testing.T) {
 	selector := &fakeSelector{err: errors.New("boom")}
 	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, seamThreads(t), &fakeTokens{}, "U1", func(c *Config) {
 		c.DraftSelector = selector
+		c.DraftRegistry = &fakeDraftReader{drafts: threeDrafts()}
 	})
 	driveReaction(t, l, "e-react-err", "+1")
 	waitFor(t, "error reply", func() bool { return selector.numCalls() == 1 })
@@ -273,6 +279,7 @@ func TestReactionDuplicateEnvelopeDeduped(t *testing.T) {
 	}}
 	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, seamThreads(t), &fakeTokens{}, "U1", func(c *Config) {
 		c.DraftSelector = selector
+		c.DraftRegistry = &fakeDraftReader{drafts: threeDrafts()}
 	})
 	driveReaction(t, l, "e-react-dup", "+1")
 	acks := drive(t, l, "events_api", "e-react-dup", reactionAPI("reaction_added", "U1", "+1", "C1", "444.555", "message")) // redelivery: deduped but acked
@@ -352,30 +359,109 @@ func TestReactionRemovedAndUnknownEventsInert(t *testing.T) {
 	}
 }
 
-// TestParseDraftSeamKey pins the seam-key parser (issue #656): only
-// "<sessionID>#draft:<i>" keys qualify, with a canonical non-negative int
-// index.
+// TestParseDraftSeamKey pins the seam-key parser (issue #656): only the
+// fingerprinted "<sessionID>#draft:<i>#<fp>" seam keys qualify (the
+// contract lives in pkg/hub/draftseam — see its own tests), and the legacy
+// fingerprint-less "#draft:<i>" shape is rejected so a reaction against a
+// pre-fingerprint message cannot silently submit a drifted draft.
 func TestParseDraftSeamKey(t *testing.T) {
+	fp := draftseam.TitleFingerprint("Bump CI Go version")
 	for _, tc := range []struct {
 		key       string
 		sessionID string
 		idx       int
+		fp        string
 		ok        bool
 	}{
-		{"sess-9#draft:0", "sess-9", 0, true},
-		{"sess-9#draft:12", "sess-9", 12, true},
-		{"sess-9", "", 0, false},
-		{"pr:o/r#7", "", 0, false},
-		{"issue:o/r#3", "", 0, false},
-		{"sess-9#draft:", "", 0, false},
-		{"sess-9#draft:-1", "", 0, false},
-		{"sess-9#draft:01", "", 0, false},
-		{"sess-9#draft:1.0", "", 0, false},
-		{"#draft:1", "", 0, false},
+		{"sess-9#draft:0#" + fp, "sess-9", 0, fp, true},
+		{"sess-9#draft:12#" + fp, "sess-9", 12, fp, true},
+		{"sess-9", "", 0, "", false},
+		{"pr:o/r#7", "", 0, "", false},
+		{"issue:o/r#3", "", 0, "", false},
+		{"sess-9#draft:", "", 0, "", false},
+		{"sess-9#draft:-1#" + fp, "", 0, "", false},
+		{"sess-9#draft:01#" + fp, "", 0, "", false},
+		{"sess-9#draft:1.0#" + fp, "", 0, "", false},
+		{"sess-9#draft:1", "", 0, "", false}, // legacy, unverifiable
+		{"sess-9#draft:1#", "", 0, "", false},
+		{"sess-9#draft:1#abc", "", 0, "", false},
+		{"#draft:1#" + fp, "", 0, "", false},
 	} {
-		id, idx, ok := parseDraftSeamKey(tc.key)
-		if id != tc.sessionID || idx != tc.idx || ok != tc.ok {
-			t.Fatalf("parseDraftSeamKey(%q) = (%q, %d, %v), want (%q, %d, %v)", tc.key, id, idx, ok, tc.sessionID, tc.idx, tc.ok)
+		id, idx, gotFP, ok := parseDraftSeamKey(tc.key)
+		if id != tc.sessionID || idx != tc.idx || gotFP != tc.fp || ok != tc.ok {
+			t.Fatalf("parseDraftSeamKey(%q) = (%q, %d, %q, %v), want (%q, %d, %q, %v)", tc.key, id, idx, gotFP, ok, tc.sessionID, tc.idx, tc.fp, tc.ok)
 		}
+	}
+}
+
+// TestReactionStaleDraftRefused pins the stale-draft guard (issue #656
+// review): when the fingerprint in the seam key no longer matches the
+// draft now at that ordinal (the planner re-drafted after the message was
+// posted), or the ordinal no longer exists in the current chain, or the
+// draft registry cannot be read, the submission is refused and the user is
+// asked to re-react — the submitter is never called with a substituted
+// index.
+func TestReactionStaleDraftRefused(t *testing.T) {
+	newStaleListener := func(t *testing.T, seamKey string, drafts []hub.IssueDraft, rerr error) (*Listener, *slackFake, *fakeSelector) {
+		t.Helper()
+		slack := &slackFake{}
+		srv := newFakeServer(t, slack)
+		th := newMemThreads()
+		_ = th.Put(context.Background(), seamKey, "C1", "444.555")
+		selector := &fakeSelector{}
+		l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1", func(c *Config) {
+			c.DraftSelector = selector
+			c.DraftRegistry = &fakeDraftReader{drafts: drafts, err: rerr}
+		})
+		return l, slack, selector
+	}
+	cases := []struct {
+		name     string
+		seamKey  string
+		drafts   []hub.IssueDraft
+		rerr     error
+		wantFrag string
+		envelope string
+	}{
+		{
+			name:     "re-drafted chain, ordinal now a different draft",
+			seamKey:  draftseam.Key("sess-9", 1, draftseam.TitleFingerprint("Old title from the previous chain")),
+			drafts:   threeDrafts(),
+			wantFrag: "stale",
+			envelope: "e-stale-drift",
+		},
+		{
+			name:     "ordinal beyond the current chain",
+			seamKey:  draftseam.Key("sess-9", 1, draftseam.TitleFingerprint(threeDrafts()[1].Title)),
+			drafts:   threeDrafts()[:1],
+			wantFrag: "no longer in the session's current draft chain",
+			envelope: "e-stale-oob",
+		},
+		{
+			name:     "draft registry read failure",
+			seamKey:  draftseam.Key("sess-9", 1, draftseam.TitleFingerprint(threeDrafts()[1].Title)),
+			rerr:     errors.New("registry down"),
+			wantFrag: "could not verify the reacted draft",
+			envelope: "e-stale-err",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, slack, selector := newStaleListener(t, tc.seamKey, tc.drafts, tc.rerr)
+			drive(t, l, "events_api", tc.envelope, reactionAPI("reaction_added", "U1", "+1", "C1", "444.555", "message"))
+			time.Sleep(100 * time.Millisecond)
+			if selector.numCalls() != 0 {
+				t.Fatalf("stale reaction called the submitter: %+v", selector.snapshot())
+			}
+			found := false
+			for _, p := range slack.snapshot() {
+				if p.ThreadTS == "444.555" && strings.Contains(p.Text, tc.wantFrag) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("no in-thread refusal containing %q in %v", tc.wantFrag, slack.snapshot())
+			}
+		})
 	}
 }

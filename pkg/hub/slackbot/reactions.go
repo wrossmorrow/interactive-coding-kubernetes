@@ -3,18 +3,23 @@
 // the natural gesture next to the in-thread !submit command. The draft
 // messages posted by the notifier (issue #647) record their
 // (channel, ts) in the shared notify.ThreadStore under the deterministic
-// seam key "<sessionID>#draft:<i>" (postDraftMessages); this file resolves
-// a reaction through that seam and dispatches the configured action.
+// seam key "<sessionID>#draft:<i>#<fp>" (postDraftMessages, contract in
+// pkg/hub/draftseam); this file resolves a reaction through that seam and
+// dispatches the configured action.
 //
 // Fail-closed like every other command surface: the reacting user must be
 // in the allowlist, and with repo-scope enforcement on (Config.Authorizer
 // set) must hold PermWrite+ on the session's repo — both create/solve and
 // the feedback prompt drive GitHub-facing/session work, so they share
-// runSubmit's gate. Only seam keys ("<sessionID>#draft:<i>") qualify;
+// runSubmit's gate. Only seam keys ("<sessionID>#draft:<i>#<fp>") qualify;
 // session roots, pr:/issue:/repo#N notification roots and any other thread
-// are inert. The shortcode→action mapping is fixed-enum (create-issue |
-// create-and-solve | request-feedback), so it cannot escalate beyond the
-// three wired actions.
+// are inert. Submitting actions additionally verify the reacted draft's
+// identity against the session's CURRENT draft chain (the fingerprint in
+// the seam key vs the draft now at that ordinal) and refuse when the
+// planner re-drafted after the message was posted — otherwise a reaction
+// on a stale draft message would submit the wrong issue. The shortcode→
+// action mapping is fixed-enum (create-issue | create-and-solve |
+// request-feedback), so it cannot escalate beyond the three wired actions.
 
 package slackbot
 
@@ -22,10 +27,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/draftseam"
 )
 
 // Reaction actions: the fixed enum a shortcode may map to.
@@ -97,29 +102,23 @@ func parseReactionActions(spec string) (map[string]string, error) {
 }
 
 // parseDraftSeamKey parses the notifier's draft-message seam key
-// "<sessionID>#draft:<i>" (issue #647/#656) into its session id and the
-// 0-based hub-ordinal index i — the same index space
-// SubmitPlannerDraftsSelected takes. Keys that are not seam keys (session
-// roots, "pr:"/"issue:"/"repo#N" notification roots, anything else) report
-// false and the caller stays inert.
-func parseDraftSeamKey(key string) (sessionID string, idx int, ok bool) {
-	sessionID, rest, found := strings.Cut(key, "#draft:")
-	if !found || sessionID == "" || rest == "" {
-		return "", 0, false
-	}
-	i, err := strconv.Atoi(rest)
-	if err != nil || i < 0 || strconv.Itoa(i) != rest {
-		return "", 0, false
-	}
-	return sessionID, i, true
+// "<sessionID>#draft:<i>#<fp>" (issue #647/#656, contract in
+// pkg/hub/draftseam) into its session id, the 0-based hub-ordinal index i —
+// the same index space SubmitPlannerDraftsSelected takes — and the reacted
+// draft's title fingerprint. Keys that are not seam keys (session roots,
+// "pr:"/"issue:"/"repo#N" notification roots, legacy fingerprint-less
+// "#draft:<i>" keys, anything else) report false and the caller stays inert.
+func parseDraftSeamKey(key string) (sessionID string, idx int, fingerprint string, ok bool) {
+	return draftseam.Parse(key)
 }
 
 // runReaction handles one reaction_added event (issue #656): resolve the
 // reacted-to (channel, ts) through the thread store, require a
-// "<sessionID>#draft:<i>" seam key, gate the reacting user (allowlist, then
-// PermWrite+ on the session's repo when enforcement is on — both actions
-// drive GitHub-facing/session work), then run the mapped action. Unmapped
-// emojis, non-seam threads, and reactions on non-message items are inert.
+// "<sessionID>#draft:<i>#<fp>" seam key, gate the reacting user (allowlist,
+// then PermWrite+ on the session's repo when enforcement is on — both
+// actions drive GitHub-facing/session work), then run the mapped action.
+// Unmapped emojis, non-seam threads, and reactions on non-message items are
+// inert.
 func (l *Listener) runReaction(ctx context.Context, ev reactionEvent) {
 	if ev.Item.Type != "message" || ev.User == "" || ev.Item.Channel == "" || ev.Item.TS == "" {
 		return
@@ -140,7 +139,7 @@ func (l *Listener) runReaction(ctx context.Context, ev reactionEvent) {
 	if !found {
 		return
 	}
-	sessionID, idx, ok := parseDraftSeamKey(key)
+	sessionID, idx, fingerprint, ok := parseDraftSeamKey(key)
 	if !ok {
 		return // session roots / notification roots / anything else: inert
 	}
@@ -169,7 +168,7 @@ func (l *Listener) runReaction(ctx context.Context, ev reactionEvent) {
 	case reactionActionRequestFeedback:
 		l.runReactionFeedback(ctx, sessionID, idx, ev.Item.Channel, ev.Item.TS)
 	default:
-		l.runReactionSubmit(ctx, action, sessionID, idx, ev.Item.Channel, ev.Item.TS)
+		l.runReactionSubmit(ctx, action, sessionID, idx, fingerprint, ev.Item.Channel, ev.Item.TS)
 	}
 }
 
@@ -178,13 +177,40 @@ func (l *Listener) runReaction(ctx context.Context, ev reactionEvent) {
 // runSubmit renders (submitSuffix), so an idempotent retry surfaces
 // "already submitted" instead of duplicating the issue (the hub's ledger +
 // per-session mutex make double reactions safe).
-func (l *Listener) runReactionSubmit(ctx context.Context, action, sessionID string, idx int, channel, threadTS string) {
+//
+// Stale-draft guard (issue #656 review): SubmitPlannerDraftsSelected
+// re-extracts drafts from the session's LATEST assistant message, so a
+// reaction on a draft message posted before the planner re-drafted would
+// otherwise submit whatever now occupies ordinal idx. The seam key's title
+// fingerprint is checked against the draft currently at that ordinal; on
+// drift (or when the draft chain cannot be read at all) the action is
+// refused and the user is asked to re-react to the newest draft message.
+func (l *Listener) runReactionSubmit(ctx context.Context, action, sessionID string, idx int, fingerprint, channel, threadTS string) {
 	mode := ""
 	if action == reactionActionCreateAndSolve {
 		mode = hub.PlannerDraftModeSolve
 	}
 	if l.draftSelector == nil {
 		l.replyInThread(ctx, sessionID, channel, threadTS, "reaction submission requires the hub's planner draft submission surface (not configured on this hub)")
+		return
+	}
+	if l.draftReader == nil {
+		l.replyInThread(ctx, sessionID, channel, threadTS, "reaction submission requires the hub's planner draft registry (not configured on this hub)")
+		return
+	}
+	drafts, derr := l.draftReader.PlannerDrafts(ctx, sessionID)
+	if derr != nil {
+		l.logf("slackbot: reaction draft verification failed for session %s: %v", sessionID, derr)
+		l.replyInThread(ctx, sessionID, channel, threadTS, "could not verify the reacted draft; nothing was submitted")
+		return
+	}
+	if idx < 0 || idx >= len(drafts) {
+		l.replyInThread(ctx, sessionID, channel, threadTS, fmt.Sprintf("this draft message is stale: draft %d is no longer in the session's current draft chain — re-react on the newest draft message", idx+1))
+		return
+	}
+	if current := draftseam.TitleFingerprint(drafts[idx].Title); current != fingerprint {
+		l.logf("slackbot: reaction on stale draft message for session %s (ordinal %d no longer matches the posted title fingerprint)", sessionID, idx)
+		l.replyInThread(ctx, sessionID, channel, threadTS, fmt.Sprintf("this draft message is stale: draft %d of the session's current chain is now \"%s\" — re-react on the newest draft message", idx+1, slackEscape(oneLine(drafts[idx].Title, 80))))
 		return
 	}
 	subs, err := l.draftSelector.SubmitPlannerDraftsSelected(ctx, sessionID, mode, []int{idx})
@@ -208,7 +234,7 @@ func (l *Listener) runReactionSubmit(ctx context.Context, action, sessionID stri
 }
 
 // runReactionFeedback forwards a needs-feedback prompt to the owning
-// planner session (seam key minus the "#draft:<i>" suffix): the draft was
+// planner session (seam key minus the "#draft:<i>#<fp>" suffix): the draft was
 // reacted to with a rejection emoji and must not be submitted until the
 // user answers. The "Draft n/N" position label rides along when the draft
 // registry can derive it (best effort; a registry error just drops the
