@@ -3,3 +3,4 @@ self-hosted-runner:
     - interactive-coding-kubernetes-review
     - interactive-coding-kubernetes-release
     - interactive-coding-kubernetes-author
+    - ick-ci
