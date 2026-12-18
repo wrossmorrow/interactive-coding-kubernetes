@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/pirpc"
 )
 
 // maxTurnSummaryBytes caps the final-assistant-message excerpt shipped in the
@@ -55,7 +57,34 @@ func (s *Server) reportTurnEnd(lastText string) {
 	if err != nil {
 		return
 	}
-	go s.postTurnEnd(body)
+	go func() {
+		s.flushForTurnEnd()
+		s.postTurnEnd(body)
+	}()
+}
+
+// flushForTurnEnd runs a best-effort transcript flush before the turn-end
+// POST (issue #629): in the split topology the ingestor hub acts on the
+// turn-end signal immediately and reads session state from the object store,
+// so the just-finished turn's JSONL lines must not still be buffered in the
+// daemon. Mirrors handleFlush's sequence (Enabled guard, bounded context,
+// SessionRef, Uploader.Flush) but fails open on every error — a missing
+// store, SessionRef failure, flush failure, or timeout logs once and lets
+// the turn-end POST proceed regardless. Never retried, never blocking.
+func (s *Server) flushForTurnEnd() {
+	if !s.cfg.Uploader.Enabled() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pirpc.DefaultCommandTimeout)
+	defer cancel()
+	ref, err := s.SessionRef(ctx)
+	if err != nil {
+		s.logTurnReportErr("turn-end pre-flush session ref failed", err)
+		return
+	}
+	if _, err := s.cfg.Uploader.Flush(ctx, ref); err != nil {
+		s.logTurnReportErr("turn-end pre-flush failed", err)
+	}
 }
 
 // postTurnEnd performs the single bounded POST of an already-encoded

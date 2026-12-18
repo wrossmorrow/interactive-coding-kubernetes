@@ -1,10 +1,14 @@
 package sessiond
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/pirpc"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // capturedSignal is one turn-end POST received by the test hub.
@@ -24,8 +29,10 @@ type capturedSignal struct {
 }
 
 // newTurnEndSink starts a test hub endpoint recording turn-end signals; the
-// status knob controls the reply (404 for the unknown-session case).
-func newTurnEndSink(t *testing.T, status int, posts chan capturedSignal) *httptest.Server {
+// status knob controls the reply (404 for the unknown-session case). An
+// optional onPost hook fires when a POST arrives (used to interleave the
+// signal with a store event log in the ordering test).
+func newTurnEndSink(t *testing.T, status int, posts chan capturedSignal, onPost ...func()) *httptest.Server {
 	t.Helper()
 	var mu sync.Mutex
 	total := 0
@@ -41,6 +48,9 @@ func newTurnEndSink(t *testing.T, status int, posts chan capturedSignal) *httpte
 		}
 		_ = json.Unmarshal(body, &sig.body)
 		mu.Unlock()
+		for _, hook := range onPost {
+			hook()
+		}
 		select {
 		case posts <- sig:
 		default:
@@ -159,5 +169,137 @@ func TestTurnEndSignalDisabledWithoutHubURL(t *testing.T) {
 	s.reportTurnEnd("hello") // must not panic or block
 	if s.rpc == nil {
 		t.Fatal("rpc client should be retained")
+	}
+}
+
+// eventLog is a mutex-protected ordered event log shared between the fake
+// store and the turn-end sink so the test can assert interleaving.
+type eventLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (l *eventLog) add(name string) {
+	l.mu.Lock()
+	l.events = append(l.events, name)
+	l.mu.Unlock()
+}
+
+func (l *eventLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.events...)
+}
+
+// recordingStore is a sessions.Store recording every Put into an eventLog;
+// failPut makes Put fail to exercise the flush fail-open path.
+type recordingStore struct {
+	log     *eventLog
+	failPut error
+}
+
+func (s *recordingStore) Put(_ context.Context, key string, _ []byte, _ string) error {
+	s.log.add("put:" + key)
+	if s.failPut != nil {
+		return s.failPut
+	}
+	return nil
+}
+
+func (s *recordingStore) Get(context.Context, string) ([]byte, error) {
+	return nil, sessions.ErrNotFound
+}
+
+func (s *recordingStore) List(context.Context, string) ([]string, error) { return nil, nil }
+func (s *recordingStore) Delete(context.Context, string) error           { return nil }
+func (s *recordingStore) Compose(context.Context, string, []string, string) error {
+	return nil
+}
+
+// TestTurnEndFlushesBeforePost: reportTurnEnd must flush the session
+// transcript to the store before the turn-end POST arrives (issue #629), so
+// an ingestor hub reading store contents on the signal never sees stale
+// state.
+func TestTurnEndFlushesBeforePost(t *testing.T) {
+	dir := t.TempDir()
+	sessionFile := filepath.Join(dir, "session.jsonl")
+	if err := os.WriteFile(sessionFile, []byte("{\"type\":\"message\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	log := &eventLog{}
+	store := &recordingStore{log: log}
+	uploader := sessions.NewUploader(store, time.Hour, sessions.DefaultMaxPartBytes, nil)
+
+	posts := make(chan capturedSignal, 8)
+	ts := newTurnEndSink(t, 0, posts, func() { log.add("turn-end") })
+
+	s := NewServer(pirpc.NewClient("", nil, nil, ""), Config{
+		SessionID:     "sess-turn-flush",
+		TurnReportURL: ts.URL,
+		Uploader:      uploader,
+		SessionFile:   sessionFile,
+	})
+
+	s.reportTurnEnd("all done")
+	sig := waitForSignal(t, posts, 5*time.Second)
+	if sig.body.Type != "turn_end" {
+		t.Fatalf("payload type = %q, want turn_end", sig.body.Type)
+	}
+
+	events := log.snapshot()
+	turnEndIdx := -1
+	firstPutIdx := -1
+	for i, e := range events {
+		if firstPutIdx < 0 && strings.HasPrefix(e, "put:") {
+			firstPutIdx = i
+		}
+		if e == "turn-end" {
+			turnEndIdx = i
+			break
+		}
+	}
+	if turnEndIdx < 0 {
+		t.Fatalf("no turn-end event in log: %v", events)
+	}
+	if firstPutIdx < 0 || firstPutIdx > turnEndIdx {
+		t.Fatalf("no store Put before turn-end POST (firstPut=%d, turnEnd=%d, events=%v)", firstPutIdx, turnEndIdx, events)
+	}
+}
+
+// TestTurnEndFlushErrorFailsOpen: a failing store flush must not block or
+// suppress the turn-end POST, and the signal is still sent exactly once.
+func TestTurnEndFlushErrorFailsOpen(t *testing.T) {
+	dir := t.TempDir()
+	sessionFile := filepath.Join(dir, "session.jsonl")
+	if err := os.WriteFile(sessionFile, []byte("{\"type\":\"message\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	log := &eventLog{}
+	store := &recordingStore{log: log, failPut: errors.New("store down")}
+	uploader := sessions.NewUploader(store, time.Hour, sessions.DefaultMaxPartBytes, nil)
+
+	posts := make(chan capturedSignal, 8)
+	ts := newTurnEndSink(t, 0, posts, func() { log.add("turn-end") })
+
+	s := NewServer(pirpc.NewClient("", nil, nil, ""), Config{
+		SessionID:     "sess-turn-flush-err",
+		TurnReportURL: ts.URL,
+		Uploader:      uploader,
+		SessionFile:   sessionFile,
+	})
+
+	s.reportTurnEnd("all done")
+	sig := waitForSignal(t, posts, 5*time.Second)
+	if sig.count != 1 {
+		t.Fatalf("first signal count = %d, want 1", sig.count)
+	}
+	// Give any (misbehaving) retry backoff room to fire, then assert silence.
+	time.Sleep(500 * time.Millisecond)
+	select {
+	case extra := <-posts:
+		t.Fatalf("unexpected retry after flush failure (count %d)", extra.count)
+	default:
 	}
 }
