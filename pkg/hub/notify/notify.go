@@ -1657,7 +1657,20 @@ func slackPayload(eventType string, f fields) map[string]any {
 			if v := auditVerdictLine(f.verdict); v != "" {
 				lines = append(lines, v)
 			}
-			if s := strings.TrimSpace(f.summary); s != "" {
+			// Source selection (issue #653): prefer the hub-enriched fullText
+			// when present, falling back to the summary tail only when the
+			// hub's transcript read failed. f.summary is the TAIL 2 KB of the
+			// final message: a turn ending mid-draft leaves the opening
+			// "BEGIN issue-draft" marker outside the excerpt, so the sliced
+			// draft body (## Problem / ## Requested Changes / marker
+			// fragments) would dump verbatim into Slack. fullText carries the
+			// intact markers, letting plannerSlackText collapse complete
+			// draft blocks to their title bullets.
+			s := strings.TrimSpace(f.fullText)
+			if s == "" {
+				s = strings.TrimSpace(f.summary)
+			}
+			if s != "" {
 				lines = append(lines, plannerSlackText(s, f.verdict != ""))
 			}
 		}
@@ -1808,25 +1821,49 @@ var (
 //     url-pipe-label link can reach Slack from summary text;
 //   - the result is capped at 2000 runes (escape-then-cap, matching the
 //     header-fix pattern), well under Slack's 3000-char mrkdwn limit.
+//     The bullet list gets budget reserved BEFORE the cap runs (bullets are
+//     appended after the prose, so a naive cap would drop them entirely on
+//     long turns), and prose is capped by keeping its TAIL — the turn's
+//     concluding lines — with a leading ellipsis, not its head (issue #653
+//     review: fullText inputs are up to 24 KB, so head-keeping lost the
+//     draft bullets AND the conclusion).
+//   - draft-marker scanning is fence-aware: BEGIN/END issue-draft markers
+//     inside fenced code blocks are ignored and their bodies stay in the
+//     prose, mirroring extractSlackifierDraftFacts' maskSlackifierFencedRegions
+//     scan, so a fenced example of the draft format cannot masquerade as a
+//     real draft (issue #653 review).
 func plannerSlackText(summary string, audit bool) string {
+	const (
+		maxRunes      = 2000
+		minProseRunes = 200 // floor kept for the prose when the bullet block alone is huge
+		ellipsis      = "\u2026"
+	)
 	var prose, bullets []string
-	rest := summary
+	// Fence-aware marker scan: masking blanks fenced regions byte-for-byte
+	// (preserving offsets), so markers found in the masked text exist at the
+	// same offset in the original and block bodies are sliced from raw.
+	masked := maskSlackifierFencedRegions(summary)
+	rest, raw := masked, summary
 	for {
 		b := strings.Index(rest, issueDraftBegin)
 		if b < 0 {
 			break
 		}
-		tail := rest[b+len(issueDraftBegin):]
+		begin := b + len(issueDraftBegin)
+		tail := rest[begin:]
 		e := strings.Index(tail, issueDraftEnd)
 		if e < 0 {
 			// Unterminated block (mirrors board.js: ignored as a draft):
-			// keep the remaining text as ordinary prose.
-			prose = append(prose, rest)
-			rest = ""
+			// keep the remaining text as ordinary prose — including the
+			// prose before the dangling marker (issue #653 review: an
+			// earlier fix appended only raw[b:], silently dropping the
+			// text between the last complete draft and the marker).
+			prose = append(prose, raw)
+			raw = ""
 			break
 		}
-		prose = append(prose, rest[:b])
-		if m := issueDraftTitleRe.FindStringSubmatch(tail[:e]); m != nil {
+		prose = append(prose, raw[:b])
+		if m := issueDraftTitleRe.FindStringSubmatch(raw[begin : begin+e]); m != nil {
 			if t := strings.TrimSpace(m[1]); t != "" {
 				bullet := "\u2022 " + plannerMarkdownLine(t)
 				if audit {
@@ -1838,21 +1875,40 @@ func plannerSlackText(summary string, audit bool) string {
 			}
 		}
 		rest = tail[e+len(issueDraftEnd):]
+		raw = raw[begin+e+len(issueDraftEnd):]
 	}
-	prose = append(prose, rest)
+	prose = append(prose, raw)
 	out := plannerMarkdown(strings.Join(prose, ""))
 	if len(bullets) > 0 {
+		bulletBlock := strings.Join(bullets, "\n")
+		// Reserve budget for the bullet list before capping: a single
+		// payload-controlled Title: line could otherwise consume the whole
+		// cap, so head-cap the bullet block (keeping the earliest bullets)
+		// and cap the prose to what remains, tail-keeping.
+		if r := []rune(bulletBlock); len(r) > maxRunes-minProseRunes {
+			bulletBlock = string(r[:maxRunes-minProseRunes-1]) + ellipsis
+		}
+		budget := maxRunes - len([]rune(bulletBlock)) - 1 // the separating newline
 		out = strings.TrimRight(out, " \t\n")
+		if r := []rune(out); len(r) > budget {
+			if budget <= 1 {
+				out = ellipsis
+			} else {
+				out = ellipsis + string(r[len(r)-(budget-1):])
+			}
+		}
 		if out != "" {
 			out += "\n"
 		}
-		out += strings.Join(bullets, "\n")
-	}
-	// Escape-then-cap: bound the final text regardless of entity-heavy
-	// content (slackEscape may expand the length); truncation may split an
-	// entity, which is harmless in mrkdwn (mirrors oneLine's cap).
-	if r := []rune(out); len(r) > 2000 {
-		out = string(r[:1999]) + "\u2026"
+		out += bulletBlock
+	} else {
+		// Escape-then-cap: bound the final text regardless of entity-heavy
+		// content (slackEscape may expand the length); truncation may split an
+		// entity, which is harmless in mrkdwn (mirrors oneLine's cap). Keep
+		// the TAIL (the turn's conclusion) with a leading ellipsis.
+		if r := []rune(out); len(r) > maxRunes {
+			out = ellipsis + string(r[len(r)-maxRunes+1:])
+		}
 	}
 	return out
 }
