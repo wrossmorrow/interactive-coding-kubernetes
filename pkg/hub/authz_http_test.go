@@ -77,7 +77,13 @@ func newAuthzTestServer(t *testing.T, authz *authzFakeAuthorizer, admins ...stri
 		StreamKeepaliveInterval: time.Hour,
 	})
 	ts := httptest.NewServer(s.Routes())
-	t.Cleanup(ts.Close)
+	// Drain detached provisioning goroutines (creates return 201 while the
+	// post-Spawn settle write is still in flight) before ts.Close and the
+	// t.TempDir store removal — issue #602.
+	t.Cleanup(func() {
+		s.WaitProvisions()
+		ts.Close()
+	})
 	return s, ts.URL
 }
 

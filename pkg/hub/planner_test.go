@@ -703,6 +703,10 @@ func TestPlannerSessionStartedEventEmitted(t *testing.T) {
 	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
 	log := events.NewMemoryEventLog(64)
 	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, EventLog: log})
+	// Drain every detached provisioning goroutine (including the interactive
+	// create below and its post-Spawn settle write) before t.TempDir removes
+	// the store — issue #602; runs before the TempDir cleanup (LIFO).
+	t.Cleanup(srv.WaitProvisions)
 	h := srv.Routes()
 
 	// Interactive creates must never emit planner_session_started.

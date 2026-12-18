@@ -23,13 +23,14 @@ import (
 // request-detached provisioning goroutine. Stop records the stopped session
 // so tests can assert that a closed-during-provisioning spawn is cleaned up.
 type gatedSpawner struct {
-	mu      sync.Mutex
-	release chan struct{}
-	err     error
-	specs   []SpawnSpec
-	running map[string]bool
-	stopped []string
-	done    chan struct{}
+	mu          sync.Mutex
+	release     chan struct{}
+	releaseOnce sync.Once
+	err         error
+	specs       []SpawnSpec
+	running     map[string]bool
+	stopped     []string
+	done        chan struct{}
 }
 
 func newGatedSpawner() *gatedSpawner {
@@ -112,7 +113,9 @@ func (g *gatedSpawner) waitStopped(t *testing.T, id string) {
 	t.Fatalf("spawner.Stop was never called for %s", id)
 }
 
-func (g *gatedSpawner) releaseSpawn() { close(g.release) }
+// releaseSpawn unblocks the gated Spawn. Idempotent (sync.Once) so cleanup
+// paths can release defensively without racing a test-side release.
+func (g *gatedSpawner) releaseSpawn() { g.releaseOnce.Do(func() { close(g.release) }) }
 
 func (g *gatedSpawner) specCount() int {
 	g.mu.Lock()
@@ -190,6 +193,11 @@ func newGatedTestServer(t *testing.T) (*Server, *httptest.Server, *gatedSpawner)
 	srv := NewServer(Config{Store: store, Spawner: sp})
 	ts := httptest.NewServer(srv.Routes())
 	t.Cleanup(func() {
+		// Release defensively before draining: a test that fails before its
+		// own releaseSpawn (e.g. waitSpawnBlocked's deadline fires) would
+		// otherwise leave WaitProvisions blocked for up to the full
+		// provisionTimeout (5 minutes), stalling the test binary.
+		sp.releaseSpawn()
 		srv.WaitProvisions()
 		ts.Close()
 	})
@@ -353,6 +361,26 @@ func TestProvisionRejoinWhileStartingConflicts(t *testing.T) {
 	srv.WaitProvisions()
 }
 
+// TestGatedServerCleanupReleasesUnreleasedSpawn pins the failure-path fix:
+// if a test ends (or fails) without calling releaseSpawn, the t.Cleanup in
+// newGatedTestServer must release the gate itself before draining, so
+// WaitProvisions cannot block until the provisionTimeout (5 minutes) and
+// the test binary never stalls. This test simply never releases: with the
+// defensive release in cleanup it completes promptly, and the settle write
+// is drained before t.TempDir removal.
+func TestGatedServerCleanupReleasesUnreleasedSpawn(t *testing.T) {
+	t.Parallel()
+	_, ts, sp := newGatedTestServer(t)
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201", resp.StatusCode)
+	}
+	sp.waitSpawnBlocked(t)
+	// Deliberately no sp.releaseSpawn(): cleanup must handle it.
+}
+
 // TestWaitProvisionsDrainsSettleWrite pins the issue #602 drain: after
 // WaitProvisions returns, the detached provisioning goroutine's guarded
 // settle write has committed to the store — a direct state read sees the
@@ -455,6 +483,7 @@ func TestProvisionTimeoutStillSettlesSession(t *testing.T) {
 	})
 	ts := httptest.NewServer(srv.Routes())
 	t.Cleanup(func() {
+		sp.releaseSpawn() // defensive; the spawn may already have settled via the timeout
 		srv.WaitProvisions()
 		ts.Close()
 	})
@@ -593,6 +622,7 @@ func TestProvisionDaemonFlushDuringStartingDoesNotStop(t *testing.T) {
 	})
 	ts := httptest.NewServer(srv.Routes())
 	t.Cleanup(func() {
+		sp.releaseSpawn()
 		srv.WaitProvisions()
 		ts.Close()
 	})
@@ -677,6 +707,7 @@ func TestProvisionActiveFlipDuringStartingDoesNotStop(t *testing.T) {
 	srv := NewServer(Config{Store: store, Spawner: sp, StateStore: st})
 	ts := httptest.NewServer(srv.Routes())
 	t.Cleanup(func() {
+		sp.releaseSpawn()
 		srv.WaitProvisions()
 		ts.Close()
 	})
