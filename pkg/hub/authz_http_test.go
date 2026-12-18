@@ -894,3 +894,60 @@ func TestRepoScopeSSERedactsCrossRepoIssueRefs(t *testing.T) {
 		t.Fatalf("both event = %s, want both o/a and o/b refs", bothLine)
 	}
 }
+
+func TestRepoScopeSSERelinkStopsDelivery(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+
+	meta := sessions.Metadata{
+		SessionID: "s-relink", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/a", Author: "alice",
+	}
+	if err := s.state.Save(context.Background(), &meta); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := authzOpenSSE(t, base, "alice")
+	waitAuthzSubscribers(t, s, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	publish := func(marker string) {
+		t.Helper()
+		if _, err := s.eventLog.Publish(ctx, events.Event{
+			Type:      "session_output",
+			SessionID: "s-relink",
+			Payload:   json.RawMessage(`{"type":"session_output","session_id":"s-relink","marker":"` + marker + `"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Before relink: alice receives s-relink events.
+	publish("before")
+	if line := authzReadSSE(t, alice, 5*time.Second); !strings.Contains(line, `"before"`) {
+		t.Fatalf("alice before relink = %s, want before", line)
+	}
+
+	// Operator relinks s-relink to o/b; alice must immediately stop receiving
+	// s-relink events without reconnecting.
+	meta.Repo = "o/b"
+	if err := s.state.Save(context.Background(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	publish("after")
+	if _, err := s.eventLog.Publish(ctx, events.Event{
+		Type:    "board_updated",
+		Payload: json.RawMessage(`{"type":"board_updated"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if line := authzReadSSE(t, alice, 5*time.Second); !strings.Contains(line, "board_updated") {
+		t.Fatalf("alice after relink = %s, want board_updated (leaked s-relink?)", line)
+	}
+	if line := authzReadSSE(t, alice, 200*time.Millisecond); line != "" {
+		t.Fatalf("alice leaked extra event after relink: %s", line)
+	}
+}

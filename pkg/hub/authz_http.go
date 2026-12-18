@@ -352,15 +352,16 @@ func (s *Server) visibleBoardDeployments(ctx context.Context, user string, m map
 // authorized to see them: PermRead+ for repo-owning sessions/events, or
 // Author/admin for repo-less sessions. Events with neither Repo nor SessionID
 // (cluster pings, board_updated) pass through unchanged. Cross-repo
-// issue_refs on session_updated events are redacted per recipient. Resolution
-// is cached per subscription once resolved.
+// issue_refs on session_updated events are redacted per recipient. Visibility
+// is evaluated per event via s.state.Get (in-memory indexed) and
+// s.authorizer's bounded TTL cache so repo relinks and permission
+// revocations take effect without reconnecting.
 func (s *Server) filterEventsForUser(ctx context.Context, in <-chan events.Event, user string) <-chan events.Event {
 	out := make(chan events.Event, 16)
 	go func() {
 		defer close(out)
-		metaCache := make(map[string]*sessions.Metadata)
 		for ev := range in {
-			if !s.eventVisibleTo(ctx, user, ev, metaCache) {
+			if !s.eventVisibleTo(ctx, user, ev) {
 				continue
 			}
 			redacted, ok := s.redactEventForUser(ctx, user, ev)
@@ -416,7 +417,7 @@ func (s *Server) redactEventForUser(ctx context.Context, user string, ev events.
 }
 
 // eventVisibleTo reports whether user may receive ev on SSE.
-func (s *Server) eventVisibleTo(ctx context.Context, user string, ev events.Event, metaCache map[string]*sessions.Metadata) bool {
+func (s *Server) eventVisibleTo(ctx context.Context, user string, ev events.Event) bool {
 	if repo := strings.TrimSpace(ev.Repo); repo != "" {
 		return s.canReadRepo(ctx, user, repo)
 	}
@@ -424,15 +425,10 @@ func (s *Server) eventVisibleTo(ctx context.Context, user string, ev events.Even
 	if sid == "" {
 		return true
 	}
-	meta, cached := metaCache[sid]
-	if !cached {
-		loaded, err := s.state.Get(ctx, sid)
-		if err != nil || loaded == nil {
-			// Fail closed (without caching) on ErrNotFound or transient errors.
-			return false
-		}
-		meta = loaded
-		metaCache[sid] = meta
+	meta, err := s.state.Get(ctx, sid)
+	if err != nil || meta == nil {
+		// Fail closed on ErrNotFound or transient errors.
+		return false
 	}
 	return s.sessionVisibleTo(ctx, user, meta)
 }
