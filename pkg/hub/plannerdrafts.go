@@ -52,8 +52,8 @@ func validPlannerDraftMode(mode string) bool {
 // IssueDraft is one planner-drafted issue parsed from a marked issue-draft
 // block (board.js's { title, body }).
 type IssueDraft struct {
-	Title string
-	Body  string
+	Title string `json:"title"`
+	Body  string `json:"body"`
 }
 
 // PlannerDraftSubmission records one issue SubmitPlannerDrafts created (or

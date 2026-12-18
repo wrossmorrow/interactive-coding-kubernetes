@@ -83,6 +83,7 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 	if warn := slackThreadRoutingWarning(*channel, notifySlackURL, notifyBotToken, notifyChannel); warn != "" {
 		log.Printf("WARNING: %s", warn)
 	}
+	dispatch := srv.Dispatch()
 	l, lerr := slackbot.New(slackbot.Config{
 		AppToken:       *appToken,
 		BotToken:       *botToken,
@@ -93,15 +94,15 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		SessionRepo:    srv.SessionRepo,
 		PublicURL:      strings.TrimSpace(*publicURL),
 		Threads:        notifyThreads,
-		Dispatch:       srv.Dispatch(),
+		Dispatch:       dispatch,
 		AutoResume:     *autoResume,
 		Tokens:         githubAppTokenProvider,
-		DraftSubmitter: srv,
+		DraftSubmitter: dispatch,
 		LLMEndpoint:    strings.TrimSpace(*llmEndpoint),
 		LLMModel:       strings.TrimSpace(*llmModel),
 		LLMToken:       strings.TrimSpace(*llmToken),
-		DraftRegistry:  srv,
-		DraftSelector:  srv,
+		DraftRegistry:  dispatch,
+		DraftSelector:  dispatch,
 		LatestTag:      func(repo string) (string, bool) { return srv.LatestTag(repo) },
 	})
 	if lerr != nil {
