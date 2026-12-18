@@ -3196,7 +3196,7 @@ func TestPlannerSessionStartedAuditRoot(t *testing.T) {
 	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-1",
 		Payload: plannerSessionStartedPayload("audit-1", "Pre-release audit (v1.2.3..HEAD)", "o/r")})
 	stub.waitForPosts(t, 1)
-	want := "Pre-release audit — *o/r* (Pre-release audit (v1.2.3..HEAD))"
+	want := "*Pre-release audit* — o/r (v1.2.3..HEAD)"
 	if got := rootTextOf(t, stub, 0); got != want {
 		t.Fatalf("audit root text = %q, want %q", got, want)
 	}
@@ -3220,7 +3220,8 @@ func TestPlannerSessionStartedAuditRoot(t *testing.T) {
 }
 
 // TestPlannerSessionStartedAuditRootNoRepo: an audit session without a repo
-// omits the "*<repo>*" segment rather than printing empty bold.
+// omits the " — <repo>" segment rather than printing a dangling separator
+// (issue #665 shape).
 func TestPlannerSessionStartedAuditRootNoRepo(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, srv := newSlackStub(t)
@@ -3232,7 +3233,7 @@ func TestPlannerSessionStartedAuditRootNoRepo(t *testing.T) {
 	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started",
 		Payload: plannerSessionStartedPayload("audit-2", "Pre-release audit (HEAD)", "")})
 	stub.waitForPosts(t, 1)
-	if got, want := rootTextOf(t, stub, 0), "Pre-release audit (Pre-release audit (HEAD))"; got != want {
+	if got, want := rootTextOf(t, stub, 0), "*Pre-release audit* (HEAD)"; got != want {
 		t.Fatalf("audit root text = %q, want %q", got, want)
 	}
 	if strings.Contains(rootTextOf(t, stub, 0), "* *") {

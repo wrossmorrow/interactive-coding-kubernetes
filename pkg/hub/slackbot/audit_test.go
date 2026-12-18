@@ -105,7 +105,11 @@ func TestAuditHappyPathWithTag(t *testing.T) {
 		return false
 	})
 	posts := slack.snapshot()
-	if posts[0].ThreadTS != "" || !strings.Contains(posts[0].Text, "o/r") || !strings.Contains(posts[0].Text, "Pre-release audit") {
+	// The root post renders the shared AuditRootText header (issue
+	// #665): bold "Pre-release audit", plain repo and version range,
+	// no duplicated token — and the dispatched session name stays the
+	// UI-keyed "Pre-release audit (v1.2.3..HEAD)" (asserted above).
+	if posts[0].ThreadTS != "" || posts[0].Text != "*Pre-release audit* — o/r (v1.2.3..HEAD)" {
 		t.Fatalf("root post missing/wrong: %v", posts)
 	}
 }
