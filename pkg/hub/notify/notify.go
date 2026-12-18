@@ -1167,12 +1167,20 @@ func (n *Notifier) markDelivered(key string) {
 // the notifier goroutine and never surfaces an error to hub request handling.
 // The webhook URL never appears in logs.
 func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key string) bool {
+	var drafts []slackifierDraftFact
 	if ev.Type == "planner_turn_end" {
 		// Opt-in stateless LLM digest (issue #595): fail-open, deterministic
 		// render unchanged when disabled or on any LLM failure.
 		f = n.slackifyPlannerTurn(ctx, f)
+		// Draft fan-out (issue #647): once the overview posts, one compact
+		// message per drafted issue follows as thread replies. Zero drafts
+		// keeps today's single-message behavior byte-for-byte.
+		drafts = plannerDraftFanOut(f)
 	}
 	payload := slackPayload(ev.Type, f)
+	if len(drafts) > 0 {
+		addDraftOverviewHint(payload, len(drafts))
+	}
 	if n.botToken != "" {
 		// Web API transport (issue #531): chat.postMessage requires an
 		// explicit channel (a plain incoming webhook posts to its bound
@@ -1241,6 +1249,11 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 				// A threaded post replies into the root the existing mapping
 				// points at; mirror the issue alias onto that same root.
 				n.mirrorIssueThread(ctx, ev, f, threadChannel, threadTS)
+			}
+			if len(drafts) > 0 {
+				// Fan-out only after the overview landed: the per-draft
+				// messages are "N drafts below" the overview (issue #647).
+				n.postDraftMessages(ctx, key, f, drafts)
 			}
 			return true
 		}

@@ -2897,7 +2897,10 @@ func TestAuditDraftBulletsSubmitReady(t *testing.T) {
 		t.Errorf("raw draft content leaked into the audit section: %q", section)
 	}
 	plain := plannerTurnSection(t, summary)
-	if strings.Contains(plain, "!submit") || !strings.Contains(plain, "\u2022 Fix widget &amp; race") {
+	// The overview carries the issue-#647 fan-out hint ("reply `!submit
+	// [solve|queue]`"); the audit-only bullet suffix must stay absent and the
+	// bullet itself must keep the bare-title render.
+	if strings.Contains(plain, "reply `!submit` to create this issue") || !strings.Contains(plain, "\u2022 Fix widget &amp; race") {
 		t.Errorf("non-audit bullets changed from the bare-title render: %q", plain)
 	}
 }
@@ -2926,7 +2929,7 @@ func TestAuditVerdictEmptyRendersAsBefore(t *testing.T) {
 	if empty != absent {
 		t.Errorf("empty verdict changed the render:\n got: %q\nwant: %q", empty, absent)
 	}
-	if strings.Contains(empty, "*Verdict:*") || strings.Contains(empty, "!submit") {
+	if strings.Contains(empty, "*Verdict:*") || strings.Contains(empty, "reply `!submit` to create this issue") {
 		t.Errorf("empty-verdict payload gained audit-only content: %q", empty)
 	}
 }

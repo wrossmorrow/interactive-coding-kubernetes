@@ -127,6 +127,21 @@ func llmConfig(endpoint, model string) func(*Config) {
 	}
 }
 
+// waitForLLMCalls polls until the fake LLM has seen n calls (or fails the
+// test): the issue-#647 per-draft gloss call lands after the overview
+// posts, so asserting numCalls right after the first Slack post races it.
+func waitForLLMCalls(t *testing.T, f *llmFake, n int) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for f.numCalls() < n {
+		select {
+		case <-deadline:
+			t.Fatalf("LLM calls = %d, want %d", f.numCalls(), n)
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+}
+
 // TestSlackifierDigestsLongSummary: a summary above the 800-rune threshold
 // posts the LLM digest (sanitized) instead of the full deterministic text,
 // with the model name and bearer token wired to the endpoint.
@@ -174,8 +189,11 @@ func TestSlackifierDigestsDraftBearingShortSummary(t *testing.T) {
 	f.mu.Unlock()
 	summary := "Done.\n<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version\n<!-- END issue-draft -->"
 	section := slackifierSection(t, summary, llmConfig(llm.URL, "m"))
-	if f.numCalls() != 1 {
-		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
+	// Two LLM calls (issue #647): the overview digest plus the per-index
+	// draft gloss fan-out call.
+	waitForLLMCalls(t, f, 2)
+	if f.numCalls() != 2 {
+		t.Fatalf("LLM calls = %d, want 2", f.numCalls())
 	}
 	if !strings.Contains(section, "Bump CI Go version") || !strings.Contains(section, "!submit queue") {
 		t.Errorf("section missing the digest: %q", section)
@@ -637,8 +655,11 @@ func TestSlackifierComposedDigestBudget(t *testing.T) {
 	log.SetOutput(capture)
 	t.Cleanup(func() { log.SetOutput(orig) })
 	section := slackifierAuditSection(t, in, "HOLD", llmConfig(llm.URL, "m"))
-	if f.numCalls() != 1 {
-		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
+	// Two LLM calls (issue #647): the overview digest plus the per-index
+	// draft gloss fan-out call.
+	waitForLLMCalls(t, f, 2)
+	if f.numCalls() != 2 {
+		t.Fatalf("LLM calls = %d, want 2", f.numCalls())
 	}
 	if section != baseline {
 		t.Errorf("over-budget composed digest did not fall back to the deterministic render:\n got: %q\nwant: %q", section[:min(len(section), 200)], baseline[:min(len(baseline), 200)])
@@ -717,8 +738,11 @@ func TestSlackifierDigestsFromFullText(t *testing.T) {
 		t.Fatal("test bug: summary prefix contains the late draft title")
 	}
 	section := slackifierSectionFull(t, summary, full, llmConfig(llm.URL, "m"))
-	if f.numCalls() != 1 {
-		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
+	// Two LLM calls (issue #647): the overview digest plus the per-index
+	// draft gloss fan-out call.
+	waitForLLMCalls(t, f, 2)
+	if f.numCalls() != 2 {
+		t.Fatalf("LLM calls = %d, want 2", f.numCalls())
 	}
 	f.mu.Lock()
 	userMsg := f.userMsg
