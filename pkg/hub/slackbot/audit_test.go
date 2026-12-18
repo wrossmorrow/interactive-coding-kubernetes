@@ -98,7 +98,7 @@ func TestAuditHappyPathWithTag(t *testing.T) {
 	}
 	waitFor(t, "in-thread link reply", func() bool {
 		for _, p := range slack.snapshot() {
-			if p.ThreadTS == "111.222" && strings.Contains(p.Text, "hub.example.com/#s/sess-audit") {
+			if p.ThreadTS == "111.222" && strings.HasPrefix(p.Text, "Session: ") && strings.Contains(p.Text, "hub.example.com/#s/sess-audit") {
 				return true
 			}
 		}
@@ -226,7 +226,7 @@ func TestAuditPromptFailureRepliesInThread(t *testing.T) {
 	drive(t, l, "slash_commands", "e-audit-prompt-fail", payload)
 	waitFor(t, "in-thread failure note", func() bool {
 		for _, p := range slack.snapshot() {
-			if strings.Contains(p.Text, "initial prompt failed") && p.ThreadTS == "111.222" {
+			if strings.HasPrefix(p.Text, "Session: ") && strings.Contains(p.Text, "\n\u26a0\ufe0f initial prompt failed") && p.ThreadTS == "111.222" {
 				return true
 			}
 		}
