@@ -66,7 +66,9 @@ The hub's authorization story has two modes; both live in `pkg/hub` (`authz.go`,
   behavior exactly.
 - **Opt-in per-repo scoping is fail-closed.** With `auth.repoScope=true` (and
   therefore `auth.mode=proxy-headers` — the chart and the Go binary both
-  refuse the combination with `mode=none`), every browser-facing `/api` + SSE
+  refuse the combination with `mode=none`, and the chart also refuses it
+  without `wakeup.githubAppSecretName`, which is how the chart wires the
+  GitHub App installation-token provider the hub requires to boot), every browser-facing `/api` + SSE
   read/write is gated on the caller's actual GitHub permission (read/write) on
   the session's repo; cluster-wide surfaces (`GET /api/k8s-events`,
   `GET /api/egress-grants`) become `auth.adminUsers`-only. Any doubt resolves

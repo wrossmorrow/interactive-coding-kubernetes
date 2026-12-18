@@ -2345,6 +2345,9 @@ func TestAuthzEnvRepoScope(t *testing.T) {
 	out := renderChart(t,
 		"--set", "auth.mode=proxy-headers",
 		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
 		"--set", `auth.adminUsers={alice,root}`,
 		"--set", "auth.repoCacheTTL=10m",
 		"--set", "notify.slack.botTokenSecret=slack-bot",
@@ -2377,7 +2380,13 @@ func TestAuthzEnvRepoScope(t *testing.T) {
 // adminUsers and repoCacheTTL render nothing when unset (even with repoScope
 // on), and SLACK_USER_MAP renders only with notify.slack.userMap set.
 func TestAuthzEnvOptionalVarsOnlyWhenSet(t *testing.T) {
-	out := renderChart(t, "--set", "auth.mode=proxy-headers", "--set", "auth.repoScope=true")
+	out := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+	)
 	for _, banned := range []string{
 		"SESSION_AUTH_ADMIN_USERS",
 		"SESSION_AUTH_REPO_CACHE_TTL",
@@ -2478,8 +2487,47 @@ func TestRepoScopeRejectedWithIngestor(t *testing.T) {
 		t.Errorf("expected the repoScope/split-topology guard error, got:\n%s", out)
 	}
 	// Single-process with repoScope still renders (the supported combo).
-	single := renderChart(t, "--set", "auth.mode=proxy-headers", "--set", "auth.repoScope=true")
+	single := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+	)
 	if !strings.Contains(single, "name: SESSION_AUTH_REPO_SCOPE") {
 		t.Errorf("single-process repoScope render must carry SESSION_AUTH_REPO_SCOPE, got:\n%s", single)
+	}
+}
+
+// TestRepoScopeRequiresGithubAppSecret proves the #608 review guard: the Go
+// hub refuses to boot --auth-repo-scope=true without the GitHub App
+// installation token provider, which this chart only wires from
+// wakeup.githubAppSecretName — so the render must fail that combination too
+// instead of shipping a crash-looping pod (sibling of the autoRerun.kinds
+// githubAppSecretName guard).
+func TestRepoScopeRequiresGithubAppSecret(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with auth.repoScope=true and no wakeup.githubAppSecretName to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "auth.repoScope=true requires wakeup.githubAppSecretName") {
+		t.Errorf("expected the repoScope/githubAppSecretName guard error, got:\n%s", out)
+	}
+	// With the App secret wired, the same render succeeds.
+	ok := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+	)
+	if !strings.Contains(ok, "name: SESSION_AUTH_REPO_SCOPE") {
+		t.Errorf("repoScope render with githubAppSecretName must carry SESSION_AUTH_REPO_SCOPE, got:\n%s", ok)
 	}
 }

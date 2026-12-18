@@ -545,7 +545,9 @@ auth:
   # reads/writes on the caller's GitHub permission per repo and fails closed
   # (missing identity, unmapped Slack ID, GitHub 404/403/5xx → deny). It
   # requires mode=proxy-headers (the render fails otherwise) and a GitHub App
-  # token provider with 'Members: read'. adminUsers (comma-joined into
+  # token provider with 'Members: read' — wire one via wakeup.githubAppSecretName
+  # (the render fails without it: the hub refuses to boot without the App
+  # installation token provider). adminUsers (comma-joined into
   # SESSION_AUTH_ADMIN_USERS) lists GitHub logins with the repo-less /
   # cluster-wide admin escape. repoCacheTTL overrides the collaborator-
   # permission cache TTL (empty = hub default 5m → SESSION_AUTH_REPO_CACHE_TTL).
