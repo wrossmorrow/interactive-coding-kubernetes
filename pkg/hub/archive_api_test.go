@@ -317,3 +317,93 @@ func TestArchiveGuardSnapshotsRunningAfterLoad(t *testing.T) {
 		t.Fatal("expected metadata load before running snapshot")
 	}
 }
+
+// TestArchiveUpdateCannotForgeSubmittedDrafts mirrors
+// TestDaemonFlushCannotForgeSubmittedDrafts for the /internal/archive path:
+// the finalize path rebuilds Metadata from the archive payload, so the
+// hub-owned planner draft-submission ledger (issue #594) must be carried over
+// from the stored record — an archive update (final or active resync) must
+// not wipe it, and a payload carrying submitted_drafts must never seed or
+// forge the ledger.
+func TestArchiveUpdateCannotForgeSubmittedDrafts(t *testing.T) {
+	t.Parallel()
+	const token = "sink-secret-token"
+
+	forgedDrafts := []map[string]any{
+		{"title": "forged draft", "issue_number": 999, "html_url": "https://example.invalid/forged", "solve_dispatched": true},
+	}
+
+	postArchive := func(t *testing.T, h http.Handler, sessionID, status string, withForgedDrafts bool) {
+		t.Helper()
+		meta := archiveMeta(sessionID, status)
+		meta["session_kind"] = "planner"
+		if withForgedDrafts {
+			meta["submitted_drafts"] = forgedDrafts
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, buildArchiveMultipart(t, token, meta, ""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("archive status = %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	loadMeta := func(t *testing.T, store sessions.Store, sessionID string) sessions.Metadata {
+		t.Helper()
+		b, err := store.Get(context.Background(), sessions.MetadataKey(sessionID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got sessions.Metadata
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	t.Run("archive update preserves the hub ledger", func(t *testing.T) {
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedSessionMeta(t, store, sessions.Metadata{
+			SessionID:   "sess-archive-drafts-a",
+			SessionKind: sessions.KindPlanner,
+			Status:      sessions.StatusActive,
+			Repo:        "owner/name",
+			SubmittedDrafts: []sessions.SubmittedDraft{
+				{Title: "Draft A", IssueNumber: 100, SolveDispatched: true},
+			},
+		})
+		srv := hub.NewServer(hub.Config{Store: store, ArchiveSinkToken: token})
+		h := srv.Routes()
+
+		// Active resync then final archive, both with a forged ledger payload.
+		postArchive(t, h, "sess-archive-drafts-a", "active", true)
+		got := loadMeta(t, store, "sess-archive-drafts-a")
+		if len(got.SubmittedDrafts) != 1 || got.SubmittedDrafts[0].IssueNumber != 100 {
+			t.Fatalf("SubmittedDrafts after active resync = %+v, want the hub ledger entry #100", got.SubmittedDrafts)
+		}
+		postArchive(t, h, "sess-archive-drafts-a", "closed", true)
+		got = loadMeta(t, store, "sess-archive-drafts-a")
+		if len(got.SubmittedDrafts) != 1 || got.SubmittedDrafts[0].IssueNumber != 100 {
+			t.Fatalf("SubmittedDrafts after finalize = %+v, want the hub ledger entry #100", got.SubmittedDrafts)
+		}
+		if got.SubmittedDrafts[0].Title != "Draft A" || got.SubmittedDrafts[0].SolveDispatched != true {
+			t.Fatalf("SubmittedDrafts[0] = %+v, want Title=\"Draft A\" SolveDispatched=true", got.SubmittedDrafts[0])
+		}
+	})
+
+	t.Run("first archive cannot seed a ledger from the payload", func(t *testing.T) {
+		const sessionID = "sess-archive-drafts-b"
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := hub.NewServer(hub.Config{Store: store, ArchiveSinkToken: token})
+		postArchive(t, srv.Routes(), sessionID, "closed", true)
+		got := loadMeta(t, store, sessionID)
+		if len(got.SubmittedDrafts) != 0 {
+			t.Fatalf("SubmittedDrafts = %+v, want empty (archive payload must not seed the ledger)", got.SubmittedDrafts)
+		}
+	})
+}

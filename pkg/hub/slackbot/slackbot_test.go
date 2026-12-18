@@ -1984,3 +1984,288 @@ func TestNewUserMapParsing(t *testing.T) {
 		t.Fatal("githubLoginFor(U9) = ok, want unmapped")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// in-thread !submit planner draft-chain submission (issue #594)
+// ---------------------------------------------------------------------------
+
+type fakeDraftSubmitter struct {
+	mu    sync.Mutex
+	calls []struct{ id, mode string }
+	subs  []hub.PlannerDraftSubmission
+	err   error
+}
+
+func (f *fakeDraftSubmitter) SubmitPlannerDrafts(_ context.Context, sessionID, mode string) ([]hub.PlannerDraftSubmission, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, struct{ id, mode string }{sessionID, mode})
+	return f.subs, f.err
+}
+
+func TestBangCommandSubmitTokenMatch(t *testing.T) {
+	for _, tc := range []struct {
+		text, action, rest string
+		ok                 bool
+	}{
+		{"!submit solve", "submit", "solve", true},
+		{"!submit", "submit", "", true},
+		{"!submit queue now", "submit", "queue now", true},
+		{"!submitish o/r Title", "", "", false},
+	} {
+		action, rest, ok := bangCommand(tc.text)
+		if action != tc.action || rest != tc.rest || ok != tc.ok {
+			t.Fatalf("bangCommand(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.text, action, rest, ok, tc.action, tc.rest, tc.ok)
+		}
+	}
+}
+
+// TestBangSubmitSubmitsDraftsAndReplies: "!submit solve" in a session-keyed
+// /plan thread submits the session's draft chain in solve mode through the
+// DraftSubmitter seam and posts the created-issue summary in-thread.
+func TestBangSubmitSubmitsDraftsAndReplies(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+		{Title: "First issue", IssueNumber: 1, HTMLURL: "https://github.com/o/r/issues/1", Solve: true},
+		{Title: "Second issue", IssueNumber: 2, HTMLURL: "https://github.com/o/r/issues/2"},
+	}}
+	disp := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", disp, th, &fakeTokens{}, "U1")
+	l.drafts = d
+	drive(t, l, "events_api", "e-submit", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "!submit solve",
+	}))
+	waitFor(t, "draft submission", func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return len(d.calls) == 1 && d.calls[0].id == "sess-9" && d.calls[0].mode == "solve"
+	})
+	waitFor(t, "summary reply in thread", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "333.444" && strings.Contains(p.Text, "#1 First issue") &&
+				strings.Contains(p.Text, "github.com/o/r/issues/1") && strings.Contains(p.Text, "· /solve") &&
+				strings.Contains(p.Text, "#2 Second issue") && !strings.Contains(p.Text, "· queued") {
+				return true
+			}
+		}
+		return false
+	})
+	// The command never forwards as a planner prompt.
+	if _, prompts := disp.snapshot(); len(prompts) != 0 {
+		t.Fatalf("!submit produced prompts: %v", prompts)
+	}
+}
+
+// TestBangSubmitQueueMode: "!submit queue" passes mode "queue"; bare
+// "!submit" passes "".
+func TestBangSubmitQueueMode(t *testing.T) {
+	for _, tc := range []struct{ text, mode string }{
+		{"!submit queue", "queue"},
+		{"!submit", ""},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			th := newMemThreads()
+			_ = th.Put(context.Background(), "sess-7", "C1", "111.222")
+			d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+				{Title: "Queued issue", IssueNumber: 4, HTMLURL: "https://github.com/o/r/issues/4", Queued: true},
+			}}
+			l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
+			l.drafts = d
+			drive(t, l, "events_api", "e-submit-"+tc.mode, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "111.222", TS: "111.223", Text: tc.text,
+			}))
+			waitFor(t, "draft submission mode", func() bool {
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				return len(d.calls) == 1 && d.calls[0].id == "sess-7" && d.calls[0].mode == tc.mode
+			})
+			waitFor(t, "queued summary reply", func() bool {
+				for _, p := range slack.snapshot() {
+					if p.ThreadTS == "111.222" && strings.Contains(p.Text, "· queued") {
+						return true
+					}
+				}
+				return false
+			})
+		})
+	}
+}
+
+// TestBangSubmitErrorPaths: unknown mode, non-session threads, unknown
+// threads, and a missing DraftSubmitter all land as in-thread usage/error
+// replies without touching the submitter.
+func TestBangSubmitErrorPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, threadKey string
+		wantErr               string
+		noSubmitter           bool
+	}{
+		{"unknown mode", "!submit merge", "sess-9", "usage: !submit", false},
+		{"pr-keyed thread", "!submit", "pr:o/r#8", "only works inside a /plan session thread", false},
+		{"issue-keyed thread", "!submit", "issue:o/r#7", "only works inside a /plan session thread", false},
+		{"uncorrelated thread", "!submit", "", "usage: !submit", false},
+		{"no submitter", "!submit", "sess-9", "not configured", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			th := newMemThreads()
+			if tc.threadKey != "" {
+				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666")
+			}
+			d := &fakeDraftSubmitter{}
+			l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
+			if !tc.noSubmitter {
+				l.drafts = d
+			}
+			drive(t, l, "events_api", "e-submit-err-"+tc.name, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "555.666", TS: "555.667", Text: tc.text,
+			}))
+			waitFor(t, "error reply in thread", func() bool {
+				for _, p := range slack.snapshot() {
+					if p.ThreadTS == "555.666" && strings.Contains(p.Text, tc.wantErr) {
+						return true
+					}
+				}
+				return false
+			})
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if len(d.calls) != 0 {
+				t.Fatalf("error path called the submitter: %v", d.calls)
+			}
+		})
+	}
+}
+
+// TestBangSubmitPartialResultsReportError: a submission that created some
+// issues and then failed reports the created ones and the error together.
+func TestBangSubmitPartialResultsReportError(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-5", "C1", "666.777")
+	d := &fakeDraftSubmitter{
+		subs: []hub.PlannerDraftSubmission{
+			{Title: "Created one", IssueNumber: 9, HTMLURL: "https://github.com/o/r/issues/9"},
+		},
+		err: errors.New(`create issue "second": github api error (422)`),
+	}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
+	l.drafts = d
+	drive(t, l, "events_api", "e-submit-partial", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "666.777", TS: "666.778", Text: "!submit",
+	}))
+	waitFor(t, "partial summary reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "666.777" && strings.Contains(p.Text, "#9 Created one") &&
+				strings.Contains(p.Text, "github api error (422)") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestBangSubmitishForwardsAsPrompt: "!submitish" is not the exact !submit
+// token, so it keeps forwarding as a plain planner prompt.
+func TestBangSubmitishForwardsAsPrompt(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-3", "C1", "888.999")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "events_api", "e-submitish", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "888.999", TS: "888.1000", Text: "!submitish keep drafting",
+	}))
+	waitFor(t, "prompt forward", func() bool {
+		_, p := d.snapshot()
+		return len(p) == 1 && p[0].id == "sess-3" && p[0].prompt == "!submitish keep drafting"
+	})
+}
+
+// TestBangSubmitEnforcesRepoWriteScope pins the issue #584 gate on !submit:
+// creating issues (and /solve-dispatching them) with the hub's GitHub App
+// token requires PermWrite+ on the session's repo, so an unmapped or
+// read-only sender is denied before the submitter is ever called, while a
+// PermWrite sender proceeds.
+func TestBangSubmitEnforcesRepoWriteScope(t *testing.T) {
+	t.Run("read-only denied", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermRead, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+			{Title: "Should not happen", IssueNumber: 1, HTMLURL: "https://github.com/o/r/issues/1"},
+		}}
+		h.l.drafts = d
+		h.message(t, "U1", "333.444", "!submit solve")
+		h.awaitDeny(t, "not authorized for o/r")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if len(d.calls) != 0 {
+			t.Fatalf("read-only sender reached the submitter: %v", d.calls)
+		}
+		if got := az.snapshot(); len(got) == 0 || got[0] != "alice o/r" {
+			t.Fatalf("authorizer calls = %v, want one 'alice o/r' lookup", got)
+		}
+	})
+	t.Run("unmapped denied", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermAdmin, ok: true} // would allow if consulted
+		h := newAuthzHarness(t, "", az)
+		d := &fakeDraftSubmitter{}
+		h.l.drafts = d
+		h.message(t, "U2", "333.444", "!submit")
+		h.awaitDeny(t, unmappedDenyMsg)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if len(d.calls) != 0 {
+			t.Fatalf("unmapped sender reached the submitter: %v", d.calls)
+		}
+	})
+	t.Run("write allowed", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermWrite, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+			{Title: "Queued issue", IssueNumber: 4, HTMLURL: "https://github.com/o/r/issues/4", Queued: true},
+		}}
+		h.l.drafts = d
+		h.message(t, "U1", "333.444", "!submit queue")
+		waitFor(t, "draft submission", func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			return len(d.calls) == 1 && d.calls[0].id == "sess-9" && d.calls[0].mode == "queue"
+		})
+	})
+}
+
+// TestBangSubmitReportsReusedIssues: an issue an earlier submission already
+// created (a retried partial batch) is reported as already submitted instead
+// of being shown as newly created.
+func TestBangSubmitReportsReusedIssues(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-4", "C1", "444.555")
+	d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+		{Title: "Parent issue", IssueNumber: 7, HTMLURL: "https://github.com/o/r/issues/7", Reused: true},
+	}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
+	l.drafts = d
+	drive(t, l, "events_api", "e-submit-reused", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "444.555", TS: "444.556", Text: "!submit",
+	}))
+	waitFor(t, "reused summary reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "444.555" && strings.Contains(p.Text, "#7 Parent issue") &&
+				strings.Contains(p.Text, "already submitted") {
+				return true
+			}
+		}
+		return false
+	})
+}

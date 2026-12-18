@@ -113,6 +113,12 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 			_, err = s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 				if existing != nil {
 					mergeHubMetadata(&incoming, existing)
+				} else {
+					// Hub-owned ledger (issue #594): on a first flush with no
+					// stored metadata there is no hub record to preserve, so any
+					// daemon-supplied submitted_drafts is dropped rather than
+					// seeding arbitrary entries into the ledger.
+					incoming.SubmittedDrafts = nil
 				}
 				return &incoming, nil
 			})
@@ -191,6 +197,13 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if len(incoming.IssueRefs) == 0 && len(existing.IssueRefs) > 0 {
 		incoming.IssueRefs = existing.IssueRefs
 	}
+	// Hub-owned planner draft-submission ledger (issue #594): written solely by
+	// the hub in SubmitPlannerDrafts. Daemon flushes never carry a legitimate
+	// ledger, so overwrite unconditionally with the hub's record (nil when the
+	// hub has none): a flush with a non-empty submitted_drafts array must not
+	// replace or forge the ledger, and an empty one must not wipe it either
+	// (which would make a !submit retry duplicate issues).
+	incoming.SubmittedDrafts = existing.SubmittedDrafts
 	if existing.WakePolicy != "" {
 		incoming.WakePolicy = existing.WakePolicy
 	}

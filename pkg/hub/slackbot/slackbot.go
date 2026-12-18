@@ -1,6 +1,6 @@
 // Package slackbot implements the opt-in Slack Socket Mode inbound listener
 // (issue #533): /plan, /solve, /fix, /create and /audit slash commands plus
-// planner-thread reply forwarding and in-thread !solve/!fix/!create
+// planner-thread reply forwarding and in-thread !solve/!fix/!create/!submit
 // commands (issue #570: Slack never delivers slash commands typed inside a
 // thread), layered on the
 // plumbing the outbound side already built
@@ -83,6 +83,14 @@ type TokenProvider interface {
 	Token(ctx context.Context) (string, error)
 }
 
+// DraftSubmitter is the listener's view of the planner draft-chain
+// submission surface (issue #594): *hub.Server satisfies it via
+// SubmitPlannerDrafts. mode is "", "solve" or "queue". A nil submitter
+// leaves the in-thread !submit command disabled with a clear error.
+type DraftSubmitter interface {
+	SubmitPlannerDrafts(ctx context.Context, sessionID, mode string) ([]hub.PlannerDraftSubmission, error)
+}
+
 // Config configures a Listener. AppToken and Channel are required for the
 // listener to be enabled at all — New returns (nil, nil) otherwise (the
 // feature is fully inert: no goroutine, no outbound traffic). An empty
@@ -134,6 +142,10 @@ type Config struct {
 	// Tokens mints GitHub App installation tokens for /solve and /fix
 	// comments; nil disables those two commands with a clear error.
 	Tokens TokenProvider
+	// DraftSubmitter submits a planner session's drafted issue chain for
+	// the in-thread !submit command (issue #594); nil disables !submit
+	// with a clear error.
+	DraftSubmitter DraftSubmitter
 	// LatestTag resolves a repo's newest known release tag (the same
 	// semver-aware value the board reports; issue #578). Nil or a
 	// ("", false) result leaves /audit on HEAD-scope naming.
@@ -169,6 +181,7 @@ type Listener struct {
 	threads     notify.ThreadStore
 	dispatch    Dispatcher
 	tokens      TokenProvider
+	drafts      DraftSubmitter
 	latestTag   func(repo string) (string, bool)
 	chatURL     string // chat.postMessage endpoint
 	openURL     string // apps.connections.open endpoint
@@ -282,6 +295,7 @@ func New(cfg Config) (*Listener, error) {
 		threads:     threads,
 		dispatch:    cfg.Dispatch,
 		tokens:      cfg.Tokens,
+		drafts:      cfg.DraftSubmitter,
 		latestTag:   cfg.LatestTag,
 		chatURL:     base + "/chat.postMessage",
 		openURL:     base + "/apps.connections.open",
@@ -494,9 +508,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 		if !l.allowed[ev.User] {
 			return
 		}
-		// In-thread !solve/!fix/!create (issue #570): Slack blocks slash
-		// commands in threads, so these commands are typed as plain messages
-		// here. Everything else keeps forwarding as a planner prompt.
+		// In-thread !solve/!fix/!create/!submit (issues #570/#594): Slack
+		// blocks slash commands in threads, so these commands are typed as
+		// plain messages here. Everything else keeps forwarding as a planner
+		// prompt.
 		if action, text, ok := bangCommand(ev.Text); ok {
 			go l.runBangCommand(ctx, ev, action, text)
 			return
@@ -509,10 +524,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 	}
 }
 
-// bangCommand extracts an in-thread "!solve"/"!fix"/"!create" command from
-// message text (issue #570): the first whitespace-delimited token must be
-// exactly one of the three; any other text (including "!createish") is a
-// plain planner prompt.
+// bangCommand extracts an in-thread "!solve"/"!fix"/"!create"/"!submit"
+// command from message text (issues #570/#594): the first whitespace-
+// delimited token must be exactly one of the four; any other text (including
+// "!createish") is a plain planner prompt.
 func bangCommand(text string) (action, rest string, ok bool) {
 	text = strings.TrimSpace(text)
 	cmd, rest := text, ""
@@ -526,16 +541,18 @@ func bangCommand(text string) (action, rest string, ok bool) {
 		return "fix", rest, true
 	case "!create":
 		return "create", rest, true
+	case "!submit":
+		return "submit", rest, true
 	}
 	return "", "", false
 }
 
-// runBangCommand implements the in-thread !solve/!fix/!create message
-// commands: the same pipelines the slash commands use (!solve/!fix share
-// runSolveFix; !create uses runCreate). Message events carry no
-// response_url, so failure notices post into the thread via postChat
-// (mirroring forwardThreadReply's reply helper) instead of an ephemeral
-// reply.
+// runBangCommand implements the in-thread !solve/!fix/!create/!submit
+// message commands: the same pipelines the slash commands use (!solve/!fix
+// share runSolveFix; !create uses runCreate; !submit uses runSubmit). Message
+// events carry no response_url, so failure notices post into the thread via
+// postChat (mirroring forwardThreadReply's reply helper) instead of an
+// ephemeral reply.
 func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, text string) {
 	threadTS := ev.ThreadTS
 	if threadTS == "" {
@@ -546,11 +563,14 @@ func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, 
 			l.logf("slackbot: !%s error reply failed: %v", action, perr)
 		}
 	}
-	if action == "create" {
+	switch action {
+	case "create":
 		l.runCreate(ctx, ev.User, ev.Channel, threadTS, text, fail)
-		return
+	case "submit":
+		l.runSubmit(ctx, ev.User, ev.Channel, threadTS, text, fail)
+	default:
+		l.runSolveFix(ctx, ev.User, ev.Channel, threadTS, action, text, fail)
 	}
-	l.runSolveFix(ctx, ev.User, ev.Channel, threadTS, action, text, fail)
 }
 
 // isBotMessage reports whether a message event is bot-originated (app bot
@@ -903,6 +923,117 @@ func (l *Listener) runCreate(ctx context.Context, userID, channel, threadTS, tex
 	}
 	if _, _, err := l.postChat(ctx, payload); err != nil {
 		l.logf("slackbot: /create issue-url reply failed: %v", err)
+	}
+}
+
+// runSubmit implements the in-thread !submit [solve|queue] command
+// (issue #594): resolve the planner session from the thread mapping (only
+// session-keyed /plan threads qualify), enforce PermWrite+ on the session's
+// repo (issue #584), then submit its drafted issue chain through the
+// DraftSubmitter seam in dependency order — rewriting
+// "Depends on: <title>" lines to real issue numbers, linking each issue to
+// the session, publishing issue_created, and dispatching "/solve" (mode
+// "solve") or the queued-solve label (mode "queue") per the argument. The
+// reply summarizes the created issues in-thread.
+func (l *Listener) runSubmit(ctx context.Context, userID, channel, threadTS, text string, fail func(string)) {
+	const usage = "usage: !submit [solve|queue], run inside a /plan thread with drafted issue drafts"
+	if l.drafts == nil {
+		fail("!submit requires the hub's planner draft submission surface (not configured on this hub)")
+		return
+	}
+	mode := strings.TrimSpace(text)
+	switch mode {
+	case "", "solve", "queue":
+	default:
+		fail(usage)
+		return
+	}
+	if threadTS == "" || l.threads == nil {
+		fail(usage)
+		return
+	}
+	if channel == "" {
+		channel = l.channel
+	}
+	key, ok, err := l.threads.LookupByThread(ctx, channel, threadTS)
+	if err != nil {
+		fail("thread lookup failed: " + err.Error())
+		return
+	}
+	if !ok {
+		fail(usage)
+		return
+	}
+	// Only session-keyed threads qualify: pr:/issue:/repo#N keys are
+	// notification roots, not planner sessions (same filter as
+	// forwardThreadReply).
+	if strings.HasPrefix(key, "pr:") || strings.HasPrefix(key, "issue:") || strings.Contains(key, "#") {
+		fail("!submit only works inside a /plan session thread")
+		return
+	}
+	// Repo-scope gate (issue #584): !submit creates issues and (in solve mode)
+	// dispatches the solve automation with the hub's GitHub App token, so it
+	// requires PermWrite+ on the session's repo — fail closed when the repo
+	// cannot be resolved, exactly like forwardThreadReply. With no Authorizer
+	// configured authCheck always allows (repo-scope enforcement off).
+	repo := ""
+	if l.sessionRepo != nil {
+		repo, _ = l.sessionRepo(ctx, key)
+	}
+	if _, deny := l.authCheck(ctx, userID, repo, hub.PermWrite); deny != "" {
+		l.logf("slackbot: !submit denied for session %s: %s", key, deny)
+		fail(deny)
+		return
+	}
+	subs, err := l.drafts.SubmitPlannerDrafts(ctx, key, mode)
+	var b strings.Builder
+	for _, sub := range subs {
+		suffix := ""
+		switch {
+		case sub.Reused:
+			suffix = " \u00b7 already submitted"
+			if sub.Solve {
+				// A retry re-dispatched the /solve comment an earlier attempt
+				// failed to land (issue #594 review): say so, not just "already
+				// submitted".
+				suffix += " \u00b7 /solve"
+			}
+			if sub.Queued {
+				// Symmetrically: a retry re-applied the queued-solve label an
+				// earlier attempt failed to land (issue #594 review).
+				suffix += " \u00b7 queued"
+			}
+		case sub.Solve:
+			suffix = " \u00b7 /solve"
+		case sub.Queued:
+			suffix = " \u00b7 queued"
+		case sub.QueueLabelFailed:
+			// Queue mode: the issue was created but the queued-solve label
+			// did not land (e.g. a 422 for a missing label) — surface it so the
+			// user knows the issue is NOT on the queued-solve queue and to add
+			// the label or re-run !submit (issue #594 review).
+			suffix = " \u26a0\ufe0f queued-solve label failed \u2014 not queued; add the label or re-run !submit"
+		}
+		fmt.Fprintf(&b, "\u2713 #%d %s \u2014 %s%s\n", sub.IssueNumber, slackEscape(sub.Title), sub.HTMLURL, suffix)
+	}
+	if err != nil {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("\u26a0\ufe0f " + slackEscape(err.Error()))
+		fail(b.String())
+		return
+	}
+	if b.Len() == 0 {
+		fail("no issues were submitted")
+		return
+	}
+	payload := map[string]any{"channel": channel, "text": strings.TrimRight(b.String(), "\n")}
+	if threadTS != "" {
+		payload["thread_ts"] = threadTS
+	}
+	if _, _, err := l.postChat(ctx, payload); err != nil {
+		l.logf("slackbot: !submit summary reply failed: %v", err)
 	}
 }
 
