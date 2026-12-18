@@ -610,7 +610,7 @@ const slackOriginMarker = "slack"
 // rootPlannerSession auto-roots a UI-created planner session (issues
 // #586/#589): planner_session_started carries the session id, name, and
 // repo, and the notifier posts one root message — the /audit-shaped
-// "Pre-release audit — *<repo>* (<name>)" for audit sessions (session-name
+// AuditRootText header for audit sessions (session-name
 // prefix match, issue #589), the generic "Planning …" text otherwise — and
 // records it via recordThread under the session id, the same key
 // threadKey maps session_updated/planner_turn_end/issue_created to. Every
@@ -691,9 +691,10 @@ func (n *Notifier) rootPlannerSession(ctx context.Context, ev events.Event) {
 
 // plannerSessionRootText renders the root message text for a freshly
 // started planner session. Audit sessions (session-name prefix "Pre-release
-// audit") get the /audit twin's shape "Pre-release audit — *<repo>*
-// (<name>)" — matching slackbot.runAudit's root, with the "*<repo>*"
-// segment omitted when the repo is empty rather than printing empty bold
+// audit") get the /audit twin's shape via the shared AuditRootText helper
+// ("*Pre-release audit* — <repo> (<version range>)", issue #665) — the
+// same root slackbot.runAudit posts, with the " — <repo>" segment omitted
+// when the repo is empty rather than printing a dangling separator
 // (issue #589). Generic planner sessions get "Planning *<repo>* — <name>"
 // (mirroring slackbot.runPlan's root); empty segments are omitted. All
 // dynamic values are escape-then-capped (256 runes for the repo, mirroring
@@ -707,10 +708,7 @@ func plannerSessionRootText(sessionName, repo string) string {
 	nameEsc := slackEscape(oneLine(name, 200))
 	repoEsc := oneLine(slackEscape(strings.TrimSpace(repo)), 256)
 	if strings.HasPrefix(name, auditSessionNamePrefix) {
-		if repoEsc != "" {
-			return fmt.Sprintf("Pre-release audit — *%s* (%s)", repoEsc, nameEsc)
-		}
-		return fmt.Sprintf("Pre-release audit (%s)", nameEsc)
+		return AuditRootText(name, repo)
 	}
 	head := "Planning"
 	if repoEsc != "" {
@@ -720,6 +718,55 @@ func plannerSessionRootText(sessionName, repo string) string {
 		head += " — " + nameEsc
 	}
 	return head
+}
+
+// AuditRootText renders the top-of-thread root text for a pre-release
+// audit session (issue #665): only "Pre-release audit" is bold, and the
+// repo and the session's version range render as plain text with no
+// duplicated "Pre-release audit" token:
+//
+//	*Pre-release audit* — o/r (v1.2.3..HEAD)
+//
+// The version range is derived from the session name for display only
+// ("Pre-release audit (v1.2.3..HEAD)" → "v1.2.3..HEAD"); the stored
+// session name never changes — the UI keys isAuditSessionMeta on it
+// (ui/static/app.js) and auditSessionNamePrefix is an origin/routing
+// guard. The " — <repo>" segment is omitted when the repo is empty and
+// the " (<version range>)" segment when the name carries no suffix, so
+// the shapes degrade to "*Pre-release audit*" alone. Dynamic values are
+// escape-then-capped (200 runes for the name suffix, 256 for the repo,
+// mirroring plannerSessionRootText) before the controlled mrkdwn
+// markers are inserted. All three audit-root rendering paths share this
+// helper: the initial root post in slackbot.runAudit, the
+// plannerSessionRootText audit branch (UI-created audit sessions), and
+// the chat.update root refresh in plannerRoot.header.
+func AuditRootText(sessionName, repo string) string {
+	version := auditVersionDisplay(strings.TrimSpace(sessionName))
+	repoEsc := oneLine(slackEscape(strings.TrimSpace(repo)), 256)
+	var b strings.Builder
+	b.WriteString("*Pre-release audit*")
+	if repoEsc != "" {
+		b.WriteString(" \u2014 " + repoEsc)
+	}
+	if version != "" {
+		b.WriteString(" (" + version + ")")
+	}
+	return b.String()
+}
+
+// auditVersionDisplay extracts the display-only version range from an
+// audit session name: "Pre-release audit (v1.2.3..HEAD)" →
+// "v1.2.3..HEAD", "Pre-release audit (HEAD)" → "HEAD". The parenthesized
+// suffix is unwrapped; a name carrying no parentheses renders its
+// suffix (after the prefix) as-is. Returns "" for the bare prefix, and
+// the value is escape-then-capped (200 runes, mirroring
+// plannerSessionRootText's name handling) before it reaches a payload.
+func auditVersionDisplay(sessionName string) string {
+	rest := strings.TrimSpace(strings.TrimPrefix(sessionName, auditSessionNamePrefix))
+	if len(rest) >= 2 && strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
+		rest = strings.TrimSpace(rest[1 : len(rest)-1])
+	}
+	return slackEscape(oneLine(rest, 200))
 }
 
 // threadKey returns the Slack thread correlation key for an event (issue

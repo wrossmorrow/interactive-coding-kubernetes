@@ -1076,6 +1076,12 @@ func TestAuditRootGoesThroughSummaryPath(t *testing.T) {
 	if !strings.Contains(body, "Fix the flake") || !strings.Contains(body, "\u2022") {
 		t.Fatalf("chat.update body missing the issue bullet: %q", body)
 	}
+	// The chat.update refresh re-renders the audit root with the shared
+	// AuditRootText header (issue #665): bold "Pre-release audit", plain
+	// repo and version range — identical to the initial root post.
+	if header := strings.SplitN(body, "\n", 2)[0]; header != "*Pre-release audit* — o/r (v1.2.3..HEAD)" {
+		t.Fatalf("chat.update header = %q, want %q", header, "*Pre-release audit* — o/r (v1.2.3..HEAD)")
+	}
 	if ts, _ := updates[0]["ts"].(string); ts != tsAt(1) {
 		t.Fatalf("chat.update ts = %q, want %q — the audit root", ts, tsAt(1))
 	}

@@ -869,7 +869,10 @@ func (l *Listener) runAudit(ctx context.Context, sp slashPayload, args string) {
 	}
 	rootChannel, rootTS, err := l.postChat(ctx, map[string]any{
 		"channel": l.channel,
-		"text":    fmt.Sprintf("Pre-release audit — *%s* (%s)", slackEscape(repo), slackEscape(name)),
+		// Shared audit-root render (issue #665): bold header, plain
+		// repo and version range — the same text the notifier's
+		// chat.update root refresh renders for audit sessions.
+		"text": notify.AuditRootText(name, repo),
 	})
 	if err != nil {
 		l.logf("slackbot: /audit root post failed: %v", err)

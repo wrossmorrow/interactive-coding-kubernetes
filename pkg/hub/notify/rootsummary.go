@@ -390,6 +390,12 @@ func (p *plannerRoot) header() string {
 	name := strings.TrimSpace(p.name)
 	repo := strings.TrimSpace(p.repo)
 	switch {
+	case name != "" && strings.HasPrefix(name, auditSessionNamePrefix):
+		// Audit session (issue #665): the chat.update root refresh
+		// renders the same shared AuditRootText header the initial
+		// root post used — keyed on the recorded session name's
+		// "Pre-release audit" prefix.
+		return AuditRootText(name, repo)
 	case name != "":
 		h := "*" + slackEscape(oneLine(name, 200)) + "*"
 		if repo != "" {
