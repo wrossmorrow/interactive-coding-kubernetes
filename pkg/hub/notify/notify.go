@@ -21,7 +21,15 @@
 // rootsummary.go): the notifier tracks the issues each planner session
 // produced from the event stream and rewrites the root via chat.update
 // (Web API transport only) when a bullet's state changes. Without a bot
-// token the feature is inert.
+// token the feature is inert. Start rehydrates the tracker from the
+// persisted event log (issue #597) so a rollout does not strand the
+// /plan root: the pre-restart bullets and state emojis are rebuilt and
+// pushed once — on the notifier's own goroutine under a bounded deadline,
+// off the hub-startup critical path. The post-cursor Subscribe closes the
+// gap between the rehydrate reads and the subscription for the tracker,
+// but events published before this process started (at or below the
+// captured replay horizon) never re-alert: alerting resumes at the live
+// tail, so a rollout does not re-post the previous process's backlog.
 //
 // The notifier is inert unless a sink is configured (hub.Config
 // NotifySlackWebhookURL or NotifySlackBotToken + NotifySlackChannel):
@@ -176,6 +184,15 @@ type Notifier struct {
 	now        func() time.Time
 	threads    ThreadStore
 	summaries  *rootSummary // /plan root live summary state (issue #574)
+	// horizon anchors the alert path against the replay (issue #597
+	// review): the newest event ID present when this process started
+	// ("" = unknown/not captured). Post-cursor Subscribe replays every
+	// event above the root-summary cursor, including alert-type events the
+	// previous process already alerted on; those at or below the horizon
+	// only maintain the root-summary tracker (run → handle) and never
+	// re-alert or re-root. Written once in Start before the notifier
+	// goroutine starts; read-only afterwards.
+	horizon string
 
 	// leader state: run-goroutine only (no lock needed).
 	heldRelease      func()
@@ -307,19 +324,109 @@ func parseFilters(raw string) map[string]bool {
 	return f
 }
 
-// Start subscribes to the event log (live-only) and spawns the single
-// bounded notifier goroutine. A subscribe failure is logged and leaves the
-// hub untouched (the notifier stays inert for this process).
+// Start captures the replay horizon, rehydrates the /plan root summary from
+// the persisted event log (issue #597; Bot Token transport only — the
+// tracker is inert without the Web API transport), subscribes to the event
+// log from the replay cursor, and spawns the single bounded notifier
+// goroutine, which first pushes each rebuilt root once (a no-op without a
+// thread mapping — fresh installs and non-Slack sessions) and then streams.
+// The rehydrate reads run under a bounded deadline and the rebuild pushes on
+// the notifier goroutine, so a broken event store or unreachable Slack can
+// never stall hub startup (issue #597 review). A subscribe failure is logged
+// and leaves the hub untouched (the notifier stays inert for this process);
+// a rehydrate failure is logged once and falls back to the pre-#597 live-only
+// behavior (never fatal).
 func (n *Notifier) Start(ctx context.Context) {
-	ch, err := n.eventLog.Subscribe(ctx, "")
+	cursor := ""
+	var pushKeys []string
+	if n.botToken != "" {
+		// Bounded rehydrate phase (issue #597 review): the horizon capture
+		// and the per-type Lists are indexed O(limit) reads; the deadline
+		// only bites on a broken event store, which must not block the hub
+		// listener for the whole retention window.
+		rctx, cancel := context.WithTimeout(ctx, rootRehydrateTimeout)
+		// Capture the replay horizon before any read: events at or below
+		// the tail this process observed were already published (and
+		// alerted on by the previous process), so the post-cursor replay
+		// maintains the tracker for them but never re-alerts them. On a
+		// capture failure the horizon stays "" and the replay degrades to
+		// the pre-fix alert behavior (logged, never fatal).
+		var err error
+		if n.horizon, err = n.liveTailCursor(rctx); err != nil {
+			log.Printf("notify: replay horizon capture failed (replayed events may re-alert once): %v", err)
+			n.horizon = ""
+		}
+		// Rehydrate before going live (issue #597): replay the persisted
+		// root-summary events so a rollout does not strand the /plan root.
+		// Everything after the replay cursor streams through the Subscribe
+		// below, so no event between the List and the Subscribe is lost or
+		// applied twice.
+		if cursor, err = n.rehydrateRootSummaries(rctx); err != nil {
+			n.logRootErr("root summary rehydrate", err)
+			cursor = "" // best-effort: fall back to live-only
+		}
+		pushKeys = n.summaries.keysWithBullets()
+		cancel()
+	}
+	// Subscribe from the lower anchor (issue #597 review): the per-type
+	// rehydrate Lists run after the horizon capture, so on a shared
+	// multi-writer event log (e.g. role=web replicas publishing
+	// session_updated while only the ingestor runs the notifier) another
+	// writer's root-summary event can land between the two reads and
+	// advance the rehydrate cursor past an alert-type event published after
+	// this process captured its horizon — Subscribe(cursor) would then skip
+	// it and nobody would ever alert on it. Subscribing from min(cursor,
+	// horizon) guarantees nothing in (horizon, cursor] is lost: those
+	// events re-apply to the tracker idempotently and alert normally (they
+	// are above the horizon, so they are not suppressed as replays).
+	subCursor := cursor
+	if n.horizon != "" && (subCursor == "" || n.horizon < subCursor) {
+		subCursor = n.horizon
+	}
+	ch, err := n.eventLog.Subscribe(ctx, subCursor)
 	if err != nil {
 		log.Printf("notify: event log subscribe failed (notifier inert): %v", err)
 		return
 	}
-	go n.run(ctx, ch)
+	go func() {
+		// Rebuild pushes on the notifier goroutine under the same bounded
+		// deadline (issue #597 review): every rebuilt root costs a threads
+		// lookup plus a chat.update, so an unreachable Slack must never
+		// serialize N of those before the HTTP listener binds. Roots missed
+		// under the deadline re-render as changed on their next event and
+		// self-heal. Events buffered during the pushes stream through run
+		// once it starts.
+		if len(pushKeys) > 0 {
+			pctx, pcancel := context.WithTimeout(ctx, rootRehydrateTimeout)
+			for _, key := range pushKeys {
+				n.updateRoot(pctx, key)
+			}
+			pcancel()
+		}
+		n.run(ctx, ch)
+	}()
+}
+
+// liveTailCursor returns the ID of the newest event currently in the log
+// ("" when the log is empty): the replay horizon (issue #597 review) that
+// separates events the previous process was already live for from genuinely
+// unseen ones.
+func (n *Notifier) liveTailCursor(ctx context.Context) (string, error) {
+	evs, err := n.eventLog.List(ctx, events.EventFilter{Newest: true, Limit: 1})
+	if err != nil {
+		return "", err
+	}
+	if len(evs) == 0 {
+		return "", nil
+	}
+	return evs[len(evs)-1].ID, nil
 }
 
 // run is the single notifier goroutine: filter, leader-gate, dedup, deliver.
+// Events at or below the replay horizon (published before this process
+// started, streamed in by the post-cursor Subscribe replay) are marked
+// replayed: they maintain the root-summary tracker but skip the alert and
+// planner-root paths (issue #597 review).
 func (n *Notifier) run(ctx context.Context, ch <-chan events.Event) {
 	for {
 		select {
@@ -329,7 +436,7 @@ func (n *Notifier) run(ctx context.Context, ch <-chan events.Event) {
 			if !ok {
 				return
 			}
-			n.handle(ctx, ev)
+			n.handle(ctx, ev, n.horizon != "" && ev.ID != "" && ev.ID <= n.horizon)
 		}
 	}
 }
@@ -370,8 +477,13 @@ type fields struct {
 
 // handle processes one event: the leader gate first, then root-summary
 // maintenance (issue #574, every event — it is not alert filtering), then
-// the alert filter, then dedup, then delivery.
-func (n *Notifier) handle(ctx context.Context, ev events.Event) {
+// the alert filter, then dedup, then delivery. replayed marks an event the
+// post-cursor Subscribe replay delivered that was published before this
+// process captured its replay horizon (issue #597 review): the previous
+// process was already live for it and already alerted on it (or rooted it),
+// so only the tracker maintenance above runs — the alert and planner-root
+// paths are skipped to keep a rollout from re-posting the replay backlog.
+func (n *Notifier) handle(ctx context.Context, ev events.Event, replayed bool) {
 	if !n.ensureLeader(ctx) {
 		return
 	}
@@ -381,6 +493,9 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event) {
 	// rendered body changed; failures are logged best-effort (one-shot) and
 	// never drop or delay the alert path below.
 	n.maintainRootSummary(ctx, ev)
+	if replayed {
+		return // covered pre-restart: tracker maintenance only, never re-alert
+	}
 	if ev.Type == "planner_session_started" {
 		// A freshly created planner session (issues #586/#589): root it in
 		// Slack instead of letting the first per-key event scatter detached

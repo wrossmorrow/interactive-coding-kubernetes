@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -465,6 +469,466 @@ func TestRootSummaryChatUpdateSkipsStaleRoot(t *testing.T) {
 				t.Errorf("chat.update count = %d, want 1 (a vanished root must not be retried)", ups)
 			}
 		})
+	}
+}
+
+// ---------- startup rehydrate (issue #597) ----------
+
+// gapEventLog wraps an EventLog and publishes one extra event the first
+// time Subscribe is called — simulating an event landing between the
+// replay List and the Subscribe, the window the replay cursor must close.
+type gapEventLog struct {
+	events.EventLog
+	gap  events.Event
+	once sync.Once
+}
+
+func (g *gapEventLog) Subscribe(ctx context.Context, afterCursor string) (<-chan events.Event, error) {
+	g.once.Do(func() {
+		_, _ = g.EventLog.Publish(context.Background(), g.gap)
+	})
+	return g.EventLog.Subscribe(ctx, afterCursor)
+}
+
+// TestRootSummaryRehydrateRebuildsRootAfterRestart is the issue #597 core
+// scenario: the pre-rollout events (two bullets, the first being solved)
+// are already in the event log and the thread mapping survives, so a fresh
+// Notifier over the same EventLog + ThreadStore rebuilds the tracker on
+// Start and pushes exactly one chat.update carrying both bullets and the
+// pre-rollout state emoji.
+func TestRootSummaryRehydrateRebuildsRootAfterRestart(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	// Pre-rollout: two planned issues, #5 gets solved, its solve session
+	// later closes — the bullet keeps 🔄 (issue #581: only a merge flips ✅).
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "First", "s1", false, false)})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(6, "Second", "s1", false, false)})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "solve1",
+		Payload: solveStartedPayload(5, "solve1")})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "session_updated", SessionID: "solve1",
+		Payload: sessionUpdatedPayload(t, "solve1", "closed")})
+
+	// The thread mapping survives the restart (Postgres backing in prod).
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx) // rehydrate is synchronous inside Start; the rebuild push runs on the notifier goroutine
+
+	ups := waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	if cnt := stub.countUpdates(rootChatUpdatePath); cnt != 1 {
+		t.Fatalf("chat.update count = %d, want exactly 1 (one push per seeded root)", cnt)
+	}
+	if got, _ := ups[0]["ts"].(string); got != "100.0001" {
+		t.Errorf("chat.update ts = %q, want the surviving /plan root ts 100.0001", got)
+	}
+	text, _ := ups[0]["text"].(string)
+	for _, want := range []string{
+		"\u2022 " + emojiSolving + " <https://github.com/o/r/issues/5|#5> \u2014 First",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Second",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("rehydrated root text %q missing %q", text, want)
+		}
+	}
+	if strings.Contains(text, emojiDone) {
+		t.Errorf("a never-merged bullet must not render done: %q", text)
+	}
+	// A live event after the restart still maintains the summary on top of
+	// the rehydrated state (the tracker is not frozen post-restart).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prHeadPayload(9, "merged", "bot/issue-5")})
+	ups = waitForUpdates(t, stub, rootChatUpdatePath, 2)
+	text, _ = ups[1]["text"].(string)
+	if !strings.Contains(text, emojiDone) {
+		t.Errorf("post-restart pr_merged must flip the rehydrated bullet to %s: %q", emojiDone, text)
+	}
+}
+
+// TestRootSummaryRehydrateClosesReplayGap covers the cursor: an event
+// published between the replay List and the Subscribe (injected here via a
+// wrapping EventLog) must be applied exactly once — the rebuilt root
+// carries the pre-rollout bullet alone until the gap event streams through
+// the post-cursor Subscribe, then exactly one more push adds its bullet.
+func TestRootSummaryRehydrateClosesReplayGap(t *testing.T) {
+	base := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	mustPublish(t, ctx0, base, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Pre-rollout", "s1", false, false)})
+	gapLog := &gapEventLog{EventLog: base, gap: events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(7, "Gap event", "s1", false, false)}}
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, gapLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// First push: the rehydrated pre-rollout bullet only.
+	ups := waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	if text, _ := ups[0]["text"].(string); !strings.Contains(text, "Pre-rollout") || strings.Contains(text, "Gap event") {
+		t.Fatalf("rebuild push = %q, want the pre-rollout bullet without the gap event", text)
+	}
+	// Second push: the gap event applied exactly once via the cursor
+	// Subscribe — no lost event, no duplicated bullet.
+	ups = waitForUpdates(t, stub, rootChatUpdatePath, 2)
+	text, _ := ups[1]["text"].(string)
+	for _, want := range []string{"Pre-rollout", "Gap event"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("post-gap root text %q missing %q", text, want)
+		}
+	}
+	if got := strings.Count(text, "\u2022 "); got != 2 {
+		t.Errorf("post-gap root has %d bullets, want 2 (the gap event applied exactly once): %q", got, text)
+	}
+}
+
+// TestRootSummaryRehydrateOrderingKeepsMergedDone pins the replay ordering:
+// the per-type List results merge in global ascending event-ID order, so a
+// pr_merged replayed after a later session_updated(closed) still ends with
+// the ✅ (a closed solve session must not stomp it, issue #581).
+func TestRootSummaryRehydrateOrderingKeepsMergedDone(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false)})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "solve1",
+		Payload: solveStartedPayload(5, "solve1")})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "session_updated", SessionID: "solve1",
+		Payload: sessionUpdatedPayload(t, "solve1", "closed")})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prHeadPayload(9, "merged", "bot/issue-5")})
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	ups := waitForUpdates(t, stub, rootChatUpdatePath, 1)
+	if cnt := stub.countUpdates(rootChatUpdatePath); cnt != 1 {
+		t.Fatalf("chat.update count = %d, want exactly 1", cnt)
+	}
+	text, _ := ups[0]["text"].(string)
+	if !strings.Contains(text, emojiDone) {
+		t.Errorf("replayed pr_merged after a closed session must keep %s: %q", emojiDone, text)
+	}
+}
+
+// TestRootSummaryRehydrateWithoutMappingIsSilent: replay rebuilds the
+// tracker but pushes nothing — without a thread mapping there is no /plan
+// root to update (fresh installs, non-Slack sessions).
+func TestRootSummaryRehydrateWithoutMappingIsSilent(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false)})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "solve1",
+		Payload: solveStartedPayload(5, "solve1")})
+
+	stub, srv := newSlackStub(t)
+	// Empty thread store: session "s1" has no /plan root recorded.
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// The tracker was rehydrated (bullets exist) but zero requests fired:
+	// no chat.update and no alert posts (replay bypasses the alert path).
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != "s1" {
+		t.Errorf("rehydrated keys = %v, want [s1]", keys)
+	}
+	expectNoUpdates(t, stub, rootChatUpdatePath)
+	if total := stub.totalRequests(); total != 0 {
+		t.Fatalf("replay without a thread mapping must not post anything, saw %d requests", total)
+	}
+}
+
+// TestRootSummaryRehydrateInertWithoutBotToken mirrors
+// TestRootSummaryInertWithoutBotToken: the webhook-only transport replays
+// nothing — no tracker state, no chat.update.
+func TestRootSummaryRehydrateInertWithoutBotToken(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fix it", "s1", false, false)})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "solve1",
+		Payload: solveStartedPayload(5, "solve1")})
+
+	stub, srv := newSlackStub(t)
+	n := newTestNotifier(t, evtLog, srv.URL, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	if keys := n.summaries.keysWithBullets(); len(keys) != 0 {
+		t.Errorf("webhook-only transport rehydrated %v, want an empty tracker", keys)
+	}
+	expectNoUpdates(t, stub, rootChatUpdatePath)
+	if total := stub.totalRequests(); total != 0 {
+		t.Fatalf("inert rehydrate must not post anything, saw %d requests", total)
+	}
+}
+
+// ---------- replay horizon: the replay must not re-alert (issue #597 review) ----------
+
+// TestRehydrateReplayDoesNotReAlertPreRestartTail pins the replay horizon:
+// Subscribe(cursor) replays every event above the max root-summary ID —
+// including alert types (pr_review here) the previous process already
+// alerted on. Replayed events at or below the horizon maintain the tracker
+// but never re-alert; only events published after this process started flow
+// through the alert path.
+func TestRehydrateReplayDoesNotReAlertPreRestartTail(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	// The last root-summary event, then an alert-type tail after it (the
+	// window Subscribe replays on every restart).
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "First", "s1", false, false)})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "pr_review", Repo: "o/r",
+		Payload: prLifecyclePayload(9, "changes_requested", "Stale review", "rev1")})
+
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// The tracker rehydrated (synchronous List inside Start) but nothing
+	// posted: the replayed pr_review is pre-restart and must stay quiet.
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != "s1" {
+		t.Fatalf("rehydrated keys = %v, want [s1]", keys)
+	}
+
+	// A post-startup pr_review (a distinct PR, so distinct dedup keys) must
+	// alert; the event stream is ordered, so its arrival proves every
+	// replayed event was already consumed (and silently maintained).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_review", Repo: "o/r",
+		Payload: prLifecyclePayload(10, "approved", "Fresh review", "rev2")})
+	stub.waitForPosts(t, 1)
+
+	if total := stub.totalRequests(); total != 1 {
+		t.Fatalf("total requests = %d, want 1 (the replayed pre-restart pr_review must not re-alert)", total)
+	}
+	stub.mu.Lock()
+	text, _ := stub.bodies[0]["text"].(string)
+	stub.mu.Unlock()
+	if !strings.Contains(text, "pull/10") {
+		t.Errorf("the only post is the post-startup review: %q", text)
+	}
+	if strings.Contains(text, "pull/9") {
+		t.Errorf("replayed pre-restart review leaked into a post: %q", text)
+	}
+}
+
+// TestRehydrateDoesNotRerootPreRestartPlannerSession covers the second half
+// of the replay-horizon finding: a planner_session_started replayed from the
+// pre-restart tail must not re-run rootPlannerSession (the in-memory thread
+// store lost the mapping on restart, so a second root would post). Tracker
+// seeding for the replayed session still happens, and genuinely new planner
+// sessions still root.
+func TestRehydrateDoesNotRerootPreRestartPlannerSession(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "pl-1",
+		Payload: plannerSessionStartedPayload("pl-1", "plan the work", "o/r")})
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now) // mapping lost on restart
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// A post-startup planner session roots exactly once (its arrival
+	// synchronizes past the replayed pl-1 event).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "pl-2",
+		Payload: plannerSessionStartedPayload("pl-2", "plan two", "o/r")})
+	waitForMapping(t, threads, "pl-2", "C1", tsAt(1))
+
+	if total := stub.totalRequests(); total != 1 {
+		t.Fatalf("total requests = %d, want 1 (the replayed planner session must not re-root)", total)
+	}
+	stub.mu.Lock()
+	text, _ := stub.bodies[0]["text"].(string)
+	stub.mu.Unlock()
+	if !strings.Contains(text, "plan two") {
+		t.Errorf("the only root is the post-startup planner: %q", text)
+	}
+	// The replayed session was still applied to the tracker (seeding).
+	n.summaries.mu.Lock()
+	_, seeded := n.summaries.sessions["pl-1"]
+	n.summaries.mu.Unlock()
+	if !seeded {
+		t.Error("replayed planner_session_started must still seed the tracker")
+	}
+}
+
+// leapfrogEventLog simulates the multi-writer leapfrog (issue #597
+// review): another writer (e.g. a role=web replica) publishes an
+// alert-type event and then a root-summary event after this process has
+// captured its replay horizon (the Newest List) but before the per-type
+// rehydrate Lists run. The root-summary event lands in the Lists and
+// advances the rehydrate cursor past the alert-type event.
+type leapfrogEventLog struct {
+	events.EventLog
+	alert, root events.Event
+	once        sync.Once
+}
+
+func (l *leapfrogEventLog) List(ctx context.Context, f events.EventFilter) ([]events.Event, error) {
+	evs, err := l.EventLog.List(ctx, f)
+	if f.Newest {
+		l.once.Do(func() {
+			_, _ = l.EventLog.Publish(context.Background(), l.alert)
+			_, _ = l.EventLog.Publish(context.Background(), l.root)
+		})
+	}
+	return evs, err
+}
+
+// TestRehydrateCursorLeapfrogStillDeliversPostHorizonAlert pins the
+// leapfrog fix: an alert-type event B published after the horizon capture
+// but before the per-type Lists (so the rehydrate cursor lands beyond B)
+// must still alert. Subscribing from the rehydrate cursor alone would skip
+// B — it was published after this process captured its horizon (this
+// process was not serving yet), so on the shared-log multi-writer path no
+// other ingestor would ever alert on it. Subscribing from the lower anchor
+// (the horizon) delivers it; it is above the horizon, so it is not
+// suppressed as a replay.
+func TestRehydrateCursorLeapfrogStillDeliversPostHorizonAlert(t *testing.T) {
+	base := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	// A pre-restart root-summary event: it defines the horizon tail.
+	mustPublish(t, ctx0, base, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "First", "s1", false, false)})
+	// B (alert-type) then C (root-summary) land between the horizon capture
+	// and the per-type Lists: C advances the rehydrate cursor past B.
+	logWrap := &leapfrogEventLog{EventLog: base,
+		alert: events.Event{Type: "pr_review", Repo: "o/r",
+			Payload: prLifecyclePayload(10, "approved", "Fresh review", "rev1")},
+		root: events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s2",
+			Payload: issueCreatedPayload(8, "Mid-window", "s2", false, false)}}
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, logWrap, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// The leapfrogged pr_review (pull/10, published after the horizon) must
+	// still alert despite the rehydrate cursor having passed its ID. The
+	// rebuild push for s1 may arrive first, so poll every recorded body.
+	var alert string
+	deadline := time.After(5 * time.Second)
+	for alert == "" {
+		stub.mu.Lock()
+		for _, b := range stub.bodies {
+			text, _ := b["text"].(string)
+			if strings.Contains(text, "pull/10") {
+				alert = text
+			}
+		}
+		stub.mu.Unlock()
+		if alert != "" {
+			break
+		}
+		select {
+		case <-stub.arrived:
+		case <-deadline:
+			stub.mu.Lock()
+			bodies := append([]map[string]any(nil), stub.bodies...)
+			stub.mu.Unlock()
+			t.Fatalf("the leapfrogged pr_review never alerted (bodies: %v)", bodies)
+		}
+	}
+}
+
+// TestStartDoesNotBlockOnUnreachableSlack pins the startup-availability
+// finding: the rebuild pushes run on the notifier goroutine under a bounded
+// deadline, so a stalled chat.update (unreachable Slack) never delays Start's
+// return — the HTTP listener binds — and the run loop resumes after the push
+// loop completes.
+func TestStartDoesNotBlockOnUnreachableSlack(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "First", "s1", false, false)})
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A Slack stub whose FIRST request (the rebuild push) stalls until the
+	// test releases it: with the pushes back on the Start critical path this
+	// test would hang.
+	gate := make(chan struct{})
+	received := make(chan map[string]any, 8)
+	var stall sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		stall.Do(func() { <-gate })
+		body, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(body, &parsed)
+		received <- parsed
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true,"channel":"C1","ts":"100.0001"}`)
+	}))
+	defer srv.Close()
+
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startDone := make(chan struct{})
+	go func() {
+		n.Start(ctx)
+		close(startDone)
+	}()
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		close(gate) // release the stalled handler so srv.Close can finish
+		t.Fatal("Start blocked on the stalled rebuild push")
+	}
+
+	// Release the stalled push, then a live event drives the next update:
+	// the notifier goroutine resumed after the push loop and streams.
+	close(gate)
+	select {
+	case first := <-received:
+		if text, _ := first["text"].(string); !strings.Contains(text, "#5") {
+			t.Errorf("rebuild push = %q, want the rehydrated bullet", text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rebuild push never arrived")
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(6, "Sixth", "s1", false, false)})
+	select {
+	case second := <-received:
+		if text, _ := second["text"].(string); !strings.Contains(text, "Sixth") {
+			t.Errorf("post-push update = %q, want the live bullet appended", text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run loop never resumed after the rebuild pushes")
 	}
 }
 

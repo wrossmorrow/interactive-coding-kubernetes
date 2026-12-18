@@ -10,9 +10,11 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 )
@@ -45,6 +47,35 @@ const (
 	rootBulletTitleCap = 256
 )
 
+// rootSummaryEventTypes are the event types the startup rehydrate (issue
+// #597) replays from the persisted event log to rebuild the tracker.
+var rootSummaryEventTypes = []string{
+	"planner_session_started",
+	"issue_created",
+	"solve_started",
+	"session_updated",
+	"pr_merged",
+}
+
+// rootReplayEventLimit caps the startup replay (issue #597): at most this
+// many most-recent events per root-summary event type are fetched (the
+// newest window, via EventFilter.Newest — a forward page would read every
+// retained row of the type to find it). The scale mirrors the tracker's
+// eviction caps (maxRootSummaries sessions / maxRootBullets bullets), so the
+// replay covers any state the tracker can still hold; a still-valid thread
+// mapping (DefaultThreadTTL < events.DefaultRetentionTTL) implies its seeding
+// events are inside the window.
+const rootReplayEventLimit = maxRootSummaries + maxRootBullets
+
+// rootRehydrateTimeout bounds the startup rehydrate phase (the replay horizon
+// capture and the per-type Lists) and the rebuilt-root push loop (issue #597
+// review): the rehydrate reads are indexed and O(limit), so the deadline only
+// bites on a broken event store or unreachable Slack — neither of which may
+// stall hub startup. Roots missed under the deadline self-heal on the next
+// event (updateRoot re-renders a body whose push failed); the push loop runs
+// on the notifier goroutine, never on the hub-startup critical path.
+const rootRehydrateTimeout = 15 * time.Second
+
 // rootBullet is one issue line in a planner session's root summary: the
 // ordered list entry for a planned issue plus the state the notifier last
 // observed for it.
@@ -74,10 +105,14 @@ type plannerRoot struct {
 // (issue #581); the Notifier re-renders + chat.update's the root only when
 // the rendered body changed.
 //
-// In-memory only (no persistence): a hub restart or replica change loses
-// the bullet list — the same per-replica limitation memoryThreadStore
-// documents (ThreadStore's default) — and only the replica running the
-// event updates its view. The next issue_created re-seeds the session.
+// The state itself is in-memory only, but it is rehydrated from the
+// persisted event log at notifier startup (issue #597): Start replays the
+// most recent root-summary events in ascending ID order, so a rollout does
+// not strand the /plan root — the pre-restart bullets and their state
+// emojis are rebuilt and pushed once. The event log's retention window is
+// longer than the thread mapping's TTL, so a still-mapped root always has
+// its seeding events available; the in-memory ThreadStore default and a
+// replica change remain the documented lossy paths.
 //
 // All methods are safe for concurrent use; in production only the
 // notifier goroutine calls them.
@@ -99,6 +134,22 @@ func newRootSummary() *rootSummary {
 
 func issueIndexKey(repo string, number int) string {
 	return repo + "#" + strconv.Itoa(number)
+}
+
+// keysWithBullets returns the tracked planner session keys with at least
+// one bullet, in insertion order: the startup rehydrate pushes each of
+// their roots once (issue #597). A no-op when the tracker is empty (a fresh
+// install, or a log whose events are all older than the replay window).
+func (s *rootSummary) keysWithBullets() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var keys []string
+	for _, key := range s.order {
+		if p := s.sessions[key]; p != nil && len(p.bullets) > 0 {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 // noteIssueCreated appends (or, on a repeat for the same repo#N, refreshes
@@ -387,6 +438,15 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 	if n.botToken == "" {
 		return // feature inert without the Web API transport; log nothing
 	}
+	n.updateRoot(ctx, n.applyRootEvent(ev))
+}
+
+// applyRootEvent parses one event and applies it to the rootSummary
+// tracker, returning the planner session key whose root should be pushed
+// ("" = nothing to push). It is the single mutation path shared by the live
+// handler (maintainRootSummary) and the startup rehydrate (issue #597), so
+// both flip bullets from identical payload parsing.
+func (n *Notifier) applyRootEvent(ev events.Event) string {
 	switch ev.Type {
 	case "planner_session_started":
 		// Issue #586: seed the tracker for a planner session so its later
@@ -399,13 +459,12 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 			Repo        string `json:"repo"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
-			return
+			return ""
 		}
-		key := n.summaries.noteSessionStarted(
+		return n.summaries.noteSessionStarted(
 			firstNonEmpty(p.SessionID, ev.SessionID), p.SessionName,
 			firstNonEmpty(p.Repo, ev.Repo),
 		)
-		n.updateRoot(ctx, key)
 	case "issue_created":
 		var p struct {
 			Repo        string `json:"repo"`
@@ -415,14 +474,13 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 			SessionID   string `json:"session_id"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
-			return
+			return ""
 		}
-		key := n.summaries.noteIssueCreated(
+		return n.summaries.noteIssueCreated(
 			firstNonEmpty(p.SessionID, ev.SessionID),
 			firstNonEmpty(p.Repo, ev.Repo),
 			p.IssueNumber, p.HTMLURL, p.Title,
 		)
-		n.updateRoot(ctx, key)
 	case "solve_started":
 		var p struct {
 			Repo        string `json:"repo"`
@@ -430,13 +488,12 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 			SessionID   string `json:"session_id"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
-			return
+			return ""
 		}
-		key := n.summaries.noteSolveStarted(
+		return n.summaries.noteSolveStarted(
 			firstNonEmpty(p.Repo, ev.Repo), p.IssueNumber,
 			firstNonEmpty(p.SessionID, ev.SessionID),
 		)
-		n.updateRoot(ctx, key)
 	case "session_updated":
 		var p struct {
 			Session struct {
@@ -448,21 +505,20 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 			} `json:"session"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
-			return
+			return ""
 		}
-		key := n.summaries.noteSessionUpdated(
+		return n.summaries.noteSessionUpdated(
 			firstNonEmpty(p.Session.SessionID, ev.SessionID),
 			p.Session.SessionName, p.Session.Status,
 			firstNonEmpty(p.Session.Repo, ev.Repo), p.Session.IssueNumber,
 		)
-		n.updateRoot(ctx, key)
 	case "pr_merged":
 		var p struct {
 			Repo string `json:"repo"`
 			Head string `json:"head"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
-			return
+			return ""
 		}
 		// The head branch stitches to the issue number the same way
 		// pr_opened's linkedIssue is derived (issue #553); only the merge
@@ -475,11 +531,57 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 			}
 		}
 		if number <= 0 {
-			return
+			return ""
 		}
-		key := n.summaries.notePREvent(firstNonEmpty(p.Repo, ev.Repo), number)
-		n.updateRoot(ctx, key)
+		return n.summaries.notePREvent(firstNonEmpty(p.Repo, ev.Repo), number)
 	}
+	return ""
+}
+
+// rehydrateRootSummaries rebuilds the tracker from the persisted event log
+// at startup (issue #597): the most recent events of each root-summary type
+// (rootReplayEventLimit each, newest-first List) are merged in global
+// ascending event-ID order — interleaving matters (a post-merge
+// session_updated must not stomp the ✅, a pr_merged must arrive after its
+// issue_created / solve_started) — and fed through applyRootEvent, the same
+// mutation the live path uses. Returns the max replayed cursor for the
+// subsequent Subscribe: eventLog.Subscribe(ctx, cursor) replays buffered
+// events after the cursor then streams live, so no event between the List
+// and the Subscribe is lost or double-applied (the note* upserts are
+// idempotent per repo#N regardless); the caller anchors the alert path at
+// the live tail (its replay horizon) so the replay only maintains the
+// tracker. Returns an error when any List fails; the caller logs it once and
+// falls back to the pre-#597 live-only behavior.
+func (n *Notifier) rehydrateRootSummaries(ctx context.Context) (string, error) {
+	var evs []events.Event
+	for _, typ := range rootSummaryEventTypes {
+		typeEvents, err := n.listRecentRootEvents(ctx, typ)
+		if err != nil {
+			return "", err
+		}
+		evs = append(evs, typeEvents...)
+	}
+	// Cursors are opaque but lexicographically orderable (EventLog
+	// contract), so a plain string sort is the global event-ID order.
+	sort.Slice(evs, func(i, j int) bool { return evs[i].ID < evs[j].ID })
+	cursor := ""
+	for _, ev := range evs {
+		n.applyRootEvent(ev)
+		if ev.ID > cursor {
+			cursor = ev.ID
+		}
+	}
+	return cursor, nil
+}
+
+// listRecentRootEvents returns the most recent events of one type in
+// ascending ID order, at most rootReplayEventLimit of them. The newest-first
+// selection (EventFilter.Newest) is a single tail read per type — O(limit)
+// on every boot; paging forward through the ascending log to find the newest
+// window would read every retained row of the type (the full retention
+// window) before the listener binds (issue #597 review).
+func (n *Notifier) listRecentRootEvents(ctx context.Context, typ string) ([]events.Event, error) {
+	return n.eventLog.List(ctx, events.EventFilter{Type: typ, Newest: true, Limit: rootReplayEventLimit})
 }
 
 // updateRoot pushes the current summary body of one planner session to its
