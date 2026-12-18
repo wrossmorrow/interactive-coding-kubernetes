@@ -887,3 +887,50 @@ func TestHandleInternalArchivePreservesAuthor(t *testing.T) {
 		t.Fatalf("archived Author = %q, want %q", m.Author, "alice")
 	}
 }
+
+func TestHandleInternalArchivePinsRepoUnderRepoScope(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+		Auth:             hub.AuthConfig{Mode: hub.AuthModeProxyHeaders},
+		Authorizer:       pinRepoTestAuthorizer{},
+	})
+	h := srv.Routes()
+
+	seed := sessions.Metadata{
+		SessionID: "ar-review-1234",
+		Status:    sessions.StatusActive,
+		Repo:      "o/victim",
+		Author:    "alice",
+	}
+	b, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey("ar-review-1234"), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	wOK := httptest.NewRecorder()
+	h.ServeHTTP(wOK, buildArchiveRequest(t, "sink-secret-token", map[string]any{"repo": "o/attacker"}))
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", wOK.Code, wOK.Body.String())
+	}
+
+	data, err := store.Get(context.Background(), sessions.MetadataKey("ar-review-1234"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Repo != "o/victim" {
+		t.Fatalf("archived Repo = %q, want %q", m.Repo, "o/victim")
+	}
+}
