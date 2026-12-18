@@ -43,3 +43,32 @@ func ComposeSession(ctx context.Context, store Store, sessionID string) error {
 	sort.Strings(parts)
 	return store.Compose(ctx, CompactedKey(sessionID), parts, PartContentType)
 }
+
+// unconfiguredStore is a fail-loud Store returned when a process role has no
+// object store wired (e.g. --role=ingestor without a cloud bucket). Every
+// method returns an explicit error instead of silently behaving like an empty
+// local DirStore.
+type unconfiguredStore struct {
+	reason string
+}
+
+// NewUnconfiguredStore returns a Store whose operations all fail loudly with
+// reason (defaulting to "object store is not configured" when empty).
+func NewUnconfiguredStore(reason string) Store {
+	if reason == "" {
+		reason = "object store is not configured"
+	}
+	return &unconfiguredStore{reason: reason}
+}
+
+func (u *unconfiguredStore) err() error {
+	return errors.New(u.reason)
+}
+
+func (u *unconfiguredStore) Put(context.Context, string, []byte, string) error { return u.err() }
+func (u *unconfiguredStore) Get(context.Context, string) ([]byte, error)       { return nil, u.err() }
+func (u *unconfiguredStore) List(context.Context, string) ([]string, error)    { return nil, u.err() }
+func (u *unconfiguredStore) Delete(context.Context, string) error              { return u.err() }
+func (u *unconfiguredStore) Compose(context.Context, string, []string, string) error {
+	return u.err()
+}

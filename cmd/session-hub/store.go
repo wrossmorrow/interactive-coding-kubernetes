@@ -61,8 +61,9 @@ func buildStores(o storeOptions) storeBundle {
 	var closers []func()
 
 	var (
-		store sessions.Store
-		err   error
+		store     sessions.Store
+		blobStore sessions.Store
+		err       error
 	)
 	if verr := validateStoreFlags(o.gcsBucket, o.s3Bucket, o.absContainer, o.absAccountURL, o.absEndpoint, o.absInsecureHTTP); verr != nil {
 		log.Fatalf("%v", verr)
@@ -74,6 +75,7 @@ func buildStores(o storeOptions) storeBundle {
 		}
 		closers = append(closers, func() { _ = gcs.Close() })
 		store = gcs
+		blobStore = gcs
 	} else if o.s3Bucket != "" {
 		var s3Opts []sessions.S3StoreOption
 		if o.s3Endpoint != "" {
@@ -87,6 +89,7 @@ func buildStores(o storeOptions) storeBundle {
 			log.Fatalf("init s3 store: %v", serr)
 		}
 		store = s3Store
+		blobStore = s3Store
 	} else if o.absContainer != "" {
 		if o.absAccountURL == "" && o.absEndpoint == "" {
 			log.Fatalf("--abs-container requires --abs-account-url (or --abs-endpoint) to locate the blob storage account")
@@ -104,11 +107,19 @@ func buildStores(o storeOptions) storeBundle {
 			log.Fatalf("init abs store: %v", aerr)
 		}
 		store = absStore
+		blobStore = absStore
+	} else if o.hubRole == "ingestor" {
+		// Fail loud instead of silently attaching an empty local DirStore:
+		// in the split topology the web tier owns the object store, so any
+		// direct session/transcript read on ingestor must go through
+		// DispatchClient.
+		store = sessions.NewUnconfiguredStore("role=ingestor has no object store configured; route session/transcript operations through DispatchClient")
 	} else {
 		store, err = sessions.NewDirStore(o.storeDir)
 		if err != nil {
 			log.Fatalf("init dir store: %v", err)
 		}
+		blobStore = store
 	}
 
 	// Optional Postgres session-state backing (--database-url / DATABASE_URL).
@@ -120,9 +131,9 @@ func buildStores(o storeOptions) storeBundle {
 	var stateStore state.SessionStateStore
 	var pgStore *state.PostgresStateStore
 	// localStore records whether the local DirStore is the selected session
-	// store (no cloud bucket configured); the deployment store below only
-	// falls back to its file backend in that case.
-	localStore := o.gcsBucket == "" && o.s3Bucket == "" && o.absContainer == ""
+	// store (no cloud bucket configured and not a storeless ingestor); the
+	// deployment store below only falls back to its file backend in that case.
+	localStore := o.gcsBucket == "" && o.s3Bucket == "" && o.absContainer == "" && o.hubRole != "ingestor"
 	// eventLog stays nil unless --database-url is set: hub.NewServer then
 	// defaults to the in-memory ring buffer (single-replica behavior).
 	var eventLog events.EventLog
@@ -137,30 +148,37 @@ func buildStores(o storeOptions) storeBundle {
 		if cerr != nil {
 			log.Fatalf("check postgres sessions table: %v", cerr)
 		}
-		if empty || o.backfillFromStore {
+		if blobStore != nil && (empty || o.backfillFromStore) {
 			// Idempotent one-time import: ON CONFLICT DO NOTHING, so re-running
 			// (including the forced --backfill-from-store path) is a no-op for
 			// already-imported ids and never overwrites existing rows.
-			n, berr := pgStore.BackfillFromStore(context.Background(), store)
+			n, berr := pgStore.BackfillFromStore(context.Background(), blobStore)
 			if berr != nil {
 				log.Fatalf("postgres backfill: %v", berr)
 			}
 			log.Printf("postgres backfill: imported %d session(s) from store", n)
 		}
-		stateStore = state.NewMirroringStateStore(pgStore, store, log.Printf)
+		if blobStore != nil {
+			stateStore = state.NewMirroringStateStore(pgStore, blobStore, log.Printf)
+		} else {
+			stateStore = pgStore
+		}
 		log.Printf("postgres session-state backing enabled (empty-table backfill=%t, forced-backfill=%t)", empty, o.backfillFromStore)
 		// Durable cross-replica event log on top of the same database. The
 		// state store above already ran runMigrations, so the hub_events
 		// partitioned table exists before the event log connects.
-		evLog, eerr := events.NewPostgresEventLog(context.Background(), dbURL, events.WithRetention(store, o.eventsRetentionTTL))
+		evLog, eerr := events.NewPostgresEventLog(context.Background(), dbURL, events.WithRetention(blobStore, o.eventsRetentionTTL))
 		if eerr != nil {
 			log.Fatalf("init postgres event log: %v", eerr)
 		}
 		closers = append(closers, func() { _ = evLog.Close() })
 		eventLog = evLog
-		if o.eventsRetentionTTL > 0 {
+		switch {
+		case blobStore != nil && o.eventsRetentionTTL > 0:
 			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention ttl=%s)", o.eventsRetentionTTL)
-		} else {
+		case blobStore == nil && o.eventsRetentionTTL > 0:
+			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention disabled: no object store configured on this role)")
+		default:
 			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention disabled)")
 		}
 	}

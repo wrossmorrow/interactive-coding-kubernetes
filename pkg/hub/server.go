@@ -708,6 +708,8 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/sessions/{id}/prompt", s.handleInternalDispatchPrompt)
 	mux.HandleFunc("POST /internal/sessions/{id}/rejoin", s.handleInternalDispatchRejoin)
 	mux.HandleFunc("POST /internal/sessions/{id}/close", s.handleInternalDispatchClose)
+	mux.HandleFunc("GET /internal/sessions/{id}/drafts", s.handleInternalDispatchDrafts)
+	mux.HandleFunc("POST /internal/sessions/{id}/submit-drafts", s.handleInternalDispatchSubmitDrafts)
 	mux.HandleFunc("GET /internal/analyst/sessions", s.handleAnalystListSessions)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/transcript", s.handleAnalystGetTranscript)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/metrics", s.handleAnalystGetMetrics)

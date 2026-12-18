@@ -1,9 +1,12 @@
 package hub_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +19,21 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
+
+func dispatchRequest(t *testing.T, h http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Host = "127.0.0.1:8787"
+	if body != "" || method == http.MethodPost {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
 
 // dispatchAuth posts a JSON body to the internal dispatch surface with the
 // given bearer token.
@@ -55,6 +73,12 @@ func TestInternalDispatchInertWithoutToken(t *testing.T) {
 	if w := dispatchPost(t, h, "/internal/sessions/whatever/rejoin", "anything", ``); w.Code != http.StatusNotFound {
 		t.Fatalf("rejoin without token = %d, want 404 (inert)", w.Code)
 	}
+	if w := dispatchRequest(t, h, http.MethodGet, "/internal/sessions/whatever/drafts", "anything", ``); w.Code != http.StatusNotFound {
+		t.Fatalf("drafts without token = %d, want 404 (inert)", w.Code)
+	}
+	if w := dispatchPost(t, h, "/internal/sessions/whatever/submit-drafts", "anything", `{}`); w.Code != http.StatusNotFound {
+		t.Fatalf("submit-drafts without token = %d, want 404 (inert)", w.Code)
+	}
 	spawner.mu.Lock()
 	spawns := spawner.spawns
 	spawner.mu.Unlock()
@@ -76,18 +100,22 @@ func TestInternalDispatchUnauthorized(t *testing.T) {
 	h := srv.Routes()
 
 	for _, tc := range []struct {
-		name, path, token string
-		body              string
+		name, method, path, token string
+		body                      string
 	}{
-		{"create without bearer", "/internal/sessions", "", `{"size":"small"}`},
-		{"create wrong bearer", "/internal/sessions", "wrong", `{"size":"small"}`},
-		{"prompt without bearer", "/internal/sessions/x/prompt", "", `{"prompt":"hi"}`},
-		{"prompt wrong bearer", "/internal/sessions/x/prompt", "wrong", `{"prompt":"hi"}`},
-		{"rejoin without bearer", "/internal/sessions/x/rejoin", "", ``},
-		{"rejoin wrong bearer", "/internal/sessions/x/rejoin", "wrong", ``},
+		{"create without bearer", http.MethodPost, "/internal/sessions", "", `{"size":"small"}`},
+		{"create wrong bearer", http.MethodPost, "/internal/sessions", "wrong", `{"size":"small"}`},
+		{"prompt without bearer", http.MethodPost, "/internal/sessions/x/prompt", "", `{"prompt":"hi"}`},
+		{"prompt wrong bearer", http.MethodPost, "/internal/sessions/x/prompt", "wrong", `{"prompt":"hi"}`},
+		{"rejoin without bearer", http.MethodPost, "/internal/sessions/x/rejoin", "", ``},
+		{"rejoin wrong bearer", http.MethodPost, "/internal/sessions/x/rejoin", "wrong", ``},
+		{"drafts without bearer", http.MethodGet, "/internal/sessions/x/drafts", "", ``},
+		{"drafts wrong bearer", http.MethodGet, "/internal/sessions/x/drafts", "wrong", ``},
+		{"submit-drafts without bearer", http.MethodPost, "/internal/sessions/x/submit-drafts", "", `{}`},
+		{"submit-drafts wrong bearer", http.MethodPost, "/internal/sessions/x/submit-drafts", "wrong", `{}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if w := dispatchPost(t, h, tc.path, tc.token, tc.body); w.Code != http.StatusUnauthorized {
+			if w := dispatchRequest(t, h, tc.method, tc.path, tc.token, tc.body); w.Code != http.StatusUnauthorized {
 				t.Fatalf("status = %d, want 401", w.Code)
 			}
 		})
@@ -1302,5 +1330,190 @@ func TestDispatchClientCloseParity(t *testing.T) {
 	}
 	if err := remote.CloseSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
 		t.Fatalf("remote unknown close err = %v, want a 404 DispatchError", err)
+	}
+}
+
+type splitTestTokens struct{}
+
+func (splitTestTokens) Token(context.Context) (string, error) { return "test-token", nil }
+
+func seedSplitDraftTranscript(t *testing.T, store sessions.Store, id, text string) {
+	t.Helper()
+	quoted, err := json.Marshal(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := fmt.Sprintf(`{"role":"assistant","content":[{"type":"text","text":%s}]}`, quoted)
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write([]byte(rec + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.PartsPrefix(id)+"part-000000000000.jsonl.gz", gz.Bytes(), sessions.PartContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSplitTopologyPlannerDraftsAndSubmit exercises the web+ingestor split:
+// web owns the object store, Spawner, and GitHub App token provider; ingestor
+// has an UnconfiguredStore and nil Spawner and talks to web strictly through
+// DispatchClient over HTTP.
+func TestSplitTopologyPlannerDraftsAndSubmit(t *testing.T) {
+	t.Parallel()
+	const secret = "split-secret"
+
+	var (
+		mu        sync.Mutex
+		issues    []struct{ Title, Body string }
+		comments  = map[int][]string{}
+		failTitle string
+	)
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) == 4 && parts[3] == "issues" && r.Method == http.MethodPost {
+			var p struct{ Title, Body string }
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			if failTitle != "" && p.Title == failTitle {
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprint(w, `{"message":"child failed"}`)
+				return
+			}
+			issues = append(issues, struct{ Title, Body string }{p.Title, p.Body})
+			n := len(issues)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"number":%d,"html_url":"https://github.com/o/r/issues/%d"}`, n, n)
+			return
+		}
+		if len(parts) == 6 && parts[3] == "issues" && parts[5] == "comments" && r.Method == http.MethodPost {
+			var n int
+			_, _ = fmt.Sscanf(parts[4], "%d", &n)
+			var p struct{ Body string }
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			comments[n] = append(comments[n], p.Body)
+			fmt.Fprintf(w, `{"html_url":"https://github.com/o/r/issues/%d#comment"}`, n)
+			return
+		}
+		http.Error(w, "unexpected request: "+r.URL.Path, http.StatusNotFound)
+	}))
+	t.Cleanup(ghSrv.Close)
+
+	var daemonClosed bool
+	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/close" {
+			mu.Lock()
+			daemonClosed = true
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(daemonSrv.Close)
+
+	webStore, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedState := state.NewBlobStateStore(webStore)
+	web := hub.NewServer(hub.Config{
+		Store:                  webStore,
+		StateStore:             sharedState,
+		Spawner:                &fakeSpawner{endpoint: daemonSrv.URL, running: map[string]bool{}},
+		GitHubAPIBaseURL:       ghSrv.URL,
+		GitHubAppTokenProvider: splitTestTokens{},
+		InternalDispatchToken:  secret,
+	})
+	t.Cleanup(web.WaitProvisions)
+	webTS := httptest.NewServer(web.Routes())
+	t.Cleanup(webTS.Close)
+
+	const unconfiguredReason = "role=ingestor has no object store"
+	ingestor := hub.NewServer(hub.Config{
+		Store:                  sessions.NewUnconfiguredStore(unconfiguredReason),
+		StateStore:             sharedState,
+		GitHubAppTokenProvider: splitTestTokens{},
+		InternalDispatchToken:  secret,
+		WebInternalURL:         webTS.URL,
+	})
+	ctx := context.Background()
+
+	// Create a planner session via ingestor -> web dispatch.
+	created, err := ingestor.Dispatch().CreateSession(ctx, hub.DispatchCreateRequest{
+		Name: "Slack /plan: split test",
+		Repo: "o/r",
+		Kind: string(sessions.KindPlanner),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	id := created.SessionID
+
+	// Direct calls on ingestor fail loud (never silently return empty drafts).
+	if _, err := ingestor.PlannerDrafts(ctx, id); err == nil || !strings.Contains(err.Error(), unconfiguredReason) {
+		t.Fatalf("direct ingestor.PlannerDrafts err = %v, want %q", err, unconfiguredReason)
+	}
+	if _, err := ingestor.SubmitPlannerDrafts(ctx, id, ""); err == nil || !strings.Contains(err.Error(), unconfiguredReason) {
+		t.Fatalf("direct ingestor.SubmitPlannerDrafts err = %v, want %q", err, unconfiguredReason)
+	}
+
+	chain := "<!-- BEGIN issue-draft -->\nTitle: Parent issue\n## Problem\nParent body.\n<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Child issue\nDepends on: Parent issue\n## Problem\nChild body.\n<!-- END issue-draft -->\n"
+	seedSplitDraftTranscript(t, webStore, id, chain)
+
+	drafts, err := ingestor.Dispatch().PlannerDrafts(ctx, id)
+	if err != nil {
+		t.Fatalf("Dispatch.PlannerDrafts: %v", err)
+	}
+	if len(drafts) != 2 || drafts[0].Title != "Parent issue" || drafts[1].Title != "Child issue" {
+		t.Fatalf("drafts = %+v, want [Parent issue, Child issue]", drafts)
+	}
+
+	subs, err := ingestor.Dispatch().SubmitPlannerDraftsSelected(ctx, id, hub.PlannerDraftModeSolve, []int{0})
+	if err != nil || len(subs) != 1 || subs[0].IssueNumber != 1 || !subs[0].Solve {
+		t.Fatalf("selected subs = %+v err=%v, want 1 solved issue #1", subs, err)
+	}
+
+	subs, err = ingestor.Dispatch().SubmitPlannerDrafts(ctx, id, hub.PlannerDraftModeSolve)
+	if err != nil || len(subs) != 2 || !subs[0].Reused || subs[1].IssueNumber != 2 {
+		t.Fatalf("full subs = %+v err=%v, want reused #1 + created #2", subs, err)
+	}
+	mu.Lock()
+	if len(issues) != 2 || !strings.Contains(issues[1].Body, "Depends on #1") || len(comments[1]) != 1 || len(comments[2]) != 1 {
+		mu.Unlock()
+		t.Fatalf("issues=%+v comments=%+v, want Depends on #1 and /solve on both", issues, comments)
+	}
+	failTitle = "Child issue"
+	mu.Unlock()
+
+	// Partial failure preserves created submission (#3) across the HTTP hop.
+	partial, err := ingestor.Dispatch().CreateSession(ctx, hub.DispatchCreateRequest{
+		Name: "Slack /plan: partial",
+		Repo: "o/r",
+		Kind: string(sessions.KindPlanner),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession partial: %v", err)
+	}
+	seedSplitDraftTranscript(t, webStore, partial.SessionID, chain)
+	pSubs, pErr := ingestor.Dispatch().SubmitPlannerDrafts(ctx, partial.SessionID, "")
+	if pErr == nil || !strings.Contains(pErr.Error(), "child failed") {
+		t.Fatalf("partial err = %v, want child failed error", pErr)
+	}
+	if len(pSubs) != 1 || pSubs[0].IssueNumber != 3 {
+		t.Fatalf("partial subs = %+v, want preserved submission #3", pSubs)
+	}
+
+	// Close via ingestor -> web dispatch (live session forwards POST /api/close).
+	if err := ingestor.Dispatch().CloseSession(ctx, id); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	mu.Lock()
+	gotClosed := daemonClosed
+	mu.Unlock()
+	if !gotClosed {
+		t.Fatal("CloseSession did not forward POST /api/close to the live daemon")
 	}
 }

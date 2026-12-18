@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -107,6 +108,89 @@ func (s *Server) handleInternalDispatchClose(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.handleCloseSession(w, r)
+}
+
+// handleInternalDispatchDrafts returns the latest planner drafts for a session
+// so a storeless ingestor replica can drive the Slack intent router through
+// the web tier (which owns the object store and Spawner).
+func (s *Server) handleInternalDispatchDrafts(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternalDispatch(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = dispatchPathID(r.URL.Path)
+	}
+	drafts, err := s.PlannerDrafts(r.Context(), id)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if drafts == nil {
+		drafts = []IssueDraft{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "drafts": drafts})
+}
+
+// handleInternalDispatchSubmitDrafts submits planner drafts for a session
+// through the web tier (which owns the object store, Spawner, and GitHub App
+// token provider). Non-2xx responses preserve partial submissions so callers
+// can report already-created issues across the HTTP hop. Note: the server-side
+// submitSessionMutex is per-process; DispatchClient serializes concurrent
+// Slack submissions on the single-replica ingestor before dispatch, while
+// independent submissions across distinct web replicas remain best-effort.
+func (s *Server) handleInternalDispatchSubmitDrafts(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternalDispatch(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = dispatchPathID(r.URL.Path)
+	}
+	var req struct {
+		Mode    string `json:"mode"`
+		Indices *[]int `json:"indices"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, internalDispatchMaxBodyBytes)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	var (
+		subs []PlannerDraftSubmission
+		err  error
+	)
+	if req.Indices == nil {
+		subs, err = s.SubmitPlannerDrafts(r.Context(), id, req.Mode)
+	} else {
+		subs, err = s.SubmitPlannerDraftsSelected(r.Context(), id, req.Mode, *req.Indices)
+	}
+	if err != nil {
+		writeJSON(w, submitDraftsHTTPStatus(err), map[string]any{"success": false, "error": err.Error(), "submissions": subs})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "submissions": subs})
+}
+
+func submitDraftsHTTPStatus(err error) int {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "not found"):
+		return http.StatusNotFound
+	case strings.Contains(msg, "invalid submit mode"),
+		strings.Contains(msg, "invalid draft index"),
+		strings.Contains(msg, "duplicate draft index"),
+		strings.Contains(msg, "out of range"),
+		strings.Contains(msg, "session id is required"),
+		strings.Contains(msg, "no issue-draft drafts found"),
+		strings.Contains(msg, "no valid repo"):
+		return http.StatusBadRequest
+	default:
+		return http.StatusBadGateway
+	}
 }
 
 // Dispatch failure classification codes, written as the "code" JSON field
@@ -299,13 +383,15 @@ func (s *Server) Dispatch() *DispatchClient {
 }
 
 // dispatchPathID extracts the session id from an internal dispatch path
-// (/internal/sessions/{id}/prompt, /internal/sessions/{id}/rejoin, or
-// /internal/sessions/{id}/close) for the in-process DispatchClient path,
+// (/internal/sessions/{id}/{action}) for the in-process DispatchClient path,
 // where ServeMux does not populate path values.
 func dispatchPathID(path string) string {
 	segs := strings.Split(strings.Trim(path, "/"), "/")
-	if len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions" && (segs[3] == "prompt" || segs[3] == "rejoin" || segs[3] == "close") {
-		return segs[2]
+	if len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions" {
+		switch segs[3] {
+		case "prompt", "rejoin", "close", "drafts", "submit-drafts":
+			return segs[2]
+		}
 	}
 	return ""
 }
@@ -517,14 +603,132 @@ func (c *DispatchClient) runInProcess(ctx context.Context, path string, body []b
 	return rec
 }
 
+// PlannerDrafts reads the latest assistant issue drafts for sessionID through
+// the dispatch surface (in-process on role=all, HTTP to web on role=ingestor).
+func (c *DispatchClient) PlannerDrafts(ctx context.Context, sessionID string) ([]IssueDraft, error) {
+	if c.base == "" {
+		return c.srv.PlannerDrafts(ctx, sessionID)
+	}
+	path := "/internal/sessions/" + url.PathEscape(sessionID) + "/drafts"
+	status, respBody, err := c.doMethod(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, dispatchErrorFrom(status, respBody)
+	}
+	var payload struct {
+		Drafts []IssueDraft `json:"drafts"`
+	}
+	if err := json.Unmarshal(respBody, &payload); err != nil {
+		return nil, &DispatchError{Status: status, Message: err.Error()}
+	}
+	return payload.Drafts, nil
+}
+
+// SubmitPlannerDrafts submits all drafts for sessionID through the dispatch
+// surface (in-process on role=all, HTTP to web on role=ingestor).
+func (c *DispatchClient) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string) ([]PlannerDraftSubmission, error) {
+	return c.submitPlannerDrafts(ctx, sessionID, mode, nil)
+}
+
+// SubmitPlannerDraftsSelected submits the drafts at indices for sessionID
+// through the dispatch surface (in-process on role=all, HTTP to web on
+// role=ingestor). A non-nil empty slice is sent verbatim as "indices": [].
+func (c *DispatchClient) SubmitPlannerDraftsSelected(ctx context.Context, sessionID, mode string, indices []int) ([]PlannerDraftSubmission, error) {
+	if c.base == "" {
+		return c.srv.SubmitPlannerDraftsSelected(ctx, sessionID, mode, indices)
+	}
+	return c.submitPlannerDrafts(ctx, sessionID, mode, &indices)
+}
+
+// dispatchSubmitLocks serializes concurrent remote draft submissions per
+// session on the single-replica ingestor. Kept distinct from
+// plannerdrafts.go's submitSessionMutex so an in-process web+ingestor test
+// never deadlocks locking both ends of the HTTP hop.
+var (
+	dispatchSubmitLocksMu sync.Mutex
+	dispatchSubmitLocks   = map[string]*sync.Mutex{}
+)
+
+func dispatchSubmitMutex(sessionID string) *sync.Mutex {
+	dispatchSubmitLocksMu.Lock()
+	defer dispatchSubmitLocksMu.Unlock()
+	mu, ok := dispatchSubmitLocks[sessionID]
+	if !ok {
+		mu = &sync.Mutex{}
+		dispatchSubmitLocks[sessionID] = mu
+	}
+	return mu
+}
+
+func (c *DispatchClient) submitPlannerDrafts(ctx context.Context, sessionID, mode string, indices *[]int) ([]PlannerDraftSubmission, error) {
+	if c.base == "" {
+		if indices == nil {
+			return c.srv.SubmitPlannerDrafts(ctx, sessionID, mode)
+		}
+		return c.srv.SubmitPlannerDraftsSelected(ctx, sessionID, mode, *indices)
+	}
+	// Serialize concurrent Slack submissions for the same session on the
+	// single-replica ingestor before dispatching over HTTP: web replicas each
+	// hold only a per-process submitSessionMutex, so without this lock two
+	// rapid !submit calls routed to different web pods could double-create.
+	// Uses dispatchSubmitMutex (separate from Server's submitSessionMutex) so
+	// single-process split-topology tests do not self-deadlock.
+	if trimmed := strings.TrimSpace(sessionID); trimmed != "" {
+		mu := dispatchSubmitMutex(trimmed)
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	reqBody, err := json.Marshal(struct {
+		Mode    string `json:"mode"`
+		Indices *[]int `json:"indices,omitempty"`
+	}{Mode: mode, Indices: indices})
+	if err != nil {
+		return nil, &DispatchError{Message: err.Error()}
+	}
+	path := "/internal/sessions/" + url.PathEscape(sessionID) + "/submit-drafts"
+	status, respBody, err := c.doMethod(ctx, http.MethodPost, path, reqBody)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Submissions []PlannerDraftSubmission `json:"submissions"`
+		Error       string                   `json:"error"`
+	}
+	decodeErr := json.Unmarshal(respBody, &payload)
+	if status >= 200 && status < 300 {
+		if decodeErr != nil {
+			return nil, &DispatchError{Status: status, Message: decodeErr.Error()}
+		}
+		return payload.Submissions, nil
+	}
+	if decodeErr == nil && payload.Error != "" {
+		return payload.Submissions, errors.New(payload.Error)
+	}
+	return payload.Submissions, dispatchErrorFrom(status, respBody)
+}
+
 // do performs one bearer-authenticated POST against the web tier's internal
 // listener and returns the status + bounded body.
 func (c *DispatchClient) do(ctx context.Context, path string, body []byte) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(body))
+	return c.doMethod(ctx, http.MethodPost, path, body)
+}
+
+// doMethod performs one bearer-authenticated HTTP request against the web
+// tier's internal listener and returns the status + bounded body.
+func (c *DispatchClient) doMethod(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bodyReader)
 	if err != nil {
 		return 0, nil, &DispatchError{Message: err.Error()}
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if len(body) > 0 || method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
