@@ -178,6 +178,9 @@ type Config struct {
 	NotifySlackLlmEndpoint string
 	NotifySlackLlmModel    string
 	NotifySlackLlmToken    string
+	// NotifySlackLlmTimeout bounds the digest LLM calls (issue #652);
+	// zero = notify.DefaultSlackifierTimeout.
+	NotifySlackLlmTimeout time.Duration
 	// NotifyThreadStore persists the Slack thread correlation mapping
 	// (issue #505): session-scoped events thread into one root message per
 	// session. Nil (default) = the notifier's in-memory per-replica map (a
@@ -515,6 +518,7 @@ func NewServer(cfg Config) *Server {
 			SlackLlmEndpoint: cfg.NotifySlackLlmEndpoint,
 			SlackLlmModel:    cfg.NotifySlackLlmModel,
 			SlackLlmToken:    cfg.NotifySlackLlmToken,
+			SlackLlmTimeout:  cfg.NotifySlackLlmTimeout,
 			// LeaderLock stays unset: the notifier runs only on the single
 			// writer (ingestor / role=all), so there is no cross-replica
 			// delivery to pin (issue #521).

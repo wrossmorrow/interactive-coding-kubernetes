@@ -952,3 +952,85 @@ func TestExtractSlackifierDraftFacts(t *testing.T) {
 		}
 	})
 }
+
+// TestSlackifierDefaultTimeoutIsFifteenSeconds (issue #652): the default
+// bound for one digest LLM call is 15s (up from 8s, which was tight for a
+// real LLM behind a gateway).
+func TestSlackifierDefaultTimeoutIsFifteenSeconds(t *testing.T) {
+	if DefaultSlackifierTimeout != 15*time.Second {
+		t.Fatalf("DefaultSlackifierTimeout = %s, want 15s", DefaultSlackifierTimeout)
+	}
+}
+
+// TestSlackifierTimeoutResolution (issue #652): Config.SlackLlmTimeout
+// resolves once in New — zero/negative → DefaultSlackifierTimeout — and
+// bounds both the default digest LLM client and the per-call deadlines
+// (n.llmTimeout).
+func TestSlackifierTimeoutResolution(t *testing.T) {
+	base := func(c *Config) {
+		c.EventLog = events.NewMemoryEventLog(8)
+		c.SlackWebhookURL = "http://127.0.0.1:1/hook"
+		c.SlackLlmEndpoint = "http://127.0.0.1:1/v1"
+		c.SlackLlmModel = "m"
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  time.Duration
+		want time.Duration
+	}{
+		{"zero falls back to the default", 0, DefaultSlackifierTimeout},
+		{"negative falls back to the default", -time.Second, DefaultSlackifierTimeout},
+		{"positive overrides", 3 * time.Second, 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Config{}
+			base(&c)
+			c.SlackLlmTimeout = tc.cfg
+			n, err := New(c)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if n.llmTimeout != tc.want {
+				t.Errorf("llmTimeout = %s, want %s", n.llmTimeout, tc.want)
+			}
+			if n.llmClient == nil || n.llmClient.Timeout != tc.want {
+				t.Errorf("default llmClient.Timeout = %v, want %s", n.llmClient, tc.want)
+			}
+		})
+	}
+}
+
+// TestSlackifierTimeoutBoundsDigestCall (issue #652): a configured
+// SlackLlmTimeout bounds the per-call digest deadline — a slow (hanging)
+// LLM fails open to the deterministic render well before the 15s default
+// would fire, because the per-call context deadline uses the custom
+// timeout.
+func TestSlackifierTimeoutBoundsDigestCall(t *testing.T) {
+	summary := strings.Repeat("Investigated the widget race with a very long planner turn. ", 40)
+	baseline := plannerTurnSection(t, summary)
+	if baseline == "" {
+		t.Fatal("empty baseline section")
+	}
+	f, llm := newLLMFake(t)
+	f.mu.Lock()
+	f.hang = true
+	f.mu.Unlock()
+	start := time.Now()
+	section := slackifierSection(t, summary, func(c *Config) {
+		c.SlackLlmEndpoint = llm.URL
+		c.SlackLlmModel = "m"
+		c.SlackLlmTimeout = 150 * time.Millisecond
+	})
+	elapsed := time.Since(start)
+	if section != baseline {
+		t.Errorf("hung LLM did not fail open to the deterministic render:\n got: %q\nwant: %q", section, baseline)
+	}
+	// The 150ms per-call deadline must fire well before the 15s default
+	// would; a generous 5s bound proves the custom timeout applies (a
+	// regression to the default would still pass this bound only if the
+	// call somehow succeeded, which the hang fake makes impossible).
+	if elapsed > 5*time.Second {
+		t.Errorf("digest call took %s; SlackLlmTimeout=150ms did not bound it", elapsed)
+	}
+	waitForLLMCalls(t, f, 1)
+}

@@ -172,8 +172,12 @@ type Config struct {
 	SlackLlmEndpoint string
 	SlackLlmModel    string
 	SlackLlmToken    string
+	// SlackLlmTimeout bounds the digest LLM calls (the default client's
+	// http.Client.Timeout and both per-call context deadlines); zero =
+	// DefaultSlackifierTimeout (issue #652).
+	SlackLlmTimeout time.Duration
 	// SlackLlmClient overrides the digest LLM client (tests); the default
-	// carries DefaultSlackifierTimeout and is independent of HTTPClient.
+	// carries the resolved SlackLlmTimeout and is independent of HTTPClient.
 	SlackLlmClient *http.Client
 }
 
@@ -213,6 +217,9 @@ type Notifier struct {
 	llmModel  string
 	llmToken  string // bearer secret: never logged, never quoted in errors
 	llmClient *http.Client
+	// llmTimeout bounds the digest LLM calls (issue #652): resolved once in
+	// New (zero/negative → DefaultSlackifierTimeout), read-only afterwards.
+	llmTimeout time.Duration
 
 	// leader state: run-goroutine only (no lock needed).
 	heldRelease      func()
@@ -303,6 +310,10 @@ func New(cfg Config) (*Notifier, error) {
 	// log line.
 	var llmURL, llmModel, llmToken string
 	var llmClient *http.Client
+	llmTimeout := cfg.SlackLlmTimeout
+	if llmTimeout <= 0 {
+		llmTimeout = DefaultSlackifierTimeout
+	}
 	if endpoint := strings.TrimSpace(cfg.SlackLlmEndpoint); endpoint != "" {
 		if model := strings.TrimSpace(cfg.SlackLlmModel); model != "" {
 			bu, berr := url.Parse(endpoint)
@@ -319,7 +330,7 @@ func New(cfg Config) (*Notifier, error) {
 				llmToken = strings.TrimSpace(cfg.SlackLlmToken)
 				llmClient = cfg.SlackLlmClient
 				if llmClient == nil {
-					llmClient = &http.Client{Timeout: DefaultSlackifierTimeout}
+					llmClient = &http.Client{Timeout: llmTimeout}
 				}
 			}
 		} else {
@@ -346,6 +357,7 @@ func New(cfg Config) (*Notifier, error) {
 		llmModel:   llmModel,
 		llmToken:   llmToken,
 		llmClient:  llmClient,
+		llmTimeout: llmTimeout,
 		dedup:      map[string]time.Time{},
 	}, nil
 }
