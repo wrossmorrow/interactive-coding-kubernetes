@@ -1,7 +1,9 @@
 package hub
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -245,24 +247,39 @@ func (s *Server) visibleWorkloads(ctx context.Context, user string, wls []Worklo
 }
 
 // authorizeEgressDecision gates an EgressGrant approve/deny under
-// enforcement: when the grant's escalation ref ("ns/name") resolves to a
-// session with a repo, the user needs PermWrite+ on that repo; otherwise
-// (unresolvable grant, repo-less session) the surface is admin-only.
+// enforcement: EgressEscalationRef is transcript-derived and advisory only
+// until grant↔session binding is verified server-side, so non-admins may act
+// ONLY when the grant ref matches a single unambiguous repo-owning session
+// whose repo grants them PermWrite+. Ambiguous matches (>1 session),
+// repo-less session matches (preventing author self-approval without admin
+// oversight), unmapped grants, and store errors fall back to admin-only.
 func (s *Server) authorizeEgressDecision(w http.ResponseWriter, r *http.Request, ns, name, actor string) bool {
 	if !s.enforceAuthz {
 		return true
 	}
+	if s.authzIsAdmin(actor) {
+		return true
+	}
 	ref := ns + "/" + name
 	if metas, err := s.state.List(r.Context()); err == nil {
+		var match *sessions.Metadata
+		ambiguous := false
 		for i := range metas {
 			if strings.TrimSpace(metas[i].EgressEscalationRef) != ref {
 				continue
 			}
-			return s.requireSessionWrite(w, r, &metas[i])
+			if match != nil {
+				ambiguous = true
+				break
+			}
+			m := metas[i]
+			match = &m
 		}
-	}
-	if s.authzIsAdmin(actor) {
-		return true
+		if !ambiguous && match != nil {
+			if repo := strings.TrimSpace(match.Repo); repo != "" {
+				return s.requireRepoWrite(w, r, repo)
+			}
+		}
 	}
 	writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "egress grant decisions require repo write access or an admin login"})
 	return false
@@ -334,8 +351,9 @@ func (s *Server) visibleBoardDeployments(ctx context.Context, user string, m map
 // (or a SessionID resolvable through state) are only forwarded to subscribers
 // authorized to see them: PermRead+ for repo-owning sessions/events, or
 // Author/admin for repo-less sessions. Events with neither Repo nor SessionID
-// (cluster pings, board_updated) pass through unchanged. Resolution is cached
-// per subscription once resolved.
+// (cluster pings, board_updated) pass through unchanged. Cross-repo
+// issue_refs on session_updated events are redacted per recipient. Resolution
+// is cached per subscription once resolved.
 func (s *Server) filterEventsForUser(ctx context.Context, in <-chan events.Event, user string) <-chan events.Event {
 	out := make(chan events.Event, 16)
 	go func() {
@@ -345,6 +363,11 @@ func (s *Server) filterEventsForUser(ctx context.Context, in <-chan events.Event
 			if !s.eventVisibleTo(ctx, user, ev, metaCache) {
 				continue
 			}
+			redacted, ok := s.redactEventForUser(ctx, user, ev)
+			if !ok {
+				continue
+			}
+			ev = redacted
 			select {
 			case out <- ev:
 			case <-ctx.Done():
@@ -353,6 +376,43 @@ func (s *Server) filterEventsForUser(ctx context.Context, in <-chan events.Event
 		}
 	}()
 	return out
+}
+
+// redactEventForUser strips unreadable cross-repo IssueRefs from
+// session_updated SSE payloads before forwarding to user (matching REST reads).
+// Fails closed (returns ok=false) if a session_updated payload carrying
+// issue_refs cannot be cleanly parsed and re-encoded.
+func (s *Server) redactEventForUser(ctx context.Context, user string, ev events.Event) (events.Event, bool) {
+	if ev.Type != "session_updated" || len(ev.Payload) == 0 || !bytes.Contains(ev.Payload, []byte("issue_refs")) {
+		return ev, true
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(ev.Payload, &env); err != nil {
+		return events.Event{}, false
+	}
+	rawSession, ok := env["session"]
+	if !ok || len(rawSession) == 0 {
+		return ev, true
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(rawSession, &meta); err != nil {
+		return events.Event{}, false
+	}
+	if len(meta.IssueRefs) == 0 {
+		return ev, true
+	}
+	s.redactIssueRefs(ctx, user, &meta)
+	updatedSession, err := json.Marshal(&meta)
+	if err != nil {
+		return events.Event{}, false
+	}
+	env["session"] = updatedSession
+	redactedPayload, err := json.Marshal(env)
+	if err != nil {
+		return events.Event{}, false
+	}
+	ev.Payload = json.RawMessage(redactedPayload)
+	return ev, true
 }
 
 // eventVisibleTo reports whether user may receive ev on SSE.

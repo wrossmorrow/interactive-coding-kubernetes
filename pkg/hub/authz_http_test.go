@@ -793,3 +793,104 @@ func TestRepoScopePRDiffAndReposFiltered(t *testing.T) {
 		t.Fatalf("alice GET /api/repos = %v, want [o/a]", reposResp.Repos)
 	}
 }
+
+func TestRepoScopeEgressDecisionAmbiguousAndRepoLessRequireAdmin(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermWrite)
+	authz.set("reader", "o/a", PermRead)
+	s, _ := newAuthzTestServer(t, authz, "root")
+
+	// Single repo-owning session for ns/g1 -> PermWrite on o/a allowed; PermRead forbidden.
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-single", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/a", EgressEscalationRef: "ns/g1",
+	})
+	// Ambiguous ref ns/g2 across two sessions -> admin-only even for alice (PermWrite on o/a).
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-ambig-a", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/a", EgressEscalationRef: "ns/g2",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-ambig-b", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/b", EgressEscalationRef: "ns/g2",
+	})
+	// Repo-less session authored by alice -> author must NOT self-approve; admin-only.
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-repoless", SessionKind: sessions.KindAnalyst, Status: sessions.StatusActive,
+		Author: "alice", EgressEscalationRef: "ns/g3",
+	})
+
+	callDecision := func(user, ns, name string) (bool, int) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/egress-grants/"+ns+"/"+name+"/approve", nil)
+		req = req.WithContext(context.WithValue(req.Context(), identityContextKey{}, Identity{User: user}))
+		return s.authorizeEgressDecision(rec, req, ns, name, user), rec.Code
+	}
+
+	if ok, code := callDecision("alice", "ns", "g1"); !ok {
+		t.Fatalf("alice on single o/a grant = false (%d), want true", code)
+	}
+	if ok, code := callDecision("reader", "ns", "g1"); ok || code != http.StatusForbidden {
+		t.Fatalf("reader on single o/a grant = (%v, %d), want (false, 403)", ok, code)
+	}
+	if ok, code := callDecision("alice", "ns", "g2"); ok || code != http.StatusForbidden {
+		t.Fatalf("alice on ambiguous grant = (%v, %d), want (false, 403)", ok, code)
+	}
+	if ok, code := callDecision("root", "ns", "g2"); !ok {
+		t.Fatalf("root on ambiguous grant = false (%d), want true", code)
+	}
+	if ok, code := callDecision("alice", "ns", "g3"); ok || code != http.StatusForbidden {
+		t.Fatalf("alice on repo-less own grant = (%v, %d), want (false, 403)", ok, code)
+	}
+	if ok, code := callDecision("root", "ns", "g3"); !ok {
+		t.Fatalf("root on repo-less grant = false (%d), want true", code)
+	}
+	if ok, code := callDecision("alice", "ns", "g4"); ok || code != http.StatusForbidden {
+		t.Fatalf("alice on unmapped grant = (%v, %d), want (false, 403)", ok, code)
+	}
+	if ok, code := callDecision("root", "ns", "g4"); !ok {
+		t.Fatalf("root on unmapped grant = false (%d), want true", code)
+	}
+}
+
+func TestRepoScopeSSERedactsCrossRepoIssueRefs(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	authz.set("both", "o/a", PermRead)
+	authz.set("both", "o/b", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+
+	meta := sessions.Metadata{
+		SessionID:   "s-refs",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		Repo:        "o/a",
+		Author:      "alice",
+		IssueRefs: []sessions.IssueRef{
+			{Repo: "o/a", Number: 1},
+			{Repo: "o/b", Number: 99},
+		},
+	}
+	authzSeed(t, s, meta)
+
+	alice := authzOpenSSE(t, base, "alice")
+	both := authzOpenSSE(t, base, "both")
+	waitAuthzSubscribers(t, s, 2)
+
+	s.broadcastSessionUpdate(&meta)
+
+	aliceLine := authzReadSSE(t, alice, 5*time.Second)
+	if !strings.Contains(aliceLine, `"s-refs"`) || !strings.Contains(aliceLine, `"repo":"o/a"`) {
+		t.Fatalf("alice event = %s, want s-refs with o/a ref", aliceLine)
+	}
+	if strings.Contains(aliceLine, `"o/b"`) || strings.Contains(aliceLine, `99`) {
+		t.Fatalf("alice event leaked unreadable cross-repo ref: %s", aliceLine)
+	}
+
+	bothLine := authzReadSSE(t, both, 5*time.Second)
+	if !strings.Contains(bothLine, `"repo":"o/a"`) || !strings.Contains(bothLine, `"repo":"o/b"`) {
+		t.Fatalf("both event = %s, want both o/a and o/b refs", bothLine)
+	}
+}
