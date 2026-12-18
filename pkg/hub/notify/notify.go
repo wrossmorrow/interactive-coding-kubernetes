@@ -1289,13 +1289,18 @@ func (n *Notifier) markDelivered(key string) {
 func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key string) bool {
 	var drafts []slackifierDraftFact
 	if ev.Type == "planner_turn_end" {
-		// Opt-in stateless LLM digest (issue #595): fail-open, deterministic
-		// render unchanged when disabled or on any LLM failure.
-		f = n.slackifyPlannerTurn(ctx, f)
 		// Draft fan-out (issue #647): once the overview posts, one compact
 		// message per drafted issue follows as thread replies. Zero drafts
-		// keeps today's single-message behavior byte-for-byte.
+		// keeps today's single-message behavior byte-for-byte. Computed
+		// BEFORE the digest (both derive from the same fullText/summary) so
+		// slackifyPlannerTurn can skip the deterministic draft-fact block
+		// when the per-draft replies own the title rendering (issue #672
+		// review: the Slackifier digest must not re-list what the fan-out
+		// already renders).
 		drafts = plannerDraftFanOut(f)
+		// Opt-in stateless LLM digest (issue #595): fail-open, deterministic
+		// render unchanged when disabled or on any LLM failure.
+		f = n.slackifyPlannerTurn(ctx, f, len(drafts) > 0)
 	}
 	// Resolve the threaded state BEFORE rendering (issue #672): deliver is
 	// the single place that knows whether this message replies into an
@@ -1623,7 +1628,10 @@ func slackEscape(s string) string {
 // canonical title rendering; threaded (the message replies into the session's
 // root) omits the redundant "Planner turn complete" header block and the
 // *Session:*/ *Repo:* / Open session tail lines the root already carries.
-// Every other event type and the unthreaded turn render is unchanged.
+// A threaded turn with no body text at all (empty digest/verdict/summary)
+// falls back to one minimal line so the section is never empty — Slack
+// rejects empty mrkdwn sections with invalid_blocks. Every other event type
+// and the unthreaded turn render is unchanged.
 func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) map[string]any {
 	var title string
 	var lines []string
@@ -1855,6 +1863,20 @@ func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) ma
 	}
 	if !threadedTurn && f.link != "" {
 		lines = append(lines, fmt.Sprintf("<%s|Open session>", f.link))
+	}
+	if threadedTurn && len(lines) == 0 {
+		// Empty-body fallback (issue #672 review): the threaded turn drops
+		// the shared tail above, so a turn that produced no text at all
+		// (empty digest/verdict/summary — the turn summary is documented as
+		// omittable) would leave the section empty and Slack would reject
+		// the payload with invalid_blocks, failing every retry. Keep one
+		// minimal line so the body is never empty: the *Session:* line
+		// when a session id exists, else a bare placeholder.
+		if f.sessionID != "" {
+			lines = append(lines, fmt.Sprintf("*Session:* %s", oneLine(slackEscape(f.sessionID), 256)))
+		} else {
+			lines = append(lines, "Planner turn ended")
+		}
 	}
 	body := strings.Join(lines, "\n")
 	text := body

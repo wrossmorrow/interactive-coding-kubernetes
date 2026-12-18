@@ -113,7 +113,16 @@ const auditSlackifierUserPromptPrefix = "Write a 2-4 sentence plain-English glos
 // gloss — leaves f untouched so the deterministic (verdict-first for audit
 // turns) fallback renders. It never blocks or drops the event beyond the
 // bounded LLM call itself.
-func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields) fields {
+//
+// hideDraftFacts (issue #672 review) mirrors plannerSlackText's
+// !hideDraftTitles gate: when the draft fan-out is active (drafts > 0) the
+// "*Draft i/N*" replies are the canonical title/depends rendering, so the
+// composed digest skips the deterministic draft-fact block entirely — its
+// exact-title bullets and audit "reply `!submit`" suffixes would otherwise
+// post verbatim in the overview and repeat the fan-out. The verdict anchor
+// and the gloss are unaffected. SlackifyPlannerTurn never changes
+// fullText/summary, so the caller may compute the drafts either way.
+func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields, hideDraftFacts bool) fields {
 	if n.llmURL == "" {
 		return f
 	}
@@ -138,8 +147,10 @@ func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields) fields {
 	if v := auditVerdictLine(f.verdict); v != "" {
 		parts = append(parts, v)
 	}
-	if block := renderSlackifierDraftFacts(extractSlackifierDraftFacts(s), f.verdict != ""); block != "" {
-		parts = append(parts, block)
+	if !hideDraftFacts {
+		if block := renderSlackifierDraftFacts(extractSlackifierDraftFacts(s), f.verdict != ""); block != "" {
+			parts = append(parts, block)
+		}
 	}
 	parts = append(parts, gloss)
 	digest := strings.Join(parts, "\n\n")

@@ -447,6 +447,49 @@ func TestSlackifierDeterministicFactsVerbatim(t *testing.T) {
 	})
 }
 
+// TestSlackifierDigestHidesDraftFactsWhenFanOutActive (issue #672 review):
+// when the draft fan-out is active (full_text carries the drafts) the
+// composed digest skips the deterministic draft-fact block — the "*Draft
+// i/N*" replies are the canonical title/depends rendering, so the overview
+// digest must not repeat the exact titles, the "Depends on" lines, or the
+// audit "reply `!submit`" suffixes. The verdict anchor and gloss are
+// unaffected. The summary-only counterpart (no fan-out) keeps the fact
+// block, pinned by TestSlackifierDeterministicFactsVerbatim.
+func TestSlackifierDigestHidesDraftFactsWhenFanOutActive(t *testing.T) {
+	f, llm := newLLMFake(t)
+	f.mu.Lock()
+	// Gloss mentions neither draft title nor any dependency line.
+	f.content = "No blockers; two follow-ups drafted.\nNext: review and !submit"
+	f.mu.Unlock()
+	summary := "Release audit: 2 follow-ups.\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version to 1.26\n<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Fix widget data race\nDepends on: Bump CI Go version to 1.26\n<!-- END issue-draft -->"
+	// full_text present: plannerDraftFanOut extracts 2 drafts, so the
+	// digest must hide its fact block and the fan-out posts per-draft
+	// replies (one batched draft-gloss LLM call lands after the overview).
+	section := slackifierAuditSectionFull(t, summary, "HOLD", llmConfig(llm.URL, "m"))
+	waitForLLMCalls(t, f, 2)
+	if f.numCalls() != 2 {
+		t.Fatalf("LLM calls = %d, want 2", f.numCalls())
+	}
+	if !strings.HasPrefix(section, "*Verdict:* HOLD\n") {
+		t.Errorf("digest does not lead with the anchored verdict line: %q", section)
+	}
+	if !strings.Contains(section, "two follow-ups drafted") {
+		t.Errorf("digest lost the gloss: %q", section)
+	}
+	for _, gone := range []string{
+		"Bump CI Go version to 1.26",           // exact draft title
+		"Fix widget data race",                 // exact draft title
+		"Depends on:",                          // fact-block dependency sub-line
+		"reply `!submit` to create this issue", // audit fact-block suffix
+	} {
+		if strings.Contains(section, gone) {
+			t.Errorf("digest repeated the fan-out-rendered draft fact %q: %q", gone, section)
+		}
+	}
+}
+
 // TestSlackifierAbsentVerdictKeepsTrigger (issue #639): without a verdict
 // the existing trigger is unchanged — a short, marker-free summary is not
 // a digest candidate and no LLM call is made.
@@ -640,6 +683,12 @@ func TestSlackifierTokenNeverLogged(t *testing.T) {
 // slackifierDigest (no line boundary within the cap) BEFORE composition
 // ever happens, which would verify the wrong path. The log assertion pins
 // the fallback to this exact branch.
+//
+// The event carries summary only (no full_text): with the draft fan-out
+// active (issue #672 review) the composed digest skips the fact block, so
+// the over-budget window — verdict + fact block + gloss — is only reachable
+// on the summary-only digest path (plannerDraftFanOut fails closed without
+// full_text, so there is no fan-out and the fact block still composes).
 func TestSlackifierComposedDigestBudget(t *testing.T) {
 	// Digest input: >800 runes (candidate) + 12 audit drafts. Eleven
 	// titles are 57 runes ("Draft-NN " + 48 x) so each rendered audit
@@ -668,9 +717,9 @@ func TestSlackifierComposedDigestBudget(t *testing.T) {
 		fmt.Fprintf(&gloss, "g%02d %s", i, strings.Repeat("x", 36))
 	}
 
-	// The baseline carries full_text too: both renders see the same
-	// draft fan-out hint (plannerDraftFanOut reads full_text only).
-	baseline := slackifierSectionPayload(t, plannerTurnEndAuditFullPayload("s1", in, "HOLD")) // deterministic render
+	// Deterministic baseline: the same summary-only event without the LLM
+	// configured (the budget fallback must render byte-for-byte identically).
+	baseline := slackifierAuditSection(t, in, "HOLD")
 	if baseline == "" {
 		t.Fatal("empty deterministic baseline")
 	}
@@ -682,12 +731,11 @@ func TestSlackifierComposedDigestBudget(t *testing.T) {
 	capture := &syncLog{}
 	log.SetOutput(capture)
 	t.Cleanup(func() { log.SetOutput(orig) })
-	section := slackifierAuditSectionFull(t, in, "HOLD", llmConfig(llm.URL, "m"))
-	// Two LLM calls (issue #647): the overview digest plus the per-index
-	// draft gloss fan-out call.
-	waitForLLMCalls(t, f, 2)
-	if f.numCalls() != 2 {
-		t.Fatalf("LLM calls = %d, want 2", f.numCalls())
+	section := slackifierAuditSection(t, in, "HOLD", llmConfig(llm.URL, "m"))
+	// One LLM call: the overview digest. No fan-out (summary only), so no
+	// per-index draft gloss call lands.
+	if f.numCalls() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
 	}
 	if section != baseline {
 		t.Errorf("over-budget composed digest did not fall back to the deterministic render:\n got: %q\nwant: %q", section[:min(len(section), 200)], baseline[:min(len(baseline), 200)])

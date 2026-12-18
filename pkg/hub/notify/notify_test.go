@@ -2841,6 +2841,82 @@ func TestThreadedPlannerTurnDropsRootChrome(t *testing.T) {
 	}
 }
 
+// TestThreadedPlannerTurnEmptyBodyFallback (issue #672 review): the
+// threaded turn drops the shared Session/Repo/Open-session tail, so a turn
+// that produced no text at all (empty summary — turnEndRequest.Summary is
+// documented as omittable) would leave the section empty, which Slack
+// rejects with invalid_blocks and retries into a silent drop. The body
+// falls back to one minimal "*Session:" line so the notification always
+// posts; a turn with no session id at all gets the bare placeholder. A
+// threaded turn WITH body text renders unchanged (no fallback line).
+func TestThreadedPlannerTurnEmptyBodyFallback(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	ctx := context.Background()
+	if err := threads.Put(ctx, "s1", "C1", tsAt(7)); err != nil {
+		t.Fatal(err)
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "planner_turn_end", func(c *Config) {
+		c.ThreadStore = threads
+		c.PublicURL = "https://hub.example"
+	})
+	cancel, done := context.WithCancel(context.Background())
+	defer done()
+	n.Start(cancel)
+
+	var p struct {
+		Text   string `json:"text"`
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	section := func() string {
+		for _, b := range p.Blocks {
+			if b.Type == "section" {
+				return b.Text.Text
+			}
+		}
+		return ""
+	}
+
+	// Empty-summary threaded turn: still posts, non-empty body, threaded.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", "")})
+	stub.waitForPosts(t, 1)
+	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != tsAt(7) {
+		t.Fatalf("threaded turn thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(7))
+	}
+	if err := json.Unmarshal([]byte(draftStubBody(t, stub, 0)), &p); err != nil {
+		t.Fatalf("body is not a Block Kit payload: %v", err)
+	}
+	if p.Text == "" || section() == "" {
+		t.Fatalf("empty-body threaded turn rendered an empty payload: text=%q section=%q", p.Text, section())
+	}
+	if !strings.Contains(section(), "*Session:* s1") {
+		t.Errorf("empty-body threaded turn missing the *Session:* fallback line: %q", section())
+	}
+	for _, chrome := range []string{"*Repo:*", "Open session"} {
+		if strings.Contains(p.Text, chrome) {
+			t.Errorf("empty-body threaded turn kept the %q tail line: %q", chrome, p.Text)
+		}
+	}
+
+	// Direct render checks (same package): the placeholder for a sessionless
+	// turn, and an unchanged render when body text exists.
+	empty := slackPayload("planner_turn_end", fields{repo: "o/r"}, false, true)
+	if text, _ := empty["text"].(string); text != "Planner turn ended" {
+		t.Errorf("sessionless threaded turn fallback text = %q, want the placeholder", text)
+	}
+	withBody := slackPayload("planner_turn_end", fields{sessionID: "s1", summary: "turn one done"}, false, true)
+	if text, _ := withBody["text"].(string); !strings.Contains(text, "turn one done") || strings.Contains(text, "*Session:*") {
+		t.Errorf("threaded turn with body text gained/lost lines: %q", text)
+	}
+}
+
 // TestPlannerTurnEndConsecutiveTurnsBothPost: two consecutive turns of the
 // same session with different summaries must both deliver (the dedup key
 // carries the summary discriminator); an exact repeat still dedups.
