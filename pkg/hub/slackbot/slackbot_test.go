@@ -414,9 +414,18 @@ func slashPayloadFor(userID, command, text, threadTS string) map[string]any {
 
 // eventsAPI wraps a message event into the nested payload shape Socket
 // Mode actually delivers: envelope type "events_api" carries the event
-// under payload.event ({"type":"event_callback","event":{...}}).
+// under payload.event ({"type":"event_callback","event":{...}}). Slack
+// always stamps the event's own "type" discriminator ("message" for
+// messages; the issue #656 dispatch routes on it), so the helper injects
+// it into the wire shape.
 func eventsAPI(ev messageEvent) map[string]any {
-	return map[string]any{"type": "event_callback", "event": ev}
+	raw, _ := json.Marshal(ev)
+	out := map[string]any{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		out = map[string]any{}
+	}
+	out["type"] = "message"
+	return map[string]any{"type": "event_callback", "event": out}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {

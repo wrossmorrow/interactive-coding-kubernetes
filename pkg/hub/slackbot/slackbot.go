@@ -5,7 +5,9 @@
 // inside a thread; #632 adds !close), layered on the
 // plumbing the outbound side already built
 // (notify.ThreadStore reverse lookup, hub.DispatchClient, the GitHub App
-// installation token provider, and the board comment shapes).
+// installation token provider, and the board comment shapes), plus
+// reaction_added handling on planner issue-draft messages (issue #656:
+// 👍 creates, ✅ creates+solves, ✖/👎 prompt the planner for feedback).
 //
 // The listener is fail-closed and inert by default: it runs only when a
 // Socket Mode app token (xapp-…) and a target channel are configured, and
@@ -125,6 +127,16 @@ type Config struct {
 	// (missing colon, empty member-ID or login) fail New so the
 	// misconfiguration surfaces at startup, not at the first command.
 	UserMap string
+	// ReactionActions is the comma-separated Slack shortcode → action mapping
+	// for reaction_added events on planner issue-draft messages (issue
+	// #656), e.g. "+1=create-issue,white_check_mark=create-and-solve,
+	// x=request-feedback,-1=request-feedback" (SLACK_REACTION_ACTIONS).
+	// Shortcodes are bare Slack names (no colons); actions are the fixed enum
+	// create-issue | create-and-solve | request-feedback, so the mapping
+	// cannot escalate beyond the three wired actions. Malformed entries
+	// (missing "=", an empty side, or an unknown action) fail New, exactly
+	// like the UserMap parse. Empty/unset = DefaultReactionActions.
+	ReactionActions string
 	// Authorizer enforces per-user GitHub repository permissions when set
 	// (the --auth-repo-scope=true wiring): mapped senders must hold at least
 	// PermRead (read commands) or PermWrite (solve/fix/create/thread-reply)
@@ -211,6 +223,9 @@ type Listener struct {
 	autoResume  bool
 	tokens      TokenProvider
 	drafts      DraftSubmitter
+	// reactionActions maps Slack reaction shortcodes to the wired reaction
+	// actions (issue #656); written once in New, read-only after.
+	reactionActions map[string]string
 	// intent-router state (issue #595): written once in New, read-only after.
 	// Empty llmURL = routing disabled (no outbound calls).
 	llmURL        string
@@ -319,6 +334,17 @@ func New(cfg Config) (*Listener, error) {
 		// mapping, every allowlisted sender is denied every command.
 		logf("slackbot: WARNING: repo-scope enforcement is enabled but no Slack user→GitHub login map is configured; every command will be denied")
 	}
+	// Reaction shortcode → action map (issue #656): strict parsing like the
+	// UserMap, so a malformed entry (missing "=", an empty side, or an
+	// unknown action) fails at startup. Empty/unset = the built-in defaults.
+	reactionSpec := strings.TrimSpace(cfg.ReactionActions)
+	if reactionSpec == "" {
+		reactionSpec = DefaultReactionActions
+	}
+	reactionActions, rerr := parseReactionActions(reactionSpec)
+	if rerr != nil {
+		return nil, rerr
+	}
 	base = strings.TrimRight(base, "/")
 	// Intent-router LLM (issue #595): opt-in and inert unless both an
 	// endpoint and a model are configured (both features fail open to the
@@ -351,35 +377,36 @@ func New(cfg Config) (*Listener, error) {
 		logf("slackbot: WARNING: submit-intent routing needs both DraftRegistry and DraftSelector; one is missing, routing disabled")
 	}
 	return &Listener{
-		appToken:      appToken,
-		botToken:      strings.TrimSpace(cfg.BotToken),
-		channel:       channel,
-		allowed:       allowed,
-		userMap:       userMap,
-		authorizer:    cfg.Authorizer,
-		sessionRepo:   cfg.SessionRepo,
-		publicURL:     strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		threads:       threads,
-		dispatch:      cfg.Dispatch,
-		autoResume:    cfg.AutoResume,
-		tokens:        cfg.Tokens,
-		drafts:        cfg.DraftSubmitter,
-		llmURL:        llmURL,
-		llmModel:      llmModel,
-		llmToken:      llmToken,
-		llmClient:     llmClient,
-		draftReader:   cfg.DraftRegistry,
-		draftSelector: cfg.DraftSelector,
-		latestTag:     cfg.LatestTag,
-		chatURL:       base + "/chat.postMessage",
-		openURL:       base + "/apps.connections.open",
-		githubURL:     strings.TrimRight(ghBase, "/"),
-		client:        client,
-		retryEvery:    retryEvery,
-		waitTimeout:   waitTimeout,
-		logf:          logf,
-		baseBackoff:   time.Second,
-		seen:          map[string]bool{},
+		appToken:        appToken,
+		botToken:        strings.TrimSpace(cfg.BotToken),
+		channel:         channel,
+		allowed:         allowed,
+		userMap:         userMap,
+		authorizer:      cfg.Authorizer,
+		sessionRepo:     cfg.SessionRepo,
+		reactionActions: reactionActions,
+		publicURL:       strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		threads:         threads,
+		dispatch:        cfg.Dispatch,
+		autoResume:      cfg.AutoResume,
+		tokens:          cfg.Tokens,
+		drafts:          cfg.DraftSubmitter,
+		llmURL:          llmURL,
+		llmModel:        llmModel,
+		llmToken:        llmToken,
+		llmClient:       llmClient,
+		draftReader:     cfg.DraftRegistry,
+		draftSelector:   cfg.DraftSelector,
+		latestTag:       cfg.LatestTag,
+		chatURL:         base + "/chat.postMessage",
+		openURL:         base + "/apps.connections.open",
+		githubURL:       strings.TrimRight(ghBase, "/"),
+		client:          client,
+		retryEvery:      retryEvery,
+		waitTimeout:     waitTimeout,
+		logf:            logf,
+		baseBackoff:     time.Second,
+		seen:            map[string]bool{},
 	}, nil
 }
 
@@ -567,15 +594,42 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 	case "events_api":
 		// Socket Mode wraps Events API payloads: the inner event lives
 		// under payload.event (there is no top-level "message" envelope).
+		// The event's own "type" discriminator routes it (issue #656):
+		// "reaction_added" goes to the reaction handler, "message" keeps
+		// today's path, and any other type (reaction_removed,
+		// app_mention, …) is acked and ignored.
 		var wrapper struct {
-			Event *messageEvent `json:"event"`
+			Event json.RawMessage `json:"event"`
 		}
-		if json.Unmarshal(env.Payload, &wrapper) != nil || wrapper.Event == nil {
+		if json.Unmarshal(env.Payload, &wrapper) != nil || len(wrapper.Event) == 0 {
+			ackEnvelope(map[string]any{"envelope_id": env.EnvelopeID})
+			return
+		}
+		var evType struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(wrapper.Event, &evType) != nil || evType.Type == "" {
+			// Malformed or type-less event: ack (no prior dispatch existed for
+			// it either) and drop.
 			ackEnvelope(map[string]any{"envelope_id": env.EnvelopeID})
 			return
 		}
 		ackEnvelope(map[string]any{"envelope_id": env.EnvelopeID})
-		ev := *wrapper.Event
+		if evType.Type == "reaction_added" {
+			var re reactionEvent
+			if json.Unmarshal(wrapper.Event, &re) != nil {
+				return
+			}
+			go l.runReaction(ctx, re)
+			return
+		}
+		if evType.Type != "message" {
+			return // reaction_removed and every other event type: acked and inert
+		}
+		var ev messageEvent
+		if json.Unmarshal(wrapper.Event, &ev) != nil {
+			return
+		}
 		if isBotMessage(ev) {
 			return // no self-talk loops
 		}
