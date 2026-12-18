@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -31,7 +33,7 @@ func dispatchPost(t *testing.T, h http.Handler, path, token, body string) *httpt
 }
 
 // TestInternalDispatchInertWithoutToken pins the issue #532 inert default:
-// with no --internal-dispatch-token configured, both dispatch routes answer
+// with no --internal-dispatch-token configured, all dispatch routes answer
 // 404 (as if not mounted) even with a plausible bearer, and no session is
 // created.
 func TestInternalDispatchInertWithoutToken(t *testing.T) {
@@ -49,6 +51,9 @@ func TestInternalDispatchInertWithoutToken(t *testing.T) {
 	}
 	if w := dispatchPost(t, h, "/internal/sessions/whatever/prompt", "anything", `{"prompt":"hi"}`); w.Code != http.StatusNotFound {
 		t.Fatalf("prompt without token = %d, want 404 (inert)", w.Code)
+	}
+	if w := dispatchPost(t, h, "/internal/sessions/whatever/rejoin", "anything", ``); w.Code != http.StatusNotFound {
+		t.Fatalf("rejoin without token = %d, want 404 (inert)", w.Code)
 	}
 	spawner.mu.Lock()
 	spawns := spawner.spawns
@@ -78,6 +83,8 @@ func TestInternalDispatchUnauthorized(t *testing.T) {
 		{"create wrong bearer", "/internal/sessions", "wrong", `{"size":"small"}`},
 		{"prompt without bearer", "/internal/sessions/x/prompt", "", `{"prompt":"hi"}`},
 		{"prompt wrong bearer", "/internal/sessions/x/prompt", "wrong", `{"prompt":"hi"}`},
+		{"rejoin without bearer", "/internal/sessions/x/rejoin", "", ``},
+		{"rejoin wrong bearer", "/internal/sessions/x/rejoin", "wrong", ``},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if w := dispatchPost(t, h, tc.path, tc.token, tc.body); w.Code != http.StatusUnauthorized {
@@ -350,6 +357,106 @@ func TestInternalDispatchPromptFailureKinds(t *testing.T) {
 	}
 }
 
+// seedPausedSession persists paused-session metadata straight into the
+// store, the deterministic way to pin the resume path (issue #631) without
+// a real idle-pause cycle.
+func seedPausedSession(t *testing.T, store sessions.Store, id string) {
+	t.Helper()
+	meta := sessions.Metadata{
+		SessionID: id,
+		Status:    sessions.StatusPaused,
+		StartedAt: "2026-01-01T00:00:00Z",
+		UpdatedAt: "2026-01-01T00:01:00Z",
+	}
+	b, _ := json.Marshal(meta)
+	if err := store.Put(context.Background(), sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestInternalDispatchRejoinHappyPath drives the authorized rejoin endpoint
+// (issue #631): a paused session is respawned through the Spawner and flips
+// back to active (the persisted metadata update drives the SSE broadcast,
+// exactly like the public rejoin route).
+func TestInternalDispatchRejoinHappyPath(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "paused-1")
+	w := dispatchPost(t, h, "/internal/sessions/paused-1/rejoin", "dispatch-secret", ``)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rejoin status = %d: %s", w.Code, w.Body.String())
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("rejoined metadata = %+v, want status active", meta)
+	}
+	spec := spawner.waitSpawned(t, "paused-1")
+	if spec.SessionID != "paused-1" {
+		t.Fatalf("spawn spec = %+v, want the paused session id", spec)
+	}
+	// The active transition is persisted (what broadcastSessionUpdate emits).
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("paused-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved sessions.Metadata
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Status != sessions.StatusActive {
+		t.Fatalf("saved metadata = %+v, want status active after rejoin", saved)
+	}
+
+	// Unknown session: 404.
+	if w := dispatchPost(t, h, "/internal/sessions/nope/rejoin", "dispatch-secret", ``); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown session rejoin = %d, want 404", w.Code)
+	}
+	// Closed session: 409 (fork it instead).
+	seedClosedSession(t, store, "closed-rejoin")
+	if w := dispatchPost(t, h, "/internal/sessions/closed-rejoin/rejoin", "dispatch-secret", ``); w.Code != http.StatusConflict {
+		t.Fatalf("closed session rejoin = %d, want 409", w.Code)
+	}
+	// Automated CI session: 409.
+	automated, err := json.Marshal(sessions.Metadata{SessionID: "ci-rejoin", Status: sessions.StatusPaused, SessionKind: sessions.KindReview})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey("ci-rejoin"), automated, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	if w := dispatchPost(t, h, "/internal/sessions/ci-rejoin/rejoin", "dispatch-secret", ``); w.Code != http.StatusConflict {
+		t.Fatalf("automated session rejoin = %d, want 409", w.Code)
+	}
+}
+
+// TestInternalDispatchRejoinNoSpawner503 pins the fail-closed contract on
+// the rejoin dispatch route: a server without a Spawner (the ingestor's own
+// wiring shape with no --web-internal-url) answers 503, which the Slack
+// auto-resume path falls back to the resume link on.
+func TestInternalDispatchRejoinNoSpawner503(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+	seedPausedSession(t, store, "paused-no-spawner")
+	if w := dispatchPost(t, h, "/internal/sessions/paused-no-spawner/rejoin", "dispatch-secret", ``); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("rejoin without spawner = %d, want 503", w.Code)
+	}
+}
+
 // dispatchCodeOf extracts the "code" field of a dispatch response body.
 func dispatchCodeOf(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
@@ -580,6 +687,25 @@ func TestDispatchClientInProcess(t *testing.T) {
 	if !errors.As(err, &de) || de.Status != http.StatusConflict {
 		t.Fatalf("closed session err = %v, want a 409 DispatchError", err)
 	}
+	if !errors.As(err, &de) || de.SessionStatus != string(sessions.StatusClosed) {
+		t.Fatalf("closed session err = %v, want SessionStatus %q (issue #631 resume gate)", err, sessions.StatusClosed)
+	}
+
+	// Auto-resume parity (issue #631): a paused session resumes in-process
+	// (respawned and active again); error mapping matches the HTTP path.
+	seedPausedSession(t, store, "paused-inproc")
+	if err := client.ResumeSession(context.Background(), "paused-inproc"); err != nil {
+		t.Fatalf("in-process resume: %v", err)
+	}
+	spawner.waitSpawned(t, "paused-inproc")
+	err = client.ResumeSession(context.Background(), "nope")
+	if !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("unknown session resume err = %v, want a 404 DispatchError", err)
+	}
+	err = client.ResumeSession(context.Background(), "closed-1")
+	if !errors.As(err, &de) || de.Status != http.StatusConflict {
+		t.Fatalf("closed session resume err = %v, want a 409 DispatchError", err)
+	}
 }
 
 // TestDispatchClientRemote drives the split-topology path: DispatchClient
@@ -609,10 +735,22 @@ func TestDispatchClientRemote(t *testing.T) {
 	// (issue #602): the settle write must not race directory removal.
 	srv.WaitProvisions()
 
+	// Auto-resume over the remote path (issue #631): a paused session
+	// resumes through the bearer-authenticated rejoin hop; unknown sessions
+	// relay the hub's 404.
+	seedPausedSession(t, store, "paused-remote")
+	if err := client.ResumeSession(context.Background(), "paused-remote"); err != nil {
+		t.Fatalf("remote resume: %v", err)
+	}
+	spawner.waitSpawned(t, "paused-remote")
+	var de *hub.DispatchError
+	if err := client.ResumeSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("remote unknown resume err = %v, want a 404 DispatchError", err)
+	}
+
 	// Wrong token on the remote path: 401 DispatchError.
 	bad := hub.NewDispatchClient(srv, webSrv.URL, "wrong")
 	_, err = bad.CreateSession(context.Background(), hub.DispatchCreateRequest{Size: "small"})
-	var de *hub.DispatchError
 	if !errors.As(err, &de) || de.Status != http.StatusUnauthorized {
 		t.Fatalf("remote wrong-token err = %v, want a 401 DispatchError", err)
 	}
@@ -632,5 +770,400 @@ func TestDispatchClientRemote(t *testing.T) {
 	_, err = inert.CreateSession(context.Background(), hub.DispatchCreateRequest{Size: "small"})
 	if !errors.As(err, &de) || de.Status != http.StatusNotFound {
 		t.Fatalf("remote inert-web err = %v, want a 404 DispatchError", err)
+	}
+}
+
+// gatedSpawner blocks the first Spawn for the given session until the test
+// releases it, so two concurrent rejoins overlap inside Spawn exactly like
+// two rapid Slack thread replies do (PR #635 review).
+type gatedSpawner struct {
+	fakeSpawner
+	mu        sync.Mutex
+	calls     int
+	firstSeen chan struct{}
+	release   chan struct{}
+}
+
+func (g *gatedSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, error) {
+	g.mu.Lock()
+	g.calls++
+	first := g.calls == 1
+	g.mu.Unlock()
+	if first {
+		close(g.firstSeen)
+		<-g.release
+	}
+	return g.fakeSpawner.Spawn(ctx, spec)
+}
+
+// TestConcurrentRejoinSerializesSpawn pins the per-session rejoin lock
+// (PR #635 review): two overlapping rejoins of the same paused session —
+// the auto-resume path makes this routine, not exceptional — must not
+// double-spawn. The loser queues on the keyed mutex and, once the winner's
+// Spawn has completed, observes the session as running and skips its own
+// Spawn.
+func TestConcurrentRejoinSerializesSpawn(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &gatedSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		firstSeen:   make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "race-1")
+
+	type result struct{ code int }
+	done := make(chan result, 2)
+	go func() {
+		w := dispatchPost(t, h, "/internal/sessions/race-1/rejoin", "dispatch-secret", ``)
+		done <- result{w.Code}
+	}()
+	<-sp.firstSeen // winner is inside Spawn; loser starts now, mid-spawn
+	go func() {
+		w := dispatchPost(t, h, "/internal/sessions/race-1/rejoin", "dispatch-secret", ``)
+		done <- result{w.Code}
+	}()
+	// Give the loser a head start to reach (unserialized) Spawn before the
+	// winner completes; with the keyed lock it parks on the mutex instead.
+	time.Sleep(50 * time.Millisecond)
+	close(sp.release)
+
+	for i := 0; i < 2; i++ {
+		r := <-done
+		if r.code != http.StatusOK {
+			t.Fatalf("concurrent rejoin status = %d, want 200", r.code)
+		}
+	}
+	sp.mu.Lock()
+	calls := sp.calls
+	sp.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("Spawn calls = %d, want 1 (second rejoin must observe the running session, not race it)", calls)
+	}
+}
+
+// TestRejoinAbortsIfClosedDuringSpawn pins the guarded rejoin transition
+// (PR #635 review): a close that commits while the rejoin's Spawn is in
+// flight must not be overwritten by a blind Status=active upsert. The
+// rejoin aborts with 409, the closed row survives, and the sandbox spawned
+// during the window is stopped instead of left orphaned.
+func TestRejoinAbortsIfClosedDuringSpawn(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &gatedSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		firstSeen:   make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "close-mid-spawn")
+
+	type result struct {
+		code int
+		body string
+	}
+	done := make(chan result, 1)
+	go func() {
+		w := dispatchPost(t, h, "/internal/sessions/close-mid-spawn/rejoin", "dispatch-secret", ``)
+		done <- result{w.Code, w.Body.String()}
+	}()
+	<-sp.firstSeen // rejoin is inside Spawn; close now commits underneath it
+
+	// A paused session has no live endpoint, so close finalizes the row
+	// directly through the state layer.
+	creq := httptest.NewRequest(http.MethodPost, "/api/sessions/close-mid-spawn/close", nil)
+	creq.Host = "localhost"
+	creq.Header.Set("Content-Type", "application/json")
+	cw := httptest.NewRecorder()
+	h.ServeHTTP(cw, creq)
+	if cw.Code != http.StatusOK {
+		t.Fatalf("close during spawn window status = %d, want 200: %s", cw.Code, cw.Body.String())
+	}
+
+	close(sp.release)
+
+	r := <-done
+	if r.code != http.StatusConflict {
+		t.Fatalf("rejoin status = %d, want 409: %s", r.code, r.body)
+	}
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("close-mid-spawn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusClosed {
+		t.Fatalf("persisted status = %s, want closed (rejoin must not resurrect a session closed during its spawn window)", meta.Status)
+	}
+	if sp.Running("close-mid-spawn") {
+		t.Fatal("sandbox left running after the aborted rejoin; expected it stopped")
+	}
+}
+
+// cancelStrictStateStore simulates a ctx-aware store backend (the real
+// PostgresStateStore begins its transaction with the caller's ctx): an
+// already-cancelled ctx aborts the update instead of succeeding like the
+// blob store does. Used to pin that the rejoin's final commit is detached
+// from request cancellation (PR #635 follow-up review).
+type cancelStrictStateStore struct {
+	state.SessionStateStore
+}
+
+func (c cancelStrictStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.SessionStateStore.Update(ctx, id, fn)
+}
+
+// TestRejoinCommitsActiveDespiteClientCancel pins the PR #635 follow-up
+// review fix: the final post-Spawn active transition (and the orphan-stop
+// abort branch) commit on a context detached from the request, so an HTTP
+// client that disconnects mid-Spawn cannot fail the guarded Update — which
+// would otherwise strand the freshly spawned sandbox with stale 'paused'
+// metadata (and no Stop, since a canceled ctx is not a rejoinError).
+func TestRejoinCommitsActiveDespiteClientCancel(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &gatedSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		firstSeen:   make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                 store,
+		StateStore:            cancelStrictStateStore{state.NewBlobStateStore(store)},
+		Spawner:               sp,
+		InternalDispatchToken: "dispatch-secret",
+	})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "cancel-mid-spawn")
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	req := httptest.NewRequest(http.MethodPost, "/internal/sessions/cancel-mid-spawn/rejoin", strings.NewReader("")).WithContext(reqCtx)
+	req.Host = "127.0.0.1:8787"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer dispatch-secret")
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(w, req)
+	}()
+
+	<-sp.firstSeen // rejoin is inside Spawn; the HTTP client disconnects now
+	cancelReq()
+	close(sp.release)
+	<-done
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("rejoin after client disconnect status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("cancel-mid-spawn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("persisted status = %s, want active (client disconnect must not strand the spawned sandbox at paused)", meta.Status)
+	}
+	if !sp.Running("cancel-mid-spawn") {
+		t.Fatal("sandbox not running after successful rejoin")
+	}
+}
+
+// TestRejoinPreservesConcurrentMetadataUpdate pins the read-modify-write
+// final transition (PR #635 review): metadata committed during the
+// multi-second Spawn window (here a linkage-only settings PATCH) must
+// survive the active transition instead of being reverted to the rejoin's
+// stale snapshot.
+func TestRejoinPreservesConcurrentMetadataUpdate(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &gatedSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		firstSeen:   make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "patch-mid-spawn")
+
+	type result struct {
+		code int
+		body string
+	}
+	done := make(chan result, 1)
+	go func() {
+		w := dispatchPost(t, h, "/internal/sessions/patch-mid-spawn/rejoin", "dispatch-secret", ``)
+		done <- result{w.Code, w.Body.String()}
+	}()
+	<-sp.firstSeen // rejoin is inside Spawn; a settings PATCH lands underneath it
+
+	sreq := httptest.NewRequest(http.MethodPost, "/api/sessions/patch-mid-spawn/settings", strings.NewReader(`{"issue_number":42}`))
+	sreq.Host = "localhost"
+	sreq.Header.Set("Content-Type", "application/json")
+	sw := httptest.NewRecorder()
+	h.ServeHTTP(sw, sreq)
+	if sw.Code != http.StatusOK {
+		t.Fatalf("settings PATCH during spawn window status = %d, want 200: %s", sw.Code, sw.Body.String())
+	}
+
+	close(sp.release)
+
+	r := <-done
+	if r.code != http.StatusOK {
+		t.Fatalf("rejoin status = %d, want 200: %s", r.code, r.body)
+	}
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("patch-mid-spawn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.IssueNumber != 42 {
+		t.Fatalf("persisted issue_number = %d, want 42 (rejoin reverted a concurrent metadata update)", meta.IssueNumber)
+	}
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("persisted status = %s, want active", meta.Status)
+	}
+}
+
+// teardownSpawner simulates the pause-teardown window: a session whose row
+// is already persisted as paused while its sandbox is still up (the daemon
+// uploaded status=paused and called onShutdown, but the pod has not been
+// reaped yet, so Running is still true). exitOnWait makes WaitExit reap the
+// pod, simulating the pod finishing its exit inside the grace window.
+type teardownSpawner struct {
+	fakeSpawner
+	mu         sync.Mutex
+	spawnedBy  map[string]int
+	exitOnWait map[string]bool
+}
+
+func (t *teardownSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, error) {
+	t.mu.Lock()
+	t.spawnedBy[spec.SessionID]++
+	t.mu.Unlock()
+	return t.fakeSpawner.Spawn(ctx, spec)
+}
+
+func (t *teardownSpawner) WaitExit(ctx context.Context, id string) {
+	if t.exitOnWait[id] {
+		t.mu.Lock()
+		delete(t.fakeSpawner.running, id)
+		t.mu.Unlock()
+	}
+}
+
+// TestRejoinPausedPodShuttingDown pins the pause-teardown guard (PR #635
+// escalated review): during the window between the daemon uploading
+// status=paused (+ onShutdown) and the pod actually dying, rejoin must NOT
+// report or persist active on the dying daemon — that would send the UI and
+// the Slack auto-resume path straight into a daemon that 409s the prompt.
+// While the pod is still up, the rejoin fails with 503 (Slack auto-resume
+// falls back to the resume link instead of posting a misleading
+// "Resumed… could not be delivered" message); once the pod has exited, the
+// normal respawn path takes over.
+func TestRejoinPausedPodShuttingDown(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &teardownSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		spawnedBy:   map[string]int{},
+		exitOnWait:  map[string]bool{"teardown-exiting": true},
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	// still-up: paused row + pod that never exits within the grace window.
+	seedPausedSession(t, store, "teardown-still-up")
+	sp.mu.Lock()
+	sp.fakeSpawner.running["teardown-still-up"] = true
+	sp.mu.Unlock()
+	// exiting: paused row + pod that exits during the grace window.
+	seedPausedSession(t, store, "teardown-exiting")
+	sp.mu.Lock()
+	sp.fakeSpawner.running["teardown-exiting"] = true
+	sp.mu.Unlock()
+
+	w := dispatchPost(t, h, "/internal/sessions/teardown-still-up/rejoin", "dispatch-secret", ``)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("rejoin of paused session with live pod = %d, want 503 (must not report active on a shutting-down daemon): %s", w.Code, w.Body.String())
+	}
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("teardown-still-up"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusPaused {
+		t.Fatalf("persisted status = %s, want paused (rejoin must not flip a teardown-window row to active)", meta.Status)
+	}
+
+	// Once the pod has actually exited, the normal respawn path runs and
+	// commits the guarded active transition.
+	w = dispatchPost(t, h, "/internal/sessions/teardown-exiting/rejoin", "dispatch-secret", ``)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rejoin after pod exited = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var rejoined sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &rejoined); err != nil {
+		t.Fatal(err)
+	}
+	if rejoined.Status != sessions.StatusActive {
+		t.Fatalf("rejoined metadata = %+v, want status active", rejoined)
+	}
+	raw, err = store.Get(context.Background(), sessions.MetadataKey("teardown-exiting"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("persisted status = %s, want active after respawn", meta.Status)
+	}
+
+	sp.mu.Lock()
+	spawnedBy := sp.spawnedBy
+	sp.mu.Unlock()
+	if spawnedBy["teardown-still-up"] != 0 {
+		t.Fatalf("Spawn called for the still-up teardown-window session (%d), want 0", spawnedBy["teardown-still-up"])
+	}
+	if spawnedBy["teardown-exiting"] != 1 {
+		t.Fatalf("Spawn calls for the exited session = %d, want 1", spawnedBy["teardown-exiting"])
 	}
 }

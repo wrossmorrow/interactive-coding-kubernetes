@@ -301,6 +301,16 @@ type Server struct {
 	// notifier is the opt-in outbound Slack notifier (issue #504); nil =
 	// disabled (no sink configured: no goroutine, no outbound traffic).
 	notifier *notify.Notifier
+
+	// rejoinMu guards rejoinLocks, the per-session keyed mutexes that
+	// serialize rejoinSession (PR #635 review): auto-resume makes
+	// concurrent rejoins of the same paused session routine, and an
+	// unserialized pair double-spawns (PodSpawner preflight force-deletes
+	// the winner's ContainerCreating pod; LocalSpawner leaks the first
+	// process). Entries are keyed by session id and never removed: the
+	// hub holds one small mutex per session id it ever rejoins.
+	rejoinMu    sync.Mutex
+	rejoinLocks map[string]*sync.Mutex
 }
 
 // NewServer creates a session-hub Server.
@@ -453,6 +463,7 @@ func NewServer(cfg Config) *Server {
 		deploymentIngestToken:    strings.TrimSpace(cfg.DeploymentIngestToken),
 		internalDispatchToken:    strings.TrimSpace(cfg.InternalDispatchToken),
 		webInternalURL:           strings.TrimRight(strings.TrimSpace(cfg.WebInternalURL), "/"),
+		rejoinLocks:              map[string]*sync.Mutex{},
 	}
 	if kinds := parseAutoRerunKinds(cfg.AutoRerunKinds); len(kinds) > 0 {
 		switch {
@@ -687,10 +698,11 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/archive", s.handleInternalArchive)
 	mux.HandleFunc("POST /internal/deployments", s.handleInternalDeployment)
 	mux.HandleFunc("POST /internal/sessions/{id}/events", s.handleInternalSessionEvents)
-	// Internal session dispatch (issue #532): bearer-gated create/prompt
+	// Internal session dispatch (issue #532): bearer-gated create/prompt/rejoin
 	// for the ingestor tier; inert (404) without --internal-dispatch-token.
 	mux.HandleFunc("POST /internal/sessions", s.handleInternalDispatchCreate)
 	mux.HandleFunc("POST /internal/sessions/{id}/prompt", s.handleInternalDispatchPrompt)
+	mux.HandleFunc("POST /internal/sessions/{id}/rejoin", s.handleInternalDispatchRejoin)
 	mux.HandleFunc("GET /internal/analyst/sessions", s.handleAnalystListSessions)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/transcript", s.handleAnalystGetTranscript)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/metrics", s.handleAnalystGetMetrics)
@@ -1734,7 +1746,25 @@ func (s *Server) handleGetPatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRejoinSession(w http.ResponseWriter, r *http.Request) {
+	s.rejoinDaemonSession(w, r)
+}
+
+// rejoinDaemonSession is the rejoin core shared by the public
+// /api/sessions/{id}/rejoin handler and the internal dispatch surface
+// (issue #631): same guards (closed/automated 409, starting 409, no-spawner
+// 503, pause-teardown 503), same rejoinSession spawn + active transition +
+// broadcast.
+func (s *Server) rejoinDaemonSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if id == "" {
+		// In-process dispatch path: ServeMux never populated the path value
+		// (there is no mux hop), so recover the session id from the URL.
+		id = dispatchPathID(r.URL.Path)
+	}
+	if id == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+		return
+	}
 	meta, err := s.loadMetadata(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, sessions.ErrNotFound) {
@@ -1763,27 +1793,108 @@ func (s *Server) handleRejoinSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session rejoin is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
-	if s.spawner.Running(id) {
-		meta.Status = sessions.StatusActive
-		meta.Running = true
-		writeJSON(w, http.StatusOK, meta)
-		return
-	}
-
+	// No pre-lock spawner.Running shortcut here (PR #635 review): the
+	// live-pod fast path must run under the per-session rejoin lock inside
+	// rejoinSession, where a paused row with a still-up (shutting-down) pod
+	// is handled instead of blindly reporting active and skipping the
+	// guarded persistence.
 	rejoined, err := s.rejoinSession(r.Context(), meta)
 	if err != nil {
+		var re *rejoinError
+		if errors.As(err, &re) {
+			writeJSON(w, re.status, map[string]any{"success": false, "error": re.msg})
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, rejoined)
 }
 
+// rejoinError is a rejoin eligibility failure detected inside the locked
+// rejoin critical section (metadata changed after the handler's initial
+// snapshot): it carries the HTTP status the handler should surface instead
+// of the generic 502 used for Spawn/IO failures.
+type rejoinError struct {
+	status int
+	msg    string
+}
+
+func (e *rejoinError) Error() string { return e.msg }
+
+// lockRejoin acquires the per-session rejoin mutex for id and returns its
+// release func. Concurrent rejoins of the same session (public API, internal
+// dispatch, Slack auto-resume, wake delivery) queue on it so the loser
+// re-evaluates spawner.Running after the winner's Spawn has completed
+// instead of racing it into a double-spawn.
+func (s *Server) lockRejoin(id string) func() {
+	s.rejoinMu.Lock()
+	mu, ok := s.rejoinLocks[id]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.rejoinLocks[id] = mu
+	}
+	s.rejoinMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*sessions.Metadata, error) {
 	id := meta.SessionID
+	// Serialize per session (PR #635 review): the Running check below is
+	// only meaningful under this lock — two callers could otherwise both
+	// see "not running" and both reach Spawn.
+	unlock := s.lockRejoin(id)
+	defer unlock()
+	// Re-validate under the lock (PR #635 review): callers load their
+	// metadata snapshot before their own guards run, so a close or another
+	// metadata write may have committed since. Reload the row and re-check
+	// eligibility so this critical section can't spawn for a session that
+	// closed (or became automated/starting) in the interim.
+	fresh, err := s.loadMetadata(ctx, id)
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			return nil, &rejoinError{status: http.StatusNotFound, msg: "session not found"}
+		}
+		return nil, err
+	}
+	meta = fresh
+	switch {
+	case meta.Status == sessions.StatusClosed:
+		return nil, &rejoinError{status: http.StatusConflict, msg: "cannot rejoin closed session; fork it instead"}
+	case meta.SessionKind.IsAutomated():
+		return nil, &rejoinError{status: http.StatusConflict, msg: "cannot rejoin automated CI session; fork it instead"}
+	case meta.Status == sessions.StatusStarting:
+		return nil, &rejoinError{status: http.StatusConflict, msg: "session is still provisioning; wait for it to become active or paused"}
+	}
 	if s.spawner.Running(id) {
-		meta.Status = sessions.StatusActive
-		meta.Running = true
-		return meta, nil
+		if meta.Status != sessions.StatusPaused {
+			// Live and healthy (active, or needs-attention with a live
+			// pod): commit the active transition through the same guarded
+			// read-modify-write Update used post-Spawn instead of blindly
+			// flipping the in-memory snapshot, so concurrent metadata
+			// writes survive and a row closed under the lock is not
+			// resurrected.
+			updated, cerr := s.commitRejoinActive(context.WithoutCancel(ctx), id)
+			if cerr != nil {
+				return nil, cerr
+			}
+			return updated, nil
+		}
+		// Pause-teardown window: the daemon already uploaded status=paused
+		// and called onShutdown, but the pod has not been reaped yet, so
+		// Running is still true. Reporting (or persisting) active here
+		// would point the UI and Slack auto-resume at a dying daemon —
+		// promptDaemonSession would 409 on paused right after a "resumed"
+		// reply. Give the exiting pod a brief grace window: if it exits,
+		// fall through to the normal respawn below; if it is still up, fail
+		// with 503 so auto-resume cleanly falls back to the resume link.
+		waitCtx, cancel := context.WithTimeout(ctx, rejoinShutdownGrace)
+		s.spawner.WaitExit(waitCtx, id)
+		cancel()
+		if s.spawner.Running(id) {
+			return nil, &rejoinError{status: http.StatusServiceUnavailable, msg: "session is paused while its sandbox shuts down; try again shortly"}
+		}
 	}
 	provider, _ := meta.ModelConfig["provider"].(string)
 	modelID, _ := meta.ModelConfig["modelId"].(string)
@@ -1824,12 +1935,55 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	// and proxied requests must verify against what the pod presents.
 	s.tokens.Reconcile(id)
 
-	meta.Status = sessions.StatusActive
-	meta.Running = true
-	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	_ = s.saveMetadata(ctx, meta)
-	s.broadcastSessionUpdate(meta)
-	return meta, nil
+	// Commit the transition with a read-modify-write Update instead of a
+	// blind Save of the snapshot (PR #635 review): metadata fields committed
+	// during the multi-second Spawn window (a UI settings PATCH, wake
+	// bookkeeping) survive, and if the session closed mid-spawn the rejoin
+	// aborts — stopping the orphaned sandbox — instead of writing
+	// Status=active back over the closed row.
+	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id)
+	if err != nil {
+		var re *rejoinError
+		if errors.As(err, &re) {
+			// The just-spawned sandbox has no live metadata row to serve
+			// (deleted, or closed during the spawn window): don't leave it
+			// running orphaned. Detach from the request context so a
+			// canceled client request can't leave the sandbox running.
+			if serr := s.spawner.Stop(context.WithoutCancel(ctx), id); serr != nil {
+				log.Printf("rejoin: orphan stop after aborted spawn of %s failed: %v", id, serr)
+			}
+		}
+		return nil, err
+	}
+	s.broadcastSessionUpdate(updated)
+	return updated, nil
+}
+
+// rejoinShutdownGrace bounds how long a rejoin waits for a pod that is
+// already shutting down (the daemon has uploaded status=paused but the pod
+// has not been reaped yet) to exit before failing the rejoin instead of
+// pointing callers at the dying daemon.
+const rejoinShutdownGrace = 5 * time.Second
+
+// commitRejoinActive persists the rejoin's active transition through the
+// state layer's guarded read-modify-write Update (PR #635 review): fields
+// committed concurrently survive, and a session closed underneath the
+// rejoin aborts with 409 instead of being resurrected. Shared by the
+// post-Spawn commit and the already-running fast path.
+func (s *Server) commitRejoinActive(ctx context.Context, id string) (*sessions.Metadata, error) {
+	updatedAt := time.Now().UTC().Format(time.RFC3339)
+	return s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, &rejoinError{status: http.StatusNotFound, msg: "session not found"}
+		}
+		if existing.Status == sessions.StatusClosed {
+			return nil, &rejoinError{status: http.StatusConflict, msg: "session was closed while rejoining"}
+		}
+		existing.Status = sessions.StatusActive
+		existing.Running = true
+		existing.UpdatedAt = updatedAt
+		return existing, nil
+	})
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {

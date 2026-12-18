@@ -28,9 +28,11 @@ type fakeDispatch struct {
 	mu          sync.Mutex
 	creates     []hub.DispatchCreateRequest
 	prompts     []promptCall
+	resumes     []string
 	createErr   error
 	createNil   bool    // return (nil, nil): the defensive no-metadata path
 	promptErrs  []error // consumed in order; the last entry repeats
+	resumeErrs  []error // consumed in order; the last entry repeats
 	nextSession string
 }
 
@@ -61,6 +63,20 @@ func (f *fakeDispatch) PromptSession(_ context.Context, id, prompt string) error
 	err := f.promptErrs[0]
 	if len(f.promptErrs) > 1 {
 		f.promptErrs = f.promptErrs[1:]
+	}
+	return err
+}
+
+func (f *fakeDispatch) ResumeSession(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumes = append(f.resumes, id)
+	if len(f.resumeErrs) == 0 {
+		return nil
+	}
+	err := f.resumeErrs[0]
+	if len(f.resumeErrs) > 1 {
+		f.resumeErrs = f.resumeErrs[1:]
 	}
 	return err
 }
@@ -1459,6 +1475,150 @@ func TestThreadReplyPausedSessionGetsResumeLink(t *testing.T) {
 		}
 		return false
 	})
+}
+
+// inactivePausedErr is the hub's paused-session prompt 409 (the hub writes
+// the session status alongside the session_inactive code — the resume gate
+// issue #631 branches on).
+func inactivePausedErr() *hub.DispatchError {
+	return &hub.DispatchError{Status: http.StatusConflict, Code: hub.DispatchCodeSessionInactive, SessionStatus: "paused", Message: "session is paused; resume it before prompting"}
+}
+
+func newAutoResumeListener(t *testing.T, slackURL string, d Dispatcher, th notify.ThreadStore) *Listener {
+	return newTestListenerCfg(t, slackURL, "http://unused.invalid", d, th, &fakeTokens{}, "U1", func(c *Config) { c.AutoResume = true })
+}
+
+// TestThreadReplyAutoResumePausedDeliversPrompt pins the issue #631 happy
+// path: with AutoResume on, a paused-session 409 triggers ResumeSession and
+// the prompt is delivered through the retry loop; the thread gets a brief
+// "resuming" note instead of the resume link.
+func TestThreadReplyAutoResumePausedDeliversPrompt(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{promptErrs: []error{inactivePausedErr(), nil}}
+	l := newAutoResumeListener(t, srv.URL, d, th)
+	drive(t, l, "events_api", "e-autoresume", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "more work",
+	}))
+	waitFor(t, "prompt delivered after resume", func() bool {
+		_, p := d.snapshot()
+		return len(p) == 2 && p[1].id == "sess-9" && p[1].prompt == "more work"
+	})
+	// Allow the post-delivery goroutine log/reply path to quiesce before snapshotting Slack posts.
+	time.Sleep(50 * time.Millisecond)
+	d.mu.Lock()
+	resumes := append([]string(nil), d.resumes...)
+	d.mu.Unlock()
+	if len(resumes) != 1 || resumes[0] != "sess-9" {
+		t.Fatalf("ResumeSession calls = %v, want exactly one resume of sess-9", resumes)
+	}
+	foundNote, foundLink, foundErr := false, false, false
+	for _, p := range slack.snapshot() {
+		if p.ThreadTS != "333.444" {
+			continue
+		}
+		if strings.Contains(p.Text, "resuming") {
+			foundNote = true
+		}
+		if strings.Contains(p.Text, "Resume it:") {
+			foundLink = true
+		}
+		if strings.Contains(p.Text, "could not be delivered") {
+			foundErr = true
+		}
+	}
+	if !foundNote {
+		t.Fatal("missing in-thread resuming note")
+	}
+	if foundLink {
+		t.Fatal("resume-link reply posted despite a successful auto-resume")
+	}
+	if foundErr {
+		t.Fatal("delivery failure reply posted despite a successful auto-resume")
+	}
+}
+
+// TestThreadReplyAutoResumeFailureGetsResumeLink pins the fallback: when
+// ResumeSession fails (closed/automated/starting 409, 503 no-spawner), the
+// listener replies with the resume link exactly as before and does not
+// retry the prompt.
+func TestThreadReplyAutoResumeFailureGetsResumeLink(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{
+		promptErrs: []error{inactivePausedErr()},
+		resumeErrs: []error{&hub.DispatchError{Status: http.StatusConflict, Message: "cannot rejoin closed session; fork it instead"}},
+	}
+	l := newAutoResumeListener(t, srv.URL, d, th)
+	drive(t, l, "events_api", "e-autoresume-fail", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "more work",
+	}))
+	waitFor(t, "resume link reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if strings.Contains(p.Text, "hub.example.com/#s/sess-9") && p.ThreadTS == "333.444" {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(100 * time.Millisecond)
+	d.mu.Lock()
+	resumes := append([]string(nil), d.resumes...)
+	d.mu.Unlock()
+	if len(resumes) != 1 || resumes[0] != "sess-9" {
+		t.Fatalf("ResumeSession calls = %v, want exactly one resume attempt", resumes)
+	}
+	if _, p := d.snapshot(); len(p) != 1 {
+		t.Fatalf("prompts = %v, want only the initial (failed) forward, no retry", p)
+	}
+}
+
+// TestThreadReplyAutoResumeClosedAndUnknown: closed sessions (the hub 409
+// carries status "closed") and unknown sessions (404) never trigger a
+// resume attempt — they keep the plain link reply.
+func TestThreadReplyAutoResumeClosedAndUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  *hub.DispatchError
+	}{
+		{"closed", &hub.DispatchError{Status: http.StatusConflict, Code: hub.DispatchCodeSessionInactive, SessionStatus: "closed", Message: "session is closed; resume it before prompting"}},
+		{"unknown", &hub.DispatchError{Status: http.StatusNotFound, Message: "session not found"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			th := newMemThreads()
+			_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+			d := &fakeDispatch{promptErrs: []error{tc.err}}
+			l := newAutoResumeListener(t, srv.URL, d, th)
+			drive(t, l, "events_api", "e-"+tc.name, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "more work",
+			}))
+			waitFor(t, "link reply", func() bool {
+				for _, p := range slack.snapshot() {
+					if strings.Contains(p.Text, "hub.example.com/#s/sess-9") && p.ThreadTS == "333.444" {
+						return true
+					}
+				}
+				return false
+			})
+			time.Sleep(100 * time.Millisecond)
+			d.mu.Lock()
+			resumes := len(d.resumes)
+			prompts := append([]promptCall(nil), d.prompts...)
+			d.mu.Unlock()
+			if resumes != 0 {
+				t.Fatalf("ResumeSession called %d times, want none for a %s session", resumes, tc.name)
+			}
+			if len(prompts) != 1 {
+				t.Fatalf("prompts = %v, want only the initial forward", prompts)
+			}
+		})
+	}
 }
 
 func TestThreadReplyIgnoredForPRThreadsAndUnknownUsers(t *testing.T) {

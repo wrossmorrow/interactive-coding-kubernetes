@@ -74,6 +74,10 @@ var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 type Dispatcher interface {
 	CreateSession(ctx context.Context, req hub.DispatchCreateRequest) (*sessions.Metadata, error)
 	PromptSession(ctx context.Context, id, prompt string) error
+	// ResumeSession resumes a paused session (issue #631): used by the
+	// opt-in --slack-auto-resume path to bring a paused planner back before
+	// re-delivering a thread reply.
+	ResumeSession(ctx context.Context, id string) error
 }
 
 // TokenProvider mints GitHub API tokens; *hub.GitHubAppTokenProvider
@@ -139,6 +143,13 @@ type Config struct {
 	Threads notify.ThreadStore
 	// Dispatch creates/prompt sessions (required when enabled).
 	Dispatch Dispatcher
+	// AutoResume opts into paused-session auto-resume (issue #631): when a
+	// planner-thread reply hits the hub's paused 409 (session_inactive), the
+	// listener resumes the session and delivers the prompt through the
+	// daemon-wait retry loop instead of only replying with the resume link.
+	// Any resume failure falls back to the resume-link reply. False (the
+	// default) = today's behavior, byte-for-byte.
+	AutoResume bool
 	// Tokens mints GitHub App installation tokens for /solve and /fix
 	// comments; nil disables those two commands with a clear error.
 	Tokens TokenProvider
@@ -194,6 +205,7 @@ type Listener struct {
 	publicURL   string
 	threads     notify.ThreadStore
 	dispatch    Dispatcher
+	autoResume  bool
 	tokens      TokenProvider
 	drafts      DraftSubmitter
 	// intent-router state (issue #595): written once in New, read-only after.
@@ -346,6 +358,7 @@ func New(cfg Config) (*Listener, error) {
 		publicURL:     strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		threads:       threads,
 		dispatch:      cfg.Dispatch,
+		autoResume:    cfg.AutoResume,
 		tokens:        cfg.Tokens,
 		drafts:        cfg.DraftSubmitter,
 		llmURL:        llmURL,
@@ -1199,7 +1212,9 @@ func parseRepoKey(key string) (repo string, num int, ok bool) {
 // forwardThreadReply forwards a plain text reply inside a correlated
 // planner thread as a prompt to the live planner session (the !solve/!fix
 // message commands are intercepted before this; issue #570). Paused/closed/unknown
-// sessions get the resume deep link in-thread instead.
+// sessions get the resume deep link in-thread instead — or, with
+// AutoResume on (issue #631), a paused session is resumed and the prompt
+// delivered through the daemon-wait retry loop.
 func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 	threadTS := ev.ThreadTS
 	if threadTS == "" {
@@ -1274,6 +1289,31 @@ func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 		return
 	}
 	var de *hub.DispatchError
+	// Auto-resume (issue #631, opt-in): a paused-session 409 (the hub
+	// session_inactive code with status "paused") is resumable — bring the
+	// sandbox back and deliver the prompt through the daemon-wait loop, whose
+	// StartupTransient retries cover the post-spawn endpoint_pending/502
+	// startup window and whose fail-fast rules keep an already-delivered
+	// prompt from being duplicated. Closed sessions are terminal (the resume
+	// route 409s), unknown sessions (404) are never resumed, and any resume
+	// failure falls through to the resume-link reply below. This runs strictly
+	// after the repo-scope PermWrite gate (issue #584) above.
+	if l.autoResume && errors.As(perr, &de) && de.Status == http.StatusConflict && de.Code == hub.DispatchCodeSessionInactive && de.SessionStatus == string(sessions.StatusPaused) {
+		if rerr := l.dispatch.ResumeSession(ctx, key); rerr == nil {
+			reply("Session is paused — resuming it and delivering your reply…")
+			derr := l.waitForDaemonAndPrompt(ctx, key, prompt)
+			if derr == nil {
+				l.logf("slackbot: auto-resumed paused session %s and forwarded prompt", key)
+				return
+			}
+			// Resumed, but the prompt never landed: surface the delivery
+			// failure with the session link instead of silently dropping it.
+			l.logf("slackbot: auto-resume of %s resumed the session but prompt delivery failed", key)
+			reply("Resumed the paused session, but the prompt could not be delivered: " + derr.Error() + " Track it: " + l.sessionLink(key))
+			return
+		}
+		l.logf("slackbot: auto-resume of paused session %s failed", key)
+	}
 	if errors.As(perr, &de) && (de.Status == http.StatusConflict || de.Status == http.StatusNotFound) {
 		reply("The planner session is not accepting prompts (" + de.Message + "). Resume it: " + l.sessionLink(key))
 		return

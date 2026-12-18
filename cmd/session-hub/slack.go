@@ -68,7 +68,7 @@ func logOutboundNotifierEnabled(notifySlackURL, notifyBotToken string, notifyFil
 // outbound WebSocket dialed via apps.connections.open, so no Ingress /
 // oauth2-proxy changes are needed and the sandbox no-new-egress invariant
 // is untouched (the hub itself, not a sandbox, dials Slack's API host).
-func startSlackSocketListener(hubRole string, appToken, botToken, channel, allowedUsers, userMap, publicURL, llmEndpoint, llmModel, llmToken *string, repoScopeAuthorizer hub.RepoAuthorizer, srv *hub.Server, notifyThreads notify.ThreadStore, notifySlackURL, notifyBotToken, notifyChannel string, githubAppTokenProvider hub.TokenProvider) {
+func startSlackSocketListener(hubRole string, appToken, botToken, channel, allowedUsers, userMap, publicURL, llmEndpoint, llmModel, llmToken *string, autoResume *bool, repoScopeAuthorizer hub.RepoAuthorizer, srv *hub.Server, notifyThreads notify.ThreadStore, notifySlackURL, notifyBotToken, notifyChannel string, githubAppTokenProvider hub.TokenProvider) {
 	if !slackSocketEnabled(hubRole, *appToken, *channel) {
 		return
 	}
@@ -94,6 +94,7 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		PublicURL:      strings.TrimSpace(*publicURL),
 		Threads:        notifyThreads,
 		Dispatch:       srv.Dispatch(),
+		AutoResume:     *autoResume,
 		Tokens:         githubAppTokenProvider,
 		DraftSubmitter: srv,
 		LLMEndpoint:    strings.TrimSpace(*llmEndpoint),
@@ -110,7 +111,7 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		if slackLLMEnabled(*llmEndpoint, *llmModel) {
 			log.Printf("slack LLM features enabled (slackifier + submit-intent routing, model=%s)", strings.TrimSpace(*llmModel))
 		}
-		log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit)")
+		log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit; auto-resume=%t)", *autoResume)
 	}
 }
 
