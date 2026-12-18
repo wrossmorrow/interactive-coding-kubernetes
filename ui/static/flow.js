@@ -456,10 +456,13 @@ function buildFlowDAG(boardData, repo, opts) {
 
   // Audits: match "Pre-release audit (prevTag..HEAD)" to the release whose
   // immediately preceding tag is prevTag; an audit whose target release
-  // collapsed out of the window is dropped with it. Without a usable title
+  // collapsed out of the window is dropped with it. A prevTag missing from a
+  // non-empty hub tag list (the base tag aged off) is likewise dropped as a
+  // historical audit — never sunk into Unreleased. Without a usable title
   // range, fall back to the audit timestamp falling between the tag
   // immediately preceding a shown release and that release (only when the
-  // hub published dates for both); otherwise the audit is Unreleased.
+  // hub published dates for both); an audit older than the oldest shown
+  // release's publish date is dropped instead; otherwise Unreleased.
   const addAuditNode = (s, c, epoch) => {
     const sid = String(s.session_id || "").trim();
     const name = String(s.session_name || "").trim();
@@ -475,15 +478,22 @@ function buildFlowDAG(boardData, repo, opts) {
     const sid = String(s.session_id || "").trim();
     if (!sid || nodeById.has(`audit:${sid}`)) continue;
     const prevTag = flowAuditPrevTag(s);
-    if (prevTag && tagIdxNewestFirst.has(prevTag)) {
-      const newerIdx = tagIdxNewestFirst.get(prevTag) - 1; // tag immediately newer than prevTag
-      if (newerIdx >= 0) {
-        const newer = tagOrder[newerIdx];
-        if (epochIdxByTag.has(newer.tag)) addAuditNode(s, c, epochIdxByTag.get(newer.tag));
-        continue; // windowed-out target: drop the audit with its release
+    if (prevTag) {
+      if (tagIdxNewestFirst.has(prevTag)) {
+        const newerIdx = tagIdxNewestFirst.get(prevTag) - 1; // tag immediately newer than prevTag
+        if (newerIdx >= 0) {
+          const newer = tagOrder[newerIdx];
+          if (epochIdxByTag.has(newer.tag)) addAuditNode(s, c, epochIdxByTag.get(newer.tag));
+          continue; // windowed-out target: drop the audit with its release
+        }
+      } else if (tagOrder.length) {
+        continue; // base tag aged off the hub tag list: drop the historical audit
       }
     }
     const ts = String(s.started_at || s.updated_at || "").trim();
+    // Older than the oldest shown release's publish date: historical audit,
+    // not part of the current open wave (only when that date is published).
+    if (ts && epochList.length && epochList[0].publishedAt && ts < epochList[0].publishedAt) continue;
     let epoch = -1;
     if (ts) {
       for (let k = 0; k < epochList.length; k++) {

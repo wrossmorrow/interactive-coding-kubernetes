@@ -8841,10 +8841,10 @@ test("buildFlowDAG matches a Pre-release Audit to its release with pr_to_audit +
 
 test("buildFlowDAG places Unreleased audit nodes in a rank with finite geometry", async () => {
   const env = await flowModelEnv();
-  // An audit whose prev tag falls outside the exposed window (no published_at
-  // fallback possible) lands in the Unreleased region and must still be
-  // placed: finite box, an Unreleased epoch spanning it, valid edge coords.
-  const audit = { session_id: "s_audit_unrel", session_kind: "planner", session_name: "Pre-release audit (v0.9.0..HEAD)", status: "closed", archived: false, started_at: "2025-01-02T00:00:00Z" };
+  // A rangeless audit (no ..HEAD range, no prev tag to match) legitimately
+  // lands in the Unreleased region and must still be placed: finite box, an
+  // Unreleased epoch spanning it, valid edge coords.
+  const audit = { session_id: "s_audit_unrel", session_kind: "planner", session_name: "Pre-release audit (HEAD)", status: "closed", archived: false, started_at: "2025-01-02T00:00:00Z" };
   const board = {
     tags: { "alpha/repo": [{ tag: "v1.0.0", name: "v1.0.0", published_at: "", html_url: "" }] },
     cards: [
@@ -8855,7 +8855,7 @@ test("buildFlowDAG places Unreleased audit nodes in a rank with finite geometry"
   const d = flowDAG(env, board, "alpha/repo");
   const audits = flowNodesOf(d, "audit");
   assert.equal(audits.length, 1);
-  assert.equal(audits[0].epoch, -1, "audit with an unexposed prev tag is Unreleased");
+  assert.equal(audits[0].epoch, -1, "rangeless audit is Unreleased");
   assert.ok(Number.isFinite(audits[0].x) && Number.isFinite(audits[0].y) && audits[0].w > 0 && audits[0].h > 0, "audit node gets finite geometry");
   assert.ok(Number.isInteger(audits[0].rank), "audit node is placed into a rank");
   const unrel = d.epochs.find((e) => e.unreleased);
@@ -8865,6 +8865,59 @@ test("buildFlowDAG places Unreleased audit nodes in a rank with finite geometry"
   for (const e of d.edges) {
     assert.ok([e.x1, e.y1, e.x2, e.y2].every(Number.isFinite), `edge ${e.id} has finite coordinates`);
   }
+});
+
+test("buildFlowDAG drops historical audits aged off the tag list instead of sinking them into Unreleased", async () => {
+  const env = await flowModelEnv();
+  const tags = [
+    { tag: "v1.1.0", name: "v1.1.0", published_at: "2025-01-03T00:00:00Z", html_url: "" },
+    { tag: "v1.0.0", name: "v1.0.0", published_at: "2025-01-01T00:00:00Z", html_url: "" },
+  ];
+  // 1) prevTag absent from a non-empty hub tag list (base tag aged off the
+  // hub tag list): dropped, not placed in Unreleased. started_at is newer
+  // than the oldest shown publish date, so only the aged-off-base-tag rule
+  // can drop it; the merged PRs fan straight into pr_to_release edges.
+  const agedOff = { session_id: "s_aged", session_kind: "planner", session_name: "Pre-release audit (v0.9.0..HEAD)", status: "closed", archived: false, started_at: "2025-01-02T00:00:00Z" };
+  const d1 = flowDAG(env, {
+    tags: { "alpha/repo": tags },
+    cards: [
+      Object.assign(flowMerged(21, "2025-01-02T00:00:00Z", "v1.1.0"), { sessions: [agedOff] }),
+      flowMerged(22, "2025-01-02T00:00:00Z", "v1.1.0"),
+    ],
+  }, "alpha/repo");
+  assert.equal(flowNodesOf(d1, "audit").length, 0, "audit against an aged-off base tag is dropped");
+  assert.equal(flowEdgesOf(d1, "pr_to_audit").length, 0, "no pr_to_audit edges for a dropped audit");
+  assert.equal(flowEdgesOf(d1, "pr_to_release").length, 2, "merged PRs fan straight into their release");
+
+  // 2) Rangeless audit whose timestamp predates the oldest shown release's
+  // published_at: dropped as historical, not sunk into Unreleased.
+  const stale = { session_id: "s_stale", session_kind: "planner", session_name: "Pre-release audit (HEAD)", status: "closed", archived: false, started_at: "2024-12-01T00:00:00Z" };
+  const d2 = flowDAG(env, {
+    tags: { "alpha/repo": tags },
+    cards: [Object.assign(flowMerged(23, "2025-01-02T00:00:00Z", "v1.1.0"), { sessions: [stale] })],
+  }, "alpha/repo");
+  assert.equal(flowNodesOf(d2, "audit").length, 0, "audit older than the oldest shown release is dropped");
+  assert.equal(flowEdgesOf(d2, "pr_to_release").length, 1, "its PR fans straight into the release");
+
+  // Controls: with no hub tag list and no release-tagged cards, the drop
+  // stays inert — the audit is kept in the Unreleased epoch.
+  const freeAudit = { session_id: "s_free", session_kind: "planner", session_name: "Pre-release audit (v0.9.0..HEAD)", status: "closed", archived: false, started_at: "2024-12-01T00:00:00Z" };
+  const d3 = flowDAG(env, {
+    cards: [Object.assign(flowMerged(24, "2025-01-02T00:00:00Z", null), { sessions: [freeAudit] })],
+  }, "alpha/repo");
+  const audits3 = flowNodesOf(d3, "audit");
+  assert.equal(audits3.length, 1, "no tag list anywhere: the drop stays inert");
+  assert.equal(audits3[0].epoch, -1, "kept audit lands in the Unreleased epoch");
+
+  // Control: prevTag IS listed — the audit still places in its release epoch.
+  const listed = { session_id: "s_listed", session_kind: "planner", session_name: "Pre-release audit (v1.0.0..HEAD)", status: "closed", archived: false, started_at: "2025-01-02T00:00:00Z" };
+  const d4 = flowDAG(env, {
+    tags: { "alpha/repo": tags },
+    cards: [Object.assign(flowMerged(25, "2025-01-02T00:00:00Z", "v1.1.0"), { sessions: [listed] })],
+  }, "alpha/repo");
+  const audits4 = flowNodesOf(d4, "audit");
+  assert.equal(audits4.length, 1, "listed prevTag audit is kept");
+  assert.equal(audits4[0].epoch, 1, "listed prevTag audit places in its release epoch");
 });
 
 test("buildFlowDAG produces depends_on edges with topological Unreleased ranks and survives blocked_by cycles", async () => {
