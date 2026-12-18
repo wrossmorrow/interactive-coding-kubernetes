@@ -1137,7 +1137,10 @@ func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
 // metadata.json flushes that omit author.
 func TestMergeHubMetadataPreservesAuthor(t *testing.T) {
 	t.Parallel()
-	const sid = "sess-author-flush-1"
+	const (
+		sid         = "sess-author-flush-1"
+		sidNoAuthor = "sess-author-flush-2"
+	)
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1150,10 +1153,16 @@ func TestMergeHubMetadataPreservesAuthor(t *testing.T) {
 		Branch:      "feat/author-flush",
 		Author:      "alice",
 	})
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   sidNoAuthor,
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		Author:      "",
+	})
 	srv := hub.NewServer(hub.Config{
 		Store: store,
 		TokenLookup: func(id string) (string, bool) {
-			if id == sid {
+			if id == sid || id == sidNoAuthor {
 				return "tok-author-flush", true
 			}
 			return "", false
@@ -1162,7 +1171,23 @@ func TestMergeHubMetadataPreservesAuthor(t *testing.T) {
 	ts := httptest.NewServer(srv.Routes())
 	defer ts.Close()
 
-	b, _ := json.Marshal(map[string]any{
+	putMeta := func(target string, payload map[string]any) {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+target+"/objects/metadata.json", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer tok-author-flush")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ingest %s status = %d", target, resp.StatusCode)
+		}
+	}
+
+	putMeta(sid, map[string]any{
 		"session_id":   sid,
 		"session_kind": "interactive",
 		"status":       "active",
@@ -1170,20 +1195,29 @@ func TestMergeHubMetadataPreservesAuthor(t *testing.T) {
 		"branch":       "feat/author-flush",
 		"head_sha":     "newsha",
 	})
-	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+sid+"/objects/metadata.json", bytes.NewReader(b))
-	req.Header.Set("Authorization", "Bearer tok-author-flush")
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("ingest status = %d", resp.StatusCode)
+	if got := storedMeta(t, store, sid); got.Author != "alice" {
+		t.Fatalf("after empty-author daemon flush: Author = %q, want %q", got.Author, "alice")
 	}
 
-	got := storedMeta(t, store, sid)
-	if got.Author != "alice" {
-		t.Fatalf("after daemon flush: Author = %q, want %q", got.Author, "alice")
+	putMeta(sid, map[string]any{
+		"session_id":   sid,
+		"session_kind": "interactive",
+		"status":       "active",
+		"repo":         "wrossmorrow/k8s-agents",
+		"branch":       "feat/author-flush",
+		"author":       "mallory",
+	})
+	if got := storedMeta(t, store, sid); got.Author != "alice" {
+		t.Fatalf("after forged-author daemon flush: Author = %q, want %q", got.Author, "alice")
+	}
+
+	putMeta(sidNoAuthor, map[string]any{
+		"session_id":   sidNoAuthor,
+		"session_kind": "interactive",
+		"status":       "active",
+		"author":       "mallory",
+	})
+	if got := storedMeta(t, store, sidNoAuthor); got.Author != "" {
+		t.Fatalf("daemon flush stamped Author = %q on authorless session, want empty", got.Author)
 	}
 }
