@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -246,6 +247,12 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	if existing.Status == sessions.StatusNeedsAttention && incoming.Status != sessions.StatusClosed {
 		incoming.Status = sessions.StatusNeedsAttention
 	}
+	// Hub-recorded pre-release audit verdict (issue #638) is authoritative:
+	// planner daemon flushes never carry a verdict, so an empty incoming value
+	// must not wipe the verdict recorded at turn-end ingest.
+	if incoming.Verdict == "" && existing.Verdict != "" {
+		incoming.Verdict = existing.Verdict
+	}
 	// Hub/archive-owned wip-patch linkage is authoritative: a later daemon
 	// flush must not drop it off the session record.
 	if existing.HasWipPatch {
@@ -401,12 +408,37 @@ func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "published": false})
 		return
 	}
-	b, err := json.Marshal(map[string]any{
+	// Issue #638: for pre-release audit sessions, parse the READY/HOLD verdict
+	// out of the turn summary and record it on the session metadata (internal
+	// tracking only: it rides the existing archive/MCP/analyst projections).
+	// Best-effort and fail-open, mirroring publishEvent below.
+	var verdict string
+	if strings.HasPrefix(meta.SessionName, auditSessionNamePrefix) {
+		verdict = auditVerdictFromText(req.Summary)
+		if verdict != "" {
+			if _, uerr := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+				if existing == nil {
+					return nil, nil
+				}
+				existing.Verdict = verdict
+				return existing, nil
+			}); uerr != nil {
+				log.Printf("WARNING: turn-end audit verdict record failed for session %s: %v", id, uerr)
+			}
+		}
+	}
+	payload := map[string]any{
 		"type":       "planner_turn_end",
 		"repo":       meta.Repo,
 		"session_id": id,
 		"summary":    capTurnEndSummary(req.Summary),
-	})
+	}
+	if verdict != "" {
+		// Audit turns only: the verdict key is omitted for every other payload,
+		// keeping non-audit planner_turn_end payloads byte-identical.
+		payload["verdict"] = verdict
+	}
+	b, err := json.Marshal(payload)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return

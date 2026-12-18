@@ -15,8 +15,10 @@ import (
 )
 
 // newTurnEndServer spins up a hub over a DirStore with a fixed per-session
-// daemon token ("tok-turn") and seeds one metadata record.
-func newTurnEndServer(t *testing.T, meta sessions.Metadata) (*hub.Server, *httptest.Server) {
+// daemon token ("tok-turn") and seeds one metadata record. It returns the
+// server, its test HTTP server, and the backing store so tests can assert on
+// hub-recorded session metadata.
+func newTurnEndServer(t *testing.T, meta sessions.Metadata) (*hub.Server, *httptest.Server, sessions.Store) {
 	t.Helper()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
@@ -37,7 +39,7 @@ func newTurnEndServer(t *testing.T, meta sessions.Metadata) (*hub.Server, *httpt
 	}
 	ts := httptest.NewServer(srv.Routes())
 	t.Cleanup(ts.Close)
-	return srv, ts
+	return srv, ts, store
 }
 
 func postTurnEnd(t *testing.T, url, sessionID, token, body string) *http.Response {
@@ -88,7 +90,7 @@ func TestTurnEndPublishesPlannerTurnEnd(t *testing.T) {
 
 	t.Run("planner session publishes the event", func(t *testing.T) {
 		t.Parallel()
-		srv, ts := newTurnEndServer(t, planner("sess-turn-p1"))
+		srv, ts, _ := newTurnEndServer(t, planner("sess-turn-p1"))
 		resp := postTurnEnd(t, ts.URL, "sess-turn-p1", "tok-turn",
 			`{"type":"turn_end","summary":"Drafted issue #1: fix the flake."}`)
 		if resp.StatusCode != http.StatusOK {
@@ -121,11 +123,20 @@ func TestTurnEndPublishesPlannerTurnEnd(t *testing.T) {
 			p.SessionID != "sess-turn-p1" || p.Summary != "Drafted issue #1: fix the flake." {
 			t.Fatalf("unexpected planner_turn_end payload: %s", evs[0].Payload)
 		}
+		// Non-audit planner payloads stay byte-identical: no verdict key at all
+		// (issue #638).
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(evs[0].Payload, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := raw["verdict"]; ok {
+			t.Fatalf("non-audit planner payload must not carry verdict: %s", evs[0].Payload)
+		}
 	})
 
 	t.Run("interactive session is accepted but silent", func(t *testing.T) {
 		t.Parallel()
-		srv, ts := newTurnEndServer(t, interactive("sess-turn-i1"))
+		srv, ts, _ := newTurnEndServer(t, interactive("sess-turn-i1"))
 		resp := postTurnEnd(t, ts.URL, "sess-turn-i1", "tok-turn", `{"type":"turn_end","summary":"hello"}`)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("turn-end status = %d, want 200 (inert accept)", resp.StatusCode)
@@ -144,7 +155,7 @@ func TestTurnEndPublishesPlannerTurnEnd(t *testing.T) {
 
 	t.Run("unknown session is 404 and silent", func(t *testing.T) {
 		t.Parallel()
-		srv, ts := newTurnEndServer(t, planner("sess-turn-known"))
+		srv, ts, _ := newTurnEndServer(t, planner("sess-turn-known"))
 		resp := postTurnEnd(t, ts.URL, "sess-turn-unknown", "tok-turn", `{"type":"turn_end"}`)
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("unknown-session turn-end status = %d, want 404", resp.StatusCode)
@@ -156,7 +167,7 @@ func TestTurnEndPublishesPlannerTurnEnd(t *testing.T) {
 
 	t.Run("bad daemon token is 401 and silent", func(t *testing.T) {
 		t.Parallel()
-		srv, ts := newTurnEndServer(t, planner("sess-turn-t1"))
+		srv, ts, _ := newTurnEndServer(t, planner("sess-turn-t1"))
 		resp := postTurnEnd(t, ts.URL, "sess-turn-t1", "wrong-token", `{"type":"turn_end"}`)
 		if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("bad-token turn-end status = %d, want 401/403", resp.StatusCode)
@@ -168,7 +179,7 @@ func TestTurnEndPublishesPlannerTurnEnd(t *testing.T) {
 
 	t.Run("unsupported event type is 400", func(t *testing.T) {
 		t.Parallel()
-		_, ts := newTurnEndServer(t, planner("sess-turn-x1"))
+		_, ts, _ := newTurnEndServer(t, planner("sess-turn-x1"))
 		resp := postTurnEnd(t, ts.URL, "sess-turn-x1", "tok-turn", `{"type":"something_else"}`)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("unsupported-type turn-end status = %d, want 400", resp.StatusCode)
@@ -177,7 +188,7 @@ func TestTurnEndPublishesPlannerTurnEnd(t *testing.T) {
 
 	t.Run("oversized summary is capped", func(t *testing.T) {
 		t.Parallel()
-		srv, ts := newTurnEndServer(t, planner("sess-turn-c1"))
+		srv, ts, _ := newTurnEndServer(t, planner("sess-turn-c1"))
 		long := strings.Repeat("x", 6<<10)
 		resp := postTurnEnd(t, ts.URL, "sess-turn-c1", "tok-turn",
 			fmt.Sprintf(`{"type":"turn_end","summary":%q}`, long))
@@ -201,11 +212,120 @@ func TestTurnEndPublishesPlannerTurnEnd(t *testing.T) {
 
 	t.Run("oversized body is 413", func(t *testing.T) {
 		t.Parallel()
-		_, ts := newTurnEndServer(t, planner("sess-turn-b1"))
+		_, ts, _ := newTurnEndServer(t, planner("sess-turn-b1"))
 		big := `{"type":"turn_end","summary":"` + strings.Repeat("y", 16<<10) + `"}`
 		resp := postTurnEnd(t, ts.URL, "sess-turn-b1", "tok-turn", big)
 		if resp.StatusCode != http.StatusRequestEntityTooLarge {
 			t.Fatalf("oversized-body turn-end status = %d, want 413", resp.StatusCode)
+		}
+	})
+}
+
+// TestTurnEndAuditVerdict verifies the issue #638 hub-side audit path:
+// planner sessions whose name carries the "Pre-release audit" prefix get
+// their verdict parsed from the turn summary, recorded on the session
+// metadata, and carried on the planner_turn_end payload; audit sessions
+// without a parseable verdict keep the payload shape unchanged.
+func TestTurnEndAuditVerdict(t *testing.T) {
+	t.Parallel()
+
+	audit := sessions.Metadata{
+		SessionID:   "sess-turn-a1",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "wrossmorrow/k8s-agents",
+		SessionName: "Pre-release audit (v1.2.3..HEAD)",
+	}
+
+	t.Run("audit session records and publishes the verdict", func(t *testing.T) {
+		t.Parallel()
+		srv, ts, store := newTurnEndServer(t, audit)
+		summary := "Audit of wrossmorrow/k8s-agents complete.\n\n## Final verdict: **READY**\n"
+		body, err := json.Marshal(map[string]string{"type": "turn_end", "summary": summary})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := postTurnEnd(t, ts.URL, audit.SessionID, "tok-turn", string(body))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("audit turn-end status = %d, want 200", resp.StatusCode)
+		}
+		evs := listPlannerTurnEnd(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("planner_turn_end events = %d, want 1", len(evs))
+		}
+		var p struct {
+			Type    string `json:"type"`
+			Verdict string `json:"verdict"`
+		}
+		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Type != "planner_turn_end" || p.Verdict != "READY" {
+			t.Fatalf("audit planner_turn_end payload = %s, want verdict READY", evs[0].Payload)
+		}
+		got := storedMeta(t, store, audit.SessionID)
+		if got.Verdict != "READY" {
+			t.Fatalf("recorded verdict = %q, want READY", got.Verdict)
+		}
+	})
+
+	t.Run("audit session without a verdict omits the field", func(t *testing.T) {
+		t.Parallel()
+		srv, ts, store := newTurnEndServer(t, audit)
+		body, err := json.Marshal(map[string]string{"type": "turn_end", "summary": "Still gathering the diff stats."})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := postTurnEnd(t, ts.URL, audit.SessionID, "tok-turn", string(body))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("audit turn-end status = %d, want 200", resp.StatusCode)
+		}
+		evs := listPlannerTurnEnd(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("planner_turn_end events = %d, want 1", len(evs))
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(evs[0].Payload, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := raw["verdict"]; ok {
+			t.Fatalf("no-verdict audit payload must omit verdict: %s", evs[0].Payload)
+		}
+		if got := storedMeta(t, store, audit.SessionID); got.Verdict != "" {
+			t.Fatalf("recorded verdict = %q, want empty", got.Verdict)
+		}
+	})
+
+	t.Run("non-audit planner session records no verdict", func(t *testing.T) {
+		t.Parallel()
+		srv, ts, store := newTurnEndServer(t, sessions.Metadata{
+			SessionID:   "sess-turn-n1",
+			SessionKind: sessions.KindPlanner,
+			Status:      sessions.StatusActive,
+			Repo:        "wrossmorrow/k8s-agents",
+			SessionName: "Weekly planning",
+		})
+		body, err := json.Marshal(map[string]string{"type": "turn_end", "summary": "Done.\nREADY"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := postTurnEnd(t, ts.URL, "sess-turn-n1", "tok-turn", string(body))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("turn-end status = %d, want 200", resp.StatusCode)
+		}
+		evs := listPlannerTurnEnd(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("planner_turn_end events = %d, want 1", len(evs))
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(evs[0].Payload, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := raw["verdict"]; ok {
+			t.Fatalf("non-audit payload must omit verdict: %s", evs[0].Payload)
+		}
+		if got := storedMeta(t, store, "sess-turn-n1"); got.Verdict != "" {
+			t.Fatalf("recorded verdict = %q, want empty", got.Verdict)
 		}
 	})
 }
