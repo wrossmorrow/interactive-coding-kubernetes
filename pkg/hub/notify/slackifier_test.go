@@ -573,35 +573,81 @@ func TestSlackifierTokenNeverLogged(t *testing.T) {
 
 // TestSlackifierComposedDigestBudget: the composed digest (verdict line +
 // fact block + gloss) is budgeted as one total (PR #648 review): when the
-// gloss alone sits at its 1200-rune cap and the deterministic fact block
-// pushes the composition past slackifierTotalMaxRunes, the digest fails
-// open to the deterministic render instead of posting a section Slack
-// would reject with invalid_blocks.
+// composition crosses slackifierTotalMaxRunes, the digest fails open to the
+// deterministic render instead of posting a section Slack would reject with
+// invalid_blocks.
+//
+// The budget is only crossed with BOTH large parts near their independent
+// caps (gloss <= 1200 after soft truncation, fact block <= 1200, verdict
+// line <= 76), so the test constructs exactly that reachable window with
+// exact arithmetic:
+//
+//	"*Verdict:* HOLD"                    15 runes
+//	+ "\n\n"                              2
+//	+ fact block (12 audit title lines) 1200 runes — at its own cap but NOT
+//	  over it, so no soft truncation fires on the block
+//	+ "\n\n"                              2
+//	+ gloss (30 x 40-rune lines)        1229 raw => 1189 after the
+//	  line-boundary soft truncation (last newline within the first 1200
+//	  runes sits at index 1188)
+//	= 2408 > 2400 => the composed-budget branch must fire.
+//
+// The gloss is MULTI-LINE on purpose: a single over-cap line fails open in
+// slackifierDigest (no line boundary within the cap) BEFORE composition
+// ever happens, which would verify the wrong path. The log assertion pins
+// the fallback to this exact branch.
 func TestSlackifierComposedDigestBudget(t *testing.T) {
-	// Audit verdict + ~15 draft titles each under the "— !submit" suffix
-	// push a 1200-rune gloss composition over slackifierTotalMaxRunes.
-	var sb strings.Builder
-	sb.WriteString(strings.Repeat("long turn prose ", 100)) // >800 runes: candidate
-	for i := range 15 {
-		sb.WriteString("\n<!-- BEGIN issue-draft -->\nTitle: Draft issue ")
-		sb.WriteString(strings.Repeat("x", 70))
-		sb.WriteString(fmt.Sprintf(" %d\n<!-- END issue-draft -->", i))
+	// Digest input: >800 runes (candidate) + 12 audit drafts. Eleven
+	// titles are 57 runes ("Draft-NN " + 48 x) so each rendered audit
+	// bullet is "• " + title + the !submit suffix = 98 runes; the
+	// twelfth is 70 runes (111-rune bullet) landing the fact block at
+	// 11*98 + 111 + 11 newlines = exactly 1200 runes.
+	var input strings.Builder
+	input.WriteString(strings.Repeat("long turn prose ", 100)) // >800 runes: candidate
+	for i := range 12 {
+		pad := 48
+		if i == 11 {
+			pad = 61
+		}
+		fmt.Fprintf(&input, "\n<!-- BEGIN issue-draft -->\nTitle: Draft-%02d %s\n<!-- END issue-draft -->\n", i, strings.Repeat("x", pad))
 	}
-	input := sb.String()
-	baseline := slackifierSectionPayload(t, plannerTurnEndAuditPayload("s1", input, "HOLD")) // deterministic render
+	in := input.String()
+
+	// Gloss: 30 lines of 40 runes (1229 total) — over the 1200-rune cap so
+	// softTruncateDigest cuts at the newline at index 1188 => 1189 runes,
+	// comfortably surviving composition into the budget check.
+	var gloss strings.Builder
+	for i := range 30 {
+		if i > 0 {
+			gloss.WriteByte('\n')
+		}
+		fmt.Fprintf(&gloss, "g%02d %s", i, strings.Repeat("x", 36))
+	}
+
+	baseline := slackifierSectionPayload(t, plannerTurnEndAuditPayload("s1", in, "HOLD")) // deterministic render
 	if baseline == "" {
 		t.Fatal("empty deterministic baseline")
 	}
 	f, llm := newLLMFake(t)
 	f.mu.Lock()
-	f.content = strings.Repeat("gloss sentence one two three. ", 60) // ~1200 runes
+	f.content = gloss.String()
 	f.mu.Unlock()
-	section := slackifierAuditSection(t, input, "HOLD", llmConfig(llm.URL, "m"))
+	orig := log.Writer()
+	capture := &syncLog{}
+	log.SetOutput(capture)
+	t.Cleanup(func() { log.SetOutput(orig) })
+	section := slackifierAuditSection(t, in, "HOLD", llmConfig(llm.URL, "m"))
 	if f.numCalls() != 1 {
 		t.Fatalf("LLM calls = %d, want 1", f.numCalls())
 	}
 	if section != baseline {
 		t.Errorf("over-budget composed digest did not fall back to the deterministic render:\n got: %q\nwant: %q", section[:min(len(section), 200)], baseline[:min(len(baseline), 200)])
+	}
+	// Pin the fallback to the composed-budget branch itself: without this
+	// assertion the test could pass through an earlier fail-open path (e.g.
+	// the gloss soft-truncation line-boundary miss) without ever composing.
+	if !strings.Contains(capture.get(), "composed digest exceeded") {
+		t.Errorf("fallback did not go through the composed-budget branch; log:\n%s", capture.get())
 	}
 }
 
