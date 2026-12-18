@@ -784,7 +784,7 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 		l.logf("slackbot: /plan thread record failed for %s: %v", id, perr)
 	}
 	promptErr := l.waitForDaemonAndPrompt(ctx, id, prompt)
-	text := l.sessionLink(id)
+	text := "Session: " + l.sessionLink(id)
 	if promptErr != nil {
 		l.logf("slackbot: /plan initial prompt failed for %s: %v", id, promptErr)
 		text += "\n⚠️ initial prompt failed: " + promptErr.Error()
@@ -898,7 +898,7 @@ func (l *Listener) runAudit(ctx context.Context, sp slashPayload, args string) {
 		l.logf("slackbot: /audit thread record failed for %s: %v", id, perr)
 	}
 	promptErr := l.waitForDaemonAndPrompt(ctx, id, prompt)
-	text := l.sessionLink(id)
+	text := "Session: " + l.sessionLink(id)
 	if promptErr != nil {
 		l.logf("slackbot: /audit initial prompt failed for %s: %v", id, promptErr)
 		text += "\n⚠️ initial prompt failed: " + promptErr.Error()
