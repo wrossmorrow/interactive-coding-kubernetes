@@ -368,7 +368,22 @@ func (n *Notifier) Start(ctx context.Context) {
 		pushKeys = n.summaries.keysWithBullets()
 		cancel()
 	}
-	ch, err := n.eventLog.Subscribe(ctx, cursor)
+	// Subscribe from the lower anchor (issue #597 review): the per-type
+	// rehydrate Lists run after the horizon capture, so on a shared
+	// multi-writer event log (e.g. role=web replicas publishing
+	// session_updated while only the ingestor runs the notifier) another
+	// writer's root-summary event can land between the two reads and
+	// advance the rehydrate cursor past an alert-type event published after
+	// this process captured its horizon — Subscribe(cursor) would then skip
+	// it and nobody would ever alert on it. Subscribing from min(cursor,
+	// horizon) guarantees nothing in (horizon, cursor] is lost: those
+	// events re-apply to the tracker idempotently and alert normally (they
+	// are above the horizon, so they are not suppressed as replays).
+	subCursor := cursor
+	if n.horizon != "" && (subCursor == "" || n.horizon < subCursor) {
+		subCursor = n.horizon
+	}
+	ch, err := n.eventLog.Subscribe(ctx, subCursor)
 	if err != nil {
 		log.Printf("notify: event log subscribe failed (notifier inert): %v", err)
 		return

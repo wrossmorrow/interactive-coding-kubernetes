@@ -778,6 +778,90 @@ func TestRehydrateDoesNotRerootPreRestartPlannerSession(t *testing.T) {
 	}
 }
 
+// leapfrogEventLog simulates the multi-writer leapfrog (issue #597
+// review): another writer (e.g. a role=web replica) publishes an
+// alert-type event and then a root-summary event after this process has
+// captured its replay horizon (the Newest List) but before the per-type
+// rehydrate Lists run. The root-summary event lands in the Lists and
+// advances the rehydrate cursor past the alert-type event.
+type leapfrogEventLog struct {
+	events.EventLog
+	alert, root events.Event
+	once        sync.Once
+}
+
+func (l *leapfrogEventLog) List(ctx context.Context, f events.EventFilter) ([]events.Event, error) {
+	evs, err := l.EventLog.List(ctx, f)
+	if f.Newest {
+		l.once.Do(func() {
+			_, _ = l.EventLog.Publish(context.Background(), l.alert)
+			_, _ = l.EventLog.Publish(context.Background(), l.root)
+		})
+	}
+	return evs, err
+}
+
+// TestRehydrateCursorLeapfrogStillDeliversPostHorizonAlert pins the
+// leapfrog fix: an alert-type event B published after the horizon capture
+// but before the per-type Lists (so the rehydrate cursor lands beyond B)
+// must still alert. Subscribing from the rehydrate cursor alone would skip
+// B — it was published after this process captured its horizon (this
+// process was not serving yet), so on the shared-log multi-writer path no
+// other ingestor would ever alert on it. Subscribing from the lower anchor
+// (the horizon) delivers it; it is above the horizon, so it is not
+// suppressed as a replay.
+func TestRehydrateCursorLeapfrogStillDeliversPostHorizonAlert(t *testing.T) {
+	base := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	// A pre-restart root-summary event: it defines the horizon tail.
+	mustPublish(t, ctx0, base, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "First", "s1", false, false)})
+	// B (alert-type) then C (root-summary) land between the horizon capture
+	// and the per-type Lists: C advances the rehydrate cursor past B.
+	logWrap := &leapfrogEventLog{EventLog: base,
+		alert: events.Event{Type: "pr_review", Repo: "o/r",
+			Payload: prLifecyclePayload(10, "approved", "Fresh review", "rev1")},
+		root: events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s2",
+			Payload: issueCreatedPayload(8, "Mid-window", "s2", false, false)}}
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, logWrap, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// The leapfrogged pr_review (pull/10, published after the horizon) must
+	// still alert despite the rehydrate cursor having passed its ID. The
+	// rebuild push for s1 may arrive first, so poll every recorded body.
+	var alert string
+	deadline := time.After(5 * time.Second)
+	for alert == "" {
+		stub.mu.Lock()
+		for _, b := range stub.bodies {
+			text, _ := b["text"].(string)
+			if strings.Contains(text, "pull/10") {
+				alert = text
+			}
+		}
+		stub.mu.Unlock()
+		if alert != "" {
+			break
+		}
+		select {
+		case <-stub.arrived:
+		case <-deadline:
+			stub.mu.Lock()
+			bodies := append([]map[string]any(nil), stub.bodies...)
+			stub.mu.Unlock()
+			t.Fatalf("the leapfrogged pr_review never alerted (bodies: %v)", bodies)
+		}
+	}
+}
+
 // TestStartDoesNotBlockOnUnreachableSlack pins the startup-availability
 // finding: the rebuild pushes run on the notifier goroutine under a bounded
 // deadline, so a stalled chat.update (unreachable Slack) never delays Start's
