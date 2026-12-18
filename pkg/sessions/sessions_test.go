@@ -88,6 +88,9 @@ func TestPauseResumeOffsetAndCloseCompose(t *testing.T) {
 	if hst.LastOffset != int64(len(line1)) || hst.PartCount != 1 {
 		t.Fatalf("hydrated state = %+v, want lastOffset=%d partCount=1", hst, len(line1))
 	}
+	if hst.Status != StatusActive {
+		t.Fatalf("hydrate must resume a paused session to active, got %q", hst.Status)
+	}
 
 	fst, err := u2.Flush(ctx, ref)
 	if err != nil {
@@ -131,6 +134,58 @@ func TestPauseResumeOffsetAndCloseCompose(t *testing.T) {
 	}
 	if len(msgs) != 2 || msgs[0]["role"] != "user" || msgs[1]["role"] != "assistant" {
 		t.Fatalf("unexpected transcript messages: %+v", msgs)
+	}
+}
+
+// TestFlushPreservesPausedStatus verifies that a Flush racing a Pause (the
+// turn-end pre-flush of issue #629 takes u.mu right after the daemon Pause
+// wrote status=paused) still ships new lines but must not clobber the paused
+// status back to active in metadata.json.
+func TestFlushPreservesPausedStatus(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	line1 := `{"type":"message","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}` + "\n"
+	line2 := `{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"world"}]}}` + "\n"
+	path := writeFile(t, t.TempDir(), testSessionID+".jsonl", line1)
+
+	u := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	ref := &Ref{SessionID: testSessionID, Path: path}
+	if _, err := u.Flush(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if pst, err := u.Pause(ctx, ref); err != nil || pst.Status != StatusPaused {
+		t.Fatalf("pause: state=%+v err=%v", pst, err)
+	}
+
+	// A new line arrives after the pause; a racing flush must ship it but
+	// keep the session paused.
+	if err := os.WriteFile(path, []byte(line1+line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := u.Flush(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Status != StatusPaused {
+		t.Fatalf("flush after pause: status = %q, want paused", st.Status)
+	}
+	if st.PartCount != 2 || st.LastOffset != int64(len(line1)+len(line2)) {
+		t.Fatalf("paused flush must still ship new lines: %+v", st)
+	}
+
+	metaRaw, err := store.Get(ctx, MetadataKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta Metadata
+	if err := json.Unmarshal(metaRaw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != StatusPaused {
+		t.Fatalf("stored metadata status = %q, want paused", meta.Status)
 	}
 }
 
