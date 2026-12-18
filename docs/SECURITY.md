@@ -50,6 +50,71 @@ Two structural facts shape the model:
   tunnel) inside every sandbox pod, so a compromised pod cannot route around
   it via a shared proxy.
 
+## Multi-user authorization model
+
+The hub's authorization story has two modes; both live in `pkg/hub` (`authz.go`,
+`authz_http.go`) and are wired in `cmd/session-hub` behind
+`--auth-repo-scope` / `--auth-admin-users` / `--auth-repo-cache-ttl` /
+`--slack-user-map` (chart values `auth.repoScope`, `auth.adminUsers`,
+`auth.repoCacheTTL`, `notify.slack.userMap`).
+
+- **Default: `AllowAllAuthorizer` — single-trust-boundary deployments are
+  unchanged.** Unless `auth.repoScope=true`, the hub uses the built-in
+  `AllowAllAuthorizer`: every authenticated (or, with `auth.mode=none`, any)
+  caller has full access, and the hub makes **zero** GitHub permission calls.
+  Hubs that run behind one gateway token / one trusted proxy keep today's
+  behavior exactly.
+- **Opt-in per-repo scoping is fail-closed.** With `auth.repoScope=true` (and
+  therefore `auth.mode=proxy-headers` — the chart and the Go binary both
+  refuse the combination with `mode=none`, and the chart also refuses it
+  without `wakeup.githubAppSecretName`, which is how the chart wires the
+  GitHub App installation-token provider the hub requires to boot), every browser-facing `/api` + SSE
+  read/write is gated on the caller's actual GitHub permission (read/write) on
+  the session's repo; cluster-wide surfaces (`GET /api/k8s-events`,
+  `GET /api/egress-grants`) become `auth.adminUsers`-only. Any doubt resolves
+  to **deny**: a missing/absent identity, an unmapped Slack member ID, a
+  malformed repo string, and GitHub 404 (no repo access / not a collaborator),
+  403 (App lacks permission), 5xx, network or token errors all deny — an
+  upstream error is never read as a grant. Invisible sessions answer 404 (not
+  403) so existence is not leaked. `auth.adminUsers` is the escape hatch for
+  repo-less sessions (they have no repo to scope) and the admin-only surfaces.
+- **No user OAuth tokens exist.** Enforcement resolves permissions with the
+  hub's existing GitHub App **installation-token** mechanism (the same
+  token-minting path the board fetcher and wake watcher use). No user OAuth
+  token is stored, forwarded, or in the pod spec anywhere.
+- **Created-by is hub-owned metadata.** A session's `Author` stamp is written
+  by the hub from the authenticated caller (`mergeHubMetadata` treats it as
+  hub-owned) and is the basis for the repo-less read/write rule (only the
+  Author or an admin may touch repo-less sessions); a daemon flush cannot
+  rewrite it.
+- **Slack identity requires an explicit map.** The inbound command listener
+  resolves Slack member IDs to GitHub logins only via `notify.slack.userMap`
+  (`SLACK_USER_MAP`, `slackMemberId:githubLogin` pairs); an unmapped member is
+  denied, never guessed. Member IDs and GitHub logins are not secrets. With
+  `auth.repoScope=true` the Helm chart additionally **fails the render** when
+  the Socket Mode listener (`notify.slack.appTokenSecret`) is configured
+  without `notify.slack.userMap` — otherwise the listener would render cleanly
+  yet deny every command at runtime.
+- **Slack-side repo-scope enforcement is single-process-only.** Per-user
+  repo-scope checks on inbound Slack commands run wherever the Socket Mode
+  listener shares the process with the Authorizer: the single-process
+  (`--role=all`) deployment. In the opt-in split topology
+  (`hub.ingestor.enabled=true`) the listener runs on the ingestor, which has
+  no repo-scope wiring, so the Helm chart **fails the render** when
+  `auth.repoScope=true` is combined with the split topology — the
+  `notify.slack.userMap` on the ingestor is @login attribution only there.
+- **What is *not* covered by per-user authz.** `/mcp` remains a service-token
+  endpoint (machine callers, outside browser identity) and is not gated by
+  repo scope; internal and CI bearers — `SESSION_SINK_TOKEN`, the deployment
+  ingest token, the ingestor→web dispatch token — authenticate services, not
+  users, and are unaffected.
+- **Required GitHub App permission: `Members: read`.** The
+  collaborator-permission check
+  (`GET /repos/{owner}/{repo}/collaborators/{user}/permission`) answers 200
+  only when the App holds `Members: read`; a misconfigured App gets 403s, and
+  403 resolves to deny (fail closed deny-all), so a permission misconfiguration
+  locks users out rather than silently widening access.
+
 ## Container trust boundaries
 
 A sandbox pod runs up to three containers (`pkg/k8s/render.go`):

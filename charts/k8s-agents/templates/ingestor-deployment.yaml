@@ -148,6 +148,17 @@ spec:
             - name: SLACK_ALLOWED_USERS
               value: {{ .allowedUsers | quote }}
             {{- end }}
+            {{- /* Issue #585: the member-ID → GitHub-login mapping only
+                   matters where the Socket Mode listener runs (the ingestor
+                   in the split topology), so it renders with appTokenSecret.
+                   #608 review: in the split topology the map feeds @login
+                   attribution only — Slack-side repo-scope enforcement is
+                   single-process-only and the render fails
+                   auth.repoScope=true + hub.ingestor.enabled=true. */}}
+            {{- if and .appTokenSecret .userMap }}
+            - name: SLACK_USER_MAP
+              value: {{ .userMap | quote }}
+            {{- end }}
             {{- end }}
             {{- /* Web-tier internal listener (issue #532): the ingestor
                    dispatches create/prompt to a web replica over this URL.

@@ -2317,3 +2317,262 @@ func TestWebInternalUrlGuardRequiresInternalPort(t *testing.T) {
 		t.Errorf("expected webInternalUrl/internalPort guard error, got:\n%s", out)
 	}
 }
+
+// TestAuthzEnvDefaultsAbsent pins issue #585: with default values the render
+// carries none of the repo-scope authorization env
+// (SESSION_AUTH_REPO_SCOPE / SESSION_AUTH_ADMIN_USERS /
+// SESSION_AUTH_REPO_CACHE_TTL / SLACK_USER_MAP), so existing installs upgrade
+// byte-identically.
+func TestAuthzEnvDefaultsAbsent(t *testing.T) {
+	out := renderChart(t)
+	for _, banned := range []string{
+		"SESSION_AUTH_REPO_SCOPE",
+		"SESSION_AUTH_ADMIN_USERS",
+		"SESSION_AUTH_REPO_CACHE_TTL",
+		"SLACK_USER_MAP",
+	} {
+		if strings.Contains(out, banned) {
+			t.Errorf("default render must not contain %q, got:\n%s", banned, out)
+		}
+	}
+}
+
+// TestAuthzEnvRepoScope proves the issue #585 wiring: auth.repoScope=true
+// (with the required auth.mode=proxy-headers) renders SESSION_AUTH_REPO_SCOPE
+// on the hub Deployment, auth.adminUsers joins to SESSION_AUTH_ADMIN_USERS,
+// and notify.slack.userMap renders SLACK_USER_MAP alongside the listener env.
+func TestAuthzEnvRepoScope(t *testing.T) {
+	out := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+		"--set", `auth.adminUsers={alice,root}`,
+		"--set", "auth.repoCacheTTL=10m",
+		"--set", "notify.slack.botTokenSecret=slack-bot",
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", `notify.slack.userMap=U1:alice\,U2:bob`,
+	)
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	for _, want := range []string{
+		"name: SESSION_AUTH_REPO_SCOPE",
+		"name: SESSION_AUTH_ADMIN_USERS",
+		`value: "alice,root"`,
+		"name: SESSION_AUTH_REPO_CACHE_TTL",
+		`value: "10m"`,
+		"name: SLACK_USER_MAP",
+		`value: "U1:alice,U2:bob"`,
+	} {
+		if !strings.Contains(hub, want) {
+			t.Errorf("hub Deployment missing %q, got:\n%s", want, hub)
+		}
+	}
+	// SESSION_AUTH_REPO_SCOPE renders the literal "true" on the same env list.
+	if !strings.Contains(hub, "name: SESSION_AUTH_REPO_SCOPE\n              value: \"true\"") {
+		t.Errorf("SESSION_AUTH_REPO_SCOPE must render value \"true\", got:\n%s", hub)
+	}
+}
+
+// TestAuthzEnvOptionalVarsOnlyWhenSet proves the issue #585 conditionals:
+// adminUsers and repoCacheTTL render nothing when unset (even with repoScope
+// on), and SLACK_USER_MAP renders only with notify.slack.userMap set.
+func TestAuthzEnvOptionalVarsOnlyWhenSet(t *testing.T) {
+	out := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+	)
+	for _, banned := range []string{
+		"SESSION_AUTH_ADMIN_USERS",
+		"SESSION_AUTH_REPO_CACHE_TTL",
+		"SLACK_USER_MAP",
+	} {
+		if strings.Contains(out, banned) {
+			t.Errorf("unset optional values must not render %q, got:\n%s", banned, out)
+		}
+	}
+	if !strings.Contains(out, "name: SESSION_AUTH_REPO_SCOPE") {
+		t.Errorf("auth.repoScope=true must render SESSION_AUTH_REPO_SCOPE, got:\n%s", out)
+	}
+	// A listener without userMap stays untouched: SLACK_ALLOWED_USERS yes,
+	// SLACK_USER_MAP no.
+	out = renderChart(t,
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.allowedUsers=U1",
+	)
+	if !strings.Contains(out, "name: SLACK_ALLOWED_USERS") || strings.Contains(out, "SLACK_USER_MAP") {
+		t.Errorf("notify.slack.userMap unset must not render SLACK_USER_MAP, got:\n%s", out)
+	}
+	// #608 review nit: SLACK_USER_MAP is gated on appTokenSecret in both
+	// deployments — without the app token no Socket Mode listener runs, and
+	// the env would be dead weight on a listener-less pod.
+	out = renderChart(t, "--set", "notify.slack.userMap=U1:alice")
+	if strings.Contains(out, "SLACK_USER_MAP") {
+		t.Errorf("notify.slack.userMap without appTokenSecret must not render SLACK_USER_MAP, got:\n%s", out)
+	}
+}
+
+// TestSlackUserMapSplitPlacement pins the issue #585 role gating: in the split
+// topology the Slack member-ID → GitHub-login map lands on the ingestor
+// Deployment (where the Socket Mode listener runs, i.e. with appTokenSecret)
+// and the web replica carries none of the listener wiring. Note (#608
+// review): in the split topology the map is @login attribution only —
+// auth.repoScope fails the render with hub.ingestor.enabled=true.
+func TestSlackUserMapSplitPlacement(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "notify.slack.userMap=U1:alice",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch-token",
+	)
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	if !strings.Contains(ing, "name: SLACK_USER_MAP") || !strings.Contains(ing, `value: "U1:alice"`) {
+		t.Errorf("ingestor Deployment missing SLACK_USER_MAP (the listener runs there), got:\n%s", ing)
+	}
+	if strings.Contains(hub, "SLACK_USER_MAP") {
+		t.Errorf("web replica must not carry SLACK_USER_MAP (no listener), got:\n%s", hub)
+	}
+}
+
+// TestRepoScopeRequiresProxyHeaders proves the issue #585 render-time guard:
+// auth.repoScope=true with auth.mode=none (the default) fails the render with
+// a clear error instead of shipping a pod the Go hub would refuse to start.
+func TestRepoScopeRequiresProxyHeaders(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "auth.repoScope=true").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with auth.repoScope=true and auth.mode=none to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "auth.repoScope=true requires auth.mode=proxy-headers") {
+		t.Errorf("expected the repoScope/proxy-headers guard error, got:\n%s", out)
+	}
+}
+
+// TestRepoScopeRejectedWithIngestor proves the #608 review guard: repo scope
+// on the split topology fails the render instead of silently disabling the
+// Slack listener's per-user repo check (the listener runs on the ingestor,
+// which carries no SESSION_AUTH_REPO_SCOPE wiring).
+func TestRepoScopeRejectedWithIngestor(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://x").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with auth.repoScope=true and hub.ingestor.enabled=true to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "auth.repoScope=true is not supported with hub.ingestor.enabled=true") {
+		t.Errorf("expected the repoScope/split-topology guard error, got:\n%s", out)
+	}
+	// Single-process with repoScope still renders (the supported combo).
+	single := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+	)
+	if !strings.Contains(single, "name: SESSION_AUTH_REPO_SCOPE") {
+		t.Errorf("single-process repoScope render must carry SESSION_AUTH_REPO_SCOPE, got:\n%s", single)
+	}
+}
+
+// TestRepoScopeRequiresGithubAppSecret proves the #608 review guard: the Go
+// hub refuses to boot --auth-repo-scope=true without the GitHub App
+// installation token provider, which this chart only wires from
+// wakeup.githubAppSecretName — so the render must fail that combination too
+// instead of shipping a crash-looping pod (sibling of the autoRerun.kinds
+// githubAppSecretName guard).
+func TestRepoScopeRequiresGithubAppSecret(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with auth.repoScope=true and no wakeup.githubAppSecretName to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "auth.repoScope=true requires wakeup.githubAppSecretName") {
+		t.Errorf("expected the repoScope/githubAppSecretName guard error, got:\n%s", out)
+	}
+	// With the App secret wired, the same render succeeds.
+	ok := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+	)
+	if !strings.Contains(ok, "name: SESSION_AUTH_REPO_SCOPE") {
+		t.Errorf("repoScope render with githubAppSecretName must carry SESSION_AUTH_REPO_SCOPE, got:\n%s", ok)
+	}
+}
+
+// TestRepoScopeSlackListenerRequiresUserMap proves the #608 re-review guard:
+// a single-process repoScope deployment with the Socket Mode listener
+// (notify.slack.appTokenSecret) but no notify.slack.userMap would render
+// cleanly yet have the hub deny every inbound Slack command (the repo-scope
+// authorizer needs a GitHub-login mapping per sender; it only logs a startup
+// WARNING). The render must fail that combination instead.
+func TestRepoScopeSlackListenerRequiresUserMap(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	base := []string{
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "notify.slack.channel=C1",
+	}
+	out, err := exec.Command(helm, append([]string{"template", "k8s-agents", ".", "--namespace", "session-system"}, base...)...).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with auth.repoScope=true and a Socket Mode listener without notify.slack.userMap to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "notify.slack.appTokenSecret requires notify.slack.userMap when auth.repoScope=true") {
+		t.Errorf("expected the repoScope/Slack listener userMap guard error, got:\n%s", out)
+	}
+	// With userMap set, the same render succeeds and carries SLACK_USER_MAP.
+	ok := renderChart(t, append(base, "--set", "notify.slack.userMap=U1:alice")...)
+	if !strings.Contains(ok, "name: SESSION_AUTH_REPO_SCOPE") || !strings.Contains(ok, "name: SLACK_USER_MAP") {
+		t.Errorf("repoScope + listener + userMap render must carry SESSION_AUTH_REPO_SCOPE and SLACK_USER_MAP, got:\n%s", ok)
+	}
+	// repoScope off keeps the listener working without a userMap (no regression).
+	off := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "notify.slack.channel=C1",
+	)
+	if strings.Contains(off, "name: SLACK_USER_MAP") {
+		t.Errorf("listener without userMap and repoScope off must render without SLACK_USER_MAP, got:\n%s", off)
+	}
+}

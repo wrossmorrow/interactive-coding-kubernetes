@@ -175,6 +175,44 @@
 {{ fail "notify.slack.channel requires notify.slack.botTokenSecret (the --notify-slack-channel flag treats a channel without a bot token as a startup config error; set appTokenSecret if the channel only feeds the Socket Mode listener fallback)" }}
 {{- end }}
 {{- end }}
+{{- /* Issue #585: per-user repo-scope enforcement gates on the authenticated
+       caller, which auth.mode=none never provides — the Go hub fail-fasts
+       (--auth-repo-scope requires --auth-mode=proxy-headers), so mirror the
+       guard at render time instead of shipping an uninstallable pod. */}}
+{{- if and .Values.auth.repoScope (ne .Values.auth.mode "proxy-headers") }}
+{{ fail "auth.repoScope=true requires auth.mode=proxy-headers: repo-scope enforcement answers on the caller's authenticated GitHub identity, which auth.mode=none does not establish (session-hub refuses to start otherwise)" }}
+{{- end }}
+{{- /* #608 review: repo scope also fails closed on the split topology. The
+       Socket Mode listener runs on the ingestor there, and the chart renders
+       no SESSION_AUTH_* repo-scope wiring on the ingestor Deployment (the Go
+       hub builds the repo-scope Authorizer from --auth-repo-scope, which only
+       the web/single-process env carries), so the listener's per-user check
+       would be silently disabled on the one topology where it is the only
+       command entry point — an operator enabling both would get an
+       unenforced authorization control. Refuse the combination instead of
+       shipping it half-enforced. */}}
+{{- if and .Values.auth.repoScope (((.Values.hub).ingestor).enabled | default false) }}
+{{ fail "auth.repoScope=true is not supported with hub.ingestor.enabled=true: in the split topology the Socket Mode listener runs on the ingestor, which carries no SESSION_AUTH_REPO_SCOPE wiring, so Slack-side repo-scope enforcement would be silently disabled (single-process --role=all deployments enforce it); use the single-process topology or set auth.repoScope=false" }}
+{{- end }}
+{{- /* #608 review: mirror the remaining Go fail-fast at render time.
+       --auth-repo-scope=true also refuses to boot without the GitHub App
+       installation token provider, which this chart only wires (env + key
+       mount) from wakeup.githubAppSecretName. (The split topology is already
+       refused above, so this guard covers the single-process/web path.) */}}
+{{- if and .Values.auth.repoScope (not .Values.wakeup.githubAppSecretName) }}
+{{ fail "auth.repoScope=true requires wakeup.githubAppSecretName: the hub refuses to start without the GitHub App installation token provider (GITHUB_APP_ID/GITHUB_APP_INSTALLATION_ID/GITHUB_APP_PRIVATE_KEY_PATH), which this chart only renders from wakeup.githubAppSecretName" }}
+{{- end }}
+{{- /* #608 re-review: the listener's last half-wired case. With repo scope on,
+       the Slack listener denies every sender without a GitHub-login mapping
+       (SLACK_USER_MAP) — the hub only logs a startup WARNING, so a Socket
+       Mode listener configured without notify.slack.userMap would render
+       cleanly yet reject 100% of commands. Same silently-broken-listener
+       shape as the guards above, so refuse it at render time. */}}
+{{- with .Values.notify.slack }}
+{{- if and $.Values.auth.repoScope .appTokenSecret (not .userMap) }}
+{{ fail "notify.slack.appTokenSecret requires notify.slack.userMap when auth.repoScope=true: the repo-scope authorizer denies every Slack sender without a GitHub-login mapping (the hub only logs a startup WARNING), so the Socket Mode listener would render cleanly yet reject 100% of commands" }}
+{{- end }}
+{{- end }}
 {{- /* Issue #534 review: SESSION_HUB_WEB_INTERNAL_URL alone makes every
        ingestor→web dispatch fail — the ingestor's DispatchClient presents
        SESSION_INTERNAL_DISPATCH_TOKEN and the web replica only serves
@@ -506,6 +544,17 @@ spec:
             - name: SLACK_ALLOWED_USERS
               value: {{ .allowedUsers | quote }}
             {{- end }}
+            {{- /* Issue #585: Slack member-ID → GitHub-login mapping for the
+                   listener (per-user repo scope + @login attribution); both
+                   sides are non-secrets, plaintext value. Gated on
+                   appTokenSecret like the ingestor render (#608 review): the
+                   map only matters where the Socket Mode listener runs, and
+                   without appTokenSecret this pod runs no listener, so the
+                   env would be dead weight. */}}
+            {{- if and .appTokenSecret .userMap }}
+            - name: SLACK_USER_MAP
+              value: {{ .userMap | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- /* Internal dispatch bearer (issues #532/#534): shared with the
@@ -596,6 +645,21 @@ spec:
             {{- if .Values.auth.logoutUrl }}
             - name: SESSION_AUTH_LOGOUT_URL
               value: {{ .Values.auth.logoutUrl | quote }}
+            {{- end }}
+            {{- /* Issue #585: opt-in per-user GitHub repo-scope enforcement.
+                   repoScope is guarded above to require proxy-headers; the
+                   defaults (false / [] / "") render nothing. */}}
+            {{- if .Values.auth.repoScope }}
+            - name: SESSION_AUTH_REPO_SCOPE
+              value: "true"
+            {{- end }}
+            {{- if .Values.auth.adminUsers }}
+            - name: SESSION_AUTH_ADMIN_USERS
+              value: {{ .Values.auth.adminUsers | join "," | quote }}
+            {{- end }}
+            {{- if .Values.auth.repoCacheTTL }}
+            - name: SESSION_AUTH_REPO_CACHE_TTL
+              value: {{ .Values.auth.repoCacheTTL | quote }}
             {{- end }}
             {{- end }}
             {{- with .Values.extraEnv }}
