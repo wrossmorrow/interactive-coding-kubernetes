@@ -236,7 +236,13 @@ func (u *Uploader) Flush(ctx context.Context, ref *Ref) (*State, error) {
 	st.Metadata.PartCount = st.PartCount
 	st.Metadata.Hash = st.HashHex
 	st.Metadata.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if st.Status != StatusClosed {
+	// Re-assert active from any in-flight state, but preserve paused: a
+	// concurrent Pause writes status=paused and stops the ticker, and a
+	// flush that interleaves with it (e.g. the turn-end pre-flush, issue
+	// #629) must not clobber it back to active. This guard lives under u.mu
+	// so there is no check-then-act gap. Resuming from paused stays the
+	// job of Hydrate on the rejoined daemon.
+	if st.Status != StatusClosed && st.Status != StatusPaused {
 		st.Status = StatusActive
 		st.Metadata.Status = StatusActive
 	}
