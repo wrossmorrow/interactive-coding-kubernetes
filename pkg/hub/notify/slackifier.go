@@ -164,6 +164,13 @@ type slackifierDraftFact struct {
 	deps  []string
 }
 
+// draftHeadingFactRe matches a "# Heading" line as a fallback draft title
+// (mirrors pkg/hub draftHeadingRegex in extractIssueDraft): the hub's
+// submit path treats a leading "# Heading" as the draft title when no
+// "Title:" line exists, so a heading-only draft is !submit-able and its
+// exact title must render deterministically too (PR #648 review).
+var draftHeadingFactRe = regexp.MustCompile(`(?m)^#\s+(.+?)\s*$`)
+
 // draftDepFactLineRe matches a "Depends on:" / "Blocked by:" dependency
 // line inside a draft block (mirrors pkg/hub draftDepLineRegex — including
 // its OPTIONAL colon — which the notify package cannot import because
@@ -205,15 +212,18 @@ func maskSlackifierFencedRegions(text string) string {
 // extractSlackifierDraftFacts scans the digest input (the same source
 // selection slackifyPlannerTurn uses: fullText when present, else summary)
 // for `<!-- BEGIN issue-draft -->` / `<!-- END issue-draft -->` blocks and
-// extracts each block's exact "Title:" line and "Depends on" /
+// extracts each block's exact title and "Depends on" /
 // "Blocked by" lines (hub parity: optional colon, fenced examples
-// skipped — scanSlackifierDepLines), in order. Marker scanning runs on
+// skipped — scanSlackifierDepLines), in order. The title is the verbatim
+// "Title:" line, falling back to a leading "# Heading" line exactly the
+// way pkg/hub extractIssueDraft does (draftHeadingRegex): a heading-only
+// draft is !submit-able, so it must render. Marker scanning runs on
 // fence-masked text (markers inside fenced code blocks are ignored); block
 // bodies are sliced from the ORIGINAL text (masking preserves byte
-// offsets), so fenced snippets inside a draft survive. Unterminated blocks
-// end the scan and
-// blocks without a "Title:" line are skipped (a titleless draft is not
-// !submit-able).
+// offsets), so fenced snippets inside a draft survive. Unterminated
+// blocks end the scan; blocks with neither a "Title:" line nor a
+// "# Heading" line are skipped. The title is taken from the ORIGINAL
+// block text so casing stays exact.
 func extractSlackifierDraftFacts(text string) []slackifierDraftFact {
 	masked := maskSlackifierFencedRegions(text)
 	var facts []slackifierDraftFact
@@ -234,7 +244,13 @@ func extractSlackifierDraftFacts(text string) []slackifierDraftFact {
 		rawRest = rawRest[begin+e+len(issueDraftEnd):]
 		m := issueDraftTitleRe.FindStringSubmatch(block)
 		if m == nil {
-			continue // no "Title:" line: not a usable draft fact
+			// Hub fallback (extractIssueDraft): a "# Heading" line is the
+			// draft title when no "Title:" line exists; the heading-only
+			// draft is still !submit-able, so render its exact title.
+			m = draftHeadingFactRe.FindStringSubmatch(block)
+		}
+		if m == nil {
+			continue // no "Title:" line and no "# Heading" line: not a usable draft
 		}
 		fact := slackifierDraftFact{title: strings.TrimSpace(m[1])}
 		fact.deps = scanSlackifierDepLines(block)

@@ -794,6 +794,24 @@ func TestExtractSlackifierDraftFacts(t *testing.T) {
 			t.Fatalf("facts = %+v, want only the Kept Draft", facts)
 		}
 	})
+	t.Run("a heading-only draft falls back to the # Heading title like extractIssueDraft", func(t *testing.T) {
+		// The hub submit path accepts a leading "# Heading" as the draft title
+		// when no "Title:" line exists (draftHeadingRegex fallback), so the
+		// heading-only draft is !submit-able and must render with its exact
+		// title and dependency lines (PR #648 review).
+		text := "<!-- BEGIN issue-draft -->\n# Fix the exporter\nDepends on: exporter config\n## Problem\nprose\n<!-- END issue-draft -->"
+		facts := extractSlackifierDraftFacts(text)
+		if len(facts) != 1 || facts[0].title != "Fix the exporter" || len(facts[0].deps) != 1 || facts[0].deps[0] != "Depends on: exporter config" {
+			t.Fatalf("facts = %+v, want one 'Fix the exporter' fact with the verbatim dep", facts)
+		}
+	})
+	t.Run("a Title: line wins over a later heading line", func(t *testing.T) {
+		text := "<!-- BEGIN issue-draft -->\nTitle: Chosen title\n# Not the title\n<!-- END issue-draft -->"
+		facts := extractSlackifierDraftFacts(text)
+		if len(facts) != 1 || facts[0].title != "Chosen title" {
+			t.Fatalf("facts = %+v, want the Title: line to win", facts)
+		}
+	})
 	t.Run("no drafts yields no facts", func(t *testing.T) {
 		if facts := extractSlackifierDraftFacts("plain prose, no markers"); facts != nil {
 			t.Errorf("facts = %+v, want nil", facts)
