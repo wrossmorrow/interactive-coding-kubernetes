@@ -363,6 +363,18 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		if len(meta.IssueRefs) == 0 && existing != nil && len(existing.IssueRefs) > 0 {
 			meta.IssueRefs = existing.IssueRefs
 		}
+		// Hub-owned planner draft-submission ledger (issue #594): written solely
+		// by the hub in SubmitPlannerDrafts, so the ledger must be carried over
+		// from the stored record on every archive update (final or active
+		// resync) — mirroring mergeHubMetadata. Without this an archive update
+		// silently wipes the ledger and a later !submit retry would re-create
+		// the whole chain as duplicate issues. Overwrite unconditionally (nil
+		// when the hub has none): an archive payload carrying a non-empty
+		// submitted_drafts array must never seed or forge the ledger.
+		meta.SubmittedDrafts = nil
+		if existing != nil {
+			meta.SubmittedDrafts = existing.SubmittedDrafts
+		}
 		// Same invariant for Repo (issue #487): an archive payload that carries
 		// no repo (the agentrunner metadata shape may omit it) must not wipe the
 		// repo recorded at session creation (mirror mergeHubMetadata and the

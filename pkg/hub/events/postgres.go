@@ -544,8 +544,10 @@ func nextBackoff(d time.Duration) time.Duration {
 	return d
 }
 
-// List implements EventLog: filtered read of hub_events in ascending id order.
-// An unparseable After cursor returns ErrBadCursor.
+// List implements EventLog: filtered read of hub_events in ascending id
+// order; f.Newest with a positive Limit selects the most recent matches
+// (ORDER BY id DESC LIMIT n, reversed back to ascending). An unparseable
+// After cursor returns ErrBadCursor.
 func (l *PostgresEventLog) List(ctx context.Context, f EventFilter) ([]Event, error) {
 	return l.list(ctx, l.pool, f)
 }
@@ -576,7 +578,15 @@ func (l *PostgresEventLog) list(ctx context.Context, q eventQuerier, f EventFilt
 		}
 		add("id >", n)
 	}
-	sql := `SELECT ` + eventColumns + ` FROM hub_events WHERE ` + joinClauses(where) + ` ORDER BY id ASC`
+	// Newest-first selection reads the tail of the matching set directly
+	// (id DESC LIMIT n, served by idx_hub_events_id) instead of paging
+	// forward through the entire retained history.
+	desc := f.Newest && f.Limit > 0
+	order := "ASC"
+	if desc {
+		order = "DESC"
+	}
+	sql := `SELECT ` + eventColumns + ` FROM hub_events WHERE ` + joinClauses(where) + ` ORDER BY id ` + order
 	if f.Limit > 0 {
 		args = append(args, f.Limit)
 		sql += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -594,7 +604,15 @@ func (l *PostgresEventLog) list(ctx context.Context, q eventQuerier, f EventFilt
 		}
 		out = append(out, ev)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if desc {
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+	}
+	return out, nil
 }
 
 func joinClauses(clauses []string) string {

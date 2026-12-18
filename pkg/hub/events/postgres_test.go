@@ -475,6 +475,41 @@ func TestListRejectsBadAfterCursor(t *testing.T) {
 	}
 }
 
+// TestListNewestTailQuery pins the newest-first selection (issue #597
+// review): Newest + Limit reads the tail directly (ORDER BY id DESC LIMIT n,
+// served by the id index) and returns the window back in ascending ID order,
+// so the root-summary rehydrate never pages through the retained history.
+func TestListNewestTailQuery(t *testing.T) {
+	ctx := context.Background()
+	l := &PostgresEventLog{}
+	q := &fakeQuerier{batches: []*fakeRows{
+		{rows: [][]any{eventRow(11, "session_updated", nil, ``), eventRow(10, "session_updated", nil, ``)}},
+	}}
+	out, err := l.list(ctx, q, EventFilter{Type: "session_updated", Newest: true, Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ASC after reversal despite the DESC read order.
+	if len(out) != 2 || out[0].ID != formatCursor(10) || out[1].ID != formatCursor(11) {
+		t.Fatalf("list = %+v, want [10 11] ascending", out)
+	}
+	sql := q.sqls[0]
+	if !strings.Contains(sql, "ORDER BY id DESC") || !strings.Contains(sql, "LIMIT $2") {
+		t.Fatalf("list SQL missing the newest-first tail read: %s", sql)
+	}
+	if len(q.args[0]) != 2 || q.args[0][1].(int) != 2 {
+		t.Fatalf("list args = %v, want type + limit=2", q.args[0])
+	}
+	// Newest without a Limit stays an inert ascending read.
+	q = &fakeQuerier{batches: []*fakeRows{{rows: [][]any{eventRow(1, "session_updated", nil, ``)}}}}
+	if _, err := l.list(ctx, q, EventFilter{Newest: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(q.sqls[0], "ORDER BY id ASC") || strings.Contains(q.sqls[0], "LIMIT") {
+		t.Fatalf("unbounded Newest must stay ascending: %s", q.sqls[0])
+	}
+}
+
 // TestHubEventsIDIndexMigration pins migration 005: the id-leading index on
 // the partitioned hub_events parent (inherited by every monthly partition)
 // that makes the hot read path — fetch's `id > $1 [AND id <= $2] ORDER BY id`,

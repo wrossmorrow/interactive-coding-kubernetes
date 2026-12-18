@@ -951,3 +951,91 @@ func TestRepoScopeSSERelinkStopsDelivery(t *testing.T) {
 		t.Fatalf("alice leaked extra event after relink: %s", line)
 	}
 }
+
+func TestRepoScopeBoardCreateIssueGuardsTargetSession(t *testing.T) {
+	t.Parallel()
+	var ghIssueCalls atomic.Int32
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/repos/o/scratch/issues" {
+			ghIssueCalls.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   42,
+				"html_url": "https://example.invalid/o/scratch/issues/42",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer gh.Close()
+
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/scratch", PermWrite)
+	s, base := newAuthzTestServer(t, authz)
+	s.githubAPIBaseURL = gh.URL
+
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-victim-repo", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused,
+		Repo: "o/victim", Author: "bob",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-victim-repoless", SessionKind: sessions.KindAnalyst, Status: sessions.StatusPaused,
+		Repo: "", Author: "bob",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-own", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused,
+		Repo: "o/scratch", Author: "alice",
+	})
+
+	postCreateIssue := func(body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, base+"/api/board/issues", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Forwarded-User", "alice")
+		req.Header.Set("X-Forwarded-Access-Token", "tok")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(out)
+	}
+
+	// Cross-repo victim session: 403, no GitHub issue created, Repo intact.
+	if code, body := postCreateIssue(`{"repo":"o/scratch","title":"t","session_id":"s-victim-repo"}`); code != http.StatusForbidden {
+		t.Fatalf("victim repo session = %d (%s), want 403", code, body)
+	}
+	if m, err := s.state.Get(context.Background(), "s-victim-repo"); err != nil || m.Repo != "o/victim" {
+		t.Fatalf("s-victim-repo mutated: meta=%+v err=%v", m, err)
+	}
+
+	// Repo-less victim session: 403, no GitHub issue created, Repo still empty.
+	if code, body := postCreateIssue(`{"repo":"o/scratch","title":"t","session_id":"s-victim-repoless"}`); code != http.StatusForbidden {
+		t.Fatalf("victim repo-less session = %d (%s), want 403", code, body)
+	}
+	if m, err := s.state.Get(context.Background(), "s-victim-repoless"); err != nil || m.Repo != "" {
+		t.Fatalf("s-victim-repoless mutated: meta=%+v err=%v", m, err)
+	}
+	if ghIssueCalls.Load() != 0 {
+		t.Fatalf("rejected requests made %d GitHub calls, want 0", ghIssueCalls.Load())
+	}
+
+	// Caller's own writable session: succeeds and links #42.
+	if code, body := postCreateIssue(`{"repo":"o/scratch","title":"t","session_id":"s-own"}`); code != http.StatusCreated {
+		t.Fatalf("own session = %d (%s), want 201", code, body)
+	}
+	if ghIssueCalls.Load() != 1 {
+		t.Fatalf("GitHub issue calls = %d, want 1", ghIssueCalls.Load())
+	}
+	if m, err := s.state.Get(context.Background(), "s-own"); err != nil || m.IssueNumber != 42 {
+		t.Fatalf("s-own not linked: meta=%+v err=%v", m, err)
+	}
+}

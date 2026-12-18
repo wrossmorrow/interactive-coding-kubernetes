@@ -168,6 +168,14 @@ func TestMemoryEventLogListFiltering(t *testing.T) {
 		{EventFilter{Repo: "r1", Type: "session_updated"}, []string{id, "00000000000000000003"}},
 		{EventFilter{After: id}, []string{"00000000000000000002", "00000000000000000003"}},
 		{EventFilter{Type: "session_updated", Limit: 1}, []string{id}},
+		// Newest flips the Limit window to the tail of the matching set,
+		// still ascending (issue #597 review: the root-summary rehydrate
+		// reads the newest window without paging the whole history).
+		{EventFilter{Type: "session_updated", Limit: 1, Newest: true}, []string{"00000000000000000003"}},
+		{EventFilter{Type: "session_updated", Limit: 10, Newest: true}, []string{id, "00000000000000000003"}},
+		{EventFilter{Repo: "r1", Newest: true, Limit: 2}, []string{id, "00000000000000000003"}},
+		// Newest without a Limit is inert (all matches, ascending).
+		{EventFilter{Repo: "r1", Newest: true}, []string{id, "00000000000000000003"}},
 	}
 	for _, c := range cases {
 		got, err := l.List(context.Background(), c.f)

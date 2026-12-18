@@ -102,6 +102,27 @@ type IssueRef struct {
 	Number int    `json:"number"`
 }
 
+// SubmittedDraft is one planner draft-chain issue the hub created through
+// SubmitPlannerDrafts (issue #594). The ledger lives on the session metadata
+// so a retry of !submit after a partial failure skips the drafts whose issues
+// already exist instead of duplicating them.
+type SubmittedDraft struct {
+	Title       string `json:"title"`
+	IssueNumber int    `json:"issue_number"`
+	HTMLURL     string `json:"html_url,omitempty"`
+	// SolveDispatched records that the issue's "/solve" comment was posted
+	// successfully (issue #594 review): a retried !submit solve re-attempts
+	// the comment for issues recorded without it, so a failed dispatch is
+	// recoverable instead of being masked as "already submitted".
+	SolveDispatched bool `json:"solve_dispatched,omitempty"`
+	// QueuedDispatched records that the issue's "queued-solve" label was
+	// applied successfully (issue #594 review): symmetric to SolveDispatched,
+	// a retried !submit queue re-attempts the label for issues recorded
+	// without it, so a failed label (notably a 422 for a missing label) is
+	// recoverable instead of silently dropping the issue off the queue.
+	QueuedDispatched bool `json:"queued_dispatched,omitempty"`
+}
+
 // Metadata is persisted at sessions/<id>/metadata.json and indexed by session-hub.
 type Metadata struct {
 	SessionID              string         `json:"session_id"`
@@ -142,6 +163,12 @@ type Metadata struct {
 	ModelConfig            map[string]any `json:"model_config,omitempty"`
 	AgentIdentity          string         `json:"agent_identity,omitempty"`
 	ClientHost             string         `json:"client_host,omitempty"`
+
+	// SubmittedDrafts is the hub-owned ledger of issues created from this
+	// session's planner drafts (issue #594): a retried !submit skips them
+	// instead of creating duplicates.
+	SubmittedDrafts []SubmittedDraft `json:"submitted_drafts,omitempty"`
+
 	// Author records the authenticated trusted-proxy user that created the
 	// session (proxy-headers auth mode). Empty for ARC/ingest-written sessions.
 	Author    string `json:"author,omitempty"`

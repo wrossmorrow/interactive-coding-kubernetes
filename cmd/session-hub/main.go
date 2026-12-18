@@ -680,24 +680,25 @@ func main() {
 			log.Printf("WARNING: %s", warn)
 		}
 		l, lerr := slackbot.New(slackbot.Config{
-			AppToken:     *slackAppToken,
-			BotToken:     *slackBotToken,
-			Channel:      *slackChannel,
-			AllowedUsers: *slackAllowedUsers,
-			UserMap:      *slackUserMap,
-			Authorizer:   repoScopeAuthorizer,
-			SessionRepo:  srv.SessionRepo,
-			PublicURL:    strings.TrimSpace(*publicURL),
-			Threads:      notifyThreads,
-			Dispatch:     srv.Dispatch(),
-			Tokens:       githubAppTokenProvider,
-			LatestTag:    func(repo string) (string, bool) { return srv.LatestTag(repo) },
+			AppToken:       *slackAppToken,
+			BotToken:       *slackBotToken,
+			Channel:        *slackChannel,
+			AllowedUsers:   *slackAllowedUsers,
+			UserMap:        *slackUserMap,
+			Authorizer:     repoScopeAuthorizer,
+			SessionRepo:    srv.SessionRepo,
+			PublicURL:      strings.TrimSpace(*publicURL),
+			Threads:        notifyThreads,
+			Dispatch:       srv.Dispatch(),
+			Tokens:         githubAppTokenProvider,
+			DraftSubmitter: srv,
+			LatestTag:      func(repo string) (string, bool) { return srv.LatestTag(repo) },
 		})
 		if lerr != nil {
 			log.Printf("slackbot disabled (config: %v)", lerr)
 		} else if l != nil {
 			l.Start(context.Background())
-			log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit)")
+			log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit)")
 		}
 	}
 	if strings.TrimSpace(*deploymentIngestToken) != "" {
