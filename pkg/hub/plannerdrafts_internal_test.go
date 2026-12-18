@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -766,6 +767,114 @@ func TestSubmitPlannerDraftsConcurrentSubmitsCreateOnce(t *testing.T) {
 	if reused[0] == reused[1] {
 		t.Fatalf("reused flags = %v, want exactly one created and one reused", reused)
 	}
+}
+
+// ── issue #598 review fix: retry heals a missing issue↔session link ──
+
+// seedDraftWithUnlinkedLedgerEntry seeds a planner session whose
+// submission ledger records one issue but whose metadata carries NO
+// IssueRefs/IssueNumbers link for it — the state a transient store failure
+// between linkIssueToSession (fail-open) and recordSubmittedDraft leaves
+// behind (issue #598 review).
+func seedDraftWithUnlinkedLedgerEntry(t *testing.T, store sessions.Store, id, title string, issueNumber int) {
+	t.Helper()
+	seedPlannerDraftSession(t, store, id,
+		"<!-- BEGIN issue-draft -->\nTitle: "+title+"\n## Problem\nBody.\n<!-- END issue-draft -->\n")
+	ctx := context.Background()
+	meta, err := store.Get(ctx, sessions.MetadataKey(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(meta, &m); err != nil {
+		t.Fatal(err)
+	}
+	m.SubmittedDrafts = []sessions.SubmittedDraft{{
+		Title: title, IssueNumber: issueNumber, HTMLURL: "https://github.com/o/r/issues/" + strconv.Itoa(issueNumber),
+	}}
+	b, _ := json.Marshal(m)
+	if err := store.Put(ctx, sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSubmitPlannerDraftsRetryHealsMissingIssueLink: a ledger entry whose
+// create-path linkIssueToSession write was swallowed (fail-open) leaves the
+// issue invisible on the board; retrying !submit must re-link it before
+// reporting the reused submission, and a further retry must stay idempotent
+// (no duplicate refs, no re-dispatch).
+func TestSubmitPlannerDraftsRetryHealsMissingIssueLink(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	ctx := context.Background()
+	seedDraftWithUnlinkedLedgerEntry(t, store, "sess-unlinked", "Existing issue", 7)
+
+	subs, err := srv.SubmitPlannerDrafts(ctx, "sess-unlinked", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.issues) != 0 {
+		t.Fatalf("retry created issues: %+v, want none", gh.issues)
+	}
+	if len(subs) != 1 || !subs[0].Reused || subs[0].IssueNumber != 7 {
+		t.Fatalf("subs = %+v, want one reused entry for #7", subs)
+	}
+
+	healed := readDraftMetadata(t, store, "sess-unlinked")
+	if !sessionIssueLinked(healed, "o/r", 7) {
+		t.Fatalf("session not healed: refs=%v numbers=%v", healed.IssueRefs, healed.IssueNumbers)
+	}
+	if len(healed.IssueRefs) != 1 {
+		t.Fatalf("healed refs = %v, want exactly one", healed.IssueRefs)
+	}
+
+	// A further retry stays idempotent: no duplicate refs, no new issues.
+	if _, err := srv.SubmitPlannerDrafts(ctx, "sess-unlinked", ""); err != nil {
+		t.Fatal(err)
+	}
+	again := readDraftMetadata(t, store, "sess-unlinked")
+	if len(again.IssueRefs) != 1 || len(again.IssueNumbers) != 1 {
+		t.Fatalf("second retry links = refs %v numbers %v, want no duplicates", again.IssueRefs, again.IssueNumbers)
+	}
+	if len(gh.issues) != 0 {
+		t.Fatalf("second retry created issues: %+v", gh.issues)
+	}
+}
+
+// TestSubmitPlannerDraftsHealsLinkBeforeDispatchError: the missing-link
+// heal runs BEFORE the dispatch re-attempts, so a failing /solve
+// re-dispatch error path still leaves the session linked (issue #598
+// review: "do this before returning on solve/queue re-dispatch errors too").
+func TestSubmitPlannerDraftsHealsLinkBeforeDispatchError(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}, commentErrs: 1}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	ctx := context.Background()
+	seedDraftWithUnlinkedLedgerEntry(t, store, "sess-dispatch-err", "Failing dispatch", 12)
+
+	_, err := srv.SubmitPlannerDrafts(ctx, "sess-dispatch-err", PlannerDraftModeSolve)
+	if err == nil || !strings.Contains(err.Error(), "re-dispatching") {
+		t.Fatalf("submit err = %v, want the /solve re-dispatch failure", err)
+	}
+	m := readDraftMetadata(t, store, "sess-dispatch-err")
+	if !sessionIssueLinked(m, "o/r", 12) {
+		t.Fatalf("error path did not heal the link: refs=%v numbers=%v", m.IssueRefs, m.IssueNumbers)
+	}
+}
+
+// readDraftMetadata returns the session's raw metadata.
+func readDraftMetadata(t *testing.T, store sessions.Store, id string) *sessions.Metadata {
+	t.Helper()
+	meta, err := store.Get(context.Background(), sessions.MetadataKey(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(meta, &m); err != nil {
+		t.Fatal(err)
+	}
+	return &m
 }
 
 // ── issue #598 review fix: recordSubmittedDraft must not mutate the

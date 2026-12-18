@@ -418,6 +418,20 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 				Solve:       prior.SolveDispatched,
 				Queued:      prior.QueuedDispatched,
 			}
+			// Heal a missing issue↔session link on an idempotent retry (issue
+			// #598 review): linkIssueToSession is fail-open (logs and swallows
+			// store errors), so a transient metadata-store write failure
+			// between the create-path link and recordSubmittedDraft leaves an
+			// issue in the ledger without any IssueRefs/IssueNumbers link —
+			// invisible on the board and unhealed by later retries. Re-link
+			// only when the session is actually missing it (checked against
+			// the meta read above) so a normal already-linked retry pays no
+			// redundant metadata Save / SSE broadcast, and do it BEFORE the
+			// dispatch re-attempts below so a failing re-dispatch still heals
+			// the link before returning its error.
+			if !sessionIssueLinked(meta, repo, prior.IssueNumber) {
+				s.linkIssueToSession(ctx, sessionID, prior.IssueNumber, repo)
+			}
 			if mode == PlannerDraftModeSolve && !prior.SolveDispatched {
 				if err := s.postSolveComment(ctx, tok, repo, prior.IssueNumber); err != nil {
 					return append(subs, sub), fmt.Errorf("issue #%d exists but re-dispatching its /solve comment failed: %w", prior.IssueNumber, err)
@@ -498,6 +512,23 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 		subs = append(subs, sub)
 	}
 	return subs, nil
+}
+
+// sessionIssueLinked reports whether issueNumber is already linked to the
+// session for repo: either as a repo-qualified IssueRefs entry or through
+// the legacy repo-less IssueNumbers list (which assumes the session's home
+// repo — the same target repo this submission validated).
+func sessionIssueLinked(meta *sessions.Metadata, repo string, issueNumber int) bool {
+	if slices.Contains(meta.IssueNumbers, issueNumber) {
+		return true
+	}
+	repo = strings.TrimSpace(repo)
+	for _, r := range meta.IssueRefs {
+		if r.Number == issueNumber && strings.EqualFold(strings.TrimSpace(r.Repo), repo) {
+			return true
+		}
+	}
+	return false
 }
 
 // postSolveComment posts the "/solve" dispatch comment on an issue (the
