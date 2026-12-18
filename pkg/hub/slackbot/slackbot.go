@@ -313,14 +313,19 @@ func New(cfg Config) (*Listener, error) {
 	if endpoint := strings.TrimSpace(cfg.LLMEndpoint); endpoint != "" {
 		if model := strings.TrimSpace(cfg.LLMModel); model != "" {
 			if bu, berr := url.Parse(endpoint); berr != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
-				return nil, errors.New("slackbot: LLMEndpoint must be an absolute http(s) URL")
-			}
-			llmURL = strings.TrimRight(endpoint, "/") + "/chat/completions"
-			llmModel = model
-			llmToken = strings.TrimSpace(cfg.LLMToken)
-			llmClient = cfg.LLMClient
-			if llmClient == nil {
-				llmClient = &http.Client{Timeout: intentLLMTimeout}
+				// Degrade, do not abort (issue #595 review): the router is an
+				// opt-in add-on, so one bad endpoint typo must not silence the
+				// whole listener — disable just the routing, like the
+				// endpoint-without-model case below.
+				logf("slackbot: WARNING: LLMEndpoint %q is not an absolute http(s) URL; submit-intent routing disabled", endpoint)
+			} else {
+				llmURL = strings.TrimRight(endpoint, "/") + "/chat/completions"
+				llmModel = model
+				llmToken = strings.TrimSpace(cfg.LLMToken)
+				llmClient = cfg.LLMClient
+				if llmClient == nil {
+					llmClient = &http.Client{Timeout: intentLLMTimeout}
+				}
 			}
 		} else {
 			logf("slackbot: LLMEndpoint set without LLMModel; submit-intent routing disabled")
@@ -1041,33 +1046,7 @@ func (l *Listener) runSubmit(ctx context.Context, userID, channel, threadTS, tex
 	subs, err := l.drafts.SubmitPlannerDrafts(ctx, key, mode)
 	var b strings.Builder
 	for _, sub := range subs {
-		suffix := ""
-		switch {
-		case sub.Reused:
-			suffix = " \u00b7 already submitted"
-			if sub.Solve {
-				// A retry re-dispatched the /solve comment an earlier attempt
-				// failed to land (issue #594 review): say so, not just "already
-				// submitted".
-				suffix += " \u00b7 /solve"
-			}
-			if sub.Queued {
-				// Symmetrically: a retry re-applied the queued-solve label an
-				// earlier attempt failed to land (issue #594 review).
-				suffix += " \u00b7 queued"
-			}
-		case sub.Solve:
-			suffix = " \u00b7 /solve"
-		case sub.Queued:
-			suffix = " \u00b7 queued"
-		case sub.QueueLabelFailed:
-			// Queue mode: the issue was created but the queued-solve label
-			// did not land (e.g. a 422 for a missing label) — surface it so the
-			// user knows the issue is NOT on the queued-solve queue and to add
-			// the label or re-run !submit (issue #594 review).
-			suffix = " \u26a0\ufe0f queued-solve label failed \u2014 not queued; add the label or re-run !submit"
-		}
-		fmt.Fprintf(&b, "\u2713 #%d %s \u2014 %s%s\n", sub.IssueNumber, slackEscape(sub.Title), sub.HTMLURL, suffix)
+		fmt.Fprintf(&b, "\u2713 #%d %s \u2014 %s%s\n", sub.IssueNumber, slackEscape(sub.Title), sub.HTMLURL, submitSuffix(sub))
 	}
 	if err != nil {
 		if b.Len() > 0 {
@@ -1088,6 +1067,41 @@ func (l *Listener) runSubmit(ctx context.Context, userID, channel, threadTS, tex
 	if _, _, err := l.postChat(ctx, payload); err != nil {
 		l.logf("slackbot: !submit summary reply failed: %v", err)
 	}
+}
+
+// submitSuffix renders the per-draft follow-up verdict for one submission
+// (issue #594 review), shared by runSubmit and the #595 intent-router
+// confirmation so both paths surface the actual per-draft outcome —
+// including QueueLabelFailed (issue created but NOT on the queued-solve
+// queue) — instead of a success line that hides an unqueued issue.
+func submitSuffix(sub hub.PlannerDraftSubmission) string {
+	var b strings.Builder
+	switch {
+	case sub.Reused:
+		b.WriteString(" \u00b7 already submitted")
+		if sub.Solve {
+			// A retry re-dispatched the /solve comment an earlier attempt
+			// failed to land (issue #594 review): say so, not just "already
+			// submitted".
+			b.WriteString(" \u00b7 /solve")
+		}
+		if sub.Queued {
+			// Symmetrically: a retry re-applied the queued-solve label an
+			// earlier attempt failed to land (issue #594 review).
+			b.WriteString(" \u00b7 queued")
+		}
+	case sub.Solve:
+		b.WriteString(" \u00b7 /solve")
+	case sub.Queued:
+		b.WriteString(" \u00b7 queued")
+	case sub.QueueLabelFailed:
+		// Queue mode: the issue was created but the queued-solve label
+		// did not land (e.g. a 422 for a missing label) — surface it so the
+		// user knows the issue is NOT on the queued-solve queue and to add
+		// the label or re-run !submit (issue #594 review).
+		b.WriteString(" \u26a0\ufe0f queued-solve label failed \u2014 not queued; add the label or re-run !submit")
+	}
+	return b.String()
 }
 
 // resolveTarget resolves the repo/number/guidance triple for /solve, /fix

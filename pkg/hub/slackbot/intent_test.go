@@ -563,3 +563,62 @@ func TestIntentConfirmationUsesOriginatingThread(t *testing.T) {
 		}
 	}
 }
+
+// TestIntentConfirmationSurfacesPerDraftVerdicts: the natural-language
+// confirmation mirrors runSubmit's per-draft suffixes — including the
+// queued-solve label failure warning — so a "file them and queue them"
+// reply never reports plain success for an issue that missed the
+// queued-solve queue (issue #595 review, mirrors the #594 verdicts).
+func TestIntentConfirmationSurfacesPerDraftVerdicts(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-qv", "C1", "333.444")
+	disp := &fakeDispatch{}
+	selector := &fakeSelector{subs: []hub.PlannerDraftSubmission{
+		{Title: "Fix widget race", IssueNumber: 1, HTMLURL: "https://github.com/o/r/issues/1", Queued: true},
+		{Title: "Bump CI Go version", IssueNumber: 2, HTMLURL: "https://github.com/o/r/issues/2", QueueLabelFailed: true},
+	}}
+	llm := newIntentLLM(t, `{"intent":"submit_drafts","indices":[0,1],"mode":"queue"}`)
+	l := newIntentListener(t, srv.URL, &fakeDraftReader{drafts: threeDrafts()}, selector, llm.srvURL, "m", disp, th)
+	driveThreadReply(t, l, disp, selector, "file them and queue them")
+	waitFor(t, "confirmation with per-draft verdicts", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS != "333.444" || !strings.Contains(p.Text, "\u2713 submitted 2 draft(s)") {
+				continue
+			}
+			return strings.Contains(p.Text, "#1 Fix widget race \u00b7 queued") &&
+				strings.Contains(p.Text, "queued-solve label failed") &&
+				strings.Contains(p.Text, "not queued")
+		}
+		return false
+	})
+}
+
+// TestIntentMalformedEndpointDegradesRoutingOnly: a malformed LLMEndpoint
+// disables just the submit-intent routing (with a warning log) and the
+// listener still constructs — one bad endpoint typo must not silence the
+// whole Slack surface (issue #595 review).
+func TestIntentMalformedEndpointDegradesRoutingOnly(t *testing.T) {
+	var mu sync.Mutex
+	var logBuf bytes.Buffer
+	srv := newFakeServer(t, &slackFake{})
+	th := newMemThreads()
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1", func(c *Config) {
+		c.LLMEndpoint = "not a url"
+		c.LLMModel = "m"
+		c.Logf = func(format string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			logBuf.WriteString(fmt.Sprintf(format, args...) + "\n")
+		}
+	})
+	if l.llmURL != "" || l.llmModel != "" {
+		t.Fatalf("routing should be disabled, got llmURL=%q llmModel=%q", l.llmURL, l.llmModel)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(logBuf.String(), "submit-intent routing disabled") {
+		t.Errorf("missing degradation warning log: %q", logBuf.String())
+	}
+}

@@ -125,7 +125,10 @@ func (l *Listener) postIntentResult(ctx context.Context, key, channel, threadTS 
 		if b.Len() > 0 {
 			b.WriteString(" · ")
 		}
-		fmt.Fprintf(&b, "#%d %s", sub.IssueNumber, slackEscape(sub.Title))
+		// Surface the per-draft follow-up verdict (Queued/Solve/Reused/
+		// QueueLabelFailed) exactly as the deterministic !submit path does,
+		// so a queued-solve label failure is never hidden behind a ✓ line.
+		fmt.Fprintf(&b, "#%d %s%s", sub.IssueNumber, slackEscape(sub.Title), submitSuffix(sub))
 	}
 	if serr != nil {
 		text := "⚠️ could not submit the drafted issues: " + slackEscape(serr.Error())

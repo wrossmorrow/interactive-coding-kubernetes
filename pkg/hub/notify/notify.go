@@ -299,21 +299,28 @@ func New(cfg Config) (*Notifier, error) {
 	}
 	// Slackifier (issue #595): opt-in and inert unless both an endpoint and
 	// a model are configured. The endpoint itself is not a secret (only
-	// SlackLlmToken is), so the URL validation error may quote its shape.
+	// SlackLlmToken is), so the URL shape may be quoted in the degradation
+	// log line.
 	var llmURL, llmModel, llmToken string
 	var llmClient *http.Client
 	if endpoint := strings.TrimSpace(cfg.SlackLlmEndpoint); endpoint != "" {
 		if model := strings.TrimSpace(cfg.SlackLlmModel); model != "" {
 			bu, berr := url.Parse(endpoint)
 			if berr != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
-				return nil, errors.New("notify: SlackLlmEndpoint must be an absolute http(s) URL")
-			}
-			llmURL = strings.TrimRight(endpoint, "/") + "/chat/completions"
-			llmModel = model
-			llmToken = strings.TrimSpace(cfg.SlackLlmToken)
-			llmClient = cfg.SlackLlmClient
-			if llmClient == nil {
-				llmClient = &http.Client{Timeout: DefaultSlackifierTimeout}
+				// Degrade, do not abort (issue #595 review): the Slackifier is an
+				// opt-in add-on, so one bad endpoint typo must not silence every
+				// outbound alert — disable just the digest, like the
+				// endpoint-without-model case below. The endpoint itself is not a
+				// secret, so its shape may be quoted in the log line.
+				log.Printf("notify: WARNING: SlackLlmEndpoint %q is not an absolute http(s) URL; slackifier disabled", endpoint)
+			} else {
+				llmURL = strings.TrimRight(endpoint, "/") + "/chat/completions"
+				llmModel = model
+				llmToken = strings.TrimSpace(cfg.SlackLlmToken)
+				llmClient = cfg.SlackLlmClient
+				if llmClient == nil {
+					llmClient = &http.Client{Timeout: DefaultSlackifierTimeout}
+				}
 			}
 		} else {
 			log.Printf("notify: SlackLlmEndpoint set without SlackLlmModel; slackifier disabled")

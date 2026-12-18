@@ -901,21 +901,39 @@ func (slackLLMStubDispatcher) PromptSession(context.Context, string, string) err
 	return errors.New("not reached")
 }
 
-// TestSlackLLMTokenNeverQuoted: wiring errors from the Slack listener must
-// never quote the bearer token (the flag/env secret).
+// TestSlackLLMTokenNeverQuoted: a malformed LLM endpoint degrades to
+// routing-disabled (never a fatal New error, and never a token leak — the
+// endpoint is not a secret, but the bearer token must never be quoted in
+// logs or errors; issue #595 review).
 func TestSlackLLMTokenNeverQuoted(t *testing.T) {
-	_, err := slackbot.New(slackbot.Config{
+	var logMu sync.Mutex
+	var logBuf strings.Builder
+	l, err := slackbot.New(slackbot.Config{
 		AppToken:    "xapp-x",
 		Channel:     "C1",
 		Dispatch:    slackLLMStubDispatcher{},
 		LLMEndpoint: "not-an-endpoint",
 		LLMModel:    "m",
 		LLMToken:    "sk-super-secret-token",
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			logBuf.WriteString(fmt.Sprintf(format, args...) + "\n")
+		},
 	})
-	if err == nil {
-		t.Fatal("slackbot.New with an invalid LLM endpoint must fail")
+	if err != nil {
+		t.Fatalf("slackbot.New with an invalid LLM endpoint must degrade, not fail: %v", err)
 	}
-	if strings.Contains(err.Error(), "sk-super-secret-token") {
-		t.Fatalf("error quotes the LLM token: %v", err)
+	if l == nil {
+		t.Fatal("New returned nil listener for a degraded (still enabled) config")
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	logged := logBuf.String()
+	if !strings.Contains(logged, "submit-intent routing disabled") {
+		t.Fatalf("missing degradation warning log: %q", logged)
+	}
+	if strings.Contains(logged, "sk-super-secret-token") {
+		t.Fatalf("degradation log quotes the LLM token: %q", logged)
 	}
 }

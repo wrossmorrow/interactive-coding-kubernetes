@@ -320,3 +320,30 @@ func TestSlackifierTokenNeverLogged(t *testing.T) {
 		t.Error("LLM token leaked into the Slack section")
 	}
 }
+
+// TestSlackifierMalformedEndpointDegradesOnly: a malformed SlackLlmEndpoint
+// disables just the slackifier digest (with a startup warning) and New still
+// succeeds — one bad endpoint typo must not silence every outbound Slack
+// alert (issue #595 review).
+func TestSlackifierMalformedEndpointDegradesOnly(t *testing.T) {
+	cfg := Config{
+		EventLog:         events.NewMemoryEventLog(16),
+		SlackWebhookURL:  "https://hooks.slack.com/services/T0/B0/xyz",
+		SlackLlmEndpoint: "not a url",
+		SlackLlmModel:    "m",
+	}
+	orig := log.Writer()
+	capture := &syncLog{}
+	log.SetOutput(capture)
+	t.Cleanup(func() { log.SetOutput(orig) })
+	n, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New with malformed SlackLlmEndpoint: %v, want degraded (no error)", err)
+	}
+	if n == nil || n.llmURL != "" || n.llmModel != "" {
+		t.Fatalf("slackifier should be disabled, got notifier=%+v", n)
+	}
+	if !strings.Contains(capture.get(), "slackifier disabled") {
+		t.Errorf("missing degradation warning log: %q", capture.get())
+	}
+}
