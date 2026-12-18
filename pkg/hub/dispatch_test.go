@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -768,5 +769,80 @@ func TestDispatchClientRemote(t *testing.T) {
 	_, err = inert.CreateSession(context.Background(), hub.DispatchCreateRequest{Size: "small"})
 	if !errors.As(err, &de) || de.Status != http.StatusNotFound {
 		t.Fatalf("remote inert-web err = %v, want a 404 DispatchError", err)
+	}
+}
+
+// gatedSpawner blocks the first Spawn for the given session until the test
+// releases it, so two concurrent rejoins overlap inside Spawn exactly like
+// two rapid Slack thread replies do (PR #635 review).
+type gatedSpawner struct {
+	fakeSpawner
+	mu        sync.Mutex
+	calls     int
+	firstSeen chan struct{}
+	release   chan struct{}
+}
+
+func (g *gatedSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, error) {
+	g.mu.Lock()
+	g.calls++
+	first := g.calls == 1
+	g.mu.Unlock()
+	if first {
+		close(g.firstSeen)
+		<-g.release
+	}
+	return g.fakeSpawner.Spawn(ctx, spec)
+}
+
+// TestConcurrentRejoinSerializesSpawn pins the per-session rejoin lock
+// (PR #635 review): two overlapping rejoins of the same paused session —
+// the auto-resume path makes this routine, not exceptional — must not
+// double-spawn. The loser queues on the keyed mutex and, once the winner's
+// Spawn has completed, observes the session as running and skips its own
+// Spawn.
+func TestConcurrentRejoinSerializesSpawn(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &gatedSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		firstSeen:   make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	seedPausedSession(t, store, "race-1")
+
+	type result struct{ code int }
+	done := make(chan result, 2)
+	go func() {
+		w := dispatchPost(t, h, "/internal/sessions/race-1/rejoin", "dispatch-secret", ``)
+		done <- result{w.Code}
+	}()
+	<-sp.firstSeen // winner is inside Spawn; loser starts now, mid-spawn
+	go func() {
+		w := dispatchPost(t, h, "/internal/sessions/race-1/rejoin", "dispatch-secret", ``)
+		done <- result{w.Code}
+	}()
+	// Give the loser a head start to reach (unserialized) Spawn before the
+	// winner completes; with the keyed lock it parks on the mutex instead.
+	time.Sleep(50 * time.Millisecond)
+	close(sp.release)
+
+	for i := 0; i < 2; i++ {
+		r := <-done
+		if r.code != http.StatusOK {
+			t.Fatalf("concurrent rejoin status = %d, want 200", r.code)
+		}
+	}
+	sp.mu.Lock()
+	calls := sp.calls
+	sp.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("Spawn calls = %d, want 1 (second rejoin must observe the running session, not race it)", calls)
 	}
 }

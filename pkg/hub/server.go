@@ -301,6 +301,16 @@ type Server struct {
 	// notifier is the opt-in outbound Slack notifier (issue #504); nil =
 	// disabled (no sink configured: no goroutine, no outbound traffic).
 	notifier *notify.Notifier
+
+	// rejoinMu guards rejoinLocks, the per-session keyed mutexes that
+	// serialize rejoinSession (PR #635 review): auto-resume makes
+	// concurrent rejoins of the same paused session routine, and an
+	// unserialized pair double-spawns (PodSpawner preflight force-deletes
+	// the winner's ContainerCreating pod; LocalSpawner leaks the first
+	// process). Entries are keyed by session id and never removed: the
+	// hub holds one small mutex per session id it ever rejoins.
+	rejoinMu    sync.Mutex
+	rejoinLocks map[string]*sync.Mutex
 }
 
 // NewServer creates a session-hub Server.
@@ -453,6 +463,7 @@ func NewServer(cfg Config) *Server {
 		deploymentIngestToken:    strings.TrimSpace(cfg.DeploymentIngestToken),
 		internalDispatchToken:    strings.TrimSpace(cfg.InternalDispatchToken),
 		webInternalURL:           strings.TrimRight(strings.TrimSpace(cfg.WebInternalURL), "/"),
+		rejoinLocks:              map[string]*sync.Mutex{},
 	}
 	if kinds := parseAutoRerunKinds(cfg.AutoRerunKinds); len(kinds) > 0 {
 		switch {
@@ -1796,8 +1807,30 @@ func (s *Server) rejoinDaemonSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rejoined)
 }
 
+// lockRejoin acquires the per-session rejoin mutex for id and returns its
+// release func. Concurrent rejoins of the same session (public API, internal
+// dispatch, Slack auto-resume, wake delivery) queue on it so the loser
+// re-evaluates spawner.Running after the winner's Spawn has completed
+// instead of racing it into a double-spawn.
+func (s *Server) lockRejoin(id string) func() {
+	s.rejoinMu.Lock()
+	mu, ok := s.rejoinLocks[id]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.rejoinLocks[id] = mu
+	}
+	s.rejoinMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*sessions.Metadata, error) {
 	id := meta.SessionID
+	// Serialize per session (PR #635 review): the Running check below is
+	// only meaningful under this lock — two callers could otherwise both
+	// see "not running" and both reach Spawn.
+	unlock := s.lockRejoin(id)
+	defer unlock()
 	if s.spawner.Running(id) {
 		meta.Status = sessions.StatusActive
 		meta.Running = true
