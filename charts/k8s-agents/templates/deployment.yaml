@@ -175,6 +175,13 @@
 {{ fail "notify.slack.channel requires notify.slack.botTokenSecret (the --notify-slack-channel flag treats a channel without a bot token as a startup config error; set appTokenSecret if the channel only feeds the Socket Mode listener fallback)" }}
 {{- end }}
 {{- end }}
+{{- /* Issue #585: per-user repo-scope enforcement gates on the authenticated
+       caller, which auth.mode=none never provides — the Go hub fail-fasts
+       (--auth-repo-scope requires --auth-mode=proxy-headers), so mirror the
+       guard at render time instead of shipping an uninstallable pod. */}}
+{{- if and .Values.auth.repoScope (ne .Values.auth.mode "proxy-headers") }}
+{{ fail "auth.repoScope=true requires auth.mode=proxy-headers: repo-scope enforcement answers on the caller's authenticated GitHub identity, which auth.mode=none does not establish (session-hub refuses to start otherwise)" }}
+{{- end }}
 {{- /* Issue #534 review: SESSION_HUB_WEB_INTERNAL_URL alone makes every
        ingestor→web dispatch fail — the ingestor's DispatchClient presents
        SESSION_INTERNAL_DISPATCH_TOKEN and the web replica only serves
@@ -506,6 +513,13 @@ spec:
             - name: SLACK_ALLOWED_USERS
               value: {{ .allowedUsers | quote }}
             {{- end }}
+            {{- /* Issue #585: Slack member-ID → GitHub-login mapping for the
+                   listener (per-user repo scope + @login attribution); both
+                   sides are non-secrets, plaintext value. */}}
+            {{- if .userMap }}
+            - name: SLACK_USER_MAP
+              value: {{ .userMap | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- /* Internal dispatch bearer (issues #532/#534): shared with the
@@ -596,6 +610,21 @@ spec:
             {{- if .Values.auth.logoutUrl }}
             - name: SESSION_AUTH_LOGOUT_URL
               value: {{ .Values.auth.logoutUrl | quote }}
+            {{- end }}
+            {{- /* Issue #585: opt-in per-user GitHub repo-scope enforcement.
+                   repoScope is guarded above to require proxy-headers; the
+                   defaults (false / [] / "") render nothing. */}}
+            {{- if .Values.auth.repoScope }}
+            - name: SESSION_AUTH_REPO_SCOPE
+              value: "true"
+            {{- end }}
+            {{- if .Values.auth.adminUsers }}
+            - name: SESSION_AUTH_ADMIN_USERS
+              value: {{ .Values.auth.adminUsers | join "," | quote }}
+            {{- end }}
+            {{- if .Values.auth.repoCacheTTL }}
+            - name: SESSION_AUTH_REPO_CACHE_TTL
+              value: {{ .Values.auth.repoCacheTTL | quote }}
             {{- end }}
             {{- end }}
             {{- with .Values.extraEnv }}
