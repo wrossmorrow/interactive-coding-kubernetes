@@ -65,6 +65,11 @@ func TestReactionCreateIssue(t *testing.T) {
 	if calls[0].id != "sess-9" || calls[0].mode != "" || len(calls[0].indices) != 1 || calls[0].indices[0] != 1 {
 		t.Fatalf("SubmitPlannerDraftsSelected call = %+v, want sess-9/\"\"/[1]", calls[0])
 	}
+	// The fingerprint is threaded into the submit call so the hub re-verifies
+	// it against its own post-flush read (issue #656 review).
+	if got := calls[0].fps; len(got) != 1 || got[1] != draftseam.TitleFingerprint(threeDrafts()[1].Title) {
+		t.Fatalf("submission fingerprints = %v, want {1: fingerprint of %q}", got, threeDrafts()[1].Title)
+	}
 	waitFor(t, "summary reply in draft thread", func() bool {
 		for _, p := range slack.snapshot() {
 			return p.ThreadTS == "444.555" && strings.Contains(p.Text, "✓ #2 Fix widget race") &&
@@ -357,6 +362,59 @@ func TestReactionRemovedAndUnknownEventsInert(t *testing.T) {
 			}
 		})
 	}
+}
+
+// unverifiedSelector only implements the plain DraftSubsetSubmitter seam:
+// without the fingerprint-verified variant a reaction must fail closed
+// (issue #656 review), not fall back to the racy verify-then-submit path.
+type unverifiedSelector struct{}
+
+func (unverifiedSelector) SubmitPlannerDraftsSelected(_ context.Context, _ string, _ string, _ []int) ([]hub.PlannerDraftSubmission, error) {
+	panic("unverifiedSelector.SubmitPlannerDraftsSelected must not be called for reactions")
+}
+
+// TestReactionUnverifiedSubmitterRefused: a DraftSelector that does not
+// implement DraftFingerprintSubmitter gets an in-thread refusal and the
+// plain submit path is never invoked.
+func TestReactionUnverifiedSubmitterRefused(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, seamThreads(t), &fakeTokens{}, "U1", func(c *Config) {
+		c.DraftSelector = unverifiedSelector{}
+		c.DraftRegistry = &fakeDraftReader{drafts: threeDrafts()}
+	})
+	driveReaction(t, l, "e-react-unverified", "+1")
+	waitFor(t, "unverified-seam refusal", func() bool {
+		for _, p := range slack.snapshot() {
+			return p.ThreadTS == "444.555" && strings.Contains(p.Text, "fingerprint-verified draft submission surface")
+		}
+		return false
+	})
+}
+
+// TestReactionStaleAtSubmitSurfaced: the pre-read verify passed, but the
+// hub's post-flush fingerprint check refused the submission (the planner
+// re-drafted inside the verify-then-submit window — the race issue #656
+// review flagged). The hub's stale error surfaces in-thread and no summary
+// is posted.
+func TestReactionStaleAtSubmitSurfaced(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	selector := &fakeSelector{err: errors.New("draft 1 of session sess-9 was re-drafted after this draft message was posted (title no longer matches); nothing was submitted — re-react on the newest draft message")}
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, seamThreads(t), &fakeTokens{}, "U1", func(c *Config) {
+		c.DraftSelector = selector
+		c.DraftRegistry = &fakeDraftReader{drafts: threeDrafts()}
+	})
+	driveReaction(t, l, "e-react-race", "+1")
+	waitFor(t, "stale submit attempted", func() bool { return selector.numCalls() == 1 })
+	waitFor(t, "stale refusal surfaced", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "444.555" && strings.Contains(p.Text, "was re-drafted") {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // TestParseDraftSeamKey pins the seam-key parser (issue #656): only the

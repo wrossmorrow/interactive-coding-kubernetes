@@ -13,11 +13,14 @@
 // the feedback prompt drive GitHub-facing/session work, so they share
 // runSubmit's gate. Only seam keys ("<sessionID>#draft:<i>#<fp>") qualify;
 // session roots, pr:/issue:/repo#N notification roots and any other thread
-// are inert. Submitting actions additionally verify the reacted draft's
-// identity against the session's CURRENT draft chain (the fingerprint in
-// the seam key vs the draft now at that ordinal) and refuse when the
-// planner re-drafted after the message was posted — otherwise a reaction
-// on a stale draft message would submit the wrong issue. The shortcode→
+// are inert. Submitting actions verify the reacted draft's identity
+// against the session's CURRENT draft chain (the fingerprint in the seam key
+// vs the draft now at that ordinal) AND thread that fingerprint into the
+// fingerprint-verified submit seam (DraftFingerprintSubmitter), where the
+// hub re-checks it against its own post-flush transcript read atomically;
+// both refuse when the planner re-drafted after the message was posted —
+// otherwise a reaction on a stale draft message would submit the wrong
+// issue. The shortcode→
 // action mapping is fixed-enum (create-issue | create-and-solve |
 // request-feedback), so it cannot escalate beyond the three wired actions.
 
@@ -172,18 +175,35 @@ func (l *Listener) runReaction(ctx context.Context, ev reactionEvent) {
 	}
 }
 
+// DraftFingerprintSubmitter is the reaction path's submit seam (issue #656
+// review): *hub.Server satisfies it via SubmitPlannerDraftsSelectedVerified.
+// fingerprints maps each selected 0-based index to the expected
+// draftseam.TitleFingerprint of its title; the hub re-verifies every
+// fingerprint against its own post-flush transcript read, under the
+// per-session submit mutex and before any GitHub call, so a reaction's
+// pre-read verify cannot race a planner re-draft. A non-implementing
+// DraftSelector disables reaction submission (the plain DraftSubsetSubmitter
+// path stays reserved for the intent router, which has no fingerprint).
+type DraftFingerprintSubmitter interface {
+	SubmitPlannerDraftsSelectedVerified(ctx context.Context, sessionID, mode string, indices []int, fingerprints map[int]string) ([]hub.PlannerDraftSubmission, error)
+}
+
 // runReactionSubmit submits the one reacted-to draft through the
-// DraftSubsetSubmitter seam and posts the same per-draft summary shape
+// DraftFingerprintSubmitter seam and posts the same per-draft summary shape
 // runSubmit renders (submitSuffix), so an idempotent retry surfaces
 // "already submitted" instead of duplicating the issue (the hub's ledger +
 // per-session mutex make double reactions safe).
 //
-// Stale-draft guard (issue #656 review): SubmitPlannerDraftsSelected
+// Stale-draft guard (issue #656 + review): SubmitPlannerDraftsSelected
 // re-extracts drafts from the session's LATEST assistant message, so a
 // reaction on a draft message posted before the planner re-drafted would
-// otherwise submit whatever now occupies ordinal idx. The seam key's title
-// fingerprint is checked against the draft currently at that ordinal; on
-// drift (or when the draft chain cannot be read at all) the action is
+// otherwise submit whatever now occupies ordinal idx — and a pre-read check
+// here alone is not atomic with the submission's own post-flush re-read.
+// The seam key's title fingerprint is therefore BOTH checked here for a
+// fast in-thread refusal AND threaded into
+// SubmitPlannerDraftsSelectedVerified, which re-verifies it against the
+// post-flush snapshot under the hub's submit mutex before any GitHub call.
+// On drift (or when the draft chain cannot be read at all) the action is
 // refused and the user is asked to re-react to the newest draft message.
 func (l *Listener) runReactionSubmit(ctx context.Context, action, sessionID string, idx int, fingerprint, channel, threadTS string) {
 	mode := ""
@@ -196,6 +216,14 @@ func (l *Listener) runReactionSubmit(ctx context.Context, action, sessionID stri
 	}
 	if l.draftReader == nil {
 		l.replyInThread(ctx, sessionID, channel, threadTS, "reaction submission requires the hub's planner draft registry (not configured on this hub)")
+		return
+	}
+	// The fingerprint-verified submit seam is REQUIRED for reactions: without
+	// it the verify-then-submit check below would race the hub's own post-flush
+	// re-read (issue #656 review), so fail closed instead of degrading.
+	verifier, ok := l.draftSelector.(DraftFingerprintSubmitter)
+	if !ok {
+		l.replyInThread(ctx, sessionID, channel, threadTS, "reaction submission requires the hub's fingerprint-verified draft submission surface (not configured on this hub)")
 		return
 	}
 	drafts, derr := l.draftReader.PlannerDrafts(ctx, sessionID)
@@ -213,7 +241,7 @@ func (l *Listener) runReactionSubmit(ctx context.Context, action, sessionID stri
 		l.replyInThread(ctx, sessionID, channel, threadTS, fmt.Sprintf("this draft message is stale: draft %d of the session's current chain is now \"%s\" — re-react on the newest draft message", idx+1, slackEscape(oneLine(drafts[idx].Title, 80))))
 		return
 	}
-	subs, err := l.draftSelector.SubmitPlannerDraftsSelected(ctx, sessionID, mode, []int{idx})
+	subs, err := verifier.SubmitPlannerDraftsSelectedVerified(ctx, sessionID, mode, []int{idx}, map[int]string{idx: fingerprint})
 	var b strings.Builder
 	for _, sub := range subs {
 		fmt.Fprintf(&b, "\u2713 #%d %s \u2014 %s%s\n", sub.IssueNumber, slackEscape(sub.Title), sub.HTMLURL, submitSuffix(sub))
