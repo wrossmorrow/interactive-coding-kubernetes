@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const UI_SCRIPTS = ["app.js", "egress.js", "k8sevents.js", "board.js", "flow.js", "fork.js", "sessionactions.js", "metrics.js"];
+const UI_SCRIPTS = ["app.js", "egress.js", "k8sevents.js", "board.js", "flow.js", "fork.js", "sessionactions.js", "newsession.js", "metrics.js"];
 const readUI = (f) => readFileSync(path.join(__dirname, "static", f), "utf8");
 
 const baseMeta = {
@@ -781,6 +781,9 @@ test("boot completes even with network delays (macrotasks) between script loads"
   await drainMicrotasks();
   await new Promise((r) => setTimeout(r, 15));
   vm.runInContext(readUI("sessionactions.js"), env.context, { filename: "sessionactions.js" });
+  await drainMicrotasks();
+  await new Promise((r) => setTimeout(r, 15));
+  vm.runInContext(readUI("newsession.js"), env.context, { filename: "newsession.js" });
   await drainMicrotasks();
   await new Promise((r) => setTimeout(r, 15));
   vm.runInContext(readUI("metrics.js"), env.context, { filename: "metrics.js" });
