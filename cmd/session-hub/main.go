@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,7 +34,6 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
-	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 	"github.com/wrossmorrow/k8s-agents/ui"
 )
 
@@ -218,142 +216,28 @@ func main() {
 		log.Fatalf("invalid --token-signing-key: must be at least 32 bytes (raw bytes, no decoding) or empty")
 	}
 
-	var (
-		store sessions.Store
-		err   error
-	)
-	if verr := validateStoreFlags(*gcsBucket, *s3Bucket, *absContainer, *absAccountURL, *absEndpoint, *absInsecureHTTP); verr != nil {
-		log.Fatalf("%v", verr)
-	}
-	if *gcsBucket != "" {
-		gcs, gerr := sessions.NewGCSStore(context.Background(), *gcsBucket)
-		if gerr != nil {
-			log.Fatalf("init gcs store: %v", gerr)
-		}
-		defer func() { _ = gcs.Close() }()
-		store = gcs
-	} else if *s3Bucket != "" {
-		var s3Opts []sessions.S3StoreOption
-		if *s3Endpoint != "" {
-			s3Opts = append(s3Opts, sessions.WithS3Endpoint(*s3Endpoint))
-		}
-		if *s3ForcePathStyle {
-			s3Opts = append(s3Opts, sessions.WithS3ForcePathStyle(true))
-		}
-		s3Store, serr := sessions.NewS3Store(context.Background(), *s3Bucket, s3Opts...)
-		if serr != nil {
-			log.Fatalf("init s3 store: %v", serr)
-		}
-		store = s3Store
-	} else if *absContainer != "" {
-		if *absAccountURL == "" && *absEndpoint == "" {
-			log.Fatalf("--abs-container requires --abs-account-url (or --abs-endpoint) to locate the blob storage account")
-		}
-		accountURL := *absAccountURL
-		var absOpts []sessions.ABSStoreOption
-		if *absEndpoint != "" {
-			accountURL = *absEndpoint
-		}
-		if *absInsecureHTTP {
-			absOpts = append(absOpts, sessions.WithABSInsecureHTTP(true))
-		}
-		absStore, aerr := sessions.NewABSStore(context.Background(), accountURL, *absContainer, absOpts...)
-		if aerr != nil {
-			log.Fatalf("init abs store: %v", aerr)
-		}
-		store = absStore
-	} else {
-		store, err = sessions.NewDirStore(*storeDir)
-		if err != nil {
-			log.Fatalf("init dir store: %v", err)
-		}
-	}
-
-	// Optional Postgres session-state backing (--database-url / DATABASE_URL).
-	// Empty (the default) keeps today's blob-backed state path untouched.
-	// When set, Postgres owns session metadata; the object store keeps every
-	// non-metadata object and receives a fail-open cold-archive mirror of
-	// terminal metadata.json writes. Postgres credentials live only in this
-	// process (sandboxes hold none).
-	var stateStore state.SessionStateStore
-	var pgStore *state.PostgresStateStore
-	// localStore records whether the local DirStore is the selected session
-	// store (no cloud bucket configured); the deployment store below only
-	// falls back to its file backend in that case.
-	localStore := *gcsBucket == "" && *s3Bucket == "" && *absContainer == ""
-	// eventLog stays nil unless --database-url is set: hub.NewServer then
-	// defaults to the in-memory ring buffer (single-replica behavior).
-	var eventLog events.EventLog
-	if dbURL := strings.TrimSpace(*databaseURL); dbURL != "" {
-		var perr error
-		pgStore, perr = state.NewPostgresStateStore(context.Background(), dbURL)
-		if perr != nil {
-			log.Fatalf("init postgres state store: %v", perr)
-		}
-		defer pgStore.Close()
-		empty, cerr := pgStore.IsEmpty(context.Background())
-		if cerr != nil {
-			log.Fatalf("check postgres sessions table: %v", cerr)
-		}
-		if empty || *backfillFromStore {
-			// Idempotent one-time import: ON CONFLICT DO NOTHING, so re-running
-			// (including the forced --backfill-from-store path) is a no-op for
-			// already-imported ids and never overwrites existing rows.
-			n, berr := pgStore.BackfillFromStore(context.Background(), store)
-			if berr != nil {
-				log.Fatalf("postgres backfill: %v", berr)
-			}
-			log.Printf("postgres backfill: imported %d session(s) from store", n)
-		}
-		stateStore = state.NewMirroringStateStore(pgStore, store, log.Printf)
-		log.Printf("postgres session-state backing enabled (empty-table backfill=%t, forced-backfill=%t)", empty, *backfillFromStore)
-		// Durable cross-replica event log on top of the same database. The
-		// state store above already ran runMigrations, so the hub_events
-		// partitioned table exists before the event log connects.
-		evLog, eerr := events.NewPostgresEventLog(context.Background(), dbURL, events.WithRetention(store, *eventsRetentionTTL))
-		if eerr != nil {
-			log.Fatalf("init postgres event log: %v", eerr)
-		}
-		defer evLog.Close() //nolint:errcheck // shutdown path
-		eventLog = evLog
-		if *eventsRetentionTTL > 0 {
-			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention ttl=%s)", *eventsRetentionTTL)
-		} else {
-			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention disabled)")
-		}
-	}
-	// Role requirements (issue #520): web and ingestor replicas both live on
-	// the shared Postgres state (session metadata + the board cache store the
-	// web board reader loads); without --database-url there is nothing for
-	// them to read or write, so fail fast instead of serving an empty board.
-	if hubRole != "all" && pgStore == nil {
-		log.Fatalf("--role=%s requires --database-url (the shared board cache and session state live in Postgres)", hubRole)
-	}
-
-	// Post-release deployment records (issue #496): Postgres-backed on the
-	// shared --database-url pool when configured. Otherwise a JSON-file
-	// fallback under the store dir — but only when the local DirStore is the
-	// selected session store (just dev / LocalSpawner, no Postgres). With a
-	// cloud object store (GCS/S3/ABS) and no --database-url, the file path
-	// would be the pod's ephemeral disk (lost on restart, divergent across
-	// replicas), so the feature stays soft-disabled and deployment records
-	// require --database-url.
-	var deploymentStore state.DeploymentStore
-	switch {
-	case pgStore != nil:
-		deploymentStore = state.NewPostgresDeploymentStore(pgStore)
-	case localStore:
-		if dstore, derr := state.NewFileDeploymentStore(filepath.Join(*storeDir, "deployments")); derr != nil {
-			// Optional feature: a failure here must never block hub startup.
-			log.Printf("deployment store disabled (file store init: %v)", derr)
-		} else {
-			deploymentStore = dstore
-		}
-	default:
-		if strings.TrimSpace(*deploymentIngestToken) != "" {
-			log.Printf("WARNING: deployment ingest token configured but deployment records disabled: cloud object store selected without --database-url (deployment records require --database-url)")
-		}
-	}
+	stores := buildStores(storeOptions{
+		hubRole:               hubRole,
+		gcsBucket:             *gcsBucket,
+		s3Bucket:              *s3Bucket,
+		s3Endpoint:            *s3Endpoint,
+		s3ForcePathStyle:      *s3ForcePathStyle,
+		absAccountURL:         *absAccountURL,
+		absContainer:          *absContainer,
+		absEndpoint:           *absEndpoint,
+		absInsecureHTTP:       *absInsecureHTTP,
+		storeDir:              *storeDir,
+		databaseURL:           *databaseURL,
+		backfillFromStore:     *backfillFromStore,
+		eventsRetentionTTL:    *eventsRetentionTTL,
+		deploymentIngestToken: *deploymentIngestToken,
+	})
+	defer stores.closeAll()
+	store := stores.store
+	stateStore := stores.stateStore
+	pgStore := stores.pgStore
+	eventLog := stores.eventLog
+	deploymentStore := stores.deploymentStore
 
 	cat := piconfig.DefaultCatalog()
 	if *modelCatalog != "" {
@@ -1148,22 +1032,6 @@ func validateInternalHubURL(hubBaseURL, internalAddr string) error {
 // gate-off deploys carry no gate knobs and PodConfig.Validate treats the
 // gate as off).
 const defaultEgressGateCAConfigMap = "egress-gate-ca"
-
-// validateStoreFlags validates the session-store flag selection: at most one
-// of --gcs-bucket / --s3-bucket / --abs-container may be set (all empty falls
-// back to --store-dir), and the auxiliary ABS flags require --abs-container
-// so a partial ABS configuration fails fast instead of silently falling back
-// to the ephemeral pod-local DirStore (PR #483 review finding).
-func validateStoreFlags(gcsBucket, s3Bucket, absContainer, absAccountURL, absEndpoint string, absInsecureHTTP bool) error {
-	if (gcsBucket != "" && (s3Bucket != "" || absContainer != "")) ||
-		(s3Bucket != "" && absContainer != "") {
-		return fmt.Errorf("--gcs-bucket, --s3-bucket and --abs-container are mutually exclusive; set at most one (all empty falls back to --store-dir)")
-	}
-	if absContainer == "" && (absAccountURL != "" || absEndpoint != "" || absInsecureHTTP) {
-		return fmt.Errorf("--abs-account-url, --abs-endpoint and --abs-insecure-http require --abs-container (all empty falls back to --store-dir)")
-	}
-	return nil
-}
 
 // parseEgressGateFlags parses the --k8s-egress-gate-* flag family (issue
 // #394) and enforces the all-or-nothing gate contract: an empty address
