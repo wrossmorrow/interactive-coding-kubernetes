@@ -343,6 +343,7 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "deployments": []DeploymentRecord{}})
 		return
 	}
+	user := ActorFromContext(r.Context())
 	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
 	var records []DeploymentRecord
 	if s.deployments != nil {
@@ -352,6 +353,9 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "list deployments: " + err.Error()})
 			return
 		}
+		// Repo-scope read filter (issue #583): drop records for repos the
+		// user may not read; repo-less records are admin-only.
+		records = s.visibleDeploymentRecords(r.Context(), user, records)
 	}
 	if s.workloadSource == nil {
 		if records == nil {
@@ -373,6 +377,8 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 		}
 		workloads = filtered
 	}
+	// Repo-scope read filter for the live overlay too (issue #583).
+	workloads = s.visibleWorkloads(r.Context(), user, workloads)
 	views := mergeDeploymentWorkloads(records, workloads)
 	if views == nil {
 		views = []DeploymentView{}

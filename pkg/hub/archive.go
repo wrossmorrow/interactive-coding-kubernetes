@@ -370,6 +370,13 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		if meta.Repo == "" && existing != nil {
 			meta.Repo = existing.Repo
 		}
+		// Same invariant for hub-owned creator metadata (issue #583): Author
+		// is stamped at session create/fork and the agentrunner archive shape
+		// carries no author, so an archive update must not wipe the created-by
+		// record (mirror mergeHubMetadata).
+		if meta.Author == "" && existing != nil {
+			meta.Author = existing.Author
+		}
 		// A planner archive carrying a bare issue_number must also carry the
 		// home-repo ref the board's refs-confirmation gate requires (issue
 		// #399): once a session has any IssueRefs, an unconfirmed IssueNumber

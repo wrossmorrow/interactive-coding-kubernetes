@@ -68,6 +68,10 @@ func (s *Server) handleBoardCreateRelease(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		// Repo-scope write gate (issue #583).
+		return
+	}
 
 	payload := map[string]any{
 		"tag_name":   req.TagName,

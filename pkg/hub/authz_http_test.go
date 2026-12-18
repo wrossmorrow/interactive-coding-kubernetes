@@ -1,0 +1,480 @@
+package hub
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// authzFakeAuthorizer serves fixed (user, owner/repo) → permission verdicts
+// for the repo-scope enforcement tests (issue #583). Anything not seeded is
+// a fail-closed (PermNone, false).
+type authzFakeAuthorizer struct {
+	mu   sync.Mutex
+	perm map[string]RepoPermission
+}
+
+func newAuthzFakeAuthorizer() *authzFakeAuthorizer {
+	return &authzFakeAuthorizer{perm: map[string]RepoPermission{}}
+}
+
+func (f *authzFakeAuthorizer) set(user, repo string, p RepoPermission) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.perm[strings.ToLower(user)+"|"+strings.ToLower(repo)] = p
+}
+
+func (f *authzFakeAuthorizer) AuthorizeRepo(_ context.Context, username, owner, repo string) (RepoPermission, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.perm[strings.ToLower(username)+"|"+strings.ToLower(owner+"/"+repo)]
+	if !ok || p == PermNone {
+		return PermNone, false
+	}
+	return p, true
+}
+
+// authzTestSpawner is a Spawner with no live endpoints: session actions take
+// their already-stopped paths and creates settle without real spawns.
+type authzTestSpawner struct{}
+
+func (authzTestSpawner) Spawn(context.Context, SpawnSpec) (string, error) {
+	return "", context.DeadlineExceeded
+}
+func (authzTestSpawner) Endpoint(string) (string, bool)     { return "", false }
+func (authzTestSpawner) Running(string) bool                { return false }
+func (authzTestSpawner) WaitExit(context.Context, string)   {}
+func (authzTestSpawner) Stop(context.Context, string) error { return nil }
+func (authzTestSpawner) CloseAll() error                    { return nil }
+
+// newAuthzTestServer builds an enforcement-on server (fake authorizer, not
+// AllowAll) behind a full Routes() handler.
+func newAuthzTestServer(t *testing.T, authz *authzFakeAuthorizer, admins ...string) (*Server, string) {
+	t.Helper()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(Config{
+		Store:                   store,
+		Spawner:                 authzTestSpawner{},
+		Auth:                    AuthConfig{Mode: AuthModeProxyHeaders},
+		Authorizer:              authz,
+		AuthAdminUsers:          admins,
+		StreamKeepaliveInterval: time.Hour,
+	})
+	ts := httptest.NewServer(s.Routes())
+	t.Cleanup(ts.Close)
+	return s, ts.URL
+}
+
+// authzSeed creates a session metadata record directly in the store.
+func authzSeed(t *testing.T, s *Server, meta sessions.Metadata) {
+	t.Helper()
+	b, _ := json.Marshal(meta)
+	if err := s.store.Put(context.Background(), sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// authzDo issues one request against base as the given user and returns the
+// status code + body.
+func authzDo(t *testing.T, base, method, path, user, body string) (int, string) {
+	t.Helper()
+	url := base + path
+	var reader *strings.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	} else {
+		reader = strings.NewReader("")
+	}
+	req, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user != "" {
+		req.Header.Set("X-Forwarded-User", user)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, string(out)
+}
+
+func authzGet(t *testing.T, base, path, user string) (int, string) {
+	t.Helper()
+	return authzDo(t, base, http.MethodGet, path, user, "")
+}
+
+func authzPost(t *testing.T, base, path, user, body string) (int, string) {
+	t.Helper()
+	return authzDo(t, base, http.MethodPost, path, user, body)
+}
+
+// authzSessionIDs returns a visibility map over the session IDs a list
+// response mentions.
+func authzSessionIDs(t *testing.T, body []byte) map[string]bool {
+	t.Helper()
+	var resp struct {
+		Sessions []sessions.Metadata `json:"sessions"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode sessions list: %v (%s)", err, string(body))
+	}
+	out := map[string]bool{}
+	for _, m := range resp.Sessions {
+		out[m.SessionID] = true
+	}
+	return out
+}
+
+// --- read filtering ---
+
+func TestRepoScopeListSessionsFilters(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	authz.set("bob", "o/b", PermRead)
+	authz.set("root", "o/b", PermRead)
+	s, base := newAuthzTestServer(t, authz, "root")
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-alice", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/a", Author: "alice",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-bob", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/b", Author: "bob",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-orphan", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Author: "alice",
+	})
+
+	// alice: her own repo session + her repo-less session; not bob's.
+	code, body := authzGet(t, base, "/api/sessions", "alice")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/sessions status = %d (%s)", code, body)
+	}
+	ids := authzSessionIDs(t, []byte(body))
+	wantSet := map[string]bool{"s-alice": true, "s-orphan": true, "s-bob": false}
+	for id, want := range wantSet {
+		if got := ids[id]; got != want {
+			t.Fatalf("session %s visible = %v, want %v (got ids %v)", id, got, want, ids)
+		}
+	}
+
+	// root (admin, read on o/b only): bob's repo session yes, alice's no,
+	// alice's repo-less session yes (admin escape for repo-less sessions).
+	code, body = authzGet(t, base, "/api/sessions", "root")
+	ids = authzSessionIDs(t, []byte(body))
+	if !ids["s-bob"] || ids["s-alice"] || !ids["s-orphan"] {
+		t.Fatalf("root list ids = %v, want s-bob and s-orphan", ids)
+	}
+
+	// bob: his session yes; alice's (and her repo-less one) no.
+	code, body = authzGet(t, base, "/api/sessions", "bob")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/sessions as bob = %d (%s)", code, body)
+	}
+	ids = authzSessionIDs(t, []byte(body))
+	if !ids["s-bob"] || ids["s-alice"] || ids["s-orphan"] {
+		t.Fatalf("bob list ids = %v, want only s-bob", ids)
+	}
+}
+
+func TestRepoScopeBoardFilters(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-bob", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/b", Author: "bob",
+	})
+	code, body := authzGet(t, base, "/api/board", "alice")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/board status = %d", code)
+	}
+	if strings.Contains(body, "o/b") {
+		t.Fatalf("board leaked unreadable repo o/b: %s", body)
+	}
+}
+
+func TestRepoScopeGetSession404(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	authz.set("bob", "o/b", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-bob", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/b", Author: "bob",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-ref", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/a", Author: "alice",
+		IssueRefs: []sessions.IssueRef{{Repo: "o/a", Number: 1}, {Repo: "o/b", Number: 2}},
+	})
+
+	// Unreadable session: 404, not 403 (existence-hiding).
+	if code, _ := authzGet(t, base, "/api/sessions/s-bob", "alice"); code != http.StatusNotFound {
+		t.Fatalf("GET /api/sessions/s-bob as alice = %d, want 404", code)
+	}
+	if code, _ := authzGet(t, base, "/api/sessions/s-bob/metrics", "alice"); code != http.StatusNotFound {
+		t.Fatalf("GET /api/sessions/s-bob/metrics as alice = %d, want 404", code)
+	}
+	if code, _ := authzGet(t, base, "/api/sessions/s-bob", "bob"); code != http.StatusOK {
+		t.Fatalf("GET /api/sessions/s-bob as bob = %d, want 200", code)
+	}
+
+	// Cross-repo IssueRefs redact to the readable repo.
+	code, body := authzGet(t, base, "/api/sessions/s-ref", "alice")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/sessions/s-ref = %d", code)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal([]byte(body), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if len(meta.IssueRefs) != 1 || meta.IssueRefs[0].Repo != "o/a" {
+		t.Fatalf("IssueRefs = %v, want only the o/a ref", meta.IssueRefs)
+	}
+}
+
+// --- write enforcement ---
+
+func TestRepoScopeWriteGates(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-alice", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/a", Author: "alice",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-orphan", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Author: "alice",
+	})
+
+	// PermRead-only on the target repo: 403 on close.
+	if code, _ := authzPost(t, base, "/api/sessions/s-alice/close", "alice", "{}"); code != http.StatusForbidden {
+		t.Fatalf("close as read-only alice = %d, want 403", code)
+	}
+	// PermWrite+ unlocks it.
+	authz.set("alice", "o/a", PermWrite)
+	if code, body := authzPost(t, base, "/api/sessions/s-alice/close", "alice", "{}"); code != http.StatusOK {
+		t.Fatalf("close as write alice = %d (%s), want 200", code, body)
+	}
+
+	// Repo-less session: writes only for the author (or admins).
+	if code, _ := authzPost(t, base, "/api/sessions/s-orphan/close", "bob", "{}"); code != http.StatusForbidden {
+		t.Fatalf("close repo-less session as bob = %d, want 403", code)
+	}
+	if code, body := authzPost(t, base, "/api/sessions/s-orphan/close", "alice", "{}"); code != http.StatusOK {
+		t.Fatalf("close repo-less session as author alice = %d (%s), want 200", code, body)
+	}
+
+	// Create: target repo needs PermWrite; repo-less create is allowed.
+	if code, _ := authzPost(t, base, "/api/sessions", "bob", `{"repo":"o/a","size":"small"}`); code != http.StatusForbidden {
+		t.Fatalf("create on o/a as bob = %d, want 403", code)
+	}
+	if code, body := authzPost(t, base, "/api/sessions", "alice", `{"repo":"","size":"small"}`); code != http.StatusCreated {
+		t.Fatalf("repo-less create as alice = %d (%s), want 201", code, body)
+	}
+
+	// Board action: repo from the payload gated on PermWrite — alice lacks
+	// any permission on o/b.
+	if code, _ := authzPost(t, base, "/api/board/fix", "alice", `{"repo":"o/b","issue_number":1,"pr_number":2}`); code != http.StatusForbidden {
+		t.Fatalf("board fix on unreadable repo as alice = %d, want 403", code)
+	}
+}
+
+func TestRepoScopeAdminOnlySurfaces(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("root", "o/a", PermAdmin)
+	_, base := newAuthzTestServer(t, authz, "root")
+
+	if code, _ := authzGet(t, base, "/api/k8s-events", "alice"); code != http.StatusForbidden {
+		t.Fatalf("GET /api/k8s-events as alice = %d, want 403", code)
+	}
+	if code, _ := authzGet(t, base, "/api/k8s-events", "root"); code != http.StatusOK {
+		t.Fatalf("GET /api/k8s-events as root = %d, want 200", code)
+	}
+	if code, _ := authzGet(t, base, "/api/egress-grants", "alice"); code != http.StatusForbidden {
+		t.Fatalf("GET /api/egress-grants as alice = %d, want 403", code)
+	}
+	if code, _ := authzGet(t, base, "/api/egress-grants", "root"); code != http.StatusOK {
+		t.Fatalf("GET /api/egress-grants as root = %d, want 200", code)
+	}
+}
+
+// --- default no-op ---
+
+func TestRepoScopeDefaultAllowAllNoOp(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(Config{Store: store, Spawner: authzTestSpawner{}})
+	ts := httptest.NewServer(s.Routes())
+	defer ts.Close()
+
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-1", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/a", Author: "alice",
+	})
+	// No identity header at all: enforcement off keeps everything visible
+	// exactly as before.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	req.Host = "localhost"
+	s.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "s-1") {
+		t.Fatalf("GET /api/sessions status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if s.enforceAuthz {
+		t.Fatal("enforceAuthz = true with default authorizer, want false")
+	}
+}
+
+// --- SSE filtering ---
+
+func TestRepoScopeSSEFiltersEvents(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	authz.set("bob", "o/b", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+
+	alice := authzOpenSSE(t, base, "alice")
+	bob := authzOpenSSE(t, base, "bob")
+	waitAuthzSubscribers(t, s, 2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	publish := func(ev events.Event) {
+		t.Helper()
+		if _, err := s.eventLog.Publish(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(events.Event{Type: "session_updated", Repo: "o/a", Payload: json.RawMessage(`{"type":"session_updated","repo":"o/a"}`)})
+	publish(events.Event{Type: "session_updated", Repo: "o/b", Payload: json.RawMessage(`{"type":"session_updated","repo":"o/b"}`)})
+	publish(events.Event{Type: "board_updated", Payload: json.RawMessage(`{"type":"board_updated"}`)})
+
+	// alice: o/a event + repo-less board ping, and nothing else.
+	if line := authzReadSSE(t, alice, 5*time.Second); !strings.Contains(line, `"repo":"o/a"`) {
+		t.Fatalf("alice first event = %s, want o/a", line)
+	}
+	if line := authzReadSSE(t, alice, 5*time.Second); !strings.Contains(line, "board_updated") {
+		t.Fatalf("alice second event = %s, want board_updated", line)
+	}
+	if line := authzReadSSE(t, alice, 300*time.Millisecond); line != "" {
+		t.Fatalf("alice leaked an extra event: %s", line)
+	}
+
+	// bob: o/b event + the ping.
+	if line := authzReadSSE(t, bob, 5*time.Second); !strings.Contains(line, `"repo":"o/b"`) {
+		t.Fatalf("bob first event = %s, want o/b", line)
+	}
+	if line := authzReadSSE(t, bob, 5*time.Second); !strings.Contains(line, "board_updated") {
+		t.Fatalf("bob second event = %s, want board_updated", line)
+	}
+	if line := authzReadSSE(t, bob, 300*time.Millisecond); line != "" {
+		t.Fatalf("bob leaked an extra event: %s", line)
+	}
+}
+
+func authzOpenSSE(t *testing.T, base, user string) <-chan string {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, base+"/api/hub/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-User", user)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Fatalf("SSE status = %d", resp.StatusCode)
+	}
+	ch := make(chan string, 16)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer close(ch)
+		br := bufio.NewReader(resp.Body)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if strings.HasPrefix(line, "data: ") {
+				ch <- strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = resp.Body.Close()
+		<-done
+	})
+	return ch
+}
+
+// authzReadSSE returns the next SSE "data:" payload line within the timeout,
+// or "" when the timeout elapses with nothing readable.
+func authzReadSSE(t *testing.T, ch <-chan string, timeout time.Duration) string {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case line, ok := <-ch:
+		if !ok {
+			t.Fatalf("SSE stream closed unexpectedly")
+		}
+		return line
+	case <-timer.C:
+		return ""
+	}
+}
+
+func waitAuthzSubscribers(t *testing.T, s *Server, want int) {
+	t.Helper()
+	mem, ok := s.eventLog.(*events.MemoryEventLog)
+	if !ok {
+		t.Fatalf("EventLog = %T, want *events.MemoryEventLog", s.eventLog)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for mem.Subscribers() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("subscriber count = %d, want %d", mem.Subscribers(), want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

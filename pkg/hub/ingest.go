@@ -169,6 +169,13 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata) {
 	if incoming.Repo == "" {
 		incoming.Repo = existing.Repo
 	}
+	// Hub-owned creator metadata (issue #583): Author is stamped from the
+	// authenticated identity at session create/fork. Daemon flushes never
+	// carry it, so an empty incoming value must never wipe the created-by
+	// record that repo-less session scoping falls back to.
+	if incoming.Author == "" {
+		incoming.Author = existing.Author
+	}
 	// Hub-owned PR linkage and wake-up bookkeeping are authoritative.
 	incoming.PRNumber = existing.PRNumber
 	incoming.PRAutoLinked = existing.PRAutoLinked

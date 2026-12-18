@@ -47,11 +47,21 @@ type Config struct {
 	// spawner's per-session Secret "rpc-token" key, EGR-14a issue #407).
 	// Nil (LocalSpawner) means the daemon authenticates with the session
 	// token, exactly as before.
-	RPCTokenLookup          func(sessionID string) (string, bool)
-	AllowedHosts            []string
-	GitHubAppTokenProvider  TokenProvider // GitHub App installation token provider for GET /api/repos (may be nil)
-	RepoListCacheTTL        time.Duration // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
-	Auth                    AuthConfig    // trusted-proxy identity header contract (zero = none)
+	RPCTokenLookup         func(sessionID string) (string, bool)
+	AllowedHosts           []string
+	GitHubAppTokenProvider TokenProvider // GitHub App installation token provider for GET /api/repos (may be nil)
+	RepoListCacheTTL       time.Duration // TTL for the /api/repos server-side cache (zero = default 5m; negative = disabled)
+	Auth                   AuthConfig    // trusted-proxy identity header contract (zero = none)
+	// Authorizer enforces per-user GitHub repository scope on the hub's
+	// HTTP/SSE surfaces (issue #583). Nil or AllowAllAuthorizer (the
+	// default) keeps every authz gate a no-op; a real RepoAuthorizer
+	// restricts reads/writes/SSE to the caller's GitHub permissions.
+	Authorizer RepoAuthorizer
+	// AuthAdminUsers lists GitHub logins (case-insensitive) exempted from
+	// the repo-less-session owner rule and granted the admin-only surfaces
+	// (GET /api/k8s-events, unmapped GET /api/egress-grants). Consulted
+	// only when Authorizer enforces scope (issue #583).
+	AuthAdminUsers          []string
 	PublicURL               string        // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
 	StreamKeepaliveInterval time.Duration // interval for SSE keepalive comments on active streams (zero = default 25s)
 	GitHubAPIBaseURL        string        // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
@@ -183,8 +193,15 @@ type Server struct {
 	allowedHosts             map[string]bool
 	tokens                   *TokenManager
 	auth                     AuthConfig
-	public                   *publicOrigin // parsed publicUrl (nil when unset)
-	streamKeepaliveInterval  time.Duration
+
+	// Repo-scope enforcement (issue #583): authorizer + admin allowlist +
+	// the precomputed enforcement flag (false for nil/AllowAllAuthorizer,
+	// which keep every gate a no-op). See authz_http.go.
+	authorizer              RepoAuthorizer
+	authzAdmins             map[string]bool
+	enforceAuthz            bool
+	public                  *publicOrigin // parsed publicUrl (nil when unset)
+	streamKeepaliveInterval time.Duration
 
 	// state is the session-metadata state layer: indexed, copy-returning
 	// persistence over cfg.Store with the load→mutate→save serialization
@@ -329,6 +346,21 @@ func NewServer(cfg Config) *Server {
 	if cfg.RPCTokenLookup != nil {
 		tm.SetRPCLookup(cfg.RPCTokenLookup)
 	}
+	authorizer := cfg.Authorizer
+	if authorizer == nil {
+		authorizer = AllowAllAuthorizer{}
+	}
+	enforceAuthz := true
+	if _, ok := authorizer.(AllowAllAuthorizer); ok {
+		// Opt-out default: zero GitHub permission calls, zero behavior change.
+		enforceAuthz = false
+	}
+	authzAdmins := make(map[string]bool, len(cfg.AuthAdminUsers))
+	for _, u := range cfg.AuthAdminUsers {
+		if u = strings.ToLower(strings.TrimSpace(u)); u != "" {
+			authzAdmins[u] = true
+		}
+	}
 	stateStore := cfg.StateStore
 	if stateStore == nil {
 		stateStore = state.NewBlobStateStore(cfg.Store)
@@ -380,6 +412,9 @@ func NewServer(cfg Config) *Server {
 		allowedHosts:             hosts,
 		tokens:                   tm,
 		public:                   public,
+		authorizer:               authorizer,
+		authzAdmins:              authzAdmins,
+		enforceAuthz:             enforceAuthz,
 		streamKeepaliveInterval:  streamKeepaliveInterval,
 		state:                    stateStore,
 		provisionTimeout:         provisionTimeout,
@@ -603,6 +638,9 @@ func (s *Server) IngestorRoutes() http.Handler {
 // the agentrunner multipart archive sink, and the read-only analyst API.
 func (s *Server) registerInternal(mux *http.ServeMux) {
 	// Read-only Streamable-HTTP MCP server for repo-scoped session history lookup.
+	// MCP authz is token-scoped (per-token repo allowlist), not per-user:
+	// the RepoAuthorizer enforcement (issue #583) covers the user-facing
+	// /api/* and SSE surfaces only — /mcp deliberately stays untouched.
 	mux.HandleFunc("/mcp", s.handleMCP)
 
 	// Internal sandbox ingest API + agentrunner multipart archive sink + read-only analyst API.
@@ -652,14 +690,16 @@ func (s *Server) publicHandler() http.Handler {
 	pub.HandleFunc("GET /api/sessions/{id}/transcript", s.handleGetTranscript)
 	pub.HandleFunc("GET /api/sessions/{id}/metrics", s.handleGetMetrics)
 	pub.HandleFunc("GET /api/sessions/{id}/patch", s.handleGetPatch)
-	pub.HandleFunc("POST /api/sessions/{id}/rejoin", s.handleRejoinSession)
-	pub.HandleFunc("POST /api/sessions/{id}/pause", s.handlePauseSession)
-	pub.HandleFunc("POST /api/sessions/{id}/close", s.handleCloseSession)
-	pub.HandleFunc("POST /api/sessions/{id}/cancel", s.handleCancelSession)
-	pub.HandleFunc("POST /api/sessions/{id}/fork", s.handleForkSession)
-	pub.HandleFunc("POST /api/sessions/{id}/settings", s.handleUpdateSettings)
-	pub.HandleFunc("POST /api/sessions/{id}/archive", s.handleSetArchived(true))
-	pub.HandleFunc("POST /api/sessions/{id}/unarchive", s.handleSetArchived(false))
+	// Session action endpoints ride the repo-scope write gate (issue #583):
+	// PermWrite+ on the session's repo (repo-less: author/admin) or 403.
+	pub.HandleFunc("POST /api/sessions/{id}/rejoin", s.guardSessionWrite(s.handleRejoinSession))
+	pub.HandleFunc("POST /api/sessions/{id}/pause", s.guardSessionWrite(s.handlePauseSession))
+	pub.HandleFunc("POST /api/sessions/{id}/close", s.guardSessionWrite(s.handleCloseSession))
+	pub.HandleFunc("POST /api/sessions/{id}/cancel", s.guardSessionWrite(s.handleCancelSession))
+	pub.HandleFunc("POST /api/sessions/{id}/fork", s.guardSessionWrite(s.handleForkSession))
+	pub.HandleFunc("POST /api/sessions/{id}/settings", s.guardSessionWrite(s.handleUpdateSettings))
+	pub.HandleFunc("POST /api/sessions/{id}/archive", s.guardSessionWrite(s.handleSetArchived(true)))
+	pub.HandleFunc("POST /api/sessions/{id}/unarchive", s.guardSessionWrite(s.handleSetArchived(false)))
 
 	// EgressGrant escalation surface (issue #363): list pending envoy
 	// egress escalations and approve/deny them attributably.
@@ -792,6 +832,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		list = append(list, meta)
 	}
+	// Repo-scope read filter (issue #583): drop sessions the user may not
+	// read and redact cross-repo IssueRefs the user may not read.
+	list = s.visibleSessionMetas(r.Context(), ActorFromContext(r.Context()), list)
 
 	sort.Slice(list, func(i, j int) bool {
 		ti := list[i].UpdatedAt
@@ -840,6 +883,9 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalized := s.normalizeSessions(ctx, metas)
+	// Repo-scope read filter (issue #583): sessions the user may not read
+	// drop off the board (and their unreadable cross-repo refs go with them).
+	normalized = s.visibleSessionMetas(ctx, ActorFromContext(ctx), normalized)
 	// Two board read paths (issue #520): the poller-backed RAM mirror
 	// (--role=all/ingestor, today's behavior) or the stateless, store-backed
 	// reader (--role=web: cards are built from shared BoardCacheStore
@@ -1039,6 +1085,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == sessions.KindAnalyst {
 		req.Repo = ""
 		req.Branch = ""
+	}
+	// Repo-scope write gate (issue #583): creating against a repo needs
+	// PermWrite+ on it; a repo-less create is allowed (the caller becomes
+	// the session's Author, which gates later repo-less writes).
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		return
 	}
 	if req.Toolchain == "" {
 		if req.Kind == sessions.KindAnalyst {
@@ -1410,6 +1462,12 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		meta.Status = sessions.StatusPaused
 	}
 	normalizeAutomatedStatus(meta)
+	// Repo-scope read gate (issue #583): 404 (not 403) for sessions the
+	// user may not see, so existence is not leaked.
+	if !s.hideUnreadableSession(w, r, meta) {
+		return
+	}
+	s.redactIssueRefs(r.Context(), ActorFromContext(r.Context()), meta)
 	writeJSON(w, http.StatusOK, meta)
 }
 
@@ -1424,6 +1482,11 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
+	// Repo-scope read gate (issue #583), same existence-hiding 404 rule.
+	if !s.hideUnreadableSession(w, r, meta) {
+		return
+	}
+	s.redactIssueRefs(r.Context(), ActorFromContext(r.Context()), meta)
 	msgs, err := sessions.ReadTranscript(r.Context(), s.store, id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
@@ -1439,6 +1502,18 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetPatch(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if s.enforceAuthz {
+		// Repo-scope read gate (issue #583): resolve the owning session
+		// before serving its patch; an unknown or unreadable session 404s.
+		meta, merr := s.loadMetadata(r.Context(), id)
+		if merr != nil || meta == nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+			return
+		}
+		if !s.hideUnreadableSession(w, r, meta) {
+			return
+		}
+	}
 	data, err := s.store.Get(r.Context(), sessions.WipPatchKey(id))
 	if err != nil {
 		if errors.Is(err, sessions.ErrNotFound) {
@@ -2111,6 +2186,13 @@ func (s *Server) handleHubEvents(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "event stream unavailable", http.StatusInternalServerError)
 			return
 		}
+	}
+	// Repo-scope SSE filter (issue #583): events carrying a repo (or a
+	// SessionID resolvable to one) reach only subscribers with PermRead+
+	// on that repo; repo-less events (cluster level, board pings) pass
+	// through unchanged.
+	if s.enforceAuthz {
+		ch = s.filterEventsForUser(r.Context(), ch, ActorFromContext(r.Context()))
 	}
 
 	ping := time.NewTicker(s.streamKeepaliveInterval)

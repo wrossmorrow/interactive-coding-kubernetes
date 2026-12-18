@@ -48,6 +48,10 @@ type K8sEventSource interface {
 // persistent failure. The route rides the public (auth-gated) mux exactly
 // like /api/egress-grants.
 func (s *Server) handleListK8sEvents(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		// Cluster-wide surface: admin-only under repo-scope enforcement (issue #583).
+		return
+	}
 	if s.k8sEvents == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "namespaces": []string{}, "events": []K8sEvent{}})
 		return

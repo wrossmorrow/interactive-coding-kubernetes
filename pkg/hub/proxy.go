@@ -14,6 +14,16 @@ import (
 
 func (s *Server) handleSessionProxy(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if s.enforceAuthz {
+		// Repo-scope write gate (issue #583): resolve the session's repo and
+		// 403 before proxying anything. An unknown session falls through —
+		// the endpoint check below answers the canonical "not active" 409.
+		if meta, err := s.loadMetadata(r.Context(), id); err == nil && meta != nil {
+			if !s.requireSessionWrite(w, r, meta) {
+				return
+			}
+		}
+	}
 	if s.spawner == nil {
 		// --role=web (issue #520): the proxy resolves the daemon endpoint via
 		// the spawner; fail closed instead of nil-dereferencing inside the

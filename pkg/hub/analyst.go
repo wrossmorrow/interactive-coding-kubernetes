@@ -147,6 +147,18 @@ func (s *Server) handleAnalystGetMetrics(w http.ResponseWriter, r *http.Request)
 // handleGetMetrics is the control-plane variant of the same read; the public
 // mux supplies session-scoped auth (the UI auth middleware).
 func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
+	if s.enforceAuthz {
+		// Repo-scope read gate (issue #583): existence-hiding 404 for
+		// sessions the user may not see.
+		meta, err := s.loadMetadata(r.Context(), r.PathValue("id"))
+		if err != nil || meta == nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+			return
+		}
+		if !s.hideUnreadableSession(w, r, meta) {
+			return
+		}
+	}
 	s.writeMetrics(w, r)
 }
 

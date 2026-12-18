@@ -1025,3 +1025,59 @@ func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
 		t.Fatalf("after daemon flush: LastEgressEscalationRef=%q; want agentrun/escalation-0", got.LastEgressEscalationRef)
 	}
 }
+
+// TestMergeHubMetadataPreservesAuthor verifies the issue #583 hub-owned
+// creator invariant: Author stamped at session create/fork survives daemon
+// metadata.json flushes that omit author.
+func TestMergeHubMetadataPreservesAuthor(t *testing.T) {
+	t.Parallel()
+	const sid = "sess-author-flush-1"
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   sid,
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		Repo:        "wrossmorrow/k8s-agents",
+		Branch:      "feat/author-flush",
+		Author:      "alice",
+	})
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == sid {
+				return "tok-author-flush", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	b, _ := json.Marshal(map[string]any{
+		"session_id":   sid,
+		"session_kind": "interactive",
+		"status":       "active",
+		"repo":         "wrossmorrow/k8s-agents",
+		"branch":       "feat/author-flush",
+		"head_sha":     "newsha",
+	})
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+sid+"/objects/metadata.json", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer tok-author-flush")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d", resp.StatusCode)
+	}
+
+	got := storedMeta(t, store, sid)
+	if got.Author != "alice" {
+		t.Fatalf("after daemon flush: Author = %q, want %q", got.Author, "alice")
+	}
+}

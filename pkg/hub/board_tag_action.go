@@ -63,6 +63,10 @@ func (s *Server) handleBoardCreateTag(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		// Repo-scope write gate (issue #583).
+		return
+	}
 
 	// 1. Resolve the target: explicit target_commitish, else default branch.
 	target := req.TargetCommitish
