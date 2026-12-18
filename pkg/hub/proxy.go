@@ -16,10 +16,12 @@ import (
 func (s *Server) handleSessionProxy(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if s.enforceAuthz {
-		// Repo-scope write gate (issue #583): resolve the session's repo and
-		// 403 before proxying anything. An unknown session falls through —
-		// the endpoint check below answers the canonical "not active" 409 —
-		// while non-ErrNotFound store errors fail closed with 503.
+		// Repo-scope gate (issue #583): GET/HEAD (e.g. /s/{id}/api/info,
+		// /s/{id}/api/events) use the existence-hiding read check (PermRead+);
+		// mutating methods (e.g. POST /s/{id}/api/cmd) require PermWrite+. An
+		// unknown session falls through — the endpoint check below answers the
+		// canonical "not active" 409 — while non-ErrNotFound store errors fail
+		// closed with 503.
 		meta, err := s.loadMetadata(r.Context(), id)
 		if err != nil {
 			if !errors.Is(err, sessions.ErrNotFound) {
@@ -27,7 +29,11 @@ func (s *Server) handleSessionProxy(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if meta != nil {
-			if !s.requireSessionWrite(w, r, meta) {
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				if !s.hideUnreadableSession(w, r, meta) {
+					return
+				}
+			} else if !s.requireSessionWrite(w, r, meta) {
 				return
 			}
 		}

@@ -1093,3 +1093,43 @@ func TestRepoScopeSettingsRetargetRepoRequiresTargetWrite(t *testing.T) {
 		t.Fatalf("s-scratch repo not cleared: meta=%+v err=%v", m, err)
 	}
 }
+
+func TestRepoScopeProxyReadVsWrite(t *testing.T) {
+	t.Parallel()
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer daemon.Close()
+
+	authz := newAuthzFakeAuthorizer()
+	authz.set("reader", "o/a", PermRead)
+	authz.set("writer", "o/a", PermWrite)
+	s, base := newAuthzTestServer(t, authz)
+	s.spawner = authzLiveSpawner{endpoint: daemon.URL}
+
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-live", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
+		Repo: "o/a", Author: "writer",
+	})
+
+	if code, _ := authzDo(t, base, http.MethodGet, "/s/s-live/api/info", "outsider", ""); code != http.StatusNotFound {
+		t.Fatalf("outsider GET /s/s-live/api/info = %d, want 404", code)
+	}
+	if code, _ := authzDo(t, base, http.MethodPost, "/s/s-live/api/cmd", "outsider", `{"type":"prompt"}`); code != http.StatusForbidden {
+		t.Fatalf("outsider POST /s/s-live/api/cmd = %d, want 403", code)
+	}
+
+	if code, _ := authzDo(t, base, http.MethodGet, "/s/s-live/api/info", "reader", ""); code != http.StatusOK {
+		t.Fatalf("reader GET /s/s-live/api/info = %d, want 200", code)
+	}
+	if code, _ := authzDo(t, base, http.MethodPost, "/s/s-live/api/cmd", "reader", `{"type":"prompt"}`); code != http.StatusForbidden {
+		t.Fatalf("reader POST /s/s-live/api/cmd = %d, want 403", code)
+	}
+
+	if code, _ := authzDo(t, base, http.MethodGet, "/s/s-live/api/info", "writer", ""); code != http.StatusOK {
+		t.Fatalf("writer GET /s/s-live/api/info = %d, want 200", code)
+	}
+	if code, _ := authzDo(t, base, http.MethodPost, "/s/s-live/api/cmd", "writer", `{"type":"prompt"}`); code != http.StatusOK {
+		t.Fatalf("writer POST /s/s-live/api/cmd = %d, want 200", code)
+	}
+}
