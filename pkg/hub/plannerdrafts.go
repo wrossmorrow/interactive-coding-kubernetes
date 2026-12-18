@@ -57,14 +57,21 @@ type IssueDraft struct {
 
 // PlannerDraftSubmission records one issue SubmitPlannerDrafts created (or
 // reused from the session's submission ledger). Solve/Queued report which
-// follow-up actually succeeded on that issue (a queued-solve label failure is
-// logged, not fatal — matching the web flow).
+// follow-up actually succeeded on that issue; a queued-solve label failure
+// is logged and flagged with QueueLabelFailed rather than aborting the
+// submission (matching the web flow), and a retried !submit queue re-attempts
+// the label so the failure stays recoverable.
 type PlannerDraftSubmission struct {
 	Title       string `json:"title"`
 	IssueNumber int    `json:"issue_number"`
 	HTMLURL     string `json:"html_url"`
 	Solve       bool   `json:"solve,omitempty"`
 	Queued      bool   `json:"queued,omitempty"`
+	// QueueLabelFailed marks a queue-mode issue whose "queued-solve" label
+	// POST failed (e.g. a 422 for a missing label): the issue exists but is
+	// NOT on the queued-solve queue, so callers surface it instead of the
+	// bare "✓ #N" line (issue #594 review).
+	QueueLabelFailed bool `json:"queue_label_failed,omitempty"`
 	// Reused marks an issue an earlier submission of this session already
 	// created (the ledger in sessions.Metadata.SubmittedDrafts): a retry after
 	// a partial failure reports it without re-creating or re-dispatching it.
@@ -398,13 +405,17 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 			// comment would double-dispatch the solve automation) — unless the
 			// ledger shows the /solve comment never landed, in which case the
 			// comment is re-attempted so a failed dispatch is recoverable
-			// (issue #594 review).
+			// (issue #594 review). Symmetrically, a queue-mode retry
+			// re-attempts a queued-solve label that an earlier attempt failed
+			// to apply (issue #594 review), so the issue can still land on the
+			// queued-solve queue after e.g. the label is created on the repo.
 			sub := PlannerDraftSubmission{
 				Title:       prior.Title,
 				IssueNumber: prior.IssueNumber,
 				HTMLURL:     prior.HTMLURL,
 				Reused:      true,
 				Solve:       prior.SolveDispatched,
+				Queued:      prior.QueuedDispatched,
 			}
 			if mode == PlannerDraftModeSolve && !prior.SolveDispatched {
 				if err := s.postSolveComment(ctx, tok, repo, prior.IssueNumber); err != nil {
@@ -413,7 +424,16 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 				sub.Solve = true
 				prior.SolveDispatched = true
 				ledger[key] = prior
-				s.recordSubmittedDraft(ctx, sessionID, prior.Title, prior.IssueNumber, prior.HTMLURL, true)
+				s.recordSubmittedDraft(ctx, sessionID, prior.Title, prior.IssueNumber, prior.HTMLURL, true, prior.QueuedDispatched)
+			}
+			if mode == PlannerDraftModeQueue && !prior.QueuedDispatched {
+				if err := s.applyQueuedSolveLabel(ctx, tok, repo, prior.IssueNumber); err != nil {
+					return append(subs, sub), fmt.Errorf("issue #%d exists but re-applying its queued-solve label failed: %w", prior.IssueNumber, err)
+				}
+				sub.Queued = true
+				prior.QueuedDispatched = true
+				ledger[key] = prior
+				s.recordSubmittedDraft(ctx, sessionID, prior.Title, prior.IssueNumber, prior.HTMLURL, prior.SolveDispatched, true)
 			}
 			subs = append(subs, sub)
 			continue
@@ -436,7 +456,7 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 		// Record the created issue in the submission ledger BEFORE the mode
 		// follow-up, so a failure here (or in the follow-up) still makes a
 		// retry idempotent for this draft.
-		s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, false)
+		s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, false, false)
 		// Update the local ledger so a second draft with the SAME title later
 		// in this batch is reported as reused instead of being created and
 		// then dropped from the persisted ledger (which keys by title and
@@ -454,17 +474,23 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 				e.SolveDispatched = true
 				ledger[key] = e
 			}
-			s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, true)
+			s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, true, false)
 		case PlannerDraftModeQueue:
-			// Best-effort (mirrors POST /api/board/issues): a label
-			// failure (notably a 422 for a missing label) is logged and
-			// leaves Queued off; the issue stays created and linked.
-			if err := s.githubPost(ctx, tok, s.githubPath(repo, "issues", strconv.Itoa(created.Number), "labels"), map[string]any{
-				"labels": []string{"queued-solve"},
-			}, nil); err != nil {
+			// Best-effort (mirrors POST /api/board/issues): a label failure
+			// (notably a 422 for a missing label) leaves the issue created and
+			// linked but is flagged with QueueLabelFailed so the Slack summary
+			// tells the user, and the ledger records the label as undelivered so
+			// a retried !submit queue re-attempts it (issue #594 review).
+			if err := s.applyQueuedSolveLabel(ctx, tok, repo, created.Number); err != nil {
 				log.Printf("planner drafts: add queued-solve label to %s issue #%d: %v", repo, created.Number, err)
+				sub.QueueLabelFailed = true
 			} else {
 				sub.Queued = true
+				if e, ok := ledger[key]; ok {
+					e.QueuedDispatched = true
+					ledger[key] = e
+				}
+				s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, false, true)
 			}
 		}
 		s.publishIssueCreated(repo, created.Number, sub.HTMLURL, title, sessionID, sub.Solve, sub.Queued)
@@ -482,6 +508,17 @@ func (s *Server) postSolveComment(ctx context.Context, tok, repo string, issueNu
 	return s.githubPost(ctx, tok, s.githubPath(repo, "issues", strconv.Itoa(issueNumber), "comments"), map[string]any{
 		"body": "/solve",
 	}, &comment)
+}
+
+// applyQueuedSolveLabel applies the "queued-solve" label on an issue (the
+// mode queue follow-up), so the queued-solve workflow dispatches /solve once
+// its open dependencies close. Callers decide how a failure surfaces: the
+// create path flags it (QueueLabelFailed), the retry path fails the
+// submission.
+func (s *Server) applyQueuedSolveLabel(ctx context.Context, tok, repo string, issueNumber int) error {
+	return s.githubPost(ctx, tok, s.githubPath(repo, "issues", strconv.Itoa(issueNumber), "labels"), map[string]any{
+		"labels": []string{"queued-solve"},
+	}, nil)
 }
 
 // plannerFlushTimeout bounds the best-effort pre-read daemon flush: a hung
@@ -515,12 +552,13 @@ func (s *Server) flushPlannerSession(ctx context.Context, sessionID string) {
 // recordSubmittedDraft appends one created issue to the session's submission
 // ledger (sessions.Metadata.SubmittedDrafts) so a retry of the same submission
 // skips it instead of duplicating the issue (issue #594 review).
-// solveDispatched additionally records (and, for an already-recorded title,
-// upgrades) whether the issue's "/solve" comment landed, so a retried
-// !submit solve re-attempts a failed dispatch instead of masking it as
-// "already submitted". Best-effort: an unknown session or a store hiccup is
-// logged and never fails the submission (the issue exists either way).
-func (s *Server) recordSubmittedDraft(ctx context.Context, sessionID, title string, issueNumber int, htmlURL string, solveDispatched bool) {
+// solveDispatched/queuedDispatched additionally record (and, for an
+// already-recorded title, upgrade) whether the issue's /solve comment and
+// queued-solve label landed, so a retried !submit re-attempts a failed
+// dispatch/label instead of masking it as "already submitted". Best-effort:
+// an unknown session or a store hiccup is logged and never fails the
+// submission (the issue exists either way).
+func (s *Server) recordSubmittedDraft(ctx context.Context, sessionID, title string, issueNumber int, htmlURL string, solveDispatched, queuedDispatched bool) {
 	title = strings.TrimSpace(title)
 	if title == "" || issueNumber <= 0 {
 		return
@@ -535,11 +573,15 @@ func (s *Server) recordSubmittedDraft(ctx context.Context, sessionID, title stri
 				if solveDispatched && !prior.SolveDispatched {
 					existing.SubmittedDrafts[i].SolveDispatched = true
 				}
+				if queuedDispatched && !prior.QueuedDispatched {
+					existing.SubmittedDrafts[i].QueuedDispatched = true
+				}
 				return existing, nil // already recorded: no duplicate ledger entry
 			}
 		}
 		existing.SubmittedDrafts = append(existing.SubmittedDrafts, sessions.SubmittedDraft{
-			Title: title, IssueNumber: issueNumber, HTMLURL: htmlURL, SolveDispatched: solveDispatched,
+			Title: title, IssueNumber: issueNumber, HTMLURL: htmlURL,
+			SolveDispatched: solveDispatched, QueuedDispatched: queuedDispatched,
 		})
 		return existing, nil
 	}); err != nil {

@@ -385,7 +385,8 @@ func TestSubmitPlannerDraftsQueueModeAndLabelFailure(t *testing.T) {
 	}
 
 	// A failing label application is best-effort: the issue stays created,
-	// Queued is off, and no error surfaces (web-flow parity).
+	// Queued is off, QueueLabelFailed is flagged (so the Slack summary tells
+	// the user) and no error surfaces (web-flow parity).
 	ghFail := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}, labelErr: http.StatusUnprocessableEntity}
 	srvFail, storeFail := newDraftSubmitServer(t, ghFail.handler())
 	seedPlannerDraftSession(t, storeFail, "sess-q2", "<!-- BEGIN issue-draft -->\nTitle: Q2\n<!-- END issue-draft -->\n")
@@ -393,8 +394,11 @@ func TestSubmitPlannerDraftsQueueModeAndLabelFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(subs) != 1 || subs[0].Queued || subs[0].IssueNumber != 1 {
-		t.Fatalf("label-failure subs = %+v, want one created, not queued, no error", subs)
+	if len(subs) != 1 || subs[0].Queued || subs[0].IssueNumber != 1 || !subs[0].QueueLabelFailed {
+		t.Fatalf("label-failure subs = %+v, want one created, not queued, flagged QueueLabelFailed, no error", subs)
+	}
+	if ledger := readDraftLedger(t, storeFail, "sess-q2"); len(ledger) != 1 || ledger[0].QueuedDispatched {
+		t.Fatalf("ledger = %+v, want one entry with the label unrecorded", ledger)
 	}
 }
 
@@ -577,6 +581,64 @@ func readDraftLedger(t *testing.T, store sessions.Store, id string) []sessions.S
 		t.Fatal(err)
 	}
 	return m.SubmittedDrafts
+}
+
+// TestSubmitPlannerDraftsRetriesFailedQueueLabel: a created issue whose
+// queued-solve label POST failed is recorded in the ledger without a
+// successful dispatch, so retrying !submit queue re-attempts the label
+// (symmetric to TestSubmitPlannerDraftsRetriesFailedSolveDispatch, issue
+// #594 review) instead of reporting "already submitted" and silently
+// dropping the issue off the queued-solve queue.
+func TestSubmitPlannerDraftsRetriesFailedQueueLabel(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}, labelErr: http.StatusUnprocessableEntity}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	seedPlannerDraftSession(t, store, "sess-queue-retry", "<!-- BEGIN issue-draft -->\nTitle: Queueable\n<!-- END issue-draft -->\n")
+	ctx := context.Background()
+
+	// First submit: the label fails (422) but the issue stays created and the
+	// submission succeeds with the failure flagged.
+	subs, err := srv.SubmitPlannerDrafts(ctx, "sess-queue-retry", PlannerDraftModeQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 || subs[0].Queued || !subs[0].QueueLabelFailed {
+		t.Fatalf("first submit subs = %+v, want one created, not queued, flagged", subs)
+	}
+	if ledger := readDraftLedger(t, store, "sess-queue-retry"); len(ledger) != 1 || ledger[0].QueuedDispatched {
+		t.Fatalf("ledger = %+v, want one entry with the label unrecorded", ledger)
+	}
+
+	// Retry: no re-create, the label is re-attempted and now lands.
+	gh.labelErr = 0
+	subs, err = srv.SubmitPlannerDrafts(ctx, "sess-queue-retry", PlannerDraftModeQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.issues) != 1 {
+		t.Fatalf("retry created issues: %+v, want none new", gh.issues)
+	}
+	if len(subs) != 1 || !subs[0].Reused || !subs[0].Queued || subs[0].IssueNumber != 1 {
+		t.Fatalf("retry subs = %+v, want one reused+queued entry", subs)
+	}
+	if len(gh.labels[1]) != 1 || gh.labels[1][0] != "queued-solve" {
+		t.Fatalf("labels = %v, want the retried queued-solve label", gh.labels[1])
+	}
+	if ledger := readDraftLedger(t, store, "sess-queue-retry"); len(ledger) != 1 || !ledger[0].QueuedDispatched {
+		t.Fatalf("ledger = %+v, want the label recorded", ledger)
+	}
+
+	// A further retry reports it without re-applying the label.
+	subs, err = srv.SubmitPlannerDrafts(ctx, "sess-queue-retry", PlannerDraftModeQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.labels[1]) != 1 {
+		t.Fatalf("labels = %v, want no second label application", gh.labels[1])
+	}
+	if len(subs) != 1 || !subs[0].Reused || !subs[0].Queued {
+		t.Fatalf("final subs = %+v, want the reused+queued entry", subs)
+	}
 }
 
 // TestSubmitPlannerDraftsRetriesFailedSolveDispatch: a created issue whose

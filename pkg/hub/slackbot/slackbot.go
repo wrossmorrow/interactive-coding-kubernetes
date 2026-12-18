@@ -998,10 +998,21 @@ func (l *Listener) runSubmit(ctx context.Context, userID, channel, threadTS, tex
 				// submitted".
 				suffix += " \u00b7 /solve"
 			}
+			if sub.Queued {
+				// Symmetrically: a retry re-applied the queued-solve label an
+				// earlier attempt failed to land (issue #594 review).
+				suffix += " \u00b7 queued"
+			}
 		case sub.Solve:
 			suffix = " \u00b7 /solve"
 		case sub.Queued:
 			suffix = " \u00b7 queued"
+		case sub.QueueLabelFailed:
+			// Queue mode: the issue was created but the queued-solve label
+			// did not land (e.g. a 422 for a missing label) — surface it so the
+			// user knows the issue is NOT on the queued-solve queue and to add
+			// the label or re-run !submit (issue #594 review).
+			suffix = " \u26a0\ufe0f queued-solve label failed \u2014 not queued; add the label or re-run !submit"
 		}
 		fmt.Fprintf(&b, "\u2713 #%d %s \u2014 %s%s\n", sub.IssueNumber, slackEscape(sub.Title), sub.HTMLURL, suffix)
 	}

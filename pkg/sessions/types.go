@@ -115,6 +115,12 @@ type SubmittedDraft struct {
 	// the comment for issues recorded without it, so a failed dispatch is
 	// recoverable instead of being masked as "already submitted".
 	SolveDispatched bool `json:"solve_dispatched,omitempty"`
+	// QueuedDispatched records that the issue's "queued-solve" label was
+	// applied successfully (issue #594 review): symmetric to SolveDispatched,
+	// a retried !submit queue re-attempts the label for issues recorded
+	// without it, so a failed label (notably a 422 for a missing label) is
+	// recoverable instead of silently dropping the issue off the queue.
+	QueuedDispatched bool `json:"queued_dispatched,omitempty"`
 }
 
 // Metadata is persisted at sessions/<id>/metadata.json and indexed by session-hub.
