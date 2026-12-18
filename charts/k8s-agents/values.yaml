@@ -255,7 +255,9 @@ notify:
     # on /solve and /fix. Member IDs and GitHub logins are not secrets —
     # plaintext is fine (same rationale as allowedUsers). Renders only when
     # set; on the ingestor it lands only with the Socket Mode listener
-    # (appTokenSecret), matching where the listener runs.
+    # (appTokenSecret), matching where the listener runs. Note: auth.repoScope
+    # enforcement on the Slack listener is single-process-only — the render
+    # fails auth.repoScope=true with hub.ingestor.enabled=true (see auth).
     userMap: ""
 
 # Base URL of the web tier's internal listener (e.g.
@@ -547,6 +549,10 @@ auth:
   # SESSION_AUTH_ADMIN_USERS) lists GitHub logins with the repo-less /
   # cluster-wide admin escape. repoCacheTTL overrides the collaborator-
   # permission cache TTL (empty = hub default 5m → SESSION_AUTH_REPO_CACHE_TTL).
+  # Slack-side enforcement covers the Socket Mode listener in single-process
+  # (--role=all) deployments only: repoScope=true with hub.ingestor.enabled=true
+  # fails the render, because the split-topology listener runs on the ingestor,
+  # which carries no repo-scope wiring (its userMap is @login attribution only).
   # Defaults render no authz env at all (byte-identical upgrade).
   repoScope: false
   adminUsers: []

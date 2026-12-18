@@ -150,7 +150,11 @@ spec:
             {{- end }}
             {{- /* Issue #585: the member-ID → GitHub-login mapping only
                    matters where the Socket Mode listener runs (the ingestor
-                   in the split topology), so it renders with appTokenSecret. */}}
+                   in the split topology), so it renders with appTokenSecret.
+                   #608 review: in the split topology the map feeds @login
+                   attribution only — Slack-side repo-scope enforcement is
+                   single-process-only and the render fails
+                   auth.repoScope=true + hub.ingestor.enabled=true. */}}
             {{- if and .appTokenSecret .userMap }}
             - name: SLACK_USER_MAP
               value: {{ .userMap | quote }}

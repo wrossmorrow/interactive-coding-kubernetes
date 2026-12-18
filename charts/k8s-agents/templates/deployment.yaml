@@ -182,6 +182,18 @@
 {{- if and .Values.auth.repoScope (ne .Values.auth.mode "proxy-headers") }}
 {{ fail "auth.repoScope=true requires auth.mode=proxy-headers: repo-scope enforcement answers on the caller's authenticated GitHub identity, which auth.mode=none does not establish (session-hub refuses to start otherwise)" }}
 {{- end }}
+{{- /* #608 review: repo scope also fails closed on the split topology. The
+       Socket Mode listener runs on the ingestor there, and the chart renders
+       no SESSION_AUTH_* repo-scope wiring on the ingestor Deployment (the Go
+       hub builds the repo-scope Authorizer from --auth-repo-scope, which only
+       the web/single-process env carries), so the listener's per-user check
+       would be silently disabled on the one topology where it is the only
+       command entry point — an operator enabling both would get an
+       unenforced authorization control. Refuse the combination instead of
+       shipping it half-enforced. */}}
+{{- if and .Values.auth.repoScope (((.Values.hub).ingestor).enabled | default false) }}
+{{ fail "auth.repoScope=true is not supported with hub.ingestor.enabled=true: in the split topology the Socket Mode listener runs on the ingestor, which carries no SESSION_AUTH_REPO_SCOPE wiring, so Slack-side repo-scope enforcement would be silently disabled (single-process --role=all deployments enforce it); use the single-process topology or set auth.repoScope=false" }}
+{{- end }}
 {{- /* Issue #534 review: SESSION_HUB_WEB_INTERNAL_URL alone makes every
        ingestor→web dispatch fail — the ingestor's DispatchClient presents
        SESSION_INTERNAL_DISPATCH_TOKEN and the web replica only serves
@@ -515,8 +527,12 @@ spec:
             {{- end }}
             {{- /* Issue #585: Slack member-ID → GitHub-login mapping for the
                    listener (per-user repo scope + @login attribution); both
-                   sides are non-secrets, plaintext value. */}}
-            {{- if .userMap }}
+                   sides are non-secrets, plaintext value. Gated on
+                   appTokenSecret like the ingestor render (#608 review): the
+                   map only matters where the Socket Mode listener runs, and
+                   without appTokenSecret this pod runs no listener, so the
+                   env would be dead weight. */}}
+            {{- if and .appTokenSecret .userMap }}
             - name: SLACK_USER_MAP
               value: {{ .userMap | quote }}
             {{- end }}

@@ -2400,12 +2400,21 @@ func TestAuthzEnvOptionalVarsOnlyWhenSet(t *testing.T) {
 	if !strings.Contains(out, "name: SLACK_ALLOWED_USERS") || strings.Contains(out, "SLACK_USER_MAP") {
 		t.Errorf("notify.slack.userMap unset must not render SLACK_USER_MAP, got:\n%s", out)
 	}
+	// #608 review nit: SLACK_USER_MAP is gated on appTokenSecret in both
+	// deployments — without the app token no Socket Mode listener runs, and
+	// the env would be dead weight on a listener-less pod.
+	out = renderChart(t, "--set", "notify.slack.userMap=U1:alice")
+	if strings.Contains(out, "SLACK_USER_MAP") {
+		t.Errorf("notify.slack.userMap without appTokenSecret must not render SLACK_USER_MAP, got:\n%s", out)
+	}
 }
 
 // TestSlackUserMapSplitPlacement pins the issue #585 role gating: in the split
 // topology the Slack member-ID → GitHub-login map lands on the ingestor
 // Deployment (where the Socket Mode listener runs, i.e. with appTokenSecret)
-// and the web replica carries none of the listener wiring.
+// and the web replica carries none of the listener wiring. Note (#608
+// review): in the split topology the map is @login attribution only —
+// auth.repoScope fails the render with hub.ingestor.enabled=true.
 func TestSlackUserMapSplitPlacement(t *testing.T) {
 	out := renderChart(t,
 		"--set", "postgres.enabled=true",
@@ -2444,5 +2453,33 @@ func TestRepoScopeRequiresProxyHeaders(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "auth.repoScope=true requires auth.mode=proxy-headers") {
 		t.Errorf("expected the repoScope/proxy-headers guard error, got:\n%s", out)
+	}
+}
+
+// TestRepoScopeRejectedWithIngestor proves the #608 review guard: repo scope
+// on the split topology fails the render instead of silently disabling the
+// Slack listener's per-user repo check (the listener runs on the ingestor,
+// which carries no SESSION_AUTH_REPO_SCOPE wiring).
+func TestRepoScopeRejectedWithIngestor(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://x").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with auth.repoScope=true and hub.ingestor.enabled=true to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "auth.repoScope=true is not supported with hub.ingestor.enabled=true") {
+		t.Errorf("expected the repoScope/split-topology guard error, got:\n%s", out)
+	}
+	// Single-process with repoScope still renders (the supported combo).
+	single := renderChart(t, "--set", "auth.mode=proxy-headers", "--set", "auth.repoScope=true")
+	if !strings.Contains(single, "name: SESSION_AUTH_REPO_SCOPE") {
+		t.Errorf("single-process repoScope render must carry SESSION_AUTH_REPO_SCOPE, got:\n%s", single)
 	}
 }

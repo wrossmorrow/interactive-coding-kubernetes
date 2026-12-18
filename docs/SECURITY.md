@@ -89,6 +89,14 @@ The hub's authorization story has two modes; both live in `pkg/hub` (`authz.go`,
   resolves Slack member IDs to GitHub logins only via `notify.slack.userMap`
   (`SLACK_USER_MAP`, `slackMemberId:githubLogin` pairs); an unmapped member is
   denied, never guessed. Member IDs and GitHub logins are not secrets.
+- **Slack-side repo-scope enforcement is single-process-only.** Per-user
+  repo-scope checks on inbound Slack commands run wherever the Socket Mode
+  listener shares the process with the Authorizer: the single-process
+  (`--role=all`) deployment. In the opt-in split topology
+  (`hub.ingestor.enabled=true`) the listener runs on the ingestor, which has
+  no repo-scope wiring, so the Helm chart **fails the render** when
+  `auth.repoScope=true` is combined with the split topology — the
+  `notify.slack.userMap` on the ingestor is @login attribution only there.
 - **What is *not* covered by per-user authz.** `/mcp` remains a service-token
   endpoint (machine callers, outside browser identity) and is not gated by
   repo scope; internal and CI bearers — `SESSION_SINK_TOKEN`, the deployment
