@@ -110,9 +110,21 @@ var draftFenceLineRegex = regexp.MustCompile(`^[ \t]*(` + "`" + `{3,}|~{3,})`)
 // between the title line and "## Problem" (e.g. "Depends on: <title>") is
 // kept in the body so dependency resolution still sees it.
 func extractIssueDraftFromBlock(raw string) IssueDraft {
-	raw = strings.TrimSpace(raw)
-	titleMatch := draftTitleRegex.FindStringSubmatchIndex(raw)
-	headingMatch := draftHeadingRegex.FindStringSubmatchIndex(raw)
+	return extractIssueDraft(raw, strings.TrimSpace(raw))
+}
+
+// extractIssueDraft parses one issue draft out of raw, locating the title
+// line and the "## Problem" heading with the regexes on locator but slicing
+// the title/body from raw. Passing raw = original message and locator =
+// maskFencedRegions-masked text (masking preserves byte offsets, so indices
+// into locator address the same bytes in raw) keeps the unmarked fallback
+// fence-immune: an earlier fenced code block containing a "Title:"/
+// "## Problem" example must not win over the real draft outside the fence
+// (issue #644 review). Marked blocks call it with locator = the trimmed
+// block text.
+func extractIssueDraft(raw, locator string) IssueDraft {
+	titleMatch := draftTitleRegex.FindStringSubmatchIndex(locator)
+	headingMatch := draftHeadingRegex.FindStringSubmatchIndex(locator)
 	title := ""
 	if titleMatch != nil {
 		title = strings.TrimSpace(raw[titleMatch[2]:titleMatch[3]])
@@ -123,7 +135,7 @@ func extractIssueDraftFromBlock(raw string) IssueDraft {
 	if titleLocate == nil {
 		titleLocate = headingMatch
 	}
-	problemLocate := draftProblemRegex.FindStringSubmatchIndex(raw)
+	problemLocate := draftProblemRegex.FindStringSubmatchIndex(locator)
 	if problemLocate != nil {
 		head := ""
 		if titleLocate != nil {
@@ -197,11 +209,25 @@ func extractMarkedDrafts(text string) []IssueDraft {
 	return drafts
 }
 
-// extractPlannerDrafts returns the marked issue drafts of the LATEST
-// assistant message of a transcript that carries at least one marked
-// issue-draft block (board.js extractIssueDrafts semantics, without the
-// unstructured single-draft fallback: submission requires explicit marked
-// drafts). Returns nil when no assistant message carries a marked block.
+// extractPlannerDrafts returns the issue drafts of a planner transcript
+// (board.js extractIssueDrafts semantics), keeping marked blocks
+// authoritative (issue #640):
+//
+//  1. the LATEST assistant message carrying at least one marked issue-draft
+//     block wins — marked drafts always take precedence, even when a later
+//     assistant message looks structured;
+//  2. otherwise, the latest non-empty assistant message is accepted as a
+//     single unmarked IssueDraft only when it looks structured — a title
+//     line ("Title: …" or a leading "# Heading") AND a "## Problem" heading,
+//     both located on maskFencedRegions-masked text so titles/"## Problem"
+//     inside fenced code blocks do not count. The body is sliced from the
+//     ORIGINAL message text (extractIssueDraft, whose indices come from the
+//     masked locator) so an earlier fenced example cannot hijack the draft
+//     and fenced content inside the draft itself survives, the same rule
+//     extractMarkedDrafts follows.
+//
+// Plain Q&A / open-question turns (no title + no "## Problem" section) yield
+// nil, so !submit on a chatty planner session never creates junk issues.
 func extractPlannerDrafts(msgs []map[string]any) []IssueDraft {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		role, _ := msgs[i]["role"].(string)
@@ -215,6 +241,28 @@ func extractPlannerDrafts(msgs []map[string]any) []IssueDraft {
 		if drafts := extractMarkedDrafts(txt); len(drafts) > 0 {
 			return drafts
 		}
+	}
+	// Unmarked single-draft fallback (board.js extractIssueDraft): the latest
+	// non-empty assistant message, gated on the structured draft shape.
+	for i := len(msgs) - 1; i >= 0; i-- {
+		role, _ := msgs[i]["role"].(string)
+		if role != "assistant" {
+			continue
+		}
+		txt := extractMessageText(msgs[i])
+		if strings.TrimSpace(txt) == "" {
+			continue
+		}
+		masked := maskFencedRegions(txt)
+		titled := draftTitleRegex.MatchString(masked) || draftHeadingRegex.MatchString(masked)
+		if titled && draftProblemRegex.MatchString(masked) {
+			// Locate title/"## Problem" on the masked text but slice the
+			// draft from the original message (issue #644 review): re-running
+			// the regexes on txt would let a fenced example earlier in the
+			// message win over the real draft that passed the gate.
+			return []IssueDraft{extractIssueDraft(txt, masked)}
+		}
+		break // only the latest non-empty assistant message is considered
 	}
 	return nil
 }
@@ -341,8 +389,9 @@ func (s *Server) SubmitPlannerDraftsSelected(ctx context.Context, sessionID, mod
 	return s.submitPlannerDrafts(ctx, sessionID, mode, indices)
 }
 
-// PlannerDrafts returns the marked issue drafts of a planner session's
-// latest assistant message (issue #595's draft registry): the read-only
+// PlannerDrafts returns the issue drafts of a planner session's latest
+// assistant message (marked blocks, or the unmarked single-draft fallback —
+// see extractPlannerDrafts; issue #595's draft registry): the read-only
 // listing the Slack intent router consults to decide whether a thread's
 // freeform message can even be a submit request, and to bound the
 // classifier's index space. Same best-effort pre-read daemon flush as
@@ -417,8 +466,10 @@ func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string
 	}
 	drafts := extractPlannerDrafts(msgs)
 	if len(drafts) == 0 {
-		return nil, errors.New("no <!-- BEGIN issue-draft --> drafts found in the planner's latest transcript message " +
-			"(the session may not have flushed its transcript yet; retry once the planner has finished drafting)")
+		return nil, errors.New("no issue-draft drafts found in the planner's latest transcript message " +
+			"(no <!-- BEGIN issue-draft --> marked blocks and no unmarked single draft with a " +
+			"Title/# Heading line and a ## Problem section; the session may not have flushed its " +
+			"transcript yet; retry once the planner has finished drafting)")
 	}
 	if indices != nil {
 		// Subset validation up front: out-of-range or duplicated indices fail

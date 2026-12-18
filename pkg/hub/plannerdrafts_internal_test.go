@@ -114,7 +114,8 @@ func TestExtractPlannerDraftsTakesLatestMarkedAssistantMessage(t *testing.T) {
 	if len(drafts) != 1 || drafts[0].Title != "Fresh" {
 		t.Fatalf("drafts = %+v, want the Fresh draft", drafts)
 	}
-	// No marked blocks anywhere: nil (submission requires explicit drafts).
+	// No marked blocks and no structured unmarked draft: nil (plain Q&A
+	// turns must not create junk issues).
 	if got := extractPlannerDrafts([]map[string]any{{"role": "assistant", "content": "plain text"}}); got != nil {
 		t.Fatalf("fallback drafts = %+v, want nil", got)
 	}
@@ -1035,6 +1036,146 @@ func TestRecordSubmittedDraftFailedSaveDoesNotLeakFlags(t *testing.T) {
 	}
 	if view.SubmittedDrafts[0].SolveDispatched || view.SubmittedDrafts[0].QueuedDispatched {
 		t.Fatalf("failed save leaked dispatch flags into indexed metadata: %+v", view.SubmittedDrafts[0])
+	}
+}
+
+// ── unmarked single-draft fallback (issue #640) ──
+
+// TestExtractPlannerDraftsUnmarkedSingleDraft: a latest assistant message
+// with no marked blocks is accepted as a single draft when it looks
+// structured — a Title/heading line AND a "## Problem" section.
+func TestExtractPlannerDraftsUnmarkedSingleDraft(t *testing.T) {
+	t.Parallel()
+	byTitle := []map[string]any{
+		{"role": "user", "content": "draft it"},
+		{"role": "assistant", "content": "Sure, here is the draft:\n\n" +
+			"Title: Unmarked draft\nDepends on: Nothing yet\n## Problem\nBody text.\n\n## Requested Changes\nDo it.\n"},
+	}
+	drafts := extractPlannerDrafts(byTitle)
+	if len(drafts) != 1 {
+		t.Fatalf("drafts = %+v, want the one unmarked draft", drafts)
+	}
+	if drafts[0].Title != "Unmarked draft" {
+		t.Fatalf("title = %q, want %q", drafts[0].Title, "Unmarked draft")
+	}
+	if !strings.Contains(drafts[0].Body, "Depends on: Nothing yet") || !strings.Contains(drafts[0].Body, "## Requested Changes") {
+		t.Fatalf("body lost structure or metadata: %q", drafts[0].Body)
+	}
+
+	// The leading-# Heading variant is accepted too.
+	byHeading := []map[string]any{
+		{"role": "assistant", "content": "# Heading draft\n## Problem\nProblem body.\n"},
+	}
+	drafts = extractPlannerDrafts(byHeading)
+	if len(drafts) != 1 || drafts[0].Title != "Heading draft" || drafts[0].Body != "## Problem\nProblem body." {
+		t.Fatalf("heading draft = %+v, want {Heading draft, ## Problem body}", drafts)
+	}
+}
+
+// TestExtractPlannerDraftsUnmarkedFencedExampleIgnored: a fenced code block
+// earlier in the message containing a "Title:"/"## Problem" example must not
+// hijack the unmarked fallback — the real draft outside the fence wins
+// (issue #644 review: the gate checked fence-masked text but the extraction
+// re-matched the raw message, so the fenced example's indices won).
+func TestExtractPlannerDraftsUnmarkedFencedExampleIgnored(t *testing.T) {
+	t.Parallel()
+	text := "Here is the format we use:\n```\nTitle: ExampleCo draft\n## Problem\nfake body\n```\n" +
+		"And here is your draft:\nTitle: Real draft\n## Problem\nReal body.\n"
+	drafts := extractPlannerDrafts([]map[string]any{{"role": "assistant", "content": text}})
+	if len(drafts) != 1 {
+		t.Fatalf("drafts = %+v, want the one real draft", drafts)
+	}
+	if drafts[0].Title != "Real draft" {
+		t.Fatalf("title = %q, want %q", drafts[0].Title, "Real draft")
+	}
+	if strings.Contains(drafts[0].Body, "ExampleCo") || strings.Contains(drafts[0].Body, "fake body") {
+		t.Fatalf("body spliced in the fenced example: %q", drafts[0].Body)
+	}
+	if drafts[0].Body != "## Problem\nReal body." {
+		t.Fatalf("body = %q, want %q", drafts[0].Body, "## Problem\nReal body.")
+	}
+}
+
+// TestExtractPlannerDraftsUnmarkedFallbackRejectsUnstructured: plain Q&A /
+// open-question turns (no title + no "## Problem", or either only inside a
+// fenced code block) must yield no drafts, or !submit on a chatty planner
+// session would create junk issues (issue #640).
+func TestExtractPlannerDraftsUnmarkedFallbackRejectsUnstructured(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"qa turn", "The flag defaults to false; here is why that is safe..."},
+		{"title only, no problem", "Title: Looks like a draft but is not\nActually just prose."},
+		{"heading only, no problem", "# Looks like a draft but is not\nActually just prose."},
+		{"problem inside fence", "Here is the shape:\n```markdown\n## Problem\nfake\n```\nWhat would you like me to draft?"},
+		{"title inside fence", "Run:\n```\nTitle: Fake title\n```\nand it errors."},
+		{"problem outside, title inside fence", "```\nTitle: Fake\n```\n## Problem\nA title only inside a fence must not count."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := extractPlannerDrafts([]map[string]any{{"role": "assistant", "content": tc.text}}); got != nil {
+				t.Fatalf("drafts = %+v, want nil", got)
+			}
+		})
+	}
+}
+
+// TestExtractPlannerDraftsMarkedPrecedence: marked blocks always win — a
+// message with marked blocks plus extra prose returns the marked drafts
+// (never the fallback), and an earlier marked message beats a later
+// unmarked structured one.
+func TestExtractPlannerDraftsMarkedPrecedence(t *testing.T) {
+	t.Parallel()
+	// Marked blocks + structured-looking prose in the same message.
+	mixed := "Sure! Note this title-looking line is just commentary.\n" +
+		"Title: Not this one\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Marked draft\n## Problem\nReal body.\n<!-- END issue-draft -->\n" +
+		"## Problem\nAnd a stray problem section outside the markers.\n"
+	drafts := extractPlannerDrafts([]map[string]any{{"role": "assistant", "content": mixed}})
+	if len(drafts) != 1 || drafts[0].Title != "Marked draft" {
+		t.Fatalf("drafts = %+v, want only the marked draft", drafts)
+	}
+
+	// An earlier marked message wins over a later unmarked structured one.
+	earlierMarked := []map[string]any{
+		{"role": "assistant", "content": "<!-- BEGIN issue-draft -->\nTitle: Marked earlier\n## Problem\nOlder but marked.\n<!-- END issue-draft -->\n"},
+		{"role": "user", "content": "now just answer plainly"},
+		{"role": "assistant", "content": "Title: Unmarked later\n## Problem\nStructured but unmarked.\n"},
+	}
+	drafts = extractPlannerDrafts(earlierMarked)
+	if len(drafts) != 1 || drafts[0].Title != "Marked earlier" {
+		t.Fatalf("drafts = %+v, want the earlier marked draft", drafts)
+	}
+}
+
+// TestSubmitPlannerDraftsUnmarkedSingleDraft: the end-to-end submission
+// path accepts an unmarked single structured draft and creates exactly one
+// issue (issue #640), while a plain Q&A turn still fails with the no-drafts
+// error.
+func TestSubmitPlannerDraftsUnmarkedSingleDraft(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	seedPlannerDraftSession(t, store, "sess-unmarked",
+		"Here is the draft:\n\nTitle: Bare draft\n## Problem\nBody text.\n\n## Verification\n`just check`\n")
+
+	subs, err := srv.SubmitPlannerDrafts(context.Background(), "sess-unmarked", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 || subs[0].Title != "Bare draft" || subs[0].IssueNumber != 1 {
+		t.Fatalf("subs = %+v, want the one created draft", subs)
+	}
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	if len(gh.issues) != 1 || gh.issues[0].Title != "Bare draft" {
+		t.Fatalf("issues = %+v, want exactly the Bare draft", gh.issues)
+	}
+	if !strings.Contains(gh.issues[0].Body, "## Problem") || !strings.Contains(gh.issues[0].Body, "## Verification") {
+		t.Fatalf("issue body lost its structure: %q", gh.issues[0].Body)
 	}
 }
 
