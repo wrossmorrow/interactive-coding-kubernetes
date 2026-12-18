@@ -521,7 +521,9 @@ type fields struct {
 	sessionErr  string // session failure detail (session_updated)
 	host        string // egress denial host
 	reason      string // egress denial reason code
-	deployment  string // deployment tag/environment summary
+	deployment  string // deployment tag/environment summary (dedup discriminator)
+	deployTag   string // deployment tag (deployment_updated; issue #666 thread key)
+	deployEnv   string // deployment environment (deployment_updated; issue #666 root line)
 	link        string // hub session deep link (empty when no PublicURL/session)
 	taskLink    string // hub board task deep link (empty when no PublicURL/repo/PR/issue)
 	prTitle     string // PR title (pr_opened/pr_review/pr_merged)
@@ -782,10 +784,13 @@ func auditVersionDisplay(sessionName string) string {
 // creation was reported through the notifier threads into that conversation
 // (the planner's /plan thread when the issue came from a planner session);
 // an unmapped key roots the post and recordThread stores its root under the
-// same key, so subsequent solves for that issue thread beneath it. Hub-global
-// events without session or PR
-// context (deployment_updated, board_updated) return "": they always post as
-// roots. PR lifecycle keys additionally carry the self-healing planner-thread
+// same key, so subsequent solves for that issue thread beneath it. Deployment
+// events (issue #666) map to "deployment:<repo>#<tag>" — one root per
+// (repo, version), the environment deliberately excluded — so a rollout's
+// deploying → verified/failed/rolled_back transitions share one conversation.
+// Hub-global events without session or PR context (board_updated) return "":
+// they always post as roots. PR lifecycle keys additionally carry the
+// self-healing planner-thread
 // alias (issue #553): a pr_opened whose head branch stitches to a planned
 // issue threads into the issue's /plan thread when the alias exists (see
 // aliasIssueThread).
@@ -798,6 +803,16 @@ func threadKey(ev events.Event, f fields) string {
 	case "pr_opened", "pr_review", "pr_merged":
 		if repo := firstNonEmpty(f.repo, ev.Repo); repo != "" && f.prNumber > 0 {
 			return "pr:" + repo + "#" + strconv.Itoa(f.prNumber)
+		}
+	case "deployment_updated":
+		// Thread under one root per (repo, tag) (issue #666): a rollout's
+		// status transitions share a single conversation. The environment is
+		// deliberately NOT part of the key; ingest validation requires repo
+		// and tag, so both are non-empty for any delivered event.
+		if tag := f.deployTag; tag != "" {
+			if repo := firstNonEmpty(f.repo, ev.Repo); repo != "" {
+				return "deployment:" + repo + "#" + tag
+			}
 		}
 	case "issue_created":
 		// Map to the session key so the alert replies into the planner's
@@ -988,6 +1003,8 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			repo:       firstNonEmpty(d.Repo, ev.Repo),
 			status:     d.Status,
 			deployment: strings.TrimSpace(strings.Join(nonEmpty([]string{d.Tag, d.Environment}), " ")),
+			deployTag:  strings.TrimSpace(d.Tag),
+			deployEnv:  strings.TrimSpace(d.Environment),
 		}
 		return f, true
 	case "pr_opened", "pr_review", "pr_merged":
@@ -1401,7 +1418,7 @@ func (n *Notifier) mirrorIssueThread(ctx context.Context, ev events.Event, f fie
 // key reply into ts. The Web API transport (chat.postMessage) always
 // answers with a ts, so thread correlation is active there; a plain Slack
 // incoming webhook replies with text/plain "ok" and no ts. Keys without
-// session context (hub-global events) and threaded replies leave the mapping
+// thread context and threaded replies leave the mapping
 // untouched. A 2xx response without a ts (a plain Slack incoming webhook;
 // only some gateway/sink shapes include it) leaves the mapping unset: the
 // feature degrades to one root per event (the pre-#505 behavior), and the
@@ -1611,9 +1628,14 @@ func slackPayload(eventType string, f fields) map[string]any {
 			lines = append(lines, fmt.Sprintf("*Reason:* %s", oneLine(slackEscape(f.reason), 256)))
 		}
 	case "deployment_updated":
-		title = "Deployment updated"
-		if f.deployment != "" {
-			lines = append(lines, fmt.Sprintf("*Deployment:* %s", slackEscape(f.deployment)))
+		// Issue #666: no header/title block — the body's first line IS the
+		// root: bold "Deployment" followed by the unbolded version and
+		// environment ("*Deployment* v1.2.3 production"). All events for the
+		// (repo, tag) key thread under one root, so the status line keeps the
+		// deploying/verified/failed/rolled_back transitions visible in the
+		// conversation.
+		if head := strings.TrimSpace(slackEscape(f.deployTag) + " " + slackEscape(f.deployEnv)); head != "" {
+			lines = append(lines, "*Deployment* "+head)
 		}
 		if f.status != "" {
 			lines = append(lines, fmt.Sprintf("*Status:* %s", slackEscape(f.status)))
@@ -1750,12 +1772,19 @@ func slackPayload(eventType string, f fields) map[string]any {
 		lines = append(lines, fmt.Sprintf("<%s|Open session>", f.link))
 	}
 	body := strings.Join(lines, "\n")
-	return map[string]any{
-		"text": title + "\n" + body,
-		"blocks": []map[string]any{
+	text := body
+	blocks := []map[string]any{
+		{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": body}},
+	}
+	if title != "" {
+		text = title + "\n" + body
+		blocks = append([]map[string]any{
 			{"type": "header", "text": map[string]any{"type": "plain_text", "text": title}},
-			{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": body}},
-		},
+		}, blocks...)
+	}
+	return map[string]any{
+		"text":   text,
+		"blocks": blocks,
 	}
 }
 

@@ -1895,6 +1895,117 @@ func TestBotTokenTransportThreadsViaChatPostMessage(t *testing.T) {
 	}
 }
 
+// TestDeploymentUpdatedThreadsPerRepoTag pins the issue #666 behavior: the
+// first deployment_updated for a (repo, tag) roots the conversation with a
+// bold "Deployment" + unbolded version/environment first line; every later
+// status transition for the same key threads beneath it; a different tag
+// roots its own thread.
+func TestDeploymentUpdatedThreadsPerRepoTag(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := &recordingThreadStore{memory: newMemoryThreadStore(DefaultThreadTTL, time.Now)}
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "deployment_updated",
+		func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// deploying roots: no thread_ts, the first line is the bold "Deployment"
+	// + unbolded version/environment header, and the status line makes the
+	// transition visible.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "deployment_updated", Repo: "o/r", Payload: deploymentUpdatedPayload("v1.2.3", "production", "deploying")})
+	stub.waitForPosts(t, 1)
+	if _, ok := stub.threadTSOf(t, 0); ok {
+		t.Fatal("first deployment_updated must open the root without thread_ts")
+	}
+	text := rootTextOf(t, stub, 0)
+	firstLine, _, _ := strings.Cut(text, "\n")
+	if firstLine != "*Deployment* v1.2.3 production" {
+		t.Errorf("root first line = %q, want %q", firstLine, "*Deployment* v1.2.3 production")
+	}
+	if !strings.Contains(text, "*Status:* deploying") {
+		t.Errorf("root body missing status line: %s", text)
+	}
+
+	// recordThread stores the root under the per-(repo, tag) key.
+	putsDeadline := time.After(5 * time.Second)
+	for threads.puts.Load() == 0 {
+		select {
+		case <-putsDeadline:
+			t.Fatal("timed out waiting for ThreadStore.Put (root ts persisted)")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if ch, ts, ok, err := threads.memory.Lookup(ctx, "deployment:o/r#v1.2.3"); err != nil || !ok || ts != tsAt(1) || ch != "C1" {
+		t.Fatalf("thread mapping = (%q, %q, %v, %v), want (\"C1\", %q, true, nil)", ch, ts, ok, err, tsAt(1))
+	}
+
+	// verified for the same (repo, tag) threads under the root: the distinct
+	// status keeps it past the dedup cooldown (the dedup key already carries
+	// f.status + f.deployment).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "deployment_updated", Repo: "o/r", Payload: deploymentUpdatedPayload("v1.2.3", "production", "verified")})
+	stub.waitForPosts(t, 2)
+	if ts, ok := stub.threadTSOf(t, 1); !ok || ts != tsAt(1) {
+		t.Fatalf("verified reply thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(1))
+	}
+	if reply := rootTextOf(t, stub, 1); !strings.Contains(reply, "*Deployment* v1.2.3 production") || !strings.Contains(reply, "*Status:* verified") {
+		t.Errorf("threaded reply missing Deployment/Status line: %s", reply)
+	}
+	if threads.puts.Load() != 1 {
+		t.Fatalf("ThreadStore.Put calls = %d, want 1 (a threaded reply must not refresh the mapping)", threads.puts.Load())
+	}
+
+	// A different tag roots its own thread under its own key.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "deployment_updated", Repo: "o/r", Payload: deploymentUpdatedPayload("v2.0.0", "production", "deploying")})
+	stub.waitForPosts(t, 3)
+	if _, ok := stub.threadTSOf(t, 2); ok {
+		t.Fatal("a different tag must open its own root, not thread into v1.2.3's")
+	}
+	// Wait for the second root's recordThread Put before asserting its mapping.
+	putsDeadline = time.After(5 * time.Second)
+	for threads.puts.Load() < 2 {
+		select {
+		case <-putsDeadline:
+			t.Fatal("timed out waiting for ThreadStore.Put (v2.0.0 root ts persisted)")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if ch, ts, ok, err := threads.memory.Lookup(ctx, "deployment:o/r#v2.0.0"); err != nil || !ok || ts != tsAt(3) || ch != "C1" {
+		t.Fatalf("v2.0.0 mapping = (%q, %q, %v, %v), want (\"C1\", %q, true, nil)", ch, ts, ok, err, tsAt(3))
+	}
+}
+
+// TestDeploymentUpdatedBrokenThreadStoreStillDelivers: a failing thread
+// store degrades threading to one root per event but must never drop a
+// delivery — the same best-effort semantics as every other alert delivery.
+func TestDeploymentUpdatedBrokenThreadStoreStillDelivers(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "deployment_updated",
+		func(c *Config) { c.ThreadStore = brokenThreadStore{} })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "deployment_updated", Repo: "o/r", Payload: deploymentUpdatedPayload("v1.2.3", "production", "deploying")})
+	stub.waitForPosts(t, 1)
+	if _, ok := stub.threadTSOf(t, 0); ok {
+		t.Fatal("root post must not carry thread_ts")
+	}
+	// The second event for the same key finds no mapping (store error); it
+	// must still deliver — re-rooted best-effort, never dropped.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "deployment_updated", Repo: "o/r", Payload: deploymentUpdatedPayload("v1.2.3", "production", "verified")})
+	stub.waitForPosts(t, 2)
+	if _, ok := stub.threadTSOf(t, 1); ok {
+		t.Fatal("unmappable event must re-root without thread_ts, never drop")
+	}
+	if text := rootTextOf(t, stub, 1); !strings.Contains(text, "*Status:* verified") {
+		t.Errorf("re-rooted post missing status line: %s", text)
+	}
+}
+
 // TestBotTokenOKFalseFailsAndDedupNotBurned: chat.postMessage answers
 // HTTP 200 with ok:false on errors — that is a delivery failure (retried
 // then dropped) and must not burn the dedup cooldown, so a repeat of the
