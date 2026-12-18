@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -567,19 +568,27 @@ func (s *Server) recordSubmittedDraft(ctx context.Context, sessionID, title stri
 		if existing == nil {
 			return nil, nil
 		}
+		// The state layer's Get hands back a shallow copy whose
+		// SubmittedDrafts slice may share its backing array with the
+		// store's in-memory index (also visible to concurrent Get/List
+		// readers such as board JSON serialization). Clone before mutating
+		// or appending so a dispatch-flag upgrade never races those readers
+		// and never leaks into the index if the subsequent Save fails.
+		drafts := slices.Clone(existing.SubmittedDrafts)
 		key := strings.ToLower(title)
-		for i, prior := range existing.SubmittedDrafts {
+		for i, prior := range drafts {
 			if strings.ToLower(strings.TrimSpace(prior.Title)) == key {
 				if solveDispatched && !prior.SolveDispatched {
-					existing.SubmittedDrafts[i].SolveDispatched = true
+					drafts[i].SolveDispatched = true
 				}
 				if queuedDispatched && !prior.QueuedDispatched {
-					existing.SubmittedDrafts[i].QueuedDispatched = true
+					drafts[i].QueuedDispatched = true
 				}
+				existing.SubmittedDrafts = drafts
 				return existing, nil // already recorded: no duplicate ledger entry
 			}
 		}
-		existing.SubmittedDrafts = append(existing.SubmittedDrafts, sessions.SubmittedDraft{
+		existing.SubmittedDrafts = append(drafts, sessions.SubmittedDraft{
 			Title: title, IssueNumber: issueNumber, HTMLURL: htmlURL,
 			SolveDispatched: solveDispatched, QueuedDispatched: queuedDispatched,
 		})

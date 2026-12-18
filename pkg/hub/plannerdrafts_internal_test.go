@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -764,5 +765,166 @@ func TestSubmitPlannerDraftsConcurrentSubmitsCreateOnce(t *testing.T) {
 	}
 	if reused[0] == reused[1] {
 		t.Fatalf("reused flags = %v, want exactly one created and one reused", reused)
+	}
+}
+
+// ── issue #598 review fix: recordSubmittedDraft must not mutate the
+// state layer's in-memory index backing array in place ──
+
+func cloneSeededDraftLedger() []sessions.SubmittedDraft {
+	return []sessions.SubmittedDraft{
+		{Title: "Draft A", IssueNumber: 100, HTMLURL: "https://github.com/o/r/issues/100"},
+		{Title: "Draft B", IssueNumber: 101, HTMLURL: "https://github.com/o/r/issues/101"},
+	}
+}
+
+// TestRecordSubmittedDraftNeverMutatesIndexedSlice exercises
+// recordSubmittedDraft (upgrade + append paths) concurrently with state
+// Get/List readers. Under -race, an in-place mutation of the indexed
+// SubmittedDrafts backing array would be flagged; the isolation check also
+// verifies deterministically that a reader view captured before the upgrades
+// is never mutated.
+func TestRecordSubmittedDraftNeverMutatesIndexedSlice(t *testing.T) {
+	t.Parallel()
+	srv, store := newDraftSubmitServer(t, nil)
+	ctx := context.Background()
+	const id = "sess-drafts-clone"
+
+	meta := sessions.Metadata{
+		SessionID:       id,
+		SessionKind:     sessions.KindPlanner,
+		Status:          sessions.StatusActive,
+		Repo:            "o/r",
+		SubmittedDrafts: cloneSeededDraftLedger(),
+	}
+	b, _ := json.Marshal(meta)
+	if err := store.Put(ctx, sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	// A pre-upgrade reader view (shallow copy sharing the index's slice
+	// backing array): it must stay untouched after the upgrades run.
+	view, err := srv.state.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := view.SubmittedDrafts
+
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := srv.state.Get(ctx, id); err != nil {
+					t.Errorf("state.Get: %v", err)
+					return
+				}
+				if _, err := srv.state.List(ctx); err != nil {
+					t.Errorf("state.List: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	var writers sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		writers.Add(1)
+		go func(w int) {
+			defer writers.Done()
+			for j := 0; j < 40; j++ {
+				// Upgrade path: flip Solve/QueuedDispatched on "Draft A".
+				srv.recordSubmittedDraft(ctx, id, "draft a", 100, "https://github.com/o/r/issues/100", true, true)
+				// Append path: add a distinct new ledger entry.
+				srv.recordSubmittedDraft(ctx, id, fmt.Sprintf("extra w%d n%d", w, j), 200+i*100+j, "", false, false)
+			}
+		}(i)
+	}
+	writers.Wait()
+	close(stop)
+	readers.Wait()
+
+	if before[0].SolveDispatched || before[0].QueuedDispatched || before[1].SolveDispatched {
+		t.Fatalf("pre-upgrade reader view mutated in place: %+v", before)
+	}
+	// The persisted ledger reflects the upgrade and every appended entry.
+	ledger := readDraftLedger(t, store, id)
+	if len(ledger) != 2+80 {
+		t.Fatalf("ledger has %d entries, want 82", len(ledger))
+	}
+	if !ledger[0].SolveDispatched || !ledger[0].QueuedDispatched {
+		t.Fatalf("ledger[0] = %+v, want both dispatch flags set", ledger[0])
+	}
+}
+
+// failingSaveState is a SessionStateStore stub whose Save always fails: it
+// verifies a failed recordSubmittedDraft save does not leak flag mutations
+// into the metadata slice its Get hands out (which shares the backing array
+// with the "index", exactly like BlobStateStore.Get's shallow copy).
+type failingSaveState struct {
+	mu   sync.Mutex
+	meta sessions.Metadata
+}
+
+func (f *failingSaveState) Get(context.Context, string) (*sessions.Metadata, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := f.meta
+	return &cp, nil
+}
+
+func (f *failingSaveState) List(context.Context) ([]sessions.Metadata, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return []sessions.Metadata{f.meta}, nil
+}
+
+func (f *failingSaveState) Save(context.Context, *sessions.Metadata) error {
+	return errors.New("save failed")
+}
+
+func (f *failingSaveState) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	existing, err := f.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	out, err := fn(existing)
+	if err != nil || out == nil {
+		return nil, err
+	}
+	if err := f.Save(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (f *failingSaveState) Close() error { return nil }
+
+func TestRecordSubmittedDraftFailedSaveDoesNotLeakFlags(t *testing.T) {
+	t.Parallel()
+	srv, _ := newDraftSubmitServer(t, nil)
+	st := &failingSaveState{meta: sessions.Metadata{
+		SessionID:       "sess-drafts-fail",
+		SessionKind:     sessions.KindPlanner,
+		Status:          sessions.StatusActive,
+		Repo:            "o/r",
+		SubmittedDrafts: cloneSeededDraftLedger(),
+	}}
+	srv.state = st
+
+	srv.recordSubmittedDraft(context.Background(), st.meta.SessionID, "Draft A", 100, "https://github.com/o/r/issues/100", true, true)
+
+	view, err := st.Get(context.Background(), st.meta.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.SubmittedDrafts[0].SolveDispatched || view.SubmittedDrafts[0].QueuedDispatched {
+		t.Fatalf("failed save leaked dispatch flags into indexed metadata: %+v", view.SubmittedDrafts[0])
 	}
 }
