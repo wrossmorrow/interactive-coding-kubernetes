@@ -2290,6 +2290,11 @@ func TestBangSubmitErrorPaths(t *testing.T) {
 		{"unknown mode", "!submit merge", "sess-9", "usage: !submit", false},
 		{"pr-keyed thread", "!submit", "pr:o/r#8", "only works inside a /plan session thread", false},
 		{"issue-keyed thread", "!submit", "issue:o/r#7", "only works inside a /plan session thread", false},
+		// The planner-draft reaction seam key ("<session>#draft:<i>", issue #647)
+		// lives in the "#" notification-root namespace: a reply typed in a
+		// draft message's thread must be rejected as "not a session thread"
+		// instead of resolving to a bogus session key.
+		{"draft seam thread", "!submit", "sess-9#draft:0", "only works inside a /plan session thread", false},
 		{"uncorrelated thread", "!submit", "", "usage: !submit", false},
 		{"no submitter", "!submit", "sess-9", "not configured", true},
 	} {

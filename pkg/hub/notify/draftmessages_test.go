@@ -203,8 +203,10 @@ func TestDraftFanOutLLMGlossPerIndex(t *testing.T) {
 }
 
 // TestDraftFanOutSeamKeysRecorded: each posted draft message records its
-// (channel, ts) under "<sessionID>|draft:<i>" (0-based, matching
-// SubmitPlannerDraftsSelected's indices) — the reaction seam (issue #647).
+// (channel, ts) under "<sessionID>#draft:<i>" (0-based hub ordinal, matching
+// SubmitPlannerDraftsSelected's indices; the "#" separator keeps the key in
+// the notification-root namespace slackbot's session-key guards reject) —
+// the reaction seam (issue #647).
 func TestDraftFanOutSeamKeysRecorded(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, threads := draftStubNotifier(t, evtLog, "planner_turn_end")
@@ -215,14 +217,62 @@ func TestDraftFanOutSeamKeysRecorded(t *testing.T) {
 	// draft 1 (tsAt(3)); the seam entries point at the draft messages' own
 	// ts (the Put lands after the Slack response is read).
 	for i, wantTS := range []string{tsAt(2), tsAt(3)} {
-		waitForMapping(t, threads, "s1|draft:"+strconv.Itoa(i), "C1", wantTS)
+		waitForMapping(t, threads, "s1#draft:"+strconv.Itoa(i), "C1", wantTS)
 	}
 	// The reverse lookup resolves a reacted draft message back to its
 	// seam key (the follow-up reaction handler's first step).
 	key, ok, err := threads.LookupByThread(context.Background(), "C1", tsAt(2))
-	if err != nil || !ok || key != "s1|draft:0" {
-		t.Fatalf("LookupByThread(draft 0 ts) = (%q, %v, %v), want (s1|draft:0, true, nil)", key, ok, err)
+	if err != nil || !ok || key != "s1#draft:0" {
+		t.Fatalf("LookupByThread(draft 0 ts) = (%q, %v, %v), want (s1#draft:0, true, nil)", key, ok, err)
 	}
+}
+
+// TestDraftFanOutSeamKeysFollowHubOrdinals: a title-less marked block is
+// not rendered but the hub still counts it as a draft, so the following
+// drafts' seam keys skip hub index 0 (issue #647 review: render position
+// would point one slot too early at SubmitPlannerDraftsSelected).
+func TestDraftFanOutSeamKeysFollowHubOrdinals(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, threads := draftStubNotifier(t, evtLog, "planner_turn_end")
+	text := "planned:\n" +
+		"\n<!-- BEGIN issue-draft -->\nDepends on: nothing, untitled\n<!-- END issue-draft -->\n" +
+		"\n<!-- BEGIN issue-draft -->\nTitle: First titled\n<!-- END issue-draft -->\n" +
+		"\n<!-- BEGIN issue-draft -->\nTitle: Second titled\n<!-- END issue-draft -->"
+	mustPublish(t, context.Background(), evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", text)})
+	// Overview + the two titled drafts; the untitled block never renders.
+	stub.waitForPosts(t, 3)
+	if s := draftSectionText(t, draftStubBody(t, stub, 1)); !strings.Contains(s, "First titled") {
+		t.Errorf("draft message 1 missing its title: %q", s)
+	}
+	// Seam keys use the hub ordinals 1 and 2 — NOT 0 and 1: the untitled
+	// block's hub index 0 has no rendered draft and no seam entry.
+	for i, wantTS := range []string{tsAt(2), tsAt(3)} {
+		waitForMapping(t, threads, "s1#draft:"+strconv.Itoa(i+1), "C1", wantTS)
+	}
+	if _, _, ok, err := threads.Lookup(context.Background(), "s1#draft:0"); ok || err != nil {
+		t.Fatalf("untitled block gained a seam entry: ok=%v err=%v", ok, err)
+	}
+}
+
+// TestPostDraftMessagesHonorsDeadline: a cancelled context (the fan-out's
+// total budget elapsing) drops every remaining draft post instead of
+// blocking the notifier goroutine through the full retry budget.
+func TestPostDraftMessagesHonorsDeadline(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newTestNotifier(t, evtLog, srv.URL, "planner_turn_end", func(c *Config) { c.ThreadStore = threads })
+	drafts := plannerDraftFanOut(fields{summary: draftChainSummary(3)})
+	if len(drafts) != 3 {
+		t.Fatalf("fan-out drafts = %d, want 3", len(drafts))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if ts := n.postDraftMessages(ctx, "s1", fields{sessionID: "s1"}, drafts); len(ts) != 0 {
+		t.Fatalf("cancelled fan-out posted %d messages: %v", len(ts), ts)
+	}
+	stub.expectQuiet(t)
 }
 
 // TestRenderDraftMessageUnit pins the pure render: label, exact title

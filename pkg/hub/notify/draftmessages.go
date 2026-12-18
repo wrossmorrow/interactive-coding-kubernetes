@@ -24,6 +24,15 @@ const (
 	draftMessageMaxRunes   = 1200 // cap for one rendered draft message body
 	draftGlossLineMaxRunes = 240  // cap for one parsed per-draft gloss entry
 	maxDraftGlossLines     = 2    // per-draft summary line budget (issue #647)
+	// maxDraftFanOutDuration bounds the WHOLE draft fan-out (thread lookup +
+	// optional gloss + every draft post) with one total deadline (issue #647
+	// review): the fan-out runs inline on the single notifier goroutine, and
+	// up to 11 posts each with the full deliver retry budget (~33s) would
+	// head-of-line block every other notification — including security-adjacent
+	// alerts — for minutes during a Slack brownout. Once the deadline passes,
+	// remaining posts fail fast (their retry backoff honors ctx.Done) and the
+	// fan-out degrades to what landed; the alert stream itself never waits on it.
+	maxDraftFanOutDuration = 90 * time.Second
 )
 
 // plannerDraftFanOut runs the deterministic fence-immune draft extraction
@@ -101,18 +110,33 @@ func renderDraftMessage(display, total int, fact slackifierDraftFact, gloss stri
 // Reaction seam (issue #647, no reaction handling here): after each
 // successful draft post whose response carries a ts, the message's
 // (channel, ts) is recorded through this same ThreadStore under the
-// deterministic key "<sessionID>|draft:<i>", where i is the 0-based draft
-// index — the same index space Server.SubmitPlannerDraftsSelected takes. A
-// follow-up slackbot reaction_added handler (🚀/👍 on a draft message ⇒
-// Lookup that seam key ⇒ SubmitPlannerDraftsSelected with the index)
-// resolves a reacted draft back to its chain position without touching this
-// package again. Seam keys are skipped when the event carries no session
-// id and for the overflow note.
+// deterministic key "<sessionID>#draft:<i>", where i is the fact's hub
+// ordinal — the 0-based index in the hub's own draft list, the same index
+// space Server.SubmitPlannerDraftsSelected takes (extractSlackifierDraftFacts
+// numbers every non-empty marked block, so a title-less block still
+// consumes its index and a rendered draft's seam key never points one slot
+// too early). The "#" separator matches the other notification-root keys
+// ("pr:<repo>#<N>", "issue:<repo>#<N>"): slackbot's session-key guards
+// (forwardThreadReply, runSubmit/runClose, parseRepoKey) all reject "#"
+// keys, so a plain reply in a draft thread resolves to no session mapping
+// instead of a bogus "|draft:" one, and LookupByThread still finds the seam
+// for the future reaction handler (it does not care about the separator).
+// Scope: the fan-out and the seam cover MARKED issue-draft blocks only; the
+// hub's unmarked single-draft fallback (extractPlannerDrafts index 0) has
+// no draft message here and therefore no seam. Seam keys are skipped when
+// the event carries no session id and for the overflow note.
 //
+// The whole fan-out shares one bounded deadline (maxDraftFanOutDuration), so
+// a brownout Slack degrades the draft fan-out instead of the whole notifier.
 // Every post goes through the bounded n.post retry path; a failure of any
 // one draft message logs and drops (matching the alert path's drop-after
 // semantics) without affecting the other drafts or the overview.
 func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, drafts []slackifierDraftFact) []string {
+	// One total deadline for the whole fan-out (issue #647 review): a Slack
+	// brownout must not hold the single notifier goroutine for the full
+	// retry budget of every draft message.
+	ctx, cancel := context.WithTimeout(ctx, maxDraftFanOutDuration)
+	defer cancel()
 	var threadChannel, threadTS string
 	if key != "" {
 		// deliver rooted/threaded the overview under key before this runs,
@@ -166,7 +190,7 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 			if err == nil {
 				if seamKey != "" && res.TS != "" {
 					// Reaction seam (issue #647): record this draft message's
-					// (channel, ts) under "<sessionID>|draft:<i>".
+					// (channel, ts) under "<sessionID>#draft:<i>".
 					ch := firstNonEmpty(res.Channel, threadChannel)
 					if perr := n.threads.Put(ctx, seamKey, ch, res.TS); perr != nil {
 						n.logThreadErr("thread record", perr)
@@ -197,7 +221,10 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 		}
 		seamKey := ""
 		if f.sessionID != "" {
-			seamKey = f.sessionID + "|draft:" + strconv.Itoa(i)
+			// Hub-ordinal index (not render position): title-less marked blocks
+			// consume hub indices without rendering, so the seam key must use
+			// fact.ordinal or it would point at the wrong SubmitPlannerDraftsSelected slot.
+			seamKey = f.sessionID + "#draft:" + strconv.Itoa(d.ordinal)
 		}
 		post(renderDraftMessage(i+1, len(drafts), d, glosses[i+1]), seamKey) // glosses are 1-based
 	}

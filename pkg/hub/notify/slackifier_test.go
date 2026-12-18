@@ -864,6 +864,26 @@ func TestExtractSlackifierDraftFacts(t *testing.T) {
 			t.Fatalf("facts = %+v, want only the Kept Draft", facts)
 		}
 	})
+	t.Run("title-less blocks consume their hub ordinal without rendering", func(t *testing.T) {
+		// Hub parity (issue #647 review): pkg/hub extractMarkedDrafts counts
+		// every non-empty marked block, so a title-less block still consumes
+		// its index in SubmitPlannerDraftsSelected's space — the rendered
+		// fact's ordinal must skip that slot instead of closing ranks.
+		text := "<!-- BEGIN issue-draft -->\nDepends on: no title\n<!-- END issue-draft -->\n" +
+			"<!-- BEGIN issue-draft -->\nTitle: Second slot\n<!-- END issue-draft -->\n" +
+			"<!-- BEGIN issue-draft -->\n\n<!-- END issue-draft -->\n" + // empty: skipped, uncounted
+			"<!-- BEGIN issue-draft -->\nTitle: Third slot\n<!-- END issue-draft -->"
+		facts := extractSlackifierDraftFacts(text)
+		if len(facts) != 2 {
+			t.Fatalf("facts = %d (%+v), want 2 titled facts", len(facts), facts)
+		}
+		if facts[0].title != "Second slot" || facts[0].ordinal != 1 {
+			t.Errorf("fact 0 = %+v, want 'Second slot' at hub ordinal 1", facts[0])
+		}
+		if facts[1].title != "Third slot" || facts[1].ordinal != 2 {
+			t.Errorf("fact 1 = %+v, want 'Third slot' at hub ordinal 2", facts[1])
+		}
+	})
 	t.Run("a heading-only draft falls back to the # Heading title like extractIssueDraft", func(t *testing.T) {
 		// The hub submit path accepts a leading "# Heading" as the draft title
 		// when no "Title:" line exists (draftHeadingRegex fallback), so the
