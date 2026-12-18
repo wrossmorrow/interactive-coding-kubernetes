@@ -135,9 +135,10 @@ legacy webhook fallback (`notify.slackWebhookUrl` / `notify.existingSecret`):
 2. **Socket Mode command listener** (`notify.slack.appTokenSecret` +
    `notify.slack.allowedUsers` + a channel): inbound `/plan`, `/solve`,
    `/fix`, `/create` and `/audit` slash commands (plus their in-thread
-   `!solve`/`!fix`/`!create` message forms, and the `!submit [solve|queue]`
+   `!solve`/`!fix`/`!create` message forms, the `!submit [solve|queue]`
    in-thread command that submits a planner session's drafted issue chain in
-   dependency order) plus planner-thread reply
+   dependency order, and the `!close` in-thread command that closes the
+   session linked to the thread) plus planner-thread reply
    forwarding
    over an outbound WebSocket. No Ingress needed (outbound to the Slack API
    only). Fail-closed: every command from a member outside the allowlist is

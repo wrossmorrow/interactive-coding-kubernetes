@@ -1,8 +1,8 @@
 // Package slackbot implements the opt-in Slack Socket Mode inbound listener
 // (issue #533): /plan, /solve, /fix, /create and /audit slash commands plus
-// planner-thread reply forwarding and in-thread !solve/!fix/!create/!submit
-// commands (issue #570: Slack never delivers slash commands typed inside a
-// thread), layered on the
+// planner-thread reply forwarding and in-thread !solve/!fix/!create/!submit/
+// !close commands (issue #570: Slack never delivers slash commands typed
+// inside a thread; #632 adds !close), layered on the
 // plumbing the outbound side already built
 // (notify.ThreadStore reverse lookup, hub.DispatchClient, the GitHub App
 // installation token provider, and the board comment shapes).
@@ -78,6 +78,9 @@ type Dispatcher interface {
 	// opt-in --slack-auto-resume path to bring a paused planner back before
 	// re-delivering a thread reply.
 	ResumeSession(ctx context.Context, id string) error
+	// CloseSession closes a session (issue #632): the in-thread !close
+	// command ends the session linked to the thread (active or paused).
+	CloseSession(ctx context.Context, id string) error
 }
 
 // TokenProvider mints GitHub API tokens; *hub.GitHubAppTokenProvider
@@ -579,10 +582,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 		if !l.allowed[ev.User] {
 			return
 		}
-		// In-thread !solve/!fix/!create/!submit (issues #570/#594): Slack
-		// blocks slash commands in threads, so these commands are typed as
-		// plain messages here. Everything else keeps forwarding as a planner
-		// prompt.
+		// In-thread !solve/!fix/!create/!submit/!close (issues #570/#594/#632):
+		// Slack blocks slash commands in threads, so these commands are typed
+		// as plain messages here. Everything else keeps forwarding as a
+		// planner prompt.
 		if action, text, ok := bangCommand(ev.Text); ok {
 			go l.runBangCommand(ctx, ev, action, text)
 			return
@@ -595,10 +598,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 	}
 }
 
-// bangCommand extracts an in-thread "!solve"/"!fix"/"!create"/"!submit"
-// command from message text (issues #570/#594): the first whitespace-
-// delimited token must be exactly one of the four; any other text (including
-// "!createish") is a plain planner prompt.
+// bangCommand extracts an in-thread "!solve"/"!fix"/"!create"/"!submit"/
+// "!close" command from message text (issues #570/#594/#632): the first
+// whitespace-delimited token must be exactly one of the five; any other text
+// (including "!createish"/"!closey") is a plain planner prompt.
 func bangCommand(text string) (action, rest string, ok bool) {
 	text = strings.TrimSpace(text)
 	cmd, rest := text, ""
@@ -614,16 +617,18 @@ func bangCommand(text string) (action, rest string, ok bool) {
 		return "create", rest, true
 	case "!submit":
 		return "submit", rest, true
+	case "!close":
+		return "close", rest, true
 	}
 	return "", "", false
 }
 
-// runBangCommand implements the in-thread !solve/!fix/!create/!submit
+// runBangCommand implements the in-thread !solve/!fix/!create/!submit/!close
 // message commands: the same pipelines the slash commands use (!solve/!fix
-// share runSolveFix; !create uses runCreate; !submit uses runSubmit). Message
-// events carry no response_url, so failure notices post into the thread via
-// postChat (mirroring forwardThreadReply's reply helper) instead of an
-// ephemeral reply.
+// share runSolveFix; !create uses runCreate; !submit uses runSubmit; !close
+// uses runClose). Message events carry no response_url, so failure notices
+// post into the thread via postChat (mirroring forwardThreadReply's reply
+// helper) instead of an ephemeral reply.
 func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, text string) {
 	threadTS := ev.ThreadTS
 	if threadTS == "" {
@@ -639,6 +644,8 @@ func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, 
 		l.runCreate(ctx, ev.User, ev.Channel, threadTS, text, fail)
 	case "submit":
 		l.runSubmit(ctx, ev.User, ev.Channel, threadTS, text, fail)
+	case "close":
+		l.runClose(ctx, ev.User, ev.Channel, threadTS, fail)
 	default:
 		l.runSolveFix(ctx, ev.User, ev.Channel, threadTS, action, text, fail)
 	}
@@ -1079,6 +1086,65 @@ func (l *Listener) runSubmit(ctx context.Context, userID, channel, threadTS, tex
 	}
 	if _, _, err := l.postChat(ctx, payload); err != nil {
 		l.logf("slackbot: !submit summary reply failed: %v", err)
+	}
+}
+
+// runClose implements the in-thread !close command (issue #632): resolve
+// the planner session from the thread mapping (only session-keyed /plan
+// threads qualify), enforce PermWrite+ on the session's repo (same gate as
+// !submit), then close the session through the dispatch surface — the close
+// core works for active and paused sessions alike — and reply in-thread
+// with the session deep link. Unknown sessions surface the hub's not-found
+// error in-thread.
+func (l *Listener) runClose(ctx context.Context, userID, channel, threadTS string, fail func(string)) {
+	const usage = "usage: !close, run inside a /plan session thread"
+	if threadTS == "" || l.threads == nil {
+		fail(usage)
+		return
+	}
+	if channel == "" {
+		channel = l.channel
+	}
+	key, ok, err := l.threads.LookupByThread(ctx, channel, threadTS)
+	if err != nil {
+		fail("thread lookup failed: " + err.Error())
+		return
+	}
+	if !ok {
+		fail(usage)
+		return
+	}
+	// Only session-keyed threads qualify: pr:/issue:/repo#N keys are
+	// notification roots, not planner sessions (same filter as runSubmit).
+	if strings.HasPrefix(key, "pr:") || strings.HasPrefix(key, "issue:") || strings.Contains(key, "#") {
+		fail("!close only works inside a /plan session thread")
+		return
+	}
+	// Repo-scope gate (issue #584): closing ends the session's GitHub-facing
+	// work, so require PermWrite+ on the session's repo — fail closed when
+	// the repo cannot be resolved, exactly like runSubmit. With no Authorizer
+	// configured authCheck always allows (repo-scope enforcement off).
+	repo := ""
+	if l.sessionRepo != nil {
+		repo, _ = l.sessionRepo(ctx, key)
+	}
+	if _, deny := l.authCheck(ctx, userID, repo, hub.PermWrite); deny != "" {
+		l.logf("slackbot: !close denied for session %s: %s", key, deny)
+		fail(deny)
+		return
+	}
+	if err := l.dispatch.CloseSession(ctx, key); err != nil {
+		l.logf("slackbot: !close failed for session %s: %v", key, err)
+		fail("could not close the session: " + err.Error())
+		return
+	}
+	l.logf("slackbot: closed session %s", key)
+	payload := map[string]any{"channel": channel, "text": "✅ Closed the session: " + l.sessionLink(key)}
+	if threadTS != "" {
+		payload["thread_ts"] = threadTS
+	}
+	if _, _, err := l.postChat(ctx, payload); err != nil {
+		l.logf("slackbot: !close confirmation reply failed: %v", err)
 	}
 }
 

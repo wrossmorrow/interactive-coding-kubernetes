@@ -947,6 +947,10 @@ func (slackLLMStubDispatcher) ResumeSession(context.Context, string) error {
 	return errors.New("not reached")
 }
 
+func (slackLLMStubDispatcher) CloseSession(context.Context, string) error {
+	return errors.New("not reached")
+}
+
 // TestSlackLLMTokenNeverQuoted: a malformed LLM endpoint degrades to
 // routing-disabled (never a fatal New error, and never a token leak — the
 // endpoint is not a secret, but the bearer token must never be quoted in

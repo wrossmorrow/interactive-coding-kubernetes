@@ -1,9 +1,10 @@
 // Internal session-dispatch surface (issue #532): bearer-gated
-// POST /internal/sessions, POST /internal/sessions/{id}/prompt, and
-// POST /internal/sessions/{id}/rejoin on the internal listener, letting the
-// --role=ingestor tier (which owns no Spawner and no K8s credentials) ask a
-// --role=web replica's internal listener to create, prompt, or resume
-// sessions. hub.DispatchClient wraps the trio with one code path: HTTP
+// POST /internal/sessions, POST /internal/sessions/{id}/prompt, POST
+// /internal/sessions/{id}/rejoin, and POST /internal/sessions/{id}/close
+// (issue #632) on the internal listener, letting the --role=ingestor tier
+// (which owns no Spawner and no K8s credentials) ask a --role=web replica's
+// internal listener to create, prompt, resume, or close sessions. hub.DispatchClient
+// wraps the set with one code path: HTTP
 // against the web tier's internal listener when a web URL is configured,
 // in-process against this Server otherwise (role=all parity — matching the
 // Spawner-parity invariant).
@@ -94,6 +95,18 @@ func (s *Server) handleInternalDispatchRejoin(w http.ResponseWriter, r *http.Req
 		return
 	}
 	s.rejoinDaemonSession(w, r)
+}
+
+// handleInternalDispatchClose closes a session through the dispatch surface
+// (issue #632): it delegates to the handleCloseSession core, so the Slack
+// in-thread !close command can end a /plan session (active or paused) from
+// inside its thread. Same failure contract as the public close route: 503
+// when no Spawner is wired for this replica, 404 unknown session.
+func (s *Server) handleInternalDispatchClose(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternalDispatch(w, r) {
+		return
+	}
+	s.handleCloseSession(w, r)
 }
 
 // Dispatch failure classification codes, written as the "code" JSON field
@@ -286,12 +299,12 @@ func (s *Server) Dispatch() *DispatchClient {
 }
 
 // dispatchPathID extracts the session id from an internal dispatch path
-// (/internal/sessions/{id}/prompt or /internal/sessions/{id}/rejoin) for the
-// in-process DispatchClient path, where ServeMux does not populate path
-// values.
+// (/internal/sessions/{id}/prompt, /internal/sessions/{id}/rejoin, or
+// /internal/sessions/{id}/close) for the in-process DispatchClient path,
+// where ServeMux does not populate path values.
 func dispatchPathID(path string) string {
 	segs := strings.Split(strings.Trim(path, "/"), "/")
-	if len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions" && (segs[3] == "prompt" || segs[3] == "rejoin") {
+	if len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions" && (segs[3] == "prompt" || segs[3] == "rejoin" || segs[3] == "close") {
 		return segs[2]
 	}
 	return ""
@@ -345,7 +358,7 @@ type DispatchCreateRequest struct {
 const DispatchOriginSlack = "slack"
 
 // DispatchClient is the small client for the internal dispatch endpoints
-// (issue #532): CreateSession/PromptSession run over HTTP against the web
+// (issues #532/#632): CreateSession/PromptSession run over HTTP against the web
 // tier's internal listener (--web-internal-url) with the bearer
 // --internal-dispatch-token, or — when no web URL is configured — call the
 // server in-process (role=all parity: the same handler code, no HTTP hop
@@ -420,6 +433,32 @@ func (c *DispatchClient) ResumeSession(ctx context.Context, id string) error {
 	if c.base == "" {
 		rec := c.runInProcess(ctx, path, nil, func(rec *dispatchRecorder, req *http.Request) {
 			c.srv.rejoinDaemonSession(rec, req)
+		})
+		if rec.Code >= 200 && rec.Code < 300 {
+			return nil
+		}
+		return dispatchErrorFrom(rec.Code, rec.Body.Bytes())
+	}
+	status, respBody, err := c.do(ctx, path, nil)
+	if err != nil {
+		return err
+	}
+	if status >= 200 && status < 300 {
+		return nil
+	}
+	return dispatchErrorFrom(status, respBody)
+}
+
+// CloseSession closes a session through the dispatch surface (issue #632):
+// a nil error means the session is closed (the close core is idempotent for
+// already-paused/already-closed sessions); a *DispatchError carries the HTTP
+// status (404 unknown session, 502 live-daemon close failure, 503 no
+// Spawner on this replica).
+func (c *DispatchClient) CloseSession(ctx context.Context, id string) error {
+	path := "/internal/sessions/" + url.PathEscape(id) + "/close"
+	if c.base == "" {
+		rec := c.runInProcess(ctx, path, nil, func(rec *dispatchRecorder, req *http.Request) {
+			c.srv.handleCloseSession(rec, req)
 		})
 		if rec.Code >= 200 && rec.Code < 300 {
 			return nil
