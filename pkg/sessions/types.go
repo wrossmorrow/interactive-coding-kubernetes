@@ -110,6 +110,11 @@ type SubmittedDraft struct {
 	Title       string `json:"title"`
 	IssueNumber int    `json:"issue_number"`
 	HTMLURL     string `json:"html_url,omitempty"`
+	// SolveDispatched records that the issue's "/solve" comment was posted
+	// successfully (issue #594 review): a retried !submit solve re-attempts
+	// the comment for issues recorded without it, so a failed dispatch is
+	// recoverable instead of being masked as "already submitted".
+	SolveDispatched bool `json:"solve_dispatched,omitempty"`
 }
 
 // Metadata is persisted at sessions/<id>/metadata.json and indexed by session-hub.

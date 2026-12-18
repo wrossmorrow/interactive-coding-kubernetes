@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -135,25 +136,52 @@ func extractIssueDraftFromBlock(raw string) IssueDraft {
 	return IssueDraft{Title: title, Body: body}
 }
 
+// maskFencedRegions blanks every byte of a fenced code block (including the
+// fence lines) with spaces, preserving the text length so an index into the
+// masked text addresses the same byte offset in the original message. Marker
+// scanning uses it to stay fence-immune (markers inside fenced code blocks
+// are ignored) without deleting the fenced content itself when draft bodies
+// are sliced out of the original text (issue #594 review).
+func maskFencedRegions(text string) string {
+	if !strings.Contains(text, "`") && !strings.Contains(text, "~") {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	inFence := false
+	for i, line := range lines {
+		if draftFenceLineRegex.MatchString(line) {
+			inFence = !inFence
+			lines[i] = strings.Repeat(" ", len(line))
+		} else if inFence {
+			lines[i] = strings.Repeat(" ", len(line))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // extractMarkedDrafts scans one message's text for marked issue-draft blocks
 // (board.js extractMarkedDrafts). Blocks with no usable content are skipped;
 // an unterminated block ends the scan (blocks after it are not considered).
-// Marked blocks inside fenced code blocks are ignored.
+// Marked blocks inside fenced code blocks are ignored, but block bodies are
+// sliced from the ORIGINAL message text so fenced commands/snippets within a
+// draft survive into the submitted issue (issue #594 review: slicing from
+// fence-stripped text silently deleted every fenced code block inside a
+// draft).
 func extractMarkedDrafts(text string) []IssueDraft {
-	stripped := issueDepFenceRegex.ReplaceAllString(text, "")
+	masked := maskFencedRegions(text)
 	var drafts []IssueDraft
 	idx := 0
 	for {
-		begin := strings.Index(stripped[idx:], issueDraftBeginMarker)
+		begin := strings.Index(masked[idx:], issueDraftBeginMarker)
 		if begin < 0 {
 			break
 		}
 		begin += idx + len(issueDraftBeginMarker)
-		end := strings.Index(stripped[begin:], issueDraftEndMarker)
+		end := strings.Index(masked[begin:], issueDraftEndMarker)
 		if end < 0 {
 			break // unterminated block: ignored, and stops the scan
 		}
-		if block := strings.TrimSpace(stripped[begin : begin+end]); block != "" {
+		if block := strings.TrimSpace(text[begin : begin+end]); block != "" {
 			drafts = append(drafts, extractIssueDraftFromBlock(block))
 		}
 		idx = begin + end + len(issueDraftEndMarker)
@@ -244,6 +272,28 @@ func resolveDraftDependencies(body string, resolvedByTitle map[string]int) strin
 	return strings.Join(lines, "\n")
 }
 
+// submitMuRoot guards submitMus, the session-keyed submission mutexes.
+var (
+	submitMuRoot sync.Mutex
+	submitMus    = map[string]*sync.Mutex{}
+)
+
+// submitSessionMutex returns the mutex serializing submissions for one
+// session (issue #594 review): two concurrent !submit calls for the same
+// session must not both pass the submitted-ledger read with an empty ledger
+// and duplicate every created issue plus double-dispatch /solve. The map is
+// keyed by session id and only ever grows with distinct submitting sessions.
+func submitSessionMutex(sessionID string) *sync.Mutex {
+	submitMuRoot.Lock()
+	defer submitMuRoot.Unlock()
+	mu, ok := submitMus[sessionID]
+	if !ok {
+		mu = &sync.Mutex{}
+		submitMus[sessionID] = mu
+	}
+	return mu
+}
+
 // SubmitPlannerDrafts creates the drafted issues of a planner session as
 // GitHub issues, in draft (dependency) order, and reports each one. It is
 // the Go twin of the UI's draft-chain submission (issue #594):
@@ -273,6 +323,17 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 	if sessionID == "" {
 		return nil, errors.New("session id is required")
 	}
+	// Serialize concurrent submissions for the same session (issue #594
+	// review): the submitted-ledger read below and the ledger writes in the
+	// create loop are only idempotent when one submission runs to completion
+	// before the next starts. Slack's envelope dedup does not help — two
+	// allowlisted users in the same plan thread send distinct envelopes.
+	// Submissions are rare and bounded by the GitHub API calls themselves,
+	// so holding the lock across the whole check-then-create sequence is the
+	// simple, correct serialization.
+	mu := submitSessionMutex(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
 	meta, err := s.state.Get(ctx, sessionID)
 	if err != nil {
 		if errors.Is(err, sessions.ErrNotFound) {
@@ -334,13 +395,27 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 			// Idempotent retry (issue #594 review): this draft's issue already
 			// exists from an earlier submission of the same session. Report it
 			// without re-creating the issue or re-posting /solve (a second
-			// comment would double-dispatch the solve automation).
-			subs = append(subs, PlannerDraftSubmission{
+			// comment would double-dispatch the solve automation) — unless the
+			// ledger shows the /solve comment never landed, in which case the
+			// comment is re-attempted so a failed dispatch is recoverable
+			// (issue #594 review).
+			sub := PlannerDraftSubmission{
 				Title:       prior.Title,
 				IssueNumber: prior.IssueNumber,
 				HTMLURL:     prior.HTMLURL,
 				Reused:      true,
-			})
+				Solve:       prior.SolveDispatched,
+			}
+			if mode == PlannerDraftModeSolve && !prior.SolveDispatched {
+				if err := s.postSolveComment(ctx, tok, repo, prior.IssueNumber); err != nil {
+					return append(subs, sub), fmt.Errorf("issue #%d exists but re-dispatching its /solve comment failed: %w", prior.IssueNumber, err)
+				}
+				sub.Solve = true
+				prior.SolveDispatched = true
+				ledger[key] = prior
+				s.recordSubmittedDraft(ctx, sessionID, prior.Title, prior.IssueNumber, prior.HTMLURL, true)
+			}
+			subs = append(subs, sub)
 			continue
 		}
 		body := resolveDraftDependencies(d.Body, resolved)
@@ -361,19 +436,25 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 		// Record the created issue in the submission ledger BEFORE the mode
 		// follow-up, so a failure here (or in the follow-up) still makes a
 		// retry idempotent for this draft.
-		s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL)
+		s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, false)
+		// Update the local ledger so a second draft with the SAME title later
+		// in this batch is reported as reused instead of being created and
+		// then dropped from the persisted ledger (which keys by title and
+		// would otherwise resolve that title's dependencies onto a stale
+		// issue number — issue #594 review).
+		ledger[key] = sessions.SubmittedDraft{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}
 		sub := PlannerDraftSubmission{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}
 		switch mode {
 		case PlannerDraftModeSolve:
-			var comment struct {
-				HTMLURL string `json:"html_url"`
-			}
-			if err := s.githubPost(ctx, tok, s.githubPath(repo, "issues", strconv.Itoa(created.Number), "comments"), map[string]any{
-				"body": "/solve",
-			}, &comment); err != nil {
+			if err := s.postSolveComment(ctx, tok, repo, created.Number); err != nil {
 				return append(subs, sub), fmt.Errorf("issue #%d created but /solve comment failed: %w", created.Number, err)
 			}
 			sub.Solve = true
+			if e, ok := ledger[key]; ok {
+				e.SolveDispatched = true
+				ledger[key] = e
+			}
+			s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, true)
 		case PlannerDraftModeQueue:
 			// Best-effort (mirrors POST /api/board/issues): a label
 			// failure (notably a 422 for a missing label) is logged and
@@ -390,6 +471,17 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 		subs = append(subs, sub)
 	}
 	return subs, nil
+}
+
+// postSolveComment posts the "/solve" dispatch comment on an issue (the
+// mode solve follow-up). The response payload is discarded.
+func (s *Server) postSolveComment(ctx context.Context, tok, repo string, issueNumber int) error {
+	var comment struct {
+		HTMLURL string `json:"html_url"`
+	}
+	return s.githubPost(ctx, tok, s.githubPath(repo, "issues", strconv.Itoa(issueNumber), "comments"), map[string]any{
+		"body": "/solve",
+	}, &comment)
 }
 
 // plannerFlushTimeout bounds the best-effort pre-read daemon flush: a hung
@@ -422,10 +514,13 @@ func (s *Server) flushPlannerSession(ctx context.Context, sessionID string) {
 
 // recordSubmittedDraft appends one created issue to the session's submission
 // ledger (sessions.Metadata.SubmittedDrafts) so a retry of the same submission
-// skips it instead of duplicating the issue (issue #594 review). Best-effort:
-// an unknown session or a store hiccup is logged and never fails the
-// submission (the issue exists either way).
-func (s *Server) recordSubmittedDraft(ctx context.Context, sessionID, title string, issueNumber int, htmlURL string) {
+// skips it instead of duplicating the issue (issue #594 review).
+// solveDispatched additionally records (and, for an already-recorded title,
+// upgrades) whether the issue's "/solve" comment landed, so a retried
+// !submit solve re-attempts a failed dispatch instead of masking it as
+// "already submitted". Best-effort: an unknown session or a store hiccup is
+// logged and never fails the submission (the issue exists either way).
+func (s *Server) recordSubmittedDraft(ctx context.Context, sessionID, title string, issueNumber int, htmlURL string, solveDispatched bool) {
 	title = strings.TrimSpace(title)
 	if title == "" || issueNumber <= 0 {
 		return
@@ -435,13 +530,16 @@ func (s *Server) recordSubmittedDraft(ctx context.Context, sessionID, title stri
 			return nil, nil
 		}
 		key := strings.ToLower(title)
-		for _, prior := range existing.SubmittedDrafts {
+		for i, prior := range existing.SubmittedDrafts {
 			if strings.ToLower(strings.TrimSpace(prior.Title)) == key {
+				if solveDispatched && !prior.SolveDispatched {
+					existing.SubmittedDrafts[i].SolveDispatched = true
+				}
 				return existing, nil // already recorded: no duplicate ledger entry
 			}
 		}
 		existing.SubmittedDrafts = append(existing.SubmittedDrafts, sessions.SubmittedDraft{
-			Title: title, IssueNumber: issueNumber, HTMLURL: htmlURL,
+			Title: title, IssueNumber: issueNumber, HTMLURL: htmlURL, SolveDispatched: solveDispatched,
 		})
 		return existing, nil
 	}); err != nil {

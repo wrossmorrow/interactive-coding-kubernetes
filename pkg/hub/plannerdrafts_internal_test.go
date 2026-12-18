@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -74,6 +75,30 @@ func TestExtractMarkedDraftsEdgeCases(t *testing.T) {
 	}
 }
 
+// TestExtractMarkedDraftsKeepsFencedContentInsideDrafts: fenced code blocks
+// INSIDE a marked draft must survive into the submitted issue body — !submit
+// creates issues unattended, so dropping a planner's ```go repro snippet
+// from the body would corrupt the issue (issue #594 review).
+func TestExtractMarkedDraftsKeepsFencedContentInsideDrafts(t *testing.T) {
+	t.Parallel()
+	text := "<!-- BEGIN issue-draft -->\n" +
+		"Title: Repro\n" +
+		"## Problem\n" +
+		"Run it:\n" +
+		"```go\n" +
+		"fmt.Println(\"hello\")\n" +
+		"```\n" +
+		"Done.\n" +
+		"<!-- END issue-draft -->\n"
+	drafts := extractMarkedDrafts(text)
+	if len(drafts) != 1 {
+		t.Fatalf("drafts = %+v, want the one draft", drafts)
+	}
+	if !strings.Contains(drafts[0].Body, "```go") || !strings.Contains(drafts[0].Body, `fmt.Println("hello")`) || !strings.Contains(drafts[0].Body, "Done.") {
+		t.Fatalf("draft body lost its fenced block: %q", drafts[0].Body)
+	}
+}
+
 func TestExtractPlannerDraftsTakesLatestMarkedAssistantMessage(t *testing.T) {
 	t.Parallel()
 	msgs := []map[string]any{
@@ -114,13 +139,18 @@ func TestResolveDraftDependenciesRewritesBatchTitles(t *testing.T) {
 
 // draftFakeGH is a fake GitHub API for the draft submission tests: it
 // records issue creations (title/body in order) plus comments and label
-// posts per issue number.
+// posts per issue number. It is safe for concurrent use (the concurrency
+// test submits two !submit calls at once).
 type draftFakeGH struct {
 	t        *testing.T
+	mu       sync.Mutex
 	issues   []struct{ Title, Body string }
 	comments map[int][]string
 	labels   map[int][]string
 	labelErr int // when non-zero, the label POSTs fail with this status
+	// commentErrs, when > 0, fails the first that many /solve comment
+	// POSTs with a 500 (the failed-dispatch retry test, issue #594 review).
+	commentErrs int
 	// failTitles rejects issue creations whose title is listed (the partial-
 	// batch retry test, issue #594).
 	failTitles map[string]bool
@@ -129,6 +159,8 @@ type draftFakeGH struct {
 func (g *draftFakeGH) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.t.Helper()
+		g.mu.Lock()
+		defer g.mu.Unlock()
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		// repos/<owner>/<repo>/issues[...] (the repo is owner/name).
 		repoPrefix := 3
@@ -150,6 +182,12 @@ func (g *draftFakeGH) handler() http.Handler {
 			fmt.Fprintf(w, `{"number":%d,"html_url":"https://github.com/o/r/issues/%d"}`, n, n)
 		case r.Method == http.MethodPost && len(rest) == 3 && rest[0] == "issues" && rest[2] == "comments":
 			n := parseTestIssueNum(g.t, rest[1])
+			if g.commentErrs > 0 {
+				g.commentErrs--
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprint(w, `{"message":"Server Error"}`)
+				return
+			}
 			var payload struct{ Body string }
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &payload)
@@ -522,5 +560,147 @@ func TestSubmitPlannerDraftsRetrySkipsAlreadyCreatedIssues(t *testing.T) {
 	}
 	if len(m.SubmittedDrafts) != 2 || m.SubmittedDrafts[0].IssueNumber != 1 || m.SubmittedDrafts[1].IssueNumber != 2 {
 		t.Fatalf("ledger = %+v, want two entries numbered 1 and 2", m.SubmittedDrafts)
+	}
+}
+
+// ── issue #594 review fixes: dispatch retry, same-title batches, concurrency ──
+
+// readDraftLedger returns the session's persisted submission ledger.
+func readDraftLedger(t *testing.T, store sessions.Store, id string) []sessions.SubmittedDraft {
+	t.Helper()
+	meta, err := store.Get(context.Background(), sessions.MetadataKey(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(meta, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m.SubmittedDrafts
+}
+
+// TestSubmitPlannerDraftsRetriesFailedSolveDispatch: a created issue whose
+// /solve comment POST failed is recorded in the ledger without a successful
+// dispatch, so retrying !submit solve re-attempts the comment (instead of
+// reporting "already submitted" and leaving the issue unsolved) and never
+// re-creates the issue or double-dispatches afterwards.
+func TestSubmitPlannerDraftsRetriesFailedSolveDispatch(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}, commentErrs: 1}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	seedPlannerDraftSession(t, store, "sess-solve-retry", "<!-- BEGIN issue-draft -->\nTitle: Solvable\n<!-- END issue-draft -->\n")
+	ctx := context.Background()
+
+	if _, err := srv.SubmitPlannerDrafts(ctx, "sess-solve-retry", PlannerDraftModeSolve); err == nil || !strings.Contains(err.Error(), "/solve comment failed") {
+		t.Fatalf("first submit err = %v, want the /solve failure", err)
+	}
+	if ledger := readDraftLedger(t, store, "sess-solve-retry"); len(ledger) != 1 || ledger[0].SolveDispatched {
+		t.Fatalf("ledger = %+v, want one entry with the dispatch unrecorded", ledger)
+	}
+
+	// Retry: no re-create, the comment is re-attempted and now lands.
+	subs, err := srv.SubmitPlannerDrafts(ctx, "sess-solve-retry", PlannerDraftModeSolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.issues) != 1 {
+		t.Fatalf("retry created issues: %+v, want none new", gh.issues)
+	}
+	if len(subs) != 1 || !subs[0].Reused || !subs[0].Solve || subs[0].IssueNumber != 1 {
+		t.Fatalf("retry subs = %+v, want one reused+solve entry", subs)
+	}
+	if len(gh.comments[1]) != 1 || gh.comments[1][0] != "/solve" {
+		t.Fatalf("comments = %v, want the retried /solve", gh.comments[1])
+	}
+	if ledger := readDraftLedger(t, store, "sess-solve-retry"); len(ledger) != 1 || !ledger[0].SolveDispatched {
+		t.Fatalf("ledger = %+v, want the dispatch recorded", ledger)
+	}
+
+	// A further retry reports it without re-posting anything.
+	subs, err = srv.SubmitPlannerDrafts(ctx, "sess-solve-retry", PlannerDraftModeSolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.comments[1]) != 1 {
+		t.Fatalf("comments = %v, want no second /solve dispatch", gh.comments[1])
+	}
+	if len(subs) != 1 || !subs[0].Reused || !subs[0].Solve {
+		t.Fatalf("final subs = %+v, want the reused+solve entry", subs)
+	}
+}
+
+// TestSubmitPlannerDraftsSameTitleInBatchRecordsFirst: two drafts sharing a
+// title in one batch must not create two issues — the persisted ledger keys
+// by title, so the second same-title draft is reported as reused (like the
+// web modal's duplicate guard) and later "Depends on: <title>" lines resolve
+// onto the real (single) issue instead of a stale number.
+func TestSubmitPlannerDraftsSameTitleInBatchRecordsFirst(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	text := "<!-- BEGIN issue-draft -->\nTitle: Dup\n## Problem\nfirst.\n<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: dup\n## Problem\nsecond.\n<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Follower\nDepends on: Dup\n## Problem\nthird.\n<!-- END issue-draft -->\n"
+	seedPlannerDraftSession(t, store, "sess-dup", text)
+
+	subs, err := srv.SubmitPlannerDrafts(context.Background(), "sess-dup", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.issues) != 2 || gh.issues[0].Title != "Dup" || gh.issues[1].Title != "Follower" {
+		t.Fatalf("issues = %+v, want Dup then Follower only", gh.issues)
+	}
+	if len(subs) != 3 {
+		t.Fatalf("subs = %+v, want 3 entries", subs)
+	}
+	if subs[0].Reused || !subs[1].Reused || subs[1].IssueNumber != 1 {
+		t.Fatalf("subs = %+v, want [Dup created, dup reused #1, Follower created]", subs)
+	}
+	if !strings.Contains(gh.issues[1].Body, "Depends on #1") {
+		t.Fatalf("follower body lost the resolved dependency: %q", gh.issues[1].Body)
+	}
+	if ledger := readDraftLedger(t, store, "sess-dup"); len(ledger) != 2 || ledger[0].IssueNumber != 1 || ledger[1].IssueNumber != 2 {
+		t.Fatalf("ledger = %+v, want Dup #1 and Follower #2", ledger)
+	}
+}
+
+// TestSubmitPlannerDraftsConcurrentSubmitsCreateOnce: two concurrent !submit
+// calls for the same session serialize on the session-keyed mutex, so the
+// second sees the first's ledger and reuses instead of duplicating every
+// issue and double-dispatching /solve (issue #594 review).
+func TestSubmitPlannerDraftsConcurrentSubmitsCreateOnce(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	seedPlannerDraftSession(t, store, "sess-race", "<!-- BEGIN issue-draft -->\nTitle: Once\n<!-- END issue-draft -->\n")
+	const n = 2
+	var wg sync.WaitGroup
+	errOut := make([]error, n)
+	reused := make([]bool, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			subs, err := srv.SubmitPlannerDrafts(context.Background(), "sess-race", PlannerDraftModeSolve)
+			errOut[i] = err
+			if err == nil && len(subs) == 1 {
+				reused[i] = subs[0].Reused
+			}
+		}(i)
+	}
+	wg.Wait()
+	for _, err := range errOut {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(gh.issues) != 1 {
+		t.Fatalf("issues created = %d, want 1 (concurrent !submit must serialize)", len(gh.issues))
+	}
+	if len(gh.comments[1]) != 1 {
+		t.Fatalf("comments = %v, want exactly one /solve dispatch", gh.comments[1])
+	}
+	if reused[0] == reused[1] {
+		t.Fatalf("reused flags = %v, want exactly one created and one reused", reused)
 	}
 }

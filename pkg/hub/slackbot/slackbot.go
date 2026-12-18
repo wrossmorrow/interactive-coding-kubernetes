@@ -992,6 +992,12 @@ func (l *Listener) runSubmit(ctx context.Context, userID, channel, threadTS, tex
 		switch {
 		case sub.Reused:
 			suffix = " \u00b7 already submitted"
+			if sub.Solve {
+				// A retry re-dispatched the /solve comment an earlier attempt
+				// failed to land (issue #594 review): say so, not just "already
+				// submitted".
+				suffix += " \u00b7 /solve"
+			}
 		case sub.Solve:
 			suffix = " \u00b7 /solve"
 		case sub.Queued:
