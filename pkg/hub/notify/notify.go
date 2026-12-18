@@ -522,6 +522,7 @@ type fields struct {
 	summary     string // final-assistant-message excerpt (planner_turn_end, issue #554)
 	fullText    string // full latest assistant message, when the hub enriched the event (planner_turn_end, issue #641; empty = summary only)
 	digest      string // sanitized LLM digest replacing the summary render (planner_turn_end, issue #595; empty = deterministic render)
+	verdict     string // audit verdict (READY/HOLD) parsed from the payload (planner_turn_end, issue #639; empty = not an audit turn)
 
 	// issue_created fields (issue #550)
 	issueTitle string // issue title
@@ -1035,6 +1036,9 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			SessionID string `json:"session_id"`
 			Summary   string `json:"summary"`
 			FullText  string `json:"full_text"` // issue #641: hub-enriched full latest assistant text
+			// Verdict is the structured audit verdict (READY/HOLD) the hub
+			// publishes for /audit turns (issue #639); empty on /plan turns.
+			Verdict string `json:"verdict"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
 			return fields{}, false
@@ -1044,6 +1048,7 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			sessionID: firstNonEmpty(p.SessionID, ev.SessionID),
 			summary:   p.Summary,
 			fullText:  p.FullText,
+			verdict:   strings.TrimSpace(p.Verdict),
 		}
 		f.link = n.sessionLink(f.sessionID)
 		return f, true
@@ -1616,10 +1621,20 @@ func slackPayload(eventType string, f fields) map[string]any {
 		if d := strings.TrimSpace(f.digest); d != "" {
 			// Slackifier digest (issue #595): model output, already run through
 			// the escape-then-convert path (plannerMarkdown) and capped below,
-			// so it is posted verbatim like the deterministic render.
+			// so it is posted verbatim like the deterministic render. Audit
+			// digests (issue #639) lead with the verdict themselves.
 			lines = append(lines, d)
-		} else if s := strings.TrimSpace(f.summary); s != "" {
-			lines = append(lines, plannerSlackText(s))
+		} else {
+			// Verdict-first fallback (issue #639): when the Slackifier is off
+			// or failed open and the event carries an audit verdict, the plain
+			// verdict line leads before the summary body so the verdict is
+			// never lost to the 2000-rune cap or buried prose.
+			if v := auditVerdictLine(f.verdict); v != "" {
+				lines = append(lines, v)
+			}
+			if s := strings.TrimSpace(f.summary); s != "" {
+				lines = append(lines, plannerSlackText(s, f.verdict != ""))
+			}
 		}
 	default:
 		title = eventType
@@ -1756,7 +1771,10 @@ var (
 //   - issue-draft blocks (BEGIN/END issue-draft marker pairs) are collapsed
 //     to one bullet per block's "Title:" line — the raw Problem/Requested
 //     Changes/Verification bodies are never emitted — with any non-draft
-//     prose (converted below) kept above the bullet list;
+//     prose (converted below) kept above the bullet list; audit turns
+//     (audit=true, issue #639) additionally mark each bullet !submit-ready
+//     (a hint that replying !submit creates the issue), the full drafts and
+//     report staying in the hub session transcript;
 //   - newline structure is preserved (Slack mrkdwn sections support
 //     newlines);
 //   - dynamic text is escaped via slackEscape BEFORE the controlled mrkdwn
@@ -1765,7 +1783,7 @@ var (
 //     url-pipe-label link can reach Slack from summary text;
 //   - the result is capped at 2000 runes (escape-then-cap, matching the
 //     header-fix pattern), well under Slack's 3000-char mrkdwn limit.
-func plannerSlackText(summary string) string {
+func plannerSlackText(summary string, audit bool) string {
 	var prose, bullets []string
 	rest := summary
 	for {
@@ -1785,7 +1803,13 @@ func plannerSlackText(summary string) string {
 		prose = append(prose, rest[:b])
 		if m := issueDraftTitleRe.FindStringSubmatch(tail[:e]); m != nil {
 			if t := strings.TrimSpace(m[1]); t != "" {
-				bullets = append(bullets, "\u2022 "+plannerMarkdownLine(t))
+				bullet := "\u2022 " + plannerMarkdownLine(t)
+				if audit {
+					// Audit follow-ups (issue #639): flagged !submit-ready —
+					// replying `!submit` in the thread creates the issue.
+					bullet += " \u2014 reply `!submit` to create this issue"
+				}
+				bullets = append(bullets, bullet)
 			}
 		}
 		rest = tail[e+len(issueDraftEnd):]
@@ -1806,6 +1830,20 @@ func plannerSlackText(summary string) string {
 		out = string(r[:1999]) + "\u2026"
 	}
 	return out
+}
+
+// auditVerdictLine renders the verdict-first fallback line (issue #639):
+// "*Verdict:* READY" / "*Verdict:* HOLD" for audit turns, "" when the event
+// carries no verdict (non-audit planner turns render byte-for-byte as
+// before). The verdict is payload-controlled, so it is uppercased, escaped,
+// and capped like the other controlled section lines before the controlled
+// *Verdict:* marker is inserted.
+func auditVerdictLine(verdict string) string {
+	v := oneLine(slackEscape(strings.ToUpper(strings.TrimSpace(verdict))), 64)
+	if v == "" {
+		return ""
+	}
+	return "*Verdict:* " + v
 }
 
 // plannerMarkdown converts GFM-flavored planner prose to Slack mrkdwn with

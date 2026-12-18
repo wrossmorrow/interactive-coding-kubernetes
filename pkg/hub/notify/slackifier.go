@@ -1,15 +1,18 @@
 // The opt-in stateless LLM Slackifier (issue #595): when
 // SlackLlmEndpoint + SlackLlmModel are configured, a long planner_turn_end
 // input (the hub-enriched full_text when present, else the summary; >800
-// runes or carrying issue-draft blocks) is condensed by one bounded,
-// stateless chat.completions call into a concise Slack mrkdwn digest before
-// posting. Everything fails open: any error, timeout, malformed body, empty
-// content, or digest past the 2000-rune soft cap (issue #641) falls back to
-// the deterministic plannerSlackText render, while a digest between the
-// 1200-rune cap and the soft cap is truncated on a line boundary instead of
-// discarded. An unconfigured endpoint leaves every code path byte-for-byte
-// unchanged (no goroutine work, no outbound HTTP). The token is a secret:
-// never logged, never quoted in errors.
+// runes or carrying issue-draft blocks, or any summary whose event carries
+// an audit verdict from issue #639) is condensed by one bounded, stateless
+// chat.completions call into a concise Slack mrkdwn digest before posting.
+// Audit turns use a verdict-keyed prompt (verdict first, blocking findings,
+// !submit-ready drafted follow-ups, next action). Everything fails open:
+// any error, timeout, malformed body, empty content, or digest past the
+// 2000-rune soft cap (issue #641) falls back to the deterministic
+// plannerSlackText render (verdict-first for audit turns), while a digest
+// between the 1200-rune cap and the soft cap is truncated on a line boundary
+// instead of discarded. An unconfigured endpoint leaves every code path
+// byte-for-byte unchanged (no goroutine work, no outbound HTTP). The token
+// is a secret: never logged, never quoted in errors.
 package notify
 
 import (
@@ -54,18 +57,31 @@ const slackifierSystemPrompt = "You condense planner agent turns into short Slac
 // appended after it.
 const slackifierUserPromptPrefix = "Summarize this planner turn into a Slack digest of at most 1200 characters containing: (1) open questions that need a human decision, (2) a numbered list of the drafted GitHub issues with their titles and any \"Depends on\" lines, and (3) a suggested next action. Do not repeat raw code or long prose.\n\n---\n"
 
-// slackifyPlannerTurn applies the opt-in Slackifier (issue #595) to one
-// planner_turn_end event's fields: when the LLM path is configured and the
-// digest input is a candidate (>800 runes or containing issue-draft
-// markers), it replaces the render input with the sanitized digest (f.digest,
-// which slackPayload posts verbatim — already slackEscape-processed, so no
-// forged links/mentions can reach Slack). The input is the hub-enriched full
-// latest assistant text (full_text, issue #641) when present, else the 2 KB
-// summary. The deterministic plannerSlackText render and the
-// turnSummaryDiscriminator dedup key stay on summary. Every failure mode —
-// disabled, timeout, non-200, malformed JSON, empty content, over-soft-cap
-// digest — leaves f untouched so the deterministic fallback renders. It
-// never blocks or drops the event beyond the bounded LLM call itself.
+// Audit verdict-keyed prompts (issue #639): used when the planner_turn_end
+// event carries a verdict (/audit turn). Same digest contract as the
+// planner prompt, keyed on the verdict: verdict first, condensed blocking
+// findings, each drafted follow-up issue framed !submit-ready with a
+// reasoning summary, then the verdict-appropriate next action.
+const auditSlackifierSystemPrompt = "You condense /audit planner turns into short Slack digests. Reply with only the digest text in Slack mrkdwn (no code fences, no preamble, no markdown headings, no URLs, no @mentions)."
+
+const auditSlackifierUserPromptPrefix = "Summarize this /audit turn into a Slack digest of at most 1200 characters containing: (1) the audit verdict on its own line first, (2) the blocking findings condensed to their essentials, (3) each drafted follow-up GitHub issue as its own entry: the title, a 1-2 sentence reasoning summary of the problem and its evidence, and any \"Depends on\" line — these are !submit-ready (replying `!submit` in the thread creates them), and (4) a suggested next action (cut the release on READY; review the blockers and !submit the follow-up issues on HOLD). Do not repeat raw code or long prose.\n\n---\n"
+
+// slackifyPlannerTurn applies the opt-in Slackifier (issues #595/#639) to
+// one planner_turn_end event's fields: when the LLM path is configured and
+// the digest input is a candidate (>800 runes, containing issue-draft
+// markers, or carrying an audit verdict — issue #639 makes any verdict-
+// bearing summary a candidate regardless of length/markers), it replaces
+// the render input with the sanitized digest (f.digest, which slackPayload
+// posts verbatim — already slackEscape-processed, so no forged links/
+// mentions can reach Slack). The input is the hub-enriched full latest
+// assistant text (full_text, issue #641) when present, else the 2 KB
+// summary. Audit turns use the verdict-keyed prompts above. The
+// deterministic plannerSlackText render and the turnSummaryDiscriminator
+// dedup key stay on summary. Every failure mode — disabled, timeout,
+// non-200, malformed JSON, empty content, over-soft-cap digest — leaves f
+// untouched so the deterministic (verdict-first for audit turns) fallback
+// renders. It never blocks or drops the event beyond the bounded LLM call
+// itself.
 func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields) fields {
 	if n.llmURL == "" {
 		return f
@@ -74,11 +90,11 @@ func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields) fields {
 	if s == "" {
 		s = strings.TrimSpace(f.summary)
 	}
-	candidate := utf8.RuneCountInString(s) > slackifierTriggerRunes || strings.Contains(s, issueDraftBegin)
+	candidate := utf8.RuneCountInString(s) > slackifierTriggerRunes || strings.Contains(s, issueDraftBegin) || f.verdict != ""
 	if !candidate {
 		return f
 	}
-	digest, ok := n.slackifierDigest(ctx, s)
+	digest, ok := n.slackifierDigest(ctx, s, f.verdict)
 	if !ok {
 		return f
 	}
@@ -87,16 +103,23 @@ func (n *Notifier) slackifyPlannerTurn(ctx context.Context, f fields) fields {
 }
 
 // slackifierDigest makes one bounded 1-shot chat.completions call and
-// returns the sanitized digest when it is usable. Fails open (false) on
+// returns the sanitized digest when it is usable. verdict != "" selects the
+// audit verdict-keyed prompts (issue #639). Fails open (false) on
 // every failure mode; the token is never quoted in any log line or error.
-func (n *Notifier) slackifierDigest(ctx context.Context, summary string) (string, bool) {
+func (n *Notifier) slackifierDigest(ctx context.Context, summary, verdict string) (string, bool) {
+	systemPrompt := slackifierSystemPrompt
+	userPrefix := slackifierUserPromptPrefix
+	if verdict != "" {
+		systemPrompt = auditSlackifierSystemPrompt
+		userPrefix = auditSlackifierUserPromptPrefix
+	}
 	ctx, cancel := context.WithTimeout(ctx, DefaultSlackifierTimeout)
 	defer cancel()
 	body, err := json.Marshal(map[string]any{
 		"model": n.llmModel,
 		"messages": []map[string]string{
-			{"role": "system", "content": slackifierSystemPrompt},
-			{"role": "user", "content": slackifierUserPromptPrefix + summary},
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrefix + summary},
 		},
 	})
 	if err != nil {

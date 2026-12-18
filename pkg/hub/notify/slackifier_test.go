@@ -88,6 +88,13 @@ func slackifierSection(t *testing.T, summary string, mut ...func(*Config)) strin
 	return slackifierSectionPayload(t, plannerTurnEndPayload("s1", summary), mut...)
 }
 
+// slackifierAuditSection posts one verdict-bearing planner_turn_end event
+// (issue #639 audit turn) through a notifier configured with the given muts.
+func slackifierAuditSection(t *testing.T, summary, verdict string, mut ...func(*Config)) string {
+	t.Helper()
+	return slackifierSectionPayload(t, plannerTurnEndAuditPayload("s1", summary, verdict), mut...)
+}
+
 // slackifierSectionPayload posts one raw planner_turn_end payload and
 // returns the rendered mrkdwn section.
 func slackifierSectionPayload(t *testing.T, payload json.RawMessage, mut ...func(*Config)) string {
@@ -240,6 +247,114 @@ func TestSlackifierFallsBackOnLLMFailures(t *testing.T) {
 func assertFallback(t *testing.T, summary, baseline string, cfg func(*Config)) {
 	t.Helper()
 	section := slackifierSection(t, summary, cfg)
+	if section != baseline {
+		t.Errorf("fallback section differs from the deterministic render:\n got: %q\nwant: %q", section, baseline)
+	}
+}
+
+// TestSlackifierVerdictMakesShortSummaryCandidate (issue #639): a payload
+// carrying a verdict makes even a short, marker-free summary a digest
+// candidate — the audit digest replaces the summary render and the
+// verdict-keyed prompt is used.
+func TestSlackifierVerdictMakesShortSummaryCandidate(t *testing.T) {
+	f, llm := newLLMFake(t)
+	f.mu.Lock()
+	f.content = "*Verdict:* READY\nNo blocking findings since v0.4.0.\nNext: cut the v0.4.1 release"
+	f.mu.Unlock()
+	summary := "Audited the unreleased diff. 3 commits, nothing blocking." // <800 runes, no draft markers
+	section := slackifierAuditSection(t, summary, "READY", llmConfig(llm.URL, "m"))
+	if f.numCalls() != 1 {
+		t.Fatalf("LLM calls = %d, want 1 (verdict must make the short summary a candidate)", f.numCalls())
+	}
+	f.mu.Lock()
+	userMsg := f.userMsg
+	f.mu.Unlock()
+	if !strings.Contains(userMsg, "/audit") {
+		t.Errorf("verdict turn did not use the audit prompt: %q", userMsg[:min(len(userMsg), 160)])
+	}
+	if !strings.Contains(section, "cut the v0.4.1 release") {
+		t.Errorf("section missing the audit digest: %q", section)
+	}
+	if strings.Contains(section, "Audited the unreleased diff") {
+		t.Errorf("raw summary leaked into the section: %q", section[:200])
+	}
+	if !strings.HasPrefix(section, "*Verdict:* READY") {
+		t.Errorf("digest does not lead with the verdict: %q", section)
+	}
+}
+
+// TestSlackifierAbsentVerdictKeepsTrigger (issue #639): without a verdict
+// the existing trigger is unchanged — a short, marker-free summary is not
+// a digest candidate and no LLM call is made.
+func TestSlackifierAbsentVerdictKeepsTrigger(t *testing.T) {
+	f, llm := newLLMFake(t)
+	summary := "Short plan turn, nothing to digest." // <800 runes, no draft markers
+	baseline := plannerTurnSection(t, summary)
+	section := slackifierSection(t, summary, llmConfig(llm.URL, "m"))
+	if f.numCalls() != 0 {
+		t.Errorf("LLM calls = %d for a marker-free short summary, want 0", f.numCalls())
+	}
+	if section != baseline {
+		t.Errorf("no-verdict render changed:\n got: %q\nwant: %q", section, baseline)
+	}
+}
+
+// TestSlackifierAuditFallsBackVerdictFirst (issue #639): on every LLM
+// failure mode the verdict-bearing event falls back to the verdict-first
+// deterministic render (the fail-open matrix from #595, audit-shaped).
+func TestSlackifierAuditFallsBackVerdictFirst(t *testing.T) {
+	summary := "Release audit: 1 blocker.\n<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version\n<!-- END issue-draft -->\nHold until CI is bumped."
+	baseline := auditTurnSection(t, summary, "HOLD") // deterministic, verdict-first
+	if !strings.HasPrefix(baseline, "*Verdict:* HOLD") {
+		t.Fatalf("baseline is not verdict-first: %q", baseline)
+	}
+	t.Run("http 500", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.status = http.StatusInternalServerError
+		f.mu.Unlock()
+		assertAuditFallback(t, summary, "HOLD", baseline, llmConfig(llm.URL, "m"))
+	})
+	t.Run("timeout", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.hang = true
+		f.mu.Unlock()
+		assertAuditFallback(t, summary, "HOLD", baseline, func(c *Config) {
+			c.SlackLlmEndpoint = llm.URL
+			c.SlackLlmModel = "m"
+			c.SlackLlmClient = &http.Client{Timeout: 50 * time.Millisecond}
+		})
+	})
+	t.Run("malformed json", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.rawBody = "<html>gateway error</html>"
+		f.mu.Unlock()
+		assertAuditFallback(t, summary, "HOLD", baseline, llmConfig(llm.URL, "m"))
+	})
+	t.Run("empty content", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.content = "   "
+		f.mu.Unlock()
+		assertAuditFallback(t, summary, "HOLD", baseline, llmConfig(llm.URL, "m"))
+	})
+	t.Run("over-cap digest", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.content = strings.Repeat("x", slackifierDigestMaxRunes+1)
+		f.mu.Unlock()
+		assertAuditFallback(t, summary, "HOLD", baseline, llmConfig(llm.URL, "m"))
+	})
+}
+
+// assertAuditFallback posts a verdict-bearing event with cfg and requires
+// the section to match the verdict-first deterministic baseline
+// byte-for-byte.
+func assertAuditFallback(t *testing.T, summary, verdict, baseline string, cfg func(*Config)) {
+	t.Helper()
+	section := slackifierAuditSection(t, summary, verdict, cfg)
 	if section != baseline {
 		t.Errorf("fallback section differs from the deterministic render:\n got: %q\nwant: %q", section, baseline)
 	}
