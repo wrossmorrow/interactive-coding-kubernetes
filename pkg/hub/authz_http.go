@@ -109,6 +109,20 @@ func (s *Server) hideUnreadableSession(w http.ResponseWriter, r *http.Request, m
 	return false
 }
 
+// projectSessionRead applies the viewer-dependent read-projection core
+// shared by every session-view surface (issues #583/#603): the repo-scope
+// visibility check (sessionVisibleTo), then cross-repo IssueRef redaction
+// (redactIssueRefs) for the sessions that remain visible. meta is mutated
+// in place — callers pass a private copy. The bool is the visibility
+// verdict.
+func (s *Server) projectSessionRead(ctx context.Context, user string, meta *sessions.Metadata) bool {
+	if !s.sessionVisibleTo(ctx, user, meta) {
+		return false
+	}
+	s.redactIssueRefs(ctx, user, meta)
+	return true
+}
+
 // visibleSessionMetas filters a session list down to the sessions user may
 // read, redacting cross-repo IssueRefs the user may not read from the
 // sessions that remain (issue #583).
@@ -119,10 +133,9 @@ func (s *Server) visibleSessionMetas(ctx context.Context, user string, metas []s
 	out := make([]sessions.Metadata, 0, len(metas))
 	for i := range metas {
 		m := metas[i]
-		if !s.sessionVisibleTo(ctx, user, &m) {
+		if !s.projectSessionRead(ctx, user, &m) {
 			continue
 		}
-		s.redactIssueRefs(ctx, user, &m)
 		out = append(out, m)
 	}
 	return out
@@ -376,10 +389,17 @@ func (s *Server) filterEventsForUser(ctx context.Context, in <-chan events.Event
 	return out
 }
 
-// redactEventForUser strips unreadable cross-repo IssueRefs from
-// session_updated SSE payloads before forwarding to user (matching REST reads).
-// Fails closed (returns ok=false) if a session_updated payload carrying
-// issue_refs cannot be cleanly parsed and re-encoded.
+// redactEventForUser applies the shared per-viewer redaction/projection
+// step (issue #603) to session_updated SSE payloads before forwarding to
+// user: the SSE normalization core (normalizeAutomatedStatus, matching
+// broadcastSessionUpdate — deliberately without the REST-only active->paused
+// downgrade) followed by projectSessionRead's visibility check and
+// cross-repo IssueRef redaction (matching REST reads). Event visibility
+// itself is gated earlier by eventVisibleTo; the projection's verdict is
+// re-checked here and fails closed (ok=false, event dropped) if the decoded
+// session is no longer readable. Also fails closed (ok=false) if a
+// session_updated payload carrying issue_refs cannot be cleanly parsed and
+// re-encoded.
 func (s *Server) redactEventForUser(ctx context.Context, user string, ev events.Event) (events.Event, bool) {
 	if ev.Type != "session_updated" || len(ev.Payload) == 0 || !bytes.Contains(ev.Payload, []byte("issue_refs")) {
 		return ev, true
@@ -399,7 +419,10 @@ func (s *Server) redactEventForUser(ctx context.Context, user string, ev events.
 	if len(meta.IssueRefs) == 0 {
 		return ev, true
 	}
-	s.redactIssueRefs(ctx, user, &meta)
+	normalizeAutomatedStatus(&meta)
+	if !s.projectSessionRead(ctx, user, &meta) {
+		return events.Event{}, false
+	}
 	updatedSession, err := json.Marshal(&meta)
 	if err != nil {
 		return events.Event{}, false
