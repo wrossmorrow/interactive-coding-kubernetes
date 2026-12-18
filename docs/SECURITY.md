@@ -90,7 +90,11 @@ The hub's authorization story has two modes; both live in `pkg/hub` (`authz.go`,
 - **Slack identity requires an explicit map.** The inbound command listener
   resolves Slack member IDs to GitHub logins only via `notify.slack.userMap`
   (`SLACK_USER_MAP`, `slackMemberId:githubLogin` pairs); an unmapped member is
-  denied, never guessed. Member IDs and GitHub logins are not secrets.
+  denied, never guessed. Member IDs and GitHub logins are not secrets. With
+  `auth.repoScope=true` the Helm chart additionally **fails the render** when
+  the Socket Mode listener (`notify.slack.appTokenSecret`) is configured
+  without `notify.slack.userMap` — otherwise the listener would render cleanly
+  yet deny every command at runtime.
 - **Slack-side repo-scope enforcement is single-process-only.** Per-user
   repo-scope checks on inbound Slack commands run wherever the Socket Mode
   listener shares the process with the Authorizer: the single-process

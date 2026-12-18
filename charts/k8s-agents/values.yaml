@@ -257,7 +257,9 @@ notify:
     # set; on the ingestor it lands only with the Socket Mode listener
     # (appTokenSecret), matching where the listener runs. Note: auth.repoScope
     # enforcement on the Slack listener is single-process-only — the render
-    # fails auth.repoScope=true with hub.ingestor.enabled=true (see auth).
+    # fails auth.repoScope=true with hub.ingestor.enabled=true (see auth) —
+    # and appTokenSecret without userMap fails the render when repoScope is on
+    # (the listener would otherwise deny every Slack command at runtime).
     userMap: ""
 
 # Base URL of the web tier's internal listener (e.g.

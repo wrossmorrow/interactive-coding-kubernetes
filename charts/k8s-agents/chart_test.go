@@ -2531,3 +2531,48 @@ func TestRepoScopeRequiresGithubAppSecret(t *testing.T) {
 		t.Errorf("repoScope render with githubAppSecretName must carry SESSION_AUTH_REPO_SCOPE, got:\n%s", ok)
 	}
 }
+
+// TestRepoScopeSlackListenerRequiresUserMap proves the #608 re-review guard:
+// a single-process repoScope deployment with the Socket Mode listener
+// (notify.slack.appTokenSecret) but no notify.slack.userMap would render
+// cleanly yet have the hub deny every inbound Slack command (the repo-scope
+// authorizer needs a GitHub-login mapping per sender; it only logs a startup
+// WARNING). The render must fail that combination instead.
+func TestRepoScopeSlackListenerRequiresUserMap(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	base := []string{
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "notify.slack.channel=C1",
+	}
+	out, err := exec.Command(helm, append([]string{"template", "k8s-agents", ".", "--namespace", "session-system"}, base...)...).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render with auth.repoScope=true and a Socket Mode listener without notify.slack.userMap to fail, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "notify.slack.appTokenSecret requires notify.slack.userMap when auth.repoScope=true") {
+		t.Errorf("expected the repoScope/Slack listener userMap guard error, got:\n%s", out)
+	}
+	// With userMap set, the same render succeeds and carries SLACK_USER_MAP.
+	ok := renderChart(t, append(base, "--set", "notify.slack.userMap=U1:alice")...)
+	if !strings.Contains(ok, "name: SESSION_AUTH_REPO_SCOPE") || !strings.Contains(ok, "name: SLACK_USER_MAP") {
+		t.Errorf("repoScope + listener + userMap render must carry SESSION_AUTH_REPO_SCOPE and SLACK_USER_MAP, got:\n%s", ok)
+	}
+	// repoScope off keeps the listener working without a userMap (no regression).
+	off := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "notify.slack.channel=C1",
+	)
+	if strings.Contains(off, "name: SLACK_USER_MAP") {
+		t.Errorf("listener without userMap and repoScope off must render without SLACK_USER_MAP, got:\n%s", off)
+	}
+}
