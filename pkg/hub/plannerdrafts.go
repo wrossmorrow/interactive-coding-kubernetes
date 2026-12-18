@@ -110,9 +110,21 @@ var draftFenceLineRegex = regexp.MustCompile(`^[ \t]*(` + "`" + `{3,}|~{3,})`)
 // between the title line and "## Problem" (e.g. "Depends on: <title>") is
 // kept in the body so dependency resolution still sees it.
 func extractIssueDraftFromBlock(raw string) IssueDraft {
-	raw = strings.TrimSpace(raw)
-	titleMatch := draftTitleRegex.FindStringSubmatchIndex(raw)
-	headingMatch := draftHeadingRegex.FindStringSubmatchIndex(raw)
+	return extractIssueDraft(raw, strings.TrimSpace(raw))
+}
+
+// extractIssueDraft parses one issue draft out of raw, locating the title
+// line and the "## Problem" heading with the regexes on locator but slicing
+// the title/body from raw. Passing raw = original message and locator =
+// maskFencedRegions-masked text (masking preserves byte offsets, so indices
+// into locator address the same bytes in raw) keeps the unmarked fallback
+// fence-immune: an earlier fenced code block containing a "Title:"/
+// "## Problem" example must not win over the real draft outside the fence
+// (issue #644 review). Marked blocks call it with locator = the trimmed
+// block text.
+func extractIssueDraft(raw, locator string) IssueDraft {
+	titleMatch := draftTitleRegex.FindStringSubmatchIndex(locator)
+	headingMatch := draftHeadingRegex.FindStringSubmatchIndex(locator)
 	title := ""
 	if titleMatch != nil {
 		title = strings.TrimSpace(raw[titleMatch[2]:titleMatch[3]])
@@ -123,7 +135,7 @@ func extractIssueDraftFromBlock(raw string) IssueDraft {
 	if titleLocate == nil {
 		titleLocate = headingMatch
 	}
-	problemLocate := draftProblemRegex.FindStringSubmatchIndex(raw)
+	problemLocate := draftProblemRegex.FindStringSubmatchIndex(locator)
 	if problemLocate != nil {
 		head := ""
 		if titleLocate != nil {
@@ -207,10 +219,12 @@ func extractMarkedDrafts(text string) []IssueDraft {
 //  2. otherwise, the latest non-empty assistant message is accepted as a
 //     single unmarked IssueDraft only when it looks structured — a title
 //     line ("Title: …" or a leading "# Heading") AND a "## Problem" heading,
-//     both checked on maskFencedRegions-masked text so titles/"## Problem"
+//     both located on maskFencedRegions-masked text so titles/"## Problem"
 //     inside fenced code blocks do not count. The body is sliced from the
-//     ORIGINAL message text (extractIssueDraftFromBlock) so fenced content
-//     inside the draft survives, the same rule extractMarkedDrafts follows.
+//     ORIGINAL message text (extractIssueDraft, whose indices come from the
+//     masked locator) so an earlier fenced example cannot hijack the draft
+//     and fenced content inside the draft itself survives, the same rule
+//     extractMarkedDrafts follows.
 //
 // Plain Q&A / open-question turns (no title + no "## Problem" section) yield
 // nil, so !submit on a chatty planner session never creates junk issues.
@@ -242,7 +256,11 @@ func extractPlannerDrafts(msgs []map[string]any) []IssueDraft {
 		masked := maskFencedRegions(txt)
 		titled := draftTitleRegex.MatchString(masked) || draftHeadingRegex.MatchString(masked)
 		if titled && draftProblemRegex.MatchString(masked) {
-			return []IssueDraft{extractIssueDraftFromBlock(txt)}
+			// Locate title/"## Problem" on the masked text but slice the
+			// draft from the original message (issue #644 review): re-running
+			// the regexes on txt would let a fenced example earlier in the
+			// message win over the real draft that passed the gate.
+			return []IssueDraft{extractIssueDraft(txt, masked)}
 		}
 		break // only the latest non-empty assistant message is considered
 	}

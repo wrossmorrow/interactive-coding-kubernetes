@@ -1072,6 +1072,30 @@ func TestExtractPlannerDraftsUnmarkedSingleDraft(t *testing.T) {
 	}
 }
 
+// TestExtractPlannerDraftsUnmarkedFencedExampleIgnored: a fenced code block
+// earlier in the message containing a "Title:"/"## Problem" example must not
+// hijack the unmarked fallback — the real draft outside the fence wins
+// (issue #644 review: the gate checked fence-masked text but the extraction
+// re-matched the raw message, so the fenced example's indices won).
+func TestExtractPlannerDraftsUnmarkedFencedExampleIgnored(t *testing.T) {
+	t.Parallel()
+	text := "Here is the format we use:\n```\nTitle: ExampleCo draft\n## Problem\nfake body\n```\n" +
+		"And here is your draft:\nTitle: Real draft\n## Problem\nReal body.\n"
+	drafts := extractPlannerDrafts([]map[string]any{{"role": "assistant", "content": text}})
+	if len(drafts) != 1 {
+		t.Fatalf("drafts = %+v, want the one real draft", drafts)
+	}
+	if drafts[0].Title != "Real draft" {
+		t.Fatalf("title = %q, want %q", drafts[0].Title, "Real draft")
+	}
+	if strings.Contains(drafts[0].Body, "ExampleCo") || strings.Contains(drafts[0].Body, "fake body") {
+		t.Fatalf("body spliced in the fenced example: %q", drafts[0].Body)
+	}
+	if drafts[0].Body != "## Problem\nReal body." {
+		t.Fatalf("body = %q, want %q", drafts[0].Body, "## Problem\nReal body.")
+	}
+}
+
 // TestExtractPlannerDraftsUnmarkedFallbackRejectsUnstructured: plain Q&A /
 // open-question turns (no title + no "## Problem", or either only inside a
 // fenced code block) must yield no drafts, or !submit on a chatty planner
