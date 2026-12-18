@@ -226,6 +226,7 @@ function buildFlowDAG(boardData, repo, opts) {
   // without it (older hub) fall back to card-inferred order by max member
   // pr.merged_at (desc), tag asc tie-break. ──
   let tagOrder = [];
+  let tagsFromHub = false; // true only when tagOrder came from the hub-exposed list
   const seenTag = new Set();
   const exposed = boardData && boardData.tags && Array.isArray(boardData.tags[repoName]) ? boardData.tags[repoName] : [];
   for (const t of exposed) {
@@ -234,6 +235,7 @@ function buildFlowDAG(boardData, repo, opts) {
     seenTag.add(tag);
     tagOrder.push({ tag, publishedAt: String((t && t.published_at) || "").trim(), url: String((t && t.html_url) || "").trim() });
   }
+  tagsFromHub = tagOrder.length > 0;
   if (!tagOrder.length) {
     const byTag = new Map();
     for (const c of cards) {
@@ -458,7 +460,8 @@ function buildFlowDAG(boardData, repo, opts) {
   // immediately preceding tag is prevTag; an audit whose target release
   // collapsed out of the window is dropped with it. A prevTag missing from a
   // non-empty hub tag list (the base tag aged off) is likewise dropped as a
-  // historical audit — never sunk into Unreleased. Without a usable title
+  // historical audit — never sunk into Unreleased; the card-inferred fallback
+  // list is a partial heuristic and never authorizes the drop. Without a usable title
   // range, fall back to the audit timestamp falling between the tag
   // immediately preceding a shown release and that release (only when the
   // hub published dates for both); an audit older than the oldest shown
@@ -486,14 +489,17 @@ function buildFlowDAG(boardData, repo, opts) {
           if (epochIdxByTag.has(newer.tag)) addAuditNode(s, c, epochIdxByTag.get(newer.tag));
           continue; // windowed-out target: drop the audit with its release
         }
-      } else if (tagOrder.length) {
+      } else if (tagsFromHub) {
         continue; // base tag aged off the hub tag list: drop the historical audit
       }
     }
     const ts = String(s.started_at || s.updated_at || "").trim();
     // Older than the oldest shown release's publish date: historical audit,
     // not part of the current open wave (only when that date is published).
-    if (ts && epochList.length && epochList[0].publishedAt && ts < epochList[0].publishedAt) continue;
+    // epochList[0] is not necessarily the oldest release (non-semver tags
+    // keep hub newest-first order), so compare against the min publishedAt.
+    const oldestPublished = epochList.reduce((m, e) => (e.publishedAt && (!m || e.publishedAt < m) ? e.publishedAt : m), "");
+    if (ts && oldestPublished && ts < oldestPublished) continue;
     let epoch = -1;
     if (ts) {
       for (let k = 0; k < epochList.length; k++) {

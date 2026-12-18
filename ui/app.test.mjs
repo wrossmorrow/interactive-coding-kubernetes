@@ -8920,6 +8920,47 @@ test("buildFlowDAG drops historical audits aged off the tag list instead of sink
   assert.equal(audits4[0].epoch, 1, "listed prevTag audit places in its release epoch");
 });
 
+test("buildFlowDAG gates the aged-off drop on the hub tag list and compares against the oldest published date", async () => {
+  const env = await flowModelEnv();
+  // 1) The card-inferred fallback tag list (no hub tags exposed) is a partial
+  // heuristic: a prevTag absent from it merely means no merged card carries
+  // that tag (e.g. an empty base release with zero merged PRs), not that it
+  // aged off anything. The audit must NOT be dropped — it falls through to
+  // the timestamp/Unreleased path.
+  const inferred = { session_id: "s_inferred", session_kind: "planner", session_name: "Pre-release audit (v1.1.0..HEAD)", status: "closed", archived: false, started_at: "2025-01-02T00:00:00Z" };
+  const d1 = flowDAG(env, {
+    cards: [Object.assign(flowMerged(26, "2025-01-02T00:00:00Z", "v1.2.0"), { sessions: [inferred] })],
+  }, "alpha/repo");
+  const audits1 = flowNodesOf(d1, "audit");
+  assert.equal(audits1.length, 1, "card-inferred tag list does not authorize an aged-off drop");
+  assert.equal(audits1[0].epoch, -1, "inferred-list audit falls through to Unreleased");
+
+  // 2) Non-semver tags keep GitHub's newest-first order, so epochList[0] may
+  // be the NEWEST shown release. The stale-timestamp cutoff must compare
+  // against the MIN publishedAt across shown releases: an audit newer than
+  // the oldest shown release is kept and bracket-placed, not dropped.
+  const looseTags = [
+    { tag: "rel-2025-06-01", name: "rel-2025-06-01", published_at: "2025-06-01T00:00:00Z", html_url: "" },
+    { tag: "rel-2025-01-01", name: "rel-2025-01-01", published_at: "2025-01-01T00:00:00Z", html_url: "" },
+  ];
+  const between = { session_id: "s_between", session_kind: "planner", session_name: "Pre-release audit (HEAD)", status: "closed", archived: false, started_at: "2025-03-01T00:00:00Z" };
+  const d2 = flowDAG(env, {
+    tags: { "alpha/repo": looseTags },
+    cards: [Object.assign(flowMerged(27, "2025-03-02T00:00:00Z", "rel-2025-06-01"), { sessions: [between] })],
+  }, "alpha/repo");
+  const audits2 = flowNodesOf(d2, "audit");
+  assert.equal(audits2.length, 1, "audit newer than the oldest shown release is kept with loose tags");
+  assert.equal(audits2[0].epoch, 0, "bracket fallback places it between the two shown releases");
+
+  // Control: an audit older than the MIN publishedAt is still dropped.
+  const veryOld = { session_id: "s_veryold", session_kind: "planner", session_name: "Pre-release audit (HEAD)", status: "closed", archived: false, started_at: "2024-12-01T00:00:00Z" };
+  const d3 = flowDAG(env, {
+    tags: { "alpha/repo": looseTags },
+    cards: [Object.assign(flowMerged(28, "2025-03-02T00:00:00Z", "rel-2025-06-01"), { sessions: [veryOld] })],
+  }, "alpha/repo");
+  assert.equal(flowNodesOf(d3, "audit").length, 0, "audit older than the oldest shown release is dropped");
+});
+
 test("buildFlowDAG produces depends_on edges with topological Unreleased ranks and survives blocked_by cycles", async () => {
   const env = await flowModelEnv();
   const d = flowDAG(env, { cards: [flowCard({ issue: 10 }), flowCard({ issue: 11, blocked: [10] }), flowCard({ issue: 12, blocked: [11] })] }, "alpha/repo");
