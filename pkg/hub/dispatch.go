@@ -86,7 +86,9 @@ func (s *Server) handleInternalDispatchPrompt(w http.ResponseWriter, r *http.Req
 // core, so a Slack /plan thread reply on a paused session can bring the
 // sandbox back without a human clicking Resume. Same failure contract as
 // the public rejoin route: 404 unknown, 409 closed/automated/starting, 503
-// when no Spawner is wired for this replica.
+// when no Spawner is wired for this replica (or the paused session's sandbox
+// is still in its shutdown window, so the Slack auto-resume path falls back
+// to the resume link instead of prompting a dying daemon).
 func (s *Server) handleInternalDispatchRejoin(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeInternalDispatch(w, r) {
 		return

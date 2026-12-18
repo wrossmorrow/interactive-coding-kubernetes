@@ -1752,7 +1752,8 @@ func (s *Server) handleRejoinSession(w http.ResponseWriter, r *http.Request) {
 // rejoinDaemonSession is the rejoin core shared by the public
 // /api/sessions/{id}/rejoin handler and the internal dispatch surface
 // (issue #631): same guards (closed/automated 409, starting 409, no-spawner
-// 503), same rejoinSession spawn + active transition + broadcast.
+// 503, pause-teardown 503), same rejoinSession spawn + active transition +
+// broadcast.
 func (s *Server) rejoinDaemonSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if id == "" {
@@ -1792,13 +1793,11 @@ func (s *Server) rejoinDaemonSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session rejoin is unavailable on this replica (no spawner is wired for this role)"})
 		return
 	}
-	if s.spawner.Running(id) {
-		meta.Status = sessions.StatusActive
-		meta.Running = true
-		writeJSON(w, http.StatusOK, meta)
-		return
-	}
-
+	// No pre-lock spawner.Running shortcut here (PR #635 review): the
+	// live-pod fast path must run under the per-session rejoin lock inside
+	// rejoinSession, where a paused row with a still-up (shutting-down) pod
+	// is handled instead of blindly reporting active and skipping the
+	// guarded persistence.
 	rejoined, err := s.rejoinSession(r.Context(), meta)
 	if err != nil {
 		var re *rejoinError
@@ -1869,9 +1868,33 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 		return nil, &rejoinError{status: http.StatusConflict, msg: "session is still provisioning; wait for it to become active or paused"}
 	}
 	if s.spawner.Running(id) {
-		meta.Status = sessions.StatusActive
-		meta.Running = true
-		return meta, nil
+		if meta.Status != sessions.StatusPaused {
+			// Live and healthy (active, or needs-attention with a live
+			// pod): commit the active transition through the same guarded
+			// read-modify-write Update used post-Spawn instead of blindly
+			// flipping the in-memory snapshot, so concurrent metadata
+			// writes survive and a row closed under the lock is not
+			// resurrected.
+			updated, cerr := s.commitRejoinActive(context.WithoutCancel(ctx), id)
+			if cerr != nil {
+				return nil, cerr
+			}
+			return updated, nil
+		}
+		// Pause-teardown window: the daemon already uploaded status=paused
+		// and called onShutdown, but the pod has not been reaped yet, so
+		// Running is still true. Reporting (or persisting) active here
+		// would point the UI and Slack auto-resume at a dying daemon —
+		// promptDaemonSession would 409 on paused right after a "resumed"
+		// reply. Give the exiting pod a brief grace window: if it exits,
+		// fall through to the normal respawn below; if it is still up, fail
+		// with 503 so auto-resume cleanly falls back to the resume link.
+		waitCtx, cancel := context.WithTimeout(ctx, rejoinShutdownGrace)
+		s.spawner.WaitExit(waitCtx, id)
+		cancel()
+		if s.spawner.Running(id) {
+			return nil, &rejoinError{status: http.StatusServiceUnavailable, msg: "session is paused while its sandbox shuts down; try again shortly"}
+		}
 	}
 	provider, _ := meta.ModelConfig["provider"].(string)
 	modelID, _ := meta.ModelConfig["modelId"].(string)
@@ -1918,19 +1941,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	// bookkeeping) survive, and if the session closed mid-spawn the rejoin
 	// aborts — stopping the orphaned sandbox — instead of writing
 	// Status=active back over the closed row.
-	updatedAt := time.Now().UTC().Format(time.RFC3339)
-	updated, err := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
-		if existing == nil {
-			return nil, &rejoinError{status: http.StatusNotFound, msg: "session not found"}
-		}
-		if existing.Status == sessions.StatusClosed {
-			return nil, &rejoinError{status: http.StatusConflict, msg: "session was closed while the sandbox was spawning"}
-		}
-		existing.Status = sessions.StatusActive
-		existing.Running = true
-		existing.UpdatedAt = updatedAt
-		return existing, nil
-	})
+	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id)
 	if err != nil {
 		var re *rejoinError
 		if errors.As(err, &re) {
@@ -1938,12 +1949,41 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 			// (deleted, or closed during the spawn window): don't leave it
 			// running orphaned. Detach from the request context so a
 			// canceled client request can't leave the sandbox running.
-			_ = s.spawner.Stop(context.WithoutCancel(ctx), id)
+			if serr := s.spawner.Stop(context.WithoutCancel(ctx), id); serr != nil {
+				log.Printf("rejoin: orphan stop after aborted spawn of %s failed: %v", id, serr)
+			}
 		}
 		return nil, err
 	}
 	s.broadcastSessionUpdate(updated)
 	return updated, nil
+}
+
+// rejoinShutdownGrace bounds how long a rejoin waits for a pod that is
+// already shutting down (the daemon has uploaded status=paused but the pod
+// has not been reaped yet) to exit before failing the rejoin instead of
+// pointing callers at the dying daemon.
+const rejoinShutdownGrace = 5 * time.Second
+
+// commitRejoinActive persists the rejoin's active transition through the
+// state layer's guarded read-modify-write Update (PR #635 review): fields
+// committed concurrently survive, and a session closed underneath the
+// rejoin aborts with 409 instead of being resurrected. Shared by the
+// post-Spawn commit and the already-running fast path.
+func (s *Server) commitRejoinActive(ctx context.Context, id string) (*sessions.Metadata, error) {
+	updatedAt := time.Now().UTC().Format(time.RFC3339)
+	return s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, &rejoinError{status: http.StatusNotFound, msg: "session not found"}
+		}
+		if existing.Status == sessions.StatusClosed {
+			return nil, &rejoinError{status: http.StatusConflict, msg: "session was closed while rejoining"}
+		}
+		existing.Status = sessions.StatusActive
+		existing.Running = true
+		existing.UpdatedAt = updatedAt
+		return existing, nil
+	})
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {

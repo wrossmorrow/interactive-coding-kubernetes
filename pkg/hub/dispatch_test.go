@@ -1055,3 +1055,115 @@ func TestRejoinPreservesConcurrentMetadataUpdate(t *testing.T) {
 		t.Fatalf("persisted status = %s, want active", meta.Status)
 	}
 }
+
+// teardownSpawner simulates the pause-teardown window: a session whose row
+// is already persisted as paused while its sandbox is still up (the daemon
+// uploaded status=paused and called onShutdown, but the pod has not been
+// reaped yet, so Running is still true). exitOnWait makes WaitExit reap the
+// pod, simulating the pod finishing its exit inside the grace window.
+type teardownSpawner struct {
+	fakeSpawner
+	mu         sync.Mutex
+	spawnedBy  map[string]int
+	exitOnWait map[string]bool
+}
+
+func (t *teardownSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, error) {
+	t.mu.Lock()
+	t.spawnedBy[spec.SessionID]++
+	t.mu.Unlock()
+	return t.fakeSpawner.Spawn(ctx, spec)
+}
+
+func (t *teardownSpawner) WaitExit(ctx context.Context, id string) {
+	if t.exitOnWait[id] {
+		t.mu.Lock()
+		delete(t.fakeSpawner.running, id)
+		t.mu.Unlock()
+	}
+}
+
+// TestRejoinPausedPodShuttingDown pins the pause-teardown guard (PR #635
+// escalated review): during the window between the daemon uploading
+// status=paused (+ onShutdown) and the pod actually dying, rejoin must NOT
+// report or persist active on the dying daemon — that would send the UI and
+// the Slack auto-resume path straight into a daemon that 409s the prompt.
+// While the pod is still up, the rejoin fails with 503 (Slack auto-resume
+// falls back to the resume link instead of posting a misleading
+// "Resumed… could not be delivered" message); once the pod has exited, the
+// normal respawn path takes over.
+func TestRejoinPausedPodShuttingDown(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &teardownSpawner{
+		fakeSpawner: fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		spawnedBy:   map[string]int{},
+		exitOnWait:  map[string]bool{"teardown-exiting": true},
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: sp, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	// still-up: paused row + pod that never exits within the grace window.
+	seedPausedSession(t, store, "teardown-still-up")
+	sp.mu.Lock()
+	sp.fakeSpawner.running["teardown-still-up"] = true
+	sp.mu.Unlock()
+	// exiting: paused row + pod that exits during the grace window.
+	seedPausedSession(t, store, "teardown-exiting")
+	sp.mu.Lock()
+	sp.fakeSpawner.running["teardown-exiting"] = true
+	sp.mu.Unlock()
+
+	w := dispatchPost(t, h, "/internal/sessions/teardown-still-up/rejoin", "dispatch-secret", ``)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("rejoin of paused session with live pod = %d, want 503 (must not report active on a shutting-down daemon): %s", w.Code, w.Body.String())
+	}
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("teardown-still-up"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusPaused {
+		t.Fatalf("persisted status = %s, want paused (rejoin must not flip a teardown-window row to active)", meta.Status)
+	}
+
+	// Once the pod has actually exited, the normal respawn path runs and
+	// commits the guarded active transition.
+	w = dispatchPost(t, h, "/internal/sessions/teardown-exiting/rejoin", "dispatch-secret", ``)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rejoin after pod exited = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var rejoined sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &rejoined); err != nil {
+		t.Fatal(err)
+	}
+	if rejoined.Status != sessions.StatusActive {
+		t.Fatalf("rejoined metadata = %+v, want status active", rejoined)
+	}
+	raw, err = store.Get(context.Background(), sessions.MetadataKey("teardown-exiting"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("persisted status = %s, want active after respawn", meta.Status)
+	}
+
+	sp.mu.Lock()
+	spawnedBy := sp.spawnedBy
+	sp.mu.Unlock()
+	if spawnedBy["teardown-still-up"] != 0 {
+		t.Fatalf("Spawn called for the still-up teardown-window session (%d), want 0", spawnedBy["teardown-still-up"])
+	}
+	if spawnedBy["teardown-exiting"] != 1 {
+		t.Fatalf("Spawn calls for the exited session = %d, want 1", spawnedBy["teardown-exiting"])
+	}
+}
