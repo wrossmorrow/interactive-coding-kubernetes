@@ -182,23 +182,18 @@
 {{- if and .Values.auth.repoScope (ne .Values.auth.mode "proxy-headers") }}
 {{ fail "auth.repoScope=true requires auth.mode=proxy-headers: repo-scope enforcement answers on the caller's authenticated GitHub identity, which auth.mode=none does not establish (session-hub refuses to start otherwise)" }}
 {{- end }}
-{{- /* #608 review: repo scope also fails closed on the split topology. The
-       Socket Mode listener runs on the ingestor there, and the chart renders
-       no SESSION_AUTH_* repo-scope wiring on the ingestor Deployment (the Go
-       hub builds the repo-scope Authorizer from --auth-repo-scope, which only
-       the web/single-process env carries), so the listener's per-user check
-       would be silently disabled on the one topology where it is the only
-       command entry point — an operator enabling both would get an
-       unenforced authorization control. Refuse the combination instead of
-       shipping it half-enforced. */}}
-{{- if and .Values.auth.repoScope (((.Values.hub).ingestor).enabled | default false) }}
-{{ fail "auth.repoScope=true is not supported with hub.ingestor.enabled=true: in the split topology the Socket Mode listener runs on the ingestor, which carries no SESSION_AUTH_REPO_SCOPE wiring, so Slack-side repo-scope enforcement would be silently disabled (single-process --role=all deployments enforce it); use the single-process topology or set auth.repoScope=false" }}
-{{- end }}
+{{- /* Issue #627: the former #608 render refusal for auth.repoScope=true +
+       hub.ingestor.enabled=true is gone — the split topology is supported:
+       the ingestor Deployment renders SESSION_AUTH_REPO_SCOPE + cache TTL,
+       and the Go binary exempts --role=ingestor from the proxy-headers
+       precondition (it serves no browser traffic; repo-scope identities come
+       from SLACK_USER_MAP). */}}
 {{- /* #608 review: mirror the remaining Go fail-fast at render time.
        --auth-repo-scope=true also refuses to boot without the GitHub App
        installation token provider, which this chart only wires (env + key
-       mount) from wakeup.githubAppSecretName. (The split topology is already
-       refused above, so this guard covers the single-process/web path.) */}}
+       mount) from wakeup.githubAppSecretName. Topology-agnostic: it
+       guarantees the token provider for the web/single-process hub and the
+       split-topology ingestor alike (both build the repo-scope Authorizer). */}}
 {{- if and .Values.auth.repoScope (not .Values.wakeup.githubAppSecretName) }}
 {{ fail "auth.repoScope=true requires wakeup.githubAppSecretName: the hub refuses to start without the GitHub App installation token provider (GITHUB_APP_ID/GITHUB_APP_INSTALLATION_ID/GITHUB_APP_PRIVATE_KEY_PATH), which this chart only renders from wakeup.githubAppSecretName" }}
 {{- end }}

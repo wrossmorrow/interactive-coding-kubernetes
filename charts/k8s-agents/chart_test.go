@@ -2421,9 +2421,9 @@ func TestAuthzEnvOptionalVarsOnlyWhenSet(t *testing.T) {
 // TestSlackUserMapSplitPlacement pins the issue #585 role gating: in the split
 // topology the Slack member-ID → GitHub-login map lands on the ingestor
 // Deployment (where the Socket Mode listener runs, i.e. with appTokenSecret)
-// and the web replica carries none of the listener wiring. Note (#608
-// review): in the split topology the map is @login attribution only —
-// auth.repoScope fails the render with hub.ingestor.enabled=true.
+// and the web replica carries none of the listener wiring. Note (issue #627):
+// with auth.repoScope the map feeds real per-user enforcement on the
+// ingestor (it renders SESSION_AUTH_REPO_SCOPE + cache TTL there).
 func TestSlackUserMapSplitPlacement(t *testing.T) {
 	out := renderChart(t,
 		"--set", "postgres.enabled=true",
@@ -2465,37 +2465,63 @@ func TestRepoScopeRequiresProxyHeaders(t *testing.T) {
 	}
 }
 
-// TestRepoScopeRejectedWithIngestor proves the #608 review guard: repo scope
-// on the split topology fails the render instead of silently disabling the
-// Slack listener's per-user repo check (the listener runs on the ingestor,
-// which carries no SESSION_AUTH_REPO_SCOPE wiring).
-func TestRepoScopeRejectedWithIngestor(t *testing.T) {
+// TestRepoScopeSupportedWithIngestor proves the issue #627 change: repo scope
+// on the split topology renders (the former #608 refusal is gone) and the
+// ingestor Deployment — where the Socket Mode listener runs — carries
+// SESSION_AUTH_REPO_SCOPE and, when set, SESSION_AUTH_REPO_CACHE_TTL.
+func TestRepoScopeSupportedWithIngestor(t *testing.T) {
+	out := renderChart(t,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.repoScope=true",
+		"--set", "auth.repoCacheTTL=10m",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://x",
+		"--set", "wakeup.githubAppSecretName=gh-app",
+		"--set", "sandbox.githubApp.appId=42",
+		"--set", "sandbox.githubApp.installationId=7",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch",
+	)
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+	for _, want := range []string{
+		"name: SESSION_AUTH_REPO_SCOPE",
+		"name: SESSION_AUTH_REPO_CACHE_TTL",
+		`value: "10m"`,
+	} {
+		if !strings.Contains(ing, want) {
+			t.Errorf("ingestor Deployment missing %q, got:\n%s", want, ing)
+		}
+	}
+	if !strings.Contains(ing, "name: SESSION_AUTH_REPO_SCOPE\n              value: \"true\"") {
+		t.Errorf("ingestor SESSION_AUTH_REPO_SCOPE must render value \"true\", got:\n%s", ing)
+	}
+	// SESSION_AUTH_ADMIN_USERS is deliberately not wired on the ingestor
+	// (admin gating applies to browser/cluster-wide surfaces only).
+	if strings.Contains(ing, "SESSION_AUTH_ADMIN_USERS") {
+		t.Errorf("ingestor Deployment must not carry SESSION_AUTH_ADMIN_USERS, got:\n%s", ing)
+	}
+	// Without wakeup.githubAppSecretName the split-topology render still fails
+	// (the token-provider guard is topology-agnostic).
 	helm, err := exec.LookPath("helm")
 	if err != nil {
 		t.Skip("helm not found on PATH; skipping chart render test")
 	}
-	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+	out2, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
 		"--set", "auth.mode=proxy-headers",
 		"--set", "auth.repoScope=true",
 		"--set", "hub.ingestor.enabled=true",
 		"--set", "postgres.enabled=true",
-		"--set", "postgres.url=postgres://x").CombinedOutput()
+		"--set", "postgres.url=postgres://x",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch").CombinedOutput()
 	if err == nil {
-		t.Fatalf("expected render with auth.repoScope=true and hub.ingestor.enabled=true to fail, got:\n%s", out)
+		t.Fatalf("expected render with auth.repoScope=true and no wakeup.githubAppSecretName to fail, got:\n%s", out2)
 	}
-	if !strings.Contains(string(out), "auth.repoScope=true is not supported with hub.ingestor.enabled=true") {
-		t.Errorf("expected the repoScope/split-topology guard error, got:\n%s", out)
-	}
-	// Single-process with repoScope still renders (the supported combo).
-	single := renderChart(t,
-		"--set", "auth.mode=proxy-headers",
-		"--set", "auth.repoScope=true",
-		"--set", "wakeup.githubAppSecretName=gh-app",
-		"--set", "sandbox.githubApp.appId=42",
-		"--set", "sandbox.githubApp.installationId=7",
-	)
-	if !strings.Contains(single, "name: SESSION_AUTH_REPO_SCOPE") {
-		t.Errorf("single-process repoScope render must carry SESSION_AUTH_REPO_SCOPE, got:\n%s", single)
+	if !strings.Contains(string(out2), "auth.repoScope=true requires wakeup.githubAppSecretName") {
+		t.Errorf("expected the repoScope/githubAppSecretName guard error, got:\n%s", out2)
 	}
 }
 
