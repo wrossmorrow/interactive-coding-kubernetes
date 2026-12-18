@@ -1657,7 +1657,20 @@ func slackPayload(eventType string, f fields) map[string]any {
 			if v := auditVerdictLine(f.verdict); v != "" {
 				lines = append(lines, v)
 			}
-			if s := strings.TrimSpace(f.summary); s != "" {
+			// Source selection (issue #653): prefer the hub-enriched fullText
+			// when present, falling back to the summary tail only when the
+			// hub's transcript read failed. f.summary is the TAIL 2 KB of the
+			// final message: a turn ending mid-draft leaves the opening
+			// "BEGIN issue-draft" marker outside the excerpt, so the sliced
+			// draft body (## Problem / ## Requested Changes / marker
+			// fragments) would dump verbatim into Slack. fullText carries the
+			// intact markers, letting plannerSlackText collapse complete
+			// draft blocks to their title bullets.
+			s := strings.TrimSpace(f.fullText)
+			if s == "" {
+				s = strings.TrimSpace(f.summary)
+			}
+			if s != "" {
 				lines = append(lines, plannerSlackText(s, f.verdict != ""))
 			}
 		}
