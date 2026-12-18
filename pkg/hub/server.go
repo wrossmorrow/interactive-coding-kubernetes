@@ -703,6 +703,7 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/sessions", s.handleInternalDispatchCreate)
 	mux.HandleFunc("POST /internal/sessions/{id}/prompt", s.handleInternalDispatchPrompt)
 	mux.HandleFunc("POST /internal/sessions/{id}/rejoin", s.handleInternalDispatchRejoin)
+	mux.HandleFunc("POST /internal/sessions/{id}/close", s.handleInternalDispatchClose)
 	mux.HandleFunc("GET /internal/analyst/sessions", s.handleAnalystListSessions)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/transcript", s.handleAnalystGetTranscript)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/metrics", s.handleAnalystGetMetrics)
@@ -2294,6 +2295,16 @@ func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if id == "" {
+		// In-process dispatch path (issue #632): ServeMux never populated
+		// the path value (there is no mux hop), so recover the session id
+		// from the URL, exactly like promptDaemonSession.
+		id = dispatchPathID(r.URL.Path)
+	}
+	if id == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+		return
+	}
 	if s.spawner == nil {
 		// --role=web (issue #520): fail closed instead of nil-dereferencing.
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session close is unavailable on this replica (no spawner is wired for this role)"})

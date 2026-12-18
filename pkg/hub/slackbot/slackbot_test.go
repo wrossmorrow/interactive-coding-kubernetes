@@ -29,10 +29,12 @@ type fakeDispatch struct {
 	creates     []hub.DispatchCreateRequest
 	prompts     []promptCall
 	resumes     []string
+	closes      []string
 	createErr   error
 	createNil   bool    // return (nil, nil): the defensive no-metadata path
 	promptErrs  []error // consumed in order; the last entry repeats
 	resumeErrs  []error // consumed in order; the last entry repeats
+	closeErrs   []error // consumed in order; the last entry repeats
 	nextSession string
 }
 
@@ -81,10 +83,30 @@ func (f *fakeDispatch) ResumeSession(_ context.Context, id string) error {
 	return err
 }
 
+func (f *fakeDispatch) CloseSession(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closes = append(f.closes, id)
+	if len(f.closeErrs) == 0 {
+		return nil
+	}
+	err := f.closeErrs[0]
+	if len(f.closeErrs) > 1 {
+		f.closeErrs = f.closeErrs[1:]
+	}
+	return err
+}
+
 func (f *fakeDispatch) snapshot() ([]hub.DispatchCreateRequest, []promptCall) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]hub.DispatchCreateRequest(nil), f.creates...), append([]promptCall(nil), f.prompts...)
+}
+
+func (f *fakeDispatch) closedSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.closes...)
 }
 
 type fakeTokens struct {
@@ -2428,4 +2450,177 @@ func TestBangSubmitReportsReusedIssues(t *testing.T) {
 		}
 		return false
 	})
+}
+
+// ---------------------------------------------------------------------------
+// in-thread !close session close (issue #632)
+// ---------------------------------------------------------------------------
+
+// TestBangCommandCloseTokenMatch: "!close" is the exact command token;
+// "!closey" and other lookalikes are plain planner prompts.
+func TestBangCommandCloseTokenMatch(t *testing.T) {
+	for _, tc := range []struct {
+		text, action, rest string
+		ok                 bool
+	}{
+		{"!close", "close", "", true},
+		{"  !close  ", "close", "", true},
+		{"!close now", "close", "now", true},
+		{"!closey", "", "", false},
+	} {
+		action, rest, ok := bangCommand(tc.text)
+		if action != tc.action || rest != tc.rest || ok != tc.ok {
+			t.Fatalf("bangCommand(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.text, action, rest, ok, tc.action, tc.rest, tc.ok)
+		}
+	}
+}
+
+// TestBangCloseClosesSessionAndReplies: "!close" in a session-keyed /plan
+// thread closes the linked session through the dispatch surface and posts
+// the confirmation with the session deep link in-thread.
+func TestBangCloseClosesSessionAndReplies(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{}
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1", func(c *Config) {
+		c.PublicURL = "https://hub.example"
+	})
+	drive(t, l, "events_api", "e-close", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "!close",
+	}))
+	waitFor(t, "close dispatch", func() bool {
+		return len(d.closedSnapshot()) == 1 && d.closedSnapshot()[0] == "sess-9"
+	})
+	waitFor(t, "confirmation reply in thread", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "333.444" && strings.Contains(p.Text, "Closed the session") &&
+				strings.Contains(p.Text, "https://hub.example/#s/sess-9") {
+				return true
+			}
+		}
+		return false
+	})
+	// The command never forwards as a planner prompt.
+	if _, prompts := d.snapshot(); len(prompts) != 0 {
+		t.Fatalf("!close produced prompts: %v", prompts)
+	}
+}
+
+// TestBangCloseReportsFailures: a dispatch close error (e.g. unknown
+// session 404) is surfaced in-thread instead of the success confirmation.
+func TestBangCloseReportsFailures(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "777.888")
+	d := &fakeDispatch{closeErrs: []error{&hub.DispatchError{Status: http.StatusNotFound, Message: "session not found"}}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "events_api", "e-close-err", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "777.888", TS: "777.889", Text: "!close",
+	}))
+	waitFor(t, "close error reply in thread", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "777.888" && strings.Contains(p.Text, "could not close the session") &&
+				strings.Contains(p.Text, "session not found") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestBangCloseErrorPaths: pr:/issue:/repo#N-keyed and uncorrelated threads
+// land as in-thread usage replies without any close dispatch.
+func TestBangCloseErrorPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, threadKey, wantErr string
+	}{
+		{"pr-keyed thread", "pr:o/r#8", "only works inside a /plan session thread"},
+		{"issue-keyed thread", "issue:o/r#7", "only works inside a /plan session thread"},
+		{"uncorrelated thread", "", "usage: !close"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			th := newMemThreads()
+			if tc.threadKey != "" {
+				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666")
+			}
+			d := &fakeDispatch{}
+			l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+			drive(t, l, "events_api", "e-close-err-"+tc.name, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "555.666", TS: "555.667", Text: "!close",
+			}))
+			waitFor(t, "usage reply in thread", func() bool {
+				for _, p := range slack.snapshot() {
+					if p.ThreadTS == "555.666" && strings.Contains(p.Text, tc.wantErr) {
+						return true
+					}
+				}
+				return false
+			})
+			if got := d.closedSnapshot(); len(got) != 0 {
+				t.Fatalf("usage path closed sessions: %v", got)
+			}
+		})
+	}
+}
+
+// TestBangCloseEnforcesRepoWriteScope pins the issue #584 gate on !close:
+// closing a session requires PermWrite+ on the session's repo, so an unmapped
+// or read-only sender is denied before the dispatch surface is called, while
+// a PermWrite sender closes the session.
+func TestBangCloseEnforcesRepoWriteScope(t *testing.T) {
+	t.Run("read-only denied", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermRead, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		h.message(t, "U1", "333.444", "!close")
+		h.awaitDeny(t, "not authorized for o/r")
+		if got := h.d.closedSnapshot(); len(got) != 0 {
+			t.Fatalf("read-only sender closed sessions: %v", got)
+		}
+		if got := az.snapshot(); len(got) == 0 || got[0] != "alice o/r" {
+			t.Fatalf("authorizer calls = %v, want one 'alice o/r' lookup", got)
+		}
+	})
+	t.Run("unmapped denied", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermAdmin, ok: true} // would allow if consulted
+		h := newAuthzHarness(t, "", az)
+		h.message(t, "U2", "333.444", "!close")
+		h.awaitDeny(t, unmappedDenyMsg)
+		if got := h.d.closedSnapshot(); len(got) != 0 {
+			t.Fatalf("unmapped sender closed sessions: %v", got)
+		}
+	})
+	t.Run("write allowed", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermWrite, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		h.message(t, "U1", "333.444", "!close")
+		waitFor(t, "close dispatch", func() bool {
+			return len(h.d.closedSnapshot()) == 1 && h.d.closedSnapshot()[0] == "sess-9"
+		})
+	})
+}
+
+// TestBangCloseishForwardsAsPrompt: "!closey" is not the exact !close token,
+// so it keeps forwarding as a plain planner prompt.
+func TestBangCloseishForwardsAsPrompt(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-3", "C1", "888.999")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "events_api", "e-closeish", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "888.999", TS: "888.1000", Text: "!closey the logs later",
+	}))
+	waitFor(t, "prompt forward", func() bool {
+		_, p := d.snapshot()
+		return len(p) == 1 && p[0].id == "sess-3" && p[0].prompt == "!closey the logs later"
+	})
+	if got := d.closedSnapshot(); len(got) != 0 {
+		t.Fatalf("!closey closed sessions: %v", got)
+	}
 }

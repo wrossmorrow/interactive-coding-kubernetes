@@ -111,7 +111,7 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		if slackLLMEnabled(*llmEndpoint, *llmModel) {
 			log.Printf("slack LLM features enabled (slackifier + submit-intent routing, model=%s)", strings.TrimSpace(*llmModel))
 		}
-		log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit; auto-resume=%t)", *autoResume)
+		log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit/!close; auto-resume=%t)", *autoResume)
 	}
 }
 

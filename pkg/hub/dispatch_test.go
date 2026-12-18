@@ -1167,3 +1167,140 @@ func TestRejoinPausedPodShuttingDown(t *testing.T) {
 		t.Fatalf("Spawn calls for the exited session = %d, want 1", spawnedBy["teardown-exiting"])
 	}
 }
+
+// TestInternalDispatchCloseInertAndUnauthorized extends the issue #532
+// inert/unauthorized pins to the issue #632 close route.
+func TestInternalDispatchCloseInertAndUnauthorized(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inertSrv := hub.NewServer(hub.Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}})
+	if w := dispatchPost(t, inertSrv.Routes(), "/internal/sessions/whatever/close", "anything", ``); w.Code != http.StatusNotFound {
+		t.Fatalf("close without token = %d, want 404 (inert)", w.Code)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: &fakeSpawner{running: map[string]bool{}}, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+	if w := dispatchPost(t, h, "/internal/sessions/x/close", "", ``); w.Code != http.StatusUnauthorized {
+		t.Fatalf("close without bearer = %d, want 401", w.Code)
+	}
+	if w := dispatchPost(t, h, "/internal/sessions/x/close", "wrong", ``); w.Code != http.StatusUnauthorized {
+		t.Fatalf("close wrong bearer = %d, want 401", w.Code)
+	}
+}
+
+// TestInternalDispatchCloseHappyPath drives the authorized close endpoint
+// (issue #632): a paused session is finalized hub-side through the same
+// handleCloseSession core as POST /api/sessions/{id}/close (200 + closed
+// metadata); a live session's daemon is POSTed /api/close for the final
+// flush; unknown sessions answer 404.
+func TestInternalDispatchCloseHappyPath(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := &fakeCmdDaemon{}
+	daemonSrv := daemon.handler(t)
+	spawner := &fakeSpawner{endpoint: daemonSrv.URL, running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	// Paused session: finalized directly in the hub (no daemon endpoint).
+	seedPausedSession(t, store, "paused-close")
+	w := dispatchPost(t, h, "/internal/sessions/paused-close/close", "dispatch-secret", ``)
+	if w.Code != http.StatusOK {
+		t.Fatalf("close paused status = %d: %s", w.Code, w.Body.String())
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusClosed {
+		t.Fatalf("closed metadata = %+v, want status closed", meta)
+	}
+	raw, err := store.Get(context.Background(), sessions.MetadataKey("paused-close"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved sessions.Metadata
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Status != sessions.StatusClosed {
+		t.Fatalf("saved metadata = %+v, want status closed after dispatch close", saved)
+	}
+
+	// Live session: the daemon receives POST /api/close (final flush).
+	seedPausedSession(t, store, "live-close")
+	spawner.mu.Lock()
+	spawner.running["live-close"] = true
+	spawner.mu.Unlock()
+	if w := dispatchPost(t, h, "/internal/sessions/live-close/close", "dispatch-secret", ``); w.Code != http.StatusOK {
+		t.Fatalf("close live status = %d: %s", w.Code, w.Body.String())
+	}
+	daemon.mu.Lock()
+	closed := len(daemon.commands) > 0
+	daemon.mu.Unlock()
+	if !closed {
+		t.Fatal("live session close did not reach the daemon")
+	}
+
+	// Unknown session: 404.
+	if w := dispatchPost(t, h, "/internal/sessions/nope/close", "dispatch-secret", ``); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown session close = %d, want 404", w.Code)
+	}
+}
+
+// TestInternalDispatchCloseNoSpawner503 pins the fail-closed contract on the
+// close dispatch route: a server without a Spawner answers 503.
+func TestInternalDispatchCloseNoSpawner503(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, InternalDispatchToken: "dispatch-secret"})
+	seedPausedSession(t, store, "paused-no-spawner-close")
+	if w := dispatchPost(t, srv.Routes(), "/internal/sessions/paused-no-spawner-close/close", "dispatch-secret", ``); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("close without spawner = %d, want 503", w.Code)
+	}
+}
+
+// TestDispatchClientCloseParity pins issue #632 client parity: CloseSession
+// runs in-process (role=all; the recorder path has no PathValue, so the id
+// recovery in handleCloseSession is what makes it work) and over the
+// bearer-authenticated remote hop, mapping a 404 to a DispatchError on both.
+func TestDispatchClientCloseParity(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+
+	// In-process (no web URL configured).
+	client := hub.NewDispatchClient(srv, "", "dispatch-secret")
+	seedPausedSession(t, store, "close-inproc")
+	if err := client.CloseSession(context.Background(), "close-inproc"); err != nil {
+		t.Fatalf("in-process close: %v", err)
+	}
+	var de *hub.DispatchError
+	if err := client.CloseSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("in-process unknown close err = %v, want a 404 DispatchError", err)
+	}
+
+	// Remote (web-tier internal listener with the dispatch bearer).
+	webSrv := httptest.NewServer(srv.Routes())
+	t.Cleanup(webSrv.Close)
+	remote := hub.NewDispatchClient(srv, webSrv.URL, "dispatch-secret")
+	seedPausedSession(t, store, "close-remote")
+	if err := remote.CloseSession(context.Background(), "close-remote"); err != nil {
+		t.Fatalf("remote close: %v", err)
+	}
+	if err := remote.CloseSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("remote unknown close err = %v, want a 404 DispatchError", err)
+	}
+}
