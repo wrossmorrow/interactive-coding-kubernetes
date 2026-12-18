@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const UI_SCRIPTS = ["app.js", "egress.js", "k8sevents.js", "board.js", "flow.js", "fork.js", "sessionactions.js", "newsession.js", "audit.js", "metrics.js"];
+const UI_SCRIPTS = ["app.js", "egress.js", "k8sevents.js", "board.js", "flow.js", "fork.js", "sessionactions.js", "newsession.js", "audit.js", "cutrelease.js", "metrics.js"];
 const readUI = (f) => readFileSync(path.join(__dirname, "static", f), "utf8");
 
 const baseMeta = {
