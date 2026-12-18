@@ -26,6 +26,7 @@ public repos clone anonymously and need no credentials.
    repository — never guess or invent paths, symbols, or commands.
 2. **Ask at most 1–2 concise clarifying questions** only when requirements are genuinely ambiguous.
    If the repo makes the requirements clear enough, ask zero questions and proceed.
+   If open questions would change the scope or design of the draft(s), *stop and ask them first — do not emit speculative `issue-draft` blocks in the same turn.* Wait for the user's answer, then emit the final drafts.
 3. **Write a structured, `/solve`-ready issue draft** with this exact layout, wrapped in the
    issue-draft marker blocks (see [Draft markers](#draft-markers-always)), and present it to the user:
    - `Title`
