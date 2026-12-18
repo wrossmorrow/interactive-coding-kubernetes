@@ -146,6 +146,20 @@ type Config struct {
 	// the in-thread !submit command (issue #594); nil disables !submit
 	// with a clear error.
 	DraftSubmitter DraftSubmitter
+	// Natural-language submit-intent routing (issue #595): LLMEndpoint is
+	// an OpenAI-compatible base URL (…/v1; /chat/completions is appended)
+	// and LLMModel the model name; LLMToken is a bearer secret (never
+	// logged, never quoted in errors). Empty endpoint (or endpoint without
+	// model) = routing disabled: forwardThreadReply is unchanged and issues
+	// no outbound calls. DraftRegistry lists a session's drafted issues and
+	// DraftSelector submits selected ones (both *hub.Server); either nil
+	// also disables the routing.
+	LLMEndpoint   string
+	LLMModel      string
+	LLMToken      string
+	LLMClient     *http.Client // overrides the classifier client (tests); zero = intentLLMTimeout
+	DraftRegistry PlannerDraftReader
+	DraftSelector DraftSubsetSubmitter
 	// LatestTag resolves a repo's newest known release tag (the same
 	// semver-aware value the board reports; issue #578). Nil or a
 	// ("", false) result leaves /audit on HEAD-scope naming.
@@ -182,11 +196,19 @@ type Listener struct {
 	dispatch    Dispatcher
 	tokens      TokenProvider
 	drafts      DraftSubmitter
-	latestTag   func(repo string) (string, bool)
-	chatURL     string // chat.postMessage endpoint
-	openURL     string // apps.connections.open endpoint
-	githubURL   string // GitHub API base (comments are appended)
-	client      *http.Client
+	// intent-router state (issue #595): written once in New, read-only after.
+	// Empty llmURL = routing disabled (no outbound calls).
+	llmURL        string
+	llmModel      string
+	llmToken      string // bearer secret: never logged, never quoted in errors
+	llmClient     *http.Client
+	draftReader   PlannerDraftReader
+	draftSelector DraftSubsetSubmitter
+	latestTag     func(repo string) (string, bool)
+	chatURL       string // chat.postMessage endpoint
+	openURL       string // apps.connections.open endpoint
+	githubURL     string // GitHub API base (comments are appended)
+	client        *http.Client
 
 	retryEvery  time.Duration
 	waitTimeout time.Duration
@@ -283,29 +305,65 @@ func New(cfg Config) (*Listener, error) {
 		logf("slackbot: WARNING: repo-scope enforcement is enabled but no Slack user→GitHub login map is configured; every command will be denied")
 	}
 	base = strings.TrimRight(base, "/")
+	// Intent-router LLM (issue #595): opt-in and inert unless both an
+	// endpoint and a model are configured (both features fail open to the
+	// deterministic paths when unset).
+	var llmURL, llmModel, llmToken string
+	var llmClient *http.Client
+	if endpoint := strings.TrimSpace(cfg.LLMEndpoint); endpoint != "" {
+		if model := strings.TrimSpace(cfg.LLMModel); model != "" {
+			if bu, berr := url.Parse(endpoint); berr != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
+				// Degrade, do not abort (issue #595 review): the router is an
+				// opt-in add-on, so one bad endpoint typo must not silence the
+				// whole listener — disable just the routing, like the
+				// endpoint-without-model case below.
+				logf("slackbot: WARNING: LLMEndpoint %q is not an absolute http(s) URL; submit-intent routing disabled", endpoint)
+			} else {
+				llmURL = strings.TrimRight(endpoint, "/") + "/chat/completions"
+				llmModel = model
+				llmToken = strings.TrimSpace(cfg.LLMToken)
+				llmClient = cfg.LLMClient
+				if llmClient == nil {
+					llmClient = &http.Client{Timeout: intentLLMTimeout}
+				}
+			}
+		} else {
+			logf("slackbot: LLMEndpoint set without LLMModel; submit-intent routing disabled")
+		}
+	}
+	if (cfg.DraftRegistry == nil) != (cfg.DraftSelector == nil) {
+		// Half-wired intent routing is inert but worth flagging (issue #595).
+		logf("slackbot: WARNING: submit-intent routing needs both DraftRegistry and DraftSelector; one is missing, routing disabled")
+	}
 	return &Listener{
-		appToken:    appToken,
-		botToken:    strings.TrimSpace(cfg.BotToken),
-		channel:     channel,
-		allowed:     allowed,
-		userMap:     userMap,
-		authorizer:  cfg.Authorizer,
-		sessionRepo: cfg.SessionRepo,
-		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		threads:     threads,
-		dispatch:    cfg.Dispatch,
-		tokens:      cfg.Tokens,
-		drafts:      cfg.DraftSubmitter,
-		latestTag:   cfg.LatestTag,
-		chatURL:     base + "/chat.postMessage",
-		openURL:     base + "/apps.connections.open",
-		githubURL:   strings.TrimRight(ghBase, "/"),
-		client:      client,
-		retryEvery:  retryEvery,
-		waitTimeout: waitTimeout,
-		logf:        logf,
-		baseBackoff: time.Second,
-		seen:        map[string]bool{},
+		appToken:      appToken,
+		botToken:      strings.TrimSpace(cfg.BotToken),
+		channel:       channel,
+		allowed:       allowed,
+		userMap:       userMap,
+		authorizer:    cfg.Authorizer,
+		sessionRepo:   cfg.SessionRepo,
+		publicURL:     strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		threads:       threads,
+		dispatch:      cfg.Dispatch,
+		tokens:        cfg.Tokens,
+		drafts:        cfg.DraftSubmitter,
+		llmURL:        llmURL,
+		llmModel:      llmModel,
+		llmToken:      llmToken,
+		llmClient:     llmClient,
+		draftReader:   cfg.DraftRegistry,
+		draftSelector: cfg.DraftSelector,
+		latestTag:     cfg.LatestTag,
+		chatURL:       base + "/chat.postMessage",
+		openURL:       base + "/apps.connections.open",
+		githubURL:     strings.TrimRight(ghBase, "/"),
+		client:        client,
+		retryEvery:    retryEvery,
+		waitTimeout:   waitTimeout,
+		logf:          logf,
+		baseBackoff:   time.Second,
+		seen:          map[string]bool{},
 	}, nil
 }
 
@@ -988,33 +1046,7 @@ func (l *Listener) runSubmit(ctx context.Context, userID, channel, threadTS, tex
 	subs, err := l.drafts.SubmitPlannerDrafts(ctx, key, mode)
 	var b strings.Builder
 	for _, sub := range subs {
-		suffix := ""
-		switch {
-		case sub.Reused:
-			suffix = " \u00b7 already submitted"
-			if sub.Solve {
-				// A retry re-dispatched the /solve comment an earlier attempt
-				// failed to land (issue #594 review): say so, not just "already
-				// submitted".
-				suffix += " \u00b7 /solve"
-			}
-			if sub.Queued {
-				// Symmetrically: a retry re-applied the queued-solve label an
-				// earlier attempt failed to land (issue #594 review).
-				suffix += " \u00b7 queued"
-			}
-		case sub.Solve:
-			suffix = " \u00b7 /solve"
-		case sub.Queued:
-			suffix = " \u00b7 queued"
-		case sub.QueueLabelFailed:
-			// Queue mode: the issue was created but the queued-solve label
-			// did not land (e.g. a 422 for a missing label) — surface it so the
-			// user knows the issue is NOT on the queued-solve queue and to add
-			// the label or re-run !submit (issue #594 review).
-			suffix = " \u26a0\ufe0f queued-solve label failed \u2014 not queued; add the label or re-run !submit"
-		}
-		fmt.Fprintf(&b, "\u2713 #%d %s \u2014 %s%s\n", sub.IssueNumber, slackEscape(sub.Title), sub.HTMLURL, suffix)
+		fmt.Fprintf(&b, "\u2713 #%d %s \u2014 %s%s\n", sub.IssueNumber, slackEscape(sub.Title), sub.HTMLURL, submitSuffix(sub))
 	}
 	if err != nil {
 		if b.Len() > 0 {
@@ -1035,6 +1067,41 @@ func (l *Listener) runSubmit(ctx context.Context, userID, channel, threadTS, tex
 	if _, _, err := l.postChat(ctx, payload); err != nil {
 		l.logf("slackbot: !submit summary reply failed: %v", err)
 	}
+}
+
+// submitSuffix renders the per-draft follow-up verdict for one submission
+// (issue #594 review), shared by runSubmit and the #595 intent-router
+// confirmation so both paths surface the actual per-draft outcome —
+// including QueueLabelFailed (issue created but NOT on the queued-solve
+// queue) — instead of a success line that hides an unqueued issue.
+func submitSuffix(sub hub.PlannerDraftSubmission) string {
+	var b strings.Builder
+	switch {
+	case sub.Reused:
+		b.WriteString(" \u00b7 already submitted")
+		if sub.Solve {
+			// A retry re-dispatched the /solve comment an earlier attempt
+			// failed to land (issue #594 review): say so, not just "already
+			// submitted".
+			b.WriteString(" \u00b7 /solve")
+		}
+		if sub.Queued {
+			// Symmetrically: a retry re-applied the queued-solve label an
+			// earlier attempt failed to land (issue #594 review).
+			b.WriteString(" \u00b7 queued")
+		}
+	case sub.Solve:
+		b.WriteString(" \u00b7 /solve")
+	case sub.Queued:
+		b.WriteString(" \u00b7 queued")
+	case sub.QueueLabelFailed:
+		// Queue mode: the issue was created but the queued-solve label
+		// did not land (e.g. a 422 for a missing label) — surface it so the
+		// user knows the issue is NOT on the queued-solve queue and to add
+		// the label or re-run !submit (issue #594 review).
+		b.WriteString(" \u26a0\ufe0f queued-solve label failed \u2014 not queued; add the label or re-run !submit")
+	}
+	return b.String()
 }
 
 // resolveTarget resolves the repo/number/guidance triple for /solve, /fix
@@ -1182,6 +1249,14 @@ func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 	}
 	prompt := strings.TrimSpace(ev.Text)
 	if prompt == "" {
+		return
+	}
+	// Opt-in natural-language submit-intent routing (issue #595): allowlisted
+	// sender, session-keyed /plan thread, drafts present, and a valid
+	// submit_drafts classification handled in-thread; every other outcome
+	// (disabled, registry error, classifier failure, "chat") falls through
+	// to forwarding the prompt exactly as before.
+	if l.routeSubmitIntent(ctx, key, prompt, ev.Channel, threadTS) {
 		return
 	}
 	reply := func(text string) {

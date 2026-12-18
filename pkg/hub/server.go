@@ -168,6 +168,16 @@ type Config struct {
 	NotifySlackBotToken   string
 	NotifySlackChannel    string
 	NotifyFilters         string
+	// NotifySlackLlm* wire the opt-in stateless LLM Slackifier (issue
+	// #595): NotifySlackLlmEndpoint is an OpenAI-compatible base URL and
+	// NotifySlackLlmModel the model name; NotifySlackLlmToken is a bearer
+	// secret (never logged, never quoted in errors). Empty endpoint (or
+	// endpoint without model) leaves the Slackifier fully disabled — the
+	// deterministic planner render is unchanged and no outbound calls
+	// happen.
+	NotifySlackLlmEndpoint string
+	NotifySlackLlmModel    string
+	NotifySlackLlmToken    string
 	// NotifyThreadStore persists the Slack thread correlation mapping
 	// (issue #505): session-scoped events thread into one root message per
 	// session. Nil (default) = the notifier's in-memory per-replica map (a
@@ -473,12 +483,15 @@ func NewServer(cfg Config) *Server {
 	// secrets: only the failure reason is ever logged.
 	if webhook, botToken, channel := strings.TrimSpace(cfg.NotifySlackWebhookURL), strings.TrimSpace(cfg.NotifySlackBotToken), strings.TrimSpace(cfg.NotifySlackChannel); webhook != "" || botToken != "" || channel != "" {
 		n, nerr := notify.New(notify.Config{
-			EventLog:        eventLog,
-			SlackWebhookURL: webhook,
-			SlackBotToken:   botToken,
-			SlackChannel:    channel,
-			Filters:         cfg.NotifyFilters,
-			PublicURL:       cfg.PublicURL,
+			EventLog:         eventLog,
+			SlackWebhookURL:  webhook,
+			SlackBotToken:    botToken,
+			SlackChannel:     channel,
+			Filters:          cfg.NotifyFilters,
+			PublicURL:        cfg.PublicURL,
+			SlackLlmEndpoint: cfg.NotifySlackLlmEndpoint,
+			SlackLlmModel:    cfg.NotifySlackLlmModel,
+			SlackLlmToken:    cfg.NotifySlackLlmToken,
 			// LeaderLock stays unset: the notifier runs only on the single
 			// writer (ingestor / role=all), so there is no cross-replica
 			// delivery to pin (issue #521).
