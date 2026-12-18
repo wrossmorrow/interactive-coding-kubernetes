@@ -283,6 +283,62 @@ func TestSlackifierVerdictMakesShortSummaryCandidate(t *testing.T) {
 	}
 }
 
+// TestSlackifierAuditDigestAnchoredVerdict (PR #642 review): the audit
+// success path never posts a digest without the verdict — a compliant
+// model output that drops (or never mentions) the verdict gets the
+// controlled "*Verdict:* …" line anchored on top, and a compliant digest
+// that already carries it is not doubled.
+func TestSlackifierAuditDigestAnchoredVerdict(t *testing.T) {
+	t.Run("digest missing the verdict gets the controlled line anchored", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.content = "No blocking findings since v0.4.0.\nNext: cut the v0.4.1 release"
+		f.mu.Unlock()
+		summary := "Audited the unreleased diff. 3 commits, nothing blocking." // <800 runes, no draft markers
+		section := slackifierAuditSection(t, summary, "READY", llmConfig(llm.URL, "m"))
+		if !strings.HasPrefix(section, "*Verdict:* READY\n") {
+			t.Errorf("section does not lead with the anchored verdict line: %q", section)
+		}
+		if n := strings.Count(section, "*Verdict:*"); n != 1 {
+			t.Errorf("verdict line appears %d times, want exactly 1: %q", n, section)
+		}
+		if !strings.Contains(section, "cut the v0.4.1 release") {
+			t.Errorf("digest body lost from the section: %q", section)
+		}
+	})
+	t.Run("compliant digest is not doubled", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.content = "*Verdict:* HOLD\n1 blocker: CI Go version.\nNext: !submit the follow-up issues"
+		f.mu.Unlock()
+		summary := strings.Repeat("audit prose ", 100) // >800 runes so the digest path runs
+		section := slackifierAuditSection(t, summary, "HOLD", llmConfig(llm.URL, "m"))
+		if n := strings.Count(section, "*Verdict:*"); n != 1 {
+			t.Errorf("verdict line appears %d times, want exactly 1: %q", n, section)
+		}
+		if !strings.HasPrefix(section, "*Verdict:* HOLD\n1 blocker") {
+			t.Errorf("compliant digest was altered: %q", section)
+		}
+	})
+	t.Run("lowercase verdict mentioned in passing still counts", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.content = "verdict: hold — CI Go version is the blocker.\nNext: !submit the follow-up issues"
+		f.mu.Unlock()
+		summary := "Audited the unreleased diff. 1 commit, blocking."
+		section := slackifierAuditSection(t, summary, "HOLD", llmConfig(llm.URL, "m"))
+		// Containment (not strict precedence) is deliberate: a digest that
+		// carries the verdict in passing is not doubled with the controlled
+		// line, whatever case the model used.
+		if n := strings.Count(section, "*Verdict:*"); n != 0 {
+			t.Errorf("compliant-in-passing digest got an anchored verdict line (appears %d times): %q", n, section)
+		}
+		if !strings.Contains(section, "verdict: hold") {
+			t.Errorf("digest body lost from the section: %q", section)
+		}
+	})
+}
+
 // TestSlackifierAbsentVerdictKeepsTrigger (issue #639): without a verdict
 // the existing trigger is unchanged — a short, marker-free summary is not
 // a digest candidate and no LLM call is made.
