@@ -198,16 +198,20 @@ func (s *rootSummary) noteIssueCreated(sessionID, repo string, number int, htmlU
 // noteSessionStarted seeds (or refreshes) the tracked planner root for a
 // planner_session_started event (issue #586): the session name and repo
 // land in the header so bullets appended later render under the same
-// "Planning …" header a /plan root gets, and UI-rooted planner sessions
-// flip issue bullets/solve state like /plan roots. The name and repo are
-// client-supplied and unvalidated upstream (handleCreateSession bounds them
-// only by the request body cap), so they are flattened and capped here —
-// header() renders both and rootBodyBudget truncates only bullets, so an
-// uncapped seed could push every chat.update past Slack's payload limits
-// (the live summary would silently stop updating for that session). The
-// caps mirror the header's name handling (200 runes) and the repo cap used
-// on the planner_session_started post path (256 runes). Returns the planner
-// session key ("" when the id is empty).
+// header the root was posted with ("*Issue Planning* …" for Slack /plan
+// roots, "Planning …" otherwise, issue #664), and UI-rooted planner
+// sessions flip issue bullets/solve state like /plan roots. The name and
+// repo are client-supplied and unvalidated upstream (handleCreateSession
+// bounds them only by the request body cap), so they are flattened and
+// capped here — header() renders both and rootBodyBudget truncates only
+// bullets, so an uncapped seed could push every chat.update past Slack's
+// payload limits (the live summary would silently stop updating for that
+// session). The seed caps mirror the header's value handling: 200 runes
+// for a generic name and 256 for the repo — except a Slack /plan stored
+// name ("Slack /plan: <prompt>", which slackbot.runPlan builds with up to
+// SlackPlanPromptCap prompt runes), which must seed intact so the refresh
+// re-renders the exact header slackbot posted (issue #664). Returns the
+// planner session key ("" when the id is empty).
 func (s *rootSummary) noteSessionStarted(sessionID, name, repo string) string {
 	if sessionID == "" {
 		return ""
@@ -224,7 +228,15 @@ func (s *rootSummary) noteSessionStarted(sessionID, name, repo string) string {
 		}
 	}
 	if p.name == "" {
-		p.name = oneLine(name, 200)
+		nameCap := 200
+		if isSlackPlanName(name) {
+			// Seed the Slack /plan stored name intact: slackbot.runPlan
+			// stores prefix + up to SlackPlanPromptCap prompt runes, and
+			// header() must re-derive that exact prompt so the chat.update
+			// refresh matches the initial post (issue #664).
+			nameCap = len(slackPlanNamePrefix) + len(": ") + SlackPlanPromptCap
+		}
+		p.name = oneLine(name, nameCap)
 	}
 	if p.repo == "" {
 		p.repo = oneLine(repo, 256)
@@ -389,6 +401,17 @@ func (p *plannerRoot) text() string {
 func (p *plannerRoot) header() string {
 	name := strings.TrimSpace(p.name)
 	repo := strings.TrimSpace(p.repo)
+	if isSlackPlanName(name) {
+		// Issue #664: a Slack /plan root renders the stored session-name
+		// token as the bold "*Issue Planning*" title with the prompt and
+		// repo following unbolded; the stored name is untouched (the
+		// origin guards and the hub UI key on "Slack /plan: <prompt>").
+		// isSlackPlanName requires the ": " delimiter so a UI-created name
+		// like "Slack /planetarium" does not render through this branch
+		// with the prefix runes stripped.
+		prompt := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(name, slackPlanNamePrefix), ":"))
+		return SlackPlanRootHeader(prompt, repo)
+	}
 	switch {
 	case name != "" && strings.HasPrefix(name, auditSessionNamePrefix):
 		// Audit session (issue #665): the chat.update root refresh
@@ -456,8 +479,8 @@ func (n *Notifier) applyRootEvent(ev events.Event) string {
 	switch ev.Type {
 	case "planner_session_started":
 		// Issue #586: seed the tracker for a planner session so its later
-		// issue bullets render under the same "Planning …" header the root
-		// was posted with. No bullets exist yet, so updateRoot is a no-op
+		// issue bullets render under the same header the root was posted
+		// with ("*Issue Planning* …" for Slack /plan roots, issue #664). No bullets exist yet, so updateRoot is a no-op
 		// push guard; the seed matters for the first issue_created.
 		var p struct {
 			SessionID   string `json:"session_id"`
