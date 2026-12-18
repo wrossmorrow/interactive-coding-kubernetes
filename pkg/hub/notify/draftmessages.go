@@ -278,7 +278,7 @@ func (n *Notifier) draftGlosses(ctx context.Context, drafts []slackifierDraftFac
 			fmt.Fprintf(&input, "   %s\n", oneLine(strings.TrimSpace(dep), 200))
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, DefaultSlackifierTimeout)
+	ctx, cancel := context.WithTimeout(ctx, n.llmTimeout)
 	defer cancel()
 	body, err := json.Marshal(map[string]any{
 		"model":       n.llmModel,

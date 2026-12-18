@@ -29,6 +29,7 @@ import (
 	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
@@ -108,6 +109,7 @@ func main() {
 		slackLlmEndpoint         = flag.String("slack-llm-endpoint", os.Getenv("SLACK_LLM_ENDPOINT"), "optional OpenAI-compatible base URL (e.g. http://ai-gateway.ai-gateway.svc.cluster.local:8080/v1) enabling the opt-in stateless LLM Slack features (issue #595): the notifier condenses long planner_turn_end replies into a short Slack digest, and the inbound listener routes natural-language submit intent ('submit them all and start solving') to the deterministic !submit primitive; both fail open to today's behavior on any LLM error; the hub is the only component that calls the LLM; empty (default) = both features fully disabled (no outbound calls)")
 		slackLlmModel            = flag.String("slack-llm-model", os.Getenv("SLACK_LLM_MODEL"), "optional model name required with --slack-llm-endpoint for the opt-in LLM Slack features (issue #595); an endpoint without a model leaves both features disabled")
 		slackLlmToken            = flag.String("slack-llm-token", os.Getenv("SLACK_LLM_TOKEN"), "optional bearer token (Authorization: Bearer …) for the LLM endpoint of the opt-in LLM Slack features (issue #595); a secret and never logged or quoted in errors; empty = unauthenticated endpoint")
+		slackLlmTimeout          = flag.String("slack-llm-timeout", envOr("SLACK_LLM_TIMEOUT", "15s"), "per-call bound for the opt-in LLM Slackifier digest/gloss calls (issue #652): applied to the digest LLM client and both per-call context deadlines; a Go duration (e.g. 15s, 30s); an unparseable or zero/negative value logs a startup warning and falls back to the 15s default (degrade, do not abort)")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace           = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
@@ -412,6 +414,21 @@ func main() {
 	// credential resolution (issue #504) live in slack.go (issue #606).
 	notifyThreads := buildNotifyThreads(pgStore, hubRole, slackAppToken, slackChannel)
 	notifySlackURL, notifyBotToken, notifyChannel := resolveNotifySlackCredentials(hubRole, notifySlackWebhookURL, notifySlackBotToken, notifySlackChannel)
+	// Slackifier LLM timeout (issue #652): degrade, do not abort — the
+	// Slackifier is an opt-in add-on, so an unparseable or zero/negative
+	// value logs a startup warning and falls back to the 15s default, the
+	// same posture as a bad SlackLlmEndpoint (which disables just the
+	// digest inside notify.New).
+	slackLlmTimeoutDur := notify.DefaultSlackifierTimeout
+	if v := strings.TrimSpace(*slackLlmTimeout); v != "" {
+		if d, err := time.ParseDuration(v); err != nil {
+			log.Printf("WARNING: invalid --slack-llm-timeout %q (%v); using default %s", v, err, slackLlmTimeoutDur)
+		} else if d <= 0 {
+			log.Printf("WARNING: --slack-llm-timeout %s is not positive; using default %s", d, slackLlmTimeoutDur)
+		} else {
+			slackLlmTimeoutDur = d
+		}
+	}
 	// Store-backed board read path for --role=web (issue #520): GET
 	// /api/board builds cards directly from the shared Postgres board cache
 	// store; web replicas keep no board RAM mirror. The --ingestor-url proxy
@@ -471,6 +488,7 @@ func main() {
 		NotifySlackLlmEndpoint:   strings.TrimSpace(*slackLlmEndpoint),
 		NotifySlackLlmModel:      strings.TrimSpace(*slackLlmModel),
 		NotifySlackLlmToken:      strings.TrimSpace(*slackLlmToken),
+		NotifySlackLlmTimeout:    slackLlmTimeoutDur,
 		NotifyFilters:            strings.TrimSpace(*notifyFilters),
 		NotifyThreadStore:        notifyThreads,
 		AutoRerunKinds:           strings.Split(*autoRerunKindsFlag, ","),

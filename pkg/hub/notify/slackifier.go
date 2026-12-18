@@ -34,11 +34,15 @@ import (
 )
 
 const (
-	// DefaultSlackifierTimeout bounds one digest completion. It is
-	// independent of the notifier's delivery client (DefaultDeliverTimeout):
-	// a slow LLM must never consume Slack-delivery retry budget, and a hung
-	// LLM must never stall the notifier goroutine past the bound.
-	DefaultSlackifierTimeout = 8 * time.Second
+	// DefaultSlackifierTimeout bounds one digest completion (issue #652:
+	// 8s was tight for a real LLM behind a gateway; a slow-but-successful
+	// call failed open to the deterministic render, silently losing the
+	// digest). Overridable via Config.SlackLlmTimeout (SLACK_LLM_TIMEOUT /
+	// --slack-llm-timeout). It is independent of the notifier's delivery
+	// client (DefaultDeliverTimeout): a slow LLM must never consume
+	// Slack-delivery retry budget, and a hung LLM must never stall the
+	// notifier goroutine past the bound.
+	DefaultSlackifierTimeout = 15 * time.Second
 	// slackifierTriggerRunes is the rune threshold above which a planner
 	// turn summary is a digest candidate (long turns bury the signal).
 	slackifierTriggerRunes = 800
@@ -362,7 +366,7 @@ func (n *Notifier) slackifierDigest(ctx context.Context, summary, verdict string
 		systemPrompt = auditSlackifierSystemPrompt
 		userPrefix = auditSlackifierUserPromptPrefix
 	}
-	ctx, cancel := context.WithTimeout(ctx, DefaultSlackifierTimeout)
+	ctx, cancel := context.WithTimeout(ctx, n.llmTimeout)
 	defer cancel()
 	body, err := json.Marshal(map[string]any{
 		"model": n.llmModel,
