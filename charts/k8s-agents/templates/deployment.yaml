@@ -550,6 +550,15 @@ spec:
             - name: SLACK_USER_MAP
               value: {{ .userMap | quote }}
             {{- end }}
+            {{- /* Issue #657: Slack reaction shortcode→action mapping for the
+                   listener (SLACK_REACTION_ACTIONS); plaintext value,
+                   gated on appTokenSecret like the userMap render (#608
+                   review): it only matters where the Socket Mode listener
+                   runs. Empty = binary built-in defaults, renders unset. */}}
+            {{- if and .appTokenSecret .reactionActions }}
+            - name: SLACK_REACTION_ACTIONS
+              value: {{ .reactionActions | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- /* Internal dispatch bearer (issues #532/#534): shared with the

@@ -158,6 +158,15 @@ spec:
             - name: SLACK_USER_MAP
               value: {{ .userMap | quote }}
             {{- end }}
+            {{- /* Issue #657: the reaction shortcode→action mapping
+                   (SLACK_REACTION_ACTIONS) only matters where the Socket
+                   Mode listener runs (the ingestor in the split topology),
+                   so it renders with appTokenSecret. Empty = binary
+                   built-in defaults, renders unset. */}}
+            {{- if and .appTokenSecret .reactionActions }}
+            - name: SLACK_REACTION_ACTIONS
+              value: {{ .reactionActions | quote }}
+            {{- end }}
             {{- end }}
             {{- /* Web-tier internal listener (issue #532): the ingestor
                    dispatches create/prompt to a web replica over this URL.
