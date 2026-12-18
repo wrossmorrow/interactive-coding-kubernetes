@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -516,7 +519,7 @@ func TestRootSummaryRehydrateRebuildsRootAfterRestart(t *testing.T) {
 	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	n.Start(ctx) // rehydrate + rebuild push are synchronous inside Start
+	n.Start(ctx) // rehydrate is synchronous inside Start; the rebuild push runs on the notifier goroutine
 
 	ups := waitForUpdates(t, stub, rootChatUpdatePath, 1)
 	if cnt := stub.countUpdates(rootChatUpdatePath); cnt != 1 {
@@ -678,6 +681,170 @@ func TestRootSummaryRehydrateInertWithoutBotToken(t *testing.T) {
 	expectNoUpdates(t, stub, rootChatUpdatePath)
 	if total := stub.totalRequests(); total != 0 {
 		t.Fatalf("inert rehydrate must not post anything, saw %d requests", total)
+	}
+}
+
+// ---------- replay horizon: the replay must not re-alert (issue #597 review) ----------
+
+// TestRehydrateReplayDoesNotReAlertPreRestartTail pins the replay horizon:
+// Subscribe(cursor) replays every event above the max root-summary ID —
+// including alert types (pr_review here) the previous process already
+// alerted on. Replayed events at or below the horizon maintain the tracker
+// but never re-alert; only events published after this process started flow
+// through the alert path.
+func TestRehydrateReplayDoesNotReAlertPreRestartTail(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	// The last root-summary event, then an alert-type tail after it (the
+	// window Subscribe replays on every restart).
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "First", "s1", false, false)})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "pr_review", Repo: "o/r",
+		Payload: prLifecyclePayload(9, "changes_requested", "Stale review", "rev1")})
+
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// The tracker rehydrated (synchronous List inside Start) but nothing
+	// posted: the replayed pr_review is pre-restart and must stay quiet.
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != "s1" {
+		t.Fatalf("rehydrated keys = %v, want [s1]", keys)
+	}
+
+	// A post-startup pr_review (a distinct PR, so distinct dedup keys) must
+	// alert; the event stream is ordered, so its arrival proves every
+	// replayed event was already consumed (and silently maintained).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_review", Repo: "o/r",
+		Payload: prLifecyclePayload(10, "approved", "Fresh review", "rev2")})
+	stub.waitForPosts(t, 1)
+
+	if total := stub.totalRequests(); total != 1 {
+		t.Fatalf("total requests = %d, want 1 (the replayed pre-restart pr_review must not re-alert)", total)
+	}
+	stub.mu.Lock()
+	text, _ := stub.bodies[0]["text"].(string)
+	stub.mu.Unlock()
+	if !strings.Contains(text, "pull/10") {
+		t.Errorf("the only post is the post-startup review: %q", text)
+	}
+	if strings.Contains(text, "pull/9") {
+		t.Errorf("replayed pre-restart review leaked into a post: %q", text)
+	}
+}
+
+// TestRehydrateDoesNotRerootPreRestartPlannerSession covers the second half
+// of the replay-horizon finding: a planner_session_started replayed from the
+// pre-restart tail must not re-run rootPlannerSession (the in-memory thread
+// store lost the mapping on restart, so a second root would post). Tracker
+// seeding for the replayed session still happens, and genuinely new planner
+// sessions still root.
+func TestRehydrateDoesNotRerootPreRestartPlannerSession(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "pl-1",
+		Payload: plannerSessionStartedPayload("pl-1", "plan the work", "o/r")})
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now) // mapping lost on restart
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// A post-startup planner session roots exactly once (its arrival
+	// synchronizes past the replayed pl-1 event).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "pl-2",
+		Payload: plannerSessionStartedPayload("pl-2", "plan two", "o/r")})
+	waitForMapping(t, threads, "pl-2", "C1", tsAt(1))
+
+	if total := stub.totalRequests(); total != 1 {
+		t.Fatalf("total requests = %d, want 1 (the replayed planner session must not re-root)", total)
+	}
+	stub.mu.Lock()
+	text, _ := stub.bodies[0]["text"].(string)
+	stub.mu.Unlock()
+	if !strings.Contains(text, "plan two") {
+		t.Errorf("the only root is the post-startup planner: %q", text)
+	}
+	// The replayed session was still applied to the tracker (seeding).
+	n.summaries.mu.Lock()
+	_, seeded := n.summaries.sessions["pl-1"]
+	n.summaries.mu.Unlock()
+	if !seeded {
+		t.Error("replayed planner_session_started must still seed the tracker")
+	}
+}
+
+// TestStartDoesNotBlockOnUnreachableSlack pins the startup-availability
+// finding: the rebuild pushes run on the notifier goroutine under a bounded
+// deadline, so a stalled chat.update (unreachable Slack) never delays Start's
+// return — the HTTP listener binds — and the run loop resumes after the push
+// loop completes.
+func TestStartDoesNotBlockOnUnreachableSlack(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "First", "s1", false, false)})
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A Slack stub whose FIRST request (the rebuild push) stalls until the
+	// test releases it: with the pushes back on the Start critical path this
+	// test would hang.
+	gate := make(chan struct{})
+	received := make(chan map[string]any, 8)
+	var stall sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		stall.Do(func() { <-gate })
+		body, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(body, &parsed)
+		received <- parsed
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true,"channel":"C1","ts":"100.0001"}`)
+	}))
+	defer srv.Close()
+
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startDone := make(chan struct{})
+	go func() {
+		n.Start(ctx)
+		close(startDone)
+	}()
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		close(gate) // release the stalled handler so srv.Close can finish
+		t.Fatal("Start blocked on the stalled rebuild push")
+	}
+
+	// Release the stalled push, then a live event drives the next update:
+	// the notifier goroutine resumed after the push loop and streams.
+	close(gate)
+	select {
+	case first := <-received:
+		if text, _ := first["text"].(string); !strings.Contains(text, "#5") {
+			t.Errorf("rebuild push = %q, want the rehydrated bullet", text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rebuild push never arrived")
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(6, "Sixth", "s1", false, false)})
+	select {
+	case second := <-received:
+		if text, _ := second["text"].(string); !strings.Contains(text, "Sixth") {
+			t.Errorf("post-push update = %q, want the live bullet appended", text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run loop never resumed after the rebuild pushes")
 	}
 }
 

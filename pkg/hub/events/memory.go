@@ -142,7 +142,11 @@ func (l *MemoryEventLog) List(ctx context.Context, f EventFilter) ([]Event, erro
 		out = append(out, ev)
 	}
 	if f.Limit > 0 && len(out) > f.Limit {
-		out = out[:f.Limit]
+		if f.Newest {
+			out = out[len(out)-f.Limit:]
+		} else {
+			out = out[:f.Limit]
+		}
 	}
 	return out, nil
 }

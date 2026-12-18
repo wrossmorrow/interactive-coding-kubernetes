@@ -23,12 +23,18 @@ type Event struct {
 
 // EventFilter narrows EventLog.List: zero fields match everything; After is
 // an exclusive cursor; Limit <= 0 returns all matches (bounded by capacity).
+// Newest selects the most recent Limit matches — the tail of the matching
+// set, still returned in ascending ID order — instead of the oldest ones;
+// it is ignored when Limit <= 0. Newest turns the read into a newest-first
+// query (id DESC, reversed) so a caller only interested in the current tail
+// never pages through the entire retained history.
 type EventFilter struct {
 	Type      string
 	Repo      string
 	SessionID string
 	After     string
 	Limit     int
+	Newest    bool
 }
 
 // EventLog is a publishable, replayable event stream.
@@ -44,6 +50,7 @@ type EventLog interface {
 	// an unparseable cursor returns an error and the caller decides the
 	// fallback. Live fan-out after replay remains drop-on-slow.
 	Subscribe(ctx context.Context, afterCursor string) (<-chan Event, error)
-	// List returns buffered events matching f in ascending ID order.
+	// List returns buffered events matching f in ascending ID order
+	// (f.Newest selects the most recent Limit matches first).
 	List(ctx context.Context, f EventFilter) ([]Event, error)
 }

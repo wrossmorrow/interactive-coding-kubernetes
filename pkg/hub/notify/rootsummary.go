@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 )
@@ -58,13 +59,22 @@ var rootSummaryEventTypes = []string{
 
 // rootReplayEventLimit caps the startup replay (issue #597): at most this
 // many most-recent events per root-summary event type are fetched (the
-// newest window, via forward pagination — EventFilter.Limit alone would keep
-// the oldest). The scale mirrors the tracker's eviction caps
-// (maxRootSummaries sessions / maxRootBullets bullets), so the replay covers
-// any state the tracker can still hold; a still-valid thread mapping
-// (DefaultThreadTTL < events.DefaultRetentionTTL) implies its seeding events
-// are inside the window.
+// newest window, via EventFilter.Newest — a forward page would read every
+// retained row of the type to find it). The scale mirrors the tracker's
+// eviction caps (maxRootSummaries sessions / maxRootBullets bullets), so the
+// replay covers any state the tracker can still hold; a still-valid thread
+// mapping (DefaultThreadTTL < events.DefaultRetentionTTL) implies its seeding
+// events are inside the window.
 const rootReplayEventLimit = maxRootSummaries + maxRootBullets
+
+// rootRehydrateTimeout bounds the startup rehydrate phase (the replay horizon
+// capture and the per-type Lists) and the rebuilt-root push loop (issue #597
+// review): the rehydrate reads are indexed and O(limit), so the deadline only
+// bites on a broken event store or unreachable Slack — neither of which may
+// stall hub startup. Roots missed under the deadline self-heal on the next
+// event (updateRoot re-renders a body whose push failed); the push loop runs
+// on the notifier goroutine, never on the hub-startup critical path.
+const rootRehydrateTimeout = 15 * time.Second
 
 // rootBullet is one issue line in a planner session's root summary: the
 // ordered list entry for a planned issue plus the state the notifier last
@@ -530,16 +540,18 @@ func (n *Notifier) applyRootEvent(ev events.Event) string {
 
 // rehydrateRootSummaries rebuilds the tracker from the persisted event log
 // at startup (issue #597): the most recent events of each root-summary type
-// (rootReplayEventLimit each, newest window) are merged in global ascending
-// event-ID order — interleaving matters (a post-merge session_updated must
-// not stomp the ✅, a pr_merged must arrive after its issue_created /
-// solve_started) — and fed through applyRootEvent, the same mutation the
-// live path uses. Returns the max replayed cursor for the subsequent
-// Subscribe: eventLog.Subscribe(ctx, cursor) replays buffered events after
-// the cursor then streams live, so no event between the List and the
-// Subscribe is lost or double-applied (the note* upserts are idempotent per
-// repo#N regardless). Returns an error when any List fails; the caller logs
-// it once and falls back to the pre-#597 live-only behavior.
+// (rootReplayEventLimit each, newest-first List) are merged in global
+// ascending event-ID order — interleaving matters (a post-merge
+// session_updated must not stomp the ✅, a pr_merged must arrive after its
+// issue_created / solve_started) — and fed through applyRootEvent, the same
+// mutation the live path uses. Returns the max replayed cursor for the
+// subsequent Subscribe: eventLog.Subscribe(ctx, cursor) replays buffered
+// events after the cursor then streams live, so no event between the List
+// and the Subscribe is lost or double-applied (the note* upserts are
+// idempotent per repo#N regardless); the caller anchors the alert path at
+// the live tail (its replay horizon) so the replay only maintains the
+// tracker. Returns an error when any List fails; the caller logs it once and
+// falls back to the pre-#597 live-only behavior.
 func (n *Notifier) rehydrateRootSummaries(ctx context.Context) (string, error) {
 	var evs []events.Event
 	for _, typ := range rootSummaryEventTypes {
@@ -563,30 +575,13 @@ func (n *Notifier) rehydrateRootSummaries(ctx context.Context) (string, error) {
 }
 
 // listRecentRootEvents returns the most recent events of one type in
-// ascending ID order, at most rootReplayEventLimit of them: it pages
-// forward with the After cursor, keeping only the newest window, because
-// EventFilter.Limit alone (ascending, oldest-first) would keep the oldest
-// events and strand the current state on a log longer than the limit.
+// ascending ID order, at most rootReplayEventLimit of them. The newest-first
+// selection (EventFilter.Newest) is a single tail read per type — O(limit)
+// on every boot; paging forward through the ascending log to find the newest
+// window would read every retained row of the type (the full retention
+// window) before the listener binds (issue #597 review).
 func (n *Notifier) listRecentRootEvents(ctx context.Context, typ string) ([]events.Event, error) {
-	var window []events.Event
-	after := ""
-	for {
-		batch, err := n.eventLog.List(ctx, events.EventFilter{Type: typ, After: after, Limit: rootReplayEventLimit})
-		if err != nil {
-			return nil, err
-		}
-		if len(batch) == 0 {
-			return window, nil
-		}
-		window = append(window, batch...)
-		if over := len(window) - rootReplayEventLimit; over > 0 {
-			window = window[over:]
-		}
-		after = batch[len(batch)-1].ID
-		if len(batch) < rootReplayEventLimit {
-			return window, nil
-		}
-	}
+	return n.eventLog.List(ctx, events.EventFilter{Type: typ, Newest: true, Limit: rootReplayEventLimit})
 }
 
 // updateRoot pushes the current summary body of one planner session to its
