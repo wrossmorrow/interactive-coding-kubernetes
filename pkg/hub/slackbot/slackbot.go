@@ -754,19 +754,24 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 	}
 	// Issue #664: the root posts the same "*Issue Planning* — <prompt> —
 	// <repo>" header the root-summary tracker's chat.update refresh renders
-	// (shared helper, so the two paths cannot drift). The stored session
-	// name keeps the "Slack /plan: <prompt>" token (the origin guards and
-	// the hub UI key on it); only the rendered header changes.
+	// (shared helper, so the two paths cannot drift). The tracker can only
+	// re-derive the prompt from the stored session name, so both render from
+	// the SAME one-line prompt line: oneLine(prompt, notify.SlackPlanPromptCap)
+	// goes into the posted header AND into the stored name ("Slack /plan: " +
+	// the line — keeping the token the origin guards and the hub UI key on).
+	// The caps must match the helper's prompt cap or long prompts would make
+	// the first chat.update rewrite the root.
+	promptLine := oneLine(prompt, notify.SlackPlanPromptCap)
 	rootChannel, rootTS, err := l.postChat(ctx, map[string]any{
 		"channel": l.channel,
-		"text":    notify.SlackPlanRootHeader(prompt, repo),
+		"text":    notify.SlackPlanRootHeader(promptLine, repo),
 	})
 	if err != nil {
 		l.logf("slackbot: /plan root post failed: %v", err)
 		l.replyEphemeral(ctx, sp, "could not start planning: "+err.Error())
 		return
 	}
-	name := "Slack /plan: " + oneLine(prompt, 60)
+	name := "Slack /plan: " + promptLine
 	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner", Origin: hub.DispatchOriginSlack})
 	if err != nil {
 		l.logf("slackbot: /plan session create failed for %s: %v", repo, err)

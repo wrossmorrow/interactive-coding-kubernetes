@@ -595,24 +595,44 @@ func (n *Notifier) handle(ctx context.Context, ev events.Event, replayed bool) {
 const auditSessionNamePrefix = "Pre-release audit"
 
 // slackPlanNamePrefix is the session-name marker slackbot.runPlan uses
-// ("Slack /plan: <prompt>"): a secondary origin guard for the /plan path
-// (a Slack-originated session is never rooted by the notifier — slackbot
-// owns its root message) and the name guard for the shared /plan root
-// header (SlackPlanRootHeader, issue #664).
+// ("Slack /plan: <prompt>"): a deliberately loose secondary origin guard
+// for the /plan path (a Slack-originated session is never rooted by the
+// notifier — slackbot owns its root message; a loose match only fails safe).
+// Rendering paths key on the stricter isSlackPlanName (delimiter required).
 const slackPlanNamePrefix = "Slack /plan"
+
+// SlackPlanPromptCap caps the prompt line in a Slack /plan root header
+// (200 runes — the existing cap for the paths this replaces) and in the
+// prompt slackbot.runPlan embeds in the stored session name
+// ("Slack /plan: " + oneLine(prompt, SlackPlanPromptCap)). The two caps
+// must match: the root-summary tracker re-derives the header prompt from
+// the stored name, so a larger cap on the posted header would make the
+// first chat.update visibly rewrite the root (issue #664).
+const SlackPlanPromptCap = 200
+
+// isSlackPlanName reports whether a session name is a genuine Slack /plan
+// stored name: the exact prefix or "Slack /plan: <prompt>". The delimiter
+// is required so a UI-created session named e.g. "Slack /planetarium"
+// renders through the generic name branch instead of having the first 11
+// runes stripped as the internal token (issue #664 review).
+func isSlackPlanName(name string) bool {
+	return name == slackPlanNamePrefix || strings.HasPrefix(name, slackPlanNamePrefix+":")
+}
 
 // SlackPlanRootHeader renders the top-of-thread header for a Slack /plan
 // planner root (issue #664), shared by slackbot.runPlan's initial post and
-// the root-summary tracker's chat.update refresh so the two cannot drift:
-// "*Issue Planning* — <prompt> — <repo>". The internal session-name token
-// ("Slack /plan") never appears; "Issue Planning" replaces it in bold and
-// the prompt and repo follow unbolded. Empty segments are omitted (the
-// " — <repo>" segment when the repo is empty). Both dynamic values are
-// escape-then-capped — the existing rules for the paths this replaces
-// (200 runes for the prompt, 256 for the repo) — before the controlled
-// mrkdwn markers are inserted.
+// the root-summary tracker's chat.update refresh — both feed it the same
+// one-line, SlackPlanPromptCap-capped prompt and stored-name-accurate repo,
+// so the two cannot drift: "*Issue Planning* — <prompt> — <repo>". The
+// internal session-name token ("Slack /plan") never appears; "Issue
+// Planning" replaces it in bold and the prompt and repo follow unbolded.
+// Empty segments are omitted (the " — <repo>" segment when the repo is
+// empty). The prompt is flattened and capped (SlackPlanPromptCap) before
+// escaping; the repo is escaped before its 256-rune cap — the existing
+// rules for the paths this replaces — before the controlled mrkdwn markers
+// are inserted.
 func SlackPlanRootHeader(prompt, repo string) string {
-	promptEsc := slackEscape(oneLine(strings.TrimSpace(prompt), 200))
+	promptEsc := slackEscape(oneLine(strings.TrimSpace(prompt), SlackPlanPromptCap))
 	repoEsc := oneLine(slackEscape(strings.TrimSpace(repo)), 256)
 	h := "*Issue Planning*"
 	if promptEsc != "" {

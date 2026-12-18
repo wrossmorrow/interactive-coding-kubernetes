@@ -631,6 +631,45 @@ func TestPlanHappyPath(t *testing.T) {
 	}
 }
 
+// TestPlanLongPromptHeaderMatchesStoredName pins the cap reconciliation
+// from the issue #664 review: slackbot renders the root header from the
+// same one-line, SlackPlanPromptCap-capped prompt line it stores in the
+// session name, so the root-summary tracker — which can only re-derive the
+// prompt from the stored name — re-renders the exact header on its first
+// chat.update instead of visibly rewriting the root for long prompts.
+func TestPlanLongPromptHeaderMatchesStoredName(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{nextSession: "sess-42"}
+	th := newMemThreads()
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, "U1")
+
+	prompt := strings.Repeat("fix the flaky test ", 15) // 285 runes > the cap
+	payload := slashPayloadFor("U1", "/plan", "o/r "+prompt, "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-plan-long", payload)
+
+	waitFor(t, "planner session creation", func() bool {
+		creates, _ := d.snapshot()
+		return len(creates) == 1
+	})
+	creates, _ := d.snapshot()
+	promptLine := oneLine(prompt, notify.SlackPlanPromptCap)
+	if want := "Slack /plan: " + promptLine; creates[0].Name != want {
+		t.Fatalf("create name = %q, want %q", creates[0].Name, want)
+	}
+	posts := slack.snapshot()
+	if len(posts) == 0 {
+		t.Fatal("no root post")
+	}
+	// The posted header must be renderable from the stored name's prompt
+	// line alone: re-deriving the prompt via the tracker's parse (strip
+	// "Slack /plan: ") must yield byte-identical text.
+	if want := notify.SlackPlanRootHeader(strings.TrimSpace(strings.TrimPrefix(creates[0].Name, "Slack /plan: ")), "o/r"); posts[0].Text != want {
+		t.Fatalf("root post text = %q, want %q — the header must equal the tracker's re-render from the stored name", posts[0].Text, want)
+	}
+}
+
 func TestPlanWaitsForDaemonThenPrompts(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)

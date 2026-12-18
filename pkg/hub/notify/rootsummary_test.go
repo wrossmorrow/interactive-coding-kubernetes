@@ -1151,6 +1151,59 @@ func TestSlackPlanRootHeader(t *testing.T) {
 	}
 }
 
+// TestSlackPlanSeedPreservesStoredName pins the cap reconciliation from
+// the issue #664 review: slackbot.runPlan stores "Slack /plan: " + up to
+// SlackPlanPromptCap prompt runes and posts the header from that same line,
+// so the seed must keep the stored name intact (not re-cap it at the
+// generic 200 runes) or the first chat.update would re-render a truncated
+// prompt and visibly rewrite the root for long prompts.
+func TestSlackPlanSeedPreservesStoredName(t *testing.T) {
+	s := newRootSummary()
+	promptLine := strings.Repeat("p", SlackPlanPromptCap)
+	s.noteSessionStarted("s1", "Slack /plan: "+promptLine, "o/r")
+	s.noteIssueCreated("s1", "o/r", 7, "", "Do the thing")
+	text, changed := s.render("s1")
+	if !changed {
+		t.Fatal("render after issue_created = unchanged, want changed")
+	}
+	want := "*Issue Planning* \u2014 " + promptLine + " \u2014 o/r\n"
+	if !strings.HasPrefix(text, want) {
+		t.Errorf("header = %q, want the stored-name prompt seeded intact (%q prefix)", text, want)
+	}
+}
+
+// TestSlackPlanHeaderRequiresDelimiter pins the issue #664 review finding:
+// the header branch keys on the genuine "Slack /plan[: ...]" stored-name
+// form, so a UI-created session merely starting with "Slack /plan" (e.g.
+// "Slack /planetarium") renders through the generic name branch instead of
+// having the prefix runes stripped as the internal token.
+func TestSlackPlanHeaderRequiresDelimiter(t *testing.T) {
+	for _, name := range []string{"Slack /planetarium", "Slack /planner"} {
+		s := newRootSummary()
+		s.noteSessionStarted("s1", name, "o/r")
+		s.noteIssueCreated("s1", "o/r", 7, "", "Do the thing")
+		text, changed := s.render("s1")
+		if !changed {
+			t.Fatalf("render after issue_created for %q = unchanged, want changed", name)
+		}
+		want := "*" + name + "* \u2014 o/r\n"
+		if !strings.HasPrefix(text, want) {
+			t.Errorf("header for %q = %q, want the generic name branch %q", name, text, want)
+		}
+	}
+	// The genuine stored-name forms still take the /plan branch.
+	for _, name := range []string{"Slack /plan: do the thing", "Slack /plan"} {
+		if !isSlackPlanName(name) {
+			t.Errorf("isSlackPlanName(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"Slack /planetarium", "not a plan", ""} {
+		if isSlackPlanName(name) {
+			t.Errorf("isSlackPlanName(%q) = true, want false", name)
+		}
+	}
+}
+
 // TestRootSummarySlackPlanRootHeader pins issue #664 end to end: a Slack
 // /plan session (stored name "Slack /plan: <prompt>") seeded via
 // planner_session_started and given a bullet renders its chat.update body
