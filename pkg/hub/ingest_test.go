@@ -701,6 +701,114 @@ func TestDaemonFlushPreservesIssueNumbers(t *testing.T) {
 	})
 }
 
+// TestDaemonFlushCannotForgeSubmittedDrafts verifies hub ownership of the
+// planner draft-submission ledger (issue #594): SubmittedDrafts is written
+// solely by the hub, so a daemon flush carrying a non-empty submitted_drafts
+// array must never replace or forge an existing hub ledger, and a first flush
+// with no stored metadata must not seed the ledger from daemon input.
+func TestDaemonFlushCannotForgeSubmittedDrafts(t *testing.T) {
+	t.Parallel()
+	flush := func(t *testing.T, seed sessions.Metadata, body map[string]any) sessions.Metadata {
+		t.Helper()
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seed.SessionID != "" {
+			seedSessionMeta(t, store, seed)
+		}
+
+		srv := hub.NewServer(hub.Config{
+			Store: store,
+			TokenLookup: func(id string) (string, bool) {
+				if id == seed.SessionID {
+					return "tok-drafts", true
+				}
+				return "", false
+			},
+		})
+		ts := httptest.NewServer(srv.Routes())
+		defer ts.Close()
+
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+seed.SessionID+"/objects/metadata.json", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer tok-drafts")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ingest status = %d", resp.StatusCode)
+		}
+
+		gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got sessions.Metadata
+		_ = json.Unmarshal(gotBytes, &got)
+		return got
+	}
+
+	forged := map[string]any{
+		"submitted_drafts": []map[string]any{
+			{"title": "forged draft", "issue_number": 999, "html_url": "https://example.invalid/forged", "solve_dispatched": true},
+		},
+	}
+
+	t.Run("flush cannot replace an existing hub ledger", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "sess-drafts-a",
+			SessionKind: sessions.KindPlanner,
+			Status:      sessions.StatusActive,
+			Repo:        "owner/name",
+			SubmittedDrafts: []sessions.SubmittedDraft{
+				{Title: "Draft A", IssueNumber: 100, SolveDispatched: true},
+			},
+		}
+		body := map[string]any{
+			"session_id":   seed.SessionID,
+			"session_kind": "planner",
+			"status":       "active",
+			"repo":         "owner/name",
+		}
+		for k, v := range forged {
+			body[k] = v
+		}
+		got := flush(t, seed, body)
+		if len(got.SubmittedDrafts) != 1 || got.SubmittedDrafts[0].IssueNumber != 100 {
+			t.Fatalf("SubmittedDrafts = %+v, want the hub ledger entry #100", got.SubmittedDrafts)
+		}
+		if got.SubmittedDrafts[0].Title != "Draft A" || got.SubmittedDrafts[0].SolveDispatched != true {
+			t.Fatalf("SubmittedDrafts[0] = %+v, want Title=\"Draft A\" SolveDispatched=true", got.SubmittedDrafts[0])
+		}
+	})
+
+	t.Run("first flush cannot seed a ledger from daemon input", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "sess-drafts-b",
+			SessionKind: sessions.KindPlanner,
+			Status:      sessions.StatusActive,
+			Repo:        "owner/name",
+		}
+		body := map[string]any{
+			"session_id":   seed.SessionID,
+			"session_kind": "planner",
+			"status":       "active",
+			"repo":         "owner/name",
+		}
+		for k, v := range forged {
+			body[k] = v
+		}
+		got := flush(t, seed, body)
+		if len(got.SubmittedDrafts) != 0 {
+			t.Fatalf("SubmittedDrafts = %+v, want empty (hub must not accept daemon-seeded ledger)", got.SubmittedDrafts)
+		}
+	})
+}
+
 // TestDaemonFlushPreservesIssueRefs verifies the hub-side merge keeps the
 // repo-qualified issue_refs list across daemon flushes that carry none, so
 // cross-repo planner drafts are never detached by an idle flush (issue #399).
