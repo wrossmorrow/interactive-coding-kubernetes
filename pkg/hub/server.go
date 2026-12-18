@@ -885,7 +885,8 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 	normalized := s.normalizeSessions(ctx, metas)
 	// Repo-scope read filter (issue #583): sessions the user may not read
 	// drop off the board (and their unreadable cross-repo refs go with them).
-	normalized = s.visibleSessionMetas(ctx, ActorFromContext(ctx), normalized)
+	user := ActorFromContext(ctx)
+	normalized = s.visibleSessionMetas(ctx, user, normalized)
 	// Two board read paths (issue #520): the poller-backed RAM mirror
 	// (--role=all/ingestor, today's behavior) or the stateless, store-backed
 	// reader (--role=web: cards are built from shared BoardCacheStore
@@ -915,13 +916,16 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 	if !githubConfigured {
 		cards = boardViewFromCards(buildCards(normalized, nil))
 	}
+	cards = s.visibleBoardCards(ctx, user, cards)
+	latestTags = s.visibleRepoStringMap(ctx, user, latestTags)
+	tags = s.visibleBoardTags(ctx, user, tags)
 	writeJSON(w, http.StatusOK, boardResponse{
 		GeneratedAt:      time.Now().UTC().Format(time.RFC3339),
 		GitHubConfigured: githubConfigured,
 		Cards:            cards,
 		LatestTags:       latestTags,
 		Tags:             tags,
-		Deployments:      s.boardDeployments(ctx),
+		Deployments:      s.visibleBoardDeployments(ctx, user, s.boardDeployments(ctx)),
 	})
 }
 
@@ -1088,9 +1092,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	// Repo-scope write gate (issue #583): creating against a repo needs
 	// PermWrite+ on it; a repo-less create is allowed (the caller becomes
-	// the session's Author, which gates later repo-less writes).
-	if !s.requireRepoWrite(w, r, req.Repo) {
-		return
+	// the session's Author, which gates later repo-less writes). The
+	// trusted internal dispatch path (Slack /plan, ingestor dispatch)
+	// carries no per-user identity — the dispatcher enforced repo scope —
+	// so it is exempt; browser requests always carry proxy-headers identity.
+	if trusted, _ := r.Context().Value(internalDispatchTrustedKey{}).(bool); !trusted {
+		if !s.requireRepoWrite(w, r, req.Repo) {
+			return
+		}
 	}
 	if req.Toolchain == "" {
 		if req.Kind == sessions.KindAnalyst {

@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -170,7 +171,13 @@ func (s *Server) requireSessionWrite(w http.ResponseWriter, r *http.Request, met
 func (s *Server) guardSessionWrite(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.enforceAuthz {
-			if meta, err := s.state.Get(r.Context(), r.PathValue("id")); err == nil && meta != nil {
+			meta, err := s.state.Get(r.Context(), r.PathValue("id"))
+			if err != nil {
+				if !errors.Is(err, sessions.ErrNotFound) {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session store unavailable"})
+					return
+				}
+			} else if meta != nil {
 				if !s.requireSessionWrite(w, r, meta) {
 					return
 				}
@@ -261,19 +268,81 @@ func (s *Server) authorizeEgressDecision(w http.ResponseWriter, r *http.Request,
 	return false
 }
 
+// visibleBoardCards filters board cards down to repos the user may read
+// (issue #583). Repo-less cards are built purely from normalized, which was
+// already filtered by visibleSessionMetas.
+func (s *Server) visibleBoardCards(ctx context.Context, user string, cards []BoardCard) []BoardCard {
+	if !s.enforceAuthz {
+		return cards
+	}
+	out := make([]BoardCard, 0, len(cards))
+	for _, c := range cards {
+		repo := strings.TrimSpace(c.Repo)
+		if repo == "" || s.canReadRepo(ctx, user, repo) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// visibleRepoStringMap filters a repo-keyed string map down to repos the user
+// may read.
+func (s *Server) visibleRepoStringMap(ctx context.Context, user string, m map[string]string) map[string]string {
+	if !s.enforceAuthz || len(m) == 0 {
+		return m
+	}
+	out := make(map[string]string, len(m))
+	for repo, val := range m {
+		if s.canReadRepo(ctx, user, repo) {
+			out[repo] = val
+		}
+	}
+	return out
+}
+
+// visibleBoardTags filters per-repo board tags down to repos the user may read.
+func (s *Server) visibleBoardTags(ctx context.Context, user string, m map[string][]BoardRelease) map[string][]BoardRelease {
+	if !s.enforceAuthz || len(m) == 0 {
+		return m
+	}
+	out := make(map[string][]BoardRelease, len(m))
+	for repo, rels := range m {
+		if s.canReadRepo(ctx, user, repo) {
+			out[repo] = rels
+		}
+	}
+	return out
+}
+
+// visibleBoardDeployments filters per-repo board deployment summaries down to
+// repos the user may read (empty-repo entries are admin-only).
+func (s *Server) visibleBoardDeployments(ctx context.Context, user string, m map[string][]DeploymentSummary) map[string][]DeploymentSummary {
+	if !s.enforceAuthz || len(m) == 0 {
+		return m
+	}
+	out := make(map[string][]DeploymentSummary, len(m))
+	for repo, deps := range m {
+		r := strings.TrimSpace(repo)
+		if (r == "" && s.authzIsAdmin(user)) || (r != "" && s.canReadRepo(ctx, user, r)) {
+			out[repo] = deps
+		}
+	}
+	return out
+}
+
 // filterEventsForUser wraps an SSE event channel so events carrying a repo
-// (or a SessionID resolvable to a repo-owning session) are only forwarded
-// to subscribers with PermRead+ on that repo. Repo-less events (cluster
-// level, board pings) pass through unchanged. Resolution stays cheap: the
-// sessionID→repo map is resolved once per subscription and permission
-// lookups hit the authorizer's own TTL cache.
+// (or a SessionID resolvable through state) are only forwarded to subscribers
+// authorized to see them: PermRead+ for repo-owning sessions/events, or
+// Author/admin for repo-less sessions. Events with neither Repo nor SessionID
+// (cluster pings, board_updated) pass through unchanged. Resolution is cached
+// per subscription once resolved.
 func (s *Server) filterEventsForUser(ctx context.Context, in <-chan events.Event, user string) <-chan events.Event {
 	out := make(chan events.Event, 16)
 	go func() {
 		defer close(out)
-		repoCache := make(map[string]string)
+		metaCache := make(map[string]*sessions.Metadata)
 		for ev := range in {
-			if repo := s.eventRepoForFilter(ctx, ev, repoCache); repo != "" && !s.canReadRepo(ctx, user, repo) {
+			if !s.eventVisibleTo(ctx, user, ev, metaCache) {
 				continue
 			}
 			select {
@@ -286,25 +355,24 @@ func (s *Server) filterEventsForUser(ctx context.Context, in <-chan events.Event
 	return out
 }
 
-// eventRepoForFilter resolves the repo gating an SSE event: the event's own
-// Repo field, else the repo of the session its SessionID names (resolved
-// through the state layer and memoized in repoCache). "" means no repo —
-// pass the event through.
-func (s *Server) eventRepoForFilter(ctx context.Context, ev events.Event, repoCache map[string]string) string {
+// eventVisibleTo reports whether user may receive ev on SSE.
+func (s *Server) eventVisibleTo(ctx context.Context, user string, ev events.Event, metaCache map[string]*sessions.Metadata) bool {
 	if repo := strings.TrimSpace(ev.Repo); repo != "" {
-		return repo
+		return s.canReadRepo(ctx, user, repo)
 	}
 	sid := strings.TrimSpace(ev.SessionID)
 	if sid == "" {
-		return ""
+		return true
 	}
-	if repo, ok := repoCache[sid]; ok {
-		return repo
+	meta, cached := metaCache[sid]
+	if !cached {
+		loaded, err := s.state.Get(ctx, sid)
+		if err != nil || loaded == nil {
+			// Fail closed (without caching) on ErrNotFound or transient errors.
+			return false
+		}
+		meta = loaded
+		metaCache[sid] = meta
 	}
-	repo := ""
-	if meta, err := s.state.Get(ctx, sid); err == nil && meta != nil {
-		repo = strings.TrimSpace(meta.Repo)
-	}
-	repoCache[sid] = repo
-	return repo
+	return s.sessionVisibleTo(ctx, user, meta)
 }

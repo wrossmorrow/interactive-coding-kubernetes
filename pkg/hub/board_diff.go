@@ -49,6 +49,13 @@ func (s *Server) handleBoardPRDiff(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if s.enforceAuthz && !s.canReadRepo(r.Context(), ActorFromContext(r.Context()), repo) {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"configured": true,
+			"error":      "not found",
+		})
+		return
+	}
 	if s.githubAppTokenProvider == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"configured": false,

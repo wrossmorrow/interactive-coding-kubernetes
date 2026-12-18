@@ -3,6 +3,7 @@ package hub
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httputil"
@@ -17,8 +18,15 @@ func (s *Server) handleSessionProxy(w http.ResponseWriter, r *http.Request) {
 	if s.enforceAuthz {
 		// Repo-scope write gate (issue #583): resolve the session's repo and
 		// 403 before proxying anything. An unknown session falls through —
-		// the endpoint check below answers the canonical "not active" 409.
-		if meta, err := s.loadMetadata(r.Context(), id); err == nil && meta != nil {
+		// the endpoint check below answers the canonical "not active" 409 —
+		// while non-ErrNotFound store errors fail closed with 503.
+		meta, err := s.loadMetadata(r.Context(), id)
+		if err != nil {
+			if !errors.Is(err, sessions.ErrNotFound) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session store unavailable"})
+				return
+			}
+		} else if meta != nil {
 			if !s.requireSessionWrite(w, r, meta) {
 				return
 			}

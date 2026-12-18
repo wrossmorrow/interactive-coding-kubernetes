@@ -4,15 +4,18 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -476,5 +479,317 @@ func waitAuthzSubscribers(t *testing.T, s *Server, want int) {
 			t.Fatalf("subscriber count = %d, want %d", mem.Subscribers(), want)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// --- PR #600 review regression tests ---
+
+type authzErrStateStore struct {
+	inner state.SessionStateStore
+	err   error
+}
+
+func (e *authzErrStateStore) Get(context.Context, string) (*sessions.Metadata, error) {
+	return nil, e.err
+}
+func (e *authzErrStateStore) List(ctx context.Context) ([]sessions.Metadata, error) {
+	return e.inner.List(ctx)
+}
+func (e *authzErrStateStore) Save(ctx context.Context, meta *sessions.Metadata) error {
+	return e.inner.Save(ctx, meta)
+}
+func (e *authzErrStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	return e.inner.Update(ctx, id, fn)
+}
+func (e *authzErrStateStore) Close() error { return e.inner.Close() }
+
+type authzLiveSpawner struct {
+	endpoint string
+}
+
+func (authzLiveSpawner) Spawn(context.Context, SpawnSpec) (string, error) {
+	return "", context.DeadlineExceeded
+}
+func (l authzLiveSpawner) Endpoint(string) (string, bool)   { return l.endpoint, true }
+func (authzLiveSpawner) Running(string) bool                { return true }
+func (authzLiveSpawner) WaitExit(context.Context, string)   {}
+func (authzLiveSpawner) Stop(context.Context, string) error { return nil }
+func (authzLiveSpawner) CloseAll() error                    { return nil }
+
+type authzWorkloadSource []WorkloadStatus
+
+func (w authzWorkloadSource) Workloads() []WorkloadStatus { return w }
+
+func waitAuthzSettled(t *testing.T, s *Server, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m, err := s.state.Get(context.Background(), id)
+		if err == nil && m != nil && m.Status != sessions.StatusStarting {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session %s did not settle from starting", id)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRepoScopeInternalDispatchCreateAllowed(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+	s.internalDispatchToken = "disp-secret"
+
+	// Browser POST /api/sessions by a user without PermWrite on o/a stays 403.
+	code, _ := authzDo(t, base, http.MethodPost, "/api/sessions", "alice", `{"repo":"o/a","size":"small"}`)
+	if code != http.StatusForbidden {
+		t.Fatalf("browser POST /api/sessions as alice (read-only) = %d, want 403", code)
+	}
+
+	// In-process trusted dispatch carries no per-user HTTP identity and must succeed.
+	dc := NewDispatchClient(s, "", "")
+	meta, err := dc.CreateSession(context.Background(), DispatchCreateRequest{
+		Repo:   "o/a",
+		Kind:   string(sessions.KindPlanner),
+		Size:   "small",
+		Origin: DispatchOriginSlack,
+	})
+	if err != nil {
+		t.Fatalf("in-process DispatchClient.CreateSession error = %v", err)
+	}
+	if meta.Repo != "o/a" || meta.Status != sessions.StatusStarting {
+		t.Fatalf("in-process dispatch meta = %+v", meta)
+	}
+
+	// HTTP POST /internal/sessions with bearer token also carries no per-user identity and must succeed.
+	internalSrv := httptest.NewServer(s.InternalRoutes())
+	defer internalSrv.Close()
+	req, err := http.NewRequest(http.MethodPost, internalSrv.URL+"/internal/sessions", strings.NewReader(`{"repo":"o/a","kind":"planner","size":"small","prompt":"plan via http","origin":"slack"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer disp-secret")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("POST /internal/sessions status = %d body = %s, want 201", resp.StatusCode, string(b))
+	}
+	var httpMeta sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&httpMeta); err != nil {
+		t.Fatal(err)
+	}
+	waitAuthzSettled(t, s, meta.SessionID)
+	waitAuthzSettled(t, s, httpMeta.SessionID)
+}
+
+func TestRepoScopeGuardSessionWriteStoreErrorFailsClosed(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermWrite)
+	s, base := newAuthzTestServer(t, authz)
+	s.state = &authzErrStateStore{inner: s.state, err: errors.New("store down")}
+
+	code, body := authzDo(t, base, http.MethodPost, "/api/sessions/s-any/pause", "alice", "{}")
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/sessions/s-any/pause on store error = %d (%s), want 503", code, body)
+	}
+}
+
+func TestRepoScopeProxyStoreErrorFailsClosed(t *testing.T) {
+	t.Parallel()
+	var daemonHits atomic.Int32
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		daemonHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer daemon.Close()
+
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermWrite)
+	s, base := newAuthzTestServer(t, authz)
+	s.spawner = authzLiveSpawner{endpoint: daemon.URL}
+	s.state = &authzErrStateStore{inner: s.state, err: errors.New("store down")}
+
+	code, body := authzDo(t, base, http.MethodPost, "/s/s-any/api/cmd", "alice", `{"type":"prompt","message":"hi"}`)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /s/s-any/api/cmd on store error = %d (%s), want 503", code, body)
+	}
+	if daemonHits.Load() != 0 {
+		t.Fatalf("daemon proxy received %d hits on store error, want 0", daemonHits.Load())
+	}
+}
+
+func TestRepoScopeSSERepoLessSessionEvents(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	authz.set("bob", "o/b", PermRead)
+	s, base := newAuthzTestServer(t, authz, "root")
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-repoless", SessionKind: sessions.KindAnalyst, Status: sessions.StatusActive, Author: "alice",
+	})
+
+	alice := authzOpenSSE(t, base, "alice")
+	bob := authzOpenSSE(t, base, "bob")
+	root := authzOpenSSE(t, base, "root")
+	waitAuthzSubscribers(t, s, 3)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	publish := func(ev events.Event) {
+		t.Helper()
+		if _, err := s.eventLog.Publish(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(events.Event{Type: "session_updated", SessionID: "s-repoless", Payload: json.RawMessage(`{"type":"session_updated","session_id":"s-repoless"}`)})
+	publish(events.Event{Type: "board_updated", Payload: json.RawMessage(`{"type":"board_updated"}`)})
+
+	// alice (author) and root (admin) see the repo-less session event + ping.
+	if line := authzReadSSE(t, alice, 5*time.Second); !strings.Contains(line, "s-repoless") {
+		t.Fatalf("alice first event = %s, want s-repoless", line)
+	}
+	if line := authzReadSSE(t, alice, 5*time.Second); !strings.Contains(line, "board_updated") {
+		t.Fatalf("alice second event = %s, want board_updated", line)
+	}
+	if line := authzReadSSE(t, root, 5*time.Second); !strings.Contains(line, "s-repoless") {
+		t.Fatalf("root first event = %s, want s-repoless", line)
+	}
+	if line := authzReadSSE(t, root, 5*time.Second); !strings.Contains(line, "board_updated") {
+		t.Fatalf("root second event = %s, want board_updated", line)
+	}
+
+	// bob (neither author nor admin) must only see the repo-less board ping.
+	if line := authzReadSSE(t, bob, 5*time.Second); !strings.Contains(line, "board_updated") {
+		t.Fatalf("bob first event = %s, want board_updated (s-repoless leaked?)", line)
+	}
+	if line := authzReadSSE(t, bob, 300*time.Millisecond); line != "" {
+		t.Fatalf("bob leaked extra event: %s", line)
+	}
+}
+
+func TestRepoScopeBoardFiltersBacklogTagsAndDeployments(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+
+	mem := state.NewMemoryBoardCacheStore()
+	seedRepoAndIssue := func(repo string, issueNum int, tag string) {
+		issueBytes, err := json.Marshal(&IssueInfo{Number: issueNum, Title: "issue " + repo, State: "open", UpdatedAt: "2026-08-01T09:00:00Z"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.UpsertIssue(ctx, state.IssueCacheRecord{Repo: repo, Number: issueNum, State: "open", Data: issueBytes}); err != nil {
+			t.Fatal(err)
+		}
+		tagsBytes, err := json.Marshal([]BoardRelease{{Tag: tag, PublishedAt: "2026-08-01T09:00:00Z"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.UpsertRepo(ctx, state.RepoCacheRecord{Repo: repo, Tags: tagsBytes}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedRepoAndIssue("o/a", 1, "v1.0.0")
+	seedRepoAndIssue("o/b", 2, "v2.0.0")
+
+	s.boardReader = newBoardStoreReader(mem)
+	s.workloadSource = authzWorkloadSource{
+		{Repo: "o/a", Environment: "prod", ImageTag: "v1.0.0", Health: "healthy"},
+		{Repo: "o/b", Environment: "prod", ImageTag: "v2.0.0", Health: "healthy"},
+	}
+
+	code, body := authzGet(t, base, "/api/board", "alice")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d (%s)", code, body)
+	}
+	var got struct {
+		Cards       []BoardCard                    `json:"cards"`
+		LatestTags  map[string]string              `json:"latest_tags"`
+		Tags        map[string][]BoardRelease      `json:"tags"`
+		Deployments map[string][]DeploymentSummary `json:"deployments"`
+	}
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("decode /api/board: %v", err)
+	}
+	if len(got.Cards) != 1 || got.Cards[0].Repo != "o/a" {
+		t.Fatalf("board cards = %+v, want only o/a", got.Cards)
+	}
+	if len(got.LatestTags) != 1 || got.LatestTags["o/a"] != "v1.0.0" {
+		t.Fatalf("board latest_tags = %+v, want only o/a", got.LatestTags)
+	}
+	if len(got.Tags) != 1 || len(got.Tags["o/a"]) != 1 {
+		t.Fatalf("board tags = %+v, want only o/a", got.Tags)
+	}
+	if len(got.Deployments) != 1 || len(got.Deployments["o/a"]) != 1 {
+		t.Fatalf("board deployments = %+v, want only o/a", got.Deployments)
+	}
+}
+
+func TestRepoScopePRDiffAndReposFiltered(t *testing.T) {
+	t.Parallel()
+	var diffCalls atomic.Int32
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/installation/repositories":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"repositories": []map[string]any{
+					{"full_name": "o/a"},
+					{"full_name": "o/b"},
+					{"full_name": "o/c"},
+				},
+			})
+		case "/repos/o/b/pulls/7/files":
+			diffCalls.Add(1)
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"filename": "secret.go", "status": "modified", "additions": 1, "deletions": 0, "changes": 1},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gh.Close()
+
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/a", PermRead)
+	authz.set("bob", "o/b", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+	s.githubAPIBaseURL = gh.URL
+	s.githubAppTokenProvider = &GitHubAppTokenProvider{baseURL: gh.URL, cached: "tok", expiresAt: time.Now().Add(time.Hour)}
+
+	// Unreadable pr-diff must 404 before hitting GitHub.
+	if code, _ := authzGet(t, base, "/api/board/pr-diff?repo=o/b&pr=7", "alice"); code != http.StatusNotFound {
+		t.Fatalf("alice GET /api/board/pr-diff?repo=o/b&pr=7 = %d, want 404", code)
+	}
+	if diffCalls.Load() != 0 {
+		t.Fatalf("alice triggered %d GitHub pr-diff calls, want 0", diffCalls.Load())
+	}
+	if code, body := authzGet(t, base, "/api/board/pr-diff?repo=o/b&pr=7", "bob"); code != http.StatusOK || !strings.Contains(body, "secret.go") {
+		t.Fatalf("bob GET /api/board/pr-diff?repo=o/b&pr=7 = %d (%s), want 200 with secret.go", code, body)
+	}
+
+	// GET /api/repos filters installation repos down to readable ones.
+	code, body := authzGet(t, base, "/api/repos", "alice")
+	if code != http.StatusOK {
+		t.Fatalf("alice GET /api/repos = %d (%s), want 200", code, body)
+	}
+	var reposResp struct {
+		Repos []string `json:"repos"`
+	}
+	if err := json.Unmarshal([]byte(body), &reposResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(reposResp.Repos) != 1 || reposResp.Repos[0] != "o/a" {
+		t.Fatalf("alice GET /api/repos = %v, want [o/a]", reposResp.Repos)
 	}
 }

@@ -47,6 +47,16 @@ func (s *Server) handleRepos(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if s.enforceAuthz {
+		user := ActorFromContext(r.Context())
+		filtered := make([]string, 0, len(repos))
+		for _, repo := range repos {
+			if s.canReadRepo(r.Context(), user, repo) {
+				filtered = append(filtered, repo)
+			}
+		}
+		repos = filtered
+	}
 	writeJSON(w, http.StatusOK, reposResponse{
 		Configured: true,
 		Repos:      repos,
