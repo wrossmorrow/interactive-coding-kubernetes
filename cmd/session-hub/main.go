@@ -183,15 +183,7 @@ func main() {
 		log.Fatalf("--role=web with --github-webhook-secret requires --ingestor-url: web replicas run no local webhook handler, and deliveries acked locally would be silently discarded")
 	}
 
-	if mode := strings.ToLower(strings.TrimSpace(*authMode)); mode != "" && mode != "none" && mode != "proxy-headers" {
-		log.Fatalf("invalid --auth-mode=%q (want none or proxy-headers)", *authMode)
-	}
-	if p := strings.TrimSpace(*publicURL); p != "" {
-		u, err := url.Parse(p)
-		if err != nil || u.Scheme == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			log.Fatalf("invalid --public-url=%q (want an absolute http(s) URL like https://agents.example.com)", *publicURL)
-		}
-	}
+	validateAuthStartupFlags(*authMode, *publicURL)
 	// EgressGrant decision path (issue #389): mode + proctor-channel TTL are
 	// validated up front so a misconfigured install fails at startup rather
 	// than at the first approval. The patch default keeps today's behavior;
@@ -203,16 +195,10 @@ func main() {
 	if *k8sEgressGrantTTLDur < time.Second || *k8sEgressGrantTTLDur > proctorclient.MaxTTL {
 		log.Fatalf("invalid --k8s-egress-grant-ttl=%s (want 1s-%s per proctorclient.MaxTTL)", *k8sEgressGrantTTLDur, proctorclient.MaxTTL)
 	}
-	// Startup validation for the optional stateless token signing key: the
-	// raw bytes are used as-is (no decoding); non-empty but too short is a
-	// misconfiguration that must not silently degrade to per-process tokens.
-	// Whitespace-only values are treated as unset (nil key) so the guard and
-	// the key actually handed to hub.Config always agree — otherwise a
-	// short, predictable whitespace key would silently enable key mode.
-	signingKey := resolveTokenSigningKey(*tokenSigningKey)
-	if len(signingKey) > 0 && len(signingKey) < 32 {
-		log.Fatalf("invalid --token-signing-key: must be at least 32 bytes (raw bytes, no decoding) or empty")
-	}
+	// Startup validation for the optional stateless token signing key (see
+	// auth.go, issue #607): the raw bytes are used as-is (no decoding); a
+	// short non-empty value fails fast.
+	signingKey := resolveSigningKey(*tokenSigningKey)
 
 	stores := buildStores(storeOptions{
 		hubRole:               hubRole,
@@ -413,42 +399,13 @@ func main() {
 
 	githubAppTokenProvider := buildGitHubAppTokenProvider(*githubAppID, *githubInstallID, *githubKeyPath)
 
-	// Repo-scope fail-fast (issues #583/#584): refuse to boot misconfigured
-	// rather than run unenforced.
-	if err := validateRepoScopeFlags(*authRepoScope, *authMode, githubAppTokenProvider != nil); err != nil {
-		log.Fatalf("%v", err)
-	}
+	repoScopeAuthorizer := buildRepoScopeAuth(githubAppTokenProvider, *authRepoScope, *authMode, *authRepoCacheTTL)
 
-	// Repo-scope authorizer (issue #583/#584): one shared GitHub-backed
-	// authorizer for the hub HTTP/SSE gates and the Slack listener, or nil
-	// (AllowAll in the hub, allowlist-only in Slack) when the flag is off.
-	var repoScopeAuthorizer hub.RepoAuthorizer
-	if *authRepoScope {
-		repoScopeAuthorizer = hub.NewGitHubRepoAuthorizer(githubAppTokenProvider, "", *authRepoCacheTTL, 0)
-	}
+	authAdminUsers := parseUserList(*authAdminUsersFlag)
 
-	var authAdminUsers []string
-	for _, u := range strings.Split(*authAdminUsersFlag, ",") {
-		if u = strings.TrimSpace(u); u != "" {
-			authAdminUsers = append(authAdminUsers, u)
-		}
-	}
+	repoCacheTTL := resolveRepoCacheTTL(*repoCacheTTLFlag)
 
-	// Explicit 0 disables caching; a zero hub value defaults to 5m, so the
-	// disabled state is passed as an explicit negative sentinel.
-	var repoCacheTTL time.Duration
-	if *repoCacheTTLFlag != 0 {
-		repoCacheTTL = *repoCacheTTLFlag
-	} else {
-		repoCacheTTL = -time.Nanosecond
-	}
-
-	var authAllowedUsers []string
-	for _, u := range strings.Split(*authAllowedUsersFlag, ",") {
-		if u = strings.TrimSpace(u); u != "" {
-			authAllowedUsers = append(authAllowedUsers, u)
-		}
-	}
+	authAllowedUsers := parseUserList(*authAllowedUsersFlag)
 
 	// Slack thread correlation store (issue #505) + outbound notifier
 	// credential resolution (issue #504) live in slack.go (issue #606).
@@ -849,18 +806,6 @@ func buildK8sReadOnlySources(clientset *kubernetes.Clientset, eventNamespaces, d
 	}
 }
 
-// resolveTokenSigningKey normalizes the raw --token-signing-key value into
-// the bytes handed to hub.Config. A whitespace-only value is treated as unset
-// (nil key, i.e. legacy per-process tokens); any other value is used as raw
-// bytes without trimming or decoding, so the startup length guard and the
-// configured key always agree.
-func resolveTokenSigningKey(raw string) []byte {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	return []byte(raw)
-}
-
 // defaultHubBaseURL derives the sandbox-facing hub base URL when --hub-url is
 // unset: the internal listener in split mode (the only listener that serves
 // /internal/*, /mcp, /healthz and /readyz), otherwise the public --addr.
@@ -964,53 +909,6 @@ func addrPort(addr string) string {
 		return ""
 	}
 	return port
-}
-
-// buildGitHubAppTokenProvider constructs the GitHub App installation token
-// provider used both by GET /api/repos and (when polling is enabled) by the
-// PR wake-up watcher. It returns nil when the GitHub App config is absent or
-// unusable (UI works in free-text mode regardless); partial or invalid config
-// is reported as a warning and yields no provider.
-func buildGitHubAppTokenProvider(appID, installID, keyPath string) hub.TokenProvider {
-	appID = strings.TrimSpace(appID)
-	installID = strings.TrimSpace(installID)
-	keyPath = strings.TrimSpace(keyPath)
-	if appID == "" && installID == "" && keyPath == "" {
-		return nil
-	}
-	if appID == "" || installID == "" || keyPath == "" {
-		log.Printf("WARNING: incomplete GitHub App config (appID=%v, installationID=%v, keyPath=%v); /api/repos unavailable", appID != "", installID != "", keyPath != "")
-		return nil
-	}
-	tp, err := hub.NewGitHubAppTokenProviderFromFile(appID, installID, keyPath, "")
-	if err != nil {
-		// Fail-open: a complete-but-unusable App config must not prevent
-		// startup. /api/repos reports "not configured" and the wake-up
-		// watcher falls back to the static token (or disables).
-		log.Printf("WARNING: invalid GitHub App config: %v; /api/repos unavailable", err)
-		return nil
-	}
-	return tp
-}
-
-// validateRepoScopeFlags fails fast at startup when --auth-repo-scope=true
-// cannot be honored (issues #583/#584): enforcement without
-// --auth-mode=proxy-headers would leave every request unauthenticated (and
-// therefore every user unauthorized), and without the GitHub App
-// installation token provider the authorizer fails closed for everyone.
-// Refuse to boot misconfigured rather than run a hub whose authz silently
-// denies (or, worse, cannot resolve identities).
-func validateRepoScopeFlags(repoScope bool, authMode string, hasTokenProvider bool) error {
-	if !repoScope {
-		return nil
-	}
-	if !strings.EqualFold(strings.TrimSpace(authMode), "proxy-headers") {
-		return errors.New("--auth-repo-scope=true requires --auth-mode=proxy-headers (no authenticated identities to enforce repo scope against)")
-	}
-	if !hasTokenProvider {
-		return errors.New("--auth-repo-scope=true requires the GitHub App installation token provider (--github-app-id, --github-app-installation-id and --github-app-private-key-path)")
-	}
-	return nil
 }
 
 // envDuration parses an optional duration env var, falling back to def.
