@@ -1039,3 +1039,57 @@ func TestRepoScopeBoardCreateIssueGuardsTargetSession(t *testing.T) {
 		t.Fatalf("s-own not linked: meta=%+v err=%v", m, err)
 	}
 }
+
+func TestRepoScopeSettingsRetargetRepoRequiresTargetWrite(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/scratch", PermWrite)
+	authz.set("alice", "o/other", PermWrite)
+	authz.set("alice", "o/victim", PermRead)
+	s, base := newAuthzTestServer(t, authz)
+
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-repoless", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused,
+		Repo: "", Author: "alice",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-scratch", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused,
+		Repo: "o/scratch", Author: "alice",
+	})
+
+	// Retargeting a repo-less or writable session to a repo without PermWrite must 403.
+	if code, body := authzDo(t, base, http.MethodPost, "/api/sessions/s-repoless/settings", "alice", `{"repo":"o/victim","pr_number":7}`); code != http.StatusForbidden {
+		t.Fatalf("retarget s-repoless to o/victim = %d (%s), want 403", code, body)
+	}
+	if m, err := s.state.Get(context.Background(), "s-repoless"); err != nil || m.Repo != "" {
+		t.Fatalf("s-repoless mutated on 403: meta=%+v err=%v", m, err)
+	}
+	if code, body := authzDo(t, base, http.MethodPost, "/api/sessions/s-scratch/settings", "alice", `{"repo":"o/victim"}`); code != http.StatusForbidden {
+		t.Fatalf("retarget s-scratch to o/victim = %d (%s), want 403", code, body)
+	}
+	if m, err := s.state.Get(context.Background(), "s-scratch"); err != nil || m.Repo != "o/scratch" {
+		t.Fatalf("s-scratch mutated on 403: meta=%+v err=%v", m, err)
+	}
+
+	// Retargeting to a writable repo succeeds.
+	if code, body := authzDo(t, base, http.MethodPost, "/api/sessions/s-repoless/settings", "alice", `{"repo":"o/scratch"}`); code != http.StatusOK {
+		t.Fatalf("retarget s-repoless to o/scratch = %d (%s), want 200", code, body)
+	}
+	if m, err := s.state.Get(context.Background(), "s-repoless"); err != nil || m.Repo != "o/scratch" {
+		t.Fatalf("s-repoless not updated: meta=%+v err=%v", m, err)
+	}
+	if code, body := authzDo(t, base, http.MethodPost, "/api/sessions/s-scratch/settings", "alice", `{"repo":"o/other"}`); code != http.StatusOK {
+		t.Fatalf("retarget s-scratch to o/other = %d (%s), want 200", code, body)
+	}
+	if m, err := s.state.Get(context.Background(), "s-scratch"); err != nil || m.Repo != "o/other" {
+		t.Fatalf("s-scratch not updated: meta=%+v err=%v", m, err)
+	}
+
+	// Clearing repo to "" remains allowed for the current writer.
+	if code, body := authzDo(t, base, http.MethodPost, "/api/sessions/s-scratch/settings", "alice", `{"repo":""}`); code != http.StatusOK {
+		t.Fatalf("clear s-scratch repo = %d (%s), want 200", code, body)
+	}
+	if m, err := s.state.Get(context.Background(), "s-scratch"); err != nil || m.Repo != "" {
+		t.Fatalf("s-scratch repo not cleared: meta=%+v err=%v", m, err)
+	}
+}

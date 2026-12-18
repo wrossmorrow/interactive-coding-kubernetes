@@ -1677,6 +1677,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "max_wakeups_per_human_turn must be >= 1 (use wake_policy=off to disable)"})
 		return
 	}
+	// Repo-scope write gate (issue #583): retargeting a session to a non-empty
+	// repo requires PermWrite+ on the target repo (in addition to
+	// guardSessionWrite's check on the session's current repo/author).
+	// Clearing repo (empty string) remains allowed for the current writer.
+	if req.Repo != nil && !s.requireRepoWrite(w, r, *req.Repo) {
+		return
+	}
 
 	// Linkage-only update: issue_number and/or repo, with no PR/wake-up/branch
 	// fields in the request. Relaxed guards below allow linking/unlinking the
