@@ -2749,6 +2749,98 @@ func TestPlannerTurnEndThreadsUnderSessionRoot(t *testing.T) {
 	waitForMapping(t, threads, "s2", "C1", tsAt(2))
 }
 
+// TestThreadedPlannerTurnDropsRootChrome (issue #672): a planner_turn_end
+// delivered as a thread reply carries no "Planner turn complete" header
+// block (nor the plain-text title line in the fallback text) and no
+// *Session:*/ *Repo:* / Open session tail lines — the root and the initial
+// Session: reply already carry that context. The same event without a thread
+// mapping roots top-level with all of it intact (a zero-draft turn renders
+// byte-for-byte as before there).
+func TestThreadedPlannerTurnDropsRootChrome(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	ctx := context.Background()
+	if err := threads.Put(ctx, "s1", "C1", tsAt(5)); err != nil {
+		t.Fatal(err)
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "planner_turn_end", func(c *Config) {
+		c.ThreadStore = threads
+		c.PublicURL = "https://hub.example"
+	})
+	cancel, done := context.WithCancel(context.Background())
+	defer done()
+	n.Start(cancel)
+
+	var p struct {
+		Text   string `json:"text"`
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	section := func() string {
+		for _, b := range p.Blocks {
+			if b.Type == "section" {
+				return b.Text.Text
+			}
+		}
+		return ""
+	}
+
+	// Threaded turn: replies into the mapped root, chrome-free.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndPayload("s1", "turn one done")})
+	stub.waitForPosts(t, 1)
+	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != tsAt(5) {
+		t.Fatalf("threaded turn thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(5))
+	}
+	if err := json.Unmarshal([]byte(draftStubBody(t, stub, 0)), &p); err != nil {
+		t.Fatalf("body is not a Block Kit payload: %v", err)
+	}
+	for _, b := range p.Blocks {
+		if b.Type == "header" {
+			t.Errorf("threaded turn kept a header block: %q", b.Text.Text)
+		}
+	}
+	if strings.HasPrefix(p.Text, "Planner turn complete") {
+		t.Errorf("threaded turn kept the plain-text title line: %q", p.Text)
+	}
+	for _, chrome := range []string{"*Session:*", "*Repo:*", "Open session"} {
+		if strings.Contains(p.Text, chrome) {
+			t.Errorf("threaded turn kept the %q tail line: %q", chrome, p.Text)
+		}
+	}
+	if !strings.Contains(section(), "turn one done") {
+		t.Errorf("threaded turn lost its summary: %q", section())
+	}
+
+	// Unthreaded turn: the root keeps header + tail intact, byte-for-byte
+	// the pre-#672 render (summary body + shared tail).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s2",
+		Payload: plannerTurnEndPayload("s2", "turn one done")})
+	stub.waitForPosts(t, 2)
+	if _, ok := stub.threadTSOf(t, 1); ok {
+		t.Fatal("unmapped session must open a root without thread_ts")
+	}
+	if err := json.Unmarshal([]byte(draftStubBody(t, stub, 1)), &p); err != nil {
+		t.Fatalf("body is not a Block Kit payload: %v", err)
+	}
+	if len(p.Blocks) == 0 || p.Blocks[0].Type != "header" || p.Blocks[0].Text.Text != "Planner turn complete" {
+		t.Fatalf("rooted turn lost the header block: %+v", p.Blocks)
+	}
+	if !strings.HasPrefix(p.Text, "Planner turn complete\n") {
+		t.Errorf("rooted turn fallback text lost the title line: %q", p.Text)
+	}
+	for _, want := range []string{"turn one done", "*Session:* s2", "*Repo:* o/r", "<https://hub.example/#s/s2|Open session>"} {
+		if !strings.Contains(section(), want) {
+			t.Errorf("rooted turn missing %q: %q", want, section())
+		}
+	}
+}
+
 // TestPlannerTurnEndConsecutiveTurnsBothPost: two consecutive turns of the
 // same session with different summaries must both deliver (the dedup key
 // carries the summary discriminator); an exact repeat still dedups.
@@ -3088,6 +3180,18 @@ func plannerTurnEndFullTextAuditPayload(sessionID, summary, fullText, verdict st
 	return b
 }
 
+// plannerTurnBodies posts one planner_turn_end event with the payload and
+// returns every recorded body in order: the overview first, then any
+// fan-out draft messages (issue #647/#672).
+func plannerTurnBodies(t *testing.T, payload json.RawMessage) []string {
+	t.Helper()
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	newTestNotifier(t, log, ts.URL, "planner_turn_end").Start(context.Background())
+	mustPublish(t, context.Background(), log, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1", Payload: payload})
+	return rec.waitForPosts(t, 2)
+}
+
 // fullTextSection posts one planner_turn_end event with the given payload
 // and returns the rendered mrkdwn section text (deterministic render).
 func fullTextSection(t *testing.T, payload json.RawMessage) string {
@@ -3112,9 +3216,11 @@ func fullTextSection(t *testing.T, payload json.RawMessage) string {
 
 // TestDeterministicRenderPrefersFullText: a planner_turn_end whose summary
 // is the 2 KB tail sliced from inside an issue-draft block (the opening
-// marker missing) and whose full_text carries the intact block renders the
-// draft as a title bullet — the raw Problem/Requested Changes bodies never
-// reach the section (issue #653).
+// marker missing) and whose full_text carries the intact block keeps the
+// raw Problem/Requested Changes bodies out of the Slack render (issue #653).
+// With the draft fan-out active (issue #672) the overview carries the prose
+// but NO title bullets — the "*Draft 1/1*" reply is the canonical title
+// rendering.
 func TestDeterministicRenderPrefersFullText(t *testing.T) {
 	fullText := "Investigation complete. One follow-up:\n"
 	fullText += "<!-- BEGIN issue-draft -->\n"
@@ -3127,9 +3233,10 @@ func TestDeterministicRenderPrefersFullText(t *testing.T) {
 	// summary-only render would dump the sliced body verbatim.
 	summary := "Title: Bump CI Go version\n## Problem\nCI still pins 1.24\n## Requested Changes\nDo the thing.\n"
 
-	section := fullTextSection(t, plannerTurnEndFullTextPayload("s1", summary, fullText))
-	if !strings.Contains(section, "\u2022 Bump CI Go version") {
-		t.Errorf("section missing the draft title bullet: %q", section)
+	bodies := plannerTurnBodies(t, plannerTurnEndFullTextPayload("s1", summary, fullText))
+	section := draftSectionText(t, bodies[0])
+	if strings.Contains(section, "\u2022 Bump CI Go version") {
+		t.Errorf("overview still lists the draft title bullet (fan-out owns it): %q", section)
 	}
 	for _, raw := range []string{"CI still pins", "Requested Changes", "Do the thing.", "issue-draft", "just check"} {
 		if strings.Contains(section, raw) {
@@ -3138,6 +3245,11 @@ func TestDeterministicRenderPrefersFullText(t *testing.T) {
 	}
 	if !strings.Contains(section, "Investigation complete") {
 		t.Errorf("fullText prose dropped from the section: %q", section)
+	}
+	// The fan-out draft reply carries the exact title (the canonical
+	// title/depends rendering the overview deferred to).
+	if d := draftSectionText(t, bodies[1]); !strings.Contains(d, "*Draft 1/1*") || !strings.Contains(d, "Bump CI Go version") {
+		t.Errorf("draft reply missing the canonical title render: %q", d)
 	}
 	// Sanity: the summary-tail-only render would have leaked the body —
 	// guards against the fixture accidentally passing either way.
@@ -3160,32 +3272,40 @@ func TestDeterministicRenderFallsBackToSummary(t *testing.T) {
 
 // TestDeterministicRenderAuditPrefersFullText: an audit turn keeps the
 // verdict line leading while the body source selection follows the same
-// fullText-then-summary rule.
+// fullText-then-summary rule; with the fan-out active the overview drops
+// the title bullet (issue #672) and the draft reply carries the exact
+// title and Depends-on line.
 func TestDeterministicRenderAuditPrefersFullText(t *testing.T) {
 	fullText := "Release audit: 1 blocker.\n<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version\nDepends on: #100\n<!-- END issue-draft -->\n"
 	// Tail sliced from inside the draft block: markerless body fragment.
 	summary := "Depends on: #100\n<!-- END issue-draft -->"
-	section := fullTextSection(t, plannerTurnEndFullTextAuditPayload("s1", summary, fullText, "HOLD"))
+	bodies := plannerTurnBodies(t, plannerTurnEndFullTextAuditPayload("s1", summary, fullText, "HOLD"))
+	section := draftSectionText(t, bodies[0])
 	if !strings.HasPrefix(section, "*Verdict:* HOLD\n") {
 		t.Errorf("audit section does not lead with the verdict: %q", section[:min(len(section), 120)])
 	}
-	if !strings.Contains(section, "\u2022 Bump CI Go version") {
-		t.Errorf("section missing the draft title bullet: %q", section)
+	if strings.Contains(section, "\u2022 Bump CI Go version") {
+		t.Errorf("overview still lists the draft title bullet (fan-out owns it): %q", section)
 	}
 	if strings.Contains(section, "Depends on") || strings.Contains(section, "issue-draft") {
 		t.Errorf("summary tail leaked into the audit section: %q", section)
 	}
+	if d := draftSectionText(t, bodies[1]); !strings.Contains(d, "*Draft 1/1*") || !strings.Contains(d, "Bump CI Go version") || !strings.Contains(d, "Depends on: #100") {
+		t.Errorf("draft reply missing the canonical title/depends render: %q", d)
+	}
 }
 
 // TestPlannerSlackTextBulletsSurviveLongProse (issue #653 review): with a
-// 24 KB-scale fullText input, the draft-title bullets must NOT be truncated
-// away by the 2000-rune cap (the bullet list gets budget reserved before
-// the cap), and long prose is capped by keeping its TAIL (the turn's
-// concluding lines), not its head.
+// 24 KB-scale input, the draft-title bullets must NOT be truncated away by
+// the 2000-rune cap (the bullet list gets budget reserved before the cap),
+// and long prose is capped by keeping its TAIL (the turn's concluding
+// lines), not its head. Issue #672 moved the bullets off the fan-out
+// overview and onto the per-draft replies, so the reservation is pinned on
+// the summary-fallback render — the path that still lists bullets.
 func TestPlannerSlackTextBulletsSurviveLongProse(t *testing.T) {
 	prose := "HEADSENTINEL\n" + strings.Repeat("word ", 600) + "CONCLUSION LINE"
-	fullText := prose + "\n<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version\n<!-- END issue-draft -->\n"
-	section := fullTextSection(t, plannerTurnEndFullTextPayload("s1", "", fullText))
+	summary := prose + "\n<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version\n<!-- END issue-draft -->\n"
+	section := plannerTurnSection(t, summary)
 	if !strings.Contains(section, "\u2022 Bump CI Go version") {
 		t.Errorf("draft bullet dropped on long prose (budget not reserved): %q", section)
 	}
@@ -3205,9 +3325,12 @@ func TestPlannerSlackTextBulletsSurviveLongProse(t *testing.T) {
 
 // TestPlannerSlackTextIgnoresFencedDraftMarkers (issue #653 review): the
 // deterministic render's marker scan is fence-aware — a BEGIN/END issue-draft
-// pair inside a fenced code example must not collapse into a bogus title
-// bullet, and the fenced body stays in the prose (mirroring
-// extractSlackifierDraftFacts' maskSlackifierFencedRegions scan).
+// pair inside a fenced code example must not collapse into a bogus draft,
+// and the fenced body stays in the prose (mirroring
+// extractSlackifierDraftFacts' maskSlackifierFencedRegions scan). Issue #672:
+// with the fan-out active the real draft renders as its "*Draft 1/1*"
+// reply, never as an overview bullet — and the fenced example never becomes
+// a draft reply at all.
 func TestPlannerSlackTextIgnoresFencedDraftMarkers(t *testing.T) {
 	fullText := "Meta-planning: here is the draft format example:\n"
 	fullText += "```\n"
@@ -3218,18 +3341,27 @@ func TestPlannerSlackTextIgnoresFencedDraftMarkers(t *testing.T) {
 	fullText += "```\n"
 	fullText += "End of example. Real follow-up:\n"
 	fullText += "<!-- BEGIN issue-draft -->\nTitle: Real draft\n<!-- END issue-draft -->\n"
-	section := fullTextSection(t, plannerTurnEndFullTextPayload("s1", "", fullText))
+	bodies := plannerTurnBodies(t, plannerTurnEndFullTextPayload("s1", "", fullText))
+	section := draftSectionText(t, bodies[0])
 	if strings.Contains(section, "\u2022 Fenced example title") {
-		t.Errorf("fenced draft masqueraded as a title bullet: %q", section)
+		t.Errorf("fenced draft masqueraded as an overview bullet: %q", section)
 	}
-	if !strings.Contains(section, "\u2022 Real draft") {
-		t.Errorf("real draft bullet missing: %q", section)
+	if strings.Contains(section, "Real draft") {
+		t.Errorf("real draft still bullet-listed in the overview (fan-out owns it): %q", section)
 	}
 	if !strings.Contains(section, "End of example") {
 		t.Errorf("prose between the fence and the real draft dropped: %q", section)
 	}
 	if !strings.Contains(section, "fenced-body-sentinel") {
 		t.Errorf("fenced body dropped from the prose instead of passing through: %q", section)
+	}
+	// Exactly one fan-out draft reply: the real draft — the fenced example
+	// produced no draft message (the hint counts it: "1 draft below").
+	if d := draftSectionText(t, bodies[1]); !strings.Contains(d, "*Draft 1/1*") || !strings.Contains(d, "Real draft") || strings.Contains(d, "Fenced example title") {
+		t.Errorf("fan-out draft reply wrong (fenced example leaked in?): %q", d)
+	}
+	if ov := draftSectionText(t, bodies[0]); !strings.Contains(ov, "1 draft below") {
+		t.Errorf("overview hint miscounted the fenced example as a draft: %q", ov)
 	}
 }
 

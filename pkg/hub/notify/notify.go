@@ -1297,16 +1297,10 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 		// keeps today's single-message behavior byte-for-byte.
 		drafts = plannerDraftFanOut(f)
 	}
-	payload := slackPayload(ev.Type, f)
-	if len(drafts) > 0 {
-		addDraftOverviewHint(payload, len(drafts))
-	}
-	if n.botToken != "" {
-		// Web API transport (issue #531): chat.postMessage requires an
-		// explicit channel (a plain incoming webhook posts to its bound
-		// channel instead). Validation guarantees channel is set here.
-		payload["channel"] = n.channel
-	}
+	// Resolve the threaded state BEFORE rendering (issue #672): deliver is
+	// the single place that knows whether this message replies into an
+	// existing thread, and the render drops the redundant planner-turn
+	// chrome exactly when it does.
 	threaded := false
 	var threadChannel, threadTS string
 	if key != "" {
@@ -1320,7 +1314,6 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			n.logThreadErr("thread lookup", err)
 		case ok && threadTS != "":
 			threaded = true
-			payload["thread_ts"] = threadTS
 		}
 		if !threaded {
 			// Self-healing planner-thread alias (issue #553): a solve PR
@@ -1332,15 +1325,14 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			// today's behavior — the PR roots under its own key.
 			if _, ts, aok := n.aliasIssueThread(ctx, key, ev, f); aok {
 				threaded = true
-				payload["thread_ts"] = ts
+				threadTS = ts
 			}
 		}
 	}
-	// Disable link unfurling on both transports (issue #540): session links
-	// sit behind OAuth-gated hub auth and unfurl as giant billboards.
-	// chat.postMessage and incoming webhooks both accept these flags.
-	payload["unfurl_links"] = false
-	payload["unfurl_media"] = false
+	payload := n.slackPayloadFor(ev, f, len(drafts), threaded)
+	if threaded {
+		payload["thread_ts"] = threadTS
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		log.Printf("notify: marshal slack payload for %s: %v", ev.Type, err)
@@ -1387,6 +1379,9 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			delete(payload, "thread_ts")
 			threaded = false
 			attempt-- // loop post-statement restores the counter (safe: threaded is false now, so this branch cannot fire twice)
+			// The re-root posts top-level, so a threaded planner turn gets its
+			// header/footer chrome back (issue #672): re-render unthreaded.
+			payload = n.slackPayloadFor(ev, f, len(drafts), false)
 			if body, err = json.Marshal(payload); err != nil {
 				log.Printf("notify: marshal slack payload for %s: %v", ev.Type, err)
 				return false
@@ -1395,6 +1390,31 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 	}
 	log.Printf("notify: dropping %s event after %d attempts: %v", ev.Type, maxDeliverAttempts, lastErr)
 	return false
+}
+
+// slackPayloadFor assembles the Block Kit body for one delivery: the base
+// event render (slackPayload) plus the draft fan-out overview hint when the
+// fan-out is active (issue #647), the transport flags, and — for a threaded
+// planner_turn_end — the chrome trim (issue #672). threaded and the draft
+// count are the two states only deliver knows, so both are passed in rather
+// than re-derived.
+func (n *Notifier) slackPayloadFor(ev events.Event, f fields, drafts int, threaded bool) map[string]any {
+	payload := slackPayload(ev.Type, f, drafts > 0, threaded)
+	if drafts > 0 {
+		addDraftOverviewHint(payload, drafts)
+	}
+	if n.botToken != "" {
+		// Web API transport (issue #531): chat.postMessage requires an
+		// explicit channel (a plain incoming webhook posts to its bound
+		// channel instead). Validation guarantees channel is set here.
+		payload["channel"] = n.channel
+	}
+	// Disable link unfurling on both transports (issue #540): session links
+	// sit behind OAuth-gated hub auth and unfurl as giant billboards.
+	// chat.postMessage and incoming webhooks both accept these flags.
+	payload["unfurl_links"] = false
+	payload["unfurl_media"] = false
+	return payload
 }
 
 // aliasIssueThread resolves the planner-thread alias for a pr_opened event
@@ -1596,8 +1616,15 @@ func slackEscape(s string) string {
 	return strings.ReplaceAll(s, ">", "&gt;")
 }
 
-// slackPayload builds the JSON Block Kit body for one event.
-func slackPayload(eventType string, f fields) map[string]any {
+// slackPayload builds the JSON Block Kit body for one event. hideDraftTitles
+// and threaded adjust ONLY the planner_turn_end render (issues #672/#647):
+// hideDraftTitles (the draft fan-out is posting per-draft messages) omits the
+// overview's draft title bullets — the "*Draft i/N*" replies are the
+// canonical title rendering; threaded (the message replies into the session's
+// root) omits the redundant "Planner turn complete" header block and the
+// *Session:*/ *Repo:* / Open session tail lines the root already carries.
+// Every other event type and the unthreaded turn render is unchanged.
+func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) map[string]any {
 	var title string
 	var lines []string
 	switch eventType {
@@ -1746,7 +1773,12 @@ func slackPayload(eventType string, f fields) map[string]any {
 			}
 		}
 	case "planner_turn_end":
-		title = "Planner turn complete"
+		// A threaded turn replies into the session's root, where every bot
+		// reply is a turn by construction (issue #672): no header block,
+		// no title line in the fallback text (applied below).
+		if !threaded {
+			title = "Planner turn complete"
+		}
 		// The turn summary is the final assistant message excerpt: daemon-
 		// capped at 2 KB and hub-capped again, but still user/model-
 		// controlled. Rendered readably (issue #569): plannerSlackText
@@ -1755,7 +1787,8 @@ func slackPayload(eventType string, f fields) map[string]any {
 		// text before any controlled mrkdwn marker is inserted (no line
 		// forgery, no forged links/mentions), capped well under Slack's
 		// 3000-char section limit. The shared tail adds the *Session:*/
-		// *Repo:* lines and the session deep link.
+		// *Repo:* lines and the session deep link — except on threaded
+		// turns, which drop it (issue #672; applied below).
 		if d := strings.TrimSpace(f.digest); d != "" {
 			// Slackifier digest (issue #595): model output, already run through
 			// the escape-then-convert path (plannerMarkdown) and capped below,
@@ -1784,20 +1817,28 @@ func slackPayload(eventType string, f fields) map[string]any {
 				s = strings.TrimSpace(f.summary)
 			}
 			if s != "" {
-				lines = append(lines, plannerSlackText(s, f.verdict != ""))
+				// With the draft fan-out active the per-draft "*Draft i/N*"
+				// replies are the canonical title/depends rendering, so the
+				// overview skips the title bullets (issue #672); the zero-draft
+				// and summary-fallback renders keep them byte-for-byte.
+				lines = append(lines, plannerSlackText(s, f.verdict != "", !hideDraftTitles))
 			}
 		}
 	default:
 		title = eventType
 	}
-	if eventType != "session_updated" && f.sessionID != "" {
+	// threadedTurn (issue #672): a planner_turn_end delivered as a thread
+	// reply drops the shared tail — the root and the initial Session: reply
+	// already carry it. Every other event type's tail is unchanged.
+	threadedTurn := eventType == "planner_turn_end" && threaded
+	if !threadedTurn && eventType != "session_updated" && f.sessionID != "" {
 		// session_id can arrive client-controlled (e.g. the board
 		// create-issue request body), so cap/flatten it like the other
 		// dynamic section lines to prevent mrkdwn line forgery or Slack
 		// invalid_blocks rejections.
 		lines = append(lines, fmt.Sprintf("*Session:* %s", oneLine(slackEscape(f.sessionID), 256)))
 	}
-	if f.repo != "" {
+	if !threadedTurn && f.repo != "" {
 		// repo arrives from the create request (handleCreateSession) or
 		// daemon state without a length cap (only the request body limit
 		// applies), so cap it like the other dynamic section lines.
@@ -1812,7 +1853,7 @@ func slackPayload(eventType string, f fields) map[string]any {
 		}
 		lines = append(lines, fmt.Sprintf("<%s|%s>", f.taskLink, label))
 	}
-	if f.link != "" {
+	if !threadedTurn && f.link != "" {
 		lines = append(lines, fmt.Sprintf("<%s|Open session>", f.link))
 	}
 	body := strings.Join(lines, "\n")
@@ -1820,7 +1861,10 @@ func slackPayload(eventType string, f fields) map[string]any {
 	blocks := []map[string]any{
 		{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": body}},
 	}
-	if title != "" {
+	if threadedTurn {
+		// Threaded turn (issue #672): the header block and the plain-text
+		// title line are root chrome — the threaded reply is body only.
+	} else if title != "" {
 		text = title + "\n" + body
 		blocks = append([]map[string]any{
 			{"type": "header", "text": map[string]any{"type": "plain_text", "text": title}},
@@ -1952,7 +1996,15 @@ var (
 //     prose, mirroring extractSlackifierDraftFacts' maskSlackifierFencedRegions
 //     scan, so a fenced example of the draft format cannot masquerade as a
 //     real draft (issue #653 review).
-func plannerSlackText(summary string, audit bool) string {
+//
+// draftBullets (issue #672) gates the title-bullet list: when the draft
+// fan-out is posting per-draft messages the "*Draft i/N*" replies are the
+// canonical title/depends rendering and the overview passes false — the
+// blocks are still scanned out of the prose (their bodies never leak), but
+// no bullets (and therefore no audit !submit suffixes) render. The audit
+// flag only annotates the bullets, so it has no effect when draftBullets is
+// false.
+func plannerSlackText(summary string, audit bool, draftBullets bool) string {
 	const (
 		maxRunes      = 2000
 		minProseRunes = 200 // floor kept for the prose when the bullet block alone is huge
@@ -1983,15 +2035,17 @@ func plannerSlackText(summary string, audit bool) string {
 			break
 		}
 		prose = append(prose, raw[:b])
-		if m := issueDraftTitleRe.FindStringSubmatch(raw[begin : begin+e]); m != nil {
-			if t := strings.TrimSpace(m[1]); t != "" {
-				bullet := "\u2022 " + plannerMarkdownLine(t)
-				if audit {
-					// Audit follow-ups (issue #639): flagged !submit-ready —
-					// replying `!submit` in the thread creates the issue.
-					bullet += " \u2014 reply `!submit` to create this issue"
+		if draftBullets {
+			if m := issueDraftTitleRe.FindStringSubmatch(raw[begin : begin+e]); m != nil {
+				if t := strings.TrimSpace(m[1]); t != "" {
+					bullet := "\u2022 " + plannerMarkdownLine(t)
+					if audit {
+						// Audit follow-ups (issue #639): flagged !submit-ready —
+						// replying `!submit` in the thread creates the issue.
+						bullet += " \u2014 reply `!submit` to create this issue"
+					}
+					bullets = append(bullets, bullet)
 				}
-				bullets = append(bullets, bullet)
 			}
 		}
 		rest = tail[e+len(issueDraftEnd):]

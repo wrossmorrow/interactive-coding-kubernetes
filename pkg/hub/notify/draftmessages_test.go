@@ -93,9 +93,12 @@ func draftStubNotifier(t *testing.T, evtLog events.EventLog, filters string, mut
 }
 
 // TestDraftFanOutOverviewPlusOneMessagePerDraft: a 3-draft turn posts 4
-// messages in order — the overview (with the fan-out hint) and three
-// numbered draft replies carrying the exact titles and Depends-on lines,
-// all threaded under the session's mapped root.
+// messages in order — the overview (with the reaction-aware fan-out hint) and
+// three numbered draft replies carrying the exact titles and Depends-on
+// lines, all threaded under the session's mapped root. The threaded overview
+// carries no header block, no *Session:*/ *Repo:* / Open session tail, and
+// no draft title bullets — the "*Draft i/N*" replies are the canonical
+// title rendering (issue #672).
 func TestDraftFanOutOverviewPlusOneMessagePerDraft(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, threads := draftStubNotifier(t, evtLog, "planner_turn_end")
@@ -106,8 +109,42 @@ func TestDraftFanOutOverviewPlusOneMessagePerDraft(t *testing.T) {
 	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
 		Payload: plannerTurnEndFullPayload("s1", draftChainSummary(3))})
 	stub.waitForPosts(t, 4)
-	if s := draftSectionText(t, draftStubBody(t, stub, 0)); !strings.Contains(s, "3 drafts below \u2014 reply `!submit [solve|queue]` to create them") {
+	overview := draftStubBody(t, stub, 0)
+	if s := draftSectionText(t, overview); !strings.Contains(s, "3 drafts below \u2014 reply `!submit [solve|queue]` or add reactions to create/solve them") {
 		t.Errorf("overview missing the fan-out hint: %q", s)
+	}
+	// Issue #672: the threaded overview drops the root chrome — no header
+	// block, no plain-text title line, no *Session:*/ *Repo:* / Open session
+	// tail — and no draft title bullets (the Draft i/N replies own them).
+	var p struct {
+		Text   string `json:"text"`
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(overview), &p); err != nil {
+		t.Fatalf("overview is not a Block Kit payload: %v", err)
+	}
+	for _, b := range p.Blocks {
+		if b.Type == "header" {
+			t.Errorf("threaded overview kept a header block: %q", b.Text.Text)
+		}
+	}
+	if strings.Contains(overview, "Planner turn complete") {
+		t.Errorf("threaded overview kept the plain-text title line: %q", p.Text)
+	}
+	for _, chrome := range []string{"*Session:*", "*Repo:*", "Open session"} {
+		if strings.Contains(p.Text, chrome) {
+			t.Errorf("threaded overview kept the %q tail line: %q", chrome, p.Text)
+		}
+	}
+	for i := 1; i <= 3; i++ {
+		if strings.Contains(p.Text, "Draft issue "+strconv.Itoa(i)) {
+			t.Errorf("overview still lists the draft %d title bullet (fan-out owns it): %q", i, p.Text)
+		}
 	}
 	for i := 1; i <= 3; i++ {
 		text := draftSectionText(t, draftStubBody(t, stub, i))
@@ -145,8 +182,17 @@ func TestDraftFanOutZeroDraftsUnchanged(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("posts = %d, want exactly 1 (zero drafts must not fan out)", n)
 	}
-	if s := draftSectionText(t, draftStubBody(t, stub, 0)); strings.Contains(s, "drafts below") {
+	s := draftSectionText(t, draftStubBody(t, stub, 0))
+	if strings.Contains(s, "drafts below") {
 		t.Errorf("zero-draft turn gained a fan-out hint: %q", s)
+	}
+	// The unthreaded root render keeps the shared tail and the title
+	// (issue #672 trims chrome only on threaded turns).
+	if !strings.Contains(s, "*Session:* s1") || !strings.Contains(s, "*Repo:* o/r") {
+		t.Errorf("zero-draft root render lost the shared tail: %q", s)
+	}
+	if body := draftStubBody(t, stub, 0); !strings.Contains(body, "Planner turn complete") {
+		t.Errorf("zero-draft root render lost the title: %q", body)
 	}
 }
 
@@ -184,6 +230,10 @@ func TestDraftFanOutTitleOnlyWithoutLLM(t *testing.T) {
 	s := draftSectionText(t, draftStubBody(t, stub, 1))
 	if !strings.Contains(s, "*Draft 1/1*") || !strings.Contains(s, "Draft issue 1") {
 		t.Errorf("draft message missing the deterministic facts: %q", s)
+	}
+	// The singular fan-out hint names both creation surfaces (issue #672).
+	if ov := draftSectionText(t, draftStubBody(t, stub, 0)); !strings.Contains(ov, "1 draft below \u2014 reply `!submit [solve|queue]` or add reactions to create/solve it") {
+		t.Errorf("overview missing the singular fan-out hint: %q", ov)
 	}
 }
 
@@ -365,5 +415,23 @@ func TestParseDraftGlossLinesUnit(t *testing.T) {
 	}
 	if parseDraftGlossLines("nothing indexed", 2) != nil || parseDraftGlossLines("", 2) != nil {
 		t.Error("malformed/empty gloss must fail open to nil")
+	}
+}
+
+// TestDraftGlossPromptsForbidTitleEcho (issue #672): the gloss renders under
+// the draft's own "*Draft i/N*" message, so both prompts instruct the model
+// to summarize what the draft adds beyond its title and never restate the
+// title (or dependency lines) verbatim.
+func TestDraftGlossPromptsForbidTitleEcho(t *testing.T) {
+	for name, prompt := range map[string]string{
+		"system": draftGlossSystemPrompt,
+		"user":   draftGlossUserPromptPrefix,
+	} {
+		if !strings.Contains(strings.ToLower(prompt), "beyond") {
+			t.Errorf("%s prompt missing the beyond-the-title instruction: %q", name, prompt)
+		}
+		if !strings.Contains(strings.ToLower(prompt), "never restate") {
+			t.Errorf("%s prompt missing the never-restate-the-title instruction: %q", name, prompt)
+		}
 	}
 }
