@@ -261,6 +261,17 @@ notify:
     # without userMap fails the render when repoScope is on (the listener would
     # otherwise deny every Slack command at runtime).
     userMap: ""
+    # Comma-separated Slack reaction shortcode→action entries (e.g.
+    # +1=create-issue,white_check_mark=create-and-solve,x=request-feedback)
+    # for the Socket Mode listener's emoji→action mapping (SLACK_REACTION_ACTIONS,
+    # the Go --slack-reaction-actions flag; valid actions: create-issue |
+    # create-and-solve | request-feedback). Empty = the binary's built-in
+    # defaults (+1=create-issue, white_check_mark=create-and-solve,
+    # x=request-feedback…); renders unset so existing installs are
+    # byte-for-byte unchanged. Neither side is a secret — plaintext is fine
+    # (same rationale as allowedUsers/userMap). Renders only with
+    # appTokenSecret, matching where the listener runs.
+    reactionActions: ""
 
 # Base URL of the web tier's internal listener (e.g.
 # http://session-hub-web.ns.svc:8788) for --role=ingestor (issue #532):

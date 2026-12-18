@@ -2321,8 +2321,8 @@ func TestWebInternalUrlGuardRequiresInternalPort(t *testing.T) {
 // TestAuthzEnvDefaultsAbsent pins issue #585: with default values the render
 // carries none of the repo-scope authorization env
 // (SESSION_AUTH_REPO_SCOPE / SESSION_AUTH_ADMIN_USERS /
-// SESSION_AUTH_REPO_CACHE_TTL / SLACK_USER_MAP), so existing installs upgrade
-// byte-identically.
+// SESSION_AUTH_REPO_CACHE_TTL / SLACK_USER_MAP / SLACK_REACTION_ACTIONS),
+// so existing installs upgrade byte-identically.
 func TestAuthzEnvDefaultsAbsent(t *testing.T) {
 	out := renderChart(t)
 	for _, banned := range []string{
@@ -2330,6 +2330,7 @@ func TestAuthzEnvDefaultsAbsent(t *testing.T) {
 		"SESSION_AUTH_ADMIN_USERS",
 		"SESSION_AUTH_REPO_CACHE_TTL",
 		"SLACK_USER_MAP",
+		"SLACK_REACTION_ACTIONS",
 	} {
 		if strings.Contains(out, banned) {
 			t.Errorf("default render must not contain %q, got:\n%s", banned, out)
@@ -2391,6 +2392,7 @@ func TestAuthzEnvOptionalVarsOnlyWhenSet(t *testing.T) {
 		"SESSION_AUTH_ADMIN_USERS",
 		"SESSION_AUTH_REPO_CACHE_TTL",
 		"SLACK_USER_MAP",
+		"SLACK_REACTION_ACTIONS",
 	} {
 		if strings.Contains(out, banned) {
 			t.Errorf("unset optional values must not render %q, got:\n%s", banned, out)
@@ -2444,6 +2446,57 @@ func TestSlackUserMapSplitPlacement(t *testing.T) {
 	}
 	if strings.Contains(hub, "SLACK_USER_MAP") {
 		t.Errorf("web replica must not carry SLACK_USER_MAP (no listener), got:\n%s", hub)
+	}
+}
+
+// TestSlackReactionActions pins the issue #657 pass-through:
+// notify.slack.reactionActions renders SLACK_REACTION_ACTIONS only alongside
+// appTokenSecret (the Socket Mode listener's env, matching the userMap
+// gating from the #608 review), with the value quoted verbatim.
+func TestSlackReactionActions(t *testing.T) {
+	// Without appTokenSecret no listener runs, so the env is dead weight
+	// and must not render (dead-weight guard, matching userMap gating).
+	out := renderChart(t, "--set", "notify.slack.reactionActions=+1=create-issue")
+	if strings.Contains(out, "SLACK_REACTION_ACTIONS") {
+		t.Errorf("notify.slack.reactionActions without appTokenSecret must not render SLACK_REACTION_ACTIONS, got:\n%s", out)
+	}
+	// With appTokenSecret set it renders on the main Deployment.
+	out = renderChart(t,
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", `notify.slack.reactionActions=+1=create-issue\,x=request-feedback`,
+	)
+	if !strings.Contains(out, "name: SLACK_REACTION_ACTIONS") ||
+		!strings.Contains(out, `value: "+1=create-issue,x=request-feedback"`) {
+		t.Errorf("appTokenSecret + reactionActions must render quoted SLACK_REACTION_ACTIONS, got:\n%s", out)
+	}
+}
+
+// TestSlackReactionActionsSplitPlacement pins the issue #657 role gating:
+// like SLACK_USER_MAP, SLACK_REACTION_ACTIONS lands on the ingestor
+// Deployment (where the Socket Mode listener runs in the split topology)
+// and the web replica carries none of the listener wiring.
+func TestSlackReactionActionsSplitPlacement(t *testing.T) {
+	out := renderChart(t,
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://hub@db:5432/sessions?sslmode=disable",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.channel=C123",
+		"--set", "notify.slack.allowedUsers=U1",
+		"--set", "notify.slack.reactionActions=+1=create-issue",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web:8788",
+		"--set", "webInternalDispatchTokenSecret=dispatch-token",
+	)
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	if !strings.Contains(ing, "name: SLACK_REACTION_ACTIONS") || !strings.Contains(ing, `value: "+1=create-issue"`) {
+		t.Errorf("ingestor Deployment missing SLACK_REACTION_ACTIONS (the listener runs there), got:\n%s", ing)
+	}
+	if strings.Contains(hub, "SLACK_REACTION_ACTIONS") {
+		t.Errorf("web replica must not carry SLACK_REACTION_ACTIONS (no listener), got:\n%s", hub)
 	}
 }
 
