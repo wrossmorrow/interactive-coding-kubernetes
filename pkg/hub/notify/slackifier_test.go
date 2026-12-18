@@ -24,15 +24,16 @@ import (
 // and serves a configurable content (or status / raw body / hang) to drive
 // the Slackifier's fail-open paths.
 type llmFake struct {
-	mu       sync.Mutex
-	calls    int
-	authSeen string
-	model    string
-	userMsg  string
-	content  string
-	status   int    // non-zero => serve this status instead of 200
-	rawBody  string // non-empty => serve verbatim instead of the JSON envelope
-	hang     bool   // block until the client cancels (timeout path)
+	mu          sync.Mutex
+	calls       int
+	authSeen    string
+	model       string
+	temperature *float64
+	userMsg     string
+	content     string
+	status      int    // non-zero => serve this status instead of 200
+	rawBody     string // non-empty => serve verbatim instead of the JSON envelope
+	hang        bool   // block until the client cancels (timeout path)
 }
 
 // newLLMFake starts an httptest server serving the configured chat.completions
@@ -46,8 +47,9 @@ func newLLMFake(t *testing.T) (*llmFake, *httptest.Server) {
 		f.calls++
 		f.authSeen = r.Header.Get("Authorization")
 		var req struct {
-			Model    string `json:"model"`
-			Messages []struct {
+			Model       string   `json:"model"`
+			Temperature *float64 `json:"temperature"`
+			Messages    []struct {
 				Content string `json:"content"`
 			} `json:"messages"`
 		}
@@ -56,6 +58,7 @@ func newLLMFake(t *testing.T) (*llmFake, *httptest.Server) {
 			f.userMsg = req.Messages[len(req.Messages)-1].Content
 		}
 		f.model = req.Model
+		f.temperature = req.Temperature
 		status, rawBody, content, hang := f.status, f.rawBody, f.content, f.hang
 		f.mu.Unlock()
 		switch {
@@ -283,13 +286,12 @@ func TestSlackifierVerdictMakesShortSummaryCandidate(t *testing.T) {
 	}
 }
 
-// TestSlackifierAuditDigestAnchoredVerdict (PR #642 review): the audit
-// success path never posts a digest without the verdict — a compliant
-// model output that drops (or never mentions) the verdict gets the
-// controlled "*Verdict:* …" line anchored on top, and a compliant digest
-// that already carries it is not doubled.
+// TestSlackifierAuditDigestAnchoredVerdict (PR #642 review, reworked by
+// issue #646): the audit digest is composed in Go — the "*Verdict:* …"
+// line is anchored deterministically (no re-anchoring regex: the model
+// never supplies the verdict), exactly once, whatever the gloss says.
 func TestSlackifierAuditDigestAnchoredVerdict(t *testing.T) {
-	t.Run("digest missing the verdict gets the controlled line anchored", func(t *testing.T) {
+	t.Run("verdict line is anchored exactly once above the gloss", func(t *testing.T) {
 		f, llm := newLLMFake(t)
 		f.mu.Lock()
 		f.content = "No blocking findings since v0.4.0.\nNext: cut the v0.4.1 release"
@@ -306,44 +308,29 @@ func TestSlackifierAuditDigestAnchoredVerdict(t *testing.T) {
 			t.Errorf("digest body lost from the section: %q", section)
 		}
 	})
-	t.Run("compliant digest is not doubled", func(t *testing.T) {
+	t.Run("gloss rewording the verdict still gets the deterministic anchor", func(t *testing.T) {
 		f, llm := newLLMFake(t)
 		f.mu.Lock()
-		f.content = "*Verdict:* HOLD\n1 blocker: CI Go version.\nNext: !submit the follow-up issues"
+		f.content = "The release is not ready: CI Go version is the blocker.\nNext: !submit the follow-up issues"
 		f.mu.Unlock()
 		summary := strings.Repeat("audit prose ", 100) // >800 runes so the digest path runs
 		section := slackifierAuditSection(t, summary, "HOLD", llmConfig(llm.URL, "m"))
+		if !strings.HasPrefix(section, "*Verdict:* HOLD\n") {
+			t.Errorf("section does not lead with the anchored verdict line: %q", section)
+		}
 		if n := strings.Count(section, "*Verdict:*"); n != 1 {
 			t.Errorf("verdict line appears %d times, want exactly 1: %q", n, section)
 		}
-		if !strings.HasPrefix(section, "*Verdict:* HOLD\n1 blocker") {
-			t.Errorf("compliant digest was altered: %q", section)
-		}
-	})
-	t.Run("lowercase verdict mentioned in passing still counts", func(t *testing.T) {
-		f, llm := newLLMFake(t)
-		f.mu.Lock()
-		f.content = "verdict: hold — CI Go version is the blocker.\nNext: !submit the follow-up issues"
-		f.mu.Unlock()
-		summary := "Audited the unreleased diff. 1 commit, blocking."
-		section := slackifierAuditSection(t, summary, "HOLD", llmConfig(llm.URL, "m"))
-		// Containment (not strict precedence) is deliberate: a digest that
-		// carries the verdict in passing is not doubled with the controlled
-		// line, whatever case the model used. "HOLD" here is a standalone
-		// word, so the word-boundary match counts it.
-		if n := strings.Count(section, "*Verdict:*"); n != 0 {
-			t.Errorf("compliant-in-passing digest got an anchored verdict line (appears %d times): %q", n, section)
-		}
-		if !strings.Contains(section, "verdict: hold") {
-			t.Errorf("digest body lost from the section: %q", section)
+		if !strings.Contains(section, "!submit the follow-up issues") {
+			t.Errorf("gloss body lost from the section: %q", section)
 		}
 	})
 	t.Run("verdict only inside other words does not suppress the anchor", func(t *testing.T) {
 		f, llm := newLLMFake(t)
 		f.mu.Lock()
 		// "ALREADY" contains READY and "THRESHOLD" contains HOLD as raw
-		// substrings; only word-boundary matches count, so the mandatory
-		// verdict anchor must survive ordinary English prose.
+		// substrings; only the Go-rendered anchor matters now, so ordinary
+		// English prose can never suppress the verdict.
 		f.content = "The release threshold is already met, but CI is red.\nNext: review the blockers."
 		f.mu.Unlock()
 		summary := "Audited the unreleased diff. 1 commit, blocking."
@@ -356,6 +343,62 @@ func TestSlackifierAuditDigestAnchoredVerdict(t *testing.T) {
 		}
 		if !strings.Contains(section, "threshold") {
 			t.Errorf("digest body lost from the section: %q", section)
+		}
+	})
+}
+
+// TestSlackifierDeterministicFactsVerbatim (issue #646): the exact draft
+// facts never round-trip through the LLM — even when the gloss retitles a
+// draft, drops its "Depends on" line, or never mentions it, the digest
+// carries the verbatim titles and dependency lines (and the !submit hint
+// on audit turns) rendered by Go.
+func TestSlackifierDeterministicFactsVerbatim(t *testing.T) {
+	t.Run("audit turn: titles and deps survive a gloss that mangles them", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		// The gloss paraphrases the titles and mentions none of the deps —
+		// a model doing this used to silently corrupt the digest facts.
+		f.content = "Two follow-ups drafted: something with CI, and something with the widget.\nNext: !submit both"
+		f.mu.Unlock()
+		summary := "Release audit: 1 blocker.\n" +
+			"<!-- BEGIN issue-draft -->\nTitle: Bump CI Go version to 1.26\n## Problem\nCI is pinned to 1.24\n<!-- END issue-draft -->\n" +
+			"<!-- BEGIN issue-draft -->\nTitle: Fix widget data race\nDepends on: Bump CI Go version to 1.26\n- Blocked by: the CI bump\n<!-- END issue-draft -->"
+		section := slackifierAuditSection(t, summary, "HOLD", llmConfig(llm.URL, "m"))
+		if !strings.HasPrefix(section, "*Verdict:* HOLD\n") {
+			t.Errorf("section does not lead with the anchored verdict line: %q", section)
+		}
+		for _, fact := range []string{
+			"Bump CI Go version to 1.26",
+			"Fix widget data race",
+			"Depends on: Bump CI Go version to 1.26",
+			"Blocked by: the CI bump",
+		} {
+			if !strings.Contains(section, fact) {
+				t.Errorf("section missing the exact draft fact %q: %q", fact, section)
+			}
+		}
+		if n := strings.Count(section, "reply `!submit` to create this issue"); n != 2 {
+			t.Errorf("!submit hint appears %d times, want one per draft: %q", n, section)
+		}
+		if !strings.Contains(section, "!submit both") {
+			t.Errorf("gloss lost from the section: %q", section)
+		}
+	})
+	t.Run("non-audit turn: facts render without the !submit-ready hint", func(t *testing.T) {
+		f, llm := newLLMFake(t)
+		f.mu.Lock()
+		f.content = "One issue drafted about the exporter.\nNext: queue solve"
+		f.mu.Unlock()
+		summary := "<!-- BEGIN issue-draft -->\nTitle: Tighten exporter timeouts\nDepends on: nothing\n<!-- END issue-draft -->"
+		section := slackifierSection(t, summary, llmConfig(llm.URL, "m"))
+		if !strings.Contains(section, "Tighten exporter timeouts") || !strings.Contains(section, "Depends on: nothing") {
+			t.Errorf("section missing the exact draft facts: %q", section)
+		}
+		if strings.Contains(section, "reply `!submit` to create this issue") {
+			t.Errorf("non-audit digest gained an audit-only !submit hint: %q", section)
+		}
+		if strings.Contains(section, "issue-draft") {
+			t.Errorf("raw draft marker leaked into the section: %q", section)
 		}
 	})
 }
@@ -660,4 +703,66 @@ func TestSlackifierTruncatesEscapedDigest(t *testing.T) {
 			t.Errorf("escaped digest leaked %q past the line boundary", gone)
 		}
 	}
+}
+
+// TestSlackifierSendsTemperatureZero (issue #646): the digest request pins
+// temperature 0 — the model contributes only a short reasoning gloss, and
+// deterministic sampling keeps repeated digests stable.
+func TestSlackifierSendsTemperatureZero(t *testing.T) {
+	f, llm := newLLMFake(t)
+	f.mu.Lock()
+	f.content = "Nothing blocking.\nNext: ship"
+	f.mu.Unlock()
+	section := slackifierSection(t, strings.Repeat("turn prose ", 200), llmConfig(llm.URL, "m"))
+	if !strings.Contains(section, "Nothing blocking.") {
+		t.Fatalf("digest missing from the section: %q", section)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.temperature == nil || *f.temperature != 0 {
+		t.Errorf("temperature = %v, want 0", f.temperature)
+	}
+}
+
+// TestExtractSlackifierDraftFacts: the deterministic draft-fact extraction
+// (issue #646) — verbatim titles and "Depends on"/"Blocked by" lines,
+// fence-immune marker scanning, unterminated blocks and titleless blocks
+// skipped.
+func TestExtractSlackifierDraftFacts(t *testing.T) {
+	t.Run("titles and dependency lines are extracted verbatim", func(t *testing.T) {
+		text := "prose\n<!-- BEGIN issue-draft -->\nTitle: First issue\nDepends on: nothing\n## Problem\np1\n<!-- END issue-draft -->\nmiddle\n" +
+			"<!-- BEGIN issue-draft -->\nTitle: Second issue\n- Blocked by: First issue\n<!-- END issue-draft -->"
+		facts := extractSlackifierDraftFacts(text)
+		if len(facts) != 2 {
+			t.Fatalf("facts = %d (%+v), want 2", len(facts), facts)
+		}
+		if facts[0].title != "First issue" || len(facts[0].deps) != 1 || facts[0].deps[0] != "Depends on: nothing" {
+			t.Errorf("fact 0 = %+v", facts[0])
+		}
+		if facts[1].title != "Second issue" || len(facts[1].deps) != 1 || facts[1].deps[0] != "Blocked by: First issue" {
+			t.Errorf("fact 1 = %+v", facts[1])
+		}
+	})
+	t.Run("markers inside fenced code blocks are ignored", func(t *testing.T) {
+		text := "Here is an example format:\n```text\n<!-- BEGIN issue-draft -->\nTitle: Fake Fenced Draft\n<!-- END issue-draft -->\n```\n" +
+			"<!-- BEGIN issue-draft -->\nTitle: Real Draft\n<!-- END issue-draft -->"
+		facts := extractSlackifierDraftFacts(text)
+		if len(facts) != 1 || facts[0].title != "Real Draft" {
+			t.Fatalf("facts = %+v, want only the Real Draft", facts)
+		}
+	})
+	t.Run("unterminated blocks end the scan and titleless blocks are skipped", func(t *testing.T) {
+		text := "<!-- BEGIN issue-draft -->\nDepends on: no title here\n<!-- END issue-draft -->\n" +
+			"<!-- BEGIN issue-draft -->\nTitle: Kept Draft\n<!-- END issue-draft -->\n" +
+			"<!-- BEGIN issue-draft -->\nTitle: After unterminated\n" // no END marker
+		facts := extractSlackifierDraftFacts(text)
+		if len(facts) != 1 || facts[0].title != "Kept Draft" {
+			t.Fatalf("facts = %+v, want only the Kept Draft", facts)
+		}
+	})
+	t.Run("no drafts yields no facts", func(t *testing.T) {
+		if facts := extractSlackifierDraftFacts("plain prose, no markers"); facts != nil {
+			t.Errorf("facts = %+v, want nil", facts)
+		}
+	})
 }
