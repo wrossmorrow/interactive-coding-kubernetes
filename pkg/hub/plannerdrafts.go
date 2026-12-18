@@ -324,6 +324,53 @@ func submitSessionMutex(sessionID string) *sync.Mutex {
 // session's submission ledger, so retrying skips them instead of creating
 // duplicates). Token-redaction of error messages is handled by githubPost.
 func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string) ([]PlannerDraftSubmission, error) {
+	return s.submitPlannerDrafts(ctx, sessionID, mode, nil)
+}
+
+// SubmitPlannerDraftsSelected is SubmitPlannerDrafts restricted to the
+// drafts at the given 0-based positions of the session's latest draft chain
+// (issue #595: the natural-language submit-intent router routes "create #1
+// and #2"-style requests through the same deterministic primitive). indices
+// must be unique and in range or the call fails before creating anything;
+// a draft depending on a non-selected title keeps its literal "Depends on:
+// <title>" line (unresolvable within the selected subset). This is the
+// slackbot.DraftSubsetSubmitter seam.
+func (s *Server) SubmitPlannerDraftsSelected(ctx context.Context, sessionID, mode string, indices []int) ([]PlannerDraftSubmission, error) {
+	return s.submitPlannerDrafts(ctx, sessionID, mode, indices)
+}
+
+// PlannerDrafts returns the marked issue drafts of a planner session's
+// latest assistant message (issue #595's draft registry): the read-only
+// listing the Slack intent router consults to decide whether a thread's
+// freeform message can even be a submit request, and to bound the
+// classifier's index space. Same best-effort pre-read daemon flush as
+// SubmitPlannerDrafts. This is the slackbot.PlannerDraftReader seam.
+func (s *Server) PlannerDrafts(ctx context.Context, sessionID string) ([]IssueDraft, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, errors.New("session id is required")
+	}
+	// Require the session to exist: an unknown id is an error, not an empty
+	// listing (same check SubmitPlannerDrafts does up front).
+	if _, err := s.state.Get(ctx, sessionID); err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			return nil, fmt.Errorf("session %s not found", sessionID)
+		}
+		return nil, fmt.Errorf("read session metadata: %w", err)
+	}
+	s.flushPlannerSession(ctx, sessionID)
+	msgs, err := sessions.ReadTranscript(ctx, s.store, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("read transcript: %w", err)
+	}
+	return extractPlannerDrafts(msgs), nil
+}
+
+// submitPlannerDrafts is the shared submission pipeline (see
+// SubmitPlannerDrafts / SubmitPlannerDraftsSelected). indices == nil
+// submits the whole chain; otherwise only the addressed positions do
+// (validated up front, before any GitHub call).
+func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string, indices []int) ([]PlannerDraftSubmission, error) {
 	if !validPlannerDraftMode(mode) {
 		return nil, fmt.Errorf("invalid submit mode %q: want one of \"\" (create only), %q, %q", mode, PlannerDraftModeSolve, PlannerDraftModeQueue)
 	}
@@ -370,6 +417,20 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 	if len(drafts) == 0 {
 		return nil, errors.New("no <!-- BEGIN issue-draft --> drafts found in the planner's latest transcript message " +
 			"(the session may not have flushed its transcript yet; retry once the planner has finished drafting)")
+	}
+	if indices != nil {
+		// Subset validation up front: out-of-range or duplicated indices fail
+		// before any issue is created (issue #595).
+		seen := map[int]bool{}
+		selected := make([]IssueDraft, 0, len(indices))
+		for _, idx := range indices {
+			if idx < 0 || idx >= len(drafts) || seen[idx] {
+				return nil, fmt.Errorf("draft index %d out of range or duplicated (session has %d drafts)", idx, len(drafts))
+			}
+			seen[idx] = true
+			selected = append(selected, drafts[idx])
+		}
+		drafts = selected
 	}
 	// Validate every title before creating anything: a half-titled batch
 	// would leave the chain partially created on a GitHub 422 anyway.

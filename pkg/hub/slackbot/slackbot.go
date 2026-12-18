@@ -146,6 +146,20 @@ type Config struct {
 	// the in-thread !submit command (issue #594); nil disables !submit
 	// with a clear error.
 	DraftSubmitter DraftSubmitter
+	// Natural-language submit-intent routing (issue #595): LLMEndpoint is
+	// an OpenAI-compatible base URL (…/v1; /chat/completions is appended)
+	// and LLMModel the model name; LLMToken is a bearer secret (never
+	// logged, never quoted in errors). Empty endpoint (or endpoint without
+	// model) = routing disabled: forwardThreadReply is unchanged and issues
+	// no outbound calls. DraftRegistry lists a session's drafted issues and
+	// DraftSelector submits selected ones (both *hub.Server); either nil
+	// also disables the routing.
+	LLMEndpoint   string
+	LLMModel      string
+	LLMToken      string
+	LLMClient     *http.Client // overrides the classifier client (tests); zero = intentLLMTimeout
+	DraftRegistry PlannerDraftReader
+	DraftSelector DraftSubsetSubmitter
 	// LatestTag resolves a repo's newest known release tag (the same
 	// semver-aware value the board reports; issue #578). Nil or a
 	// ("", false) result leaves /audit on HEAD-scope naming.
@@ -182,11 +196,19 @@ type Listener struct {
 	dispatch    Dispatcher
 	tokens      TokenProvider
 	drafts      DraftSubmitter
-	latestTag   func(repo string) (string, bool)
-	chatURL     string // chat.postMessage endpoint
-	openURL     string // apps.connections.open endpoint
-	githubURL   string // GitHub API base (comments are appended)
-	client      *http.Client
+	// intent-router state (issue #595): written once in New, read-only after.
+	// Empty llmURL = routing disabled (no outbound calls).
+	llmURL        string
+	llmModel      string
+	llmToken      string // bearer secret: never logged, never quoted in errors
+	llmClient     *http.Client
+	draftReader   PlannerDraftReader
+	draftSelector DraftSubsetSubmitter
+	latestTag     func(repo string) (string, bool)
+	chatURL       string // chat.postMessage endpoint
+	openURL       string // apps.connections.open endpoint
+	githubURL     string // GitHub API base (comments are appended)
+	client        *http.Client
 
 	retryEvery  time.Duration
 	waitTimeout time.Duration
@@ -283,29 +305,60 @@ func New(cfg Config) (*Listener, error) {
 		logf("slackbot: WARNING: repo-scope enforcement is enabled but no Slack user→GitHub login map is configured; every command will be denied")
 	}
 	base = strings.TrimRight(base, "/")
+	// Intent-router LLM (issue #595): opt-in and inert unless both an
+	// endpoint and a model are configured (both features fail open to the
+	// deterministic paths when unset).
+	var llmURL, llmModel, llmToken string
+	var llmClient *http.Client
+	if endpoint := strings.TrimSpace(cfg.LLMEndpoint); endpoint != "" {
+		if model := strings.TrimSpace(cfg.LLMModel); model != "" {
+			if bu, berr := url.Parse(endpoint); berr != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
+				return nil, errors.New("slackbot: LLMEndpoint must be an absolute http(s) URL")
+			}
+			llmURL = strings.TrimRight(endpoint, "/") + "/chat/completions"
+			llmModel = model
+			llmToken = strings.TrimSpace(cfg.LLMToken)
+			llmClient = cfg.LLMClient
+			if llmClient == nil {
+				llmClient = &http.Client{Timeout: intentLLMTimeout}
+			}
+		} else {
+			logf("slackbot: LLMEndpoint set without LLMModel; submit-intent routing disabled")
+		}
+	}
+	if (cfg.DraftRegistry == nil) != (cfg.DraftSelector == nil) {
+		// Half-wired intent routing is inert but worth flagging (issue #595).
+		logf("slackbot: WARNING: submit-intent routing needs both DraftRegistry and DraftSelector; one is missing, routing disabled")
+	}
 	return &Listener{
-		appToken:    appToken,
-		botToken:    strings.TrimSpace(cfg.BotToken),
-		channel:     channel,
-		allowed:     allowed,
-		userMap:     userMap,
-		authorizer:  cfg.Authorizer,
-		sessionRepo: cfg.SessionRepo,
-		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		threads:     threads,
-		dispatch:    cfg.Dispatch,
-		tokens:      cfg.Tokens,
-		drafts:      cfg.DraftSubmitter,
-		latestTag:   cfg.LatestTag,
-		chatURL:     base + "/chat.postMessage",
-		openURL:     base + "/apps.connections.open",
-		githubURL:   strings.TrimRight(ghBase, "/"),
-		client:      client,
-		retryEvery:  retryEvery,
-		waitTimeout: waitTimeout,
-		logf:        logf,
-		baseBackoff: time.Second,
-		seen:        map[string]bool{},
+		appToken:      appToken,
+		botToken:      strings.TrimSpace(cfg.BotToken),
+		channel:       channel,
+		allowed:       allowed,
+		userMap:       userMap,
+		authorizer:    cfg.Authorizer,
+		sessionRepo:   cfg.SessionRepo,
+		publicURL:     strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		threads:       threads,
+		dispatch:      cfg.Dispatch,
+		tokens:        cfg.Tokens,
+		drafts:        cfg.DraftSubmitter,
+		llmURL:        llmURL,
+		llmModel:      llmModel,
+		llmToken:      llmToken,
+		llmClient:     llmClient,
+		draftReader:   cfg.DraftRegistry,
+		draftSelector: cfg.DraftSelector,
+		latestTag:     cfg.LatestTag,
+		chatURL:       base + "/chat.postMessage",
+		openURL:       base + "/apps.connections.open",
+		githubURL:     strings.TrimRight(ghBase, "/"),
+		client:        client,
+		retryEvery:    retryEvery,
+		waitTimeout:   waitTimeout,
+		logf:          logf,
+		baseBackoff:   time.Second,
+		seen:          map[string]bool{},
 	}, nil
 }
 
@@ -1182,6 +1235,14 @@ func (l *Listener) forwardThreadReply(ctx context.Context, ev messageEvent) {
 	}
 	prompt := strings.TrimSpace(ev.Text)
 	if prompt == "" {
+		return
+	}
+	// Opt-in natural-language submit-intent routing (issue #595): allowlisted
+	// sender, session-keyed /plan thread, drafts present, and a valid
+	// submit_drafts classification handled in-thread; every other outcome
+	// (disabled, registry error, classifier failure, "chat") falls through
+	// to forwarding the prompt exactly as before.
+	if l.routeSubmitIntent(ctx, key, prompt) {
 		return
 	}
 	reply := func(text string) {

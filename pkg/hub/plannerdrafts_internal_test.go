@@ -1037,3 +1037,72 @@ func TestRecordSubmittedDraftFailedSaveDoesNotLeakFlags(t *testing.T) {
 		t.Fatalf("failed save leaked dispatch flags into indexed metadata: %+v", view.SubmittedDrafts[0])
 	}
 }
+
+// ── Subset submission + draft registry (issue #595) ──
+
+func threeDraftChainText() string {
+	return "Chain:\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Alpha\n## Problem\na\n<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Bravo\nDepends on: Alpha\n## Problem\nb\n<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Charlie\n## Problem\nc\n<!-- END issue-draft -->\n"
+}
+
+// TestPlannerDraftsRegistry: the read-only listing (#595's draft registry)
+// returns the latest assistant message's marked drafts, and errors on an
+// unknown session.
+func TestPlannerDraftsRegistry(t *testing.T) {
+	t.Parallel()
+	srv, store := newDraftSubmitServer(t, nil)
+	seedPlannerDraftSession(t, store, "sess-reg", threeDraftChainText())
+	drafts, err := srv.PlannerDrafts(context.Background(), "sess-reg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drafts) != 3 || drafts[0].Title != "Alpha" || drafts[1].Title != "Bravo" || drafts[2].Title != "Charlie" {
+		t.Fatalf("drafts = %+v, want Alpha/Bravo/Charlie", drafts)
+	}
+	if _, err := srv.PlannerDrafts(context.Background(), "sess-missing"); err == nil {
+		t.Fatal("PlannerDrafts on an unknown session must fail")
+	}
+	if _, err := srv.PlannerDrafts(context.Background(), "  "); err == nil {
+		t.Fatal("PlannerDrafts with a blank session id must fail")
+	}
+}
+
+// TestSubmitPlannerDraftsSelectedSubset: submitting selected indices
+// creates exactly those drafts (dependency rewriting still applies within
+// the subset), while out-of-range or duplicated indices fail before any
+// issue is created.
+func TestSubmitPlannerDraftsSelectedSubset(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	seedPlannerDraftSession(t, store, "sess-subset", threeDraftChainText())
+
+	// Invalid indices fail up front, creating nothing.
+	for _, bad := range [][]int{{0, 3}, {-1, 0}, {1, 1}} {
+		if _, err := srv.SubmitPlannerDraftsSelected(context.Background(), "sess-subset", "", bad); err == nil {
+			t.Fatalf("indices %v must be rejected", bad)
+		}
+	}
+	gh.mu.Lock()
+	if len(gh.issues) != 0 {
+		gh.mu.Unlock()
+		t.Fatalf("invalid indices created issues: %+v", gh.issues)
+	}
+	gh.mu.Unlock()
+
+	// Select Alpha (0) and Charlie (2): Bravo (1) stays unsubmitted.
+	subs, err := srv.SubmitPlannerDraftsSelected(context.Background(), "sess-subset", "", []int{0, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 2 || subs[0].Title != "Alpha" || subs[1].Title != "Charlie" {
+		t.Fatalf("subs = %+v, want Alpha+Charlie", subs)
+	}
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	if len(gh.issues) != 2 || gh.issues[0].Title != "Alpha" || gh.issues[1].Title != "Charlie" {
+		t.Fatalf("creations = %+v, want Alpha+Charlie only", gh.issues)
+	}
+}

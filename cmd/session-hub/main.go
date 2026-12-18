@@ -106,6 +106,9 @@ func main() {
 		slackUserMap             = flag.String("slack-user-map", os.Getenv("SLACK_USER_MAP"), "comma-separated Slack member-ID to GitHub login mapping (e.g. U0123ABC:alice,U0456DEF:bob) for the inbound Slack command listener (issue #584); required for --auth-repo-scope enforcement and for @login attribution on /solve and /fix; neither side is a secret; malformed entries (missing colon or empty side) fail startup")
 		slackChannel             = flag.String("slack-channel", os.Getenv("SLACK_CHANNEL"), "optional Slack channel (ID or #name) that the inbound listener's /plan root messages post to (issue #533); required to enable the listener alongside --slack-app-token")
 		slackBotToken            = flag.String("slack-bot-token", envOr("SESSION_SLACK_BOT_TOKEN", os.Getenv("SESSION_NOTIFY_SLACK_BOT_TOKEN")), "optional Slack bot token (xoxb-…) for the inbound listener's chat.postMessage replies (issue #533); defaults to the outbound notifier's bot token; without one, error replies fall back to the slash command's response_url")
+		slackLlmEndpoint         = flag.String("slack-llm-endpoint", os.Getenv("SLACK_LLM_ENDPOINT"), "optional OpenAI-compatible base URL (e.g. http://ai-gateway.ai-gateway.svc.cluster.local:8080/v1) enabling the opt-in stateless LLM Slack features (issue #595): the notifier condenses long planner_turn_end replies into a short Slack digest, and the inbound listener routes natural-language submit intent ('submit them all and start solving') to the deterministic !submit primitive; both fail open to today's behavior on any LLM error; the hub is the only component that calls the LLM; empty (default) = both features fully disabled (no outbound calls)")
+		slackLlmModel            = flag.String("slack-llm-model", os.Getenv("SLACK_LLM_MODEL"), "optional model name required with --slack-llm-endpoint for the opt-in LLM Slack features (issue #595); an endpoint without a model leaves both features disabled")
+		slackLlmToken            = flag.String("slack-llm-token", os.Getenv("SLACK_LLM_TOKEN"), "optional bearer token (Authorization: Bearer …) for the LLM endpoint of the opt-in LLM Slack features (issue #595); a secret and never logged or quoted in errors; empty = unauthenticated endpoint")
 
 		// Kubernetes PodSpawner options (--spawner=k8s).
 		k8sNamespace           = flag.String("k8s-namespace", envOr("K8S_SANDBOX_NAMESPACE", k8s.DefaultNamespace), "namespace for sandbox Pods")
@@ -623,6 +626,9 @@ func main() {
 		NotifySlackWebhookURL:    notifySlackURL,
 		NotifySlackBotToken:      notifyBotToken,
 		NotifySlackChannel:       notifyChannel,
+		NotifySlackLlmEndpoint:   strings.TrimSpace(*slackLlmEndpoint),
+		NotifySlackLlmModel:      strings.TrimSpace(*slackLlmModel),
+		NotifySlackLlmToken:      strings.TrimSpace(*slackLlmToken),
 		NotifyFilters:            strings.TrimSpace(*notifyFilters),
 		NotifyThreadStore:        notifyThreads,
 		AutoRerunKinds:           strings.Split(*autoRerunKindsFlag, ","),
@@ -671,12 +677,20 @@ func main() {
 			Dispatch:       srv.Dispatch(),
 			Tokens:         githubAppTokenProvider,
 			DraftSubmitter: srv,
+			LLMEndpoint:    strings.TrimSpace(*slackLlmEndpoint),
+			LLMModel:       strings.TrimSpace(*slackLlmModel),
+			LLMToken:       strings.TrimSpace(*slackLlmToken),
+			DraftRegistry:  srv,
+			DraftSelector:  srv,
 			LatestTag:      func(repo string) (string, bool) { return srv.LatestTag(repo) },
 		})
 		if lerr != nil {
 			log.Printf("slackbot disabled (config: %v)", lerr)
 		} else if l != nil {
 			l.Start(context.Background())
+			if slackLLMEnabled(*slackLlmEndpoint, *slackLlmModel) {
+				log.Printf("slack LLM features enabled (slackifier + submit-intent routing, model=%s)", strings.TrimSpace(*slackLlmModel))
+			}
 			log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit)")
 		}
 	}
@@ -952,6 +966,15 @@ func parseHubRole(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("invalid --role=%q (want all, web or ingestor)", raw)
 	}
+}
+
+// slackLLMEnabled reports whether the opt-in LLM-backed Slack features
+// (issue #595: notifier Slackifier + inbound submit-intent routing) are
+// enabled: both an endpoint and a model must be set. An empty endpoint (or
+// an endpoint without a model) disables both — no goroutine work, no
+// outbound HTTP, and the deterministic paths stay byte-for-byte unchanged.
+func slackLLMEnabled(endpoint, model string) bool {
+	return strings.TrimSpace(endpoint) != "" && strings.TrimSpace(model) != ""
 }
 
 // slackSocketEnabled reports whether the Slack Socket Mode inbound listener

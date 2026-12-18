@@ -866,3 +866,56 @@ func TestSlackThreadRoutingWarning(t *testing.T) {
 		})
 	}
 }
+
+// TestSlackLLMEnabled covers the issue #595 opt-in gate: both the notifier
+// Slackifier and the inbound submit-intent router stay fully disabled (no
+// goroutine work, no outbound HTTP) unless an endpoint AND a model are set.
+func TestSlackLLMEnabled(t *testing.T) {
+	cases := []struct {
+		endpoint, model string
+		want            bool
+	}{
+		{"", "", false},
+		{"http://ai-gateway.svc:8080/v1", "", false},
+		{"", "llama-3.1", false},
+		{"   ", "llama-3.1", false},
+		{"http://ai-gateway.svc:8080/v1", "  ", false},
+		{"http://ai-gateway.svc:8080/v1", "llama-3.1", true},
+	}
+	for _, tc := range cases {
+		if got := slackLLMEnabled(tc.endpoint, tc.model); got != tc.want {
+			t.Fatalf("slackLLMEnabled(%q, %q) = %v, want %v", tc.endpoint, tc.model, got, tc.want)
+		}
+	}
+}
+
+// slackLLMStubDispatcher is the minimal slackbot.Dispatcher for the
+// wiring-error test (New fails before dispatch is ever used).
+type slackLLMStubDispatcher struct{}
+
+func (slackLLMStubDispatcher) CreateSession(context.Context, hub.DispatchCreateRequest) (*sessions.Metadata, error) {
+	return nil, errors.New("not reached")
+}
+
+func (slackLLMStubDispatcher) PromptSession(context.Context, string, string) error {
+	return errors.New("not reached")
+}
+
+// TestSlackLLMTokenNeverQuoted: wiring errors from the Slack listener must
+// never quote the bearer token (the flag/env secret).
+func TestSlackLLMTokenNeverQuoted(t *testing.T) {
+	_, err := slackbot.New(slackbot.Config{
+		AppToken:    "xapp-x",
+		Channel:     "C1",
+		Dispatch:    slackLLMStubDispatcher{},
+		LLMEndpoint: "not-an-endpoint",
+		LLMModel:    "m",
+		LLMToken:    "sk-super-secret-token",
+	})
+	if err == nil {
+		t.Fatal("slackbot.New with an invalid LLM endpoint must fail")
+	}
+	if strings.Contains(err.Error(), "sk-super-secret-token") {
+		t.Fatalf("error quotes the LLM token: %v", err)
+	}
+}
