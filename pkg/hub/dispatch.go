@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -138,7 +139,10 @@ func (s *Server) handleInternalDispatchDrafts(w http.ResponseWriter, r *http.Req
 // handleInternalDispatchSubmitDrafts submits planner drafts for a session
 // through the web tier (which owns the object store, Spawner, and GitHub App
 // token provider). Non-2xx responses preserve partial submissions so callers
-// can report already-created issues across the HTTP hop.
+// can report already-created issues across the HTTP hop. Note: the server-side
+// submitSessionMutex is per-process; DispatchClient serializes concurrent
+// Slack submissions on the single-replica ingestor before dispatch, while
+// independent submissions across distinct web replicas remain best-effort.
 func (s *Server) handleInternalDispatchSubmitDrafts(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeInternalDispatch(w, r) {
 		return
@@ -151,7 +155,7 @@ func (s *Server) handleInternalDispatchSubmitDrafts(w http.ResponseWriter, r *ht
 		Mode    string `json:"mode"`
 		Indices *[]int `json:"indices"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, internalDispatchMaxBodyBytes)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, internalDispatchMaxBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
 		return
 	}
@@ -638,12 +642,43 @@ func (c *DispatchClient) SubmitPlannerDraftsSelected(ctx context.Context, sessio
 	return c.submitPlannerDrafts(ctx, sessionID, mode, &indices)
 }
 
+// dispatchSubmitLocks serializes concurrent remote draft submissions per
+// session on the single-replica ingestor. Kept distinct from
+// plannerdrafts.go's submitSessionMutex so an in-process web+ingestor test
+// never deadlocks locking both ends of the HTTP hop.
+var (
+	dispatchSubmitLocksMu sync.Mutex
+	dispatchSubmitLocks   = map[string]*sync.Mutex{}
+)
+
+func dispatchSubmitMutex(sessionID string) *sync.Mutex {
+	dispatchSubmitLocksMu.Lock()
+	defer dispatchSubmitLocksMu.Unlock()
+	mu, ok := dispatchSubmitLocks[sessionID]
+	if !ok {
+		mu = &sync.Mutex{}
+		dispatchSubmitLocks[sessionID] = mu
+	}
+	return mu
+}
+
 func (c *DispatchClient) submitPlannerDrafts(ctx context.Context, sessionID, mode string, indices *[]int) ([]PlannerDraftSubmission, error) {
 	if c.base == "" {
 		if indices == nil {
 			return c.srv.SubmitPlannerDrafts(ctx, sessionID, mode)
 		}
 		return c.srv.SubmitPlannerDraftsSelected(ctx, sessionID, mode, *indices)
+	}
+	// Serialize concurrent Slack submissions for the same session on the
+	// single-replica ingestor before dispatching over HTTP: web replicas each
+	// hold only a per-process submitSessionMutex, so without this lock two
+	// rapid !submit calls routed to different web pods could double-create.
+	// Uses dispatchSubmitMutex (separate from Server's submitSessionMutex) so
+	// single-process split-topology tests do not self-deadlock.
+	if trimmed := strings.TrimSpace(sessionID); trimmed != "" {
+		mu := dispatchSubmitMutex(trimmed)
+		mu.Lock()
+		defer mu.Unlock()
 	}
 	reqBody, err := json.Marshal(struct {
 		Mode    string `json:"mode"`

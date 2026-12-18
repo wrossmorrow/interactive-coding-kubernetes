@@ -173,9 +173,12 @@ func buildStores(o storeOptions) storeBundle {
 		}
 		closers = append(closers, func() { _ = evLog.Close() })
 		eventLog = evLog
-		if o.eventsRetentionTTL > 0 {
+		switch {
+		case blobStore != nil && o.eventsRetentionTTL > 0:
 			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention ttl=%s)", o.eventsRetentionTTL)
-		} else {
+		case blobStore == nil && o.eventsRetentionTTL > 0:
+			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention disabled: no object store configured on this role)")
+		default:
 			log.Printf("postgres event log enabled (partitioned hub_events, LISTEN/NOTIFY fan-out, retention disabled)")
 		}
 	}
