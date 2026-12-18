@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/draftseam"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -1207,6 +1208,67 @@ func TestPlannerDraftsRegistry(t *testing.T) {
 	}
 	if _, err := srv.PlannerDrafts(context.Background(), "  "); err == nil {
 		t.Fatal("PlannerDrafts with a blank session id must fail")
+	}
+}
+
+// TestSubmitPlannerDraftsSelectedVerified: the fingerprint-verified submit
+// path (issue #656 review) accepts only submissions whose expected title
+// fingerprints match the drafts extracted from the pipeline's own post-flush
+// read; a drifted, missing, or empty fingerprint fails closed before any
+// GitHub call, while matching fingerprints submit normally.
+func TestSubmitPlannerDraftsSelectedVerified(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store := newDraftSubmitServer(t, gh.handler())
+	seedPlannerDraftSession(t, store, "sess-fp", threeDraftChainText())
+	ctx := context.Background()
+
+	alphaFP := draftseam.TitleFingerprint("Alpha")
+	bravoFP := draftseam.TitleFingerprint("Bravo")
+
+	// Mismatched fingerprint (planner re-drafted inside the window): refused,
+	// nothing created.
+	if _, err := srv.SubmitPlannerDraftsSelectedVerified(ctx, "sess-fp", "", []int{0}, map[int]string{0: draftseam.TitleFingerprint("Some other draft")}); err == nil {
+		t.Fatal("mismatched fingerprint must be refused")
+	} else if !strings.Contains(err.Error(), "re-drafted") {
+		t.Fatalf("mismatch error = %v, want a re-drafted refusal", err)
+	}
+	// Missing entry for a selected index: refused (fail closed, not a pass).
+	if _, err := srv.SubmitPlannerDraftsSelectedVerified(ctx, "sess-fp", "", []int{1}, map[int]string{0: alphaFP}); err == nil {
+		t.Fatal("missing fingerprint entry must be refused")
+	}
+	// Empty fingerprint: refused.
+	if _, err := srv.SubmitPlannerDraftsSelectedVerified(ctx, "sess-fp", "", []int{1}, map[int]string{1: ""}); err == nil {
+		t.Fatal("empty fingerprint must be refused")
+	}
+	// Nil arguments: refused before touching the store.
+	if _, err := srv.SubmitPlannerDraftsSelectedVerified(ctx, "sess-fp", "", nil, map[int]string{0: alphaFP}); err == nil {
+		t.Fatal("nil indices must be refused")
+	}
+	if _, err := srv.SubmitPlannerDraftsSelectedVerified(ctx, "sess-fp", "", []int{0}, nil); err == nil {
+		t.Fatal("nil fingerprints must be refused")
+	}
+
+	gh.mu.Lock()
+	if len(gh.issues) != 0 {
+		gh.mu.Unlock()
+		t.Fatalf("refused submissions created issues: %+v", gh.issues)
+	}
+	gh.mu.Unlock()
+
+	// Matching fingerprints submit normally — Bravo (1) alone, depending on
+	// the unselected Alpha keeps its literal "Depends on: Alpha" line.
+	subs, err := srv.SubmitPlannerDraftsSelectedVerified(ctx, "sess-fp", "", []int{1}, map[int]string{1: bravoFP})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 || subs[0].Title != "Bravo" {
+		t.Fatalf("subs = %+v, want Bravo", subs)
+	}
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	if len(gh.issues) != 1 || gh.issues[0].Title != "Bravo" {
+		t.Fatalf("creations = %+v, want Bravo only", gh.issues)
 	}
 }
 

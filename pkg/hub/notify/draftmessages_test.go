@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/draftseam"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 )
 
@@ -218,10 +219,11 @@ func TestDraftFanOutLLMGlossPerIndex(t *testing.T) {
 }
 
 // TestDraftFanOutSeamKeysRecorded: each posted draft message records its
-// (channel, ts) under "<sessionID>#draft:<i>" (0-based hub ordinal, matching
-// SubmitPlannerDraftsSelected's indices; the "#" separator keeps the key in
-// the notification-root namespace slackbot's session-key guards reject) —
-// the reaction seam (issue #647).
+// (channel, ts) under "<sessionID>#draft:<i>#<fp>" (0-based hub ordinal,
+// matching SubmitPlannerDraftsSelected's indices; the title fingerprint
+// guards against a re-drafted chain, issue #656 review; the "#" separator
+// keeps the key in the notification-root namespace slackbot's session-key
+// guards reject) — the reaction seam (issue #647).
 func TestDraftFanOutSeamKeysRecorded(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, threads := draftStubNotifier(t, evtLog, "planner_turn_end")
@@ -232,13 +234,14 @@ func TestDraftFanOutSeamKeysRecorded(t *testing.T) {
 	// draft 1 (tsAt(3)); the seam entries point at the draft messages' own
 	// ts (the Put lands after the Slack response is read).
 	for i, wantTS := range []string{tsAt(2), tsAt(3)} {
-		waitForMapping(t, threads, "s1#draft:"+strconv.Itoa(i), "C1", wantTS)
+		key := draftseam.Key("s1", i, draftseam.TitleFingerprint("Draft issue "+strconv.Itoa(i+1)))
+		waitForMapping(t, threads, key, "C1", wantTS)
 	}
 	// The reverse lookup resolves a reacted draft message back to its
 	// seam key (the follow-up reaction handler's first step).
 	key, ok, err := threads.LookupByThread(context.Background(), "C1", tsAt(2))
-	if err != nil || !ok || key != "s1#draft:0" {
-		t.Fatalf("LookupByThread(draft 0 ts) = (%q, %v, %v), want (s1#draft:0, true, nil)", key, ok, err)
+	if err != nil || !ok || key != draftseam.Key("s1", 0, draftseam.TitleFingerprint("Draft issue 1")) {
+		t.Fatalf("LookupByThread(draft 0 ts) = (%q, %v, %v), want (s1 draft-0 seam key, true, nil)", key, ok, err)
 	}
 }
 
@@ -263,9 +266,13 @@ func TestDraftFanOutSeamKeysFollowHubOrdinals(t *testing.T) {
 	// Seam keys use the hub ordinals 1 and 2 — NOT 0 and 1: the untitled
 	// block's hub index 0 has no rendered draft and no seam entry.
 	for i, wantTS := range []string{tsAt(2), tsAt(3)} {
-		waitForMapping(t, threads, "s1#draft:"+strconv.Itoa(i+1), "C1", wantTS)
+		title := "First titled"
+		if i == 1 {
+			title = "Second titled"
+		}
+		waitForMapping(t, threads, draftseam.Key("s1", i+1, draftseam.TitleFingerprint(title)), "C1", wantTS)
 	}
-	if _, _, ok, err := threads.Lookup(context.Background(), "s1#draft:0"); ok || err != nil {
+	if _, _, ok, err := threads.Lookup(context.Background(), draftseam.Key("s1", 0, draftseam.TitleFingerprint("untitled"))); ok || err != nil {
 		t.Fatalf("untitled block gained a seam entry: ok=%v err=%v", ok, err)
 	}
 }
@@ -312,7 +319,8 @@ func TestDraftFanOutSummaryOnlyFailsClosed(t *testing.T) {
 		t.Errorf("summary-only turn gained a fan-out hint: %q", s)
 	}
 	for i := 0; i < 3; i++ {
-		if _, _, ok, err := threads.Lookup(context.Background(), "s1#draft:"+strconv.Itoa(i)); ok || err != nil {
+		key := draftseam.Key("s1", i, draftseam.TitleFingerprint("Draft issue "+strconv.Itoa(i+1)))
+		if _, _, ok, err := threads.Lookup(context.Background(), key); ok || err != nil {
 			t.Fatalf("summary-only turn recorded a seam entry: ok=%v err=%v", ok, err)
 		}
 	}

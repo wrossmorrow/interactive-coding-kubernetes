@@ -102,32 +102,47 @@ func (f *fakeDraftReader) numCalls() int {
 	return f.calls
 }
 
-// fakeSelector is the DraftSubsetSubmitter test double for the #594
-// SubmitPlannerDrafts primitive.
+// fakeSelector is the DraftSubsetSubmitter / DraftFingerprintSubmitter test
+// double for the #594 SubmitPlannerDrafts primitive (and its #656-review
+// fingerprint-verified reaction variant).
 type fakeSelector struct {
 	mu    sync.Mutex
-	calls []struct {
-		id, mode string
-		indices  []int
-	}
-	subs []hub.PlannerDraftSubmission
-	err  error
+	calls []fakeSelectorCall
+	subs  []hub.PlannerDraftSubmission
+	err   error
 	// onSubmit runs inside SubmitPlannerDraftsSelected before the result is
 	// returned (the re-routed-thread test uses it to mutate the thread store
 	// mid-submission).
 	onSubmit func()
 }
 
+type fakeSelectorCall struct {
+	id, mode string
+	indices  []int
+	fps      map[int]string // SubmitPlannerDraftsSelectedVerified only
+}
+
 func (f *fakeSelector) SubmitPlannerDraftsSelected(_ context.Context, sessionID, mode string, indices []int) ([]hub.PlannerDraftSubmission, error) {
+	return f.record(sessionID, mode, indices, nil)
+}
+
+func (f *fakeSelector) SubmitPlannerDraftsSelectedVerified(_ context.Context, sessionID, mode string, indices []int, fingerprints map[int]string) ([]hub.PlannerDraftSubmission, error) {
+	fps := map[int]string{}
+	for k, v := range fingerprints {
+		fps[k] = v
+	}
+	return f.record(sessionID, mode, indices, fps)
+}
+
+func (f *fakeSelector) record(sessionID, mode string, indices []int, fps map[int]string) ([]hub.PlannerDraftSubmission, error) {
 	if f.onSubmit != nil {
 		f.onSubmit()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, struct {
-		id, mode string
-		indices  []int
-	}{sessionID, mode, append([]int(nil), indices...)})
+	f.calls = append(f.calls, fakeSelectorCall{
+		id: sessionID, mode: mode, indices: append([]int(nil), indices...), fps: fps,
+	})
 	return f.subs, f.err
 }
 
@@ -137,16 +152,10 @@ func (f *fakeSelector) numCalls() int {
 	return len(f.calls)
 }
 
-func (f *fakeSelector) snapshot() []struct {
-	id, mode string
-	indices  []int
-} {
+func (f *fakeSelector) snapshot() []fakeSelectorCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]struct {
-		id, mode string
-		indices  []int
-	}(nil), f.calls...)
+	return append([]fakeSelectorCall(nil), f.calls...)
 }
 
 func threeDrafts() []hub.IssueDraft {

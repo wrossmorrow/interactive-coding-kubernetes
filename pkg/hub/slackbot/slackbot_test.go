@@ -414,9 +414,18 @@ func slashPayloadFor(userID, command, text, threadTS string) map[string]any {
 
 // eventsAPI wraps a message event into the nested payload shape Socket
 // Mode actually delivers: envelope type "events_api" carries the event
-// under payload.event ({"type":"event_callback","event":{...}}).
+// under payload.event ({"type":"event_callback","event":{...}}). Slack
+// always stamps the event's own "type" discriminator ("message" for
+// messages; the issue #656 dispatch routes on it), so the helper injects
+// it into the wire shape.
 func eventsAPI(ev messageEvent) map[string]any {
-	return map[string]any{"type": "event_callback", "event": ev}
+	raw, _ := json.Marshal(ev)
+	out := map[string]any{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		out = map[string]any{}
+	}
+	out["type"] = "message"
+	return map[string]any{"type": "event_callback", "event": out}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -2290,11 +2299,11 @@ func TestBangSubmitErrorPaths(t *testing.T) {
 		{"unknown mode", "!submit merge", "sess-9", "usage: !submit", false},
 		{"pr-keyed thread", "!submit", "pr:o/r#8", "only works inside a /plan session thread", false},
 		{"issue-keyed thread", "!submit", "issue:o/r#7", "only works inside a /plan session thread", false},
-		// The planner-draft reaction seam key ("<session>#draft:<i>", issue #647)
-		// lives in the "#" notification-root namespace: a reply typed in a
-		// draft message's thread must be rejected as "not a session thread"
-		// instead of resolving to a bogus session key.
-		{"draft seam thread", "!submit", "sess-9#draft:0", "only works inside a /plan session thread", false},
+		// The planner-draft reaction seam key ("<session>#draft:<i>#<fp>",
+		// issues #647/#656) lives in the "#" notification-root namespace: a
+		// reply typed in a draft message's thread must be rejected as "not a
+		// session thread" instead of resolving to a bogus session key.
+		{"draft seam thread", "!submit", "sess-9#draft:0#0123456789ab", "only works inside a /plan session thread", false},
 		{"uncorrelated thread", "!submit", "", "usage: !submit", false},
 		{"no submitter", "!submit", "sess-9", "not configured", true},
 	} {

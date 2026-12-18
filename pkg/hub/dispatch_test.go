@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/draftseam"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -1515,5 +1516,115 @@ func TestSplitTopologyPlannerDraftsAndSubmit(t *testing.T) {
 	mu.Unlock()
 	if !gotClosed {
 		t.Fatal("CloseSession did not forward POST /api/close to the live daemon")
+	}
+}
+
+// TestDispatchClientSubmitVerified covers the fingerprint-verified submit
+// seam (issue #656 review) on both DispatchClient paths: in-process
+// (role=all) delegates to Server.SubmitPlannerDraftsSelectedVerified, and
+// the remote hop carries the fingerprints in the submit-drafts body so the
+// web tier re-verifies them inside its own post-flush pipeline. A mismatched
+// fingerprint fails closed with no issue created on either path; degenerate
+// arguments fail closed before any HTTP call (an empty fingerprints map must
+// never silently degrade to the unverified path).
+func TestDispatchClientSubmitVerified(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	issues := 0
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/issues") {
+			http.Error(w, "unexpected request: "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		issues++
+		n := issues
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"number":%d,"html_url":"https://github.com/o/r/issues/%d"}`, n, n)
+	}))
+	t.Cleanup(ghSrv.Close)
+
+	seedVerifiedSession := func(t *testing.T, store sessions.Store, id string) {
+		t.Helper()
+		meta := sessions.Metadata{
+			SessionID:   id,
+			SessionKind: sessions.KindPlanner,
+			Status:      sessions.StatusActive,
+			Repo:        "o/r",
+		}
+		b, _ := json.Marshal(meta)
+		if err := store.Put(context.Background(), sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+			t.Fatal(err)
+		}
+		seedSplitDraftTranscript(t, store, id,
+			"<!-- BEGIN issue-draft -->\nTitle: Alpha\n## Problem\na\n<!-- END issue-draft -->\n"+
+				"<!-- BEGIN issue-draft -->\nTitle: Bravo\n## Problem\nb\n<!-- END issue-draft -->\n")
+	}
+
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                  store,
+		GitHubAPIBaseURL:       ghSrv.URL,
+		GitHubAppTokenProvider: splitTestTokens{},
+		InternalDispatchToken:  "verify-secret",
+	})
+	seedVerifiedSession(t, store, "sess-ver-inproc")
+	seedVerifiedSession(t, store, "sess-ver-remote")
+
+	ctx := context.Background()
+	alphaFP := draftseam.TitleFingerprint("Alpha")
+
+	// In-process (role=all): matching fingerprint submits; a mismatch fails
+	// closed with the pipeline's re-drafted refusal and creates nothing.
+	inproc := hub.NewDispatchClient(srv, "", "")
+	if _, err := inproc.SubmitPlannerDraftsSelectedVerified(ctx, "sess-ver-inproc", "", []int{0}, map[int]string{0: draftseam.TitleFingerprint("Wrong draft")}); err == nil || !strings.Contains(err.Error(), "re-drafted") {
+		t.Fatalf("in-process mismatch err = %v, want a re-drafted refusal", err)
+	}
+	mu.Lock()
+	if issues != 0 {
+		mu.Unlock()
+		t.Fatal("mismatched fingerprint must not create issues")
+	}
+	mu.Unlock()
+	subs, err := inproc.SubmitPlannerDraftsSelectedVerified(ctx, "sess-ver-inproc", "", []int{0}, map[int]string{0: alphaFP})
+	if err != nil || len(subs) != 1 || subs[0].Title != "Alpha" || subs[0].IssueNumber != 1 {
+		t.Fatalf("in-process verified subs = %+v err=%v, want Alpha #1", subs, err)
+	}
+
+	// Remote (split-role): the fingerprints ride the submit-drafts body and
+	// the web tier re-verifies them — a mismatch still fails closed across
+	// the HTTP hop, and a match submits.
+	webTS := httptest.NewServer(srv.Routes())
+	t.Cleanup(webTS.Close)
+	remote := hub.NewDispatchClient(srv, webTS.URL, "verify-secret")
+	if _, err := remote.SubmitPlannerDraftsSelectedVerified(ctx, "sess-ver-remote", "", []int{1}, map[int]string{1: draftseam.TitleFingerprint("Wrong draft")}); err == nil || !strings.Contains(err.Error(), "re-drafted") {
+		t.Fatalf("remote mismatch err = %v, want a re-drafted refusal", err)
+	}
+	mu.Lock()
+	if issues != 1 {
+		mu.Unlock()
+		t.Fatal("remote mismatched fingerprint must not create issues")
+	}
+	mu.Unlock()
+	subs, err = remote.SubmitPlannerDraftsSelectedVerified(ctx, "sess-ver-remote", "", []int{1}, map[int]string{1: draftseam.TitleFingerprint("Bravo")})
+	if err != nil || len(subs) != 1 || subs[0].Title != "Bravo" || subs[0].IssueNumber != 2 {
+		t.Fatalf("remote verified subs = %+v err=%v, want Bravo #2", subs, err)
+	}
+
+	// Degenerate arguments fail closed before the HTTP hop.
+	if _, err := remote.SubmitPlannerDraftsSelectedVerified(ctx, "sess-ver-remote", "", []int{0}, nil); err == nil {
+		t.Fatal("nil fingerprints must fail closed")
+	}
+	if _, err := remote.SubmitPlannerDraftsSelectedVerified(ctx, "sess-ver-remote", "", nil, map[int]string{0: alphaFP}); err == nil {
+		t.Fatal("nil indices must fail closed")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if issues != 2 {
+		t.Fatalf("issues = %d, want exactly the two verified submissions", issues)
 	}
 }

@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/draftseam"
 )
 
 const (
@@ -45,7 +47,7 @@ const (
 // TAIL 2KB of the final assistant message (capTurnSummary keeps the tail;
 // fullText is the front 24KB), so facts extracted from a tail excerpt
 // restart hub-ordinal numbering at the first VISIBLE block — seam keys
-// "<session>#draft:<i>" would silently point at the wrong
+// "<session>#draft:<i>#<fp>" would silently point at the wrong
 // SubmitPlannerDraftsSelected slots and the "Draft i/N" labels would
 // misstate the chain position, the same misindex class the hub-ordinal
 // seam-key invariant forbids. When fullText is absent (the hub's
@@ -125,12 +127,17 @@ func renderDraftMessage(display, total int, fact slackifierDraftFact, gloss stri
 // Reaction seam (issue #647, no reaction handling here): after each
 // successful draft post whose response carries a ts, the message's
 // (channel, ts) is recorded through this same ThreadStore under the
-// deterministic key "<sessionID>#draft:<i>", where i is the fact's hub
-// ordinal — the 0-based index in the hub's own draft list, the same index
-// space Server.SubmitPlannerDraftsSelected takes (extractSlackifierDraftFacts
-// numbers every non-empty marked block, so a title-less block still
-// consumes its index and a rendered draft's seam key never points one slot
-// too early). The "#" separator matches the other notification-root keys
+// deterministic key "<sessionID>#draft:<i>#<fp>" (pkg/hub/draftseam),
+// where i is the fact's hub ordinal — the 0-based index in the hub's own
+// draft list, the same index space Server.SubmitPlannerDraftsSelected takes
+// (extractSlackifierDraftFacts numbers every non-empty marked block, so a
+// title-less block still consumes its index and a rendered draft's seam key
+// never points one slot too early) — and fp is the fingerprint of the
+// posted draft's title (issue #656 review): the hub's submission surface
+// re-extracts drafts from the LATEST assistant message, so the fingerprint
+// lets the reaction handler detect that the reacted draft message has gone
+// stale (the planner re-drafted) instead of submitting whatever now
+// occupies ordinal i. The "#" separator matches the other notification-root keys
 // ("pr:<repo>#<N>", "issue:<repo>#<N>"): slackbot's session-key guards
 // (forwardThreadReply, runSubmit/runClose, parseRepoKey) all reject "#"
 // keys, so a plain reply in a draft thread resolves to no session mapping
@@ -206,7 +213,7 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 			if err == nil {
 				if seamKey != "" && res.TS != "" {
 					// Reaction seam (issue #647): record this draft message's
-					// (channel, ts) under "<sessionID>#draft:<i>".
+					// (channel, ts) under "<sessionID>#draft:<i>#<fp>".
 					ch := firstNonEmpty(res.Channel, threadChannel)
 					if perr := n.threads.Put(ctx, seamKey, ch, res.TS); perr != nil {
 						n.logThreadErr("thread record", perr)
@@ -238,7 +245,9 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 			// Hub-ordinal index (not render position): title-less marked blocks
 			// consume hub indices without rendering, so the seam key must use
 			// fact.ordinal or it would point at the wrong SubmitPlannerDraftsSelected slot.
-			seamKey = f.sessionID + "#draft:" + strconv.Itoa(d.ordinal)
+			// The title fingerprint rides along so the reaction handler can detect
+			// drift if the planner re-drafts after this post (issue #656 review).
+			seamKey = draftseam.Key(f.sessionID, d.ordinal, draftseam.TitleFingerprint(d.title))
 		}
 		post(renderDraftMessage(i+1, len(drafts), d, glosses[i+1]), seamKey) // glosses are 1-based
 	}

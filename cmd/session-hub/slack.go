@@ -68,7 +68,7 @@ func logOutboundNotifierEnabled(notifySlackURL, notifyBotToken string, notifyFil
 // outbound WebSocket dialed via apps.connections.open, so no Ingress /
 // oauth2-proxy changes are needed and the sandbox no-new-egress invariant
 // is untouched (the hub itself, not a sandbox, dials Slack's API host).
-func startSlackSocketListener(hubRole string, appToken, botToken, channel, allowedUsers, userMap, publicURL, llmEndpoint, llmModel, llmToken *string, autoResume *bool, repoScopeAuthorizer hub.RepoAuthorizer, srv *hub.Server, notifyThreads notify.ThreadStore, notifySlackURL, notifyBotToken, notifyChannel string, githubAppTokenProvider hub.TokenProvider) {
+func startSlackSocketListener(hubRole string, appToken, botToken, channel, allowedUsers, userMap, reactionActions, publicURL, llmEndpoint, llmModel, llmToken *string, autoResume *bool, repoScopeAuthorizer hub.RepoAuthorizer, srv *hub.Server, notifyThreads notify.ThreadStore, notifySlackURL, notifyBotToken, notifyChannel string, githubAppTokenProvider hub.TokenProvider) {
 	if !slackSocketEnabled(hubRole, *appToken, *channel) {
 		return
 	}
@@ -85,25 +85,26 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 	}
 	dispatch := srv.Dispatch()
 	l, lerr := slackbot.New(slackbot.Config{
-		AppToken:       *appToken,
-		BotToken:       *botToken,
-		Channel:        *channel,
-		AllowedUsers:   *allowedUsers,
-		UserMap:        *userMap,
-		Authorizer:     repoScopeAuthorizer,
-		SessionRepo:    srv.SessionRepo,
-		PublicURL:      strings.TrimSpace(*publicURL),
-		Threads:        notifyThreads,
-		Dispatch:       dispatch,
-		AutoResume:     *autoResume,
-		Tokens:         githubAppTokenProvider,
-		DraftSubmitter: dispatch,
-		LLMEndpoint:    strings.TrimSpace(*llmEndpoint),
-		LLMModel:       strings.TrimSpace(*llmModel),
-		LLMToken:       strings.TrimSpace(*llmToken),
-		DraftRegistry:  dispatch,
-		DraftSelector:  dispatch,
-		LatestTag:      func(repo string) (string, bool) { return srv.LatestTag(repo) },
+		AppToken:        *appToken,
+		BotToken:        *botToken,
+		Channel:         *channel,
+		AllowedUsers:    *allowedUsers,
+		UserMap:         *userMap,
+		ReactionActions: *reactionActions,
+		Authorizer:      repoScopeAuthorizer,
+		SessionRepo:     srv.SessionRepo,
+		PublicURL:       strings.TrimSpace(*publicURL),
+		Threads:         notifyThreads,
+		Dispatch:        dispatch,
+		AutoResume:      *autoResume,
+		Tokens:          githubAppTokenProvider,
+		DraftSubmitter:  dispatch,
+		LLMEndpoint:     strings.TrimSpace(*llmEndpoint),
+		LLMModel:        strings.TrimSpace(*llmModel),
+		LLMToken:        strings.TrimSpace(*llmToken),
+		DraftRegistry:   dispatch,
+		DraftSelector:   dispatch,
+		LatestTag:       func(repo string) (string, bool) { return srv.LatestTag(repo) },
 	})
 	if lerr != nil {
 		log.Printf("slackbot disabled (config: %v)", lerr)
@@ -112,7 +113,7 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		if slackLLMEnabled(*llmEndpoint, *llmModel) {
 			log.Printf("slack LLM features enabled (slackifier + submit-intent routing, model=%s)", strings.TrimSpace(*llmModel))
 		}
-		log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit/!close; auto-resume=%t)", *autoResume)
+		log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit/!close; draft-message reactions; auto-resume=%t)", *autoResume)
 	}
 }
 

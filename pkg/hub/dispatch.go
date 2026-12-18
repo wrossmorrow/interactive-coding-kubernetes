@@ -20,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -143,6 +144,12 @@ func (s *Server) handleInternalDispatchDrafts(w http.ResponseWriter, r *http.Req
 // submitSessionMutex is per-process; DispatchClient serializes concurrent
 // Slack submissions on the single-replica ingestor before dispatch, while
 // independent submissions across distinct web replicas remain best-effort.
+// When the body carries "fingerprints" (stringified draft index → expected
+// title fingerprint, issue #656 review) the submission goes through
+// SubmitPlannerDraftsSelectedVerified so the fingerprint-verified seam — and
+// its atomic post-flush re-verification — survives the HTTP hop; without
+// them the request stays on the unverified SubmitPlannerDrafts(Selected)
+// paths reserved for the intent router.
 func (s *Server) handleInternalDispatchSubmitDrafts(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeInternalDispatch(w, r) {
 		return
@@ -154,6 +161,10 @@ func (s *Server) handleInternalDispatchSubmitDrafts(w http.ResponseWriter, r *ht
 	var req struct {
 		Mode    string `json:"mode"`
 		Indices *[]int `json:"indices"`
+		// Fingerprints carries the expected title fingerprints keyed by
+		// stringified 0-based draft index (JSON object keys must be strings)
+		// for the fingerprint-verified submit seam (issue #656 review).
+		Fingerprints map[string]string `json:"fingerprints"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, internalDispatchMaxBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
@@ -163,9 +174,25 @@ func (s *Server) handleInternalDispatchSubmitDrafts(w http.ResponseWriter, r *ht
 		subs []PlannerDraftSubmission
 		err  error
 	)
-	if req.Indices == nil {
+	switch {
+	case len(req.Fingerprints) > 0:
+		if req.Indices == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "fingerprints require selected indices"})
+			return
+		}
+		verified := make(map[int]string, len(req.Fingerprints))
+		for k, v := range req.Fingerprints {
+			i, cerr := strconv.Atoi(k)
+			if cerr != nil || i < 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid fingerprint index key " + strconv.Quote(k)})
+				return
+			}
+			verified[i] = v
+		}
+		subs, err = s.SubmitPlannerDraftsSelectedVerified(r.Context(), id, req.Mode, *req.Indices, verified)
+	case req.Indices == nil:
 		subs, err = s.SubmitPlannerDrafts(r.Context(), id, req.Mode)
-	} else {
+	default:
 		subs, err = s.SubmitPlannerDraftsSelected(r.Context(), id, req.Mode, *req.Indices)
 	}
 	if err != nil {
@@ -629,7 +656,7 @@ func (c *DispatchClient) PlannerDrafts(ctx context.Context, sessionID string) ([
 // SubmitPlannerDrafts submits all drafts for sessionID through the dispatch
 // surface (in-process on role=all, HTTP to web on role=ingestor).
 func (c *DispatchClient) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string) ([]PlannerDraftSubmission, error) {
-	return c.submitPlannerDrafts(ctx, sessionID, mode, nil)
+	return c.submitPlannerDrafts(ctx, sessionID, mode, nil, nil)
 }
 
 // SubmitPlannerDraftsSelected submits the drafts at indices for sessionID
@@ -639,7 +666,29 @@ func (c *DispatchClient) SubmitPlannerDraftsSelected(ctx context.Context, sessio
 	if c.base == "" {
 		return c.srv.SubmitPlannerDraftsSelected(ctx, sessionID, mode, indices)
 	}
-	return c.submitPlannerDrafts(ctx, sessionID, mode, &indices)
+	return c.submitPlannerDrafts(ctx, sessionID, mode, &indices, nil)
+}
+
+// SubmitPlannerDraftsSelectedVerified is the fingerprint-verified selected
+// submission (issue #656 review; the slackbot.DraftFingerprintSubmitter
+// seam): in-process (role=all) it delegates directly to
+// Server.SubmitPlannerDraftsSelectedVerified; over HTTP it carries the
+// fingerprints in the submit-drafts body so the web tier re-verifies them
+// inside its own post-flush submission pipeline — the atomic TOCTOU guard the
+// reaction path is built on survives the split-role hop. fingerprints maps
+// each selected 0-based index to the expected draftseam.TitleFingerprint of
+// its title.
+func (c *DispatchClient) SubmitPlannerDraftsSelectedVerified(ctx context.Context, sessionID, mode string, indices []int, fingerprints map[int]string) ([]PlannerDraftSubmission, error) {
+	if c.base == "" {
+		return c.srv.SubmitPlannerDraftsSelectedVerified(ctx, sessionID, mode, indices, fingerprints)
+	}
+	if len(indices) == 0 || len(fingerprints) == 0 {
+		// Degenerate arguments: fail closed with the same contract as the
+		// in-process validation instead of dropping to the unverified path
+		// (an empty fingerprints map would be omitted from the request body).
+		return nil, errors.New("SubmitPlannerDraftsSelectedVerified requires selected indices and title fingerprints")
+	}
+	return c.submitPlannerDrafts(ctx, sessionID, mode, &indices, fingerprints)
 }
 
 // dispatchSubmitLocks serializes concurrent remote draft submissions per
@@ -662,12 +711,20 @@ func dispatchSubmitMutex(sessionID string) *sync.Mutex {
 	return mu
 }
 
-func (c *DispatchClient) submitPlannerDrafts(ctx context.Context, sessionID, mode string, indices *[]int) ([]PlannerDraftSubmission, error) {
+func (c *DispatchClient) submitPlannerDrafts(ctx context.Context, sessionID, mode string, indices *[]int, fingerprints map[int]string) ([]PlannerDraftSubmission, error) {
 	if c.base == "" {
-		if indices == nil {
+		switch {
+		case fingerprints != nil:
+			var idx []int
+			if indices != nil {
+				idx = *indices
+			}
+			return c.srv.SubmitPlannerDraftsSelectedVerified(ctx, sessionID, mode, idx, fingerprints)
+		case indices == nil:
 			return c.srv.SubmitPlannerDrafts(ctx, sessionID, mode)
+		default:
+			return c.srv.SubmitPlannerDraftsSelected(ctx, sessionID, mode, *indices)
 		}
-		return c.srv.SubmitPlannerDraftsSelected(ctx, sessionID, mode, *indices)
 	}
 	// Serialize concurrent Slack submissions for the same session on the
 	// single-replica ingestor before dispatching over HTTP: web replicas each
@@ -680,10 +737,21 @@ func (c *DispatchClient) submitPlannerDrafts(ctx context.Context, sessionID, mod
 		mu.Lock()
 		defer mu.Unlock()
 	}
+	// Fingerprints ride the body as stringified-index keys (JSON object keys
+	// must be strings); the handler decodes them back and routes the request
+	// through SubmitPlannerDraftsSelectedVerified.
+	var wireFPs map[string]string
+	if len(fingerprints) > 0 {
+		wireFPs = make(map[string]string, len(fingerprints))
+		for i, fp := range fingerprints {
+			wireFPs[strconv.Itoa(i)] = fp
+		}
+	}
 	reqBody, err := json.Marshal(struct {
-		Mode    string `json:"mode"`
-		Indices *[]int `json:"indices,omitempty"`
-	}{Mode: mode, Indices: indices})
+		Mode         string            `json:"mode"`
+		Indices      *[]int            `json:"indices,omitempty"`
+		Fingerprints map[string]string `json:"fingerprints,omitempty"`
+	}{Mode: mode, Indices: indices, Fingerprints: wireFPs})
 	if err != nil {
 		return nil, &DispatchError{Message: err.Error()}
 	}

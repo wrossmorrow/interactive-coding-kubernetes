@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/draftseam"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -372,7 +373,7 @@ func submitSessionMutex(sessionID string) *sync.Mutex {
 // session's submission ledger, so retrying skips them instead of creating
 // duplicates). Token-redaction of error messages is handled by githubPost.
 func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string) ([]PlannerDraftSubmission, error) {
-	return s.submitPlannerDrafts(ctx, sessionID, mode, nil)
+	return s.submitPlannerDrafts(ctx, sessionID, mode, nil, nil)
 }
 
 // SubmitPlannerDraftsSelected is SubmitPlannerDrafts restricted to the
@@ -386,7 +387,30 @@ func (s *Server) SubmitPlannerDrafts(ctx context.Context, sessionID, mode string
 // "Depends on: <title>" line (unresolvable within the selected subset). This is the
 // slackbot.DraftSubsetSubmitter seam.
 func (s *Server) SubmitPlannerDraftsSelected(ctx context.Context, sessionID, mode string, indices []int) ([]PlannerDraftSubmission, error) {
-	return s.submitPlannerDrafts(ctx, sessionID, mode, indices)
+	return s.submitPlannerDrafts(ctx, sessionID, mode, indices, nil)
+}
+
+// SubmitPlannerDraftsSelectedVerified is SubmitPlannerDraftsSelected with
+// per-draft title fingerprints verified INSIDE the submission pipeline
+// (issue #656 review): fingerprints maps each selected 0-based index to the
+// expected draftseam.TitleFingerprint of its title, and after the pipeline's
+// own post-flush transcript re-read — still under submitSessionMutex, before
+// any GitHub call — every selected draft's current title fingerprint must
+// match. A caller that fingerprint-verified a draft against a pre-read
+// snapshot (e.g. the Slack reaction handler) can therefore close its
+// verify-then-submit TOCTOU: if the planner re-drafted between the pre-read
+// and the post-flush read, the submission fails closed instead of creating
+// whatever draft now occupies the requested ordinal. indices must be non-nil
+// and fingerprints non-nil with an entry for every selected index (a missing
+// or empty entry is a mismatch, not a pass).
+func (s *Server) SubmitPlannerDraftsSelectedVerified(ctx context.Context, sessionID, mode string, indices []int, fingerprints map[int]string) ([]PlannerDraftSubmission, error) {
+	if len(indices) == 0 {
+		return nil, errors.New("SubmitPlannerDraftsSelectedVerified requires at least one selected index")
+	}
+	if fingerprints == nil {
+		return nil, errors.New("SubmitPlannerDraftsSelectedVerified requires the expected title fingerprints")
+	}
+	return s.submitPlannerDrafts(ctx, sessionID, mode, indices, fingerprints)
 }
 
 // PlannerDrafts returns the issue drafts of a planner session's latest
@@ -421,7 +445,7 @@ func (s *Server) PlannerDrafts(ctx context.Context, sessionID string) ([]IssueDr
 // SubmitPlannerDrafts / SubmitPlannerDraftsSelected). indices == nil
 // submits the whole chain; otherwise only the addressed positions do
 // (validated up front, before any GitHub call).
-func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string, indices []int) ([]PlannerDraftSubmission, error) {
+func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string, indices []int, expectedFingerprints map[int]string) ([]PlannerDraftSubmission, error) {
 	if !validPlannerDraftMode(mode) {
 		return nil, fmt.Errorf("invalid submit mode %q: want one of \"\" (create only), %q, %q", mode, PlannerDraftModeSolve, PlannerDraftModeQueue)
 	}
@@ -487,6 +511,23 @@ func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string
 			}
 			seen[idx] = true
 			selected = append(selected, drafts[idx])
+		}
+		// Fingerprint verification (issue #656 review), applied only when the
+		// caller supplied expected fingerprints (SubmitPlannerDraftsSelectedVerified):
+		// the read above is the
+		// snapshot this submission actually uses, so verify the caller's
+		// expected title fingerprints against it here — under the session
+		// mutex and before any GitHub call — instead of trusting a pre-read
+		// the caller took before the flush. A mismatch (or a missing/empty
+		// entry) means the planner re-drafted between the caller's check and
+		// this read; fail closed.
+		if expectedFingerprints != nil {
+			for i, idx := range indices {
+				want := expectedFingerprints[idx]
+				if want == "" || want != draftseam.TitleFingerprint(selected[i].Title) {
+					return nil, fmt.Errorf("draft %d of session %s was re-drafted after this draft message was posted (title no longer matches); nothing was submitted — re-react on the newest draft message", idx, sessionID)
+				}
+			}
 		}
 		drafts = selected
 	}
