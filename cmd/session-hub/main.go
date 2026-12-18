@@ -29,8 +29,6 @@ import (
 	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
-	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
-	"github.com/wrossmorrow/k8s-agents/pkg/hub/slackbot"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/k8s"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
@@ -452,33 +450,10 @@ func main() {
 		}
 	}
 
-	// Slack thread correlation store (issue #505): Postgres-backed when
-	// --database-url is configured, so a session's Slack thread survives hub
-	// restarts and is shared across replicas. Nil without Postgres: the
-	// notifier falls back to its in-memory per-replica map (threads may
-	// re-root on replica change — documented known limitation).
-	var notifyThreads notify.ThreadStore
-	if pgStore != nil {
-		notifyThreads = state.NewPostgresNotifyThreadStore(pgStore, notify.DefaultThreadTTL)
-	} else if slackSocketEnabled(hubRole, *slackAppToken, *slackChannel) {
-		// Share one in-memory store between the notifier and the inbound
-		// listener (issue #533): /plan roots recorded by the listener must be
-		// visible to the notifier's thread correlation (and vice versa).
-		notifyThreads = notify.NewMemoryThreadStore(notify.DefaultThreadTTL)
-	}
-
-	// Slack notifier (issue #504): web replicas run no notifier (issue
-	// #520) — only the single ingestor writer (role=ingestor) or the
-	// single-process hub (role=all) does, and the writer runs it
-	// unconditionally (no leader lock, issue #520).
-	notifySlackURL := strings.TrimSpace(*notifySlackWebhookURL)
-	notifyBotToken := strings.TrimSpace(*notifySlackBotToken)
-	notifyChannel := strings.TrimSpace(*notifySlackChannel)
-	if hubRole == "web" {
-		notifySlackURL = ""
-		notifyBotToken = ""
-		notifyChannel = ""
-	}
+	// Slack thread correlation store (issue #505) + outbound notifier
+	// credential resolution (issue #504) live in slack.go (issue #606).
+	notifyThreads := buildNotifyThreads(pgStore, hubRole, slackAppToken, slackChannel)
+	notifySlackURL, notifyBotToken, notifyChannel := resolveNotifySlackCredentials(hubRole, notifySlackWebhookURL, notifySlackBotToken, notifySlackChannel)
 	// Store-backed board read path for --role=web (issue #520): GET
 	// /api/board builds cards directly from the shared Postgres board cache
 	// store; web replicas keep no board RAM mirror. The --ingestor-url proxy
@@ -548,57 +523,10 @@ func main() {
 		BoardCache:  boardCacheReaderStore,
 		IngestorURL: ingestorURLEndpoint,
 	})
-	if notifySlackURL != "" || notifyBotToken != "" {
-		log.Printf("hub outbound notifier enabled (Slack %s, filters=%q)", map[bool]string{true: "bot token", false: "webhook"}[notifyBotToken != ""], strings.TrimSpace(*notifyFilters))
-	}
-	// Slack Socket Mode inbound listener (issue #533): opt-in and fail-closed.
-	// Runs only on role=all or role=ingestor — the single-replica tier, so
-	// zero duplicate command deliveries — and never on web. Socket Mode is an
-	// outbound WebSocket dialed via apps.connections.open, so no Ingress /
-	// oauth2-proxy changes are needed and the sandbox no-new-egress invariant
-	// is untouched (the hub itself, not a sandbox, dials Slack's API host).
-	if slackSocketEnabled(hubRole, *slackAppToken, *slackChannel) {
-		// Repo-scope enforcement (issue #584): the shared authorizer built
-		// above (nil when --auth-repo-scope is off) leaves the listener's
-		// allowlist-only behavior untouched.
-		// The inbound listener roots /plan threads in --slack-channel while
-		// the outbound notifier posts session events with its own transport:
-		// mismatched channels (or a webhook-only notifier, which cannot reply
-		// in-thread at all) make the notifier re-root /plan threads and
-		// overwrite the shared thread mapping — warn loudly at startup.
-		if warn := slackThreadRoutingWarning(*slackChannel, notifySlackURL, notifyBotToken, notifyChannel); warn != "" {
-			log.Printf("WARNING: %s", warn)
-		}
-		l, lerr := slackbot.New(slackbot.Config{
-			AppToken:       *slackAppToken,
-			BotToken:       *slackBotToken,
-			Channel:        *slackChannel,
-			AllowedUsers:   *slackAllowedUsers,
-			UserMap:        *slackUserMap,
-			Authorizer:     repoScopeAuthorizer,
-			SessionRepo:    srv.SessionRepo,
-			PublicURL:      strings.TrimSpace(*publicURL),
-			Threads:        notifyThreads,
-			Dispatch:       srv.Dispatch(),
-			Tokens:         githubAppTokenProvider,
-			DraftSubmitter: srv,
-			LLMEndpoint:    strings.TrimSpace(*slackLlmEndpoint),
-			LLMModel:       strings.TrimSpace(*slackLlmModel),
-			LLMToken:       strings.TrimSpace(*slackLlmToken),
-			DraftRegistry:  srv,
-			DraftSelector:  srv,
-			LatestTag:      func(repo string) (string, bool) { return srv.LatestTag(repo) },
-		})
-		if lerr != nil {
-			log.Printf("slackbot disabled (config: %v)", lerr)
-		} else if l != nil {
-			l.Start(context.Background())
-			if slackLLMEnabled(*slackLlmEndpoint, *slackLlmModel) {
-				log.Printf("slack LLM features enabled (slackifier + submit-intent routing, model=%s)", strings.TrimSpace(*slackLlmModel))
-			}
-			log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit)")
-		}
-	}
+	logOutboundNotifierEnabled(notifySlackURL, notifyBotToken, notifyFilters)
+	// Slack Socket Mode inbound listener (issue #533) wiring lives in
+	// slack.go (issue #606).
+	startSlackSocketListener(hubRole, slackAppToken, slackBotToken, slackChannel, slackAllowedUsers, slackUserMap, publicURL, slackLlmEndpoint, slackLlmModel, slackLlmToken, repoScopeAuthorizer, srv, notifyThreads, notifySlackURL, notifyBotToken, notifyChannel, githubAppTokenProvider)
 	if strings.TrimSpace(*deploymentIngestToken) != "" {
 		log.Printf("deployment ingest enabled (POST /internal/deployments)")
 	}
@@ -871,51 +799,6 @@ func parseHubRole(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("invalid --role=%q (want all, web or ingestor)", raw)
 	}
-}
-
-// slackLLMEnabled reports whether the opt-in LLM-backed Slack features
-// (issue #595: notifier Slackifier + inbound submit-intent routing) are
-// enabled: both an endpoint and a model must be set. An empty endpoint (or
-// an endpoint without a model) disables both — no goroutine work, no
-// outbound HTTP, and the deterministic paths stay byte-for-byte unchanged.
-func slackLLMEnabled(endpoint, model string) bool {
-	return strings.TrimSpace(endpoint) != "" && strings.TrimSpace(model) != ""
-}
-
-// slackSocketEnabled reports whether the Slack Socket Mode inbound listener
-// (issue #533) may run for this configuration: it needs the app token and a
-// target channel, and never runs on --role=web (N web replicas would each
-// open their own socket and duplicate every command; the single-replica
-// role=all / role=ingestor tiers deliver each command exactly once).
-func slackSocketEnabled(role, appToken, channel string) bool {
-	return role != "web" && strings.TrimSpace(appToken) != "" && strings.TrimSpace(channel) != ""
-}
-
-// slackThreadRoutingWarning returns a startup warning for a Slack Socket
-// Mode configuration (issue #533) where the inbound listener and the
-// outbound notifier cannot share planner threads: the listener roots /plan
-// threads in --slack-channel, and the notifier threads session events onto
-// those roots via the shared notify.ThreadStore. If the notifier uses an
-// incoming webhook (no bot token) it cannot reply in-thread at all, and if
-// its channel differs, Slack rejects the foreign thread_ts and the
-// notifier re-roots — overwriting the mapping and silently breaking
-// planner-thread forwarding. Returns "" when the configuration is coherent
-// (no notifier configured, or an aligned bot-token notifier channel).
-func slackThreadRoutingWarning(listenerChannel, webhookURL, botToken, notifyChannel string) string {
-	listenerChannel = strings.TrimSpace(listenerChannel)
-	webhookURL = strings.TrimSpace(webhookURL)
-	botToken = strings.TrimSpace(botToken)
-	notifyChannel = strings.TrimSpace(notifyChannel)
-	if botToken == "" && webhookURL == "" {
-		return "" // no outbound notifier configured: nothing to collide with
-	}
-	if botToken == "" {
-		return fmt.Sprintf("slack socket-mode listener enabled but the outbound notifier uses an incoming webhook (set --notify-slack-bot-token): webhooks cannot reply in-thread, so the notifier will re-root /plan threads posted in %q and overwrite the shared thread mapping, breaking planner-thread forwarding", listenerChannel)
-	}
-	if notifyChannel != "" && notifyChannel != listenerChannel {
-		return fmt.Sprintf("slack socket-mode listener channel %q differs from --notify-slack-channel %q: the notifier posts session events in %q, cannot see the listener's /plan thread roots there, and will re-root them (Slack rejects the foreign thread_ts), breaking planner-thread forwarding; align the two channels", listenerChannel, notifyChannel, notifyChannel)
-	}
-	return ""
 }
 
 // buildK8sReadOnlySources wires the optional read-only Kubernetes surfaces
