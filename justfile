@@ -23,7 +23,7 @@ build:
 
 # run all tests with race detection and shuffling
 test:
-    go test -race -shuffle=on -count=1 ./...
+    go test -race -shuffle=on -count=1 -timeout 2m ./...
 
 # run the UI slash-command / Escape / Stop-button unit tests (node:test)
 test-ui:
@@ -43,7 +43,7 @@ test-scripts:
 
 # run all tests verbosely
 test-v:
-    go test -race -shuffle=on -count=1 -v ./...
+    go test -race -shuffle=on -count=1 -timeout 2m -v ./...
 
 alias validate := check
 
