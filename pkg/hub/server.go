@@ -223,6 +223,11 @@ type Server struct {
 	// created session (defaultProvisionTimeout unless overridden).
 	provisionTimeout time.Duration
 
+	// provisions tracks the in-flight background provisioning goroutines
+	// started by create requests (see WaitProvisions). Non-observational:
+	// production code never reads it.
+	provisions sync.WaitGroup
+
 	eventLog events.EventLog
 
 	// GitHub App installation repos cache for GET /api/repos (nil provider = disabled).
@@ -1195,7 +1200,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	// answers 201 immediately, and a slow cold pull (or a client hanging up /
 	// gateway timeout) cannot cancel a half-started sandbox. The outcome is
 	// observed via session_updated and GET /api/sessions/{id}.
-	go s.provisionSession(spec)
+	s.provisions.Add(1)
+	go func() {
+		defer s.provisions.Done()
+		s.provisionSession(spec)
+	}()
 
 	s.broadcastSessionUpdate(meta)
 
@@ -1236,6 +1245,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusCreated, meta)
+}
+
+// WaitProvisions blocks until every background provisioning goroutine
+// started by a create request has finished, including the guarded settle
+// write that follows Spawner.Spawn. Provisioning is intentionally detached
+// (issue #348), so production code never calls this; tests use it to drain
+// before t.TempDir cleanup so the detached store write cannot race
+// directory removal.
+func (s *Server) WaitProvisions() {
+	s.provisions.Wait()
 }
 
 // provisionSession runs the spawn for a freshly created session outside the

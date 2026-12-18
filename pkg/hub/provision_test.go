@@ -176,7 +176,11 @@ func waitSessionStatus(t *testing.T, url, id string, want sessions.Status) sessi
 	return m
 }
 
-func newGatedTestServer(t *testing.T) (*httptest.Server, *gatedSpawner) {
+// newGatedTestServer wires a DirStore-backed hub behind a gated spawner.
+// Cleanup drains the detached provisioning goroutines (issue #602) BEFORE
+// t.TempDir removes the store directory, so the post-Spawn settle write
+// cannot race directory removal.
+func newGatedTestServer(t *testing.T) (*Server, *httptest.Server, *gatedSpawner) {
 	t.Helper()
 	store, err := sessions.NewDirStore(t.TempDir())
 	if err != nil {
@@ -185,8 +189,11 @@ func newGatedTestServer(t *testing.T) (*httptest.Server, *gatedSpawner) {
 	sp := newGatedSpawner()
 	srv := NewServer(Config{Store: store, Spawner: sp})
 	ts := httptest.NewServer(srv.Routes())
-	t.Cleanup(ts.Close)
-	return ts, sp
+	t.Cleanup(func() {
+		srv.WaitProvisions()
+		ts.Close()
+	})
+	return srv, ts, sp
 }
 
 // TestProvisionCreateDetachesSpawnFromRequest verifies the core of issue
@@ -195,7 +202,7 @@ func newGatedTestServer(t *testing.T) (*httptest.Server, *gatedSpawner) {
 // context, flipping the session to active once the sandbox is up.
 func TestProvisionCreateDetachesSpawnFromRequest(t *testing.T) {
 	t.Parallel()
-	ts, sp := newGatedTestServer(t)
+	_, ts, sp := newGatedTestServer(t)
 
 	ctx, cancelReq := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/sessions",
@@ -242,7 +249,7 @@ func TestProvisionCreateDetachesSpawnFromRequest(t *testing.T) {
 // of a 502 on the create request.
 func TestProvisionSpawnFailureMarksPaused(t *testing.T) {
 	t.Parallel()
-	ts, sp := newGatedTestServer(t)
+	_, ts, sp := newGatedTestServer(t)
 	sp.err = errors.New("image pull failed")
 
 	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
@@ -276,7 +283,7 @@ func TestProvisionSpawnFailureMarksPaused(t *testing.T) {
 // the spawn is in flight is not resurrected by the spawn's success transition.
 func TestProvisionCloseDuringProvisioningWins(t *testing.T) {
 	t.Parallel()
-	ts, sp := newGatedTestServer(t)
+	_, ts, sp := newGatedTestServer(t)
 
 	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
 	var created sessions.Metadata
@@ -314,7 +321,7 @@ func TestProvisionCloseDuringProvisioningWins(t *testing.T) {
 // it cannot double-spawn.
 func TestProvisionRejoinWhileStartingConflicts(t *testing.T) {
 	t.Parallel()
-	ts, sp := newGatedTestServer(t)
+	srv, ts, sp := newGatedTestServer(t)
 
 	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
 	var created sessions.Metadata
@@ -340,6 +347,40 @@ func TestProvisionRejoinWhileStartingConflicts(t *testing.T) {
 
 	sp.releaseSpawn()
 	sp.waitDone(t)
+	// Drain the settle write explicitly (the cleanup drain covers the
+	// race, but this test's assertion is about the settled path being
+	// fully quiescent here).
+	srv.WaitProvisions()
+}
+
+// TestWaitProvisionsDrainsSettleWrite pins the issue #602 drain: after
+// WaitProvisions returns, the detached provisioning goroutine's guarded
+// settle write has committed to the store — a direct state read sees the
+// settled status with no polling and no in-flight write to race cleanup.
+func TestWaitProvisionsDrainsSettleWrite(t *testing.T) {
+	t.Parallel()
+	srv, ts, sp := newGatedTestServer(t)
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
+	var created sessions.Metadata
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201", resp.StatusCode)
+	}
+
+	sp.waitSpawnBlocked(t)
+	sp.releaseSpawn()
+	sp.waitDone(t)
+
+	srv.WaitProvisions()
+	m, err := srv.state.Get(context.Background(), created.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Status != sessions.StatusActive {
+		t.Fatalf("session after WaitProvisions = status %q, want active (settle write must be committed)", m.Status)
+	}
 }
 
 // TestProvisionReadPathsReportStarting pins that read paths never downgrade a
@@ -347,7 +388,7 @@ func TestProvisionRejoinWhileStartingConflicts(t *testing.T) {
 // downgrade must not touch it).
 func TestProvisionReadPathsReportStarting(t *testing.T) {
 	t.Parallel()
-	ts, sp := newGatedTestServer(t)
+	_, ts, sp := newGatedTestServer(t)
 
 	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
 	var created sessions.Metadata
@@ -413,7 +454,10 @@ func TestProvisionTimeoutStillSettlesSession(t *testing.T) {
 		ProvisionTimeout: 100 * time.Millisecond,
 	})
 	ts := httptest.NewServer(srv.Routes())
-	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		srv.WaitProvisions()
+		ts.Close()
+	})
 
 	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
 	var created sessions.Metadata
@@ -548,7 +592,10 @@ func TestProvisionDaemonFlushDuringStartingDoesNotStop(t *testing.T) {
 		Spawner: sp,
 	})
 	ts := httptest.NewServer(srv.Routes())
-	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		srv.WaitProvisions()
+		ts.Close()
+	})
 
 	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
 	var created sessions.Metadata
@@ -629,7 +676,10 @@ func TestProvisionActiveFlipDuringStartingDoesNotStop(t *testing.T) {
 	}
 	srv := NewServer(Config{Store: store, Spawner: sp, StateStore: st})
 	ts := httptest.NewServer(srv.Routes())
-	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		srv.WaitProvisions()
+		ts.Close()
+	})
 
 	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"repo": "wrossmorrow/k8s-agents"})
 	var created sessions.Metadata
