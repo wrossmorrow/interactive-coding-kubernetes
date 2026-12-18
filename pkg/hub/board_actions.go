@@ -186,6 +186,23 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		boardError(w, http.StatusBadRequest, "title is required", id.AccessToken)
 		return
 	}
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		// Repo-scope write gate (issue #583).
+		return
+	}
+	if s.enforceAuthz && req.SessionID != "" {
+		meta, err := s.state.Get(r.Context(), req.SessionID)
+		if err != nil {
+			if !errors.Is(err, sessions.ErrNotFound) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session store unavailable"})
+				return
+			}
+		} else if meta != nil {
+			if !s.requireSessionWrite(w, r, meta) {
+				return
+			}
+		}
+	}
 	// solve and queue_solve are mutually exclusive (the UI enforces this via
 	// change listeners on the two checkboxes). Accepting both would double-
 	// dispatch /solve: a /solve comment plus a queued-solve label, so the
@@ -428,6 +445,10 @@ func (s *Server) handleBoardSolve(w http.ResponseWriter, r *http.Request) {
 		boardError(w, http.StatusBadRequest, "resume_run_id must be numeric", id.AccessToken)
 		return
 	}
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		// Repo-scope write gate (issue #583).
+		return
+	}
 	comment := "/solve"
 	if req.ResumeRunID != "" {
 		comment = "/solve resume " + req.ResumeRunID
@@ -480,6 +501,10 @@ func (s *Server) handleBoardFix(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validResumeRunID(req.ResumeRunID) {
 		boardError(w, http.StatusBadRequest, "resume_run_id must be numeric", id.AccessToken)
+		return
+	}
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		// Repo-scope write gate (issue #583).
 		return
 	}
 	comment := "/fix"
@@ -559,6 +584,10 @@ func (s *Server) handleBoardPRReview(w http.ResponseWriter, r *http.Request) {
 	if !validateBoardPRAction(w, id.AccessToken, req.Repo, req.PRNumber) {
 		return
 	}
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		// Repo-scope write gate (issue #583).
+		return
+	}
 	err := s.githubPost(r.Context(), id.AccessToken, s.githubPath(req.Repo, "pulls", strconv.Itoa(req.PRNumber), "reviews"), map[string]any{
 		"event": "APPROVE",
 	}, nil)
@@ -588,6 +617,10 @@ func (s *Server) handleBoardPRAutomerge(w http.ResponseWriter, r *http.Request) 
 	}
 	req.Repo = strings.TrimSpace(req.Repo)
 	if !validateBoardPRAction(w, id.AccessToken, req.Repo, req.PRNumber) {
+		return
+	}
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		// Repo-scope write gate (issue #583).
 		return
 	}
 	var err error
@@ -754,6 +787,10 @@ func (s *Server) handleBoardPRMerge(w http.ResponseWriter, r *http.Request) {
 	}
 	if !slices.Contains([]string{"squash", "merge", "rebase"}, method) {
 		boardError(w, http.StatusBadRequest, "merge_method must be one of squash, merge, rebase", id.AccessToken)
+		return
+	}
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		// Repo-scope write gate (issue #583).
 		return
 	}
 	err := s.githubRequest(r.Context(), id.AccessToken, http.MethodPut, s.githubPath(req.Repo, "pulls", strconv.Itoa(req.PRNumber), "merge"), map[string]any{

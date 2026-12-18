@@ -1131,3 +1131,169 @@ func TestDaemonFlushPreservesEgressDenial(t *testing.T) {
 		t.Fatalf("after daemon flush: LastEgressEscalationRef=%q; want agentrun/escalation-0", got.LastEgressEscalationRef)
 	}
 }
+
+// TestMergeHubMetadataPreservesAuthor verifies the issue #583 hub-owned
+// creator invariant: Author stamped at session create/fork survives daemon
+// metadata.json flushes that omit author.
+func TestMergeHubMetadataPreservesAuthor(t *testing.T) {
+	t.Parallel()
+	const (
+		sid         = "sess-author-flush-1"
+		sidNoAuthor = "sess-author-flush-2"
+	)
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   sid,
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		Repo:        "wrossmorrow/k8s-agents",
+		Branch:      "feat/author-flush",
+		Author:      "alice",
+	})
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   sidNoAuthor,
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		Author:      "",
+	})
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == sid || id == sidNoAuthor {
+				return "tok-author-flush", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	putMeta := func(target string, payload map[string]any) {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+target+"/objects/metadata.json", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer tok-author-flush")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ingest %s status = %d", target, resp.StatusCode)
+		}
+	}
+
+	putMeta(sid, map[string]any{
+		"session_id":   sid,
+		"session_kind": "interactive",
+		"status":       "active",
+		"repo":         "wrossmorrow/k8s-agents",
+		"branch":       "feat/author-flush",
+		"head_sha":     "newsha",
+	})
+	if got := storedMeta(t, store, sid); got.Author != "alice" {
+		t.Fatalf("after empty-author daemon flush: Author = %q, want %q", got.Author, "alice")
+	}
+
+	putMeta(sid, map[string]any{
+		"session_id":   sid,
+		"session_kind": "interactive",
+		"status":       "active",
+		"repo":         "wrossmorrow/k8s-agents",
+		"branch":       "feat/author-flush",
+		"author":       "mallory",
+	})
+	if got := storedMeta(t, store, sid); got.Author != "alice" {
+		t.Fatalf("after forged-author daemon flush: Author = %q, want %q", got.Author, "alice")
+	}
+
+	putMeta(sidNoAuthor, map[string]any{
+		"session_id":   sidNoAuthor,
+		"session_kind": "interactive",
+		"status":       "active",
+		"author":       "mallory",
+	})
+	if got := storedMeta(t, store, sidNoAuthor); got.Author != "" {
+		t.Fatalf("daemon flush stamped Author = %q on authorless session, want empty", got.Author)
+	}
+}
+
+type pinRepoTestAuthorizer struct{}
+
+func (pinRepoTestAuthorizer) AuthorizeRepo(context.Context, string, string, string) (hub.RepoPermission, bool) {
+	return hub.PermNone, false
+}
+
+func TestMergeHubMetadataPinsRepoUnderRepoScope(t *testing.T) {
+	t.Parallel()
+	const (
+		sidRepo     = "sess-pin-repo-1"
+		sidRepoless = "sess-pin-repo-2"
+	)
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   sidRepo,
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		Repo:        "o/victim",
+		Author:      "alice",
+	})
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   sidRepoless,
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		Repo:        "",
+		Author:      "alice",
+	})
+	srv := hub.NewServer(hub.Config{
+		Store:      store,
+		Auth:       hub.AuthConfig{Mode: hub.AuthModeProxyHeaders},
+		Authorizer: pinRepoTestAuthorizer{},
+		TokenLookup: func(id string) (string, bool) {
+			if id == sidRepo || id == sidRepoless {
+				return "tok-pin-repo", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	putMeta := func(target, repo string) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{
+			"session_id":   target,
+			"session_kind": "interactive",
+			"status":       "active",
+			"repo":         repo,
+		})
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+target+"/objects/metadata.json", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer tok-pin-repo")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ingest %s status = %d", target, resp.StatusCode)
+		}
+	}
+
+	putMeta(sidRepo, "o/attacker")
+	if got := storedMeta(t, store, sidRepo); got.Repo != "o/victim" {
+		t.Fatalf("repo-owning session flush re-homed Repo = %q, want %q", got.Repo, "o/victim")
+	}
+
+	putMeta(sidRepoless, "o/attacker")
+	if got := storedMeta(t, store, sidRepoless); got.Repo != "" {
+		t.Fatalf("repo-less session flush re-homed Repo = %q, want empty", got.Repo)
+	}
+}

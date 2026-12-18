@@ -408,6 +408,11 @@ func (s *Server) listEgressGrantsSnapshot(ctx context.Context) (listEgressGrants
 // POST /api/egress-grants/{ns}/{name}/approve|deny and answer 404 when the
 // surface is disabled.
 func (s *Server) handleListEgressGrants(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		// Unmapped cluster-wide listing: admin-only under repo-scope
+		// enforcement (issue #583); decisions keep their per-grant repo gate.
+		return
+	}
 	res, err := s.listEgressGrantsSnapshot(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
@@ -658,6 +663,11 @@ func (s *Server) handleEgressGrantDecision(decision string) http.HandlerFunc {
 		}
 		if actor == "" {
 			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "egress grant actions require an authenticated identity"})
+			return
+		}
+		if !s.authorizeEgressDecision(w, r, ns, name, actor) {
+			// Repo-scope enforcement (issue #583): per-grant repo write access
+			// or admin-only when the grant cannot be mapped to a session repo.
 			return
 		}
 		grant, err := s.egressGrants.decideEgressGrant(r.Context(), ns, name, decision, actor)

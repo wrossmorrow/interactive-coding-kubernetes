@@ -101,6 +101,10 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 	if req.Inputs == nil {
 		req.Inputs = map[string]string{}
 	}
+	if !s.requireRepoWrite(w, r, req.Repo) {
+		// Repo-scope write gate (issue #583).
+		return
+	}
 
 	payload := struct {
 		Ref    string            `json:"ref"`

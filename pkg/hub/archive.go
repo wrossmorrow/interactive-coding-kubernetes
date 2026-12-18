@@ -375,12 +375,21 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		if existing != nil {
 			meta.SubmittedDrafts = existing.SubmittedDrafts
 		}
-		// Same invariant for Repo (issue #487): an archive payload that carries
-		// no repo (the agentrunner metadata shape may omit it) must not wipe the
-		// repo recorded at session creation (mirror mergeHubMetadata and the
-		// daemon-flush guard). A non-empty arriving repo still updates it.
-		if meta.Repo == "" && existing != nil {
+		// Same invariant for Repo (issue #487), and the repo-scope
+		// authorization pin (mirror mergeHubMetadata's pinRepo): an archive
+		// payload that carries no repo must not wipe the repo recorded at
+		// session creation, and when --auth-repo-scope is active (enforceAuthz)
+		// the archive payload must not re-home an existing session either, so
+		// keep the hub-recorded repo unconditionally. With enforcement off, a
+		// non-empty arriving repo still updates it.
+		if (s.enforceAuthz || meta.Repo == "") && existing != nil {
 			meta.Repo = existing.Repo
+		}
+		// Same invariant for hub-owned creator metadata (issue #583): Author
+		// is stamped at session create/fork and must remain the hub's record
+		// across archive updates (mirror mergeHubMetadata).
+		if existing != nil {
+			meta.Author = existing.Author
 		}
 		// A planner archive carrying a bare issue_number must also carry the
 		// home-repo ref the board's refs-confirmation gate requires (issue

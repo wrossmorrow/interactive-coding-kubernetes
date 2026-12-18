@@ -80,7 +80,9 @@ func main() {
 		authEmailHeader          = flag.String("auth-email-header", envOr("SESSION_AUTH_EMAIL_HEADER", "X-Forwarded-Email"), "fallback email header (proxy-headers mode)")
 		authAccessTokenHeader    = flag.String("auth-access-token-header", envOr("SESSION_AUTH_ACCESS_TOKEN_HEADER", "X-Forwarded-Access-Token"), "header carrying the logged-in user's GitHub access token (proxy-headers mode)")
 		authAllowedUsersFlag     = flag.String("auth-allowed-users", os.Getenv("SESSION_AUTH_ALLOWED_USERS"), "comma-separated allowlist matching user or email (proxy-headers mode; empty = allow all authenticated)")
-		authRepoScope            = flag.Bool("auth-repo-scope", envBool("SESSION_AUTH_REPO_SCOPE", false), "enforce per-user GitHub repository permissions on the inbound Slack command listener (issue #584): allowlisted senders must hold at least read (write for /solve, /fix, /create and planner-thread replies) on the target repo per their --slack-user-map GitHub login; requires --slack-user-map mappings; false (default) = allowlist-only behavior, unchanged")
+		authRepoScope            = flag.Bool("auth-repo-scope", envBool("SESSION_AUTH_REPO_SCOPE", false), "enforce per-user GitHub repository permissions on the hub surfaces (issues #583/#584): the browser-facing /api + SSE surfaces gate reads/writes on the caller's GitHub permission (read/write) on the target repo, cluster-wide surfaces (GET /api/k8s-events, GET /api/egress-grants) are admin-only, and the inbound Slack command listener requires the same permissions per --slack-user-map GitHub login; requires --auth-mode=proxy-headers and the GitHub App token provider (with 'Members: read' permission for collaborator lookups; missing permission fails closed deny-all); false (default) = unchanged behavior with zero GitHub permission calls")
+		authAdminUsersFlag       = flag.String("auth-admin-users", os.Getenv("SESSION_AUTH_ADMIN_USERS"), "comma-separated GitHub logins granted the repo-scope admin escapes (--auth-repo-scope=true only, issue #583): read/write of repo-less sessions they did not create plus the admin-only surfaces (GET /api/k8s-events, GET /api/egress-grants, unmapped EgressGrant decisions)")
+		authRepoCacheTTL         = flag.Duration("auth-repo-cache-ttl", envDuration("SESSION_AUTH_REPO_CACHE_TTL", 5*time.Minute), "cache TTL for --auth-repo-scope GitHub collaborator-permission lookups (e.g. 5m)")
 		authLogoutURL            = flag.String("auth-logout-url", os.Getenv("SESSION_AUTH_LOGOUT_URL"), "sign-out URL surfaced to the UI (e.g. /oauth2/sign_out)")
 		flushIntervalSec         = flag.Int("flush-interval", 30, "periodic flush interval (seconds) for spawned daemons")
 		wakeupInterval           = flag.Int("wakeup-interval", 60, "GitHub PR wake-up poll interval in seconds (0 disables polling)")
@@ -529,6 +531,27 @@ func main() {
 
 	githubAppTokenProvider := buildGitHubAppTokenProvider(*githubAppID, *githubInstallID, *githubKeyPath)
 
+	// Repo-scope fail-fast (issues #583/#584): refuse to boot misconfigured
+	// rather than run unenforced.
+	if err := validateRepoScopeFlags(*authRepoScope, *authMode, githubAppTokenProvider != nil); err != nil {
+		log.Fatalf("%v", err)
+	}
+
+	// Repo-scope authorizer (issue #583/#584): one shared GitHub-backed
+	// authorizer for the hub HTTP/SSE gates and the Slack listener, or nil
+	// (AllowAll in the hub, allowlist-only in Slack) when the flag is off.
+	var repoScopeAuthorizer hub.RepoAuthorizer
+	if *authRepoScope {
+		repoScopeAuthorizer = hub.NewGitHubRepoAuthorizer(githubAppTokenProvider, "", *authRepoCacheTTL, 0)
+	}
+
+	var authAdminUsers []string
+	for _, u := range strings.Split(*authAdminUsersFlag, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			authAdminUsers = append(authAdminUsers, u)
+		}
+	}
+
 	// Explicit 0 disables caching; a zero hub value defaults to 5m, so the
 	// disabled state is passed as an explicit negative sentinel.
 	var repoCacheTTL time.Duration
@@ -594,6 +617,8 @@ func main() {
 		// and sees every other replica's SSE events.
 		EventLog:                 eventLog,
 		Auth:                     hub.AuthConfig{Mode: *authMode, UserHeader: *authUserHeader, EmailHeader: *authEmailHeader, AccessTokenHeader: *authAccessTokenHeader, AllowedUsers: authAllowedUsers, LogoutURL: *authLogoutURL},
+		Authorizer:               repoScopeAuthorizer,
+		AuthAdminUsers:           authAdminUsers,
 		Spawner:                  spawner,
 		Catalog:                  cat,
 		UIFS:                     ui.FS(),
@@ -649,13 +674,9 @@ func main() {
 	// oauth2-proxy changes are needed and the sandbox no-new-egress invariant
 	// is untouched (the hub itself, not a sandbox, dials Slack's API host).
 	if slackSocketEnabled(hubRole, *slackAppToken, *slackChannel) {
-		// Repo-scope enforcement (issue #584): opt-in via --auth-repo-scope;
-		// the nil authorizer leaves the listener's allowlist-only behavior
-		// untouched.
-		var slackAuthorizer hub.RepoAuthorizer
-		if *authRepoScope {
-			slackAuthorizer = hub.NewGitHubRepoAuthorizer(githubAppTokenProvider, "", 0, 0)
-		}
+		// Repo-scope enforcement (issue #584): the shared authorizer built
+		// above (nil when --auth-repo-scope is off) leaves the listener's
+		// allowlist-only behavior untouched.
 		// The inbound listener roots /plan threads in --slack-channel while
 		// the outbound notifier posts session events with its own transport:
 		// mismatched channels (or a webhook-only notifier, which cannot reply
@@ -670,7 +691,7 @@ func main() {
 			Channel:        *slackChannel,
 			AllowedUsers:   *slackAllowedUsers,
 			UserMap:        *slackUserMap,
-			Authorizer:     slackAuthorizer,
+			Authorizer:     repoScopeAuthorizer,
 			SessionRepo:    srv.SessionRepo,
 			PublicURL:      strings.TrimSpace(*publicURL),
 			Threads:        notifyThreads,
@@ -1219,6 +1240,26 @@ func buildGitHubAppTokenProvider(appID, installID, keyPath string) hub.TokenProv
 		return nil
 	}
 	return tp
+}
+
+// validateRepoScopeFlags fails fast at startup when --auth-repo-scope=true
+// cannot be honored (issues #583/#584): enforcement without
+// --auth-mode=proxy-headers would leave every request unauthenticated (and
+// therefore every user unauthorized), and without the GitHub App
+// installation token provider the authorizer fails closed for everyone.
+// Refuse to boot misconfigured rather than run a hub whose authz silently
+// denies (or, worse, cannot resolve identities).
+func validateRepoScopeFlags(repoScope bool, authMode string, hasTokenProvider bool) error {
+	if !repoScope {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(authMode), "proxy-headers") {
+		return errors.New("--auth-repo-scope=true requires --auth-mode=proxy-headers (no authenticated identities to enforce repo scope against)")
+	}
+	if !hasTokenProvider {
+		return errors.New("--auth-repo-scope=true requires the GitHub App installation token provider (--github-app-id, --github-app-installation-id and --github-app-private-key-path)")
+	}
+	return nil
 }
 
 // envDuration parses an optional duration env var, falling back to def.

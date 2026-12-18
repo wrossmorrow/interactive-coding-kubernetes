@@ -867,6 +867,40 @@ func TestSlackThreadRoutingWarning(t *testing.T) {
 	}
 }
 
+// TestValidateRepoScopeFlags verifies the issue #583 startup fail-fast checks
+// for --auth-repo-scope: when disabled nothing is required; when enabled both
+// --auth-mode=proxy-headers and the GitHub App installation token provider
+// must be configured.
+func TestValidateRepoScopeFlags(t *testing.T) {
+	cases := []struct {
+		name             string
+		repoScope        bool
+		authMode         string
+		hasTokenProvider bool
+		wantErr          string
+	}{
+		{name: "disabled allows auth=none without app", repoScope: false, authMode: "none", hasTokenProvider: false, wantErr: ""},
+		{name: "enabled rejects auth=none", repoScope: true, authMode: "none", hasTokenProvider: true, wantErr: "proxy-headers"},
+		{name: "enabled rejects empty authMode", repoScope: true, authMode: "", hasTokenProvider: true, wantErr: "proxy-headers"},
+		{name: "enabled rejects missing token provider", repoScope: true, authMode: "proxy-headers", hasTokenProvider: false, wantErr: "token provider"},
+		{name: "enabled accepts proxy-headers plus app", repoScope: true, authMode: "PROXY-HEADERS", hasTokenProvider: true, wantErr: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateRepoScopeFlags(tc.repoScope, tc.authMode, tc.hasTokenProvider)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateRepoScopeFlags(%v, %q, %v) = %v, want nil", tc.repoScope, tc.authMode, tc.hasTokenProvider, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validateRepoScopeFlags(%v, %q, %v) = %v, want error containing %q", tc.repoScope, tc.authMode, tc.hasTokenProvider, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // TestSlackLLMEnabled covers the issue #595 opt-in gate: both the notifier
 // Slackifier and the inbound submit-intent router stay fully disabled (no
 // goroutine work, no outbound HTTP) unless an endpoint AND a model are set.

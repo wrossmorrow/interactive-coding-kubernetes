@@ -3,6 +3,7 @@ package hub
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httputil"
@@ -14,6 +15,29 @@ import (
 
 func (s *Server) handleSessionProxy(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if s.enforceAuthz {
+		// Repo-scope gate (issue #583): GET/HEAD (e.g. /s/{id}/api/info,
+		// /s/{id}/api/events) use the existence-hiding read check (PermRead+);
+		// mutating methods (e.g. POST /s/{id}/api/cmd) require PermWrite+. An
+		// unknown session falls through — the endpoint check below answers the
+		// canonical "not active" 409 — while non-ErrNotFound store errors fail
+		// closed with 503.
+		meta, err := s.loadMetadata(r.Context(), id)
+		if err != nil {
+			if !errors.Is(err, sessions.ErrNotFound) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session store unavailable"})
+				return
+			}
+		} else if meta != nil {
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				if !s.hideUnreadableSession(w, r, meta) {
+					return
+				}
+			} else if !s.requireSessionWrite(w, r, meta) {
+				return
+			}
+		}
+	}
 	if s.spawner == nil {
 		// --role=web (issue #520): the proxy resolves the daemon endpoint via
 		// the spawner; fail closed instead of nil-dereferencing inside the
