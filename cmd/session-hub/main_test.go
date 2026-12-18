@@ -835,6 +835,34 @@ func TestSlackSocketEnabledWiring(t *testing.T) {
 	}
 }
 
+// TestSlackDraftSelectorWiring pins the issue #656 review wiring gap: the
+// DraftSelector that startSlackSocketListener hands to slackbot.New is
+// srv.Dispatch() — a *hub.DispatchClient — and the reaction path only
+// submits when that value satisfies slackbot.DraftFingerprintSubmitter. A
+// DispatchClient without SubmitPlannerDraftsSelectedVerified would fail the
+// runtime type assertion in reactions.go and dead-code every draft-message
+// reaction in production.
+func TestSlackDraftSelectorWiring(t *testing.T) {
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store})
+	// Mirrors the production wiring in startSlackSocketListener exactly.
+	dispatch := srv.Dispatch()
+	var selector slackbot.DraftSubsetSubmitter = dispatch
+	verifier, ok := selector.(slackbot.DraftFingerprintSubmitter)
+	if !ok {
+		t.Fatal("srv.Dispatch() (the DraftSelector passed to slackbot.New) must satisfy slackbot.DraftFingerprintSubmitter; reaction submission would fail closed")
+	}
+	// And the verifier really drives the verified seam: an empty call fails
+	// closed with the server's validation error rather than silently
+	// submitting unverified.
+	if _, err := verifier.SubmitPlannerDraftsSelectedVerified(context.Background(), "nope", "", nil, nil); err == nil {
+		t.Fatal("SubmitPlannerDraftsSelectedVerified(nil, nil) must fail closed")
+	}
+}
+
 // TestSlackThreadRoutingWarning covers the issue #533/#504 integration gap:
 // when the Slack Socket Mode inbound listener shares the notifier's thread
 // store, a webhook-only notifier or a mismatched --notify-slack-channel

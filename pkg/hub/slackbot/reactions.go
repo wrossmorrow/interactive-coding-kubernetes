@@ -188,6 +188,16 @@ type DraftFingerprintSubmitter interface {
 	SubmitPlannerDraftsSelectedVerified(ctx context.Context, sessionID, mode string, indices []int, fingerprints map[int]string) ([]hub.PlannerDraftSubmission, error)
 }
 
+// Production wiring assertion (issue #656 review): the DraftSelector handed
+// to New in cmd/session-hub/slack.go is srv.Dispatch() — a *hub.DispatchClient.
+// This compile-time check fails the build if that type ever stops satisfying
+// the fingerprint-verified seam, which would silently dead-code every
+// reaction submission in every deployed configuration (role=all in-process
+// and split-role over HTTP). The runtime path is covered by
+// TestSplitTopologyPlannerDraftsAndSubmit / TestDispatchClientSubmitVerified
+// in pkg/hub/dispatch_test.go and the wiring test in cmd/session-hub.
+var _ DraftFingerprintSubmitter = (*hub.DispatchClient)(nil)
+
 // runReactionSubmit submits the one reacted-to draft through the
 // DraftFingerprintSubmitter seam and posts the same per-draft summary shape
 // runSubmit renders (submitSuffix), so an idempotent retry surfaces
