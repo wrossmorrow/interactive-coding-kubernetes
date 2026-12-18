@@ -114,16 +114,20 @@ func (s *Server) postTurnEnd(body []byte) {
 }
 
 // capTurnSummary truncates s to maxTurnSummaryBytes on a rune boundary so a
-// multi-KB assistant message cannot bloat the signal body.
+// multi-KB assistant message cannot bloat the signal body. It keeps the
+// TAIL of the message (issue #638): the final assistant message of a
+// pre-release audit ends with the READY/HOLD verdict line the hub parses at
+// turn-end ingest, so a head cut would slice the verdict off exactly when the
+// message is long enough to need capping.
 func capTurnSummary(s string) string {
 	if len(s) <= maxTurnSummaryBytes {
 		return s
 	}
-	cut := maxTurnSummaryBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	start := len(s) - maxTurnSummaryBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
 	}
-	return s[:cut]
+	return s[start:]
 }
 
 // turnEndHTTPError marks a non-2xx turn-end reply (the status is enough; the

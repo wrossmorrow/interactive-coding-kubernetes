@@ -1297,3 +1297,91 @@ func TestMergeHubMetadataPinsRepoUnderRepoScope(t *testing.T) {
 		t.Fatalf("repo-less session flush re-homed Repo = %q, want empty", got.Repo)
 	}
 }
+
+// TestDaemonFlushPreservesAuditVerdict verifies the issue #638 merge
+// invariant: the hub-recorded pre-release audit verdict (written at turn-end
+// ingest; the daemon never computes it and only round-trips it from hub
+// metadata seeded at (re)start) survives subsequent daemon metadata.json
+// flushes — including stale non-empty ones — while daemon-driven status
+// transitions (paused / closed) still win.
+func TestDaemonFlushPreservesAuditVerdict(t *testing.T) {
+	t.Parallel()
+	const sid = "sess-audit-flush-1"
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   sid,
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "wrossmorrow/k8s-agents",
+		SessionName: "Pre-release audit (v1.2.3..HEAD)",
+		Verdict:     "HOLD",
+	})
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == sid {
+				return "tok-audit-flush", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// A daemon flush that carries no verdict (the normal planner flush shape)
+	// must keep the hub-recorded verdict while still honoring the daemon's
+	// status transition to paused.
+	b, _ := json.Marshal(map[string]any{
+		"session_id":   sid,
+		"session_kind": "planner",
+		"status":       "paused",
+		"repo":         "wrossmorrow/k8s-agents",
+	})
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+sid+"/objects/metadata.json", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer tok-audit-flush")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d", resp.StatusCode)
+	}
+
+	got := storedMeta(t, store, sid)
+	if got.Verdict != "HOLD" {
+		t.Fatalf("after daemon flush: Verdict = %q, want HOLD", got.Verdict)
+	}
+	if got.Status != sessions.StatusPaused {
+		t.Fatalf("after daemon flush: Status = %q, want paused (daemon transition wins)", got.Status)
+	}
+
+	// A flush carrying a STALE non-empty verdict (a daemon re-seeded from an
+	// older hub record, e.g. the pre-re-audit READY) must not revert the
+	// hub-recorded verdict either: the hub is the sole writer of this field.
+	b2, _ := json.Marshal(map[string]any{
+		"session_id":   sid,
+		"session_kind": "planner",
+		"repo":         "wrossmorrow/k8s-agents",
+		"verdict":      "READY",
+	})
+	req2, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+sid+"/objects/metadata.json", bytes.NewReader(b2))
+	req2.Header.Set("Authorization", "Bearer tok-audit-flush")
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second ingest status = %d", resp2.StatusCode)
+	}
+	got = storedMeta(t, store, sid)
+	if got.Verdict != "HOLD" {
+		t.Fatalf("after stale-verdict daemon flush: Verdict = %q, want HOLD (hub wins unconditionally)", got.Verdict)
+	}
+}
