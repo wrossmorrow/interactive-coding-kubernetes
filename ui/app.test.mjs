@@ -5735,6 +5735,27 @@ test("task-backed batch: clicking another picker row mid-POST keys the chip to t
   assert.equal(env.element("#im-title").value, "Beta task", "form fields not overwritten by the stale success path");
 });
 
+test("task-backed batch: native depends_on_task_ids render in .im-draft-deps and resolve to #N on upstream submit", async () => {
+  const tasks = [
+    { id: "t1", title: "Base task", body: "## Problem\nFirst.", status: "draft", external_ref: null, depends_on_task_ids: [] },
+    { id: "t2", title: "Child task", body: "## Problem\nSecond.", status: "draft", external_ref: null, depends_on_task_ids: ["t1"] },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" } });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+
+  let rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  let childDeps = findChildrenByClass(rows[1], "im-draft-deps");
+  assert.equal(childDeps.length, 1, "child row renders .im-draft-deps from depends_on_task_ids");
+  assert.equal(childDeps[0].textContent, "↳ Base task", "unresolved dependency shows upstream task title");
+
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#im-title").value === "Child task", { what: "auto-advance after upstream submit" });
+  rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  childDeps = findChildrenByClass(rows[1], "im-draft-deps");
+  assert.equal(childDeps[0].textContent, "↳ #41", "submitted upstream dependency resolves to #N");
+});
+
 test("task-backed drafts: zero tasks fall back to transcript draft parsing (issue #699)", async () => {
   const transcript = { messages: [{ role: "assistant", content: [{ type: "text", text: "Title: Transcript draft\n\n## Problem\nOnly in the transcript." }] }] };
   const env = await bootApp({
