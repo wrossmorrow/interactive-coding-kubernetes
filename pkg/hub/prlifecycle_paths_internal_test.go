@@ -83,6 +83,9 @@ func (f *lifecycleTestFetcher) FetchTags(context.Context, string, string) ([]Boa
 func (f *lifecycleTestFetcher) FetchCompare(context.Context, string, string, string) (int, error) {
 	return 0, nil
 }
+func (f *lifecycleTestFetcher) FetchCompareCommits(context.Context, string, string, string) ([]string, bool, error) {
+	return nil, false, nil
+}
 
 // newLifecycleEnv wires a watcher with the stub fetcher and a fresh event log.
 func newLifecycleEnv(t *testing.T, opts ...TaskWatcherOption) (*Server, *TaskWatcher, *lifecycleTestFetcher) {

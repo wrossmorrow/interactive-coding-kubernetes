@@ -835,11 +835,13 @@ func TestBoardCacheUpsertFailOpen(t *testing.T) {
 	}
 }
 
-// TestBoardCacheInvalidateWritesThroughClearedRelease verifies that a tag-set
-// change which invalidates release resolutions is persisted to the board
-// cache store: the cleared (no ReleaseTag, unresolved) row overwrites the
-// stale resolved row, so warm hydration on the next startup cannot resurrect
-// a stale chip and permanently skip re-resolution against the new tag set.
+// TestBoardCacheInvalidateWritesThroughClearedRelease verifies the #720
+// store-persistence contract around release-chip invalidation: routine tag
+// polling treats resolved chips as immutable — a tag-set change must NOT
+// clear the chip's store row — while the explicit ReleaseResync escape hatch
+// writes the cleared (no ReleaseTag, unresolved) row through the board cache
+// store, so warm hydration on the next startup cannot resurrect a stale chip
+// and permanently skip re-resolution.
 func TestBoardCacheInvalidateWritesThroughClearedRelease(t *testing.T) {
 	t.Parallel()
 	store := newStore(t)
@@ -862,11 +864,10 @@ func TestBoardCacheInvalidateWritesThroughClearedRelease(t *testing.T) {
 		t.Fatalf("initial store rows = %+v, want one PR resolved to v1.0.0", snap.PRs)
 	}
 
-	// A tag added out of order (an older tag after known tags): the whole
-	// repo's release cache is invalidated. Force the subsequent
-	// re-resolution to fail (the new oldest tag's probe errors) so the sweep
-	// cannot immediately re-resolve a fresh chip — the store row must end
-	// the sweep cleared, not stale-resolved.
+	// A tag added out of order (an older tag after known tags): the resolved
+	// chip is IMMUTABLE on routine tag polling (#720) — neither the in-memory
+	// chip nor the store row may be cleared, and no re-probe against the new
+	// tag may happen (the failing probe below would prove it).
 	f.mu.Lock()
 	f.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}, {Tag: "v0.8.0"}}
 	f.tegs["tags:o/r"] = "etag-changed" // defeat the 304 so the new tag set is fetched
@@ -882,8 +883,25 @@ func TestBoardCacheInvalidateWritesThroughClearedRelease(t *testing.T) {
 	if len(snap.PRs) != 1 {
 		t.Fatalf("store rows = %+v, want one PR", snap.PRs)
 	}
+	if snap.PRs[0].ReleaseTag != "v1.0.0" || !snap.PRs[0].ReleaseResolved {
+		t.Fatalf("store row after out-of-order tag push = tag %q resolved %v, want the chip preserved (\"v1.0.0\"/true)",
+			snap.PRs[0].ReleaseTag, snap.PRs[0].ReleaseResolved)
+	}
+
+	// The explicit re-sync escape hatch is the only path that clears the
+	// chip: it writes the cleared row through to the store so warm hydration
+	// cannot resurrect it.
+	w.ReleaseResync(context.Background())
+
+	snap, err = cache.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.PRs) != 1 {
+		t.Fatalf("store rows = %+v, want one PR", snap.PRs)
+	}
 	if snap.PRs[0].ReleaseTag != "" || snap.PRs[0].ReleaseResolved {
-		t.Fatalf("store row after invalidation = tag %q resolved %v, want cleared (\"\"/false), not the stale chip",
+		t.Fatalf("store row after resync = tag %q resolved %v, want cleared (\"\"/false), not the stale chip",
 			snap.PRs[0].ReleaseTag, snap.PRs[0].ReleaseResolved)
 	}
 }

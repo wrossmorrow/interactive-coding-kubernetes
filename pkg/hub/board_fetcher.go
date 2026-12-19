@@ -41,6 +41,13 @@ type BoardFetcher interface {
 	// FetchCompare returns the behind_by count of base relative to head; a
 	// commit is contained in the tag iff behind_by == 0. Errors are fail-open.
 	FetchCompare(ctx context.Context, repo string, base string, head string) (int, error)
+	// FetchCompareCommits returns the commit SHAs in the base...head compare
+	// range (commits reachable from head but not from base) plus whether
+	// GitHub truncated the list (more commits between the refs than the API
+	// returns, >250). A SHA present in the returned list is definitively in
+	// the range; an ABSENT SHA proves nothing when truncated is true.
+	// Errors are fail-open, mirroring FetchCompare.
+	FetchCompareCommits(ctx context.Context, repo string, base string, head string) ([]string, bool, error)
 }
 
 // ErrAutomergePolicyAbsent marks a 404 from the automerge-policy contents endpoint.
@@ -667,6 +674,54 @@ func (g *GitHubBoardFetcher) FetchCompare(ctx context.Context, repo string, base
 		return 0, err
 	}
 	return raw.BehindBy, nil
+}
+
+// FetchCompareCommits lists the commits in the base...head compare range via
+// GET /repos/{repo}/compare/{base}...{head}. Mirrors FetchCompare (no
+// conditional ETag, rate-limit mapped to errGitHubRateLimited). GitHub
+// truncates the commit list once more than 250 commits sit between the
+// refs; truncated reports total_commits exceeding the returned list size.
+func (g *GitHubBoardFetcher) FetchCompareCommits(ctx context.Context, repo string, base string, head string) ([]string, bool, error) {
+	// base is a tag/SHA (may contain slashes via branch names — GitHub
+	// parses them as multi-segment path segments); do not escape head.
+	u := fmt.Sprintf("%s/repos/%s/compare/%s...%s", g.baseURL(), repo, base, head)
+	req, err := g.newRequest(ctx, u)
+	if err != nil {
+		return nil, false, err
+	}
+	resp, err := g.httpClient().Do(req)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	// Compare invocations are counted by the statsBoardFetcher wrapper; the
+	// HTTP layer only tracks rate-limit headroom here.
+	if s := boardSweepStatsFrom(ctx); s != nil {
+		s.observeHeaders(resp.Header)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		if deadline, ok := rateLimitDeadline(resp); ok {
+			return nil, false, fmt.Errorf("github compare %s: %w", u, &errGitHubRateLimited{Reset: deadline})
+		}
+		return nil, false, fmt.Errorf("github compare %s: HTTP %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var raw struct {
+		TotalCommits int `json:"total_commits"`
+		Commits      []struct {
+			SHA string `json:"sha"`
+		} `json:"commits"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, false, err
+	}
+	shas := make([]string, 0, len(raw.Commits))
+	for _, c := range raw.Commits {
+		if c.SHA != "" {
+			shas = append(shas, c.SHA)
+		}
+	}
+	return shas, raw.TotalCommits > len(shas), nil
 }
 
 // ---------- Automerge-policy glob matching ----------

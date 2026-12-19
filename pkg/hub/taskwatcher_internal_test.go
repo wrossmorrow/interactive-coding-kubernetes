@@ -257,6 +257,9 @@ func (f *pruneFakeFetcher) FetchOpenIssues(_ context.Context, _ string, _ string
 func (f *pruneFakeFetcher) FetchCompare(_ context.Context, _ string, _, _ string) (int, error) {
 	return 0, nil
 }
+func (f *pruneFakeFetcher) FetchCompareCommits(context.Context, string, string, string) ([]string, bool, error) {
+	return nil, false, nil
+}
 
 func newPruneTestServer(t *testing.T) (*Server, sessions.Store) {
 	t.Helper()
