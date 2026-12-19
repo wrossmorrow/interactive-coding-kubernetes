@@ -2693,7 +2693,18 @@ function appendBoardHeadActions(head) {
 // state must revert back to match what is actually on screen — and the user
 // must see an error toast instead of a silent state divergence.
 function boardFilterSnapshot() {
-  return { state: boardFilters.state, repo: boardFilters.repo, search: boardFilters.search, sort: boardFilters.sort };
+  return {
+    state: boardFilters.state,
+    repo: boardFilters.repo,
+    search: boardFilters.search,
+    sort: boardFilters.sort,
+    // Shallow copy of the pagination state BEFORE a filter switch resets
+    // it, so a fail-open revert can restore the pagination that matches
+    // the still-mounted lastBoardData instead of dropping it to page 1
+    // (which would hide Load more and shrink the board on the next SSE
+    // refetch).
+    pageState: { nextOffset: boardPageState.nextOffset, pagesLoaded: boardPageState.pagesLoaded, hasMore: boardPageState.hasMore },
+  };
 }
 function boardFiltersMatch(a, b) {
   return a.state === b.state && a.repo === b.repo && a.search === b.search && a.sort === b.sort;
@@ -2705,9 +2716,14 @@ function revertBoardFilterChange(prev) {
   if (boardRepoSel) boardRepoSel.value = prev.repo;
   if (boardSortSel) boardSortSel.value = prev.sort;
   if (boardSearchInput) boardSearchInput.value = prev.search;
-  // Fresh pagination state (resetBoardPagination assigns a new object), so
-  // any straggler from the failed fetch stays invalidated.
-  resetBoardPagination();
+  // Restore the pre-switch pagination (a FRESH object, so any straggler
+  // from the failed fetch stays invalidated by the identity change) and
+  // bump boardFetchSeq so neither pre-switch writers nor a concurrent
+  // same-URL SSE fetch for the failed filter can overwrite the reverted
+  // state. nextOffset/pagesLoaded/hasMore stay aligned with the kept-
+  // mounted lastBoardData before applyBoardFilters() runs.
+  boardPageState = { nextOffset: prev.pageState.nextOffset, pagesLoaded: prev.pageState.pagesLoaded, hasMore: prev.pageState.hasMore };
+  invalidateBoardFetches();
   applyBoardFilters();
 }
 

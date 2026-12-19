@@ -6567,6 +6567,60 @@ test("factory repo/state filter switch failure reverts selects, persisted filter
   assert.ok(textTree(env.element("#toast-stack")).includes("reverted"), "revert toasts are surfaced");
 });
 
+test("a failed factory filter switch keeps the accumulated pagination state (Load more + SSE refetch stay aligned)", async () => {
+  // Issue #716 review: the fail-open revert must restore the PRE-switch
+  // pagination state, not reset to page 1 — lastBoardData still holds all
+  // accumulated pages. A reset would hide Load more (hasMore=false) and
+  // make the next SSE refetch fetch only pagesLoaded=1, shrinking the
+  // mounted board from two pages back to one.
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const page2 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 51));
+  const page3 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 101));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("repo") === "beta/repo") return { __fail: 500 };
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 150, has_more: true };
+      if (q.get("offset") === "50") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page2, total_cards: 150, has_more: true };
+      if (q.get("offset") === "100") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page3, total_cards: 150, has_more: false };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+  loadMoreButtons(env)[0].click();
+  await waitFor(() => boardCardEls(env).length === 100, { what: "second page appended" });
+  const { repo } = filterBarSelects(env);
+
+  // Repo switch fails open → revert with a toast; the mounted 100-card
+  // board stays, and the restored pagination keeps Load more rendered.
+  repo.value = "beta/repo";
+  repo._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "repo-switch error toast" });
+  assert.equal(repo.value, "all", "repo select reverts after the failed switch");
+  assert.equal(storageBoardFilters(env).repo, "all", "reverted repo persists");
+  assert.equal(boardCardEls(env).length, 100, "both accumulated pages stay mounted");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more remains rendered (hasMore restored)");
+
+  // The SSE-driven refetch must re-fetch BOTH accumulated pages
+  // (offset=0 and offset=50), not shrink the board back to page 1.
+  const page2Fetches = () => boardUrlCalls(env).filter((c) => boardQuery(c.url).get("offset") === "50").length;
+  const before = page2Fetches();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => page2Fetches() > before, { what: "SSE refetch of page 2" });
+  await new Promise((r) => setTimeout(r, 80)); // let the refetch settle
+  assert.equal(boardCardEls(env).length, 100, "refetch keeps both pages — no shrink to 50");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more still rendered after the refetch");
+
+  // Load more still works from the restored pagination: offset=100.
+  const page3Fetches = () => boardUrlCalls(env).filter((c) => boardQuery(c.url).get("offset") === "100").length;
+  const beforePage3 = page3Fetches();
+  loadMoreButtons(env)[0].click();
+  await waitFor(() => page3Fetches() > beforePage3, { what: "Load more offset=100 request" });
+  await waitFor(() => boardCardEls(env).length === 150, { what: "third page appended" });
+  assert.equal(loadMoreButtons(env).length, 0, "hasMore false after the final page");
+});
+
 test("client-only search with 0 matches on a partial page shows the partial-page hint + qualified header", async () => {
   // Issue #716 review: client-only filters (search/buckets) only scan loaded
   // pages, so with has_more a definitive "No tasks match..." + "0 of 50"
