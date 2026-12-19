@@ -100,8 +100,9 @@ func (s *Server) SubmitTask(ctx context.Context, taskID, mode string) ([]Planner
 // external_depends_on titles; tasks whose dependencies are satisfied get
 // the mode's follow-up (/solve in solve mode, the queued-solve label in
 // queue mode), tasks with still-unsubmittable dependencies are queued
-// instead. When the session has zero tasks the call falls back to the
-// legacy transcript draft path (SubmitPlannerDrafts) unchanged.
+// instead. When the session has zero tasks and taskIDs is nil the call
+// falls back to the legacy transcript draft path (SubmitPlannerDrafts)
+// unchanged; explicit task_ids on a taskless session fail closed.
 func (s *Server) SubmitTasks(ctx context.Context, sessionID, mode string, taskIDs []string) ([]PlannerDraftSubmission, error) {
 	return s.submitTasksEntry(ctx, sessionID, mode, taskIDs)
 }
@@ -129,6 +130,12 @@ func (s *Server) submitTasksEntry(ctx context.Context, sessionID, mode string, t
 		return nil, err
 	}
 	if len(tasks) == 0 {
+		if taskIDs != nil {
+			// Explicit ids never fall through to the transcript fallback:
+			// a taskless session has no task to address, so fail closed
+			// instead of submitting the whole transcript draft chain.
+			return nil, fmt.Errorf("none of the requested tasks exist in session %s (session has no tasks)", sessionID)
+		}
 		// Legacy fallback (issue #698): a session with no tasks — older
 		// planner runs, chart versions without the task tooling — submits
 		// through the transcript HTML-marker path unchanged. submitPlannerDrafts
@@ -370,6 +377,13 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 				return append(subs, sub), fmt.Errorf("issue #%d created but /solve comment failed: %w", created.Number, err)
 			}
 			sub.Solve = true
+			// Fold the dispatch outcome into the in-memory ledger so a
+			// later same-titled task in this batch takes the reuse branch
+			// instead of re-posting /solve (mirrors the transcript path).
+			if e, ok := ledger[key]; ok {
+				e.SolveDispatched = true
+				ledger[key] = e
+			}
 			s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, true, false)
 			status = state.TaskStatusSolving
 		case mode == PlannerDraftModeQueue, mode == PlannerDraftModeSolve && !taskDepsSatisfied(node, key, resolved):
@@ -382,6 +396,13 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 				sub.QueueLabelFailed = true
 			} else {
 				sub.Queued = true
+				// Fold the dispatch outcome into the in-memory ledger so a
+				// later same-titled task in this batch reuses the issue
+				// without re-applying the label.
+				if e, ok := ledger[key]; ok {
+					e.QueuedDispatched = true
+					ledger[key] = e
+				}
 				s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, false, true)
 			}
 			status = state.TaskStatusQueued
@@ -547,7 +568,8 @@ func (s *Server) handleInternalDispatchSubmitTask(w http.ResponseWriter, r *http
 // ({mode}, optional task_ids subset) through the web tier, mirroring the
 // batch submit-drafts shape: all tasks when task_ids is absent, the
 // selected subset otherwise. Zero-task sessions fall back to the legacy
-// transcript submit path inside the pipeline (issue #698).
+// transcript submit path inside the pipeline (issue #698); explicit
+// task_ids against a taskless session fail closed instead.
 func (s *Server) handleInternalDispatchSubmitTasks(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeInternalDispatch(w, r) {
 		return
@@ -580,8 +602,8 @@ func (s *Server) handleInternalDispatchSubmitTasks(w http.ResponseWriter, r *htt
 // path (/internal/tasks/{id}/submit) for callers that bypass ServeMux.
 func dispatchTaskPathID(path string) string {
 	segs := strings.Split(strings.Trim(path, "/"), "/")
-	if len(segs) == 3 && segs[0] == "internal" && segs[2] == "submit" {
-		return segs[1]
+	if len(segs) == 4 && segs[0] == "internal" && segs[1] == "tasks" && segs[3] == "submit" {
+		return segs[2]
 	}
 	return ""
 }

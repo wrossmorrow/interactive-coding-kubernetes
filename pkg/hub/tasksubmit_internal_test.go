@@ -354,6 +354,78 @@ func TestSubmitTasksZeroTasksFallsBackToLegacyTranscript(t *testing.T) {
 	if subs, err := srvNoStore.SubmitTasks(context.Background(), "sess-legacy-nostore", "", nil); err != nil || len(subs) != 2 {
 		t.Fatalf("no-store fallback subs = %+v err = %v, want the 2 transcript drafts", subs, err)
 	}
+
+	// Explicit task_ids on a taskless session fail closed instead of
+	// falling through to the transcript fallback (which would create every
+	// transcript draft the caller never addressed): the request is rejected
+	// before any GitHub call.
+	issuesBefore := len(gh.issues)
+	for _, ids := range [][]string{{"task-nope"}, {}} {
+		if _, err := srv.SubmitTasks(context.Background(), "sess-legacy-tasks", PlannerDraftModeSolve, ids); err == nil || !strings.Contains(err.Error(), "no tasks") {
+			t.Fatalf("explicit-ids taskless err = %v, want a no-tasks error", err)
+		}
+	}
+	if len(gh.issues) != issuesBefore {
+		t.Fatalf("explicit-ids taskless submit created %d issues, want 0", len(gh.issues)-issuesBefore)
+	}
+}
+
+// TestSubmitTasksSameTitleOneBatchDispatchesOnce: two same-titled tasks in
+// one batch — the second takes the reuse branch and the dispatch follow-up
+// (/solve comment in solve mode, queued-solve label in queue mode) is
+// applied exactly once, never re-posted onto the just-created issue.
+func TestSubmitTasksSameTitleOneBatchDispatchesOnce(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-dup")
+	seedTaskRow(t, tasks, "task-dup-a", "sess-dup", "Duplicate title", "A.")
+	seedTaskRow(t, tasks, "task-dup-b", "sess-dup", "Duplicate title", "B.")
+
+	subs, err := srv.SubmitTasks(context.Background(), "sess-dup", PlannerDraftModeSolve, nil)
+	if err != nil || len(subs) != 2 {
+		t.Fatalf("solve-mode subs = %+v err = %v", subs, err)
+	}
+	if len(gh.issues) != 1 {
+		t.Fatalf("created %d issues, want 1 (same-title reuse within one batch)", len(gh.issues))
+	}
+	if n := len(gh.comments[1]); n != 1 {
+		t.Fatalf("issue #1 got %d comments, want exactly 1 /solve (no double dispatch)", n)
+	}
+
+	// Queue-mode variant: the queued-solve label is applied exactly once.
+	gh2 := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv2, store2, tasks2 := newTaskSubmitServer(t, gh2.handler())
+	seedTaskSession(t, store2, "sess-dup-q")
+	seedTaskRow(t, tasks2, "task-dq-a", "sess-dup-q", "Queued dup", "A.")
+	seedTaskRow(t, tasks2, "task-dq-b", "sess-dup-q", "Queued dup", "B.")
+	if _, err := srv2.SubmitTasks(context.Background(), "sess-dup-q", PlannerDraftModeQueue, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(gh2.issues) != 1 {
+		t.Fatalf("created %d issues, want 1", len(gh2.issues))
+	}
+	if n := len(gh2.labels[1]); n != 1 {
+		t.Fatalf("issue #1 got %d label applications, want exactly 1", n)
+	}
+}
+
+// TestDispatchTaskPathID: the ServeMux-bypass fallback parses the real
+// /internal/tasks/{id}/submit route shape (4 segments) and nothing else.
+func TestDispatchTaskPathID(t *testing.T) {
+	t.Parallel()
+	if got := dispatchTaskPathID("/internal/tasks/task-9/submit"); got != "task-9" {
+		t.Fatalf("dispatchTaskPathID = %q, want task-9", got)
+	}
+	if got := dispatchTaskPathID("internal/tasks/a-b-c/submit"); got != "a-b-c" {
+		t.Fatalf("untrimmed dispatchTaskPathID = %q, want a-b-c", got)
+	}
+	if got := dispatchTaskPathID("/internal/tasks/task-9"); got != "" {
+		t.Fatalf("3-segment path = %q, want empty", got)
+	}
+	if got := dispatchTaskPathID("/internal/sessions/sess-1/tasks/submit"); got != "" {
+		t.Fatalf("sessions path = %q, want empty (dispatchPathID's shape)", got)
+	}
 }
 
 // TestTasksWinOverTranscriptDrafts: when tasks exist, they win for the
