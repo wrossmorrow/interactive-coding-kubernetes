@@ -65,6 +65,11 @@ func TestHandleBoardCreateReleaseHappyPath(t *testing.T) {
 		body["target_commitish"] != "main" || body["prerelease"] != true || body["draft"] != false {
 		t.Fatalf("upstream payload = %s", reqs[0].Body)
 	}
+	// The extracted core (shared with the Slack !release path, issue #684)
+	// always asks GitHub to auto-generate the release notes.
+	if body["generate_release_notes"] != true {
+		t.Fatalf("expected generate_release_notes: true in the payload, got %s", reqs[0].Body)
+	}
 }
 
 func TestHandleBoardCreateReleaseMinimalPayload(t *testing.T) {
@@ -97,6 +102,9 @@ func TestHandleBoardCreateReleaseMinimalPayload(t *testing.T) {
 	}
 	if body["tag_name"] != "v0.1.0" || body["prerelease"] != false || body["draft"] != false {
 		t.Fatalf("upstream payload = %s", reqs[0].Body)
+	}
+	if body["generate_release_notes"] != true {
+		t.Fatalf("expected generate_release_notes: true in the payload, got %s", reqs[0].Body)
 	}
 	for _, key := range []string{"name", "body", "target_commitish"} {
 		if _, ok := body[key]; ok {

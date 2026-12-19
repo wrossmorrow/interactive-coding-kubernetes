@@ -1,13 +1,15 @@
 // Package slackbot implements the opt-in Slack Socket Mode inbound listener
 // (issue #533): /plan, /solve, /fix, /create and /audit slash commands plus
 // planner-thread reply forwarding and in-thread !solve/!fix/!create/!submit/
-// !close commands (issue #570: Slack never delivers slash commands typed
-// inside a thread; #632 adds !close), layered on the
+// !close/!release commands (issue #570: Slack never delivers slash commands
+// typed inside a thread; #632 adds !close; #684 adds !release), layered on the
 // plumbing the outbound side already built
 // (notify.ThreadStore reverse lookup, hub.DispatchClient, the GitHub App
 // installation token provider, and the board comment shapes), plus
 // reaction_added handling on planner issue-draft messages (issue #656:
 // 👍 creates, ✅ creates+solves, ✖/👎 prompt the planner for feedback).
+// The in-thread !release command (issue #684) cuts a GitHub release from a
+// READY /audit thread through the shared hub release-creation core.
 //
 // The listener is fail-closed and inert by default: it runs only when a
 // Socket Mode app token (xapp-…) and a target channel are configured, and
@@ -149,6 +151,13 @@ type Config struct {
 	// PermWrite+ on the mapped session's repo. Required (fail-closed denial)
 	// for thread-reply forwarding when enforcement is on.
 	SessionRepo func(ctx context.Context, sessionID string) (string, bool)
+	// AuditReleaseTarget is the audit-release gate (issue #684): resolves
+	// the repo of a session that qualifies as an in-thread release target —
+	// a pre-release audit session with a READY verdict (wired to
+	// hub.Server.AuditReleaseTarget, which enforces both in one call). Nil
+	// or a ("", false) result leaves the in-thread !release command failing
+	// closed with a clear in-thread error.
+	AuditReleaseTarget func(ctx context.Context, sessionID string) (string, bool)
 	// PublicURL is the hub public base URL; session deep links render as
 	// <publicURL>/#s/<id> (the notifier's link format).
 	PublicURL string
@@ -172,6 +181,11 @@ type Config struct {
 	// the in-thread !submit command (issue #594); nil disables !submit
 	// with a clear error.
 	DraftSubmitter DraftSubmitter
+	// ReleaseCreator creates a GitHub release + tag with the given API token
+	// for the in-thread !release command (issue #684); wired to
+	// hub.Server.CreateRelease so the Slack and web paths share one tested
+	// core. Nil disables !release with a clear error.
+	ReleaseCreator func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseResult, error)
 	// Natural-language submit-intent routing (issue #595): LLMEndpoint is
 	// an OpenAI-compatible base URL (…/v1; /chat/completions is appended)
 	// and LLMModel the model name; LLMToken is a bearer secret (never
@@ -217,12 +231,17 @@ type Listener struct {
 	authorizer hub.RepoAuthorizer
 	// sessionRepo resolves a session's repo from its id (thread-reply gate).
 	sessionRepo func(ctx context.Context, sessionID string) (string, bool)
-	publicURL   string
-	threads     notify.ThreadStore
-	dispatch    Dispatcher
-	autoResume  bool
-	tokens      TokenProvider
-	drafts      DraftSubmitter
+	// auditReleaseTarget is the !release audit+READY gate (issue #684).
+	auditReleaseTarget func(ctx context.Context, sessionID string) (string, bool)
+	// releaseCreator creates releases for the in-thread !release command
+	// (issue #684); nil leaves !release disabled.
+	releaseCreator func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseResult, error)
+	publicURL      string
+	threads        notify.ThreadStore
+	dispatch       Dispatcher
+	autoResume     bool
+	tokens         TokenProvider
+	drafts         DraftSubmitter
 	// reactionActions maps Slack reaction shortcodes to the wired reaction
 	// actions (issue #656); written once in New, read-only after.
 	reactionActions map[string]string
@@ -377,36 +396,38 @@ func New(cfg Config) (*Listener, error) {
 		logf("slackbot: WARNING: submit-intent routing needs both DraftRegistry and DraftSelector; one is missing, routing disabled")
 	}
 	return &Listener{
-		appToken:        appToken,
-		botToken:        strings.TrimSpace(cfg.BotToken),
-		channel:         channel,
-		allowed:         allowed,
-		userMap:         userMap,
-		authorizer:      cfg.Authorizer,
-		sessionRepo:     cfg.SessionRepo,
-		reactionActions: reactionActions,
-		publicURL:       strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		threads:         threads,
-		dispatch:        cfg.Dispatch,
-		autoResume:      cfg.AutoResume,
-		tokens:          cfg.Tokens,
-		drafts:          cfg.DraftSubmitter,
-		llmURL:          llmURL,
-		llmModel:        llmModel,
-		llmToken:        llmToken,
-		llmClient:       llmClient,
-		draftReader:     cfg.DraftRegistry,
-		draftSelector:   cfg.DraftSelector,
-		latestTag:       cfg.LatestTag,
-		chatURL:         base + "/chat.postMessage",
-		openURL:         base + "/apps.connections.open",
-		githubURL:       strings.TrimRight(ghBase, "/"),
-		client:          client,
-		retryEvery:      retryEvery,
-		waitTimeout:     waitTimeout,
-		logf:            logf,
-		baseBackoff:     time.Second,
-		seen:            map[string]bool{},
+		appToken:           appToken,
+		botToken:           strings.TrimSpace(cfg.BotToken),
+		channel:            channel,
+		allowed:            allowed,
+		userMap:            userMap,
+		authorizer:         cfg.Authorizer,
+		sessionRepo:        cfg.SessionRepo,
+		auditReleaseTarget: cfg.AuditReleaseTarget,
+		releaseCreator:     cfg.ReleaseCreator,
+		reactionActions:    reactionActions,
+		publicURL:          strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		threads:            threads,
+		dispatch:           cfg.Dispatch,
+		autoResume:         cfg.AutoResume,
+		tokens:             cfg.Tokens,
+		drafts:             cfg.DraftSubmitter,
+		llmURL:             llmURL,
+		llmModel:           llmModel,
+		llmToken:           llmToken,
+		llmClient:          llmClient,
+		draftReader:        cfg.DraftRegistry,
+		draftSelector:      cfg.DraftSelector,
+		latestTag:          cfg.LatestTag,
+		chatURL:            base + "/chat.postMessage",
+		openURL:            base + "/apps.connections.open",
+		githubURL:          strings.TrimRight(ghBase, "/"),
+		client:             client,
+		retryEvery:         retryEvery,
+		waitTimeout:        waitTimeout,
+		logf:               logf,
+		baseBackoff:        time.Second,
+		seen:               map[string]bool{},
 	}, nil
 }
 
@@ -636,10 +657,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 		if !l.allowed[ev.User] {
 			return
 		}
-		// In-thread !solve/!fix/!create/!submit/!close (issues #570/#594/#632):
-		// Slack blocks slash commands in threads, so these commands are typed
-		// as plain messages here. Everything else keeps forwarding as a
-		// planner prompt.
+		// In-thread !solve/!fix/!create/!submit/!close/!release (issues
+		// #570/#594/#632/#684): Slack blocks slash commands in threads, so
+		// these commands are typed as plain messages here. Everything else
+		// keeps forwarding as a planner prompt.
 		if action, text, ok := bangCommand(ev.Text); ok {
 			go l.runBangCommand(ctx, ev, action, text)
 			return
@@ -653,9 +674,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 }
 
 // bangCommand extracts an in-thread "!solve"/"!fix"/"!create"/"!submit"/
-// "!close" command from message text (issues #570/#594/#632): the first
-// whitespace-delimited token must be exactly one of the five; any other text
-// (including "!createish"/"!closey") is a plain planner prompt.
+// "!close"/"!release" command from message text (issues #570/#594/#632/#684):
+// the first whitespace-delimited token must be exactly one of the six; any
+// other text (including "!createish"/"!closey"/"!releasy") is a plain planner
+// prompt.
 func bangCommand(text string) (action, rest string, ok bool) {
 	text = strings.TrimSpace(text)
 	cmd, rest := text, ""
@@ -673,16 +695,19 @@ func bangCommand(text string) (action, rest string, ok bool) {
 		return "submit", rest, true
 	case "!close":
 		return "close", rest, true
+	case "!release":
+		return "release", rest, true
 	}
 	return "", "", false
 }
 
-// runBangCommand implements the in-thread !solve/!fix/!create/!submit/!close
-// message commands: the same pipelines the slash commands use (!solve/!fix
-// share runSolveFix; !create uses runCreate; !submit uses runSubmit; !close
-// uses runClose). Message events carry no response_url, so failure notices
-// post into the thread via postChat (mirroring forwardThreadReply's reply
-// helper) instead of an ephemeral reply.
+// runBangCommand implements the in-thread !solve/!fix/!create/!submit/
+// !close/!release message commands: the same pipelines the slash commands
+// use (!solve/!fix share runSolveFix; !create uses runCreate; !submit uses
+// runSubmit; !close uses runClose; !release uses runRelease). Message events
+// carry no response_url, so failure notices post into the thread via
+// postChat (mirroring forwardThreadReply's reply helper) instead of an
+// ephemeral reply.
 func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, text string) {
 	threadTS := ev.ThreadTS
 	if threadTS == "" {
@@ -700,6 +725,8 @@ func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, 
 		l.runSubmit(ctx, ev.User, ev.Channel, threadTS, text, fail)
 	case "close":
 		l.runClose(ctx, ev.User, ev.Channel, threadTS, fail)
+	case "release":
+		l.runRelease(ctx, ev.User, ev.Channel, threadTS, text, fail)
 	default:
 		l.runSolveFix(ctx, ev.User, ev.Channel, threadTS, action, text, fail)
 	}

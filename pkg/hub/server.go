@@ -1154,6 +1154,26 @@ func (s *Server) SessionRepo(ctx context.Context, id string) (string, bool) {
 	return strings.TrimSpace(meta.Repo), strings.TrimSpace(meta.Repo) != ""
 }
 
+// AuditReleaseTarget is the audit-release seam (issue #684): it resolves
+// the repo of a session that qualifies as an in-thread release target —
+// a pre-release audit session (name prefix auditSessionNamePrefix) whose
+// ingested verdict is READY — and returns ("", false) for every other
+// session, so the Slack listener enforces the audit+READY gate in one
+// call (mirroring SessionRepo, which carries no verdict check).
+func (s *Server) AuditReleaseTarget(ctx context.Context, id string) (string, bool) {
+	meta, err := s.loadMetadata(ctx, id)
+	if err != nil || meta == nil {
+		return "", false
+	}
+	if !strings.HasPrefix(strings.TrimSpace(meta.SessionName), auditSessionNamePrefix) {
+		return "", false
+	}
+	if meta.Verdict != "READY" {
+		return "", false
+	}
+	return strings.TrimSpace(meta.Repo), strings.TrimSpace(meta.Repo) != ""
+}
+
 // SetGitHubWebhookHandler attaches the webhook event hook (the seam a board
 // push-path consumer uses to receive verified GitHub webhook events).
 // Safe to call with nil.

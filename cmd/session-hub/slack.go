@@ -85,26 +85,28 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 	}
 	dispatch := srv.Dispatch()
 	l, lerr := slackbot.New(slackbot.Config{
-		AppToken:        *appToken,
-		BotToken:        *botToken,
-		Channel:         *channel,
-		AllowedUsers:    *allowedUsers,
-		UserMap:         *userMap,
-		ReactionActions: *reactionActions,
-		Authorizer:      repoScopeAuthorizer,
-		SessionRepo:     srv.SessionRepo,
-		PublicURL:       strings.TrimSpace(*publicURL),
-		Threads:         notifyThreads,
-		Dispatch:        dispatch,
-		AutoResume:      *autoResume,
-		Tokens:          githubAppTokenProvider,
-		DraftSubmitter:  dispatch,
-		LLMEndpoint:     strings.TrimSpace(*llmEndpoint),
-		LLMModel:        strings.TrimSpace(*llmModel),
-		LLMToken:        strings.TrimSpace(*llmToken),
-		DraftRegistry:   dispatch,
-		DraftSelector:   dispatch,
-		LatestTag:       func(repo string) (string, bool) { return srv.LatestTag(repo) },
+		AppToken:           *appToken,
+		BotToken:           *botToken,
+		Channel:            *channel,
+		AllowedUsers:       *allowedUsers,
+		UserMap:            *userMap,
+		ReactionActions:    *reactionActions,
+		Authorizer:         repoScopeAuthorizer,
+		SessionRepo:        srv.SessionRepo,
+		AuditReleaseTarget: srv.AuditReleaseTarget,
+		PublicURL:          strings.TrimSpace(*publicURL),
+		Threads:            notifyThreads,
+		Dispatch:           dispatch,
+		AutoResume:         *autoResume,
+		Tokens:             githubAppTokenProvider,
+		DraftSubmitter:     dispatch,
+		LLMEndpoint:        strings.TrimSpace(*llmEndpoint),
+		LLMModel:           strings.TrimSpace(*llmModel),
+		LLMToken:           strings.TrimSpace(*llmToken),
+		DraftRegistry:      dispatch,
+		DraftSelector:      dispatch,
+		ReleaseCreator:     srv.CreateRelease,
+		LatestTag:          func(repo string) (string, bool) { return srv.LatestTag(repo) },
 	})
 	if lerr != nil {
 		log.Printf("slackbot disabled (config: %v)", lerr)
@@ -113,7 +115,7 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		if slackLLMEnabled(*llmEndpoint, *llmModel) {
 			log.Printf("slack LLM features enabled (slackifier + submit-intent routing, model=%s)", strings.TrimSpace(*llmModel))
 		}
-		log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit/!close; draft-message reactions; auto-resume=%t)", *autoResume)
+		log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit/!close/!release; draft-message reactions; auto-resume=%t)", *autoResume)
 	}
 }
 
