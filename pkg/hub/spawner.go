@@ -33,6 +33,10 @@ type SpawnSpec struct {
 	HubURL        string
 	HubToken      string
 	AnalystToken  string
+	// McpToken is the derived per-session read-only MCP bearer for POST /mcp
+	// (issues #682/#683), planner sessions only in signing-key mode. Empty
+	// when issuance is disabled (legacy mode or non-planner kinds).
+	McpToken string
 }
 
 // Spawner abstracts sandbox lifecycle management (LocalSpawner in Milestone 1,
@@ -190,6 +194,16 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 		env = append(env,
 			"SESSION_ANALYST_URL="+spec.HubURL,
 			"SESSION_ANALYST_TOKEN="+spec.AnalystToken,
+		)
+	}
+	// Issue #683 (spawner parity): planner sandboxes get the derived MCP
+	// bearer plus the hub base URL serving /mcp (the internal listener in
+	// split mode — same host as /internal/* ingest), mirroring the
+	// SESSION_HUB_MCP_TOKEN/SESSION_HUB_MCP_URL env the k8s render injects.
+	if spec.McpToken != "" {
+		env = append(env,
+			"SESSION_HUB_MCP_URL="+spec.HubURL,
+			"SESSION_HUB_MCP_TOKEN="+spec.McpToken,
 		)
 	}
 	if l.cfg.PiBin != "" {

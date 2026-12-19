@@ -8,6 +8,7 @@ var scrubbedExact = map[string]bool{
 	"DEPLOYMENT_INGEST_TOKEN":        true,
 	"SESSION_ANALYST_TOKEN":          true,
 	"SESSION_HUB_MCP_TOKENS":         true,
+	"SESSION_HUB_MCP_TOKEN":          true,
 	"MCP_TOKENS_FILE":                true,
 	"AGENT_GATEWAY_TOKEN":            true,
 	"MOTHERDUCK_TOKEN":               true,

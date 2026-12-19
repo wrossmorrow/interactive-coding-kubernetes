@@ -1387,6 +1387,13 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == sessions.KindAnalyst {
 		analystTok = s.tokens.IssueAnalyst(id)
 	}
+	// Issue #683: planner sandboxes get the derived per-session read-only
+	// MCP bearer (signing-key mode only; empty in legacy mode) for the
+	// session-hub MCP tools on /mcp.
+	var mcpTok string
+	if req.Kind == sessions.KindPlanner {
+		mcpTok = s.issuePlannerMCPToken(id, req.Repo)
+	}
 	spec := SpawnSpec{
 		SessionID:     id,
 		SessionName:   req.Name,
@@ -1400,6 +1407,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		HubURL:        s.hubBaseURL,
 		HubToken:      tok,
 		AnalystToken:  analystTok,
+		McpToken:      mcpTok,
 		ThinkingLevel: req.ThinkingLevel,
 	}
 	// Provision in the background with a detached context: the create request
@@ -1947,6 +1955,10 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	if meta.SessionKind == sessions.KindAnalyst {
 		analystTok = s.tokens.IssueAnalyst(id)
 	}
+	var mcpTok string
+	if meta.SessionKind == sessions.KindPlanner {
+		mcpTok = s.issuePlannerMCPToken(meta.SessionID, meta.Repo)
+	}
 	if _, err := s.spawner.Spawn(ctx, SpawnSpec{
 		SessionID:     id,
 		SessionName:   meta.SessionName,
@@ -1960,6 +1972,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 		HubURL:        s.hubBaseURL,
 		HubToken:      tok,
 		AnalystToken:  analystTok,
+		McpToken:      mcpTok,
 		ThinkingLevel: thinkingLevel,
 	}); err != nil {
 		return nil, err

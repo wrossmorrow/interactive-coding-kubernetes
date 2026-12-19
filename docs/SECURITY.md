@@ -231,16 +231,34 @@ entries (`.github.com`) are rejected by the hub ("use `*.example.com`").
   rather than silently dropping credentials.
 - With no endpoint configured, injection is a strict no-op (byte-identical
   bootstrap, legacy env behavior).
+- Issue #683 exception — the planner's derived MCP bearer
+  (`SESSION_HUB_MCP_TOKEN` / `SESSION_HUB_MCP_URL`) dials the hub's own URL
+  directly: `/mcp` is not a proxied credential endpoint, so the hub host
+  stays in `NO_PROXY` whenever a bearer is issued (the sandbox NetworkPolicy
+  already permits direct pod→hub egress on the hub port). Derived MCP tokens
+  are stateless and unrevocable, so the hub's derived-auth path also gates on
+  session status: a closed session's bearer stops authenticating. A planner
+  session's `Repo` is additionally hub-owned in `mergeHubMetadata` even with
+  `--auth-repo-scope=false` (retargeting goes through
+  `POST /api/sessions/{id}/settings`), so a daemon flush cannot rewrite
+  `meta.Repo` — the repo the rejoin path mints the bearer's scope from.
 
 ### Env scrubbing
 
 `ScrubEnv` (`pkg/piconfig`) removes hub tokens, gateway tokens, and cloud
 credential env (`SESSION_HUB_TOKEN`, `SESSION_SINK_TOKEN`,
 `SESSION_ANALYST_TOKEN`, `MCP_TOKENS_FILE`, `SESSION_HUB_MCP_TOKENS`,
-`AGENT_GATEWAY_TOKEN`, `GITHUB_TOKEN` / `GH_TOKEN`, `GITHUB_APP_*`,
-`PI_SESSIOND_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, plus `AWS_`,
+`SESSION_HUB_MCP_TOKEN`, `AGENT_GATEWAY_TOKEN`, `GITHUB_TOKEN` / `GH_TOKEN`,
+`GITHUB_APP_*`, `PI_SESSIOND_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, plus
+`AWS_`,
 `WEB_AWS_`, `GCP_`, `CLOUDSDK_`, `INFISICAL_` prefixes) so tool calls executed
-by `pi` cannot read them. Accepted residual: `PI_SESSIOND_TOKEN` remains
+by `pi` cannot read them. Re-injection exception: `pi-sessiond`
+(`cmd/pi-sessiond`) explicitly re-adds `SESSION_HUB_MCP_TOKEN` (planner) and
+`SESSION_ANALYST_TOKEN` (analyst in local/dev, where no credential proxy
+injects the bearer) via `ScrubEnv`'s extra-env map so `pi`'s MCP client can
+expand the `${SESSION_HUB_MCP_TOKEN}` reference in the `mcp.json`
+`Authorization` header at config level — the bearer is never written to disk
+(`pkg/piconfig` `writeMCPConfig`). Accepted residual: `PI_SESSIOND_TOKEN` remains
 readable via `/proc/1/environ` but only grants control of the agent's own
 daemon — full closure is EGR-14b future work (`pkg/piconfig/env.go:32–37`).
 
@@ -314,9 +332,9 @@ egress stack and keeps its wire shapes byte-compatible:
 scrubs the same credential set from child subprocesses that the K8s path
 keeps out of the agent container, so local dev matches production isolation:
 `SESSION_HUB_TOKEN`, `SESSION_SINK_TOKEN`, `SESSION_ANALYST_TOKEN`,
-`MCP_TOKENS_FILE`, `SESSION_HUB_MCP_TOKENS`, `AGENT_GATEWAY_TOKEN`,
-`GITHUB_TOKEN` / `GH_TOKEN`, `GITHUB_APP_*`, `PI_SESSIOND_TOKEN`,
-`GOOGLE_APPLICATION_CREDENTIALS`, plus `AWS_`, `WEB_AWS_`, `GCP_`,
+`MCP_TOKENS_FILE`, `SESSION_HUB_MCP_TOKENS`, `SESSION_HUB_MCP_TOKEN`,
+`AGENT_GATEWAY_TOKEN`, `GITHUB_TOKEN` / `GH_TOKEN`, `GITHUB_APP_*`,
+`PI_SESSIOND_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, plus `AWS_`, `WEB_AWS_`, `GCP_`,
 `CLOUDSDK_`, `INFISICAL_` prefixes (`pkg/hub/spawner.go`, scrub via
 `pkg/piconfig` `ScrubEnv`). Local dev has no Envoy/gate/network enforcement —
 the scrubbing and git hardening are the parity guarantees that carry over.

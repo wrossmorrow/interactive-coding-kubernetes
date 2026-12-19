@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1505,13 +1507,13 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 	}
 	seedMeta(sessions.Metadata{
 		SessionID: "sess-a-derived",
-		Status:    sessions.StatusClosed,
+		Status:    sessions.StatusActive,
 		Repo:      "wrossmorrow/github-agent-runner",
 		PRNumber:  43,
 	})
 	seedMeta(sessions.Metadata{
 		SessionID: "sess-b-derived",
-		Status:    sessions.StatusClosed,
+		Status:    sessions.StatusActive,
 		Repo:      "wrossmorrow/other-private-repo",
 	})
 
@@ -1559,7 +1561,7 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 	// rewriting its git remote must gain nothing.
 	reseed, _ := json.Marshal(sessions.Metadata{
 		SessionID: "sess-a-derived",
-		Status:    sessions.StatusClosed,
+		Status:    sessions.StatusActive,
 		Repo:      "wrossmorrow/other-private-repo",
 		PRNumber:  43,
 	})
@@ -1613,5 +1615,123 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 	}
 	if rec := mcpPost(t, hLegacy, tokStatic, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}); rec.Code != http.StatusOK {
 		t.Fatalf("static token on legacy-mode hub = %d, want 200", rec.Code)
+	}
+
+	// 4. Closed session: derived tokens are stateless and unrevocable, so the
+	// closed-status gate is their only expiry — a closed session's bearer must
+	// stop authenticating instead of retaining repo-wide read access forever.
+	seedMeta(sessions.Metadata{
+		SessionID:   "sess-pl-closed",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        "wrossmorrow/k8s-agents",
+	})
+	tokClosed, _ := tm.IssueMCPToken("sess-pl-closed", "wrossmorrow/k8s-agents")
+	if rec := mcpPost(t, h, tokClosed, map[string]any{"jsonrpc": "2.0", "id": 6, "method": "ping"}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("closed-session derived token = %d, want 401", rec.Code)
+	}
+	// A derived token for a live session in the same repo keeps working, so
+	// the gate rejects closed sessions only, not the whole repo.
+	seedMeta(sessions.Metadata{
+		SessionID:   "sess-pl-open",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "wrossmorrow/k8s-agents",
+	})
+	tokOpen, _ := tm.IssueMCPToken("sess-pl-open", "wrossmorrow/k8s-agents")
+	if rec := mcpPost(t, h, tokOpen, map[string]any{
+		"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+		"params": map[string]any{"name": "list_sessions", "arguments": map[string]any{"repo": "wrossmorrow/k8s-agents"}},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("open-session derived token = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// mcpErrStateStore injects a Get failure into the session-metadata state
+// layer, standing in for a transient store/GCS outage while the
+// closed-session gate looks up a derived token's session (PR #688 review).
+type mcpErrStateStore struct {
+	inner state.SessionStateStore
+	err   error
+}
+
+func (e *mcpErrStateStore) Get(context.Context, string) (*sessions.Metadata, error) {
+	return nil, e.err
+}
+func (e *mcpErrStateStore) List(ctx context.Context) ([]sessions.Metadata, error) {
+	return e.inner.List(ctx)
+}
+func (e *mcpErrStateStore) Save(ctx context.Context, meta *sessions.Metadata) error {
+	return e.inner.Save(ctx, meta)
+}
+func (e *mcpErrStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	return e.inner.Update(ctx, id, fn)
+}
+func (e *mcpErrStateStore) Close() error { return e.inner.Close() }
+
+// TestMCPDerivedTokenClosedGateFailsOpenObservably pins the PR #688 review
+// fix for the closed-session gate failing open: the availability call is
+// kept (a live planner's MCP must not die during a store blip), but the
+// gate must not be silent — a transient lookup error and an unknown
+// session are each logged (distinguished from one another) when a derived
+// bearer keeps authenticating.
+func TestMCPDerivedTokenClosedGateFailsOpenObservably(t *testing.T) {
+	// Not parallel: log.SetOutput redirects the process-global stdlib log.
+	const signKeyStr = "mcp-closed-gate-fail-open-test-signing-key"
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := newMemSessionState()
+	signKey := []byte(signKeyStr)
+	tm, err := hub.NewTokenManagerWithSigningKey(signKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newServer := func(stateStore state.SessionStateStore) *hub.Server {
+		return hub.NewServer(hub.Config{
+			Store:           store,
+			StateStore:      stateStore,
+			Spawner:         &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+			TokenSigningKey: signKey,
+		})
+	}
+
+	var logBuf bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(oldLog)
+
+	// 1. Transient store failure on the gate lookup: the bearer still
+	// authenticates (fail open), but the lookup failure is logged.
+	boom := errors.New("simulated store outage")
+	srvErr := newServer(&mcpErrStateStore{inner: mem, err: boom})
+	tokTransient, ok := tm.IssueMCPToken("sess-transient", "wrossmorrow/k8s-agents")
+	if !ok {
+		t.Fatal("IssueMCPToken refused in signing-key mode")
+	}
+	if rec := mcpPost(t, srvErr.Routes(), tokTransient, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}); rec.Code != http.StatusOK {
+		t.Fatalf("derived token during store outage = %d, want 200 (fail open): %s", rec.Code, rec.Body.String())
+	}
+	out := logBuf.String()
+	if !strings.Contains(out, "sess-transient") || !strings.Contains(out, "metadata lookup failed") || !strings.Contains(out, boom.Error()) {
+		t.Fatalf("transient gate-lookup failure was not logged observably: %q", out)
+	}
+
+	// 2. Unknown session (sessions.ErrNotFound): the bearer still
+	// authenticates, and the log distinguishes this from the transient case.
+	logBuf.Reset()
+	srvOK := newServer(mem)
+	tokUnknown, _ := tm.IssueMCPToken("sess-never-seen", "wrossmorrow/k8s-agents")
+	if rec := mcpPost(t, srvOK.Routes(), tokUnknown, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "ping"}); rec.Code != http.StatusOK {
+		t.Fatalf("derived token for unknown session = %d, want 200 (fail open): %s", rec.Code, rec.Body.String())
+	}
+	out = logBuf.String()
+	if !strings.Contains(out, "sess-never-seen") || !strings.Contains(out, "unknown session") {
+		t.Fatalf("unknown-session gate miss was not logged observably: %q", out)
+	}
+	if strings.Contains(out, "metadata lookup failed") {
+		t.Fatalf("ErrNotFound must not be reported as a lookup failure: %q", out)
 	}
 }

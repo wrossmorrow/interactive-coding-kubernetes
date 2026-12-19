@@ -1,10 +1,15 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -862,5 +867,120 @@ func waitForOrigin(t *testing.T, ch <-chan events.Event, sessionID, want string)
 		case <-deadline:
 			t.Fatalf("timed out waiting for the planner_session_started event of %s", sessionID)
 		}
+	}
+}
+
+// Issue #683: planner sessions get the derived per-session MCP bearer for
+// POST /mcp in signing-key mode (pmcp_… wire format, session-recoverable),
+// and none in legacy random-token mode.
+func TestPlannerSpawnMCPTokenIssuedOnlyInSigningKeyMode(t *testing.T) {
+	t.Parallel()
+	newServer := func(cfg hub.Config) (*hub.Server, *fakeSpawner) {
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+		cfg.Store = store
+		cfg.Spawner = spawner
+		return hub.NewServer(cfg), spawner
+	}
+	createPlanner := func(h http.Handler) string {
+		r := httptest.NewRequest(http.MethodPost, "/api/sessions", strings.NewReader(`{"kind":"planner","name":"plan-issue","repo":"wrossmorrow/k8s-agents"}`))
+		r.Host = "127.0.0.1:8787"
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create planner session = %d: %s", w.Code, w.Body.String())
+		}
+		var created sessions.Metadata
+		if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+			t.Fatal(err)
+		}
+		return created.SessionID
+	}
+
+	// Signing-key mode: the spawn spec carries a derived MCP token.
+	key := bytes.Repeat([]byte("k"), 32)
+	srv, spawner := newServer(hub.Config{TokenSigningKey: key})
+	id := createPlanner(srv.Routes())
+	spec := spawner.waitSpawned(t, id)
+	if !strings.HasPrefix(spec.McpToken, "pmcp_"+id+".") {
+		t.Fatalf("planner spawn McpToken = %q, want pmcp_%s.<mac>", spec.McpToken, id)
+	}
+	tm, err := hub.NewTokenManagerWithSigningKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sid, repo, ok := tm.VerifyMCPToken(spec.McpToken); !ok || sid != id || repo != "wrossmorrow/k8s-agents" {
+		t.Fatalf("planner spawn McpToken does not verify to (%q, %q): ok=%v", sid, repo, ok)
+	}
+	waitForProvisioned(t, srv.Routes(), id, sessions.StatusActive)
+
+	// Legacy mode: derived issuance is disabled, spawn spec carries no token.
+	srv2, spawner2 := newServer(hub.Config{})
+	id2 := createPlanner(srv2.Routes())
+	spec2 := spawner2.waitSpawned(t, id2)
+	if spec2.McpToken != "" {
+		t.Fatalf("legacy planner spawn McpToken = %q, want empty", spec2.McpToken)
+	}
+	waitForProvisioned(t, srv2.Routes(), id2, sessions.StatusActive)
+}
+
+// Issue #683 (spawner parity): LocalSpawner hands the planner child process
+// SESSION_HUB_MCP_URL + SESSION_HUB_MCP_TOKEN — the same env the k8s render
+// injects — and never leaks them when no MCP token was issued.
+func TestLocalSpawnerPlannerMCPEnvParity(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available in PATH")
+	}
+	outDir := t.TempDir()
+	envFile := filepath.Join(outDir, "child-env.txt")
+	script := filepath.Join(outDir, "fake-sessiond.mjs")
+	src := "#!/usr/bin/env node\n" +
+		"import {writeFileSync} from 'node:fs';\n" +
+		"import {createServer} from 'node:http';\n" +
+		"writeFileSync(" + fmt.Sprintf("%q", envFile) + ", Object.entries(process.env).map(([k, v]) => k + '=' + v).join('\\n') + '\\n');\n" +
+		"const [host, port] = (process.env.PI_SESSIOND_ADDR || '127.0.0.1:0').split(':');\n" +
+		"createServer((_req, res) => { res.writeHead(200); res.end('ok'); }).listen(Number(port) || 0, host);\n"
+	if err := os.WriteFile(script, []byte(src), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spawner := hub.NewLocalSpawner(hub.LocalSpawnerConfig{
+		SessiondBin: script,
+		WorkRoot:    t.TempDir(),
+	})
+	defer func() { _ = spawner.CloseAll() }()
+
+	readEnv := func(id string) string {
+		if _, err := spawner.Spawn(context.Background(), hub.SpawnSpec{
+			SessionID:   id,
+			SessionName: "plan",
+			SessionKind: sessions.KindPlanner,
+			HubURL:      "http://127.0.0.1:9999",
+			HubToken:    "tok",
+			McpToken:    "pmcp_" + id + ".deadbeef",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if b, err := os.ReadFile(envFile); err == nil && len(b) > 0 {
+				return string(b)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for child env dump")
+		return ""
+	}
+
+	env := readEnv("sess-pl-local")
+	if !strings.Contains(env, "SESSION_HUB_MCP_URL=http://127.0.0.1:9999") {
+		t.Fatalf("planner child env missing SESSION_HUB_MCP_URL: %q", env)
+	}
+	if !strings.Contains(env, "SESSION_HUB_MCP_TOKEN=pmcp_sess-pl-local.deadbeef") {
+		t.Fatalf("planner child env missing SESSION_HUB_MCP_TOKEN: %q", env)
 	}
 }

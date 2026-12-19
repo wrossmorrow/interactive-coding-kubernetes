@@ -92,6 +92,24 @@ type WriteOptions struct {
 	GatewayToken string
 	AgentsMD     string
 	Attribution  Attribution
+	// MCPServerURL, when non-empty (planner sessions only, issue #683), is
+	// the hub base URL serving POST /mcp. WriteConfigDir registers it as the
+	// streamable-HTTP "session-hub" MCP server in mcp.json; the bearer rides
+	// the environment-expanded Authorization header (pi resolves
+	// ${SESSION_HUB_MCP_TOKEN} at config level), so no token is written here.
+	MCPServerURL string
+}
+
+// piMCPFile is the subset of pi's mcp.json this writer emits: a single
+// streamable-HTTP server entry (docs/mcp.md: HTTP servers use url + headers;
+// header values expand ${ENV} references from the environment).
+type piMCPFile struct {
+	MCPServers map[string]piMCPServerConfig `json:"mcpServers"`
+}
+
+type piMCPServerConfig struct {
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 type piModelsFile struct {
@@ -132,8 +150,34 @@ type piModelCompat struct {
 	MaxTokensField        string `json:"maxTokensField,omitempty"`
 }
 
+// writeMCPConfig emits mcp.json registering the hub's read-only MCP endpoint
+// as the "session-hub" streamable-HTTP server (issue #683). The bearer is
+// never written to disk: pi expands ${SESSION_HUB_MCP_TOKEN} in header values
+// from its environment at config level, and the daemon scrubs the raw token
+// out of inherited tool-call env.
+func writeMCPConfig(path, hubURL string) error {
+	url := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/mcp"
+	raw, err := json.MarshalIndent(piMCPFile{
+		MCPServers: map[string]piMCPServerConfig{
+			"session-hub": {
+				URL: url,
+				Headers: map[string]string{
+					"Authorization": "Bearer ${SESSION_HUB_MCP_TOKEN}",
+				},
+			},
+		},
+	}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal mcp.json: %w", err)
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+		return fmt.Errorf("write mcp.json: %w", err)
+	}
+	return nil
+}
+
 // WriteConfigDir populates dir (intended as $PI_CODING_AGENT_DIR) with
-// models.json and optional AGENTS.md. All models route through the OpenAI-
+// models.json, optional AGENTS.md, and — for planner sessions — mcp.json. All models route through the OpenAI-
 // compatible Agent Router endpoint with mode 0600 permissions.
 func WriteConfigDir(dir string, opts WriteOptions) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -143,6 +187,12 @@ func WriteConfigDir(dir string, opts WriteOptions) error {
 	if strings.TrimSpace(opts.AgentsMD) != "" {
 		if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte(strings.TrimRight(opts.AgentsMD, "\n")+"\n"), 0o600); err != nil {
 			return fmt.Errorf("write AGENTS.md: %w", err)
+		}
+	}
+
+	if u := strings.TrimSpace(opts.MCPServerURL); u != "" {
+		if err := writeMCPConfig(filepath.Join(dir, "mcp.json"), u); err != nil {
+			return err
 		}
 	}
 

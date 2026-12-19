@@ -225,7 +225,7 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 	}
 
 	// Create or replace the per-session scoped bearer token Secret.
-	sec := BuildTokenSecret(ns, spec.SessionID, spec.SessionKind, spec.HubToken, rpcToken, spec.AnalystToken)
+	sec := BuildTokenSecret(ns, spec.SessionID, spec.SessionKind, spec.HubToken, rpcToken, spec.AnalystToken, spec.McpToken)
 	_ = p.client.CoreV1().Secrets(ns).Delete(ctx, sec.Name, metav1.DeleteOptions{})
 	createdSec, err := p.client.CoreV1().Secrets(ns).Create(ctx, sec, metav1.CreateOptions{})
 	createdByUs := true

@@ -153,7 +153,8 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 // metadata flushes. Daemon-driven transitions to paused or closed still win.
 // When pinRepo is true (--auth-repo-scope=true), Repo is unconditionally
 // hub-owned so a daemon flush cannot re-home a session across authorization
-// boundaries.
+// boundaries; planner sessions pin Repo even when enforcement is off (their
+// derived MCP bearer's repo claim is minted from meta.Repo on rejoin).
 func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	if incoming.SessionID == "" {
 		incoming.SessionID = existing.SessionID
@@ -178,9 +179,14 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	// is active (pinRepo), Repo is the authorization boundary and stays
 	// unconditionally hub-owned so a prompt-injected or buggy daemon cannot
 	// re-home a session via git remote set-url (retargeting goes through
-	// POST /api/sessions/{id}/settings). When enforcement is off, a non-empty
-	// incoming repo still updates it per the Branch semantics above.
-	if pinRepo || incoming.Repo == "" {
+	// POST /api/sessions/{id}/settings). Planner sessions pin Repo the same
+	// way even with enforcement off (PR #688 review): their derived MCP bearer
+	// is minted from meta.Repo on rejoin, so a daemon flush must not re-home
+	// the planner across repos; retargeting still goes through
+	// POST /api/sessions/{id}/settings. When enforcement is off and the
+	// session is not a planner, a non-empty incoming repo still updates it per
+	// the Branch semantics above.
+	if pinRepo || existing.SessionKind == sessions.KindPlanner || incoming.Repo == "" {
 		incoming.Repo = existing.Repo
 	}
 	// Hub-owned creator metadata (issue #583): Author is stamped from the

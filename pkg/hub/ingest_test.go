@@ -1298,6 +1298,81 @@ func TestMergeHubMetadataPinsRepoUnderRepoScope(t *testing.T) {
 	}
 }
 
+// TestMergeHubMetadataPinsPlannerRepoWithoutRepoScope covers the PR #688
+// review boundary mismatch: with --auth-repo-scope=false (the default), a
+// daemon flush on a planner session must still not re-home meta.Repo — the
+// rejoin path mints the derived MCP bearer from meta.Repo, so an altered
+// flush would otherwise earn a token scoped to a different repo on rejoin.
+// Explicit user retargeting via POST /api/sessions/{id}/settings is the
+// supported path and is unaffected.
+func TestMergeHubMetadataPinsPlannerRepoWithoutRepoScope(t *testing.T) {
+	t.Parallel()
+	const sid = "sess-pin-planner-repo-1"
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:   sid,
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "o/victim",
+		Author:      "alice",
+	})
+	signingKey := []byte("planner-repo-pin-regression-test-signing-key-0123456789")
+	srv := hub.NewServer(hub.Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == sid {
+				return "tok-planner-pin", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// Daemon flush with an altered repo on the planner session
+	// (--auth-repo-scope=false: no Authorizer configured).
+	b, _ := json.Marshal(map[string]any{
+		"session_id":   sid,
+		"session_kind": "planner",
+		"status":       "active",
+		"repo":         "o/attacker",
+	})
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+sid+"/objects/metadata.json", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer tok-planner-pin")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d", resp.StatusCode)
+	}
+
+	got := storedMeta(t, store, sid)
+	if got.Repo != "o/victim" {
+		t.Fatalf("planner flush re-homed Repo = %q, want %q", got.Repo, "o/victim")
+	}
+
+	// The MCP bearer minted from the stored meta on rejoin keeps the
+	// originally-signed repo claim.
+	tm, err := hub.NewTokenManagerWithSigningKey(signingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, ok := tm.IssueMCPToken(sid, got.Repo)
+	if !ok || tok == "" {
+		t.Fatalf("IssueMCPToken(%q, %q) ok = %v", sid, got.Repo, ok)
+	}
+	_, repo, ok := tm.VerifyMCPToken(tok)
+	if !ok || repo != "o/victim" {
+		t.Fatalf("VerifyMCPToken repo = %q (ok=%v), want %q", repo, ok, "o/victim")
+	}
+}
+
 // TestDaemonFlushPreservesAuditVerdict verifies the issue #638 merge
 // invariant: the hub-recorded pre-release audit verdict (written at turn-end
 // ingest; the daemon never computes it and only round-trips it from hub

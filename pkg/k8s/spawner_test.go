@@ -1625,6 +1625,26 @@ func TestReplacingMarkRefcountsOverlappingSpawns(t *testing.T) {
 	}
 }
 
+func TestBuildSandboxPodNonPlannerNoMCPEnv(t *testing.T) {
+	cfg := PodConfig{}.WithDefaults()
+	for _, kind := range []sessions.Kind{sessions.KindInteractive, sessions.KindAnalyst} {
+		pod := BuildSandboxPod(cfg, hub.SpawnSpec{
+			SessionID:   "sess-nomcp-1",
+			SessionName: "work",
+			SessionKind: kind,
+			Repo:        "wrossmorrow/k8s-agents",
+			HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+			HubToken:    "tok",
+			McpToken:    "pmcp_sess-nomcp-1.derivedmac",
+		})
+		for _, ev := range pod.Spec.Containers[0].Env {
+			if ev.Name == "SESSION_HUB_MCP_TOKEN" || ev.Name == "SESSION_HUB_MCP_URL" {
+				t.Fatalf("%s pod must not set %s (planner-only MCP wiring, issue #683)", kind, ev.Name)
+			}
+		}
+	}
+}
+
 func TestBuildTokenSecretAndLookupAnalystToken(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
@@ -1632,30 +1652,49 @@ func TestBuildTokenSecretAndLookupAnalystToken(t *testing.T) {
 	ctx := context.Background()
 
 	// Defense in depth: non-analyst sessions must never get analyst-token even if passed one.
-	interactiveSec := BuildTokenSecret(cfg.Namespace, "sess-int-1", sessions.KindInteractive, "hub-tok-int", "rpc-tok-int", "spurious-analyst-tok")
+	interactiveSec := BuildTokenSecret(cfg.Namespace, "sess-int-1", sessions.KindInteractive, "hub-tok-int", "rpc-tok-int", "spurious-analyst-tok", "spurious-mcp-tok")
 	if _, ok := interactiveSec.Labels[LabelKind]; ok {
 		t.Fatalf("interactive secret should not carry analyst label, got %q", interactiveSec.Labels[LabelKind])
 	}
 	if _, ok := interactiveSec.Data["analyst-token"]; ok {
 		t.Fatal("interactive secret should not carry analyst-token")
 	}
+	if _, ok := interactiveSec.Data["mcp-token"]; ok {
+		t.Fatal("interactive secret should not carry mcp-token")
+	}
 	if got := string(interactiveSec.Data["rpc-token"]); got != "rpc-tok-int" {
 		t.Fatalf("interactive secret Data[rpc-token] = %q, want %q", got, "rpc-tok-int")
 	}
 
 	// EGR-14a (issue #407): an empty rpcToken (no-sink-hop / pre-#407 session) stores no key.
-	legacySec := BuildTokenSecret(cfg.Namespace, "sess-sq-1", sessions.KindInteractive, "hub-tok-sq", "", "")
+	legacySec := BuildTokenSecret(cfg.Namespace, "sess-sq-1", sessions.KindInteractive, "hub-tok-sq", "", "", "")
 	if _, ok := legacySec.Data["rpc-token"]; ok {
 		t.Fatal("secret with empty rpcToken must not carry the rpc-token key")
 	}
 
 	analystTok := "an_sess-an-1.deadbeef"
-	analystSec := BuildTokenSecret(cfg.Namespace, "sess-an-1", sessions.KindAnalyst, "hub-tok-an", "rpc-tok-an", analystTok)
+	analystSec := BuildTokenSecret(cfg.Namespace, "sess-an-1", sessions.KindAnalyst, "hub-tok-an", "rpc-tok-an", analystTok, "")
 	if analystSec.Labels[LabelKind] != string(sessions.KindAnalyst) {
 		t.Fatalf("analyst secret label = %q, want %q", analystSec.Labels[LabelKind], sessions.KindAnalyst)
 	}
 	if got := string(analystSec.Data["analyst-token"]); got != analystTok {
 		t.Fatalf("analyst secret Data[analyst-token] = %q, want %q", got, analystTok)
+	}
+
+	// Issue #683: only planner sessions store the derived read-only mcp-token
+	// key (and only when one was issued — legacy mode issues none).
+	plannerTok := "pmcp_sess-pl-1.abcdef"
+	plannerSec := BuildTokenSecret(cfg.Namespace, "sess-pl-1", sessions.KindPlanner, "hub-tok-pl", "rpc-tok-pl", "", plannerTok)
+	if got := string(plannerSec.Data["mcp-token"]); got != plannerTok {
+		t.Fatalf("planner secret Data[mcp-token] = %q, want %q", got, plannerTok)
+	}
+	legacyPlannerSec := BuildTokenSecret(cfg.Namespace, "sess-pl-2", sessions.KindPlanner, "hub-tok-pl2", "", "", "")
+	if _, ok := legacyPlannerSec.Data["mcp-token"]; ok {
+		t.Fatal("planner secret with empty mcpToken must not carry the mcp-token key")
+	}
+	analystMcpSec := BuildTokenSecret(cfg.Namespace, "sess-an-2", sessions.KindAnalyst, "hub-tok-an2", "", "", "pmcp_sess-an-2.deadbeef")
+	if _, ok := analystMcpSec.Data["mcp-token"]; ok {
+		t.Fatal("analyst secret should not carry mcp-token")
 	}
 
 	for _, sec := range []*corev1.Secret{interactiveSec, analystSec} {
@@ -1755,6 +1794,7 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 		GitHubBroker: true,
 	}.WithDefaults()
 
+	hubURL := "http://session-hub.session-system.svc.cluster.local:8787"
 	pod := BuildSandboxPod(cfg, hub.SpawnSpec{
 		SessionID:   "sess-planner-1",
 		SessionName: "plan-issue",
@@ -1762,8 +1802,9 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 		Repo:        "wrossmorrow/k8s-agents",
 		Branch:      "main",
 		Toolchain:   "agent",
-		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+		HubURL:      hubURL,
 		HubToken:    "tok-planner",
+		McpToken:    "pmcp_sess-planner-1.derivedmac",
 	})
 
 	// Planner pods omit the github-auth sidecar entirely: only the envoy
@@ -1794,8 +1835,9 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 	}
 
 	// Planner pod wires PI_AGENTS_MD=/opt/agents/planner.md, the requested repo
-	// (read-only clone via envoy), and no analyst token.
-	var hasPlannerMD, hasAnalystTok, hasRepo bool
+	// (read-only clone via envoy), the issue #683 MCP env pair, and no analyst
+	// token.
+	var hasPlannerMD, hasAnalystTok, hasRepo, hasMCPURL, hasMCPToken bool
 	for _, ev := range pod.Spec.Containers[0].Env {
 		if ev.Name == "PI_AGENTS_MD" && ev.Value == "/opt/agents/planner.md" {
 			hasPlannerMD = true
@@ -1806,6 +1848,16 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 		if ev.Name == "GITHUB_REPO" && ev.Value == "wrossmorrow/k8s-agents" {
 			hasRepo = true
 		}
+		if ev.Name == "SESSION_HUB_MCP_URL" {
+			hasMCPURL = ev.Value == hubURL
+		}
+		if ev.Name == "SESSION_HUB_MCP_TOKEN" {
+			// The bearer rides the per-session token Secret via SecretKeyRef
+			// (mcp-token key) — never a literal env value.
+			hasMCPToken = ev.Value == "" && ev.ValueFrom != nil && ev.ValueFrom.SecretKeyRef != nil &&
+				ev.ValueFrom.SecretKeyRef.Name == TokenSecretName("sess-planner-1") &&
+				ev.ValueFrom.SecretKeyRef.Key == "mcp-token"
+		}
 	}
 	if !hasPlannerMD {
 		t.Fatal("planner pod missing PI_AGENTS_MD=/opt/agents/planner.md")
@@ -1815,6 +1867,17 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 	}
 	if !hasRepo {
 		t.Fatal("planner pod missing GITHUB_REPO=wrossmorrow/k8s-agents")
+	}
+	if !hasMCPURL {
+		t.Fatal("planner pod missing SESSION_HUB_MCP_URL pointing at the hub base URL")
+	}
+	if !hasMCPToken {
+		t.Fatal("planner pod missing SESSION_HUB_MCP_TOKEN SecretKeyRef (mcp-token) on the session token Secret")
+	}
+	// Issue #683 adds no SA token mounting: AutomountServiceAccountToken stays
+	// false (egress allowlist is unchanged by the MCP wiring).
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Fatal("planner pod must keep AutomountServiceAccountToken=false")
 	}
 
 	// Planner sessions default to small (1 CPU / 2Gi / 4Gi).
@@ -1827,6 +1890,37 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 	}
 	if got := req.StorageEphemeral().String(); got != "4Gi" {
 		t.Fatalf("ephemeral-storage = %q, want 4Gi", got)
+	}
+}
+
+func TestBuildSandboxPodPlannerLegacyNoMCPEnv(t *testing.T) {
+	// Legacy mode (no SESSION_TOKEN_SIGNING_KEY) issues no MCP token and
+	// BuildTokenSecret stores no "mcp-token" key: the planner pod must keep
+	// PI_AGENTS_MD but omit the MCP env pair, else the SecretKeyRef to the
+	// missing key wedges every planner pod in CreateContainerConfigError
+	// (parity with LocalSpawner and cmd/pi-sessiond, which gate on
+	// non-empty McpToken).
+	cfg := PodConfig{}.WithDefaults()
+	pod := BuildSandboxPod(cfg, hub.SpawnSpec{
+		SessionID:   "sess-planner-legacy",
+		SessionName: "plan-issue",
+		SessionKind: sessions.KindPlanner,
+		Repo:        "wrossmorrow/k8s-agents",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+		HubToken:    "tok-planner",
+		McpToken:    "",
+	})
+	var hasPlannerMD bool
+	for _, ev := range pod.Spec.Containers[0].Env {
+		if ev.Name == "PI_AGENTS_MD" && ev.Value == "/opt/agents/planner.md" {
+			hasPlannerMD = true
+		}
+		if ev.Name == "SESSION_HUB_MCP_URL" || ev.Name == "SESSION_HUB_MCP_TOKEN" {
+			t.Fatalf("legacy planner pod must not set %s: the session token Secret carries no mcp-token key", ev.Name)
+		}
+	}
+	if !hasPlannerMD {
+		t.Fatal("legacy planner pod missing PI_AGENTS_MD=/opt/agents/planner.md (must stay unconditional)")
 	}
 }
 
@@ -1849,6 +1943,17 @@ func TestPlannerAgentsMDDocumentsReadOnlyHandoff(t *testing.T) {
 		// lightweight toolchain sandbox (issue #335).
 		"statically",
 		"linters, or test suites",
+		// The prompt must reference the session-hub MCP tools that
+		// pkg/hub/mcp.go dispatchMCPTool actually exposes (issue #683:
+		// linkage + progress tools included).
+		"list_sessions",
+		"get_session_summary",
+		"list_linked_issues",
+		"list_linked_prs",
+		"get_session_progress",
+		// MCP availability is conditional (no bearer => no session-hub MCP
+		// server); the prompt must not claim it is always registered.
+		"When the session-hub MCP server is registered",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("agents/planner.md missing %q; planner sandboxes are token-level read-only and issue submission happens via the Hub UI", want)

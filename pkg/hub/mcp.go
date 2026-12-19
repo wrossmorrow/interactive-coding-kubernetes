@@ -142,9 +142,9 @@ func normalizeMCPTokens(in []MCPToken) []MCPToken {
 //   - derived per-session MCP tokens (issue #682):
 //     "pmcp_<sessionID>.<b64url(repo)>.<mac>" HMAC-verified under
 //     SESSION_TOKEN_SIGNING_KEY and scoped strictly to the repo claim signed
-//     into the token at issuance (signing-key mode only; nothing mints these
-//     tokens in this repo yet — the #682 delivery follow-up wires
-//     IssueMCPToken into sandbox token delivery);
+//     into the token at issuance (signing-key mode only; the hub mints these
+//     via TokenManager.IssueMCPToken and hands the bearer to planner sandboxes
+//     at spawn — legacy/default-chart and repo-less spawns get none);
 //   - the statically configured repo-scoped allowlist (MCPToken records).
 //
 // Every derived-token failure (missing signing key / legacy mode, malformed
@@ -156,7 +156,7 @@ func (s *Server) authenticateMCP(r *http.Request) (*MCPToken, bool) {
 	if !ok || tok == "" {
 		return nil, false
 	}
-	if derived, ok := s.derivedMCPToken(tok); ok {
+	if derived, ok := s.derivedMCPToken(r.Context(), tok); ok {
 		return derived, true
 	}
 	var matched *MCPToken
@@ -165,7 +165,10 @@ func (s *Server) authenticateMCP(r *http.Request) (*MCPToken, bool) {
 			matched = &s.mcpTokens[i]
 		}
 	}
-	return matched, matched != nil
+	if matched != nil {
+		return matched, true
+	}
+	return nil, false
 }
 
 // derivedMCPToken verifies a derived per-session MCP token and synthesizes a
@@ -178,10 +181,29 @@ func (s *Server) authenticateMCP(r *http.Request) (*MCPToken, bool) {
 // Because the synthesized allowlist is exactly one concrete repo, the token
 // is strictly single-repo and not wildcard-capable. Missing signing key
 // (legacy mode) or malformed / MAC-invalid tokens fail closed — the caller
-// answers 401; there is no broader fallback.
-func (s *Server) derivedMCPToken(bearer string) (*MCPToken, bool) {
+// answers 401; there is no broader fallback. Because derived tokens are
+// stateless and unrevocable, a closed-status gate is their only expiry: if
+// the session's metadata is known to be closed, its bearer stops
+// authenticating instead of retaining repo read access forever. The gate
+// fails open on a metadata lookup error or an unknown session — closing there
+// would drop MCP for live planners during a transient store outage — but the
+// fail-open is never silent: each path logs (distinguishing sessions.ErrNotFound
+// from transient errors) so a closed-session token authenticating during
+// control-plane trouble is observable (PR #688 review).
+func (s *Server) derivedMCPToken(ctx context.Context, bearer string) (*MCPToken, bool) {
 	sessionID, repo, ok := s.tokens.VerifyMCPToken(bearer)
 	if !ok {
+		return nil, false
+	}
+	meta, err := s.loadMetadata(ctx, sessionID)
+	switch {
+	case err != nil:
+		if errors.Is(err, sessions.ErrNotFound) {
+			log.Printf("mcp: derived token presented for unknown session %s; closed-gate check skipped, bearer allowed (stateless)", sessionID)
+		} else {
+			log.Printf("mcp: derived token for session %s: metadata lookup failed (%v); closed-gate check failed open, bearer allowed", sessionID, err)
+		}
+	case meta != nil && meta.Status == sessions.StatusClosed:
 		return nil, false
 	}
 	return &MCPToken{
@@ -189,6 +211,21 @@ func (s *Server) derivedMCPToken(bearer string) (*MCPToken, bool) {
 		Token: bearer,
 		Repos: []string{repo},
 	}, true
+}
+
+// issuePlannerMCPToken issues the derived per-session read-only MCP bearer
+// for a planner sandbox (issue #683). Issuance must never fail the spawn —
+// legacy mode legitimately disables derived tokens, and the create handler
+// explicitly allows repo-less planners — so this returns "" on refusal. But a
+// planner with a concrete repo that ends up with no token would spawn
+// without the session-hub MCP tools its prompt advertises, so that refusal is
+// logged to keep the misdelivery diagnosable (PR #688 review).
+func (s *Server) issuePlannerMCPToken(sessionID, repo string) string {
+	tok, ok := s.tokens.IssueMCPToken(sessionID, repo)
+	if !ok && strings.TrimSpace(repo) != "" {
+		log.Printf("session %s: planner MCP token issuance declined for repo=%q; spawning without session-hub MCP token", sessionID, repo)
+	}
+	return tok
 }
 
 func mcpTokenAllowsRepo(tok *MCPToken, repo string) bool {
