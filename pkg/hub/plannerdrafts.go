@@ -444,7 +444,9 @@ func (s *Server) PlannerDrafts(ctx context.Context, sessionID string) ([]IssueDr
 // submitPlannerDrafts is the shared submission pipeline (see
 // SubmitPlannerDrafts / SubmitPlannerDraftsSelected). indices == nil
 // submits the whole chain; otherwise only the addressed positions do
-// (validated up front, before any GitHub call).
+// (validated up front, before any GitHub call). When the session has
+// TaskStore tasks (issue #698) the task-backed pipeline wins instead — the
+// draft indices then address positions of the session's task list.
 func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string, indices []int, expectedFingerprints map[int]string) ([]PlannerDraftSubmission, error) {
 	if !validPlannerDraftMode(mode) {
 		return nil, fmt.Errorf("invalid submit mode %q: want one of \"\" (create only), %q, %q", mode, PlannerDraftModeSolve, PlannerDraftModeQueue)
@@ -477,6 +479,38 @@ func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string
 	}
 	if s.githubAppTokenProvider == nil {
 		return nil, errors.New("hub has no GitHub App token provider configured; cannot submit drafts")
+	}
+	// Task-backed submission (issue #698): when the session has TaskStore
+	// tasks, they win over the transcript draft path for this submission —
+	// the two sources are never mixed. The legacy draft indices map onto
+	// the task list's positions (created_at order), and the verified seam's
+	// title fingerprints are checked against the task titles inside the
+	// task pipeline. A zero-task session keeps the transcript path below,
+	// unchanged.
+	if s.tasks != nil {
+		tasks, terr := s.tasks.ListTasks(ctx, sessionID)
+		if terr != nil {
+			return nil, fmt.Errorf("list session tasks: %w", terr)
+		}
+		if len(tasks) > 0 {
+			selected, sortedIdx, serr := taskSelectionForSubmit(tasks, indices)
+			if serr != nil {
+				return nil, serr
+			}
+			// Verified-seam fingerprints (issue #656 review): keyed by the
+			// caller's original draft indices, now checked against the task
+			// titles occupying those positions of the task list — a mismatch
+			// fails closed before any GitHub call, like the transcript path.
+			if expectedFingerprints != nil {
+				for _, idx := range sortedIdx {
+					want := expectedFingerprints[idx]
+					if want == "" || want != draftseam.TitleFingerprint(strings.TrimSpace(tasks[idx].Title)) {
+						return nil, fmt.Errorf("draft %d of session %s was re-drafted after this draft message was posted (title no longer matches); nothing was submitted — re-react on the newest draft message", idx, sessionID)
+					}
+				}
+			}
+			return s.submitTaskDrafts(ctx, sessionID, mode, meta, selected)
+		}
 	}
 	// Flush the live daemon first (issue #594 review): daemons only upload on
 	// their ~30s interval, so a !submit typed right after the planner printed

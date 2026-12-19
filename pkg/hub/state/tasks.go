@@ -1,10 +1,12 @@
 // tasks.go holds the hub-owned Task model and TaskStore (issue #696):
-// the pure storage groundwork for planner drafts. A Task is a first-class
+// the storage groundwork for planner drafts. A Task is a first-class
 // entity for an issue draft — its lifecycle status, dependency graph, and
 // linkage to a created GitHub issue/PR — replacing re-parsing of the
-// HTML-comment draft blocks in transcript text. Nothing consumes the store
-// yet beyond availability (no HTTP routes, no behavior change): this file
-// lays down the model, the MemoryTaskStore, and the PostgresTaskStore.
+// HTML-comment draft blocks in transcript text. The submit pipeline
+// (pkg/hub/tasksubmit.go, issue #698) consumes the store: task-backed
+// sessions submit through it, transcript-only sessions fall back to the
+// legacy HTML-marker path. This file lays down the model, the
+// MemoryTaskStore, and the PostgresTaskStore.
 package state
 
 import (
@@ -105,6 +107,9 @@ type TaskStore interface {
 	// stores: Postgres enforces them via the join table's foreign keys,
 	// whose 23503 violations the store maps to ErrTaskNotFound.
 	SetDependencies(ctx context.Context, taskID string, dependsOnTaskIDs []string) error
+	// ListDependencies returns copies of every task taskID depends on
+	// (the forward lookup via the join table), ordered created_at ASC.
+	ListDependencies(ctx context.Context, taskID string) ([]Task, error)
 	// ListDependents returns copies of every task that depends on taskID
 	// (the reverse lookup via the join table), ordered created_at ASC.
 	ListDependents(ctx context.Context, taskID string) ([]Task, error)
@@ -299,6 +304,22 @@ func (s *MemoryTaskStore) SetDependencies(_ context.Context, taskID string, depe
 	}
 	s.deps[taskID] = seen
 	return nil
+}
+
+// ListDependencies implements TaskStore: the forward lookup over the
+// dependency set (the tasks taskID depends on), created_at ASC (ties by
+// id), as copies.
+func (s *MemoryTaskStore) ListDependencies(_ context.Context, taskID string) ([]Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Task, 0, len(s.deps[taskID]))
+	for dep := range s.deps[taskID] {
+		if t, ok := s.tasks[dep]; ok {
+			out = append(out, copyTask(t))
+		}
+	}
+	sortTasksByCreated(out)
+	return out, nil
 }
 
 // ListDependents implements TaskStore: the reverse lookup over the
@@ -714,6 +735,24 @@ func setDependenciesTx(ctx context.Context, tx pgx.Tx, taskID string, dependsOnT
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// listDependenciesSQL is the forward lookup: every task taskID depends on,
+// joined back to tasks for the full rows. Served by the task_id index from
+// 009_tasks.sql.
+const listDependenciesSQL = `SELECT t.` + taskSelectCols + `
+FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on_task_id
+WHERE d.task_id = $1
+ORDER BY t.created_at ASC, t.id ASC`
+
+// ListDependencies implements TaskStore.
+func (s *PostgresTaskStore) ListDependencies(ctx context.Context, taskID string) ([]Task, error) {
+	rows, err := s.pool.Query(ctx, listDependenciesSQL, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanTasks(rows)
 }
 
 // listDependentsSQL is the reverse lookup: every task whose dependency set

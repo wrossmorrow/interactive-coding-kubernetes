@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -414,11 +415,15 @@ func (s *Server) Dispatch() *DispatchClient {
 // where ServeMux does not populate path values.
 func dispatchPathID(path string) string {
 	segs := strings.Split(strings.Trim(path, "/"), "/")
-	if len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions" {
+	switch {
+	case len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions":
 		switch segs[3] {
-		case "prompt", "rejoin", "close", "drafts", "submit-drafts":
+		case "prompt", "rejoin", "close", "drafts", "submit-drafts", "tasks":
 			return segs[2]
 		}
+	case len(segs) == 5 && segs[0] == "internal" && segs[1] == "sessions" && segs[4] == "submit":
+		// /internal/sessions/{id}/tasks/submit (issue #698 batch submit).
+		return segs[2]
 	}
 	return ""
 }
@@ -757,6 +762,106 @@ func (c *DispatchClient) submitPlannerDrafts(ctx context.Context, sessionID, mod
 	}
 	path := "/internal/sessions/" + url.PathEscape(sessionID) + "/submit-drafts"
 	status, respBody, err := c.doMethod(ctx, http.MethodPost, path, reqBody)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Submissions []PlannerDraftSubmission `json:"submissions"`
+		Error       string                   `json:"error"`
+	}
+	decodeErr := json.Unmarshal(respBody, &payload)
+	if status >= 200 && status < 300 {
+		if decodeErr != nil {
+			return nil, &DispatchError{Status: status, Message: decodeErr.Error()}
+		}
+		return payload.Submissions, nil
+	}
+	if decodeErr == nil && payload.Error != "" {
+		return payload.Submissions, errors.New(payload.Error)
+	}
+	return payload.Submissions, dispatchErrorFrom(status, respBody)
+}
+
+// PlannerTasks lists a session's TaskStore tasks (all statuses) through the
+// dispatch surface (issue #698): in-process on role=all, HTTP to web on
+// role=ingestor. An empty list means the session has no tasks — callers
+// fall back to the transcript draft path (PlannerDrafts).
+func (c *DispatchClient) PlannerTasks(ctx context.Context, sessionID string) ([]state.Task, error) {
+	if c.base == "" {
+		return c.srv.PlannerTasks(ctx, sessionID)
+	}
+	path := "/internal/sessions/" + url.PathEscape(sessionID) + "/tasks"
+	status, respBody, err := c.doMethod(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, dispatchErrorFrom(status, respBody)
+	}
+	var payload struct {
+		Tasks []state.Task `json:"tasks"`
+	}
+	if err := json.Unmarshal(respBody, &payload); err != nil {
+		return nil, &DispatchError{Status: status, Message: err.Error()}
+	}
+	return payload.Tasks, nil
+}
+
+// SubmitTask submits a single task through the dispatch surface (issue
+// #698): in-process on role=all it delegates to Server.SubmitTask; over
+// HTTP the web tier (which owns the stores, Spawner, and GitHub App token
+// provider) runs the task pipeline. A non-nil error may still carry the
+// submissions created before the failure (partial batch).
+func (c *DispatchClient) SubmitTask(ctx context.Context, taskID, mode string) ([]PlannerDraftSubmission, error) {
+	if c.base == "" {
+		return c.srv.SubmitTask(ctx, taskID, mode)
+	}
+	body, err := json.Marshal(map[string]string{"mode": mode})
+	if err != nil {
+		return nil, &DispatchError{Message: err.Error()}
+	}
+	path := "/internal/tasks/" + url.PathEscape(taskID) + "/submit"
+	return c.submitTasksRemote(ctx, path, body)
+}
+
+// SubmitTasks batch-submits a session's tasks through the dispatch surface
+// (issue #698): taskIDs == nil submits all of the session's tasks,
+// otherwise only the selected subset. Mirrors SubmitPlannerDrafts: the
+// in-process path delegates to Server.SubmitTasks; the HTTP path serializes
+// concurrent submissions for the same session on this replica before
+// dispatching (web replicas each hold only a per-process mutex).
+func (c *DispatchClient) SubmitTasks(ctx context.Context, sessionID, mode string, taskIDs []string) ([]PlannerDraftSubmission, error) {
+	if c.base == "" {
+		return c.srv.SubmitTasks(ctx, sessionID, mode, taskIDs)
+	}
+	if trimmed := strings.TrimSpace(sessionID); trimmed != "" {
+		mu := dispatchSubmitMutex(trimmed)
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	// A non-nil empty slice rides the body verbatim ("task_ids": []) — same
+	// nil-vs-empty discipline as the submit-drafts indices field.
+	var idsPtr *[]string
+	if taskIDs != nil {
+		idsPtr = &taskIDs
+	}
+	body, err := json.Marshal(struct {
+		Mode    string    `json:"mode"`
+		TaskIDs *[]string `json:"task_ids,omitempty"`
+	}{Mode: mode, TaskIDs: idsPtr})
+	if err != nil {
+		return nil, &DispatchError{Message: err.Error()}
+	}
+	path := "/internal/sessions/" + url.PathEscape(sessionID) + "/tasks/submit"
+	return c.submitTasksRemote(ctx, path, body)
+}
+
+// submitTasksRemote POSTs a task-submit request and decodes the
+// submissions payload, preserving partial submissions on non-2xx (the same
+// contract as submit-drafts: a partial batch leaves the already-created
+// issues reported to the caller).
+func (c *DispatchClient) submitTasksRemote(ctx context.Context, path string, body []byte) ([]PlannerDraftSubmission, error) {
+	status, respBody, err := c.doMethod(ctx, http.MethodPost, path, body)
 	if err != nil {
 		return nil, err
 	}
