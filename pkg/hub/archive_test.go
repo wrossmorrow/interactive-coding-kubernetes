@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -22,6 +23,11 @@ func buildAgentrunnerArchiveRequest(t *testing.T, token string) *http.Request {
 }
 
 func buildArchiveRequest(t *testing.T, token string, extra map[string]any) *http.Request {
+	t.Helper()
+	return buildArchiveRequestWithSessionID(t, token, "ar-review-1234", extra)
+}
+
+func buildArchiveRequestWithSessionID(t *testing.T, token, sessionID string, extra map[string]any) *http.Request {
 	t.Helper()
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -34,7 +40,7 @@ func buildArchiveRequest(t *testing.T, token string, extra map[string]any) *http
 		t.Fatal(err)
 	}
 	metaJSON := map[string]any{
-		"session_id":   "ar-review-1234",
+		"session_id":   sessionID,
 		"session_kind": "review",
 		"session_name": "wrossmorrow/k8s-agents#42",
 		"repo":         "wrossmorrow/k8s-agents",
@@ -80,7 +86,7 @@ func buildArchiveRequest(t *testing.T, token string, extra map[string]any) *http
 
 	req := httptest.NewRequest(http.MethodPost, "/internal/archive", &body)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("X-Session-Id", "ar-review-1234")
+	req.Header.Set("X-Session-Id", sessionID)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -190,6 +196,88 @@ func TestAgentrunnerArchiveDuplicateIssuePRDrop(t *testing.T) {
 	}
 	if tr.Metadata.IssueNumber != 0 {
 		t.Fatalf("issue_number = %d, want 0 (issue_number == pr_number must be dropped)", tr.Metadata.IssueNumber)
+	}
+}
+
+// TestAgentrunnerArchiveStampsTaskIDOnIssueLink verifies task linkage
+// stamping at archive ingest (issue #730): the record-creation branch of
+// POST /internal/archive resolves (repo, issue_number) through the task
+// reverse lookup and stamps TaskID; an unmatched issue leaves it empty and
+// a re-archive preserves the stamped value across task-less updates.
+func TestAgentrunnerArchiveStampsTaskIDOnIssueLink(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		Tasks:            tasks,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	// The task owns issue 9 on wrossmorrow/k8s-agents (the ExternalRef shape
+	// the task-backed submission writes).
+	task := &state.Task{
+		ID:     "task-arch-1",
+		Repo:   "wrossmorrow/k8s-agents",
+		Title:  "solve thing",
+		Body:   "body",
+		Status: state.TaskStatusSolving,
+		ExternalRef: &state.TaskExternalRef{
+			Provider: "github",
+			Number:   9,
+			URL:      "https://github.com/wrossmorrow/k8s-agents/issues/9",
+		},
+	}
+	if err := tasks.CreateTask(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+
+	getMeta := func(id string) sessions.Metadata {
+		t.Helper()
+		b, err := store.Get(context.Background(), sessions.MetadataKey(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m sessions.Metadata
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	postArchive := func(extra map[string]any) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", extra))
+		if w.Code != http.StatusOK {
+			t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+		}
+	}
+
+	// Matched issue: record creation stamps the matching task.
+	postArchive(map[string]any{"issue_number": 9})
+	if got := getMeta("ar-review-1234"); got.TaskID != "task-arch-1" {
+		t.Fatalf("stamped TaskID = %q, want task-arch-1", got.TaskID)
+	}
+
+	// A re-archive carrying a task-less payload preserves the stamped value.
+	postArchive(nil)
+	if got := getMeta("ar-review-1234"); got.TaskID != "task-arch-1" {
+		t.Fatalf("re-archive TaskID = %q, want task-arch-1 (existing stamp must survive)", got.TaskID)
+	}
+
+	// Unmatched issue on a fresh record: fail-open, TaskID stays empty.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveRequestWithSessionID(t, "sink-secret-token", "ar-unmatched-1", map[string]any{"issue_number": 998}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if got := getMeta("ar-unmatched-1"); got.TaskID != "" || got.IssueNumber != 998 {
+		t.Fatalf("unmatched archive = {issue_number: %d, task_id: %q}, want {998, \"\"}", got.IssueNumber, got.TaskID)
 	}
 }
 

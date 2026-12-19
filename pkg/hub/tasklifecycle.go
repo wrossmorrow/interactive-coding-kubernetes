@@ -74,6 +74,32 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 	}
 }
 
+// resolveTaskIDForIssue resolves (repo, issueNumber) to its task via the
+// store's reverse lookup (ExternalRef provider github — the same lookup and
+// provider markTaskDoneForIssue uses) and returns the task id. It powers the
+// session ↔ task linkage stamp (issue #730): archive ingest and the settings
+// "Link Issue" path stamp TaskID on sessions whose issue belongs to a task.
+// Fail-open, exactly like the lifecycle transitions: a missing task (the
+// common case — legacy sessions have no task) returns ("", nil), and a store
+// failure is logged and treated as "no match", never propagated.
+func (s *Server) resolveTaskIDForIssue(ctx context.Context, repo string, issueNumber int) (string, error) {
+	if s == nil || s.tasks == nil {
+		return "", nil
+	}
+	repo = strings.TrimSpace(repo)
+	if repo == "" || issueNumber <= 0 {
+		return "", nil
+	}
+	task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, issueNumber)
+	if err != nil {
+		if !errors.Is(err, state.ErrTaskNotFound) {
+			log.Printf("task linkage: lookup task for %s#%d: %v", repo, issueNumber, err)
+		}
+		return "", nil
+	}
+	return task.ID, nil
+}
+
 // issueClosedTransition reports whether prev → next is an open → closed
 // flip for the poll path (which has no webhook action): the cached state
 // was not closed and the fresh fetch is. The first-seen case (prev == nil,

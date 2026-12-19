@@ -2204,6 +2204,15 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return nil, &metaUpdateError{status: http.StatusNotFound, msg: "session not found"}
 		}
 		meta := existing
+		taskIDResolved := false
+		stampTaskLinkage := func() {
+			// Task linkage backfill (issue #730): a user linking an issue also
+			// attaches the owning task when the (repo, issue) reverse lookup
+			// matches; unlinking (0) clears the stamp. Fail-open: a miss leaves
+			// TaskID empty.
+			taskIDResolved = true
+			meta.TaskID, _ = s.resolveTaskIDForIssue(r.Context(), strings.TrimSpace(meta.Repo), meta.IssueNumber)
+		}
 		if linkageOnly {
 			// Issue/repo linking is allowed on interactive and planner sessions
 			// (including closed ones); analyst and automated CI sessions stay
@@ -2215,6 +2224,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			oldHomeRepo := strings.TrimSpace(meta.Repo)
 			if req.IssueNumber != nil {
 				meta.IssueNumber = *req.IssueNumber
+				stampTaskLinkage()
 			}
 			if req.Repo != nil {
 				if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
@@ -2237,6 +2247,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
+			}
+			// A repo retarget can re-home the issue linkage, so re-derive the
+			// task stamp against the corrected repo (the combined repo+issue
+			// case above already stamped after both fields were applied).
+			if req.Repo != nil && !taskIDResolved && meta.IssueNumber > 0 && strings.TrimSpace(meta.Repo) != oldHomeRepo {
+				stampTaskLinkage()
 			}
 			// An explicit user link on a planner session also records a
 			// home-repo IssueRef (issue #399): the board's refs-confirmation
@@ -2336,6 +2352,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.IssueNumber != nil {
 			meta.IssueNumber = *req.IssueNumber
+			stampTaskLinkage()
 		}
 		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		return meta, nil
