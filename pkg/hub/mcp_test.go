@@ -1463,3 +1463,155 @@ func TestMCPListEgressGrantsSoftDisabled(t *testing.T) {
 		t.Fatalf("expected enabled=false when the CRD is missing: err=%v text=%s", err, txt)
 	}
 }
+
+// TestMCPDerivedSessionTokenScope covers the derived per-session MCP tokens
+// of issue #682: HMAC-derived "pmcp_<sessionID>.<b64url(repo)>.<mac>" tokens
+// are accepted only in signing-key mode, authenticate read-only access
+// scoped strictly to the repo claim signed into the token at issuance (never
+// to daemon-writable meta.Repo), and every failure mode (empty repo at
+// issuance, bad MAC, legacy mode, cross-domain session tokens) lands on the
+// existing 401 path.
+func TestMCPDerivedSessionTokenScope(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+
+	const (
+		signKeyStr = "derived-mcp-scope-test-signing-key-material"
+		tokStatic  = "mcp_static_token_derived_test"
+	)
+	signKey := []byte(signKeyStr)
+	tm, err := hub.NewTokenManagerWithSigningKey(signKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := hub.NewServer(hub.Config{
+		Store:           store,
+		Spawner:         spawner,
+		TokenSigningKey: signKey,
+		MCPTokens: []hub.MCPToken{
+			{ID: "static-a", Token: tokStatic, Repos: []string{"wrossmorrow/github-agent-runner"}},
+		},
+	})
+	ctx := context.Background()
+
+	seedMeta := func(meta sessions.Metadata) {
+		b, _ := json.Marshal(meta)
+		_ = store.Put(ctx, sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType)
+	}
+	seedMeta(sessions.Metadata{
+		SessionID: "sess-a-derived",
+		Status:    sessions.StatusClosed,
+		Repo:      "wrossmorrow/github-agent-runner",
+		PRNumber:  43,
+	})
+	seedMeta(sessions.Metadata{
+		SessionID: "sess-b-derived",
+		Status:    sessions.StatusClosed,
+		Repo:      "wrossmorrow/other-private-repo",
+	})
+
+	h := srv.Routes()
+	ping := func(tok string) *httptest.ResponseRecorder {
+		return mcpPost(t, h, tok, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})
+	}
+	call := func(tok, tool string, args map[string]any) (string, bool) {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args}})
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return decodeMCPToolText(t, rec)
+	}
+
+	tokA, ok := tm.IssueMCPToken("sess-a-derived", "wrossmorrow/github-agent-runner")
+	if !ok || !strings.HasPrefix(tokA, "pmcp_sess-a-derived.") {
+		t.Fatalf("IssueMCPToken = %q, %v; want pmcp_-prefixed derived token", tokA, ok)
+	}
+
+	// 1. Derived token authenticates and sees only its own session's repo.
+	if rec := ping(tokA); rec.Code != http.StatusOK {
+		t.Fatalf("derived token ping = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	txt, isErr := call(tokA, "list_sessions", map[string]any{"repo": "wrossmorrow/github-agent-runner"})
+	if isErr || !strings.Contains(txt, "sess-a-derived") {
+		t.Fatalf("derived token list_sessions own repo = (%q, %v), want own sessions", txt, isErr)
+	}
+	if _, isErr = call(tokA, "list_sessions", map[string]any{"repo": "wrossmorrow/other-private-repo"}); !isErr {
+		t.Fatal("derived token listed a foreign repo, want access denied")
+	}
+	txt, isErr = call(tokA, "get_session_summary", map[string]any{"session_id": "sess-a-derived"})
+	if isErr || !strings.Contains(txt, "sess-a-derived") {
+		t.Fatalf("derived token get_session_summary own session = (%q, %v), want ok", txt, isErr)
+	}
+	if _, isErr = call(tokA, "get_session_summary", map[string]any{"session_id": "sess-b-derived"}); !isErr {
+		t.Fatal("derived token read another session's summary, want denied")
+	}
+
+	// 2. The scope is pinned at issuance: a later metadata flush that
+	// re-homes meta.Repo (daemon-writable when --auth-repo-scope is off)
+	// must not widen or move the token's scope. A prompt-injected sandbox
+	// rewriting its git remote must gain nothing.
+	reseed, _ := json.Marshal(sessions.Metadata{
+		SessionID: "sess-a-derived",
+		Status:    sessions.StatusClosed,
+		Repo:      "wrossmorrow/other-private-repo",
+		PRNumber:  43,
+	})
+	if err := store.Put(ctx, sessions.MetadataKey("sess-a-derived"), reseed, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	if _, isErr = call(tokA, "list_sessions", map[string]any{"repo": "wrossmorrow/other-private-repo"}); !isErr {
+		t.Fatal("re-homed meta.Repo widened the derived token's scope, want denial")
+	}
+
+	// 3. Fail-closed 401 paths: empty repo at issuance, bad MAC, truncated
+	// token.
+	if tokNoRepo, ok := tm.IssueMCPToken("sess-norepo-derived", "  "); ok || tokNoRepo != "" {
+		t.Fatalf("IssueMCPToken with empty repo = (%q, %v), want (\"\", false)", tokNoRepo, ok)
+	}
+	if rec := ping(""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("empty bearer = %d, want 401", rec.Code)
+	}
+	bad := tokA[:len(tokA)-1] + string(map[byte]byte{'A': 'B', 'B': 'A'}[tokA[len(tokA)-1]])
+	if rec := ping(bad); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered derived token = %d, want 401", rec.Code)
+	}
+	if rec := ping(tokA[:len(tokA)-8]); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("truncated derived token = %d, want 401", rec.Code)
+	}
+
+	// 4. Domain separation over HTTP: a session upload token (different
+	// derivation prefix, same key) must never authenticate on /mcp.
+	upTok := tm.Issue("sess-a-derived")
+	if rec := ping(upTok); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("session upload token on /mcp = %d, want 401", rec.Code)
+	}
+
+	// 5. Static token behavior is unchanged alongside derived tokens.
+	if rec := ping(tokStatic); rec.Code != http.StatusOK {
+		t.Fatalf("static token ping = %d, want 200", rec.Code)
+	}
+
+	// 6. Legacy mode (no signing key): derived-format tokens are rejected and
+	// static tokens keep working.
+	legacy := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		MCPTokens: []hub.MCPToken{
+			{ID: "static-a", Token: tokStatic, Repos: []string{"wrossmorrow/github-agent-runner"}},
+		},
+	})
+	hLegacy := legacy.Routes()
+	if rec := mcpPost(t, hLegacy, tokA, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("derived token on legacy-mode hub = %d, want 401", rec.Code)
+	}
+	if rec := mcpPost(t, hLegacy, tokStatic, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}); rec.Code != http.StatusOK {
+		t.Fatalf("static token on legacy-mode hub = %d, want 200", rec.Code)
+	}
+}

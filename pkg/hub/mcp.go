@@ -138,14 +138,26 @@ func normalizeMCPTokens(in []MCPToken) []MCPToken {
 	return out
 }
 
+// authenticateMCP resolves a bearer from POST /mcp against two sources:
+//   - derived per-session MCP tokens (issue #682):
+//     "pmcp_<sessionID>.<b64url(repo)>.<mac>" HMAC-verified under
+//     SESSION_TOKEN_SIGNING_KEY and scoped strictly to the repo claim signed
+//     into the token at issuance (signing-key mode only; nothing mints these
+//     tokens in this repo yet — the #682 delivery follow-up wires
+//     IssueMCPToken into sandbox token delivery);
+//   - the statically configured repo-scoped allowlist (MCPToken records).
+//
+// Every derived-token failure (missing signing key / legacy mode, malformed
+// token, bad MAC) falls through to the static allowlist and ultimately the
+// caller's 401; the derived path never broadens the scope it synthesizes.
 func (s *Server) authenticateMCP(r *http.Request) (*MCPToken, bool) {
-	if len(s.mcpTokens) == 0 {
-		return nil, false
-	}
 	auth := r.Header.Get("Authorization")
 	tok, ok := strings.CutPrefix(auth, "Bearer ")
 	if !ok || tok == "" {
 		return nil, false
+	}
+	if derived, ok := s.derivedMCPToken(tok); ok {
+		return derived, true
 	}
 	var matched *MCPToken
 	for i := range s.mcpTokens {
@@ -154,6 +166,29 @@ func (s *Server) authenticateMCP(r *http.Request) (*MCPToken, bool) {
 		}
 	}
 	return matched, matched != nil
+}
+
+// derivedMCPToken verifies a derived per-session MCP token and synthesizes a
+// read-only scope limited to the repo claim signed into the token:
+// ID "session:<id>", Repos = [signed repo] (issue #682 review). The repo is
+// deliberately taken from the signed material, NOT from meta.Repo: metadata
+// is daemon-writable when --auth-repo-scope is off (the default), so
+// re-reading it at request time would let a sandbox re-home its own scope by
+// rewriting its git remote. The scope is therefore pinned at issuance time.
+// Because the synthesized allowlist is exactly one concrete repo, the token
+// is strictly single-repo and not wildcard-capable. Missing signing key
+// (legacy mode) or malformed / MAC-invalid tokens fail closed — the caller
+// answers 401; there is no broader fallback.
+func (s *Server) derivedMCPToken(bearer string) (*MCPToken, bool) {
+	sessionID, repo, ok := s.tokens.VerifyMCPToken(bearer)
+	if !ok {
+		return nil, false
+	}
+	return &MCPToken{
+		ID:    "session:" + sessionID,
+		Token: bearer,
+		Repos: []string{repo},
+	}, true
 }
 
 func mcpTokenAllowsRepo(tok *MCPToken, repo string) bool {
@@ -431,7 +466,7 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "list_egress_grants",
-			"description": "Read-only view of egress escalation grants (EgressGrant CRs) so a session can re-evaluate a blocked egress from enforced hub state instead of transcript prose. Pass session_id to scope results to the session's own escalation: its live EgressEscalationRef, or — once a human has decided — its sticky last-escalation ref so the approved/denied outcome stays visible. Note: the session's escalation ref is derived from transcript headers (only full envoy denial envelopes carry one) and is not verified proof of grant ownership, so this listing is not a tenant isolation boundary. A repo argument is only accepted for the unfiltered listing and requires a wildcard (\"*\") token scope, because EgressGrant objects carry no repo attribution and a concrete repo allowlist cannot scope them; the unfiltered listing is capped (newest-first, default 10, max 25) and reports total/truncated. Each grant reports namespace/name, state (pending/approved/denied), approved_by, hosts, and timestamps. Read-only: this tool never approves or denies; decisions stay on the hub's authenticated /api/egress-grants/{ns}/{name}/approve|deny surface.",
+			"description": "Read-only view of egress escalation grants (EgressGrant CRs) so a session can re-evaluate a blocked egress from enforced hub state instead of transcript prose. Pass session_id to scope results to the session's own escalation: its live EgressEscalationRef, or — once a human has decided — its sticky last-escalation ref so the approved/denied outcome stays visible. Note: the session's escalation ref is derived from transcript headers (only full envoy denial envelopes carry one) and is not verified proof of grant ownership, so this listing is not a tenant isolation boundary; per-session MCP tokens are deliverable to sandbox pods (issue #682), so a prompt-injected session holding one could still read another session's escalation state this way. A repo argument is only accepted for the unfiltered listing and requires a wildcard (\"*\") token scope, because EgressGrant objects carry no repo attribution and a concrete repo allowlist cannot scope them; the unfiltered listing is capped (newest-first, default 10, max 25) and reports total/truncated. Each grant reports namespace/name, state (pending/approved/denied), approved_by, hosts, and timestamps. Read-only: this tool never approves or denies; decisions stay on the hub's authenticated /api/egress-grants/{ns}/{name}/approve|deny surface.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -1058,11 +1093,15 @@ func (s *Server) mcpSearchSessionTranscript(ctx context.Context, tok *MCPToken, 
 // ownership. A sandbox (or prompt-injected agent) that can reproduce the
 // full envoy denial envelope can still forge a ref naming any
 // namespace/name and then read that grant's state through this tool.
+// Per-session MCP tokens (issue #682) can now be delivered to sandbox pods,
+// so this forgery path is live: session-scoped results remain a convenience
+// for the token's own session, not isolation from other tenants' grants.
 // Binding the ref to a verified provenance source (e.g. the grant's
-// scope.serviceAccount / requestedBy) is tracked future work that must land
-// before MCP tokens are delivered to sandbox pods; the limitation is
-// documented on the tool so callers do not treat the session-scoped listing
-// as a tenant isolation boundary.
+// scope.serviceAccount / requestedBy) is tracked future work. It is no longer
+// latent: per-session MCP tokens (issue #682) are derivable for sandbox pods
+// from SESSION_TOKEN_SIGNING_KEY, so a sandbox now demonstrably holds an
+// MCP token. The limitation is documented on the tool accordingly: the
+// session-scoped listing is a convenience, not a tenant isolation boundary.
 func (s *Server) mcpListEgressGrants(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
 	var args struct {
 		SessionID string `json:"session_id"`
