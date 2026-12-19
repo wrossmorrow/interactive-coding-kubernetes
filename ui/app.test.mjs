@@ -169,7 +169,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
-  plannerTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed" } = {}) {
+  plannerTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -478,7 +478,8 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (taskSubmitGate) await taskSubmitGate.promise;
       if (taskSubmitFail) return { ok: false, status: taskSubmitFail, statusText: "Bad Request", json: async () => ({ success: false, error: taskSubmitFailMsg }) };
       const ids = (body && Array.isArray(body.task_ids)) ? body.task_ids : [];
-      return ok({ success: true, submissions: ids.map((id, i) => ({ title: `task ${id}`, issue_number: 41 + i, html_url: `https://github.com/owner/repo/issues/${41 + i}` })) });
+      const blocked = taskSubmitBlockedBy ? { reused: true, blocked_by: taskSubmitBlockedBy } : {};
+      return ok({ success: true, submissions: ids.map((id, i) => ({ ...blocked, title: `task ${id}`, issue_number: 41 + i, html_url: `https://github.com/owner/repo/issues/${41 + i}` })) });
     }
     if (/^\/api\/sessions\/[^/]+\/tasks\/[^/]+$/.test(url) && method === "POST") {
       if (taskEditFail) return { ok: false, status: taskEditFail, statusText: "Conflict", json: async () => ({ success: false, error: taskEditFailMsg }) };
@@ -5733,6 +5734,25 @@ test("task-backed batch: clicking another picker row mid-POST keys the chip to t
   assert.ok(!rowsAfter[1].classList.contains("submitted"), "the row the user moved to is not marked submitted");
   assert.ok(rowsAfter[1].classList.contains("active"), "the user's mid-flight row selection is preserved (no auto-advance)");
   assert.equal(env.element("#im-title").value, "Beta task", "form fields not overwritten by the stale success path");
+});
+
+// Dependency-gate surfacing (issue #732, #737 review): a refused solve
+// re-dispatch chips the row as blocked and the modal shows the blockers inline.
+test("task-backed batch: blocked solve re-dispatch chips the row and surfaces the blockers inline", async () => {
+  const tasks = [
+    { id: "t1", title: "Target task", body: "## Problem\nFirst.", status: "submitted", external_ref: { provider: "github", number: 7, url: "https://github.com/owner/repo/issues/7" } },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" }, taskSubmitBlockedBy: 'task-dep ("Dep", submitted)' });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  env.element("#im-solve").checked = true;
+  env.element("#im-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#im-error").hidden === false, { what: "blocker error shown" });
+  assert.ok(env.element("#im-error").textContent.includes("task-dep"), "blockers listed inline");
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open so the blocker is seen");
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows[0]).includes("/solve blocked"), "blocked chip on the submitted row");
 });
 
 test("task-backed batch: native depends_on_task_ids render in .im-draft-deps and resolve to #N on upstream submit", async () => {

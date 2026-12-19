@@ -2516,6 +2516,31 @@ func TestBangSubmitReportsReusedIssues(t *testing.T) {
 	})
 }
 
+// TestBangSubmitReportsBlockedRedispatch: a re-dispatch refused by the
+// dependency gate (issue #732) is reported with its blockers, not a bare
+// "already submitted".
+func TestBangSubmitReportsBlockedRedispatch(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-8", "C1", "888.111")
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
+	l.drafts = &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+		{Title: "Target", IssueNumber: 8, HTMLURL: "https://github.com/o/r/issues/8", Reused: true, BlockedBy: `task-dep ("Dep", submitted)`},
+	}}
+	drive(t, l, "events_api", "e-submit-blocked", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "888.111", TS: "888.112", Text: "!submit solve",
+	}))
+	waitFor(t, "blocked summary reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "888.111" && strings.Contains(p.Text, "/solve blocked") && strings.Contains(p.Text, "task-dep") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // ---------------------------------------------------------------------------
 // in-thread !close session close (issue #632)
 // ---------------------------------------------------------------------------

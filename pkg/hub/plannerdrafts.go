@@ -80,9 +80,8 @@ type PlannerDraftSubmission struct {
 	// a partial failure reports it without re-creating or re-dispatching it.
 	Reused bool `json:"reused,omitempty"`
 	// BlockedBy marks a solve-mode re-dispatch the hub refused because the
-	// task's internal dependency tasks are not done yet (issue #732): the
-	// /solve comment was NOT re-posted, and BlockedBy lists the blocking
-	// tasks as "<id> (\"<title>\", <status>)" instead of erroring the batch.
+	// task's internal dependency tasks are not done (issue #732): /solve was
+	// NOT re-posted, and BlockedBy lists the blockers ("<id> (\"<title>\", <status>)").
 	BlockedBy string `json:"blocked_by,omitempty"`
 }
 

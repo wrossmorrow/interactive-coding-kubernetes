@@ -1,9 +1,8 @@
 package hub_test
 
-// POST /api/board/solve dependency-gating tests (issue #732): a hub-
-// initiated solve of an issue whose task has unfinished non-abandoned
-// internal dependencies is rejected with a 409 listing the blockers;
-// abandoned blockers, done blockers, and taskless issues pass through.
+// POST /api/board/solve dependency-gating tests (issue #732): a solve of an
+// issue whose task has unfinished non-abandoned deps is a 409 listing the
+// blockers; abandoned/done blockers and taskless issues pass through.
 
 import (
 	"context"
@@ -18,8 +17,7 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
-// newBoardSolveGateServer wires a board-actions server plus a TaskStore so
-// the solve gate can resolve issues back to tasks.
+// newBoardSolveGateServer wires a board-actions server plus a TaskStore.
 func newBoardSolveGateServer(t *testing.T, gh http.Handler) (*hub.Server, *state.MemoryTaskStore, *sessions.DirStore) {
 	t.Helper()
 	store, err := sessions.NewDirStore(t.TempDir())
@@ -59,10 +57,8 @@ func seedGateTask(t *testing.T, tasks *state.MemoryTaskStore, id, title string, 
 	}
 }
 
-// TestBoardSolveGatedByUndoneTaskDep: solving the issue whose task depends
-// on an unfinished task is a 409 listing the blocking task's
-// id/title/status, with no GitHub comment posted; once the dependency is
-// done, the same request succeeds.
+// TestBoardSolveGatedByUndoneTaskDep: solving the issue whose task depends on
+// an unfinished task is a 409 listing the blocker; once the dep is done it succeeds.
 func TestBoardSolveGatedByUndoneTaskDep(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{Body: map[string]any{"html_url": "https://github.com/owner/name/issues/7#issuecomment-1"}}
@@ -74,10 +70,7 @@ func TestBoardSolveGatedByUndoneTaskDep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	headers := map[string]string{
-		"X-Forwarded-User":         "alice",
-		"X-Forwarded-Access-Token": "ghp_test_token",
-	}
+	headers := map[string]string{"X-Forwarded-User": "alice", "X-Forwarded-Access-Token": "ghp_test_token"}
 	body := map[string]any{"repo": "owner/name", "issue_number": 7}
 	rec := boardPost(t, h, "/api/board/solve", body, headers)
 	if rec.Code != http.StatusConflict {
@@ -110,9 +103,8 @@ func TestBoardSolveGatedByUndoneTaskDep(t *testing.T) {
 	}
 }
 
-// TestBoardSolveGateAbandonedAndTasklessFailOpen: an abandoned dependency
-// imposes no ordering constraint (201), and an issue with no matching task
-// — taskless/legacy sessions — keeps today's behavior (201).
+// TestBoardSolveGateAbandonedAndTasklessFailOpen: an abandoned dep imposes no
+// ordering constraint (201), and an issue with no matching task fails open (201).
 func TestBoardSolveGateAbandonedAndTasklessFailOpen(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{Body: map[string]any{"html_url": "https://github.com/owner/name/issues/7#issuecomment-1"}}
@@ -120,7 +112,6 @@ func TestBoardSolveGateAbandonedAndTasklessFailOpen(t *testing.T) {
 	h := srv.Routes()
 	seedGateTask(t, tasks, "task-blocker", "Blocker", 1, state.TaskStatusSolving)
 	seedGateTask(t, tasks, "task-target", "Target", 7, state.TaskStatusSolving)
-	seedGateTask(t, tasks, "task-stranger", "Stranger", 8, state.TaskStatusSolving)
 	if err := tasks.SetDependencies(context.Background(), "task-target", []string{"task-blocker"}); err != nil {
 		t.Fatal(err)
 	}
@@ -131,10 +122,7 @@ func TestBoardSolveGateAbandonedAndTasklessFailOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	headers := map[string]string{
-		"X-Forwarded-User":         "alice",
-		"X-Forwarded-Access-Token": "ghp_test_token",
-	}
+	headers := map[string]string{"X-Forwarded-User": "alice", "X-Forwarded-Access-Token": "ghp_test_token"}
 	// Abandoned blocker: satisfied, dispatch proceeds.
 	rec := boardPost(t, h, "/api/board/solve", map[string]any{"repo": "owner/name", "issue_number": 7}, headers)
 	if rec.Code != http.StatusCreated {

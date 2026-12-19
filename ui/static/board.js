@@ -2376,8 +2376,12 @@ function refreshDraftBatchState() {
     if (sub) {
       done += 1;
       row.classList.add("submitted");
-      const suffix = sub.mode === "solve" ? " · /solve" : sub.mode === "queued" ? " · queued" : "";
-      b.statusEls[i].textContent = `✓ #${sub.n}${suffix}`;
+      const suffix = sub.mode === "solve" ? " · /solve" : sub.mode === "queued" ? " · queued" : sub.mode === "blocked" ? " · ⚠ /solve blocked" : "";
+      // A blocked chip drops the ✓: it only reported an existing issue, it did not dispatch (issue #732).
+      b.statusEls[i].textContent = `${sub.mode === "blocked" ? "⚠" : "✓"} #${sub.n}${suffix}`;
+      if (sub.blocked) {
+        b.statusEls[i].title = `/solve re-dispatch refused — task deps not done (${sub.blocked}); re-submit after they close`;
+      }
     }
     if (b.depsEls[i]) {
       const labels = draftDependencyLabels(b.drafts[i], b, resolved);
@@ -2441,13 +2445,17 @@ async function submitTaskBatch(batch, i, { solve, queueSolve }) {
   }
   const sub = Array.isArray(data.submissions) ? data.submissions[0] : null;
   if (!sub || sub.issue_number == null) throw new Error("task submission returned no issue");
+  // Blocked solve re-dispatch (issue #732): the hub refused the /solve re-post — chip it distinctly.
+  const blocked = sub.blocked_by ? String(sub.blocked_by) : "";
   // Mark the row actually submitted (i), not the batch's live activeIndex:
   // the user can click another picker row while the edit/submit POSTs are
   // in flight, and the chip must key to the submitted row (issue #713
   // review). refreshDraftBatchState repaints from the batch maps, so it is
   // safe against the moved selection.
-  batch.submitted.set(i, { n: sub.issue_number, mode: sub.solve ? "solve" : sub.queued ? "queued" : "" });
+  batch.submitted.set(i, { n: sub.issue_number, mode: sub.solve ? "solve" : sub.queued ? "queued" : blocked ? "blocked" : "", blocked });
   refreshDraftBatchState();
+  // Blocked re-dispatch (issue #732): keep the modal open so the inline blocker message is seen.
+  if (blocked) return sub;
   // Staleness guard (mirrors the transcript path): if the modal was
   // cancelled and reopened (issueModalBatch reassigned) or the active row
   // moved mid-POST, skip the auto-advance against the moved activeIndex so
@@ -3589,7 +3597,11 @@ $("#issue-modal").addEventListener("submit", async (e) => {
     // owns dependency ordering/rewrite, so the transcript body rewrite and
     // resolvedDraftIssues ledger do not apply here.
     if (batch && batch.tasks) {
-      await submitTaskBatch(batch, batchSubmitIndex, { solve, queueSolve });
+      const sub = await submitTaskBatch(batch, batchSubmitIndex, { solve, queueSolve });
+      // Blocked re-dispatch (issue #732): surface the blockers inline, not a silent no-op.
+      if (sub && sub.blocked_by) {
+        showError(`Issue #${sub.issue_number} exists, but the /solve re-dispatch was refused — task deps not done (${sub.blocked_by}). Re-submit after they close.`);
+      }
       return;
     }
     const submitBody = (resolved && resolved.size) ? resolveDraftDependencies(body, resolved) : body;

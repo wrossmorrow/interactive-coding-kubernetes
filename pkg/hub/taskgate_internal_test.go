@@ -1,9 +1,9 @@
 package hub
 
 // Hub-native dependency gating tests (issue #732): the dispatch-readiness
-// predicate over Task statuses, the solve-mode re-dispatch gate in
-// submitTaskDrafts, and the first-batch invariant (deps created within the
-// same submission batch still satisfy dispatch ordering).
+// predicate, the solve-mode re-dispatch gate in submitTaskDrafts, and the
+// first-batch invariant (deps created within the batch still satisfy
+// dispatch ordering).
 
 import (
 	"context"
@@ -13,10 +13,8 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
-// TestTaskDispatchGateSolvingBlockerBlocks: the predicate blocks on every
-// non-done, non-abandoned internal dependency status and lets done/
-// abandoned blockers through (abandonment means do-not-submit; an abandoned
-// blocker imposes no ordering constraint).
+// TestTaskDispatchGateSolvingBlockerBlocks: the predicate blocks on every non-done,
+// non-abandoned dependency status and lets done/abandoned blockers through.
 func TestTaskDispatchGateSolvingBlockerBlocks(t *testing.T) {
 	t.Parallel()
 	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
@@ -56,8 +54,8 @@ func TestTaskDispatchGateSolvingBlockerBlocks(t *testing.T) {
 
 // TestSubmitTasksSolveRedispatchBlockedByUndoneDep: the solve-mode reuse
 // branch refuses to re-post /solve for a task whose internal dependency is
-// not done — the block is reported in the submission result (no batch
-// error), and the dispatch proceeds once the dependency advances to done.
+// not done — the block rides in the submission result — and the dispatch
+// proceeds once the dependency advances to done.
 func TestSubmitTasksSolveRedispatchBlockedByUndoneDep(t *testing.T) {
 	t.Parallel()
 	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
@@ -78,9 +76,8 @@ func TestSubmitTasksSolveRedispatchBlockedByUndoneDep(t *testing.T) {
 		t.Fatalf("create-only submission posted %d comments, want 0", len(gh.comments))
 	}
 
-	// Solve submission: the dep task is dispatched (no deps of its own),
-	// but the target's re-dispatch is gated — its dep is only submitted,
-	// not done — and the block rides in the submission result.
+	// Solve submission: the dep task is dispatched (no deps of its own), but the
+	// target's re-dispatch is gated (its dep is only submitted, not done).
 	subs, err := srv.SubmitTasks(context.Background(), "sess-redispatch", PlannerDraftModeSolve, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -111,8 +108,7 @@ func TestSubmitTasksSolveRedispatchBlockedByUndoneDep(t *testing.T) {
 		t.Fatalf("target status = %q, want submitted (re-dispatch was gated)", got)
 	}
 
-	// The dependency closes (issue #728 lifecycle): the next solve
-	// submission re-dispatches the target through the same reuse branch.
+	// The dependency closes (issue #728 lifecycle): the next solve submission re-dispatches.
 	if _, err := tasks.UpdateTask(context.Background(), "task-dep", func(tk *state.Task) (*state.Task, error) {
 		tk.Status = state.TaskStatusDone
 		return tk, nil
@@ -138,7 +134,7 @@ func TestSubmitTasksSolveRedispatchBlockedByUndoneDep(t *testing.T) {
 
 // TestSubmitTasksSolveRedispatchAbandonedDepNotBlocked: an abandoned
 // dependency imposes no ordering constraint — the gated re-dispatch goes
-// through (taskDepsSatisfied's invariant, issue #732).
+// through.
 func TestSubmitTasksSolveRedispatchAbandonedDepNotBlocked(t *testing.T) {
 	t.Parallel()
 	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
@@ -175,9 +171,8 @@ func TestSubmitTasksSolveRedispatchAbandonedDepNotBlocked(t *testing.T) {
 }
 
 // TestSubmitTasksFirstBatchSolveNotGated: within one submission batch, a
-// dependency that was just created still satisfies dispatch ordering (it
-// cannot be done yet) — the gate applies to dispatches after creation, not
-// the first batch (issue #732's scope boundary).
+// dependency that was just created still satisfies dispatch ordering — the
+// gate applies to dispatches after creation, not the first batch.
 func TestSubmitTasksFirstBatchSolveNotGated(t *testing.T) {
 	t.Parallel()
 	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}

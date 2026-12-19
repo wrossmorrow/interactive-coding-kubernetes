@@ -449,11 +449,9 @@ func (s *Server) handleBoardSolve(w http.ResponseWriter, r *http.Request) {
 		// Repo-scope write gate (issue #583).
 		return
 	}
-	// Hub-native dependency gating (issue #732): when the issue maps to a
-	// TaskStore task with unfinished non-abandoned internal dependencies,
-	// refuse the hub-initiated solve with a 409 listing the blockers.
-	// Taskless sessions and issues with no matching task pass through
-	// unchanged (fail open).
+	// Dependency gate (issue #732): an issue mapped to a task with unfinished
+	// non-abandoned internal deps gets a 409 listing the blockers; taskless
+	// sessions pass through unchanged (fail open).
 	if blockers := s.taskSolveGateForIssue(r.Context(), req.Repo, req.IssueNumber); len(blockers) > 0 {
 		boardError(w, http.StatusConflict, fmt.Sprintf("cannot /solve issue #%d: task dependencies are not done: %s", req.IssueNumber, formatDispatchBlockers(blockers)), id.AccessToken)
 		return
