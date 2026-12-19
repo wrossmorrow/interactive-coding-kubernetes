@@ -1086,3 +1086,145 @@ func TestMCPListEgressGrantsSoftDisabled(t *testing.T) {
 		t.Fatalf("expected enabled=false when the CRD is missing: err=%v text=%s", err, txt)
 	}
 }
+
+// TestMCPDerivedSessionTokenScope covers the derived per-session MCP tokens
+// of issue #682: HMAC-derived "pmcp_<sessionID>.<mac>" tokens are accepted
+// only in signing-key mode, authenticate read-only access scoped strictly to
+// the token's own session's repo, and every failure mode (unknown session,
+// missing metadata/repo, bad MAC, legacy mode, cross-domain session tokens)
+// lands on the existing 401 path.
+func TestMCPDerivedSessionTokenScope(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+
+	const (
+		signKeyStr = "derived-mcp-scope-test-signing-key-material"
+		tokStatic  = "mcp_static_token_derived_test"
+	)
+	signKey := []byte(signKeyStr)
+	tm, err := hub.NewTokenManagerWithSigningKey(signKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := hub.NewServer(hub.Config{
+		Store:           store,
+		Spawner:         spawner,
+		TokenSigningKey: signKey,
+		MCPTokens: []hub.MCPToken{
+			{ID: "static-a", Token: tokStatic, Repos: []string{"wrossmorrow/github-agent-runner"}},
+		},
+	})
+	ctx := context.Background()
+
+	seedMeta := func(meta sessions.Metadata) {
+		b, _ := json.Marshal(meta)
+		_ = store.Put(ctx, sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType)
+	}
+	seedMeta(sessions.Metadata{
+		SessionID: "sess-a-derived",
+		Status:    sessions.StatusClosed,
+		Repo:      "wrossmorrow/github-agent-runner",
+		PRNumber:  43,
+	})
+	seedMeta(sessions.Metadata{
+		SessionID: "sess-b-derived",
+		Status:    sessions.StatusClosed,
+		Repo:      "wrossmorrow/other-private-repo",
+	})
+	seedMeta(sessions.Metadata{
+		SessionID: "sess-norepo-derived",
+		Status:    sessions.StatusClosed,
+		// Empty repo: a derived token for this session cannot be scoped and
+		// must fail closed with 401.
+	})
+
+	h := srv.Routes()
+	ping := func(tok string) *httptest.ResponseRecorder {
+		return mcpPost(t, h, tok, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})
+	}
+	call := func(tok, tool string, args map[string]any) (string, bool) {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args}})
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return decodeMCPToolText(t, rec)
+	}
+
+	tokA, ok := tm.IssueMCPToken("sess-a-derived")
+	if !ok || !strings.HasPrefix(tokA, "pmcp_sess-a-derived.") {
+		t.Fatalf("IssueMCPToken = %q, %v; want pmcp_-prefixed derived token", tokA, ok)
+	}
+
+	// 1. Derived token authenticates and sees only its own session's repo.
+	if rec := ping(tokA); rec.Code != http.StatusOK {
+		t.Fatalf("derived token ping = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	txt, isErr := call(tokA, "list_sessions", map[string]any{"repo": "wrossmorrow/github-agent-runner"})
+	if isErr || !strings.Contains(txt, "sess-a-derived") {
+		t.Fatalf("derived token list_sessions own repo = (%q, %v), want own sessions", txt, isErr)
+	}
+	if _, isErr = call(tokA, "list_sessions", map[string]any{"repo": "wrossmorrow/other-private-repo"}); !isErr {
+		t.Fatal("derived token listed a foreign repo, want access denied")
+	}
+	txt, isErr = call(tokA, "get_session_summary", map[string]any{"session_id": "sess-a-derived"})
+	if isErr || !strings.Contains(txt, "sess-a-derived") {
+		t.Fatalf("derived token get_session_summary own session = (%q, %v), want ok", txt, isErr)
+	}
+	if _, isErr = call(tokA, "get_session_summary", map[string]any{"session_id": "sess-b-derived"}); !isErr {
+		t.Fatal("derived token read another session's summary, want denied")
+	}
+
+	// 2. Fail-closed 401 paths: unknown session, missing repo metadata, bad
+	// MAC, truncated token.
+	tokUnknown, _ := tm.IssueMCPToken("sess-never-seeded")
+	if rec := ping(tokUnknown); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("derived token for unknown session = %d, want 401", rec.Code)
+	}
+	tokNoRepo, _ := tm.IssueMCPToken("sess-norepo-derived")
+	if rec := ping(tokNoRepo); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("derived token for repo-less session = %d, want 401", rec.Code)
+	}
+	bad := tokA[:len(tokA)-1] + string(map[byte]byte{'A': 'B', 'B': 'A'}[tokA[len(tokA)-1]])
+	if rec := ping(bad); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered derived token = %d, want 401", rec.Code)
+	}
+	if rec := ping(tokA[:len(tokA)-8]); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("truncated derived token = %d, want 401", rec.Code)
+	}
+
+	// 3. Domain separation over HTTP: a session upload token (different
+	// derivation prefix, same key) must never authenticate on /mcp.
+	upTok := tm.Issue("sess-a-derived")
+	if rec := ping(upTok); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("session upload token on /mcp = %d, want 401", rec.Code)
+	}
+
+	// 4. Static token behavior is unchanged alongside derived tokens.
+	if rec := ping(tokStatic); rec.Code != http.StatusOK {
+		t.Fatalf("static token ping = %d, want 200", rec.Code)
+	}
+
+	// 5. Legacy mode (no signing key): derived-format tokens are rejected and
+	// static tokens keep working.
+	legacy := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		MCPTokens: []hub.MCPToken{
+			{ID: "static-a", Token: tokStatic, Repos: []string{"wrossmorrow/github-agent-runner"}},
+		},
+	})
+	hLegacy := legacy.Routes()
+	if rec := mcpPost(t, hLegacy, tokA, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("derived token on legacy-mode hub = %d, want 401", rec.Code)
+	}
+	if rec := mcpPost(t, hLegacy, tokStatic, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}); rec.Code != http.StatusOK {
+		t.Fatalf("static token on legacy-mode hub = %d, want 200", rec.Code)
+	}
+}

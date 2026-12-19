@@ -55,6 +55,19 @@ type TokenManager struct {
 // never collide with tokens derived for other purposes from the same key.
 const tokenSigningKeyPrefix = "pi-session-token:"
 
+// mcpTokenSigningKeyPrefix is domain-separated from tokenSigningKeyPrefix so
+// a derived session upload token can never authenticate on POST /mcp and a
+// derived MCP token can never authenticate ingest/uploads, even though both
+// are HMAC-SHA256 over the same signing key (issue #682).
+const mcpTokenSigningKeyPrefix = "pi-mcp-token:"
+
+// mcpTokenPrefix is the self-describing wire prefix of a derived per-session
+// MCP token. The full format is "pmcp_<sessionID>.<mac>" where mac is
+// base64url(HMAC-SHA256(key, "pi-mcp-token:"+sessionID)), so any replica
+// holding the signing key recovers the sessionID and verifies the MAC with
+// zero lookups.
+const mcpTokenPrefix = "pmcp_"
+
 func NewTokenManager() *TokenManager {
 	return &TokenManager{
 		tokens:        map[string]string{},
@@ -88,6 +101,72 @@ func deriveToken(key []byte, sessionID string) string {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(tokenSigningKeyPrefix + sessionID))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// deriveMCPToken returns the deterministic read-only MCP token for sessionID
+// in signing-key mode (issue #682): "pmcp_<sessionID>." + base64url of
+// HMAC-SHA256(key, "pi-mcp-token:"+sessionID). Structurally parallel to
+// deriveToken but domain-separated by mcpTokenSigningKeyPrefix.
+func deriveMCPToken(key []byte, sessionID string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(mcpTokenSigningKeyPrefix + sessionID))
+	return mcpTokenPrefix + sessionID + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// IssueMCPToken returns the derived read-only MCP token for sessionID
+// (wire format "pmcp_<sessionID>.<mac>") for authenticating POST /mcp.
+// Signing-key mode only (NewTokenManagerWithSigningKey / SESSION_TOKEN_SIGNING_KEY):
+// legacy random-token mode has no shared secret to derive from, so issuance
+// is disabled there and this returns ("", false). No durable state is stored —
+// any replica holding the key can verify the token with zero lookups.
+func (m *TokenManager) IssueMCPToken(sessionID string) (string, bool) {
+	m.mu.RLock()
+	key := m.signingKey
+	m.mu.RUnlock()
+	if key == nil {
+		return "", false
+	}
+	return deriveMCPToken(key, sessionID), true
+}
+
+// parseMCPToken splits a derived MCP token into its sessionID and MAC
+// segments; ok is false for anything that is not in the "pmcp_<id>.<mac>"
+// wire format (malformed, truncated, or not a derived MCP token at all).
+func parseMCPToken(token string) (sessionID, mac string, ok bool) {
+	rest, ok := strings.CutPrefix(token, mcpTokenPrefix)
+	if !ok {
+		return "", "", false
+	}
+	sessionID, mac, ok = strings.Cut(rest, ".")
+	if !ok || sessionID == "" || mac == "" {
+		return "", "", false
+	}
+	return sessionID, mac, true
+}
+
+// VerifyMCPToken reports whether token is a well-formed derived MCP token
+// with a valid MAC under the signing key, returning the recovered sessionID.
+// The MAC is compared in constant time against the recomputed value.
+// Signing-key mode only: in legacy random-token mode there is nothing to
+// derive against and every token is rejected.
+func (m *TokenManager) VerifyMCPToken(token string) (string, bool) {
+	m.mu.RLock()
+	key := m.signingKey
+	m.mu.RUnlock()
+	if key == nil {
+		return "", false
+	}
+	sessionID, mac, ok := parseMCPToken(token)
+	if !ok {
+		return "", false
+	}
+	mac2 := hmac.New(sha256.New, key)
+	mac2.Write([]byte(mcpTokenSigningKeyPrefix + sessionID))
+	expected := base64.RawURLEncoding.EncodeToString(mac2.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(mac)) != 1 {
+		return "", false
+	}
+	return sessionID, true
 }
 
 // SetLookup configures an optional durable fallback (e.g. reading a per-session

@@ -396,3 +396,111 @@ func TestTokenManagerSigningKeyTooShort(t *testing.T) {
 		t.Fatalf("NewTokenManagerWithSigningKey rejected a 32-byte key: %v", err)
 	}
 }
+
+// expectedDerivedMCPToken pins the derived-MCP-token wire format
+// independently of the implementation: "pmcp_<id>." +
+// base64url(HMAC-SHA256(key, "pi-mcp-token:"+id)) (issue #682).
+func expectedDerivedMCPToken(key []byte, sessionID string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("pi-mcp-token:" + sessionID))
+	return "pmcp_" + sessionID + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func TestDeriveMCPTokenDeterministicAndDomainSeparated(t *testing.T) {
+	t.Parallel()
+	key := []byte(strings.Repeat("mcp-key-material", 3)[:32])
+
+	a := deriveMCPToken(key, "sess-1")
+	b := deriveMCPToken(key, "sess-1")
+	if a != b {
+		t.Fatalf("deriveMCPToken not deterministic: %q != %q", a, b)
+	}
+	if want := expectedDerivedMCPToken(key, "sess-1"); a != want {
+		t.Fatalf("deriveMCPToken = %q, want pinned format %q", a, want)
+	}
+	if deriveMCPToken(key, "sess-1") == deriveMCPToken(key, "sess-2") {
+		t.Fatal("distinct sessions derived the same MCP token")
+	}
+
+	// Domain separation: the session-upload token for the same session must
+	// never equal (or be a substring of) the derived MCP token, and vice
+	// versa — the prefixes guarantee a token minted for one surface can never
+	// authenticate on the other.
+	sessTok := deriveToken(key, "sess-1")
+	if strings.Contains(a, sessTok) || sessTok == a {
+		t.Fatalf("session token %q leaks into derived MCP token %q", sessTok, a)
+	}
+	// Cross-domain verification on the TokenManager: each derived token is
+	// rejected by the other surface's verifier.
+	m, err := NewTokenManagerWithSigningKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Verify("sess-1", a) {
+		t.Fatal("derived MCP token verifies as a session upload token")
+	}
+	if sid, ok := m.VerifyMCPToken(sessTok); ok {
+		t.Fatalf("session upload token %q verifies as an MCP token (session %q)", sessTok, sid)
+	}
+}
+
+func TestTokenManagerIssueMCPTokenSigningKeyOnly(t *testing.T) {
+	t.Parallel()
+	key := []byte(strings.Repeat("q", 32))
+
+	// Legacy random-token mode: derived MCP issuance is disabled.
+	legacy := NewTokenManager()
+	if tok, ok := legacy.IssueMCPToken("s1"); ok || tok != "" {
+		t.Fatalf("legacy IssueMCPToken = (%q, %v), want (\"\", false)", tok, ok)
+	}
+	if _, ok := legacy.VerifyMCPToken(deriveMCPToken(key, "s1")); ok {
+		t.Fatal("legacy VerifyMCPToken accepted a derived token, want rejection")
+	}
+
+	m, err := NewTokenManagerWithSigningKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, ok := m.IssueMCPToken("sess-1")
+	if !ok || tok != deriveMCPToken(key, "sess-1") {
+		t.Fatalf("IssueMCPToken = (%q, %v), want derived token %q", tok, ok, deriveMCPToken(key, "s1"))
+	}
+	if sid, ok := m.VerifyMCPToken(tok); !ok || sid != "sess-1" {
+		t.Fatalf("VerifyMCPToken(valid) = (%q, %v), want (sess-1, true)", sid, ok)
+	}
+
+	// Bad MAC: flip the last character of the MAC segment.
+	bad := tok[:len(tok)-1] + string(map[byte]byte{'A': 'B', 'B': 'A'}[tok[len(tok)-1]])
+	if sid, ok := m.VerifyMCPToken(bad); ok {
+		t.Fatalf("VerifyMCPToken(tampered mac) = (%q, true), want rejection", sid)
+	}
+	// Session-ID swap: valid MAC for a different session must not verify.
+	swapped := "pmcp_sess-2." + strings.TrimPrefix(strings.TrimPrefix(tok, "pmcp_sess-1."), "")
+	if _, ok := m.VerifyMCPToken(swapped); ok {
+		t.Fatal("VerifyMCPToken accepted a MAC copied onto another sessionID")
+	}
+	// Wrong signing key rejects.
+	other, err := NewTokenManagerWithSigningKey([]byte(strings.Repeat("z", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := other.VerifyMCPToken(tok); ok {
+		t.Fatal("VerifyMCPToken accepted a token minted under a different key")
+	}
+
+	// Malformed / truncated inputs are rejected without panics.
+	for _, bad := range []string{
+		"",
+		"pmcp_",
+		"pmcp_sess-1",                       // missing "." and MAC
+		"pmcp_.abcdef",                      // empty sessionID
+		"pmcp_sess-1.",                      // empty MAC
+		"pmcp_sess-1.a.b",                   // extra dot: not the wire format's single separator... (Cut takes the first dot; MAC with dot fails compare)
+		"not-a-derived-token",               // no pmcp_ prefix
+		expectedDerivedToken(key, "sess-1"), // session token in another format
+	} {
+		if sid, ok := m.VerifyMCPToken(bad); ok {
+			t.Fatalf("VerifyMCPToken(%q) = (%q, true), want rejection", bad, sid)
+		}
+	}
+}
