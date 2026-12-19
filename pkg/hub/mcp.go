@@ -42,6 +42,12 @@ const (
 	mcpProgressMaxChecks   = 10
 	mcpProgressMaxReviews  = 10
 	mcpProgressMaxSessions = 10
+	// mcpProgressMaxItems caps the number of emitted progress items (one per
+	// linked issue key + one per carried PR) with an items_truncated flag.
+	// Even capped, fully-populated worst-case items can still overflow the
+	// mcpMaxResponseBytes envelope, so emission additionally trims trailing
+	// items until the payload fits rather than hard-erroring.
+	mcpProgressMaxItems = 5
 )
 
 // MCPToken represents a static read-only bearer token scoped to a set of
@@ -463,7 +469,7 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "get_session_progress",
-			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
+			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). The number of items is capped (items_truncated flag). Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -1499,10 +1505,17 @@ func mcpProgressSessions(ms []sessions.Metadata) ([]mcpProgressSession, bool) {
 // mcpProgressStatsOf computes the buildStats-style rollup (review =
 // review/suggest kinds, fix = write-branch, mirroring buildStats) over the
 // given sessions without the token/tool-call inflation of the full BoardStats.
+// Archived metas are skipped: the board's equivalent rollup is built over
+// live sessions only (boardViewFromCards filters !Archived before buildStats),
+// so review/fix counts and last_review_session_id must not inflate with
+// archived sessions relative to GET /api/board.
 func mcpProgressStatsOf(ms []sessions.Metadata) mcpProgressStats {
 	var st mcpProgressStats
 	for i := range ms {
 		m := &ms[i]
+		if m.Archived {
+			continue
+		}
 		switch m.SessionKind {
 		case sessions.KindReview, sessions.KindSuggest:
 			st.ReviewSessions++
@@ -1784,12 +1797,31 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 		return items[i].PRNumber > items[j].PRNumber
 	})
 
-	return mcpJSONResult(map[string]any{
+	// Cap the emitted items, then trim-to-fit: fully-populated worst-case
+	// cards can still overflow mcpMaxResponseBytes, so drop trailing items
+	// (deterministic sorted order) until the envelope fits instead of
+	// hard-erroring with no way for the caller to narrow the request.
+	itemsTruncated := len(items) > mcpProgressMaxItems
+	if itemsTruncated {
+		items = items[:mcpProgressMaxItems]
+	}
+	resp := map[string]any{
 		"session_id":      meta.SessionID,
 		"repo":            meta.Repo,
 		"board_available": boardAvailable,
 		"items":           items,
-	})
+		"items_truncated": itemsTruncated,
+	}
+	for len(items) > 0 {
+		if b, err := json.Marshal(resp); err == nil && len(b) <= mcpMaxResponseBytes {
+			break
+		}
+		items = items[:len(items)-1]
+		itemsTruncated = true
+		resp["items"] = items
+		resp["items_truncated"] = itemsTruncated
+	}
+	return mcpJSONResult(resp)
 }
 
 type parsedToolCall struct {

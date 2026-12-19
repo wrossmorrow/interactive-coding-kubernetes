@@ -660,6 +660,14 @@ func TestMCPGetSessionProgress(t *testing.T) {
 		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{700}, IssueNumber: 700,
 		Verdict: "APPROVE", StartedAt: ts(-90 * time.Minute), UpdatedAt: ts(-90 * time.Minute),
 	})
+	// Archived review session on issue 700: must not inflate the
+	// buildStats-style rollup (the board's rollup covers live sessions only).
+	seed(sessions.Metadata{
+		SessionID: "sess-progress-archived-review", SessionKind: sessions.KindReview,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{700}, IssueNumber: 700,
+		Verdict: "COMMENT", Archived: true, LastReviewSessionID: "sess-progress-archived-review",
+		StartedAt: ts(-100 * time.Minute), UpdatedAt: ts(-100 * time.Minute),
+	})
 	// Issue 701: fix session (PR 801) + 12 extra write sessions to trip the
 	// per-card session cap (mcpProgressMaxSessions).
 	seed(sessions.Metadata{
@@ -679,6 +687,14 @@ func TestMCPGetSessionProgress(t *testing.T) {
 		SessionID: "sess-progress-b", SessionKind: sessions.KindWriteBranch,
 		Status: sessions.StatusClosed, Repo: repoB, IssueNumbers: []int{700}, PRNumber: 800,
 		StartedAt: ts(-40 * time.Minute), UpdatedAt: ts(-40 * time.Minute),
+	})
+	// Planner linked to 10 issues: exercises the mcpProgressMaxItems cap and
+	// the items_truncated flag (the response must stay under the byte cap).
+	seed(sessions.Metadata{
+		SessionID: "sess-progress-many", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusClosed, Repo: repoA,
+		IssueNumbers: []int{710, 711, 712, 713, 714, 715, 716, 717, 718, 719},
+		StartedAt:    ts(-3 * time.Hour), UpdatedAt: ts(-3 * time.Hour),
 	})
 
 	// Seed the board cache: issue 700 has merged PR 800 with a successful
@@ -755,6 +771,7 @@ func TestMCPGetSessionProgress(t *testing.T) {
 		SessionID      string `json:"session_id"`
 		Repo           string `json:"repo"`
 		BoardAvailable bool   `json:"board_available"`
+		ItemsTruncated bool   `json:"items_truncated"`
 		Items          []struct {
 			Repo        string `json:"repo"`
 			IssueNumber int    `json:"issue_number"`
@@ -812,6 +829,9 @@ func TestMCPGetSessionProgress(t *testing.T) {
 	}
 	if resp.SessionID != "sess-progress-planner" || resp.Repo != repoA || !resp.BoardAvailable {
 		t.Fatalf("unexpected progress header: %s", txt)
+	}
+	if resp.ItemsTruncated {
+		t.Fatalf("2-item response must not report items_truncated: %s", txt)
 	}
 	if len(resp.Items) != 2 {
 		t.Fatalf("items = %d, want 2: %s", len(resp.Items), txt)
@@ -880,13 +900,48 @@ func TestMCPGetSessionProgress(t *testing.T) {
 		t.Fatalf("main_build = %+v", merged.MainBuild)
 	}
 	if merged.Stats.ReviewSessions != 1 || merged.Stats.FixSessions != 1 {
-		t.Fatalf("issue 700 stats = %+v (want review=1 fix=1)", merged.Stats)
+		t.Fatalf("issue 700 stats = %+v (want review=1 fix=1, archived review excluded)", merged.Stats)
 	}
-	if len(merged.Sessions) != 3 || merged.Sessions[0].SessionID != "sess-progress-review" || merged.Sessions[0].Verdict != "APPROVE" {
+	if merged.Stats.LastReviewSessionID == "sess-progress-archived-review" {
+		t.Fatalf("last_review_session_id must not point at an archived session: %+v", merged.Stats)
+	}
+	// The archived review session stays in the sessions list (the board also
+	// ships archived sessions in card.Sessions) but is older than the live
+	// review session, so newest-first ordering is unchanged.
+	if len(merged.Sessions) != 4 || merged.Sessions[0].SessionID != "sess-progress-review" || merged.Sessions[0].Verdict != "APPROVE" {
 		t.Fatalf("issue 700 sessions (want newest-first, review first) = %+v", merged.Sessions)
+	}
+	sawArchived := false
+	for _, sess := range merged.Sessions {
+		if sess.SessionID == "sess-progress-archived-review" {
+			sawArchived = true
+		}
+	}
+	if !sawArchived {
+		t.Fatalf("archived session missing from issue 700 sessions list: %+v", merged.Sessions)
 	}
 	if strings.Contains(txt, "sess-progress-b") || strings.Contains(txt, "other-private-repo") {
 		t.Fatalf("cross-repo session leaked: %s", txt)
+	}
+
+	// 2b. Item cap: a session linked to 10 issues is truncated to
+	//     mcpProgressMaxItems (5) with items_truncated=true, staying within
+	//     the mcpMaxResponseBytes envelope (no hard error).
+	txtMany, isErrMany := call(8, map[string]any{"session_id": "sess-progress-many"})
+	if isErrMany {
+		t.Fatalf("get_session_progress (10 linked issues) unexpected error: %s", txtMany)
+	}
+	var respMany struct {
+		ItemsTruncated bool `json:"items_truncated"`
+		Items          []struct {
+			IssueNumber int `json:"issue_number"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(txtMany), &respMany); err != nil {
+		t.Fatalf("unmarshal 10-issue progress: %v; text=%s", err, txtMany)
+	}
+	if !respMany.ItemsTruncated || len(respMany.Items) != 5 {
+		t.Fatalf("items cap: len=%d truncated=%v, want 5 truncated: %s", len(respMany.Items), respMany.ItemsTruncated, txtMany)
 	}
 
 	// 3. Repo-scope denial: a session whose repo the token does not cover.
