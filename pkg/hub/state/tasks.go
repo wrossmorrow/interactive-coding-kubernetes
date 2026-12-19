@@ -50,16 +50,16 @@ type TaskExternalRef struct {
 // (uuid.NewV7, same pattern as sessions.Metadata's session ids) assigned by
 // CreateTask when empty. ExternalRef is nil until the draft is submitted.
 type Task struct {
-	ID                string     `json:"id"`
-	Repo              string     `json:"repo"`
-	Title             string     `json:"title"`
-	Body              string     `json:"body"`
-	Status            TaskStatus `json:"status"`
-	PlannerSessionID  string     `json:"planner_session_id"`
-	ExternalDependsOn []string   `json:"external_depends_on"` // "Depends on: <title>" lines lifted out of the body
-	ExternalRef       *TaskExternalRef
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                string           `json:"id"`
+	Repo              string           `json:"repo"`
+	Title             string           `json:"title"`
+	Body              string           `json:"body"`
+	Status            TaskStatus       `json:"status"`
+	PlannerSessionID  string           `json:"planner_session_id"`
+	ExternalDependsOn []string         `json:"external_depends_on"` // "Depends on: <title>" lines lifted out of the body
+	ExternalRef       *TaskExternalRef `json:"external_ref,omitempty"`
+	CreatedAt         time.Time        `json:"created_at"`
+	UpdatedAt         time.Time        `json:"updated_at"`
 }
 
 // ErrTaskNotFound is returned by TaskStore reads when no task exists for

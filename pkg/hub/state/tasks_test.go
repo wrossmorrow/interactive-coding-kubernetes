@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,56 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// --- JSON serialization ---
+
+func TestTaskJSONRoundTrip(t *testing.T) {
+	// All Task fields must use snake_case json tags matching DB column
+	// names, including external_ref (the one field that was untagged).
+	task := &Task{
+		ID:                "t1",
+		Repo:              "org/repo",
+		Title:             "title",
+		Body:              "body",
+		Status:            TaskStatusSubmitted,
+		PlannerSessionID:  "ps1",
+		ExternalDependsOn: []string{"other"},
+		ExternalRef:       &TaskExternalRef{Provider: "github", Number: 7, URL: "u", PRNumber: 8},
+		CreatedAt:         time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		UpdatedAt:         time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC),
+	}
+	blob, err := json.Marshal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"planner_session_id"`,
+		`"external_depends_on"`,
+		`"external_ref"`,
+		`"pr_number":8`,
+		`"created_at"`,
+		`"updated_at"`,
+	} {
+		if !strings.Contains(string(blob), want) {
+			t.Errorf("marshaled Task missing %q: %s", want, blob)
+		}
+	}
+	var got Task
+	if err := json.Unmarshal(blob, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ExternalRef == nil || *got.ExternalRef != *task.ExternalRef {
+		t.Fatalf("round-trip ExternalRef = %+v, want %+v", got.ExternalRef, task.ExternalRef)
+	}
+	got.ExternalRef = nil
+	blob, err = json.Marshal(&got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blob), "external_ref") {
+		t.Errorf("nil ExternalRef should be omitted: %s", blob)
+	}
+}
 
 // --- Migration 009 integrity (zero-infra: embedded FS) ---
 
