@@ -136,13 +136,14 @@ type Config struct {
 	// POST /internal/deployments (issue #496). Empty (default) rejects
 	// every request: the ingest feature is inert until configured.
 	DeploymentIngestToken string
-	// Tasks is the hub-owned planner-draft task store (issue #696): the
-	// storage groundwork for first-class planner drafts (lifecycle status,
-	// dependency graph, created-issue linkage). Nothing consumes it yet
-	// beyond availability: no HTTP routes, no behavior change. buildStores
-	// always populates it (MemoryTaskStore without --database-url,
-	// PostgresTaskStore with); nil is accepted and simply leaves the (future)
-	// feature inert.
+	// Tasks is the hub-owned planner-draft task store (issues #696/#698):
+	// first-class planner drafts (lifecycle status, dependency graph,
+	// created-issue linkage). The submit pipeline prefers it over the
+	// transcript draft path for sessions that have tasks (legacy
+	// transcript fallback when a session has none). buildStores always
+	// populates it (MemoryTaskStore without --database-url,
+	// PostgresTaskStore with); nil is accepted and keeps every task-backed
+	// path inert (zero tasks → the legacy transcript path).
 	Tasks state.TaskStore
 	// InternalDispatchToken is the dedicated bearer secret accepted on the
 	// internal dispatch endpoints POST /internal/sessions and
@@ -236,6 +237,11 @@ type Server struct {
 	// lock (pkg/hub/state). All metadata mutations go through
 	// Get/Save/Update; the atomicity contract lives in that package.
 	state state.SessionStateStore
+
+	// tasks is the hub-owned planner-draft task store (cfg.Tasks, issues
+	// #696/#698); nil = the task-backed submit pipeline stays inert and
+	// every session submits through the legacy transcript draft path.
+	tasks state.TaskStore
 
 	// provisionTimeout bounds the request-detached spawn of a newly
 	// created session (defaultProvisionTimeout unless overridden).
@@ -460,6 +466,7 @@ func NewServer(cfg Config) *Server {
 		enforceAuthz:             enforceAuthz,
 		streamKeepaliveInterval:  streamKeepaliveInterval,
 		state:                    stateStore,
+		tasks:                    cfg.Tasks,
 		provisionTimeout:         provisionTimeout,
 		eventLog:                 eventLog,
 		githubAppTokenProvider:   cfg.GitHubAppTokenProvider,
@@ -718,6 +725,13 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/sessions/{id}/close", s.handleInternalDispatchClose)
 	mux.HandleFunc("GET /internal/sessions/{id}/drafts", s.handleInternalDispatchDrafts)
 	mux.HandleFunc("POST /internal/sessions/{id}/submit-drafts", s.handleInternalDispatchSubmitDrafts)
+	// Task-backed planner submit (issue #698): the session's TaskStore tasks
+	// and their submission endpoints, same internal dispatch bearer gate as
+	// the draft routes above. Sessions with zero tasks keep submitting
+	// through the legacy submit-drafts path unchanged.
+	mux.HandleFunc("GET /internal/sessions/{id}/tasks", s.handleInternalDispatchTasks)
+	mux.HandleFunc("POST /internal/tasks/{id}/submit", s.handleInternalDispatchSubmitTask)
+	mux.HandleFunc("POST /internal/sessions/{id}/tasks/submit", s.handleInternalDispatchSubmitTasks)
 	mux.HandleFunc("GET /internal/analyst/sessions", s.handleAnalystListSessions)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/transcript", s.handleAnalystGetTranscript)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/metrics", s.handleAnalystGetMetrics)

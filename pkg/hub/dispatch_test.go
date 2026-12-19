@@ -1519,6 +1519,188 @@ func TestSplitTopologyPlannerDraftsAndSubmit(t *testing.T) {
 	}
 }
 
+// TestSplitTopologyTaskSubmit exercises the task-backed submit pipeline
+// (issue #698) over the web+ingestor split: the ingestor lists and submits
+// TaskStore tasks through the web tier (which owns the task store, object
+// store, and Spawner), native dependencies resolve across the hop in
+// topological order, and a zero-task session falls back to the legacy
+// transcript draft path.
+func TestSplitTopologyTaskSubmit(t *testing.T) {
+	t.Parallel()
+	const secret = "split-secret-task"
+
+	var (
+		mu       sync.Mutex
+		issues   []struct{ Title, Body string }
+		comments = map[int][]string{}
+	)
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) == 4 && parts[3] == "issues" && r.Method == http.MethodPost {
+			var p struct{ Title, Body string }
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			issues = append(issues, struct{ Title, Body string }{p.Title, p.Body})
+			n := len(issues)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"number":%d,"html_url":"https://github.com/o/r/issues/%d"}`, n, n)
+			return
+		}
+		if len(parts) == 6 && parts[3] == "issues" && parts[5] == "comments" && r.Method == http.MethodPost {
+			var n int
+			_, _ = fmt.Sscanf(parts[4], "%d", &n)
+			var p struct{ Body string }
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			comments[n] = append(comments[n], p.Body)
+			fmt.Fprintf(w, `{"html_url":"https://github.com/o/r/issues/%d#comment"}`, n)
+			return
+		}
+		http.Error(w, "unexpected request: "+r.URL.Path, http.StatusNotFound)
+	}))
+	t.Cleanup(ghSrv.Close)
+
+	webStore, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedState := state.NewBlobStateStore(webStore)
+	webTasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = webTasks.Close() })
+	web := hub.NewServer(hub.Config{
+		Store:                  webStore,
+		StateStore:             sharedState,
+		Tasks:                  webTasks,
+		Spawner:                &fakeSpawner{running: map[string]bool{}},
+		GitHubAPIBaseURL:       ghSrv.URL,
+		GitHubAppTokenProvider: splitTestTokens{},
+		InternalDispatchToken:  secret,
+	})
+	web.WaitProvisions()
+	webTS := httptest.NewServer(web.Routes())
+	t.Cleanup(webTS.Close)
+
+	ingestor := hub.NewServer(hub.Config{
+		Store:                  sessions.NewUnconfiguredStore("role=ingestor has no object store"),
+		StateStore:             sharedState,
+		GitHubAppTokenProvider: splitTestTokens{},
+		InternalDispatchToken:  secret,
+		WebInternalURL:         webTS.URL,
+	})
+	ctx := context.Background()
+
+	created, err := ingestor.Dispatch().CreateSession(ctx, hub.DispatchCreateRequest{
+		Name: "Slack /plan: split tasks",
+		Repo: "o/r",
+		Kind: string(sessions.KindPlanner),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	id := created.SessionID
+
+	// Seed the task rows (as the planner's MCP task tooling would): the
+	// child is created first but depends on the base — the join table drives
+	// submission order, not creation order.
+	for _, task := range []*state.Task{
+		{ID: "task-child", Repo: "o/r", Title: "TaskChild", Body: "Depends on: TaskBase\n\n## Problem\nC.", Status: state.TaskStatusDraft, PlannerSessionID: id},
+		{ID: "task-base", Repo: "o/r", Title: "TaskBase", Body: "## Problem\nB.", Status: state.TaskStatusDraft, PlannerSessionID: id},
+	} {
+		if err := webTasks.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := webTasks.SetDependencies(ctx, "task-child", []string{"task-base"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Listing crosses the hop (GET /internal/sessions/{id}/tasks); a wrong
+	// dispatch token never reaches the pipeline.
+	tasks, err := ingestor.Dispatch().PlannerTasks(ctx, id)
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("Dispatch.PlannerTasks = %+v err = %v, want the 2 seeded tasks", tasks, err)
+	}
+	if _, err := hub.NewDispatchClient(web, webTS.URL, "wrong-token").PlannerTasks(ctx, id); err == nil {
+		t.Fatal("wrong dispatch token must not list tasks")
+	}
+
+	// Batch submit through the hop: dependency order holds across HTTP,
+	// the child's body rewrites to "Depends on #1", and solve mode
+	// dispatches /solve on both (the base is satisfied by the batch).
+	subs, err := ingestor.Dispatch().SubmitTasks(ctx, id, hub.PlannerDraftModeSolve, nil)
+	if err != nil || len(subs) != 2 {
+		t.Fatalf("Dispatch.SubmitTasks = %+v err = %v, want 2 submissions", subs, err)
+	}
+	mu.Lock()
+	if len(issues) != 2 || issues[0].Title != "TaskBase" || issues[1].Title != "TaskChild" {
+		mu.Unlock()
+		t.Fatalf("issues = %+v, want TaskBase then TaskChild", issues)
+	}
+	if !strings.Contains(issues[1].Body, "Depends on #1") || strings.Contains(issues[1].Body, "Depends on: TaskBase") {
+		mu.Unlock()
+		t.Fatalf("child body = %q, want Depends on #1", issues[1].Body)
+	}
+	if len(comments[1]) != 1 || len(comments[2]) != 1 {
+		mu.Unlock()
+		t.Fatalf("comments = %+v, want /solve on both issues", comments)
+	}
+	mu.Unlock()
+	for _, taskID := range []string{"task-base", "task-child"} {
+		task, terr := webTasks.GetTask(ctx, taskID)
+		if terr != nil || task.Status != state.TaskStatusSolving || task.ExternalRef == nil {
+			t.Fatalf("task %s = %+v err = %v, want solving with an external_ref", taskID, task, terr)
+		}
+	}
+
+	// Single-task submit through the hop.
+	late := &state.Task{ID: "task-late", Repo: "o/r", Title: "TaskLate", Body: "## Problem\nL.", Status: state.TaskStatusDraft, PlannerSessionID: id}
+	if err := webTasks.CreateTask(ctx, late); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingestor.Dispatch().SubmitTask(ctx, "task-late", ""); err != nil {
+		t.Fatalf("Dispatch.SubmitTask: %v", err)
+	}
+	mu.Lock()
+	if len(issues) != 3 || issues[2].Title != "TaskLate" {
+		mu.Unlock()
+		t.Fatalf("Dispatch.SubmitTask issues = %+v, want TaskLate as #3", issues)
+	}
+	mu.Unlock()
+	lateRow, err := webTasks.GetTask(ctx, "task-late")
+	if err != nil || lateRow.Status != state.TaskStatusSubmitted || lateRow.ExternalRef == nil || lateRow.ExternalRef.Number != 3 {
+		t.Fatalf("task-late = %+v err = %v, want submitted with external_ref #3", lateRow, err)
+	}
+
+	// Zero-task session: batch submit falls back to the legacy transcript
+	// path across the hop (issues #4 and #5, no comments in create-only mode).
+	chain := "<!-- BEGIN issue-draft -->\nTitle: Parent issue\n## Problem\nParent body.\n<!-- END issue-draft -->\n" +
+		"<!-- BEGIN issue-draft -->\nTitle: Child issue\nDepends on: Parent issue\n## Problem\nChild body.\n<!-- END issue-draft -->\n"
+	created2, err := ingestor.Dispatch().CreateSession(ctx, hub.DispatchCreateRequest{
+		Name: "Slack /plan: split tasks fallback",
+		Repo: "o/r",
+		Kind: string(sessions.KindPlanner),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession fallback: %v", err)
+	}
+	seedSplitDraftTranscript(t, webStore, created2.SessionID, chain)
+	if tasks, err := ingestor.Dispatch().PlannerTasks(ctx, created2.SessionID); err != nil || len(tasks) != 0 {
+		t.Fatalf("fallback PlannerTasks = %+v err = %v, want empty", tasks, err)
+	}
+	fSubs, err := ingestor.Dispatch().SubmitTasks(ctx, created2.SessionID, "", nil)
+	if err != nil || len(fSubs) != 2 {
+		t.Fatalf("fallback subs = %+v err = %v, want the 2 transcript drafts", fSubs, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(issues) != 5 || issues[3].Title != "Parent issue" || issues[4].Title != "Child issue" {
+		t.Fatalf("fallback issues = %+v, want the transcript chain as #4/#5", issues)
+	}
+	if !strings.Contains(issues[4].Body, "Depends on #4") {
+		t.Fatalf("fallback child body = %q, want Depends on #4", issues[4].Body)
+	}
+}
+
 // TestDispatchClientSubmitVerified covers the fingerprint-verified submit
 // seam (issue #656 review) on both DispatchClient paths: in-process
 // (role=all) delegates to Server.SubmitPlannerDraftsSelectedVerified, and

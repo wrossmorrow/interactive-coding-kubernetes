@@ -216,10 +216,11 @@ func buildStores(o storeOptions) storeBundle {
 		}
 	}
 
-	// Hub-owned planner-draft Task model (issue #696): Postgres on the
+	// Hub-owned planner-draft Task model (issues #696/#698): Postgres on the
 	// shared --database-url pool when configured (durable, multi-replica);
-	// otherwise the in-memory store. Nothing consumes the store yet beyond
-	// availability (no HTTP routes, no behavior change).
+	// otherwise the in-memory store. The hub's submit pipeline reads it for
+	// every planner session (task-backed submission wins over the legacy
+	// transcript draft path when a session has tasks).
 	var taskStore state.TaskStore
 	if pgStore != nil {
 		taskStore = state.NewPostgresTaskStore(pgStore)

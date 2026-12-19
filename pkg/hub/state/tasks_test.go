@@ -351,6 +351,17 @@ func TestMemoryTaskStoreListAndDependencies(t *testing.T) {
 	if len(deps) != 1 || deps[0].ID != "task-b" {
 		t.Fatalf("after replace ListDependents(task-c) = %+v", deps)
 	}
+
+	// Forward lookup: ListDependencies(a) is the tasks a depends on.
+	if deps, err = s.ListDependencies(ctx, "task-a"); err != nil || len(deps) != 1 || deps[0].ID != "task-b" {
+		t.Fatalf("ListDependencies(task-a) = (%+v, %v), want [task-b]", deps, err)
+	}
+	if deps, err = s.ListDependencies(ctx, "task-c"); err != nil || len(deps) != 0 {
+		t.Fatalf("ListDependencies(task-c) = (%+v, %v), want empty", deps, err)
+	}
+	if deps, err = s.ListDependencies(ctx, "ghost"); err != nil || len(deps) != 0 {
+		t.Fatalf("ListDependencies(ghost) = (%+v, %v), want empty", deps, err)
+	}
 }
 
 func TestMemoryTaskStoreNotifications(t *testing.T) {
@@ -659,6 +670,16 @@ func TestPostgresTaskStoreDependencies(t *testing.T) {
 	}
 	if len(deps) != 1 || deps[0].ID != b.ID {
 		t.Fatalf("after replace ListDependents(blocker) = %+v", deps)
+	}
+
+	// Forward lookup: ListDependencies mirrors ListDependents.
+	aDeps, err := s.ListDependencies(ctx, a.ID)
+	if err != nil || len(aDeps) != 1 || aDeps[0].ID != b.ID {
+		t.Fatalf("ListDependencies(a) = (%+v, %v), want [b]", aDeps, err)
+	}
+	blockerDeps, err := s.ListDependencies(ctx, blocker.ID)
+	if err != nil || len(blockerDeps) != 0 {
+		t.Fatalf("ListDependencies(blocker) = (%+v, %v), want empty", blockerDeps, err)
 	}
 }
 
