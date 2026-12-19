@@ -514,8 +514,9 @@ func PodName(sessionID string) string {
 }
 
 // TokenSecretName returns the per-session Secret name storing the session
-// bearer (token), the daemon-RPC bearer (rpc-token), and — for analyst
-// sessions — the read-only analyst bearer (analyst-token).
+// bearer (token), the daemon-RPC bearer (rpc-token), — for analyst sessions —
+// the read-only analyst bearer (analyst-token), and — for planner sessions
+// (issue #683) — the derived read-only MCP bearer (mcp-token).
 func TokenSecretName(sessionID string) string {
 	return PodName(sessionID) + "-token"
 }
@@ -551,8 +552,9 @@ func (c PodConfig) SandboxImage(toolchain string) string {
 // rpcToken (when non-empty) is the separate daemon-RPC bearer (EGR-14a, issue
 // #407): the archive-upload bearer rides the envoy credential proxy, so the
 // daemon's RPC auth moves to its own token. For analyst sessions it also
-// stores the separate read-only analyst-token key.
-func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, rpcToken, analystToken string) *corev1.Secret {
+// stores the separate read-only analyst-token key; for planner sessions
+// (issue #683) the derived read-only mcp-token key.
+func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, rpcToken, analystToken, mcpToken string) *corev1.Secret {
 	labels := map[string]string{
 		LabelApp:       "pi-sessiond",
 		LabelComponent: "sandbox",
@@ -567,6 +569,9 @@ func BuildTokenSecret(namespace, sessionID string, kind sessions.Kind, token, rp
 	if kind == sessions.KindAnalyst && analystToken != "" {
 		labels[LabelKind] = string(sessions.KindAnalyst)
 		data["analyst-token"] = []byte(analystToken)
+	}
+	if kind == sessions.KindPlanner && mcpToken != "" {
+		data["mcp-token"] = []byte(mcpToken)
 	}
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1039,9 +1044,25 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	}
 	if kind == sessions.KindPlanner {
 		// Planner sessions run the issue-drafter instructions. They omit the
-		// github-auth sidecar (no repo write access) and require no analyst token.
+		// github-auth sidecar (no repo write access) and require no analyst
+		// token. Issue #683: they also carry the derived per-session read-only
+		// MCP bearer for the session-hub MCP tools on POST /mcp. The URL names
+		// the internal listener serving /mcp — the same host the sandbox uses
+		// for /internal/* ingest (no envoy egress allowlist change); on
+		// single-listener deployments it equals SESSION_HUB_URL. The bearer
+		// rides the per-session Secret via SecretKeyRef (no new cloud creds).
 		agentEnv = append(agentEnv,
 			corev1.EnvVar{Name: "PI_AGENTS_MD", Value: "/opt/agents/planner.md"},
+			corev1.EnvVar{Name: "SESSION_HUB_MCP_URL", Value: spec.HubURL},
+			corev1.EnvVar{
+				Name: "SESSION_HUB_MCP_TOKEN",
+				ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: tokenSecret},
+						Key:                  "mcp-token",
+					},
+				},
+			},
 		)
 	}
 	if kind == sessions.KindAnalyst {

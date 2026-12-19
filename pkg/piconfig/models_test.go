@@ -186,3 +186,85 @@ func TestScrubEnvRemovesSecrets(t *testing.T) {
 		t.Fatalf("expected safe/extra env vars preserved: %v", out)
 	}
 }
+
+// TestScrubEnvRemovesHubMCPToken pins issue #683: the per-session MCP bearer
+// is scrubbed from the inherited env (mirroring SESSION_ANALYST_TOKEN) so
+// ambient inheritance cannot leak it into tool calls.
+func TestScrubEnvRemovesHubMCPToken(t *testing.T) {
+	out := ScrubEnv([]string{
+		"PATH=/usr/bin",
+		"SESSION_HUB_MCP_TOKEN=pmcp_sess-1.deadbeef",
+		"SESSION_HUB_MCP_TOKENS=[{\"token\":\"t\"}]",
+	}, nil)
+	joined := strings.Join(out, "\n")
+	for _, forbidden := range []string{"SESSION_HUB_MCP_TOKEN=", "SESSION_HUB_MCP_TOKENS"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("env still contains %s: %v", forbidden, out)
+		}
+	}
+	if !strings.Contains(joined, "PATH=/usr/bin") {
+		t.Fatalf("safe env dropped: %v", out)
+	}
+}
+
+// TestWriteConfigDirPlannerMCPRegistration pins issue #683: the planner
+// provisioning path emits the session-hub streamable-HTTP MCP entry
+// (url = <hub>/mcp, env-expanded Authorization header) into mcp.json,
+// and non-planner kinds (empty MCPServerURL) get no mcp.json.
+func TestWriteConfigDirPlannerMCPRegistration(t *testing.T) {
+	dir := t.TempDir()
+	err := WriteConfigDir(dir, WriteOptions{
+		Catalog:      DefaultCatalog(),
+		AgentsMD:     "# Planner",
+		MCPServerURL: "http://session-hub.session-system.svc.cluster.local:8787",
+		Attribution:  Attribution{SessionID: "sess-1", SessionKind: "planner"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "mcp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		MCPServers map[string]struct {
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal mcp.json: %v; body=%s", err, raw)
+	}
+	srv, ok := doc.MCPServers["session-hub"]
+	if !ok {
+		t.Fatalf("missing session-hub MCP server: %s", raw)
+	}
+	if srv.URL != "http://session-hub.session-system.svc.cluster.local:8787/mcp" {
+		t.Fatalf("url = %q", srv.URL)
+	}
+	if got := srv.Headers["Authorization"]; got != "Bearer ${SESSION_HUB_MCP_TOKEN}" {
+		t.Fatalf("Authorization header = %q; the raw token must never be written to disk", got)
+	}
+
+	// A trailing slash on the hub URL must not produce a double slash.
+	dir2 := t.TempDir()
+	if err := WriteConfigDir(dir2, WriteOptions{MCPServerURL: "http://hub:8787/"}); err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := os.ReadFile(filepath.Join(dir2, "mcp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw2), "http://hub:8787/mcp") {
+		t.Fatalf("unexpected url in %s", raw2)
+	}
+
+	// Non-planner kinds (no MCPServerURL) must not get an mcp.json.
+	dir3 := t.TempDir()
+	if err := WriteConfigDir(dir3, WriteOptions{Catalog: DefaultCatalog()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir3, "mcp.json")); !os.IsNotExist(err) {
+		t.Fatalf("non-planner WriteConfigDir must not write mcp.json (err=%v)", err)
+	}
+}

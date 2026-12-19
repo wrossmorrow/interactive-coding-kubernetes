@@ -165,7 +165,10 @@ func (s *Server) authenticateMCP(r *http.Request) (*MCPToken, bool) {
 			matched = &s.mcpTokens[i]
 		}
 	}
-	return matched, matched != nil
+	if matched != nil {
+		return matched, true
+	}
+	return nil, false
 }
 
 // derivedMCPToken verifies a derived per-session MCP token and synthesizes a

@@ -87,9 +87,16 @@ func main() {
 			agentsMD = string(b)
 		}
 	}
+	// Issue #683: planner sessions register the hub's read-only MCP endpoint
+	// as the session-hub MCP server (mcp.json); other kinds get no MCP config.
+	var mcpServerURL string
+	if sessionKind == sessions.KindPlanner {
+		mcpServerURL = strings.TrimSpace(os.Getenv("SESSION_HUB_MCP_URL"))
+	}
 	if err := piconfig.WriteConfigDir(agentDir, piconfig.WriteOptions{
 		Catalog:      cat,
 		GatewayToken: os.Getenv("AGENT_GATEWAY_TOKEN"),
+		MCPServerURL: mcpServerURL,
 		AgentsMD:     agentsMD,
 		Attribution: piconfig.Attribution{
 			SessionID:   sessionID,
@@ -200,6 +207,20 @@ func main() {
 		}
 		if t := strings.TrimSpace(os.Getenv("SESSION_ANALYST_TOKEN")); t != "" {
 			extraEnv["SESSION_ANALYST_TOKEN"] = t
+		}
+	}
+	// Issue #683: planner MCP wiring. SESSION_HUB_MCP_TOKEN is scrubbed from
+	// the inherited environment (pkg/piconfig/env.go) so tool calls cannot
+	// pick it up by ambient inheritance; it is re-added here explicitly so
+	// pi's MCP client can resolve the ${SESSION_HUB_MCP_TOKEN} header
+	// reference in mcp.json at config level (same pattern as the analyst
+	// token in local/dev mode).
+	if sessionKind == sessions.KindPlanner {
+		if u := strings.TrimSpace(os.Getenv("SESSION_HUB_MCP_URL")); u != "" {
+			extraEnv["SESSION_HUB_MCP_URL"] = u
+		}
+		if t := strings.TrimSpace(os.Getenv("SESSION_HUB_MCP_TOKEN")); t != "" {
+			extraEnv["SESSION_HUB_MCP_TOKEN"] = t
 		}
 	}
 	piEnv := piconfig.ScrubEnv(os.Environ(), extraEnv)

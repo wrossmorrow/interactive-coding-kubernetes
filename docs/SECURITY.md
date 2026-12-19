@@ -237,8 +237,9 @@ entries (`.github.com`) are rejected by the hub ("use `*.example.com`").
 `ScrubEnv` (`pkg/piconfig`) removes hub tokens, gateway tokens, and cloud
 credential env (`SESSION_HUB_TOKEN`, `SESSION_SINK_TOKEN`,
 `SESSION_ANALYST_TOKEN`, `MCP_TOKENS_FILE`, `SESSION_HUB_MCP_TOKENS`,
-`AGENT_GATEWAY_TOKEN`, `GITHUB_TOKEN` / `GH_TOKEN`, `GITHUB_APP_*`,
-`PI_SESSIOND_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, plus `AWS_`,
+`SESSION_HUB_MCP_TOKEN`, `AGENT_GATEWAY_TOKEN`, `GITHUB_TOKEN` / `GH_TOKEN`,
+`GITHUB_APP_*`, `PI_SESSIOND_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, plus
+`AWS_`,
 `WEB_AWS_`, `GCP_`, `CLOUDSDK_`, `INFISICAL_` prefixes) so tool calls executed
 by `pi` cannot read them. Accepted residual: `PI_SESSIOND_TOKEN` remains
 readable via `/proc/1/environ` but only grants control of the agent's own
@@ -314,9 +315,9 @@ egress stack and keeps its wire shapes byte-compatible:
 scrubs the same credential set from child subprocesses that the K8s path
 keeps out of the agent container, so local dev matches production isolation:
 `SESSION_HUB_TOKEN`, `SESSION_SINK_TOKEN`, `SESSION_ANALYST_TOKEN`,
-`MCP_TOKENS_FILE`, `SESSION_HUB_MCP_TOKENS`, `AGENT_GATEWAY_TOKEN`,
-`GITHUB_TOKEN` / `GH_TOKEN`, `GITHUB_APP_*`, `PI_SESSIOND_TOKEN`,
-`GOOGLE_APPLICATION_CREDENTIALS`, plus `AWS_`, `WEB_AWS_`, `GCP_`,
+`MCP_TOKENS_FILE`, `SESSION_HUB_MCP_TOKENS`, `SESSION_HUB_MCP_TOKEN`,
+`AGENT_GATEWAY_TOKEN`, `GITHUB_TOKEN` / `GH_TOKEN`, `GITHUB_APP_*`,
+`PI_SESSIOND_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, plus `AWS_`, `WEB_AWS_`, `GCP_`,
 `CLOUDSDK_`, `INFISICAL_` prefixes (`pkg/hub/spawner.go`, scrub via
 `pkg/piconfig` `ScrubEnv`). Local dev has no Envoy/gate/network enforcement —
 the scrubbing and git hardening are the parity guarantees that carry over.
