@@ -268,6 +268,11 @@ let boardSearchInput = null;
 let boardClearBtn = null;
 let boardCardsContainer = null;
 let boardRepoOptionsKey = null;
+// Union of repos seen across payloads while the repo= server-side filter is
+// active (issue #711 review): a repo-filtered payload only carries the
+// selected repo, so rebuilding the options from it alone would collapse the
+// list and strand direct repo switching. Null while the repo is "all".
+let boardRepoUnion = null;
 
 // ── factory board filters (issue #81) ─────────────
 const BOARD_STATE_FILTERS = [
@@ -2568,6 +2573,17 @@ function boardHeaderTitle() {
     const matched = serverTotal != null ? Math.min(filtered.length, serverTotal) : filtered.length;
     return `factory — ${matched} of ${total} task${total === 1 ? "" : "s"}`;
   }
+  // Issue #711 review: the default (unfiltered) Factory view paginates too —
+  // limit=50&offset=0 is always sent — so a truncated first page must not
+  // read as the whole board. When the server reports more cards than the
+  // loaded page covers, the header acknowledges pagination ("X of Y tasks")
+  // instead of silently undercounting.
+  const anyServerTotal = (lastBoardData && typeof lastBoardData.total_cards === "number")
+    ? lastBoardData.total_cards
+    : null;
+  if (!showStandaloneCards && anyServerTotal != null && anyServerTotal > allCards.length) {
+    return `factory — ${base.length} of ${anyServerTotal} task${anyServerTotal === 1 ? "" : "s"}`;
+  }
   // Board header count: standalone-revealed view shows the pipeline split of
   // the total ("X of Y tasks"); otherwise the visible count ("X tasks").
   return showStandaloneCards
@@ -2761,8 +2777,17 @@ function mountBoardChrome(box) {
 // selected repo missing from a non-empty payload is kept as a disabled
 // "(missing)" option so the select never silently resets itself (issue #271).
 function syncBoardRepoOptions(allCards) {
-  const repos = distinctBoardRepos(allCards);
-  const missing = boardFilters.repo !== "all" && !repos.includes(boardFilters.repo);
+  const payloadRepos = distinctBoardRepos(allCards);
+  let repos = payloadRepos;
+  if (boardFilters.repo !== "all") {
+    if (!boardRepoUnion) boardRepoUnion = new Set();
+    for (const r of repos) boardRepoUnion.add(r);
+    boardRepoUnion.add(boardFilters.repo);
+    repos = [...boardRepoUnion].sort();
+  } else {
+    boardRepoUnion = new Set(repos);
+  }
+  const missing = boardFilters.repo !== "all" && !payloadRepos.includes(boardFilters.repo);
   const key = repos.join("\u0000") + (missing ? `\u0000${boardFilters.repo}` : "");
   if (key !== boardRepoOptionsKey) {
     boardRepoOptionsKey = key;
@@ -2771,14 +2796,13 @@ function syncBoardRepoOptions(allCards) {
     allOpt.value = "all";
     boardRepoSel.append(allOpt);
     for (const r of repos) {
-      const o = el("option", null, r);
+      // The union always retains the selected repo; when the current payload
+      // omits it, its option carries the issue-#271 "(missing)" marker and
+      // is disabled so the select never silently resets itself.
+      const isMissing = missing && r === boardFilters.repo;
+      const o = el("option", null, isMissing ? `${r} (missing)` : r);
       o.value = r;
-      boardRepoSel.append(o);
-    }
-    if (missing) {
-      const o = el("option", null, `${boardFilters.repo} (missing)`);
-      o.value = boardFilters.repo;
-      o.disabled = true;
+      if (isMissing) o.disabled = true;
       boardRepoSel.append(o);
     }
   }
@@ -2882,6 +2906,25 @@ const BOARD_PAGE_LIMIT = 50;
 // server's has_more.
 let boardPageState = { nextOffset: 0, pagesLoaded: 1, hasMore: false };
 let boardLoadMoreInFlight = false;
+// Issue #711 review (concurrency): every writer to the accumulated board
+// state — filter reset, multi-page refetch apply, Load-more append —
+// assigns a FRESH boardPageState object, and every async page operation
+// captures the state (or pagesLoaded) before its await and bails when it
+// moved on. Without that, a Load-more page resolving after a filter reset
+// concatenates the old filter's page into the new list with a de-aligned
+// offset, and an SSE refetch that started before an append silently drops
+// the appended page. Serialization is by state identity/counter, not fetch
+// completion order.
+
+function appendUniqueCards(target, cards) {
+  const seen = new Set(target.map((c) => cardKey(c)));
+  for (const c of cards) {
+    const k = cardKey(c);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    target.push(c);
+  }
+}
 
 // boardServerFilterActive reports whether the current Factory filters push a
 // repo=/state= param into GET /api/board. The finer state buckets
@@ -2929,7 +2972,14 @@ function applyBoardPages(pages) {
   let total = null;
   for (const page of pages) {
     if (!page || typeof page !== "object") continue;
-    if (Array.isArray(page.cards)) cards.push(...page.cards);
+    // Dedupe each page against the already-merged ones (issue #711 review):
+    // pages fetched at different times can overlap when the sort order
+    // mutates between fetches. Cards within one page are the server's own
+    // data and are kept as-is.
+    if (Array.isArray(page.cards)) {
+      if (cards.length) appendUniqueCards(cards, page.cards);
+      else cards.push(...page.cards);
+    }
     if (typeof page.total_cards === "number") total = page.total_cards;
     hasMore = !!page.has_more;
   }
@@ -2939,6 +2989,12 @@ function applyBoardPages(pages) {
 
 async function loadBoard() {
   if (!isBoardFamilyView()) return;
+  // Issue #711 review: pagesLoaded captured up front detects a Load-more
+  // append that landed while these fetches were in flight — applying this
+  // (older) page set would then silently drop the appended page. Concurrent
+  // loadBoard calls do NOT invalidate each other (both carry fresh copies
+  // of the same data; the last apply wins, as before).
+  const pagesWanted = boardPageState.pagesLoaded;
   try {
     if (currentView() === VIEWS.FLOW) {
       // Flow renders the full historical set for its repo: no state/limit.
@@ -2954,9 +3010,20 @@ async function loadBoard() {
     for (let p = 1; p < boardPageState.pagesLoaded; p++) {
       pages.push(await fetchBoardPage(p * BOARD_PAGE_LIMIT));
     }
+    // An append (or its reset) moved the accumulated state on: drop these
+    // stale pages instead of overwriting the newer list.
+    if (boardPageState.pagesLoaded !== pagesWanted) return;
     applyBoardPages(pages);
   } catch (e) {
-    (currentView() === VIEWS.FLOW ? renderFlowError : renderBoardError)(e);
+    if (currentView() === VIEWS.FLOW) { renderFlowError(e); return; }
+    if (boardPageState.pagesLoaded !== pagesWanted) return;
+    // Fail-open (issue #711 review): the multi-page refetch is not
+    // all-or-nothing — a failed page must not replace an already-mounted
+    // board with the error state on every SSE-triggered refetch. Keep the
+    // last good payload; only render the error when there is no board to
+    // keep mounted.
+    if (lastBoardData) return;
+    renderBoardError(e);
   }
 }
 
@@ -2966,17 +3033,27 @@ async function loadBoard() {
 async function loadMoreBoardCards() {
   if (boardLoadMoreInFlight || !boardPageState.hasMore) return;
   boardLoadMoreInFlight = true;
+  // Issue #711 review: capture the accumulated state; a filter reset, an
+  // SSE refetch apply, or anything else that replaced boardPageState while
+  // this page was in flight invalidates it — applying would concatenate a
+  // stale page under the new filter with a de-aligned offset.
+  const pageState = boardPageState;
   try {
-    const page = await fetchBoardPage(boardPageState.nextOffset);
+    const page = await fetchBoardPage(pageState.nextOffset);
+    if (boardPageState !== pageState) return;
     const current = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
     const appended = page && Array.isArray(page.cards) ? page.cards : [];
+    const cards = current.slice();
+    // Dedupe by cardKey (issue #711 review): pages fetched at different times
+    // can overlap when the sort order mutates between fetches.
+    appendUniqueCards(cards, appended);
     const total = page && typeof page.total_cards === "number"
       ? page.total_cards
       : (lastBoardData && typeof lastBoardData.total_cards === "number" ? lastBoardData.total_cards : null);
     lastBoardData = {
       ...(lastBoardData || {}),
-      cards: current.concat(appended),
-      total_cards: total != null ? total : current.length + appended.length,
+      cards,
+      total_cards: total != null ? total : cards.length,
       has_more: !!(page && page.has_more),
     };
     boardPageState = {
@@ -2984,7 +3061,11 @@ async function loadMoreBoardCards() {
       pagesLoaded: boardPageState.pagesLoaded + 1,
       hasMore: !!(page && page.has_more),
     };
-    applyBoardFilters();
+    // Full render (issue #711 review), not just applyBoardFilters: the
+    // appended page can introduce repos the <select> has never seen and the
+    // first standalone cards (which drive the standalone toggle's
+    // visibility), so the chrome must sync on the append too.
+    renderBoard(lastBoardData);
   } catch (_) {
     // Fail open (issue #711): keep the accumulated list mounted.
   } finally {
