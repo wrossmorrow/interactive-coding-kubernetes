@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -126,6 +127,28 @@ func filterRepoStringMap(m map[string]string, repo string) map[string]string {
 		}
 	}
 	return out
+}
+
+// maxRepoRateLimits returns the max deadline in m, narrowed to the requested
+// repo when repo is non-empty (case-insensitive, like filterRepoStringMap).
+// A nil/empty map or no match yields the zero time, so the board payload's
+// rate_limited_until field stays omitted when no visible repo is rate limited
+// (issue #722).
+func maxRepoRateLimits(m map[string]time.Time, repo string) time.Time {
+	var max time.Time
+	now := time.Now()
+	for k, until := range m {
+		if !until.After(now) {
+			continue
+		}
+		if repo != "" && !strings.EqualFold(strings.TrimSpace(k), repo) {
+			continue
+		}
+		if until.After(max) {
+			max = until
+		}
+	}
+	return max
 }
 
 // boardCardIssueNumber resolves the card's issue number the way the UI does

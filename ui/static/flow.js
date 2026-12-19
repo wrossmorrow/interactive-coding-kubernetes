@@ -896,6 +896,10 @@ let flowRepoSel = null;
 let flowWinSel = null;
 let flowSortSel = null;
 let flowCanvasEl = null;
+// Issue #722: this view's rate-limit stale-data banner (mounted by
+// mountFlowChrome, toggled by board.js's syncRateLimitBanners on every
+// payload). null while a Card Detail occupies the pane.
+let flowRateLimitBannerEl = null;
 let flowRepoOptionsKey = null; // distinct-repo list the options were last built from
 // Union of repos seen across payloads while the repo= server-side filter is
 // active (issue #711 review): a repo-filtered payload only carries the
@@ -1124,6 +1128,12 @@ function mountFlowChrome(box) {
   filters.append(repoWrap, winWrap, sortWrap);
   head.append(filters);
   box.append(head);
+  // Issue #722: persistent rate-limit stale-data banner between the toolbar
+  // and the canvas (hidden until the latest payload carries a future
+  // rate_limited_until; board.js's syncRateLimitBanners toggles it).
+  flowRateLimitBannerEl = el("div", "board-ratelimit-banner");
+  flowRateLimitBannerEl.hidden = true;
+  box.append(flowRateLimitBannerEl);
   flowCanvasEl = el("div", "flow-canvas");
   box.append(flowCanvasEl);
 }
@@ -1136,6 +1146,7 @@ function dropFlowChrome() {
   flowWinSel = null;
   flowSortSel = null;
   flowCanvasEl = null;
+  flowRateLimitBannerEl = null;
   flowRepoOptionsKey = null;
   flowDagSig = null;
   flowEmptyMsg = null;
@@ -1258,6 +1269,10 @@ function renderFlow(data) {
   const allCards = data && Array.isArray(data.cards) ? data.cards : [];
   flowByKey = new Map(allCards.map((c) => [cardKey(c), c]));
   const repo = syncFlowChrome(allCards);
+  // Issue #722: sync the rate-limit stale-data banner before any early
+  // return below — a skipped (unchanged) DAG repaint must still hide the
+  // banner once a later payload clears rate_limited_until.
+  syncRateLimitBanners(data);
 
   if (!allCards.length) {
     flowDagSig = null;
