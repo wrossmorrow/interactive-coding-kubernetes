@@ -47,6 +47,7 @@ type storeBundle struct {
 	pgStore         *state.PostgresStateStore
 	eventLog        events.EventLog
 	deploymentStore state.DeploymentStore
+	taskStore       state.TaskStore
 	closeAll        func()
 }
 
@@ -215,12 +216,24 @@ func buildStores(o storeOptions) storeBundle {
 		}
 	}
 
+	// Hub-owned planner-draft Task model (issue #696): Postgres on the
+	// shared --database-url pool when configured (durable, multi-replica);
+	// otherwise the in-memory store. Nothing consumes the store yet beyond
+	// availability (no HTTP routes, no behavior change).
+	var taskStore state.TaskStore
+	if pgStore != nil {
+		taskStore = state.NewPostgresTaskStore(pgStore)
+	} else {
+		taskStore = state.NewMemoryTaskStore()
+	}
+
 	return storeBundle{
 		store:           store,
 		stateStore:      stateStore,
 		pgStore:         pgStore,
 		eventLog:        eventLog,
 		deploymentStore: deploymentStore,
+		taskStore:       taskStore,
 		closeAll: func() {
 			for i := len(closers) - 1; i >= 0; i-- {
 				closers[i]()

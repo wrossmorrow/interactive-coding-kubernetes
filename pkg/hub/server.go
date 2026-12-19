@@ -136,6 +136,14 @@ type Config struct {
 	// POST /internal/deployments (issue #496). Empty (default) rejects
 	// every request: the ingest feature is inert until configured.
 	DeploymentIngestToken string
+	// Tasks is the hub-owned planner-draft task store (issue #696): the
+	// storage groundwork for first-class planner drafts (lifecycle status,
+	// dependency graph, created-issue linkage). Nothing consumes it yet
+	// beyond availability: no HTTP routes, no behavior change. buildStores
+	// always populates it (MemoryTaskStore without --database-url,
+	// PostgresTaskStore with); nil is accepted and simply leaves the (future)
+	// feature inert.
+	Tasks state.TaskStore
 	// InternalDispatchToken is the dedicated bearer secret accepted on the
 	// internal dispatch endpoints POST /internal/sessions and
 	// POST /internal/sessions/{id}/prompt (issue #532): the ingestor tier

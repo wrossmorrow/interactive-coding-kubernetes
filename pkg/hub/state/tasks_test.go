@@ -1,0 +1,839 @@
+package state
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// --- JSON serialization ---
+
+func TestTaskJSONRoundTrip(t *testing.T) {
+	// All Task fields must use snake_case json tags matching DB column
+	// names, including external_ref (the one field that was untagged).
+	task := &Task{
+		ID:                "t1",
+		Repo:              "org/repo",
+		Title:             "title",
+		Body:              "body",
+		Status:            TaskStatusSubmitted,
+		PlannerSessionID:  "ps1",
+		ExternalDependsOn: []string{"other"},
+		ExternalRef:       &TaskExternalRef{Provider: "github", Number: 7, URL: "u", PRNumber: 8},
+		CreatedAt:         time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		UpdatedAt:         time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC),
+	}
+	blob, err := json.Marshal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"planner_session_id"`,
+		`"external_depends_on"`,
+		`"external_ref"`,
+		`"pr_number":8`,
+		`"created_at"`,
+		`"updated_at"`,
+	} {
+		if !strings.Contains(string(blob), want) {
+			t.Errorf("marshaled Task missing %q: %s", want, blob)
+		}
+	}
+	var got Task
+	if err := json.Unmarshal(blob, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ExternalRef == nil || *got.ExternalRef != *task.ExternalRef {
+		t.Fatalf("round-trip ExternalRef = %+v, want %+v", got.ExternalRef, task.ExternalRef)
+	}
+	got.ExternalRef = nil
+	blob, err = json.Marshal(&got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blob), "external_ref") {
+		t.Errorf("nil ExternalRef should be omitted: %s", blob)
+	}
+}
+
+// --- Migration 009 integrity (zero-infra: embedded FS) ---
+
+func TestTaskMigrationIntegrity(t *testing.T) {
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) != 9 {
+		t.Fatalf("embedded migration count = %d, want 9", len(migrations))
+	}
+	m := migrations[8]
+	if m.version != 9 || m.name != "009_tasks.sql" {
+		t.Fatalf("ninth migration = %d/%q, want 9/009_tasks.sql", m.version, m.name)
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS tasks",
+		"CREATE TABLE IF NOT EXISTS task_dependencies",
+		"CREATE TABLE IF NOT EXISTS task_notifications",
+		"CREATE INDEX IF NOT EXISTS idx_tasks_planner_session ON tasks (planner_session_id)",
+		"REFERENCES tasks(id) ON DELETE CASCADE",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_task_notifications_key ON task_notifications (provider, target_id, message_id)",
+		"CREATE INDEX IF NOT EXISTS idx_task_dependencies_depends_on ON task_dependencies (depends_on_task_id)",
+		"CREATE INDEX IF NOT EXISTS idx_task_notifications_task ON task_notifications (task_id)",
+	} {
+		if !strings.Contains(m.sql, want) {
+			t.Errorf("009_tasks.sql missing %q", want)
+		}
+	}
+}
+
+// --- MemoryTaskStore ---
+
+func TestMemoryTaskStoreCRUD(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryTaskStore()
+	defer s.Close()
+
+	// Missing task → ErrTaskNotFound (never a nil-pointer read).
+	if _, err := s.GetTask(ctx, "nope"); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("GetTask(missing) = %v, want ErrTaskNotFound", err)
+	}
+
+	// Create assigns a UUIDv7 id when empty and stamps timestamps.
+	task := &Task{
+		Repo:              "org/repo",
+		Title:             "add widget support",
+		Body:              "draft body\n\nDepends on: thing one",
+		Status:            TaskStatusDraft,
+		PlannerSessionID:  "sess-1",
+		ExternalDependsOn: []string{"thing one"},
+	}
+	if err := s.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uuid.Parse(task.ID); err != nil {
+		t.Fatalf("assigned id %q is not a UUID: %v", task.ID, err)
+	}
+	if task.CreatedAt.IsZero() || task.UpdatedAt.IsZero() {
+		t.Fatalf("timestamps not stamped: %+v", task)
+	}
+
+	// Duplicate id is rejected.
+	dup := *task
+	if err := s.CreateTask(ctx, &dup); err == nil {
+		t.Fatal("duplicate id must fail")
+	}
+	if err := s.CreateTask(ctx, nil); err == nil {
+		t.Fatal("nil task must fail")
+	}
+
+	// Get hands out a copy: mutating it (including the slice and the
+	// external-ref struct) never touches store internals.
+	got, err := s.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Title = "mutated"
+	got.ExternalDependsOn[0] = "mutated"
+	got2, err := s.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Title != "add widget support" || got2.ExternalDependsOn[0] != "thing one" {
+		t.Fatalf("store internals mutated through handed-out copy: %+v", got2)
+	}
+	if got2.ExternalRef != nil {
+		t.Fatal("ExternalRef must stay nil for an unsubmitted draft")
+	}
+}
+
+func TestMemoryTaskStoreUpdateTransitions(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryTaskStore()
+	defer s.Close()
+
+	task := &Task{Repo: "org/repo", Title: "t", Status: TaskStatusDraft, PlannerSessionID: "sess-1"}
+	if err := s.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+
+	// Status transitions draft → submitted → solving → done, with the
+	// external ref set at submission time.
+	steps := []struct {
+		from TaskStatus
+		to   TaskStatus
+	}{{TaskStatusDraft, TaskStatusSubmitted}, {TaskStatusSubmitted, TaskStatusSolving}, {TaskStatusSolving, TaskStatusDone}}
+	for _, step := range steps {
+		out, err := s.UpdateTask(ctx, task.ID, func(cur *Task) (*Task, error) {
+			if cur == nil || cur.Status != step.from {
+				return nil, fmt.Errorf("unexpected current state %+v", cur)
+			}
+			cur.Status = step.to
+			if step.to == TaskStatusSubmitted {
+				cur.ExternalRef = &TaskExternalRef{Provider: "github", Number: 42, URL: "https://github.com/org/repo/issues/42"}
+			}
+			return cur, nil
+		})
+		if err != nil {
+			t.Fatalf("transition %s → %s: %v", step.from, step.to, err)
+		}
+		if out.Status != step.to {
+			t.Fatalf("after transition: status = %q, want %q", out.Status, step.to)
+		}
+	}
+	got, err := s.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != TaskStatusDone || got.ExternalRef == nil || got.ExternalRef.Number != 42 {
+		t.Fatalf("final state wrong: %+v", got)
+	}
+
+	// Mutating the returned copy must not touch the store.
+	got.Title = "mutated"
+	got2, _ := s.GetTask(ctx, task.ID)
+	if got2.Title != "t" {
+		t.Fatal("Update handed out an aliased task")
+	}
+
+	// Absent task: fn receives nil.
+	var sawNil bool
+	out, err := s.UpdateTask(ctx, "missing", func(cur *Task) (*Task, error) {
+		sawNil = cur == nil
+		return nil, nil // (nil, nil): drop, no persist
+	})
+	if err != nil || out != nil || !sawNil {
+		t.Fatalf("absent Update = (%v, %v), want (nil, nil) with fn(nil)", out, err)
+	}
+
+	// Existing task: fn receives the current copy, never nil.
+	out, err = s.UpdateTask(ctx, task.ID, func(cur *Task) (*Task, error) {
+		if cur == nil {
+			t.Error("fn received nil for an existing task")
+		}
+		return nil, nil
+	})
+	if err != nil || out != nil {
+		t.Fatalf("(nil, nil) Update on existing task = (%v, %v)", out, err)
+	}
+	if _, err := s.GetTask(ctx, task.ID); err != nil {
+		t.Fatal("a (nil, nil) Update must not persist or drop the task")
+	}
+
+	// fn error aborts with no write.
+	boom := errors.New("boom")
+	if _, err := s.UpdateTask(ctx, task.ID, func(cur *Task) (*Task, error) { return nil, boom }); !errors.Is(err, boom) {
+		t.Fatalf("fn error = %v, want boom", err)
+	}
+
+	// An fn result with a mismatched id is rejected.
+	_, err = s.UpdateTask(ctx, task.ID, func(cur *Task) (*Task, error) {
+		cur.ID = "other"
+		return cur, nil
+	})
+	if err == nil {
+		t.Fatal("mismatched id Update must fail")
+	}
+
+	// The store stamps UpdatedAt on every persisted write.
+	stale := time.Now().Add(-time.Hour).UTC()
+	out, err = s.UpdateTask(ctx, task.ID, func(cur *Task) (*Task, error) {
+		cur.UpdatedAt = stale
+		return cur, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.UpdatedAt.After(stale) {
+		t.Fatalf("UpdatedAt = %v, want a fresh store-stamped time", out.UpdatedAt)
+	}
+
+	// created_at discipline (mirroring PostgresTaskStore): an update
+	// preserves the stored CreatedAt even when fn returns a fresh task
+	// with a zero one, and the create-if-absent path stamps a zero
+	// CreatedAt (a stored zero would poison ListTasks' ordering).
+	created := time.Unix(1700000000, 0).UTC()
+	ctask := &Task{ID: "task-ts", Repo: "org/repo", Title: "t", Status: TaskStatusDraft, PlannerSessionID: "sess-ts", CreatedAt: created}
+	if err := s.CreateTask(ctx, ctask); err != nil {
+		t.Fatal(err)
+	}
+	out, err = s.UpdateTask(ctx, ctask.ID, func(*Task) (*Task, error) {
+		return &Task{Repo: "org/repo", Title: "fresh", Status: TaskStatusDraft, PlannerSessionID: "sess-ts"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.CreatedAt.Equal(created) {
+		t.Fatalf("update overwrote CreatedAt = %v, want the stored %v", out.CreatedAt, created)
+	}
+	fresh := &Task{ID: "task-ts-fresh", Repo: "org/repo", Title: "t", Status: TaskStatusDraft, PlannerSessionID: "sess-ts"}
+	if _, err := s.UpdateTask(ctx, fresh.ID, func(*Task) (*Task, error) { return fresh, nil }); err != nil {
+		t.Fatal(err)
+	}
+	gotFresh, err := s.GetTask(ctx, fresh.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotFresh.CreatedAt.IsZero() {
+		t.Fatal("create-if-absent Update stored a zero CreatedAt")
+	}
+}
+
+func TestMemoryTaskStoreListAndDependencies(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryTaskStore()
+	defer s.Close()
+
+	mk := func(id, session, title string) *Task {
+		task := &Task{ID: id, Repo: "org/repo", Title: title, Status: TaskStatusDraft, PlannerSessionID: session, CreatedAt: time.Unix(1700000000, 0).UTC()}
+		if err := s.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	mk("task-a", "sess-1", "a")
+	mk("task-b", "sess-1", "b")
+	mk("task-c", "sess-2", "c")
+
+	list, err := s.ListTasks(ctx, "sess-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].ID != "task-a" || list[1].ID != "task-b" {
+		t.Fatalf("ListTasks(sess-1) = %+v", list)
+	}
+	if list, err = s.ListTasks(ctx, "sess-2"); err != nil || len(list) != 1 || list[0].ID != "task-c" {
+		t.Fatalf("ListTasks(sess-2) = (%+v, %v)", list, err)
+	}
+
+	// Dependency graph: a and b depend on c; ListDependents(c) is the
+	// reverse lookup.
+	if err := s.SetDependencies(ctx, "task-a", []string{"task-c"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDependencies(ctx, "task-b", []string{"task-c", "task-c"}); err != nil {
+		t.Fatal(err) // duplicates collapse
+	}
+	deps, err := s.ListDependents(ctx, "task-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deps) != 2 || deps[0].ID != "task-a" || deps[1].ID != "task-b" {
+		t.Fatalf("ListDependents(task-c) = %+v", deps)
+	}
+
+	// FK discipline: unknown ids are rejected in both directions.
+	if err := s.SetDependencies(ctx, "task-a", []string{"ghost"}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown dependency = %v, want ErrTaskNotFound", err)
+	}
+	if err := s.SetDependencies(ctx, "ghost", nil); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown task id = %v, want ErrTaskNotFound", err)
+	}
+	// A rejected replace leaves the previous set untouched.
+	deps, _ = s.ListDependents(ctx, "task-c")
+	if len(deps) != 2 {
+		t.Fatalf("rejected replace mutated the dependency set: %+v", deps)
+	}
+
+	// SetDependencies replaces (not appends): a now depends on b only.
+	if err := s.SetDependencies(ctx, "task-a", []string{"task-b"}); err != nil {
+		t.Fatal(err)
+	}
+	deps, _ = s.ListDependents(ctx, "task-c")
+	if len(deps) != 1 || deps[0].ID != "task-b" {
+		t.Fatalf("after replace ListDependents(task-c) = %+v", deps)
+	}
+}
+
+func TestMemoryTaskStoreNotifications(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryTaskStore()
+	defer s.Close()
+
+	task := &Task{ID: "task-n", Repo: "org/repo", Title: "t", Status: TaskStatusSubmitted, PlannerSessionID: "sess-1"}
+	if err := s.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RecordNotification(ctx, "task-n", "slack", "C123", "1700000000.000100"); err != nil {
+		t.Fatal(err)
+	}
+	// Reverse lookup resolves the receipt back to its task.
+	got, err := s.LookupByNotification(ctx, "slack", "C123", "1700000000.000100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "task-n" {
+		t.Fatalf("LookupByNotification = %+v, want task-n", got)
+	}
+	// The unique (provider, target, message) key rejects duplicates.
+	if err := s.RecordNotification(ctx, "task-n", "slack", "C123", "1700000000.000100"); err == nil {
+		t.Fatal("duplicate notification must be rejected")
+	}
+	// Unknown keys → ErrTaskNotFound.
+	if _, err := s.LookupByNotification(ctx, "slack", "C999", "x"); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown notification = %v, want ErrTaskNotFound", err)
+	}
+	// Unknown task id violates the receipt's foreign key.
+	if err := s.RecordNotification(ctx, "ghost", "slack", "C1", "m1"); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("receipt for unknown task = %v, want ErrTaskNotFound", err)
+	}
+}
+
+func TestMemoryTaskStoreConcurrentSmoke(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryTaskStore()
+	defer s.Close()
+
+	const writers = 8
+	const perWriter = 25
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				task := &Task{Repo: "org/repo", Title: fmt.Sprintf("task-%d-%d", w, i), Status: TaskStatusDraft, PlannerSessionID: "sess-race"}
+				if err := s.CreateTask(ctx, task); err != nil {
+					t.Errorf("create: %v", err)
+					return
+				}
+				if _, err := s.UpdateTask(ctx, task.ID, func(cur *Task) (*Task, error) {
+					cur.Status = TaskStatusSubmitted
+					return cur, nil
+				}); err != nil {
+					t.Errorf("update: %v", err)
+					return
+				}
+			}
+		}(w)
+	}
+	// Concurrent readers/listers must never observe torn state.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < perWriter; i++ {
+			list, err := s.ListTasks(ctx, "sess-race")
+			if err != nil {
+				t.Errorf("list: %v", err)
+				return
+			}
+			for _, task := range list {
+				if task.Status != TaskStatusDraft && task.Status != TaskStatusSubmitted {
+					t.Errorf("torn status %q on task %s", task.Status, task.ID)
+				}
+			}
+		}
+	}()
+	wg.Wait()
+
+	list, err := s.ListTasks(ctx, "sess-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != writers*perWriter {
+		t.Fatalf("final count = %d, want %d", len(list), writers*perWriter)
+	}
+}
+
+// --- PostgresTaskStore (gated on TEST_DATABASE_URL; skipped by just check) ---
+
+func taskTestStore(t *testing.T) *PostgresTaskStore {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL unset; skipping Postgres task store integration test")
+	}
+	ctx := context.Background()
+	s, err := NewPostgresStateStore(ctx, url)
+	if err != nil {
+		t.Fatalf("connect TEST_DATABASE_URL: %v", err)
+	}
+	t.Cleanup(func() {
+		// Clean up this run's rows (the interface has no Delete); the
+		// join tables' ON DELETE CASCADE prunes their rows with the tasks.
+		if _, err := s.pool.Exec(ctx, `DELETE FROM tasks WHERE planner_session_id LIKE 'itest-%'`); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+		s.Close()
+	})
+	return NewPostgresTaskStore(s)
+}
+
+func itestTask(title string) *Task {
+	return &Task{
+		Repo:              "org/repo",
+		Title:             title,
+		Body:              "itest body\n\nDepends on: thing one",
+		Status:            TaskStatusDraft,
+		PlannerSessionID:  "itest-" + uuid.NewString(),
+		ExternalDependsOn: []string{"thing one"},
+	}
+}
+
+func TestPostgresTaskStoreRoundTrip(t *testing.T) {
+	s := taskTestStore(t)
+	ctx := context.Background()
+
+	task := itestTask("add widget support")
+	if err := s.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uuid.Parse(task.ID); err != nil {
+		t.Fatalf("assigned id %q is not a UUID: %v", task.ID, err)
+	}
+
+	// Duplicate id is rejected (primary key).
+	if err := s.CreateTask(ctx, &Task{ID: task.ID}); err == nil {
+		t.Fatal("duplicate id must fail")
+	}
+
+	if _, err := s.GetTask(ctx, uuid.NewString()); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("GetTask(missing) = %v, want ErrTaskNotFound", err)
+	}
+
+	got, err := s.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo != "org/repo" || got.Title != "add widget support" || got.Status != TaskStatusDraft ||
+		got.PlannerSessionID != task.PlannerSessionID || got.Body != task.Body {
+		t.Fatalf("round trip mismatch: %+v", got)
+	}
+	if len(got.ExternalDependsOn) != 1 || got.ExternalDependsOn[0] != "thing one" {
+		t.Fatalf("external_depends_on round trip = %+v", got.ExternalDependsOn)
+	}
+	if got.ExternalRef != nil {
+		t.Fatalf("external_ref must be NULL pre-submission: %+v", got.ExternalRef)
+	}
+
+	// Status transition + external ref through UpdateTask.
+	out, err := s.UpdateTask(ctx, task.ID, func(cur *Task) (*Task, error) {
+		cur.Status = TaskStatusSubmitted
+		cur.ExternalRef = &TaskExternalRef{Provider: "github", Number: 42, URL: "https://github.com/org/repo/issues/42", PRNumber: 43}
+		return cur, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Status != TaskStatusSubmitted || out.ExternalRef == nil || out.ExternalRef.Number != 42 || out.ExternalRef.PRNumber != 43 {
+		t.Fatalf("update result wrong: %+v", out)
+	}
+	got, err = s.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != TaskStatusSubmitted || got.ExternalRef == nil || got.ExternalRef.PRNumber != 43 {
+		t.Fatalf("persisted update wrong: %+v", got)
+	}
+
+	// (nil, nil) drop and fn error abort.
+	drop, err := s.UpdateTask(ctx, task.ID, func(*Task) (*Task, error) { return nil, nil })
+	if drop != nil || err != nil {
+		t.Fatalf("drop Update = (%v, %v)", drop, err)
+	}
+	boom := errors.New("boom")
+	if _, err := s.UpdateTask(ctx, task.ID, func(*Task) (*Task, error) { return nil, boom }); !errors.Is(err, boom) {
+		t.Fatalf("fn error = %v, want boom", err)
+	}
+	// Absent task: fn(nil), drop.
+	var sawNil bool
+	drop, err = s.UpdateTask(ctx, uuid.NewString(), func(cur *Task) (*Task, error) {
+		sawNil = cur == nil
+		return nil, nil
+	})
+	if drop != nil || err != nil || !sawNil {
+		t.Fatalf("absent Update = (%v, %v, sawNil=%v)", drop, err, sawNil)
+	}
+
+	// Absent task with a create intent: the store force-stamps UpdatedAt,
+	// so a stale timestamp carried by fn's new task is not persisted
+	// verbatim (matches taskUpdateSQL's updated_at = now() and
+	// MemoryTaskStore).
+	stale := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	created, err := s.UpdateTask(ctx, uuid.NewString(), func(*Task) (*Task, error) {
+		t := itestTask("created via UpdateTask")
+		t.UpdatedAt = stale
+		return t, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created == nil || !created.UpdatedAt.After(stale) {
+		t.Fatalf("create-if-absent must stamp updated_at now, got %+v", created)
+	}
+	got2, err := s.GetTask(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got2.UpdatedAt.After(stale) {
+		t.Fatalf("persisted updated_at = %v, want after stale %v", got2.UpdatedAt, stale)
+	}
+	if got2.CreatedAt.IsZero() {
+		t.Fatal("create-if-absent must stamp created_at")
+	}
+
+	// ListTasks scoping and ordering.
+	list, err := s.ListTasks(ctx, task.PlannerSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].ID != task.ID {
+		t.Fatalf("ListTasks = %+v", list)
+	}
+	other := itestTask("another planner's task")
+	other.PlannerSessionID = task.PlannerSessionID
+	if err := s.CreateTask(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	list, err = s.ListTasks(ctx, task.PlannerSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("ListTasks after second create = %+v", list)
+	}
+	list, err = s.ListTasks(ctx, "itest-no-such-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("ListTasks(unknown) = %+v", list)
+	}
+}
+
+func TestPostgresTaskStoreDependencies(t *testing.T) {
+	s := taskTestStore(t)
+	ctx := context.Background()
+
+	a, b, blocker := itestTask("task a"), itestTask("task b"), itestTask("blocker")
+	for _, task := range []*Task{a, b, blocker} {
+		if err := s.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := s.SetDependencies(ctx, a.ID, []string{blocker.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDependencies(ctx, b.ID, []string{blocker.ID, blocker.ID}); err != nil {
+		t.Fatal(err) // duplicates collapse
+	}
+	deps, err := s.ListDependents(ctx, blocker.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deps) != 2 {
+		t.Fatalf("ListDependents = %+v, want a and b", deps)
+	}
+
+	// Unknown ids are ErrTaskNotFound in both directions (the FK 23503
+	// is mapped by the store; the empty-set case fails the pre-check).
+	if err := s.SetDependencies(ctx, a.ID, []string{uuid.NewString()}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown dependency = %v, want ErrTaskNotFound", err)
+	}
+	if err := s.SetDependencies(ctx, uuid.NewString(), nil); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown task id = %v, want ErrTaskNotFound", err)
+	}
+	// The rejected replace left the previous set untouched.
+	deps, _ = s.ListDependents(ctx, blocker.ID)
+	if len(deps) != 2 {
+		t.Fatalf("rejected replace mutated the dependency set: %+v", deps)
+	}
+
+	// Replace semantics: a now depends on b only.
+	if err := s.SetDependencies(ctx, a.ID, []string{b.ID}); err != nil {
+		t.Fatal(err)
+	}
+	deps, err = s.ListDependents(ctx, blocker.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deps) != 1 || deps[0].ID != b.ID {
+		t.Fatalf("after replace ListDependents(blocker) = %+v", deps)
+	}
+}
+
+// TestPostgresTaskStoreConcurrentSetDependencies is the integration-level
+// regression for the advisory-lock serialization: N concurrent replaces of
+// the SAME task with disjoint sets must all succeed and leave exactly one
+// caller's set (last-writer-wins). Without the lock, interleaved READ
+// COMMITTED transactions can merge the sets into a union.
+func TestPostgresTaskStoreConcurrentSetDependencies(t *testing.T) {
+	s := taskTestStore(t)
+	ctx := context.Background()
+
+	task := itestTask("concurrent replaces")
+	if err := s.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	depX, depY := itestTask("dep x"), itestTask("dep y")
+	for _, dep := range []*Task{depX, depY} {
+		if err := s.CreateTask(ctx, dep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const writers = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers)
+	for i := range writers {
+		dep := depX.ID
+		if i%2 == 1 {
+			dep = depY.ID
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- s.SetDependencies(ctx, task.ID, []string{dep})
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent SetDependencies: %v", err)
+		}
+	}
+
+	// Last-writer-wins: exactly one dependency remains — never the union.
+	depsX, err := s.ListDependents(ctx, depX.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	depsY, err := s.ListDependents(ctx, depY.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(depsX)+len(depsY) != 1 {
+		t.Fatalf("final dependency state must be exactly one caller's set, got depsX=%d depsY=%d (union?)", len(depsX), len(depsY))
+	}
+}
+
+func TestPostgresTaskStoreNotifications(t *testing.T) {
+	s := taskTestStore(t)
+	ctx := context.Background()
+
+	task := itestTask("notify me")
+	if err := s.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RecordNotification(ctx, task.ID, "slack", "C123", "1700000000.000100"); err != nil {
+		t.Fatal(err)
+	}
+	// Reverse lookup resolves the receipt back to its task.
+	got, err := s.LookupByNotification(ctx, "slack", "C123", "1700000000.000100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != task.ID {
+		t.Fatalf("LookupByNotification = %+v, want %s", got, task.ID)
+	}
+	// The unique (provider, target, message) index rejects duplicates.
+	var pgErr *pgconn.PgError
+	err = s.RecordNotification(ctx, task.ID, "slack", "C123", "1700000000.000100")
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		t.Fatalf("duplicate notification = %v, want unique violation 23505", err)
+	}
+	// Unknown keys → ErrTaskNotFound.
+	if _, err := s.LookupByNotification(ctx, "slack", "C999", "x"); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown notification = %v, want ErrTaskNotFound", err)
+	}
+	// Unknown task id → ErrTaskNotFound (the FK 23503 is mapped by the
+	// store, matching MemoryTaskStore).
+	if err := s.RecordNotification(ctx, uuid.NewString(), "slack", "C1", "m1"); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("receipt for unknown task = %v, want ErrTaskNotFound", err)
+	}
+}
+
+// TestMapFKViolation is the zero-infra unit test for the 23503 →
+// ErrTaskNotFound mapping the Postgres store applies to unknown task and
+// dependency ids.
+func TestMapFKViolation(t *testing.T) {
+	if mapFKViolation(nil) != nil {
+		t.Fatal("nil must map to nil")
+	}
+	fk := &pgconn.PgError{Code: "23503", Message: "insert or update on table \"task_dependencies\" violates foreign key constraint"}
+	if err := mapFKViolation(fk); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("23503 = %v, want ErrTaskNotFound", err)
+	}
+	uniq := &pgconn.PgError{Code: "23505", Message: "duplicate key value violates unique constraint"}
+	if err := mapFKViolation(uniq); err != uniq {
+		t.Fatalf("23505 = %v, want the raw driver error", err)
+	}
+	other := &pgconn.PgError{Code: "42P01", Message: "relation does not exist"}
+	if err := mapFKViolation(other); err != other {
+		t.Fatalf("other SQLSTATE = %v, want the raw driver error", err)
+	}
+}
+
+// --- PostgresTaskStore.SetDependencies transaction discipline (zero-infra:
+// fake pgx.Tx) ---
+
+// TestSetDependenciesTxAcquiresAdvisoryLock pins the serialization contract:
+// the very first statement of a replace is the transaction-scoped advisory
+// lock keyed on taskID (same key domain as UpdateTask, int64 arg per issue
+// #527), so concurrent replaces of the same task serialize last-writer-wins
+// instead of merging sets or surfacing a raw 23505 (the MemoryTaskStore
+// holds a mutex around the whole replace).
+func TestSetDependenciesTxAcquiresAdvisoryLock(t *testing.T) {
+	tx := &fakeTx{row: &fakeExistsRow{exists: true}}
+	if err := setDependenciesTx(context.Background(), tx, "task-1", []string{"task-2", "task-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.stmts) == 0 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
+		t.Fatalf("first statement must be the advisory lock, got %v", tx.stmts)
+	}
+	if len(tx.args) == 0 || len(tx.args[0]) != 1 {
+		t.Fatalf("advisory lock must take exactly one argument, got %v", tx.args)
+	}
+	key, ok := tx.args[0][0].(int64)
+	if !ok {
+		t.Fatalf("advisory lock arg must be int64, got %T (%v)", tx.args[0][0], tx.args[0][0])
+	}
+	if key != advisoryLockKey("task-1") {
+		t.Fatalf("advisory lock key = %d, want advisoryLockKey(%q) = %d", key, "task-1", advisoryLockKey("task-1"))
+	}
+	// The replace body follows the lock: delete, then one insert (the
+	// duplicate dep is deduped before the insert).
+	if len(tx.stmts) != 3 ||
+		!strings.HasPrefix(tx.stmts[1], "DELETE FROM task_dependencies") ||
+		!strings.HasPrefix(tx.stmts[2], "INSERT INTO task_dependencies") {
+		t.Fatalf("unexpected statement order: %v", tx.stmts)
+	}
+	if tx.commits != 1 {
+		t.Fatalf("commits = %d, want 1", tx.commits)
+	}
+}
+
+func TestSetDependenciesTxUnknownTask(t *testing.T) {
+	// Failed exists probe: no delete/insert, no commit.
+	tx := &fakeTx{row: &fakeExistsRow{exists: false}}
+	if err := setDependenciesTx(context.Background(), tx, "ghost", []string{"task-2"}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown task = %v, want ErrTaskNotFound", err)
+	}
+	if len(tx.stmts) != 1 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
+		t.Fatalf("only the advisory lock may run for an unknown task, got %v", tx.stmts)
+	}
+	if tx.commits != 0 {
+		t.Fatalf("commits = %d, want 0", tx.commits)
+	}
+
+	// Advisory-lock failure aborts before the probe: no commit.
+	lockTx := &lockErrTx{err: errors.New("lock boom")}
+	if err := setDependenciesTx(context.Background(), lockTx, "task-1", nil); err == nil || !strings.Contains(err.Error(), "advisory lock") {
+		t.Fatalf("expected advisory-lock error, got %v", err)
+	}
+	if lockTx.commits != 0 {
+		t.Fatalf("commits = %d, want 0", tx.commits)
+	}
+}
