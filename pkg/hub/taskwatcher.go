@@ -914,6 +914,7 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	// still notifies exactly once, from the webhook.
 	mark := w.prNotified[dataKey]
 	var mergedEvent, openedEvent *PRLifecycleEvent
+	taskReview := false
 	switch {
 	case prMergedTransition(prev, info):
 		if !mark.Merged {
@@ -939,8 +940,17 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 			ev := prLifecycleEvent(repo, pr, info, "ready_for_review", "")
 			openedEvent = &ev
 		}
+		// Task lifecycle (issue #729): the same draft → ready flip means the
+		// task's work is up for review. Not gated on the Ready watermark
+		// (that gates notification only): a webhook that already announced
+		// the open leaves this a CAS no-op inside
+		// markTaskInReviewForPR, and vice versa.
+		taskReview = true
 	}
 	w.mu.Unlock()
+	if taskReview && w.hub != nil {
+		w.hub.markTaskInReviewForPR(ctx, repo, pr, info)
+	}
 	if changed || newETag != "" {
 		w.upsertPRCache(ctx, repo, pr)
 	}

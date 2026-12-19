@@ -41,7 +41,10 @@ const (
 )
 
 // TaskExternalRef links a submitted Task to the GitHub issue/PR it became.
-// PRNumber is 0 until a PR exists.
+// PRNumber is 0 until a PR exists: the pr_opened task lifecycle transition
+// (pkg/hub/tasklifecycle.go, issue #729) records it on the task when the PR
+// of its linked issue opens, which is also the transition that advances a
+// solving task to TaskStatusInReview.
 type TaskExternalRef struct {
 	Provider string `json:"provider"` // e.g. "github"
 	Number   int    `json:"number"`

@@ -318,14 +318,25 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	action := strings.ToLower(strings.TrimSpace(pr.Action))
 	prOpened := false
 	prReady := false
+	// taskReview is the task-lifecycle signal (issue #729): the PR is up for
+	// review (opened non-draft, or flipped out of draft). It is deliberately
+	// NOT gated on the notification watermarks — those gate the notify path,
+	// not the task bookkeeping — so the webhook and the poll both firing on
+	// the same open stay idempotent through the CAS guard inside
+	// applyPRReviewTransition instead.
+	taskReview := false
 	switch action {
 	case "opened":
-		if !info.Merged && !mark.Opened {
-			prOpened = true
+		if !info.Merged {
+			prOpened = !mark.Opened
+			// A draft PR is not yet up for review; its ready_for_review
+			// delivery (below) carries the signal.
+			taskReview = !info.Draft
 		}
 	case "ready_for_review":
-		if prev != nil && prev.Draft && !info.Draft && !mark.Ready {
-			prReady = true
+		if prev != nil && prev.Draft && !info.Draft {
+			prReady = !mark.Ready
+			taskReview = true
 		}
 	}
 	prMergedFired := prMergedTransition(prev, info) && !mark.Merged
@@ -360,6 +371,9 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	// Publishing sits outside the changed gate: in the poll-wins race the
 	// cached record may already equal the "opened" payload (changed ==
 	// false), yet the open itself was never announced and must still notify.
+	if taskReview && w.hub != nil {
+		w.hub.markTaskInReviewForPR(ctx, repo, pr.Number, info)
+	}
 	switch {
 	case prOpened:
 		w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, "opened", ""))
