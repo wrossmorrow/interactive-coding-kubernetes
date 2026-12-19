@@ -80,11 +80,15 @@ func (AllowAllAuthorizer) AuthorizeRepo(context.Context, string, string, string)
 // adminBypassAuthorizer wraps a scope-enforcing RepoAuthorizer so the
 // configured admin logins (Server.AuthAdminUsers, --auth-admin-users) resolve
 // every repo-scoped check locally as PermAdmin with zero GitHub collaborator
-// API calls (issue #721). It is the escape hatch during GitHub rate-limit
-// windows: a cold restart with empty authz caches keeps admin access even
-// when every live lookup would answer 403/429. Non-admin users pass through
-// to the inner authorizer unchanged. NewServer only wraps when repo-scope
-// enforcement is active, so AllowAll hubs are unaffected.
+// API calls (issue #721). The bypass is UNCONDITIONAL, not a
+// rate-limit-conditional fallback: configured admins get PermAdmin on every
+// repo at all times, even when GitHub is healthy and answers definitively.
+// It is primarily the escape hatch during GitHub rate-limit windows (a cold
+// restart with empty authz caches keeps admin access even when every live
+// lookup would answer 403/429), but admins are treated as fully trusted
+// principals. Non-admin users pass through to the inner authorizer unchanged.
+// NewServer only wraps when repo-scope enforcement is active, so AllowAll
+// hubs are unaffected.
 type adminBypassAuthorizer struct {
 	inner  RepoAuthorizer
 	admins map[string]bool
@@ -101,6 +105,33 @@ func (a adminBypassAuthorizer) AuthorizeRepo(ctx context.Context, username, owne
 	return a.inner.AuthorizeRepo(ctx, username, owner, repo)
 }
 
+// WrapAuthzAdmins returns authorizer wrapped so the configured admin logins
+// resolve every repo-scoped check locally as PermAdmin (issue #721). It is
+// the shared entry point for the admin bypass: NewServer applies it to the
+// hub HTTP/SSE surfaces, and callers that hand the same authorizer to other
+// surfaces (e.g. the Slack Socket Mode listener) use it so every surface
+// shares the rate-limit escape hatch. A nil authorizer, an AllowAll
+// authorizer, or an empty admin list returns the input unchanged.
+func WrapAuthzAdmins(authorizer RepoAuthorizer, adminUsers []string) RepoAuthorizer {
+	if authorizer == nil {
+		return authorizer
+	}
+	if _, ok := authorizer.(AllowAllAuthorizer); ok {
+		// Opt-out default: no repo-scope enforcement, nothing to bypass.
+		return authorizer
+	}
+	admins := make(map[string]bool, len(adminUsers))
+	for _, u := range adminUsers {
+		if u = strings.ToLower(strings.TrimSpace(u)); u != "" {
+			admins[u] = true
+		}
+	}
+	if len(admins) == 0 {
+		return authorizer
+	}
+	return adminBypassAuthorizer{inner: authorizer, admins: admins}
+}
+
 // Default TTLs for GitHubRepoAuthorizer results. Negative results
 // (PermNone) cache for NegativeTTL so a permission *grant* propagates
 // quickly while denials stay cheap.
@@ -112,6 +143,11 @@ const (
 	// defaultAuthzStaleGrace bounds how long a previously granted positive
 	// permission may be served when GitHub returns a rate-limit error.
 	defaultAuthzStaleGrace = time.Hour
+
+	// authzGrantPersistTimeout bounds the detached persisted-grant
+	// write-back so a wedged store cannot hang an AuthorizeRepo caller
+	// indefinitely (persistence errors are logged, never fatal).
+	authzGrantPersistTimeout = 10 * time.Second
 )
 
 // GitHubRepoAuthorizer resolves repository permissions against the GitHub
@@ -254,6 +290,13 @@ func (a *GitHubRepoAuthorizer) AuthorizeRepo(ctx context.Context, username, owne
 
 	perm, allow, rateLimited, evict := a.fetch(ctx, username, owner, repo)
 
+	// Pending persisted-grant write-back (issue #721), decided under
+	// a.mu below but executed after a.mu is released: a synchronous
+	// store round-trip under the lock would stall every other
+	// AuthorizeRepo call (including pure cache hits).
+	var persistGrant *state.AuthzGrant
+	var evictPersist bool
+
 	// Persisted-grant consult (issue #721): a rate-limited lookup on a cold
 	// (or expired) cache may fall back to the persisted positive grant
 	// within its stale-grace window. The lookup happens outside a.mu (it
@@ -310,28 +353,45 @@ func (a *GitHubRepoAuthorizer) AuthorizeRepo(ctx context.Context, username, owne
 		// positive grant on every confirmed lookup (the grace window
 		// rolls forward with each confirmation) and evict the row on a
 		// definitive, non-rate-limited denial so revocations converge.
-		// Persistence errors are logged, never fatal.
+		// Only the intent is collected here; the store I/O runs after
+		// a.mu.Unlock() below so a synchronous Postgres round-trip never
+		// holds the global lock.
 		if a.grants != nil {
 			if allow {
-				g := state.AuthzGrant{
+				persistGrant = &state.AuthzGrant{
 					Username:   username,
 					Owner:      owner,
 					Repo:       repo,
 					Permission: perm.String(),
 					StaleUntil: now.Add(defaultAuthzStaleGrace),
 				}
-				if err := a.grants.SaveAuthzGrant(ctx, g); err != nil {
-					log.Printf("authz: persisting grant for %s/%s (%s) failed: %v", owner, repo, username, err)
-				}
 			} else if evict {
-				if err := a.grants.DeleteAuthzGrant(ctx, username, owner, repo); err != nil {
-					log.Printf("authz: evicting grant for %s/%s (%s) failed: %v", owner, repo, username, err)
-				}
+				evictPersist = true
 			}
 		}
 	}
 	delete(a.inflight, key)
 	a.mu.Unlock()
+
+	// Execute the persisted-grant write-back OUTSIDE a.mu (issue
+	// #721): a synchronous store round-trip under the lock would stall
+	// every concurrent AuthorizeRepo call, including pure cache hits. It
+	// also runs on a detached, short-timeout context so a caller
+	// disconnect (request ctx cancelled) cannot cancel the grant write.
+	// Persistence errors are logged, never fatal.
+	if persistGrant != nil || evictPersist {
+		persistCtx, cancel := context.WithTimeout(context.Background(), authzGrantPersistTimeout)
+		var err error
+		if persistGrant != nil {
+			err = a.grants.SaveAuthzGrant(persistCtx, *persistGrant)
+		} else {
+			err = a.grants.DeleteAuthzGrant(persistCtx, username, owner, repo)
+		}
+		cancel()
+		if err != nil {
+			log.Printf("authz: persisting grant for %s/%s (%s) failed: %v", owner, repo, username, err)
+		}
+	}
 
 	c.perm, c.allow = perm, allow
 	close(c.done)
@@ -413,7 +473,11 @@ func (a *GitHubRepoAuthorizer) fetch(ctx context.Context, username, owner, repo 
 	// A malformed body leaves Permission empty, which maps to PermNone.
 	_ = json.Unmarshal(body, &out)
 	perm = mapGitHubRepoPermission(out.Permission)
-	return perm, perm != PermNone, false, perm == PermNone
+	// An explicit "none" is the only definitive denial in a 200; unknown
+	// or unparseable permission strings (malformed/truncated bodies,
+	// GHEC custom repository-role strings) say nothing about the user
+	// and must not evict a persisted grant (issue #721).
+	return perm, perm != PermNone, false, strings.EqualFold(strings.TrimSpace(out.Permission), "none")
 }
 
 // mapGitHubRepoPermission maps GitHub's permission strings:

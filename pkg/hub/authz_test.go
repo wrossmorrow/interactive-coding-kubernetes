@@ -614,6 +614,45 @@ func TestAuthzPersistedGrantWriteBackAndEviction(t *testing.T) {
 			}
 		})
 	}
+	t.Run("keeps grant on non-definitive 200 bodies", func(t *testing.T) {
+		// Issue #721 review fix: only an explicit "none" is a definitive
+		// 200 denial. A malformed/truncated body or an unknown (e.g.
+		// GHEC custom repository-role) permission string says nothing
+		// about the user and must NOT evict the persisted grant.
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "malformed body", body: `not json at all`},
+			{name: "empty permission", body: `{}`},
+			{name: "unknown custom role", body: `{"permission":"custom-ghec-role"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				f := newAuthzFakeGitHub(t)
+				f.mu.Lock()
+				f.status, f.permBody = http.StatusOK, `{"permission":"read"}`
+				f.mu.Unlock()
+				grants := state.NewMemoryAuthzGrantStore()
+				const ttl = 30 * time.Millisecond
+				a := hub.NewGitHubRepoAuthorizer(&authzFakeTokens{token: "ghs_test"}, f.server.URL, ttl, time.Second)
+				a.SetAuthzGrants(grants)
+				if _, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); !ok {
+					t.Fatal("seed AuthorizeRepo = ok=false, want true")
+				}
+				time.Sleep(ttl + 15*time.Millisecond)
+				f.mu.Lock()
+				f.permBody = tc.body
+				f.mu.Unlock()
+				if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermNone || ok {
+					t.Fatalf("unmapped AuthorizeRepo = (%v, %v), want (PermNone, false)", perm, ok)
+				}
+				if _, ok, _ := grants.LookupAuthzGrant(context.Background(), "alice", "o", "r"); !ok {
+					t.Fatal("persisted grant evicted by a non-definitive 200 body")
+				}
+			})
+		}
+	})
 	t.Run("keeps grant on non-rate-limited 403", func(t *testing.T) {
 		t.Parallel()
 		f := newAuthzFakeGitHub(t)
@@ -640,4 +679,157 @@ func TestAuthzPersistedGrantWriteBackAndEviction(t *testing.T) {
 			t.Fatal("grant evicted by a non-definitive 403 denial")
 		}
 	})
+}
+
+// blockingAuthzGrantStore parks the persisted-grant save for one user on a
+// gate so tests can observe the authorizer while a store write is in
+// flight; every other key saves immediately.
+type blockingAuthzGrantStore struct {
+	mu          sync.Mutex
+	byKey       map[string]state.AuthzGrant
+	blockUser   string
+	entered     chan struct{}
+	onceEntered sync.Once
+	release     chan struct{}
+	saveCtx     context.Context
+}
+
+func (s *blockingAuthzGrantStore) LookupAuthzGrant(_ context.Context, username, owner, repo string) (state.AuthzGrant, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.byKey[username+"|"+owner+"/"+repo]
+	return g, ok, nil
+}
+
+func (s *blockingAuthzGrantStore) SaveAuthzGrant(ctx context.Context, g state.AuthzGrant) error {
+	s.mu.Lock()
+	park := g.Username == s.blockUser
+	s.saveCtx = ctx
+	s.mu.Unlock()
+	if park {
+		s.onceEntered.Do(func() { close(s.entered) })
+		<-s.release
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.byKey[g.Username+"|"+g.Owner+"/"+g.Repo] = g
+	return nil
+}
+
+func (s *blockingAuthzGrantStore) DeleteAuthzGrant(_ context.Context, username, owner, repo string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.byKey, username+"|"+owner+"/"+repo)
+	return nil
+}
+
+func (s *blockingAuthzGrantStore) Close() error { return nil }
+
+// TestAuthzGrantWriteBackOutsideLockAndDetached verifies the review fixes
+// for the persisted-grant write-back: the store I/O runs after a.mu is
+// released (a concurrent lookup for another key is not stalled behind an
+// in-flight save), and the write uses a detached context so a caller
+// disconnect cannot cancel it.
+func TestAuthzGrantWriteBackOutsideLockAndDetached(t *testing.T) {
+	t.Parallel()
+	f := newAuthzFakeGitHub(t)
+	store := &blockingAuthzGrantStore{
+		byKey:     map[string]state.AuthzGrant{},
+		blockUser: "alice",
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	a := hub.NewGitHubRepoAuthorizer(&authzFakeTokens{token: "ghs_test"}, f.server.URL, time.Minute, time.Second)
+	a.SetAuthzGrants(store)
+
+	// Alice's confirmed lookup parks inside the (blocking) save.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = a.AuthorizeRepo(ctx, "alice", "o", "r1")
+	}()
+	select {
+	case <-store.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("persisted-grant save never started")
+	}
+
+	// The caller's disconnect must not cancel the persisted write: the
+	// store received a detached context.
+	cancel()
+	store.mu.Lock()
+	saveCtx := store.saveCtx
+	store.mu.Unlock()
+	if saveCtx == nil || saveCtx.Err() != nil {
+		t.Fatal("persist context is the caller's cancelled context; want a detached context")
+	}
+
+	// A concurrent lookup for a different key must not be stalled by the
+	// in-flight write-back (no global-lock hold across store I/O).
+	bobDone := make(chan struct{})
+	go func() {
+		defer close(bobDone)
+		_, _ = a.AuthorizeRepo(context.Background(), "bob", "o", "r2")
+	}()
+	select {
+	case <-bobDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent AuthorizeRepo blocked behind the persisted-grant write-back")
+	}
+
+	// Release the gate; everything completes and the grant is saved.
+	close(store.release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("alice AuthorizeRepo did not return after the gate released")
+	}
+	store.mu.Lock()
+	_, ok := store.byKey["alice|o/r1"]
+	store.mu.Unlock()
+	if !ok {
+		t.Fatal("grant not saved after the gate released")
+	}
+}
+
+// TestWrapAuthzAdmins covers the shared admin-bypass wrapper: nil,
+// AllowAll, and empty admin lists pass through unchanged; a real authorizer
+// with configured admins resolves admin logins locally and passes everyone
+// else through.
+func TestWrapAuthzAdmins(t *testing.T) {
+	t.Parallel()
+	if got := hub.WrapAuthzAdmins(nil, []string{"root"}); got != nil {
+		t.Fatalf("WrapAuthzAdmins(nil) = %v, want nil", got)
+	}
+	allowAll := hub.AllowAllAuthorizer{}
+	if got := hub.WrapAuthzAdmins(allowAll, []string{"root"}); got != allowAll {
+		t.Fatalf("WrapAuthzAdmins(AllowAll) = %v, want unchanged AllowAll", got)
+	}
+	inner := &authzCountingInner{}
+	if got := hub.WrapAuthzAdmins(inner, []string{"  "}); got != inner {
+		t.Fatalf("WrapAuthzAdmins(empty admins) = %v, want the input authorizer", got)
+	}
+	a := hub.WrapAuthzAdmins(inner, []string{"Root"})
+	if perm, ok := a.AuthorizeRepo(context.Background(), "ROOT", "o", "r"); perm != hub.PermAdmin || !ok {
+		t.Fatalf("admin AuthorizeRepo = (%v, %v), want (PermAdmin, true)", perm, ok)
+	}
+	if inner.calls != 0 {
+		t.Fatalf("inner calls for admin = %d, want 0", inner.calls)
+	}
+	if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermRead || !ok {
+		t.Fatalf("non-admin AuthorizeRepo = (%v, %v), want passthrough", perm, ok)
+	}
+	if inner.calls != 1 {
+		t.Fatalf("inner calls for non-admin = %d, want 1", inner.calls)
+	}
+}
+
+// authzCountingInner is a passthrough RepoAuthorizer counting calls.
+type authzCountingInner struct{ calls int }
+
+func (c *authzCountingInner) AuthorizeRepo(context.Context, string, string, string) (hub.RepoPermission, bool) {
+	c.calls++
+	return hub.PermRead, true
 }

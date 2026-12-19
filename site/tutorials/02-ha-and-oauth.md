@@ -66,7 +66,11 @@ Prerequisites, enforced at startup:
 `SESSION_AUTH_ADMIN_USERS` (flag `--auth-admin-users`) lists
 comma-separated GitHub logins that keep the admin escapes: read/write of
 repo-less sessions they did not create, plus the admin-only surfaces
-listed above. `SLACK_USER_MAP` (flag `--slack-user-map`, e.g.
+listed above. While repo scope is enforced, these logins also resolve
+every repo-scoped permission check **unconditionally** to admin (every
+repo, all the time, on the hub API and the Slack listener) without any
+GitHub collaborator API call — they are fully trusted principals and stay
+online during GitHub rate-limit windows. `SLACK_USER_MAP` (flag `--slack-user-map`, e.g.
 `U0123ABC:alice,U0456DEF:bob`) maps Slack member IDs to GitHub logins —
 required for repo-scope enforcement on the Slack listener and for
 `@login` attribution on `/solve`/`/fix`; malformed entries fail startup.
