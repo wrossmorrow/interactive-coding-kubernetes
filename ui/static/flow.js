@@ -1073,9 +1073,24 @@ function mountFlowChrome(box) {
   // re-fetches (repo= is a server-side filter, issue #711); changing the
   // window/sort selects re-renders without a refetch.
   flowRepoSel.onchange = () => {
-    flowState.repo = flowRepoSel.value;
+    const prevRepo = flowState.repo;
+    const nextRepo = flowRepoSel.value;
+    flowState.repo = nextRepo;
     store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
-    void loadBoard();
+    void loadBoard({
+      onFailOpen: () => {
+        // Issue #716 review: the repo-switch fetch failed open on a mounted
+        // Flow view, so the canvas still shows the PREVIOUS repo's DAG.
+        // Revert the select and flowState back to it (unless a newer switch
+        // superseded this one) and surface the error instead of leaving
+        // select/state/canvas diverged.
+        if (flowState.repo !== nextRepo) return;
+        flowState.repo = prevRepo;
+        store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
+        if (flowRepoSel) flowRepoSel.value = prevRepo;
+        toast(`Repo switch failed — staying on the previous repo (not "${nextRepo}").`, "error");
+      },
+    });
   };
   repoWrap.append(flowRepoSel);
   const winWrap = el("label", "board-filter-item");

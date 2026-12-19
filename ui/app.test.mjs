@@ -6477,6 +6477,127 @@ test("switching Factory→Flow with a failing initial Flow fetch still renders t
     "flow chrome mounts on the error path too");
 });
 
+test("flow repo switch failure reverts select/flowState with an error toast and keeps the mounted DAG", async () => {
+  // Issue #716 review: a user-initiated repo switch whose fetch fails open
+  // must not leave the select/localStorage on the new repo while the canvas
+  // still shows the old repo's DAG — revert the select + flowState and toast.
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      // Flow fetches /api/board with repo= only when a repo is selected.
+      if (boardQuery(url).get("repo") === "beta/repo") return { __fail: 500 };
+      return flowBoardFixture();
+    },
+  });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  const sel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+
+  sel.value = "beta/repo";
+  sel.onchange();
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "error toast" });
+
+  assert.equal(vm.runInContext("flowState.repo", env.context), "all", "flowState reverts to the mounted repo");
+  assert.equal(sel.value, "all", "repo select reverts to the mounted repo");
+  assert.equal(JSON.parse(env.storage.get("piworkbench.flowState")).repo, "all", "reverted selection persists");
+  assert.ok(textTree(env.element("#toast-stack")).includes("beta/repo"), "toast names the failed repo");
+  assert.ok(flowNodeEls(env).length >= 1, "the mounted DAG stays mounted");
+  assert.ok(!textTree(env.element("#flow-view")).includes("Board unavailable"), "no error state wipes the DAG");
+});
+
+test("a superseded flow repo switch neither reverts nor toasts", async () => {
+  // A→B→C in one tick: B's fetch fails only after C superseded it, so the
+  // stale guard in loadBoard must drop B silently; only C's (current) switch
+  // toasts — and reverts back to its own previous repo (B).
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      const repo = boardQuery(url).get("repo");
+      if (repo === "beta/repo" || repo === "alpha/repo") return { __fail: 500 };
+      return flowBoardFixture();
+    },
+  });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  const sel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+
+  sel.value = "beta/repo";
+  sel.onchange();
+  sel.value = "alpha/repo";
+  sel.onchange();
+  await new Promise((r) => setTimeout(r, 80)); // let both failing fetches settle
+
+  assert.equal(vm.runInContext("flowState.repo", env.context), "beta/repo",
+    "only the current switch reverts — back to its own previous repo (B), not A");
+  assert.equal(sel.value, "beta/repo");
+  const toasts = findChildrenByClass(env.element("#toast-stack"), "toast");
+  assert.equal(toasts.length, 1, "exactly one revert toast (from the current switch, not the superseded one)");
+  assert.ok(textTree(env.element("#toast-stack")).includes("alpha/repo"), "the toast belongs to the current switch");
+});
+
+test("factory repo/state filter switch failure reverts selects, persisted filters and toasts", async () => {
+  // Factory parity for the Flow repo-switch revert: a failed server-filter
+  // switch must roll boardFilters/selects back to the mounted payload and
+  // surface an error toast instead of diverging silently.
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("repo") === "beta/repo" || q.get("state") === "open") return { __fail: 500 };
+      return boardFilterCardsResponse();
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+  const { state, repo } = filterBarSelects(env);
+
+  // Repo switch fails open → revert.
+  repo.value = "beta/repo";
+  repo._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "repo-switch error toast" });
+  assert.equal(repo.value, "all", "repo select reverts after a failed switch");
+  assert.equal(storageBoardFilters(env).repo, "all", "reverted repo persists");
+  assert.equal(boardCardEls(env).length, 3, "the mounted cards stay mounted");
+  assert.ok(!textTree(env.element("#board")).includes("Board unavailable"), "no error state wipes the board");
+
+  // State switch fails open → revert too.
+  state.value = "active";
+  state._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 2, { what: "state-switch error toast" });
+  assert.equal(state.value, "all", "state select reverts after a failed switch");
+  assert.equal(storageBoardFilters(env).state, "all", "reverted state persists");
+  assert.equal(boardCardEls(env).length, 3, "the mounted cards stay mounted after the state revert");
+  assert.ok(textTree(env.element("#toast-stack")).includes("reverted"), "revert toasts are surfaced");
+});
+
+test("client-only search with 0 matches on a partial page shows the partial-page hint + qualified header", async () => {
+  // Issue #716 review: client-only filters (search/buckets) only scan loaded
+  // pages, so with has_more a definitive "No tasks match..." + "0 of 50"
+  // would be dishonest. Annotate the copy and qualify the header — without
+  // auto-fetching pages.
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+  const { search } = filterBarSelects(env);
+  const callsBefore = env.boardCalls();
+
+  search.value = "no-such-thing";
+  search._fire("input");
+  await waitFor(() => boardCardEls(env).length === 0, { what: "no matches on the loaded page" });
+
+  const text = textTree(env.element("#board"));
+  assert.ok(text.includes("No tasks match the active filters."), "keeps the base empty-state copy");
+  assert.ok(text.includes("Only loaded pages were checked — click Load more for remaining cards."),
+    "partial-page hint appended when has_more");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more stays available for the remaining pages");
+  assert.equal(boardTitle(env), "factory — 0 of 50 loaded (60 total)", "header qualifies the loaded-page denominator");
+  assert.equal(env.boardCalls(), callsBefore, "no auto-fetching of pages for client-only filters");
+});
+
 test("Load more re-renders the chrome: appended repos join the select, standalone toggle appears", async () => {
   const standaloneCard = { repo: "beta/repo", issue_number: 0, issue: null, pr_number: 0, pr: null, checks: [], main_build: null, policy: null, sessions: [{ session_id: "solo1", session_name: "solo", session_kind: "interactive", status: "active", started_at: "2025-01-01T00:00:00Z", updated_at: "", ended_at: "" }], stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 } };
   const env = await bootApp({
