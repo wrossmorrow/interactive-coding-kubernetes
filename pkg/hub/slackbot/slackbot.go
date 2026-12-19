@@ -1317,7 +1317,7 @@ func submitSuffix(sub hub.PlannerDraftSubmission) string {
 	switch {
 	case sub.BlockedBy != "":
 		// Dependency gate (issue #732) refused the /solve re-dispatch: name the blockers.
-		b.WriteString(" \u00b7 \u26a0\ufe0f /solve blocked \u2014 deps not done: " + sub.BlockedBy + "; re-run !submit after they close")
+		b.WriteString(" \u00b7 \u26a0\ufe0f /solve blocked \u2014 deps not done: " + slackEscape(sub.BlockedBy) + "; re-run !submit after they close")
 	case sub.Reused:
 		b.WriteString(" \u00b7 already submitted")
 		if sub.Solve {

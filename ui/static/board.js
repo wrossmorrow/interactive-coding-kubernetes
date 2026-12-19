@@ -2452,7 +2452,10 @@ async function submitTaskBatch(batch, i, { solve, queueSolve }) {
   // in flight, and the chip must key to the submitted row (issue #713
   // review). refreshDraftBatchState repaints from the batch maps, so it is
   // safe against the moved selection.
-  batch.submitted.set(i, { n: sub.issue_number, mode: sub.solve ? "solve" : sub.queued ? "queued" : blocked ? "blocked" : "", blocked });
+  // blocked wins the ternary over queued/solve: a blocked re-dispatch can
+  // carry queued=true from the prior dispatch (sub.Queued initialized from
+  // prior.QueuedDispatched), and must still chip as blocked (#737 review).
+  batch.submitted.set(i, { n: sub.issue_number, mode: blocked ? "blocked" : sub.solve ? "solve" : sub.queued ? "queued" : "", blocked });
   refreshDraftBatchState();
   // Blocked re-dispatch (issue #732): keep the modal open so the inline blocker message is seen.
   if (blocked) return sub;

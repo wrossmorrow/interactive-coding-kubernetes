@@ -2526,7 +2526,9 @@ func TestBangSubmitReportsBlockedRedispatch(t *testing.T) {
 	_ = th.Put(context.Background(), "sess-8", "C1", "888.111")
 	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
 	l.drafts = &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
-		{Title: "Target", IssueNumber: 8, HTMLURL: "https://github.com/o/r/issues/8", Reused: true, BlockedBy: `task-dep ("Dep", submitted)`},
+		// BlockedBy embeds raw task titles: markup in a title must be escaped
+		// before it reaches the Slack message (#737 review).
+		{Title: "Target", IssueNumber: 8, HTMLURL: "https://github.com/o/r/issues/8", Reused: true, BlockedBy: `task-dep ("<!channel>", submitted)`},
 	}}
 	drive(t, l, "events_api", "e-submit-blocked", eventsAPI(messageEvent{
 		User: "U1", Channel: "C1", ThreadTS: "888.111", TS: "888.112", Text: "!submit solve",
@@ -2534,7 +2536,10 @@ func TestBangSubmitReportsBlockedRedispatch(t *testing.T) {
 	waitFor(t, "blocked summary reply", func() bool {
 		for _, p := range slack.snapshot() {
 			if p.ThreadTS == "888.111" && strings.Contains(p.Text, "/solve blocked") && strings.Contains(p.Text, "task-dep") {
-				return true
+				if strings.Contains(p.Text, "<!channel>") {
+					return false // raw markup leaked into the message
+				}
+				return strings.Contains(p.Text, "&lt;!channel&gt;")
 			}
 		}
 		return false
