@@ -963,6 +963,28 @@ func TestBoardPollTwoWatchersClaimSplit(t *testing.T) {
 	}
 }
 
+// fakeClock is a mutex-guarded test clock: tests advance it deterministically
+// instead of sleeping against wall time (the orphan-claim test's freshness
+// window is only 2xinterval wide and races the real clock under -race load).
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock(t time.Time) *fakeClock { return &fakeClock{t: t} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
 // TestBoardPollOrphanRepoStopsBeingClaimed is the orphan-repo case for claim
 // scoping (the #202 regression): a repo row that exists in the shared store
 // but in no replica's repo set (registered here directly, as a row left over
@@ -981,6 +1003,12 @@ func TestBoardPollOrphanRepoStopsBeingClaimed(t *testing.T) {
 	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
 
 	shared := state.NewMemoryBoardCacheStore()
+	// Deterministic timing: one fake clock drives both the store's
+	// registration stamps and the watcher's claim deadline, so the freshness
+	// window (2 intervals) can be outwaited by advancing it instead of racing
+	// wall time under -race/-shuffle load.
+	fakeClock := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	shared.SetClock(fakeClock.Now)
 	// An orphan row from a config that no longer exists: no watcher's repo
 	// set contains o/orphan, so nothing will ever re-register it.
 	if err := shared.RegisterRepos(context.Background(), []string{"o/orphan"}); err != nil {
@@ -988,7 +1016,7 @@ func TestBoardPollOrphanRepoStopsBeingClaimed(t *testing.T) {
 	}
 	f := newFakeBoardFetcher()
 	interval := 15 * time.Millisecond
-	w := hub.NewTaskWatcher(srv, f, interval, hub.WithBoardCache(shared))
+	w := hub.NewTaskWatcher(srv, f, interval, hub.WithBoardCache(shared), hub.WithClock(fakeClock.Now))
 
 	// First sweep: o/keep is claimed from the repo set; o/orphan's fresh
 	// registration is also due, so it is claimed and polled exactly once
@@ -1000,7 +1028,7 @@ func TestBoardPollOrphanRepoStopsBeingClaimed(t *testing.T) {
 
 	// Outwait the registration freshness window (2 intervals) with margin,
 	// so the orphan row is due but its registration is stale.
-	time.Sleep(150 * time.Millisecond)
+	fakeClock.Advance(200 * time.Millisecond)
 
 	w.PollOnce(context.Background())
 

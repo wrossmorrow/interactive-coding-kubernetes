@@ -35,6 +35,11 @@ type TaskWatcher struct {
 	boardPollWorkers int
 	notFoundTTL      time.Duration
 
+	// nowFn supplies the watcher's notion of "now" for the claim deadline in
+	// claimDueRepos. Defaults to time.Now (NewTaskWatcher); tests inject a fake
+	// clock via WithClock. A nil value also falls back to time.Now.
+	nowFn func() time.Time
+
 	mu          sync.Mutex
 	etags       map[string]string
 	terminal    map[string]bool
@@ -178,6 +183,14 @@ func WithBoardCache(store state.BoardCacheStore) TaskWatcherOption {
 	return func(w *TaskWatcher) { w.boardCache = store }
 }
 
+// WithClock replaces the watcher's clock (used for the claim deadline in
+// claimDueRepos). A nil fn restores the default (time.Now). Tests inject a
+// fake clock so registration-freshness timing is deterministic instead of
+// wall-clock dependent.
+func WithClock(fn func() time.Time) TaskWatcherOption {
+	return func(w *TaskWatcher) { w.nowFn = fn }
+}
+
 // WithWebhookBroadcastDebounce sets the trailing-edge coalescing window for
 // webhook-originated board_updated broadcasts: an event burst produces one
 // SSE notification per window instead of one per delivery. d <= 0 disables
@@ -198,6 +211,7 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		hub:                hub,
 		fetcher:            wrapped,
 		interval:           interval,
+		nowFn:              time.Now,
 		maxAge:             14 * 24 * time.Hour,
 		boardPollWorkers:   defaultBoardPollWorkers,
 		notFoundTTL:        defaultNotFoundCacheTTL,
@@ -240,7 +254,19 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 	if w.boardPollWorkers <= 0 {
 		w.boardPollWorkers = defaultBoardPollWorkers
 	}
+	if w.nowFn == nil {
+		w.nowFn = time.Now
+	}
 	return w
+}
+
+// clockedNow returns the watcher's current time, falling back to time.Now
+// when no clock was configured (the default).
+func (w *TaskWatcher) clockedNow() time.Time {
+	if w.nowFn == nil {
+		return time.Now()
+	}
+	return w.nowFn()
 }
 
 // Start launches the periodic board poller loop and returns a stop function.

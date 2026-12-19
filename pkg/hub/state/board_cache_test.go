@@ -224,6 +224,88 @@ func TestMemoryBoardCacheStoreZeroValue(t *testing.T) {
 
 // ---------- Work claiming (RegisterRepos / ClaimDueRepo) ----------
 
+func TestMemoryBoardCacheStoreSetClock(t *testing.T) {
+	ctx := context.Background()
+	fake := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	store := NewMemoryBoardCacheStore()
+	// Default (no clock set): registration timestamps come from the real
+	// clock and are approximately now.
+	pre := time.Now().Add(-time.Minute)
+	if err := store.RegisterRepos(ctx, []string{"o/real"}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Repos) != 1 || !snap.Repos[0].RegisteredAt.After(pre) {
+		t.Fatalf("default clock: RegisteredAt = %v, want approximately time.Now", snap.Repos[0].RegisteredAt)
+	}
+
+	// With a clock installed: RegisterRepos and the changedAt stamps use it.
+	store.SetClock(func() time.Time { return fake })
+	if err := store.RegisterRepos(ctx, []string{"o/fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo(ctx, RepoCacheRecord{Repo: "o/fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertIssue(ctx, IssueCacheRecord{Repo: "o/fake", Number: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPR(ctx, PRCacheRecord{Repo: "o/fake", Number: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdatePR(ctx, "o/fake", 2, func(existing *PRCacheRecord) PRCacheRecord {
+		if existing == nil {
+			t.Fatal("UpdatePR: expected the upserted row")
+		}
+		return PRCacheRecord{Repo: "o/fake", Number: 2}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Repos) != 2 {
+		t.Fatalf("snapshot repos = %d, want 2", len(snap.Repos))
+	}
+	for _, rec := range snap.Repos {
+		if rec.Repo != "o/fake" {
+			continue
+		}
+		if !rec.RegisteredAt.Equal(fake) || !rec.ChangedAt.Equal(fake) {
+			t.Fatalf("injected clock: RegisteredAt = %v, ChangedAt = %v, want both %v", rec.RegisteredAt, rec.ChangedAt, fake)
+		}
+	}
+	for _, rec := range snap.Issues {
+		if !rec.FetchedAt.IsZero() {
+			// Sanity: the store must not have rewritten the payload timestamps.
+			t.Fatalf("issue payload mutated: %+v", rec)
+		}
+	}
+	if len(snap.PRs) != 1 || len(snap.Issues) != 1 {
+		t.Fatalf("snapshot = prs %d issues %d, want 1/1", len(snap.PRs), len(snap.Issues))
+	}
+
+	// Nil clock restores the real-clock default.
+	store.SetClock(nil)
+	pre = time.Now().Add(-time.Minute)
+	if err := store.RegisterRepos(ctx, []string{"o/again"}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range snap.Repos {
+		if rec.Repo == "o/again" && !rec.RegisteredAt.After(pre) {
+			t.Fatalf("nil clock: RegisteredAt = %v, want approximately time.Now", rec.RegisteredAt)
+		}
+	}
+}
+
 func TestMemoryBoardCacheRegisterReposIdempotent(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryBoardCacheStore()

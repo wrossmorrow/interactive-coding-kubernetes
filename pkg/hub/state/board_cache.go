@@ -208,6 +208,29 @@ type MemoryBoardCacheStore struct {
 	repoChangedAt map[string]time.Time
 	issueChanged  map[string]time.Time
 	prChanged     map[string]time.Time
+	// clock, when set, replaces time.Now for the store-assigned timestamps
+	// (RegisteredAt in RegisterRepos, the changedAt stamps). nil = time.Now.
+	// Immutable after construction for production; tests inject a fake clock
+	// to make registration-freshness timing deterministic.
+	clock func() time.Time
+}
+
+// SetClock installs a clock replacement for the store-assigned timestamps
+// (RegisteredAt in RegisterRepos and the changedAt stamps). A nil fn restores
+// the default (time.Now). The zero value is ready to use without it.
+func (m *MemoryBoardCacheStore) SetClock(fn func() time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clock = fn
+}
+
+// now returns the current time from the injected clock, falling back to
+// time.Now when no clock is set (the default). Callers must hold m.mu.
+func (m *MemoryBoardCacheStore) now() time.Time {
+	if m.clock != nil {
+		return m.clock()
+	}
+	return time.Now()
 }
 
 // NewMemoryBoardCacheStore creates an empty in-memory board cache store.
@@ -308,7 +331,7 @@ func (m *MemoryBoardCacheStore) UpsertRepo(_ context.Context, rec RepoCacheRecor
 	if m.repoChangedAt == nil {
 		m.repoChangedAt = map[string]time.Time{}
 	}
-	m.repoChangedAt[key] = time.Now()
+	m.repoChangedAt[key] = m.now()
 	return nil
 }
 
@@ -370,7 +393,7 @@ func (m *MemoryBoardCacheStore) RegisterRepos(_ context.Context, repos []string)
 	if m.repos == nil {
 		m.repos = map[string]RepoCacheRecord{}
 	}
-	now := time.Now()
+	now := m.now()
 	for _, r := range repos {
 		r = strings.TrimSpace(r)
 		if r == "" {
@@ -442,7 +465,7 @@ func (m *MemoryBoardCacheStore) UpsertIssue(_ context.Context, rec IssueCacheRec
 	if m.issueChanged == nil {
 		m.issueChanged = map[string]time.Time{}
 	}
-	m.issueChanged[key] = time.Now()
+	m.issueChanged[key] = m.now()
 	return nil
 }
 
@@ -463,7 +486,7 @@ func (m *MemoryBoardCacheStore) UpsertPR(_ context.Context, rec PRCacheRecord) e
 	if m.prChanged == nil {
 		m.prChanged = map[string]time.Time{}
 	}
-	m.prChanged[key] = time.Now()
+	m.prChanged[key] = m.now()
 	return nil
 }
 
@@ -493,7 +516,7 @@ func (m *MemoryBoardCacheStore) UpdatePR(_ context.Context, repo string, number 
 	if m.prChanged == nil {
 		m.prChanged = map[string]time.Time{}
 	}
-	m.prChanged[key] = time.Now()
+	m.prChanged[key] = m.now()
 	return nil
 }
 
