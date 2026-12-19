@@ -99,10 +99,12 @@ func issueClosedTransition(prev, next *IssueInfo) bool {
 // markTaskInReviewForPR is the pr_opened half of the lifecycle (issue
 // #729): resolve (repo, prNumber) back to the task owning the PR's linked
 // issue and record the PR on it, flipping solving → in_review. Resolution
-// sources, in order: the session metadata the hub auto-links PRs to
-// (a session whose PRNumber is prNumber and IssueNumber is the task's
-// issue), then the head-branch/body stitch bot/issue-<N> shared with the
-// notify path (stitchIssueNumber). A PR with no resolvable issue is left
+// sources: the head-branch/body stitch bot/issue-<N> shared with the notify
+// path (stitchIssueNumber) — resolved first because it needs no store scan
+// and every task PR carries the branch stitch — falling back to the session
+// metadata the hub auto-links PRs to (a session whose PRNumber is prNumber
+// and IssueNumber is the task's issue) for renamed branches and bodies
+// without a closing keyword. A PR with no resolvable issue is left
 // alone (the task stays solving) — resolveTaskForPR returning nil is a
 // normal outcome, not an error.
 //
@@ -165,25 +167,42 @@ func applyPRReviewTransition(t *state.Task, prNumber int) bool {
 }
 
 // resolveTaskForPR is the PR → task reverse lookup (issue #729): the
-// candidate issue numbers are gathered from the session metadata the hub
-// auto-links PRs to and from the PR's own head-branch/body stitch, then the
-// first candidate that resolves to a task via the store's LookupByIssueRef
-// wins. nil means "no task owns this PR".
+// head-branch/body stitch and the session metadata the hub auto-links PRs
+// to are both tried, and the first candidate issue that resolves to a task
+// via the store's LookupByIssueRef wins. nil means "no task owns this PR".
+//
+// The stitch runs first: it reads the PR payload alone, while the session
+// fallback needs s.state.List — a full scan of every session row on the
+// Postgres store (review feedback on #739). Task PRs always carry the
+// bot/issue-<N> branch stitch, so the common case never pays the scan; the
+// List only runs for PRs the stitch cannot resolve (renamed branch and a
+// body without a closing keyword). The sources agree on the task's issue
+// number, so the order only matters for resolution cost.
 func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) *state.Task {
 	if repo == "" || prNumber <= 0 {
 		return nil
 	}
-	candidates := make([]int, 0, 2)
-	seen := map[int]bool{}
-	add := func(n int) {
-		if n > 0 && !seen[n] {
-			seen[n] = true
-			candidates = append(candidates, n)
+	lookup := func(n int) *state.Task {
+		if n <= 0 {
+			return nil
 		}
+		task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, n)
+		if err != nil {
+			if !errors.Is(err, state.ErrTaskNotFound) {
+				log.Printf("task lifecycle: lookup task for PR #%d (issue #%d): %v", prNumber, n, err)
+			}
+			return nil
+		}
+		return task
 	}
-	// 1. Session metadata: the hub auto-links a PR to the session whose
-	// branch matches it (PRAutoLinked, pkg/hub/ingest.go), and that session
-	// carries the issue number its work came from.
+	// 1. The head-branch stitch bot/issue-<N> (issue #553), falling back to
+	// a Closes/Fixes/Resolves #N line in the PR body.
+	if task := lookup(stitchIssueNumber(info)); task != nil {
+		return task
+	}
+	// 2. Session metadata fallback: the hub auto-links a PR to the session
+	// whose branch matches it (PRAutoLinked, pkg/hub/ingest.go), and that
+	// session carries the issue number its work came from.
 	if s.state != nil {
 		metas, err := s.state.List(ctx)
 		if err != nil {
@@ -199,22 +218,11 @@ func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int
 				if r := strings.TrimSpace(m.Repo); r != "" && r != repo {
 					continue
 				}
-				add(m.IssueNumber)
+				if task := lookup(m.IssueNumber); task != nil {
+					return task
+				}
 			}
 		}
-	}
-	// 2. The head-branch stitch bot/issue-<N> (issue #553), falling back to
-	// a Closes/Fixes/Resolves #N line in the PR body.
-	add(stitchIssueNumber(info))
-	for _, n := range candidates {
-		task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, n)
-		if err != nil {
-			if !errors.Is(err, state.ErrTaskNotFound) {
-				log.Printf("task lifecycle: lookup task for PR #%d (issue #%d): %v", prNumber, n, err)
-			}
-			continue
-		}
-		return task
 	}
 	return nil
 }

@@ -947,6 +947,17 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 		// markTaskInReviewForPR, and vice versa.
 		taskReview = true
 	}
+	// Self-heal backstop for the task lifecycle (issue #729): the flip above
+	// is the only transition the poll observes, so an "opened" webhook that
+	// was lost (or dropped by the webhook stale-cache guard) would leave the
+	// task in solving forever — a first-seen open non-draft PR is
+	// indistinguishable from settled state for notification purposes, but
+	// the CAS-guarded task signal is idempotent and side-effect-free, so
+	// firing it opportunistically on a first-seen observation lets the
+	// transition self-heal without any restart notification storm.
+	if !taskReview && prev == nil && prReadyForReviewObservation(info) {
+		taskReview = true
+	}
 	w.mu.Unlock()
 	if taskReview && w.hub != nil {
 		w.hub.markTaskInReviewForPR(ctx, repo, pr, info)

@@ -347,6 +347,138 @@ func TestPRTransitionPollFlip(t *testing.T) {
 	}
 }
 
+// TestPRTransitionPollFirstSeenSelfHeal: the lost-webhook backstop — a
+// first-seen poll observation (prev == nil, so no draft → ready flip is
+// possible) of an open non-draft PR fires the task signal even without any
+// webhook delivery, so a missed "opened" webhook cannot leave the task in
+// solving forever. First-seen drafts and merged PRs do not fire.
+func TestPRTransitionPollFirstSeenSelfHeal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		info       *PullInfo
+		wantStatus state.TaskStatus
+		wantPR     int
+	}{
+		{
+			name:       "first-seen open non-draft fires",
+			info:       &PullInfo{Number: 77, State: "open", Head: "bot/issue-9", UpdatedAt: "2026-01-01T00:00:00Z"},
+			wantStatus: state.TaskStatusInReview,
+			wantPR:     77,
+		},
+		{
+			name:       "first-seen draft does not fire",
+			info:       &PullInfo{Number: 77, State: "open", Draft: true, Head: "bot/issue-9", UpdatedAt: "2026-01-01T00:00:00Z"},
+			wantStatus: state.TaskStatusSolving,
+			wantPR:     0,
+		},
+		{
+			name:       "first-seen merged does not fire",
+			info:       &PullInfo{Number: 77, State: "closed", Merged: true, MergeCommitSHA: "sha", Head: "bot/issue-9", UpdatedAt: "2026-01-01T00:00:00Z"},
+			wantStatus: state.TaskStatusSolving,
+			wantPR:     0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w, fetcher, tasks := lifecycleWatcher(t)
+			seedTaskWithIssue(t, tasks, "pr-heal-"+tc.name, state.TaskStatusSolving)
+			fetcher.pulls["o/r#77"] = tc.info
+			w.fetchPR(ctx, "o/r", 77)
+			task := getTaskPtr(t, tasks, "pr-heal-"+tc.name)
+			if task.Status != tc.wantStatus || task.ExternalRef.PRNumber != tc.wantPR {
+				t.Fatalf("after first-seen fetch = (%q, pr %d), want (%q, pr %d)",
+					task.Status, task.ExternalRef.PRNumber, tc.wantStatus, tc.wantPR)
+			}
+		})
+	}
+}
+
+// TestPRTransitionWebhookStaleSelfHeal: the stale-cache guard drops an
+// out-of-order "opened" delivery (the poller already cached a newer record),
+// so the regular task signal never runs — but the cached record shows the
+// PR is up for review, so the CAS-guarded signal still fires from the cache
+// and the transition self-heals. A cached draft does not fire; the
+// ready_for_review action fires the same way.
+func TestPRTransitionWebhookStaleSelfHeal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		action     string
+		cached     *PullInfo
+		wantReview bool
+	}{
+		{
+			name:   "stale opened with a cached open record fires",
+			action: "opened",
+			cached: &PullInfo{Number: 77, State: "open", Head: "bot/issue-9", Base: "main", Body: "Closes #9",
+				HTMLURL: "https://github.com/o/r/pull/77", UpdatedAt: "2026-01-01T00:02:00Z"},
+			wantReview: true,
+		},
+		{
+			name:   "stale opened with a cached draft does not fire",
+			action: "opened",
+			cached: &PullInfo{Number: 77, State: "open", Draft: true, Head: "bot/issue-9",
+				UpdatedAt: "2026-01-01T00:02:00Z"},
+			wantReview: false,
+		},
+		{
+			name:   "stale ready_for_review with a cached open record fires",
+			action: "ready_for_review",
+			cached: &PullInfo{Number: 77, State: "open", Head: "bot/issue-9", Base: "main", Body: "Closes #9",
+				HTMLURL: "https://github.com/o/r/pull/77", UpdatedAt: "2026-01-01T00:02:00Z"},
+			wantReview: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w, _, tasks := lifecycleWatcher(t)
+			id := "pr-stale-" + tc.name
+			seedTaskWithIssue(t, tasks, id, state.TaskStatusSolving)
+			// Seed the newer cached record the poller would have observed.
+			w.prData["o/r#77"] = tc.cached
+
+			pr := openedPRWebhook("bot/issue-9")
+			pr.Action = tc.action
+			// The payload is strictly older than the cached record, so the
+			// stale guard drops it — the self-heal must come from the cache.
+			w.webhookPullRequest(ctx, pr)
+
+			task := getTaskPtr(t, tasks, id)
+			wantStatus, wantPR := state.TaskStatusSolving, 0
+			if tc.wantReview {
+				wantStatus, wantPR = state.TaskStatusInReview, 77
+			}
+			if task.Status != wantStatus || task.ExternalRef.PRNumber != wantPR {
+				t.Fatalf("after stale %s = (%q, pr %d), want (%q, pr %d)",
+					tc.action, task.Status, task.ExternalRef.PRNumber, wantStatus, wantPR)
+			}
+		})
+	}
+}
+
+// TestPRTransitionStitchMissFallsBackToSessionLink: a head-branch stitch
+// that resolves to an issue with no task does not shadow the session
+// metadata fallback — the renamed-body-free PR still resolves through the
+// auto-linked session's issue number.
+func TestPRTransitionStitchMissFallsBackToSessionLink(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w, _, tasks := lifecycleWatcher(t)
+	seedTaskWithIssue(t, tasks, "pr-fallback", state.TaskStatusSolving)
+	seedLinkedSession(t, w.hub, "sess-fallback", "o/r", 77, 9)
+
+	pr := openedPRWebhook("bot/issue-999") // stitch → issue 999, which has no task
+	pr.Body = "Closes #999"
+	w.webhookPullRequest(ctx, pr)
+	task := getTaskPtr(t, tasks, "pr-fallback")
+	if task.Status != state.TaskStatusInReview || task.ExternalRef.PRNumber != 77 {
+		t.Fatalf("stitch miss did not fall back to the session link: %+v", task)
+	}
+}
+
 // TestPRTransitionWebhookThenPollIsIdempotent: the double-detection path —
 // a webhook "opened" delivery followed by the poll flip of the same PR (and
 // the reverse order) — records the PR exactly once.
