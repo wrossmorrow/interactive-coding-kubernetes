@@ -897,6 +897,11 @@ let flowWinSel = null;
 let flowSortSel = null;
 let flowCanvasEl = null;
 let flowRepoOptionsKey = null; // distinct-repo list the options were last built from
+// Union of repos seen across payloads while the repo= server-side filter is
+// active (issue #711 review): a repo-filtered payload only carries the
+// selected repo, so rebuilding the options from it alone would collapse the
+// list and strand direct repo switching. Null while the repo is "all".
+let flowRepoUnion = null;
 let flowDagSig = null; // signature of the DAG last painted into the canvas
 let flowEmptyMsg = null; // empty-state message currently painted into the canvas
 // cardKey → card for the latest payload; node click handlers read this at
@@ -1064,12 +1069,28 @@ function mountFlowChrome(box) {
   const repoWrap = el("label", "board-filter-item");
   repoWrap.append(el("span", "board-filter-label", "Repo"));
   flowRepoSel = el("select", "board-filter-repo");
-  // "all" resolves to the most recently active repo; changing either select
-  // re-renders without a refetch.
+  // "all" resolves to the most recently active repo. Changing the repo
+  // re-fetches (repo= is a server-side filter, issue #711); changing the
+  // window/sort selects re-renders without a refetch.
   flowRepoSel.onchange = () => {
-    flowState.repo = flowRepoSel.value;
+    const prevRepo = flowState.repo;
+    const nextRepo = flowRepoSel.value;
+    flowState.repo = nextRepo;
     store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
-    renderFlow(lastBoardData);
+    void loadBoard({
+      onFailOpen: () => {
+        // Issue #716 review: the repo-switch fetch failed open on a mounted
+        // Flow view, so the canvas still shows the PREVIOUS repo's DAG.
+        // Revert the select and flowState back to it (unless a newer switch
+        // superseded this one) and surface the error instead of leaving
+        // select/state/canvas diverged.
+        if (flowState.repo !== nextRepo) return;
+        flowState.repo = prevRepo;
+        store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
+        if (flowRepoSel) flowRepoSel.value = prevRepo;
+        toast(`Repo switch failed — staying on the previous repo (not "${nextRepo}").`, "error");
+      },
+    });
   };
   repoWrap.append(flowRepoSel);
   const winWrap = el("label", "board-filter-item");
@@ -1127,7 +1148,8 @@ function dropFlowChrome() {
 // fallback-display value — the DAG and the select must both track
 // flowState.repo. Never replaces the select DOM instances.
 function syncFlowChrome(allCards) {
-  const repos = distinctBoardRepos(allCards);
+  const payloadRepos = distinctBoardRepos(allCards);
+  let repos = payloadRepos;
   // Repo-drop guard (issue #271/#280, mirrored from the board): drop a
   // selected repo only when a NON-EMPTY repo list arrives without it. A
   // transient empty payload (hub board cache rebuild) must not reset
@@ -1136,22 +1158,34 @@ function syncFlowChrome(allCards) {
     flowState.repo = "all";
     store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
   }
+  // Issue #711 review: repo= is server-side, so each payload only carries
+  // the selected repo — rebuild the options from the union of repos seen
+  // across payloads so the user can jump directly between repos instead of
+  // routing through "All repos" (mirrored from the board's repo select).
+  if (flowState.repo !== "all") {
+    if (!flowRepoUnion) flowRepoUnion = new Set();
+    for (const r of repos) flowRepoUnion.add(r);
+    flowRepoUnion.add(flowState.repo);
+    repos = [...flowRepoUnion].sort();
+  } else {
+    flowRepoUnion = new Set(repos);
+  }
   const repo = flowResolveRepo(allCards, flowState.repo);
   // A selected repo missing from the payload (transient empty set) stays as a
   // disabled "(missing)" option so the select never silently resets itself.
-  const missing = flowState.repo !== "all" && !repos.includes(flowState.repo);
+  // The union above always retains the selection, so its option carries the
+  // "(missing)" marker and is disabled (issue #271/#343).
+  const missing = flowState.repo !== "all" && !payloadRepos.includes(flowState.repo);
   const value = missing ? flowState.repo : (repos.includes(repo) ? repo : (repos.length ? repos[0] : "all"));
   const key = repos.join("\u0000") + (missing ? `\u0000${flowState.repo}` : "");
   if (key !== flowRepoOptionsKey) {
     flowRepoOptionsKey = key;
     flowRepoSel.textContent = "";
-    for (const [v, label] of [["all", "All repos"], ...repos.map((r) => [r, r])]) {
-      const o = el("option", null, label); o.value = v; flowRepoSel.append(o);
-    }
-    if (missing) {
-      const o = el("option", null, `${flowState.repo} (missing)`);
-      o.value = flowState.repo;
-      o.disabled = true;
+    for (const v of ["all", ...repos]) {
+      const isMissing = missing && v === flowState.repo;
+      const o = el("option", null, v === "all" ? "All repos" : (isMissing ? `${v} (missing)` : v));
+      o.value = v;
+      if (isMissing) o.disabled = true;
       flowRepoSel.append(o);
     }
   }

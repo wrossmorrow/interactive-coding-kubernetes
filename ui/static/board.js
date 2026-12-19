@@ -268,6 +268,11 @@ let boardSearchInput = null;
 let boardClearBtn = null;
 let boardCardsContainer = null;
 let boardRepoOptionsKey = null;
+// Union of repos seen across payloads while the repo= server-side filter is
+// active (issue #711 review): a repo-filtered payload only carries the
+// selected repo, so rebuilding the options from it alone would collapse the
+// list and strand direct repo switching. Null while the repo is "all".
+let boardRepoUnion = null;
 
 // ── factory board filters (issue #81) ─────────────
 const BOARD_STATE_FILTERS = [
@@ -2554,11 +2559,44 @@ async function openSubmitIssueModal(sessionId, fallbackRepo) {
 
 function boardHeaderTitle() {
   const allCards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+  // Issue #711: while a server-side filter (repo=/state=open|closed) is in
+  // effect the payload is one page of the match set, so total_cards — not
+  // the page length — carries the counts.
+  const serverTotal = (boardServerFilterActive() && lastBoardData && typeof lastBoardData.total_cards === "number")
+    ? lastBoardData.total_cards
+    : null;
   const pipelineCards = allCards.filter(isPipelineCard);
   const base = showStandaloneCards ? allCards : pipelineCards;
   const filtered = base.filter(matchBoardFilters);
   if (boardFiltersActive()) {
-    return `factory — ${filtered.length} of ${base.length} task${base.length === 1 ? "" : "s"}`;
+    if (serverTotal == null && boardPageState.hasMore && currentView() === VIEWS.FACTORY) {
+      // Issue #716 review: client-only filters (search, backlog/in-review/
+      // needs-human/archived buckets) stay client-side by design, so they
+      // only scan the LOADED pages. A plain "X of Y tasks" would read as
+      // definitive even though unloaded pages may hold matches — qualify the
+      // denominator (no auto-fetching: that would defeat #711's payload cap).
+      const partialTotal = (lastBoardData && typeof lastBoardData.total_cards === "number")
+        ? lastBoardData.total_cards
+        : null;
+      if (!showStandaloneCards && partialTotal != null && partialTotal > allCards.length) {
+        return `factory — ${filtered.length} of ${base.length} loaded (${partialTotal} total)`;
+      }
+      return `factory — ${filtered.length} of ${base.length} loaded`;
+    }
+    const total = serverTotal != null ? serverTotal : base.length;
+    const matched = serverTotal != null ? Math.min(filtered.length, serverTotal) : filtered.length;
+    return `factory — ${matched} of ${total} task${total === 1 ? "" : "s"}`;
+  }
+  // Issue #711 review: the default (unfiltered) Factory view paginates too —
+  // limit=50&offset=0 is always sent — so a truncated first page must not
+  // read as the whole board. When the server reports more cards than the
+  // loaded page covers, the header acknowledges pagination ("X of Y tasks")
+  // instead of silently undercounting.
+  const anyServerTotal = (lastBoardData && typeof lastBoardData.total_cards === "number")
+    ? lastBoardData.total_cards
+    : null;
+  if (!showStandaloneCards && anyServerTotal != null && anyServerTotal > allCards.length) {
+    return `factory — ${base.length} of ${anyServerTotal} task${anyServerTotal === 1 ? "" : "s"}`;
   }
   // Board header count: standalone-revealed view shows the pipeline split of
   // the total ("X of Y tasks"); otherwise the visible count ("X tasks").
@@ -2568,7 +2606,15 @@ function boardHeaderTitle() {
 }
 
 function boardEmptyMessage() {
-  return boardFiltersActive() ? "No tasks match the active filters." : "No pipeline tasks yet.";
+  if (!boardFiltersActive()) return "No pipeline tasks yet.";
+  // Issue #716 review: client-only filters over a partial page set — an
+  // empty result only means "nothing among the loaded pages", so point at
+  // Load more instead of reading as a definitive zero (keep the base prefix
+  // so existing empty-state assertions stay compatible).
+  if (boardPageState.hasMore && currentView() === VIEWS.FACTORY) {
+    return "No tasks match the active filters. Only loaded pages were checked — click Load more for remaining cards.";
+  }
+  return "No tasks match the active filters.";
 }
 
 function populateBoardCards(container) {
@@ -2603,9 +2649,17 @@ function populateBoardCards(container) {
   container.textContent = "";
   if (!sorted.length) {
     container.append(el("div", "board-empty dim", boardEmptyMessage()));
-    return;
+  } else {
+    for (const card of sorted) container.append(renderBoardCard(card));
   }
-  for (const card of sorted) container.append(renderBoardCard(card));
+  // "Load more" (issue #711): appended below the cards whenever the
+  // accumulated Factory pages do not cover the full server-side match set.
+  if (boardPageState.hasMore && currentView() === VIEWS.FACTORY) {
+    const more = el("button", "btn board-load-more", "Load more");
+    more.type = "button";
+    more.onclick = () => { void loadMoreBoardCards(); };
+    container.append(more);
+  }
 }
 
 function applyBoardFilters() {
@@ -2631,6 +2685,46 @@ function appendBoardHeadActions(head) {
   boardNewIssueBtn.type = "button";
   boardNewIssueBtn.onclick = () => openIssueModal();
   head.append(boardPlanTaskBtn, boardPreReleaseAuditBtn, boardNewIssueBtn);
+}
+
+// ── fail-open revert for user-initiated server-filter switches (issue #716
+// review): a filter switch that fails open leaves the mounted payload on the
+// PREVIOUS filter, so the select, the persisted filters and the pagination
+// state must revert back to match what is actually on screen — and the user
+// must see an error toast instead of a silent state divergence.
+function boardFilterSnapshot() {
+  return {
+    state: boardFilters.state,
+    repo: boardFilters.repo,
+    search: boardFilters.search,
+    sort: boardFilters.sort,
+    // Shallow copy of the pagination state BEFORE a filter switch resets
+    // it, so a fail-open revert can restore the pagination that matches
+    // the still-mounted lastBoardData instead of dropping it to page 1
+    // (which would hide Load more and shrink the board on the next SSE
+    // refetch).
+    pageState: { nextOffset: boardPageState.nextOffset, pagesLoaded: boardPageState.pagesLoaded, hasMore: boardPageState.hasMore },
+  };
+}
+function boardFiltersMatch(a, b) {
+  return a.state === b.state && a.repo === b.repo && a.search === b.search && a.sort === b.sort;
+}
+function revertBoardFilterChange(prev) {
+  boardFilters = { state: prev.state, repo: prev.repo, search: prev.search, sort: prev.sort };
+  saveBoardFilters();
+  if (boardStateSel) boardStateSel.value = prev.state;
+  if (boardRepoSel) boardRepoSel.value = prev.repo;
+  if (boardSortSel) boardSortSel.value = prev.sort;
+  if (boardSearchInput) boardSearchInput.value = prev.search;
+  // Restore the pre-switch pagination (a FRESH object, so any straggler
+  // from the failed fetch stays invalidated by the identity change) and
+  // bump boardFetchSeq so neither pre-switch writers nor a concurrent
+  // same-URL SSE fetch for the failed filter can overwrite the reverted
+  // state. nextOffset/pagesLoaded/hasMore stay aligned with the kept-
+  // mounted lastBoardData before applyBoardFilters() runs.
+  boardPageState = { nextOffset: prev.pageState.nextOffset, pagesLoaded: prev.pageState.pagesLoaded, hasMore: prev.pageState.hasMore };
+  invalidateBoardFetches();
+  applyBoardFilters();
 }
 
 // mountBoardChrome builds the persistent board structure once (issue #271):
@@ -2666,18 +2760,47 @@ function mountBoardChrome(box) {
   }
   boardStateSel.value = boardFilters.state;
   boardStateSel.addEventListener("change", () => {
+    const prev = boardFilterSnapshot();
     boardFilters.state = boardStateSel.value;
     saveBoardFilters();
+    const applied = boardFilterSnapshot();
+    // Issue #711: the state partition and pagination reset together —
+    // repaint from the current payload immediately, then re-fetch page 1
+    // to replace the accumulated list under the new server-side filter.
+    resetBoardPagination();
     applyBoardFilters();
+    void loadBoard({
+      onFailOpen: () => {
+        // The refetch failed open with this switch still current (a later
+        // switch supersedes it, and stale fetches never reach here): revert
+        // to the previous filter so the toolbar cannot claim a filter the
+        // on-screen payload does not carry.
+        if (!boardFiltersMatch(boardFilterSnapshot(), applied)) return;
+        revertBoardFilterChange(prev);
+        toast("Board filter change failed — reverted to the previous board filter.", "error");
+      },
+    });
   });
   stateWrap.append(boardStateSel);
   const repoWrap = el("label", "board-filter-item");
   repoWrap.append(el("span", "board-filter-label", "Repo"));
   boardRepoSel = el("select", "board-filter-repo");
   boardRepoSel.addEventListener("change", () => {
+    const prev = boardFilterSnapshot();
     boardFilters.repo = boardRepoSel.value;
     saveBoardFilters();
+    const applied = boardFilterSnapshot();
+    // Issue #711: repo= is a server-side filter; repaint from the current
+    // payload, then reset pagination and re-fetch page 1.
+    resetBoardPagination();
     applyBoardFilters();
+    void loadBoard({
+      onFailOpen: () => {
+        if (!boardFiltersMatch(boardFilterSnapshot(), applied)) return;
+        revertBoardFilterChange(prev);
+        toast("Board filter change failed — reverted to the previous board filter.", "error");
+      },
+    });
   });
   repoWrap.append(boardRepoSel);
   const sortWrap = el("label", "board-filter-item");
@@ -2708,16 +2831,28 @@ function mountBoardChrome(box) {
   boardClearBtn.type = "button";
   boardClearBtn.hidden = !boardFiltersActive();
   boardClearBtn.onclick = () => {
+    const prev = boardFilterSnapshot();
     boardFilters.state = "all";
     boardFilters.repo = "all";
     boardFilters.search = "";
     boardFilters.sort = "default";
     saveBoardFilters();
+    const applied = boardFilterSnapshot();
     boardStateSel.value = "all";
     boardRepoSel.value = "all";
     boardSortSel.value = "default";
     boardSearchInput.value = "";
+    // Issue #711: resetting the filters may drop server-side params —
+    // repaint from the current payload, then reset pagination and re-fetch.
+    resetBoardPagination();
     applyBoardFilters();
+    void loadBoard({
+      onFailOpen: () => {
+        if (!boardFiltersMatch(boardFilterSnapshot(), applied)) return;
+        revertBoardFilterChange(prev);
+        toast("Clear failed — restored the previous board filters.", "error");
+      },
+    });
   };
   filterBar.append(stateWrap, repoWrap, sortWrap, boardSearchInput, boardClearBtn);
   box.append(filterBar);
@@ -2732,8 +2867,17 @@ function mountBoardChrome(box) {
 // selected repo missing from a non-empty payload is kept as a disabled
 // "(missing)" option so the select never silently resets itself (issue #271).
 function syncBoardRepoOptions(allCards) {
-  const repos = distinctBoardRepos(allCards);
-  const missing = boardFilters.repo !== "all" && !repos.includes(boardFilters.repo);
+  const payloadRepos = distinctBoardRepos(allCards);
+  let repos = payloadRepos;
+  if (boardFilters.repo !== "all") {
+    if (!boardRepoUnion) boardRepoUnion = new Set();
+    for (const r of repos) boardRepoUnion.add(r);
+    boardRepoUnion.add(boardFilters.repo);
+    repos = [...boardRepoUnion].sort();
+  } else {
+    boardRepoUnion = new Set(repos);
+  }
+  const missing = boardFilters.repo !== "all" && !payloadRepos.includes(boardFilters.repo);
   const key = repos.join("\u0000") + (missing ? `\u0000${boardFilters.repo}` : "");
   if (key !== boardRepoOptionsKey) {
     boardRepoOptionsKey = key;
@@ -2742,14 +2886,13 @@ function syncBoardRepoOptions(allCards) {
     allOpt.value = "all";
     boardRepoSel.append(allOpt);
     for (const r of repos) {
-      const o = el("option", null, r);
+      // The union always retains the selected repo; when the current payload
+      // omits it, its option carries the issue-#271 "(missing)" marker and
+      // is disabled so the select never silently resets itself.
+      const isMissing = missing && r === boardFilters.repo;
+      const o = el("option", null, isMissing ? `${r} (missing)` : r);
       o.value = r;
-      boardRepoSel.append(o);
-    }
-    if (missing) {
-      const o = el("option", null, `${boardFilters.repo} (missing)`);
-      o.value = boardFilters.repo;
-      o.disabled = true;
+      if (isMissing) o.disabled = true;
       boardRepoSel.append(o);
     }
   }
@@ -2837,14 +2980,278 @@ function renderBoard(data) {
   applyBoardFilters();
 }
 
-async function loadBoard() {
+// ── server-side pagination / filtering (issue #711) ──────────────────────
+// The Factory board fetches GET /api/board in pages: repo=/state= filters
+// narrow the match set server-side, limit/offset page it (BOARD_PAGE_LIMIT),
+// and total_cards/has_more drive the header counts and the "Load more"
+// button. The Flow view only narrows by its selected repo — it renders the
+// full historical set for that repo, so it passes no state/limit.
+
+const BOARD_PAGE_LIMIT = 50;
+
+// Pagination state for the accumulated Factory board payload: nextOffset is
+// the offset of the next un-fetched page (== accumulated card count),
+// pagesLoaded is how many pages are accumulated (SSE-driven refreshes
+// re-fetch all of them so the list stays complete), hasMore mirrors the
+// server's has_more.
+let boardPageState = { nextOffset: 0, pagesLoaded: 1, hasMore: false };
+let boardLoadMoreInFlight = false;
+// Issue #711 review (concurrency): every writer to the accumulated board
+// state — filter reset, multi-page refetch apply, Load-more append —
+// assigns a FRESH boardPageState object, and every async page operation
+// captures the state before its await and bails when it moved on. Without
+// that, a Load-more page resolving after a filter reset concatenates the
+// old filter's page into the new list with a de-aligned offset, and an SSE
+// refetch that started before an append silently drops the appended page.
+// Serialization is by state identity/counter, not fetch completion order.
+// Both async board writers go through the shared boardWriteSnapshot() /
+// boardWriteStale() pair below, which also snapshots the monotonic fetch
+// token and the active view — a numeric/state comparison alone cannot see a
+// reset back to the initial values, cannot tie a result to the view that
+// started it, and cannot detect A→B→A view round trips.
+
+function appendUniqueCards(target, cards) {
+  const seen = new Set(target.map((c) => cardKey(c)));
+  for (const c of cards) {
+    const k = cardKey(c);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    target.push(c);
+  }
+}
+
+// boardServerFilterActive reports whether the current Factory filters push a
+// repo=/state= param into GET /api/board. The finer state buckets
+// (backlog/in-review/needs-human/archived) and search stay client-side in
+// matchBoardFilters, so they never activate the server-side filter.
+function boardServerFilterActive() {
+  return boardFilters.repo !== "all"
+    || boardFilters.state === "active"
+    || boardFilters.state === "closed";
+}
+
+function resetBoardPagination() {
+  boardPageState = { nextOffset: 0, pagesLoaded: 1, hasMore: false };
+}
+
+// boardFetchUrl builds the GET /api/board URL for the active board-family
+// view: repo (+ open/closed partition + limit/offset page) for Factory,
+// repo only for Flow.
+function boardFetchUrl(offset) {
+  const parts = [];
+  if (currentView() === VIEWS.FLOW) {
+    if (flowState.repo !== "all") parts.push(`repo=${encodeURIComponent(flowState.repo)}`);
+  } else {
+    if (boardFilters.repo !== "all") parts.push(`repo=${encodeURIComponent(boardFilters.repo)}`);
+    if (boardFilters.state === "active") parts.push("state=open");
+    else if (boardFilters.state === "closed") parts.push("state=closed");
+    parts.push(`limit=${BOARD_PAGE_LIMIT}`, `offset=${offset || 0}`);
+  }
+  return parts.length ? `/api/board?${parts.join("&")}` : "/api/board";
+}
+
+async function fetchBoardPage(offset) {
+  const r = await fetch(boardFetchUrl(offset));
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return await r.json();
+}
+
+// applyBoardPages merges fetched pages into one payload and syncs the
+// pagination state, then renders the active view. The server pages by
+// offset, so the pages are disjoint by contract and are concatenated as-is.
+function applyBoardPages(pages) {
+  const base = pages[0] && typeof pages[0] === "object" ? pages[0] : {};
+  const cards = [];
+  let hasMore = false;
+  let total = null;
+  for (const page of pages) {
+    if (!page || typeof page !== "object") continue;
+    // Dedupe each page against the already-merged ones (issue #711 review):
+    // pages fetched at different times can overlap when the sort order
+    // mutates between fetches. Cards within one page are the server's own
+    // data and are kept as-is.
+    if (Array.isArray(page.cards)) {
+      if (cards.length) appendUniqueCards(cards, page.cards);
+      else cards.push(...page.cards);
+    }
+    if (typeof page.total_cards === "number") total = page.total_cards;
+    hasMore = !!page.has_more;
+  }
+  boardPageState = { nextOffset: cards.length, pagesLoaded: pages.length, hasMore };
+  renderActiveBoardView({ ...base, cards, total_cards: total != null ? total : cards.length, has_more: hasMore });
+}
+
+// Supersession tracking for board fetches. boardFetchSeq is the token every
+// loadBoard() call checks against before applying/rendering; it bumps only
+// when a loadBoard starts with a DIFFERENT fetch URL than the current one,
+// so a repo/view/filter switch supersedes in-flight fetches. A concurrent
+// loadBoard with the SAME URL (e.g. boot's await racing the post-auth
+// repaint) is a refetch of identical data: it shares the token and applies
+// last-wins, as before.
+let boardFetchSeq = 0;
+let boardFetchUrlStarted = null;
+
+// Shared board-write snapshot (issue #711 review, round 3): one definition
+// of "stale" for every async board writer — loadBoard's refetch and
+// loadMoreBoardCards's append — so the two cannot drift apart in what they
+// check. A snapshot goes stale when any writer moved on while its fetch was
+// in flight: a superseding loadBoard or view transition bumped
+// boardFetchSeq, a filter reset / apply / append replaced boardPageState,
+// or the active view changed. View transitions bump boardFetchSeq via
+// invalidateBoardFetches() (called from setView) so even a round trip back
+// to the starting view (Factory→Flow→Factory, Factory→Sessions→Factory)
+// invalidates an in-flight write.
+function boardWriteSnapshot() {
+  return {
+    fetchSeq: boardFetchSeq,
+    pagesState: boardPageState,
+    pagesWanted: boardPageState.pagesLoaded,
+    viewAtStart: currentView(),
+  };
+}
+
+function boardWriteStale(snap) {
+  return boardFetchSeq !== snap.fetchSeq
+    || boardPageState !== snap.pagesState
+    || currentView() !== snap.viewAtStart;
+}
+
+// invalidateBoardFetches supersedes every in-flight board write. Called on
+// view transitions (setView) so a Load-more append or refetch that started
+// in one view can never apply after the user has navigated away — even
+// when the round trip lands back on the same view, where the fetch-token
+// and view snapshots alone would otherwise match again.
+function invalidateBoardFetches() {
+  boardFetchSeq++;
+}
+
+// loadBoard(opts): the optional opts.onFailOpen(err) callback fires only in
+// the non-stale fail-open catch branches — the exact paths where the fetch
+// failed but the mounted view (and its lastBoardData) stayed as-is. Callers
+// that switch server-side state from a user action (the Flow repo select,
+// the Factory filter bar) pass it to revert that state back to what the
+// still-mounted payload actually represents; background/SSE loadBoard()
+// calls stay silent.
+async function loadBoard(opts) {
   if (!isBoardFamilyView()) return;
+  // Entry snapshot (issue #711 review): the fetch token, the pagination
+  // state object identity, its page count, and the view. Anything that
+  // lands while these fetches are in flight — a superseding loadBoard, a
+  // filter reset, a Load-more append, an apply, or a view switch —
+  // invalidates this fetch: stale() makes it bail instead of applying an
+  // older page set to the wrong state or view (including a flow repo A→B→A
+  // flip, which the state identity alone cannot see).
+  const fetchUrlAtStart = boardFetchUrl(0);
+  if (boardFetchUrlStarted !== fetchUrlAtStart) {
+    boardFetchSeq++;
+    boardFetchUrlStarted = fetchUrlAtStart;
+  }
+  const snap = boardWriteSnapshot();
+  const pagesWanted = snap.pagesWanted;
+  const stale = () => boardWriteStale(snap);
   try {
-    const r = await fetch("/api/board");
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    renderActiveBoardView(await r.json());
+    if (currentView() === VIEWS.FLOW) {
+      // Flow renders the full historical set for its repo: no state/limit.
+      const r = await fetch(boardFetchUrl(0));
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const payload = await r.json();
+      if (stale()) return;
+      renderActiveBoardView(payload);
+      return;
+    }
+    // Factory: fetch page 1 plus enough further pages to cover the
+    // previously accumulated pages, so an SSE-driven repaint keeps the
+    // whole loaded set without duplicating cards.
+    const pages = [await fetchBoardPage(0)];
+    for (let p = 1; p < pagesWanted; p++) {
+      pages.push(await fetchBoardPage(p * BOARD_PAGE_LIMIT));
+    }
+    // An append, reset, superseding refetch, or view switch moved on while
+    // these were in flight: drop these stale pages instead of overwriting
+    // newer state or rendering into another view.
+    if (stale()) return;
+    applyBoardPages(pages);
   } catch (e) {
-    (currentView() === VIEWS.FLOW ? renderFlowError : renderBoardError)(e);
+    if (stale()) return;
+    // A failed fetch must not leave its URL token behind: a retry of the
+    // same (e.g. reverted) filter/switch always bumps boardFetchSeq
+    // cleanly instead of being mistaken for a refresh of the current URL.
+    boardFetchUrlStarted = null;
+    // Fail-open (issue #711 review, round 3): a transient refetch failure
+    // must not replace an already-mounted board with the error state. But
+    // lastBoardData is shared across the Factory and Flow views, so the
+    // fail-open gate must check that THIS view's DOM is actually mounted:
+    // after switching from the other view, a failed initial load has no
+    // mounted view to keep and must still render the error state instead
+    // of silently leaving the pane blank.
+    const failOpen = () => {
+      if (opts && typeof opts.onFailOpen === "function") opts.onFailOpen(e);
+    };
+    if (currentView() === VIEWS.FLOW) {
+      if (flowCanvasEl && lastBoardData) {
+        failOpen();
+        return;
+      }
+      renderFlowError(e);
+      return;
+    }
+    if (boardCardsContainer && lastBoardData) {
+      failOpen();
+      return;
+    }
+    renderBoardError(e);
+  }
+}
+
+// loadMoreBoardCards appends the next server page (offset == accumulated
+// card count). A failed page fetch keeps the existing list mounted (the
+// fail-open pattern of renderBoardError) — only a successful page re-renders.
+async function loadMoreBoardCards() {
+  if (boardLoadMoreInFlight || !boardPageState.hasMore) return;
+  boardLoadMoreInFlight = true;
+  // Issue #711 review: capture the accumulated state; a filter reset, an
+  // SSE refetch apply, or anything else that replaced boardPageState while
+  // this page was in flight invalidates it — applying would concatenate a
+  // stale page under the new filter with a de-aligned offset.
+  // Issue #711 review (round 2/3): share loadBoard's snapshot so the fetch
+  // token is part of the staleness check too. View switches never replace
+  // boardPageState and a flow fetch never touches it, so a Factory→Flow→
+  // Factory round trip while this page was held would otherwise satisfy
+  // both the state-identity and view checks and append the stale page onto
+  // the flow payload before the factory reload applies.
+  const snap = boardWriteSnapshot();
+  try {
+    const page = await fetchBoardPage(snap.pagesState.nextOffset);
+    if (boardWriteStale(snap)) return;
+    const current = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+    const appended = page && Array.isArray(page.cards) ? page.cards : [];
+    const cards = current.slice();
+    // Dedupe by cardKey (issue #711 review): pages fetched at different times
+    // can overlap when the sort order mutates between fetches.
+    appendUniqueCards(cards, appended);
+    const total = page && typeof page.total_cards === "number"
+      ? page.total_cards
+      : (lastBoardData && typeof lastBoardData.total_cards === "number" ? lastBoardData.total_cards : null);
+    lastBoardData = {
+      ...(lastBoardData || {}),
+      cards,
+      total_cards: total != null ? total : cards.length,
+      has_more: !!(page && page.has_more),
+    };
+    boardPageState = {
+      nextOffset: lastBoardData.cards.length,
+      pagesLoaded: boardPageState.pagesLoaded + 1,
+      hasMore: !!(page && page.has_more),
+    };
+    // Full render (issue #711 review), not just applyBoardFilters: the
+    // appended page can introduce repos the <select> has never seen and the
+    // first standalone cards (which drive the standalone toggle's
+    // visibility), so the chrome must sync on the append too.
+    renderBoard(lastBoardData);
+  } catch (_) {
+    // Fail open (issue #711): keep the accumulated list mounted.
+  } finally {
+    boardLoadMoreInFlight = false;
   }
 }
 

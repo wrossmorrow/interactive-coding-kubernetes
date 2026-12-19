@@ -163,7 +163,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardActionFailWhen = null, boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, boardPageResolver = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardActionFailWhen = null, boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
@@ -238,6 +238,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // When armed, GET /api/board awaits its gate until releaseBoard() resolves
   // it (issue #317: hold resolveLatestTag's fetch in flight).
   let boardGate = null;
+  // Per-page hold gate for boardPageResolver's {__hold} sentinel (issue #711
+  // review): the fetch that received the sentinel awaits this gate until
+  // releaseBoardPage() resolves, so a test can hold one page fetch in flight
+  // while a filter change fires a newer loadBoard().
+  let boardPageGate = null;
   const sessionGates = new Map();
   const calls = [];
   // Records every navigator.clipboard.writeText payload (issue #476 copy
@@ -381,10 +386,30 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (flushGate) await flushGate.promise;
       return ok({ flushed: true });
     }
-    if (url === "/api/board") {
+    if (url.split("?")[0] === "/api/board") {
       if (boardGate) await boardGate.promise;
       const status = boardStatusOverride != null ? boardStatusOverride : boardStatus;
       if (status !== 200) return { ok: false, status, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
+      // Pagination-aware override (issue #711 tests): the resolver receives
+      // the full URL (query included) and returns a page payload, a
+      // {__fail: status} sentinel, or null to fall through to boardResponse.
+      if (boardPageResolver) {
+        const paged = boardPageResolver(url);
+        if (paged != null) {
+          if (paged.__fail) return { ok: false, status: paged.__fail, statusText: "Unavailable", json: async () => ({ success: false, error: "board unavailable" }) };
+          if (paged.__hold) {
+            if (!boardPageGate) {
+              let resolve;
+              const promise = new Promise((r) => { resolve = r; });
+              boardPageGate = { promise, resolve };
+            }
+            await boardPageGate.promise;
+            const { __hold, ...payload } = paged;
+            return ok(payload);
+          }
+          return ok(paged);
+        }
+      }
       if (pendingClosedBoard) {
         const closed = pendingClosedBoard;
         pendingClosedBoard = null;
@@ -582,7 +607,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     fireHashChange() {
       if (typeof fakeWindow.onhashchange === "function") fakeWindow.onhashchange();
     },
-    boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
+    boardCalls() { return calls.filter((c) => c.url.split("?")[0] === "/api/board").length; },
     k8sEventsCalls() { return calls.filter((c) => c.url.startsWith("/api/k8s-events")); },
     setBoardStatus(status) { boardStatusOverride = status; },
     // Swap the /api/board payload mid-test (transient hub cache-rebuild
@@ -703,6 +728,12 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!boardGate) return;
       const g = boardGate;
       boardGate = null;
+      g.resolve();
+    },
+    releaseBoardPage() {
+      if (!boardPageGate) return;
+      const g = boardPageGate;
+      boardPageGate = null;
       g.resolve();
     },
     holdSessionFetch(id) {
@@ -6116,6 +6147,730 @@ test("persisted filters are restored on a fresh board render", async () => {
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "re-rendered state select" });
   assert.equal(findChildrenByClass(env.element("#board"), "board-filter-state")[0].value, "backlog", "persisted state survives re-render");
   assert.equal(boardCardEls(env).length, 1);
+});
+
+// ── server-side board pagination / filtering (issue #711) ──
+
+const pageCard = (repo, n) => ({
+  repo,
+  issue_number: n,
+  issue: { number: n, title: `Task ${n}`, state: "open", closed_at: "", labels: [], html_url: `https://github.com/${repo}/issues/${n}` },
+  pr_number: 0,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [],
+  stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+});
+
+const boardUrlCalls = (env) => env.calls.filter((c) => c.url.split("?")[0] === "/api/board");
+const boardQuery = (url) => new URL(url, "http://local").searchParams;
+const loadMoreButtons = (env) => findChildrenByClass(env.element("#board"), "board-load-more");
+
+test("factory board with the active state filter requests state=open&limit=50&offset=0", async () => {
+  const env = await bootApp({ storedView: "factory", boardFilters: { state: "active", repo: "all", search: "" }, boardResponse: boardFilterCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 2, { what: "active cards" });
+  const call = boardUrlCalls(env).find((c) => c.url.includes("?"));
+  assert.ok(call, "board fetch carried query params");
+  const q = boardQuery(call.url);
+  assert.equal(q.get("state"), "open", "active maps to state=open");
+  assert.equal(q.get("limit"), "50");
+  assert.equal(q.get("offset"), "0");
+  assert.equal(q.get("repo"), null, "no repo param when the repo filter is 'all'");
+});
+
+test("factory board repo filter is sent as an encoded repo= query param", async () => {
+  const env = await bootApp({ storedView: "factory", boardFilters: { state: "all", repo: "owner/x", search: "" }, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("owner/x", 1), boardFilterClosedCard] } });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "repo-filtered cards" });
+  const call = boardUrlCalls(env).find((c) => c.url.includes("?"));
+  assert.ok(call, "board fetch carried query params");
+  assert.ok(call.url.includes("repo=owner%2Fx"), `expected encoded repo param, got ${call.url}`);
+  assert.equal(boardQuery(call.url).get("limit"), "50");
+  assert.equal(boardQuery(call.url).get("offset"), "0");
+});
+
+test("flow view requests its selected repo and no state/limit params", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("owner/x", 1)] } });
+  vm.runInContext('flowState.repo = "owner/x";', env.context);
+  await vm.runInContext("loadBoard()", env.context);
+  const calls = boardUrlCalls(env);
+  const call = calls[calls.length - 1];
+  const q = boardQuery(call.url);
+  assert.equal(q.get("repo"), "owner/x");
+  assert.equal(q.get("state"), null, "flow passes no state param");
+  assert.equal(q.get("limit"), null, "flow passes no limit param");
+  assert.equal(q.get("offset"), null, "flow passes no offset param");
+});
+
+test("Load more appends the next server page and a filter change resets to page 1", async () => {
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const page2 = Array.from({ length: 10 }, (_, i) => pageCard("alpha/repo", i + 51));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+      if (q.get("offset") === "50") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page2, total_cards: 60, has_more: false };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+
+  loadMoreButtons(env)[0].click();
+  await waitFor(() => boardCardEls(env).length === 60, { what: "appended cards" });
+  let calls = boardUrlCalls(env);
+  assert.equal(boardQuery(calls[calls.length - 1].url).get("offset"), "50", "Load more fetched offset=50");
+  const keys = vm.runInContext("lastBoardData.cards.map((c) => cardKey(c))", env.context);
+  assert.equal(new Set(keys).size, 60, "no duplicated cards after appending");
+  assert.equal(loadMoreButtons(env).length, 0, "Load more hidden once the last page is loaded");
+
+  // A state change resets pagination: page 1 (offset=0) is re-fetched and
+  // replaces the accumulated two-page list.
+  const callsBefore = boardUrlCalls(env).length;
+  const { state } = filterBarSelects(env);
+  state.value = "active";
+  state._fire("change");
+  await waitFor(() => boardCardEls(env).length === 50, { what: "page 1 after reset" });
+  calls = boardUrlCalls(env);
+  const last = calls[calls.length - 1];
+  assert.equal(boardQuery(last.url).get("offset"), "0", "filter change reset to offset=0");
+  assert.equal(boardQuery(last.url).get("state"), "open", "reset fetch carried the new state filter");
+  assert.ok(calls.slice(callsBefore).every((c) => boardQuery(c.url).get("offset") !== "50"), "no page 2 re-fetch after the reset");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more reappears for the fresh single page");
+});
+
+test("header count uses total_cards while a server-side filter is active", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardFilters: { state: "active", repo: "all", search: "" },
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1)), total_cards: 120, has_more: true },
+  });
+  await waitFor(() => boardCardEls(env).length === 50, { what: "page cards" });
+  assert.equal(boardTitle(env), "factory — 50 of 120 tasks", "total_cards drives the count, not the page length");
+});
+
+test("failed Load more fetch keeps the existing list mounted", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("alpha/repo", 2)], total_cards: 4, has_more: true };
+      return { __fail: 500 };
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 2 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+  loadMoreButtons(env)[0].click();
+  await new Promise((r) => setTimeout(r, 60)); // let the failed fetch settle
+  assert.equal(boardCardEls(env).length, 2, "existing cards stay mounted after a failed page fetch");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more stays available for a retry");
+  assert.ok(!textTree(env.element("#board")).includes("Board unavailable"), "no board error state on a failed page");
+});
+
+test("a filter change while a Load-more fetch is in flight discards the stale page", async () => {
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const stalePage2 = Array.from({ length: 10 }, (_, i) => pageCard("stale/repo", i + 51));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+      if (q.get("offset") === "50") return { __hold: true, generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: stalePage2, total_cards: 60, has_more: false };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+
+  // Click Load more (its offset=50 fetch is held), then change the state
+  // filter: the reset + newer loadBoard must invalidate the in-flight page so
+  // it cannot concatenate the old filter's page into the new accumulated list.
+  loadMoreButtons(env)[0].click();
+  await new Promise((r) => setTimeout(r, 20)); // let the offset=50 fetch arm the hold gate
+  const { state } = filterBarSelects(env);
+  state.value = "active";
+  state._fire("change");
+  await waitFor(() => boardCardEls(env).length === 50, { what: "page 1 under the new filter" });
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 60)); // let the stale page resolve and bail
+
+  assert.ok(vm.runInContext("lastBoardData.cards.every((c) => c.repo === 'alpha/repo')", env.context),
+    "no stale-filter cards in the accumulated list");
+  assert.ok(vm.runInContext("boardPageState.nextOffset === 50 && boardPageState.pagesLoaded === 1", env.context),
+    "pagination state stays page-aligned under the new filter");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more reflects the fresh page's has_more");
+});
+
+test("a Load-more fetch resolving after a view switch to Flow bails instead of appending into the flow view", async () => {
+  // Issue #711 review (round 2): view switches never replace boardPageState,
+  // so a Load-more page that resolves after the user leaves Factory passes
+  // the state-identity guard. loadMoreBoardCards's entry view snapshot must
+  // catch it — otherwise the factory page appends onto the flow payload in
+  // lastBoardData, and flow window/sort repaints paint the factory cards
+  // into the DAG while also de-aligning the accumulated page math.
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const stalePage2 = Array.from({ length: 10 }, (_, i) => pageCard("stale/repo", i + 51));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+      if (q.get("offset") === "50") return { __hold: true, generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: stalePage2, total_cards: 60, has_more: false };
+      // Flow-branch full fetch (no limit/offset params): flow's own repo set.
+      return { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("flow/repo", 5)], total_cards: 1, has_more: false };
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+
+  // Click Load more (its offset=50 fetch is held), then switch to Flow
+  // while it is in flight.
+  loadMoreButtons(env)[0].click();
+  await new Promise((r) => setTimeout(r, 20)); // let the offset=50 fetch arm the hold gate
+  env.element("#view-menu-flow").click();
+  await waitFor(() => vm.runInContext("lastBoardData.cards[0] && lastBoardData.cards[0].repo", env.context) === "flow/repo", { what: "flow view render" });
+
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 60)); // let the stale Load-more page resolve and bail
+
+  assert.equal(vm.runInContext("lastBoardData.cards.length", env.context), 1, "flow payload not contaminated by the stale factory page");
+  assert.equal(vm.runInContext("lastBoardData.cards[0].repo", env.context), "flow/repo", "flow view keeps its own payload");
+  assert.equal(vm.runInContext("currentView() === VIEWS.FLOW", env.context), true, "still on the flow view");
+  assert.ok(vm.runInContext("boardPageState.nextOffset === 50 && boardPageState.pagesLoaded === 1", env.context),
+    "pagination state not mutated on behalf of the flow view");
+});
+
+test("a Factory→Flow→Factory round trip with a held Load-more fetch keeps the factory reload authoritative", async () => {
+  // Issue #711 review (round 3): view switches never replace boardPageState
+  // and the flow fetch never touches it, so a Load-more page held across a
+  // Factory→Flow→Factory round trip satisfies both the state-identity and
+  // view snapshots (same state object, same view) and appends onto the flow
+  // payload — replacing boardPageState before the factory reload applies,
+  // which then bails on its own staleness check and leaves a mixed
+  // flow+factory board mounted. The shared snapshot must include the fetch
+  // token, which view transitions bump via invalidateBoardFetches().
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const stalePage2 = Array.from({ length: 10 }, (_, i) => pageCard("stale/repo", i + 51));
+  let factoryLoads = 0;
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") {
+        factoryLoads++;
+        const payload = { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+        // The reload after returning to Factory is held too, so the stale
+        // Load-more page resolves while the reload is still in flight — the
+        // exact interleaving the reviewer reported.
+        return factoryLoads > 1 ? { __hold: true, ...payload } : payload;
+      }
+      if (q.get("offset") === "50") return { __hold: true, generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: stalePage2, total_cards: 60, has_more: false };
+      // Flow-branch full fetch (no limit/offset params): flow's own repo set.
+      return { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("flow/repo", 5)], total_cards: 1, has_more: false };
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+
+  // Hold the Load-more page, visit Flow, then back to Factory (whose reload
+  // fetch arms the same hold gate); one release lets both held fetches
+  // settle, with the stale Load-more page resolving first.
+  loadMoreButtons(env)[0].click();
+  await new Promise((r) => setTimeout(r, 20)); // arm the offset=50 hold gate
+  env.element("#view-menu-flow").click();
+  await waitFor(() => vm.runInContext("lastBoardData.cards[0] && lastBoardData.cards[0].repo", env.context) === "flow/repo", { what: "flow view render" });
+  env.element("#view-menu-factory").click();
+  await new Promise((r) => setTimeout(r, 20)); // let the held factory reload arm the gate
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 80)); // let both held fetches settle
+
+  assert.equal(vm.runInContext("currentView()", env.context), "factory", "round trip lands back on factory");
+  assert.ok(vm.runInContext("lastBoardData.cards.every((c) => c.repo === 'alpha/repo')", env.context),
+    "no stale/flow cards survive the round trip");
+  assert.equal(boardCardEls(env).length, 50, "the factory reload applied, not a mixed board");
+  assert.ok(vm.runInContext("boardPageState.nextOffset === 50 && boardPageState.pagesLoaded === 1", env.context),
+    "pagination state matches the fresh factory reload");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more reflects the reloaded page's has_more");
+});
+
+test("a failed multi-page refetch keeps the mounted board instead of the error state", async () => {
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const page2 = Array.from({ length: 10 }, (_, i) => pageCard("alpha/repo", i + 51));
+  let failPage2 = false;
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+      if (q.get("offset") === "50") return failPage2 ? { __fail: 500 } : { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page2, total_cards: 60, has_more: false };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+  loadMoreButtons(env)[0].click();
+  await waitFor(() => boardCardEls(env).length === 60, { what: "appended page" });
+
+  // The next SSE-driven refetch now re-fetches both pages; page 2 fails.
+  // The accumulated board must stay mounted (fail-open), not collapse into
+  // "Board unavailable".
+  failPage2 = true;
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "SSE-triggered multi-page refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the failing refetch settle
+  assert.equal(boardCardEls(env).length, 60, "accumulated pages stay mounted after a refetch page fails");
+  assert.ok(!textTree(env.element("#board")).includes("Board unavailable"), "no error state on a failed refetch page");
+});
+
+test("a mounted Flow view stays mounted when a board_updated refetch fails (loadBoard catch fail-open)", async () => {
+  // Issue #716 review: loadBoard's catch block must fail-open for Flow too,
+  // but gated on the Flow view actually being mounted (flowCanvasEl +
+  // lastBoardData) — a transient SSE refetch failure must not wipe the
+  // mounted DAG into the error state, and the shared lastBoardData must not
+  // swallow a failed initial Flow load either (see the next test).
+  let failFlow = false;
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      // Flow fetches /api/board with no limit/offset params (repo=all).
+      if (!url.includes("offset=")) return failFlow ? { __fail: 500 } : flowBoardFixture();
+      return null;
+    },
+  });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+
+  // The next SSE-driven refetch fails; the mounted flow must stay mounted.
+  failFlow = true;
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "SSE-triggered flow refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the failing refetch settle
+
+  assert.equal(flowNodeEls(env).length >= 1, true, "flow DAG stays mounted after a failed refetch");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-error").length, 0, "no error state on a failed flow refetch");
+  assert.ok(!textTree(env.element("#flow-view")).includes("Board unavailable"), "no Board unavailable on a failed refetch");
+});
+
+test("switching Factory→Flow with a failing initial Flow fetch still renders the Flow error, not a blank pane", async () => {
+  // Issue #716 review: Factory and Flow share lastBoardData, so a raw
+  // `if (lastBoardData) return;` fail-open would silently swallow the
+  // failed initial Flow load after a Factory visit (Flow has never mounted,
+  // flowCanvasEl is null) and leave #flow-view permanently blank. The gate
+  // must check the target view's mounted DOM, not the shared payload.
+  const page1 = Array.from({ length: 3 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      if (url.includes("offset=")) return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 3, has_more: false };
+      return { __fail: 500 }; // Flow's full-history fetch fails.
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "factory cards (populates shared lastBoardData)" });
+
+  env.element("#view-menu-flow").click();
+  await new Promise((r) => setTimeout(r, 80)); // let the failing Flow load settle
+
+  assert.equal(vm.runInContext("currentView()", env.context), "flow", "switched to the flow view");
+  assert.ok(vm.runInContext("lastBoardData && lastBoardData.cards.length > 0", env.context),
+    "shared lastBoardData is truthy from the factory visit (the trap the raw check would fall into)");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-error").length, 1,
+    "the failed initial Flow load renders the error state instead of a blank pane");
+  assert.ok(textTree(env.element("#flow-view")).includes("Board unavailable"), "error text is present");
+  assert.ok(findChildrenByClass(env.element("#flow-view"), "board-filter-repo").length === 1,
+    "flow chrome mounts on the error path too");
+});
+
+test("flow repo switch failure reverts select/flowState with an error toast and keeps the mounted DAG", async () => {
+  // Issue #716 review: a user-initiated repo switch whose fetch fails open
+  // must not leave the select/localStorage on the new repo while the canvas
+  // still shows the old repo's DAG — revert the select + flowState and toast.
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      // Flow fetches /api/board with repo= only when a repo is selected.
+      if (boardQuery(url).get("repo") === "beta/repo") return { __fail: 500 };
+      return flowBoardFixture();
+    },
+  });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  const sel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+
+  sel.value = "beta/repo";
+  sel.onchange();
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "error toast" });
+
+  assert.equal(vm.runInContext("flowState.repo", env.context), "all", "flowState reverts to the mounted repo");
+  assert.equal(sel.value, "all", "repo select reverts to the mounted repo");
+  assert.equal(JSON.parse(env.storage.get("piworkbench.flowState")).repo, "all", "reverted selection persists");
+  assert.ok(textTree(env.element("#toast-stack")).includes("beta/repo"), "toast names the failed repo");
+  assert.ok(flowNodeEls(env).length >= 1, "the mounted DAG stays mounted");
+  assert.ok(!textTree(env.element("#flow-view")).includes("Board unavailable"), "no error state wipes the DAG");
+});
+
+test("a superseded flow repo switch neither reverts nor toasts", async () => {
+  // A→B→C in one tick: B's fetch fails only after C superseded it, so the
+  // stale guard in loadBoard must drop B silently; only C's (current) switch
+  // toasts — and reverts back to its own previous repo (B).
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      const repo = boardQuery(url).get("repo");
+      if (repo === "beta/repo" || repo === "alpha/repo") return { __fail: 500 };
+      return flowBoardFixture();
+    },
+  });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  const sel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+
+  sel.value = "beta/repo";
+  sel.onchange();
+  sel.value = "alpha/repo";
+  sel.onchange();
+  await new Promise((r) => setTimeout(r, 80)); // let both failing fetches settle
+
+  assert.equal(vm.runInContext("flowState.repo", env.context), "beta/repo",
+    "only the current switch reverts — back to its own previous repo (B), not A");
+  assert.equal(sel.value, "beta/repo");
+  const toasts = findChildrenByClass(env.element("#toast-stack"), "toast");
+  assert.equal(toasts.length, 1, "exactly one revert toast (from the current switch, not the superseded one)");
+  assert.ok(textTree(env.element("#toast-stack")).includes("alpha/repo"), "the toast belongs to the current switch");
+});
+
+test("factory repo/state filter switch failure reverts selects, persisted filters and toasts", async () => {
+  // Factory parity for the Flow repo-switch revert: a failed server-filter
+  // switch must roll boardFilters/selects back to the mounted payload and
+  // surface an error toast instead of diverging silently.
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("repo") === "beta/repo" || q.get("state") === "open") return { __fail: 500 };
+      return boardFilterCardsResponse();
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+  const { state, repo } = filterBarSelects(env);
+
+  // Repo switch fails open → revert.
+  repo.value = "beta/repo";
+  repo._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "repo-switch error toast" });
+  assert.equal(repo.value, "all", "repo select reverts after a failed switch");
+  assert.equal(storageBoardFilters(env).repo, "all", "reverted repo persists");
+  assert.equal(boardCardEls(env).length, 3, "the mounted cards stay mounted");
+  assert.ok(!textTree(env.element("#board")).includes("Board unavailable"), "no error state wipes the board");
+
+  // State switch fails open → revert too.
+  state.value = "active";
+  state._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 2, { what: "state-switch error toast" });
+  assert.equal(state.value, "all", "state select reverts after a failed switch");
+  assert.equal(storageBoardFilters(env).state, "all", "reverted state persists");
+  assert.equal(boardCardEls(env).length, 3, "the mounted cards stay mounted after the state revert");
+  assert.ok(textTree(env.element("#toast-stack")).includes("reverted"), "revert toasts are surfaced");
+});
+
+test("a failed factory filter switch keeps the accumulated pagination state (Load more + SSE refetch stay aligned)", async () => {
+  // Issue #716 review: the fail-open revert must restore the PRE-switch
+  // pagination state, not reset to page 1 — lastBoardData still holds all
+  // accumulated pages. A reset would hide Load more (hasMore=false) and
+  // make the next SSE refetch fetch only pagesLoaded=1, shrinking the
+  // mounted board from two pages back to one.
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const page2 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 51));
+  const page3 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 101));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("repo") === "beta/repo") return { __fail: 500 };
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 150, has_more: true };
+      if (q.get("offset") === "50") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page2, total_cards: 150, has_more: true };
+      if (q.get("offset") === "100") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page3, total_cards: 150, has_more: false };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+  loadMoreButtons(env)[0].click();
+  await waitFor(() => boardCardEls(env).length === 100, { what: "second page appended" });
+  const { repo } = filterBarSelects(env);
+
+  // Repo switch fails open → revert with a toast; the mounted 100-card
+  // board stays, and the restored pagination keeps Load more rendered.
+  repo.value = "beta/repo";
+  repo._fire("change");
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "repo-switch error toast" });
+  assert.equal(repo.value, "all", "repo select reverts after the failed switch");
+  assert.equal(storageBoardFilters(env).repo, "all", "reverted repo persists");
+  assert.equal(boardCardEls(env).length, 100, "both accumulated pages stay mounted");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more remains rendered (hasMore restored)");
+
+  // The SSE-driven refetch must re-fetch BOTH accumulated pages
+  // (offset=0 and offset=50), not shrink the board back to page 1.
+  const page2Fetches = () => boardUrlCalls(env).filter((c) => boardQuery(c.url).get("offset") === "50").length;
+  const before = page2Fetches();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => page2Fetches() > before, { what: "SSE refetch of page 2" });
+  await new Promise((r) => setTimeout(r, 80)); // let the refetch settle
+  assert.equal(boardCardEls(env).length, 100, "refetch keeps both pages — no shrink to 50");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more still rendered after the refetch");
+
+  // Load more still works from the restored pagination: offset=100.
+  const page3Fetches = () => boardUrlCalls(env).filter((c) => boardQuery(c.url).get("offset") === "100").length;
+  const beforePage3 = page3Fetches();
+  loadMoreButtons(env)[0].click();
+  await waitFor(() => page3Fetches() > beforePage3, { what: "Load more offset=100 request" });
+  await waitFor(() => boardCardEls(env).length === 150, { what: "third page appended" });
+  assert.equal(loadMoreButtons(env).length, 0, "hasMore false after the final page");
+});
+
+test("client-only search with 0 matches on a partial page shows the partial-page hint + qualified header", async () => {
+  // Issue #716 review: client-only filters (search/buckets) only scan loaded
+  // pages, so with has_more a definitive "No tasks match..." + "0 of 50"
+  // would be dishonest. Annotate the copy and qualify the header — without
+  // auto-fetching pages.
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+  const { search } = filterBarSelects(env);
+  const callsBefore = env.boardCalls();
+
+  search.value = "no-such-thing";
+  search._fire("input");
+  await waitFor(() => boardCardEls(env).length === 0, { what: "no matches on the loaded page" });
+
+  const text = textTree(env.element("#board"));
+  assert.ok(text.includes("No tasks match the active filters."), "keeps the base empty-state copy");
+  assert.ok(text.includes("Only loaded pages were checked — click Load more for remaining cards."),
+    "partial-page hint appended when has_more");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more stays available for the remaining pages");
+  assert.equal(boardTitle(env), "factory — 0 of 50 loaded (60 total)", "header qualifies the loaded-page denominator");
+  assert.equal(env.boardCalls(), callsBefore, "no auto-fetching of pages for client-only filters");
+});
+
+test("Load more re-renders the chrome: appended repos join the select, standalone toggle appears", async () => {
+  const standaloneCard = { repo: "beta/repo", issue_number: 0, issue: null, pr_number: 0, pr: null, checks: [], main_build: null, policy: null, sessions: [{ session_id: "solo1", session_name: "solo", session_kind: "interactive", status: "active", started_at: "2025-01-01T00:00:00Z", updated_at: "", ended_at: "" }], stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 } };
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("alpha/repo", 2)], total_cards: 4, has_more: true };
+      if (q.get("offset") === "2") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("beta/repo", 3), standaloneCard], total_cards: 4, has_more: false };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 2 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+  const toggle = () => findChildrenByClass(env.element("#board"), "board-toggle")[0];
+  assert.equal(toggle().hidden, true, "standalone toggle hidden with no standalone cards");
+
+  loadMoreButtons(env)[0].click();
+  await waitFor(() => boardCardEls(env).length === 3, { what: "appended page cards" });
+  const repoOpts = filterBarSelects(env).repo.children.map((o) => o.value);
+  assert.ok(repoOpts.includes("beta/repo"), `appended-page repo joins the select (got ${repoOpts.join(",")})`);
+  assert.equal(toggle().hidden, false, "standalone toggle appears for first standalone cards in the appended page");
+});
+
+test("repo select keeps the union of repos while a server-side repo filter is active", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("beta/repo", 2)] },
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("repo") === "beta/repo") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("beta/repo", 2)] };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 2, { what: "both repos" });
+  const { repo } = filterBarSelects(env);
+
+  // Switch to repo=beta/repo (server-side): the payload now only carries
+  // beta, but the select must still offer alpha/repo for direct switching.
+  repo.value = "beta/repo";
+  repo._fire("change");
+  await waitFor(() => boardCardEls(env).length === 1, { what: "beta-only payload" });
+  const repoOpts = filterBarSelects(env).repo.children.map((o) => o.value);
+  assert.ok(repoOpts.includes("alpha/repo"), `alpha/repo kept in the select (got ${repoOpts.join(",")})`);
+  assert.ok(repoOpts.includes("beta/repo"), "selected repo present");
+});
+
+test("flow repo select keeps the union of repos while a server-side repo filter is active", async () => {
+  const env = await bootApp({
+    storedView: "flow",
+    boardResponse: { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("beta/repo", 2)] },
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("repo") === "beta/repo") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("beta/repo", 2)] };
+      return null;
+    },
+  });
+  await waitFor(() => env.boardCalls() >= 1, { what: "initial flow fetch" });
+  await new Promise((r) => setTimeout(r, 60)); // let the initial render mount the chrome
+
+  vm.runInContext('flowState.repo = "beta/repo"; void loadBoard();', env.context);
+  await waitFor(() => {
+    const calls = boardUrlCalls(env);
+    return calls.length >= 2 && boardQuery(calls[calls.length - 1].url).get("repo") === "beta/repo";
+  }, { what: "repo=beta/repo refetch" });
+  await new Promise((r) => setTimeout(r, 60)); // let the beta-only render settle
+
+  const repoOpts = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0].children.map((o) => o.value);
+  assert.ok(repoOpts.includes("alpha/repo"), `alpha/repo kept in the flow select (got ${repoOpts.join(",")})`);
+  assert.ok(repoOpts.includes("beta/repo"), "selected repo present");
+});
+
+test("the default unfiltered view reports total_cards when the first page is truncated", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1)), total_cards: 120, has_more: true },
+  });
+  await waitFor(() => boardCardEls(env).length === 50, { what: "page cards" });
+  assert.equal(boardTitle(env), "factory — 50 of 120 tasks", "paginated default view acknowledges the server total");
+});
+
+test("appended pages are deduplicated by cardKey when the order mutates between fetches", async () => {
+  // Page 2 overlaps page 1 (issues 41..50 again): the sort order mutated
+  // between the sequential fetches, so the merge must keep first occurrences.
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1)), total_cards: 60, has_more: true };
+      if (q.get("offset") === "50") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: Array.from({ length: 20 }, (_, i) => pageCard("alpha/repo", i + 41)), total_cards: 60, has_more: false };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+  loadMoreButtons(env)[0].click();
+  await waitFor(() => boardCardEls(env).length === 60, { what: "deduplicated append" });
+  const keys = vm.runInContext("lastBoardData.cards.map((c) => cardKey(c))", env.context);
+  assert.equal(keys.length, 60, "overlapping cards deduplicated (no duplicates)");
+  assert.equal(new Set(keys).size, 60, "every cardKey unique after the merge");
+  assert.equal(loadMoreButtons(env).length, 0, "Load more hidden once has_more is false");
+});
+
+test("an SSE refetch released after a filter reset bails instead of overwriting the filtered view", async () => {
+  // Issue #711 review repro (1): the held page-1 refetch started BEFORE a
+  // repo filter change. resetBoardPagination restores pagesLoaded=1, so a
+  // numeric pagesLoaded check cannot see the reset — the entry identity
+  // snapshot can. Releasing the pre-reset page must not paint its
+  // unfiltered content over the filtered view.
+  let holdArmed = false;
+  let holdConsumed = false;
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("beta/repo", 2)] },
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("repo") === "beta/repo") return { generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: [pageCard("beta/repo", 2)], total_cards: 1, has_more: false };
+      if (holdArmed && !holdConsumed) {
+        holdConsumed = true;
+        return { __hold: true, generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: [pageCard("stale/repo", 9)], total_cards: 1, has_more: false };
+      }
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 2, { what: "boot page" });
+
+  holdArmed = true;
+  const before = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { what: "debounced SSE refetch" });
+  await new Promise((r) => setTimeout(r, 20)); // let the refetch arm the hold gate
+
+  const { repo } = filterBarSelects(env);
+  repo.value = "beta/repo";
+  repo._fire("change");
+  await waitFor(() => vm.runInContext("lastBoardData.cards[0] && lastBoardData.cards[0].repo", env.context) === "beta/repo", { what: "filtered render" });
+
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 60)); // let the stale pre-reset page resolve and bail
+
+  assert.equal(vm.runInContext("lastBoardData.cards.length", env.context), 1, "filtered payload not overwritten by the stale refetch");
+  assert.equal(vm.runInContext("lastBoardData.cards[0].repo", env.context), "beta/repo", "board stays on the filtered repo");
+  assert.equal(boardCardEls(env).length, 1, "no stale cards mounted");
+  assert.equal(filterBarSelects(env).repo.value, "beta/repo", "repo select still reflects the filter");
+});
+
+test("a factory refetch resolving after a view switch to Flow bails instead of rendering into flow", async () => {
+  // Issue #711 review repro (2): a factory-branch page (limit=50) started
+  // in the factory view; the user switches to Flow while it is in flight.
+  // The entry view snapshot must make it bail instead of painting the
+  // factory page over the flow view.
+  let holdArmed = false;
+  let holdConsumed = false;
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("boot/repo", 1)] },
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("limit")) {
+        // Factory-branch page fetches carry limit/offset.
+        if (holdArmed && !holdConsumed) {
+          holdConsumed = true;
+          return { __hold: true, generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("factory/repo", 7)], total_cards: 1, has_more: false };
+        }
+        return null;
+      }
+      // Flow-branch full fetch (no limit): flow's own repo set.
+      return { generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: [pageCard("flow/repo", 5)], total_cards: 1, has_more: false };
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "factory boot page" });
+
+  holdArmed = true;
+  const before = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { what: "debounced SSE refetch" });
+  await new Promise((r) => setTimeout(r, 20)); // let the refetch arm the hold gate
+
+  env.element("#view-menu-flow").click();
+  await waitFor(() => vm.runInContext("lastBoardData.cards[0] && lastBoardData.cards[0].repo", env.context) === "flow/repo", { what: "flow view render" });
+
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 60)); // let the factory-branch page resolve and bail
+
+  assert.equal(vm.runInContext("lastBoardData.cards[0].repo", env.context), "flow/repo", "flow payload not overwritten by the stale factory page");
+  assert.equal(vm.runInContext("currentView() === VIEWS.FLOW", env.context), true, "still on the flow view");
+  assert.equal(env.element("#flow-view").hidden, false, "flow panel stays mounted");
+});
+
+test("a superseded flow repo fetch bails even when the repo filter returns to its original value (A→B→A)", async () => {
+  // Issue #711 review: the flow branch never touches boardPageState, so a
+  // held repo=B fetch resolving after a switch back to repo=A (which
+  // fetched and rendered without it) would apply out of order. The
+  // monotonic fetch token detects the supersession.
+  let holdConsumed = false;
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      const repo = boardQuery(url).get("repo");
+      if (repo === "beta/repo" && !holdConsumed) {
+        holdConsumed = true;
+        return { __hold: true, generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("beta/repo", 2)], total_cards: 1, has_more: false };
+      }
+      if (repo === "alpha/repo") return { generated_at: "2025-01-04T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1)], total_cards: 1, has_more: false };
+      return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("beta/repo", 2)], total_cards: 2, has_more: false };
+    },
+  });
+  await waitFor(() => vm.runInContext("lastBoardData.cards.length", env.context) === 2, { what: "both repos on boot" });
+
+  // A→B→A: hold the repo=B fetch, then switch back to repo=A, which
+  // fetches and renders its alpha-only page while the B fetch is still
+  // held in flight.
+  vm.runInContext('flowState.repo = "beta/repo"; void loadBoard();', env.context);
+  await new Promise((r) => setTimeout(r, 20)); // let the B fetch arm the hold gate
+  vm.runInContext('flowState.repo = "alpha/repo"; void loadBoard();', env.context);
+  await waitFor(() => vm.runInContext("lastBoardData.cards.length", env.context) === 1, { what: "alpha-only render" });
+
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 60)); // let the superseded B fetch resolve and bail
+
+  assert.equal(vm.runInContext("lastBoardData.cards.length", env.context), 1, "superseded flow fetch did not apply");
+  assert.equal(vm.runInContext("lastBoardData.cards[0].repo", env.context), "alpha/repo", "flow stays on the newest repo filter");
 });
 
 // ── in-place board repaints (issue #271) ──
