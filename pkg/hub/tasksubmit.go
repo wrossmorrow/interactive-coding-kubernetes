@@ -309,8 +309,13 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 	}
 	for _, node := range nodes {
 		for _, d := range node.deps {
+			if d.Status == state.TaskStatusAbandoned {
+				continue
+			}
 			if d.ExternalRef != nil && d.ExternalRef.Number > 0 {
-				seedTaskResolution(d.Title, d.ExternalRef.Number, d.ExternalRef.URL, false, false)
+				if k := strings.ToLower(strings.TrimSpace(d.Title)); k != "" {
+					resolved[k] = d.ExternalRef.Number
+				}
 			}
 		}
 	}
