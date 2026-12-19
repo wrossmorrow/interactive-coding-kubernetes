@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -89,22 +90,28 @@ type TaskStore interface {
 	//   - fn returning (nil, nil) → no persist, UpdateTask returns (nil, nil).
 	// The returned task's ID must be empty or equal to id (an fn result
 	// with a different ID is an error). The store stamps UpdatedAt with
-	// the current time on every persisted write.
+	// the current time on every persisted write. CreatedAt is preserved
+	// from the stored row on update (Postgres never overwrites
+	// created_at) and stamped with the current time when the create-if-
+	// absent path leaves it zero.
 	UpdateTask(ctx context.Context, id string, fn func(*Task) (*Task, error)) (*Task, error)
 	// ListTasks returns copies of every task for plannerSessionID,
 	// ordered created_at ASC (ties by id).
 	ListTasks(ctx context.Context, plannerSessionID string) ([]Task, error)
 	// SetDependencies replaces the task's dependency set: taskID ends up
 	// depending on exactly dependsOnTaskIDs (duplicates collapsed).
-	// Unknown ids are ErrTaskNotFound (the join table's foreign keys
-	// reject them in Postgres).
+	// Unknown ids (task or dependency) are ErrTaskNotFound in both
+	// stores: Postgres enforces them via the join table's foreign keys,
+	// whose 23503 violations the store maps to ErrTaskNotFound.
 	SetDependencies(ctx context.Context, taskID string, dependsOnTaskIDs []string) error
 	// ListDependents returns copies of every task that depends on taskID
 	// (the reverse lookup via the join table), ordered created_at ASC.
 	ListDependents(ctx context.Context, taskID string) ([]Task, error)
 	// RecordNotification stores the receipt of an outbound notification
-	// for taskID. A duplicate (provider, targetID, messageID) is an error
-	// (unique natural key).
+	// for taskID; an unknown taskID is ErrTaskNotFound. A duplicate
+	// (provider, targetID, messageID) is an error (unique natural key:
+	// MemoryTaskStore returns a generic error, PostgresTaskStore the raw
+	// unique-violation driver error).
 	RecordNotification(ctx context.Context, taskID, provider, targetID, messageID string) error
 	// LookupByNotification resolves an inbound notification back to its
 	// task via the (provider, targetID, messageID) receipt, or returns
@@ -242,6 +249,17 @@ func (s *MemoryTaskStore) UpdateTask(_ context.Context, id string, fn func(*Task
 		return nil, fmt.Errorf("state: Update result task id %q does not match %q", out.ID, id)
 	}
 	out.ID = id
+	if existing != nil {
+		// created_at is immutable on update, matching PostgresTaskStore
+		// (taskUpdateSQL never touches created_at): fn cannot drop or
+		// overwrite the original creation time.
+		out.CreatedAt = existing.CreatedAt
+	}
+	if out.CreatedAt.IsZero() {
+		// Create-if-absent path: stamp like CreateTask so the store never
+		// holds a zero created_at (which would poison ListTasks' ordering).
+		out.CreatedAt = time.Now().UTC()
+	}
 	out.UpdatedAt = time.Now().UTC()
 	s.tasks[id] = copyTask(*out)
 	cp := copyTask(*out)
@@ -619,10 +637,31 @@ func (s *PostgresTaskStore) ListTasks(ctx context.Context, plannerSessionID stri
 const setDependenciesDeleteSQL = `DELETE FROM task_dependencies WHERE task_id = $1`
 
 // setDependenciesInsertSQL adds one replacement dependency row; the
-// foreign keys reject unknown ids in both directions (the primary key plus
-// the pre-insert dedupe keep the rows unique).
+// foreign keys reject unknown ids in both directions (mapped to
+// ErrTaskNotFound by mapFKViolation; the primary key plus the pre-insert
+// dedupe keep the rows unique).
 const setDependenciesInsertSQL = `INSERT INTO task_dependencies (task_id, depends_on_task_id)
 VALUES ($1, $2)`
+
+// taskExistsSQL is the existence probe SetDependencies runs before it
+// replaces a dependency set: an unknown task is ErrTaskNotFound even when
+// dependsOnTaskIDs is empty, where the DELETE alone would silently
+// succeed (matching MemoryTaskStore).
+const taskExistsSQL = `SELECT EXISTS(SELECT 1 FROM tasks WHERE id = $1)`
+
+// mapFKViolation maps a Postgres foreign-key violation (SQLSTATE 23503) to
+// ErrTaskNotFound, so callers can use errors.Is portably across the Memory
+// and Postgres stores. Any other error is returned unchanged.
+func mapFKViolation(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+		return fmt.Errorf("state: unknown task: %w (%s)", ErrTaskNotFound, pgErr.Message)
+	}
+	return err
+}
 
 // SetDependencies implements TaskStore: the delete + re-insert runs in one
 // transaction so a mid-flight failure can never leave a half-replaced
@@ -633,6 +672,16 @@ func (s *PostgresTaskStore) SetDependencies(ctx context.Context, taskID string, 
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	// Existence check first: an unknown taskID is ErrTaskNotFound even
+	// for an empty replacement set, where the DELETE alone would commit
+	// as a silent no-op success (unlike MemoryTaskStore).
+	var exists bool
+	if err := tx.QueryRow(ctx, taskExistsSQL, taskID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrTaskNotFound
+	}
 	if _, err := tx.Exec(ctx, setDependenciesDeleteSQL, taskID); err != nil {
 		return err
 	}
@@ -643,7 +692,7 @@ func (s *PostgresTaskStore) SetDependencies(ctx context.Context, taskID string, 
 		}
 		seen[dep] = struct{}{}
 		if _, err := tx.Exec(ctx, setDependenciesInsertSQL, taskID, dep); err != nil {
-			return err // foreign-key violation for an unknown task id
+			return mapFKViolation(err) // unknown dep id → ErrTaskNotFound
 		}
 	}
 	return tx.Commit(ctx)
@@ -673,10 +722,13 @@ func (s *PostgresTaskStore) ListDependents(ctx context.Context, taskID string) (
 const recordNotificationSQL = `INSERT INTO task_notifications (task_id, provider, target_id, message_id)
 VALUES ($1, $2, $3, $4)`
 
-// RecordNotification implements TaskStore.
+// RecordNotification implements TaskStore: an unknown taskID surfaces the
+// receipt's foreign-key violation, mapped to ErrTaskNotFound (matching
+// MemoryTaskStore); a duplicate receipt keeps the raw unique-violation
+// error.
 func (s *PostgresTaskStore) RecordNotification(ctx context.Context, taskID, provider, targetID, messageID string) error {
 	_, err := s.pool.Exec(ctx, recordNotificationSQL, taskID, provider, targetID, messageID)
-	return err
+	return mapFKViolation(err)
 }
 
 // lookupByNotificationSQL resolves an inbound notification back to its

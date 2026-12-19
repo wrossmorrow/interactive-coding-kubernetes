@@ -204,6 +204,36 @@ func TestMemoryTaskStoreUpdateTransitions(t *testing.T) {
 	if !out.UpdatedAt.After(stale) {
 		t.Fatalf("UpdatedAt = %v, want a fresh store-stamped time", out.UpdatedAt)
 	}
+
+	// created_at discipline (mirroring PostgresTaskStore): an update
+	// preserves the stored CreatedAt even when fn returns a fresh task
+	// with a zero one, and the create-if-absent path stamps a zero
+	// CreatedAt (a stored zero would poison ListTasks' ordering).
+	created := time.Unix(1700000000, 0).UTC()
+	ctask := &Task{ID: "task-ts", Repo: "org/repo", Title: "t", Status: TaskStatusDraft, PlannerSessionID: "sess-ts", CreatedAt: created}
+	if err := s.CreateTask(ctx, ctask); err != nil {
+		t.Fatal(err)
+	}
+	out, err = s.UpdateTask(ctx, ctask.ID, func(*Task) (*Task, error) {
+		return &Task{Repo: "org/repo", Title: "fresh", Status: TaskStatusDraft, PlannerSessionID: "sess-ts"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.CreatedAt.Equal(created) {
+		t.Fatalf("update overwrote CreatedAt = %v, want the stored %v", out.CreatedAt, created)
+	}
+	fresh := &Task{ID: "task-ts-fresh", Repo: "org/repo", Title: "t", Status: TaskStatusDraft, PlannerSessionID: "sess-ts"}
+	if _, err := s.UpdateTask(ctx, fresh.ID, func(*Task) (*Task, error) { return fresh, nil }); err != nil {
+		t.Fatal(err)
+	}
+	gotFresh, err := s.GetTask(ctx, fresh.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotFresh.CreatedAt.IsZero() {
+		t.Fatal("create-if-absent Update stored a zero CreatedAt")
+	}
 }
 
 func TestMemoryTaskStoreListAndDependencies(t *testing.T) {
@@ -527,13 +557,13 @@ func TestPostgresTaskStoreDependencies(t *testing.T) {
 		t.Fatalf("ListDependents = %+v, want a and b", deps)
 	}
 
-	// FK violation: unknown ids are rejected in both directions.
-	var pgErr *pgconn.PgError
-	if err := s.SetDependencies(ctx, a.ID, []string{uuid.NewString()}); !errors.As(err, &pgErr) || pgErr.Code != "23503" {
-		t.Fatalf("unknown dependency = %v, want FK violation 23503", err)
+	// Unknown ids are ErrTaskNotFound in both directions (the FK 23503
+	// is mapped by the store; the empty-set case fails the pre-check).
+	if err := s.SetDependencies(ctx, a.ID, []string{uuid.NewString()}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown dependency = %v, want ErrTaskNotFound", err)
 	}
-	if err := s.SetDependencies(ctx, uuid.NewString(), nil); !errors.As(err, &pgErr) || pgErr.Code != "23503" {
-		t.Fatalf("unknown task id = %v, want FK violation 23503", err)
+	if err := s.SetDependencies(ctx, uuid.NewString(), nil); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown task id = %v, want ErrTaskNotFound", err)
 	}
 	// The rejected replace left the previous set untouched.
 	deps, _ = s.ListDependents(ctx, blocker.ID)
@@ -584,8 +614,30 @@ func TestPostgresTaskStoreNotifications(t *testing.T) {
 	if _, err := s.LookupByNotification(ctx, "slack", "C999", "x"); !errors.Is(err, ErrTaskNotFound) {
 		t.Fatalf("unknown notification = %v, want ErrTaskNotFound", err)
 	}
-	// Unknown task id violates the receipt's foreign key.
-	if err := s.RecordNotification(ctx, uuid.NewString(), "slack", "C1", "m1"); !errors.As(err, &pgErr) || pgErr.Code != "23503" {
-		t.Fatalf("receipt for unknown task = %v, want FK violation 23503", err)
+	// Unknown task id → ErrTaskNotFound (the FK 23503 is mapped by the
+	// store, matching MemoryTaskStore).
+	if err := s.RecordNotification(ctx, uuid.NewString(), "slack", "C1", "m1"); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("receipt for unknown task = %v, want ErrTaskNotFound", err)
+	}
+}
+
+// TestMapFKViolation is the zero-infra unit test for the 23503 →
+// ErrTaskNotFound mapping the Postgres store applies to unknown task and
+// dependency ids.
+func TestMapFKViolation(t *testing.T) {
+	if mapFKViolation(nil) != nil {
+		t.Fatal("nil must map to nil")
+	}
+	fk := &pgconn.PgError{Code: "23503", Message: "insert or update on table \"task_dependencies\" violates foreign key constraint"}
+	if err := mapFKViolation(fk); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("23503 = %v, want ErrTaskNotFound", err)
+	}
+	uniq := &pgconn.PgError{Code: "23505", Message: "duplicate key value violates unique constraint"}
+	if err := mapFKViolation(uniq); err != uniq {
+		t.Fatalf("23505 = %v, want the raw driver error", err)
+	}
+	other := &pgconn.PgError{Code: "42P01", Message: "relation does not exist"}
+	if err := mapFKViolation(other); err != other {
+		t.Fatalf("other SQLSTATE = %v, want the raw driver error", err)
 	}
 }
