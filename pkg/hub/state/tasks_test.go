@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -856,5 +857,237 @@ func TestSetDependenciesTxUnknownTask(t *testing.T) {
 	}
 	if lockTx.commits != 0 {
 		t.Fatalf("commits = %d, want 0", tx.commits)
+	}
+}
+
+// --- TaskStore.SetDependenciesChecked ---
+//
+// The checked replace is the cross-replica-safe dependency commit path
+// (create_draft/update_draft): existence check + bounded cycle walk +
+// join-table replace in one atomic critical section. These tests pin the
+// MemoryTaskStore behavior and the PostgresTaskStore transaction
+// discipline (fake pgx.Tx, zero-infra).
+
+func TestMemoryTaskStoreSetDependenciesChecked(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryTaskStore()
+	defer s.Close()
+	mk := func(id string) {
+		task := &Task{ID: id, Repo: "o/r", Title: id, Body: "b", Status: TaskStatusDraft, PlannerSessionID: "p"}
+		if err := s.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("a")
+	mk("b")
+	mk("c")
+	mk("d")
+
+	// Existence discipline (both directions), matching SetDependencies.
+	if err := s.SetDependenciesChecked(ctx, "ghost", nil); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown task = %v, want ErrTaskNotFound", err)
+	}
+	if err := s.SetDependenciesChecked(ctx, "a", []string{"ghost"}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown dependency = %v, want ErrTaskNotFound", err)
+	}
+	// A rejected replace leaves the previous set untouched.
+	if err := s.SetDependenciesChecked(ctx, "a", []string{"b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDependenciesChecked(ctx, "a", []string{"ghost"}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("second unknown dependency = %v, want ErrTaskNotFound", err)
+	}
+	if deps, err := s.ListDependencies(ctx, "a"); err != nil || len(deps) != 1 || deps[0].ID != "b" {
+		t.Fatalf("rejected replace mutated the set: %+v (%v)", deps, err)
+	}
+
+	// Self-dependency is a cycle.
+	if err := s.SetDependenciesChecked(ctx, "a", []string{"a"}); !errors.Is(err, ErrDependencyCycle) {
+		t.Fatalf("self-dependency = %v, want ErrDependencyCycle", err)
+	}
+
+	// Direct back-edge rejection: b depends on c would close a cycle once
+	// c also depends on b. First commit a -> b -> c, then b -> c must be
+	// allowed only if c does not (transitively) depend on b.
+	if err := s.SetDependenciesChecked(ctx, "b", []string{"c"}); err != nil {
+		t.Fatalf("b -> c rejected on an acyclic graph: %v", err)
+	}
+	// Transitive walk: c must not depend on a (a -> b -> c already exists).
+	if err := s.SetDependenciesChecked(ctx, "c", []string{"a"}); !errors.Is(err, ErrDependencyCycle) {
+		t.Fatalf("transitive back-edge c -> a = %v, want ErrDependencyCycle", err)
+	}
+	// Direct back-edge: c -> b closes the a -> b -> c triangle.
+	if err := s.SetDependenciesChecked(ctx, "c", []string{"b"}); !errors.Is(err, ErrDependencyCycle) {
+		t.Fatalf("direct back-edge c -> b = %v, want ErrDependencyCycle", err)
+	}
+
+	// A diamond (d -> b and d -> c, with b -> c) is NOT a cycle and stays
+	// accepted, including duplicate ids in the replacement set.
+	if err := s.SetDependenciesChecked(ctx, "d", []string{"b", "c", "b"}); err != nil {
+		t.Fatalf("diamond d -> {b, c} rejected: %v", err)
+	}
+	deps, err := s.ListDependencies(ctx, "d")
+	if err != nil || len(deps) != 2 {
+		t.Fatalf("ListDependencies(d) = %+v (%v), want the deduped 2-edge set", deps, err)
+	}
+
+	// Empty replacement clears the set (replace semantics preserved).
+	if err := s.SetDependenciesChecked(ctx, "a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if deps, err := s.ListDependencies(ctx, "a"); err != nil || len(deps) != 0 {
+		t.Fatalf("after clearing ListDependencies(a) = %+v (%v), want empty", deps, err)
+	}
+}
+
+// checkedDepsTx is the fake pgx.Tx for setDependenciesCheckedTx: the same
+// Exec recording as fakeTx, plus a QueryRow that dispatches to a scripted
+// checkedDepsRow (the existence probe answers first, the recursive cycle
+// walk second) and records the query statements/args.
+type checkedDepsTx struct {
+	fakeTx
+	row    *checkedDepsRow
+	qstmts []string
+	qargs  [][]any
+}
+
+func (c *checkedDepsTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	c.qstmts = append(c.qstmts, sql)
+	c.qargs = append(c.qargs, args)
+	return c.row
+}
+
+// checkedDepsRow scripts the two scalar reads of setDependenciesCheckedTx.
+type checkedDepsRow struct {
+	calls                int
+	exists, depsMismatch bool
+	depsFound            int
+	cycle, exhausted     bool
+}
+
+func (r *checkedDepsRow) Scan(dest ...any) error {
+	r.calls++
+	switch r.calls {
+	case 1: // existence probe: task exists + count of resolvable deps
+		*(dest[0].(*bool)) = r.exists
+		if r.exists && !r.depsMismatch {
+			*(dest[1].(*int)) = 1 // one resolvable dep, matching the 1-id arg
+		} else {
+			*(dest[1].(*int)) = 0
+		}
+		return nil
+	case 2: // cycle walk: cycle hit + budget exhaustion
+		*(dest[0].(*bool)) = r.cycle
+		*(dest[1].(*bool)) = r.exhausted
+		return nil
+	default:
+		return fmt.Errorf("unexpected QueryRow #%d", r.calls)
+	}
+}
+
+// TestSetDependenciesCheckedTxLockDiscipline pins the multi-replica
+// serialization contract: the very first statement of a checked replace is
+// the graph-wide advisory lock (one fixed key for every task, int64 arg per
+// issue #527), held for the whole check-and-replace transaction — the
+// Postgres analogue of MemoryTaskStore's mutex, so two replicas can never
+// jointly commit a cycle.
+func TestSetDependenciesCheckedTxLockDiscipline(t *testing.T) {
+	tx := &checkedDepsTx{row: &checkedDepsRow{exists: true}}
+	if err := setDependenciesCheckedTx(context.Background(), tx, "task-1", []string{"task-2", "task-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.stmts) == 0 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
+		t.Fatalf("first statement must be the advisory lock, got %v", tx.stmts)
+	}
+	if len(tx.args) == 0 || len(tx.args[0]) != 1 {
+		t.Fatalf("advisory lock must take exactly one argument, got %v", tx.args)
+	}
+	key, ok := tx.args[0][0].(int64)
+	if !ok {
+		t.Fatalf("advisory lock arg must be int64, got %T (%v)", tx.args[0][0], tx.args[0][0])
+	}
+	if key != advisoryLockKey(taskGraphAdvisoryLockKey) {
+		t.Fatalf("advisory lock key = %d, want the graph-wide advisoryLockKey(%q) = %d", key, taskGraphAdvisoryLockKey, advisoryLockKey(taskGraphAdvisoryLockKey))
+	}
+	// Query order: existence probe, then the recursive cycle walk. The
+	// walk is bounded and receives the deduped dependency list.
+	if len(tx.qstmts) != 2 ||
+		!strings.Contains(tx.qstmts[0], "EXISTS(SELECT 1 FROM tasks") ||
+		!strings.Contains(tx.qstmts[1], "RECURSIVE walk") {
+		t.Fatalf("unexpected query order: %v", tx.qstmts)
+	}
+	if len(tx.qargs[1]) != 3 || tx.qargs[1][1] != taskDepWalkMaxVisits {
+		t.Fatalf("cycle walk must be bounded by taskDepWalkMaxVisits, got args %v", tx.qargs[1])
+	}
+	if deps, ok := tx.qargs[1][2].([]string); !ok || len(deps) != 1 || deps[0] != "task-2" {
+		t.Fatalf("cycle walk dependency list must be deduped, got %v", tx.qargs[1][2])
+	}
+	// The replace body follows both checks: delete, then one insert (the
+	// duplicate dep is collapsed), then commit.
+	if len(tx.stmts) != 3 ||
+		!strings.HasPrefix(tx.stmts[1], "DELETE FROM task_dependencies") ||
+		!strings.HasPrefix(tx.stmts[2], "INSERT INTO task_dependencies") {
+		t.Fatalf("unexpected statement order: %v", tx.stmts)
+	}
+	if tx.commits != 1 {
+		t.Fatalf("commits = %d, want 1", tx.commits)
+	}
+}
+
+func TestSetDependenciesCheckedTxRejections(t *testing.T) {
+	// Unknown task: existence probe fails, no walk, no replace, no commit.
+	unkTx := &checkedDepsTx{row: &checkedDepsRow{exists: false}}
+	if err := setDependenciesCheckedTx(context.Background(), unkTx, "ghost", []string{"task-2"}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown task = %v, want ErrTaskNotFound", err)
+	}
+	if len(unkTx.stmts) != 1 || unkTx.commits != 0 {
+		t.Fatalf("unknown task must abort after the lock, got stmts=%v commits=%d", unkTx.stmts, unkTx.commits)
+	}
+
+	// Unknown dependency: existence probe count mismatch → ErrTaskNotFound,
+	// no cycle walk, no replace.
+	depTx := &checkedDepsTx{row: &checkedDepsRow{exists: true, depsMismatch: true}}
+	if err := setDependenciesCheckedTx(context.Background(), depTx, "task-1", []string{"ghost"}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown dependency = %v, want ErrTaskNotFound", err)
+	}
+	if len(depTx.qstmts) != 1 || depTx.commits != 0 {
+		t.Fatalf("unknown dependency must abort before the cycle walk, got queries=%v commits=%d", depTx.qstmts, depTx.commits)
+	}
+
+	// Self-dependency: rejected as a cycle before the walk; no replace.
+	selfTx := &checkedDepsTx{row: &checkedDepsRow{exists: true}}
+	if err := setDependenciesCheckedTx(context.Background(), selfTx, "task-1", []string{"task-1"}); !errors.Is(err, ErrDependencyCycle) {
+		t.Fatalf("self-dependency = %v, want ErrDependencyCycle", err)
+	}
+	if len(selfTx.qstmts) != 1 || len(selfTx.stmts) != 1 || selfTx.commits != 0 {
+		t.Fatalf("self-dependency must abort before the walk/replace, got queries=%v stmts=%v commits=%d", selfTx.qstmts, selfTx.stmts, selfTx.commits)
+	}
+
+	// Cycle hit: the walk reports a reachable dependency → ErrDependencyCycle,
+	// no replace, no commit.
+	cycTx := &checkedDepsTx{row: &checkedDepsRow{exists: true, cycle: true}}
+	if err := setDependenciesCheckedTx(context.Background(), cycTx, "task-1", []string{"task-2"}); !errors.Is(err, ErrDependencyCycle) {
+		t.Fatalf("cycle = %v, want ErrDependencyCycle", err)
+	}
+	if len(cycTx.stmts) != 1 || cycTx.commits != 0 {
+		t.Fatalf("a cycle must abort before the replace, got stmts=%v commits=%d", cycTx.stmts, cycTx.commits)
+	}
+
+	// Exhausted walk budget fails closed: no replace, no commit.
+	heatTx := &checkedDepsTx{row: &checkedDepsRow{exists: true, exhausted: true}}
+	if err := setDependenciesCheckedTx(context.Background(), heatTx, "task-1", []string{"task-2"}); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("exhausted walk = %v, want a too-large error", err)
+	}
+	if len(heatTx.stmts) != 1 || heatTx.commits != 0 {
+		t.Fatalf("an exhausted walk must abort before the replace, got stmts=%v commits=%d", heatTx.stmts, heatTx.commits)
+	}
+
+	// Advisory-lock failure aborts before any check: no commit.
+	lockTx := &lockErrTx{err: errors.New("lock boom")}
+	if err := setDependenciesCheckedTx(context.Background(), lockTx, "task-1", []string{"task-2"}); err == nil || !strings.Contains(err.Error(), "advisory lock") {
+		t.Fatalf("expected advisory-lock error, got %v", err)
+	}
+	if lockTx.commits != 0 {
+		t.Fatalf("commits = %d, want 0", lockTx.commits)
 	}
 }

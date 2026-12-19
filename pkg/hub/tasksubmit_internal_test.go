@@ -490,3 +490,153 @@ func TestPlannerTasksListsAllStatusesAndUnknownSession(t *testing.T) {
 		t.Fatalf("empty PlannerTasks = %+v err = %v, want empty", list, err)
 	}
 }
+
+// abandonTaskRow flips a seeded draft task to status abandoned (the state
+// the abandon_draft MCP tool writes).
+func abandonTaskRow(t *testing.T, s *state.MemoryTaskStore, id string) {
+	t.Helper()
+	if _, err := s.UpdateTask(context.Background(), id, func(task *state.Task) (*state.Task, error) {
+		task.Status = state.TaskStatusAbandoned
+		return task, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSubmitTasksSkipsAbandonedDrafts: abandoned drafts are never filed as
+// GitHub issues on any task-backed path — full-batch, explicit task_ids,
+// single-task SubmitTask, and the legacy transcript seam all exclude them.
+func TestSubmitTasksSkipsAbandonedDrafts(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-abandon")
+	seedTaskRow(t, tasks, "task-ab-1", "sess-abandon", "Keep one", "1.")
+	seedTaskRow(t, tasks, "task-ab-2", "sess-abandon", "Dropped", "2.")
+	seedTaskRow(t, tasks, "task-ab-3", "sess-abandon", "Keep two", "3.")
+	abandonTaskRow(t, tasks, "task-ab-2")
+
+	// Full batch (taskIDs == nil): only the two non-abandoned drafts become
+	// issues; the abandoned row stays abandoned with no external_ref.
+	subs, err := srv.SubmitTasks(context.Background(), "sess-abandon", "", nil)
+	if err != nil || len(subs) != 2 {
+		t.Fatalf("full-batch subs = %+v err = %v, want only the 2 non-abandoned drafts", subs, err)
+	}
+	if len(gh.issues) != 2 || gh.issues[0].Title != "Keep one" || gh.issues[1].Title != "Keep two" {
+		t.Fatalf("issues = %+v, want Keep one + Keep two", gh.issues)
+	}
+	ab := getTaskRow(t, tasks, "task-ab-2")
+	if ab.Status != state.TaskStatusAbandoned || ab.ExternalRef != nil {
+		t.Fatalf("abandoned task after full submit = %+v, want still abandoned with no external_ref", ab)
+	}
+
+	// Explicit task_ids: listing an abandoned id is a no-op for that task
+	// (the already-submitted sibling is reported via the reuse branch, no
+	// new issue is created).
+	subs, err = srv.SubmitTasks(context.Background(), "sess-abandon", "", []string{"task-ab-1", "task-ab-2"})
+	if err != nil || len(subs) != 1 || subs[0].Title != "Keep one" {
+		t.Fatalf("explicit subs = %+v err = %v, want only Keep one", subs, err)
+	}
+	if len(gh.issues) != 2 {
+		t.Fatalf("issues = %d, want 2 (explicit submit must not create anything new)", len(gh.issues))
+	}
+
+	// Explicit task_ids naming only abandoned drafts fail before any GitHub
+	// call; single SubmitTask on an abandoned task likewise refuses.
+	if _, err := srv.SubmitTasks(context.Background(), "sess-abandon", "", []string{"task-ab-2"}); err == nil || !strings.Contains(err.Error(), "no tasks selected") {
+		t.Fatalf("abandoned-only explicit err = %v, want a no-tasks-selected error", err)
+	}
+	if _, err := srv.SubmitTask(context.Background(), "task-ab-2", ""); err == nil || !strings.Contains(err.Error(), "no tasks selected") {
+		t.Fatalf("abandoned SubmitTask err = %v, want a no-tasks-selected error", err)
+	}
+	if len(gh.issues) != 2 {
+		t.Fatalf("issues = %d, want 2 (refusals must create nothing)", len(gh.issues))
+	}
+
+	// Legacy transcript seam: the verified seam's abandoned selection is
+	// filtered out (indices/fingerprints stay verified against the full
+	// task list, so abandoning a draft never shifts the caller's indices).
+	gh2 := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv2, store2, tasks2 := newTaskSubmitServer(t, gh2.handler())
+	seedTaskSession(t, store2, "sess-abandon-seam")
+	seedTaskRow(t, tasks2, "task-seam-1", "sess-abandon-seam", "Seam one", "1.")
+	seedTaskRow(t, tasks2, "task-seam-2", "sess-abandon-seam", "Seam dropped", "2.")
+	abandonTaskRow(t, tasks2, "task-seam-2")
+	// Locate the abandoned task's list index (fingerprint-checked below).
+	var droppedIdx int
+	for i, task := range mustListTasks(t, srv2, "sess-abandon-seam") {
+		if task.ID == "task-seam-2" {
+			droppedIdx = i
+		}
+	}
+	// Seam submission naming only the abandoned draft: filtered to an empty
+	// selection, it fails before any GitHub call.
+	if _, err := srv2.SubmitPlannerDraftsSelectedVerified(context.Background(), "sess-abandon-seam", "", []int{droppedIdx}, map[int]string{droppedIdx: draftseam.TitleFingerprint("Seam dropped")}); err == nil {
+		t.Fatal("seam submit of only the abandoned draft must fail, want an error")
+	}
+	if len(gh2.issues) != 0 {
+		t.Fatalf("seam submit created %d issues, want 0", len(gh2.issues))
+	}
+	// Seam submission of the surviving draft still works.
+	var keepIdx int
+	for i, task := range mustListTasks(t, srv2, "sess-abandon-seam") {
+		if task.ID == "task-seam-1" {
+			keepIdx = i
+		}
+	}
+	subs, err = srv2.SubmitPlannerDraftsSelectedVerified(context.Background(), "sess-abandon-seam", "", []int{keepIdx}, map[int]string{keepIdx: draftseam.TitleFingerprint("Seam one")})
+	if err != nil || len(subs) != 1 || subs[0].Title != "Seam one" {
+		t.Fatalf("seam subs = %+v err = %v, want only Seam one", subs, err)
+	}
+}
+
+// TestSubmitTasksSolveModeAbandonedDepResolves: in solve mode, a task whose
+// only internal dependency is an abandoned draft dispatches immediately —
+// the abandoned draft is never filed, so its title can never enter the
+// resolution map, and treating that as "unsatisfied" would stall the task
+// on a queued-solve label forever (abandonment means do-not-submit: an
+// abandoned blocker imposes no ordering constraint).
+func TestSubmitTasksSolveModeAbandonedDepResolves(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-abandon-dep")
+	seedTaskRow(t, tasks, "task-ad-base", "sess-abandon-dep", "Abandoned base", "## Problem\nA.")
+	seedTaskRow(t, tasks, "task-ad-dep", "sess-abandon-dep", "Dependent", "## Problem\nD.")
+	wireTaskDep(t, tasks, "task-ad-dep", "task-ad-base")
+	abandonTaskRow(t, tasks, "task-ad-base")
+
+	subs, err := srv.SubmitTasks(context.Background(), "sess-abandon-dep", PlannerDraftModeSolve, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 || subs[0].Title != "Dependent" || !subs[0].Solve || subs[0].Queued {
+		t.Fatalf("subs = %+v, want only Dependent solved (abandoned dep must not stall it)", subs)
+	}
+	if len(gh.issues) != 1 || gh.issues[0].Title != "Dependent" {
+		t.Fatalf("issues = %+v, want only Dependent filed", gh.issues)
+	}
+	if n := len(gh.comments[subs[0].IssueNumber]); n != 1 {
+		t.Fatalf("issue #%d got %d comments, want exactly 1 /solve", subs[0].IssueNumber, n)
+	}
+	if len(gh.labels) != 0 {
+		t.Fatalf("labels = %+v, want no queued-solve label (deps satisfied)", gh.labels)
+	}
+	if got := getTaskRow(t, tasks, "task-ad-dep").Status; got != state.TaskStatusSolving {
+		t.Fatalf("dependent status = %q, want solving", got)
+	}
+	ab := getTaskRow(t, tasks, "task-ad-base")
+	if ab.Status != state.TaskStatusAbandoned || ab.ExternalRef != nil {
+		t.Fatalf("abandoned task after solve submit = %+v, want still abandoned with no external_ref", ab)
+	}
+}
+
+// mustListTasks is PlannerTasks with a fatal assertion.
+func mustListTasks(t *testing.T, srv *Server, sessionID string) []state.Task {
+	t.Helper()
+	list, err := srv.PlannerTasks(context.Background(), sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
+}

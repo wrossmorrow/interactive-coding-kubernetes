@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/draftseam"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -509,6 +510,14 @@ func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string
 					}
 				}
 			}
+			// Abandoned drafts are never submitted (the abandon_draft tool's
+			// do-not-submit invariant) — filter them out of the selection.
+			// Index/fingerprint verification above stays against the full
+			// task list, so abandoning a task never shifts the caller's
+			// draft indices.
+			selected = slices.DeleteFunc(slices.Clone(selected), func(t state.Task) bool {
+				return !taskSubmittable(t)
+			})
 			return s.submitTaskDrafts(ctx, sessionID, mode, meta, selected)
 		}
 	}
