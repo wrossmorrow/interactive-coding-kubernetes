@@ -1392,7 +1392,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	// session-hub MCP tools on /mcp.
 	var mcpTok string
 	if req.Kind == sessions.KindPlanner {
-		mcpTok, _ = s.tokens.IssueMCPToken(id, req.Repo)
+		mcpTok = s.issuePlannerMCPToken(id, req.Repo)
 	}
 	spec := SpawnSpec{
 		SessionID:     id,
@@ -1957,7 +1957,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	}
 	var mcpTok string
 	if meta.SessionKind == sessions.KindPlanner {
-		mcpTok, _ = s.tokens.IssueMCPToken(meta.SessionID, meta.Repo)
+		mcpTok = s.issuePlannerMCPToken(meta.SessionID, meta.Repo)
 	}
 	if _, err := s.spawner.Spawn(ctx, SpawnSpec{
 		SessionID:     id,
