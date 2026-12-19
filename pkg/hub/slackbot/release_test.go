@@ -554,6 +554,41 @@ func TestBangReleaseLostResponseRecognized(t *testing.T) {
 	}
 }
 
+// TestBangReleaseLostResponsePublishesReleaseCreated: on the lost-response
+// recovery path (create failed but the release exists upstream, #691 review)
+// the hub event log must still record the cut — one release_created publish
+// with origin "slack" and an empty html_url (the create response was lost,
+// so the URL is unknown), alongside the idempotent "Already cut" reply.
+func TestBangReleaseLostResponsePublishesReleaseCreated(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	h.rec.mu.Lock()
+	h.rec.err = errors.New("github api call failed: timeout")
+	h.rec.mu.Unlock()
+	h.l.releaseExists = func(_ context.Context, _, _, _ string) bool { return true }
+	type pubCall struct{ repo, tag, url, session, origin string }
+	var mu sync.Mutex
+	var calls []pubCall
+	h.l.releasePublisher = func(repo, tag, htmlURL, sessionID, origin string) {
+		mu.Lock()
+		calls = append(calls, pubCall{repo, tag, htmlURL, sessionID, origin})
+		mu.Unlock()
+	}
+	h.message(t, "e-rel-lost-pub", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
+	waitFor(t, "lost-response release_created publish", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(calls) == 1
+	})
+	mu.Lock()
+	c := calls[0]
+	mu.Unlock()
+	want := pubCall{"o/r", "v9.9.9", "", "sess-audit", "slack"}
+	if c != want {
+		t.Fatalf("published %+v, want %+v", c, want)
+	}
+}
+
 // TestBangReleaseLostResponseAbsentStaysRetriable: when the create fails and
 // the existence check confirms nothing was cut upstream, the error is
 // surfaced and the claim released so the retry can run the create again.
