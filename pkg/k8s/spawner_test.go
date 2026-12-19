@@ -1893,6 +1893,37 @@ func TestBuildSandboxPodPlannerKind(t *testing.T) {
 	}
 }
 
+func TestBuildSandboxPodPlannerLegacyNoMCPEnv(t *testing.T) {
+	// Legacy mode (no SESSION_TOKEN_SIGNING_KEY) issues no MCP token and
+	// BuildTokenSecret stores no "mcp-token" key: the planner pod must keep
+	// PI_AGENTS_MD but omit the MCP env pair, else the SecretKeyRef to the
+	// missing key wedges every planner pod in CreateContainerConfigError
+	// (parity with LocalSpawner and cmd/pi-sessiond, which gate on
+	// non-empty McpToken).
+	cfg := PodConfig{}.WithDefaults()
+	pod := BuildSandboxPod(cfg, hub.SpawnSpec{
+		SessionID:   "sess-planner-legacy",
+		SessionName: "plan-issue",
+		SessionKind: sessions.KindPlanner,
+		Repo:        "wrossmorrow/k8s-agents",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+		HubToken:    "tok-planner",
+		McpToken:    "",
+	})
+	var hasPlannerMD bool
+	for _, ev := range pod.Spec.Containers[0].Env {
+		if ev.Name == "PI_AGENTS_MD" && ev.Value == "/opt/agents/planner.md" {
+			hasPlannerMD = true
+		}
+		if ev.Name == "SESSION_HUB_MCP_URL" || ev.Name == "SESSION_HUB_MCP_TOKEN" {
+			t.Fatalf("legacy planner pod must not set %s: the session token Secret carries no mcp-token key", ev.Name)
+		}
+	}
+	if !hasPlannerMD {
+		t.Fatal("legacy planner pod missing PI_AGENTS_MD=/opt/agents/planner.md (must stay unconditional)")
+	}
+}
+
 func TestPlannerAgentsMDDocumentsReadOnlyHandoff(t *testing.T) {
 	// agents/planner.md is the effective system prompt for planner pods. Planner
 	// pods omit the github-auth sidecar, so the sandbox is token-level read-only
@@ -1912,12 +1943,19 @@ func TestPlannerAgentsMDDocumentsReadOnlyHandoff(t *testing.T) {
 		// lightweight toolchain sandbox (issue #335).
 		"statically",
 		"linters, or test suites",
+		// The prompt must reference the session-hub MCP tools that
+		// pkg/hub/mcp.go dispatchMCPTool actually exposes.
+		"list_sessions",
+		"get_session_summary",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("agents/planner.md missing %q; planner sandboxes are token-level read-only and issue submission happens via the Hub UI", want)
 		}
 	}
-	for _, unwanted := range []string{"gh issue create", "over-scoped"} {
+	for _, unwanted := range []string{"gh issue create", "over-scoped",
+		// Tools the session-hub MCP server does not expose; referencing them
+		// sends the planner down "unknown tool" failures.
+		"list_linked_issues", "list_linked_prs", "get_session_progress"} {
 		if strings.Contains(text, unwanted) {
 			t.Fatalf("agents/planner.md must not mention %q; planners have no GitHub write token", unwanted)
 		}

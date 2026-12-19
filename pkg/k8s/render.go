@@ -1051,19 +1051,27 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		// for /internal/* ingest (no envoy egress allowlist change); on
 		// single-listener deployments it equals SESSION_HUB_URL. The bearer
 		// rides the per-session Secret via SecretKeyRef (no new cloud creds).
+		// Legacy mode (no SESSION_TOKEN_SIGNING_KEY) issues no MCP token and
+		// BuildTokenSecret stores no "mcp-token" key: gate the pair on a
+		// non-empty token (LocalSpawner and pi-sessiond parity), else the
+		// SecretKeyRef to the missing key wedges the pod in CreateContainerConfigError.
 		agentEnv = append(agentEnv,
 			corev1.EnvVar{Name: "PI_AGENTS_MD", Value: "/opt/agents/planner.md"},
-			corev1.EnvVar{Name: "SESSION_HUB_MCP_URL", Value: spec.HubURL},
-			corev1.EnvVar{
-				Name: "SESSION_HUB_MCP_TOKEN",
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: tokenSecret},
-						Key:                  "mcp-token",
+		)
+		if spec.McpToken != "" {
+			agentEnv = append(agentEnv,
+				corev1.EnvVar{Name: "SESSION_HUB_MCP_URL", Value: spec.HubURL},
+				corev1.EnvVar{
+					Name: "SESSION_HUB_MCP_TOKEN",
+					ValueFrom: &corev1.EnvVarSource{
+						SecretKeyRef: &corev1.SecretKeySelector{
+							LocalObjectReference: corev1.LocalObjectReference{Name: tokenSecret},
+							Key:                  "mcp-token",
+						},
 					},
 				},
-			},
-		)
+			)
+		}
 	}
 	if kind == sessions.KindAnalyst {
 		agentEnv = append(agentEnv,
