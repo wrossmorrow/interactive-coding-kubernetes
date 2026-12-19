@@ -112,10 +112,17 @@ type BoardCard struct {
 
 // boardResponse is the body of GET /api/board.
 type boardResponse struct {
-	GeneratedAt      string            `json:"generated_at"`
-	GitHubConfigured bool              `json:"github_configured"`
-	Cards            []BoardCard       `json:"cards"`
-	LatestTags       map[string]string `json:"latest_tags,omitempty"`
+	GeneratedAt      string      `json:"generated_at"`
+	GitHubConfigured bool        `json:"github_configured"`
+	Cards            []BoardCard `json:"cards"`
+	// TotalCards is the count of cards matching the repo+state filters before
+	// limit/offset pagination (issue #710). With no query parameters it equals
+	// len(Cards); both pagination fields are always serialized.
+	TotalCards int `json:"total_cards"`
+	// HasMore reports whether cards remain after this page
+	// (offset+len(Cards) < TotalCards).
+	HasMore    bool              `json:"has_more"`
+	LatestTags map[string]string `json:"latest_tags,omitempty"`
 	// Tags is the per-repo tag list the watcher already holds for release
 	// resolution, newest-first as cached and capped at
 	// boardTagsExposureCap per repo (issue #323). Omitted when no tags are
