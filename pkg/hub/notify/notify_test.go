@@ -109,6 +109,12 @@ func (r *recorder) expectQuiet(t *testing.T) {
 		case <-tick.C:
 			// Re-check r.count() in case the handler's token send was dropped.
 		case <-deadline:
+			// Final check: a post landing after the last loop-top check
+			// (and racing the deadline for select) must never be silently
+			// accepted as quiet.
+			if r.count() > before {
+				t.Fatalf("unexpected post to slack sink (bodies: %v)", r.snapshot())
+			}
 			return
 		}
 	}
