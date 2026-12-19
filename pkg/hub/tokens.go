@@ -129,7 +129,9 @@ func deriveMCPToken(key []byte, sessionID, repo string) string {
 // authenticating POST /mcp. The repo claim is signed into the token, so the
 // scope is pinned at issuance: callers must pass the hub-side, immutable repo
 // of the session (never a daemon-reported value read back later). repo is
-// lowercased/trimmed; an empty repo is refused.
+// lowercased/trimmed; an empty repo is refused. The sessionID is trimmed
+// and refused if empty or containing '.' (the wire-format segment
+// separator), so an issued token always verifies.
 // Signing-key mode only (NewTokenManagerWithSigningKey /
 // SESSION_TOKEN_SIGNING_KEY): legacy random-token mode has no shared secret
 // to derive from, so issuance is disabled there and this returns ("", false).
@@ -137,6 +139,13 @@ func deriveMCPToken(key []byte, sessionID, repo string) string {
 // token with zero lookups.
 func (m *TokenManager) IssueMCPToken(sessionID, repo string) (string, bool) {
 	repo = strings.ToLower(strings.TrimSpace(repo))
+	sessionID = strings.TrimSpace(sessionID)
+	// Fail closed on sessionIDs that cannot round-trip through the wire
+	// format: parseMCPToken rejects an empty sessionID and '.' in it
+	// (it is the segment separator).
+	if sessionID == "" || strings.Contains(sessionID, ".") {
+		return "", false
+	}
 	if repo == "" {
 		return "", false
 	}

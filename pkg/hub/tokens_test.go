@@ -476,6 +476,18 @@ func TestTokenManagerIssueMCPTokenSigningKeyOnly(t *testing.T) {
 	if tok, ok := m.IssueMCPToken("sess-1", "  "); ok || tok != "" {
 		t.Fatalf("IssueMCPToken with empty repo = (%q, %v), want (\"\", false)", tok, ok)
 	}
+	// SessionIDs that cannot round-trip through the wire format (empty or
+	// containing '.', the segment separator) must fail closed instead of
+	// returning a token that VerifyMCPToken would always reject.
+	for _, bad := range []string{"", "  ", "sess.with.dots", ".lead", "trail."} {
+		if tok, ok := m.IssueMCPToken(bad, "acme/widgets"); ok || tok != "" {
+			t.Fatalf("IssueMCPToken with bad sessionID %q = (%q, %v), want (\"\", false)", bad, tok, ok)
+		}
+	}
+	// A padded sessionID is trimmed and issues a token that verifies.
+	if tok, ok := m.IssueMCPToken("  sess-1  ", "acme/widgets"); !ok || tok != deriveMCPToken(key, "sess-1", "acme/widgets") {
+		t.Fatalf("IssueMCPToken with padded sessionID = (%q, %v), want derived token for sess-1", tok, ok)
+	}
 	tok, ok := m.IssueMCPToken("sess-1", "Acme/Widgets")
 	if !ok || tok != deriveMCPToken(key, "sess-1", "acme/widgets") {
 		t.Fatalf("IssueMCPToken = (%q, %v), want derived token %q", tok, ok, expectedDerivedMCPToken(key, "sess-1", "acme/widgets"))
