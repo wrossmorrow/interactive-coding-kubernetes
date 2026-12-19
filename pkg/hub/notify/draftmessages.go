@@ -65,12 +65,15 @@ func plannerDraftFanOut(f fields) []slackifierDraftFact {
 }
 
 // addDraftOverviewHint appends the one-line fan-out hint to an overview
-// payload's fallback text and mrkdwn section block (issue #647): the
-// payload builder itself stays unchanged.
+// payload's fallback text and mrkdwn section block (issue #647, wording
+// updated by issue #672): the payload builder itself stays unchanged. The
+// hint names both creation surfaces — the `!submit [solve|queue]` reply and
+// the live reaction affordances on each draft message (pkg/hub/slackbot
+// reactions: 👍 create, ✅ create+solve, ✖ request feedback).
 func addDraftOverviewHint(payload map[string]any, count int) {
-	hint := fmt.Sprintf("%d drafts below \u2014 reply `!submit [solve|queue]` to create them", count)
+	hint := fmt.Sprintf("%d drafts below \u2014 reply `!submit [solve|queue]` or add reactions to create/solve them", count)
 	if count == 1 {
-		hint = "1 draft below \u2014 reply `!submit [solve|queue]` to create it"
+		hint = "1 draft below \u2014 reply `!submit [solve|queue]` or add reactions to create/solve it"
 	}
 	if t, ok := payload["text"].(string); ok {
 		payload["text"] = t + "\n" + hint
@@ -259,10 +262,13 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 // draftGlossSystemPrompt / draftGlossUserPromptPrefix instruct the model to
 // answer with strictly per-index summary lines (no preamble, no fences).
 // The user prompt carries only the deterministic draft titles and
-// dependency lines — never the full draft bodies.
+// dependency lines — never the full draft bodies. Issue #672: the gloss
+// renders under the draft's own title in its "*Draft i/N*" message, so the
+// prompts forbid restating the title/deps — the gloss must add what the
+// draft carries beyond them.
 const (
-	draftGlossSystemPrompt     = "You write 1-2 line summaries of drafted GitHub issues for Slack messages. Reply with exactly one line per draft, formatted \"<index>: <summary>\" using the index shown. No code fences, no preamble, no URLs, no @mentions."
-	draftGlossUserPromptPrefix = "Summarize each drafted issue below in 1-2 lines for a Slack message. Reply with exactly one line per draft, formatted \"<index>: <summary>\" using the draft's number. Grounding: cover only what the draft shows; never invent titles or dependencies.\n\n---\n"
+	draftGlossSystemPrompt     = "You write 1-2 line summaries of drafted GitHub issues for Slack messages. Summarize what each draft adds beyond its title — never restate or paraphrase the title or its dependency lines, which are already shown verbatim above the summary. Reply with exactly one line per draft, formatted \"<index>: <summary>\" using the index shown. No code fences, no preamble, no URLs, no @mentions."
+	draftGlossUserPromptPrefix = "Summarize each drafted issue below in 1-2 lines for a Slack message. The draft's title and dependency lines are already rendered verbatim above its summary: cover only what the draft adds beyond them, and never restate the title or dependencies. Reply with exactly one line per draft, formatted \"<index>: <summary>\" using the draft's number. Grounding: cover only what the draft shows; never invent titles or dependencies.\n\n---\n"
 )
 
 // draftGlossIndexRe matches one "<index>: <summary>" gloss line — the only
