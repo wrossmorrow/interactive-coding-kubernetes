@@ -1,8 +1,10 @@
 package hub
 
-// Task lifecycle transitions keyed on GitHub issue close (issue #728):
-// when a repo's issue closes, its task advances to done. The submit
-// pipeline (pkg/hub/tasksubmit.go, issue #698) drives draft → submitted →
+// Task lifecycle transitions keyed on GitHub issue/PR events (issues #728
+// and #729): when a repo's issue closes, its task advances to done; when a
+// task's PR opens, the PR number is recorded on the task's ExternalRef and
+// the task advances solving → in_review. The submit pipeline
+// (pkg/hub/tasksubmit.go, issue #698) drives draft → submitted →
 // queued/solving; this file closes the loop the other way — the terminal
 // signal Phase 2's dependency-gating / auto-unblocking work keys on.
 //
@@ -17,6 +19,11 @@ package hub
 // carries a CAS guard inside UpdateTask, so a duplicate detection (webhook
 // + poll observing the same close, or a redelivery) is a no-op and an
 // abandoned task is never resurrected.
+//
+// The pr_opened half (issue #729, markTaskInReviewForPR) records the PR on
+// the task and advances solving → in_review. A PR closed *without* merge
+// deliberately leaves the task in in_review — regressing it back to solving
+// is out of scope; the issue-close path is the only way out of in_review.
 
 import (
 	"context"
@@ -29,7 +36,9 @@ import (
 
 // markTaskDoneForIssue resolves (repo, issueNumber) to its task via the
 // store's reverse lookup (ExternalRef provider github, the same provider
-// the task-backed submission writes) and advances the task to done when it
+// the task-backed submission writes; the lookup prefers a live task over a
+// terminal one, so a resubmitted issue's close signal lands on the task
+// that is actually in flight) and advances the task to done when it
 // is in a dispatched state (queued / solving / in_review). The transition
 // runs as a CAS-guarded UpdateTask: abandoned and done tasks are rejected
 // (the update is a no-op), so repeat close signals are cheap no-ops and an
@@ -87,4 +96,138 @@ func issueClosedTransition(prev, next *IssueInfo) bool {
 	}
 	return !strings.EqualFold(strings.TrimSpace(prev.State), "closed") &&
 		strings.EqualFold(strings.TrimSpace(next.State), "closed")
+}
+
+// markTaskInReviewForPR is the pr_opened half of the lifecycle (issue
+// #729): resolve (repo, prNumber) back to the task owning the PR's linked
+// issue and record the PR on it, flipping solving → in_review. Resolution
+// sources: the head-branch/body stitch bot/issue-<N> shared with the notify
+// path (stitchIssueNumber) — resolved first because it needs no store scan
+// and every task PR carries the branch stitch — falling back to the session
+// metadata the hub auto-links PRs to (a session whose PRNumber is prNumber
+// and IssueNumber is the task's issue) for renamed branches and bodies
+// without a closing keyword. A PR with no resolvable issue is left
+// alone (the task stays solving) — resolveTaskForPR returning nil is a
+// normal outcome, not an error.
+//
+// The write is a CAS-guarded UpdateTask (applyPRReviewTransition), so the
+// webhook + poll double-detection of the same open and any redelivery are
+// cheap no-ops. Fail-open like markTaskDoneForIssue: failures are logged
+// and skipped so board ingest never fails on task bookkeeping.
+func (s *Server) markTaskInReviewForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) {
+	if s == nil || s.tasks == nil {
+		return
+	}
+	task := s.resolveTaskForPR(ctx, strings.TrimSpace(repo), prNumber, info)
+	if task == nil {
+		return
+	}
+	updated, err := s.tasks.UpdateTask(ctx, task.ID, func(t *state.Task) (*state.Task, error) {
+		if t == nil || !applyPRReviewTransition(t, prNumber) {
+			return nil, nil
+		}
+		return t, nil
+	})
+	if err != nil {
+		log.Printf("task lifecycle: mark task %s in review (PR #%d opened): %v", task.ID, prNumber, err)
+		return
+	}
+	if updated != nil {
+		log.Printf("task lifecycle: task %s in review (PR #%d opened, %s)", updated.ID, prNumber, updated.ExternalRef.URL)
+	}
+}
+
+// applyPRReviewTransition applies the pr_opened task transition to t
+// (issue #729) and reports whether t changed: the PR number is recorded on
+// ExternalRef (Provider/Number/URL preserved) and a solving task advances
+// to in_review. It is the CAS guard both detection seams share, so:
+//
+//   - a task with no ExternalRef (unsubmitted draft) is untouched;
+//   - the PR is already recorded (repeat delivery, or the webhook and the
+//     poll observing the same open) is a no-op;
+//   - abandoned/done tasks are never resurrected or annotated;
+//   - any other status (queued, submitted, draft) keeps its status — only
+//     solving means "work in flight", which the opened PR now reviews.
+func applyPRReviewTransition(t *state.Task, prNumber int) bool {
+	if t == nil || prNumber <= 0 || t.ExternalRef == nil {
+		return false
+	}
+	switch t.Status {
+	case state.TaskStatusAbandoned, state.TaskStatusDone:
+		return false
+	}
+	if t.ExternalRef.PRNumber == prNumber {
+		return false
+	}
+	ref := *t.ExternalRef
+	ref.PRNumber = prNumber
+	t.ExternalRef = &ref
+	if t.Status == state.TaskStatusSolving {
+		t.Status = state.TaskStatusInReview
+	}
+	return true
+}
+
+// resolveTaskForPR is the PR → task reverse lookup (issue #729): the
+// head-branch/body stitch and the session metadata the hub auto-links PRs
+// to are both tried, and the first candidate issue that resolves to a task
+// via the store's LookupByIssueRef wins — the lookup prefers a live task
+// over a terminal (done/abandoned) one, so a resubmitted issue's PR signal
+// lands on the live task instead of a dead predecessor. nil means "no task
+// owns this PR".
+//
+// The stitch runs first: it reads the PR payload alone, while the session
+// fallback needs s.state.List — a full scan of every session row on the
+// Postgres store (review feedback on #739). Task PRs always carry the
+// bot/issue-<N> branch stitch, so the common case never pays the scan; the
+// List only runs for PRs the stitch cannot resolve (renamed branch and a
+// body without a closing keyword). The sources agree on the task's issue
+// number, so the order only matters for resolution cost.
+func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) *state.Task {
+	if repo == "" || prNumber <= 0 {
+		return nil
+	}
+	lookup := func(n int) *state.Task {
+		if n <= 0 {
+			return nil
+		}
+		task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, n)
+		if err != nil {
+			if !errors.Is(err, state.ErrTaskNotFound) {
+				log.Printf("task lifecycle: lookup task for PR #%d (issue #%d): %v", prNumber, n, err)
+			}
+			return nil
+		}
+		return task
+	}
+	// 1. The head-branch stitch bot/issue-<N> (issue #553), falling back to
+	// a Closes/Fixes/Resolves #N line in the PR body.
+	if task := lookup(stitchIssueNumber(info)); task != nil {
+		return task
+	}
+	// 2. Session metadata fallback: the hub auto-links a PR to the session
+	// whose branch matches it (PRAutoLinked, pkg/hub/ingest.go), and that
+	// session carries the issue number its work came from.
+	if s.state != nil {
+		metas, err := s.state.List(ctx)
+		if err != nil {
+			log.Printf("task lifecycle: list sessions resolving PR #%d: %v", prNumber, err)
+		} else {
+			for _, m := range metas {
+				if m.PRNumber != prNumber || m.IssueNumber <= 0 {
+					continue
+				}
+				// A repo-less session matches any repo; a scoped one must
+				// match the PR's repo (its issue number is only unique
+				// per repo).
+				if r := strings.TrimSpace(m.Repo); r != "" && r != repo {
+					continue
+				}
+				if task := lookup(m.IssueNumber); task != nil {
+					return task
+				}
+			}
+		}
+	}
+	return nil
 }

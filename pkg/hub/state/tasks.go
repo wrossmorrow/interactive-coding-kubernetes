@@ -41,7 +41,10 @@ const (
 )
 
 // TaskExternalRef links a submitted Task to the GitHub issue/PR it became.
-// PRNumber is 0 until a PR exists.
+// PRNumber is 0 until a PR exists: the pr_opened task lifecycle transition
+// (pkg/hub/tasklifecycle.go, issue #729) records it on the task when the PR
+// of its linked issue opens, which is also the transition that advances a
+// solving task to TaskStatusInReview.
 type TaskExternalRef struct {
 	Provider string `json:"provider"` // e.g. "github"
 	Number   int    `json:"number"`
@@ -157,11 +160,13 @@ type TaskStore interface {
 	// ErrTaskNotFound when no receipt matches.
 	LookupByNotification(ctx context.Context, provider, targetID, messageID string) (*Task, error)
 	// LookupByIssueRef is the reverse lookup from a linked issue back to
-	// its task: the first task (created_at ASC) of repo whose ExternalRef
-	// matches provider and issueNumber. Returns ErrTaskNotFound when no
-	// task matches (unsubmitted drafts have no ExternalRef and never
-	// match). Issue numbers are unique per repo on the forge, so a match
-	// is the single task that owns the issue.
+	// its task: a task of repo whose ExternalRef matches provider and
+	// issueNumber. A resubmitted issue can own more than one task (an
+	// earlier one abandoned or done), so the lookup prefers a non-terminal
+	// (submitted/queued/solving/in_review) task; within a preference class
+	// the earliest-created task (created_at ASC, ties by id) wins. Returns
+	// ErrTaskNotFound when no task matches (unsubmitted drafts have no
+	// ExternalRef and never match).
 	LookupByIssueRef(ctx context.Context, repo, provider string, issueNumber int) (*Task, error)
 	// Close releases any resources held by the store.
 	Close() error
@@ -466,25 +471,42 @@ func (s *MemoryTaskStore) RecordNotification(_ context.Context, taskID, provider
 	return nil
 }
 
+// taskStatusTerminal reports whether s is a terminal lifecycle stage
+// (done or abandoned): a lookup preferring live tasks skips these.
+func taskStatusTerminal(s TaskStatus) bool {
+	return s == TaskStatusDone || s == TaskStatusAbandoned
+}
+
 // LookupByIssueRef implements TaskStore: scans the tasks for the repo's
-// matching ExternalRef and returns the earliest-created match (planner
-// task sets are small; the scan mirrors the store's read cost).
+// matching ExternalRef and prefers a non-terminal match (a resubmitted
+// issue can own an earlier done/abandoned task), earliest-created first
+// within a preference class (planner task sets are small; the scan mirrors
+// the store's read cost).
 func (s *MemoryTaskStore) LookupByIssueRef(_ context.Context, repo, provider string, issueNumber int) (*Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Task, 0)
+	live := make([]Task, 0)
+	terminal := make([]Task, 0)
 	for _, t := range s.tasks {
 		if t.Repo != repo || t.ExternalRef == nil ||
 			t.ExternalRef.Provider != provider || t.ExternalRef.Number != issueNumber {
 			continue
 		}
-		out = append(out, copyTask(t))
+		if taskStatusTerminal(t.Status) {
+			terminal = append(terminal, copyTask(t))
+		} else {
+			live = append(live, copyTask(t))
+		}
 	}
-	sortTasksByCreated(out)
-	if len(out) == 0 {
+	sortTasksByCreated(live)
+	if len(live) > 0 {
+		return &live[0], nil
+	}
+	sortTasksByCreated(terminal)
+	if len(terminal) == 0 {
 		return nil, ErrTaskNotFound
 	}
-	return &out[0], nil
+	return &terminal[0], nil
 }
 
 // LookupByNotification implements TaskStore: resolves the receipt back to
@@ -1034,10 +1056,12 @@ func (s *PostgresTaskStore) LookupByNotification(ctx context.Context, provider, 
 // (json.Marshal of the Go int never emits a non-integer number, so the
 // text form is canonical). The expression index from
 // migrations/011_task_issue_lookup.sql serves the lookup; the ordering
-// matches MemoryTaskStore.LookupByIssueRef (created_at ASC, ties by id).
+// matches MemoryTaskStore.LookupByIssueRef — a non-terminal (live) task is
+// preferred over a terminal done/abandoned one (a resubmitted issue can own
+// both), earliest-created first within each class.
 const lookupByIssueRefSQL = `SELECT ` + taskSelectCols + ` FROM tasks
 WHERE repo = $1 AND external_ref->>'provider' = $2 AND external_ref->>'number' = $3
-ORDER BY created_at ASC, id ASC
+ORDER BY (status IN ('done', 'abandoned')) ASC, created_at ASC, id ASC
 LIMIT 1`
 
 // LookupByIssueRef implements TaskStore: returns ErrTaskNotFound when no
