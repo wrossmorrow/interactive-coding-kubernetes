@@ -341,3 +341,178 @@ func TestHandleBoardCreateReleaseUpstreamFailurePublishesNothing(t *testing.T) {
 		t.Fatalf("release_created events = %d, want 0: %+v", len(evs), evs)
 	}
 }
+
+// ---------- dispatch-aware cut core (issue #723) ----------
+
+// TestCutReleaseDispatchesReleaseWorkflow: a repo whose workflow list
+// contains .github/workflows/release.yml gets the workflow dispatched (with
+// the UI-shaped {version, dry_run} inputs on the default branch) instead of
+// a GitHub Release creation — no POST /repos/{repo}/releases is made.
+func TestCutReleaseDispatchesReleaseWorkflow(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET /repos/o/r/actions/workflows": map[string]any{
+				"workflows": []map[string]any{
+					{"name": "CI", "path": ".github/workflows/ci.yml"},
+					{"name": "Release", "path": ".github/workflows/release.yml"},
+				},
+			},
+			"GET /repos/o/r": map[string]any{"default_branch": "trunk"},
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	cut, err := srv.CutRelease(context.Background(), "ghp_test_token", hub.ReleaseRequest{
+		Repo: "o/r", TagName: "v1.2.3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cut.Dispatched || cut.Workflow != "release.yml" || cut.Release.HTMLURL != "" {
+		t.Fatalf("unexpected cut result: %+v", cut)
+	}
+
+	reqs := gh.recorded()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 upstream requests (workflows, repo, dispatch), got %+v", reqs)
+	}
+	if reqs[0].Method != http.MethodGet || reqs[0].Path != "/repos/o/r/actions/workflows" ||
+		reqs[1].Method != http.MethodGet || reqs[1].Path != "/repos/o/r" {
+		t.Fatalf("unexpected detection requests: %+v", reqs[:2])
+	}
+	got := reqs[2]
+	if got.Method != http.MethodPost || got.Path != "/repos/o/r/actions/workflows/release.yml/dispatches" {
+		t.Fatalf("unexpected dispatch request: %+v", got)
+	}
+	if got.Auth != "Bearer ghp_test_token" {
+		t.Fatalf("unexpected auth header: %q", got.Auth)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(got.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["ref"] != "trunk" {
+		t.Fatalf("dispatch ref = %v, want the repo's default branch", body["ref"])
+	}
+	inputs, ok := body["inputs"].(map[string]any)
+	if !ok || inputs["version"] != "v1.2.3" || inputs["dry_run"] != "false" {
+		t.Fatalf("dispatch inputs = %s, want version v1.2.3 dry_run false", got.Body)
+	}
+	for _, r := range reqs {
+		if r.Path == "/repos/o/r/releases" {
+			t.Fatalf("releases endpoint must not be hit in dispatch mode: %+v", reqs)
+		}
+	}
+}
+
+// TestCutReleaseDispatchUsesExplicitCommitish: an explicit TargetCommitish
+// pins the dispatch ref and skips the default-branch lookup.
+func TestCutReleaseDispatchUsesExplicitCommitish(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET /repos/o/r/actions/workflows": map[string]any{
+				"workflows": []map[string]any{
+					{"name": "Release", "path": ".github/workflows/release.yaml"},
+				},
+			},
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	cut, err := srv.CutRelease(context.Background(), "ghp_test_token", hub.ReleaseRequest{
+		Repo: "o/r", TagName: "v2.0.0", TargetCommitish: "release/2024",
+	})
+	if err != nil || !cut.Dispatched || cut.Workflow != "release.yaml" {
+		t.Fatalf("cut = %+v, err = %v", cut, err)
+	}
+	reqs := gh.recorded()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 upstream requests (workflows, dispatch), got %+v", reqs)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(reqs[1].Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["ref"] != "release/2024" {
+		t.Fatalf("dispatch ref = %v, want the explicit TargetCommitish", body["ref"])
+	}
+}
+
+// TestCutReleaseCreatesReleaseWithoutWorkflow: a repo with no release
+// workflow still goes through CreateRelease (POST /repos/{repo}/releases),
+// with no dispatch call.
+func TestCutReleaseCreatesReleaseWithoutWorkflow(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET /repos/o/r/actions/workflows": map[string]any{
+				"workflows": []map[string]any{{"name": "CI", "path": ".github/workflows/ci.yml"}},
+			},
+		},
+		Body: map[string]any{
+			"id":       7,
+			"tag_name": "v0.1.0",
+			"html_url": "https://github.com/o/r/releases/tag/v0.1.0",
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	cut, err := srv.CutRelease(context.Background(), "ghp_test_token", hub.ReleaseRequest{
+		Repo: "o/r", TagName: "v0.1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cut.Dispatched || cut.Workflow != "" || cut.Release.HTMLURL != "https://github.com/o/r/releases/tag/v0.1.0" {
+		t.Fatalf("unexpected cut result: %+v", cut)
+	}
+	reqs := gh.recorded()
+	if len(reqs) != 2 || reqs[1].Method != http.MethodPost || reqs[1].Path != "/repos/o/r/releases" {
+		t.Fatalf("unexpected upstream requests: %+v", reqs)
+	}
+}
+
+// TestCutReleaseDetectionErrorFailsClosed: a workflow-detection error fails
+// closed — the error is returned and no release or dispatch request is made
+// (issue #723: a silent wrong-path cut is the incident this prevents).
+func TestCutReleaseDetectionErrorFailsClosed(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET /repos/o/r/actions/workflows": map[string]any{"workflows": []map[string]any{}},
+		},
+		PathStatus: map[string]int{
+			"GET /repos/o/r/actions/workflows": http.StatusInternalServerError,
+		},
+		Body: map[string]any{"message": "upstream boom"},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	cut, err := srv.CutRelease(context.Background(), "ghp_test_token", hub.ReleaseRequest{
+		Repo: "o/r", TagName: "v1.2.3",
+	})
+	if err == nil {
+		t.Fatalf("detection error must fail closed, got cut = %+v", cut)
+	}
+	if !strings.Contains(err.Error(), "release workflow detection failed") {
+		t.Fatalf("error = %v, want a detection-failure message", err)
+	}
+	if cut.Dispatched || cut.Release.HTMLURL != "" {
+		t.Fatalf("failed cut must be zero, got %+v", cut)
+	}
+	for _, r := range gh.recorded() {
+		if r.Method == http.MethodPost {
+			t.Fatalf("no POST may run when detection fails: %+v", gh.recorded())
+		}
+	}
+}

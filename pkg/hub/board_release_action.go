@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"unicode"
@@ -222,6 +223,87 @@ func (s *Server) CreateRelease(ctx context.Context, token string, req ReleaseReq
 		return ReleaseResult{}, err
 	}
 	return release, nil
+}
+
+// ReleaseCutResult reports which release path a dispatch-aware cut took
+// (issue #723).
+type ReleaseCutResult struct {
+	// Dispatched is true when the cut ran as a workflow_dispatch of the
+	// repo's release workflow instead of creating a GitHub Release.
+	Dispatched bool
+	// Workflow is the dispatched workflow's bare filename (dispatch mode
+	// only; empty in create mode).
+	Workflow string
+	// Release is the created GitHub release (create mode only; zero in
+	// dispatch mode — the dispatch POST answers 204 with no run object).
+	Release ReleaseResult
+}
+
+// CutRelease is the dispatch-aware release core (issue #723): when the repo
+// has a release workflow (.github/workflows/release.yml or release.yaml),
+// it dispatches that workflow instead of creating a GitHub Release —
+// repos whose cut-release flow lives in their own release workflow must
+// never receive a hub-created Release object — and otherwise delegates to
+// CreateRelease. It takes the API token and a resolved request (callers
+// validate their own repo/tag shapes). Fails closed: a workflow-detection
+// error, an unresolvable dispatch ref, or a failed dispatch all return an
+// error rather than silently falling back to CreateRelease — a silent
+// wrong-path cut is exactly the incident this core exists to prevent. The
+// dispatch mirrors the board UI's payload (inputs {version, dry_run}) and
+// dispatches on the request's TargetCommitish, else the repo's default
+// branch.
+func (s *Server) CutRelease(ctx context.Context, token string, req ReleaseRequest) (ReleaseCutResult, error) {
+	req.Repo = strings.TrimSpace(req.Repo)
+	req.TagName = strings.TrimSpace(req.TagName)
+	if !validBoardRepo(req.Repo) || req.TagName == "" {
+		return ReleaseCutResult{}, errors.New("CutRelease: repo must be owner/name and tag_name is required")
+	}
+	path, _, found, err := s.findReleaseWorkflow(ctx, token, req.Repo)
+	if err != nil {
+		return ReleaseCutResult{}, fmt.Errorf("release workflow detection failed for %s: %w", req.Repo, err)
+	}
+	if found {
+		// The dispatch endpoint takes the bare workflow filename; the
+		// pattern check is defense in depth so a detected filename can
+		// never inject URL segments into the dispatch call.
+		workflow := path[strings.LastIndex(path, "/")+1:]
+		if !boardWorkflowFilenamePattern.MatchString(workflow) {
+			return ReleaseCutResult{}, fmt.Errorf("release workflow detection returned an invalid workflow filename %q for %s", workflow, req.Repo)
+		}
+		ref := strings.TrimSpace(req.TargetCommitish)
+		if ref == "" {
+			ref, err = s.repoDefaultBranch(ctx, token, req.Repo)
+			if err != nil {
+				return ReleaseCutResult{}, err
+			}
+		}
+		inputs := map[string]string{"version": req.TagName, "dry_run": "false"}
+		if err := s.dispatchReleaseWorkflow(ctx, token, req.Repo, workflow, ref, inputs); err != nil {
+			return ReleaseCutResult{}, fmt.Errorf("release workflow dispatch failed for %s: %w", req.Repo, err)
+		}
+		return ReleaseCutResult{Dispatched: true, Workflow: workflow}, nil
+	}
+	release, err := s.CreateRelease(ctx, token, req)
+	if err != nil {
+		return ReleaseCutResult{}, err
+	}
+	return ReleaseCutResult{Release: release}, nil
+}
+
+// repoDefaultBranch resolves a repo's default branch (GET /repos/{repo}),
+// the dispatch ref for CutRelease when the caller pinned no TargetCommitish
+// (issue #723; same resolution POST /api/board/tags uses).
+func (s *Server) repoDefaultBranch(ctx context.Context, token, repo string) (string, error) {
+	var info struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := s.githubRequest(ctx, token, http.MethodGet, fmt.Sprintf("%s/repos/%s", s.githubAPIBaseURL, repo), nil, &info); err != nil {
+		return "", fmt.Errorf("could not resolve default branch for %s: %w", repo, err)
+	}
+	if strings.TrimSpace(info.DefaultBranch) == "" {
+		return "", fmt.Errorf("could not resolve default branch for %s", repo)
+	}
+	return info.DefaultBranch, nil
 }
 
 // ReleaseExists reports whether a release already exists for repo+tag on the

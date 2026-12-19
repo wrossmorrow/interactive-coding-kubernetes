@@ -186,6 +186,14 @@ type Config struct {
 	// hub.Server.CreateRelease so the Slack and web paths share one tested
 	// core. Nil disables !release with a clear error.
 	ReleaseCreator func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseResult, error)
+	// ReleaseDispatcher performs the dispatch-aware release cut (issue
+	// #723): wired to hub.Server.CutRelease, it runs the repo's release
+	// workflow (workflow_dispatch) when the repo has one — instead of
+	// creating a GitHub Release the repo's own release automation never
+	// runs for — and otherwise delegates to the same CreateRelease core.
+	// Takes precedence over ReleaseCreator when both are set; nil keeps the
+	// pre-#723 direct-create behavior.
+	ReleaseDispatcher func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseCutResult, error)
 	// ReleaseExists reports whether a release already exists for repo+tag
 	// with the given API token (wired to hub.Server.ReleaseExists, a GET on
 	// /releases/tags/{tag}). The in-thread !release command consults it after
@@ -260,6 +268,9 @@ type Listener struct {
 	// releaseCreator creates releases for the in-thread !release command
 	// (issue #684); nil leaves !release disabled.
 	releaseCreator func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseResult, error)
+	// releaseDispatcher performs the dispatch-aware !release cut (issue
+	// #723); takes precedence over releaseCreator when set.
+	releaseDispatcher func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseCutResult, error)
 	// releaseExists checks whether a release already exists for repo+tag;
 	// consulted after a failed create to recognize a lost-response cut
 	// (issue #684 review). Nil = no check (a failed create stays retriable).
@@ -452,6 +463,7 @@ func New(cfg Config) (*Listener, error) {
 		sessionRepo:        cfg.SessionRepo,
 		auditReleaseTarget: cfg.AuditReleaseTarget,
 		releaseCreator:     cfg.ReleaseCreator,
+		releaseDispatcher:  cfg.ReleaseDispatcher,
 		releaseExists:      cfg.ReleaseExists,
 		releasePublisher:   cfg.ReleasePublisher,
 		reactionActions:    reactionActions,

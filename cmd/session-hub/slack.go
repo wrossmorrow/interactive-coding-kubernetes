@@ -111,6 +111,9 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		TaskNotifications: dispatch,
 		TaskSubmitter:     dispatch,
 		ReleaseCreator:    srv.CreateRelease,
+		// Dispatch-aware cut (issue #723): runs the repo's release workflow
+		// when it has one, else falls back to CreateRelease inside the core.
+		ReleaseDispatcher: srv.CutRelease,
 		ReleaseExists:     srv.ReleaseExists,
 		ReleasePublisher:  srv.PublishReleaseCreated,
 		LatestTag:         func(repo string) (string, bool) { return srv.LatestTag(repo) },
