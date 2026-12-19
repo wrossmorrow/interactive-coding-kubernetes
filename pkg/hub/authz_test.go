@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
 // authzFakeTokens is a static TokenProvider standing in for
@@ -470,4 +471,173 @@ func TestAuthzGitHubRateLimitServesStaleAndColdFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- Persisted grants (issue #721) ---
+
+// TestAuthzPersistedGrantServedDuringRateLimit verifies the cold-restart
+// survival path: a fresh authorizer with empty in-memory caches, facing a
+// rate-limited GitHub, serves a persisted positive grant within its
+// stale-grace window — and fails closed for unknown pairs and expired
+// grants.
+func TestAuthzPersistedGrantServedDuringRateLimit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		headers map[string]string
+	}{
+		{name: "429", status: http.StatusTooManyRequests, body: `{"message":"slow down"}`},
+		{name: "403 remaining zero", status: http.StatusForbidden, body: `{"message":"forbidden"}`, headers: map[string]string{"X-RateLimit-Remaining": "0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newAuthzFakeGitHub(t)
+			f.mu.Lock()
+			f.status, f.permBody, f.headers = tc.status, tc.body, tc.headers
+			f.mu.Unlock()
+
+			grants := state.NewMemoryAuthzGrantStore()
+			const path = "/repos/o/r/collaborators/alice/permission"
+			// Seed a persisted positive grant, simulating a previous
+			// process that confirmed alice's write access.
+			if err := grants.SaveAuthzGrant(context.Background(), state.AuthzGrant{
+				Username: "alice", Owner: "o", Repo: "r", Permission: "write",
+				StaleUntil: time.Now().Add(time.Hour),
+			}); err != nil {
+				t.Fatalf("seed grant: %v", err)
+			}
+			// An expired persisted grant must NOT be served.
+			if err := grants.SaveAuthzGrant(context.Background(), state.AuthzGrant{
+				Username: "carol", Owner: "o", Repo: "r", Permission: "read",
+				StaleUntil: time.Now().Add(-time.Second),
+			}); err != nil {
+				t.Fatalf("seed expired grant: %v", err)
+			}
+
+			// Cold process: brand-new authorizer, empty in-memory caches.
+			a := hub.NewGitHubRepoAuthorizer(&authzFakeTokens{token: "ghs_test"}, f.server.URL, time.Minute, time.Second)
+			a.SetAuthzGrants(grants)
+
+			if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermWrite || !ok {
+				t.Fatalf("persisted rate-limited AuthorizeRepo = (%v, %v), want (PermWrite, true)", perm, ok)
+			}
+			// Within the negTTL backoff the in-memory copy serves without
+			// another upstream probe.
+			if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermWrite || !ok {
+				t.Fatalf("backed-off rate-limited AuthorizeRepo = (%v, %v), want (PermWrite, true)", perm, ok)
+			}
+			if n := f.pathCalls(path); n != 1 {
+				t.Fatalf("alice upstream calls = %d, want 1 (probe only; backoff served from memory)", n)
+			}
+			// Unknown pair: strictly fail-closed, never a grant from
+			// nothing.
+			if perm, ok := a.AuthorizeRepo(context.Background(), "bob", "o", "r"); perm != hub.PermNone || ok {
+				t.Fatalf("unknown rate-limited AuthorizeRepo = (%v, %v), want (PermNone, false)", perm, ok)
+			}
+			// Expired persisted grant: fail closed.
+			if perm, ok := a.AuthorizeRepo(context.Background(), "carol", "o", "r"); perm != hub.PermNone || ok {
+				t.Fatalf("expired-grant rate-limited AuthorizeRepo = (%v, %v), want (PermNone, false)", perm, ok)
+			}
+			// Negative results are never persisted: bob must not have a
+			// row.
+			if _, ok2, _ := grants.LookupAuthzGrant(context.Background(), "bob", "o", "r"); ok2 {
+				t.Fatal("negative result was persisted")
+			}
+		})
+	}
+}
+
+// TestAuthzPersistedGrantWriteBackAndEviction covers the persistence
+// lifecycle: a confirmed lookup persists the grant (refreshing the grace
+// window), a definitive 200 "none" or 404 denial evicts the row, and a
+// non-rate-limited 403 (App missing Members: read) says nothing about the
+// user's permission and must NOT evict it.
+func TestAuthzPersistedGrantWriteBackAndEviction(t *testing.T) {
+	t.Parallel()
+	t.Run("write-back on confirmed grant", func(t *testing.T) {
+		t.Parallel()
+		f := newAuthzFakeGitHub(t)
+		f.mu.Lock()
+		f.status, f.permBody = http.StatusOK, `{"permission":"admin"}`
+		f.mu.Unlock()
+		grants := state.NewMemoryAuthzGrantStore()
+		a := hub.NewGitHubRepoAuthorizer(&authzFakeTokens{token: "ghs_test"}, f.server.URL, time.Minute, time.Second)
+		a.SetAuthzGrants(grants)
+		if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermAdmin || !ok {
+			t.Fatalf("AuthorizeRepo = (%v, %v), want (PermAdmin, true)", perm, ok)
+		}
+		g, ok, err := grants.LookupAuthzGrant(context.Background(), "alice", "o", "r")
+		if err != nil || !ok {
+			t.Fatalf("LookupAuthzGrant = (ok=%v, err=%v), want (true, nil)", ok, err)
+		}
+		if g.Permission != "admin" || time.Now().Add(30*time.Minute).After(g.StaleUntil) {
+			t.Fatalf("persisted grant = %+v, want permission admin with a stale-grace window ahead", g)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "200 none", status: http.StatusOK, body: `{"permission":"none"}`},
+		{name: "404 not a collaborator", status: http.StatusNotFound, body: `{"message":"Not Found"}`},
+	} {
+		t.Run("evicts on "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newAuthzFakeGitHub(t)
+			f.mu.Lock()
+			f.status, f.permBody = http.StatusOK, `{"permission":"read"}`
+			f.mu.Unlock()
+			grants := state.NewMemoryAuthzGrantStore()
+			const ttl = 30 * time.Millisecond
+			a := hub.NewGitHubRepoAuthorizer(&authzFakeTokens{token: "ghs_test"}, f.server.URL, ttl, time.Second)
+			a.SetAuthzGrants(grants)
+			if _, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); !ok {
+				t.Fatal("seed AuthorizeRepo = ok=false, want true")
+			}
+			if _, ok, _ := grants.LookupAuthzGrant(context.Background(), "alice", "o", "r"); !ok {
+				t.Fatal("grant missing after confirmed lookup")
+			}
+			// Flip GitHub to the definitive denial (after the positive
+			// cache entry expires so the denial reaches the authorizer).
+			time.Sleep(ttl + 15*time.Millisecond)
+			f.mu.Lock()
+			f.status, f.permBody = tc.status, tc.body
+			f.mu.Unlock()
+			if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermNone || ok {
+				t.Fatalf("denied AuthorizeRepo = (%v, %v), want (PermNone, false)", perm, ok)
+			}
+			if _, ok, _ := grants.LookupAuthzGrant(context.Background(), "alice", "o", "r"); ok {
+				t.Fatal("grant survived a definitive denial (revocations must converge)")
+			}
+		})
+	}
+	t.Run("keeps grant on non-rate-limited 403", func(t *testing.T) {
+		t.Parallel()
+		f := newAuthzFakeGitHub(t)
+		f.mu.Lock()
+		f.status, f.permBody = http.StatusOK, `{"permission":"read"}`
+		f.mu.Unlock()
+		grants := state.NewMemoryAuthzGrantStore()
+		const ttl = 30 * time.Millisecond
+		a := hub.NewGitHubRepoAuthorizer(&authzFakeTokens{token: "ghs_test"}, f.server.URL, ttl, time.Second)
+		a.SetAuthzGrants(grants)
+		if _, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); !ok {
+			t.Fatal("seed AuthorizeRepo = ok=false, want true")
+		}
+		time.Sleep(ttl + 15*time.Millisecond)
+		// 403 without a rate-limit signal: App misconfiguration says
+		// nothing about alice's permission; the persisted grant survives.
+		f.mu.Lock()
+		f.status, f.permBody = http.StatusForbidden, `{"message":"Resource not accessible by integration"}`
+		f.mu.Unlock()
+		if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermNone || ok {
+			t.Fatalf("403 AuthorizeRepo = (%v, %v), want (PermNone, false)", perm, ok)
+		}
+		if _, ok, _ := grants.LookupAuthzGrant(context.Background(), "alice", "o", "r"); !ok {
+			t.Fatal("grant evicted by a non-definitive 403 denial")
+		}
+	})
 }

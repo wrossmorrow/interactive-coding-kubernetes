@@ -148,3 +148,43 @@ func TestAuthzCacheSizeCap(t *testing.T) {
 		t.Fatalf("cache size after over-cap write = %d, want 1 (hard clear then re-insert)", n)
 	}
 }
+
+// countingAuthorizer counts upstream calls for the admin-bypass test.
+type countingAuthorizer struct{ calls int }
+
+func (c *countingAuthorizer) AuthorizeRepo(context.Context, string, string, string) (RepoPermission, bool) {
+	c.calls++
+	return PermRead, true
+}
+
+// TestAuthzAdminBypass verifies the issue #721 escape hatch: configured
+// admin logins resolve every repo-scoped check locally as PermAdmin with
+// zero inner (GitHub) calls — the rate-limit-window guarantee — while
+// non-admin users pass through unchanged (matching, case-insensitively and
+// after trimming).
+func TestAuthzAdminBypass(t *testing.T) {
+	t.Parallel()
+	inner := &countingAuthorizer{}
+	a := adminBypassAuthorizer{inner: inner, admins: map[string]bool{"root": true}}
+
+	for _, user := range []string{"root", "ROOT", " root "} {
+		perm, ok := a.AuthorizeRepo(context.Background(), user, "o", "r")
+		if perm != PermAdmin || !ok {
+			t.Fatalf("admin AuthorizeRepo(%q) = (%v, %v), want (PermAdmin, true)", user, perm, ok)
+		}
+	}
+	if inner.calls != 0 {
+		t.Fatalf("inner calls for admin users = %d, want 0 (no GitHub round trip)", inner.calls)
+	}
+	perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r")
+	if perm != PermRead || !ok {
+		t.Fatalf("non-admin AuthorizeRepo = (%v, %v), want passthrough (PermRead, true)", perm, ok)
+	}
+	if inner.calls != 1 {
+		t.Fatalf("inner calls for non-admin = %d, want 1", inner.calls)
+	}
+	// An empty username is never an admin match.
+	if perm, ok := a.AuthorizeRepo(context.Background(), "", "o", "r"); perm != PermRead || !ok {
+		t.Fatalf("empty-user AuthorizeRepo = (%v, %v), want passthrough", perm, ok)
+	}
+}

@@ -25,6 +25,7 @@ import (
 type authzFakeAuthorizer struct {
 	mu   sync.Mutex
 	perm map[string]RepoPermission
+	n    int
 }
 
 func newAuthzFakeAuthorizer() *authzFakeAuthorizer {
@@ -37,9 +38,19 @@ func (f *authzFakeAuthorizer) set(user, repo string, p RepoPermission) {
 	f.perm[strings.ToLower(user)+"|"+strings.ToLower(repo)] = p
 }
 
+// calls counts AuthorizeRepo invocations reaching the inner authorizer.
+// The admin bypass (issue #721) must resolve configured admin logins
+// without any inner call; tests assert the count does not move.
+func (f *authzFakeAuthorizer) calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.n
+}
+
 func (f *authzFakeAuthorizer) AuthorizeRepo(_ context.Context, username, owner, repo string) (RepoPermission, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.n++
 	p, ok := f.perm[strings.ToLower(username)+"|"+strings.ToLower(owner+"/"+repo)]
 	if !ok || p == PermNone {
 		return PermNone, false
@@ -163,7 +174,6 @@ func TestRepoScopeListSessionsFilters(t *testing.T) {
 	authz := newAuthzFakeAuthorizer()
 	authz.set("alice", "o/a", PermRead)
 	authz.set("bob", "o/b", PermRead)
-	authz.set("root", "o/b", PermRead)
 	s, base := newAuthzTestServer(t, authz, "root")
 	authzSeed(t, s, sessions.Metadata{
 		SessionID: "s-alice", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive,
@@ -191,12 +201,17 @@ func TestRepoScopeListSessionsFilters(t *testing.T) {
 		}
 	}
 
-	// root (admin, read on o/b only): bob's repo session yes, alice's no,
-	// alice's repo-less session yes (admin escape for repo-less sessions).
+	// root (configured admin): per-repo checks resolve locally via the
+	// issue #721 admin bypass — zero authorizer calls — so root sees every
+	// repo session (bob's and alice's), plus alice's repo-less session.
+	nBefore := authz.calls()
 	code, body = authzGet(t, base, "/api/sessions", "root")
 	ids = authzSessionIDs(t, []byte(body))
-	if !ids["s-bob"] || ids["s-alice"] || !ids["s-orphan"] {
-		t.Fatalf("root list ids = %v, want s-bob and s-orphan", ids)
+	if !ids["s-bob"] || !ids["s-alice"] || !ids["s-orphan"] {
+		t.Fatalf("root list ids = %v, want s-bob, s-alice, and s-orphan", ids)
+	}
+	if n := authz.calls(); n != nBefore {
+		t.Fatalf("authorizer calls for admin root = %d, want 0 (admin bypass, issue #721)", n-nBefore)
 	}
 
 	// bob: his session yes; alice's (and her repo-less one) no.

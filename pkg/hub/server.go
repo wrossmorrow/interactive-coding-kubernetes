@@ -59,8 +59,11 @@ type Config struct {
 	Authorizer RepoAuthorizer
 	// AuthAdminUsers lists GitHub logins (case-insensitive) exempted from
 	// the repo-less-session owner rule and granted the admin-only surfaces
-	// (GET /api/k8s-events, unmapped GET /api/egress-grants). Consulted
-	// only when Authorizer enforces scope (issue #583).
+	// (GET /api/k8s-events, unmapped GET /api/egress-grants). While
+	// Authorizer enforces repo scope, their per-repo AuthorizeRepo checks
+	// also resolve locally (PermAdmin, zero GitHub collaborator API calls)
+	// as the rate-limit escape hatch (issue #721). Consulted only when
+	// Authorizer enforces scope (issue #583).
 	AuthAdminUsers          []string
 	PublicURL               string        // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
 	StreamKeepaliveInterval time.Duration // interval for SSE keepalive comments on active streams (zero = default 25s)
@@ -415,6 +418,16 @@ func NewServer(cfg Config) *Server {
 		if u = strings.ToLower(strings.TrimSpace(u)); u != "" {
 			authzAdmins[u] = true
 		}
+	}
+	if enforceAuthz && len(authzAdmins) > 0 {
+		// Admin bypass (issue #721): configured admin logins resolve
+		// every repo-scoped AuthorizeRepo check locally (PermAdmin, no
+		// GitHub collaborator API round trip). This is the escape hatch
+		// for GitHub rate-limit windows: a cold restart with an empty
+		// authz cache keeps admin access even when every live lookup
+		// would answer 403/429. Only applied when repo-scope
+		// enforcement is active (a non-AllowAll authorizer).
+		authorizer = adminBypassAuthorizer{inner: authorizer, admins: authzAdmins}
 	}
 	stateStore := cfg.StateStore
 	if stateStore == nil {
