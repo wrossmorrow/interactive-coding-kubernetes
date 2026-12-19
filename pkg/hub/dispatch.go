@@ -214,6 +214,7 @@ func submitDraftsHTTPStatus(err error) int {
 		strings.Contains(msg, "out of range"),
 		strings.Contains(msg, "session id is required"),
 		strings.Contains(msg, "no issue-draft drafts found"),
+		strings.Contains(msg, "no tasks selected for submission"),
 		strings.Contains(msg, "no valid repo"):
 		return http.StatusBadRequest
 	default:
@@ -880,6 +881,38 @@ func (c *DispatchClient) submitTasksRemote(ctx context.Context, path string, bod
 		return payload.Submissions, errors.New(payload.Error)
 	}
 	return payload.Submissions, dispatchErrorFrom(status, respBody)
+}
+
+// LookupTaskByNotification resolves an inbound notification receipt back to
+// its task (issue #699): in-process on role=all it delegates to
+// Server.TaskByNotification; over HTTP it queries the web tier (which owns
+// the task store). An unmatched receipt maps to state.ErrTaskNotFound.
+func (c *DispatchClient) LookupTaskByNotification(ctx context.Context, provider, targetID, messageID string) (*state.Task, error) {
+	if c.base == "" {
+		return c.srv.TaskByNotification(ctx, provider, targetID, messageID)
+	}
+	path := "/internal/tasks/by-notification?provider=" + url.QueryEscape(provider) +
+		"&target=" + url.QueryEscape(targetID) + "&message=" + url.QueryEscape(messageID)
+	status, respBody, err := c.doMethod(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		if status == http.StatusNotFound {
+			return nil, fmt.Errorf("%w: no %s notification receipt for %s %s", state.ErrTaskNotFound, provider, targetID, messageID)
+		}
+		return nil, dispatchErrorFrom(status, respBody)
+	}
+	var payload struct {
+		Task *state.Task `json:"task"`
+	}
+	if err := json.Unmarshal(respBody, &payload); err != nil {
+		return nil, &DispatchError{Status: status, Message: err.Error()}
+	}
+	if payload.Task == nil {
+		return nil, fmt.Errorf("%w: malformed task resolution response", state.ErrTaskNotFound)
+	}
+	return payload.Task, nil
 }
 
 // do performs one bearer-authenticated POST against the web tier's internal

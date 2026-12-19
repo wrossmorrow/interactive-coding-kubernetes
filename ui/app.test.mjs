@@ -168,7 +168,8 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
-  k8sEventsResponse = null, k8sEventsPollMs = 50 } = {}) {
+  k8sEventsResponse = null, k8sEventsPollMs = 50,
+  plannerTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed" } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -222,6 +223,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // releaseIssues() resolves it (used to mutate modal state while an issue
   // submit is in flight, issue #269 review).
   let issuesGate = null;
+  // When armed, POST /api/sessions/{id}/tasks/submit awaits its gate until
+  // releaseTaskSubmit() resolves it (used to mutate picker state while a
+  // task-backed submit is in flight, issue #713 review).
+  let taskSubmitGate = null;
   // When armed, POST /api/sessions/{id}/settings awaits its gate until
   // releaseSettings() resolves it (issue #380 review: hold a Link Issue #
   // POST in flight across an SSE board repaint).
@@ -436,6 +441,25 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (g) await g.promise;
       return ok(second);
     }
+    // Issue #699: TaskStore-backed submit surface. GET tasks returns the
+    // armed plannerTasks rows ([] when unset, so legacy tests keep falling
+    // back to transcript draft parsing); POST tasks/submit and
+    // POST tasks/{task_id} mirror the hub routes with armable failures.
+    if (/^\/api\/sessions\/[^/]+\/tasks$/.test(url) && method === "GET") {
+      if (plannerTasks === "404") return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: "session not found" }) };
+      return ok({ sessionId: meta.session_id, tasks: Array.isArray(plannerTasks) ? plannerTasks : [] });
+    }
+    if (/^\/api\/sessions\/[^/]+\/tasks\/submit$/.test(url) && method === "POST") {
+      if (taskSubmitGate) await taskSubmitGate.promise;
+      if (taskSubmitFail) return { ok: false, status: taskSubmitFail, statusText: "Bad Request", json: async () => ({ success: false, error: taskSubmitFailMsg }) };
+      const ids = (body && Array.isArray(body.task_ids)) ? body.task_ids : [];
+      return ok({ success: true, submissions: ids.map((id, i) => ({ title: `task ${id}`, issue_number: 41 + i, html_url: `https://github.com/owner/repo/issues/${41 + i}` })) });
+    }
+    if (/^\/api\/sessions\/[^/]+\/tasks\/[^/]+$/.test(url) && method === "POST") {
+      if (taskEditFail) return { ok: false, status: taskEditFail, statusText: "Conflict", json: async () => ({ success: false, error: taskEditFailMsg }) };
+      const id = decodeURIComponent(url.split("/").pop());
+      return ok({ success: true, task: { id, title: (body && body.title) || "", body: (body && body.body) || "", status: "draft" } });
+    }
     if (url === `/api/sessions/${meta.session_id}/transcript`) {
       // Assign the body at issue time (fetch entry) so concurrent fetches are
       // stamped with distinct bodies even if they resolve out of order.
@@ -631,6 +655,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!issuesGate) return;
       const g = issuesGate;
       issuesGate = null;
+      g.resolve();
+    },
+    holdTaskSubmit() {
+      if (taskSubmitGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      taskSubmitGate = { promise, resolve };
+    },
+    releaseTaskSubmit() {
+      if (!taskSubmitGate) return;
+      const g = taskSubmitGate;
+      taskSubmitGate = null;
       g.resolve();
     },
     holdSettings() {
@@ -5438,6 +5474,133 @@ test("planner batch picker shows per-draft submitted chips with /solve and queue
   assert.ok(rows2[2].classList.contains("active"), "first unsubmitted draft selected on reopen");
   assert.equal(env.element("#im-title").value, "Gamma draft", "unsubmitted draft pre-filled on reopen");
   assert.equal(env.element("#im-solve").checked, false, "checkboxes reset on reopen");
+});
+
+// Issue #699: task-backed submit surface. When the hub's TaskStore has rows
+// for the session, the Submit modal renders one row per task, seeds submitted
+// chips from task status + external_ref, saves the inline title/body edit via
+// POST /api/sessions/{id}/tasks/{task_id}, and submits via
+// POST /api/sessions/{id}/tasks/submit — never the /api/board/issues route.
+test("task-backed drafts: modal prefers TaskStore rows and submits via the task route (issue #699)", async () => {
+  const tasks = [
+    { id: "t1", title: "Already filed", body: "First problem.", status: "submitted", external_ref: { provider: "github", number: 7, url: "https://github.com/owner/repo/issues/7" } },
+    { id: "t2", title: "Second task", body: "Depends on: Already filed\n## Problem\nSecond problem.", status: "draft", external_ref: null },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" } });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  assert.ok(
+    env.calls.some((c) => c.url === "/api/sessions/sess_1/tasks" && c.method === "GET"),
+    "modal loads TaskStore tasks first",
+  );
+  const picker = env.element("#im-drafts");
+  const rows = findChildrenByClass(picker, "im-draft-row");
+  assert.equal(rows.length, 2, "one picker row per task");
+  assert.ok(rows[0].classList.contains("submitted"), "submitted task seeded from external_ref");
+  assert.ok(textTree(rows[0]).includes("✓ #7"), "chip references the external_ref issue number");
+  assert.ok(textTree(picker).includes("1 of 2 submitted"), "progress hint reflects task status");
+  assert.ok(rows[1].classList.contains("active"), "first unsubmitted task selected");
+  assert.equal(env.element("#im-title").value, "Second task", "unsubmitted task pre-filled");
+  // No transcript fetch: tasks short-circuit the draft-marker parsing.
+  assert.ok(!env.calls.some((c) => c.url.endsWith("/transcript")), "no transcript fetch when tasks exist");
+
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_1/tasks/submit" && c.method === "POST"), { what: "task submit POST" });
+  const submitCall = env.calls.find((c) => c.url === "/api/sessions/sess_1/tasks/submit");
+  assert.deepEqual(submitCall.body.task_ids, ["t2"], "submit targets the active task id");
+  assert.equal(submitCall.body.mode, "", "create-only mode for an un-checked submission");
+  assert.ok(
+    !env.calls.some((c) => c.url === "/api/board/issues"),
+    "task-backed submissions never use the transcript /api/board/issues route",
+  );
+  await waitFor(() => env.element("#issue-modal").hidden === true, { what: "modal closed after the last task" });
+});
+
+test("task-backed drafts: inline title edit is saved via the task update route before submit (issue #699)", async () => {
+  const tasks = [
+    { id: "t1", title: "Second task", body: "## Problem\nSecond problem.", status: "draft", external_ref: null },
+    { id: "t2", title: "Third task", body: "Third problem.", status: "draft", external_ref: null },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" } });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  // Inline edit: retitle the active draft, then submit.
+  env.element("#im-title").value = "Renamed task";
+  env.element("#im-solve").checked = true;
+  env.element("#im-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_1/tasks/submit" && c.method === "POST"), { what: "task submit POST" });
+  const editCall = env.calls.find((c) => c.url === "/api/sessions/sess_1/tasks/t1" && c.method === "POST");
+  assert.ok(editCall, "edited task saved via POST /tasks/{task_id}");
+  assert.equal(editCall.body.title, "Renamed task", "edited title sent to the update route");
+  const submitCall = env.calls.find((c) => c.url === "/api/sessions/sess_1/tasks/submit");
+  assert.ok(env.calls.indexOf(editCall) < env.calls.indexOf(submitCall), "edit saved before submit");
+  assert.equal(submitCall.body.mode, "solve", "solve checkbox maps to the hub solve mode");
+  assert.deepEqual(submitCall.body.task_ids, ["t1"]);
+});
+
+// Regression (issue #713 review): submitTaskBatch snapshots the row index,
+// but markBatchSubmitted wrote batch.submitted at the LIVE activeIndex. If
+// the user clicks another picker row while the edit/submit POSTs are in
+// flight, the chip must key to the row actually submitted and the modal must
+// not auto-advance off the row the user just selected (mirrors the
+// transcript path's staleness guard).
+test("task-backed batch: clicking another picker row mid-POST keys the chip to the submitted row and skips the auto-advance", async () => {
+  const tasks = [
+    { id: "t1", title: "Alpha task", body: "First problem.", status: "draft", external_ref: null },
+    { id: "t2", title: "Beta task", body: "Second problem.", status: "draft", external_ref: null },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" } });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  env.holdTaskSubmit();
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_1/tasks/submit" && c.method === "POST"), { what: "task submit POST in flight" });
+
+  // Click another row while the POST is pending: selectDraftRow moves the
+  // active index and re-fills the shared form fields.
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  rows[1].click();
+  env.releaseTaskSubmit();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open");
+  const rowsAfter = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(rowsAfter[0].classList.contains("submitted"), "the chip lands on the row actually submitted, not the moved-to row");
+  assert.ok(textTree(rowsAfter[0]).includes("✓ #41"), "chip references the submitted task's issue number");
+  assert.ok(!rowsAfter[1].classList.contains("submitted"), "the row the user moved to is not marked submitted");
+  assert.ok(rowsAfter[1].classList.contains("active"), "the user's mid-flight row selection is preserved (no auto-advance)");
+  assert.equal(env.element("#im-title").value, "Beta task", "form fields not overwritten by the stale success path");
+});
+
+test("task-backed drafts: zero tasks fall back to transcript draft parsing (issue #699)", async () => {
+  const transcript = { messages: [{ role: "assistant", content: [{ type: "text", text: "Title: Transcript draft\n\n## Problem\nOnly in the transcript." }] }] };
+  const env = await bootApp({
+    meResponse: writeMe,
+    plannerTasks: [],
+    transcriptResponses: [transcript],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+  });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  await waitFor(() => env.element("#im-title").value === "Transcript draft", { what: "transcript draft pre-filled" });
+  assert.equal(env.element("#im-drafts").hidden, true, "no task picker for zero tasks");
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/issues"), { what: "issues POST" });
+  assert.ok(!env.calls.some((c) => c.url.endsWith("/tasks/submit")), "transcript path never hits the task submit route");
+});
+
+test("task-backed drafts: tasks route unavailable falls back to transcript parsing (issue #699)", async () => {
+  const transcript = { messages: [{ role: "assistant", content: [{ type: "text", text: "Title: Legacy draft\n\n## Problem\nOlder hub without the tasks route." }] }] };
+  const env = await bootApp({
+    meResponse: writeMe,
+    plannerTasks: "404",
+    transcriptResponses: [transcript],
+    metaOverride: { session_kind: "planner", repo: "owner/repo" },
+  });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  await waitFor(() => env.element("#im-title").value === "Legacy draft", { what: "transcript draft pre-filled" });
 });
 
 test("planner batch picker: up-clicking a submitted row pre-fills for review and the duplicate guard blocks resubmit", async () => {

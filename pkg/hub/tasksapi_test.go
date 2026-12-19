@@ -1,0 +1,321 @@
+package hub
+
+// Browser task-API tests (issue #699): the Submit modal's
+// GET/POST /api/sessions/{id}/tasks* routes and the internal
+// notification-receipt resolution the Slack listener calls.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+)
+
+// TestHandleGetSessionTasksRoute: lists a session's tasks (created_at
+// order), answers an empty list for a zero-task session, and 404s an
+// unknown session (same existence-hiding contract as /transcript).
+func TestHandleGetSessionTasksRoute(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	seedTaskSession(t, store, "sess-tasks-a")
+	seedTaskSession(t, store, "sess-tasks-empty")
+	seedTaskRow(t, tasks, "t-1", "sess-tasks-a", "Task One", "body one")
+	seedTaskRow(t, tasks, "t-2", "sess-tasks-a", "Task Two", "body two")
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Get(ts.URL + "/api/sessions/sess-tasks-a/tasks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET tasks status = %d, want 200", resp.StatusCode)
+	}
+	var payload struct {
+		SessionID string       `json:"sessionId"`
+		Tasks     []state.Task `json:"tasks"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.SessionID != "sess-tasks-a" || len(payload.Tasks) != 2 {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if payload.Tasks[0].Title != "Task One" || payload.Tasks[1].Title != "Task Two" {
+		t.Errorf("tasks not in created_at order: %+v", payload.Tasks)
+	}
+
+	// Zero-task session: an empty list, not 404.
+	resp, err = http.Get(ts.URL + "/api/sessions/sess-tasks-empty/tasks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("empty tasks status = %d, want 200", resp.StatusCode)
+	}
+	var emptyPayload struct {
+		Tasks *[]state.Task `json:"tasks"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&emptyPayload); err != nil {
+		t.Fatal(err)
+	}
+	if emptyPayload.Tasks == nil || len(*emptyPayload.Tasks) != 0 {
+		t.Errorf("empty tasks payload = %+v, want []", emptyPayload.Tasks)
+	}
+
+	// Unknown session: 404.
+	resp, err = http.Get(ts.URL + "/api/sessions/sess-nope/tasks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown session status = %d, want 404", resp.StatusCode)
+	}
+}
+
+// TestUpdateTaskDraftOnly: the inline-edit contract — drafts are editable,
+// submitted/closed tasks are not (errTaskNotEditable), foreign-session
+// tasks and unknown ids report state.ErrTaskNotFound, and a blank title
+// is rejected.
+func TestUpdateTaskDraftOnly(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	seedTaskSession(t, store, "sess-edit")
+	seedTaskRow(t, tasks, "t-edit-1", "sess-edit", "Old title", "old body")
+
+	updated, err := srv.UpdateTask(context.Background(), "sess-edit", "t-edit-1", "New title", "new body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Title != "New title" || updated.Body != "new body" {
+		t.Errorf("updated = %+v", updated)
+	}
+
+	// A submitted task is not editable.
+	if _, err := tasks.UpdateTask(context.Background(), "t-edit-1", func(tk *state.Task) (*state.Task, error) {
+		tk.Status = state.TaskStatusSubmitted
+		tk.ExternalRef = &state.TaskExternalRef{Provider: "github", Number: 7, URL: "https://github.com/o/r/issues/7"}
+		return tk, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.UpdateTask(context.Background(), "sess-edit", "t-edit-1", "Sneaky", ""); !errors.Is(err, errTaskNotEditable) {
+		t.Errorf("submitted task update error = %v, want errTaskNotEditable", err)
+	}
+
+	// Foreign session / unknown id: ErrTaskNotFound.
+	if _, err := srv.UpdateTask(context.Background(), "other-session", "t-edit-1", "X", ""); !errors.Is(err, state.ErrTaskNotFound) {
+		t.Errorf("foreign session error = %v, want ErrTaskNotFound", err)
+	}
+	if _, err := srv.UpdateTask(context.Background(), "sess-edit", "t-nope", "X", ""); !errors.Is(err, state.ErrTaskNotFound) {
+		t.Errorf("unknown id error = %v, want ErrTaskNotFound", err)
+	}
+	// Blank title rejected.
+	if _, err := srv.UpdateTask(context.Background(), "sess-edit", "t-edit-1", "  ", ""); err == nil {
+		t.Error("blank title accepted, want error")
+	}
+}
+
+// TestHandleUpdateSessionTaskRoute: the POST route edits a draft task and
+// maps 404/409/400 the same way as the unit contract.
+func TestHandleUpdateSessionTaskRoute(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	seedTaskSession(t, store, "sess-route-edit")
+	seedTaskRow(t, tasks, "t-route-1", "sess-route-edit", "Route title", "")
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	body := `{"title":"Route title v2","body":"edited body"}`
+	resp, err := http.Post(ts.URL+"/api/sessions/sess-route-edit/tasks/t-route-1", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT-ish status = %d, want 200", resp.StatusCode)
+	}
+	row := getTaskRow(t, tasks, "t-route-1")
+	if row.Title != "Route title v2" || row.Body != "edited body" {
+		t.Errorf("stored row = %+v", row)
+	}
+
+	// Unknown task: 404.
+	resp, err = http.Post(ts.URL+"/api/sessions/sess-route-edit/tasks/t-nope", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown task status = %d, want 404", resp.StatusCode)
+	}
+
+	// Submitted task: 409.
+	if _, err := tasks.UpdateTask(context.Background(), "t-route-1", func(tk *state.Task) (*state.Task, error) {
+		tk.Status = state.TaskStatusSubmitted
+		return tk, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.Post(ts.URL+"/api/sessions/sess-route-edit/tasks/t-route-1", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("submitted task status = %d, want 409", resp.StatusCode)
+	}
+}
+
+// TestHandleBatchSubmitSessionTasksRoute: the browser submit route drives
+// the task-backed pipeline — an explicit task_ids subset submits just
+// that task.
+func TestHandleBatchSubmitSessionTasksRoute(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-batch")
+	seedTaskRow(t, tasks, "t-batch-1", "sess-batch", "Batch One", "body one")
+	seedTaskRow(t, tasks, "t-batch-2", "sess-batch", "Batch Two", "body two")
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+"/api/sessions/sess-batch/tasks/submit", "application/json",
+		strings.NewReader(`{"task_ids":["t-batch-2"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch submit status = %d, want 200", resp.StatusCode)
+	}
+	var payload struct {
+		Success     bool                     `json:"success"`
+		Submissions []PlannerDraftSubmission `json:"submissions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Success || len(payload.Submissions) != 1 || payload.Submissions[0].Title != "Batch Two" {
+		t.Errorf("batch submit payload = %+v", payload)
+	}
+	// Only the selected task advanced; the other stays draft.
+	if row := getTaskRow(t, tasks, "t-batch-1"); row.Status != state.TaskStatusDraft {
+		t.Errorf("unselected task status = %s, want draft", row.Status)
+	}
+	if row := getTaskRow(t, tasks, "t-batch-2"); row.Status != state.TaskStatusSubmitted || row.ExternalRef == nil {
+		t.Errorf("selected task = %+v, want submitted with external_ref", row)
+	}
+}
+
+// TestHandleBatchSubmitSessionTasksEmptyListSubmitsAll: an explicit empty
+// task_ids list behaves like an absent field and submits every task, per
+// the route's documented contract (issue #713 review — an empty list used
+// to fall through to "no tasks selected for submission" mapped to 502).
+func TestHandleBatchSubmitSessionTasksEmptyListSubmitsAll(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-batch-empty")
+	seedTaskRow(t, tasks, "t-be-1", "sess-batch-empty", "Empty One", "body one")
+	seedTaskRow(t, tasks, "t-be-2", "sess-batch-empty", "Empty Two", "body two")
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+"/api/sessions/sess-batch-empty/tasks/submit", "application/json",
+		strings.NewReader(`{"task_ids":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("empty-list batch submit status = %d, want 200", resp.StatusCode)
+	}
+	var payload struct {
+		Success     bool                     `json:"success"`
+		Submissions []PlannerDraftSubmission `json:"submissions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Success || len(payload.Submissions) != 2 {
+		t.Fatalf("empty-list batch submit payload = %+v, want both tasks submitted", payload)
+	}
+	for _, id := range []string{"t-be-1", "t-be-2"} {
+		if row := getTaskRow(t, tasks, id); row.Status != state.TaskStatusSubmitted || row.ExternalRef == nil {
+			t.Errorf("task %s = %+v, want submitted with external_ref", id, row)
+		}
+	}
+}
+
+// TestTaskByNotificationRoute: the internal receipt-resolution route
+// answers a recorded notification with its task, 404s unknown receipts,
+// and requires the internal dispatch bearer.
+func TestTaskByNotificationRoute(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	srv.internalDispatchToken = "dispatch-secret"
+	seedTaskSession(t, store, "sess-notif")
+	seedTaskRow(t, tasks, "t-notif-1", "sess-notif", "Notif Task", "")
+	if err := tasks.RecordNotification(context.Background(), "t-notif-1", "slack", "C1", "111.222"); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.InternalRoutes())
+	t.Cleanup(ts.Close)
+
+	get := func(path, bearer string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		return http.DefaultClient.Do(req)
+	}
+
+	resp, err := get("/internal/tasks/by-notification?provider=slack&target=C1&message=111.222", "dispatch-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resolve status = %d, want 200", resp.StatusCode)
+	}
+	var payload struct {
+		Success bool       `json:"success"`
+		Task    state.Task `json:"task"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Success || payload.Task.ID != "t-notif-1" {
+		t.Errorf("resolve payload = %+v", payload)
+	}
+
+	resp, err = get("/internal/tasks/by-notification?provider=slack&target=C1&message=999.999", "dispatch-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown receipt status = %d, want 404", resp.StatusCode)
+	}
+
+	resp, err = get("/internal/tasks/by-notification?provider=slack&target=C1&message=111.222", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unauthenticated status = %d, want 401/404", resp.StatusCode)
+	}
+}

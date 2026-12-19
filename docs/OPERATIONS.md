@@ -254,6 +254,18 @@ in the allowlist (and hold write permission on the repo under
 `--auth-repo-scope`), and a reaction on a stale draft message is refused
 when the planner re-drafted after it was posted.
 
+**Task-backed drafts (issue #699).** Planner sessions that use the hub's
+TaskStore (issue #698) skip the transcript-marker seam entirely: the
+planner-turn fan-out renders one Slack message per task from durable task
+rows (recording a `slack` notification receipt per post, and `chat.update`
+ing those messages in place when the task re-renders), and a reaction on a
+task message resolves through the `task_notifications` receipt to the exact
+task — no ordinal/fingerprint matching, and submission goes through the task
+submit pipeline in dependency order. Legacy zero-task sessions keep the
+transcript-parsing render and the seam-key reaction path unchanged, as does
+the Submit-as-Issue modal in the Hub UI when `GET /api/sessions/{id}/tasks`
+returns no tasks.
+
 **Slack App manifest for reactions.** `reaction_added` delivery requires the
 app's event subscription to include the `reaction_added` event with the
 `reactions:read` bot scope — add it in the Slack App config UI alongside the

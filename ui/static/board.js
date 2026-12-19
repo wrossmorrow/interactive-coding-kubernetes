@@ -2364,6 +2364,62 @@ function markBatchSubmitted(batch, n, mode) {
   batch.submitted.set(batch.activeIndex, { n, mode });
 }
 
+// submitTaskBatch submits one task-backed draft through the hub's task
+// submit route (issue #699): first the active row's inline edit is saved
+// (POST /api/sessions/{id}/tasks/{task_id}) when the title/body fields
+// drifted from the stored task row, then the task is submitted via
+// POST /api/sessions/{id}/tasks/submit with {mode, task_ids}. The hub's
+// task pipeline owns the dependency rewrite/ordering, so no transcript
+// rewrite runs here. Throws with the server error message on failure.
+async function submitTaskBatch(batch, i, { solve, queueSolve }) {
+  const d = batch.drafts[i];
+  if (!d || !d.taskId) throw new Error("task draft is missing its task id");
+  const titleEl = $("#im-title"); const bodyEl = $("#im-body");
+  const newTitle = titleEl ? String(titleEl.value || "").trim() : d.title;
+  const newBody = bodyEl ? String(bodyEl.value || "") : d.body;
+  const base = `/api/sessions/${encodeURIComponent(batch.sessionId)}`;
+  if (newTitle !== d.title || newBody !== d.body) {
+    const r = await fetch(`${base}/tasks/${encodeURIComponent(d.taskId)}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: newTitle, body: newBody }),
+    });
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error((data && data.error) || `task edit failed (HTTP ${r.status})`);
+    d.title = newTitle; d.body = newBody;
+  }
+  const mode = solve ? "solve" : queueSolve ? "queue" : "";
+  const r2 = await fetch(`${base}/tasks/submit`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode, task_ids: [d.taskId] }),
+  });
+  const data = await r2.json().catch(() => null);
+  if (!r2.ok || !data || !data.success) {
+    throw new Error((data && data.error) || `task submission failed (HTTP ${r2.status})`);
+  }
+  const sub = Array.isArray(data.submissions) ? data.submissions[0] : null;
+  if (!sub || sub.issue_number == null) throw new Error("task submission returned no issue");
+  // Mark the row actually submitted (i), not the batch's live activeIndex:
+  // the user can click another picker row while the edit/submit POSTs are
+  // in flight, and the chip must key to the submitted row (issue #713
+  // review). refreshDraftBatchState repaints from the batch maps, so it is
+  // safe against the moved selection.
+  batch.submitted.set(i, { n: sub.issue_number, mode: sub.solve ? "solve" : sub.queued ? "queued" : "" });
+  refreshDraftBatchState();
+  // Staleness guard (mirrors the transcript path): if the modal was
+  // cancelled and reopened (issueModalBatch reassigned) or the active row
+  // moved mid-POST, skip the auto-advance against the moved activeIndex so
+  // the modal does not yank the user off the row they just selected.
+  if (issueModalBatch !== batch || batch.activeIndex !== i) return sub;
+  const next = nextUnsubmittedDraft(batch);
+  if (next == null) {
+    closeIssueModal(true);
+    if (isBoardFamilyView()) void loadBoard();
+  } else {
+    selectDraftRow(next);
+  }
+  return sub;
+}
+
 // nextUnsubmittedDraft returns the first unsubmitted draft below the active
 // row (falling back to the first unsubmitted row overall), or null when every
 // draft in the batch is submitted.
@@ -2413,8 +2469,40 @@ function updatePlannerSubmitLabel(btn, sessionId, updatedAt = "") {
   promise.then((drafts) => apply(drafts.length)).catch(() => {});
 }
 
-// loadIssueDrafts optionally flushes a live session best-effort, fetches the
-// transcript, and returns extractIssueDrafts() over its messages ([] on failure).
+// loadPlannerTasks fetches the session's hub-owned TaskStore tasks
+// (GET /api/sessions/{id}/tasks, issue #699; same auth as the transcript
+// read). Returns the task array — possibly empty — or null when the route
+// is unavailable (older hub, 404, network), in which case callers fall
+// back to transcript draft-marker parsing.
+async function loadPlannerTasks(sessionId) {
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/tasks`);
+    if (!r.ok) return null;
+    const data = await r.json();
+    return (data && Array.isArray(data.tasks)) ? data.tasks : [];
+  } catch (_) { return null; }
+}
+
+// taskToDraft maps a TaskStore row (JSON: id, title, body, status,
+// external_ref) onto the issue-modal draft shape, carrying the task id and
+// submission state so the picker can render submitted chips from
+// task.status + task.external_ref and submit through the task route
+// (issue #699). taskId != null marks a task-backed draft.
+function taskToDraft(task) {
+  const t = task || {};
+  return {
+    taskId: String(t.id || ""),
+    title: String(t.title || ""),
+    body: String(t.body || ""),
+    status: String(t.status || "draft"),
+    externalRef: t.external_ref || null,
+  };
+}
+
+// loadIssueDrafts optionally flushes a live session best-effort, then
+// returns the session's drafts: the hub-owned TaskStore tasks when the
+// session has any (task-backed drafts, issue #699), else extractIssueDrafts()
+// over the transcript messages ([] on failure).
 async function loadIssueDrafts(sessionId, { flush = false } = {}) {
   try {
     // Only flush on explicit user actions (opening the modal) for live
@@ -2423,6 +2511,8 @@ async function loadIssueDrafts(sessionId, { flush = false } = {}) {
     if (flush && isLiveSession(H.sessions.get(sessionId))) {
       await fetch(`/s/${encodeURIComponent(sessionId)}/api/flush`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
     }
+    const tasks = await loadPlannerTasks(sessionId);
+    if (tasks && tasks.length) return tasks.map(taskToDraft);
     const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/transcript`);
     if (!r.ok) return [];
     const data = await r.json();
@@ -2431,9 +2521,10 @@ async function loadIssueDrafts(sessionId, { flush = false } = {}) {
   } catch (_) { return []; }
 }
 
-// openSubmitIssueModal extracts drafts from the session's latest assistant
-// message and opens the issue modal pre-filled with the session's repo, the
-// first extracted draft, kept solve checkbox, and the session_id attached.
+// openSubmitIssueModal extracts the session's drafts — TaskStore tasks
+// when it has any (issue #699), else the latest assistant message's marked
+// blocks — and opens the issue modal pre-filled with the session's repo,
+// the first draft, kept solve checkbox, and the session_id attached.
 // Repo resolution falls back to the fallback repo (board card) and then the
 // currently selected session's meta (#487), but only when this modal is for
 // that session — board cards can open it for another planner session, and
@@ -2458,7 +2549,7 @@ async function openSubmitIssueModal(sessionId, fallbackRepo) {
     });
   }
   const draft = drafts[0] || { title: "", body: "" };
-  showIssueModal({ repo, title: draft.title, body: draft.body, sessionId: sessionId || "", drafts });
+  showIssueModal({ repo, title: draft.title, body: draft.body, sessionId: sessionId || "", drafts, tasks: !!draft.taskId });
 }
 
 function boardHeaderTitle() {
@@ -2792,7 +2883,7 @@ function scheduleBoardUpdateRefresh() {
 
 // showIssueModal opens the issue modal, optionally pre-filled with a session's
 // repo, extracted title/body, and the session_id attached to the submission.
-function showIssueModal({ repo = "", title = "", body = "", sessionId = "", drafts = [] } = {}) {
+function showIssueModal({ repo = "", title = "", body = "", sessionId = "", drafts = [], tasks = false } = {}) {
   const errBox = $("#im-error");
   if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
   const repoEl = $("#im-repo"); if (repoEl) repoEl.value = repo || "";
@@ -2802,21 +2893,24 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "", draf
   const queueEl = $("#im-queue-solve"); if (queueEl) queueEl.checked = false;
   const sidEl = $("#im-session-id"); if (sidEl) sidEl.value = sessionId || "";
   // Draft picker: one row per draft title, with dependency and submitted
-  // state (issue #269). Clicking a row pre-fills the title/body fields with
-  // that draft (the modal keeps the same session_id); submitted rows keep
-  // their ✓ #N chip. The initial selection is the first draft not already
-  // submitted as an issue in this session, seeded from resolvedDraftIssues
-  // so a re-opened modal shows prior submissions.
+  // state (issue #269). Task-backed drafts (issue #699) always show the
+  // picker — every row is an editable task with a status chip — while
+  // transcript drafts show it only for N>1. Clicking a row pre-fills the
+  // title/body fields with that draft (the modal keeps the same session_id);
+  // submitted rows keep their ✓ #N chip. The initial selection is the first
+  // draft not already submitted as an issue in this session, seeded from
+  // resolvedDraftIssues (transcript) or the task rows' own status +
+  // external_ref (tasks).
   const picker = $("#im-drafts");
   issueModalBatch = null;
   if (picker) {
     picker.hidden = true;
     picker.textContent = "";
-    if (Array.isArray(drafts) && drafts.length > 1) {
+    if ((Array.isArray(drafts) && drafts.length > 1) || tasks) {
       picker.hidden = false;
       const batch = {
         sessionId: sessionId || "", drafts, rows: [], statusEls: [], depsEls: [],
-        hintEl: null, submitted: new Map(), activeIndex: 0,
+        hintEl: null, submitted: new Map(), activeIndex: 0, tasks: !!tasks,
       };
       issueModalBatch = batch;
       drafts.forEach((d, i) => {
@@ -2840,15 +2934,26 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "", draf
       });
       batch.hintEl = el("div", "im-drafts-hint", "");
       picker.append(batch.hintEl);
-      // Seed submitted chips from this session's earlier submissions.
-      const resolved = sessionId ? resolvedDraftIssues.get(sessionId) : null;
-      const modes = sessionId ? draftSubmitModes.get(sessionId) : null;
-      if (resolved) {
+      // Seed submitted chips: task-backed rows from their own status +
+      // external_ref (issue #699); transcript rows from this session's
+      // earlier resolvedDraftIssues entries.
+      if (tasks) {
         drafts.forEach((d, i) => {
-          const t = String((d && d.title) || "").trim().toLowerCase();
-          const n = t ? resolved.get(t) : null;
-          if (n != null) batch.submitted.set(i, { n, mode: (modes && modes.get(t)) || "" });
+          const ref = d && d.externalRef;
+          if (ref && ref.number != null) {
+            batch.submitted.set(i, { n: ref.number, mode: d.status === "queued" ? "queued" : "" });
+          }
         });
+      } else {
+        const resolved = sessionId ? resolvedDraftIssues.get(sessionId) : null;
+        const modes = sessionId ? draftSubmitModes.get(sessionId) : null;
+        if (resolved) {
+          drafts.forEach((d, i) => {
+            const t = String((d && d.title) || "").trim().toLowerCase();
+            const n = t ? resolved.get(t) : null;
+            if (n != null) batch.submitted.set(i, { n, mode: (modes && modes.get(t)) || "" });
+          });
+        }
       }
       refreshDraftBatchState();
       let initial = 0;
@@ -2920,11 +3025,12 @@ $("#issue-modal").addEventListener("submit", async (e) => {
     showError("Repo and title are required");
     return;
   }
-  // Multi-draft planner batch (N>1 drafts + session_id): the modal stays open
-  // after each successful POST, marks the submitted row with its issue number,
-  // and auto-advances to the next unsubmitted draft; it closes only when the
+  // Multi-draft planner batch (N>1 transcript drafts, or any task-backed
+  // batch — issue #699) + session_id: the modal stays open after each
+  // successful POST, marks the submitted row with its issue number, and
+  // auto-advances to the next unsubmitted draft; it closes only when the
   // whole batch is submitted (issue #269).
-  const batch = (issueModalBatch && issueModalBatch.sessionId && issueModalBatch.drafts.length > 1)
+  const batch = (issueModalBatch && issueModalBatch.sessionId && (issueModalBatch.drafts.length > 1 || issueModalBatch.tasks))
     ? issueModalBatch : null;
   // Row active at submit time: selectDraftRow mutates the shared batch (and
   // the form fields) if another picker row is clicked while the POST is in
@@ -2945,6 +3051,14 @@ $("#issue-modal").addEventListener("submit", async (e) => {
   const submitBtn = $("#im-submit");
   if (submitBtn) submitBtn.disabled = true;
   try {
+    // Task-backed batch (issue #699): save the active row's inline edit and
+    // submit through the hub's task submit route — the hub's task pipeline
+    // owns dependency ordering/rewrite, so the transcript body rewrite and
+    // resolvedDraftIssues ledger do not apply here.
+    if (batch && batch.tasks) {
+      await submitTaskBatch(batch, batchSubmitIndex, { solve, queueSolve });
+      return;
+    }
     const submitBody = (resolved && resolved.size) ? resolveDraftDependencies(body, resolved) : body;
     const payload = { repo, title, body: submitBody, solve, queue_solve: queueSolve };
     if (sessionId) payload.session_id = sessionId;

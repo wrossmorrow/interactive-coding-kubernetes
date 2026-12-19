@@ -34,14 +34,14 @@ import (
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/draftseam"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
 // Reaction actions: the fixed enum a shortcode may map to.
 const (
 	// reactionActionCreateIssue submits the reacted-to draft as one issue
 	// (mode "": the create-only SubmitPlannerDraftsSelected mode).
-	reactionActionCreateIssue = "create-issue"
-	// reactionActionCreateAndSolve submits the draft and starts solving it
+	reactionActionCreateIssue = "create-issue" // reactionActionCreateAndSolve submits the draft and starts solving it
 	// (mode hub.PlannerDraftModeSolve). Dependency ordering / queued-solution
 	// semantics come for free from submitPlannerDrafts (ascending index
 	// order, "Depends on: <title>" rewriting, per-session mutex, Reused
@@ -122,6 +122,14 @@ func parseDraftSeamKey(key string) (sessionID string, idx int, fingerprint strin
 // actions drive GitHub-facing/session work), then run the mapped action.
 // Unmapped emojis, non-seam threads, and reactions on non-message items are
 // inert.
+//
+// Task-backed resolution (issue #699): when TaskNotifications is wired, the
+// reacted (channel, ts) is resolved FIRST through the hub's task_notifications
+// receipts (the task-backed fan-out records one per posted draft message).
+// A resolved task acts on the durable task row — no draftseam ordinal,
+// fingerprint, or transcript re-verification — through the TaskSubmitter
+// seam. An unmatched receipt (zero-task / legacy sessions) falls through to
+// the pre-#699 seam-key path unchanged.
 func (l *Listener) runReaction(ctx context.Context, ev reactionEvent) {
 	if ev.Item.Type != "message" || ev.User == "" || ev.Item.Channel == "" || ev.Item.TS == "" {
 		return
@@ -133,6 +141,19 @@ func (l *Listener) runReaction(ctx context.Context, ev reactionEvent) {
 	if !l.allowed[ev.User] {
 		l.logf("slackbot: ignoring reaction from non-allowlisted user %s", ev.User)
 		return
+	}
+	// Task-first resolution (issue #699): the task_notifications receipt is
+	// the durable identity of a task-backed draft message; the seam key is
+	// the fallback for legacy transcript sessions with no tasks.
+	if l.taskNotifications != nil {
+		task, terr := l.taskNotifications.LookupTaskByNotification(ctx, taskNotificationProvider, ev.Item.Channel, ev.Item.TS)
+		if terr != nil && !errors.Is(terr, state.ErrTaskNotFound) {
+			l.logf("slackbot: reaction task lookup failed: %v", terr)
+		}
+		if terr == nil && task != nil {
+			l.runTaskReaction(ctx, ev, action, task)
+			return
+		}
 	}
 	key, found, err := l.threads.LookupByThread(ctx, ev.Item.Channel, ev.Item.TS)
 	if err != nil {
@@ -292,4 +313,135 @@ func (l *Listener) runReactionFeedback(ctx context.Context, sessionID string, id
 	}
 	l.logf("slackbot: flagged draft %d of session %s as needs-feedback via Slack reaction", idx, sessionID)
 	l.replyInThread(ctx, sessionID, channel, threadTS, "Flagged as needs-feedback \u2014 the planner will ask for details.")
+}
+
+// ── task-backed resolution (issue #699) ──
+
+// taskNotificationProvider is the provider tag the notifier's task-backed
+// fan-out records receipts under (pkg/hub/notify taskNotifyProvider) and
+// the one reaction resolution queries.
+const taskNotificationProvider = "slack"
+
+// TaskNotificationResolver resolves a reacted Slack message back to the
+// hub-owned TaskStore task its notification receipt names (issue #699).
+// *hub.DispatchClient satisfies it via Server.TaskByNotification (both the
+// in-process and the split web-tier paths). state.ErrTaskNotFound means the
+// message has no receipt — a legacy/zero-task session — and the caller
+// falls back to the transcript seam-key path.
+type TaskNotificationResolver interface {
+	LookupTaskByNotification(ctx context.Context, provider, targetID, messageID string) (*state.Task, error)
+}
+
+// TaskSubmitter submits one hub-owned task through the task-backed
+// pipeline (issue #699), mirroring DraftFingerprintSubmitter's shape: the
+// task id is the durable identity, so no transcript re-extraction or
+// fingerprint re-verification is needed. *hub.DispatchClient satisfies it
+// via Server.SubmitTask.
+type TaskSubmitter interface {
+	SubmitTask(ctx context.Context, taskID, mode string) ([]hub.PlannerDraftSubmission, error)
+}
+
+// Production wiring assertions (issue #699): the seams handed to New in
+// cmd/session-hub/slack.go are srv.Dispatch() — a *hub.DispatchClient.
+// These compile-time checks fail the build if that type ever stops
+// satisfying the task seams, which would silently dead-code every
+// task-backed reaction in every deployed configuration.
+var (
+	_ TaskNotificationResolver = (*hub.DispatchClient)(nil)
+	_ TaskSubmitter            = (*hub.DispatchClient)(nil)
+)
+
+// runTaskReaction acts on one resolved TaskStore task: the same fixed
+// action enum and fail-closed gates as the seam-key path (allowlist already
+// checked in runReaction; PermWrite+ on the session's repo — the actual
+// write target — when enforcement is on), but resolved through the durable
+// task row instead of the transcript draft chain. The task id is the identity, so there is no fingerprint
+// re-verification (issue #699): the reacted message can never point at a
+// "stale ordinal" — the receipt names the exact task.
+func (l *Listener) runTaskReaction(ctx context.Context, ev reactionEvent, action string, task *state.Task) {
+	// The session's repo drives the repo-scope gate below: submitTasksEntry /
+	// submitTaskDrafts always create the issue in the SESSION's repo
+	// (meta.Repo), so the gate must authorize the repo the privileged write
+	// actually lands in — not the task row's repo (issue #713 review). Fall
+	// back to the task's repo only when the session repo can't be resolved
+	// (older rows / tests).
+	repo := ""
+	if l.sessionRepo != nil && task.PlannerSessionID != "" {
+		repo, _ = l.sessionRepo(ctx, task.PlannerSessionID)
+	}
+	if repo == "" {
+		repo = strings.TrimSpace(task.Repo)
+	}
+	// Repo-scope gate (issue #584/#656): same as the seam-key path — the
+	// reactor needs PermWrite+ on the session's repo (the write target) when
+	// enforcement is on;
+	// with no Authorizer configured enforcement is off and this is skipped.
+	// Fail closed when the repo cannot be resolved.
+	if l.authorizer != nil {
+		login, mapped := l.githubLoginFor(ev.User)
+		if !mapped {
+			l.replyInThread(ctx, task.PlannerSessionID, ev.Item.Channel, ev.Item.TS, "not authorized: no GitHub login mapped for your Slack user")
+			return
+		}
+		if deny := l.checkRepoPermission(ctx, login, repo, hub.PermWrite); deny != "" {
+			l.logf("slackbot: task reaction denied for task %s: %s", task.ID, deny)
+			l.replyInThread(ctx, task.PlannerSessionID, ev.Item.Channel, ev.Item.TS, deny)
+			return
+		}
+	}
+	switch action {
+	case reactionActionRequestFeedback:
+		l.runTaskReactionFeedback(ctx, task, ev.Item.Channel, ev.Item.TS)
+	default:
+		l.runTaskReactionSubmit(ctx, action, task, ev.Item.Channel, ev.Item.TS)
+	}
+}
+
+// runTaskReactionSubmit submits one reacted-to task through the TaskSubmitter
+// seam and posts the same per-task summary shape runReactionSubmit renders
+// (submitSuffix). The task id is the durable identity: no transcript
+// re-extraction, no fingerprint re-verify (issue #699).
+func (l *Listener) runTaskReactionSubmit(ctx context.Context, action string, task *state.Task, channel, threadTS string) {
+	mode := ""
+	if action == reactionActionCreateAndSolve {
+		mode = hub.PlannerDraftModeSolve
+	}
+	if l.taskSubmitter == nil {
+		l.replyInThread(ctx, task.PlannerSessionID, channel, threadTS, "reaction submission requires the hub's task submission surface (not configured on this hub)")
+		return
+	}
+	subs, err := l.taskSubmitter.SubmitTask(ctx, task.ID, mode)
+	var b strings.Builder
+	for _, sub := range subs {
+		fmt.Fprintf(&b, "\u2713 #%d %s \u2014 %s%s\n", sub.IssueNumber, slackEscape(sub.Title), sub.HTMLURL, submitSuffix(sub))
+	}
+	if err != nil {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("\u26a0\ufe0f " + slackEscape(err.Error()))
+		l.replyInThread(ctx, task.PlannerSessionID, channel, threadTS, strings.TrimRight(b.String(), "\n"))
+		return
+	}
+	if b.Len() == 0 {
+		l.replyInThread(ctx, task.PlannerSessionID, channel, threadTS, "no issues were submitted")
+		return
+	}
+	l.logf("slackbot: submitted task %s (%s) of session %s via Slack reaction", task.ID, oneLine(task.Title, 80), task.PlannerSessionID)
+	l.replyInThread(ctx, task.PlannerSessionID, channel, threadTS, strings.TrimRight(b.String(), "\n"))
+}
+
+// runTaskReactionFeedback forwards a needs-feedback prompt to the owning
+// planner session, naming the reacted-to task by title: the planner must ask
+// which details are needed before the task is submitted. An acknowledgment
+// is posted in the draft message's thread.
+func (l *Listener) runTaskReactionFeedback(ctx context.Context, task *state.Task, channel, threadTS string) {
+	prompt := fmt.Sprintf("A Slack user reacted with a rejection emoji to this session's drafted task %q: the task needs feedback. Ask the user which details or changes are needed for that task before submitting it; do not submit anything yet.", oneLine(task.Title, 120))
+	if err := l.dispatch.PromptSession(ctx, task.PlannerSessionID, prompt); err != nil {
+		l.logf("slackbot: needs-feedback prompt failed for task %s: %v", task.ID, err)
+		l.replyInThread(ctx, task.PlannerSessionID, channel, threadTS, "could not notify the planner: "+err.Error())
+		return
+	}
+	l.logf("slackbot: flagged task %s of session %s as needs-feedback via Slack reaction", task.ID, task.PlannerSessionID)
+	l.replyInThread(ctx, task.PlannerSessionID, channel, threadTS, "Flagged as needs-feedback \u2014 the planner will ask for details.")
 }
