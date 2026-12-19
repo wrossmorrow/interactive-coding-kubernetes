@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -82,6 +83,9 @@ const (
 	DefaultAuthzTTL = 5 * time.Minute
 	// DefaultAuthzNegativeTTL is the PermNone (deny) cache TTL.
 	DefaultAuthzNegativeTTL = time.Minute
+	// defaultAuthzStaleGrace bounds how long a previously granted positive
+	// permission may be served when GitHub returns a rate-limit error.
+	defaultAuthzStaleGrace = time.Hour
 )
 
 // GitHubRepoAuthorizer resolves repository permissions against the GitHub
@@ -118,13 +122,15 @@ type GitHubRepoAuthorizer struct {
 
 	mu       sync.Mutex
 	cache    map[string]*authzEntry
+	stale    map[string]*authzEntry
 	inflight map[string]*authzCall
 }
 
 type authzEntry struct {
-	perm      RepoPermission
-	allow     bool
-	expiresAt time.Time
+	perm       RepoPermission
+	allow      bool
+	expiresAt  time.Time
+	staleUntil time.Time
 }
 
 // authzCall is one in-flight upstream lookup that concurrent callers wait on.
@@ -156,6 +162,7 @@ func NewGitHubRepoAuthorizer(tokens TokenProvider, baseURL string, ttl, negTTL t
 		ttl:      ttl,
 		negTTL:   negTTL,
 		cache:    make(map[string]*authzEntry),
+		stale:    make(map[string]*authzEntry),
 		inflight: make(map[string]*authzCall),
 	}
 }
@@ -197,20 +204,33 @@ func (a *GitHubRepoAuthorizer) AuthorizeRepo(ctx context.Context, username, owne
 	a.inflight[key] = c
 	a.mu.Unlock()
 
-	perm, allow := a.fetch(ctx, username, owner, repo)
+	perm, allow, rateLimited := a.fetch(ctx, username, owner, repo)
 
 	a.mu.Lock()
-	ttl := a.ttl
-	if perm == PermNone {
-		ttl = a.negTTL
-	}
 	now := time.Now()
 	a.pruneAuthzCacheLocked(now)
-	if ctx.Err() == nil {
+	if rateLimited {
+		if s, ok := a.stale[key]; ok && now.Before(s.staleUntil) {
+			log.Printf("authz: GitHub rate limited for %s/%s; serving stale cached permission for %s", owner, repo, username)
+			perm, allow = s.perm, true
+			a.cache[key] = &authzEntry{perm: s.perm, allow: true, expiresAt: now.Add(a.negTTL)}
+		} else if ctx.Err() == nil {
+			a.cache[key] = &authzEntry{perm: PermNone, allow: false, expiresAt: now.Add(a.negTTL)}
+		}
+	} else if ctx.Err() == nil {
 		// The leader's context was cancelled mid-fetch (e.g. an HTTP
 		// client disconnected). The resulting PermNone says nothing about
 		// GitHub's answer, so do not cache the denial — but still publish
 		// it to concurrent followers below (fail-closed either way).
+		ttl := a.ttl
+		if allow {
+			a.stale[key] = &authzEntry{perm: perm, allow: true, staleUntil: now.Add(defaultAuthzStaleGrace)}
+		} else {
+			delete(a.stale, key)
+		}
+		if perm == PermNone {
+			ttl = a.negTTL
+		}
 		a.cache[key] = &authzEntry{perm: perm, allow: allow, expiresAt: now.Add(ttl)}
 	}
 	delete(a.inflight, key)
@@ -239,38 +259,51 @@ func (a *GitHubRepoAuthorizer) pruneAuthzCacheLocked(now time.Time) {
 	if len(a.cache) > maxAuthzCacheEntries {
 		clear(a.cache)
 	}
+	for k, e := range a.stale {
+		if !now.Before(e.staleUntil) {
+			delete(a.stale, k)
+		}
+	}
+	if len(a.stale) > maxAuthzCacheEntries {
+		clear(a.stale)
+	}
 }
 
 // fetch performs the upstream collaborator-permission lookup. It never
-// returns an error: every failure resolves to (PermNone, false).
-func (a *GitHubRepoAuthorizer) fetch(ctx context.Context, username, owner, repo string) (RepoPermission, bool) {
+// returns an error: every failure resolves to (PermNone, false). The third
+// return value reports whether GitHub responded with a rate-limit error.
+func (a *GitHubRepoAuthorizer) fetch(ctx context.Context, username, owner, repo string) (RepoPermission, bool, bool) {
 	if a.tokens == nil {
 		// Fail closed when no token provider is configured (matching the
 		// slackbot.Config.Tokens nil-provider precedent).
-		return PermNone, false
+		return PermNone, false, false
 	}
 	tok, err := a.tokens.Token(ctx)
 	if err != nil || strings.TrimSpace(tok) == "" {
-		return PermNone, false
+		return PermNone, false, false
 	}
 	u := fmt.Sprintf("%s/repos/%s/%s/collaborators/%s/permission",
 		a.baseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(username))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return PermNone, false
+		return PermNone, false, false
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return PermNone, false
+		return PermNone, false, false
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {
+		rateLimited := resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode == http.StatusForbidden &&
+				(resp.Header.Get("X-RateLimit-Remaining") == "0" ||
+					strings.Contains(strings.ToLower(string(body)), "rate limit")))
 		// 404 (no repo access / not a collaborator), 403 (App missing
 		// Members: read), 5xx, and anything else: fail closed.
-		return PermNone, false
+		return PermNone, false, rateLimited
 	}
 	var out struct {
 		Permission string `json:"permission"`
@@ -278,7 +311,7 @@ func (a *GitHubRepoAuthorizer) fetch(ctx context.Context, username, owner, repo 
 	// A malformed body leaves Permission empty, which maps to PermNone.
 	_ = json.Unmarshal(body, &out)
 	perm := mapGitHubRepoPermission(out.Permission)
-	return perm, perm != PermNone
+	return perm, perm != PermNone, false
 }
 
 // mapGitHubRepoPermission maps GitHub's permission strings:

@@ -574,7 +574,16 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		}
 		w.mu.Lock()
 		prKey := w.prData[fmt.Sprintf("%s#%d", c.repo, c.prNumber)]
-		terminal := w.terminal[terminalKeyFor(c, prKey)]
+		tKey := terminalKeyFor(c, prKey)
+		terminal := w.terminal[tKey]
+		if !terminal && prKey != nil && prKey.Merged && prKey.MergeCommitSHA != "" {
+			runsKey := fmt.Sprintf("%s#%s", c.repo, prKey.MergeCommitSHA)
+			mainBuild := aggregatePushRuns(w.runsData[runsKey])
+			if mainBuild != nil && cardTerminal(prKey, mainBuild, w.runsFetched[runsKey]) {
+				w.terminal[tKey] = true
+				terminal = true
+			}
+		}
 		w.mu.Unlock()
 		if terminal {
 			continue
