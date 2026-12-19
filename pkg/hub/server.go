@@ -1104,6 +1104,13 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 	// drop off the board (and their unreadable cross-repo refs go with them).
 	user := ActorFromContext(ctx)
 	normalized = s.visibleSessionMetas(ctx, user, normalized)
+	// Optional query parameters (issue #710), processed strictly after the
+	// fail-closed repo-scope filter above so pagination/narrowing can never
+	// leak unreadable cards. Invalid values degrade to "unset".
+	query := parseBoardQuery(r)
+	if query.repo != "" {
+		normalized = filterSessionMetasByRepo(normalized, query.repo)
+	}
 	// Two board read paths (issue #520): the poller-backed RAM mirror
 	// (--role=all/ingestor, today's behavior) or the stateless, store-backed
 	// reader (--role=web: cards are built from shared BoardCacheStore
@@ -1136,13 +1143,29 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 	cards = s.visibleBoardCards(ctx, user, cards)
 	latestTags = s.visibleRepoStringMap(ctx, user, latestTags)
 	tags = s.visibleBoardTags(ctx, user, tags)
+	deployments := s.visibleBoardDeployments(ctx, user, s.boardDeployments(ctx))
+	if query.repo != "" {
+		// repo= narrows the cards and every repo-keyed payload to one repo
+		// (invalid values were already normalized to "unset" in parseBoardQuery).
+		cards = filterBoardCardsByRepo(cards, query.repo)
+		latestTags = filterRepoStringMap(latestTags, query.repo)
+		tags = filterRepoKeyedMap(tags, query.repo)
+		deployments = filterRepoKeyedMap(deployments, query.repo)
+	}
+	// state= partitions the cards into the UI's coarse open/closed buckets;
+	// limit=/offset= paginate the filtered slice and report total_cards /
+	// has_more so SSE-triggered refetches can render one page at a time.
+	cards = filterBoardCardsByState(cards, query.state)
+	page, totalCards, hasMore := paginateBoardCards(cards, query)
 	writeJSON(w, http.StatusOK, boardResponse{
 		GeneratedAt:      time.Now().UTC().Format(time.RFC3339),
 		GitHubConfigured: githubConfigured,
-		Cards:            cards,
+		Cards:            page,
+		TotalCards:       totalCards,
+		HasMore:          hasMore,
 		LatestTags:       latestTags,
 		Tags:             tags,
-		Deployments:      s.visibleBoardDeployments(ctx, user, s.boardDeployments(ctx)),
+		Deployments:      deployments,
 	})
 }
 
