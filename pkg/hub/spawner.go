@@ -4,11 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -132,6 +133,9 @@ type localProc struct {
 	endpoint string
 	cmd      *exec.Cmd
 	done     chan struct{}
+	// addrFile is the path the child publishes its bound address to
+	// (PI_SESSIOND_ADDR_FILE, issue #706); removed best-effort on Stop.
+	addrFile string
 }
 
 // LocalSpawner runs pi-sessiond instances as local child processes on ephemeral
@@ -154,16 +158,14 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	l.mu.Lock()
 	if existing, ok := l.procs[spec.SessionID]; ok {
 		l.mu.Unlock()
-		return existing.endpoint, nil
+		// The proc may still be discovering its child's address (bind-then-report,
+		// issue #706): procs are registered in l.procs before the endpoint is
+		// known. Wait (bounded) for the address instead of handing ("", nil) back
+		// to the caller; if the child exits or discovery never lands, report an
+		// error so the caller can retry rather than dispatching against "".
+		return l.awaitEndpoint(ctx, existing)
 	}
 	l.mu.Unlock()
-
-	port, err := allocFreePort()
-	if err != nil {
-		return "", fmt.Errorf("alloc port: %w", err)
-	}
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	endpoint := "http://" + addr
 
 	workRoot, err := filepath.Abs(l.cfg.WorkRoot)
 	if err != nil {
@@ -175,6 +177,16 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	}
 	agentDir := filepath.Join(workRoot, ".agent-"+spec.SessionID)
 
+	// Issue #706: port selection is bind-then-report, not probe-then-release.
+	// The child binds an ephemeral port (PI_SESSIOND_ADDR port 0) and writes
+	// the real address atomically to addrFile; no racy free-port probe that a
+	// concurrent spawn could steal between release and bind.
+	if err := os.MkdirAll(workRoot, 0o755); err != nil {
+		return "", fmt.Errorf("create work root: %w", err)
+	}
+	addrFile := filepath.Join(workRoot, "session-"+spec.SessionID+".addr")
+	_ = os.Remove(addrFile) // stale file from a prior run would be discovered immediately
+
 	// Scrub hub/cloud/GitHub credentials from the inherited environment so local
 	// pi-sessiond and pi subprocesses never inherit session-hub secrets.
 	env := piconfig.ScrubEnv(os.Environ(), nil)
@@ -185,7 +197,8 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 		"SESSION_HUB_URL="+spec.HubURL,
 		"SESSION_HUB_TOKEN="+spec.HubToken,
 		"PI_SESSIOND_TOKEN="+spec.HubToken,
-		"PI_SESSIOND_ADDR="+addr,
+		"PI_SESSIOND_ADDR=127.0.0.1:0",
+		"PI_SESSIOND_ADDR_FILE="+addrFile,
 		"PI_WORK_DIR="+workDir,
 		"PI_AGENT_DIR="+agentDir,
 		"TOOLCHAIN="+spec.Toolchain,
@@ -264,9 +277,9 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	}
 
 	proc := &localProc{
-		endpoint: endpoint,
 		cmd:      cmd,
 		done:     make(chan struct{}),
+		addrFile: addrFile,
 	}
 	l.mu.Lock()
 	l.procs[spec.SessionID] = proc
@@ -287,8 +300,28 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 		}
 	}()
 
+	boundAddr, err := waitForBoundAddr(ctx, addrFile, proc.done)
+	if err == nil {
+		// The addr file lives at a predictable path under a shared workRoot:
+		// validate the published address before trusting it in the daemon
+		// URL, or a malformed/planted file could crash waitHealthy (nil
+		// request) or route hub->daemon bearer-token traffic to an arbitrary
+		// host (PR #709 review).
+		err = validateBoundAddr(boundAddr)
+	}
+	if err != nil {
+		_ = l.stopIfCurrent(ctx, spec.SessionID, proc)
+		return "", fmt.Errorf("discover pi-sessiond address: %w", err)
+	}
+	endpoint := "http://" + boundAddr
+	l.mu.Lock()
+	if cur, ok := l.procs[spec.SessionID]; ok && cur == proc {
+		proc.endpoint = endpoint
+	}
+	l.mu.Unlock()
+
 	if err := waitHealthy(ctx, endpoint+"/api/health", proc.done); err != nil {
-		_ = l.Stop(context.Background(), spec.SessionID)
+		_ = l.stopIfCurrent(ctx, spec.SessionID, proc)
 		return "", fmt.Errorf("pi-sessiond health check failed: %w", err)
 	}
 	return endpoint, nil
@@ -298,7 +331,10 @@ func (l *LocalSpawner) Endpoint(sessionID string) (string, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	p, ok := l.procs[sessionID]
-	if !ok {
+	if !ok || p.endpoint == "" {
+		// A proc registered while its child is still discovering its address
+		// (issue #706) is not usable yet: report not-ready instead of an empty
+		// endpoint so proxies/dispatch never build requests against "".
 		return "", false
 	}
 	return p.endpoint, true
@@ -313,8 +349,10 @@ func (l *LocalSpawner) RunningSet(_ context.Context) (map[string]bool, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	out := make(map[string]bool, len(l.procs))
-	for id := range l.procs {
-		out[id] = true
+	for id, p := range l.procs {
+		if p.endpoint != "" {
+			out[id] = true
+		}
 	}
 	return out, nil
 }
@@ -336,8 +374,48 @@ func (l *LocalSpawner) Stop(ctx context.Context, sessionID string) error {
 	l.mu.RLock()
 	p, ok := l.procs[sessionID]
 	l.mu.RUnlock()
-	if !ok || p.cmd == nil || p.cmd.Process == nil {
+	if !ok {
 		return nil
+	}
+	return l.stopProc(ctx, p)
+}
+
+// stopIfCurrent stops proc only if it is still the generation registered
+// under sessionID, claiming it atomically by deleting the map entry. Spawn
+// failure cleanup must not act by session ID alone: by the time it runs the
+// failing proc may already have been reaped, and a concurrent respawn of the
+// same session can register a new generation with its own child process and
+// just-published addr file. A plain session-ID Stop would then SIGINT/SIGKILL
+// the healthy replacement and delete its addr file (PR #709 review).
+func (l *LocalSpawner) stopIfCurrent(ctx context.Context, sessionID string, proc *localProc) error {
+	l.mu.Lock()
+	cur, ok := l.procs[sessionID]
+	if !ok || cur != proc {
+		// Already reaped (and exited) or replaced by a newer generation:
+		// this proc is not ours to stop, and the addr file path may now
+		// belong to the new generation.
+		l.mu.Unlock()
+		return nil
+	}
+	delete(l.procs, sessionID)
+	l.mu.Unlock()
+	return l.stopProc(ctx, proc)
+}
+
+// stopProc runs the SIGINT->wait->kill sequence for an already-claimed proc.
+func (l *LocalSpawner) stopProc(ctx context.Context, p *localProc) error {
+	if p.cmd == nil || p.cmd.Process == nil {
+		return nil
+	}
+	// Remove the addr file before waiting, not after: once the process exits
+	// it is dropped from l.procs and a respawn of the same session can publish
+	// its own address at the same per-session path; a lagging deferred Remove
+	// would delete the new generation's freshly written addr file. The
+	// spawn-time os.Remove already handles stale files from crashed
+	// generations, so removing it here (before signaling/waiting) is safe for
+	// both the exit and ctx.Done() paths.
+	if p.addrFile != "" {
+		_ = os.Remove(p.addrFile)
 	}
 	_ = p.cmd.Process.Signal(os.Interrupt)
 	select {
@@ -366,13 +444,78 @@ func (l *LocalSpawner) CloseAll() error {
 	return nil
 }
 
-func allocFreePort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+// awaitEndpoint waits (bounded) for an in-flight proc to publish its
+// endpoint. LocalSpawner registers procs before the child binds and reports
+// its address (issue #706), so concurrent Spawners for the same session must
+// not observe the empty-endpoint window as a usable endpoint. Fails when the
+// child exits (done closed) or the wait budget expires.
+func (l *LocalSpawner) awaitEndpoint(ctx context.Context, p *localProc) (string, error) {
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		l.mu.RLock()
+		ep := p.endpoint
+		l.mu.RUnlock()
+		if ep != "" {
+			return ep, nil
+		}
+		select {
+		case <-p.done:
+			return "", fmt.Errorf("spawn already in progress but the process exited before reporting its endpoint")
+		case <-deadline.C:
+			return "", fmt.Errorf("timed out waiting for an in-progress spawn to report its endpoint")
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-tick.C:
+		}
 	}
-	defer func() { _ = ln.Close() }()
-	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+// waitForBoundAddr polls addrFile (the child's PI_SESSIOND_ADDR_FILE, issue
+// #706) until the child publishes its actually-bound address. The child
+// writes the file atomically (temp + rename), so a successful read is always
+// the complete address. Bounded by the same 15s budget as waitHealthy; fails
+// fast if the child exits first (done).
+func waitForBoundAddr(ctx context.Context, addrFile string, done <-chan struct{}) (string, error) {
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if b, err := os.ReadFile(addrFile); err == nil {
+			if addr := strings.TrimSpace(string(b)); addr != "" {
+				return addr, nil
+			}
+		}
+		select {
+		case <-done:
+			return "", fmt.Errorf("process exited before reporting its address")
+		case <-deadline.C:
+			return "", fmt.Errorf("timed out waiting for address file %s", addrFile)
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+// validateBoundAddr rejects addr-file content that is not a well-formed
+// host:port bound to a loopback/unspecified address. The file is written by
+// the child via atomic rename, but sits at a predictable path under a shared
+// workRoot, so hostile or corrupt content must never flow into the daemon
+// URL that carries the per-session bearer token.
+func validateBoundAddr(addr string) error {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return fmt.Errorf("malformed bound address %q: %w", addr, err)
+	}
+	ip := ap.Addr()
+	if !ip.IsLoopback() && !ip.IsUnspecified() {
+		return fmt.Errorf("bound address %q is not loopback", addr)
+	}
+	return nil
 }
 
 func waitHealthy(ctx context.Context, url string, done <-chan struct{}) error {
@@ -383,7 +526,12 @@ func waitHealthy(ctx context.Context, url string, done <-chan struct{}) error {
 	defer tick.Stop()
 
 	for {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			// Never build requests against a malformed URL: a nil request
+			// would panic client.Do (PR #709 review).
+			return fmt.Errorf("build health request for %s: %w", url, err)
+		}
 		if resp, err := client.Do(req); err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
