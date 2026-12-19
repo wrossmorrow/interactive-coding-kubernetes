@@ -248,7 +248,13 @@ credential env (`SESSION_HUB_TOKEN`, `SESSION_SINK_TOKEN`,
 `GITHUB_APP_*`, `PI_SESSIOND_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, plus
 `AWS_`,
 `WEB_AWS_`, `GCP_`, `CLOUDSDK_`, `INFISICAL_` prefixes) so tool calls executed
-by `pi` cannot read them. Accepted residual: `PI_SESSIOND_TOKEN` remains
+by `pi` cannot read them. Re-injection exception: `pi-sessiond`
+(`cmd/pi-sessiond`) explicitly re-adds `SESSION_HUB_MCP_TOKEN` (planner) and
+`SESSION_ANALYST_TOKEN` (analyst in local/dev, where no credential proxy
+injects the bearer) via `ScrubEnv`'s extra-env map so `pi`'s MCP client can
+expand the `${SESSION_HUB_MCP_TOKEN}` reference in the `mcp.json`
+`Authorization` header at config level — the bearer is never written to disk
+(`pkg/piconfig` `writeMCPConfig`). Accepted residual: `PI_SESSIOND_TOKEN` remains
 readable via `/proc/1/environ` but only grants control of the agent's own
 daemon — full closure is EGR-14b future work (`pkg/piconfig/env.go:32–37`).
 

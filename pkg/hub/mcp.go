@@ -142,9 +142,9 @@ func normalizeMCPTokens(in []MCPToken) []MCPToken {
 //   - derived per-session MCP tokens (issue #682):
 //     "pmcp_<sessionID>.<b64url(repo)>.<mac>" HMAC-verified under
 //     SESSION_TOKEN_SIGNING_KEY and scoped strictly to the repo claim signed
-//     into the token at issuance (signing-key mode only; nothing mints these
-//     tokens in this repo yet — the #682 delivery follow-up wires
-//     IssueMCPToken into sandbox token delivery);
+//     into the token at issuance (signing-key mode only; the hub mints these
+//     via TokenManager.IssueMCPToken and hands the bearer to planner sandboxes
+//     at spawn — legacy/default-chart and repo-less spawns get none);
 //   - the statically configured repo-scoped allowlist (MCPToken records).
 //
 // Every derived-token failure (missing signing key / legacy mode, malformed

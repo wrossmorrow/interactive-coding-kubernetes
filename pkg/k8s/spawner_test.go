@@ -1944,18 +1944,22 @@ func TestPlannerAgentsMDDocumentsReadOnlyHandoff(t *testing.T) {
 		"statically",
 		"linters, or test suites",
 		// The prompt must reference the session-hub MCP tools that
-		// pkg/hub/mcp.go dispatchMCPTool actually exposes.
+		// pkg/hub/mcp.go dispatchMCPTool actually exposes (issue #683:
+		// linkage + progress tools included).
 		"list_sessions",
 		"get_session_summary",
+		"list_linked_issues",
+		"list_linked_prs",
+		"get_session_progress",
+		// MCP availability is conditional (no bearer => no session-hub MCP
+		// server); the prompt must not claim it is always registered.
+		"When the session-hub MCP server is registered",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("agents/planner.md missing %q; planner sandboxes are token-level read-only and issue submission happens via the Hub UI", want)
 		}
 	}
-	for _, unwanted := range []string{"gh issue create", "over-scoped",
-		// Tools the session-hub MCP server does not expose; referencing them
-		// sends the planner down "unknown tool" failures.
-		"list_linked_issues", "list_linked_prs", "get_session_progress"} {
+	for _, unwanted := range []string{"gh issue create", "over-scoped"} {
 		if strings.Contains(text, unwanted) {
 			t.Fatalf("agents/planner.md must not mention %q; planners have no GitHub write token", unwanted)
 		}
