@@ -81,6 +81,52 @@ func TestHandleGetSessionTasksRoute(t *testing.T) {
 	}
 }
 
+// TestHandleGetSessionTasksIncludesNonAbandonedDeps verifies that
+// GET /api/sessions/{id}/tasks includes depends_on_task_ids for native
+// dependencies and omits abandoned ones.
+func TestHandleGetSessionTasksIncludesNonAbandonedDeps(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	seedTaskSession(t, store, "sess-tasks-deps")
+	seedTaskRow(t, tasks, "td-base", "sess-tasks-deps", "Base", "b")
+	seedTaskRow(t, tasks, "td-ab", "sess-tasks-deps", "Abandoned", "a")
+	seedTaskRow(t, tasks, "td-child", "sess-tasks-deps", "Child", "c")
+	if err := tasks.SetDependencies(context.Background(), "td-child", []string{"td-base", "td-ab"}); err != nil {
+		t.Fatal(err)
+	}
+	abandonTaskRow(t, tasks, "td-ab")
+
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Get(ts.URL + "/api/sessions/sess-tasks-deps/tasks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET tasks status = %d, want 200", resp.StatusCode)
+	}
+	var payload struct {
+		Tasks []struct {
+			ID               string   `json:"id"`
+			DependsOnTaskIDs []string `json:"depends_on_task_ids"`
+		} `json:"tasks"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	var childDeps []string
+	for _, tk := range payload.Tasks {
+		if tk.ID == "td-child" {
+			childDeps = tk.DependsOnTaskIDs
+		}
+	}
+	if len(childDeps) != 1 || childDeps[0] != "td-base" {
+		t.Fatalf("td-child depends_on_task_ids = %v, want [td-base]", childDeps)
+	}
+}
+
 // TestUpdateTaskDraftOnly: the inline-edit contract — drafts are editable,
 // submitted/closed tasks are not (errTaskNotEditable), foreign-session
 // tasks and unknown ids report state.ErrTaskNotFound, and a blank title

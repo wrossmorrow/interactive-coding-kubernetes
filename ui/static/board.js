@@ -2322,6 +2322,40 @@ function draftDependencyTargets(body) {
   return targets;
 }
 
+// draftDependencyLabels returns the display labels for a draft's dependencies:
+// native task-backed dependsOnTaskIds (resolved to #N once submitted, else the
+// upstream draft title/id) followed by any legacy "Depends on:" / "Blocked by:"
+// body targets (deduped case-insensitively).
+function draftDependencyLabels(draft, batch, resolved) {
+  const labels = [];
+  const seen = new Set();
+  const push = (label) => {
+    const s = String(label || "").trim();
+    if (!s) return;
+    const key = s.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    labels.push(s);
+  };
+  const depIds = draft && Array.isArray(draft.dependsOnTaskIds) ? draft.dependsOnTaskIds : [];
+  const drafts = batch && Array.isArray(batch.drafts) ? batch.drafts : [];
+  for (const depId of depIds) {
+    const idx = drafts.findIndex((cand) => cand && cand.taskId === depId);
+    if (idx >= 0 && batch.submitted && batch.submitted.has(idx)) {
+      push(`#${batch.submitted.get(idx).n}`);
+    } else if (idx >= 0 && drafts[idx].externalRef && drafts[idx].externalRef.number != null) {
+      push(`#${drafts[idx].externalRef.number}`);
+    } else {
+      push((idx >= 0 && drafts[idx].title) || depId);
+    }
+  }
+  for (const t of draftDependencyTargets(draft && draft.body)) {
+    const n = resolved ? resolved.get(t.toLowerCase()) : null;
+    push(n != null ? `#${n}` : t);
+  }
+  return labels;
+}
+
 // refreshDraftBatchState repaints the picker rows from the batch state: the
 // submitted chip (✓ #N, with a "· /solve" / "· queued" suffix), the resolved
 // dependency subtitles, and the "X of Y submitted" progress hint.
@@ -2339,11 +2373,8 @@ function refreshDraftBatchState() {
       b.statusEls[i].textContent = `✓ #${sub.n}${suffix}`;
     }
     if (b.depsEls[i]) {
-      const targets = draftDependencyTargets(b.drafts[i] && b.drafts[i].body);
-      b.depsEls[i].textContent = "↳ " + targets.map((t) => {
-        const n = resolved ? resolved.get(t.toLowerCase()) : null;
-        return n != null ? `#${n}` : t;
-      }).join(", ");
+      const labels = draftDependencyLabels(b.drafts[i], b, resolved);
+      b.depsEls[i].textContent = labels.length ? "↳ " + labels.join(", ") : "";
     }
   });
   if (b.hintEl) b.hintEl.textContent = `${done} of ${b.drafts.length} submitted`;
@@ -2501,6 +2532,7 @@ function taskToDraft(task) {
     body: String(t.body || ""),
     status: String(t.status || "draft"),
     externalRef: t.external_ref || null,
+    dependsOnTaskIds: Array.isArray(t.depends_on_task_ids) ? t.depends_on_task_ids.map(String).filter(Boolean) : [],
   };
 }
 
@@ -3327,7 +3359,7 @@ function showIssueModal({ repo = "", title = "", body = "", sessionId = "", draf
         row.title = "Use this draft";
         row.append(el("span", "im-draft-title", label));
         let depsEl = null;
-        if (draftDependencyTargets(d && d.body).length) {
+        if ((d && Array.isArray(d.dependsOnTaskIds) && d.dependsOnTaskIds.length) || draftDependencyTargets(d && d.body).length) {
           depsEl = el("span", "im-draft-deps", "");
           row.append(depsEl);
         }

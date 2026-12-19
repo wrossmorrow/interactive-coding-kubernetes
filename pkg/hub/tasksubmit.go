@@ -29,7 +29,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
@@ -305,6 +307,13 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			seedTaskResolution(t.Title, t.ExternalRef.Number, t.ExternalRef.URL, false, false)
 		}
 	}
+	for _, node := range nodes {
+		for _, d := range node.deps {
+			if d.ExternalRef != nil && d.ExternalRef.Number > 0 {
+				seedTaskResolution(d.Title, d.ExternalRef.Number, d.ExternalRef.URL, false, false)
+			}
+		}
+	}
 	for _, sub := range meta.SubmittedDrafts {
 		seedTaskResolution(sub.Title, sub.IssueNumber, sub.HTMLURL, sub.SolveDispatched, sub.QueuedDispatched)
 	}
@@ -366,6 +375,7 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			continue
 		}
 		body := resolveDraftDependencies(task.Body, resolved)
+		body = injectTaskDependencyLines(body, node.deps, resolved)
 		var created struct {
 			Number  int    `json:"number"`
 			HTMLURL string `json:"html_url"`
@@ -431,6 +441,50 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 		subs = append(subs, sub)
 	}
 	return subs, nil
+}
+
+var taskDepIssueNumRe = regexp.MustCompile(`#(\d+)`)
+
+// injectTaskDependencyLines prepends "Depends on #<n>" lines for native
+// task_dependencies whose upstream issue number is known (via ExternalRef or
+// resolved) and not already cited on a Depends on / Blocked by line in body.
+// Abandoned dependencies impose no ordering constraint and are skipped.
+func injectTaskDependencyLines(body string, deps []state.Task, resolved map[string]int) string {
+	if len(deps) == 0 {
+		return body
+	}
+	seen := map[int]bool{}
+	for _, dep := range parseDependencyLines(body) {
+		for _, m := range taskDepIssueNumRe.FindAllStringSubmatch(dep.target, -1) {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				seen[n] = true
+			}
+		}
+	}
+	var added []string
+	for _, d := range deps {
+		if d.Status == state.TaskStatusAbandoned {
+			continue
+		}
+		var n int
+		if d.ExternalRef != nil && d.ExternalRef.Number > 0 {
+			n = d.ExternalRef.Number
+		} else {
+			n = resolved[strings.ToLower(strings.TrimSpace(d.Title))]
+		}
+		if n <= 0 || seen[n] {
+			continue
+		}
+		seen[n] = true
+		added = append(added, fmt.Sprintf("Depends on #%d", n))
+	}
+	if len(added) == 0 {
+		return body
+	}
+	if strings.TrimSpace(body) == "" {
+		return strings.Join(added, "\n")
+	}
+	return strings.Join(added, "\n") + "\n\n" + body
 }
 
 // taskDepsSatisfied reports whether every dependency of node resolves to a

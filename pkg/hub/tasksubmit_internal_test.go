@@ -631,6 +631,95 @@ func TestSubmitTasksSolveModeAbandonedDepResolves(t *testing.T) {
 	}
 }
 
+// TestSubmitTasksInjectsNativeDependsOn: native task_dependencies rows must
+// produce "Depends on #<n>" lines on created GitHub issues even when task.Body
+// has no "Depends on:" text — for batch submit, sequential single-task submit,
+// and without duplicating an existing "Depends on: <title>" line. Abandoned
+// dependencies are skipped.
+func TestSubmitTasksInjectsNativeDependsOn(t *testing.T) {
+	t.Parallel()
+	t.Run("batch_submit_synthesizes_line", func(t *testing.T) {
+		t.Parallel()
+		gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+		srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+		seedTaskSession(t, store, "sess-dep-inj-batch")
+		seedTaskRow(t, tasks, "dep-inj-base", "sess-dep-inj-batch", "Base task", "## Problem\nBase.")
+		seedTaskRow(t, tasks, "dep-inj-child", "sess-dep-inj-batch", "Child task", "## Problem\nChild.")
+		wireTaskDep(t, tasks, "dep-inj-child", "dep-inj-base")
+
+		subs, err := srv.SubmitTasks(context.Background(), "sess-dep-inj-batch", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(subs) != 2 || len(gh.issues) != 2 {
+			t.Fatalf("subs = %+v, issues = %+v, want 2", subs, gh.issues)
+		}
+		wantPrefix := "Depends on #1\n\n## Problem\nChild."
+		if gh.issues[1].Body != wantPrefix {
+			t.Fatalf("child body = %q, want %q", gh.issues[1].Body, wantPrefix)
+		}
+	})
+
+	t.Run("sequential_single_task_submit_uses_external_ref", func(t *testing.T) {
+		t.Parallel()
+		gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+		srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+		seedTaskSession(t, store, "sess-dep-inj-seq")
+		seedTaskRow(t, tasks, "dep-seq-base", "sess-dep-inj-seq", "Base seq", "## Problem\nBase.")
+		seedTaskRow(t, tasks, "dep-seq-child", "sess-dep-inj-seq", "Child seq", "## Problem\nChild.")
+		wireTaskDep(t, tasks, "dep-seq-child", "dep-seq-base")
+
+		if _, err := srv.SubmitTasks(context.Background(), "sess-dep-inj-seq", "", []string{"dep-seq-base"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := srv.SubmitTasks(context.Background(), "sess-dep-inj-seq", "", []string{"dep-seq-child"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(gh.issues) != 2 {
+			t.Fatalf("issues = %+v, want 2", gh.issues)
+		}
+		want := "Depends on #1\n\n## Problem\nChild."
+		if gh.issues[1].Body != want {
+			t.Fatalf("child body = %q, want %q", gh.issues[1].Body, want)
+		}
+	})
+
+	t.Run("no_duplicate_when_body_already_references_dep", func(t *testing.T) {
+		t.Parallel()
+		gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+		srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+		seedTaskSession(t, store, "sess-dep-inj-dedup")
+		seedTaskRow(t, tasks, "dep-dd-base", "sess-dep-inj-dedup", "Base dedup", "## Problem\nBase.")
+		seedTaskRow(t, tasks, "dep-dd-child", "sess-dep-inj-dedup", "Child dedup", "Depends on: Base dedup\n\n## Problem\nChild.")
+		wireTaskDep(t, tasks, "dep-dd-child", "dep-dd-base")
+
+		if _, err := srv.SubmitTasks(context.Background(), "sess-dep-inj-dedup", "", nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(gh.issues[1].Body, "Depends on #1"); got != 1 {
+			t.Fatalf("child body = %q, want exactly 1 'Depends on #1', got %d", gh.issues[1].Body, got)
+		}
+	})
+
+	t.Run("abandoned_dep_is_skipped", func(t *testing.T) {
+		t.Parallel()
+		gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+		srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+		seedTaskSession(t, store, "sess-dep-inj-ab")
+		seedTaskRow(t, tasks, "dep-ab-base", "sess-dep-inj-ab", "Abandoned dep", "## Problem\nA.")
+		seedTaskRow(t, tasks, "dep-ab-child", "sess-dep-inj-ab", "Child ab", "## Problem\nChild.")
+		wireTaskDep(t, tasks, "dep-ab-child", "dep-ab-base")
+		abandonTaskRow(t, tasks, "dep-ab-base")
+
+		if _, err := srv.SubmitTasks(context.Background(), "sess-dep-inj-ab", "", nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(gh.issues) != 1 || strings.Contains(gh.issues[0].Body, "Depends on") {
+			t.Fatalf("issues = %+v, want single issue with no Depends on line", gh.issues)
+		}
+	})
+}
+
 // mustListTasks is PlannerTasks with a fatal assertion.
 func mustListTasks(t *testing.T, srv *Server, sessionID string) []state.Task {
 	t.Helper()

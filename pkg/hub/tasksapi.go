@@ -73,6 +73,13 @@ func (s *Server) handleInternalTaskByNotification(w http.ResponseWriter, r *http
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "task": task})
 }
 
+// sessionTaskResponse augments state.Task with its non-abandoned native
+// dependency task IDs for the Hub UI's Submit modal picker.
+type sessionTaskResponse struct {
+	state.Task
+	DependsOnTaskIDs []string `json:"depends_on_task_ids,omitempty"`
+}
+
 // handleGetSessionTasks lists a session's TaskStore tasks (all statuses,
 // created_at order) for the hub UI's Submit modal (issue #699). Same
 // existence-hiding 404 + repo-scope read gate as handleGetTranscript.
@@ -100,10 +107,25 @@ func (s *Server) handleGetSessionTasks(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
-	if tasks == nil {
-		tasks = []state.Task{}
+	out := make([]sessionTaskResponse, 0, len(tasks))
+	for _, t := range tasks {
+		row := sessionTaskResponse{Task: t}
+		if s.tasks != nil {
+			deps, err := s.tasks.ListDependencies(r.Context(), t.ID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			for _, d := range deps {
+				if d.Status == state.TaskStatusAbandoned {
+					continue
+				}
+				row.DependsOnTaskIDs = append(row.DependsOnTaskIDs, d.ID)
+			}
+		}
+		out = append(out, row)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessionId": id, "tasks": tasks})
+	writeJSON(w, http.StatusOK, map[string]any{"sessionId": id, "tasks": out})
 }
 
 // errTaskNotEditable is the shared UpdateTask error for a task past the
