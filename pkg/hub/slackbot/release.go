@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -28,6 +29,49 @@ import (
 // maxReleaseTagRunes mirrors the board handler's tag cap (GitHub releases cap
 // tag names at 100 chars; the hub mirrors it up front for a clearer error).
 const maxReleaseTagRunes = 100
+
+// releaseRecentWindow bounds !release duplicate suppression (issue #684
+// review): a repeat !release for the same repo+tag handled within this
+// window is answered from the ledger instead of racing a second GitHub
+// create — releases are public side effects, so a double send, a redelivered
+// envelope, or a rapid re-run must produce one cut, not two notifications.
+// Beyond the window a repeat is allowed again (the release may have been
+// deleted upstream and legitimately re-cut).
+const releaseRecentWindow = 5 * time.Minute
+
+// releaseCutEntry is one !release ledger slot (keyed "repo|tag" on the
+// Listener). A slot is pending (done=false) from claim until the creator
+// call returns, so concurrent invocations serialize onto a single create;
+// on success it records the completion time and release URL for the
+// idempotent repeat reply.
+type releaseCutEntry struct {
+	at   time.Time
+	url  string
+	done bool
+}
+
+// releaseForget drops cutKey from the ledger (expired claim, or a failed
+// create whose retry must be allowed). Callers hold releaseMu.
+func (l *Listener) releaseForget(cutKey string) {
+	delete(l.releaseCuts, cutKey)
+	for i, k := range l.releaseCutOrder {
+		if k == cutKey {
+			l.releaseCutOrder = append(l.releaseCutOrder[:i], l.releaseCutOrder[i+1:]...)
+			break
+		}
+	}
+}
+
+// releaseClaim (re)claims cutKey as a pending cut at now, evicting the
+// oldest ledger entries past maxSeenKeys first (FIFO, mirroring the
+// envelope-dedup set's bounded eviction). Callers hold releaseMu.
+func (l *Listener) releaseClaim(cutKey string, now time.Time) {
+	for len(l.releaseCuts) >= maxSeenKeys {
+		l.releaseForget(l.releaseCutOrder[0])
+	}
+	l.releaseCutOrder = append(l.releaseCutOrder, cutKey)
+	l.releaseCuts[cutKey] = releaseCutEntry{at: now}
+}
 
 // releaseSemverTagRE matches a full semver tag with an optional "v" prefix
 // and optional pre-release suffix (the exact shape ui/static/cutrelease.js's
@@ -79,7 +123,10 @@ func validReleaseTag(tag string) bool {
 // runClose), then create the GitHub release with an explicit tag argument or
 // the next patch bump derived from l.latestTag(repo). The release POST runs
 // through the hub's shared CreateRelease core with a GitHub App installation
-// token; the created tag and release URL are replied in-thread.
+// token; the created tag and release URL are replied in-thread. A repeat or
+// racing !release for the same repo+tag within releaseRecentWindow is
+// suppressed by the ledger: concurrent callers get an in-flight notice and
+// repeats get the original cut replied instead of a second create.
 func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, text string, fail func(string)) {
 	const usage = "usage: !release [tag], run inside an /audit session thread with a READY verdict"
 	if l.tokens == nil {
@@ -163,9 +210,45 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 		fail("could not mint a GitHub App token: " + err.Error())
 		return
 	}
+	// Idempotency guard (issue #684 review): claim the repo|tag ledger slot
+	// before the creator runs so a repeat or racing !release cannot race a
+	// second GitHub create for the same tag — a repeat within
+	// releaseRecentWindow gets the original cut replied, and a concurrent
+	// invocation while the create is in flight gets an in-flight notice.
+	now := time.Now()
+	if l.releaseNow != nil {
+		now = l.releaseNow()
+	}
+	cutKey := repo + "|" + tag
+	l.releaseMu.Lock()
+	if entry, ok := l.releaseCuts[cutKey]; ok {
+		switch {
+		case !entry.done && now.Sub(entry.at) <= releaseRecentWindow:
+			l.releaseMu.Unlock()
+			fail("a !release for " + slackEscape(tag) + " is already in flight; wait for it to finish before retrying")
+			return
+		case entry.done && now.Sub(entry.at) <= releaseRecentWindow:
+			l.releaseMu.Unlock()
+			msg := "✅ Already cut release " + slackEscape(tag)
+			if entry.url != "" {
+				msg += ": " + entry.url
+			}
+			l.postReleaseReply(ctx, channel, threadTS, msg)
+			return
+		}
+		// Expired entry (or a stale pending claim past the window): drop it
+		// and fall through to a fresh create.
+		l.releaseForget(cutKey)
+	}
+	l.releaseClaim(cutKey, now)
+	l.releaseMu.Unlock()
 	release, err := l.releaseCreator(ctx, tok, hub.ReleaseRequest{Repo: repo, TagName: tag})
 	if err != nil {
 		l.logf("slackbot: !release create failed for %s: %v", repo, err)
+		// Release the claim so the user can retry (e.g. after fixing the tag).
+		l.releaseMu.Lock()
+		l.releaseForget(cutKey)
+		l.releaseMu.Unlock()
 		fail("github release create failed: " + err.Error())
 		return
 	}
@@ -177,6 +260,16 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 	if release.HTMLURL != "" {
 		msg += ": " + release.HTMLURL
 	}
+	l.releaseMu.Lock()
+	l.releaseCuts[cutKey] = releaseCutEntry{at: now, url: release.HTMLURL, done: true}
+	l.releaseMu.Unlock()
+	l.postReleaseReply(ctx, channel, threadTS, msg)
+}
+
+// postReleaseReply posts an in-thread !release reply (success, idempotent
+// repeat, or confirmation). Failures are logged, never propagated: the
+// release side effect already happened and must not look failed.
+func (l *Listener) postReleaseReply(ctx context.Context, channel, threadTS, msg string) {
 	payload := map[string]any{
 		"channel": channel,
 		"text":    msg,

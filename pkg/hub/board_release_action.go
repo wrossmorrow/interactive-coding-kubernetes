@@ -16,7 +16,7 @@ const maxBoardReleaseTagNameBytes = 100
 
 // handleBoardCreateRelease serves POST /api/board/releases: creates a GitHub
 // release (and its tag) on behalf of the logged-in user, running on the
-// user's token via boardIdentity. The core (createRelease) is shared with
+// user's token via boardIdentity. The core (CreateRelease) is shared with
 // the Slack in-thread !release command (issue #684), which has no browser
 // token and instead runs on the hub's GitHub App installation token — either
 // way the release and the tag push are attributed to the token's owner.

@@ -277,6 +277,19 @@ type Listener struct {
 	seenMu    sync.Mutex
 	seen      map[string]bool
 	seenOrder []string
+
+	// releaseMu guards the recent-!release ledger (issue #684 review):
+	// "repo|tag" -> claimed/cut entry, making !release idempotent within a
+	// short window so a repeated or racing invocation cannot race a second
+	// GitHub create for the same tag. releaseCutOrder tracks insertion
+	// order for bounded FIFO eviction, like the envelope-dedup set.
+	releaseMu       sync.Mutex
+	releaseCuts     map[string]releaseCutEntry
+	releaseCutOrder []string
+
+	// releaseNow overrides the ledger clock (zero = time.Now); a test seam
+	// so the dedup window is exercised quickly.
+	releaseNow func() time.Time
 }
 
 // New validates the configuration and builds a Listener. It returns
@@ -428,6 +441,7 @@ func New(cfg Config) (*Listener, error) {
 		logf:               logf,
 		baseBackoff:        time.Second,
 		seen:               map[string]bool{},
+		releaseCuts:        map[string]releaseCutEntry{},
 	}, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 )
@@ -17,19 +18,28 @@ type releaseCall struct {
 }
 
 // releaseRecorder is the test ReleaseCreator seam: it records every call and
-// echoes the requested tag back (or serves a fixed error).
+// echoes the requested tag back (or serves a fixed error). When block is
+// non-nil, each create waits for it to be closed first (in-flight tests).
 type releaseRecorder struct {
 	mu    sync.Mutex
 	calls []releaseCall
 	err   error
+	block chan struct{}
 }
 
 func (r *releaseRecorder) create(_ context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseResult, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	err, blk := r.err, r.block
+	// Record on entry so tests can observe the in-flight state while blocked.
 	r.calls = append(r.calls, releaseCall{token: token, req: req})
-	if r.err != nil {
-		return hub.ReleaseResult{}, r.err
+	r.mu.Unlock()
+	if blk != nil {
+		<-blk
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		return hub.ReleaseResult{}, err
 	}
 	return hub.ReleaseResult{
 		ID:      1,
@@ -386,4 +396,84 @@ func TestBangReleaseishForwardsAsPrompt(t *testing.T) {
 	if got := h.rec.snapshot(); len(got) != 0 {
 		t.Fatalf("!releasey created releases: %+v", got)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// idempotency (issue #684 review)
+// ---------------------------------------------------------------------------
+
+// TestBangReleaseRepeatIsIdempotent: a second !release for the same
+// repo+tag within the dedup window is answered from the ledger with the
+// original cut instead of racing a second GitHub create.
+func TestBangReleaseRepeatIsIdempotent(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	h.message(t, "e-rel-cut-1", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "first release creation", func() bool { return len(h.rec.snapshot()) == 1 })
+	h.awaitPost(t, "444.555", "Cut release v9.9.9")
+	// Repeat with a distinct envelope id (Slack redeliveries are deduped
+	// upstream; this is a genuine second command, e.g. a double send).
+	h.message(t, "e-rel-cut-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9: https://github.com/o/r/releases/tag/v9.9.9")
+	// A different tag is a distinct cut, not a duplicate.
+	h.message(t, "e-rel-cut-3", "U1", "444.555", "!release v9.9.8")
+	waitFor(t, "distinct-tag release creation", func() bool { return len(h.rec.snapshot()) == 2 })
+	h.awaitPost(t, "444.555", "Cut release v9.9.8")
+}
+
+// TestBangReleaseDedupWindowExpires: past the dedup window a repeat !release
+// for the same tag is allowed through again (the release may have been
+// deleted upstream and legitimately re-cut).
+func TestBangReleaseDedupWindowExpires(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	base := time.Unix(1700000000, 0).UTC()
+	h.l.releaseNow = func() time.Time { return base }
+	h.message(t, "e-rel-win-1", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "first release creation", func() bool { return len(h.rec.snapshot()) == 1 })
+	// Inside the window: suppressed.
+	h.message(t, "e-rel-win-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
+	// Past the window: a fresh create runs.
+	h.l.releaseNow = func() time.Time { return base.Add(releaseRecentWindow + time.Second) }
+	h.message(t, "e-rel-win-3", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "post-window release creation", func() bool { return len(h.rec.snapshot()) == 2 })
+	h.awaitPost(t, "444.555", "Cut release v9.9.9")
+}
+
+// TestBangReleaseConcurrentRepeatRejected: a !release that arrives while an
+// identical create is still in flight is rejected with an in-flight notice
+// instead of racing the GitHub POST; the in-flight create completes normally.
+func TestBangReleaseConcurrentRepeatRejected(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	h.rec.mu.Lock()
+	h.rec.block = make(chan struct{})
+	h.rec.mu.Unlock()
+	h.message(t, "e-rel-inflight-1", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "creator entered", func() bool { return len(h.rec.snapshot()) == 1 })
+	// Second invocation while the first create is still blocked: rejected,
+	// no second POST.
+	h.message(t, "e-rel-inflight-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "already in flight")
+	close(h.rec.block)
+	h.awaitPost(t, "444.555", "Cut release v9.9.9")
+	waitFor(t, "single creator call", func() bool { return len(h.rec.snapshot()) == 1 })
+	if got := h.rec.snapshot(); len(got) != 1 {
+		t.Fatalf("creator calls = %d, want 1: %+v", len(got), got)
+	}
+}
+
+// TestBangReleaseFailedCreateRetriable: a failed create releases the ledger
+// claim, so an immediate retry with the same tag runs the create again.
+func TestBangReleaseFailedCreateRetriable(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	h.rec.mu.Lock()
+	h.rec.err = errors.New("boom")
+	h.rec.mu.Unlock()
+	h.message(t, "e-rel-retry-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "github release create failed: boom")
+	h.rec.mu.Lock()
+	h.rec.err = nil
+	h.rec.mu.Unlock()
+	h.message(t, "e-rel-retry-2", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "retry release creation", func() bool { return len(h.rec.snapshot()) == 2 })
+	h.awaitPost(t, "444.555", "Cut release v9.9.9")
 }
