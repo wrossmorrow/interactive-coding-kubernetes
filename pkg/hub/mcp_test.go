@@ -190,7 +190,7 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 		t.Fatalf("MCP RO token on /internal/archive = %d, want 401", wArchive.Code)
 	}
 
-	// 3. Protocol handshake: initialize, notifications/initialized (202), tools/list (6 tools).
+	// 3. Protocol handshake: initialize, notifications/initialized (202), tools/list (8 tools).
 	recInit := mcpPost(t, h, tokRepoA, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "initialize",
 		"params": map[string]any{"protocolVersion": "2025-03-26"},
@@ -218,8 +218,8 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recTools.Body.Bytes(), &tl)
-	if len(tl.Result.Tools) != 6 {
-		t.Fatalf("expected 6 MCP tools, got %d", len(tl.Result.Tools))
+	if len(tl.Result.Tools) != 8 {
+		t.Fatalf("expected 8 MCP tools, got %d", len(tl.Result.Tools))
 	}
 
 	// 4. list_sessions: allowed repo succeeds & sorts newest-first; cross-repo is denied.
@@ -357,6 +357,248 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 	_ = json.Unmarshal([]byte(searchTxt), &searchResp)
 	if len(searchResp.Matches) != 1 || searchResp.Matches[0].Turn != 0 {
 		t.Fatalf("unexpected search matches: %s", searchTxt)
+	}
+}
+
+func TestMCPLinkedEntityTools(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	const (
+		tokRepoA = "mcp_ro_linked_token_secret"
+		repoA    = "wrossmorrow/github-agent-runner"
+		repoB    = "wrossmorrow/other-private-repo"
+	)
+	srv := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		},
+	})
+	ctx := context.Background()
+
+	seed := func(meta sessions.Metadata) {
+		b, _ := json.Marshal(meta)
+		_ = store.Put(ctx, sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType)
+	}
+
+	// Planner session with rich hub-owned linkage: IssueRefs, legacy
+	// IssueNumbers, and the SubmittedDrafts ledger.
+	seed(sessions.Metadata{
+		SessionID:   "sess-a-planner",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        repoA,
+		IssueRefs: []sessions.IssueRef{
+			{Repo: repoA, Number: 500},
+			{Repo: repoA, Number: 501},
+		},
+		IssueNumbers: []int{502},
+		SubmittedDrafts: []sessions.SubmittedDraft{
+			{Title: "Draft A", IssueNumber: 500, HTMLURL: "https://github.com/wrossmorrow/github-agent-runner/issues/500", SolveDispatched: true},
+			{Title: "Draft B", IssueNumber: 501, HTMLURL: "https://github.com/wrossmorrow/github-agent-runner/issues/501", QueuedDispatched: true},
+		},
+		StartedAt: "2026-12-01T10:00:00Z",
+		UpdatedAt: "2026-12-01T10:30:00Z",
+	})
+	// Derived write-branch session for issue 500 (auto-linked PR).
+	seed(sessions.Metadata{
+		SessionID:    "sess-a-write-500",
+		SessionKind:  sessions.KindWriteBranch,
+		Status:       sessions.StatusClosed,
+		Repo:         repoA,
+		IssueNumbers: []int{500},
+		PRNumber:     610,
+		PRAutoLinked: true,
+		HeadSHA:      "aaa1111",
+		Findings:     3,
+		StartedAt:    "2026-12-01T11:00:00Z",
+		UpdatedAt:    "2026-12-01T11:40:00Z",
+	})
+	// Derived review session for legacy issue 502; no PR number.
+	seed(sessions.Metadata{
+		SessionID:    "sess-a-review-502",
+		SessionKind:  sessions.KindReview,
+		Status:       sessions.StatusClosed,
+		Repo:         repoA,
+		IssueNumbers: []int{502},
+		Verdict:      "APPROVE",
+		StartedAt:    "2026-12-01T12:00:00Z",
+		UpdatedAt:    "2026-12-01T12:05:00Z",
+	})
+	// Session for the same issue number but in a repo the token cannot cover.
+	seed(sessions.Metadata{
+		SessionID:    "sess-b-write-500",
+		SessionKind:  sessions.KindWriteBranch,
+		Status:       sessions.StatusClosed,
+		Repo:         repoB,
+		IssueNumbers: []int{500},
+		PRNumber:     777,
+		StartedAt:    "2026-12-01T13:00:00Z",
+		UpdatedAt:    "2026-12-01T13:30:00Z",
+	})
+	// Session with an oversized hub-owned field to trip the hard envelope
+	// (mcpMaxResponseBytes is 16 KiB).
+	seed(sessions.Metadata{
+		SessionID: "sess-a-huge",
+		Status:    sessions.StatusClosed,
+		Repo:      repoA,
+		SubmittedDrafts: []sessions.SubmittedDraft{
+			{Title: strings.Repeat("y", 20*1024), IssueNumber: 999},
+		},
+		StartedAt: "2026-12-01T14:00:00Z",
+		UpdatedAt: "2026-12-01T14:05:00Z",
+	})
+
+	h := srv.Routes()
+	call := func(id int, tool string, args map[string]any) (string, bool) {
+		rec := mcpPost(t, h, tokRepoA, map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": tool, "arguments": args},
+		})
+		return decodeMCPToolText(t, rec)
+	}
+
+	// 1. Both tools registered in tools/list with read-only annotations.
+	recTools := mcpPost(t, h, tokRepoA, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	if recTools.Code != http.StatusOK {
+		t.Fatalf("tools/list = %d: %s", recTools.Code, recTools.Body.String())
+	}
+	var tl struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Annotations struct {
+					ReadOnlyHint bool `json:"readOnlyHint"`
+				} `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recTools.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	registered := map[string]bool{}
+	for _, tool := range tl.Result.Tools {
+		if tool.Name == "list_linked_issues" || tool.Name == "list_linked_prs" {
+			if !tool.Annotations.ReadOnlyHint {
+				t.Fatalf("%s missing readOnlyHint annotation", tool.Name)
+			}
+			registered[tool.Name] = true
+		}
+	}
+	if !registered["list_linked_issues"] || !registered["list_linked_prs"] {
+		t.Fatalf("linked-entity tools not registered: %+v", registered)
+	}
+
+	// 2. list_linked_issues happy path: IssueRefs + legacy numbers + drafts ledger.
+	txt, isErr := call(2, "list_linked_issues", map[string]any{"session_id": "sess-a-planner"})
+	if isErr {
+		t.Fatalf("list_linked_issues unexpected error: %s", txt)
+	}
+	var linked struct {
+		SessionID       string                    `json:"session_id"`
+		Repo            string                    `json:"repo"`
+		IssueRefs       []sessions.IssueRef       `json:"issue_refs"`
+		IssueNumbers    []int                     `json:"issue_numbers"`
+		SubmittedDrafts []sessions.SubmittedDraft `json:"submitted_drafts"`
+	}
+	if err := json.Unmarshal([]byte(txt), &linked); err != nil {
+		t.Fatalf("unmarshal list_linked_issues: %v; text=%s", err, txt)
+	}
+	if linked.SessionID != "sess-a-planner" || linked.Repo != repoA {
+		t.Fatalf("unexpected session identity: %s", txt)
+	}
+	if len(linked.IssueRefs) != 2 || linked.IssueRefs[1].Number != 501 {
+		t.Fatalf("issue_refs = %+v", linked.IssueRefs)
+	}
+	if len(linked.IssueNumbers) != 1 || linked.IssueNumbers[0] != 502 {
+		t.Fatalf("issue_numbers = %+v", linked.IssueNumbers)
+	}
+	if len(linked.SubmittedDrafts) != 2 || !linked.SubmittedDrafts[0].SolveDispatched || !linked.SubmittedDrafts[1].QueuedDispatched {
+		t.Fatalf("submitted_drafts = %+v", linked.SubmittedDrafts)
+	}
+
+	// 3. list_linked_prs: derived sessions with PRs, caller-scope exclusion,
+	// newest-first, cross-repo session never enumerated.
+	txt, isErr = call(3, "list_linked_prs", map[string]any{"session_id": "sess-a-planner"})
+	if isErr {
+		t.Fatalf("list_linked_prs unexpected error: %s", txt)
+	}
+	var prs struct {
+		SessionID string `json:"session_id"`
+		Total     int    `json:"total"`
+		Truncated bool   `json:"truncated"`
+		PRs       []struct {
+			SessionID    string `json:"session_id"`
+			PRNumber     int    `json:"pr_number"`
+			PRAutoLinked bool   `json:"pr_auto_linked"`
+			HeadSHA      string `json:"head_sha"`
+			Verdict      string `json:"verdict"`
+		} `json:"prs"`
+	}
+	if err := json.Unmarshal([]byte(txt), &prs); err != nil {
+		t.Fatalf("unmarshal list_linked_prs: %v; text=%s", err, txt)
+	}
+	if prs.SessionID != "sess-a-planner" || prs.Total != 1 || prs.Truncated {
+		t.Fatalf("unexpected totals: %s", txt)
+	}
+	if len(prs.PRs) != 1 || prs.PRs[0].SessionID != "sess-a-write-500" || prs.PRs[0].PRNumber != 610 || !prs.PRs[0].PRAutoLinked {
+		t.Fatalf("prs = %+v", prs.PRs)
+	}
+	if strings.Contains(txt, "sess-b-write-500") || strings.Contains(txt, "777") {
+		t.Fatalf("cross-repo session leaked: %s", txt)
+	}
+
+	// 4. list_linked_prs includes the caller's own PR (with PRAutoLinked) when set.
+	seed(sessions.Metadata{
+		SessionID:    "sess-a-write-501",
+		SessionKind:  sessions.KindWriteBranch,
+		Status:       sessions.StatusClosed,
+		Repo:         repoA,
+		IssueNumbers: []int{501},
+		PRNumber:     620,
+		PRAutoLinked: true,
+		StartedAt:    "2026-12-01T11:50:00Z",
+		UpdatedAt:    "2026-12-01T11:55:00Z",
+	})
+	txt, isErr = call(4, "list_linked_prs", map[string]any{"session_id": "sess-a-write-501"})
+	if isErr {
+		t.Fatalf("list_linked_prs (own PR) unexpected error: %s", txt)
+	}
+	if !strings.Contains(txt, `"pr_number":620`) || !strings.Contains(txt, `"pr_auto_linked":true`) {
+		t.Fatalf("own PR missing from result: %s", txt)
+	}
+	// Newest-first: 620 session (11:55) precedes the 610 session (11:40).
+	if !strings.Contains(txt, `"session_id":"sess-a-write-501","session_kind":"write-branch"`) {
+		t.Fatalf("expected caller session first: %s", txt)
+	}
+
+	// 5. Missing and unknown session_id.
+	if txt, isErr = call(5, "list_linked_issues", map[string]any{}); !isErr || !strings.Contains(txt, "session_id is required") {
+		t.Fatalf("missing session_id: isErr=%v text=%s", isErr, txt)
+	}
+	if txt, isErr = call(6, "list_linked_issues", map[string]any{"session_id": "sess-does-not-exist"}); !isErr || !strings.Contains(txt, "session not found or access denied") {
+		t.Fatalf("unknown session_id: isErr=%v text=%s", isErr, txt)
+	}
+	if txt, isErr = call(7, "list_linked_prs", map[string]any{"session_id": "sess-does-not-exist"}); !isErr || !strings.Contains(txt, "session not found or access denied") {
+		t.Fatalf("unknown session_id (list_linked_prs): isErr=%v text=%s", isErr, txt)
+	}
+
+	// 6. Repo-scope denial: a session whose meta.Repo is not in the allowlist.
+	if txt, isErr = call(8, "list_linked_issues", map[string]any{"session_id": "sess-b-write-500"}); !isErr || !strings.Contains(txt, "session not found or access denied") {
+		t.Fatalf("cross-repo list_linked_issues must be denied: isErr=%v text=%s", isErr, txt)
+	}
+	if txt, isErr = call(9, "list_linked_prs", map[string]any{"session_id": "sess-b-write-500"}); !isErr || !strings.Contains(txt, "session not found or access denied") {
+		t.Fatalf("cross-repo list_linked_prs must be denied: isErr=%v text=%s", isErr, txt)
+	}
+
+	// 7. Hard envelope: an oversized hub-owned field fails the response cap.
+	if txt, isErr = call(10, "list_linked_issues", map[string]any{"session_id": "sess-a-huge"}); !isErr || !strings.Contains(txt, "byte cap") {
+		t.Fatalf("oversized response must fail cap: isErr=%v text=%s", isErr, txt)
 	}
 }
 

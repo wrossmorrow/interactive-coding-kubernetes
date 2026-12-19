@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -427,6 +428,31 @@ func mcpToolDefinitions() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "list_linked_issues",
+			"description": "List the GitHub issues linked to a session from hub-authoritative metadata: repo-qualified IssueRefs, legacy IssueNumbers, and the hub-owned SubmittedDrafts ledger (planner !submit issues with title, issue_number, html_url, solve_dispatched, queued_dispatched). These fields survive daemon flushes, so they are the source of truth for issue linkage.",
+			"annotations": roAnnot,
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"session_id"},
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Session ID from list_sessions"},
+				},
+			},
+		},
+		{
+			"name":        "list_linked_prs",
+			"description": "List the PRs derived from a session's linked GitHub issues: sessions in repos the caller token covers whose IssueNumbers/IssueRefs overlap the session's linked issues (including its own PR, with the PRAutoLinked flag). Returns compact per-session fields newest-first, capped at 25.",
+			"annotations": roAnnot,
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"session_id"},
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Session ID from list_sessions"},
+					"limit":      map[string]any{"type": "integer", "default": mcpDefaultListLimit, "minimum": 1, "maximum": mcpMaxListLimit, "description": "Max sessions returned, newest-first (clamped to 25); the response reports the full total and a truncated flag"},
+				},
+			},
+		},
 	}
 }
 
@@ -464,6 +490,10 @@ func (s *Server) dispatchMCPTool(ctx context.Context, tok *MCPToken, name string
 		return s.mcpSearchSessionTranscript(ctx, tok, rawArgs)
 	case "list_egress_grants":
 		return s.mcpListEgressGrants(ctx, tok, rawArgs)
+	case "list_linked_issues":
+		return s.mcpListLinkedIssues(ctx, tok, rawArgs)
+	case "list_linked_prs":
+		return s.mcpListLinkedPRs(ctx, tok, rawArgs)
 	default:
 		return mcpErrorResult("unknown tool: " + name)
 	}
@@ -1115,6 +1145,190 @@ func (s *Server) mcpListEgressGrants(ctx context.Context, tok *MCPToken, rawArgs
 	// namespaceErrors): which configured namespaces could not be listed.
 	if len(res.Errors) > 0 {
 		resp["namespace_errors"] = res.Errors
+	}
+	return mcpJSONResult(resp)
+}
+
+// mcpListLinkedIssues answers the read-only list_linked_issues tool
+// (issue #680): the session's GitHub issue linkage from hub-authoritative
+// metadata — repo-qualified IssueRefs, legacy IssueNumbers, and the
+// SubmittedDrafts planner ledger. All three fields are hub-owned and
+// preserved across daemon flushes by mergeHubMetadata, so the listing
+// reflects the source of truth. Authorization goes through
+// loadAuthorizedMCPMeta, so a session in a repo the token does not cover
+// yields the generic "session not found or access denied" error.
+func (s *Server) mcpListLinkedIssues(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		SessionID string `json:"session_id"`
+	}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorResult("invalid arguments: " + err.Error())
+		}
+	}
+	meta, errRes, ok := s.loadAuthorizedMCPMeta(ctx, tok, args.SessionID)
+	if !ok {
+		return errRes
+	}
+	issueRefs := meta.IssueRefs
+	if issueRefs == nil {
+		issueRefs = []sessions.IssueRef{}
+	}
+	issueNumbers := meta.IssueNumbers
+	if issueNumbers == nil {
+		issueNumbers = []int{}
+	}
+	drafts := meta.SubmittedDrafts
+	if drafts == nil {
+		drafts = []sessions.SubmittedDraft{}
+	}
+	return mcpJSONResult(map[string]any{
+		"session_id":       meta.SessionID,
+		"repo":             meta.Repo,
+		"issue_refs":       issueRefs,
+		"issue_numbers":    issueNumbers,
+		"submitted_drafts": drafts,
+	})
+}
+
+// mcpLinkedIssueKeys builds the set of repo-qualified "repo|number" issue
+// keys linked to a session: IssueRefs (as recorded), legacy IssueNumbers and
+// SubmittedDrafts entries (assumed to live on the session's own repo, the
+// same assumption mergeHubMetadata and the draft chain make).
+func mcpLinkedIssueKeys(meta sessions.Metadata) map[string]struct{} {
+	keys := make(map[string]struct{}, len(meta.IssueRefs)+len(meta.IssueNumbers)+len(meta.SubmittedDrafts)+1)
+	add := func(repo string, number int) {
+		if number > 0 {
+			keys[strings.ToLower(strings.TrimSpace(repo))+"|"+strconv.Itoa(number)] = struct{}{}
+		}
+	}
+	for _, ref := range meta.IssueRefs {
+		add(ref.Repo, ref.Number)
+	}
+	for _, n := range meta.IssueNumbers {
+		add(meta.Repo, n)
+	}
+	for _, d := range meta.SubmittedDrafts {
+		add(meta.Repo, d.IssueNumber)
+	}
+	if meta.IssueNumber > 0 {
+		add(meta.Repo, meta.IssueNumber)
+	}
+	return keys
+}
+
+// mcpListLinkedPRs answers the read-only list_linked_prs tool (issue #680):
+// PRs derived from the session's linked issue(s). It scans every indexed
+// session for repo-qualified issue overlap with the caller's linked issues
+// (IssueNumbers/IssueRefs/SubmittedDrafts), always includes the caller's own
+// PR (with the PRAutoLinked flag), and filters candidates through
+// mcpTokenAllowsRepo so sessions in repos the token does not cover are never
+// enumerated. Only sessions actually linked to a PR are reported. Like
+// list_sessions, results are compact, newest-first, capped at
+// mcpMaxListLimit, and hard-enveloped by mcpJSONResult.
+func (s *Server) mcpListLinkedPRs(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		SessionID string `json:"session_id"`
+		Limit     int    `json:"limit"`
+	}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorResult("invalid arguments: " + err.Error())
+		}
+	}
+	meta, errRes, ok := s.loadAuthorizedMCPMeta(ctx, tok, args.SessionID)
+	if !ok {
+		return errRes
+	}
+	if args.Limit <= 0 {
+		args.Limit = mcpDefaultListLimit
+	}
+	if args.Limit > mcpMaxListLimit {
+		args.Limit = mcpMaxListLimit
+	}
+
+	linked := mcpLinkedIssueKeys(*meta)
+
+	type compactPR struct {
+		SessionID    string        `json:"session_id"`
+		SessionKind  sessions.Kind `json:"session_kind,omitempty"`
+		PRNumber     int           `json:"pr_number,omitempty"`
+		PRAutoLinked bool          `json:"pr_auto_linked,omitempty"`
+		HeadSHA      string        `json:"head_sha,omitempty"`
+		Status       string        `json:"status,omitempty"`
+		Verdict      string        `json:"verdict,omitempty"`
+		Findings     int           `json:"findings,omitempty"`
+		EndReason    string        `json:"end_reason,omitempty"`
+		StartedAt    string        `json:"started_at,omitempty"`
+		UpdatedAt    string        `json:"updated_at,omitempty"`
+	}
+
+	metas := s.listSessionMetas(ctx)
+	if metas == nil {
+		return mcpErrorResult("failed to list sessions")
+	}
+	matched := make([]compactPR, 0)
+	seen := make(map[string]struct{})
+	for i := range metas {
+		m := metas[i]
+		if !mcpTokenAllowsRepo(tok, m.Repo) {
+			// Strictly repo-scoped: never enumerate sessions whose repo the
+			// caller token does not cover, even when they share an issue.
+			continue
+		}
+		sharesIssue := false
+		for k := range mcpLinkedIssueKeys(m) {
+			if _, ok := linked[k]; ok {
+				sharesIssue = true
+				break
+			}
+		}
+		isCaller := m.SessionID == meta.SessionID
+		if !isCaller && !sharesIssue {
+			continue
+		}
+		if m.PRNumber <= 0 {
+			// Not a PR: report only sessions actually linked to a pull request.
+			continue
+		}
+		if _, dup := seen[m.SessionID]; dup {
+			continue
+		}
+		seen[m.SessionID] = struct{}{}
+		matched = append(matched, compactPR{
+			SessionID:    m.SessionID,
+			SessionKind:  m.SessionKind,
+			PRNumber:     m.PRNumber,
+			PRAutoLinked: m.PRAutoLinked,
+			HeadSHA:      m.HeadSHA,
+			Status:       string(m.Status),
+			Verdict:      m.Verdict,
+			Findings:     m.Findings,
+			EndReason:    m.EndReason,
+			StartedAt:    m.StartedAt,
+			UpdatedAt:    m.UpdatedAt,
+		})
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		ti := matched[i].UpdatedAt
+		if ti == "" {
+			ti = matched[i].StartedAt
+		}
+		tj := matched[j].UpdatedAt
+		if tj == "" {
+			tj = matched[j].StartedAt
+		}
+		return ti > tj
+	})
+	resp := map[string]any{
+		"session_id": meta.SessionID,
+		"prs":        matched,
+		"total":      len(matched),
+	}
+	if len(matched) > args.Limit {
+		resp["prs"] = matched[:args.Limit]
+		resp["truncated"] = true
 	}
 	return mcpJSONResult(resp)
 }
