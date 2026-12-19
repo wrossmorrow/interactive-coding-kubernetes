@@ -43,7 +43,7 @@ prior runs without write access.
 | `get_session_turns` | Paginated transcript turns for a session. |
 | `get_session_patch` | The session's combined workspace patch. |
 | `search_session_transcript` | Bounded substring search with snippet context. |
-| `get_session_progress` | Board-status outcome for a session's linked issues/PRs: PR state/merged/review_state, checks, automerge-policy verdict, main build, and linked review/fix sessions; item count is capped with an `items_truncated` flag (fail-open with `board_available:false` when the board surface is unconfigured). |
+| `get_session_progress` | Board-status outcome for a session's linked issues/PRs: PR state/merged/review_state, checks, automerge-policy verdict, main build, and linked review/fix sessions; each item also pivots on its Task when linked (`task_id`, `task_status`, `external_ref`), and planner sessions list their Tasks; item count is capped with an `items_truncated` flag (fail-open with `board_available:false` when the board surface is unconfigured, and task fields are omitted when no task matches). |
 
 ### Response caps
 

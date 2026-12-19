@@ -990,6 +990,193 @@ func TestMCPGetSessionProgress(t *testing.T) {
 	}
 }
 
+// TestMCPGetSessionProgressTaskPivot covers issue #731: get_session_progress
+// pivots progress items on their Task (task_id, task_status, external_ref via
+// the session's TaskID stamp or the (repo, issue) reverse lookup), includes a
+// planner session's compact Task list, fails open for taskless/legacy
+// sessions and stores, and never surfaces tasks from repos outside the
+// caller token's allowlist.
+func TestMCPGetSessionProgressTaskPivot(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	const (
+		tokRepoA = "mcp_progress_task_token_secret"
+		repoA    = "wrossmorrow/github-agent-runner"
+		repoB    = "wrossmorrow/other-private-repo"
+	)
+	tasks := state.NewMemoryTaskStore()
+	ctx := context.Background()
+	create := func(t2 *state.Task) {
+		if err := tasks.CreateTask(ctx, t2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create(&state.Task{
+		ID: "task-done-1", Repo: repoA, Title: "Done task",
+		Status: state.TaskStatusDone, PlannerSessionID: "sess-task-caller",
+		ExternalRef: &state.TaskExternalRef{Provider: "github", Number: 700, URL: "https://github.com/wrossmorrow/github-agent-runner/issues/700", PRNumber: 800},
+	})
+	create(&state.Task{
+		ID: "task-live-1", Repo: repoA, Title: "In review task",
+		Status: state.TaskStatusInReview, PlannerSessionID: "sess-task-caller",
+		ExternalRef: &state.TaskExternalRef{Provider: "github", Number: 701, URL: "https://github.com/wrossmorrow/github-agent-runner/issues/701", PRNumber: 801},
+	})
+	// Resubmission history on issue 701: an abandoned task (stamp target)
+	// plus the live task the reverse lookup must prefer without a stamp.
+	create(&state.Task{
+		ID: "task-stale-1", Repo: repoA, Title: "Abandoned task",
+		Status: state.TaskStatusAbandoned, PlannerSessionID: "sess-task-caller",
+		ExternalRef: &state.TaskExternalRef{Provider: "github", Number: 701, URL: "https://github.com/wrossmorrow/github-agent-runner/issues/701"},
+	})
+	create(&state.Task{
+		ID: "task-b-1", Repo: repoB, Title: "cross-repo task",
+		Status: state.TaskStatusSolving, PlannerSessionID: "sess-task-caller",
+	})
+
+	seed := func(meta sessions.Metadata) {
+		b, _ := json.Marshal(meta)
+		_ = store.Put(ctx, sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType)
+	}
+	// Planner caller: issue 700 resolves via the (repo, issue) reverse lookup.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-caller", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{700},
+	})
+	// Stamped session: TaskID wins over the reverse lookup even when a
+	// non-terminal task also owns the issue.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-stamped", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumber: 701, TaskID: "task-stale-1",
+	})
+	// Legacy session: issue with no task of its own.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-legacy", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumber: 702,
+	})
+	// Cross-repo stamp: a task-id from repoB stamped on a repoA session must
+	// never surface the task.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-crossrepo", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumber: 703, TaskID: "task-b-1",
+	})
+
+	srv := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		Tasks:   tasks,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		},
+	})
+	h := srv.Routes()
+	call := func(id int, sessionID string) (string, bool) {
+		rec := mcpPost(t, h, tokRepoA, map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": sessionID}},
+		})
+		return decodeMCPToolText(t, rec)
+	}
+	type taskFields struct {
+		TaskID      string                 `json:"task_id"`
+		TaskStatus  string                 `json:"task_status"`
+		ExternalRef *state.TaskExternalRef `json:"external_ref"`
+	}
+	type respShape struct {
+		Items []struct {
+			IssueNumber int `json:"issue_number"`
+			taskFields
+		} `json:"items"`
+	}
+
+	// 1. Reverse-lookup pivot: issue 700 reports the done task with its
+	//    issue + PR external_ref; the planner caller also carries the compact
+	//    task list (its own repo's tasks only).
+	txt, isErr := call(1, "sess-task-caller")
+	if isErr {
+		t.Fatalf("get_session_progress unexpected error: %s", txt)
+	}
+	var resp respShape
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal: %v; text=%s", err, txt)
+	}
+	if len(resp.Items) != 1 {
+		t.Fatalf("items = %d, want 1: %s", len(resp.Items), txt)
+	}
+	item := resp.Items[0]
+	if item.TaskID != "task-done-1" || item.TaskStatus != "done" {
+		t.Fatalf("task pivot = %+v (want task-done-1/done): %s", item.taskFields, txt)
+	}
+	if item.ExternalRef == nil || item.ExternalRef.Number != 700 || item.ExternalRef.PRNumber != 800 {
+		t.Fatalf("external_ref = %+v: %s", item.ExternalRef, txt)
+	}
+	if !strings.Contains(txt, `"tasks":[`) || !strings.Contains(txt, `"task-live-1"`) ||
+		!strings.Contains(txt, `"task-stale-1"`) || strings.Contains(txt, "cross-repo task") || strings.Contains(txt, repoB) {
+		t.Fatalf("planner task list wrong or cross-repo task leaked: %s", txt)
+	}
+
+	// 2. TaskID stamp wins over the reverse lookup (task-stale-1, not the
+	//    non-terminal task-live-1 the lookup would prefer).
+	txt, isErr = call(2, "sess-task-stamped")
+	if isErr {
+		t.Fatalf("stamped get_session_progress unexpected error: %s", txt)
+	}
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal: %v; text=%s", err, txt)
+	}
+	if len(resp.Items) != 1 || resp.Items[0].TaskID != "task-stale-1" || resp.Items[0].TaskStatus != "abandoned" {
+		t.Fatalf("TaskID stamp must win: %s", txt)
+	}
+
+	// 3. Legacy session: issue with no task → no task fields, identical shape.
+	txt, isErr = call(3, "sess-task-legacy")
+	if isErr {
+		t.Fatalf("legacy get_session_progress unexpected error: %s", txt)
+	}
+	var resp2 respShape
+	if err := json.Unmarshal([]byte(txt), &resp2); err != nil {
+		t.Fatalf("unmarshal: %v; text=%s", err, txt)
+	}
+	if len(resp2.Items) != 1 || resp2.Items[0].TaskID != "" || resp2.Items[0].TaskStatus != "" || resp2.Items[0].ExternalRef != nil {
+		t.Fatalf("taskless item must omit task fields: %s", txt)
+	}
+	if strings.Contains(txt, "task_id") || strings.Contains(txt, "task_status") || strings.Contains(txt, "external_ref") || strings.Contains(txt, `"tasks"`) {
+		t.Fatalf("taskless payload must not carry task keys: %s", txt)
+	}
+
+	// 4. Cross-repo stamp: a repoB task stamped on a repoA session is never
+	//    surfaced (repo-scoped authorization).
+	txt, isErr = call(4, "sess-task-crossrepo")
+	if isErr {
+		t.Fatalf("cross-repo stamp get_session_progress unexpected error: %s", txt)
+	}
+	if strings.Contains(txt, "task-b-1") || strings.Contains(txt, "cross-repo task") {
+		t.Fatalf("cross-repo task leaked: %s", txt)
+	}
+
+	// 5. Fail-open: without a task store the same call keeps today's shape
+	//    (no task fields, no tasks key) and never errors.
+	srvNoTasks := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		},
+	})
+	rec := mcpPost(t, srvNoTasks.Routes(), tokRepoA, map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": "sess-task-caller"}},
+	})
+	txtNoTasks, isErrNoTasks := decodeMCPToolText(t, rec)
+	if isErrNoTasks {
+		t.Fatalf("no-task-store get_session_progress unexpected error: %s", txtNoTasks)
+	}
+	if strings.Contains(txtNoTasks, "task_id") || strings.Contains(txtNoTasks, "task_status") ||
+		strings.Contains(txtNoTasks, "external_ref") || strings.Contains(txtNoTasks, `"tasks"`) {
+		t.Fatalf("no-task-store payload must omit task keys: %s", txtNoTasks)
+	}
+}
+
 func TestMCPListSessionsEnumIncludesPlanner(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
