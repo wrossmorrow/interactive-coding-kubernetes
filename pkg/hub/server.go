@@ -215,10 +215,6 @@ type Server struct {
 	eventsMaxTranscriptBytes int64
 	eventsCompactPartEvery   int
 	mcpTokens                []MCPToken
-	// tasks is the hub-owned planner-draft task store (issues #696/#697)
-	// backing the MCP planner draft tools (create_draft/update_draft/
-	// abandon_draft/list_drafts); nil leaves them inert.
-	tasks state.TaskStore
 	// draftGraphMu serializes planner-draft dependency check-and-set
 	// (create_draft/update_draft): the cycle walk in validateMCPDraftDeps
 	// must not interleave with a concurrent SetDependencies commit, or two
@@ -252,8 +248,11 @@ type Server struct {
 	state state.SessionStateStore
 
 	// tasks is the hub-owned planner-draft task store (cfg.Tasks, issues
-	// #696/#698); nil = the task-backed submit pipeline stays inert and
-	// every session submits through the legacy transcript draft path.
+	// #696/#697/#698): backs the MCP planner draft tools
+	// (create_draft/update_draft/abandon_draft/list_drafts) and the
+	// task-backed submit pipeline, which prefers it over the transcript
+	// draft path; nil = both stay inert (every session submits through the
+	// legacy transcript draft path).
 	tasks state.TaskStore
 
 	// provisionTimeout bounds the request-detached spawn of a newly
@@ -480,7 +479,6 @@ func NewServer(cfg Config) *Server {
 		enforceAuthz:             enforceAuthz,
 		streamKeepaliveInterval:  streamKeepaliveInterval,
 		state:                    stateStore,
-		tasks:                    cfg.Tasks,
 		provisionTimeout:         provisionTimeout,
 		eventLog:                 eventLog,
 		githubAppTokenProvider:   cfg.GitHubAppTokenProvider,
