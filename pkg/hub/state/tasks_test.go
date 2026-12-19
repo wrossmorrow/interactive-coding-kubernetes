@@ -503,6 +503,33 @@ func TestPostgresTaskStoreRoundTrip(t *testing.T) {
 		t.Fatalf("absent Update = (%v, %v, sawNil=%v)", drop, err, sawNil)
 	}
 
+	// Absent task with a create intent: the store force-stamps UpdatedAt,
+	// so a stale timestamp carried by fn's new task is not persisted
+	// verbatim (matches taskUpdateSQL's updated_at = now() and
+	// MemoryTaskStore).
+	stale := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	created, err := s.UpdateTask(ctx, uuid.NewString(), func(*Task) (*Task, error) {
+		t := itestTask("created via UpdateTask")
+		t.UpdatedAt = stale
+		return t, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created == nil || !created.UpdatedAt.After(stale) {
+		t.Fatalf("create-if-absent must stamp updated_at now, got %+v", created)
+	}
+	got2, err := s.GetTask(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got2.UpdatedAt.After(stale) {
+		t.Fatalf("persisted updated_at = %v, want after stale %v", got2.UpdatedAt, stale)
+	}
+	if got2.CreatedAt.IsZero() {
+		t.Fatal("create-if-absent must stamp created_at")
+	}
+
 	// ListTasks scoping and ordering.
 	list, err := s.ListTasks(ctx, task.PlannerSessionID)
 	if err != nil {

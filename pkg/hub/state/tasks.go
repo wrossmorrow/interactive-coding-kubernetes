@@ -573,10 +573,14 @@ func (s *PostgresTaskStore) UpdateTask(ctx context.Context, id string, fn func(*
 	var result *Task
 	if existing == nil {
 		// Absent row with a create intent: insert it, stamping the
-		// timestamps like CreateTask does.
+		// timestamps like CreateTask does. UpdatedAt is force-stamped
+		// (not just filled when zero) so a fn result carrying a stale
+		// timestamp never persists verbatim — matching taskUpdateSQL's
+		// updated_at = now() and MemoryTaskStore.UpdateTask.
 		if err := stampTaskIDs(&t); err != nil {
 			return nil, err
 		}
+		t.UpdatedAt = time.Now().UTC()
 		args, err = taskRowArgs(&t)
 		if err != nil {
 			return nil, err
