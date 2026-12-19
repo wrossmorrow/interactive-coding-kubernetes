@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -15,11 +16,9 @@ const (
 	// budget for release resolution per repo per tag-set change. The budget
 	// is normally sized from actual need (unresolved merged PRs × the
 	// per-PR probe count, tags + slack, since every resolution crawls the
-	// tag list oldest-first); the ceiling only bounds pathological repos so
-	// one sweep cannot issue an unbounded number of compare calls. PRs
-	// beyond the budget stay unresolved until the next sweep tops the
-	// budget up (or the next tag-set change resets it).
-	releaseProbeBudgetCeiling = 2000
+	// tag list oldest-first); the ceiling bounds pathological repos so one
+	// tag-set change cannot burn through the GitHub hourly rate limit.
+	releaseProbeBudgetCeiling = 1000
 	// releaseProbeBudgetDefault is the fallback budget when a repo's budget
 	// has not been sized yet for the current tag set (missing map key).
 	releaseProbeBudgetDefault = 200
@@ -413,9 +412,11 @@ func (w *TaskWatcher) tryReleaseProbe(repo string) bool {
 	return true
 }
 
-// ensureReleaseProbeBudget raises the per-repo release-probe budget for the
-// current tag set to at least need FetchCompare calls, capped at
-// releaseProbeBudgetCeiling. It never lowers an existing budget.
+// ensureReleaseProbeBudget initializes the per-repo release-probe budget for
+// the current tag set (capped at releaseProbeBudgetCeiling) only when no
+// budget has been set yet for this tag set. Once sized (and consumed down to
+// 0), subsequent sweeps must not refill it until invalidateReleaseCacheForRepoLocked
+// deletes the key on a real tag-set change.
 func (w *TaskWatcher) ensureReleaseProbeBudget(repo string, need int) {
 	if need <= 0 {
 		return
@@ -425,22 +426,28 @@ func (w *TaskWatcher) ensureReleaseProbeBudget(repo string, need int) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if cur, ok := w.releaseProbeBudget[repo]; !ok || need > cur {
+	if _, ok := w.releaseProbeBudget[repo]; !ok {
 		w.releaseProbeBudget[repo] = need
 	}
 }
 
-// tagsAreNewerPrefixAdditionsLocked reports whether next is prev with only
-// strictly newer tags added: every tag in prev is still present in next, AND
-// every tag of next that prev does not know sits in a strict prefix of next
-// (in the newest-first order) — no added tag lands mid-list or at the tail.
-// An out-of-order push (e.g. tagging an old commit with a lower version,
-// which sorts into the middle/tail) fails this check and falls through to
-// full invalidation, because such a tag can supersede a cached chip. An
-// empty prev (the first fetch for the repo) is never an addition: there is
-// nothing cached yet, and it keeps invalidation semantics simple.
+// tagsAreNewerPrefixAdditionsLocked reports whether next advances prev forward
+// in time without deleting middle tags or inserting out-of-order tags:
+//   - at least one tag of prev remains in next (overlapping window, not a
+//     disjoint replacement);
+//   - every tag in next that prev does not know sits in a strict prefix of next
+//     (in the newest-first order);
+//   - every tag in prev that next does not keep sits in a strict suffix (tail)
+//     of prev — e.g. a fixed 100-tag GitHub API page rolling forward when a
+//     new tag is cut (pure deletions with no added tags or a shrinking list
+//     still trigger full invalidation).
+//
+// An out-of-order push (new tag after a known one) or a non-tail deletion
+// (deleted tag before a kept one) fails this check and triggers full
+// invalidation. An empty prev (the first fetch for the repo) is never an
+// addition.
 func tagsAreNewerPrefixAdditionsLocked(prev, next []BoardRelease) bool {
-	if len(prev) == 0 {
+	if len(prev) == 0 || len(next) == 0 {
 		return false
 	}
 	inPrev := make(map[string]bool, len(prev))
@@ -451,15 +458,29 @@ func tagsAreNewerPrefixAdditionsLocked(prev, next []BoardRelease) bool {
 	for _, t := range next {
 		inNext[t.Tag] = true
 	}
+	// Every dropped tag of prev must sit at the tail (after all kept tags).
+	seenDropped := false
+	kept := 0
+	dropped := 0
 	for _, t := range prev {
-		if !inNext[t.Tag] {
-			return false
+		if inNext[t.Tag] {
+			if seenDropped {
+				return false
+			}
+			kept++
+			continue
 		}
+		seenDropped = true
+		dropped++
+	}
+	if kept == 0 {
+		return false
 	}
 	// In the newest-first order the added (newer) tags must all precede every
 	// known tag: an added tag appearing after a known one was pushed out of
 	// order and can supersede a cached chip.
 	seenKnown := false
+	added := 0
 	for _, t := range next {
 		if inPrev[t.Tag] {
 			seenKnown = true
@@ -468,6 +489,10 @@ func tagsAreNewerPrefixAdditionsLocked(prev, next []BoardRelease) bool {
 		if seenKnown {
 			return false
 		}
+		added++
+	}
+	if dropped > 0 && (added == 0 || len(next) < len(prev)) {
+		return false
 	}
 	return true
 }
@@ -551,6 +576,12 @@ func sortedAffectedPRs(set map[int]bool) []int {
 // resolveRelease reports (resolved, found): resolved reports whether the
 // crawl completed and the outcome was cached (chip found or exhausted-crawl
 // unreleased), found reports whether a containing tag was located.
+func (w *TaskWatcher) isRateLimited() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return time.Now().Before(w.rateLimitedUntil)
+}
+
 func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullInfo) (bool, bool) {
 	key := fmt.Sprintf("%s#%d", repo, pr.Number)
 	w.mu.Lock()
@@ -561,9 +592,14 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 	if done || !tagsKnown || len(tags) == 0 {
 		return false, false // nothing to do yet / cache already resolved
 	}
+	mergedAt, mergedErr := time.Parse(time.RFC3339, pr.MergedAt)
+	hasMergedAt := mergedErr == nil
 	// probe reports whether a compare may be issued and, when it succeeds,
 	// the behind_by count for tags[i].
 	probe := func(i int) (int, bool) {
+		if w.isRateLimited() {
+			return 0, false
+		}
 		if !w.tryReleaseProbe(repo) {
 			// Per-tag-set probe budget exhausted for this repo: leave the PR
 			// unresolved so no chip is shown until the next tag-set change.
@@ -583,6 +619,14 @@ func (w *TaskWatcher) resolveRelease(ctx context.Context, repo string, pr *PullI
 	release := (*BoardRelease)(nil)
 	found := false
 	for i := len(tags) - 1; i >= 0; i-- {
+		if w.isRateLimited() {
+			return false, false
+		}
+		if hasMergedAt && tags[i].PublishedAt != "" {
+			if tagTime, err := time.Parse(time.RFC3339, tags[i].PublishedAt); err == nil && tagTime.Before(mergedAt.Add(-time.Hour)) {
+				continue
+			}
+		}
 		behind, ok := probe(i)
 		if !ok {
 			return false, false // failed compare / exhausted budget: retry next sweep
