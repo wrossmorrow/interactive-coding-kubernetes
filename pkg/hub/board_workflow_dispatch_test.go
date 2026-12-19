@@ -19,11 +19,8 @@ var workflowDispatchHeaders = map[string]string{
 func TestBoardWorkflowDispatchTargetFound(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{GETBodies: map[string]any{
-		"GET /repos/o/r/actions/workflows": map[string]any{
-			"workflows": []map[string]any{
-				{"name": "CI", "path": ".github/workflows/ci.yml"},
-				{"name": "Release", "path": ".github/workflows/release.yml"},
-			},
+		"GET /repos/o/r/actions/workflows/release.yml": map[string]any{
+			"name": "Release", "path": ".github/workflows/release.yml",
 		},
 	}}
 	ghServer := httptest.NewServer(gh)
@@ -43,7 +40,9 @@ func TestBoardWorkflowDispatchTargetFound(t *testing.T) {
 		t.Fatalf("unexpected response: %s", rec.Body.String())
 	}
 	reqs := gh.recorded()
-	if len(reqs) != 1 || reqs[0].Method != http.MethodGet || reqs[0].Path != "/repos/o/r/actions/workflows" {
+	// Direct probe (issue #724 review): the first candidate hits straight
+	// away and wins on the first probe — no workflows list call.
+	if len(reqs) != 1 || reqs[0].Method != http.MethodGet || reqs[0].Path != "/repos/o/r/actions/workflows/release.yml" {
 		t.Fatalf("unexpected upstream requests: %+v", reqs)
 	}
 	if reqs[0].Auth != "Bearer ghp_wf_test_token" {
@@ -51,13 +50,86 @@ func TestBoardWorkflowDispatchTargetFound(t *testing.T) {
 	}
 }
 
+func TestBoardWorkflowDispatchTargetYAMLFallback(t *testing.T) {
+	t.Parallel()
+	// release.yml absent (404): detection falls through to the release.yaml
+	// candidate and finds it.
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET /repos/o/r/actions/workflows/release.yaml": map[string]any{
+				"name": "Cut release", "path": ".github/workflows/release.yaml",
+			},
+		},
+		PathStatus: map[string]int{
+			"GET /repos/o/r/actions/workflows/release.yml": http.StatusNotFound,
+		},
+		Body: map[string]any{"message": "Not Found"},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	rec := boardGet(t, srv.Routes(), "/api/board/workflow-dispatch-target?repo=o/r", workflowDispatchHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["found"] != true || out["workflow"] != "release.yaml" ||
+		out["path"] != ".github/workflows/release.yaml" || out["name"] != "Cut release" {
+		t.Fatalf("unexpected response: %s", rec.Body.String())
+	}
+	reqs := gh.recorded()
+	if len(reqs) != 2 || reqs[0].Path != "/repos/o/r/actions/workflows/release.yml" ||
+		reqs[1].Path != "/repos/o/r/actions/workflows/release.yaml" {
+		t.Fatalf("unexpected upstream requests: %+v", reqs)
+	}
+}
+
+func TestBoardWorkflowDispatchTargetPathMismatchIgnored(t *testing.T) {
+	t.Parallel()
+	// The filename resolves to a workflow outside .github/workflows (the
+	// returned path does not match the candidate): detection must not claim
+	// it as the repo's release workflow.
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET /repos/o/r/actions/workflows/release.yml": map[string]any{
+				"name": "Elsewhere", "path": "ci/release.yml",
+			},
+		},
+		PathStatus: map[string]int{
+			"GET /repos/o/r/actions/workflows/release.yaml": http.StatusNotFound,
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	rec := boardGet(t, srv.Routes(), "/api/board/workflow-dispatch-target?repo=o/r", workflowDispatchHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["found"] != false {
+		t.Fatalf("expected found=false for a mismatched workflow path, got %s", rec.Body.String())
+	}
+}
+
 func TestBoardWorkflowDispatchTargetNotFound(t *testing.T) {
 	t.Parallel()
-	gh := &fakeGitHub{GETBodies: map[string]any{
-		"GET /repos/o/r/actions/workflows": map[string]any{
-			"workflows": []map[string]any{{"name": "CI", "path": ".github/workflows/ci.yml"}},
+	// Both candidates probe with 404: the repo has no release workflow.
+	gh := &fakeGitHub{
+		PathStatus: map[string]int{
+			"GET /repos/o/r/actions/workflows/release.yml":  http.StatusNotFound,
+			"GET /repos/o/r/actions/workflows/release.yaml": http.StatusNotFound,
 		},
-	}}
+		Body: map[string]any{"message": "Not Found"},
+	}
 	ghServer := httptest.NewServer(gh)
 	defer ghServer.Close()
 
@@ -73,8 +145,10 @@ func TestBoardWorkflowDispatchTargetNotFound(t *testing.T) {
 	if out["found"] != false {
 		t.Fatalf("expected found=false, got %s", rec.Body.String())
 	}
-	if len(gh.recorded()) != 1 {
-		t.Fatalf("expected exactly one upstream request, got %+v", gh.recorded())
+	reqs := gh.recorded()
+	if len(reqs) != 2 || reqs[0].Path != "/repos/o/r/actions/workflows/release.yml" ||
+		reqs[1].Path != "/repos/o/r/actions/workflows/release.yaml" {
+		t.Fatalf("expected probes of both candidates, got %+v", reqs)
 	}
 }
 

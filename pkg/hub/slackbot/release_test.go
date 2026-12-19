@@ -3,6 +3,7 @@ package slackbot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -606,4 +607,165 @@ func TestBangReleaseLostResponseAbsentStaysRetriable(t *testing.T) {
 	h.message(t, "e-rel-absent-2", "U1", "444.555", "!release v9.9.9")
 	waitFor(t, "retry release creation", func() bool { return len(h.rec.snapshot()) == 2 })
 	h.awaitPost(t, "444.555", "Cut release v9.9.9")
+}
+
+// ---------------------------------------------------------------------------
+// dispatch-aware cut (issue #723)
+// ---------------------------------------------------------------------------
+
+// dispatcherRecorder is the test ReleaseDispatcher seam: it records every
+// dispatch-aware cut invocation and serves a fixed result or error.
+type dispatcherRecorder struct {
+	mu    sync.Mutex
+	calls []releaseCall
+	res   hub.ReleaseCutResult
+	err   error
+}
+
+func (d *dispatcherRecorder) cut(_ context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseCutResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, releaseCall{token: token, req: req})
+	if d.err != nil {
+		return hub.ReleaseCutResult{}, d.err
+	}
+	return d.res, nil
+}
+
+func (d *dispatcherRecorder) snapshot() []releaseCall {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]releaseCall(nil), d.calls...)
+}
+
+// TestBangReleaseDispatchPath: with the dispatch-aware ReleaseDispatcher
+// seam wired, a repo that releases via its own workflow gets the workflow
+// dispatched: the in-thread reply names the dispatched workflow and carries
+// no GitHub-Release URL, the ledger entry is done with an empty URL (a
+// repeat is suppressed without a second dispatch), and the release_created
+// event publishes with an empty html_url. The direct ReleaseCreator seam is
+// never called.
+func TestBangReleaseDispatchPath(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{res: hub.ReleaseCutResult{Dispatched: true, Workflow: "release.yml"}}
+	h.l.releaseDispatcher = disp.cut
+	type pubCall struct{ repo, tag, url, session, origin string }
+	var mu sync.Mutex
+	var calls []pubCall
+	h.l.releasePublisher = func(repo, tag, htmlURL, sessionID, origin string) {
+		mu.Lock()
+		calls = append(calls, pubCall{repo, tag, htmlURL, sessionID, origin})
+		mu.Unlock()
+	}
+	h.message(t, "e-rel-dispatch-1", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "dispatch cut", func() bool { return len(disp.snapshot()) == 1 })
+	call := disp.snapshot()[0]
+	if call.token != "ghs_test" || call.req.Repo != "o/r" || call.req.TagName != "v9.9.9" {
+		t.Fatalf("dispatch request = %+v, want App token, repo o/r tag v9.9.9", call)
+	}
+	if got := h.rec.snapshot(); len(got) != 0 {
+		t.Fatalf("direct ReleaseCreator must not run in dispatch mode: %+v", got)
+	}
+	h.awaitPost(t, "444.555", "Cut release v9.9.9 via workflow dispatch release.yml")
+	// No GitHub-Release-style URL may be rendered on the dispatch reply.
+	for _, p := range h.slack.snapshot() {
+		if p.ThreadTS == "444.555" && strings.Contains(p.Text, "releases/tag/") {
+			t.Fatalf("dispatch reply must not carry a release URL: %+v", p.Text)
+		}
+	}
+	waitFor(t, "release_created publish", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(calls) == 1
+	})
+	mu.Lock()
+	c := calls[0]
+	mu.Unlock()
+	if want := (pubCall{"o/r", "v9.9.9", "", "sess-audit", "slack"}); c != want {
+		t.Fatalf("published %+v, want %+v", c, want)
+	}
+	// Repeat within the ledger window: suppressed from the ledger (done with
+	// an empty URL — no second dispatch, no URL in the reply).
+	h.message(t, "e-rel-dispatch-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
+	if got := disp.snapshot(); len(got) != 1 {
+		t.Fatalf("repeat !release dispatched %d times, want 1", len(got))
+	}
+	for _, p := range h.slack.snapshot() {
+		if p.ThreadTS == "444.555" && strings.Contains(p.Text, "Already cut release v9.9.9") && strings.Contains(p.Text, "http") {
+			t.Fatalf("dispatch repeat reply must carry no URL: %q", p.Text)
+		}
+	}
+}
+
+// TestBangReleaseDispatchErrorSkipsLostResponseRecovery (issue #724 review):
+// a dispatch-path failure (hub.ErrDispatchCutFailure) must never run the
+// create-path ReleaseExists recovery — even when a release for the tag
+// already exists upstream (e.g. a re-cut of an existing tag), "release
+// exists" says nothing about whether the dispatch landed. The failure is
+// reported in-thread, nothing is published, and the claim is released so a
+// retry can run.
+func TestBangReleaseDispatchErrorSkipsLostResponseRecovery(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{err: fmt.Errorf("%w: release workflow dispatch failed for o/r: github api error (403)", hub.ErrDispatchCutFailure)}
+	h.l.releaseDispatcher = disp.cut
+	var checked []string
+	h.l.releaseExists = func(_ context.Context, _, repo, tag string) bool {
+		checked = append(checked, repo+"|"+tag)
+		return true // a pre-existing release for the tag must NOT trigger recovery
+	}
+	published := false
+	h.l.releasePublisher = func(string, string, string, string, string) { published = true }
+	h.message(t, "e-rel-dispatch-fail-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "dispatch-path release cut failed")
+	// The create-path recovery must not have run: no "Already cut" reply…
+	for _, p := range h.slack.snapshot() {
+		if p.ThreadTS == "444.555" && strings.Contains(p.Text, "Already cut") {
+			t.Fatalf("dispatch-path failure must not report 'Already cut': %+v", p.Text)
+		}
+	}
+	if len(checked) != 0 {
+		t.Fatalf("releaseExists must not be consulted for dispatch-path errors, got %v", checked)
+	}
+	if published {
+		t.Fatal("dispatch-path failure must not publish a release_created event")
+	}
+	// …and the claim was released: a retry after the failure runs the cut.
+	disp.mu.Lock()
+	disp.err, disp.res = nil, hub.ReleaseCutResult{Dispatched: true, Workflow: "release.yml"}
+	disp.mu.Unlock()
+	h.message(t, "e-rel-dispatch-fail-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Cut release v9.9.9 via workflow dispatch release.yml")
+	if got := disp.snapshot(); len(got) != 2 {
+		t.Fatalf("dispatch calls = %d, want 2 (error + retry)", len(got))
+	}
+}
+
+// TestBangReleaseDispatchDetectionErrorFailsClosed (issue #723): a workflow
+// detection error is surfaced in-thread with no release cut recorded, the
+// direct ReleaseCreator seam is never called (fail closed, no silent
+// wrong-path fallback), and the ledger claim is released so a retry can run.
+func TestBangReleaseDispatchDetectionErrorFailsClosed(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{err: errors.New("release workflow detection failed for o/r: github api error (500)")}
+	h.l.releaseDispatcher = disp.cut
+	published := false
+	h.l.releasePublisher = func(string, string, string, string, string) { published = true }
+	h.message(t, "e-rel-dispatch-err", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "release workflow detection failed for o/r")
+	if got := h.rec.snapshot(); len(got) != 0 {
+		t.Fatalf("detection error must not fall back to CreateRelease: %+v", got)
+	}
+	if published {
+		t.Fatal("detection error must not publish a release_created event")
+	}
+	// The claim was released: a retry after fixing detection runs the cut.
+	disp.mu.Lock()
+	disp.err, disp.res = nil, hub.ReleaseCutResult{Dispatched: true, Workflow: "release.yml"}
+	disp.mu.Unlock()
+	h.message(t, "e-rel-dispatch-err-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Cut release v9.9.9 via workflow dispatch release.yml")
+	if got := disp.snapshot(); len(got) != 2 {
+		t.Fatalf("dispatch calls = %d, want 2 (error + retry)", len(got))
+	}
 }

@@ -1,16 +1,19 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
 )
 
 // boardReleaseWorkflowPaths are the workflow paths a repo's cut-release
-// flow may be implemented as. GitHub's workflow dispatch endpoint accepts
-// the workflow filename (e.g. "release.yml") as workflow_id, so the
-// detection handler reports the bare filename alongside the full path.
+// flow may be implemented as. GitHub's workflow get/dispatch endpoints
+// accept the workflow filename (e.g. "release.yml") as workflow_id, so
+// detection probes the candidates by bare filename and the detection
+// handler reports the filename alongside the full path.
 var boardReleaseWorkflowPaths = []string{
 	".github/workflows/release.yml",
 	".github/workflows/release.yaml",
@@ -37,30 +40,77 @@ func (s *Server) handleBoardWorkflowDispatchTarget(w http.ResponseWriter, r *htt
 		boardError(w, http.StatusBadRequest, "invalid repo: want owner/name", id.AccessToken)
 		return
 	}
-	var list struct {
-		Workflows []struct {
-			Name string `json:"name"`
-			Path string `json:"path"`
-		} `json:"workflows"`
-	}
-	if err := s.githubRequest(r.Context(), id.AccessToken, http.MethodGet,
-		s.githubPath(repo, "actions/workflows")+"?per_page=100", nil, &list); err != nil {
+	path, name, found, err := s.findReleaseWorkflow(r.Context(), id.AccessToken, repo)
+	if err != nil {
 		s.respondBoardGitHubError(w, id.AccessToken, err)
 		return
 	}
-	for _, wf := range list.Workflows {
-		if wf.Path == ".github/workflows/release.yml" || wf.Path == ".github/workflows/release.yaml" {
-			filename := wf.Path[strings.LastIndex(wf.Path, "/")+1:]
-			writeJSON(w, http.StatusOK, map[string]any{
-				"found":    true,
-				"workflow": filename,
-				"path":     wf.Path,
-				"name":     wf.Name,
-			})
-			return
-		}
+	if !found {
+		writeJSON(w, http.StatusOK, map[string]any{"found": false})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"found": false})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"found":    true,
+		"workflow": path[strings.LastIndex(path, "/")+1:],
+		"path":     path,
+		"name":     name,
+	})
+}
+
+// findReleaseWorkflow detects the repo's release workflow (issue #723):
+// it probes the candidates directly (GET /repos/{repo}/actions/workflows/
+// release.yml and release.yaml; GitHub resolves a workflow by its bare
+// filename, 404 = absent) instead of listing the workflows — a paginated
+// list read only the first page, so a repo with >100 workflows whose
+// release.yml/release.yaml sorted onto a later page silently reported
+// found=false and fell back to a wrong-path cut. found=false means the repo
+// has no release workflow (a GitHub Release may be created directly). Any
+// upstream error other than a candidate 404 is returned verbatim: callers
+// decide whether to fail closed or degrade — the dispatch-aware cut core
+// (Server.CutRelease) fails closed, because a silent wrong-path cut is the
+// incident it exists to prevent.
+func (s *Server) findReleaseWorkflow(ctx context.Context, token, repo string) (path, name string, found bool, err error) {
+	for _, candidate := range boardReleaseWorkflowPaths {
+		filename := candidate[strings.LastIndex(candidate, "/")+1:]
+		var wf struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+		}
+		if err := s.githubRequest(ctx, token, http.MethodGet,
+			s.githubPath(repo, "actions/workflows", filename), nil, &wf); err != nil {
+			var actionErr *boardActionError
+			if errors.As(err, &actionErr) && actionErr.status == http.StatusNotFound {
+				continue // candidate absent; try the next one.
+			}
+			return "", "", false, err
+		}
+		// The filename resolves by name: only accept the hit when the returned
+		// object is the expected .github/workflows/<file> path — a same-named
+		// workflow outside the default workflows directory is not the repo's
+		// release flow.
+		if wf.Path != candidate {
+			continue
+		}
+		return candidate, wf.Name, true, nil
+	}
+	return "", "", false, nil
+}
+
+// dispatchReleaseWorkflow POSTs a workflow_dispatch event for the repo's
+// workflow (issue #723, shared by the board dispatch handler and the
+// dispatch-aware cut core). GitHub answers 204 No Content with no run object
+// (the run appears asynchronously), so a nil return is the confirmation; the
+// workflow must be a bare filename (boardWorkflowFilenamePattern) so no URL
+// segment can be injected.
+func (s *Server) dispatchReleaseWorkflow(ctx context.Context, token, repo, workflow, ref string, inputs map[string]string) error {
+	payload := struct {
+		Ref    string            `json:"ref"`
+		Inputs map[string]string `json:"inputs"`
+	}{Ref: ref, Inputs: inputs}
+	// GitHub answers 204 No Content: pass nil as out so no response body is
+	// decoded.
+	return s.githubPost(ctx, token,
+		s.githubPath(repo, "actions/workflows", workflow, "dispatches"), payload, nil)
 }
 
 // handleBoardWorkflowDispatch serves POST /api/board/workflow-dispatches:
@@ -106,15 +156,7 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	payload := struct {
-		Ref    string            `json:"ref"`
-		Inputs map[string]string `json:"inputs"`
-	}{Ref: req.Ref, Inputs: req.Inputs}
-	// GitHub answers 204 No Content: pass nil as out so no response body is
-	// decoded.
-	err := s.githubPost(r.Context(), id.AccessToken,
-		s.githubPath(req.Repo, "actions/workflows", req.Workflow, "dispatches"), payload, nil)
-	if err != nil {
+	if err := s.dispatchReleaseWorkflow(r.Context(), id.AccessToken, req.Repo, req.Workflow, req.Ref, req.Inputs); err != nil {
 		s.respondBoardGitHubError(w, id.AccessToken, err)
 		return
 	}
