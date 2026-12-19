@@ -240,6 +240,26 @@ GCS/Postgres, not in-process:
   GitHub sweeps and Slack notifications (the notifier dedups per
   process), so the chart fails `hub.replicas > 1` unless
   `hub.ingestor.enabled`.
+- **Internal dispatch surface** (`pkg/hub/dispatch.go`, issues #532/#632):
+  the ingestor builds no Spawner and owns no object store, so
+  session/transcript operations route through `DispatchClient`
+  (`NewDispatchClient`): with `--web-internal-url` set it runs as a remote
+  HTTP client against the web tier's internal listener, presenting the shared
+  `--internal-dispatch-token` bearer; with no web URL configured it calls the
+  server in-process (role=all parity — the same handler code, no HTTP hop and
+  no bearer gate). The dispatch paths are
+  `/internal/sessions/{id}/{prompt|rejoin|close|drafts|submit-drafts}` —
+  `drafts` lists a planner session's drafted issue chain and
+  `submit-drafts` submits it in dependency order (what the Slack
+  `!submit` command and draft reactions drive).
+- **UnconfiguredStore fail-loudly contract** (`pkg/sessions/store.go`,
+  wired in `cmd/session-hub/store.go`): the storeless `--role=ingestor`
+  process gets `sessions.NewUnconfiguredStore` instead of a silently empty
+  local DirStore — every Store method returns an explicit error explaining
+  the role has no object store. A code path that reaches for store I/O on
+  the ingestor without routing through `DispatchClient` therefore fails
+  loudly at the call site instead of silently reading/writing the wrong
+  tier's data.
 - **Stateless auth**: `SESSION_TOKEN_SIGNING_KEY` makes per-session tokens
   verifiable across replicas.
 - **Crash reconcile sweep** (`Server.ReconcileStartingSessions` +

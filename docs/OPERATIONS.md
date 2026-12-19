@@ -219,6 +219,81 @@ auto-include). Without the auto-include you would need
 `networkPolicy.internalIngressNamespaces` to name the release namespace
 yourself, or every ingestor→web dispatch is silently dropped.
 
+### Command-listener extras: auto-resume, reactions, and the LLM tier
+
+The inbound listener carries three opt-in feature groups beyond the slash
+and in-thread commands above; all are inert by default and configurable via
+the hub flags / env vars below.
+
+**Paused-session auto-resume (`--slack-auto-resume` /
+`SESSION_SLACK_AUTO_RESUME`, issue #631).** Off by default. When a
+planner-thread reply hits a *paused* session, the hub resumes it via the
+internal rejoin dispatch and delivers the prompt through the daemon-wait
+retry loop, instead of only replying in-thread with the resume link. Any
+resume failure — a closed or automated session, or `role=ingestor` without
+`--web-internal-url` where the in-process rejoin answers 503 — falls back to
+the resume-link reply, so the toggle can never make a thread worse than
+leaving it off.
+
+**Emoji-reaction draft submission (issue #656).** A `reaction_added` event
+on a planner issue-draft message acts on that one draft: 👍 on a draft
+message is the natural gesture next to the in-thread `!submit` command.
+The shortcode→action map is `--slack-reaction-actions` /
+`SLACK_REACTION_ACTIONS` — a comma-separated list of `shortcode=action`
+entries (bare Slack shortcodes, no colons; actions are the fixed enum
+`create-issue | create-and-solve | request-feedback`, so a reaction can never
+escalate beyond the three wired actions). The built-in default map
+(`DefaultReactionActions`, applied when the env var is empty) is
+`+1=create-issue,white_check_mark=create-and-solve,x=request-feedback,-1=request-feedback`:
+`create-issue` submits the reacted-to draft as one issue, `create-and-solve`
+submits and starts solving it, and `request-feedback` prompts the planner
+session to ask for more details before anything is submitted. Malformed
+entries (missing `=`, an empty side, or an unknown action) fail startup.
+The surface stays fail-closed like every command: the reacting user must be
+in the allowlist (and hold write permission on the repo under
+`--auth-repo-scope`), and a reaction on a stale draft message is refused
+when the planner re-drafted after it was posted.
+
+**Slack App manifest for reactions.** `reaction_added` delivery requires the
+app's event subscription to include the `reaction_added` event with the
+`reactions:read` bot scope — add it in the Slack App config UI alongside the
+existing `chat:write` scope (the same scope the command replies and draft
+messages already use; issue creation itself runs through the GitHub App
+installation's `issues: write` permission, not Slack).
+
+**Opt-in stateless LLM features (issues #595/#652).** Two features share one
+LLM configuration and are fully disabled (no outbound calls) when
+`SLACK_LLM_ENDPOINT` is empty:
+
+| Env var / flag | Default | Meaning |
+| --- | --- | --- |
+| `SLACK_LLM_ENDPOINT` / `--slack-llm-endpoint` | `""` (off) | OpenAI-compatible base URL (e.g. `http://ai-gateway.ai-gateway.svc.cluster.local:8080/v1`). |
+| `SLACK_LLM_MODEL` / `--slack-llm-model` | `""` (required with the endpoint) | Model name; an endpoint without a model leaves both features disabled. |
+| `SLACK_LLM_TOKEN` / `--slack-llm-token` | `""` (unauthenticated) | Bearer token for the endpoint; a secret, never logged or quoted in errors. |
+| `SLACK_LLM_TIMEOUT` / `--slack-llm-timeout` | `15s` | Per-call bound (a Go duration); an unparseable or non-positive value logs a startup warning and falls back to the 15s default. |
+
+With both endpoint and model configured: the notifier condenses long
+`planner_turn_end` replies into a short Slack digest (deterministic facts —
+audit verdict and drafted-issue titles/dependencies — are rendered by Go and
+never round-trip through the model), and the listener routes
+natural-language submit intent ("submit them all and start solving") to the
+deterministic `!submit` primitive. Everything fails open: any LLM error,
+timeout, or malformed response falls back to today's behavior (the
+deterministic notifier render, or plain planner-prompt forwarding).
+
+### `SESSION_HUB_BOT` repository variable
+
+Slack `/solve` and `/fix` commands have the hub post the GitHub comment that
+the `agent-solve-issue.yml` / `agent-fix-pr.yml` workflows trigger on. Those
+`issue_comment` triggers only fire when the commenter has
+`OWNER`/`MEMBER`/`COLLABORATOR` author association **or** matches the
+`SESSION_HUB_BOT` repository variable — and the hub bot's login may not carry
+that association on your repos. Set the repository variable `SESSION_HUB_BOT`
+to the hub bot's login (Settings → Secrets and variables → Actions →
+Variables) so those comment triggers fire from the hub bot; empty (default)
+means only human collaborators can trigger them, and Slack-initiated
+`/solve`/`/fix` will silently never start a run.
+
 ## agentrunner-egress-proctor v0.8.0 CRD upgrade runbook
 
 One-time but permanent: an install that skips any step below fails closed
