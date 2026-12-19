@@ -505,9 +505,11 @@ func (s *MemoryTaskStore) LookupByNotification(_ context.Context, provider, targ
 
 // PostgresTaskStore is the Postgres implementation of TaskStore: the
 // tasks / task_dependencies / task_notifications tables created by
-// migrations/009_tasks.sql. It rides the connection pool of an existing
-// PostgresStateStore built from the same --database-url (same package: the
-// private pool is reused directly — no pgxpool.New, no second pool).
+// migrations/009_tasks.sql. It runs on one of two pools: a pool shared with
+// an existing PostgresStateStore built from the same --database-url
+// (NewPostgresTaskStore, no second pool), or a dedicated pgxpool
+// (NewDedicatedPostgresTaskStore, for task lookups that run inside a
+// session-state Update transaction).
 type PostgresTaskStore struct {
 	pool    *pgxpool.Pool
 	ownPool bool

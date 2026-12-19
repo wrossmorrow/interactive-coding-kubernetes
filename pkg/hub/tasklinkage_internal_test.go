@@ -454,14 +454,22 @@ func TestSettingsCaseOnlyRepoEditPreservesTaskID(t *testing.T) {
 	}
 
 	// Linkage-only path: a case-only repo edit persists the new casing but
-	// leaves the stamped task attached.
+	// leaves the stamped task attached and does not reset PR/wake-up state —
+	// a case-only edit is the same repo, so nothing about the PR target
+	// changed.
 	seedMeta(t, store, sessions.Metadata{
-		SessionID:   "sess-case-1",
-		SessionKind: sessions.KindInteractive,
-		Status:      sessions.StatusPaused,
-		Repo:        "o/r",
-		IssueNumber: 9,
-		TaskID:      "task-link-6",
+		SessionID:             "sess-case-1",
+		SessionKind:           sessions.KindInteractive,
+		Status:                sessions.StatusNeedsAttention,
+		Repo:                  "o/r",
+		IssueNumber:           9,
+		TaskID:                "task-link-6",
+		PRNumber:              5,
+		WakeSummary:           "stale wake summary",
+		WakeupsSinceHumanTurn: 2,
+		LastProcessedReviewID: 77,
+		LastReviewSessionID:   "rev-1",
+		LastWakeAt:            "2026-01-01T00:00:00Z",
 	})
 	got := post("sess-case-1", `{"repo":"O/R"}`)
 	if got.Repo != "O/R" {
@@ -469,6 +477,14 @@ func TestSettingsCaseOnlyRepoEditPreservesTaskID(t *testing.T) {
 	}
 	if got.TaskID != "task-link-6" {
 		t.Fatalf("TaskID = %q, want task-link-6 (a case-only edit is not a retarget)", got.TaskID)
+	}
+	if got.WakeSummary != "stale wake summary" || got.WakeupsSinceHumanTurn != 2 ||
+		got.LastProcessedReviewID != 77 || got.LastReviewSessionID != "rev-1" ||
+		got.LastWakeAt != "2026-01-01T00:00:00Z" {
+		t.Fatalf("wake state = %+v, want it preserved (a case-only edit is not a retarget)", got)
+	}
+	if got.Status != sessions.StatusNeedsAttention {
+		t.Fatalf("status = %q, want %q (a case-only edit must not flip the needs-attention badge)", got.Status, sessions.StatusNeedsAttention)
 	}
 
 	// Full path: a case-only repo edit alongside an unchanged PR link must not

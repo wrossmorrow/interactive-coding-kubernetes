@@ -2228,22 +2228,30 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.Repo != nil {
 				if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
+					// Persist the corrected casing, but only a beyond-case edit is a
+					// retarget: GitHub repo slugs are case-insensitive, so a case-only
+					// edit is the same repo and must not reset PR review/wake-up state
+					// (mirrors the full path below).
+					retarget := !strings.EqualFold(trimmed, oldHomeRepo)
 					meta.Repo = trimmed
-					// A retarget mirrors the PR-target change semantics of the full
-					// path below: stale review/wake-up state must not carry over.
-					meta.LastProcessedReviewID = 0
-					meta.WakeupsSinceHumanTurn = 0
-					meta.LastReviewSessionID = ""
-					meta.WakeSummary = ""
-					meta.LastWakeAt = ""
-					// Mirror the full-path flip: a stale needs-attention badge has
-					// no summary/counter left to clear once wake state is reset.
-					// Closed sessions keep their closed-by-design status.
-					if meta.Status == sessions.StatusNeedsAttention {
-						if running {
-							meta.Status = sessions.StatusActive
-						} else {
-							meta.Status = sessions.StatusPaused
+					if retarget {
+						// A retarget mirrors the PR-target change semantics of the
+						// full path below: stale review/wake-up state must not carry
+						// over.
+						meta.LastProcessedReviewID = 0
+						meta.WakeupsSinceHumanTurn = 0
+						meta.LastReviewSessionID = ""
+						meta.WakeSummary = ""
+						meta.LastWakeAt = ""
+						// Mirror the full-path flip: a stale needs-attention badge has
+						// no summary/counter left to clear once wake state is reset.
+						// Closed sessions keep their closed-by-design status.
+						if meta.Status == sessions.StatusNeedsAttention {
+							if running {
+								meta.Status = sessions.StatusActive
+							} else {
+								meta.Status = sessions.StatusPaused
+							}
 						}
 					}
 				}
