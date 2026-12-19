@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
@@ -326,17 +328,23 @@ func TestMCPSessionPlannerDraftToolGatingAndValidation(t *testing.T) {
 	if err := tasks.CreateTask(ctx, otherRepo); err != nil {
 		t.Fatal(err)
 	}
-	crossSession, _ := json.Marshal(otherSession.ID)
-	crossRepo, _ := json.Marshal(otherRepo.ID)
-	for _, dep := range [][]string{
-		{string(crossSession)},
-		{string(crossRepo)},
-		{""},
-		{"nonexistent-task-id"},
+	// Raw IDs (not json.Marshal'd — that would embed literal quotes and
+	// make every case fall into the "unknown task" branch): the
+	// cross-session and cross-repo cases must reach their dedicated
+	// rejection branches, asserted via the error text.
+	for _, tc := range []struct {
+		dep  []string
+		want string
+	}{
+		{[]string{otherSession.ID}, "another session"}, // same repo, different session
+		{[]string{otherRepo.ID}, "another repo"},       // same session, different repo
+		{[]string{""}, "empty task ids"},
+		{[]string{"nonexistent-task-id"}, "unknown task"},
 	} {
-		args := map[string]any{"title": "x", "body": mcpDraftBody, "depends_on_task_ids": dep}
-		if txt, isErr := mcpDraftCall(t, h, tokA, "create_draft", args); !isErr {
-			t.Fatalf("create_draft accepted depends_on_task_ids %s: %s", dep, txt)
+		args := map[string]any{"title": "x", "body": mcpDraftBody, "depends_on_task_ids": tc.dep}
+		txt, isErr := mcpDraftCall(t, h, tokA, "create_draft", args)
+		if !isErr || !strings.Contains(txt, tc.want) {
+			t.Fatalf("create_draft depends_on_task_ids %s = (%q, %v); want rejection mentioning %q", tc.dep, txt, isErr, tc.want)
 		}
 	}
 	if _, isErr := mcpDraftCall(t, h, tokA, "update_draft", map[string]any{"task_id": idA, "depends_on_task_ids": []string{idA}}); !isErr {
@@ -379,5 +387,166 @@ func TestMCPSessionPlannerDraftToolGatingAndValidation(t *testing.T) {
 	}
 	if _, isErr = mcpDraftCall(t, h, tokA, "update_draft", map[string]any{"task_id": idW, "depends_on_task_ids": []string{idY, idZ, idX, idY}}); isErr {
 		t.Fatalf("update_draft rejected a legitimate diamond dependency set: %s", txt)
+	}
+}
+
+// mcpDraftBlockedUpdateStore delays the first UpdateTask call so a test can
+// deterministically interleave two update_draft calls against the same
+// task: the first caller has already run its pre-read (GetTask) and blocks
+// inside UpdateTask while the second caller fully commits its edit.
+type mcpDraftBlockedUpdateStore struct {
+	state.TaskStore
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (s *mcpDraftBlockedUpdateStore) UpdateTask(ctx context.Context, id string, fn func(*state.Task) (*state.Task, error)) (*state.Task, error) {
+	if s.calls.Add(1) == 1 {
+		close(s.entered)
+		<-s.release
+	}
+	return s.TaskStore.UpdateTask(ctx, id, fn)
+}
+
+// mcpDraftSetup builds a hub server with a task store and a derived
+// per-session planner token for a seeded planner session.
+func mcpDraftSetup(t *testing.T, tasks state.TaskStore) (http.Handler, string, context.Context) {
+	t.Helper()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	signKey := []byte(mcpDraftKey)
+	tm, err := hub.NewTokenManagerWithSigningKey(signKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:           store,
+		Spawner:         &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		TokenSigningKey: signKey,
+		Tasks:           tasks,
+	})
+	ctx := context.Background()
+	meta, _ := json.Marshal(sessions.Metadata{SessionID: "sess-pl-a", SessionKind: sessions.KindPlanner, Status: sessions.StatusActive, Repo: mcpDraftRepoA})
+	if err := store.Put(ctx, sessions.MetadataKey("sess-pl-a"), meta, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	tok, ok := tm.IssueMCPToken("sess-pl-a", mcpDraftRepoA)
+	if !ok {
+		t.Fatal("IssueMCPToken declined")
+	}
+	return srv.Routes(), tok, ctx
+}
+
+// Regression for the concurrent lost-update: update_draft must mutate the
+// fresh row the store hands to its mutation fn, not a pre-read snapshot,
+// so a second edit committing after the first caller's pre-read is not
+// silently reverted.
+func TestMCPSessionPlannerDraftConcurrentEditNotLost(t *testing.T) {
+	t.Parallel()
+	inner := state.NewMemoryTaskStore()
+	tasks := &mcpDraftBlockedUpdateStore{TaskStore: inner, entered: make(chan struct{}), release: make(chan struct{})}
+	h, tokA, ctx := mcpDraftSetup(t, tasks)
+
+	txt, isErr := mcpDraftCall(t, h, tokA, "create_draft", map[string]any{"title": "Draft A", "body": mcpDraftBody})
+	if isErr {
+		t.Fatalf("create_draft failed: %s", txt)
+	}
+	idA := mcpDraftFromResult(t, txt).ID
+
+	// Caller 1 pre-reads the task, then blocks inside UpdateTask.
+	const concurrentBody = "## Problem\nBroken twice over.\n\n## Verification\njust check\n"
+	type draftResult struct {
+		txt   string
+		isErr bool
+	}
+	first := make(chan draftResult, 1)
+	go func() {
+		txt, isErr := mcpDraftCall(t, h, tokA, "update_draft", map[string]any{"task_id": idA, "body": concurrentBody})
+		first <- draftResult{txt, isErr}
+	}()
+	<-tasks.entered
+
+	// Caller 2 fully commits a title edit while caller 1 waits.
+	txt, isErr = mcpDraftCall(t, h, tokA, "update_draft", map[string]any{"task_id": idA, "title": "Concurrent Title"})
+	if isErr {
+		t.Fatalf("update_draft title failed: %s", txt)
+	}
+	close(tasks.release)
+	if r := <-first; r.isErr {
+		t.Fatalf("first update_draft failed: %s", r.txt)
+	}
+
+	stored, err := inner.GetTask(ctx, idA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Title != "Concurrent Title" || stored.Body != concurrentBody {
+		t.Fatalf("concurrent edits lost: title=%q body=%q; want title=%q body=%q", stored.Title, stored.Body, "Concurrent Title", concurrentBody)
+	}
+}
+
+// Regression for the dependency TOCTOU: two concurrent update_draft calls
+// closing a cycle from opposite ends (X -> deps [Y] and Y -> deps [X]) must
+// not both commit. Dependency validation and SetDependencies are serialized
+// under the hub's draft graph lock, so exactly one edge commits and the
+// other call is rejected as a cycle.
+func TestMCPSessionPlannerDraftConcurrentCycleRejected(t *testing.T) {
+	t.Parallel()
+	tasks := state.NewMemoryTaskStore()
+	h, tokA, ctx := mcpDraftSetup(t, tasks)
+
+	createDraft := func(title string) string {
+		t.Helper()
+		txt, isErr := mcpDraftCall(t, h, tokA, "create_draft", map[string]any{"title": title, "body": mcpDraftBody})
+		if isErr {
+			t.Fatalf("create %s failed: %s", title, txt)
+		}
+		return mcpDraftFromResult(t, txt).ID
+	}
+	idX := createDraft("Draft X")
+	idY := createDraft("Draft Y")
+
+	type draftResult struct {
+		txt   string
+		isErr bool
+	}
+	results := make([]draftResult, 2)
+	var wg sync.WaitGroup
+	for i, tc := range [][2]string{{idX, idY}, {idY, idX}} {
+		wg.Add(1)
+		go func(i int, task, dep string) {
+			defer wg.Done()
+			txt, isErr := mcpDraftCall(t, h, tokA, "update_draft", map[string]any{"task_id": task, "depends_on_task_ids": []string{dep}})
+			results[i] = draftResult{txt, isErr}
+		}(i, tc[0], tc[1])
+	}
+	wg.Wait()
+
+	rejected := 0
+	for _, r := range results {
+		if r.isErr {
+			rejected++
+			if !strings.Contains(r.txt, "cycle") {
+				t.Fatalf("concurrent dependency rejection was not a cycle error: %s", r.txt)
+			}
+		}
+	}
+	if rejected != 1 {
+		t.Fatalf("exactly one concurrent edge must be rejected as a cycle, got %d errors: %+v", rejected, results)
+	}
+	// The winner's edge committed; the loser's did not.
+	dependentsOfY, err := tasks.ListDependents(ctx, idY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dependentsOfX, err := tasks.ListDependents(ctx, idX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dependentsOfY) == len(dependentsOfX) {
+		t.Fatalf("committed edge set ambiguous: dependentsOfY=%d dependentsOfX=%d", len(dependentsOfY), len(dependentsOfX))
 	}
 }

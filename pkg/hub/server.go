@@ -218,7 +218,13 @@ type Server struct {
 	// tasks is the hub-owned planner-draft task store (issues #696/#697)
 	// backing the MCP planner draft tools (create_draft/update_draft/
 	// abandon_draft/list_drafts); nil leaves them inert.
-	tasks        state.TaskStore
+	tasks state.TaskStore
+	// draftGraphMu serializes planner-draft dependency check-and-set
+	// (create_draft/update_draft): the cycle walk in validateMCPDraftDeps
+	// must not interleave with a concurrent SetDependencies commit, or two
+	// parallel update_draft calls on different tasks could jointly commit
+	// a cycle. Held across validation + dependency persistence only.
+	draftGraphMu sync.Mutex
 	allowedHosts map[string]bool
 	tokens       *TokenManager
 	auth         AuthConfig

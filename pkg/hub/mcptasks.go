@@ -86,6 +86,11 @@ func validateMCPDraftText(title, body string) error {
 // repo: every id must reference an existing task in the same session and
 // repo, there must be no self-dependency, and no cycles. Returns the
 // de-duplicated, trimmed id list on success.
+//
+// Callers must hold s.draftGraphMu across the validate + SetDependencies
+// sequence: the cycle walk reads the graph as of this moment, so a
+// concurrent unserialized dependency commit could close a cycle between
+// the check and the persist.
 func (s *Server) validateMCPDraftDeps(ctx context.Context, taskID string, deps []string, sessionID, repo string) ([]string, error) {
 	cleaned := make([]string, 0, len(deps))
 	seen := make(map[string]struct{}, len(deps))
@@ -192,6 +197,12 @@ func (s *Server) mcpCreateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 	if err := validateMCPDraftText(args.Title, args.Body); err != nil {
 		return mcpErrorResult(err.Error())
 	}
+	// Serialize the dependency check-and-set under draftGraphMu: the cycle
+	// walk plus CreateTask + SetDependencies must commit as one unit, or a
+	// concurrent update_draft on another task could interleave with it and
+	// jointly close a dependency cycle.
+	s.draftGraphMu.Lock()
+	defer s.draftGraphMu.Unlock()
 	deps, err := s.validateMCPDraftDeps(ctx, "", args.Deps, sessionID, repo)
 	if err != nil {
 		return mcpErrorResult(err.Error())
@@ -264,21 +275,24 @@ func (s *Server) mcpUpdateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 	}
 	var deps []string
 	if args.Deps != nil {
+		// Serialize the dependency check-and-set under draftGraphMu: the
+		// cycle walk validates the graph as of now, so validating and
+		// persisting separately would let two concurrent update_draft calls
+		// on different tasks each pass the pre-update graph check and
+		// jointly commit a dependency cycle.
+		s.draftGraphMu.Lock()
+		defer s.draftGraphMu.Unlock()
 		deps, err = s.validateMCPDraftDeps(ctx, taskID, *args.Deps, sessionID, repo)
 		if err != nil {
 			return mcpErrorResult(err.Error())
 		}
 	}
-	updated := *existing
-	if args.Title != nil {
-		updated.Title = strings.TrimSpace(*args.Title)
-	}
-	if args.Body != nil {
-		updated.Body = *args.Body
-	}
 	// Persist under the store's serialization lock, re-checking the draft
 	// status inside the mutation so a concurrent submit transition cannot
-	// be clobbered between the pre-check and the write.
+	// be clobbered between the pre-check and the write. Mutate the fresh
+	// row the store hands to fn rather than a pre-read snapshot, so a
+	// concurrent edit that commits after this call's pre-read cannot be
+	// silently reverted by a stale last-writer-wins overwrite.
 	saved, err := s.tasks.UpdateTask(ctx, taskID, func(t *state.Task) (*state.Task, error) {
 		if t == nil {
 			return nil, state.ErrTaskNotFound
@@ -286,8 +300,13 @@ func (s *Server) mcpUpdateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 		if t.Status != state.TaskStatusDraft {
 			return nil, fmt.Errorf("task %s has status %q; only draft tasks can be edited", t.ID, t.Status)
 		}
-		out := updated
-		return &out, nil
+		if args.Title != nil {
+			t.Title = strings.TrimSpace(*args.Title)
+		}
+		if args.Body != nil {
+			t.Body = *args.Body
+		}
+		return t, nil
 	})
 	if err != nil {
 		return mcpErrorResult("update draft: " + err.Error())
