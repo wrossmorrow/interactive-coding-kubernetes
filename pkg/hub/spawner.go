@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -300,8 +301,16 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	}()
 
 	boundAddr, err := waitForBoundAddr(ctx, addrFile, proc.done)
+	if err == nil {
+		// The addr file lives at a predictable path under a shared workRoot:
+		// validate the published address before trusting it in the daemon
+		// URL, or a malformed/planted file could crash waitHealthy (nil
+		// request) or route hub->daemon bearer-token traffic to an arbitrary
+		// host (PR #709 review).
+		err = validateBoundAddr(boundAddr)
+	}
 	if err != nil {
-		_ = l.Stop(context.Background(), spec.SessionID)
+		_ = l.stopIfCurrent(ctx, spec.SessionID, proc)
 		return "", fmt.Errorf("discover pi-sessiond address: %w", err)
 	}
 	endpoint := "http://" + boundAddr
@@ -312,7 +321,7 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	l.mu.Unlock()
 
 	if err := waitHealthy(ctx, endpoint+"/api/health", proc.done); err != nil {
-		_ = l.Stop(context.Background(), spec.SessionID)
+		_ = l.stopIfCurrent(ctx, spec.SessionID, proc)
 		return "", fmt.Errorf("pi-sessiond health check failed: %w", err)
 	}
 	return endpoint, nil
@@ -365,7 +374,37 @@ func (l *LocalSpawner) Stop(ctx context.Context, sessionID string) error {
 	l.mu.RLock()
 	p, ok := l.procs[sessionID]
 	l.mu.RUnlock()
-	if !ok || p.cmd == nil || p.cmd.Process == nil {
+	if !ok {
+		return nil
+	}
+	return l.stopProc(ctx, p)
+}
+
+// stopIfCurrent stops proc only if it is still the generation registered
+// under sessionID, claiming it atomically by deleting the map entry. Spawn
+// failure cleanup must not act by session ID alone: by the time it runs the
+// failing proc may already have been reaped, and a concurrent respawn of the
+// same session can register a new generation with its own child process and
+// just-published addr file. A plain session-ID Stop would then SIGINT/SIGKILL
+// the healthy replacement and delete its addr file (PR #709 review).
+func (l *LocalSpawner) stopIfCurrent(ctx context.Context, sessionID string, proc *localProc) error {
+	l.mu.Lock()
+	cur, ok := l.procs[sessionID]
+	if !ok || cur != proc {
+		// Already reaped (and exited) or replaced by a newer generation:
+		// this proc is not ours to stop, and the addr file path may now
+		// belong to the new generation.
+		l.mu.Unlock()
+		return nil
+	}
+	delete(l.procs, sessionID)
+	l.mu.Unlock()
+	return l.stopProc(ctx, proc)
+}
+
+// stopProc runs the SIGINT->wait->kill sequence for an already-claimed proc.
+func (l *LocalSpawner) stopProc(ctx context.Context, p *localProc) error {
+	if p.cmd == nil || p.cmd.Process == nil {
 		return nil
 	}
 	// Remove the addr file before waiting, not after: once the process exits
@@ -462,6 +501,23 @@ func waitForBoundAddr(ctx context.Context, addrFile string, done <-chan struct{}
 	}
 }
 
+// validateBoundAddr rejects addr-file content that is not a well-formed
+// host:port bound to a loopback/unspecified address. The file is written by
+// the child via atomic rename, but sits at a predictable path under a shared
+// workRoot, so hostile or corrupt content must never flow into the daemon
+// URL that carries the per-session bearer token.
+func validateBoundAddr(addr string) error {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return fmt.Errorf("malformed bound address %q: %w", addr, err)
+	}
+	ip := ap.Addr()
+	if !ip.IsLoopback() && !ip.IsUnspecified() {
+		return fmt.Errorf("bound address %q is not loopback", addr)
+	}
+	return nil
+}
+
 func waitHealthy(ctx context.Context, url string, done <-chan struct{}) error {
 	client := &http.Client{Timeout: 500 * time.Millisecond}
 	deadline := time.NewTimer(15 * time.Second)
@@ -470,7 +526,12 @@ func waitHealthy(ctx context.Context, url string, done <-chan struct{}) error {
 	defer tick.Stop()
 
 	for {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			// Never build requests against a malformed URL: a nil request
+			// would panic client.Do (PR #709 review).
+			return fmt.Errorf("build health request for %s: %w", url, err)
+		}
 		if resp, err := client.Do(req); err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {

@@ -338,6 +338,69 @@ func TestLocalSpawnerStopRemovesAddrFileBeforeWaiting(t *testing.T) {
 	}
 }
 
+// hostileAddrScript returns a shell script that publishes a non-loopback or
+// malformed address to PI_SESSIOND_ADDR_FILE instead of the real bound one,
+// simulating a planted or corrupt addr file (the path is predictable under a
+// shared workRoot). The spawner must reject such content rather than trust it
+// in the daemon URL (PR #709 review).
+func hostileAddrScript(t *testing.T, payload string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "hostile-sessiond.sh")
+	src := "#!/bin/sh\n" +
+		"printf '" + payload + "' > \"$PI_SESSIOND_ADDR_FILE\"\n" +
+		"exec sleep 30\n"
+	if err := os.WriteFile(path, []byte(src), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestLocalSpawnerRejectsHostileAddrFile verifies that Spawn fails closed
+// when the addr file content is not a loopback host:port: a non-loopback
+// address must never receive hub->daemon bearer-token traffic, and malformed
+// content must not reach the health-check request (which would panic on a
+// nil request and crash the hub).
+func TestLocalSpawnerRejectsHostileAddrFile(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, payload string }{
+		{"non-loopback", "10.99.99.99:80"},
+		{"malformed", "not-an-address"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spawner := hub.NewLocalSpawner(hub.LocalSpawnerConfig{
+				SessiondBin: hostileAddrScript(t, tc.payload),
+				WorkRoot:    t.TempDir(),
+			})
+			defer func() { _ = spawner.CloseAll() }()
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := spawner.Spawn(context.Background(), hub.SpawnSpec{
+					SessionID:   "hostile",
+					SessionName: "hostile",
+					HubURL:      "http://127.0.0.1:9999",
+				})
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("spawn accepted hostile addr file payload %q", tc.payload)
+				} else if !strings.Contains(err.Error(), "address") {
+					t.Fatalf("spawn error %q does not mention address rejection", err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("spawn did not fail fast on hostile addr file")
+			}
+			if spawner.Running("hostile") {
+				t.Fatal("session reported running after failed spawn")
+			}
+		})
+	}
+}
+
 // TestLocalSpawnerConcurrentSpawnFailsWhenChildDies verifies that a
 // concurrent Spawn observing the in-flight window returns an explicit error
 // (not ("", nil)) when the child exits before reporting its address.
