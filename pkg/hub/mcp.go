@@ -605,7 +605,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 			},
 			map[string]any{
 				"name":        "abandon_draft",
-				"description": "Mark a draft task this session created as abandoned (draft status only).",
+				"description": "Mark a draft task this session created as abandoned (draft status only). Abandoned drafts are excluded from submission: they are never filed as GitHub issues.",
 				"annotations": writeAnnot,
 				"inputSchema": map[string]any{
 					"type":     "object",

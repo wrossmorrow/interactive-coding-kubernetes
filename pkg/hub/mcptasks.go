@@ -322,6 +322,9 @@ func (s *Server) mcpUpdateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 // mcpAbandonDraft answers the abandon_draft tool: flips a draft task to
 // status abandoned. Draft status only — the submit pipeline owns tasks
 // past draft, and an already-abandoned task cannot be abandoned again.
+// Abandoned drafts are excluded from every task-backed submission path
+// (selectTasksForSubmit / the transcript seam): abandonment means
+// do-not-submit, never "file later".
 func (s *Server) mcpAbandonDraft(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
 	sessionID, repo, errRes, ok := s.mcpPlannerDraftScope(tok)
 	if !ok {

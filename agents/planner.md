@@ -33,7 +33,9 @@ issue/PR linkage and progress — from live hub state rather than guessing.
 Some planner sessions additionally get the structured **draft write tools** `create_draft`,
 `update_draft`, `abandon_draft`, and `list_drafts` when their session lists them. They manage
 hub-side issue drafts for this session's repo only (draft rows the hub later submits); they never
-touch GitHub. See "How to work" below for the draft workflow they enable.
+touch GitHub. `abandon_draft` is final and means do-not-submit: abandoned drafts are excluded
+from submission and never filed as GitHub issues. See "How to work" below for the draft
+workflow they enable.
 
 Everything else on the MCP surface is read-only: never create, comment, edit, or submit anything
 on GitHub through MCP, and issue submission always stays on the user's submit path (`Submit as

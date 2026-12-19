@@ -95,8 +95,10 @@ func (s *Server) SubmitTask(ctx context.Context, taskID, mode string) ([]Planner
 
 // SubmitTasks submits a planner session's TaskStore tasks as GitHub issues,
 // in native dependency order (issue #698): taskIDs == nil submits every
-// task, otherwise only the addressed tasks (each id must belong to the
-// session). Dependencies resolve over the task_dependencies join table and
+// submittable task, otherwise only the addressed tasks (each id must belong
+// to the session). Abandoned tasks are never submitted (the abandon_draft
+// invariant), whether the batch is whole or addressed by explicit ids.
+// Dependencies resolve over the task_dependencies join table and
 // external_depends_on titles; tasks whose dependencies are satisfied get
 // the mode's follow-up (/solve in solve mode, the queued-solve label in
 // queue mode), tasks with still-unsubmittable dependencies are queued
@@ -193,14 +195,31 @@ func taskSelectionForSubmit(tasks []state.Task, indices []int) ([]state.Task, []
 	return selected, indices, nil
 }
 
+// taskSubmittable reports whether the task-backed submission pipeline may
+// pick a task up. Abandoned drafts are excluded everywhere: the abandon_draft
+// MCP tool's invariant is "abandoned means do-not-submit", so an abandoned
+// task is never filed as a GitHub issue (its row remains listable, but every
+// submission path filters it out).
+func taskSubmittable(t state.Task) bool {
+	return t.Status != state.TaskStatusAbandoned
+}
+
 // selectTasksForSubmit resolves the requested task-id subset against the
-// session's full task list: nil taskIDs select every task; otherwise each
-// id must exist (unknown ids fail before anything is created) and the
-// selection is returned in the list's created_at order so dependency
-// resolution stays deterministic.
+// session's full task list: nil taskIDs select every submittable task;
+// otherwise each id must exist (unknown ids fail before anything is created)
+// and the selection is returned in the list's created_at order so dependency
+// resolution stays deterministic. Abandoned tasks are excluded in both
+// modes (explicitly listing an abandoned task is a no-op for it, never a
+// submission).
 func selectTasksForSubmit(tasks []state.Task, taskIDs []string) ([]state.Task, error) {
 	if taskIDs == nil {
-		return tasks, nil
+		selected := make([]state.Task, 0, len(tasks))
+		for _, t := range tasks {
+			if taskSubmittable(t) {
+				selected = append(selected, t)
+			}
+		}
+		return selected, nil
 	}
 	byID := make(map[string]state.Task, len(tasks))
 	for _, t := range tasks {
@@ -216,7 +235,7 @@ func selectTasksForSubmit(tasks []state.Task, taskIDs []string) ([]state.Task, e
 	}
 	selected := make([]state.Task, 0, len(wanted))
 	for _, t := range tasks {
-		if _, ok := wanted[t.ID]; ok {
+		if _, ok := wanted[t.ID]; ok && taskSubmittable(t) {
 			selected = append(selected, t)
 		}
 	}
@@ -566,8 +585,8 @@ func (s *Server) handleInternalDispatchSubmitTask(w http.ResponseWriter, r *http
 
 // handleInternalDispatchSubmitTasks batch-submits a session's tasks
 // ({mode}, optional task_ids subset) through the web tier, mirroring the
-// batch submit-drafts shape: all tasks when task_ids is absent, the
-// selected subset otherwise. Zero-task sessions fall back to the legacy
+// batch submit-drafts shape: all submittable tasks when task_ids is absent,
+// the selected subset otherwise (abandoned tasks are never submitted). Zero-task sessions fall back to the legacy
 // transcript submit path inside the pipeline (issue #698); explicit
 // task_ids against a taskless session fail closed instead.
 func (s *Server) handleInternalDispatchSubmitTasks(w http.ResponseWriter, r *http.Request) {
