@@ -491,13 +491,36 @@ function distinctBoardRepos(allCards) {
   return [...seen].sort();
 }
 
-function renderBoardSession(s) {
+// Issue #693: display-only pill title cleanup. The stored session_name (and
+// its API/JSON shape) is unchanged — hub-side guards (e.g. planner-origin
+// checks on "Slack /plan: ") keep working. Only the pill text is cleaned:
+// strip the Slack /plan prefix on planner sessions and the card's own
+// "owner/repo#" anchor on automated sessions named after that anchor.
+function boardSessionDisplayName(s, card) {
+  let name = s.session_name || (s.session_id ? s.session_id.slice(0, 8) : "session");
+  if (s.session_kind === "planner") {
+    name = name.replace(/^Slack \/plan: /, "");
+  }
+  if (isAutomatedSession(s) && card && card.repo) {
+    const prefix = card.repo + "#";
+    if (name.startsWith(prefix)) {
+      // Drop only the <card.repo> part; keep the "#688" anchor itself.
+      const stripped = name.slice(card.repo.length);
+      if (stripped) name = stripped;
+    }
+  }
+  return name;
+}
+
+function renderBoardSession(s, card) {
   const out = terminalOutcome(s);
   const btn = el("button", "bsess" + (s && s.archived ? " archived" : ""));
   btn.type = "button";
-  btn.title = out && s.session_id ? `${s.session_id} · ${out.full}` : (s.session_id || "");
+  // The pill clamps to one line (app.css .bsess-name), so the tooltip keeps
+  // the full stored session_name alongside the id and terminal outcome.
+  btn.title = [s.session_id, s.session_name, out && out.full].filter(Boolean).join(" · ");
   const kind = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}] ` : "";
-  const name = s.session_name || (s.session_id ? s.session_id.slice(0, 8) : "session");
+  const name = boardSessionDisplayName(s, card);
   btn.append(el("span", "kind", kind), el("span", "bsess-name", name));
   if (out) {
     // Issue #501: completed-with-findings reviews read "changes" (warn),
@@ -1111,7 +1134,7 @@ function renderBoardCard(card) {
     const expanded = expandedBoardKeys.has(key);
     const { shown, hiddenCount } = visibleSessionsFor(card);
     const toRender = expanded ? results : shown;
-    for (const sess of toRender) row.append(renderBoardSession(sess));
+    for (const sess of toRender) row.append(renderBoardSession(sess, card));
     if (hiddenCount > 0) {
       const pill = el("button", "bsess more", expanded ? "show less" : `+${hiddenCount} more`);
       pill.type = "button";
