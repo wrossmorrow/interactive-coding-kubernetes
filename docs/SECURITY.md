@@ -237,7 +237,11 @@ entries (`.github.com`) are rejected by the hub ("use `*.example.com`").
   stays in `NO_PROXY` whenever a bearer is issued (the sandbox NetworkPolicy
   already permits direct pod→hub egress on the hub port). Derived MCP tokens
   are stateless and unrevocable, so the hub's derived-auth path also gates on
-  session status: a closed session's bearer stops authenticating.
+  session status: a closed session's bearer stops authenticating. A planner
+  session's `Repo` is additionally hub-owned in `mergeHubMetadata` even with
+  `--auth-repo-scope=false` (retargeting goes through
+  `POST /api/sessions/{id}/settings`), so a daemon flush cannot rewrite
+  `meta.Repo` — the repo the rejoin path mints the bearer's scope from.
 
 ### Env scrubbing
 
