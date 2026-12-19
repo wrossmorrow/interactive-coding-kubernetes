@@ -3726,3 +3726,185 @@ func TestPlannerSessionStartedUnconfiguredNotifierInert(t *testing.T) {
 		t.Fatal("New with no sink = nil error, want error (notifier inert)")
 	}
 }
+
+// ---------- release_created events (issue #685) ----------
+
+func releaseCreatedPayload(tag, sessionID, origin string) json.RawMessage {
+	m := map[string]any{
+		"type":     "release_created",
+		"repo":     "o/r",
+		"tag":      tag,
+		"html_url": "https://github.com/o/r/releases/tag/" + tag,
+	}
+	if sessionID != "" {
+		m["session_id"] = sessionID
+	}
+	if origin != "" {
+		m["origin"] = origin
+	}
+	b, _ := json.Marshal(m)
+	return b
+}
+
+// TestReleaseCreatedFilterGating: release_created posts only when the filter
+// is enabled (explicit token or the empty-filters default set).
+func TestReleaseCreatedFilterGating(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Filter list without release_created: silent.
+	recOff, tsOff := newRecorder(t)
+	newTestNotifier(t, log, tsOff.URL, "needs-attention,issue_created").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", Payload: releaseCreatedPayload("v1.0.0", "", "")})
+	recOff.expectQuiet(t)
+
+	// Explicit release_created: posts.
+	recOn, tsOn := newRecorder(t)
+	newTestNotifier(t, log, tsOn.URL, "release_created").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", Payload: releaseCreatedPayload("v1.0.1", "", "")})
+	recOn.waitForPosts(t, 1)
+
+	// Empty filters enable release_created too (default set after upgrade).
+	recAll, tsAll := newRecorder(t)
+	newTestNotifier(t, log, tsAll.URL, "").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", Payload: releaseCreatedPayload("v1.0.2", "", "")})
+	recAll.waitForPosts(t, 1)
+}
+
+// TestReleaseCreatedDedupIsPerRepoTag: two distinct tags cut from the SAME
+// audit session within the dedup cooldown both notify (the dedup identity
+// carries repo#tag, not the bare session id), while a repeat of the same
+// tag's event is suppressed.
+func TestReleaseCreatedDedupIsPerRepoTag(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "release_created")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Same session, two distinct tags: both post.
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", SessionID: "s1",
+		Payload: releaseCreatedPayload("v1.0.0", "s1", "")})
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", SessionID: "s1",
+		Payload: releaseCreatedPayload("v1.0.1", "s1", "")})
+	rec.waitForPosts(t, 2)
+
+	// Repeat of either tag: suppressed by the cooldown.
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", SessionID: "s1",
+		Payload: releaseCreatedPayload("v1.0.0", "s1", "")})
+	rec.expectQuiet(t)
+}
+
+// TestReleaseCreatedPayloadRender: header "Release created", a live
+// repo#tag link line when the html_url matches the strict release pattern,
+// plain escaped tag text otherwise; unparseable payloads are dropped.
+func TestReleaseCreatedPayloadRender(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "release_created")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Live link + session/repo tail lines.
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r",
+		Payload: releaseCreatedPayload("v1.2.3", "s1", "")})
+	// html_url that does not match the strict release pattern: plain tag.
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", Payload: json.RawMessage(
+		`{"type":"release_created","repo":"o/r","tag":"v9.9.9","html_url":"https://evil.example.com/x"}`)})
+	// Malformed payload: never posts.
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", Payload: json.RawMessage(`{`)})
+
+	bodies := rec.waitForPosts(t, 2)
+	rec.expectQuiet(t) // the malformed third payload must never post
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[0])
+	}
+	if p.Blocks[0].Text.Text != "Release created" {
+		t.Errorf("header = %q", p.Blocks[0].Text.Text)
+	}
+	section := p.Blocks[1].Text.Text
+	if !strings.Contains(section, "<https://github.com/o/r/releases/tag/v1.2.3|o/r#v1.2.3>") {
+		t.Errorf("section missing repo#tag link: %q", section)
+	}
+	if !strings.Contains(section, "*Repo:* o/r") {
+		t.Errorf("section missing repo tail line: %q", section)
+	}
+	if err := json.Unmarshal([]byte(bodies[1]), &p); err != nil || len(p.Blocks) < 2 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[1])
+	}
+	fallback := p.Blocks[1].Text.Text
+	if !strings.Contains(fallback, "v9.9.9") {
+		t.Errorf("section missing plain tag: %q", fallback)
+	}
+	if strings.Contains(fallback, "evil.example.com") {
+		t.Errorf("non-matching html_url must never reach the mrkdwn unescaped: %q", fallback)
+	}
+}
+
+// TestReleaseCreatedThreadsUnderAuditSessionRoot: with the audit session's
+// thread already mapped (the /audit root the listener recorded), the
+// release_created announcement replies into it; without a mapping it roots.
+func TestReleaseCreatedThreadsUnderAuditSessionRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	ctx := context.Background()
+	// The /audit root was recorded for the session (by the slackbot listener
+	// or the notifier's planner-session root).
+	if err := threads.Put(ctx, "s-audit", "C1", tsAt(1)); err != nil {
+		t.Fatal(err)
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "release_created", func(c *Config) {
+		c.ThreadStore = threads
+	})
+	cancel, done := context.WithCancel(context.Background())
+	defer done()
+	n.Start(cancel)
+
+	mustPublish(t, cancel, evtLog, events.Event{Type: "release_created", Repo: "o/r", SessionID: "s-audit",
+		Payload: releaseCreatedPayload("v1.0.0", "s-audit", "")})
+	stub.waitForPosts(t, 1)
+	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != tsAt(1) {
+		t.Fatalf("release_created thread_ts = (%q, %v), want (%q, true)", ts, ok, tsAt(1))
+	}
+
+	// Unmapped session: roots instead of threading.
+	mustPublish(t, cancel, evtLog, events.Event{Type: "release_created", Repo: "o/r", SessionID: "s-other",
+		Payload: releaseCreatedPayload("v1.0.1", "s-other", "")})
+	stub.waitForPosts(t, 2)
+	if _, ok := stub.threadTSOf(t, 1); ok {
+		t.Fatal("unmapped session must open a root without thread_ts")
+	}
+}
+
+// TestReleaseCreatedSlackOriginSuppressed: a payload carrying origin "slack"
+// (the !release path, issue #685) is never posted — the in-thread reply is
+// already the confirmation (mirrors the DispatchOriginSlack skip for
+// planner_session_started).
+func TestReleaseCreatedSlackOriginSuppressed(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "release_created")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", SessionID: "s-audit",
+		Payload: releaseCreatedPayload("v1.0.0", "s-audit", "slack")})
+	rec.expectQuiet(t)
+
+	// A UI-sourced cut (no origin) still posts.
+	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", SessionID: "s-audit",
+		Payload: releaseCreatedPayload("v1.0.1", "s-audit", "")})
+	rec.waitForPosts(t, 1)
+}

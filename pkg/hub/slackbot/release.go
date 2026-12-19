@@ -280,6 +280,13 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 	l.releaseMu.Lock()
 	l.releaseCuts[cutKey] = releaseCutEntry{at: now, url: release.HTMLURL, done: true}
 	l.releaseMu.Unlock()
+	// Announce the cut on the hub event stream (issue #685) with the audit
+	// session id (the thread key resolved to a session above) and origin
+	// "slack": the notifier records the event but skips re-posting it,
+	// because the in-thread reply below is already the confirmation.
+	if l.releasePublisher != nil {
+		l.releasePublisher(repo, tagName, release.HTMLURL, key, "slack")
+	}
 	l.postReleaseReply(ctx, channel, threadTS, msg)
 }
 

@@ -64,7 +64,8 @@ import (
 // "needs-attention,egress_denied,deployment_updated"). needs-attention and
 // closed are predicates on session_updated events (the session status must
 // match); egress_denied, deployment_updated, pr_opened, pr_review, pr_merged,
-// issue_created, solve_started, and planner_turn_end gate whole event types.
+// issue_created, solve_started, planner_turn_end, and release_created gate
+// whole event types.
 const (
 	FilterNeedsAttention    = "needs-attention"
 	FilterClosed            = "closed"
@@ -76,6 +77,7 @@ const (
 	FilterIssueCreated      = "issue_created"
 	FilterSolveStarted      = "solve_started"
 	FilterPlannerTurnEnd    = "planner_turn_end"
+	FilterReleaseCreated    = "release_created"
 	DefaultDedupCooldown    = 10 * time.Minute
 	DefaultDeliverTimeout   = 10 * time.Second
 	DefaultRetryBaseDelay   = 1 * time.Second
@@ -135,8 +137,8 @@ type Config struct {
 	// Filters is the comma-separated allowlist ("needs-attention",
 	// "closed", "egress_denied", "deployment_updated", "pr_opened",
 	// "pr_review", "pr_merged", "issue_created", "solve_started",
-	// "planner_turn_end"). Empty = all recognized filters; unrecognized
-	// tokens are ignored (logged).
+	// "planner_turn_end", "release_created"). Empty = all recognized
+	// filters; unrecognized tokens are ignored (logged).
 	Filters string
 	// PublicURL is the hub public base URL (SESSION_PUBLIC_URL); when set,
 	// session events carry a deep link to the hub session view.
@@ -369,7 +371,7 @@ func parseFilters(raw string) map[string]bool {
 	f := map[string]bool{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd} {
+		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated} {
 			f[tok] = true
 		}
 		return f
@@ -380,7 +382,7 @@ func parseFilters(raw string) map[string]bool {
 			continue
 		}
 		switch tok {
-		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd:
+		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated:
 			f[tok] = true
 		default:
 			log.Printf("notify: ignoring unrecognized filter %q", tok)
@@ -543,6 +545,10 @@ type fields struct {
 	issueURL   string // issue html_url
 	solve      bool   // /solve was requested with the submission
 	queueSolve bool   // queued-solve was requested with the submission
+
+	// release_created fields (issue #685)
+	releaseTag string // release tag_name
+	releaseURL string // release html_url
 }
 
 // handle processes one event: the leader gate first, then root-summary
@@ -864,6 +870,14 @@ func threadKey(ev events.Event, f fields) string {
 		if f.sessionID != "" {
 			return f.sessionID
 		}
+	case "release_created":
+		// Thread onto the audit session's root (issue #685): a release cut
+		// from an audit session announces into the thread the listener
+		// recorded for it; a sessionless cut falls through to "" and roots
+		// as a top-level message.
+		if f.sessionID != "" {
+			return f.sessionID
+		}
 	case "solve_started":
 		// Thread under the issue key (issue #551): mirrorIssueThread records
 		// "issue:<repo>#<N>" when the issue_created was delivered, so the
@@ -914,6 +928,13 @@ func prDedupIdentity(ev events.Event, f fields) string {
 		// solving two issues within the dedup cooldown delivers both.
 		if id := firstNonEmpty(f.repo, ev.Repo); id != "" && f.issueNumber > 0 {
 			return id + "#i" + strconv.Itoa(f.issueNumber)
+		}
+	case "release_created":
+		// Issue #685: repo#tag identity so a second release cut within the
+		// dedup cooldown delivers (the bare session/repo identity would
+		// swallow it) while a repeat of the same tag still dedups.
+		if id := firstNonEmpty(f.repo, ev.Repo); id != "" && f.releaseTag != "" {
+			return id + "#" + f.releaseTag
 		}
 	case "planner_turn_end":
 		// Issue #554: a short summary discriminator keeps two consecutive
@@ -1126,6 +1147,33 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			sessionID:   firstNonEmpty(p.SessionID, ev.SessionID),
 			solve:       p.Solve,
 			queueSolve:  p.QueueSolve,
+		}
+		return f, true
+	case "release_created":
+		if !n.filters[FilterReleaseCreated] {
+			return fields{}, false
+		}
+		var p struct {
+			Repo      string `json:"repo"`
+			Tag       string `json:"tag"`
+			HTMLURL   string `json:"html_url"`
+			SessionID string `json:"session_id"`
+			Origin    string `json:"origin"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return fields{}, false
+		}
+		if strings.TrimSpace(p.Origin) == slackOriginMarker {
+			// Issue #685: a Slack-sourced cut (!release) is already confirmed
+			// in-thread; the notifier never re-posts it (mirrors the
+			// DispatchOriginSlack skip for planner_session_started).
+			return fields{}, false
+		}
+		f := fields{
+			repo:       firstNonEmpty(p.Repo, ev.Repo),
+			sessionID:  firstNonEmpty(p.SessionID, ev.SessionID),
+			releaseTag: strings.TrimSpace(p.Tag),
+			releaseURL: strings.TrimSpace(p.HTMLURL),
 		}
 		return f, true
 	case "solve_started":
@@ -1767,6 +1815,27 @@ func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) ma
 		case f.queueSolve:
 			lines = append(lines, "solve queue requested")
 		}
+	case "release_created":
+		title = "Release created"
+		// repo#tag identity line: a live <html_url|repo#tag> link when the
+		// event's html_url matches the strict release-tag pattern, else plain
+		// escaped tag text (nothing dynamic reaches the mrkdwn unescaped —
+		// mirrors the issue_created fallback, without a constructed URL since
+		// tags may contain slashes and the release URL is not always
+		// constructible from repo+tag alone).
+		ref := slackEscape(strings.TrimSpace(f.releaseTag))
+		if ref != "" && validRepoSlug(f.repo) {
+			ref = slackEscape(f.repo) + "#" + ref
+		}
+		if releaseURLPattern.MatchString(f.releaseURL) {
+			if ref != "" {
+				lines = append(lines, fmt.Sprintf("<%s|%s>", f.releaseURL, ref))
+			} else {
+				lines = append(lines, fmt.Sprintf("<%s|release>", f.releaseURL))
+			}
+		} else if ref != "" {
+			lines = append(lines, ref)
+		}
 	case "solve_started":
 		title = "Solve started"
 		// repo#N identity line: a live link constructed from the validated
@@ -1905,6 +1974,12 @@ func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) ma
 // issueURLPattern mirrors prURLPattern for issues: the strict github.com
 // issue URL an event's html_url must match to reach the mrkdwn unescaped.
 var issueURLPattern = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$`)
+
+// releaseURLPattern is the strict github.com release-tag URL a release_created
+// event's html_url must match to reach the mrkdwn unescaped (issue #685). The
+// tag segment admits the full tag charset (letters, digits, '.', '_', '-',
+// '/', and '+'; the hub validates tags up front as whitespace/control-free).
+var releaseURLPattern = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/tag/[A-Za-z0-9_./+-]+$`)
 
 // prEventLine renders the PR identity line for pr_opened/pr_review/
 // pr_merged events (issue #511): a live <url|title (#N)> link, falling back

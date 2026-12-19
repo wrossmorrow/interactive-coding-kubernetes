@@ -4688,7 +4688,7 @@ test("Cut release tag mode also POSTs /api/board/releases when the Advanced togg
   assert.equal(calls[0].url, "/api/board/tags", "tag created first");
   assert.equal(calls[1].url, "/api/board/releases", "release created second");
   assert.deepEqual(calls[0].body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "" });
-  assert.deepEqual(calls[1].body, { repo: "owner/repo", tag_name: "v1.2.4" }, "release attaches to the existing tag: no target_commitish");
+  assert.deepEqual(calls[1].body, { repo: "owner/repo", tag_name: "v1.2.4", session_id: "sess_1" }, "release attaches to the existing tag (no target_commitish) and carries the audit session id (issue #685)");
   await waitFor(() => env.element("#cut-release-modal").hidden === true, { what: "modal closed after success" });
 });
 

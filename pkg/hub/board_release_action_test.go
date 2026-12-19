@@ -1,6 +1,7 @@
 package hub_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 )
 
 var boardReleaseHeaders = map[string]string{
@@ -217,5 +219,125 @@ func TestHandleBoardCreateReleaseValidation(t *testing.T) {
 	}
 	if len(gh.recorded()) != 0 {
 		t.Fatalf("expected no GitHub requests on validation failure, got %+v", gh.recorded())
+	}
+}
+
+// ---------- release_created event (issue #685) ----------
+
+// TestHandleBoardCreateReleasePublishesReleaseCreated: a successful POST
+// /api/board/releases publishes exactly one release_created event carrying
+// the repo/tag/html_url and the optional session_id from the request body
+// (the UI threads the audit session so the announcement can thread onto the
+// audit session's Slack thread).
+func TestHandleBoardCreateReleasePublishesReleaseCreated(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Body: map[string]any{
+		"id":       99,
+		"tag_name": "v2.0.0",
+		"html_url": "https://github.com/o/r/releases/tag/v2.0.0",
+	}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	rec := boardPost(t, srv.Routes(), "/api/board/releases", map[string]any{
+		"repo": "o/r", "tag_name": "v2.0.0", "session_id": "s-audit",
+	}, boardReleaseHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "release_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("release_created events = %d, want 1: %+v", len(evs), evs)
+	}
+	ev := evs[0]
+	if ev.Repo != "o/r" || ev.SessionID != "s-audit" {
+		t.Fatalf("event repo/session_id = %q/%q, want o/r/s-audit", ev.Repo, ev.SessionID)
+	}
+	var p struct {
+		Type      string `json:"type"`
+		Repo      string `json:"repo"`
+		Tag       string `json:"tag"`
+		HTMLURL   string `json:"html_url"`
+		SessionID string `json:"session_id"`
+		Origin    string `json:"origin"`
+	}
+	if err := json.Unmarshal(ev.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Type != "release_created" || p.Repo != "o/r" || p.Tag != "v2.0.0" ||
+		p.HTMLURL != "https://github.com/o/r/releases/tag/v2.0.0" || p.SessionID != "s-audit" || p.Origin != "" {
+		t.Fatalf("unexpected release_created payload: %s", ev.Payload)
+	}
+}
+
+// TestHandleBoardCreateReleasePublishesReleaseCreatedWithoutSession: a cut
+// with no session_id in the body still publishes the event, with no
+// session_id and no empty SessionID on the event envelope.
+func TestHandleBoardCreateReleasePublishesReleaseCreatedWithoutSession(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Body: map[string]any{
+		"id":       5,
+		"tag_name": "v1.0.0",
+		"html_url": "https://github.com/o/r/releases/tag/v1.0.0",
+	}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	rec := boardPost(t, srv.Routes(), "/api/board/releases", map[string]any{
+		"repo": "o/r", "tag_name": "v1.0.0",
+	}, boardReleaseHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "release_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("release_created events = %d, want 1: %+v", len(evs), evs)
+	}
+	if evs[0].SessionID != "" {
+		t.Fatalf("event SessionID = %q, want empty", evs[0].SessionID)
+	}
+	var p struct {
+		Tag       string `json:"tag"`
+		SessionID string `json:"session_id"`
+		Origin    string `json:"origin"`
+	}
+	if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Tag != "v1.0.0" || p.SessionID != "" || p.Origin != "" {
+		t.Fatalf("unexpected release_created payload: %s", evs[0].Payload)
+	}
+}
+
+// TestHandleBoardCreateReleaseUpstreamFailurePublishesNothing: when the
+// release creation fails upstream, no release_created event is published.
+func TestHandleBoardCreateReleaseUpstreamFailurePublishesNothing(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Status: http.StatusUnprocessableEntity, Body: map[string]any{"message": "already_exists"}}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	rec := boardPost(t, srv.Routes(), "/api/board/releases", map[string]any{
+		"repo": "o/r", "tag_name": "v1.2.3",
+	}, boardReleaseHeaders)
+	if rec.Code == http.StatusCreated {
+		t.Fatalf("status = 201, want the upstream failure propagated (body=%s)", rec.Body.String())
+	}
+	evs, err := srv.EventLog().List(context.Background(), events.EventFilter{Type: "release_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("release_created events = %d, want 0: %+v", len(evs), evs)
 	}
 }

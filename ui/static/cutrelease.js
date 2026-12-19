@@ -44,6 +44,7 @@ async function resolveLatestTag(repo) {
 // same tag_name afterwards (tag first, so each failure is individually
 // visible).
 let cutReleaseRepo = "";
+let cutReleaseSessionId = ""; // audit session the modal was opened from (threaded onto the releases POST body, issue #685)
 let cutReleaseWorkflow = null; // {workflow, path, name} when dispatch mode is available
 let cutReleaseSeq = 0; // bumped per open so a late detection fetch cannot repaint a newer modal
 // cutReleaseTagCreated tracks that the tag POST already succeeded for this
@@ -57,6 +58,7 @@ async function openCutReleaseModal(sessionId, fallbackRepo) {
   const meta = (sessionId && H.sessions.get(sessionId)) || (sessionId === H.currentId ? H.currentMeta : null);
   const repo = String((meta && meta.repo) || fallbackRepo || (sessionId === H.currentId && H.currentMeta && H.currentMeta.repo) || "").trim();
   cutReleaseRepo = repo;
+  cutReleaseSessionId = String(sessionId || "").trim();
   cutReleaseWorkflow = null;
   const display = $("#cr-repo-display");
   const inputWrap = $("#cr-repo-input-wrap");
@@ -193,7 +195,12 @@ $("#cut-release-modal").addEventListener("submit", async (e) => {
     const also = $("#cr-also-release");
     let releaseData = null;
     if (also && also.checked) {
-      releaseData = await postBoardAction("/api/board/releases", { repo, tag_name: tagName });
+      // Thread the audit session id onto the release POST (issue #685) so
+      // the hub's release_created event carries it and the Slack notifier
+      // can announce the cut in the audit session's thread.
+      const releaseBody = { repo, tag_name: tagName };
+      if (cutReleaseSessionId) releaseBody.session_id = cutReleaseSessionId;
+      releaseData = await postBoardAction("/api/board/releases", releaseBody);
     }
     cutReleaseTagCreated = false;
     $("#cut-release-modal").hidden = true;
