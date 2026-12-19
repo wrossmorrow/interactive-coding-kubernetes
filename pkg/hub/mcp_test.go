@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -19,6 +21,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -218,8 +221,8 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recTools.Body.Bytes(), &tl)
-	if len(tl.Result.Tools) != 8 {
-		t.Fatalf("expected 8 MCP tools, got %d", len(tl.Result.Tools))
+	if len(tl.Result.Tools) != 9 {
+		t.Fatalf("expected 9 MCP tools, got %d", len(tl.Result.Tools))
 	}
 
 	// 4. list_sessions: allowed repo succeeds & sorts newest-first; cross-repo is denied.
@@ -608,6 +611,325 @@ func TestMCPLinkedEntityTools(t *testing.T) {
 	// 7. Hard envelope: an oversized hub-owned field fails the response cap.
 	if txt, isErr = call(10, "list_linked_issues", map[string]any{"session_id": "sess-a-huge"}); !isErr || !strings.Contains(txt, "byte cap") {
 		t.Fatalf("oversized response must fail cap: isErr=%v text=%s", isErr, txt)
+	}
+}
+
+func TestMCPGetSessionProgress(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	const (
+		tokRepoA = "mcp_progress_token_secret"
+		repoA    = "wrossmorrow/github-agent-runner"
+		repoB    = "wrossmorrow/other-private-repo"
+	)
+	newSrv := func(cfg hub.Config) *hub.Server {
+		cfg.Store = store
+		cfg.Spawner = spawner
+		cfg.MCPTokens = []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		}
+		return hub.NewServer(cfg)
+	}
+	ctx := context.Background()
+	// Timestamps must stay within the board poller's 14-day eligibility
+	// window so PollOnce fetches GitHub state for the seeded cards.
+	now := time.Now()
+	ts := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
+
+	seed := func(meta sessions.Metadata) {
+		b, _ := json.Marshal(meta)
+		_ = store.Put(ctx, sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType)
+	}
+
+	// Caller planner linked to issues 700 (merged PR 800) and 701 (open PR 801).
+	seed(sessions.Metadata{
+		SessionID: "sess-progress-planner", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{700, 701},
+		StartedAt: ts(-3 * time.Hour), UpdatedAt: ts(-3 * time.Hour),
+	})
+	// Issue 700: write-branch (PR 800) + review session. Board cards stitch
+	// on the singular hub-preserved IssueNumber.
+	seed(sessions.Metadata{
+		SessionID: "sess-progress-write", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{700}, IssueNumber: 700, PRNumber: 800,
+		StartedAt: ts(-2 * time.Hour), UpdatedAt: ts(-2 * time.Hour),
+	})
+	seed(sessions.Metadata{
+		SessionID: "sess-progress-review", SessionKind: sessions.KindReview,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{700}, IssueNumber: 700,
+		Verdict: "APPROVE", StartedAt: ts(-90 * time.Minute), UpdatedAt: ts(-90 * time.Minute),
+	})
+	// Issue 701: fix session (PR 801) + 12 extra write sessions to trip the
+	// per-card session cap (mcpProgressMaxSessions).
+	seed(sessions.Metadata{
+		SessionID: "sess-progress-fix", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{701}, IssueNumber: 701, PRNumber: 801,
+		StartedAt: ts(-45 * time.Minute), UpdatedAt: ts(-45 * time.Minute),
+	})
+	for i := range 12 {
+		seed(sessions.Metadata{
+			SessionID: fmt.Sprintf("sess-extra-%02d", i), SessionKind: sessions.KindWriteBranch,
+			Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{701}, IssueNumber: 701,
+			StartedAt: ts(-50 * time.Minute), UpdatedAt: ts(-50 * time.Minute),
+		})
+	}
+	// Cross-repo session sharing issue 700: must never appear in the output.
+	seed(sessions.Metadata{
+		SessionID: "sess-progress-b", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoB, IssueNumbers: []int{700}, PRNumber: 800,
+		StartedAt: ts(-40 * time.Minute), UpdatedAt: ts(-40 * time.Minute),
+	})
+
+	// Seed the board cache: issue 700 has merged PR 800 with a successful
+	// merge-commit main build; issue 701 has open PR 801 with a
+	// changes_requested review, failing checks (over the per-card cap), and
+	// an automerge-policy verdict hitting a blocked path.
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls[repoA+"#800"] = &hub.PullInfo{Number: 800, Title: "Merged PR", State: "closed", Merged: true, MergedAt: "2026-12-01T13:00:00Z", MergeCommitSHA: "m800", HeadSHA: "h800", Base: "main"}
+	fetcher.runs[repoA+"#m800"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", HTMLURL: "https://example.com/run/1"}}
+	fetcher.pulls[repoA+"#801"] = &hub.PullInfo{Number: 801, Title: "Open PR", State: "open", HeadSHA: "h801", Base: "main", ChangedFiles: 3, Additions: 10, Deletions: 2}
+	fetcher.issues[repoA+"#700"] = &hub.IssueInfo{Number: 700, Title: "Issue 700", State: "closed"}
+	fetcher.issues[repoA+"#701"] = &hub.IssueInfo{Number: 701, Title: "Issue 701", State: "open", Labels: []string{"bug"}}
+	rev := hub.PullReview{ID: 2, State: "CHANGES_REQUESTED", SubmittedAt: "2026-12-01T14:00:00Z", HTMLURL: "https://example.com/pr/801#r2"}
+	rev.User.Login = "reviewer"
+	fetcher.reviews[repoA+"#801"] = []hub.PullReview{rev}
+	checks := []hub.CheckRunInfo{{Name: "ci-check-0", Status: "completed", Conclusion: "failure"}}
+	for i := 1; i < 12; i++ {
+		checks = append(checks, hub.CheckRunInfo{Name: fmt.Sprintf("ci-check-%d", i), Status: "completed", Conclusion: "success"})
+	}
+	fetcher.checks[repoA+"#h801"] = checks
+	fetcher.files[repoA+"#801"] = []string{".github/workflows/ci.yml", "pkg/hub/mcp.go"}
+	maxFiles := 2
+	fetcher.policies[repoA] = &hub.AutomergePolicy{MaxChangedFiles: &maxFiles, BlockedPaths: []string{".github/**"}}
+
+	srv := newSrv(hub.Config{})
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(ctx)
+
+	h := srv.Routes()
+	call := func(id int, args map[string]any) (string, bool) {
+		rec := mcpPost(t, h, tokRepoA, map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": "get_session_progress", "arguments": args},
+		})
+		return decodeMCPToolText(t, rec)
+	}
+
+	// 1. Tool registered with a read-only annotation.
+	recTools := mcpPost(t, h, tokRepoA, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	var tl struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Annotations struct {
+					ReadOnlyHint bool `json:"readOnlyHint"`
+				} `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recTools.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	found := false
+	for _, tool := range tl.Result.Tools {
+		if tool.Name == "get_session_progress" {
+			found = true
+			if !tool.Annotations.ReadOnlyHint {
+				t.Fatal("get_session_progress missing readOnlyHint annotation")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("get_session_progress not registered")
+	}
+
+	// 2. Happy path: open+merged PRs, failing checks, review_state, policy
+	//    verdict, and the linked pipeline sessions.
+	txt, isErr := call(2, map[string]any{"session_id": "sess-progress-planner"})
+	if isErr {
+		t.Fatalf("get_session_progress unexpected error: %s", txt)
+	}
+	var resp struct {
+		SessionID      string `json:"session_id"`
+		Repo           string `json:"repo"`
+		BoardAvailable bool   `json:"board_available"`
+		Items          []struct {
+			Repo        string `json:"repo"`
+			IssueNumber int    `json:"issue_number"`
+			PRNumber    int    `json:"pr_number"`
+			Issue       *struct {
+				Number int      `json:"number"`
+				State  string   `json:"state"`
+				Labels []string `json:"labels"`
+			} `json:"issue"`
+			PR *struct {
+				Number      int    `json:"number"`
+				State       string `json:"state"`
+				Merged      bool   `json:"merged"`
+				MergedAt    string `json:"merged_at"`
+				ReviewState string `json:"review_state"`
+				Reviews     []struct {
+					ID    int64  `json:"id"`
+					State string `json:"state"`
+					User  string `json:"user"`
+				} `json:"reviews"`
+			} `json:"pr"`
+			Checks []struct {
+				Name       string `json:"name"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"checks"`
+			ChecksTruncated bool `json:"checks_truncated"`
+			Policy          *struct {
+				WithinFiles     bool     `json:"within_files"`
+				WithinLines     bool     `json:"within_lines"`
+				BlockedPathHits []string `json:"blocked_path_hits"`
+			} `json:"policy"`
+			MainBuild *struct {
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"main_build"`
+			Sessions []struct {
+				SessionID   string `json:"session_id"`
+				SessionKind string `json:"session_kind"`
+				Status      string `json:"status"`
+				Verdict     string `json:"verdict"`
+				Findings    int    `json:"findings"`
+				EndReason   string `json:"end_reason"`
+			} `json:"sessions"`
+			SessionsTruncated bool `json:"sessions_truncated"`
+			Stats             struct {
+				ReviewSessions      int    `json:"review_sessions"`
+				FixSessions         int    `json:"fix_sessions"`
+				LastReviewSessionID string `json:"last_review_session_id"`
+			} `json:"stats"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal get_session_progress: %v; text=%s", err, txt)
+	}
+	if resp.SessionID != "sess-progress-planner" || resp.Repo != repoA || !resp.BoardAvailable {
+		t.Fatalf("unexpected progress header: %s", txt)
+	}
+	if len(resp.Items) != 2 {
+		t.Fatalf("items = %d, want 2: %s", len(resp.Items), txt)
+	}
+	byIssue := map[int]int{}
+	for i, item := range resp.Items {
+		byIssue[item.IssueNumber] = i
+	}
+	// Issue 701 (open PR, failing checks, review, policy) sorts first.
+	open := resp.Items[byIssue[701]]
+	if open.Issue == nil || open.Issue.State != "open" || len(open.Issue.Labels) != 1 || open.Issue.Labels[0] != "bug" {
+		t.Fatalf("issue 701 status = %+v", open.Issue)
+	}
+	if open.PR == nil || open.PR.Number != 801 || open.PR.State != "open" || open.PR.Merged || open.PR.ReviewState != "changes_requested" {
+		t.Fatalf("pr 801 status = %+v", open.PR)
+	}
+	if len(open.PR.Reviews) != 1 || open.PR.Reviews[0].State != "CHANGES_REQUESTED" || open.PR.Reviews[0].User != "reviewer" {
+		t.Fatalf("reviews = %+v", open.PR.Reviews)
+	}
+	if !open.ChecksTruncated || len(open.Checks) != 10 {
+		t.Fatalf("checks truncation = %d (truncated=%v), want 10 truncated: %s", len(open.Checks), open.ChecksTruncated, txt)
+	}
+	sawFailure := false
+	for _, ch := range open.Checks {
+		if ch.Conclusion == "failure" {
+			sawFailure = true
+		}
+	}
+	if !sawFailure {
+		t.Fatalf("failing check missing from %d checks: %s", len(open.Checks), txt)
+	}
+	if open.Policy == nil || open.Policy.WithinFiles || !open.Policy.WithinLines {
+		t.Fatalf("policy verdict = %+v", open.Policy)
+	}
+	if open.Policy == nil || !slices.Contains(open.Policy.BlockedPathHits, ".github/workflows/ci.yml") {
+		t.Fatalf("blocked path hits = %+v", open.Policy)
+	}
+	if open.MainBuild != nil {
+		t.Fatalf("open PR must not carry a main_build: %+v", open.MainBuild)
+	}
+	if !open.SessionsTruncated || len(open.Sessions) != 10 {
+		t.Fatalf("sessions truncation = %d (truncated=%v), want 10 truncated: %s", len(open.Sessions), open.SessionsTruncated, txt)
+	}
+	if open.Stats.FixSessions != 13 || open.Stats.ReviewSessions != 0 {
+		t.Fatalf("issue 701 stats = %+v (want fix=13)", open.Stats)
+	}
+	sawFix := false
+	for _, sess := range open.Sessions {
+		if sess.SessionID == "sess-progress-fix" {
+			sawFix = true
+		}
+	}
+	if !sawFix || open.Sessions[0].SessionID != "sess-progress-fix" {
+		t.Fatalf("fix session missing from issue 701 sessions (want newest-first): %s", txt)
+	}
+
+	// Issue 700 (merged PR 800, main build, review rollup).
+	merged := resp.Items[byIssue[700]]
+	if merged.Issue == nil || merged.Issue.State != "closed" {
+		t.Fatalf("issue 700 status = %+v", merged.Issue)
+	}
+	if merged.PR == nil || !merged.PR.Merged || merged.PR.MergedAt != "2026-12-01T13:00:00Z" {
+		t.Fatalf("pr 800 status = %+v", merged.PR)
+	}
+	if merged.MainBuild == nil || merged.MainBuild.Status != "completed" || merged.MainBuild.Conclusion != "success" {
+		t.Fatalf("main_build = %+v", merged.MainBuild)
+	}
+	if merged.Stats.ReviewSessions != 1 || merged.Stats.FixSessions != 1 {
+		t.Fatalf("issue 700 stats = %+v (want review=1 fix=1)", merged.Stats)
+	}
+	if len(merged.Sessions) != 3 || merged.Sessions[0].SessionID != "sess-progress-review" || merged.Sessions[0].Verdict != "APPROVE" {
+		t.Fatalf("issue 700 sessions (want newest-first, review first) = %+v", merged.Sessions)
+	}
+	if strings.Contains(txt, "sess-progress-b") || strings.Contains(txt, "other-private-repo") {
+		t.Fatalf("cross-repo session leaked: %s", txt)
+	}
+
+	// 3. Repo-scope denial: a session whose repo the token does not cover.
+	if txt, isErr = call(3, map[string]any{"session_id": "sess-progress-b"}); !isErr || !strings.Contains(txt, "session not found or access denied") {
+		t.Fatalf("cross-repo get_session_progress must be denied: isErr=%v text=%s", isErr, txt)
+	}
+	if txt, isErr = call(4, map[string]any{}); !isErr || !strings.Contains(txt, "session_id is required") {
+		t.Fatalf("missing session_id: isErr=%v text=%s", isErr, txt)
+	}
+	if txt, isErr = call(5, map[string]any{"session_id": "sess-does-not-exist"}); !isErr || !strings.Contains(txt, "session not found or access denied") {
+		t.Fatalf("unknown session_id: isErr=%v text=%s", isErr, txt)
+	}
+
+	// 4. Fail-open: with no taskWatcher and no boardReader configured, the
+	//    tool reports board_available=false with session-only data (never an
+	//    error), matching handleBoard's fail-open behavior.
+	srvNoBoard := newSrv(hub.Config{})
+	rec := mcpPost(t, srvNoBoard.Routes(), tokRepoA, map[string]any{
+		"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+		"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": "sess-progress-planner"}},
+	})
+	txtNoBoard, isErrNoBoard := decodeMCPToolText(t, rec)
+	if isErrNoBoard {
+		t.Fatalf("fail-open get_session_progress unexpected error: %s", txtNoBoard)
+	}
+	if !strings.Contains(txtNoBoard, `"board_available":false`) || !strings.Contains(txtNoBoard, "sess-progress-fix") {
+		t.Fatalf("fail-open response must carry board_available=false + session-only data: %s", txtNoBoard)
+	}
+
+	// 5. Store-backed reader path (boardReader): board_available=true even
+	//    without a poller — cards are built from the shared BoardCacheStore
+	//    snapshot (empty here, so session-only card data, no GitHub state).
+	srvReader := newSrv(hub.Config{BoardCache: state.NewMemoryBoardCacheStore()})
+	rec = mcpPost(t, srvReader.Routes(), tokRepoA, map[string]any{
+		"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+		"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": "sess-progress-planner"}},
+	})
+	txtReader, isErrReader := decodeMCPToolText(t, rec)
+	if isErrReader {
+		t.Fatalf("boardReader get_session_progress unexpected error: %s", txtReader)
+	}
+	if !strings.Contains(txtReader, `"board_available":true`) || !strings.Contains(txtReader, "sess-progress-fix") {
+		t.Fatalf("boardReader response = %s", txtReader)
 	}
 }
 
