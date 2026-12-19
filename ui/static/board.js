@@ -2762,6 +2762,7 @@ function hideRateLimitBanners() {
   for (const bannerEl of [boardRateLimitBannerEl, flowRateLimitBannerEl]) {
     if (!bannerEl) continue;
     bannerEl.hidden = true;
+    bannerEl.setAttribute("data-deadline", "");
     bannerEl.textContent = "";
   }
 }
@@ -2781,9 +2782,16 @@ function syncRateLimitBanners(data) {
   try { dismissed = sessionStorage.getItem(RATELIMIT_BANNER_DISMISS_KEY); } catch (_) { /* private mode: no persistence */ }
   if (dismissed === String(deadline)) { hideRateLimitBanners(); return; }
   const when = new Date(deadline).toLocaleString();
+  const deadlineKey = String(deadline);
   for (const bannerEl of [boardRateLimitBannerEl, flowRateLimitBannerEl]) {
     if (!bannerEl) continue;
+    // Skip the rebuild while this banner already shows the same deadline:
+    // re-creating the dismiss button on every SSE-driven repaint can
+    // swallow an in-flight click (mousedown, repaint detaches the button,
+    // mouseup lands on the new node so click never fires).
+    if (!bannerEl.hidden && bannerEl.getAttribute("data-deadline") === deadlineKey) continue;
     bannerEl.hidden = false;
+    bannerEl.setAttribute("data-deadline", deadlineKey);
     bannerEl.textContent = "";
     bannerEl.append(el("span", "board-ratelimit-text", `GitHub API rate-limited until ${when} — showing cached board state`));
     const dismiss = el("button", "board-ratelimit-dismiss", "\u00d7");

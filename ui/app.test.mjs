@@ -2336,6 +2336,28 @@ test("the factory rate-limit banner hides when a later payload clears the deadli
   }, { what: "banner cleared by later payload" });
 });
 
+test("the factory rate-limit banner keeps its dismiss button across repaints with the same deadline", async () => {
+  const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const env = await bootApp({ boardResponse: rateLimitBoardResponse(until) });
+  env.element("#view-factory").click();
+  await waitFor(() => {
+    const b = rateLimitBannerIn(env.element("#board"));
+    return b && b.hidden === false;
+  }, { what: "banner visible" });
+  const banner = rateLimitBannerIn(env.element("#board"));
+  const dismissBtn = findChildrenByClass(banner, "board-ratelimit-dismiss")[0];
+  assert.ok(dismissBtn, "banner carries a dismiss button");
+  // An SSE-driven repaint (same still-active deadline) must not rebuild the
+  // banner DOM: re-creating the button mid-click would swallow the dismiss.
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:05Z" } });
+  await waitFor(() => env.boardCalls() >= 2, { what: "debounced refetch" });
+  const banner2 = rateLimitBannerIn(env.element("#board"));
+  const dismissBtn2 = findChildrenByClass(banner2, "board-ratelimit-dismiss")[0];
+  assert.equal(banner2, banner, "banner element is not replaced on repaint");
+  assert.equal(dismissBtn2, dismissBtn, "dismiss button node is stable across repaints (in-flight click survives)");
+  assert.equal(banner2.hidden, false, "banner stays visible under the same deadline");
+});
+
 test("the factory rate-limit banner dismisses for the session and stays dismissed across refetches", async () => {
   const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
   const env = await bootApp({ boardResponse: rateLimitBoardResponse(until) });
