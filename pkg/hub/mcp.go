@@ -156,7 +156,7 @@ func (s *Server) authenticateMCP(r *http.Request) (*MCPToken, bool) {
 	if !ok || tok == "" {
 		return nil, false
 	}
-	if derived, ok := s.derivedMCPToken(tok); ok {
+	if derived, ok := s.derivedMCPToken(r.Context(), tok); ok {
 		return derived, true
 	}
 	var matched *MCPToken
@@ -181,10 +181,16 @@ func (s *Server) authenticateMCP(r *http.Request) (*MCPToken, bool) {
 // Because the synthesized allowlist is exactly one concrete repo, the token
 // is strictly single-repo and not wildcard-capable. Missing signing key
 // (legacy mode) or malformed / MAC-invalid tokens fail closed — the caller
-// answers 401; there is no broader fallback.
-func (s *Server) derivedMCPToken(bearer string) (*MCPToken, bool) {
+// answers 401; there is no broader fallback. Because derived tokens are
+// stateless and unrevocable, a closed-status gate is their only expiry: if
+// the session's metadata is known to be closed, its bearer stops
+// authenticating instead of retaining repo read access forever.
+func (s *Server) derivedMCPToken(ctx context.Context, bearer string) (*MCPToken, bool) {
 	sessionID, repo, ok := s.tokens.VerifyMCPToken(bearer)
 	if !ok {
+		return nil, false
+	}
+	if meta, err := s.loadMetadata(ctx, sessionID); err == nil && meta != nil && meta.Status == sessions.StatusClosed {
 		return nil, false
 	}
 	return &MCPToken{

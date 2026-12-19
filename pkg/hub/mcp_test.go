@@ -1505,13 +1505,13 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 	}
 	seedMeta(sessions.Metadata{
 		SessionID: "sess-a-derived",
-		Status:    sessions.StatusClosed,
+		Status:    sessions.StatusActive,
 		Repo:      "wrossmorrow/github-agent-runner",
 		PRNumber:  43,
 	})
 	seedMeta(sessions.Metadata{
 		SessionID: "sess-b-derived",
-		Status:    sessions.StatusClosed,
+		Status:    sessions.StatusActive,
 		Repo:      "wrossmorrow/other-private-repo",
 	})
 
@@ -1559,7 +1559,7 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 	// rewriting its git remote must gain nothing.
 	reseed, _ := json.Marshal(sessions.Metadata{
 		SessionID: "sess-a-derived",
-		Status:    sessions.StatusClosed,
+		Status:    sessions.StatusActive,
 		Repo:      "wrossmorrow/other-private-repo",
 		PRNumber:  43,
 	})
@@ -1613,5 +1613,34 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 	}
 	if rec := mcpPost(t, hLegacy, tokStatic, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}); rec.Code != http.StatusOK {
 		t.Fatalf("static token on legacy-mode hub = %d, want 200", rec.Code)
+	}
+
+	// 4. Closed session: derived tokens are stateless and unrevocable, so the
+	// closed-status gate is their only expiry — a closed session's bearer must
+	// stop authenticating instead of retaining repo-wide read access forever.
+	seedMeta(sessions.Metadata{
+		SessionID:   "sess-pl-closed",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        "wrossmorrow/k8s-agents",
+	})
+	tokClosed, _ := tm.IssueMCPToken("sess-pl-closed", "wrossmorrow/k8s-agents")
+	if rec := mcpPost(t, h, tokClosed, map[string]any{"jsonrpc": "2.0", "id": 6, "method": "ping"}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("closed-session derived token = %d, want 401", rec.Code)
+	}
+	// A derived token for a live session in the same repo keeps working, so
+	// the gate rejects closed sessions only, not the whole repo.
+	seedMeta(sessions.Metadata{
+		SessionID:   "sess-pl-open",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "wrossmorrow/k8s-agents",
+	})
+	tokOpen, _ := tm.IssueMCPToken("sess-pl-open", "wrossmorrow/k8s-agents")
+	if rec := mcpPost(t, h, tokOpen, map[string]any{
+		"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+		"params": map[string]any{"name": "list_sessions", "arguments": map[string]any{"repo": "wrossmorrow/k8s-agents"}},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("open-session derived token = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
 }

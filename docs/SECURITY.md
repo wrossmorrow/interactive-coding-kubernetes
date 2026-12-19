@@ -231,6 +231,13 @@ entries (`.github.com`) are rejected by the hub ("use `*.example.com`").
   rather than silently dropping credentials.
 - With no endpoint configured, injection is a strict no-op (byte-identical
   bootstrap, legacy env behavior).
+- Issue #683 exception — the planner's derived MCP bearer
+  (`SESSION_HUB_MCP_TOKEN` / `SESSION_HUB_MCP_URL`) dials the hub's own URL
+  directly: `/mcp` is not a proxied credential endpoint, so the hub host
+  stays in `NO_PROXY` whenever a bearer is issued (the sandbox NetworkPolicy
+  already permits direct pod→hub egress on the hub port). Derived MCP tokens
+  are stateless and unrevocable, so the hub's derived-auth path also gates on
+  session status: a closed session's bearer stops authenticating.
 
 ### Env scrubbing
 

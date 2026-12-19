@@ -533,6 +533,55 @@ func TestSessionSinkCredentialProxyRender(t *testing.T) {
 	}
 }
 
+// Issue #683 + EGR-14a: a planner carrying a derived MCP bearer dials
+// SESSION_HUB_MCP_URL (spec.HubURL) directly — /mcp is not one of the proxied
+// credential endpoints — so the hub host must stay in NO_PROXY even when the
+// session-sink hop is active. pi's proxy-aware fetch dispatcher honors
+// NO_PROXY per request, so dropping the hub host there would route MCP calls
+// through the envoy allowlist (no hub route) and 403 EGRESS_HOST_NOT_ALLOWED.
+// A planner without a bearer (legacy mode) has no direct hub client, so the
+// hub host still leaves NO_PROXY in sink mode.
+func TestPlannerMCPBearerKeepsHubHostOutOfProxy(t *testing.T) {
+	cfg := credProxyTestCfg().WithDefaults()
+	hubHost := "session-hub.session-system.svc.cluster.local"
+	base := hub.SpawnSpec{
+		SessionID:   "sess-pl-sink",
+		SessionName: "plan-issue",
+		SessionKind: sessions.KindPlanner,
+		Repo:        "wrossmorrow/k8s-agents",
+		HubURL:      "http://" + hubHost + ":8787",
+		HubToken:    "tok-planner",
+	}
+
+	// With an MCP bearer: hub host stays in NO_PROXY, ingest still rides the
+	// loopback /session-sink hop, and SESSION_HUB_MCP_URL is the direct hub URL.
+	withMCP := base
+	withMCP.McpToken = "pmcp_sess-pl-sink.derivedmac"
+	agent := BuildSandboxPod(cfg, withMCP).Spec.Containers[0]
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		ev, ok := containerEnvVar(agent, key)
+		if !ok || !strings.Contains(ev.Value, hubHost) {
+			t.Errorf("%s must keep the hub host when the planner carries an MCP bearer: %q", key, ev.Value)
+		}
+	}
+	if hubURL, _ := containerEnvVar(agent, "SESSION_HUB_URL"); hubURL.Value != egresswire.CredentialProxyBaseURL+"/session-sink" {
+		t.Errorf("sink-mode SESSION_HUB_URL = %q, want the loopback /session-sink hop", hubURL.Value)
+	}
+	if mcpURL, ok := containerEnvVar(agent, "SESSION_HUB_MCP_URL"); !ok || mcpURL.Value != base.HubURL {
+		t.Errorf("SESSION_HUB_MCP_URL = %q (found=%v), want the direct hub URL %q", mcpURL.Value, ok, base.HubURL)
+	}
+
+	// Legacy planner (no bearer) in sink mode: nothing dials the hub host
+	// directly, so it leaves NO_PROXY as before.
+	legacyAgent := BuildSandboxPod(cfg, base).Spec.Containers[0]
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		ev, _ := containerEnvVar(legacyAgent, key)
+		if strings.Contains(ev.Value, hubHost) {
+			t.Errorf("%s must drop the hub host when no MCP bearer is issued: %q", key, ev.Value)
+		}
+	}
+}
+
 // TestCredentialProxyUniqueProjectedPaths pins the duplicate-path invariant:
 // the apiserver rejects projected volumes whose sources share a path
 // ("conflicting duplicate paths", validateProjectionSources), and the gateway

@@ -964,7 +964,9 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	// of the bearers ride this container — AGENT_GATEWAY_TOKEN, SESSION_HUB_TOKEN,
 	// and SESSION_ANALYST_TOKEN are dropped and their URLs are rewritten to the
 	// loopback :10001 proxy prefixes. Proxied hosts leave NO_PROXY only in that
-	// proxied case (loopback is already in the proxy env's bypass set).
+	// proxied case (loopback is already in the proxy env's bypass set). The hub
+	// host is the one exception: a planner carrying an MCP bearer dials it
+	// directly (see the noProxyTargets construction below).
 	credEps, _ := cfg.credentialProxyEndpointsOrLegacy(spec)
 	gatewayEP, hasGatewayEP := credentialEndpointBySlug(credEps, gatewayCredentialSlug)
 	sinkEP, hasSinkEP := credentialEndpointBySlug(credEps, sessionSinkCredentialSlug)
@@ -987,7 +989,17 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	if !hasGatewayEP {
 		noProxyTargets = append(noProxyTargets, cfg.GatewayEndpoint)
 	}
-	if !hasSinkEP {
+	// The hub host leaves NO_PROXY only when nothing dials it directly. That is
+	// the proxied case for ingest (SESSION_HUB_URL rides the loopback
+	// /session-sink hop), but issue #683 adds a second direct client: the
+	// planner's SESSION_HUB_MCP_URL points at spec.HubURL — /mcp is not one of
+	// the proxied credential endpoints, and pi's proxy-aware fetch dispatcher
+	// honors NO_PROXY per request, so in sink mode the hub host must stay in
+	// the bypass set whenever an MCP bearer is issued, or MCP calls ride the
+	// envoy allowlist (which has no hub route) and 403 EGRESS_HOST_NOT_ALLOWED.
+	// The sandbox NetworkPolicy already permits direct pod->hub egress on the
+	// hub port, so this stays inside the enforced egress boundary.
+	if !hasSinkEP || spec.McpToken != "" {
 		noProxyTargets = append(noProxyTargets, spec.HubURL)
 	}
 	for _, raw := range noProxyTargets {
@@ -1046,11 +1058,13 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		// Planner sessions run the issue-drafter instructions. They omit the
 		// github-auth sidecar (no repo write access) and require no analyst
 		// token. Issue #683: they also carry the derived per-session read-only
-		// MCP bearer for the session-hub MCP tools on POST /mcp. The URL names
-		// the internal listener serving /mcp — the same host the sandbox uses
-		// for /internal/* ingest (no envoy egress allowlist change); on
-		// single-listener deployments it equals SESSION_HUB_URL. The bearer
-		// rides the per-session Secret via SecretKeyRef (no new cloud creds).
+		// MCP bearer for the session-hub MCP tools on POST /mcp. Unlike
+		// /internal/* ingest, which rides the loopback /session-sink hop in
+		// EGR-14a sink mode, MCP is dialed directly at spec.HubURL, so the hub
+		// host is kept in NO_PROXY whenever this token is issued (see
+		// noProxyTargets above); the sandbox NetworkPolicy already allows
+		// direct pod->hub egress. The bearer rides the per-session Secret via
+		// SecretKeyRef (no new cloud creds).
 		// Legacy mode (no SESSION_TOKEN_SIGNING_KEY) issues no MCP token and
 		// BuildTokenSecret stores no "mcp-token" key: gate the pair on a
 		// non-empty token (LocalSpawner and pi-sessiond parity), else the
