@@ -27,6 +27,11 @@ Helm OCI chart. See README.md for full architecture.
 - `just check` — fmt-check, vet, build, `go test -race -shuffle=on`, UI tests.
   This is what CI and every agent workflow verify with.
 - `just test-ui` — `node --test ui/app.test.mjs`
+- **Do not run `npm install`, `npm ci`, `npx`, or `cd site && npm run build`**
+  inside agent runners (`registry.npmjs.org` is intentionally blocked on agent
+  runners; VitePress builds run in `.github/workflows/pages.yml` — verify
+  `site/` locally with `node --test site/tutorials.test.mjs`, which
+  `just check` already runs).
 - `just dev` — local session-hub + LocalSpawner + pi-sessiond with fake-pi
 - CI bot PRs cannot push `.github/workflows/**` or `CODEOWNERS`
 
