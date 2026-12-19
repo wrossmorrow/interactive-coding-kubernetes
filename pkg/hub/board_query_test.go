@@ -319,6 +319,127 @@ func TestBoardQueryPagination(t *testing.T) {
 	}
 }
 
+// TestBoardQueryArchivedOnlyDefault documents the intentional server-side
+// divergence from the UI's default views (issue #714): a card whose sessions
+// are all archived is NOT hidden by the state buckets — it lands in the
+// bucket its issue/PR/session status dictates and counts toward total_cards,
+// keeping open+closed an exact partition.
+func TestBoardQueryArchivedOnlyDefault(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seed := func(id string, issue, pr int, status sessions.Status, archived bool) {
+		seedBoardMeta(t, store, sessions.Metadata{
+			SessionID: id, Repo: "o/r", SessionKind: sessions.KindPlanner,
+			Status: status, UpdatedAt: nowISO(), IssueNumber: issue, PRNumber: pr,
+			Archived: archived,
+		})
+	}
+	// All-archived card on an open issue → state=open by default. The issue
+	// object arrives via the per-repo open-issues cache (archived-only cards
+	// are skipped by the GitHub poller, so FetchIssue never runs for them).
+	seed("sess-a1", 31, 0, sessions.StatusClosed, true)
+	seed("sess-a2", 31, 0, sessions.StatusClosed, true)
+	// All-archived card with no GitHub objects at all → state=closed by
+	// default (no live sessions means the card counts as closed).
+	seed("sess-b1", 32, 0, sessions.StatusClosed, true)
+	srv := newQueryTestServer(t, store, nil, func(f *fakeBoardFetcher) {
+		f.openIssues["o/r"] = []hub.IssueInfo{{Number: 31, State: "open", HTMLURL: "https://example/31"}}
+	})
+
+	all := boardQueryGet(t, srv, "")
+	if all.TotalCards != 2 {
+		t.Fatalf("default total_cards = %d, want 2 (archived-only cards count)", all.TotalCards)
+	}
+	open := boardQueryGet(t, srv, "?state=open")
+	if got, want := boardQueryCardKeys(open.Cards), []int{31}; !equalInts(got, want) {
+		t.Fatalf("state=open cards = %v, want %v (all-archived card lands in its status bucket)", got, want)
+	}
+	closed := boardQueryGet(t, srv, "?state=closed")
+	if got, want := boardQueryCardKeys(closed.Cards), []int{32}; !equalInts(got, want) {
+		t.Fatalf("state=closed cards = %v, want %v", got, want)
+	}
+}
+
+// TestBoardQueryIncludeArchivedFalse covers the opt-in include_archived=false
+// parameter: archived-only cards drop from cards/total_cards/has_more,
+// mixed cards (one live + one archived session) are kept, the state buckets
+// still partition the reduced set exactly, and any other value keeps the
+// default behavior byte-compatible.
+func TestBoardQueryIncludeArchivedFalse(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seed := func(id string, issue, pr int, status sessions.Status, archived bool) {
+		seedBoardMeta(t, store, sessions.Metadata{
+			SessionID: id, Repo: "o/r", SessionKind: sessions.KindPlanner,
+			Status: status, UpdatedAt: nowISO(), IssueNumber: issue, PRNumber: pr,
+			Archived: archived,
+		})
+	}
+	// Archived-only, open issue: dropped under include_archived=false.
+	seed("sess-a1", 31, 0, sessions.StatusClosed, true)
+	seed("sess-a2", 31, 0, sessions.StatusClosed, true)
+	// Mixed: one live needs-attention + one archived session → kept (open).
+	seed("sess-m1", 41, 0, sessions.StatusNeedsAttention, false)
+	seed("sess-m2", 41, 0, sessions.StatusClosed, true)
+	// Live closed card: kept (closed).
+	seed("sess-c1", 42, 0, sessions.StatusClosed, false)
+	srv := newQueryTestServer(t, store, nil, func(f *fakeBoardFetcher) {
+		// Card 31 (archived-only) reaches the open bucket via the open-issues
+		// cache; the live cards 41/42 poll their issues normally.
+		f.openIssues["o/r"] = []hub.IssueInfo{{Number: 31, State: "open", HTMLURL: "https://example/31"}}
+		f.issues["o/r#41"] = &hub.IssueInfo{Number: 41, State: "open", HTMLURL: "https://example/41"}
+		f.issues["o/r#42"] = &hub.IssueInfo{Number: 42, State: "closed", HTMLURL: "https://example/42"}
+	})
+
+	// include_archived=false drops the archived-only card.
+	hidden := boardQueryGet(t, srv, "?include_archived=false")
+	if got, want := boardQueryCardKeys(hidden.Cards), []int{41, 42}; !equalInts(got, want) {
+		t.Fatalf("include_archived=false cards = %v, want %v (mixed card kept)", got, want)
+	}
+	if hidden.TotalCards != 2 || hidden.HasMore {
+		t.Fatalf("include_archived=false total_cards=%d has_more=%v, want 2/false", hidden.TotalCards, hidden.HasMore)
+	}
+
+	// Other values keep the default full board (byte-compatible no-params
+	// behavior).
+	for _, v := range []string{"true", "bogus", "0", ""} {
+		resp := boardQueryGet(t, srv, "?include_archived="+v)
+		if resp.TotalCards != 3 || len(resp.Cards) != 3 {
+			t.Fatalf("include_archived=%q = %d cards, total %d, want the full 3-card board", v, len(resp.Cards), resp.TotalCards)
+		}
+	}
+
+	// open+closed still partition the reduced set exactly.
+	open := boardQueryGet(t, srv, "?include_archived=false&state=open")
+	if got, want := boardQueryCardKeys(open.Cards), []int{41}; !equalInts(got, want) {
+		t.Fatalf("reduced state=open cards = %v, want %v", got, want)
+	}
+	if open.TotalCards != 1 {
+		t.Fatalf("reduced state=open total_cards = %d, want 1", open.TotalCards)
+	}
+	closed := boardQueryGet(t, srv, "?include_archived=false&state=closed")
+	if got, want := boardQueryCardKeys(closed.Cards), []int{42}; !equalInts(got, want) {
+		t.Fatalf("reduced state=closed cards = %v, want %v", got, want)
+	}
+	if closed.TotalCards != 1 {
+		t.Fatalf("reduced state=closed total_cards = %d, want 1", closed.TotalCards)
+	}
+
+	// has_more reflects the reduced total_cards.
+	paged := boardQueryGet(t, srv, "?include_archived=false&limit=1")
+	if len(paged.Cards) != 1 || paged.TotalCards != 2 || !paged.HasMore {
+		t.Fatalf("reduced limit=1 = %d cards, total %d, has_more %v, want 1/2/true", len(paged.Cards), paged.TotalCards, paged.HasMore)
+	}
+	last := boardQueryGet(t, srv, "?include_archived=false&limit=1&offset=1")
+	if len(last.Cards) != 1 || last.TotalCards != 2 || last.HasMore {
+		t.Fatalf("reduced limit=1&offset=1 = %d cards, total %d, has_more %v, want 1/2/false", len(last.Cards), last.TotalCards, last.HasMore)
+	}
+	beyond := boardQueryGet(t, srv, "?include_archived=false&offset=5")
+	if len(beyond.Cards) != 0 || beyond.TotalCards != 2 || beyond.HasMore {
+		t.Fatalf("reduced offset=5 = %+v, want empty page, total 2, has_more false", beyond)
+	}
+}
+
 // TestBoardQueryNoParams pins the additive contract: without query
 // parameters the response is the unchanged full board with
 // total_cards == len(cards) and has_more == false, and both fields are

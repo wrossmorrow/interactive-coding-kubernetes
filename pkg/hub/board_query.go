@@ -35,11 +35,15 @@ type boardQuery struct {
 	limit    int
 	offset   int
 	hasLimit bool
+	// includeArchived reports whether archived-only cards stay in the
+	// response. It is true unless include_archived=false was passed
+	// explicitly (issue #714); any other value leaves the default unchanged.
+	includeArchived bool
 }
 
 // parseBoardQuery extracts and normalizes the board query parameters.
 func parseBoardQuery(r *http.Request) boardQuery {
-	q := boardQuery{state: "all"}
+	q := boardQuery{state: "all", includeArchived: true}
 	// repo: an invalid value (not an owner/repo slug) is ignored, same as
 	// unset — the route never errors on query params.
 	if repo := strings.TrimSpace(r.URL.Query().Get("repo")); repo != "" && validBoardRepo(repo) {
@@ -61,6 +65,12 @@ func parseBoardQuery(r *http.Request) boardQuery {
 	// yields an empty page via paginateBoardCards, not an error.
 	if n, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("offset"))); err == nil && n > 0 {
 		q.offset = n
+	}
+	// include_archived: only an explicit "false" (case-insensitive) opts
+	// into hiding archived-only cards; unset or any other value keeps the
+	// default full-board behavior (issue #714).
+	if v := strings.TrimSpace(r.URL.Query().Get("include_archived")); strings.EqualFold(v, "false") {
+		q.includeArchived = false
 	}
 	return q
 }
@@ -141,6 +151,12 @@ func boardCardPRNumber(card BoardCard) int {
 // or its issue is open, or its PR exists and is open/unmerged. A PR (or
 // issue) without a GitHub object counts as open unless the card is otherwise
 // closed (every live session closed) — boardPROpen/boardIssueOpen semantics.
+// It mirrors the open/closed predicate only, NOT the UI's default-view
+// hiding of cards whose sessions are all archived: such cards are not hidden
+// here, they fall into whichever bucket their issue/PR/session status
+// dictates and count toward total_cards, preserving the exact open+closed
+// partition and stable paginated totals. Clients that need UI parity must
+// hide archived-only cards client-side or pass include_archived=false.
 func boardCardOpenActive(card BoardCard) bool {
 	active := false
 	closedCard := true
@@ -194,7 +210,11 @@ func boardCardMatchesState(card BoardCard, state string) bool {
 }
 
 // filterBoardCardsByState keeps the cards matching the requested state
-// bucket ("open"/"closed"); "all" returns the input unchanged.
+// bucket ("open"/"closed"); "all" returns the input unchanged. Unlike the
+// UI's default views, cards whose sessions are all archived are NOT hidden
+// here — they land in whichever bucket their issue/PR/session status
+// dictates and count toward total_cards, keeping open+closed an exact
+// partition with stable paginated totals (see boardCardOpenActive).
 func filterBoardCardsByState(cards []BoardCard, state string) []BoardCard {
 	if state != "open" && state != "closed" {
 		return cards
@@ -204,6 +224,35 @@ func filterBoardCardsByState(cards []BoardCard, state string) []BoardCard {
 		if boardCardMatchesState(c, state) {
 			out = append(out, c)
 		}
+	}
+	return out
+}
+
+// boardCardHasLiveSession reports whether the card has at least one
+// non-archived (live) session, mirroring the UI's cardHasLiveSession
+// (ui/static/board.js).
+func boardCardHasLiveSession(card BoardCard) bool {
+	for _, s := range card.Sessions {
+		if !s.Archived {
+			return true
+		}
+	}
+	return false
+}
+
+// filterBoardCardsHideArchivedOnly drops the archived-only cards — those
+// with at least one session and no live (non-archived) session — the same
+// predicate the UI's cardMatchesState pre-filter applies in every default
+// view (issue #714). Applied server-side only for include_archived=false;
+// the default response keeps these cards so open+closed stays an exact
+// partition with stable totals.
+func filterBoardCardsHideArchivedOnly(cards []BoardCard) []BoardCard {
+	out := make([]BoardCard, 0, len(cards))
+	for _, c := range cards {
+		if len(c.Sessions) > 0 && !boardCardHasLiveSession(c) {
+			continue
+		}
+		out = append(out, c)
 	}
 	return out
 }

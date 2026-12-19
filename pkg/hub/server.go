@@ -1153,9 +1153,15 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		deployments = filterRepoKeyedMap(deployments, query.repo)
 	}
 	// state= partitions the cards into the UI's coarse open/closed buckets;
+	// include_archived=false drops the archived-only cards (the UI's
+	// default-view pre-filter, issue #714) before pagination so totals and
+	// has_more stay consistent with the returned set;
 	// limit=/offset= paginate the filtered slice and report total_cards /
 	// has_more so SSE-triggered refetches can render one page at a time.
 	cards = filterBoardCardsByState(cards, query.state)
+	if !query.includeArchived {
+		cards = filterBoardCardsHideArchivedOnly(cards)
+	}
 	page, totalCards, hasMore := paginateBoardCards(cards, query)
 	writeJSON(w, http.StatusOK, boardResponse{
 		GeneratedAt:      time.Now().UTC().Format(time.RFC3339),
