@@ -170,7 +170,7 @@ Slack (`pkg/hub/slackbot`):
 - **Reaction-based submission** on planner draft messages (needs the
   Slack app's `reactions:read` scope): the default map
   `+1=create-issue, white_check_mark=create-and-solve,
-  x=-1=request-feedback` (override with `SLACK_REACTION_ACTIONS`, bare
+  x=request-feedback, -1=request-feedback` (override with `SLACK_REACTION_ACTIONS`, bare
   shortcodes, fixed action enum) means a 👍 on a draft creates that
   issue, a ✅ creates it **and** starts solving it, and ✖/👎 ask the
   planner session to request details. Reaction users are authorized the
