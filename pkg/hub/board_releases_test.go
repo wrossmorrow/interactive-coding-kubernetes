@@ -1822,3 +1822,126 @@ func TestBoardReleaseOutOfOrderTagPushInvalidatesChips(t *testing.T) {
 		t.Fatalf("release = %q, want v0.9.0 (chip downgrades to the out-of-order older tag)", got)
 	}
 }
+
+func TestBoardReleaseWindowEvictionPreservesResolvedChips(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-1", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 1})
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-2", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 2})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#1"] = &hub.PullInfo{Number: 1, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "m1", Base: "main"}
+	fetcher.pulls["o/r#2"] = &hub.PullInfo{Number: 2, State: "merged", Merged: true, MergedAt: "2026-08-02T10:00:00Z", MergeCommitSHA: "m2", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v0.0.3", Name: "v0.0.3"}, {Tag: "v0.0.2", Name: "v0.0.2"}, {Tag: "v0.0.1", Name: "v0.0.1"}}
+	fetcher.compares["o/r#m1#v0.0.1"] = 0
+	fetcher.compares["o/r#m2#v0.0.1"] = 1
+	fetcher.compares["o/r#m2#v0.0.2"] = 1
+	fetcher.compares["o/r#m2#v0.0.3"] = 1
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	// Roll the window forward: v0.0.4 added at front, v0.0.1 evicted off tail.
+	beforeM1 := fetcher.callsFor("compare:o/r#m1#")
+	delete(fetcher.tegs, "tags:o/r")
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v0.0.4", Name: "v0.0.4"}, {Tag: "v0.0.3", Name: "v0.0.3"}, {Tag: "v0.0.2", Name: "v0.0.2"}}
+	fetcher.compares["o/r#m2#v0.0.4"] = 0
+	w.PollOnce(context.Background())
+
+	if got := fetcher.callsFor("compare:o/r#m1#") - beforeM1; got != 0 {
+		t.Fatalf("resolved PR #1 issued %d compare calls on tail window eviction, want 0", got)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	var resp struct {
+		Cards []struct {
+			PRNum   int `json:"pr_number"`
+			Release *struct {
+				Tag string `json:"tag"`
+			} `json:"release"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	got := map[int]string{}
+	for _, c := range resp.Cards {
+		if c.Release != nil {
+			got[c.PRNum] = c.Release.Tag
+		}
+	}
+	if got[1] != "v0.0.1" || got[2] != "v0.0.4" {
+		t.Fatalf("release chips = %+v, want {1:v0.0.1, 2:v0.0.4}", got)
+	}
+}
+
+func TestBoardReleaseProbeBudgetDoesNotRefillAcrossSweeps(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	for j := 1; j <= 20; j++ {
+		seedBoardMeta(t, store, sessions.Metadata{SessionID: fmt.Sprintf("sess-b-%d", j), Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: j})
+	}
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	var tags []hub.BoardRelease
+	for i := 0; i < 60; i++ {
+		tag := fmt.Sprintf("2025%04d", 60-i)
+		tags = append(tags, hub.BoardRelease{Tag: tag, Name: tag})
+	}
+	fetcher.tags["o/r"] = tags
+	for j := 1; j <= 20; j++ {
+		sha := fmt.Sprintf("m-%d", j)
+		fetcher.pulls[fmt.Sprintf("o/r#%d", j)] = &hub.PullInfo{Number: j, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: sha, Base: "main"}
+		for _, tg := range tags {
+			fetcher.compares[fmt.Sprintf("o/r#%s#%s", sha, tg.Tag)] = 1
+		}
+	}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	first := fetcher.callsFor("compare:")
+	if first != 1000 {
+		t.Fatalf("first sweep compares = %d, want ceiling 1000", first)
+	}
+	w.PollOnce(context.Background())
+	if second := fetcher.callsFor("compare:"); second != first {
+		t.Fatalf("second sweep refilled budget: compares %d -> %d, want no additional compares", first, second)
+	}
+}
+
+func TestBoardReleaseSkipsTagsPublishedBeforeMerge(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-ts", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 77})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#77"] = &hub.PullInfo{Number: 77, State: "merged", Merged: true, MergedAt: "2026-12-19T12:00:00Z", MergeCommitSHA: "m77", Base: "main"}
+	var tags []hub.BoardRelease
+	tags = append(tags, hub.BoardRelease{Tag: "v0.0.51", Name: "v0.0.51", PublishedAt: "2026-12-19T13:00:00Z"})
+	fetcher.compares["o/r#m77#v0.0.51"] = 0
+	for i := 50; i >= 1; i-- {
+		tag := fmt.Sprintf("v0.0.%d", i)
+		ts := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Hour).Format(time.RFC3339)
+		tags = append(tags, hub.BoardRelease{Tag: tag, Name: tag, PublishedAt: ts})
+		fetcher.compares["o/r#m77#"+tag] = 5
+	}
+	fetcher.tags["o/r"] = tags
+
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	if got := fetcher.callsFor("compare:"); got != 1 {
+		t.Fatalf("compare calls = %d, want 1 (50 tags published >1h before merge must be skipped)", got)
+	}
+}
