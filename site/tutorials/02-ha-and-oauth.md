@@ -43,6 +43,43 @@ Behavior:
   their own bearer tokens.
 - An unknown `auth.mode` is rejected at startup and fails closed.
 
+### Repo-scope RBAC: per-user GitHub permissions
+
+For multi-user hubs where users see different repos, turn on
+`--auth-repo-scope` (env `SESSION_AUTH_REPO_SCOPE`). The hub then gates
+the browser-facing `/api` + SSE surfaces on the caller's GitHub
+permission (**read**/write) on the target repo, makes the cluster-wide
+surfaces (`GET /api/k8s-events`, `GET /api/egress-grants`) admin-only,
+and enforces the same permissions on the inbound Slack command listener
+per `SLACK_USER_MAP` GitHub login.
+
+Prerequisites, enforced at startup:
+
+- `--auth-mode=proxy-headers` (or `--role=ingestor` in the split
+  topology below, which serves no browser traffic and takes repo-scope
+  identities from `--slack-user-map` instead).
+- The GitHub App token provider, with **'Members: read'** permission for
+  collaborator lookups. Missing permission **fails closed deny-all**.
+- Default `false` is unchanged behavior with zero GitHub permission
+  calls — enabling it adds them.
+
+`SESSION_AUTH_ADMIN_USERS` (flag `--auth-admin-users`) lists
+comma-separated GitHub logins that keep the admin escapes: read/write of
+repo-less sessions they did not create, plus the admin-only surfaces
+listed above. `SLACK_USER_MAP` (flag `--slack-user-map`, e.g.
+`U0123ABC:alice,U0456DEF:bob`) maps Slack member IDs to GitHub logins —
+required for repo-scope enforcement on the Slack listener and for
+`@login` attribution on `/solve`/`/fix`; malformed entries fail startup.
+
+### Split topology note
+
+The `--role=ingestor` / `--role=web` split keeps one webhook-ingesting
+tier and separates browser traffic onto web replicas (`--role=web`
+reverse-proxies `POST /webhooks/github` to the ingestor via
+`--ingestor-url`). Repo-scope RBAC applies on the web tier; the
+ingestor tier is exempt from the proxy-headers prerequisite because it
+serves no browser routes.
+
 ## 2. Durable archive + Postgres state, 2 hub replicas
 
 ```yaml
