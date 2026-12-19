@@ -194,6 +194,13 @@ type Config struct {
 	// with the raw upstream error. Nil = no existence check (the failed
 	// create stays retriable).
 	ReleaseExists func(ctx context.Context, token, repo, tag string) bool
+	// ReleasePublisher publishes the release_created hub event after a
+	// successful !release cut (issue #685): wired to
+	// hub.Server.PublishReleaseCreated with the audit session id and
+	// origin "slack", so the hub event stream records the cut and the
+	// notifier threads/skips it like any other release_created event. Nil =
+	// no publication (the in-thread confirmation is unchanged).
+	ReleasePublisher func(repo, tag, htmlURL, sessionID, origin string)
 	// Natural-language submit-intent routing (issue #595): LLMEndpoint is
 	// an OpenAI-compatible base URL (…/v1; /chat/completions is appended)
 	// and LLMModel the model name; LLMToken is a bearer secret (never
@@ -248,12 +255,15 @@ type Listener struct {
 	// consulted after a failed create to recognize a lost-response cut
 	// (issue #684 review). Nil = no check (a failed create stays retriable).
 	releaseExists func(ctx context.Context, token, repo, tag string) bool
-	publicURL     string
-	threads       notify.ThreadStore
-	dispatch      Dispatcher
-	autoResume    bool
-	tokens        TokenProvider
-	drafts        DraftSubmitter
+	// releasePublisher publishes the release_created hub event after a
+	// successful !release cut (issue #685); nil = no publication.
+	releasePublisher func(repo, tag, htmlURL, sessionID, origin string)
+	publicURL        string
+	threads          notify.ThreadStore
+	dispatch         Dispatcher
+	autoResume       bool
+	tokens           TokenProvider
+	drafts           DraftSubmitter
 	// reactionActions maps Slack reaction shortcodes to the wired reaction
 	// actions (issue #656); written once in New, read-only after.
 	reactionActions map[string]string
@@ -431,6 +441,7 @@ func New(cfg Config) (*Listener, error) {
 		auditReleaseTarget: cfg.AuditReleaseTarget,
 		releaseCreator:     cfg.ReleaseCreator,
 		releaseExists:      cfg.ReleaseExists,
+		releasePublisher:   cfg.ReleasePublisher,
 		reactionActions:    reactionActions,
 		publicURL:          strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		threads:            threads,

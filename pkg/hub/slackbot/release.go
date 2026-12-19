@@ -259,6 +259,14 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 			l.releaseMu.Lock()
 			l.releaseCuts[cutKey] = releaseCutEntry{at: now, done: true}
 			l.releaseMu.Unlock()
+			// Deliberately publish the event (#691 review): the release exists
+			// upstream, so leaving the event log without a record would silently
+			// miss a cut. Origin "slack" keeps the notifier from re-posting (the
+			// reply below is the confirmation); html_url is left empty because
+			// the create response was lost and the URL is unknown.
+			if l.releasePublisher != nil {
+				l.releasePublisher(repo, tag, "", key, "slack")
+			}
 			l.postReleaseReply(ctx, channel, threadTS, "✅ Already cut release "+slackEscape(tag))
 			return
 		}
@@ -280,6 +288,13 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 	l.releaseMu.Lock()
 	l.releaseCuts[cutKey] = releaseCutEntry{at: now, url: release.HTMLURL, done: true}
 	l.releaseMu.Unlock()
+	// Announce the cut on the hub event stream (issue #685) with the audit
+	// session id (the thread key resolved to a session above) and origin
+	// "slack": the notifier records the event but skips re-posting it,
+	// because the in-thread reply below is already the confirmation.
+	if l.releasePublisher != nil {
+		l.releasePublisher(repo, tagName, release.HTMLURL, key, "slack")
+	}
 	l.postReleaseReply(ctx, channel, threadTS, msg)
 }
 

@@ -234,6 +234,46 @@ func TestBangReleaseExplicitTag(t *testing.T) {
 	}
 }
 
+// TestBangReleasePublishesReleaseCreated (issue #685): a successful !release
+// cut publishes the release_created hub event through the ReleasePublisher
+// seam with the audit session id and origin "slack" (the notifier records
+// the event but skips re-posting the already-confirmed in-thread reply);
+// a repeat handled from the ledger does NOT republish.
+func TestBangReleasePublishesReleaseCreated(t *testing.T) {
+	h := newReleaseHarness(t, "U1:alice", &fakeAuthorizer{perm: hub.PermWrite, ok: true}, &fakeTokens{token: "ghs_test"}, nil, nil)
+	type pubCall struct{ repo, tag, url, session, origin string }
+	var mu sync.Mutex
+	var calls []pubCall
+	h.l.releasePublisher = func(repo, tag, htmlURL, sessionID, origin string) {
+		mu.Lock()
+		calls = append(calls, pubCall{repo, tag, htmlURL, sessionID, origin})
+		mu.Unlock()
+	}
+	h.message(t, "e-rel-pub", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Cut release v9.9.9")
+	waitFor(t, "release_created publish", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(calls) == 1
+	})
+	mu.Lock()
+	c := calls[0]
+	mu.Unlock()
+	want := pubCall{"o/r", "v9.9.9", "https://github.com/o/r/releases/tag/v9.9.9", "sess-audit", "slack"}
+	if c != want {
+		t.Fatalf("published %+v, want %+v", c, want)
+	}
+	// Repeat within the ledger window: the idempotent reply lands, no
+	// second publish.
+	h.message(t, "e-rel-pub-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 {
+		t.Fatalf("repeat !release published %d release_created events, want 1", len(calls))
+	}
+}
+
 // TestBangReleaseNextPatchBump: with no explicit tag the next patch bump is
 // derived from LatestTag ("v1.2.3-rc.1" -> "v1.2.4", pre-release suffix
 // dropped, "v" prefix preserved).
@@ -511,6 +551,41 @@ func TestBangReleaseLostResponseRecognized(t *testing.T) {
 	}
 	if len(checked) != 1 || checked[0] != "o/r|v9.9.9" {
 		t.Fatalf("releaseExists checks = %v, want one o/r|v9.9.9 lookup", checked)
+	}
+}
+
+// TestBangReleaseLostResponsePublishesReleaseCreated: on the lost-response
+// recovery path (create failed but the release exists upstream, #691 review)
+// the hub event log must still record the cut — one release_created publish
+// with origin "slack" and an empty html_url (the create response was lost,
+// so the URL is unknown), alongside the idempotent "Already cut" reply.
+func TestBangReleaseLostResponsePublishesReleaseCreated(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	h.rec.mu.Lock()
+	h.rec.err = errors.New("github api call failed: timeout")
+	h.rec.mu.Unlock()
+	h.l.releaseExists = func(_ context.Context, _, _, _ string) bool { return true }
+	type pubCall struct{ repo, tag, url, session, origin string }
+	var mu sync.Mutex
+	var calls []pubCall
+	h.l.releasePublisher = func(repo, tag, htmlURL, sessionID, origin string) {
+		mu.Lock()
+		calls = append(calls, pubCall{repo, tag, htmlURL, sessionID, origin})
+		mu.Unlock()
+	}
+	h.message(t, "e-rel-lost-pub", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
+	waitFor(t, "lost-response release_created publish", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(calls) == 1
+	})
+	mu.Lock()
+	c := calls[0]
+	mu.Unlock()
+	want := pubCall{"o/r", "v9.9.9", "", "sess-audit", "slack"}
+	if c != want {
+		t.Fatalf("published %+v, want %+v", c, want)
 	}
 }
 

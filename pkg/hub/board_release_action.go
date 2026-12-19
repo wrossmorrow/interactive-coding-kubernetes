@@ -3,10 +3,14 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // maxBoardReleaseTagNameBytes is the maximum tag_name length accepted by
@@ -44,6 +48,11 @@ func (s *Server) handleBoardCreateRelease(w http.ResponseWriter, r *http.Request
 		TargetCommitish string `json:"target_commitish"`
 		Prerelease      bool   `json:"prerelease"`
 		Draft           bool   `json:"draft"`
+		// SessionID is the optional audit session the cut was made from
+		// (the UI threads it from openCutReleaseModal, issue #685): it rides
+		// on the release_created event so the Slack notifier can thread the
+		// announcement onto the audit session's thread.
+		SessionID string `json:"session_id"`
 	}
 	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
 		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
@@ -53,6 +62,7 @@ func (s *Server) handleBoardCreateRelease(w http.ResponseWriter, r *http.Request
 	req.TagName = strings.TrimSpace(req.TagName)
 	req.Name = strings.TrimSpace(req.Name)
 	req.TargetCommitish = strings.TrimSpace(req.TargetCommitish)
+	req.SessionID = strings.TrimSpace(req.SessionID)
 	if !validBoardRepo(req.Repo) {
 		boardError(w, http.StatusBadRequest, "invalid repo: want owner/name", id.AccessToken)
 		return
@@ -75,6 +85,25 @@ func (s *Server) handleBoardCreateRelease(w http.ResponseWriter, r *http.Request
 		// Repo-scope write gate (issue #583).
 		return
 	}
+	// Session-write gate on the client-supplied session_id (#691 review):
+	// the id rides on the release_created event and threads the announcement
+	// onto that session's Slack thread, so under enforcement a caller must
+	// hold write on the session, not just on the release repo. Mirrors
+	// handleBoardCreateIssue (unknown session fails open, matching the
+	// fail-open metadata stitching there).
+	if s.enforceAuthz && req.SessionID != "" {
+		meta, err := s.state.Get(r.Context(), req.SessionID)
+		if err != nil {
+			if !errors.Is(err, sessions.ErrNotFound) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session store unavailable"})
+				return
+			}
+		} else if meta != nil {
+			if !s.requireSessionWrite(w, r, meta) {
+				return
+			}
+		}
+	}
 
 	release, err := s.CreateRelease(r.Context(), id.AccessToken, ReleaseRequest{
 		Repo:            req.Repo,
@@ -89,11 +118,59 @@ func (s *Server) handleBoardCreateRelease(w http.ResponseWriter, r *http.Request
 		s.respondBoardGitHubError(w, id.AccessToken, err)
 		return
 	}
+	// Announce the cut on the hub event stream (issue #685), mirroring
+	// publishIssueCreated: fail-open through publishEvent, never blocking
+	// or failing the 201. Tag-only and workflow-dispatch modes emit nothing
+	// (they go through the other handlers) — only a real GitHub Release
+	// fires the event.
+	tagName := release.TagName
+	if strings.TrimSpace(tagName) == "" {
+		tagName = req.TagName
+	}
+	s.publishReleaseCreated(req.Repo, tagName, release.HTMLURL, req.SessionID, "")
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"tag_name": release.TagName,
 		"html_url": release.HTMLURL,
 		"id":       release.ID,
 	})
+}
+
+// publishReleaseCreated publishes the release_created hub event (issue
+// #685) after a successful GitHub Release creation. Mirrors
+// publishIssueCreated: publishing goes through publishEvent (bounded
+// background context, fail-open, logged on error) so it never blocks or
+// fails the caller. sessionID and origin are optional: sessionID (the
+// audit session the cut was made from, when known) lets the Slack notifier
+// thread the announcement onto that session's thread; origin marks a
+// Slack-sourced cut (!release), whose in-thread reply is already the
+// confirmation (the notifier skips delivery for it).
+func (s *Server) publishReleaseCreated(repo, tag, htmlURL, sessionID, origin string) {
+	payload := map[string]any{
+		"type":     "release_created",
+		"repo":     repo,
+		"tag":      tag,
+		"html_url": htmlURL,
+	}
+	if sessionID != "" {
+		payload["session_id"] = sessionID
+	}
+	if origin != "" {
+		payload["origin"] = origin
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	s.publishEvent(events.Event{Type: "release_created", Repo: repo, SessionID: sessionID, Payload: json.RawMessage(b)})
+}
+
+// PublishReleaseCreated publishes the release_created hub event on behalf
+// of the Slack !release path (issue #685): it passes the audit session id
+// and origin "slack" so the notifier threads the announcement onto the
+// audit session's thread and skips re-posting the already-confirmed
+// in-thread reply.
+func (s *Server) PublishReleaseCreated(repo, tag, htmlURL, sessionID, origin string) {
+	s.publishReleaseCreated(repo, tag, htmlURL, sessionID, origin)
 }
 
 // ReleaseRequest is the token-parameterized input of CreateRelease; callers

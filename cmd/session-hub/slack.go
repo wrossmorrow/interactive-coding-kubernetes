@@ -107,6 +107,7 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		DraftSelector:      dispatch,
 		ReleaseCreator:     srv.CreateRelease,
 		ReleaseExists:      srv.ReleaseExists,
+		ReleasePublisher:   srv.PublishReleaseCreated,
 		LatestTag:          func(repo string) (string, bool) { return srv.LatestTag(repo) },
 	})
 	if lerr != nil {

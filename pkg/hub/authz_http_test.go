@@ -1046,6 +1046,100 @@ func TestRepoScopeBoardCreateIssueGuardsTargetSession(t *testing.T) {
 	}
 }
 
+func TestRepoScopeBoardCreateReleaseGuardsTargetSession(t *testing.T) {
+	t.Parallel()
+	var ghReleaseCalls atomic.Int32
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/repos/o/scratch/releases" {
+			ghReleaseCalls.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       1,
+				"tag_name": "v1.0.0",
+				"html_url": "https://example.invalid/o/scratch/releases/tag/v1.0.0",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer gh.Close()
+
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/scratch", PermWrite)
+	s, base := newAuthzTestServer(t, authz)
+	s.githubAPIBaseURL = gh.URL
+
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-victim-repo", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused,
+		Repo: "o/victim", Author: "bob",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-victim-repoless", SessionKind: sessions.KindAnalyst, Status: sessions.StatusPaused,
+		Repo: "", Author: "bob",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-own", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused,
+		Repo: "o/scratch", Author: "alice",
+	})
+
+	postCreateRelease := func(body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, base+"/api/board/releases", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Forwarded-User", "alice")
+		req.Header.Set("X-Forwarded-Access-Token", "tok")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(out)
+	}
+
+	// Cross-repo victim session: 403, no GitHub release created.
+	if code, body := postCreateRelease(`{"repo":"o/scratch","tag_name":"v1.0.0","session_id":"s-victim-repo"}`); code != http.StatusForbidden {
+		t.Fatalf("victim repo session = %d (%s), want 403", code, body)
+	}
+	// Repo-less victim session: 403, no GitHub release created.
+	if code, body := postCreateRelease(`{"repo":"o/scratch","tag_name":"v1.0.0","session_id":"s-victim-repoless"}`); code != http.StatusForbidden {
+		t.Fatalf("victim repo-less session = %d (%s), want 403", code, body)
+	}
+	if ghReleaseCalls.Load() != 0 {
+		t.Fatalf("rejected requests made %d GitHub calls, want 0", ghReleaseCalls.Load())
+	}
+
+	// Unknown session_id: fail open (mirrors handleBoardCreateIssue) and the
+	// release is created without a session link on the event.
+	if code, body := postCreateRelease(`{"repo":"o/scratch","tag_name":"v1.0.0","session_id":"does-not-exist"}`); code != http.StatusCreated {
+		t.Fatalf("unknown session = %d (%s), want 201", code, body)
+	}
+	// Caller's own writable session: succeeds and rides on the event.
+	if code, body := postCreateRelease(`{"repo":"o/scratch","tag_name":"v1.0.0","session_id":"s-own"}`); code != http.StatusCreated {
+		t.Fatalf("own session = %d (%s), want 201", code, body)
+	}
+	if ghReleaseCalls.Load() != 2 {
+		t.Fatalf("GitHub release calls = %d, want 2", ghReleaseCalls.Load())
+	}
+	evs, err := s.EventLog().List(context.Background(), events.EventFilter{Type: "release_created", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 2 {
+		t.Fatalf("release_created events = %d, want 2: %+v", len(evs), evs)
+	}
+	if evs[0].SessionID != "does-not-exist" || evs[1].SessionID != "s-own" {
+		t.Fatalf("event session ids = %q/%q, want does-not-exist/s-own", evs[0].SessionID, evs[1].SessionID)
+	}
+}
+
 func TestRepoScopeSettingsRetargetRepoRequiresTargetWrite(t *testing.T) {
 	t.Parallel()
 	authz := newAuthzFakeAuthorizer()
