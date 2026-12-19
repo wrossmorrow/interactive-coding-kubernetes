@@ -594,10 +594,11 @@ func (s *Server) handleInternalDispatchSubmitTask(w http.ResponseWriter, r *http
 
 // handleInternalDispatchSubmitTasks batch-submits a session's tasks
 // ({mode}, optional task_ids subset) through the web tier, mirroring the
-// batch submit-drafts shape: all submittable tasks when task_ids is absent,
-// the selected subset otherwise (abandoned tasks are never submitted). Zero-task sessions fall back to the legacy
-// transcript submit path inside the pipeline (issue #698); explicit
-// task_ids against a taskless session fail closed instead.
+// batch submit-drafts shape: all submittable tasks when task_ids is absent
+// (or an empty list), the selected subset otherwise (abandoned tasks are
+// never submitted). Zero-task sessions fall back to the legacy transcript
+// submit path inside the pipeline (issue #698); explicit non-empty task_ids
+// against a taskless session fail closed instead.
 func (s *Server) handleInternalDispatchSubmitTasks(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeInternalDispatch(w, r) {
 		return
@@ -614,8 +615,10 @@ func (s *Server) handleInternalDispatchSubmitTasks(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
 		return
 	}
+	// An explicit empty task_ids list behaves like an absent field: submit
+	// every task (matching the documented contract; issue #713 review).
 	var taskIDs []string
-	if req.TaskIDs != nil {
+	if req.TaskIDs != nil && len(*req.TaskIDs) > 0 {
 		taskIDs = *req.TaskIDs
 	}
 	subs, err := s.SubmitTasks(r.Context(), id, req.Mode, taskIDs)

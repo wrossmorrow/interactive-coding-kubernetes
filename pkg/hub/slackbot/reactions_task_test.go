@@ -207,8 +207,9 @@ func TestTaskReactionNilSubmitter(t *testing.T) {
 }
 
 // TestTaskReactionPermWriteDenial: with repo-scope enforcement on, a
-// reactor without PermWrite on the task's repo gets an in-thread denial
-// and the task submitter is never called (same gate as the seam path).
+// reactor without PermWrite on the session's repo (the actual write
+// target) gets an in-thread denial and the task submitter is never called
+// (same gate as the seam path).
 func TestTaskReactionPermWriteDenial(t *testing.T) {
 	az := &fakeAuthorizer{perm: hub.PermNone, ok: false}
 	slack := &slackFake{}
@@ -233,8 +234,79 @@ func TestTaskReactionPermWriteDenial(t *testing.T) {
 	if len(submitter.snapshot()) != 0 {
 		t.Fatalf("denied task reaction called the submitter: %+v", submitter.snapshot())
 	}
-	// The gate resolves the task's own repo (o/r), not the session's.
+	// The gate authorizes on the session's repo (o/r here — the repo the
+	// submit pipeline actually writes to), not the task row's.
 	if got := az.snapshot(); len(got) != 1 || !strings.Contains(got[0], "o/r") {
 		t.Fatalf("authorizer calls = %v, want one on o/r", got)
+	}
+}
+
+// TestTaskReactionAuthorizesOnSessionRepo: when the task row's repo differs
+// from its session's repo, the gate must authorize the SESSION's repo —
+// submitTasksEntry/submitTaskDrafts create the issue in meta.Repo
+// regardless of the task row's repo, so the gate must cover the repo the
+// privileged write actually lands in (issue #713 review).
+func TestTaskReactionAuthorizesOnSessionRepo(t *testing.T) {
+	az := &fakeAuthorizer{perm: hub.PermNone, ok: false}
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	submitter := &fakeTaskSubmitter{}
+	task := taskDraft()
+	task.Repo = "task/repo" // deliberately different from the session's repo
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, newMemThreads(), &fakeTokens{}, "U1", func(c *Config) {
+		c.UserMap = "U1:alice"
+		c.Authorizer = az
+		c.TaskNotifications = &fakeTaskResolver{task: task}
+		c.TaskSubmitter = submitter
+		c.SessionRepo = func(_ context.Context, id string) (string, bool) { return "sess/repo", true }
+	})
+	driveReaction(t, l, "e-task-sessrepo", "+1")
+	waitFor(t, "session-repo denial", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "444.555" && strings.Contains(p.Text, "not authorized for sess/repo") {
+				return true
+			}
+		}
+		return false
+	})
+	if len(submitter.snapshot()) != 0 {
+		t.Fatalf("denied task reaction called the submitter: %+v", submitter.snapshot())
+	}
+	got := az.snapshot()
+	if len(got) != 1 || !strings.Contains(got[0], "sess/repo") {
+		t.Fatalf("authorizer calls = %v, want one on the session repo sess/repo (the write target), not task/repo", got)
+	}
+}
+
+// TestTaskReactionRepoGateFallsBackToTaskRepo: when the session repo cannot
+// be resolved, the gate falls back to the task row's repo (issue #713
+// review fallback direction).
+func TestTaskReactionRepoGateFallsBackToTaskRepo(t *testing.T) {
+	az := &fakeAuthorizer{perm: hub.PermNone, ok: false}
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	submitter := &fakeTaskSubmitter{}
+	task := taskDraft() // Repo "o/r", session sess-9
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, newMemThreads(), &fakeTokens{}, "U1", func(c *Config) {
+		c.UserMap = "U1:alice"
+		c.Authorizer = az
+		c.TaskNotifications = &fakeTaskResolver{task: task}
+		c.TaskSubmitter = submitter
+		c.SessionRepo = func(_ context.Context, id string) (string, bool) { return "", false }
+	})
+	driveReaction(t, l, "e-task-fallbackrepo", "+1")
+	waitFor(t, "task-repo fallback denial", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "444.555" && strings.Contains(p.Text, "not authorized for o/r") {
+				return true
+			}
+		}
+		return false
+	})
+	if len(submitter.snapshot()) != 0 {
+		t.Fatalf("denied task reaction called the submitter: %+v", submitter.snapshot())
+	}
+	if got := az.snapshot(); len(got) != 1 || !strings.Contains(got[0], "o/r") {
+		t.Fatalf("authorizer calls = %v, want one on the task repo o/r", got)
 	}
 }

@@ -216,6 +216,46 @@ func TestHandleBatchSubmitSessionTasksRoute(t *testing.T) {
 	}
 }
 
+// TestHandleBatchSubmitSessionTasksEmptyListSubmitsAll: an explicit empty
+// task_ids list behaves like an absent field and submits every task, per
+// the route's documented contract (issue #713 review — an empty list used
+// to fall through to "no tasks selected for submission" mapped to 502).
+func TestHandleBatchSubmitSessionTasksEmptyListSubmitsAll(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-batch-empty")
+	seedTaskRow(t, tasks, "t-be-1", "sess-batch-empty", "Empty One", "body one")
+	seedTaskRow(t, tasks, "t-be-2", "sess-batch-empty", "Empty Two", "body two")
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+"/api/sessions/sess-batch-empty/tasks/submit", "application/json",
+		strings.NewReader(`{"task_ids":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("empty-list batch submit status = %d, want 200", resp.StatusCode)
+	}
+	var payload struct {
+		Success     bool                     `json:"success"`
+		Submissions []PlannerDraftSubmission `json:"submissions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Success || len(payload.Submissions) != 2 {
+		t.Fatalf("empty-list batch submit payload = %+v, want both tasks submitted", payload)
+	}
+	for _, id := range []string{"t-be-1", "t-be-2"} {
+		if row := getTaskRow(t, tasks, id); row.Status != state.TaskStatusSubmitted || row.ExternalRef == nil {
+			t.Errorf("task %s = %+v, want submitted with external_ref", id, row)
+		}
+	}
+}
+
 // TestTaskByNotificationRoute: the internal receipt-resolution route
 // answers a recorded notification with its task, 404s unknown receipts,
 // and requires the internal dispatch bearer.

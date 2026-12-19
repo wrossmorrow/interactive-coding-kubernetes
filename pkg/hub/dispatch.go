@@ -214,6 +214,7 @@ func submitDraftsHTTPStatus(err error) int {
 		strings.Contains(msg, "out of range"),
 		strings.Contains(msg, "session id is required"),
 		strings.Contains(msg, "no issue-draft drafts found"),
+		strings.Contains(msg, "no tasks selected for submission"),
 		strings.Contains(msg, "no valid repo"):
 		return http.StatusBadRequest
 	default:

@@ -200,8 +200,10 @@ func (s *Server) handleBatchSubmitSessionTasks(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
 		return
 	}
+	// An explicit empty task_ids list behaves like an absent field: submit
+	// every task (the documented contract above; issue #713 review).
 	var taskIDs []string
-	if req.TaskIDs != nil {
+	if req.TaskIDs != nil && len(*req.TaskIDs) > 0 {
 		taskIDs = *req.TaskIDs
 	}
 	subs, err := s.SubmitTasks(r.Context(), id, req.Mode, taskIDs)

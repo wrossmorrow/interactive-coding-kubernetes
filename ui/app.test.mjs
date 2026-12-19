@@ -223,6 +223,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // releaseIssues() resolves it (used to mutate modal state while an issue
   // submit is in flight, issue #269 review).
   let issuesGate = null;
+  // When armed, POST /api/sessions/{id}/tasks/submit awaits its gate until
+  // releaseTaskSubmit() resolves it (used to mutate picker state while a
+  // task-backed submit is in flight, issue #713 review).
+  let taskSubmitGate = null;
   // When armed, POST /api/sessions/{id}/settings awaits its gate until
   // releaseSettings() resolves it (issue #380 review: hold a Link Issue #
   // POST in flight across an SSE board repaint).
@@ -446,6 +450,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ sessionId: meta.session_id, tasks: Array.isArray(plannerTasks) ? plannerTasks : [] });
     }
     if (/^\/api\/sessions\/[^/]+\/tasks\/submit$/.test(url) && method === "POST") {
+      if (taskSubmitGate) await taskSubmitGate.promise;
       if (taskSubmitFail) return { ok: false, status: taskSubmitFail, statusText: "Bad Request", json: async () => ({ success: false, error: taskSubmitFailMsg }) };
       const ids = (body && Array.isArray(body.task_ids)) ? body.task_ids : [];
       return ok({ success: true, submissions: ids.map((id, i) => ({ title: `task ${id}`, issue_number: 41 + i, html_url: `https://github.com/owner/repo/issues/${41 + i}` })) });
@@ -650,6 +655,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!issuesGate) return;
       const g = issuesGate;
       issuesGate = null;
+      g.resolve();
+    },
+    holdTaskSubmit() {
+      if (taskSubmitGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      taskSubmitGate = { promise, resolve };
+    },
+    releaseTaskSubmit() {
+      if (!taskSubmitGate) return;
+      const g = taskSubmitGate;
+      taskSubmitGate = null;
       g.resolve();
     },
     holdSettings() {
@@ -5520,6 +5537,40 @@ test("task-backed drafts: inline title edit is saved via the task update route b
   assert.ok(env.calls.indexOf(editCall) < env.calls.indexOf(submitCall), "edit saved before submit");
   assert.equal(submitCall.body.mode, "solve", "solve checkbox maps to the hub solve mode");
   assert.deepEqual(submitCall.body.task_ids, ["t1"]);
+});
+
+// Regression (issue #713 review): submitTaskBatch snapshots the row index,
+// but markBatchSubmitted wrote batch.submitted at the LIVE activeIndex. If
+// the user clicks another picker row while the edit/submit POSTs are in
+// flight, the chip must key to the row actually submitted and the modal must
+// not auto-advance off the row the user just selected (mirrors the
+// transcript path's staleness guard).
+test("task-backed batch: clicking another picker row mid-POST keys the chip to the submitted row and skips the auto-advance", async () => {
+  const tasks = [
+    { id: "t1", title: "Alpha task", body: "First problem.", status: "draft", external_ref: null },
+    { id: "t2", title: "Beta task", body: "Second problem.", status: "draft", external_ref: null },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" } });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  env.holdTaskSubmit();
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_1/tasks/submit" && c.method === "POST"), { what: "task submit POST in flight" });
+
+  // Click another row while the POST is pending: selectDraftRow moves the
+  // active index and re-fills the shared form fields.
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  rows[1].click();
+  env.releaseTaskSubmit();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open");
+  const rowsAfter = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(rowsAfter[0].classList.contains("submitted"), "the chip lands on the row actually submitted, not the moved-to row");
+  assert.ok(textTree(rowsAfter[0]).includes("✓ #41"), "chip references the submitted task's issue number");
+  assert.ok(!rowsAfter[1].classList.contains("submitted"), "the row the user moved to is not marked submitted");
+  assert.ok(rowsAfter[1].classList.contains("active"), "the user's mid-flight row selection is preserved (no auto-advance)");
+  assert.equal(env.element("#im-title").value, "Beta task", "form fields not overwritten by the stale success path");
 });
 
 test("task-backed drafts: zero tasks fall back to transcript draft parsing (issue #699)", async () => {

@@ -353,20 +353,28 @@ var (
 
 // runTaskReaction acts on one resolved TaskStore task: the same fixed
 // action enum and fail-closed gates as the seam-key path (allowlist already
-// checked in runReaction; PermWrite+ on the task's repo when enforcement is
-// on), but resolved through the durable task row instead of the transcript
-// draft chain. The task id is the identity, so there is no fingerprint
+// checked in runReaction; PermWrite+ on the session's repo — the actual
+// write target — when enforcement is on), but resolved through the durable
+// task row instead of the transcript draft chain. The task id is the identity, so there is no fingerprint
 // re-verification (issue #699): the reacted message can never point at a
 // "stale ordinal" — the receipt names the exact task.
 func (l *Listener) runTaskReaction(ctx context.Context, ev reactionEvent, action string, task *state.Task) {
-	// The task's repo drives the repo-scope gate below; fall back to the
-	// session's repo when the task row carries none (older rows / tests).
-	repo := strings.TrimSpace(task.Repo)
-	if repo == "" && l.sessionRepo != nil && task.PlannerSessionID != "" {
+	// The session's repo drives the repo-scope gate below: submitTasksEntry /
+	// submitTaskDrafts always create the issue in the SESSION's repo
+	// (meta.Repo), so the gate must authorize the repo the privileged write
+	// actually lands in — not the task row's repo (issue #713 review). Fall
+	// back to the task's repo only when the session repo can't be resolved
+	// (older rows / tests).
+	repo := ""
+	if l.sessionRepo != nil && task.PlannerSessionID != "" {
 		repo, _ = l.sessionRepo(ctx, task.PlannerSessionID)
 	}
+	if repo == "" {
+		repo = strings.TrimSpace(task.Repo)
+	}
 	// Repo-scope gate (issue #584/#656): same as the seam-key path — the
-	// reactor needs PermWrite+ on the task's repo when enforcement is on;
+	// reactor needs PermWrite+ on the session's repo (the write target) when
+	// enforcement is on;
 	// with no Authorizer configured enforcement is off and this is skipped.
 	// Fail closed when the repo cannot be resolved.
 	if l.authorizer != nil {

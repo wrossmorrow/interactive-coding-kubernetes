@@ -2398,8 +2398,18 @@ async function submitTaskBatch(batch, i, { solve, queueSolve }) {
   }
   const sub = Array.isArray(data.submissions) ? data.submissions[0] : null;
   if (!sub || sub.issue_number == null) throw new Error("task submission returned no issue");
-  markBatchSubmitted(batch, sub.issue_number, sub.solve ? "solve" : sub.queued ? "queued" : "");
+  // Mark the row actually submitted (i), not the batch's live activeIndex:
+  // the user can click another picker row while the edit/submit POSTs are
+  // in flight, and the chip must key to the submitted row (issue #713
+  // review). refreshDraftBatchState repaints from the batch maps, so it is
+  // safe against the moved selection.
+  batch.submitted.set(i, { n: sub.issue_number, mode: sub.solve ? "solve" : sub.queued ? "queued" : "" });
   refreshDraftBatchState();
+  // Staleness guard (mirrors the transcript path): if the modal was
+  // cancelled and reopened (issueModalBatch reassigned) or the active row
+  // moved mid-POST, skip the auto-advance against the moved activeIndex so
+  // the modal does not yank the user off the row they just selected.
+  if (issueModalBatch !== batch || batch.activeIndex !== i) return sub;
   const next = nextUnsubmittedDraft(batch);
   if (next == null) {
     closeIssueModal(true);
