@@ -544,6 +544,10 @@ func NewServer(cfg Config) *Server {
 			// writer (ingestor / role=all), so there is no cross-replica
 			// delivery to pin (issue #521).
 			ThreadStore: cfg.NotifyThreadStore,
+			// Task-backed draft fan-out (issue #699): the notifier renders
+			// planner draft messages from the hub-owned task rows when the
+			// session has any (nil store = transcript fallback, unchanged).
+			TaskDrafts: cfg.Tasks,
 		})
 		if nerr != nil {
 			log.Printf("hub notifier disabled (config: %v)", nerr)
@@ -738,6 +742,10 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/sessions/{id}/tasks", s.handleInternalDispatchTasks)
 	mux.HandleFunc("POST /internal/tasks/{id}/submit", s.handleInternalDispatchSubmitTask)
 	mux.HandleFunc("POST /internal/sessions/{id}/tasks/submit", s.handleInternalDispatchSubmitTasks)
+	// Notification-receipt resolution (issue #699): the ingestor's Slack
+	// listener resolves a reacted draft message back to its task through
+	// the web tier's task store (same bearer gate).
+	mux.HandleFunc("GET /internal/tasks/by-notification", s.handleInternalTaskByNotification)
 	mux.HandleFunc("GET /internal/analyst/sessions", s.handleAnalystListSessions)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/transcript", s.handleAnalystGetTranscript)
 	mux.HandleFunc("GET /internal/analyst/sessions/{id}/metrics", s.handleAnalystGetMetrics)
@@ -879,6 +887,12 @@ func (s *Server) publicHandler() http.Handler {
 	s.registerRoute(pub, "POST", "/api/sessions", policyRepoWrite, s.handleCreateSession)
 	s.registerRoute(pub, "GET", "/api/sessions/{id}", policyRepoRead, s.handleGetSession)
 	s.registerRoute(pub, "GET", "/api/sessions/{id}/transcript", policyRepoRead, s.handleGetTranscript)
+	// Task-aware planner surface (issue #699): the Submit modal reads the
+	// session's TaskStore tasks (same read auth as the transcript) and
+	// submits/edits them under the session-write gate.
+	s.registerRoute(pub, "GET", "/api/sessions/{id}/tasks", policyRepoRead, s.handleGetSessionTasks)
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/tasks/submit", policySessionWrite, s.handleBatchSubmitSessionTasks)
+	s.registerRoute(pub, "POST", "/api/sessions/{id}/tasks/{task_id}", policySessionWrite, s.handleUpdateSessionTask)
 	s.registerRoute(pub, "GET", "/api/sessions/{id}/metrics", policyRepoRead, s.handleGetMetrics)
 	s.registerRoute(pub, "GET", "/api/sessions/{id}/patch", policyRepoRead, s.handleGetPatch)
 	// Session action endpoints ride the repo-scope write gate (issue #583):

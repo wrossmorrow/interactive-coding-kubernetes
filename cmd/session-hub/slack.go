@@ -105,10 +105,15 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		LLMToken:           strings.TrimSpace(*llmToken),
 		DraftRegistry:      dispatch,
 		DraftSelector:      dispatch,
-		ReleaseCreator:     srv.CreateRelease,
-		ReleaseExists:      srv.ReleaseExists,
-		ReleasePublisher:   srv.PublishReleaseCreated,
-		LatestTag:          func(repo string) (string, bool) { return srv.LatestTag(repo) },
+		// Task-backed reaction resolution + submit (issue #699): the same
+		// DispatchClient surfaces the notifier's task_notifications receipts
+		// (in-process or web-tier HTTP).
+		TaskNotifications: dispatch,
+		TaskSubmitter:     dispatch,
+		ReleaseCreator:    srv.CreateRelease,
+		ReleaseExists:     srv.ReleaseExists,
+		ReleasePublisher:  srv.PublishReleaseCreated,
+		LatestTag:         func(repo string) (string, bool) { return srv.LatestTag(repo) },
 	})
 	if lerr != nil {
 		log.Printf("slackbot disabled (config: %v)", lerr)

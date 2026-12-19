@@ -215,6 +215,15 @@ type Config struct {
 	LLMClient     *http.Client // overrides the classifier client (tests); zero = intentLLMTimeout
 	DraftRegistry PlannerDraftReader
 	DraftSelector DraftSubsetSubmitter
+	// Task-backed reaction resolution (issue #699): TaskNotifications
+	// resolves a reacted Slack draft message back to its hub-owned TaskStore
+	// task through the task_notifications receipts the notifier's task
+	// fan-out records. TaskSubmitter submits one such task. Both are wired
+	// to srv.Dispatch() (*hub.DispatchClient) in cmd/session-hub/slack.go;
+	// TaskNotifications nil = reaction resolution stays on the pre-#699
+	// transcript seam-key path.
+	TaskNotifications TaskNotificationResolver
+	TaskSubmitter     TaskSubmitter
 	// LatestTag resolves a repo's newest known release tag (the same
 	// semver-aware value the board reports; issue #578). Nil or a
 	// ("", false) result leaves /audit on HEAD-scope naming.
@@ -275,11 +284,14 @@ type Listener struct {
 	llmClient     *http.Client
 	draftReader   PlannerDraftReader
 	draftSelector DraftSubsetSubmitter
-	latestTag     func(repo string) (string, bool)
-	chatURL       string // chat.postMessage endpoint
-	openURL       string // apps.connections.open endpoint
-	githubURL     string // GitHub API base (comments are appended)
-	client        *http.Client
+	// Task-backed reaction seams (issue #699); both nil = seam-key path only.
+	taskNotifications TaskNotificationResolver
+	taskSubmitter     TaskSubmitter
+	latestTag         func(repo string) (string, bool)
+	chatURL           string // chat.postMessage endpoint
+	openURL           string // apps.connections.open endpoint
+	githubURL         string // GitHub API base (comments are appended)
+	client            *http.Client
 
 	retryEvery  time.Duration
 	waitTimeout time.Duration
@@ -455,6 +467,8 @@ func New(cfg Config) (*Listener, error) {
 		llmClient:          llmClient,
 		draftReader:        cfg.DraftRegistry,
 		draftSelector:      cfg.DraftSelector,
+		taskNotifications:  cfg.TaskNotifications,
+		taskSubmitter:      cfg.TaskSubmitter,
 		latestTag:          cfg.LatestTag,
 		chatURL:            base + "/chat.postMessage",
 		openURL:            base + "/apps.connections.open",

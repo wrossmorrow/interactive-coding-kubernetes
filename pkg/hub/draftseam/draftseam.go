@@ -100,3 +100,29 @@ func validFingerprint(fp string) bool {
 	}
 	return true
 }
+
+// Task-backed seam keys (issue #699): a TaskStore task's draft message is
+// recorded under "<sessionID>#task:<taskID>" instead of the fingerprinted
+// "#draft:" ordinal key. The task id is the durable identity, so no title
+// fingerprint is needed (the reaction path resolves the task through
+// TaskStore.LookupByNotification, not the ordinal).
+const taskMarker = "#task:"
+
+// TaskKey builds a task-backed seam key for a posted draft message:
+// "<sessionID>#task:<taskID>". The "#" separator keeps the key in the
+// non-session notification-root namespace, exactly like the "#draft:" keys.
+func TaskKey(sessionID, taskID string) string {
+	return sessionID + taskMarker + taskID
+}
+
+// ParseTaskKey splits a task-backed seam key into its session id and task
+// id. Fail closed: anything that is not a canonical task key (including the
+// "#draft:" seam shape and every other notification-root key) reports
+// ok=false and the caller stays inert.
+func ParseTaskKey(key string) (sessionID, taskID string, ok bool) {
+	sessionID, taskID, found := strings.Cut(key, taskMarker)
+	if !found || sessionID == "" || taskID == "" {
+		return "", "", false
+	}
+	return sessionID, taskID, true
+}

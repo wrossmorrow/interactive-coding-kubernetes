@@ -58,6 +58,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
 // Recognized filter tokens (comma-separated configuration surface, e.g.
@@ -181,6 +182,13 @@ type Config struct {
 	// SlackLlmClient overrides the digest LLM client (tests); the default
 	// carries the resolved SlackLlmTimeout and is independent of HTTPClient.
 	SlackLlmClient *http.Client
+	// TaskDrafts is the hub-owned TaskStore view driving the task-backed
+	// planner draft fan-out (issue #699): when set, a planner_turn_end for a
+	// session with tasks renders one "*Draft i/N*" message per Task row
+	// (title + external_depends_on, chat.update'd in place on re-render)
+	// instead of parsing the transcript's HTML draft blocks. Nil (or a
+	// zero-task session) keeps the transcript-parsing fan-out unchanged.
+	TaskDrafts TaskDraftSource
 }
 
 // Notifier subscribes to the hub event log and delivers filtered events to
@@ -202,7 +210,8 @@ type Notifier struct {
 	retryDelay time.Duration
 	now        func() time.Time
 	threads    ThreadStore
-	summaries  *rootSummary // /plan root live summary state (issue #574)
+	tasks      TaskDraftSource // hub-owned TaskStore view (issue #699); nil = transcript fan-out only
+	summaries  *rootSummary    // /plan root live summary state (issue #574)
 	// horizon anchors the alert path against the replay (issue #597
 	// review): the newest event ID present when this process started
 	// ("" = unknown/not captured). Post-cursor Subscribe replays every
@@ -354,6 +363,7 @@ func New(cfg Config) (*Notifier, error) {
 		retryDelay: retryDelay,
 		now:        now,
 		threads:    threads,
+		tasks:      cfg.TaskDrafts,
 		summaries:  newRootSummary(),
 		llmURL:     llmURL,
 		llmModel:   llmModel,
@@ -1336,6 +1346,8 @@ func (n *Notifier) markDelivered(key string) {
 // The webhook URL never appears in logs.
 func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key string) bool {
 	var drafts []slackifierDraftFact
+	var taskDrafts []state.Task
+	draftCount := 0
 	if ev.Type == "planner_turn_end" {
 		// Draft fan-out (issue #647): once the overview posts, one compact
 		// message per drafted issue follows as thread replies. Zero drafts
@@ -1345,10 +1357,23 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 		// when the per-draft replies own the title rendering (issue #672
 		// review: the Slackifier digest must not re-list what the fan-out
 		// already renders).
-		drafts = plannerDraftFanOut(f)
+		// Task-backed fan-out (issue #699): the durable TaskStore rows win
+		// over the transcript's HTML draft blocks when the session has any —
+		// same one-message-per-draft shape, keyed on the task id instead of
+		// the fragile draftseam ordinal/fingerprint seam. Zero tasks (or no
+		// store wired) keeps the transcript-parsing fallback.
+		taskDrafts = n.taskList(ctx, f.sessionID)
+		if len(taskDrafts) == 0 {
+			drafts = plannerDraftFanOut(f)
+		}
+		if len(taskDrafts) > 0 {
+			draftCount = len(taskDrafts)
+		} else {
+			draftCount = len(drafts)
+		}
 		// Opt-in stateless LLM digest (issue #595): fail-open, deterministic
 		// render unchanged when disabled or on any LLM failure.
-		f = n.slackifyPlannerTurn(ctx, f, len(drafts) > 0)
+		f = n.slackifyPlannerTurn(ctx, f, draftCount > 0)
 	}
 	// Resolve the threaded state BEFORE rendering (issue #672): deliver is
 	// the single place that knows whether this message replies into an
@@ -1382,7 +1407,7 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			}
 		}
 	}
-	payload := n.slackPayloadFor(ev, f, len(drafts), threaded)
+	payload := n.slackPayloadFor(ev, f, draftCount, threaded)
 	if threaded {
 		payload["thread_ts"] = threadTS
 	}
@@ -1420,6 +1445,11 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 				// messages are "N drafts below" the overview (issue #647).
 				n.postDraftMessages(ctx, key, f, drafts)
 			}
+			if len(taskDrafts) > 0 {
+				// Task-backed fan-out (issue #699): same "after the overview
+				// landed" ordering, rendered from the durable task rows.
+				n.postTaskDraftMessages(ctx, key, f.sessionID, taskDrafts)
+			}
 			return true
 		}
 		if threaded && errors.Is(err, errStaleThread) {
@@ -1434,7 +1464,7 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			attempt-- // loop post-statement restores the counter (safe: threaded is false now, so this branch cannot fire twice)
 			// The re-root posts top-level, so a threaded planner turn gets its
 			// header/footer chrome back (issue #672): re-render unthreaded.
-			payload = n.slackPayloadFor(ev, f, len(drafts), false)
+			payload = n.slackPayloadFor(ev, f, draftCount, false)
 			if body, err = json.Marshal(payload); err != nil {
 				log.Printf("notify: marshal slack payload for %s: %v", ev.Type, err)
 				return false
