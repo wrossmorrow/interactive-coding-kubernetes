@@ -645,6 +645,31 @@ button, input, select { font: inherit; color: inherit; }
 .bchip.warn { color: var(--warning); border-color: var(--warning); }
 .bchip.active { color: var(--accent); border-color: var(--borderAccent); }
 .bchip.dim { color: var(--dim); }
+
+/* ── task lifecycle chips (issue #734): compact TaskStore status pills on
+   Factory session pills, Flow nodes, and the Card Detail planner tasks
+   list. Tones mirror the .bchip palette; abandoned reads dimmed. ── */
+.taskchip {
+  border: 1px solid var(--borderMuted); border-radius: 5px; padding: 0 5px;
+  font-size: 10px; color: var(--muted); letter-spacing: 0.02em; white-space: nowrap;
+}
+.taskchip-submitted, .taskchip-solving { color: var(--accent); border-color: var(--borderAccent); }
+.taskchip-queued, .taskchip-in_review { color: var(--warning); border-color: var(--warning); }
+.taskchip-done { color: var(--success); border-color: var(--success); }
+.taskchip-abandoned { color: var(--dim); }
+
+/* Card Detail planner tasks list (issue #734). */
+.card-detail-tasks { display: flex; flex-direction: column; gap: 6px; }
+.card-detail-tasks-head {
+  font-size: 11px; color: var(--muted); letter-spacing: 0.04em; text-transform: uppercase;
+}
+.card-task-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.card-task-title { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-task-ref { color: var(--muted); }
+/* Abandoned tasks render dimmed (issue #734). */
+.card-task-row.abandoned { opacity: 0.5; }
+.card-task-row.abandoned .card-task-title { text-decoration: line-through; }
+
 .board-line { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
 .board-stats-toggle { display: none; }
 button.board-stats-toggle { cursor: pointer; background: transparent; font: inherit; }

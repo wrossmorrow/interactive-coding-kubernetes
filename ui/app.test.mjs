@@ -2150,6 +2150,117 @@ test("factory board cards roll up session resource summaries", async () => {
   assert.ok(!noneStats.includes("peak"), `no resource segment expected, got: ${noneStats}`);
 });
 
+// ── task status chips (issue #734) ──
+
+// One open-issue card with a planner session + a linked session; the tests
+// arm plannerTasks / plannerTasks:"404" to drive the chip surfaces.
+function taskChipBoard(sessions) {
+  return {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [{
+      repo: "owner/repo",
+      issue_number: 7,
+      issue: { number: 7, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/7" },
+      pr_number: 11,
+      pr: { number: 11, title: "fix the thing", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-7", body: "", changed_files: 1, additions: 2, deletions: 1, html_url: "https://github.com/owner/repo/pull/11", review_state: "" },
+      checks: [],
+      main_build: null,
+      policy: null,
+      sessions,
+      stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+    }],
+  };
+}
+
+const taskChipPlannerSession = { session_id: "sess_p", session_name: "planner-1", session_kind: "planner", status: "active", updated_at: "2025-01-02T00:00:00Z" };
+const taskChipLinkedSession = { session_id: "sess_2", session_name: "worker-1", session_kind: "interactive", status: "active", task_id: "t1", updated_at: "2025-01-02T00:00:00Z" };
+
+test("factory board renders a task status chip for a session with task_id + fetched task", async () => {
+  const tasks = [{ id: "t1", title: "Wire the chip", status: "in_review", external_ref: { provider: "github", number: 7, pr_number: 11, url: "https://github.com/owner/repo/issues/7" } }];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipPlannerSession, taskChipLinkedSession]),
+    plannerTasks: tasks,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "taskchip").length >= 1, { what: "task chip" });
+  // The tasks read targets the planner session that owns the task row.
+  assert.ok(env.calls.some((c) => c.url === "/api/sessions/sess_p/tasks" && c.method === "GET"), "planner tasks fetched");
+  const chip = findChildrenByClass(env.element("#board"), "taskchip")[0];
+  assert.equal(chip.textContent, "in review", "chip shows the humanized lifecycle status");
+  assert.ok(chip.classList.contains("taskchip-in_review"), "status tone class");
+  const aria = chip.getAttribute("aria-label") || "";
+  assert.ok(aria.includes("issue #7") && aria.includes("PR #11"), `aria label carries the external refs, got: ${aria}`);
+  assert.ok(textTree(env.element("#board")).includes("worker-1"), "session pill still renders");
+});
+
+test("factory board renders taskless sessions unchanged (no tasks fetch, no chip)", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([{ session_id: "sess_2", session_name: "worker-1", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z" }]),
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!env.calls.some((c) => /\/tasks$/.test(c.url.split("?")[0])), "no TaskStore fetch for a taskless board");
+  assert.equal(findChildrenByClass(env.element("#board"), "taskchip").length, 0, "no chip without task data");
+  assert.ok(textTree(env.element("#board")).includes("worker-1"), "session renders as before");
+});
+
+test("tasks endpoint 404 renders no task chip and no error (viewer gate)", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipPlannerSession, taskChipLinkedSession]),
+    plannerTasks: "404",
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "tasks fetch" });
+  // Let the refused fetch settle, then assert the chip never appeared and
+  // the board itself did not flip into its error state.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(findChildrenByClass(env.element("#board"), "taskchip").length, 0, "no chip when the API refuses the read");
+  assert.equal(findChildrenByClass(env.element("#board"), "board-error").length, 0, "no board error painted");
+  assert.ok(textTree(env.element("#board")).includes("owner/repo"), "board still renders");
+});
+
+test("card detail lists planner tasks with status, external_ref, and dimmed abandoned rows", async () => {
+  const tasks = [
+    { id: "t1", title: "First task", status: "done", external_ref: { provider: "github", number: 7, pr_number: 11 } },
+    { id: "t2", title: "Dropped task", status: "abandoned" },
+    { id: "t3", title: "Draft task", status: "draft" },
+  ];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipPlannerSession]),
+    plannerTasks: tasks,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  findChildrenByClass(env.element("#board"), "board-card")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail-tasks").length === 1, { what: "planner tasks list" });
+  const box = findChildrenByClass(env.element("#board"), "card-detail-tasks")[0];
+  const text = textTree(box);
+  assert.ok(text.includes("planner tasks"), "section heading");
+  assert.ok(text.includes("First task") && text.includes("Dropped task") && text.includes("Draft task"), `titles listed, got: ${text}`);
+  assert.ok(text.includes("issue #7") && text.includes("PR #11"), `external_ref shown, got: ${text}`);
+  assert.ok(text.includes("done") && text.includes("abandoned") && text.includes("draft"), `statuses shown, got: ${text}`);
+  const abandoned = findChildrenByClass(box, "abandoned");
+  assert.equal(abandoned.length, 1, "exactly one dimmed row");
+  assert.ok(textTree(abandoned[0]).includes("Dropped task"), "the abandoned row is the dropped task");
+});
+
+test("flow view renders task chips on issue/PR nodes (issue #734)", async () => {
+  const tasks = [{ id: "t1", title: "Wire the chip", status: "solving", external_ref: { provider: "github", number: 7, pr_number: 11 } }];
+  const env = await bootApp({
+    storedView: "flow",
+    boardResponse: taskChipBoard([taskChipPlannerSession, taskChipLinkedSession]),
+    plannerTasks: tasks,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "taskchip").length >= 1, { what: "flow task chip" });
+  const chip = findChildrenByClass(env.element("#flow-view"), "taskchip")[0];
+  assert.equal(chip.textContent, "solving");
+  assert.ok((chip.getAttribute("aria-label") || "").includes("issue #7"), "external ref on the aria label");
+});
+
 test("blocked auto-merge chip opens the policy-modal details and closes via button or Escape", async () => {
   const env = await bootApp({ boardResponse: boardRichResponse() });
   env.element("#view-factory").click();
