@@ -215,15 +215,9 @@ type Server struct {
 	eventsMaxTranscriptBytes int64
 	eventsCompactPartEvery   int
 	mcpTokens                []MCPToken
-	// draftGraphMu serializes planner-draft dependency check-and-set
-	// (create_draft/update_draft): the cycle walk in validateMCPDraftDeps
-	// must not interleave with a concurrent SetDependencies commit, or two
-	// parallel update_draft calls on different tasks could jointly commit
-	// a cycle. Held across validation + dependency persistence only.
-	draftGraphMu sync.Mutex
-	allowedHosts map[string]bool
-	tokens       *TokenManager
-	auth         AuthConfig
+	allowedHosts             map[string]bool
+	tokens                   *TokenManager
+	auth                     AuthConfig
 
 	// Repo-scope enforcement (issue #583): authorizer + admin allowlist +
 	// the precomputed enforcement flag (false for nil/AllowAllAuthorizer,

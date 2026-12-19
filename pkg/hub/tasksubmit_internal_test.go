@@ -590,6 +590,47 @@ func TestSubmitTasksSkipsAbandonedDrafts(t *testing.T) {
 	}
 }
 
+// TestSubmitTasksSolveModeAbandonedDepResolves: in solve mode, a task whose
+// only internal dependency is an abandoned draft dispatches immediately —
+// the abandoned draft is never filed, so its title can never enter the
+// resolution map, and treating that as "unsatisfied" would stall the task
+// on a queued-solve label forever (abandonment means do-not-submit: an
+// abandoned blocker imposes no ordering constraint).
+func TestSubmitTasksSolveModeAbandonedDepResolves(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-abandon-dep")
+	seedTaskRow(t, tasks, "task-ad-base", "sess-abandon-dep", "Abandoned base", "## Problem\nA.")
+	seedTaskRow(t, tasks, "task-ad-dep", "sess-abandon-dep", "Dependent", "## Problem\nD.")
+	wireTaskDep(t, tasks, "task-ad-dep", "task-ad-base")
+	abandonTaskRow(t, tasks, "task-ad-base")
+
+	subs, err := srv.SubmitTasks(context.Background(), "sess-abandon-dep", PlannerDraftModeSolve, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 || subs[0].Title != "Dependent" || !subs[0].Solve || subs[0].Queued {
+		t.Fatalf("subs = %+v, want only Dependent solved (abandoned dep must not stall it)", subs)
+	}
+	if len(gh.issues) != 1 || gh.issues[0].Title != "Dependent" {
+		t.Fatalf("issues = %+v, want only Dependent filed", gh.issues)
+	}
+	if n := len(gh.comments[subs[0].IssueNumber]); n != 1 {
+		t.Fatalf("issue #%d got %d comments, want exactly 1 /solve", subs[0].IssueNumber, n)
+	}
+	if len(gh.labels) != 0 {
+		t.Fatalf("labels = %+v, want no queued-solve label (deps satisfied)", gh.labels)
+	}
+	if got := getTaskRow(t, tasks, "task-ad-dep").Status; got != state.TaskStatusSolving {
+		t.Fatalf("dependent status = %q, want solving", got)
+	}
+	ab := getTaskRow(t, tasks, "task-ad-base")
+	if ab.Status != state.TaskStatusAbandoned || ab.ExternalRef != nil {
+		t.Fatalf("abandoned task after solve submit = %+v, want still abandoned with no external_ref", ab)
+	}
+}
+
 // mustListTasks is PlannerTasks with a fatal assertion.
 func mustListTasks(t *testing.T, srv *Server, sessionID string) []state.Task {
 	t.Helper()

@@ -490,9 +490,10 @@ func TestMCPSessionPlannerDraftConcurrentEditNotLost(t *testing.T) {
 
 // Regression for the dependency TOCTOU: two concurrent update_draft calls
 // closing a cycle from opposite ends (X -> deps [Y] and Y -> deps [X]) must
-// not both commit. Dependency validation and SetDependencies are serialized
-// under the hub's draft graph lock, so exactly one edge commits and the
-// other call is rejected as a cycle.
+// not both commit. The cycle walk and dependency replace are serialized by
+// TaskStore.SetDependenciesChecked's store-level lock (a process mutex
+// here; a graph-wide advisory-lock transaction under Postgres), so exactly
+// one edge commits and the other call is rejected as a cycle.
 func TestMCPSessionPlannerDraftConcurrentCycleRejected(t *testing.T) {
 	t.Parallel()
 	tasks := state.NewMemoryTaskStore()

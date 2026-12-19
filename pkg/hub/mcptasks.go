@@ -24,12 +24,6 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
-// mcpTaskDepMaxVisits bounds the reverse-edge walk used for dependency
-// cycle detection: planner sessions hold few tasks, so this is far above
-// any real graph; exhausting it fails closed rather than accepting an
-// unvalidated dependency set.
-const mcpTaskDepMaxVisits = 512
-
 // mcpPlannerDraftScope resolves the (session, repo) scope of the planner
 // draft write tools from the caller token. Only derived per-session tokens
 // qualify; static tokens, a missing task store, or a token that is not
@@ -81,16 +75,17 @@ func validateMCPDraftText(title, body string) error {
 	return nil
 }
 
-// validateMCPDraftDeps validates a proposed depends_on_task_ids set for
-// taskID (empty on create: the new task has no id yet) within sessionID's
-// repo: every id must reference an existing task in the same session and
-// repo, there must be no self-dependency, and no cycles. Returns the
-// de-duplicated, trimmed id list on success.
+// validateMCPDraftDeps validates the shape and ownership of a proposed
+// depends_on_task_ids set for taskID (empty on create: the new task has no
+// id yet) within sessionID's repo: every id must reference an existing task
+// in the same session and repo, and there must be no self-dependency.
+// Returns the de-duplicated, trimmed id list on success.
 //
-// Callers must hold s.draftGraphMu across the validate + SetDependencies
-// sequence: the cycle walk reads the graph as of this moment, so a
-// concurrent unserialized dependency commit could close a cycle between
-// the check and the persist.
+// Cycle detection is NOT here: it lives in TaskStore.SetDependenciesChecked,
+// which runs the cycle walk and the dependency replace atomically under the
+// store's own serialization (a process mutex for MemoryTaskStore, a
+// graph-wide advisory-lock transaction for PostgresTaskStore) — an
+// in-process hub mutex could not serialize the multi-replica case anyway.
 func (s *Server) validateMCPDraftDeps(ctx context.Context, taskID string, deps []string, sessionID, repo string) ([]string, error) {
 	cleaned := make([]string, 0, len(deps))
 	seen := make(map[string]struct{}, len(deps))
@@ -120,37 +115,6 @@ func (s *Server) validateMCPDraftDeps(ctx context.Context, taskID string, deps [
 			return nil, fmt.Errorf("depends_on_task_ids: task %q belongs to another repo", dep)
 		}
 		cleaned = append(cleaned, dep)
-	}
-	// Cycle detection: the new edge taskID -> dep closes a cycle only when
-	// dep already (transitively) depends on taskID — equivalently, when
-	// some dep is reachable from taskID along the reverse (dependent)
-	// edges via ListDependents. Bounded walk; exhausting the budget fails
-	// closed instead of accepting an unvalidated edge set.
-	if taskID != "" && len(cleaned) > 0 {
-		visited := map[string]struct{}{taskID: {}}
-		queue := []string{taskID}
-		visits := 0
-		for len(queue) > 0 {
-			cur := queue[0]
-			queue = queue[1:]
-			visits++
-			if visits > mcpTaskDepMaxVisits {
-				return nil, errors.New("depends_on_task_ids: dependency graph too large to validate for cycles")
-			}
-			dependents, err := s.tasks.ListDependents(ctx, cur)
-			if err != nil {
-				return nil, fmt.Errorf("depends_on_task_ids: %w", err)
-			}
-			for _, d := range dependents {
-				if _, isDep := seen[d.ID]; isDep {
-					return nil, fmt.Errorf("depends_on_task_ids would create a dependency cycle: task %q would depend on %q, which already (transitively) depends on it", taskID, d.ID)
-				}
-				if _, done := visited[d.ID]; !done {
-					visited[d.ID] = struct{}{}
-					queue = append(queue, d.ID)
-				}
-			}
-		}
 	}
 	return cleaned, nil
 }
@@ -197,12 +161,6 @@ func (s *Server) mcpCreateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 	if err := validateMCPDraftText(args.Title, args.Body); err != nil {
 		return mcpErrorResult(err.Error())
 	}
-	// Serialize the dependency check-and-set under draftGraphMu: the cycle
-	// walk plus CreateTask + SetDependencies must commit as one unit, or a
-	// concurrent update_draft on another task could interleave with it and
-	// jointly close a dependency cycle.
-	s.draftGraphMu.Lock()
-	defer s.draftGraphMu.Unlock()
 	deps, err := s.validateMCPDraftDeps(ctx, "", args.Deps, sessionID, repo)
 	if err != nil {
 		return mcpErrorResult(err.Error())
@@ -218,7 +176,10 @@ func (s *Server) mcpCreateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 		return mcpErrorResult("create draft: " + err.Error())
 	}
 	if len(deps) > 0 {
-		if err := s.tasks.SetDependencies(ctx, t.ID, deps); err != nil {
+		// SetDependenciesChecked commits the existence check, cycle walk, and
+		// dependency replace as one atomic store-level unit (safe across
+		// replicas — no hub-side lock needed).
+		if err := s.tasks.SetDependenciesChecked(ctx, t.ID, deps); err != nil {
 			return mcpErrorResult("create draft: set dependencies: " + err.Error())
 		}
 	}
@@ -275,13 +236,10 @@ func (s *Server) mcpUpdateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 	}
 	var deps []string
 	if args.Deps != nil {
-		// Serialize the dependency check-and-set under draftGraphMu: the
-		// cycle walk validates the graph as of now, so validating and
-		// persisting separately would let two concurrent update_draft calls
-		// on different tasks each pass the pre-update graph check and
-		// jointly commit a dependency cycle.
-		s.draftGraphMu.Lock()
-		defer s.draftGraphMu.Unlock()
+		// Shape/ownership validation only; the cycle walk runs atomically with
+		// the replace inside SetDependenciesChecked (store-level lock), so two
+		// concurrent update_draft calls on different tasks can never jointly
+		// commit a dependency cycle — not even across hub replicas.
 		deps, err = s.validateMCPDraftDeps(ctx, taskID, *args.Deps, sessionID, repo)
 		if err != nil {
 			return mcpErrorResult(err.Error())
@@ -312,7 +270,7 @@ func (s *Server) mcpUpdateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 		return mcpErrorResult("update draft: " + err.Error())
 	}
 	if args.Deps != nil {
-		if err := s.tasks.SetDependencies(ctx, taskID, deps); err != nil {
+		if err := s.tasks.SetDependenciesChecked(ctx, taskID, deps); err != nil {
 			return mcpErrorResult("update draft: set dependencies: " + err.Error())
 		}
 	}

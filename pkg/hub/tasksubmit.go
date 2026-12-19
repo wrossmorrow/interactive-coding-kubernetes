@@ -439,8 +439,17 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 // an external "Depends on: <title>" reference resolved through this
 // session's own ledger. A dependency with no resolvable issue number leaves
 // the task unsubmittable-now (queued instead of dispatched).
+//
+// Abandoned internal dependencies are treated as satisfied: selectTasksForSubmit
+// never files an abandoned draft, so its title can never enter resolved and
+// the dependency could otherwise stall the task on a queued-solve label
+// forever. Abandonment means do-not-submit — an abandoned blocker imposes
+// no ordering constraint.
 func taskDepsSatisfied(node taskDepNode, ownKey string, resolved map[string]int) bool {
 	for _, d := range node.deps {
+		if d.Status == state.TaskStatusAbandoned {
+			continue
+		}
 		if resolved[strings.ToLower(strings.TrimSpace(d.Title))] <= 0 {
 			return false
 		}
