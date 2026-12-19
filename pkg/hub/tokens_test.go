@@ -476,6 +476,20 @@ func TestTokenManagerIssueMCPTokenSigningKeyOnly(t *testing.T) {
 	if tok, ok := m.IssueMCPToken("sess-1", "  "); ok || tok != "" {
 		t.Fatalf("IssueMCPToken with empty repo = (%q, %v), want (\"\", false)", tok, ok)
 	}
+	// The reserved wildcard repo must never be signed into a token:
+	// derived tokens are strictly single-repo and not wildcard-capable,
+	// and a "*" repo would satisfy mcpTokenAllowsRepo for every repo.
+	// (Whitespace-padded "*" is lowercased/trimmed to "*" before the check.)
+	for _, wild := range []string{"*", " * "} {
+		if tok, ok := m.IssueMCPToken("sess-1", wild); ok || tok != "" {
+			t.Fatalf("IssueMCPToken with wildcard repo %q = (%q, %v), want (\"\", false)", wild, tok, ok)
+		}
+	}
+	// A repo containing '*' as part of a longer slug is not the wildcard
+	// sentinel and still issues (mcpTokenAllowsRepo compares exactly).
+	if tok, ok := m.IssueMCPToken("sess-1", "acme/*"); !ok || tok != deriveMCPToken(key, "sess-1", "acme/*") {
+		t.Fatalf("IssueMCPToken with %q = (%q, %v), want derived token", "acme/*", tok, ok)
+	}
 	// SessionIDs that cannot round-trip through the wire format (empty or
 	// containing '.', the segment separator) must fail closed instead of
 	// returning a token that VerifyMCPToken would always reject.
