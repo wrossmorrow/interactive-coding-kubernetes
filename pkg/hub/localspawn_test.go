@@ -244,6 +244,100 @@ func TestLocalSpawnerEndpointNotVisibleWhileInFlight(t *testing.T) {
 	}
 }
 
+// sigintIgnoringSessiondScript returns a node script that publishes
+// PI_SESSIOND_ADDR_FILE but ignores SIGINT, so a Stop() call spends its
+// whole 3s budget waiting on the proc to exit instead of killing early.
+// That widens the window a regression test can observe.
+func sigintIgnoringSessiondScript(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available in PATH")
+	}
+	path := filepath.Join(t.TempDir(), "stubborn-sessiond.mjs")
+	src := "#!/usr/bin/env node\n" +
+		"import {writeFileSync, renameSync} from 'node:fs';\n" +
+		"import {createServer} from 'node:http';\n" +
+		"process.on('SIGINT', () => {});\n" +
+		"const [host, port] = (process.env.PI_SESSIOND_ADDR || '127.0.0.1:0').split(':');\n" +
+		"const server = createServer((_req, res) => { res.writeHead(200); res.end('ok'); });\n" +
+		"server.listen(Number(port) || 0, host, () => {\n" +
+		"  const addrFile = process.env.PI_SESSIOND_ADDR_FILE;\n" +
+		"  if (addrFile) {\n" +
+		"    const a = server.address();\n" +
+		"    writeFileSync(addrFile + '.tmp', a.address + ':' + a.port);\n" +
+		"    renameSync(addrFile + '.tmp', addrFile);\n" +
+		"  }\n" +
+		"});\n"
+	if err := os.WriteFile(path, []byte(src), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestLocalSpawnerStopRemovesAddrFileBeforeWaiting is the regression test for
+// the review finding on PR #709: the addr file must be removed BEFORE Stop
+// signals and waits on the proc, not in a defer that runs after <-p.done.
+// Once done closes, the proc is dropped from l.procs and a respawn of the
+// same session can publish its own address to the same per-session path; a
+// lagging deferred Remove would delete the new generation's addr file and
+// make its Spawn burn the full wait budget. A SIGINT-ignoring child keeps
+// Stop waiting on done for its whole 3s budget, so the old (deferred) code
+// deterministically still has the addr file at the observation point below.
+func TestLocalSpawnerStopRemovesAddrFileBeforeWaiting(t *testing.T) {
+	t.Parallel()
+	script := sigintIgnoringSessiondScript(t)
+	workRoot := t.TempDir()
+	spawner := hub.NewLocalSpawner(hub.LocalSpawnerConfig{
+		SessiondBin: script,
+		WorkRoot:    workRoot,
+	})
+	defer func() { _ = spawner.CloseAll() }()
+
+	endpoint, err := spawner.Spawn(context.Background(), hub.SpawnSpec{
+		SessionID:   "stubborn",
+		SessionName: "stubborn",
+		HubURL:      "http://127.0.0.1:9999",
+	})
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	if endpoint == "" {
+		t.Fatal("spawn returned empty endpoint")
+	}
+
+	addrFile := filepath.Join(workRoot, "session-stubborn.addr")
+	if _, err := os.Stat(addrFile); err != nil {
+		t.Fatalf("addr file %s not published by child: %v", addrFile, err)
+	}
+
+	// Stop in the background: the child ignores SIGINT, so Stop waits on
+	// p.done for its full 3s budget before killing.
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- spawner.Stop(context.Background(), "stubborn")
+	}()
+
+	// Well before the 3s budget expires, the addr file must already be gone:
+	// it is removed before signaling, not deferred until after the proc exits
+	// (which is when a respawn could publish a fresh file at the same path).
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(addrFile); !os.IsNotExist(err) {
+		t.Fatalf("addr file %s still present while Stop waits for exit (stat err=%v)", addrFile, err)
+	}
+
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("stop did not complete")
+	}
+	if spawner.Running("stubborn") {
+		t.Fatal("session still reported running after Stop")
+	}
+}
+
 // TestLocalSpawnerConcurrentSpawnFailsWhenChildDies verifies that a
 // concurrent Spawn observing the in-flight window returns an explicit error
 // (not ("", nil)) when the child exits before reporting its address.

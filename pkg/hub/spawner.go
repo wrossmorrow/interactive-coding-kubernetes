@@ -368,11 +368,16 @@ func (l *LocalSpawner) Stop(ctx context.Context, sessionID string) error {
 	if !ok || p.cmd == nil || p.cmd.Process == nil {
 		return nil
 	}
-	defer func() {
-		if p.addrFile != "" {
-			_ = os.Remove(p.addrFile)
-		}
-	}()
+	// Remove the addr file before waiting, not after: once the process exits
+	// it is dropped from l.procs and a respawn of the same session can publish
+	// its own address at the same per-session path; a lagging deferred Remove
+	// would delete the new generation's freshly written addr file. The
+	// spawn-time os.Remove already handles stale files from crashed
+	// generations, so removing it here (before signaling/waiting) is safe for
+	// both the exit and ctx.Done() paths.
+	if p.addrFile != "" {
+		_ = os.Remove(p.addrFile)
+	}
 	_ = p.cmd.Process.Signal(os.Interrupt)
 	select {
 	case <-p.done:
