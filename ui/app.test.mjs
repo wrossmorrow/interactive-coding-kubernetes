@@ -6419,6 +6419,64 @@ test("a failed multi-page refetch keeps the mounted board instead of the error s
   assert.ok(!textTree(env.element("#board")).includes("Board unavailable"), "no error state on a failed refetch page");
 });
 
+test("a mounted Flow view stays mounted when a board_updated refetch fails (loadBoard catch fail-open)", async () => {
+  // Issue #716 review: loadBoard's catch block must fail-open for Flow too,
+  // but gated on the Flow view actually being mounted (flowCanvasEl +
+  // lastBoardData) — a transient SSE refetch failure must not wipe the
+  // mounted DAG into the error state, and the shared lastBoardData must not
+  // swallow a failed initial Flow load either (see the next test).
+  let failFlow = false;
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      // Flow fetches /api/board with no limit/offset params (repo=all).
+      if (!url.includes("offset=")) return failFlow ? { __fail: 500 } : flowBoardFixture();
+      return null;
+    },
+  });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+
+  // The next SSE-driven refetch fails; the mounted flow must stay mounted.
+  failFlow = true;
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "SSE-triggered flow refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the failing refetch settle
+
+  assert.equal(flowNodeEls(env).length >= 1, true, "flow DAG stays mounted after a failed refetch");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-error").length, 0, "no error state on a failed flow refetch");
+  assert.ok(!textTree(env.element("#flow-view")).includes("Board unavailable"), "no Board unavailable on a failed refetch");
+});
+
+test("switching Factory→Flow with a failing initial Flow fetch still renders the Flow error, not a blank pane", async () => {
+  // Issue #716 review: Factory and Flow share lastBoardData, so a raw
+  // `if (lastBoardData) return;` fail-open would silently swallow the
+  // failed initial Flow load after a Factory visit (Flow has never mounted,
+  // flowCanvasEl is null) and leave #flow-view permanently blank. The gate
+  // must check the target view's mounted DOM, not the shared payload.
+  const page1 = Array.from({ length: 3 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      if (url.includes("offset=")) return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 3, has_more: false };
+      return { __fail: 500 }; // Flow's full-history fetch fails.
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "factory cards (populates shared lastBoardData)" });
+
+  env.element("#view-menu-flow").click();
+  await new Promise((r) => setTimeout(r, 80)); // let the failing Flow load settle
+
+  assert.equal(vm.runInContext("currentView()", env.context), "flow", "switched to the flow view");
+  assert.ok(vm.runInContext("lastBoardData && lastBoardData.cards.length > 0", env.context),
+    "shared lastBoardData is truthy from the factory visit (the trap the raw check would fall into)");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-error").length, 1,
+    "the failed initial Flow load renders the error state instead of a blank pane");
+  assert.ok(textTree(env.element("#flow-view")).includes("Board unavailable"), "error text is present");
+  assert.ok(findChildrenByClass(env.element("#flow-view"), "board-filter-repo").length === 1,
+    "flow chrome mounts on the error path too");
+});
+
 test("Load more re-renders the chrome: appended repos join the select, standalone toggle appears", async () => {
   const standaloneCard = { repo: "beta/repo", issue_number: 0, issue: null, pr_number: 0, pr: null, checks: [], main_build: null, policy: null, sessions: [{ session_id: "solo1", session_name: "solo", session_kind: "interactive", status: "active", started_at: "2025-01-01T00:00:00Z", updated_at: "", ended_at: "" }], stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 } };
   const env = await bootApp({

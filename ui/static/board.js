@@ -3076,13 +3076,19 @@ async function loadBoard() {
     applyBoardPages(pages);
   } catch (e) {
     if (stale()) return;
-    if (currentView() === VIEWS.FLOW) { renderFlowError(e); return; }
-    // Fail-open (issue #711 review): the multi-page refetch is not
-    // all-or-nothing — a failed page must not replace an already-mounted
-    // board with the error state on every SSE-triggered refetch. Keep the
-    // last good payload; only render the error when there is no board to
-    // keep mounted.
-    if (lastBoardData) return;
+    // Fail-open (issue #711 review, round 3): a transient refetch failure
+    // must not replace an already-mounted board with the error state. But
+    // lastBoardData is shared across the Factory and Flow views, so the
+    // fail-open gate must check that THIS view's DOM is actually mounted:
+    // after switching from the other view, a failed initial load has no
+    // mounted view to keep and must still render the error state instead
+    // of silently leaving the pane blank.
+    if (currentView() === VIEWS.FLOW) {
+      if (flowCanvasEl && lastBoardData) return;
+      renderFlowError(e);
+      return;
+    }
+    if (boardCardsContainer && lastBoardData) return;
     renderBoardError(e);
   }
 }
