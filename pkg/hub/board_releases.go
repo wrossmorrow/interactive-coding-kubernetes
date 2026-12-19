@@ -246,8 +246,15 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 		// with a known previous tag, one compare per added tag replaces the
 		// per-PR crawl; any other change clears the stale state.
 		delete(w.releaseFast, repo)
+		w.bumpReleaseFastGenLocked(repo)
 		if len(prev) > 0 && strings.TrimSpace(prev[0].Tag) != "" && tagsAreNewerPrefixAdditionsLocked(prev, tags) {
 			fastReq = newReleaseFastRequestLocked(prev, tags, strings.TrimSpace(prev[0].Tag), invalidated)
+			if fastReq != nil {
+				// Tag the request with the current generation so a concurrent
+				// tag-set change (whose own delete bumped it) invalidates the
+				// publish when the compares return.
+				fastReq.gen = w.releaseFastGen[repo]
+			}
 		}
 	}
 	w.mu.Unlock()
@@ -594,6 +601,21 @@ type releaseFastPath struct {
 	ranges     []releaseTagRange
 	complete   bool
 	unreleased map[int]bool
+	// gen is the per-repo releaseFastGen at build time: resolveFastPathTags
+	// publishes only while the repo's generation is unchanged when the
+	// compares return, so a stale build (a newer additive tag-set change
+	// landed while its compares were in flight) is dropped instead of
+	// clobbering the newer fast path.
+	gen uint64
+}
+
+// bumpReleaseFastGenLocked increments and returns the per-repo fast-path
+// generation: every releaseFast[repo] deletion goes through it so an
+// in-flight resolveFastPathTags build captured against an older generation
+// never publishes over the newer state. Caller must hold w.mu.
+func (w *TaskWatcher) bumpReleaseFastGenLocked(repo string) uint64 {
+	w.releaseFastGen[repo]++
+	return w.releaseFastGen[repo]
 }
 
 // newReleaseFastRequestLocked builds the fast-path state for an additive
@@ -631,11 +653,17 @@ func newReleaseFastRequestLocked(prev, next []BoardRelease, prevTag string, inva
 
 // resolveFastPathTags fetches the compare(prevTag...newTag) commit list for
 // every added tag (one API call each, oldest added tag first) and publishes
-// the result on w.releaseFast[repo]. Callers must NOT hold w.mu. A failed or
-// truncated compare never marks anything unreleased (a truncated list can
-// hide commits, a failed fetch leaves the per-PR crawl as the only
-// resolution path), but listed SHAs stay usable: they are definitive
-// containment regardless of truncation.
+// the result on w.releaseFast[repo] — but only if the repo's fast-path
+// generation is unchanged when the compares return (#720 review): a
+// concurrent additive tag-set change bumps the generation (its own
+// releaseFast delete), and this build's ranges would then be stale for the
+// newer tag set, so they are dropped instead of clobbering the newer fast
+// path (a blind publish would permanently mark PRs unreleased against the
+// stale ranges). Callers must NOT hold w.mu. A failed or truncated compare
+// never marks anything unreleased (a truncated list can hide commits, a
+// failed fetch leaves the per-PR crawl as the only resolution path), but
+// listed SHAs stay usable: they are definitive containment regardless of
+// truncation.
 func (w *TaskWatcher) resolveFastPathTags(ctx context.Context, repo string, fast *releaseFastPath) {
 	if w.isRateLimited() {
 		return
@@ -659,21 +687,31 @@ func (w *TaskWatcher) resolveFastPathTags(ctx context.Context, repo string, fast
 	}
 	w.mu.Lock()
 	fast.complete = complete
-	w.releaseFast[repo] = fast
+	if w.releaseFastGen[repo] == fast.gen {
+		w.releaseFast[repo] = fast
+	}
 	w.mu.Unlock()
 }
 
 // applyReleaseFastPath resolves pr from the repo's compare(newTag) ranges
 // (#720) without spending any per-PR FetchCompare budget:
+//
 //   - a pr whose MergeCommitSHA is listed in a range is released by that
 //     range's tag (a listed SHA is definitive containment, even on a
 //     truncated list);
+//
 //   - with a COMPLETE fast path (every added tag compared, none truncated),
 //     a pr whose unreleased marker the invalidation just dropped AND whose
 //     merge commit is absent from every range is still unreleased: it was
 //     crawled exhaustively against the previous tag set (an additive change
 //     keeps every previous tag) and the full range proves the new tag does
 //     not contain it.
+//
+//   - the fast path chips the OLDEST ADDED tag whose range contains the
+//     merge commit — an explicit preference that can differ from the
+//     oldest-first crawl's outcome for a commit also reachable from an older
+//     sibling tag of a maintenance line cut after the added tag (the chip is
+//     still factually true: the commit is contained in that tag).
 //
 // Already-resolved PRs and PRs the fast path cannot decide (truncated /
 // failed compare, or never crawled against the previous tag set) are left to
@@ -756,11 +794,13 @@ func (w *TaskWatcher) ReleaseResync(ctx context.Context, repos ...string) {
 	}
 	for repo := range affected {
 		delete(w.releaseFast, repo)
+		w.bumpReleaseFastGenLocked(repo)
 		delete(w.releaseProbeBudget, repo)
 	}
 	if len(target) > 0 {
 		for repo := range target {
 			delete(w.releaseFast, repo)
+			w.bumpReleaseFastGenLocked(repo)
 			delete(w.releaseProbeBudget, repo)
 		}
 	}

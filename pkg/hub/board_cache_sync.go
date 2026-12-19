@@ -276,6 +276,10 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot) b
 					// re-run fetchTags, so the per-PR crawl re-resolves until
 					// the next local sweep rebuilds it.
 					delete(w.releaseFast, rec.Repo)
+					// Bump the fast-path generation too (#720 review): an
+					// in-flight resolveFastPathTags build captured against the
+					// old generation must not publish over this state.
+					w.bumpReleaseFastGenLocked(rec.Repo)
 					// An applied row whose tag set differs carries the same
 					// invalidation semantics as the local fetchTags path (#445):
 					// capture prev before overwriting and invalidate BEFORE the

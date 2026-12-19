@@ -109,6 +109,16 @@ type TaskWatcher struct {
 	// change by fetchTags and cleared on any other change or an explicit
 	// release resync. Guarded by mu.
 	releaseFast map[string]*releaseFastPath
+	// releaseFastGen is the per-repo monotonic generation counter for the
+	// fast-path state (#720 review): bumped on every releaseFast deletion
+	// (fetchTags, applyBoardSnapshotLocked's foreign tag-set change, and
+	// ReleaseResync). resolveFastPathTags captures the generation in its
+	// request and publishes the built ranges only when the generation is
+	// unchanged when the network compares return, so a build for a
+	// superseded tag set (a newer additive change landed while its compares
+	// were in flight) is dropped instead of clobbering the newer fast path.
+	// Guarded by mu.
+	releaseFastGen map[string]uint64
 	// releaseResyncOnStart, when set, clears every cached release chip
 	// (in-memory + shared board-cache rows) once on the first PollOnce after
 	// hydration (--board-release-resync, #720) so the first sweep re-resolves
@@ -259,6 +269,7 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		releaseDone:        map[string]bool{},
 		releaseProbeBudget: map[string]int{},
 		releaseFast:        map[string]*releaseFastPath{},
+		releaseFastGen:     map[string]uint64{},
 
 		releaseInvalidatedPending: map[string][]int{},
 		releaseInvalidatedKeys:    map[string]bool{},
