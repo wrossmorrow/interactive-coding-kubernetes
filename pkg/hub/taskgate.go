@@ -2,10 +2,14 @@ package hub
 
 // Hub-native dependency gating on hub-initiated solve dispatch (issue #732):
 // nothing may stop a human typing /solve on GitHub, but every hub-initiated
-// /solve dispatch (POST /api/board/solve and the solve-mode re-dispatch branch
-// of submitTaskDrafts) must check that the task's internal dependency tasks
-// are FINISHED (status done), not merely created. First-batch creations keep
-// the taskDepsSatisfied ordering: deps just created cannot be done yet.
+// /solve dispatch (POST /api/board/solve and BOTH solve-mode branches of
+// submitTaskDrafts — first dispatch and re-dispatch) must check that the
+// task's internal dependency tasks are FINISHED (status done), not merely
+// created. First-batch creations keep the taskDepsSatisfied ordering for
+// deps created WITHIN the same batch: they cannot be done yet. Deps that
+// predate the batch (submitted earlier, still solving/queued) block both
+// branches, so the gate cannot be sidestepped by submitting the dependent
+// task in a later batch.
 //
 // The gate reads Task statuses only (no extra GitHub calls) and fails open
 // everywhere tasks are absent, so it never breaks taskless/legacy sessions.
@@ -40,6 +44,29 @@ func (s *Server) taskDispatchBlockers(ctx context.Context, taskID string) []stat
 		blockers = append(blockers, d)
 	}
 	return blockers
+}
+
+// taskCreateDispatchBlockers is taskDispatchBlockers for the first-dispatch
+// (create) branch of submitTaskDrafts: same blockers, minus dependencies
+// created within the current submission batch (createdInBatch holds their
+// task ids). Those are the documented first-batch carve-out — a dep issue
+// just created cannot be done yet, and taskDepsSatisfied already orders the
+// batch. Pre-existing deps (an earlier batch's submission, still not done)
+// DO block, closing the sidestep where the dependent task is submitted in
+// its own later batch while its dep is still solving.
+func (s *Server) taskCreateDispatchBlockers(ctx context.Context, taskID string, createdInBatch map[string]struct{}) []state.Task {
+	blockers := s.taskDispatchBlockers(ctx, taskID)
+	if len(createdInBatch) == 0 {
+		return blockers
+	}
+	filtered := make([]state.Task, 0, len(blockers))
+	for _, b := range blockers {
+		if _, inBatch := createdInBatch[b.ID]; inBatch {
+			continue
+		}
+		filtered = append(filtered, b)
+	}
+	return filtered
 }
 
 // taskSolveGateForIssue is the handleBoardSolve entry point: resolve

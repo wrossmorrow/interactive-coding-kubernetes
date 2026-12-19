@@ -322,6 +322,10 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 	for _, sub := range meta.SubmittedDrafts {
 		seedTaskResolution(sub.Title, sub.IssueNumber, sub.HTMLURL, sub.SolveDispatched, sub.QueuedDispatched)
 	}
+	// Dependency-gate carve-out set (issue #732): tasks whose issues this
+	// batch creates. Deps in this set are the documented first-batch
+	// exception (just created, never done); pre-existing deps are not.
+	createdInBatch := make(map[string]struct{}, len(selected))
 	var subs []PlannerDraftSubmission
 	for _, node := range order {
 		task := node.task
@@ -400,6 +404,7 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			return subs, fmt.Errorf("create issue %q: %w", title, err)
 		}
 		resolved[key] = created.Number
+		createdInBatch[task.ID] = struct{}{}
 		// Best-effort, fail-open: an unknown session or store hiccup must
 		// not fail the submission (linkIssueToSession logs internally).
 		s.linkIssueToSession(ctx, sessionID, created.Number, repo)
@@ -413,8 +418,20 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 		ledger[key] = sessions.SubmittedDraft{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}
 		sub := PlannerDraftSubmission{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}
 		status := state.TaskStatusSubmitted
+		// Dependency gate (issue #732), first-dispatch branch: solve mode must
+		// not /solve while any internal dep predating this batch is not done —
+		// otherwise the gate could be sidestepped by submitting the dependent
+		// task in a later batch (its dep resolves via the dep's external_ref,
+		// yet the dep is still solving). In-batch-created deps stay under the
+		// first-batch carve-out. A blocked task falls through to the queued
+		// path below and reports the blockers in the submission result.
+		depsResolved := taskDepsSatisfied(node, key, resolved)
+		var createBlockers []state.Task
+		if mode == PlannerDraftModeSolve && depsResolved {
+			createBlockers = s.taskCreateDispatchBlockers(ctx, task.ID, createdInBatch)
+		}
 		switch {
-		case mode == PlannerDraftModeSolve && taskDepsSatisfied(node, key, resolved):
+		case mode == PlannerDraftModeSolve && depsResolved && len(createBlockers) == 0:
 			if err := s.postSolveComment(ctx, tok, repo, created.Number); err != nil {
 				return append(subs, sub), fmt.Errorf("issue #%d created but /solve comment failed: %w", created.Number, err)
 			}
@@ -428,11 +445,15 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			}
 			s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, true, false)
 			status = state.TaskStatusSolving
-		case mode == PlannerDraftModeQueue, mode == PlannerDraftModeSolve && !taskDepsSatisfied(node, key, resolved):
-			// Queue mode queues everything; solve mode queues the tasks
-			// whose dependencies are still unsubmittable (unselected, not
-			// yet created, or unresolvable external titles) so they only
+		case mode == PlannerDraftModeQueue, mode == PlannerDraftModeSolve && (!depsResolved || len(createBlockers) > 0):
+			// Queue mode queues everything; solve mode queues the tasks whose
+			// dependencies are still unsubmittable (unselected, not yet
+			// created, or unresolvable external titles) or whose pre-existing
+			// deps are not done (the dependency gate above), so they only
 			// run once their dependencies close.
+			if len(createBlockers) > 0 {
+				sub.BlockedBy = formatDispatchBlockers(createBlockers)
+			}
 			if err := s.applyQueuedSolveLabel(ctx, tok, repo, created.Number); err != nil {
 				log.Printf("task submit: add queued-solve label to %s issue #%d: %v", repo, created.Number, err)
 				sub.QueueLabelFailed = true

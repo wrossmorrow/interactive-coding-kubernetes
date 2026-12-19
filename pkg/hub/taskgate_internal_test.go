@@ -170,6 +170,81 @@ func TestSubmitTasksSolveRedispatchAbandonedDepNotBlocked(t *testing.T) {
 	}
 }
 
+// TestSubmitTasksFirstDispatchSolveBlockedByEarlierBatchDep: the create
+// branch's first /solve dispatch is gated too — a dependency submitted in an
+// earlier batch (external_ref set, still solving) blocks the dependent task's
+// first dispatch even though taskDepsSatisfied resolves it to an issue
+// number. The dependent issue is created and queued with the blockers
+// surfaced; once the dep advances to done, a solve re-submit dispatches it.
+// (Without the gate this is the sidestep: the gate could be bypassed by
+// never having the dependent task already submitted.)
+func TestSubmitTasksFirstDispatchSolveBlockedByEarlierBatchDep(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-crossbatch")
+	seedTaskRow(t, tasks, "task-dep", "sess-crossbatch", "Dep", "## Problem\nD.")
+	seedTaskRow(t, tasks, "task-target", "sess-crossbatch", "Target", "## Problem\nT.")
+	wireTaskDep(t, tasks, "task-target", "task-dep")
+
+	// Batch 1: only the dep is submitted and solved (the dependent task is
+	// not submitted yet, so batch 2 exercises the first-dispatch branch).
+	if _, err := srv.SubmitTasks(context.Background(), "sess-crossbatch", PlannerDraftModeSolve, []string{"task-dep"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getTaskRow(t, tasks, "task-dep").Status; got != state.TaskStatusSolving {
+		t.Fatalf("dep status after batch 1 = %q, want solving", got)
+	}
+
+	// Batch 2: the dependent task is first submitted in solve mode. Its dep
+	// resolves to an issue number (external_ref seed), but the dep is not
+	// done, so /solve must NOT be posted: the issue is queued instead and
+	// the submission reports the blocker.
+	subs, err := srv.SubmitTasks(context.Background(), "sess-crossbatch", PlannerDraftModeSolve, []string{"task-target"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 {
+		t.Fatalf("subs = %+v, want 1", subs)
+	}
+	sub := subs[0]
+	if sub.Title != "Target" || sub.Solve || !sub.Queued || sub.BlockedBy == "" || !strings.Contains(sub.BlockedBy, "task-dep") {
+		t.Fatalf("target sub = %+v, want queued with BlockedBy listing task-dep", sub)
+	}
+	// The dep issue (#1) carries the batch-1 /solve comment; the target
+	// issue (#2) must have no /solve comment, only the queued-solve label.
+	if len(gh.comments[1]) != 1 {
+		t.Fatalf("dep issue comments = %+v, want one /solve comment", gh.comments[1])
+	}
+	if len(gh.comments[sub.IssueNumber]) != 0 {
+		t.Fatalf("target issue comments = %+v, want none (gate blocked /solve)", gh.comments[sub.IssueNumber])
+	}
+	if len(gh.labels[sub.IssueNumber]) != 1 {
+		t.Fatalf("target issue labels = %+v, want the queued-solve label", gh.labels[sub.IssueNumber])
+	}
+	if got := getTaskRow(t, tasks, "task-target").Status; got != state.TaskStatusQueued {
+		t.Fatalf("target status = %q, want queued (first dispatch was gated)", got)
+	}
+
+	// The dep closes: the solve re-submit (reuse branch) dispatches /solve.
+	if _, err := tasks.UpdateTask(context.Background(), "task-dep", func(tk *state.Task) (*state.Task, error) {
+		tk.Status = state.TaskStatusDone
+		return tk, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subs, err = srv.SubmitTasks(context.Background(), "sess-crossbatch", PlannerDraftModeSolve, []string{"task-target"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 || !subs[0].Solve || subs[0].BlockedBy != "" {
+		t.Fatalf("target sub after dep done = %+v, want /solve dispatched and unblocked", subs[0])
+	}
+	if got := getTaskRow(t, tasks, "task-target").Status; got != state.TaskStatusSolving {
+		t.Fatalf("target status after dep done = %q, want solving", got)
+	}
+}
+
 // TestSubmitTasksFirstBatchSolveNotGated: within one submission batch, a
 // dependency that was just created still satisfies dispatch ordering — the
 // gate applies to dispatches after creation, not the first batch.

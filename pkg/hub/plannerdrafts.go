@@ -79,9 +79,10 @@ type PlannerDraftSubmission struct {
 	// created (the ledger in sessions.Metadata.SubmittedDrafts): a retry after
 	// a partial failure reports it without re-creating or re-dispatching it.
 	Reused bool `json:"reused,omitempty"`
-	// BlockedBy marks a solve-mode re-dispatch the hub refused because the
+	// BlockedBy marks a solve-mode dispatch the hub refused because the
 	// task's internal dependency tasks are not done (issue #732): /solve was
-	// NOT re-posted, and BlockedBy lists the blockers ("<id> (\"<title>\", <status>)").
+	// NOT posted (re-dispatch) — or the freshly created issue was queued
+	// instead (first dispatch) — and BlockedBy lists the blockers ("<id> (\"<title>\", <status>)").
 	BlockedBy string `json:"blocked_by,omitempty"`
 }
 
