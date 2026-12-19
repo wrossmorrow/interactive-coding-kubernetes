@@ -146,3 +146,22 @@ func (s *Server) CreateRelease(ctx context.Context, token string, req ReleaseReq
 	}
 	return release, nil
 }
+
+// ReleaseExists reports whether a release already exists for repo+tag on the
+// releases endpoint (GET /repos/{repo}/releases/tags/{tag}) with the given
+// API token. Callers (the Slack in-thread !release command, issue #684
+// review) use it after a failed create to tell "nothing was created" apart
+// from "GitHub created it but the response was lost" (timeout after the
+// POST landed, or a decode failure): only then is the cut recognized as
+// already done instead of failing retries with the raw upstream error.
+// Any error (including a 404 for an unknown tag) reports false.
+func (s *Server) ReleaseExists(ctx context.Context, token, repo, tag string) bool {
+	if !validBoardRepo(repo) || tag == "" {
+		return false
+	}
+	var release ReleaseResult
+	if err := s.githubRequest(ctx, token, http.MethodGet, s.githubPath(repo, "releases", "tags", tag), nil, &release); err != nil {
+		return false
+	}
+	return true
+}

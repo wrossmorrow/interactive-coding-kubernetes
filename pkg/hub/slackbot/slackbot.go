@@ -186,6 +186,14 @@ type Config struct {
 	// hub.Server.CreateRelease so the Slack and web paths share one tested
 	// core. Nil disables !release with a clear error.
 	ReleaseCreator func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseResult, error)
+	// ReleaseExists reports whether a release already exists for repo+tag
+	// with the given API token (wired to hub.Server.ReleaseExists, a GET on
+	// /releases/tags/{tag}). The in-thread !release command consults it after
+	// a failed create to recognize a cut whose response was lost (timeout
+	// after the POST landed, or a decode failure) instead of failing retries
+	// with the raw upstream error. Nil = no existence check (the failed
+	// create stays retriable).
+	ReleaseExists func(ctx context.Context, token, repo, tag string) bool
 	// Natural-language submit-intent routing (issue #595): LLMEndpoint is
 	// an OpenAI-compatible base URL (…/v1; /chat/completions is appended)
 	// and LLMModel the model name; LLMToken is a bearer secret (never
@@ -236,12 +244,16 @@ type Listener struct {
 	// releaseCreator creates releases for the in-thread !release command
 	// (issue #684); nil leaves !release disabled.
 	releaseCreator func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseResult, error)
-	publicURL      string
-	threads        notify.ThreadStore
-	dispatch       Dispatcher
-	autoResume     bool
-	tokens         TokenProvider
-	drafts         DraftSubmitter
+	// releaseExists checks whether a release already exists for repo+tag;
+	// consulted after a failed create to recognize a lost-response cut
+	// (issue #684 review). Nil = no check (a failed create stays retriable).
+	releaseExists func(ctx context.Context, token, repo, tag string) bool
+	publicURL     string
+	threads       notify.ThreadStore
+	dispatch      Dispatcher
+	autoResume    bool
+	tokens        TokenProvider
+	drafts        DraftSubmitter
 	// reactionActions maps Slack reaction shortcodes to the wired reaction
 	// actions (issue #656); written once in New, read-only after.
 	reactionActions map[string]string
@@ -418,6 +430,7 @@ func New(cfg Config) (*Listener, error) {
 		sessionRepo:        cfg.SessionRepo,
 		auditReleaseTarget: cfg.AuditReleaseTarget,
 		releaseCreator:     cfg.ReleaseCreator,
+		releaseExists:      cfg.ReleaseExists,
 		reactionActions:    reactionActions,
 		publicURL:          strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		threads:            threads,

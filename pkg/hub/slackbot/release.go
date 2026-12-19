@@ -126,7 +126,10 @@ func validReleaseTag(tag string) bool {
 // token; the created tag and release URL are replied in-thread. A repeat or
 // racing !release for the same repo+tag within releaseRecentWindow is
 // suppressed by the ledger: concurrent callers get an in-flight notice and
-// repeats get the original cut replied instead of a second create.
+// repeats get the original cut replied instead of a second create. A failed
+// create that left the release actually cut upstream (response lost to a
+// timeout or decode failure) is recognized via the ReleaseExists check and
+// recorded as an idempotent cut instead of failing retries.
 func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, text string, fail func(string)) {
 	const usage = "usage: !release [tag], run inside an /audit session thread with a READY verdict"
 	if l.tokens == nil {
@@ -245,6 +248,20 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 	release, err := l.releaseCreator(ctx, tok, hub.ReleaseRequest{Repo: repo, TagName: tag})
 	if err != nil {
 		l.logf("slackbot: !release create failed for %s: %v", repo, err)
+		// Lost-response recovery (issue #684 review): a create error does not
+		// prove nothing exists upstream — the POST may have landed and the
+		// response lost to a timeout or a decode failure. If the release
+		// exists, record the cut as done (URL unknown) and post the
+		// idempotent "Already cut" reply instead of leaving the user with a
+		// raw upstream error that retries can never clear.
+		if l.releaseExists != nil && l.releaseExists(ctx, tok, repo, tag) {
+			l.logf("slackbot: !release create for %s failed but the release exists; recording the cut", repo)
+			l.releaseMu.Lock()
+			l.releaseCuts[cutKey] = releaseCutEntry{at: now, done: true}
+			l.releaseMu.Unlock()
+			l.postReleaseReply(ctx, channel, threadTS, "✅ Already cut release "+slackEscape(tag))
+			return
+		}
 		// Release the claim so the user can retry (e.g. after fixing the tag).
 		l.releaseMu.Lock()
 		l.releaseForget(cutKey)

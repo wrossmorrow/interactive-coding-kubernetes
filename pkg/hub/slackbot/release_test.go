@@ -477,3 +477,58 @@ func TestBangReleaseFailedCreateRetriable(t *testing.T) {
 	waitFor(t, "retry release creation", func() bool { return len(h.rec.snapshot()) == 2 })
 	h.awaitPost(t, "444.555", "Cut release v9.9.9")
 }
+
+// TestBangReleaseLostResponseRecognized: when the create call fails but the
+// release actually exists upstream (the response was lost to a timeout or a
+// decode failure), the listener records the cut in the ledger and replies
+// with the idempotent "Already cut" message instead of a raw upstream error;
+// a repeat is then suppressed by the ledger without another create.
+func TestBangReleaseLostResponseRecognized(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	h.rec.mu.Lock()
+	h.rec.err = errors.New("github api call failed: timeout")
+	h.rec.mu.Unlock()
+	var checked []string
+	h.l.releaseExists = func(_ context.Context, _, repo, tag string) bool {
+		checked = append(checked, repo+"|"+tag)
+		return true
+	}
+	h.message(t, "e-rel-lost-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
+	// Repeat: the ledger now knows the cut, so no second create runs.
+	h.message(t, "e-rel-lost-2", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "second already-cut reply", func() bool {
+		n := 0
+		for _, p := range h.slack.snapshot() {
+			if p.ThreadTS == "444.555" && strings.Contains(p.Text, "Already cut release v9.9.9") {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	if got := h.rec.snapshot(); len(got) != 1 {
+		t.Fatalf("creator calls = %d, want 1: %+v", len(got), got)
+	}
+	if len(checked) != 1 || checked[0] != "o/r|v9.9.9" {
+		t.Fatalf("releaseExists checks = %v, want one o/r|v9.9.9 lookup", checked)
+	}
+}
+
+// TestBangReleaseLostResponseAbsentStaysRetriable: when the create fails and
+// the existence check confirms nothing was cut upstream, the error is
+// surfaced and the claim released so the retry can run the create again.
+func TestBangReleaseLostResponseAbsentStaysRetriable(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	h.rec.mu.Lock()
+	h.rec.err = errors.New("boom")
+	h.rec.mu.Unlock()
+	h.l.releaseExists = func(_ context.Context, _, _, _ string) bool { return false }
+	h.message(t, "e-rel-absent-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "github release create failed: boom")
+	h.rec.mu.Lock()
+	h.rec.err = nil
+	h.rec.mu.Unlock()
+	h.message(t, "e-rel-absent-2", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "retry release creation", func() bool { return len(h.rec.snapshot()) == 2 })
+	h.awaitPost(t, "444.555", "Cut release v9.9.9")
+}

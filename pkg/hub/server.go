@@ -1171,7 +1171,16 @@ func (s *Server) AuditReleaseTarget(ctx context.Context, id string) (string, boo
 	if meta.Verdict != "READY" {
 		return "", false
 	}
-	return strings.TrimSpace(meta.Repo), strings.TrimSpace(meta.Repo) != ""
+	// Fail closed on the repo shape (issue #684 review): meta.Repo comes from
+	// unvalidated session-creation input, and this seam's repo flows into the
+	// outbound GitHub API URL and the release ledger's repo|tag key. With
+	// repo-scope enforcement off no other gate checks the format, so mirror
+	// the board handlers' guard here.
+	repo := strings.TrimSpace(meta.Repo)
+	if !validBoardRepo(repo) {
+		return "", false
+	}
+	return repo, true
 }
 
 // SetGitHubWebhookHandler attaches the webhook event hook (the seam a board

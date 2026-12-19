@@ -38,6 +38,13 @@ func TestAuditReleaseTarget(t *testing.T) {
 	seed(sessions.Metadata{SessionID: "verdictless-audit", SessionName: "Pre-release audit (HEAD)", Repo: "o/r"})
 	seed(sessions.Metadata{SessionID: "plain-plan", SessionName: "Slack /plan: fix the flaky test", Repo: "o/r", Verdict: "READY"})
 	seed(sessions.Metadata{SessionID: "repoless-audit", SessionName: "Pre-release audit (HEAD)", Verdict: "READY"})
+	// Malformed repo shapes (issue #684 review): meta.Repo comes from
+	// unvalidated session-creation input and the seam's repo flows into the
+	// outbound GitHub API URL and the ledger's repo|tag key, so the seam
+	// fails closed on anything that is not an owner/name slug.
+	seed(sessions.Metadata{SessionID: "dotseg-audit", SessionName: "Pre-release audit (HEAD)", Repo: "o/..", Verdict: "READY"})
+	seed(sessions.Metadata{SessionID: "dotpath-audit", SessionName: "Pre-release audit (HEAD)", Repo: "a/b/../../c/d", Verdict: "READY"})
+	seed(sessions.Metadata{SessionID: "pipe-audit", SessionName: "Pre-release audit (HEAD)", Repo: "o/r|x", Verdict: "READY"})
 
 	for _, tc := range []struct {
 		name     string
@@ -51,6 +58,9 @@ func TestAuditReleaseTarget(t *testing.T) {
 		{"non-audit session rejected", "plain-plan", "", false},
 		{"zero-repo audit rejected", "repoless-audit", "", false},
 		{"unknown session rejected", "no-such-session", "", false},
+		{"dot-segment repo rejected", "dotseg-audit", "", false},
+		{"dot-path repo rejected", "dotpath-audit", "", false},
+		{"ledger-colliding repo rejected", "pipe-audit", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gotRepo, gotOK := srv.AuditReleaseTarget(ctx, tc.id)
@@ -108,5 +118,49 @@ func TestCreateReleaseSharedCore(t *testing.T) {
 		if _, ok := body[key]; ok {
 			t.Fatalf("expected %q to be omitted from the payload, got %s", key, reqs[0].Body)
 		}
+	}
+}
+
+// TestReleaseExists pins the lost-response recovery check (issue #684
+// review): ReleaseExists GETs /repos/{repo}/releases/tags/{tag} with the
+// caller-supplied token and reports true only on a 2xx; a 404 (tag not cut)
+// or a malformed repo (fail closed) reports false.
+func TestReleaseExists(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET /repos/o/r/releases/tags/v1.2.4": map[string]any{
+				"id":       42,
+				"tag_name": "v1.2.4",
+			},
+		},
+		PathStatus: map[string]int{
+			"GET /repos/o/r/releases/tags/v9.9.9": http.StatusNotFound,
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	ctx := context.Background()
+
+	if !srv.ReleaseExists(ctx, "ghs_app_token", "o/r", "v1.2.4") {
+		t.Fatal("existing release not recognized")
+	}
+	if srv.ReleaseExists(ctx, "ghs_app_token", "o/r", "v9.9.9") {
+		t.Fatal("404 release reported as existing")
+	}
+	if srv.ReleaseExists(ctx, "ghs_app_token", "o/..", "v1.2.4") {
+		t.Fatal("malformed repo not rejected")
+	}
+	reqs := gh.recorded()
+	// The malformed repo fails closed locally (no outbound request).
+	if len(reqs) != 2 {
+		t.Fatalf("upstream requests = %+v, want 2", reqs)
+	}
+	if reqs[0].Method != http.MethodGet || reqs[0].Path != "/repos/o/r/releases/tags/v1.2.4" {
+		t.Fatalf("existence check request = %+v", reqs[0])
+	}
+	if reqs[0].Auth != "Bearer ghs_app_token" {
+		t.Fatalf("existence check auth = %q, want the caller-supplied token", reqs[0].Auth)
 	}
 }
