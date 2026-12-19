@@ -977,8 +977,10 @@ func (w *TaskWatcher) claimDueRepos(ctx context.Context, repoSet map[string]bool
 	}
 	// The claim deadline must be taken AFTER registration: a freshly
 	// registered row's next-poll deadline defaults to the registration
-	// time, and an earlier claim "now" would find nothing due.
-	now := time.Now()
+	// time, and an earlier claim "now" would find nothing due. It comes from
+	// the watcher's (injectable) clock so tests can make the
+	// registration-freshness comparison deterministic.
+	now := w.clockedNow()
 	for {
 		repo, ok, err := store.ClaimDueRepo(ctx, now, w.interval)
 		if err != nil {
