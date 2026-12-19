@@ -2204,6 +2204,16 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return nil, &metaUpdateError{status: http.StatusNotFound, msg: "session not found"}
 		}
 		meta := existing
+		stampTaskLinkage := func() {
+			// Task linkage backfill (issue #730): a user linking an issue also
+			// attaches the owning task when the (repo, issue) reverse lookup
+			// matches; unlinking (0) clears the stamp. A genuine miss clears the
+			// stamp; a transient task-store failure (ok=false) keeps the existing
+			// stamp rather than clearing a good value.
+			if id, ok := s.resolveTaskIDForIssue(r.Context(), strings.TrimSpace(meta.Repo), meta.IssueNumber); ok {
+				meta.TaskID = id
+			}
+		}
 		if linkageOnly {
 			// Issue/repo linking is allowed on interactive and planner sessions
 			// (including closed ones); analyst and automated CI sessions stay
@@ -2218,25 +2228,46 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.Repo != nil {
 				if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
+					// Persist the corrected casing, but only a beyond-case edit is a
+					// retarget: GitHub repo slugs are case-insensitive, so a case-only
+					// edit is the same repo and must not reset PR review/wake-up state
+					// (mirrors the full path below).
+					retarget := !strings.EqualFold(trimmed, oldHomeRepo)
 					meta.Repo = trimmed
-					// A retarget mirrors the PR-target change semantics of the full
-					// path below: stale review/wake-up state must not carry over.
-					meta.LastProcessedReviewID = 0
-					meta.WakeupsSinceHumanTurn = 0
-					meta.LastReviewSessionID = ""
-					meta.WakeSummary = ""
-					meta.LastWakeAt = ""
-					// Mirror the full-path flip: a stale needs-attention badge has
-					// no summary/counter left to clear once wake state is reset.
-					// Closed sessions keep their closed-by-design status.
-					if meta.Status == sessions.StatusNeedsAttention {
-						if running {
-							meta.Status = sessions.StatusActive
-						} else {
-							meta.Status = sessions.StatusPaused
+					if retarget {
+						// A retarget mirrors the PR-target change semantics of the
+						// full path below: stale review/wake-up state must not carry
+						// over.
+						meta.LastProcessedReviewID = 0
+						meta.WakeupsSinceHumanTurn = 0
+						meta.LastReviewSessionID = ""
+						meta.WakeSummary = ""
+						meta.LastWakeAt = ""
+						// Mirror the full-path flip: a stale needs-attention badge has
+						// no summary/counter left to clear once wake state is reset.
+						// Closed sessions keep their closed-by-design status.
+						if meta.Status == sessions.StatusNeedsAttention {
+							if running {
+								meta.Status = sessions.StatusActive
+							} else {
+								meta.Status = sessions.StatusPaused
+							}
 						}
 					}
 				}
+			}
+			// Stamp the task linkage AFTER both fields are applied: issue numbers
+			// are per-repo, so a combined {repo, issue_number} call must resolve
+			// (repo, issue) against the corrected repo — stamping earlier would
+			// resolve against the stale repo. A repo-only retarget with an
+			// existing issue linkage also re-derives, mirroring the full path.
+			// EqualFold, mirroring the archive path: GitHub repo slugs are
+			// case-insensitive, so a case-only repo edit is not a retarget —
+			// re-deriving through the case-sensitive task lookup would miss and
+			// silently clear a valid stamp.
+			repoRetargeted := req.Repo != nil && !strings.EqualFold(strings.TrimSpace(meta.Repo), oldHomeRepo)
+			if req.IssueNumber != nil || (repoRetargeted && meta.IssueNumber > 0) {
+				stampTaskLinkage()
 			}
 			// An explicit user link on a planner session also records a
 			// home-repo IssueRef (issue #399): the board's refs-confirmation
@@ -2287,10 +2318,19 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return nil, &metaUpdateError{status: http.StatusConflict, msg: "cannot modify closed session settings"}
 		}
 		prTargetChanged := false
+		repoRetargeted := false
 		if req.Repo != nil {
 			if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
+				// Persist the corrected casing, but only a beyond-case edit is a
+				// retarget: GitHub repo slugs are case-insensitive, so a case-only
+				// edit is the same repo — it must not reset PR review state, nor
+				// re-derive the task stamp through the case-sensitive task lookup
+				// (which would miss and silently clear a valid stamp). Mirrors the
+				// EqualFold guard of the archive path and the linkage-only gate.
+				retarget := !strings.EqualFold(trimmed, meta.Repo)
 				meta.Repo = trimmed
-				prTargetChanged = true
+				prTargetChanged = retarget
+				repoRetargeted = retarget
 			}
 		}
 		if req.Branch != nil {
@@ -2336,6 +2376,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.IssueNumber != nil {
 			meta.IssueNumber = *req.IssueNumber
+			stampTaskLinkage()
+		} else if repoRetargeted && meta.IssueNumber > 0 {
+			// A repo retarget can re-home the issue linkage, so re-derive the
+			// task stamp against the corrected repo (issue numbers are
+			// per-repo; mirror the linkageOnly path above).
+			stampTaskLinkage()
 		}
 		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		return meta, nil

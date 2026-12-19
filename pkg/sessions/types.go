@@ -139,6 +139,7 @@ type Metadata struct {
 	IssueNumber            int            `json:"issue_number,omitempty"`
 	IssueNumbers           []int          `json:"issue_numbers,omitempty"`
 	IssueRefs              []IssueRef     `json:"issue_refs,omitempty"` // repo-qualified issue links (issue #399): IssueNumbers is repo-less and assumes Repo; cross-repo drafts must not pollute it
+	TaskID                 string         `json:"task_id,omitempty"`    // TaskID links the session to the hub-owned planner task that produced its issue (issue #730): stamped by the hub at archive-ingest/settings-link time via the (repo, issue) task reverse lookup; hub-owned across daemon flushes; empty for legacy and task-less sessions
 	RunID                  string         `json:"run_id,omitempty"`
 	Tag                    string         `json:"tag,omitempty"`
 	Mode                   string         `json:"mode,omitempty"`

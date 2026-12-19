@@ -427,6 +427,42 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			meta.ForkedFrom = existing.ForkedFrom
 		}
 
+		// Task linkage (issue #730): the record-creation branch stamps TaskID
+		// from the (repo, issue) reverse lookup — the CI runner's archive is
+		// the only production path that creates issue-linked solve/review
+		// records. Re-archives carry no task linkage of their own: when the
+		// payload's (repo, issue) pair differs from the stored record — either
+		// issue_number changed, or the repo was re-homed (issue numbers are
+		// per-repo, so a re-home invalidates the stamp even with the same
+		// issue_number; mirrors the settings path's repoRetargeted handling) —
+		// re-derive the stamp; otherwise restore an empty TaskID from the
+		// stored record (mirror IssueNumber above) rather than re-deriving on
+		// every update.
+		if fresh {
+			if meta.TaskID == "" {
+				// ok=false (transient task-store failure) leaves the stamp empty;
+				// there is no stored record to preserve on record creation.
+				if id, ok := s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber); ok {
+					meta.TaskID = id
+				}
+			}
+		} else if existing != nil {
+			if meta.IssueNumber != existing.IssueNumber ||
+				(archiveRepo != "" && !strings.EqualFold(archiveRepo, strings.TrimSpace(existing.Repo))) {
+				if id, ok := s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber); ok {
+					meta.TaskID = id
+				} else {
+					// Transient task-store failure: keep the stored stamp rather
+					// than clear a good value (fail-open only on genuine misses,
+					// where ok is true with an empty id — clearing those is the
+					// intended retarget semantics).
+					meta.TaskID = existing.TaskID
+				}
+			} else if meta.TaskID == "" {
+				meta.TaskID = existing.TaskID
+			}
+		}
+
 		// The hub-owned auto-rerun claim (issue #556) is sticky: the archive
 		// payload never carries it, and a re-finalize must not clear it so a
 		// repeated terminal upload cannot re-arm the rerun.

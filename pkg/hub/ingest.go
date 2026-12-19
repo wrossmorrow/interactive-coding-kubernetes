@@ -121,6 +121,12 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 					// daemon-supplied submitted_drafts is dropped rather than
 					// seeding arbitrary entries into the ledger.
 					incoming.SubmittedDrafts = nil
+					// Hub-owned task linkage (issue #730): the daemon never
+					// legitimately originates task_id, so a first flush must not
+					// seed a daemon-supplied stamp (mirrors the SubmittedDrafts
+					// drop above and mergeHubMetadata's unconditional overwrite);
+					// only the hub's reverse lookup may stamp TaskID.
+					incoming.TaskID = ""
 				}
 				return &incoming, nil
 			})
@@ -216,6 +222,14 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	if len(incoming.IssueRefs) == 0 && len(existing.IssueRefs) > 0 {
 		incoming.IssueRefs = existing.IssueRefs
 	}
+	// Hub-owned task linkage (issue #730): TaskID is stamped solely by the hub
+	// (archive ingest / settings link via the (repo, issue) reverse lookup);
+	// the daemon never legitimately originates task_id, it only round-trips
+	// what the hub persisted. Overwrite unconditionally (like SubmittedDrafts):
+	// a conditional preservation would let a stale daemon that hydrated before
+	// an explicit unlink resurrect a hub-cleared stamp and silently reattach
+	// the session to its task.
+	incoming.TaskID = existing.TaskID
 	// Hub-owned planner draft-submission ledger (issue #594): written solely by
 	// the hub in SubmitPlannerDrafts. Daemon flushes never carry a legitimate
 	// ledger, so overwrite unconditionally with the hub's record (nil when the

@@ -83,6 +83,45 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 	}
 }
 
+// resolveTaskIDForIssue resolves (repo, issueNumber) to its task via the
+// store's reverse lookup (ExternalRef provider github — the same lookup and
+// provider markTaskDoneForIssue uses) and returns the task id with an ok
+// flag. It powers the session ↔ task linkage stamp (issue #730): archive
+// ingest and the settings "Link Issue" path stamp TaskID on sessions whose
+// issue belongs to a task. ok distinguishes the two failure-ish outcomes so
+// a transient store hiccup never clobbers a good stamp: a genuine miss (no
+// task owns the pair — the common case, legacy sessions have no task) and
+// input no-ops return ("", true), letting callers clear the stamp; a store
+// failure is logged and returns ("", false), telling callers to keep the
+// existing stamp. Never propagated to HTTP responses: the linkage is
+// advisory.
+//
+// Callers run this inside session-state Update transactions (archive
+// ingest, settings link/retarget), so the Postgres task store is wired with
+// its own connection pool (cmd/session-hub/store.go, state.
+// NewDedicatedPostgresTaskStore) — a lookup sharing the state pool would
+// acquire a second connection per in-flight tx and could starve it.
+func (s *Server) resolveTaskIDForIssue(ctx context.Context, repo string, issueNumber int) (string, bool) {
+	if s == nil || s.tasks == nil {
+		// No task store configured: deterministic no-op, not a failure.
+		return "", true
+	}
+	repo = strings.TrimSpace(repo)
+	if repo == "" || issueNumber <= 0 {
+		// Unlink (0) and empty inputs are genuine clears, not lookup failures.
+		return "", true
+	}
+	task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, issueNumber)
+	if err != nil {
+		if errors.Is(err, state.ErrTaskNotFound) {
+			return "", true
+		}
+		log.Printf("task linkage: lookup task for %s#%d: %v", repo, issueNumber, err)
+		return "", false
+	}
+	return task.ID, true
+}
+
 // issueClosedTransition reports whether prev → next is an open → closed
 // flip for the poll path (which has no webhook action): the cached state
 // was not closed and the fresh fetch is. The first-seen case (prev == nil,
