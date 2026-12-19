@@ -148,6 +148,53 @@ landed in which release. Release drafts (issue #351) live on the
 [Flow DAG](/guide/factory-and-flow) as band-adjacent nodes rather than on the
 card board.
 
+## Slack-native workflow — the same loop without opening the UI
+
+Every stage above has a Slack twin. With the hub's inbound Slack command
+listener enabled — `SLACK_APP_TOKEN` (a Socket Mode `xapp-…` token, no
+Ingress needed) plus `SLACK_CHANNEL`, and `SESSION_SLACK_BOT_TOKEN` for
+in-thread replies — the same planner → solve → review loop runs from
+Slack (`pkg/hub/slackbot`):
+
+- **Slash commands** (any channel the app is in): `/plan`, `/solve`,
+  `/fix`, `/create`, and `/audit <owner/repo>` — the Slack twins of the
+  board's Plan Task, Solve, Fix, and Pre-release Audit actions. `/plan`
+  roots a thread whose replies forward to the planner session, and the
+  planner's issue drafts post back into that thread.
+- **In-thread `!` commands** (Slack never delivers slash commands typed
+  inside a thread): `!solve`, `!fix`, `!create`, `!submit [solve|queue]`,
+  and `!close`. `!submit` inside a `/plan` thread submits the drafted
+  issue chain — `!submit solve` dispatches a solve run, `!submit queue`
+  applies the `queued-solve` label — and `!close` closes the planner
+  session.
+- **Reaction-based submission** on planner draft messages (needs the
+  Slack app's `reactions:read` scope): the default map
+  `+1=create-issue, white_check_mark=create-and-solve,
+  x=request-feedback, -1=request-feedback` (override with `SLACK_REACTION_ACTIONS`, bare
+  shortcodes, fixed action enum) means a 👍 on a draft creates that
+  issue, a ✅ creates it **and** starts solving it, and ✖/👎 ask the
+  planner session to request details. Reaction users are authorized the
+  same fail-closed way as commands (Slack member-ID allowlist via
+  `SLACK_ALLOWED_USERS`, GitHub permission via `SLACK_USER_MAP` when
+  repo-scope RBAC is on — see [Tutorial 02](/tutorials/02-ha-and-oauth)).
+- **Optional Slackifier LLM features**: with `SLACK_LLM_ENDPOINT` +
+  `SLACK_LLM_MODEL` (OpenAI-compatible, e.g. an in-cluster AI gateway),
+  long planner replies are condensed into a short Slack digest and
+  natural-language submit intent ("submit them all and start solving")
+  routes to the deterministic `!submit` primitive. Both fail open to the
+  plain behavior on any LLM error, and the hub is the only component that
+  calls the LLM.
+
+One repo-side wiring detail ties Slack-initiated dispatch to the
+guardrail in stage 1: the board's **solve**/queue and Slack `/solve`/
+`/fix` triggers post comments as the hub's bot identity, and the
+`.github/workflows/agent-solve-issue.yml` / `agent-fix-pr.yml` comment
+triggers only accept that identity when the repo defines a
+**`SESSION_HUB_BOT` repository variable** set to the bot's GitHub login —
+otherwise a bot comment fails the trigger's author-association gate and
+no agent run dispatches. The planner prompt itself lives in
+`agents/planner.md` regardless of which surface starts the session.
+
 ## Verify
 
 Verify the loop closed:
@@ -169,3 +216,6 @@ again.
   same archive that feeds these surfaces.
 - [Tutorial 03 — Sandbox security](/tutorials/03-sandbox-security) — harden
   the egress posture the factory's sandboxes run behind.
+- [Tutorial 02 — HA + OAuth](/tutorials/02-ha-and-oauth) — the
+  proxy-headers auth and repo-scope RBAC that gate who may run this loop
+  from the browser or Slack.

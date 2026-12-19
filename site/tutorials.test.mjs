@@ -15,6 +15,7 @@ const tutorialsDir = join(here, 'tutorials')
 
 const read = (p) => readFileSync(p, 'utf8')
 
+const tutorial02 = read(join(tutorialsDir, '02-ha-and-oauth.md'))
 const tutorial03 = read(join(tutorialsDir, '03-sandbox-security.md'))
 const tutorial04 = read(join(tutorialsDir, '04-factory-workflow.md'))
 const valuesYaml = read(join(repoRoot, 'charts', 'k8s-agents', 'values.yaml'))
@@ -88,6 +89,56 @@ test('tutorial 04 covers the factory loop and cross-links the DAG guide', () => 
   assert.match(tutorial04, /## 1\./)
 })
 
+// Guards the Slack-native additions to tutorial 04 (issue #676): slash
+// commands, in-thread ! commands, the default reaction map, Slackifier
+// LLM features, and the SESSION_HUB_BOT trigger-gate note.
+test('tutorial 04 covers the Slack-native workflow surface', () => {
+  const norm = (s) => s.replace(/\s+/g, ' ')
+  const t04 = norm(tutorial04)
+  for (const needle of [
+    '/plan',
+    '/audit <owner/repo>',
+    '!submit [solve|queue]',
+    '!close',
+    'SLACK_REACTION_ACTIONS',
+    '+1=create-issue',
+    'white_check_mark=create-and-solve',
+    'x=request-feedback',
+    '-1=request-feedback',
+    'SLACK_LLM_ENDPOINT',
+    'SLACK_APP_TOKEN',
+    'SLACK_ALLOWED_USERS',
+    'SLACK_USER_MAP',
+    'reactions:read',
+    'SESSION_HUB_BOT',
+    'agent-solve-issue.yml',
+    'agent-fix-pr.yml',
+    'agents/planner.md',
+  ]) {
+    assert.ok(t04.includes(norm(needle)), `tutorial 04 must mention ${needle}`)
+  }
+})
+
+// Guards the repo-scope RBAC additions to tutorial 02 (issue #676).
+test('tutorial 02 covers repo-scope RBAC and its prerequisites', () => {
+  const norm = (s) => s.replace(/\s+/g, ' ')
+  const t02 = norm(tutorial02)
+  for (const needle of [
+    '--auth-repo-scope',
+    'SESSION_AUTH_REPO_SCOPE',
+    'SESSION_AUTH_ADMIN_USERS',
+    '--auth-admin-users',
+    'SLACK_USER_MAP',
+    '--slack-user-map',
+    '--auth-mode=proxy-headers',
+    'Members: read',
+    'fails closed deny-all',
+    '--role=ingestor',
+  ]) {
+    assert.ok(t02.includes(norm(needle)), `tutorial 02 must mention ${needle}`)
+  }
+})
+
 test('sidebar lists tutorials 00 through 04', () => {
   for (const entry of [
     { text: '00 — Local dev in 60s', link: '/tutorials/00-local-dev' },
@@ -101,4 +152,47 @@ test('sidebar lists tutorials 00 through 04', () => {
       `sidebar missing entry: ${entry.text}`,
     )
   }
+})
+
+// Issue #675: the landing page must reflect the Slack-native factory
+// workflow, repo-scope RBAC, S3/Azure Blob stores, and the planner agent.
+const indexMd = read(join(here, 'index.md'))
+
+test('index.md advertises the Slack-native factory workflow', () => {
+  for (const needle of [
+    '/plan',
+    '/audit',
+    '/solve',
+    '/fix',
+    '/create',
+    '!submit',
+    '!solve',
+    '!close',
+    '--slack-llm-endpoint',
+  ]) {
+    assert.ok(indexMd.includes(needle), `index.md must mention ${needle}`)
+  }
+})
+
+test('index.md documents repo-scope RBAC and S3/Azure Blob stores', () => {
+  for (const needle of [
+    '--auth-repo-scope',
+    '--slack-user-map',
+    'SESSION_AUTH_ADMIN_USERS',
+    '--s3-bucket',
+    '--abs-container',
+  ]) {
+    assert.ok(indexMd.includes(needle), `index.md must mention ${needle}`)
+  }
+})
+
+test('index.md links the planner agent and the factory-workflow tutorial', () => {
+  assert.ok(
+    indexMd.includes('agents/planner.md'),
+    'index.md must link agents/planner.md',
+  )
+  assert.ok(
+    indexMd.includes('/tutorials/04-factory-workflow'),
+    'index.md must cross-link tutorial 04',
+  )
 })
