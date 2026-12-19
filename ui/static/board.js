@@ -2914,10 +2914,11 @@ let boardLoadMoreInFlight = false;
 // old filter's page into the new list with a de-aligned offset, and an SSE
 // refetch that started before an append silently drops the appended page.
 // Serialization is by state identity/counter, not fetch completion order.
-// loadBoard additionally snapshots a monotonic fetch token and the active
-// view at entry, because a numeric/state comparison cannot see a reset
-// back to the initial values, cannot tie a result to the view that started
-// it, and cannot detect A→B→A repo-switch reordering.
+// Both async board writers go through the shared boardWriteSnapshot() /
+// boardWriteStale() pair below, which also snapshots the monotonic fetch
+// token and the active view — a numeric/state comparison alone cannot see a
+// reset back to the initial values, cannot tie a result to the view that
+// started it, and cannot detect A→B→A view round trips.
 
 function appendUniqueCards(target, cards) {
   const seen = new Set(target.map((c) => cardKey(c)));
@@ -3000,6 +3001,40 @@ function applyBoardPages(pages) {
 let boardFetchSeq = 0;
 let boardFetchUrlStarted = null;
 
+// Shared board-write snapshot (issue #711 review, round 3): one definition
+// of "stale" for every async board writer — loadBoard's refetch and
+// loadMoreBoardCards's append — so the two cannot drift apart in what they
+// check. A snapshot goes stale when any writer moved on while its fetch was
+// in flight: a superseding loadBoard or view transition bumped
+// boardFetchSeq, a filter reset / apply / append replaced boardPageState,
+// or the active view changed. View transitions bump boardFetchSeq via
+// invalidateBoardFetches() (called from setView) so even a round trip back
+// to the starting view (Factory→Flow→Factory, Factory→Sessions→Factory)
+// invalidates an in-flight write.
+function boardWriteSnapshot() {
+  return {
+    fetchSeq: boardFetchSeq,
+    pagesState: boardPageState,
+    pagesWanted: boardPageState.pagesLoaded,
+    viewAtStart: currentView(),
+  };
+}
+
+function boardWriteStale(snap) {
+  return boardFetchSeq !== snap.fetchSeq
+    || boardPageState !== snap.pagesState
+    || currentView() !== snap.viewAtStart;
+}
+
+// invalidateBoardFetches supersedes every in-flight board write. Called on
+// view transitions (setView) so a Load-more append or refetch that started
+// in one view can never apply after the user has navigated away — even
+// when the round trip lands back on the same view, where the fetch-token
+// and view snapshots alone would otherwise match again.
+function invalidateBoardFetches() {
+  boardFetchSeq++;
+}
+
 async function loadBoard() {
   if (!isBoardFamilyView()) return;
   // Entry snapshot (issue #711 review): the fetch token, the pagination
@@ -3014,11 +3049,9 @@ async function loadBoard() {
     boardFetchSeq++;
     boardFetchUrlStarted = fetchUrlAtStart;
   }
-  const fetchSeq = boardFetchSeq;
-  const pagesState = boardPageState;
-  const pagesWanted = boardPageState.pagesLoaded;
-  const viewAtStart = currentView();
-  const stale = () => boardFetchSeq !== fetchSeq || boardPageState !== pagesState || currentView() !== viewAtStart;
+  const snap = boardWriteSnapshot();
+  const pagesWanted = snap.pagesWanted;
+  const stale = () => boardWriteStale(snap);
   try {
     if (currentView() === VIEWS.FLOW) {
       // Flow renders the full historical set for its repo: no state/limit.
@@ -3064,16 +3097,16 @@ async function loadMoreBoardCards() {
   // SSE refetch apply, or anything else that replaced boardPageState while
   // this page was in flight invalidates it — applying would concatenate a
   // stale page under the new filter with a de-aligned offset.
-  // Issue #711 review (round 2): also snapshot the active view (mirroring
-  // loadBoard's entry snapshot). View switches never replace boardPageState,
-  // so a page resolving after the user left Factory would otherwise append
-  // the factory page onto lastBoardData (now the flow payload) and mutate
-  // boardPageState on behalf of the flow view.
-  const pageState = boardPageState;
-  const viewAtStart = currentView();
+  // Issue #711 review (round 2/3): share loadBoard's snapshot so the fetch
+  // token is part of the staleness check too. View switches never replace
+  // boardPageState and a flow fetch never touches it, so a Factory→Flow→
+  // Factory round trip while this page was held would otherwise satisfy
+  // both the state-identity and view checks and append the stale page onto
+  // the flow payload before the factory reload applies.
+  const snap = boardWriteSnapshot();
   try {
-    const page = await fetchBoardPage(pageState.nextOffset);
-    if (boardPageState !== pageState || currentView() !== viewAtStart) return;
+    const page = await fetchBoardPage(snap.pagesState.nextOffset);
+    if (boardWriteStale(snap)) return;
     const current = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
     const appended = page && Array.isArray(page.cards) ? page.cards : [];
     const cards = current.slice();

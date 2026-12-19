@@ -6338,6 +6338,58 @@ test("a Load-more fetch resolving after a view switch to Flow bails instead of a
     "pagination state not mutated on behalf of the flow view");
 });
 
+test("a Factory→Flow→Factory round trip with a held Load-more fetch keeps the factory reload authoritative", async () => {
+  // Issue #711 review (round 3): view switches never replace boardPageState
+  // and the flow fetch never touches it, so a Load-more page held across a
+  // Factory→Flow→Factory round trip satisfies both the state-identity and
+  // view snapshots (same state object, same view) and appends onto the flow
+  // payload — replacing boardPageState before the factory reload applies,
+  // which then bails on its own staleness check and leaves a mixed
+  // flow+factory board mounted. The shared snapshot must include the fetch
+  // token, which view transitions bump via invalidateBoardFetches().
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const stalePage2 = Array.from({ length: 10 }, (_, i) => pageCard("stale/repo", i + 51));
+  let factoryLoads = 0;
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") {
+        factoryLoads++;
+        const payload = { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+        // The reload after returning to Factory is held too, so the stale
+        // Load-more page resolves while the reload is still in flight — the
+        // exact interleaving the reviewer reported.
+        return factoryLoads > 1 ? { __hold: true, ...payload } : payload;
+      }
+      if (q.get("offset") === "50") return { __hold: true, generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: stalePage2, total_cards: 60, has_more: false };
+      // Flow-branch full fetch (no limit/offset params): flow's own repo set.
+      return { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("flow/repo", 5)], total_cards: 1, has_more: false };
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+
+  // Hold the Load-more page, visit Flow, then back to Factory (whose reload
+  // fetch arms the same hold gate); one release lets both held fetches
+  // settle, with the stale Load-more page resolving first.
+  loadMoreButtons(env)[0].click();
+  await new Promise((r) => setTimeout(r, 20)); // arm the offset=50 hold gate
+  env.element("#view-menu-flow").click();
+  await waitFor(() => vm.runInContext("lastBoardData.cards[0] && lastBoardData.cards[0].repo", env.context) === "flow/repo", { what: "flow view render" });
+  env.element("#view-menu-factory").click();
+  await new Promise((r) => setTimeout(r, 20)); // let the held factory reload arm the gate
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 80)); // let both held fetches settle
+
+  assert.equal(vm.runInContext("currentView()", env.context), "factory", "round trip lands back on factory");
+  assert.ok(vm.runInContext("lastBoardData.cards.every((c) => c.repo === 'alpha/repo')", env.context),
+    "no stale/flow cards survive the round trip");
+  assert.equal(boardCardEls(env).length, 50, "the factory reload applied, not a mixed board");
+  assert.ok(vm.runInContext("boardPageState.nextOffset === 50 && boardPageState.pagesLoaded === 1", env.context),
+    "pagination state matches the fresh factory reload");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more reflects the reloaded page's has_more");
+});
+
 test("a failed multi-page refetch keeps the mounted board instead of the error state", async () => {
   const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
   const page2 = Array.from({ length: 10 }, (_, i) => pageCard("alpha/repo", i + 51));

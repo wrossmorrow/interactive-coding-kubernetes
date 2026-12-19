@@ -920,6 +920,12 @@ function applyView(view) {
 function setView(view) {
   const next = [VIEWS.FACTORY, VIEWS.METRICS, VIEWS.FLOW].includes(view) ? view : VIEWS.SESSIONS;
   if (next === currentView()) return;
+  // Any view transition supersedes in-flight board fetches (loadBoard
+  // refetches and Load-more appends): a round trip back to the starting view
+  // would otherwise satisfy those writers' entry snapshots again (issue
+  // #711 review). Same-URL concurrent loadBoard refetches never go through
+  // setView, so their last-wins allowance is untouched.
+  invalidateBoardFetches();
   store.set("view", next);
   applyView(next);
   if (next === VIEWS.FACTORY || next === VIEWS.FLOW) {
