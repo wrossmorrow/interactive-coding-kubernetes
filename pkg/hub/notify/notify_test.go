@@ -84,12 +84,60 @@ func (r *recorder) waitForPosts(t *testing.T, n int) []string {
 }
 
 // expectQuiet fails if any post arrives within a short grace window.
+//
+// The handler appends to bodies before pushing a token to r.arrived, and
+// waitForPosts returns via the count check without draining the channel, so
+// a stale token from an earlier post can still be buffered here. Treat a
+// receive that did not grow r.count() as stale and keep draining. The
+// handler's send is non-blocking (tokens can be dropped when the channel is
+// full), so also poll r.count() on a short tick; the total wait stays bounded
+// to the grace window.
 func (r *recorder) expectQuiet(t *testing.T) {
 	t.Helper()
-	select {
-	case <-r.arrived:
-		t.Fatalf("unexpected post to slack sink (bodies: %v)", r.snapshot())
-	case <-time.After(150 * time.Millisecond):
+	before := r.count()
+	deadline := time.After(150 * time.Millisecond)
+	tick := time.NewTicker(15 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if r.count() > before {
+			t.Fatalf("unexpected post to slack sink (bodies: %v)", r.snapshot())
+		}
+		select {
+		case <-r.arrived:
+			// Stale token: discard and keep draining (the count check above
+			// tells us whether this receive corresponded to a real post).
+		case <-tick.C:
+			// Re-check r.count() in case the handler's token send was dropped.
+		case <-deadline:
+			// Final check: a post landing after the last loop-top check
+			// (and racing the deadline for select) must never be silently
+			// accepted as quiet.
+			if r.count() > before {
+				t.Fatalf("unexpected post to slack sink (bodies: %v)", r.snapshot())
+			}
+			return
+		}
+	}
+}
+
+// TestExpectQuietDrainsStaleArrivedTokens is the regression test for the
+// stale-token race in expectQuiet: the handler pushes the arrived token AFTER
+// appending the body, and waitForPosts returns through the count check while
+// that token is still buffered in r.arrived. expectQuiet must discard the
+// stale token instead of reporting a false "unexpected post".
+func TestExpectQuietDrainsStaleArrivedTokens(t *testing.T) {
+	for i := 0; i < 5; i++ {
+		rec, ts := newRecorder(t)
+		resp, err := http.Post(ts.URL, "application/json", strings.NewReader(`{"text":"post"}`))
+		if err != nil {
+			t.Fatalf("post to sink: %v", err)
+		}
+		resp.Body.Close()
+		// waitForPosts returns via the count check with the post's token still
+		// buffered in r.arrived; the expectQuiet right after must not mistake it
+		// for a new post.
+		rec.waitForPosts(t, 1)
+		rec.expectQuiet(t)
 	}
 }
 
