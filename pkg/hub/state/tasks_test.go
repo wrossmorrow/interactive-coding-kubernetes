@@ -1207,17 +1207,18 @@ func TestTaskLifecycleDoneTransitionCAS(t *testing.T) {
 
 // TestTaskLookupByIssueRef covers the reverse lookup on MemoryTaskStore:
 // exact (repo, provider, number) match wins; every mismatch (repo,
-// provider, number, unsubmitted draft) is ErrTaskNotFound; the
-// earliest-created task wins a pathological duplicate.
+// provider, number, unsubmitted draft) is ErrTaskNotFound; a live task is
+// preferred over a terminal one when an issue was resubmitted; the
+// earliest-created task wins a same-class duplicate.
 func TestTaskLookupByIssueRef(t *testing.T) {
 	ctx := context.Background()
 	s := NewMemoryTaskStore()
 	t.Cleanup(func() { _ = s.Close() })
 
-	seed := func(id string, ref *TaskExternalRef, repo string, createdAt time.Time) {
+	seed := func(id string, ref *TaskExternalRef, repo string, createdAt time.Time, status TaskStatus) {
 		t.Helper()
 		task := &Task{
-			ID: id, Repo: repo, Title: "t " + id, Status: TaskStatusSolving,
+			ID: id, Repo: repo, Title: "t " + id, Status: status,
 			PlannerSessionID: "sess-" + id, ExternalRef: ref, CreatedAt: createdAt,
 		}
 		if err := s.CreateTask(ctx, task); err != nil {
@@ -1225,7 +1226,7 @@ func TestTaskLookupByIssueRef(t *testing.T) {
 		}
 	}
 	ghRef := &TaskExternalRef{Provider: "github", Number: 7, URL: "https://github.com/o/r/issues/7"}
-	seed("owner", ghRef, "o/r", time.Unix(1700000000, 0).UTC())
+	seed("owner", ghRef, "o/r", time.Unix(1700000000, 0).UTC(), TaskStatusSolving)
 
 	got, err := s.LookupByIssueRef(ctx, "o/r", "github", 7)
 	if err != nil || got.ID != "owner" {
@@ -1249,17 +1250,44 @@ func TestTaskLookupByIssueRef(t *testing.T) {
 	}
 
 	// Unsubmitted draft (nil ExternalRef) never matches.
-	seed("draft", nil, "o/r", time.Unix(1700000100, 0).UTC())
+	seed("draft", nil, "o/r", time.Unix(1700000100, 0).UTC(), TaskStatusSolving)
 	if _, err := s.LookupByIssueRef(ctx, "o/r", "github", 7); err != nil {
 		// The draft must not shadow the owner; the owner still matches.
 		t.Fatalf("unsubmitted draft broke the lookup: %v", err)
 	}
 
-	// Pathological duplicate: the earliest-created task wins.
-	seed("dup", ghRef, "o/r", time.Unix(1700000200, 0).UTC())
+	// Pathological duplicate (same class, both live): the earliest-created
+	// task wins.
+	seed("dup", ghRef, "o/r", time.Unix(1700000200, 0).UTC(), TaskStatusSolving)
 	got, err = s.LookupByIssueRef(ctx, "o/r", "github", 7)
 	if err != nil || got.ID != "owner" {
 		t.Fatalf("duplicate match = (%+v, %v), want the earliest-created task", got, err)
+	}
+
+	// Resubmitted issue: a terminal task for the issue (done or abandoned)
+	// does not shadow a live one — the live task wins even when it is
+	// younger (review feedback on #739).
+	for _, terminal := range []TaskStatus{TaskStatusDone, TaskStatusAbandoned} {
+		seed("dead-"+string(terminal), ghRef, "o/r", time.Unix(1699999900, 0).UTC(), terminal)
+		got, err = s.LookupByIssueRef(ctx, "o/r", "github", 7)
+		if err != nil || got.ID != "owner" {
+			t.Fatalf("after seeding a %q match = (%+v, %v), want the live task to win", terminal, got, err)
+		}
+	}
+
+	// Only-terminal matches still resolve, earliest-created first (the
+	// issue-close path shares this lookup).
+	for _, stale := range []string{"owner", "dup", "dead-done", "dead-abandoned"} {
+		if _, err := s.UpdateTask(ctx, stale, func(cur *Task) (*Task, error) {
+			cur.Status = TaskStatusDone
+			return cur, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err = s.LookupByIssueRef(ctx, "o/r", "github", 7)
+	if err != nil || got.ID != "dead-abandoned" {
+		t.Fatalf("all-terminal match = (%+v, %v), want the earliest-created terminal task", got, err)
 	}
 }
 
@@ -1286,5 +1314,25 @@ func TestTaskLookupByIssueRefPostgres(t *testing.T) {
 	}
 	if _, err := s.LookupByIssueRef(ctx, "other/repo", "github", 4243); !errors.Is(err, ErrTaskNotFound) {
 		t.Fatalf("unknown repo = %v, want ErrTaskNotFound", err)
+	}
+
+	// Resubmitted issue (review feedback on #739): an abandoned task of the
+	// issue does not shadow a live one — the ORDER BY prefers the live task
+	// even though the abandoned one is older.
+	abandoned := itestTask("issue lookup abandoned")
+	abandoned.Status = TaskStatusAbandoned
+	abandoned.CreatedAt = time.Now().Add(-time.Hour).UTC()
+	abandoned.ExternalRef = &TaskExternalRef{Provider: "github", Number: 4245, URL: "https://github.com/org/repo/issues/4245"}
+	if err := s.CreateTask(ctx, abandoned); err != nil {
+		t.Fatal(err)
+	}
+	live := itestTask("issue lookup live")
+	live.ExternalRef = &TaskExternalRef{Provider: "github", Number: 4245, URL: "https://github.com/org/repo/issues/4245"}
+	if err := s.CreateTask(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	// The abandoned task was created first; the live task must still win.
+	if got, err := s.LookupByIssueRef(ctx, "org/repo", "github", 4245); err != nil || got.ID != live.ID {
+		t.Fatalf("resubmitted issue match = (%+v, %v), want the live task to win", got, err)
 	}
 }

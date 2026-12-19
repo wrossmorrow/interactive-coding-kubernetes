@@ -36,7 +36,9 @@ import (
 
 // markTaskDoneForIssue resolves (repo, issueNumber) to its task via the
 // store's reverse lookup (ExternalRef provider github, the same provider
-// the task-backed submission writes) and advances the task to done when it
+// the task-backed submission writes; the lookup prefers a live task over a
+// terminal one, so a resubmitted issue's close signal lands on the task
+// that is actually in flight) and advances the task to done when it
 // is in a dispatched state (queued / solving / in_review). The transition
 // runs as a CAS-guarded UpdateTask: abandoned and done tasks are rejected
 // (the update is a no-op), so repeat close signals are cheap no-ops and an
@@ -169,7 +171,10 @@ func applyPRReviewTransition(t *state.Task, prNumber int) bool {
 // resolveTaskForPR is the PR → task reverse lookup (issue #729): the
 // head-branch/body stitch and the session metadata the hub auto-links PRs
 // to are both tried, and the first candidate issue that resolves to a task
-// via the store's LookupByIssueRef wins. nil means "no task owns this PR".
+// via the store's LookupByIssueRef wins — the lookup prefers a live task
+// over a terminal (done/abandoned) one, so a resubmitted issue's PR signal
+// lands on the live task instead of a dead predecessor. nil means "no task
+// owns this PR".
 //
 // The stitch runs first: it reads the PR payload alone, while the session
 // fallback needs s.state.List — a full scan of every session row on the

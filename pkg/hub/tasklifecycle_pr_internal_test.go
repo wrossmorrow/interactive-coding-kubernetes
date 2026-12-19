@@ -10,6 +10,7 @@ package hub
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -476,6 +477,52 @@ func TestPRTransitionStitchMissFallsBackToSessionLink(t *testing.T) {
 	task := getTaskPtr(t, tasks, "pr-fallback")
 	if task.Status != state.TaskStatusInReview || task.ExternalRef.PRNumber != 77 {
 		t.Fatalf("stitch miss did not fall back to the session link: %+v", task)
+	}
+}
+
+// TestPRTransitionResubmittedIssuePrefersLiveTask: a resubmitted issue (an
+// earlier task abandoned or done, a newer live task solving) records the PR
+// on the live task — LookupByIssueRef prefers the non-terminal task over
+// the terminal predecessor (review feedback on #739).
+func TestPRTransitionResubmittedIssuePrefersLiveTask(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, terminal := range []state.TaskStatus{state.TaskStatusAbandoned, state.TaskStatusDone} {
+		t.Run(string(terminal), func(t *testing.T) {
+			t.Parallel()
+			w, _, tasks := lifecycleWatcher(t)
+			seed := func(id string, status state.TaskStatus, createdAt time.Time) {
+				t.Helper()
+				err := tasks.CreateTask(ctx, &state.Task{
+					ID: id, Repo: "o/r", Title: "t " + id, Status: status,
+					PlannerSessionID: "sess-" + id,
+					ExternalRef: &state.TaskExternalRef{
+						Provider: taskSubmitExternalProvider,
+						Number:   9,
+						URL:      "https://github.com/o/r/issues/9",
+					},
+					CreatedAt: createdAt,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The terminal predecessor is the older task; the live resubmit is
+			// younger, so a created_at-ordered lookup alone would miss it.
+			seed("pr-resub-dead", terminal, time.Unix(1699999000, 0).UTC())
+			seed("pr-resub-live", state.TaskStatusSolving, time.Unix(1700001000, 0).UTC())
+
+			w.webhookPullRequest(ctx, openedPRWebhook("bot/issue-9"))
+
+			dead := getTaskPtr(t, tasks, "pr-resub-dead")
+			if dead.Status != terminal || dead.ExternalRef.PRNumber != 0 {
+				t.Fatalf("terminal predecessor was mutated: %+v", dead)
+			}
+			live := getTaskPtr(t, tasks, "pr-resub-live")
+			if live.Status != state.TaskStatusInReview || live.ExternalRef.PRNumber != 77 {
+				t.Fatalf("live task did not take the signal: %+v", live)
+			}
+		})
 	}
 }
 
