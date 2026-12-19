@@ -94,6 +94,21 @@ func TestTaskMigrationIntegrity(t *testing.T) {
 			t.Errorf("009_tasks.sql missing %q", want)
 		}
 	}
+	// 010_task_issue_lookup.sql: the reverse-lookup expression index
+	// (LookupByIssueRef, issue #728).
+	m = migrations[9]
+	if m.version != 10 || m.name != "010_task_issue_lookup.sql" {
+		t.Fatalf("tenth migration = %d/%q, want 10/010_task_issue_lookup.sql", m.version, m.name)
+	}
+	for _, want := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_tasks_external_ref_issue",
+		"(external_ref->>'provider')",
+		"(external_ref->>'number')",
+	} {
+		if !strings.Contains(m.sql, want) {
+			t.Errorf("010_task_issue_lookup.sql missing %q", want)
+		}
+	}
 }
 
 // --- MemoryTaskStore ---
@@ -1089,5 +1104,187 @@ func TestSetDependenciesCheckedTxRejections(t *testing.T) {
 	}
 	if lockTx.commits != 0 {
 		t.Fatalf("commits = %d, want 0", lockTx.commits)
+	}
+}
+
+// --- Issue-close lifecycle: reverse lookup + CAS done transition ---
+
+// taskLifecycleDone applies the issue-close transition (the CAS-guarded
+// closure of hub.markTaskDoneForIssue, issue #728) to st: queued/solving/
+// in_review advance to done; every other status (terminal done, abandoned,
+// pre-dispatch) is a no-op.
+func taskLifecycleDone(ctx context.Context, st TaskStore, id string) error {
+	_, err := st.UpdateTask(ctx, id, func(t *Task) (*Task, error) {
+		if t == nil {
+			return nil, nil
+		}
+		switch t.Status {
+		case TaskStatusQueued, TaskStatusSolving, TaskStatusInReview:
+			t.Status = TaskStatusDone
+			return t, nil
+		default:
+			return nil, nil
+		}
+	})
+	return err
+}
+
+// TestTaskLifecycleDoneTransitionCAS is the table-driven CAS semantics
+// check (issue #728): the issue-close transition advances dispatched tasks
+// to done and is a no-op everywhere else — abandoned is never resurrected
+// and a repeat close signal (second apply) changes nothing. Run against
+// MemoryTaskStore always and PostgresTaskStore when TEST_DATABASE_URL is
+// set (the paths the suite covers).
+func TestTaskLifecycleDoneTransitionCAS(t *testing.T) {
+	cases := []struct {
+		name     string
+		from     TaskStatus
+		wantDone bool
+	}{
+		{"queued advances", TaskStatusQueued, true},
+		{"solving advances", TaskStatusSolving, true},
+		{"in_review advances", TaskStatusInReview, true},
+		{"done is terminal", TaskStatusDone, false},
+		{"abandoned is never resurrected", TaskStatusAbandoned, false},
+		{"draft is untouched", TaskStatusDraft, false},
+		{"submitted is untouched", TaskStatusSubmitted, false},
+	}
+	backends := []struct {
+		name  string
+		store func(t *testing.T) TaskStore
+	}{
+		{"memory", func(t *testing.T) TaskStore {
+			s := NewMemoryTaskStore()
+			t.Cleanup(func() { _ = s.Close() })
+			return s
+		}},
+		{"postgres", func(t *testing.T) TaskStore {
+			s := taskTestStore(t) // skips without TEST_DATABASE_URL
+			return s
+		}},
+	}
+	for _, be := range backends {
+		for _, tc := range cases {
+			t.Run(be.name+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				st := be.store(t)
+				task := itestTask("lifecycle cas " + string(tc.from))
+				task.Status = tc.from
+				task.ExternalRef = &TaskExternalRef{Provider: "github", Number: 4242, URL: "https://github.com/org/repo/issues/4242"}
+				if err := st.CreateTask(ctx, task); err != nil {
+					t.Fatal(err)
+				}
+				if err := taskLifecycleDone(ctx, st, task.ID); err != nil {
+					t.Fatal(err)
+				}
+				got, err := st.GetTask(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := tc.from
+				if tc.wantDone {
+					want = TaskStatusDone
+				}
+				if got.Status != want {
+					t.Fatalf("status after close transition = %q, want %q", got.Status, want)
+				}
+				// Repeat close signal: a no-op in both directions (done
+				// stays done; a rejected status stays rejected).
+				if err := taskLifecycleDone(ctx, st, task.ID); err != nil {
+					t.Fatalf("repeat transition: %v", err)
+				}
+				again, err := st.GetTask(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if again.Status != want {
+					t.Fatalf("status after repeat transition = %q, want %q", again.Status, want)
+				}
+			})
+		}
+	}
+}
+
+// TestTaskLookupByIssueRef covers the reverse lookup on MemoryTaskStore:
+// exact (repo, provider, number) match wins; every mismatch (repo,
+// provider, number, unsubmitted draft) is ErrTaskNotFound; the
+// earliest-created task wins a pathological duplicate.
+func TestTaskLookupByIssueRef(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryTaskStore()
+	t.Cleanup(func() { _ = s.Close() })
+
+	seed := func(id string, ref *TaskExternalRef, repo string, createdAt time.Time) {
+		t.Helper()
+		task := &Task{
+			ID: id, Repo: repo, Title: "t " + id, Status: TaskStatusSolving,
+			PlannerSessionID: "sess-" + id, ExternalRef: ref, CreatedAt: createdAt,
+		}
+		if err := s.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ghRef := &TaskExternalRef{Provider: "github", Number: 7, URL: "https://github.com/o/r/issues/7"}
+	seed("owner", ghRef, "o/r", time.Unix(1700000000, 0).UTC())
+
+	got, err := s.LookupByIssueRef(ctx, "o/r", "github", 7)
+	if err != nil || got.ID != "owner" {
+		t.Fatalf("exact match = (%+v, %v), want the owner task", got, err)
+	}
+
+	misses := []struct {
+		name     string
+		repo     string
+		provider string
+		number   int
+	}{
+		{"unknown number", "o/r", "github", 8},
+		{"unknown provider", "o/r", "jira", 7},
+		{"unknown repo", "other/r", "github", 7},
+	}
+	for _, m := range misses {
+		if _, err := s.LookupByIssueRef(ctx, m.repo, m.provider, m.number); !errors.Is(err, ErrTaskNotFound) {
+			t.Errorf("%s = %v, want ErrTaskNotFound", m.name, err)
+		}
+	}
+
+	// Unsubmitted draft (nil ExternalRef) never matches.
+	seed("draft", nil, "o/r", time.Unix(1700000100, 0).UTC())
+	if _, err := s.LookupByIssueRef(ctx, "o/r", "github", 7); err != nil {
+		// The draft must not shadow the owner; the owner still matches.
+		t.Fatalf("unsubmitted draft broke the lookup: %v", err)
+	}
+
+	// Pathological duplicate: the earliest-created task wins.
+	seed("dup", ghRef, "o/r", time.Unix(1700000200, 0).UTC())
+	got, err = s.LookupByIssueRef(ctx, "o/r", "github", 7)
+	if err != nil || got.ID != "owner" {
+		t.Fatalf("duplicate match = (%+v, %v), want the earliest-created task", got, err)
+	}
+}
+
+// TestTaskLookupByIssueRefPostgres runs the same lookup against
+// PostgresTaskStore (gated on TEST_DATABASE_URL; skipped by just check).
+func TestTaskLookupByIssueRefPostgres(t *testing.T) {
+	s := taskTestStore(t)
+	ctx := context.Background()
+
+	task := itestTask("issue lookup owner")
+	task.ExternalRef = &TaskExternalRef{Provider: "github", Number: 4243, URL: "https://github.com/org/repo/issues/4243"}
+	if err := s.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LookupByIssueRef(ctx, "org/repo", "github", 4243)
+	if err != nil || got.ID != task.ID {
+		t.Fatalf("exact match = (%+v, %v), want the owner task", got, err)
+	}
+	if _, err := s.LookupByIssueRef(ctx, "org/repo", "github", 4244); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown number = %v, want ErrTaskNotFound", err)
+	}
+	if _, err := s.LookupByIssueRef(ctx, "org/repo", "jira", 4243); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown provider = %v, want ErrTaskNotFound", err)
+	}
+	if _, err := s.LookupByIssueRef(ctx, "other/repo", "github", 4243); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown repo = %v, want ErrTaskNotFound", err)
 	}
 }

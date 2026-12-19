@@ -138,6 +138,9 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 		}
 	}
 	changed := !jsonDeepEqual(w.issueData[key], info)
+	// taskClose is set by the "closed" action below: the issue-close task
+	// lifecycle signal (issue #728) fires after the lock is released.
+	var taskClose bool
 	w.issueData[key] = info
 	switch strings.ToLower(strings.TrimSpace(iss.Action)) {
 	case "opened", "reopened":
@@ -154,8 +157,17 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 			w.openIssuesData[repo] = kept
 			changed = true
 		}
+		// Issue-close task lifecycle signal (issue #728): flip the owning
+		// task to done. Fired on every "closed" delivery (not gated on
+		// `changed`): the CAS guard inside markTaskDoneForIssue makes
+		// redeliveries no-ops, and gating on `changed` would drop the
+		// transition when the cache had already caught up via a poll.
+		taskClose = true
 	}
 	w.mu.Unlock()
+	if taskClose && w.hub != nil {
+		w.hub.markTaskDoneForIssue(ctx, repo, iss.Number)
+	}
 	if changed {
 		w.upsertIssueCache(ctx, repo, iss.Number)
 		w.broadcastWebhookUpdate()
