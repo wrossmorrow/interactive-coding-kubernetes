@@ -43,6 +43,7 @@ prior runs without write access.
 | `get_session_turns` | Paginated transcript turns for a session. |
 | `get_session_patch` | The session's combined workspace patch. |
 | `search_session_transcript` | Bounded substring search with snippet context. |
+| `get_session_progress` | Board-status outcome for a session's linked issues/PRs: PR state/merged/review_state, checks, automerge-policy verdict, main build, and linked review/fix sessions; item count is capped with an `items_truncated` flag (fail-open with `board_available:false` when the board surface is unconfigured). |
 
 ### Response caps
 

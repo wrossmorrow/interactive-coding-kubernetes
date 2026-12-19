@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"regexp"
@@ -34,6 +35,19 @@ const (
 	mcpSnippetRadius     = 150
 	mcpDefaultPatchChars = 12000
 	mcpMaxPatchChars     = 14000
+	// mcpProgress* bound the per-card lists (checks/reviews/sessions) of the
+	// get_session_progress tool so one busy card cannot blow the
+	// mcpMaxResponseBytes envelope; overflow is reported via per-list
+	// truncated flags (issue #681).
+	mcpProgressMaxChecks   = 10
+	mcpProgressMaxReviews  = 10
+	mcpProgressMaxSessions = 10
+	// mcpProgressMaxItems caps the number of emitted progress items (one per
+	// linked issue key + one per carried PR) with an items_truncated flag.
+	// Even capped, fully-populated worst-case items can still overflow the
+	// mcpMaxResponseBytes envelope, so emission additionally trims trailing
+	// items until the payload fits rather than hard-erroring.
+	mcpProgressMaxItems = 5
 )
 
 // MCPToken represents a static read-only bearer token scoped to a set of
@@ -453,6 +467,18 @@ func mcpToolDefinitions() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "get_session_progress",
+			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). The number of items is capped (items_truncated flag). Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
+			"annotations": roAnnot,
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"session_id"},
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Session ID from list_sessions"},
+				},
+			},
+		},
 	}
 }
 
@@ -494,6 +520,8 @@ func (s *Server) dispatchMCPTool(ctx context.Context, tok *MCPToken, name string
 		return s.mcpListLinkedIssues(ctx, tok, rawArgs)
 	case "list_linked_prs":
 		return s.mcpListLinkedPRs(ctx, tok, rawArgs)
+	case "get_session_progress":
+		return s.mcpGetSessionProgress(ctx, tok, rawArgs)
 	default:
 		return mcpErrorResult("unknown tool: " + name)
 	}
@@ -1333,6 +1361,465 @@ func (s *Server) mcpListLinkedPRs(ctx context.Context, tok *MCPToken, rawArgs js
 	if len(matched) > args.Limit {
 		resp["prs"] = matched[:args.Limit]
 		resp["truncated"] = true
+	}
+	return mcpJSONResult(resp)
+}
+
+// ---------- get_session_progress (issue #681) ----------
+
+// mcpProgressIssue is the compact issue-side status of a progress item.
+type mcpProgressIssue struct {
+	Number int      `json:"number"`
+	State  string   `json:"state,omitempty"`
+	Title  string   `json:"title,omitempty"`
+	Labels []string `json:"labels,omitempty"`
+}
+
+// mcpProgressReview is one PR review summary (the body behind ReviewState).
+type mcpProgressReview struct {
+	ID          int64  `json:"id,omitempty"`
+	State       string `json:"state,omitempty"`
+	User        string `json:"user,omitempty"`
+	SubmittedAt string `json:"submitted_at,omitempty"`
+	HTMLURL     string `json:"html_url,omitempty"`
+}
+
+// mcpProgressPR is the compact PR-side status of a progress item.
+type mcpProgressPR struct {
+	Number           int                 `json:"number"`
+	State            string              `json:"state,omitempty"`
+	Merged           bool                `json:"merged"`
+	MergedAt         string              `json:"merged_at,omitempty"`
+	ReviewState      string              `json:"review_state,omitempty"`
+	Reviews          []mcpProgressReview `json:"reviews,omitempty"`
+	ReviewsTruncated bool                `json:"reviews_truncated,omitempty"`
+}
+
+// mcpProgressCheck is one check-run on the merge (or head) commit.
+type mcpProgressCheck struct {
+	Name       string `json:"name"`
+	Status     string `json:"status,omitempty"`
+	Conclusion string `json:"conclusion,omitempty"`
+}
+
+// mcpProgressPolicy is the automerge-policy verdict for the card's PR.
+type mcpProgressPolicy struct {
+	Present         bool     `json:"present"`
+	MaxChangedFiles int      `json:"max_changed_files"`
+	MaxChangedLines int      `json:"max_changed_lines"`
+	WithinFiles     bool     `json:"within_files"`
+	WithinLines     bool     `json:"within_lines"`
+	BlockedPathHits []string `json:"blocked_path_hits"`
+}
+
+// mcpProgressSession is one linked pipeline session.
+type mcpProgressSession struct {
+	SessionID   string        `json:"session_id"`
+	SessionKind sessions.Kind `json:"session_kind,omitempty"`
+	Status      string        `json:"status,omitempty"`
+	Verdict     string        `json:"verdict,omitempty"`
+	Findings    int           `json:"findings,omitempty"`
+	EndReason   string        `json:"end_reason,omitempty"`
+}
+
+// mcpProgressStats is the buildStats-style rollup for one item.
+type mcpProgressStats struct {
+	ReviewSessions      int    `json:"review_sessions"`
+	FixSessions         int    `json:"fix_sessions"`
+	LastReviewSessionID string `json:"last_review_session_id,omitempty"`
+}
+
+// mcpProgressItem is one linked issue/PR with its stitched board status.
+type mcpProgressItem struct {
+	Repo              string               `json:"repo,omitempty"`
+	IssueNumber       int                  `json:"issue_number,omitempty"`
+	PRNumber          int                  `json:"pr_number,omitempty"`
+	Issue             *mcpProgressIssue    `json:"issue,omitempty"`
+	PR                *mcpProgressPR       `json:"pr,omitempty"`
+	Checks            []mcpProgressCheck   `json:"checks,omitempty"`
+	ChecksTruncated   bool                 `json:"checks_truncated,omitempty"`
+	Policy            *mcpProgressPolicy   `json:"policy,omitempty"`
+	MainBuild         *BoardRun            `json:"main_build,omitempty"`
+	Sessions          []mcpProgressSession `json:"sessions,omitempty"`
+	SessionsTruncated bool                 `json:"sessions_truncated,omitempty"`
+	Stats             mcpProgressStats     `json:"stats"`
+}
+
+// mcpProgressKey builds the repo-qualified "repo|number" join key used by
+// mcpLinkedIssueKeys and the progress item indexes.
+func mcpProgressKey(repo string, number int) string {
+	return strings.ToLower(strings.TrimSpace(repo)) + "|" + strconv.Itoa(number)
+}
+
+// mcpProgressMergeMetas dedupes session metas by SessionID across the given
+// groups, preserving group order.
+func mcpProgressMergeMetas(groups ...[]sessions.Metadata) []sessions.Metadata {
+	seen := make(map[string]struct{})
+	out := make([]sessions.Metadata, 0)
+	for _, g := range groups {
+		for _, m := range g {
+			if _, dup := seen[m.SessionID]; dup {
+				continue
+			}
+			seen[m.SessionID] = struct{}{}
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// mcpProgressSessions renders session metas newest-first, capped at
+// mcpProgressMaxSessions with a truncated flag.
+func mcpProgressSessions(ms []sessions.Metadata) ([]mcpProgressSession, bool) {
+	sorted := make([]sessions.Metadata, len(ms))
+	copy(sorted, ms)
+	sort.Slice(sorted, func(i, j int) bool {
+		ti := sorted[i].UpdatedAt
+		if ti == "" {
+			ti = sorted[i].StartedAt
+		}
+		tj := sorted[j].UpdatedAt
+		if tj == "" {
+			tj = sorted[j].StartedAt
+		}
+		return ti > tj
+	})
+	truncated := len(sorted) > mcpProgressMaxSessions
+	if truncated {
+		sorted = sorted[:mcpProgressMaxSessions]
+	}
+	out := make([]mcpProgressSession, 0, len(sorted))
+	for _, m := range sorted {
+		out = append(out, mcpProgressSession{
+			SessionID:   m.SessionID,
+			SessionKind: m.SessionKind,
+			Status:      string(m.Status),
+			Verdict:     m.Verdict,
+			Findings:    m.Findings,
+			EndReason:   m.EndReason,
+		})
+	}
+	return out, truncated
+}
+
+// mcpProgressStatsOf computes the buildStats-style rollup (review =
+// review/suggest kinds, fix = write-branch, mirroring buildStats) over the
+// given sessions without the token/tool-call inflation of the full BoardStats.
+// Archived metas are skipped: the board's equivalent rollup is built over
+// live sessions only (boardViewFromCards filters !Archived before buildStats),
+// so review/fix counts and last_review_session_id must not inflate with
+// archived sessions relative to GET /api/board.
+func mcpProgressStatsOf(ms []sessions.Metadata) mcpProgressStats {
+	var st mcpProgressStats
+	for i := range ms {
+		m := &ms[i]
+		if m.Archived {
+			continue
+		}
+		switch m.SessionKind {
+		case sessions.KindReview, sessions.KindSuggest:
+			st.ReviewSessions++
+		case sessions.KindWriteBranch:
+			st.FixSessions++
+		}
+		if id := strings.TrimSpace(m.LastReviewSessionID); id != "" {
+			st.LastReviewSessionID = id
+		}
+	}
+	return st
+}
+
+// mcpProgressChecks compacts the card's check runs, capped newest-as-cached
+// with a truncated flag.
+func mcpProgressChecks(checks []BoardCheck) ([]mcpProgressCheck, bool) {
+	truncated := len(checks) > mcpProgressMaxChecks
+	if truncated {
+		checks = checks[:mcpProgressMaxChecks]
+	}
+	out := make([]mcpProgressCheck, 0, len(checks))
+	for _, ch := range checks {
+		out = append(out, mcpProgressCheck{Name: ch.Name, Status: ch.Status, Conclusion: ch.Conclusion})
+	}
+	return out, truncated
+}
+
+// mcpProgressReviews compacts the PR's reviews newest-first (by GitHub's
+// submitted_at), capped with a truncated flag.
+func mcpProgressReviews(reviews []PullReview) ([]mcpProgressReview, bool) {
+	sorted := make([]PullReview, len(reviews))
+	copy(sorted, reviews)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].SubmittedAt > sorted[j].SubmittedAt })
+	truncated := len(sorted) > mcpProgressMaxReviews
+	if truncated {
+		sorted = sorted[:mcpProgressMaxReviews]
+	}
+	out := make([]mcpProgressReview, 0, len(sorted))
+	for _, r := range sorted {
+		out = append(out, mcpProgressReview{
+			ID:          r.ID,
+			State:       r.State,
+			User:        r.User.Login,
+			SubmittedAt: r.SubmittedAt,
+			HTMLURL:     r.HTMLURL,
+		})
+	}
+	return out, truncated
+}
+
+// mcpProgressPRFrom compacts a board PR for the progress item.
+func mcpProgressPRFrom(pr *BoardPR) *mcpProgressPR {
+	out := &mcpProgressPR{
+		Number:      pr.Number,
+		State:       pr.State,
+		Merged:      pr.Merged,
+		MergedAt:    pr.MergedAt,
+		ReviewState: pr.ReviewState,
+	}
+	if len(pr.Reviews) > 0 {
+		out.Reviews, out.ReviewsTruncated = mcpProgressReviews(pr.Reviews)
+	}
+	return out
+}
+
+// mcpGetSessionProgress answers the read-only get_session_progress tool
+// (issue #681): the pipeline outcome for a session. Linked issues/PRs are
+// gathered from the same hub-authoritative fields list_linked_issues
+// exposes (mcpLinkedIssueKeys: IssueRefs, legacy IssueNumbers,
+// SubmittedDrafts, singular IssueNumber), joined with same-issue/PR
+// sessions over the indexed metas, then each linked issue/PR gets its board
+// status from the hub's board cache, mirroring handleBoard's two read paths
+// (poller-backed RAM mirror or store-backed reader). When neither board path
+// is configured, the tool fails open with board_available=false and
+// session-only data — never an error — matching handleBoard's fail-open
+// behavior. Strictly repo-scoped: sessions and cards whose repo the token
+// does not cover never appear.
+func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		SessionID string `json:"session_id"`
+	}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorResult("invalid arguments: " + err.Error())
+		}
+	}
+	meta, errRes, ok := s.loadAuthorizedMCPMeta(ctx, tok, args.SessionID)
+	if !ok {
+		return errRes
+	}
+	linked := mcpLinkedIssueKeys(*meta)
+
+	metas := s.listSessionMetas(ctx)
+	if metas == nil {
+		return mcpErrorResult("failed to list sessions")
+	}
+	// Strictly repo-scoped: never enumerate sessions whose repo the caller
+	// token does not cover (same rule as list_linked_prs).
+	scoped := make([]sessions.Metadata, 0, len(metas))
+	for i := range metas {
+		if mcpTokenAllowsRepo(tok, metas[i].Repo) {
+			scoped = append(scoped, metas[i])
+		}
+	}
+	normalized := s.normalizeSessions(ctx, scoped)
+
+	// Board read paths, mirroring handleBoard: the poller-backed RAM mirror
+	// or the stateless store-backed reader. Fail open (board_available=false,
+	// session-only data) when neither is configured or the store read fails
+	// transiently — never a hard error.
+	boardAvailable := false
+	var cards []BoardCard
+	switch {
+	case s.taskWatcher != nil:
+		cards = s.taskWatcher.BoardCards(normalized)
+		boardAvailable = true
+	case s.boardReader != nil:
+		if view, rerr := s.boardReader.View(ctx); rerr != nil {
+			log.Printf("mcp: board store read failed (%v); serving session-only progress", rerr)
+		} else {
+			cards = view.BoardCards(normalized)
+			boardAvailable = true
+		}
+	}
+
+	byIssue := make(map[string]*BoardCard, len(cards))
+	byPR := make(map[string]*BoardCard, len(cards))
+	for i := range cards {
+		c := &cards[i]
+		if c.IssueNumber > 0 {
+			byIssue[mcpProgressKey(c.Repo, c.IssueNumber)] = c
+		}
+		if c.PRNumber > 0 {
+			byPR[mcpProgressKey(c.Repo, c.PRNumber)] = c
+		}
+	}
+
+	// Sessions sharing a linked issue, grouped per issue key.
+	byIssueSessions := make(map[string][]sessions.Metadata)
+	for i := range normalized {
+		for k := range mcpLinkedIssueKeys(normalized[i]) {
+			if _, ok := linked[k]; ok {
+				byIssueSessions[k] = append(byIssueSessions[k], normalized[i])
+			}
+		}
+	}
+
+	emitted := make(map[string]bool)
+	items := make([]mcpProgressItem, 0)
+
+	// 1. One item per linked issue key (deterministic order).
+	issueKeys := make([]string, 0, len(linked))
+	for k := range linked {
+		issueKeys = append(issueKeys, k)
+	}
+	sort.Strings(issueKeys)
+	for _, k := range issueKeys {
+		repo, numStr, ok := strings.Cut(k, "|")
+		if !ok || !mcpTokenAllowsRepo(tok, repo) {
+			continue
+		}
+		num, err := strconv.Atoi(numStr)
+		if err != nil || num <= 0 {
+			continue
+		}
+		emitted["i:"+k] = true
+		item := mcpProgressItem{Repo: repo, IssueNumber: num}
+		var cardSessions []sessions.Metadata
+		if card := byIssue[k]; card != nil {
+			if card.Issue != nil {
+				item.Issue = &mcpProgressIssue{
+					Number: card.Issue.Number,
+					State:  card.Issue.State,
+					Title:  card.Issue.Title,
+					Labels: card.Issue.Labels,
+				}
+			}
+			if card.PR != nil {
+				item.PR = mcpProgressPRFrom(card.PR)
+				if item.PR.Number > 0 {
+					item.PRNumber = item.PR.Number
+					emitted["p:"+mcpProgressKey(repo, item.PR.Number)] = true
+				}
+			}
+			item.Checks, item.ChecksTruncated = mcpProgressChecks(card.Checks)
+			if card.Policy != nil {
+				item.Policy = &mcpProgressPolicy{
+					Present:         card.Policy.Present,
+					MaxChangedFiles: card.Policy.MaxChangedFiles,
+					MaxChangedLines: card.Policy.MaxChangedLines,
+					WithinFiles:     card.Policy.WithinFiles,
+					WithinLines:     card.Policy.WithinLines,
+					BlockedPathHits: card.Policy.BlockedPathHits,
+				}
+			}
+			item.MainBuild = card.MainBuild
+			cardSessions = card.Sessions
+		}
+		all := mcpProgressMergeMetas(byIssueSessions[k], cardSessions)
+		item.Sessions, item.SessionsTruncated = mcpProgressSessions(all)
+		item.Stats = mcpProgressStatsOf(all)
+		items = append(items, item)
+	}
+
+	// 2. One item per linked PR the caller session or a same-issue session
+	//    carries, when not already consumed by an issue item above.
+	prKeys := make(map[string]struct{})
+	if meta.PRNumber > 0 {
+		prKeys[mcpProgressKey(meta.Repo, meta.PRNumber)] = struct{}{}
+	}
+	for i := range normalized {
+		m := &normalized[i]
+		if m.PRNumber <= 0 {
+			continue
+		}
+		for k := range mcpLinkedIssueKeys(*m) {
+			if _, ok := linked[k]; ok {
+				prKeys[mcpProgressKey(m.Repo, m.PRNumber)] = struct{}{}
+				break
+			}
+		}
+	}
+	prSorted := make([]string, 0, len(prKeys))
+	for k := range prKeys {
+		prSorted = append(prSorted, k)
+	}
+	sort.Strings(prSorted)
+	for _, k := range prSorted {
+		if emitted["p:"+k] {
+			continue
+		}
+		repo, numStr, _ := strings.Cut(k, "|")
+		num, err := strconv.Atoi(numStr)
+		if err != nil || num <= 0 {
+			continue
+		}
+		emitted["p:"+k] = true
+		item := mcpProgressItem{Repo: repo, PRNumber: num}
+		var cardSessions []sessions.Metadata
+		if card := byPR[k]; card != nil {
+			if card.PR != nil {
+				item.PR = mcpProgressPRFrom(card.PR)
+			}
+			item.Checks, item.ChecksTruncated = mcpProgressChecks(card.Checks)
+			if card.Policy != nil {
+				item.Policy = &mcpProgressPolicy{
+					Present:         card.Policy.Present,
+					MaxChangedFiles: card.Policy.MaxChangedFiles,
+					MaxChangedLines: card.Policy.MaxChangedLines,
+					WithinFiles:     card.Policy.WithinFiles,
+					WithinLines:     card.Policy.WithinLines,
+					BlockedPathHits: card.Policy.BlockedPathHits,
+				}
+			}
+			item.MainBuild = card.MainBuild
+			cardSessions = card.Sessions
+		}
+		// Sessions carrying this PR in an allowed repo.
+		var prSessions []sessions.Metadata
+		for i := range normalized {
+			m := &normalized[i]
+			if m.PRNumber == num && strings.EqualFold(strings.TrimSpace(m.Repo), repo) {
+				prSessions = append(prSessions, *m)
+			}
+		}
+		all := mcpProgressMergeMetas(prSessions, cardSessions)
+		item.Sessions, item.SessionsTruncated = mcpProgressSessions(all)
+		item.Stats = mcpProgressStatsOf(all)
+		items = append(items, item)
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Repo != items[j].Repo {
+			return items[i].Repo < items[j].Repo
+		}
+		if items[i].IssueNumber != items[j].IssueNumber {
+			return items[i].IssueNumber > items[j].IssueNumber
+		}
+		return items[i].PRNumber > items[j].PRNumber
+	})
+
+	// Cap the emitted items, then trim-to-fit: fully-populated worst-case
+	// cards can still overflow mcpMaxResponseBytes, so drop trailing items
+	// (deterministic sorted order) until the envelope fits instead of
+	// hard-erroring with no way for the caller to narrow the request.
+	itemsTruncated := len(items) > mcpProgressMaxItems
+	if itemsTruncated {
+		items = items[:mcpProgressMaxItems]
+	}
+	resp := map[string]any{
+		"session_id":      meta.SessionID,
+		"repo":            meta.Repo,
+		"board_available": boardAvailable,
+		"items":           items,
+		"items_truncated": itemsTruncated,
+	}
+	for len(items) > 0 {
+		if b, err := json.Marshal(resp); err == nil && len(b) <= mcpMaxResponseBytes {
+			break
+		}
+		items = items[:len(items)-1]
+		itemsTruncated = true
+		resp["items"] = items
+		resp["items_truncated"] = itemsTruncated
 	}
 	return mcpJSONResult(resp)
 }
