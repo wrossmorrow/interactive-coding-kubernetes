@@ -102,6 +102,18 @@ type TaskWatcher struct {
 	// the post-invalidation resolution re-marks releaseDone on the sweep
 	// after that. Guarded by mu.
 	releaseInvalidatedKeys map[string]bool
+	// releaseFast holds the per-repo compare(prevTag...newTag) fast-path
+	// state (#720): one compare per newly added tag resolves every
+	// unreleased PR whose merge commit appears in the range, instead of
+	// re-crawling the tag list per PR. Rebuilt on every additive tag-set
+	// change by fetchTags and cleared on any other change or an explicit
+	// release resync. Guarded by mu.
+	releaseFast map[string]*releaseFastPath
+	// releaseResyncOnStart, when set, clears every cached release chip
+	// (in-memory + shared board-cache rows) once on the first PollOnce after
+	// hydration (--board-release-resync, #720) so the first sweep re-resolves
+	// from scratch. Guarded by mu.
+	releaseResyncOnStart bool
 	// releaseProbeBudget counts remaining FetchCompare calls for release
 	// resolution on the current tag set, per repo. Missing key = default
 	// budget; sized per tag-set change by resolveReleases from actual need
@@ -191,6 +203,16 @@ func WithClock(fn func() time.Time) TaskWatcherOption {
 	return func(w *TaskWatcher) { w.nowFn = fn }
 }
 
+// WithReleaseResyncOnStart marks the watcher for a one-shot release-chip
+// resync on its first sweep after warm hydration (--board-release-resync):
+// every cached chip and unreleased marker is cleared in-memory and through
+// the shared board-cache store, so the first sweep re-resolves all release
+// chips from scratch (issue #720). Routine tag polling never drops resolved
+// chips; only this explicit trigger (or ReleaseResync) does.
+func WithReleaseResyncOnStart() TaskWatcherOption {
+	return func(w *TaskWatcher) { w.releaseResyncOnStart = true }
+}
+
 // WithWebhookBroadcastDebounce sets the trailing-edge coalescing window for
 // webhook-originated board_updated broadcasts: an event burst produces one
 // SSE notification per window instead of one per delivery. d <= 0 disables
@@ -236,6 +258,7 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		releaseData:        map[string]*BoardRelease{},
 		releaseDone:        map[string]bool{},
 		releaseProbeBudget: map[string]int{},
+		releaseFast:        map[string]*releaseFastPath{},
 
 		releaseInvalidatedPending: map[string][]int{},
 		releaseInvalidatedKeys:    map[string]bool{},
@@ -476,6 +499,7 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 		return
 	}
 	w.hydrateBoardCache(ctx)
+	w.maybeReleaseResyncOnStart(ctx)
 	if w.fetcher == nil {
 		return
 	}

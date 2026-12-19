@@ -508,6 +508,10 @@ func (f *replicaTestFetcher) FetchCompare(_ context.Context, repo, base, head st
 	return f.compares[key], nil
 }
 
+func (f *replicaTestFetcher) FetchCompareCommits(_ context.Context, _, _, _ string) ([]string, bool, error) {
+	return nil, false, nil
+}
+
 func (f *replicaTestFetcher) countFetchCompare() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -650,45 +654,49 @@ func TestBoardCacheSyncClearedReleaseResolvedPropagates(t *testing.T) {
 	}
 }
 
-// TestBoardCacheSyncOutOfOrderTagPushClearsPeerChips is the tag-set half of
-// #445: A holds a chip, B hydrates it, A pushes an out-of-order (mid-list)
-// tag ⇒ full invalidation on A + the cleared rows written through. After B's
-// refresh, B's in-memory chip/releaseDone must be dropped (the applied tag row
-// triggers the same invalidation semantics as a local fetchTags) and B's
-// write-through must persist the clear rather than the stale chip.
-func TestBoardCacheSyncOutOfOrderTagPushClearsPeerChips(t *testing.T) {
+// TestBoardCacheSyncOutOfOrderTagPushClearsPeerMarkers is the tag-set half of
+// #445, adapted for #720 (resolved chips are immutable during routine tag
+// polling, so the propagation is exercised with an exhausted-crawl unreleased
+// marker): A holds the marker for PR 9, B hydrates it, A pushes an
+// out-of-order (mid-list) tag ⇒ the invalidation drops the marker on A + the
+// cleared row written through. After B's refresh, B's in-memory releaseDone
+// must be dropped (the applied tag row triggers the same invalidation
+// semantics as a local fetchTags) and B's write-through must persist the
+// clear rather than the stale marker.
+func TestBoardCacheSyncOutOfOrderTagPushClearsPeerMarkers(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store := state.NewMemoryBoardCacheStore()
 	merged := &PullInfo{Number: 9, Title: "merged PR", State: "closed", Merged: true,
 		MergeCommitSHA: "m1", HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z"}
 
-	// Replica A holds a resolved chip for PR 9 and writes both rows through.
+	// Replica A holds an exhausted-crawl unreleased marker for PR 9 and
+	// writes both rows through.
 	fa := newReplicaTestFetcher()
 	wa := NewTaskWatcher(nil, fa, 0, WithBoardCache(store))
 	wa.mu.Lock()
 	wa.prData["o/r#9"] = merged
 	wa.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
 	wa.tagsFetched["o/r"] = true
-	wa.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
 	wa.releaseDone["o/r#9"] = true
 	wa.mu.Unlock()
 	wa.upsertRepoCache(ctx, "o/r")
 	wa.upsertPRCache(ctx, "o/r", 9)
 
-	// Replica B hydrates the chip + resolution.
+	// Replica B hydrates the marker.
 	wb := NewTaskWatcher(nil, newReplicaTestFetcher(), 0, WithBoardCache(store))
 	wb.hydrateBoardCache(ctx)
 	wb.mu.Lock()
 	chip := wb.releaseData["o/r#9"]
 	done := wb.releaseDone["o/r#9"]
 	wb.mu.Unlock()
-	if chip == nil || chip.Tag != "v1.0.0" || !done {
-		t.Fatalf("hydration lost the chip/resolution: chip=%+v done=%v", chip, done)
+	if chip != nil || !done {
+		t.Fatalf("hydration lost the unreleased marker: chip=%+v done=%v", chip, done)
 	}
 
-	// A pushes an out-of-order (mid-list) tag: full invalidation clears the
-	// chip + releaseDone and writes the cleared row through.
+	// A pushes an out-of-order (mid-list) tag: the invalidation clears the
+	// marker and writes the cleared row through. (#720: a resolved chip would
+	// be immutable here and survive untouched.)
 	fa.mu.Lock()
 	fa.tags["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}}
 	fa.mu.Unlock()
@@ -696,14 +704,14 @@ func TestBoardCacheSyncOutOfOrderTagPushClearsPeerChips(t *testing.T) {
 		t.Fatal("out-of-order tag push did not report a change")
 	}
 	wa.mu.Lock()
-	waChip := wa.releaseData["o/r#9"]
+	waDone := wa.releaseDone["o/r#9"]
 	wa.mu.Unlock()
-	if waChip != nil {
-		t.Fatalf("A kept a chip after full invalidation: %+v", waChip)
+	if waDone {
+		t.Fatal("A kept the unreleased marker after invalidation")
 	}
 
 	// B's reload applies the new tag row (prev differs ⇒ invalidation drops
-	// B's chip + releaseDone) and the cleared PR row.
+	// B's releaseDone) and the cleared PR row.
 	if !reloadFromStore(t, wb) {
 		t.Error("reload must report the tag-set/projection change")
 	}
@@ -712,10 +720,10 @@ func TestBoardCacheSyncOutOfOrderTagPushClearsPeerChips(t *testing.T) {
 	bDone := wb.releaseDone["o/r#9"]
 	wb.mu.Unlock()
 	if bChip != nil || bDone {
-		t.Fatalf("peer chips survived the out-of-order tag push: chip=%+v done=%v", bChip, bDone)
+		t.Fatalf("peer marker survived the out-of-order tag push: chip=%+v done=%v", bChip, bDone)
 	}
 
-	// B's write-through persists the clear, not the stale chip.
+	// B's write-through persists the clear, not the stale marker.
 	wb.upsertPRCache(ctx, "o/r", 9)
 	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || resolved {
 		t.Fatalf("store row after B's write-through = (%q, %v), want (\"\", false)", tag, resolved)
@@ -810,25 +818,25 @@ func TestBoardCacheSyncInvalidatedKeyNotResurrectedByPeerRow(t *testing.T) {
 	merged := &PullInfo{Number: 9, Title: "merged PR", State: "closed", Merged: true,
 		MergeCommitSHA: "m1", HeadSHA: "h1", UpdatedAt: "2026-01-01T00:00:00Z"}
 
-	// Replica A holds the chip for PR 9 and writes both rows through.
+	// Replica A holds the exhausted-crawl unreleased marker for PR 9 and
+	// writes both rows through.
 	fa := newReplicaTestFetcher()
 	wa := NewTaskWatcher(nil, fa, 0, WithBoardCache(store))
 	wa.mu.Lock()
 	wa.prData["o/r#9"] = merged
 	wa.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
 	wa.tagsFetched["o/r"] = true
-	wa.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
 	wa.releaseDone["o/r#9"] = true
 	wa.mu.Unlock()
 	wa.upsertRepoCache(ctx, "o/r")
 	wa.upsertPRCache(ctx, "o/r", 9)
 
-	// Replica B hydrates the chip + resolution.
+	// Replica B hydrates the marker.
 	wb := NewTaskWatcher(nil, newReplicaTestFetcher(), 0, WithBoardCache(store))
 	wb.hydrateBoardCache(ctx)
 
-	// A pushes an out-of-order (mid-list) tag: full invalidation clears
-	// A's chip and writes the cleared row through.
+	// A pushes an out-of-order (mid-list) tag: the invalidation clears A's
+	// marker and writes the cleared row through.
 	fa.mu.Lock()
 	fa.tags["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}}
 	fa.mu.Unlock()
@@ -837,23 +845,22 @@ func TestBoardCacheSyncInvalidatedKeyNotResurrectedByPeerRow(t *testing.T) {
 	}
 
 	// A lagging replica C (never refreshed) webhook-write-throughs its
-	// stale state, re-stamping the store row to the chip + resolved=true
+	// stale state, re-stamping the store row to the stale resolved marker
 	// with a fresh changed_at. The PR payload is unchanged, so the row is
 	// NOT stale by the updated_at guard on any replica.
 	wc := NewTaskWatcher(nil, newReplicaTestFetcher(), 0, WithBoardCache(store))
 	wc.mu.Lock()
 	wc.prData["o/r#9"] = merged
-	wc.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
 	wc.releaseDone["o/r#9"] = true
 	wc.mu.Unlock()
 	wc.upsertPRCache(ctx, "o/r", 9)
-	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "v1.0.0" || !resolved {
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || !resolved {
 		t.Fatalf("lagging peer's write-through did not re-stamp the row: (%q, %v)", tag, resolved)
 	}
 
 	// B's reload loads A's tag row + C's stale row in ONE snapshot: the
-	// repos loop invalidates B's chip and queues PR 9, and the PRs loop
-	// must NOT re-apply C's stale resolved projection — the flush then
+	// repos loop invalidates B's marker state and queues PR 9, and the PRs
+	// loop must NOT re-apply C's stale resolved projection — the flush then
 	// persists the clear, not the resurrected state.
 	if !reloadFromStore(t, wb) {
 		t.Error("refresh must report the tag-set change")
@@ -894,19 +901,18 @@ func TestBoardCacheSyncConcurrentApplySkipsKeyPendingFlush(t *testing.T) {
 	wb.mu.Lock()
 	wb.prData["o/r#9"] = merged
 	wb.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
-	wb.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
 	wb.releaseDone["o/r#9"] = true
 	wb.mu.Unlock()
 	wb.upsertPRCache(ctx, "o/r", 9)
 
 	stalePR := state.PRCacheRecord{Repo: "o/r", Number: 9, Forge: boardCacheForge,
-		ReleaseTag: "v1.0.0", ReleaseResolved: true, Data: envData}
+		ReleaseResolved: true, Data: envData}
 	tagsJSON, err := json.Marshal([]BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Apply 1 (e.g. the PollOnce sweep): the tag-set invalidation clears the
-	// chip and queues PR 9 for write-through.
+	// unreleased marker and queues PR 9 for write-through.
 	snap1 := &state.BoardCacheSnapshot{
 		Repos: []state.RepoCacheRecord{{Repo: "o/r", Forge: boardCacheForge, Tags: tagsJSON}},
 		PRs:   []state.PRCacheRecord{stalePR},
@@ -1045,16 +1051,16 @@ func TestBoardCacheSyncFlushKeepsPendingOnStoreFailure(t *testing.T) {
 	wb.mu.Lock()
 	wb.prData["o/r#9"] = merged
 	wb.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
-	wb.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
 	wb.releaseDone["o/r#9"] = true
 	wb.mu.Unlock()
 	wb.upsertPRCache(ctx, "o/r", 9)
-	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "v1.0.0" || !resolved {
-		t.Fatalf("setup failed: store row = (%q, %v), want (v1.0.0, true)", tag, resolved)
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || !resolved {
+		t.Fatalf("setup failed: store row = (%q, %v), want (\"\", true)", tag, resolved)
 	}
 
 	// Apply a tag-set invalidation (new tag set differs from the cached one):
-	// the chip is cleared and PR 9 is queued in the pending/skip sets.
+	// the unreleased marker is cleared and PR 9 is queued in the pending/skip
+	// sets.
 	tagsJSON := mustMarshalJSON(t, []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}})
 	wb.mu.Lock()
 	wb.applyBoardSnapshotLocked(&state.BoardCacheSnapshot{Repos: []state.RepoCacheRecord{{
@@ -1077,7 +1083,7 @@ func TestBoardCacheSyncFlushKeepsPendingOnStoreFailure(t *testing.T) {
 	if len(pending) != 1 || pending[0] != 9 {
 		t.Fatalf("failed write-through dropped the pending entry: %v, want [9]", pending)
 	}
-	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "v1.0.0" || !resolved {
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || !resolved {
 		t.Fatalf("store row changed despite the failed write: (%q, %v)", tag, resolved)
 	}
 
@@ -1123,16 +1129,16 @@ func TestBoardCacheSyncFetchTagsInvalidationQueuesSkipKeys(t *testing.T) {
 	wa.prData["o/r#9"] = merged
 	wa.tagsData["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.0"}}
 	wa.tagsFetched["o/r"] = true
-	wa.releaseData["o/r#9"] = &BoardRelease{Tag: "v1.0.0", Name: "v1.0.0"}
 	wa.releaseDone["o/r#9"] = true
 	wa.mu.Unlock()
 	store.setFail(false)
 	wa.upsertRepoCache(ctx, "o/r")
 	wa.upsertPRCache(ctx, "o/r", 9)
 
-	// Out-of-order tag push ⇒ full invalidation, but the store write-through
-	// fails: fetchTags must have queued the key in the pending/skip sets,
-	// and the failed drain must keep it there.
+	// Out-of-order tag push ⇒ the unreleased marker is invalidated (resolved
+	// chips are immutable, #720), but the store write-through fails:
+	// fetchTags must have queued the key in the pending/skip sets, and the
+	// failed drain must keep it there.
 	store.setFail(true)
 	fa.mu.Lock()
 	fa.tags["o/r"] = []BoardRelease{{Tag: "v1.0.0"}, {Tag: "v0.9.5"}, {Tag: "v0.9.0"}}
@@ -1142,11 +1148,15 @@ func TestBoardCacheSyncFetchTagsInvalidationQueuesSkipKeys(t *testing.T) {
 	}
 	wa.mu.Lock()
 	chip := wa.releaseData["o/r#9"]
+	markerDone := wa.releaseDone["o/r#9"]
 	kept := wa.releaseInvalidatedKeys["o/r#9"]
 	pending := wa.releaseInvalidatedPending["o/r"]
 	wa.mu.Unlock()
 	if chip != nil {
 		t.Fatalf("chip survived the invalidation: %+v", chip)
+	}
+	if markerDone {
+		t.Fatal("unreleased marker survived the invalidation")
 	}
 	if !kept {
 		t.Fatal("fetchTags invalidation did not populate the skip set (or a failed write-through pruned it)")
@@ -1154,7 +1164,7 @@ func TestBoardCacheSyncFetchTagsInvalidationQueuesSkipKeys(t *testing.T) {
 	if len(pending) != 1 || pending[0] != 9 {
 		t.Fatalf("fetchTags invalidation did not queue the pending entry: %v, want [9]", pending)
 	}
-	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "v1.0.0" || !resolved {
+	if tag, resolved := loadPRProjection(t, store, "o/r", 9); tag != "" || !resolved {
 		t.Fatalf("store row changed despite the failed write-through: (%q, %v)", tag, resolved)
 	}
 
@@ -1163,7 +1173,7 @@ func TestBoardCacheSyncFetchTagsInvalidationQueuesSkipKeys(t *testing.T) {
 	// keys are still pending: the skip set must block the resurrection even
 	// though the invalidation originated in fetchTags, not in an apply.
 	stalePR := state.PRCacheRecord{Repo: "o/r", Number: 9, Forge: boardCacheForge,
-		ReleaseTag: "v1.0.0", ReleaseResolved: true}
+		ReleaseResolved: true}
 	wa.mu.Lock()
 	wa.applyBoardSnapshotLocked(&state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{stalePR}})
 	staleChip, staleDone := wa.releaseData["o/r#9"], wa.releaseDone["o/r#9"]

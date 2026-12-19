@@ -188,10 +188,13 @@ func sortTagsSemverDesc(tags []BoardRelease) ([]BoardRelease, bool) {
 // fetchTags refreshes the per-repo tag cache. changed reports whether the
 // tag set changed (or was first populated); when it does, cached release
 // resolutions for the repo are invalidated per
-// invalidateReleaseCacheForRepoLocked: a push that adds only strictly newer
-// tags preserves already-resolved chips, anything else (including out-of-
-// order tag additions) re-resolves cards against the new tags on the next
-// sweep.
+// invalidateReleaseCacheForRepoLocked: resolved chips are IMMUTABLE on
+// routine tag polling (#720) and only unreleased markers are dropped, so a
+// changed tag set re-probes them on the next sweep. On an additive change
+// (strictly newer tags prepended, tagsAreNewerPrefixAdditionsLocked) a
+// compare(prevTag...newTag) fast path is also built (#720): one compare per
+// added tag resolves every unreleased PR whose merge commit sits in the new
+// tag's range, instead of re-crawling the tag list per PR.
 func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 	key := "tags:" + repo
 	w.mu.Lock()
@@ -223,8 +226,9 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 		w.etags[key] = newETag
 	}
 	var invalidated []int
+	var fastReq *releaseFastPath
 	if changed {
-		invalidated = w.invalidateReleaseCacheForRepoLocked(repo, prev, tags)
+		invalidated = w.invalidateReleaseCacheForRepoLocked(repo)
 		// Queue the affected keys in the flush-scoped skip set UNDER THE SAME
 		// LOCK HOLD as the invalidation (#445 review): between the unlock and
 		// the write-throughs, a concurrent apply source could load this
@@ -238,8 +242,18 @@ func (w *TaskWatcher) fetchTags(ctx context.Context, repo string) bool {
 			w.releaseInvalidatedPending[repo] = append(w.releaseInvalidatedPending[repo], pr)
 			w.releaseInvalidatedKeys[fmt.Sprintf("%s#%d", repo, pr)] = true
 		}
+		// Rebuild the compare(newTag) fast path (#720): on an additive change
+		// with a known previous tag, one compare per added tag replaces the
+		// per-PR crawl; any other change clears the stale state.
+		delete(w.releaseFast, repo)
+		if len(prev) > 0 && strings.TrimSpace(prev[0].Tag) != "" && tagsAreNewerPrefixAdditionsLocked(prev, tags) {
+			fastReq = newReleaseFastRequestLocked(prev, tags, strings.TrimSpace(prev[0].Tag), invalidated)
+		}
 	}
 	w.mu.Unlock()
+	if fastReq != nil {
+		w.resolveFastPathTags(ctx, repo, fastReq)
+	}
 	if changed || newETag != "" {
 		w.upsertRepoCache(ctx, repo)
 	}
@@ -374,6 +388,15 @@ func (w *TaskWatcher) resolveReleases(ctx context.Context, cards []*taskCard, sw
 				if pr == nil || !pr.Merged || pr.MergeCommitSHA == "" {
 					continue
 				}
+				if handled, found := w.applyReleaseFastPath(job.repo, pr); handled {
+					// #720: the compare(newTag) fast path decided this PR with
+					// zero per-PR probes; persist like any resolution.
+					if found {
+						sweep.markChanged()
+					}
+					w.upsertPRCache(ctx, job.repo, job.card.prNumber)
+					continue
+				}
 				res, found := w.resolveRelease(ctx, job.repo, pr)
 				if found {
 					sweep.markChanged()
@@ -440,11 +463,13 @@ func (w *TaskWatcher) ensureReleaseProbeBudget(repo string, need int) {
 //   - every tag in prev that next does not keep sits in a strict suffix (tail)
 //     of prev — e.g. a fixed 100-tag GitHub API page rolling forward when a
 //     new tag is cut (pure deletions with no added tags or a shrinking list
-//     still trigger full invalidation).
+//     are not additions).
 //
 // An out-of-order push (new tag after a known one) or a non-tail deletion
-// (deleted tag before a kept one) fails this check and triggers full
-// invalidation. An empty prev (the first fetch for the repo) is never an
+// (deleted tag before a kept one) fails this check and skips the compare
+// fast path (#720); invalidation itself is branch-independent — resolved
+// chips are immutable and only unreleased markers are dropped on any tag-set
+// change. An empty prev (the first fetch for the repo) is never an
 // addition.
 func tagsAreNewerPrefixAdditionsLocked(prev, next []BoardRelease) bool {
 	if len(prev) == 0 || len(next) == 0 {
@@ -497,21 +522,23 @@ func tagsAreNewerPrefixAdditionsLocked(prev, next []BoardRelease) bool {
 	return true
 }
 
-// invalidateReleaseCacheForRepoLocked drops release resolutions for repo when
-// its tag set changes. When next adds only strictly newer tags to prev
-// (tagsAreNewerPrefixAdditionsLocked), already-resolved PRs keep their chips
-// — their tag still exists and still contains the merge commit, and no added
-// tag can be older than it — and only unreleased entries (releaseDone set,
-// no releaseData) are dropped so a new tag can pick them up. If any
-// previously known tag was removed, tags were added out of order, or this is
-// the first fetch, both releaseData and releaseDone are dropped for the
-// repo. The probe budget is always re-sized for the new tag count. Returns
-// the (sorted, deduped) PR numbers whose resolutions were invalidated so the
-// caller can write the cleared state through to the board cache store —
-// otherwise stale ReleaseTag/ReleaseResolved rows survive in the store and
-// warm hydration would resurrect them on the next startup. Caller must hold
-// w.mu.
-func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string, prev, next []BoardRelease) []int {
+// invalidateReleaseCacheForRepoLocked drops unreleased release markers for
+// repo when its tag set changes. Resolved chips are IMMUTABLE on routine tag
+// polling (#720): an entry with releaseData set (a chip was found,
+// release_tag non-empty) is never dropped on any invalidation branch — a
+// middle-tag deletion, an out-of-order tag addition, or a rolling 100-tag
+// GitHub page must not blank correct chips and force a full re-crawl. Only
+// unreleased markers (releaseDone set, no releaseData) are dropped, so a
+// changed tag set can re-probe them; never-resolved entries have nothing to
+// drop and the persisted release_resolved=true/release_tag rows of resolved
+// PRs are never cleared-then-resurrected through the store. Re-resolution of
+// resolved chips happens only via an explicit ReleaseResync. The probe budget
+// is always re-sized for the new tag count. Returns the (sorted, deduped) PR
+// numbers whose resolutions were invalidated so the caller can write the
+// cleared state through to the board cache store — otherwise stale
+// ReleaseResolved rows survive in the store and warm hydration would
+// resurrect them on the next startup. Caller must hold w.mu.
+func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string) []int {
 	prefix := repo + "#"
 	affected := map[int]bool{}
 	collect := func(k string) {
@@ -519,24 +546,8 @@ func (w *TaskWatcher) invalidateReleaseCacheForRepoLocked(repo string, prev, nex
 			affected[n] = true
 		}
 	}
-	if tagsAreNewerPrefixAdditionsLocked(prev, next) {
-		for k := range w.releaseDone {
-			if strings.HasPrefix(k, prefix) && w.releaseData[k] == nil {
-				delete(w.releaseDone, k)
-				collect(k)
-			}
-		}
-		delete(w.releaseProbeBudget, repo)
-		return sortedAffectedPRs(affected)
-	}
-	for k := range w.releaseData {
-		if strings.HasPrefix(k, prefix) {
-			delete(w.releaseData, k)
-			collect(k)
-		}
-	}
 	for k := range w.releaseDone {
-		if strings.HasPrefix(k, prefix) {
+		if strings.HasPrefix(k, prefix) && w.releaseData[k] == nil {
 			delete(w.releaseDone, k)
 			collect(k)
 		}
@@ -554,6 +565,230 @@ func sortedAffectedPRs(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// ---------- compare(prevTag...newTag) fast path (#720) ----------
+
+// releaseTagRange is one successfully fetched compare(prevTag...newTag)
+// result: the commit SHAs in the range, and whether GitHub truncated the
+// list (>250 commits between the refs). A listed SHA is definitive
+// containment; an absent SHA proves nothing when truncated is true.
+type releaseTagRange struct {
+	tag       string
+	commits   map[string]bool
+	truncated bool
+}
+
+// releaseFastPath is the per-repo state for the O(1)-per-new-tag release
+// resolution fast path: ranges holds the fetched compare(prevTag...addedTag)
+// results (oldest added tag first, so a commit reachable from several added
+// tags resolves to the oldest containing tag). complete reports every added
+// tag was compared without truncation — the only state in which a PR whose
+// merge commit is absent from every range may be marked unreleased without a
+// crawl. unreleased holds the PR numbers whose exhausted-crawl (unreleased)
+// markers the invalidation that built this state just dropped; only those
+// are prior-crawled and may be marked.
+type releaseFastPath struct {
+	prevTag    string
+	addedTags  []string
+	ranges     []releaseTagRange
+	complete   bool
+	unreleased map[int]bool
+}
+
+// newReleaseFastRequestLocked builds the fast-path state for an additive
+// tag-set change: one compare(prevTag...newTag) per newly added tag, oldest
+// added first (added tags form the leading prefix of the newest-first list).
+// invalidated are the PR numbers whose unreleased markers the invalidation
+// just dropped — the only prior-crawled PRs. Caller must hold w.mu.
+func newReleaseFastRequestLocked(prev, next []BoardRelease, prevTag string, invalidated []int) *releaseFastPath {
+	inPrev := make(map[string]bool, len(prev))
+	for _, t := range prev {
+		inPrev[t.Tag] = true
+	}
+	var added []string
+	for _, t := range next {
+		if !inPrev[t.Tag] {
+			added = append(added, t.Tag)
+		}
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	fast := &releaseFastPath{
+		prevTag:    prevTag,
+		addedTags:  make([]string, 0, len(added)),
+		unreleased: make(map[int]bool, len(invalidated)),
+	}
+	for i := len(added) - 1; i >= 0; i-- {
+		fast.addedTags = append(fast.addedTags, added[i])
+	}
+	for _, pr := range invalidated {
+		fast.unreleased[pr] = true
+	}
+	return fast
+}
+
+// resolveFastPathTags fetches the compare(prevTag...newTag) commit list for
+// every added tag (one API call each, oldest added tag first) and publishes
+// the result on w.releaseFast[repo]. Callers must NOT hold w.mu. A failed or
+// truncated compare never marks anything unreleased (a truncated list can
+// hide commits, a failed fetch leaves the per-PR crawl as the only
+// resolution path), but listed SHAs stay usable: they are definitive
+// containment regardless of truncation.
+func (w *TaskWatcher) resolveFastPathTags(ctx context.Context, repo string, fast *releaseFastPath) {
+	if w.isRateLimited() {
+		return
+	}
+	complete := len(fast.addedTags) > 0
+	for _, tag := range fast.addedTags {
+		commits, truncated, err := w.fetcher.FetchCompareCommits(ctx, repo, fast.prevTag, tag)
+		if err != nil {
+			w.logFetchError(ctx, "board poll %s compare %s...%s: %v", repo, fast.prevTag, tag, err)
+			complete = false
+			continue
+		}
+		set := make(map[string]bool, len(commits))
+		for _, sha := range commits {
+			set[sha] = true
+		}
+		fast.ranges = append(fast.ranges, releaseTagRange{tag: tag, commits: set, truncated: truncated})
+		if truncated {
+			complete = false
+		}
+	}
+	w.mu.Lock()
+	fast.complete = complete
+	w.releaseFast[repo] = fast
+	w.mu.Unlock()
+}
+
+// applyReleaseFastPath resolves pr from the repo's compare(newTag) ranges
+// (#720) without spending any per-PR FetchCompare budget:
+//   - a pr whose MergeCommitSHA is listed in a range is released by that
+//     range's tag (a listed SHA is definitive containment, even on a
+//     truncated list);
+//   - with a COMPLETE fast path (every added tag compared, none truncated),
+//     a pr whose unreleased marker the invalidation just dropped AND whose
+//     merge commit is absent from every range is still unreleased: it was
+//     crawled exhaustively against the previous tag set (an additive change
+//     keeps every previous tag) and the full range proves the new tag does
+//     not contain it.
+//
+// Already-resolved PRs and PRs the fast path cannot decide (truncated /
+// failed compare, or never crawled against the previous tag set) are left to
+// the existing oldest-first crawl (resolveRelease). Returns (handled, found):
+// handled reports whether the fast path decided the outcome (the caller
+// persists it), found reports whether a chip was set.
+func (w *TaskWatcher) applyReleaseFastPath(repo string, pr *PullInfo) (bool, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	fast := w.releaseFast[repo]
+	if fast == nil || len(fast.ranges) == 0 {
+		return false, false
+	}
+	key := fmt.Sprintf("%s#%d", repo, pr.Number)
+	if w.releaseDone[key] {
+		return false, false // resolved or decided for this tag set already
+	}
+	for _, r := range fast.ranges {
+		if r.commits[pr.MergeCommitSHA] {
+			tag := r.tag
+			w.releaseDone[key] = true
+			w.releaseData[key] = &BoardRelease{Tag: tag, Name: tag}
+			return true, true
+		}
+	}
+	if fast.complete && fast.unreleased[pr.Number] {
+		w.releaseDone[key] = true
+		return true, false
+	}
+	return false, false
+}
+
+// ReleaseResync is the explicit escape hatch for re-resolving release chips
+// (#720): routine tag polling treats resolved chips as immutable, so this is
+// the ONLY path that clears a cached chip for re-resolution. For each
+// targeted repo it drops every in-memory releaseData/releaseDone entry (chip
+// or unreleased marker), clears the fast-path state and the probe budget,
+// and writes the cleared (unresolved) projections through to the board cache
+// store, so warm hydration on any replica can no longer resurrect the old
+// chip. The next sweep re-resolves every merged PR from scratch. With no
+// repos, every repo with cached release state is targeted.
+func (w *TaskWatcher) ReleaseResync(ctx context.Context, repos ...string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	target := map[string]bool{}
+	for _, r := range repos {
+		if r = strings.TrimSpace(r); r != "" {
+			target[r] = true
+		}
+	}
+	// Keys are "<repo>#<pr>"; repo names (owner/name) never contain '#'.
+	affected := map[string]map[int]bool{}
+	drop := func(k string) {
+		i := strings.Index(k, "#")
+		if i < 0 {
+			return
+		}
+		repo, ns := k[:i], k[i+1:]
+		if len(target) > 0 && !target[repo] {
+			return
+		}
+		n, err := strconv.Atoi(ns)
+		if err != nil {
+			return
+		}
+		if affected[repo] == nil {
+			affected[repo] = map[int]bool{}
+		}
+		affected[repo][n] = true
+		delete(w.releaseData, k)
+		delete(w.releaseDone, k)
+	}
+	for k := range w.releaseData {
+		drop(k)
+	}
+	for k := range w.releaseDone {
+		drop(k)
+	}
+	for repo := range affected {
+		delete(w.releaseFast, repo)
+		delete(w.releaseProbeBudget, repo)
+	}
+	if len(target) > 0 {
+		for repo := range target {
+			delete(w.releaseFast, repo)
+			delete(w.releaseProbeBudget, repo)
+		}
+	}
+	for repo, prs := range affected {
+		for pr := range prs {
+			w.releaseInvalidatedPending[repo] = append(w.releaseInvalidatedPending[repo], pr)
+			w.releaseInvalidatedKeys[fmt.Sprintf("%s#%d", repo, pr)] = true
+		}
+	}
+	w.mu.Unlock()
+	// Persist the cleared projections outside the lock: upsertPRCacheErr
+	// writes each key's current (now unresolved) row through the shared
+	// store, so warm hydration can no longer resurrect the old chip.
+	w.flushReleaseInvalidation(ctx)
+}
+
+// maybeReleaseResyncOnStart consumes the one-shot --board-release-resync
+// request (#720): called after warm hydration on the first sweep, it clears
+// every cached release chip (in-memory + store rows) so the sweep re-
+// resolves from scratch.
+func (w *TaskWatcher) maybeReleaseResyncOnStart(ctx context.Context) {
+	w.mu.Lock()
+	pending := w.releaseResyncOnStart
+	w.releaseResyncOnStart = false
+	w.mu.Unlock()
+	if pending {
+		w.ReleaseResync(ctx)
+	}
 }
 
 // resolveRelease resolves pr's merge commit to the oldest tag whose commit

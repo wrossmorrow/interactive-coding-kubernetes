@@ -232,6 +232,14 @@ func (f *statsBoardFetcher) FetchCompare(ctx context.Context, repo string, base 
 	return v, err
 }
 
+func (f *statsBoardFetcher) FetchCompareCommits(ctx context.Context, repo string, base string, head string) ([]string, bool, error) {
+	v, truncated, err := f.inner.FetchCompareCommits(ctx, repo, base, head)
+	if s := boardSweepStatsFrom(ctx); s != nil {
+		s.addCompare()
+	}
+	return v, truncated, err
+}
+
 // boardRateLimitLogSlack suppresses re-logging when the deadline only moves
 // by a trivial amount — e.g. a relative Retry-After deadline recomputed a
 // moment later by a concurrent request in the same sweep. A genuine rate

@@ -10,6 +10,7 @@ import (
 
 	"encoding/json"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 	"net/http"
 	"net/http/httptest"
@@ -1496,49 +1497,59 @@ func TestBoardReleaseResolvesNewestCardsFirst(t *testing.T) {
 // compares, while unreleased PRs re-resolve (picking up the new tag when it
 // contains their merge commit). When a previously known tag is REMOVED, the
 // cache is fully invalidated and resolved PRs re-probe.
-func TestBoardReleaseAdditiveTagsPreserveResolvedChips(t *testing.T) {
+// TestBoardReleaseTagRemovalKeepsResolvedChips (issue #720): resolved chips
+// are IMMUTABLE during routine tag polling. A push that removes a known tag
+// (v1.0.0) must NOT drop the chip of a resolved PR or force a re-probe —
+// previously this branch fully invalidated releaseData and the PR re-crawled
+// (and lost) its chip. Unreleased markers are still dropped, so PR 54
+// (never contained in any tag) re-resolves against the remaining tag; only
+// an explicit ReleaseResync re-resolves resolved chips.
+func TestBoardReleaseTagRemovalKeepsResolvedChips(t *testing.T) {
 	t.Parallel()
 	store := newStore(t)
-	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-52", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
-	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-53", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 53})
+	for _, pr := range []int{52, 53, 54} {
+		seedBoardMeta(t, store, sessions.Metadata{SessionID: fmt.Sprintf("sess-%d", pr), Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: pr})
+	}
 	spawner := &fakeSpawner{running: map[string]bool{}}
 	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
 
 	fetcher := newFakeBoardFetcher()
-	// PR 52's commit is in v1.0.0; PR 53's commit postdates it.
+	// PR 52's commit is in v1.0.0; PR 53's commit postdates it; PR 54's is
+	// never in any tag.
 	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
 	fetcher.pulls["o/r#53"] = &hub.PullInfo{Number: 53, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha2", Base: "main"}
+	fetcher.pulls["o/r#54"] = &hub.PullInfo{Number: 54, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha3", Base: "main"}
 	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
 	fetcher.compares["o/r#msha#v1.0.0"] = 0
 	fetcher.compares["o/r#msha2#v1.0.0"] = 3
+	fetcher.compares["o/r#msha3#v1.0.0"] = 3
 
 	w := hub.NewTaskWatcher(srv, fetcher, 0)
 	srv.SetTaskWatcher(w)
 	w.PollOnce(context.Background())
 
-	if got := fetcher.callsFor("compare:"); got != 2 {
-		t.Fatalf("compare calls = %d, want 2 (one per PR)", got)
+	if got := fetcher.callsFor("compare:"); got != 3 {
+		t.Fatalf("compare calls = %d, want 3 (one per PR)", got)
 	}
 
 	// Additive push: v1.1.0 is added (a superset of the known tags) and
-	// contains PR 53's commit but not PR 52's. Drop the fake's stored tags
-	// ETag so the watcher re-fetches (GitHub issues a new ETag on content
-	// change).
+	// contains PR 53's commit but not PR 52's or PR 54's. Drop the fake's
+	// stored tags ETag so the watcher re-fetches (GitHub issues a new ETag on
+	// content change).
 	delete(fetcher.tegs, "tags:o/r")
-	fetcher.compares["o/r#msha#v1.1.0"] = 3
-	fetcher.compares["o/r#msha2#v1.1.0"] = 0
 	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.1.0", Name: "v1.1.0"}, {Tag: "v1.0.0", Name: "v1.0.0"}}
+	// The additive change builds one compare(v1.0.0...v1.1.0) fast path
+	// (#720): the complete, untruncated range lists PR 53's merge commit and
+	// only it — PR 53 resolves from the in-memory match with ZERO per-PR
+	// probes, and PRs 52/54 keep their resolved/unreleased decisions.
+	fetcher.compareCommits["o/r#v1.0.0...v1.1.0"] = []string{"msha2"}
 	w.PollOnce(context.Background())
 
-	// The resolved PR keeps its chip with zero new compares; only the
-	// unreleased PR re-resolves (oldest-first crawl over [v1.1.0, v1.0.0]:
-	// v1.0.0 does not contain its commit, v1.1.0 does) and picks up the
-	// new tag.
-	if got := fetcher.calls["compare:o/r#msha#v1.1.0"]; got != 0 {
-		t.Fatalf("compare calls for resolved PR against new tag = %d, want 0 (additive push must preserve resolved chips)", got)
+	if got := fetcher.callsFor("compare:"); got != 3 {
+		t.Fatalf("compare calls = %d, want 3 (the fast path must add zero per-PR probes)", got)
 	}
-	if got := fetcher.callsFor("compare:"); got != 4 {
-		t.Fatalf("compare calls = %d, want 4 (only the unreleased PR re-resolves)", got)
+	if got := fetcher.callsFor("comparecommits:"); got != 1 {
+		t.Fatalf("comparecommits calls = %d, want 1 (one compare(prev...new) per added tag)", got)
 	}
 
 	rec := httptest.NewRecorder()
@@ -1550,31 +1561,40 @@ func TestBoardReleaseAdditiveTagsPreserveResolvedChips(t *testing.T) {
 		t.Fatalf("pr 52 chip = %q, want v1.0.0 (preserved across additive push)", chips[52])
 	}
 	if chips[53] != "v1.1.0" {
-		t.Fatalf("pr 53 chip = %q, want v1.1.0 (new tag contains its merge commit)", chips[53])
+		t.Fatalf("pr 53 chip = %q, want v1.1.0 (fast path resolved it from the compare range)", chips[53])
 	}
 
-	// A known tag is REMOVED (v1.0.0): full invalidation — the previously
-	// resolved PR must re-probe and re-resolve against the remaining tag.
+	// A known tag is REMOVED (v1.0.0): resolved chips are IMMUTABLE on
+	// routine polling (#720) — PR 52 keeps its v1.0.0 chip with zero new
+	// compares even though the tag left the list. Only the unreleased marker
+	// is invalidated: PR 54 re-resolves against the remaining tag.
 	delete(fetcher.tegs, "tags:o/r")
 	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.1.0", Name: "v1.1.0"}}
+	fetcher.compares["o/r#msha3#v1.1.0"] = 3
 	w.PollOnce(context.Background())
 
-	if got := fetcher.calls["compare:o/r#msha#v1.1.0"]; got != 1 {
-		t.Fatalf("compare calls for removed-tag PR = %d, want 1 (full invalidation forces re-probe)", got)
+	if got := fetcher.calls["compare:o/r#msha#v1.1.0"]; got != 0 {
+		t.Fatalf("compare calls for resolved PR after tag removal = %d, want 0 (resolved chips are immutable)", got)
 	}
-	if got := fetcher.callsFor("compare:"); got != 6 {
-		t.Fatalf("compare calls = %d, want 6 (both PRs re-resolve after tag removal)", got)
+	if got := fetcher.calls["compare:o/r#msha3#v1.1.0"]; got != 1 {
+		t.Fatalf("compare calls for unreleased PR = %d, want 1 (unreleased markers are still invalidated)", got)
+	}
+	if got := fetcher.callsFor("compare:"); got != 4 {
+		t.Fatalf("compare calls = %d, want 4 (only the unreleased PR re-resolves)", got)
 	}
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/board", nil)
 	req.Host = "localhost"
 	srv.Routes().ServeHTTP(rec, req)
 	chips = boardChips(t, rec)
-	if chips[52] != "" {
-		t.Fatalf("pr 52 chip = %q, want none (v1.1.0 does not contain its merge commit)", chips[52])
+	if chips[52] != "v1.0.0" {
+		t.Fatalf("pr 52 chip = %q, want v1.0.0 (chip survives tag removal; only ReleaseResync clears it)", chips[52])
 	}
 	if chips[53] != "v1.1.0" {
 		t.Fatalf("pr 53 chip = %q, want v1.1.0", chips[53])
+	}
+	if chips[54] != "" {
+		t.Fatalf("pr 54 chip = %q, want none (still unreleased)", chips[54])
 	}
 }
 
@@ -1769,14 +1789,14 @@ func TestBoardReleaseNonSemverNotAssumedMonotonic(t *testing.T) {
 	}
 }
 
-// TestBoardReleaseOutOfOrderTagPushInvalidatesChips (PR #160 review): the
-// additive-cache preservation must only apply when the ADDED tags are
-// strictly newer (a prefix of the newest-first list). A push that adds a tag
-// out of order — an older commit tagged with a lower version, sorted into
-// the tail — is still a superset by tag name, but the new tag can supersede
-// a cached chip: the cache must be fully invalidated and the PR must
-// re-resolve to the new oldest-containing tag.
-func TestBoardReleaseOutOfOrderTagPushInvalidatesChips(t *testing.T) {
+// TestBoardReleaseOutOfOrderTagPushKeepsChips (issue #720): resolved chips
+// are immutable on routine polling. A push that adds an older tag out of
+// order — an older commit tagged with a lower version, sorted into the tail
+// — no longer invalidates the resolved chip (previously this fully
+// invalidated and the chip downgraded). The downgrade now requires an
+// explicit ReleaseResync, which clears chips and store rows so the next
+// sweep re-resolves.
+func TestBoardReleaseOutOfOrderTagPushKeepsChips(t *testing.T) {
 	t.Parallel()
 	store := newStore(t)
 	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-52", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
@@ -1803,23 +1823,42 @@ func TestBoardReleaseOutOfOrderTagPushInvalidatesChips(t *testing.T) {
 	}
 
 	// Out-of-order push: v0.9.0 (an older commit, tagged with a lower
-	// version) is added and DOES contain the merge — it sorts into the tail,
-	// prev is still a subset by tag name, but preservation must not apply:
-	// the chip must downgrade to v0.9.0 (oldest containing in the new list).
+	// version) is added and DOES contain the merge — it sorts into the tail.
+	// Resolved chips are immutable on routine polling (#720): the v1.0.0 chip
+	// survives with zero new compares, and no compare(v0.9.0) fast path is
+	// built (the change is not a strictly-newer prefix addition).
 	delete(fetcher.tegs, "tags:o/r")
 	fetcher.compares["o/r#msha#v0.9.0"] = 0
 	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.1.0", Name: "v1.1.0"}, {Tag: "v1.0.0", Name: "v1.0.0"}, {Tag: "v0.9.0", Name: "v0.9.0"}}
 	w.PollOnce(context.Background())
 
-	if got := fetcher.calls["compare:o/r#msha#v0.9.0"]; got != 1 {
-		t.Fatalf("compare calls for v0.9.0 = %d, want 1 (out-of-order push must re-resolve)", got)
+	if got := fetcher.calls["compare:o/r#msha#v0.9.0"]; got != 0 {
+		t.Fatalf("compare calls for v0.9.0 = %d, want 0 (resolved chips are immutable on tag pushes)", got)
+	}
+	if got := fetcher.callsFor("comparecommits:"); got != 0 {
+		t.Fatalf("comparecommits calls = %d, want 0 (out-of-order push is not an additive fast path)", got)
 	}
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/board", nil)
 	req.Host = "localhost"
 	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
+		t.Fatalf("release = %q, want v1.0.0 (chip stays until an explicit resync)", got)
+	}
+
+	// The explicit re-sync escape hatch clears the chip; the next sweep
+	// re-resolves it to the out-of-order older tag.
+	w.ReleaseResync(context.Background())
+	rec = httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "" {
+		t.Fatalf("release = %q after resync, want empty (chip cleared for re-resolution)", got)
+	}
+	w.PollOnce(context.Background())
+	rec = httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
 	if got := boardReleaseTag(t, srv, rec); got != "v0.9.0" {
-		t.Fatalf("release = %q, want v0.9.0 (chip downgrades to the out-of-order older tag)", got)
+		t.Fatalf("release = %q after re-resolve, want v0.9.0 (oldest containing in the new list)", got)
 	}
 }
 
@@ -1849,6 +1888,10 @@ func TestBoardReleaseWindowEvictionPreservesResolvedChips(t *testing.T) {
 	delete(fetcher.tegs, "tags:o/r")
 	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v0.0.4", Name: "v0.0.4"}, {Tag: "v0.0.3", Name: "v0.0.3"}, {Tag: "v0.0.2", Name: "v0.0.2"}}
 	fetcher.compares["o/r#m2#v0.0.4"] = 0
+	// The eviction is additive (v0.0.4 prepended, only a tail eviction): the
+	// compare(v0.0.3...v0.0.4) fast path lists PR 2's merge commit and
+	// resolves it with zero per-PR probes (#720).
+	fetcher.compareCommits["o/r#v0.0.3...v0.0.4"] = []string{"m2"}
 	w.PollOnce(context.Background())
 
 	if got := fetcher.callsFor("compare:o/r#m1#") - beforeM1; got != 0 {
@@ -1943,5 +1986,170 @@ func TestBoardReleaseSkipsTagsPublishedBeforeMerge(t *testing.T) {
 
 	if got := fetcher.callsFor("compare:"); got != 1 {
 		t.Fatalf("compare calls = %d, want 1 (50 tags published >1h before merge must be skipped)", got)
+	}
+}
+
+// ---------- compare(prevTag...newTag) fast path + explicit resync (#720) ----------
+
+// TestBoardReleaseFastPathResolvesAllWithOneCompare: an additive tag push
+// resolves every unreleased PR whose merge commit sits in the new tag's
+// range with ONE FetchCompareCommits call and ZERO per-PR FetchCompare
+// probes (previously: one compare per unreleased PR per tag — hundreds of
+// API calls for a backport release merging 30 PRs).
+func TestBoardReleaseFastPathResolvesAllWithOneCompare(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	for _, pr := range []int{10, 11, 12, 13} {
+		seedBoardMeta(t, store, sessions.Metadata{SessionID: fmt.Sprintf("sess-%d", pr), Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: pr})
+	}
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	for _, pr := range []int{10, 11, 12, 13} {
+		fetcher.pulls[fmt.Sprintf("o/r#%d", pr)] = &hub.PullInfo{Number: pr, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: fmt.Sprintf("m%d", pr), Base: "main"}
+	}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+	// First sweep: all four PRs crawl unreleased against v1.0.0.
+	for _, pr := range []int{10, 11, 12, 13} {
+		fetcher.compares[fmt.Sprintf("o/r#m%d#v1.0.0", pr)] = 3
+	}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+	if got := fetcher.callsFor("compare:"); got != 4 {
+		t.Fatalf("first sweep compares = %d, want 4", got)
+	}
+
+	// Backport release: v1.1.0 adds strictly newer tags and contains the
+	// merges of PRs 11, 12 and 13 (not 10, which keeps crawling — it was
+	// never an unreleased-marker hit... it was: marker dropped, complete
+	// range excludes it, so it stays marked unreleased with no probe).
+	delete(fetcher.tegs, "tags:o/r")
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.1.0", Name: "v1.1.0"}, {Tag: "v1.0.0", Name: "v1.0.0"}}
+	fetcher.compareCommits["o/r#v1.0.0...v1.1.0"] = []string{"m11", "m12", "m13"}
+	w.PollOnce(context.Background())
+
+	if got := fetcher.callsFor("compare:"); got != 4 {
+		t.Fatalf("compare calls = %d, want 4 (the fast path must add ZERO per-PR probes)", got)
+	}
+	if got := fetcher.callsFor("comparecommits:"); got != 1 {
+		t.Fatalf("comparecommits calls = %d, want 1", got)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	chips := boardChips(t, rec)
+	if chips[10] != "" || chips[11] != "v1.1.0" || chips[12] != "v1.1.0" || chips[13] != "v1.1.0" {
+		t.Fatalf("chips = %+v, want {11,12,13: v1.1.0} and none for 10", chips)
+	}
+}
+
+// TestBoardReleaseTruncatedCompareFallsBackToPerPRProbes: a compare range
+// truncated by GitHub (>250 commits between the tags) can hide commits, so a
+// PR listed in the (partial) range still resolves from the match, but PRs
+// absent from it must NOT be silently marked unreleased — the per-PR crawl
+// takes over instead.
+func TestBoardReleaseTruncatedCompareFallsBackToPerPRProbes(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	for _, pr := range []int{10, 11} {
+		seedBoardMeta(t, store, sessions.Metadata{SessionID: fmt.Sprintf("sess-%d", pr), Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: pr})
+	}
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+
+	fetcher := newFakeBoardFetcher()
+	for _, pr := range []int{10, 11} {
+		fetcher.pulls[fmt.Sprintf("o/r#%d", pr)] = &hub.PullInfo{Number: pr, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: fmt.Sprintf("m%d", pr), Base: "main"}
+	}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+	for _, pr := range []int{10, 11} {
+		fetcher.compares[fmt.Sprintf("o/r#m%d#v1.0.0", pr)] = 3
+	}
+	w := hub.NewTaskWatcher(srv, fetcher, 0)
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	delete(fetcher.tegs, "tags:o/r")
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.1.0", Name: "v1.1.0"}, {Tag: "v1.0.0", Name: "v1.0.0"}}
+	// Truncated range: GitHub lists only the first 250 commits, but every
+	// listed SHA is definitive containment. PR 11 matches; PR 10 must fall
+	// back to the per-PR crawl (a hidden commit could be in the range).
+	fetcher.compareCommits["o/r#v1.0.0...v1.1.0"] = []string{"m11"}
+	fetcher.compareTruncated["o/r#v1.0.0...v1.1.0"] = true
+	fetcher.compares["o/r#m10#v1.0.0"] = 3
+	fetcher.compares["o/r#m10#v1.1.0"] = 0 // the crawl discovers PR 10 released
+	w.PollOnce(context.Background())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	chips := boardChips(t, rec)
+	if chips[10] != "v1.1.0" {
+		t.Fatalf("pr 10 chip = %q, want v1.1.0 (truncated range must fall back to the crawl, not mark unreleased)", chips[10])
+	}
+	if chips[11] != "v1.1.0" {
+		t.Fatalf("pr 11 chip = %q, want v1.1.0 (a listed SHA is definitive containment)", chips[11])
+	}
+	if got := fetcher.calls["compare:o/r#m10#v1.1.0"]; got != 1 {
+		t.Fatalf("crawl probes for pr 10 = %d, want 1 (fallback path)", got)
+	}
+}
+
+// TestBoardReleaseResyncClearsChipsAndStoreRows: ReleaseResync is the only
+// path that clears a resolved chip on routine-polling-immutable state: it
+// drops the in-memory chip AND writes the cleared (unresolved) projection
+// through the shared board cache store, so the next sweep re-resolves and
+// warm hydration cannot resurrect the old chip.
+func TestBoardReleaseResyncClearsChipsAndStoreRows(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, sessions.Metadata{SessionID: "sess-52", Repo: "o/r", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused, UpdatedAt: nowISO(), PRNumber: 52})
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	boardStore := state.NewMemoryBoardCacheStore()
+
+	fetcher := newFakeBoardFetcher()
+	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, State: "merged", Merged: true, MergedAt: "2026-08-01T10:00:00Z", MergeCommitSHA: "msha", Base: "main"}
+	fetcher.tags["o/r"] = []hub.BoardRelease{{Tag: "v1.0.0", Name: "v1.0.0"}}
+	fetcher.compares["o/r#msha#v1.0.0"] = 0
+	w := hub.NewTaskWatcher(srv, fetcher, 0, hub.WithBoardCache(boardStore))
+	srv.SetTaskWatcher(w)
+	w.PollOnce(context.Background())
+
+	// The chip is resolved and persisted to the shared store.
+	snap, err := boardStore.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.PRs) != 1 || !snap.PRs[0].ReleaseResolved || snap.PRs[0].ReleaseTag != "v1.0.0" {
+		t.Fatalf("store row = %+v, want a resolved v1.0.0 projection", snap.PRs)
+	}
+
+	// Explicit resync: chip and store row are cleared immediately.
+	w.ReleaseResync(context.Background())
+	snap, err = boardStore.LoadBoardCache(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.PRs) != 1 || snap.PRs[0].ReleaseResolved || snap.PRs[0].ReleaseTag != "" {
+		t.Fatalf("store row after resync = %+v, want the unresolved projection", snap.PRs)
+	}
+
+	// The next sweep re-resolves the chip from scratch.
+	delete(fetcher.tegs, "tags:o/r")
+	w.PollOnce(context.Background())
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Host = "localhost"
+	srv.Routes().ServeHTTP(rec, req)
+	if got := boardReleaseTag(t, srv, rec); got != "v1.0.0" {
+		t.Fatalf("release = %q, want v1.0.0 (resync forces re-resolution)", got)
+	}
+	if got := fetcher.calls["compare:o/r#msha#v1.0.0"]; got != 2 {
+		t.Fatalf("compare calls = %d, want 2 (the cleared chip re-crawls)", got)
 	}
 }

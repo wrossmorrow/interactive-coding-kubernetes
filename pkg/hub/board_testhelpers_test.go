@@ -21,23 +21,30 @@ import (
 )
 
 type fakeBoardFetcher struct {
-	mu          sync.Mutex
-	pulls       map[string]*hub.PullInfo
-	files       map[string][]string
-	reviews     map[string][]hub.PullReview
-	issues      map[string]*hub.IssueInfo
-	checks      map[string][]hub.CheckRunInfo
-	runs        map[string][]hub.ActionsRunInfo
-	runsErr     map[string]error
-	policies    map[string]*hub.AutomergePolicy
-	openIssues  map[string][]hub.IssueInfo
-	tags        map[string][]hub.BoardRelease
-	compares    map[string]int
-	compareErr  map[string]error
-	tagsErr     map[string]error
-	tegs        map[string]string
-	calls       map[string]int
-	compareTags []string
+	mu         sync.Mutex
+	pulls      map[string]*hub.PullInfo
+	files      map[string][]string
+	reviews    map[string][]hub.PullReview
+	issues     map[string]*hub.IssueInfo
+	checks     map[string][]hub.CheckRunInfo
+	runs       map[string][]hub.ActionsRunInfo
+	runsErr    map[string]error
+	policies   map[string]*hub.AutomergePolicy
+	openIssues map[string][]hub.IssueInfo
+	tags       map[string][]hub.BoardRelease
+	compares   map[string]int
+	compareErr map[string]error
+	// compareCommits backs FetchCompareCommits, keyed "repo#base...head";
+	// compareCommitsTrunc flags ranges whose commit list is truncated
+	// (>250 commits, the GitHub cap); compareCommitsErr fails a range.
+	compareCommits      map[string][]string
+	compareCommitsErr   map[string]error
+	compareTruncated    map[string]bool
+	compareCommitsBases []string
+	tagsErr             map[string]error
+	tegs                map[string]string
+	calls               map[string]int
+	compareTags         []string
 	// seenEtag records the most recent etag argument received per fetch key
 	// (used by the board-cache hydration tests to verify stored ETags are
 	// sent on a warm start).
@@ -49,22 +56,25 @@ type fakeBoardFetcher struct {
 
 func newFakeBoardFetcher() *fakeBoardFetcher {
 	return &fakeBoardFetcher{
-		pulls:      map[string]*hub.PullInfo{},
-		files:      map[string][]string{},
-		reviews:    map[string][]hub.PullReview{},
-		issues:     map[string]*hub.IssueInfo{},
-		checks:     map[string][]hub.CheckRunInfo{},
-		runs:       map[string][]hub.ActionsRunInfo{},
-		runsErr:    map[string]error{},
-		policies:   map[string]*hub.AutomergePolicy{},
-		openIssues: map[string][]hub.IssueInfo{},
-		tags:       map[string][]hub.BoardRelease{},
-		compares:   map[string]int{},
-		compareErr: map[string]error{},
-		tagsErr:    map[string]error{},
-		tegs:       map[string]string{},
-		calls:      map[string]int{},
-		seenEtag:   map[string]string{},
+		pulls:             map[string]*hub.PullInfo{},
+		files:             map[string][]string{},
+		reviews:           map[string][]hub.PullReview{},
+		issues:            map[string]*hub.IssueInfo{},
+		checks:            map[string][]hub.CheckRunInfo{},
+		runs:              map[string][]hub.ActionsRunInfo{},
+		runsErr:           map[string]error{},
+		policies:          map[string]*hub.AutomergePolicy{},
+		openIssues:        map[string][]hub.IssueInfo{},
+		tags:              map[string][]hub.BoardRelease{},
+		compares:          map[string]int{},
+		compareErr:        map[string]error{},
+		compareCommits:    map[string][]string{},
+		compareCommitsErr: map[string]error{},
+		compareTruncated:  map[string]bool{},
+		tagsErr:           map[string]error{},
+		tegs:              map[string]string{},
+		calls:             map[string]int{},
+		seenEtag:          map[string]string{},
 	}
 }
 
@@ -226,6 +236,21 @@ func (f *fakeBoardFetcher) FetchCompare(_ context.Context, repo string, base str
 		return 0, err
 	}
 	return f.compares[key], nil
+}
+
+func (f *fakeBoardFetcher) FetchCompareCommits(_ context.Context, repo string, base string, head string) ([]string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fmt.Sprintf("%s#%s...%s", repo, base, head)
+	f.calls["comparecommits:"+key]++
+	f.compareCommitsBases = append(f.compareCommitsBases, key)
+	if err := f.compareCommitsErr[key]; err != nil {
+		return nil, false, err
+	}
+	out := f.compareCommits[key]
+	copyOut := make([]string, len(out))
+	copy(copyOut, out)
+	return copyOut, f.compareTruncated[key], nil
 }
 
 func (f *fakeBoardFetcher) FetchOpenIssues(_ context.Context, repo string, etag string) ([]hub.IssueInfo, string, bool, error) {
@@ -459,6 +484,14 @@ func (c *countingFetcher) FetchCompare(ctx context.Context, repo string, base st
 	var err error
 	c.track(func() { out, err = c.inner.FetchCompare(ctx, repo, base, head) })
 	return out, err
+}
+
+func (c *countingFetcher) FetchCompareCommits(ctx context.Context, repo string, base string, head string) ([]string, bool, error) {
+	var out []string
+	var truncated bool
+	var err error
+	c.track(func() { out, truncated, err = c.inner.FetchCompareCommits(ctx, repo, base, head) })
+	return out, truncated, err
 }
 
 func (c *countingFetcher) FetchOpenIssues(ctx context.Context, repo string, etag string) ([]hub.IssueInfo, string, bool, error) {

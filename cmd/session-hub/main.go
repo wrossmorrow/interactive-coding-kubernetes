@@ -94,6 +94,7 @@ func main() {
 		eventsRetentionTTL       = flag.Duration("events-retention-ttl", envDuration("EVENTS_RETENTION_TTL", events.DefaultRetentionTTL), "hub_events retention TTL (e.g. 720h): monthly partitions whose range upper bound is at least this old are archived to events/YYYY-MM.jsonl.gz in the object store before being dropped; <= 0 disables the retention pruner")
 		boardPollConcurrency     = flag.Int("board-poll-concurrency", envInt("BOARD_POLL_CONCURRENCY", 8), "max concurrent GitHub fetches per board sweep (0/negative falls back to default 8)")
 		board404CacheTTLFlag     = flag.Duration("board-404-cache-ttl", envDuration("BOARD_404_CACHE_TTL", 15*time.Minute), "negative-cache TTL for per-repo open-issue 404s (e.g. 15m); 0 disables the cache")
+		boardReleaseResync       = flag.Bool("board-release-resync", envBool("BOARD_RELEASE_RESYNC", false), "one-shot at startup: clear every cached release chip (in-memory + shared board-cache rows) so the first board sweep re-resolves all release tags from scratch (issue #720); routine tag polling treats resolved chips as immutable, so this is the escape hatch after a backport-line correction or wrong-chip cleanup")
 		absInsecureHTTP          = flag.Bool("abs-insecure-http", envBool("SESSION_ABS_INSECURE_HTTP", false), "permit bearer-token requests over plaintext HTTP for --abs-container (local Azurite testing only; never enable against real Azure Storage)")
 		githubWebhookSecret      = flag.String("github-webhook-secret", envOr("GITHUB_WEBHOOK_SECRET", ""), "optional HMAC-SHA256 secret (raw bytes, no decoding) for the GitHub webhook receiver at POST /webhooks/github; empty disables the receiver (route answers 404)")
 		notifySlackWebhookURL    = flag.String("notify-slack-webhook-url", os.Getenv("SESSION_NOTIFY_SLACK_WEBHOOK_URL"), "optional Slack incoming-webhook URL for the outbound hub notifier (issue #504): filtered hub events (needs-attention/closed sessions, egress denials, deployment updates) are POSTed by a single leader replica; the URL is a secret and never logged; empty (default) = feature fully inert (no goroutine, no outbound traffic)")
@@ -593,6 +594,13 @@ func main() {
 			boardOpts := []hub.TaskWatcherOption{
 				hub.WithBoardPollWorkers(*boardPollConcurrency),
 				hub.WithNotFoundCacheTTL(board404CacheTTL),
+			}
+			if *boardReleaseResync {
+				// Issue #720: resolved release chips are immutable during routine
+				// tag polling; this one-shot flag is the explicit re-resync
+				// escape hatch (fires on the first sweep after warm hydration).
+				boardOpts = append(boardOpts, hub.WithReleaseResyncOnStart())
+				log.Printf("PR board release resync requested: first sweep re-resolves all release chips from scratch")
 			}
 			if pgStore != nil {
 				// Persistent board cache on the same Postgres pool: the watcher

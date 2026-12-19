@@ -270,6 +270,12 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot) b
 				prev := w.tagsData[rec.Repo]
 				if !jsonDeepEqual(prev, tags) {
 					changed = true
+					// A foreign tag-set change invalidates the local
+					// compare(newTag) fast-path state (#720): the ranges were
+					// fetched against the old tag set and the replica does not
+					// re-run fetchTags, so the per-PR crawl re-resolves until
+					// the next local sweep rebuilds it.
+					delete(w.releaseFast, rec.Repo)
 					// An applied row whose tag set differs carries the same
 					// invalidation semantics as the local fetchTags path (#445):
 					// capture prev before overwriting and invalidate BEFORE the
@@ -284,7 +290,7 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot) b
 					// on its next write-through, stranding released PRs in
 					// UNRELEASED. On warm hydration this is a no-op (the release
 					// maps start empty), so freshly hydrated chips survive.
-					if affected := w.invalidateReleaseCacheForRepoLocked(rec.Repo, prev, tags); len(affected) > 0 {
+					if affected := w.invalidateReleaseCacheForRepoLocked(rec.Repo); len(affected) > 0 {
 						for _, pr := range affected {
 							w.releaseInvalidatedPending[rec.Repo] = append(w.releaseInvalidatedPending[rec.Repo], pr)
 							w.releaseInvalidatedKeys[fmt.Sprintf("%s#%d", rec.Repo, pr)] = true
