@@ -116,6 +116,10 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 		HTMLURL:   iss.HTMLURL,
 		DependsOn: parseIssueDependencies(iss.Body),
 	}
+	// taskClose is set by the "closed" action below (and by the stale-guard
+	// path for late close deliveries): the issue-close task lifecycle signal
+	// (issue #728) fires after the lock is released.
+	var taskClose bool
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%d", repo, iss.Number)
 	if cached := w.issueData[key]; cached != nil {
@@ -123,7 +127,23 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 		cachedAt := parseCacheTime(cached.UpdatedAt)
 		payloadAt := parseCacheTime(iss.UpdatedAt)
 		if !cachedAt.IsZero() && !payloadAt.IsZero() && cachedAt.After(payloadAt) {
+			// Out-of-order delivery: the cache is newer, so the payload is
+			// not applied. But a late "closed" delivery (e.g. a "labeled"
+			// event arrived after the issue closed, then the "closed" event
+			// arrived late) would otherwise be silently dropped — the poll
+			// path cannot recover it because the cache already reads closed
+			// and issueClosedTransition(closed, closed) is false. If the
+			// payload is a "closed" action and the newer cached issue is also
+			// closed (known-terminal, not reopened), still fire the task
+			// lifecycle signal: redeliveries are CAS no-ops inside
+			// markTaskDoneForIssue, so this is safe. Do NOT fire when the
+			// newer cached state is open (post-reopen).
+			taskClose = strings.EqualFold(strings.TrimSpace(iss.Action), "closed") &&
+				strings.EqualFold(strings.TrimSpace(cached.State), "closed")
 			w.mu.Unlock()
+			if taskClose && w.hub != nil {
+				w.hub.markTaskDoneForIssue(ctx, repo, iss.Number)
+			}
 			return
 		}
 		// Monotonic closed_at: a closed payload without closed_at must never
@@ -154,8 +174,17 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 			w.openIssuesData[repo] = kept
 			changed = true
 		}
+		// Issue-close task lifecycle signal (issue #728): flip the owning
+		// task to done. Fired on every "closed" delivery (not gated on
+		// `changed`): the CAS guard inside markTaskDoneForIssue makes
+		// redeliveries no-ops, and gating on `changed` would drop the
+		// transition when the cache had already caught up via a poll.
+		taskClose = true
 	}
 	w.mu.Unlock()
+	if taskClose && w.hub != nil {
+		w.hub.markTaskDoneForIssue(ctx, repo, iss.Number)
+	}
 	if changed {
 		w.upsertIssueCache(ctx, repo, iss.Number)
 		w.broadcastWebhookUpdate()

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -155,6 +156,13 @@ type TaskStore interface {
 	// task via the (provider, targetID, messageID) receipt, or returns
 	// ErrTaskNotFound when no receipt matches.
 	LookupByNotification(ctx context.Context, provider, targetID, messageID string) (*Task, error)
+	// LookupByIssueRef is the reverse lookup from a linked issue back to
+	// its task: the first task (created_at ASC) of repo whose ExternalRef
+	// matches provider and issueNumber. Returns ErrTaskNotFound when no
+	// task matches (unsubmitted drafts have no ExternalRef and never
+	// match). Issue numbers are unique per repo on the forge, so a match
+	// is the single task that owns the issue.
+	LookupByIssueRef(ctx context.Context, repo, provider string, issueNumber int) (*Task, error)
 	// Close releases any resources held by the store.
 	Close() error
 }
@@ -456,6 +464,27 @@ func (s *MemoryTaskStore) RecordNotification(_ context.Context, taskID, provider
 	}
 	s.notifications = append(s.notifications, taskNotification{taskID: taskID, provider: provider, targetID: targetID, messageID: messageID})
 	return nil
+}
+
+// LookupByIssueRef implements TaskStore: scans the tasks for the repo's
+// matching ExternalRef and returns the earliest-created match (planner
+// task sets are small; the scan mirrors the store's read cost).
+func (s *MemoryTaskStore) LookupByIssueRef(_ context.Context, repo, provider string, issueNumber int) (*Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Task, 0)
+	for _, t := range s.tasks {
+		if t.Repo != repo || t.ExternalRef == nil ||
+			t.ExternalRef.Provider != provider || t.ExternalRef.Number != issueNumber {
+			continue
+		}
+		out = append(out, copyTask(t))
+	}
+	sortTasksByCreated(out)
+	if len(out) == 0 {
+		return nil, ErrTaskNotFound
+	}
+	return &out[0], nil
 }
 
 // LookupByNotification implements TaskStore: resolves the receipt back to
@@ -998,4 +1027,21 @@ func (s *PostgresTaskStore) LookupByNotification(ctx context.Context, provider, 
 		return nil, err
 	}
 	return r.task()
+}
+
+// lookupByIssueRefSQL resolves a linked issue back to its task: the
+// JSONB external_ref's provider and number fields are compared as text
+// (json.Marshal of the Go int never emits a non-integer number, so the
+// text form is canonical). The expression index from
+// migrations/011_task_issue_lookup.sql serves the lookup; the ordering
+// matches MemoryTaskStore.LookupByIssueRef (created_at ASC, ties by id).
+const lookupByIssueRefSQL = `SELECT ` + taskSelectCols + ` FROM tasks
+WHERE repo = $1 AND external_ref->>'provider' = $2 AND external_ref->>'number' = $3
+ORDER BY created_at ASC, id ASC
+LIMIT 1`
+
+// LookupByIssueRef implements TaskStore: returns ErrTaskNotFound when no
+// task of the repo owns the issue number under the provider.
+func (s *PostgresTaskStore) LookupByIssueRef(ctx context.Context, repo, provider string, issueNumber int) (*Task, error) {
+	return scanTaskRow(s.pool.QueryRow(ctx, lookupByIssueRefSQL, repo, provider, strconv.Itoa(issueNumber)))
 }

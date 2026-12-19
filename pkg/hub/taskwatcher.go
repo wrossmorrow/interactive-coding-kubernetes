@@ -1087,7 +1087,13 @@ func (w *TaskWatcher) fetchIssue(ctx context.Context, repo string, issue int) bo
 	if notModified || info == nil {
 		return false
 	}
-	changed := !jsonDeepEqual(w.getIssue(repo, issue), info)
+	prev := w.getIssue(repo, issue)
+	changed := !jsonDeepEqual(prev, info)
+	// Open → closed flip detection for the task lifecycle signal
+	// (issue #728): prev is the cached state before this sweep's overwrite,
+	// so the transition fires exactly once per observed close even when a
+	// webhook delivery raced this sweep.
+	taskClose := issueClosedTransition(prev, info)
 	w.mu.Lock()
 	w.issueData[fmt.Sprintf("%s#%d", repo, issue)] = info
 	if newETag != "" {
@@ -1096,6 +1102,9 @@ func (w *TaskWatcher) fetchIssue(ctx context.Context, repo string, issue int) bo
 	w.mu.Unlock()
 	if changed || newETag != "" {
 		w.upsertIssueCache(ctx, repo, issue)
+	}
+	if taskClose && w.hub != nil {
+		w.hub.markTaskDoneForIssue(ctx, repo, issue)
 	}
 	return changed
 }
