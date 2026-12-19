@@ -302,6 +302,37 @@ func TestAgentrunnerArchiveStampsTaskIDOnIssueLink(t *testing.T) {
 	if got := getMeta("ar-review-1234"); got.TaskID != "task-arch-2" || got.IssueNumber != 10 {
 		t.Fatalf("re-archive issue-10 = {issue_number: %d, task_id: %q}, want {10, task-arch-2}", got.IssueNumber, got.TaskID)
 	}
+
+	// A repo re-home with an UNCHANGED issue_number must also re-derive the
+	// stamp: issue numbers are per-repo, so a session re-homed to another
+	// repo whose issue #10 has no task must not keep the old repo's task
+	// attached (mirrors the settings path's repoRetargeted handling).
+	task3 := &state.Task{
+		ID:     "task-arch-3",
+		Repo:   "other/rerun",
+		Title:  "solve re-homed",
+		Body:   "body",
+		Status: state.TaskStatusSolving,
+		ExternalRef: &state.TaskExternalRef{
+			Provider: "github",
+			Number:   10,
+			URL:      "https://github.com/other/rerun/issues/10",
+		},
+	}
+	if err := tasks.CreateTask(context.Background(), task3); err != nil {
+		t.Fatal(err)
+	}
+	postArchive(map[string]any{"repo": "other/rerun"})
+	if got := getMeta("ar-review-1234"); got.Repo != "other/rerun" || got.TaskID != "task-arch-3" || got.IssueNumber != 10 {
+		t.Fatalf("re-archive re-home = {repo: %q, issue_number: %d, task_id: %q}, want {other/rerun, 10, task-arch-3}", got.Repo, got.IssueNumber, got.TaskID)
+	}
+
+	// And a re-home to a repo whose issue #10 owns no task clears the stale
+	// stamp instead of restoring the old repo's task.
+	postArchive(map[string]any{"repo": "other/empty"})
+	if got := getMeta("ar-review-1234"); got.Repo != "other/empty" || got.TaskID != "" {
+		t.Fatalf("re-archive re-home to task-less repo = {repo: %q, task_id: %q}, want {other/empty, \"\"}", got.Repo, got.TaskID)
+	}
 }
 
 // TestAgentrunnerArchivePreservesExistingIssueNumber verifies that an archive

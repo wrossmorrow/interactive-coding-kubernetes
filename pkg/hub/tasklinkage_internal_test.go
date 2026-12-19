@@ -71,6 +71,58 @@ func TestMergeHubMetadataPreservesTaskID(t *testing.T) {
 	}
 }
 
+// TestFirstFlushCannotForgeTaskID verifies hub ownership of the task linkage
+// on the daemon-writable first-flush path (issue #730): with no stored
+// metadata the merge has nothing to preserve, so a daemon-supplied task_id
+// must be dropped rather than seeded into the session record (mirrors the
+// SubmittedDrafts first-flush drop, issue #594).
+func TestFirstFlushCannotForgeTaskID(t *testing.T) {
+	t.Parallel()
+	const sessionID = "sess-tasklink-forge"
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{
+		Store: store,
+		TokenLookup: func(id string) (string, bool) {
+			if id == sessionID {
+				return "tok-tasklink", true
+			}
+			return "", false
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// No stored metadata is seeded: this exercises the existing==nil
+	// first-flush branch, which must not persist a daemon-supplied task_id.
+	body := `{"session_id":"` + sessionID + `","status":"active","task_id":"task-forged"}`
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+sessionID+"/objects/metadata.json", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer tok-tasklink")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d", resp.StatusCode)
+	}
+
+	gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(sessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got sessions.Metadata
+	if err := json.Unmarshal(gotBytes, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.TaskID != "" {
+		t.Fatalf("first-flush TaskID = %q, want \"\" (the daemon must not seed the hub-owned task stamp)", got.TaskID)
+	}
+}
+
 // seedTaskForIssue creates an o/r task owning issue #9 through the exact
 // ExternalRef shape the task-backed submission writes (the shape
 // LookupByIssueRef scans), so the linkage reverse lookup matches.

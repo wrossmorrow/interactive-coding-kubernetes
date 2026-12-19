@@ -121,6 +121,12 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 					// daemon-supplied submitted_drafts is dropped rather than
 					// seeding arbitrary entries into the ledger.
 					incoming.SubmittedDrafts = nil
+					// Hub-owned task linkage (issue #730): the daemon never
+					// legitimately originates task_id, so a first flush must not
+					// seed a daemon-supplied stamp (mirrors the SubmittedDrafts
+					// drop above and mergeHubMetadata's unconditional overwrite);
+					// only the hub's reverse lookup may stamp TaskID.
+					incoming.TaskID = ""
 				}
 				return &incoming, nil
 			})

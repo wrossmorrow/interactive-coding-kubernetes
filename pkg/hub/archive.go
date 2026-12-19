@@ -431,16 +431,20 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// from the (repo, issue) reverse lookup — the CI runner's archive is
 		// the only production path that creates issue-linked solve/review
 		// records. Re-archives carry no task linkage of their own: when the
-		// payload's issue_number differs from the stored record (issue numbers
-		// are per-repo), re-derive the stamp against the new issue; otherwise
-		// restore an empty TaskID from the stored record (mirror IssueNumber
-		// above) rather than re-deriving on every update.
+		// payload's (repo, issue) pair differs from the stored record — either
+		// issue_number changed, or the repo was re-homed (issue numbers are
+		// per-repo, so a re-home invalidates the stamp even with the same
+		// issue_number; mirrors the settings path's repoRetargeted handling) —
+		// re-derive the stamp; otherwise restore an empty TaskID from the
+		// stored record (mirror IssueNumber above) rather than re-deriving on
+		// every update.
 		if fresh {
 			if meta.TaskID == "" {
 				meta.TaskID, _ = s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber)
 			}
 		} else if existing != nil {
-			if meta.IssueNumber != existing.IssueNumber {
+			if meta.IssueNumber != existing.IssueNumber ||
+				(archiveRepo != "" && !strings.EqualFold(archiveRepo, strings.TrimSpace(existing.Repo))) {
 				meta.TaskID, _ = s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber)
 			} else if meta.TaskID == "" {
 				meta.TaskID = existing.TaskID
