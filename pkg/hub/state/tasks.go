@@ -1,0 +1,771 @@
+// tasks.go holds the hub-owned Task model and TaskStore (issue #696):
+// the pure storage groundwork for planner drafts. A Task is a first-class
+// entity for an issue draft — its lifecycle status, dependency graph, and
+// linkage to a created GitHub issue/PR — replacing re-parsing of the
+// HTML-comment draft blocks in transcript text. Nothing consumes the store
+// yet beyond availability (no HTTP routes, no behavior change): this file
+// lays down the model, the MemoryTaskStore, and the PostgresTaskStore.
+package state
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// TaskStatus is a Task's lifecycle stage. The submit pipeline drives
+// draft → submitted → queued → solving → in_review → done (or abandoned).
+type TaskStatus string
+
+// The Task lifecycle statuses.
+const (
+	TaskStatusDraft     TaskStatus = "draft"
+	TaskStatusSubmitted TaskStatus = "submitted"
+	TaskStatusQueued    TaskStatus = "queued"
+	TaskStatusSolving   TaskStatus = "solving"
+	TaskStatusInReview  TaskStatus = "in_review"
+	TaskStatusDone      TaskStatus = "done"
+	TaskStatusAbandoned TaskStatus = "abandoned"
+)
+
+// TaskExternalRef links a submitted Task to the GitHub issue/PR it became.
+// PRNumber is 0 until a PR exists.
+type TaskExternalRef struct {
+	Provider string `json:"provider"` // e.g. "github"
+	Number   int    `json:"number"`
+	URL      string `json:"url"`
+	PRNumber int    `json:"pr_number,omitempty"`
+}
+
+// Task is one hub-owned planner-draft entity. ID is a UUIDv7
+// (uuid.NewV7, same pattern as sessions.Metadata's session ids) assigned by
+// CreateTask when empty. ExternalRef is nil until the draft is submitted.
+type Task struct {
+	ID                string           `json:"id"`
+	Repo              string           `json:"repo"`
+	Title             string           `json:"title"`
+	Body              string           `json:"body"`
+	Status            TaskStatus       `json:"status"`
+	PlannerSessionID  string           `json:"planner_session_id"`
+	ExternalDependsOn []string         `json:"external_depends_on"` // "Depends on: <title>" lines lifted out of the body
+	ExternalRef       *TaskExternalRef `json:"external_ref,omitempty"`
+	CreatedAt         time.Time        `json:"created_at"`
+	UpdatedAt         time.Time        `json:"updated_at"`
+}
+
+// ErrTaskNotFound is returned by TaskStore reads when no task exists for
+// the given id (the Task analogue of ErrDeploymentNotFound).
+var ErrTaskNotFound = errors.New("state: task not found")
+
+// TaskStore is the hub-owned planner-draft task layer (issue #696):
+// CRUD over the Task entity, a first-class dependency graph, and outbound
+// notification receipts. Implementations hand out copies; callers may
+// freely mutate what they get back.
+//
+// Implementations: MemoryTaskStore (map-backed; the no-database path and
+// tests) and PostgresTaskStore (shared --database-url pool; durable and
+// multi-replica).
+type TaskStore interface {
+	// CreateTask persists t. An empty t.ID is assigned a UUIDv7 and empty
+	// timestamps are stamped with the current time (both written back to
+	// t). An id that already exists is an error.
+	CreateTask(ctx context.Context, t *Task) error
+	// GetTask returns a copy of the task for id, or ErrTaskNotFound.
+	GetTask(ctx context.Context, id string) (*Task, error)
+	// UpdateTask atomically loads the task for id (or nil when absent),
+	// runs fn under a single serialization lock, and persists the task fn
+	// returns when it is non-nil:
+	//   - ErrTaskNotFound on load → fn(nil);
+	//   - any other load error → returned without calling fn;
+	//   - an fn error → returned without persisting;
+	//   - fn returning (nil, nil) → no persist, UpdateTask returns (nil, nil).
+	// The returned task's ID must be empty or equal to id (an fn result
+	// with a different ID is an error). The store stamps UpdatedAt with
+	// the current time on every persisted write. CreatedAt is preserved
+	// from the stored row on update (Postgres never overwrites
+	// created_at) and stamped with the current time when the create-if-
+	// absent path leaves it zero.
+	UpdateTask(ctx context.Context, id string, fn func(*Task) (*Task, error)) (*Task, error)
+	// ListTasks returns copies of every task for plannerSessionID,
+	// ordered created_at ASC (ties by id).
+	ListTasks(ctx context.Context, plannerSessionID string) ([]Task, error)
+	// SetDependencies replaces the task's dependency set: taskID ends up
+	// depending on exactly dependsOnTaskIDs (duplicates collapsed).
+	// Concurrent replaces of the same task serialize last-writer-wins.
+	// Unknown ids (task or dependency) are ErrTaskNotFound in both
+	// stores: Postgres enforces them via the join table's foreign keys,
+	// whose 23503 violations the store maps to ErrTaskNotFound.
+	SetDependencies(ctx context.Context, taskID string, dependsOnTaskIDs []string) error
+	// ListDependents returns copies of every task that depends on taskID
+	// (the reverse lookup via the join table), ordered created_at ASC.
+	ListDependents(ctx context.Context, taskID string) ([]Task, error)
+	// RecordNotification stores the receipt of an outbound notification
+	// for taskID; an unknown taskID is ErrTaskNotFound. A duplicate
+	// (provider, targetID, messageID) is an error (unique natural key:
+	// MemoryTaskStore returns a generic error, PostgresTaskStore the raw
+	// unique-violation driver error).
+	RecordNotification(ctx context.Context, taskID, provider, targetID, messageID string) error
+	// LookupByNotification resolves an inbound notification back to its
+	// task via the (provider, targetID, messageID) receipt, or returns
+	// ErrTaskNotFound when no receipt matches.
+	LookupByNotification(ctx context.Context, provider, targetID, messageID string) (*Task, error)
+	// Close releases any resources held by the store.
+	Close() error
+}
+
+// compile-time proof that both stores implement the interface.
+var _ TaskStore = (*MemoryTaskStore)(nil)
+var _ TaskStore = (*PostgresTaskStore)(nil)
+
+// taskNotification is one outbound notification receipt (the
+// RecordNotification arguments, grouped).
+type taskNotification struct {
+	taskID    string
+	provider  string
+	targetID  string
+	messageID string
+}
+
+// copyTask returns an independent copy of t (deep-copying the slice and the
+// external-ref struct), so store internals can never be mutated through a
+// handed-out value.
+func copyTask(t Task) Task {
+	out := t
+	if t.ExternalDependsOn != nil {
+		out.ExternalDependsOn = append([]string(nil), t.ExternalDependsOn...)
+	}
+	if t.ExternalRef != nil {
+		ref := *t.ExternalRef
+		out.ExternalRef = &ref
+	}
+	return out
+}
+
+// sortTasksByCreated orders tasks by created_at ASC, ties by id, matching
+// the ORDER BY of the Postgres list reads.
+func sortTasksByCreated(tasks []Task) {
+	sort.Slice(tasks, func(i, j int) bool {
+		if tasks[i].CreatedAt.Equal(tasks[j].CreatedAt) {
+			return tasks[i].ID < tasks[j].ID
+		}
+		return tasks[i].CreatedAt.Before(tasks[j].CreatedAt)
+	})
+}
+
+// --- MemoryTaskStore ---
+
+// MemoryTaskStore is the map-backed TaskStore: mutex-guarded,
+// copy-in/copy-out (callers never alias store internals), ErrTaskNotFound
+// for missing tasks. It is the no-database path (just dev / single-process
+// hubs) and the test double for the Postgres implementation.
+type MemoryTaskStore struct {
+	mu            sync.Mutex
+	tasks         map[string]Task
+	deps          map[string]map[string]struct{} // taskID → dependsOn taskIDs
+	notifications []taskNotification
+}
+
+// NewMemoryTaskStore creates an empty in-memory task store.
+func NewMemoryTaskStore() *MemoryTaskStore {
+	return &MemoryTaskStore{
+		tasks: map[string]Task{},
+		deps:  map[string]map[string]struct{}{},
+	}
+}
+
+// Close implements TaskStore: no-op. MemoryTaskStore runs no goroutines and
+// holds no open handles.
+func (s *MemoryTaskStore) Close() error { return nil }
+
+// CreateTask implements TaskStore: assigns an id and timestamps when empty,
+// stores a deep copy, and errors on a duplicate id.
+func (s *MemoryTaskStore) CreateTask(_ context.Context, t *Task) error {
+	if t == nil {
+		return errors.New("state: CreateTask requires non-nil task")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.ID == "" {
+		id, err := uuid.NewV7()
+		if err != nil {
+			return fmt.Errorf("state: generate task id: %w", err)
+		}
+		t.ID = id.String()
+	}
+	if _, ok := s.tasks[t.ID]; ok {
+		return fmt.Errorf("state: task %s already exists", t.ID)
+	}
+	now := time.Now().UTC()
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = now
+	}
+	if t.UpdatedAt.IsZero() {
+		t.UpdatedAt = now
+	}
+	s.tasks[t.ID] = copyTask(*t)
+	return nil
+}
+
+// GetTask implements TaskStore: returns ErrTaskNotFound for a missing id.
+func (s *MemoryTaskStore) GetTask(_ context.Context, id string) (*Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[id]
+	if !ok {
+		return nil, ErrTaskNotFound
+	}
+	cp := copyTask(t)
+	return &cp, nil
+}
+
+// UpdateTask implements TaskStore: the whole load → fn → save sequence runs
+// under the store mutex (one critical section per process, mirroring
+// BlobStateStore.Update). The persisted task's UpdatedAt is stamped with
+// the current time; fn returning (nil, nil) is a no-op.
+func (s *MemoryTaskStore) UpdateTask(_ context.Context, id string, fn func(*Task) (*Task, error)) (*Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var existing *Task
+	if t, ok := s.tasks[id]; ok {
+		cp := copyTask(t)
+		existing = &cp
+	}
+	out, err := fn(existing)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, nil
+	}
+	if out.ID != "" && out.ID != id {
+		return nil, fmt.Errorf("state: Update result task id %q does not match %q", out.ID, id)
+	}
+	out.ID = id
+	if existing != nil {
+		// created_at is immutable on update, matching PostgresTaskStore
+		// (taskUpdateSQL never touches created_at): fn cannot drop or
+		// overwrite the original creation time.
+		out.CreatedAt = existing.CreatedAt
+	}
+	if out.CreatedAt.IsZero() {
+		// Create-if-absent path: stamp like CreateTask so the store never
+		// holds a zero created_at (which would poison ListTasks' ordering).
+		out.CreatedAt = time.Now().UTC()
+	}
+	out.UpdatedAt = time.Now().UTC()
+	s.tasks[id] = copyTask(*out)
+	cp := copyTask(*out)
+	return &cp, nil
+}
+
+// ListTasks implements TaskStore: every task for plannerSessionID,
+// created_at ASC (ties by id), as copies.
+func (s *MemoryTaskStore) ListTasks(_ context.Context, plannerSessionID string) ([]Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Task, 0, len(s.tasks))
+	for _, t := range s.tasks {
+		if t.PlannerSessionID == plannerSessionID {
+			out = append(out, copyTask(t))
+		}
+	}
+	sortTasksByCreated(out)
+	return out, nil
+}
+
+// SetDependencies implements TaskStore: replaces the dependency set.
+func (s *MemoryTaskStore) SetDependencies(_ context.Context, taskID string, dependsOnTaskIDs []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.tasks[taskID]; !ok {
+		return ErrTaskNotFound
+	}
+	seen := make(map[string]struct{}, len(dependsOnTaskIDs))
+	for _, dep := range dependsOnTaskIDs {
+		if _, ok := s.tasks[dep]; !ok {
+			// Mirror the join table's foreign key: unknown ids are errors.
+			return ErrTaskNotFound
+		}
+		seen[dep] = struct{}{}
+	}
+	s.deps[taskID] = seen
+	return nil
+}
+
+// ListDependents implements TaskStore: the reverse lookup over the
+// dependency set, created_at ASC (ties by id), as copies.
+func (s *MemoryTaskStore) ListDependents(_ context.Context, taskID string) ([]Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Task, 0)
+	for id, t := range s.tasks {
+		for dep := range s.deps[id] {
+			if dep == taskID {
+				out = append(out, copyTask(t))
+				break
+			}
+		}
+	}
+	sortTasksByCreated(out)
+	return out, nil
+}
+
+// RecordNotification implements TaskStore: appends the receipt, rejecting a
+// duplicate (provider, targetID, messageID) key.
+func (s *MemoryTaskStore) RecordNotification(_ context.Context, taskID, provider, targetID, messageID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.tasks[taskID]; !ok {
+		return ErrTaskNotFound
+	}
+	for _, n := range s.notifications {
+		if n.provider == provider && n.targetID == targetID && n.messageID == messageID {
+			return fmt.Errorf("state: notification %s/%s/%s already recorded", provider, targetID, messageID)
+		}
+	}
+	s.notifications = append(s.notifications, taskNotification{taskID: taskID, provider: provider, targetID: targetID, messageID: messageID})
+	return nil
+}
+
+// LookupByNotification implements TaskStore: resolves the receipt back to
+// its task, or ErrTaskNotFound when no receipt matches.
+func (s *MemoryTaskStore) LookupByNotification(_ context.Context, provider, targetID, messageID string) (*Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range s.notifications {
+		if n.provider == provider && n.targetID == targetID && n.messageID == messageID {
+			t := copyTask(s.tasks[n.taskID])
+			return &t, nil
+		}
+	}
+	return nil, ErrTaskNotFound
+}
+
+// --- PostgresTaskStore ---
+
+// PostgresTaskStore is the Postgres implementation of TaskStore: the
+// tasks / task_dependencies / task_notifications tables created by
+// migrations/009_tasks.sql. It rides the connection pool of an existing
+// PostgresStateStore built from the same --database-url (same package: the
+// private pool is reused directly — no pgxpool.New, no second pool).
+type PostgresTaskStore struct {
+	pool *pgxpool.Pool
+}
+
+// NewPostgresTaskStore builds a task store sharing the pool of the given
+// PostgresStateStore (same package: the private pool field is read
+// directly). The returned store does not own the pool.
+func NewPostgresTaskStore(s *PostgresStateStore) *PostgresTaskStore {
+	return &PostgresTaskStore{pool: s.pool}
+}
+
+// Close implements TaskStore: no-op. The pgxpool.Pool is shared with the
+// PostgresStateStore that owns it and must never be closed here.
+func (s *PostgresTaskStore) Close() error { return nil }
+
+// taskSelectCols is the shared column list of every task read.
+const taskSelectCols = `id, repo, title, body, status, planner_session_id,
+	external_depends_on, external_ref, created_at, updated_at`
+
+// taskRow is one scanned tasks row: the shared decode target of every
+// task read (plain, joined, and UPDATE ... RETURNING queries all project
+// the same columns in the same order).
+type taskRow struct {
+	id, repo, title, body, status, plannerSessionID string
+	dependsOn, externalRef                          []byte
+	createdAt, updatedAt                            time.Time
+}
+
+// scanTaskDest returns the scan destinations for one row, in
+// taskSelectCols order:
+//
+//	var r taskRow
+//	err := row.Scan(scanTaskDest(&r)...)
+func scanTaskDest(r *taskRow) []any {
+	return []any{&r.id, &r.repo, &r.title, &r.body, &r.status, &r.plannerSessionID,
+		&r.dependsOn, &r.externalRef, &r.createdAt, &r.updatedAt}
+}
+
+// task assembles the scanned row into a Task: the JSONB columns decode
+// into ExternalDependsOn (NULL/empty → nil) and ExternalRef (NULL → nil).
+func (r *taskRow) task() (*Task, error) {
+	t := Task{
+		ID:               r.id,
+		Repo:             r.repo,
+		Title:            r.title,
+		Body:             r.body,
+		Status:           TaskStatus(r.status),
+		PlannerSessionID: r.plannerSessionID,
+		CreatedAt:        r.createdAt,
+		UpdatedAt:        r.updatedAt,
+	}
+	if len(r.dependsOn) > 0 {
+		if err := json.Unmarshal(r.dependsOn, &t.ExternalDependsOn); err != nil {
+			return nil, fmt.Errorf("state: decode task %s external_depends_on: %w", r.id, err)
+		}
+	}
+	if len(r.externalRef) > 0 {
+		var ref TaskExternalRef
+		if err := json.Unmarshal(r.externalRef, &ref); err != nil {
+			return nil, fmt.Errorf("state: decode task %s external_ref: %w", r.id, err)
+		}
+		t.ExternalRef = &ref
+	}
+	return &t, nil
+}
+
+// scanTaskRow scans one task row and maps a missing row to ErrTaskNotFound.
+func scanTaskRow(row pgx.Row) (*Task, error) {
+	var r taskRow
+	err := row.Scan(scanTaskDest(&r)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return r.task()
+}
+
+// getTaskSQL is the single-row read (GetTask and the Update's SELECT ... FOR UPDATE).
+const getTaskSQL = `SELECT ` + taskSelectCols + ` FROM tasks WHERE id = $1`
+
+// getTaskForUpdateSQL locks the row for the Update read-modify-write.
+const getTaskForUpdateSQL = `SELECT ` + taskSelectCols + ` FROM tasks WHERE id = $1 FOR UPDATE`
+
+// GetTask implements TaskStore: returns ErrTaskNotFound for a missing id.
+func (s *PostgresTaskStore) GetTask(ctx context.Context, id string) (*Task, error) {
+	return scanTaskRow(s.pool.QueryRow(ctx, getTaskSQL, id))
+}
+
+// taskInsertSQL is the plain insert used by CreateTask and the absent-row
+// create path of UpdateTask: it never overwrites an existing id (a
+// duplicate id is a primary-key error, matching MemoryTaskStore).
+const taskInsertSQL = `INSERT INTO tasks (` + taskSelectCols + `)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+
+// taskRowArgs projects t onto the insert parameter list. The update
+// statement (taskUpdateSQL) uses the first 8 args only (updated_at is
+// stamped by the store, never by the caller).
+func taskRowArgs(t *Task) ([]any, error) {
+	dependsOn, err := json.Marshal(t.ExternalDependsOn)
+	if err != nil {
+		return nil, fmt.Errorf("state: marshal task external_depends_on: %w", err)
+	}
+	if t.ExternalDependsOn == nil {
+		dependsOn = []byte("[]")
+	}
+	var externalRef any // nil interface → SQL NULL while the draft is unsubmitted
+	if t.ExternalRef != nil {
+		data, err := json.Marshal(t.ExternalRef)
+		if err != nil {
+			return nil, fmt.Errorf("state: marshal task external_ref: %w", err)
+		}
+		externalRef = data
+	}
+	return []any{
+		t.ID, t.Repo, t.Title, t.Body, string(t.Status), t.PlannerSessionID,
+		dependsOn, externalRef, t.CreatedAt, t.UpdatedAt,
+	}, nil
+}
+
+// stampTaskIDs fills in the id/timestamps a persisted task must have
+// (uuid.NewV7 id when empty, current time when the timestamps are), both
+// implementations of which share this discipline with CreateTask.
+func stampTaskIDs(t *Task) error {
+	if t.ID == "" {
+		id, err := uuid.NewV7()
+		if err != nil {
+			return fmt.Errorf("state: generate task id: %w", err)
+		}
+		t.ID = id.String()
+	}
+	now := time.Now().UTC()
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = now
+	}
+	if t.UpdatedAt.IsZero() {
+		t.UpdatedAt = now
+	}
+	return nil
+}
+
+// CreateTask implements TaskStore: assigns an id and timestamps when empty
+// (both written back to t), then inserts. A duplicate id fails on the
+// primary key.
+func (s *PostgresTaskStore) CreateTask(ctx context.Context, t *Task) error {
+	if t == nil {
+		return errors.New("state: CreateTask requires non-nil task")
+	}
+	if err := stampTaskIDs(t); err != nil {
+		return err
+	}
+	args, err := taskRowArgs(t)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, taskInsertSQL, args...)
+	return err
+}
+
+// taskUpdateSQL persists fn's result under the row lock; the store stamps
+// updated_at = now() (the Task field is overwritten, matching
+// MemoryTaskStore and the PostgresStateStore convention), and the RETURNING
+// clause hands back the committed row.
+const taskUpdateSQL = `UPDATE tasks SET
+	repo = $2, title = $3, body = $4, status = $5, planner_session_id = $6,
+	external_depends_on = $7, external_ref = $8, updated_at = now()
+WHERE id = $1
+RETURNING ` + taskSelectCols
+
+// UpdateTask implements TaskStore: atomic read-modify-write in one
+// transaction. A transaction-scoped advisory lock keyed on id serializes
+// concurrent Updates of the same task (including the absent-row path,
+// which FOR UPDATE alone cannot lock); the existing row is then selected
+// FOR UPDATE (fn receives nil when absent), fn's non-nil result is written
+// under the row lock (UPDATE when the row exists, INSERT when fn created
+// it), an fn error aborts with no write, and a nil result is a no-op
+// returning (nil, nil).
+func (s *PostgresTaskStore) UpdateTask(ctx context.Context, id string, fn func(*Task) (*Task, error)) (*Task, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	// The advisory lock is held until commit/rollback and serializes every
+	// Update of the same id across transactions; FOR UPDATE alone locks
+	// zero rows for an absent task. The key is computed in Go and passed as
+	// an int64, never a text parameter (issue #527 / advisoryLockKey doc).
+	// No transitional legacy double-lock: tasks are new, so no pre-existing
+	// replica holds any lock in this key domain.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(id)); err != nil {
+		return nil, fmt.Errorf("state: advisory lock task %s: %w", id, err)
+	}
+	existing, rowErr := scanTaskRow(tx.QueryRow(ctx, getTaskForUpdateSQL, id))
+	if rowErr != nil && !errors.Is(rowErr, ErrTaskNotFound) {
+		return nil, rowErr
+	}
+	out, err := fn(existing) // nil when absent: fn decides whether to create it
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, nil
+	}
+	if out.ID != "" && out.ID != id {
+		return nil, fmt.Errorf("state: Update result task id %q does not match %q", out.ID, id)
+	}
+	t := *out
+	t.ID = id
+	args, err := taskRowArgs(&t)
+	if err != nil {
+		return nil, err
+	}
+	var result *Task
+	if existing == nil {
+		// Absent row with a create intent: insert it, stamping the
+		// timestamps like CreateTask does. UpdatedAt is force-stamped
+		// (not just filled when zero) so a fn result carrying a stale
+		// timestamp never persists verbatim — matching taskUpdateSQL's
+		// updated_at = now() and MemoryTaskStore.UpdateTask.
+		if err := stampTaskIDs(&t); err != nil {
+			return nil, err
+		}
+		t.UpdatedAt = time.Now().UTC()
+		args, err = taskRowArgs(&t)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, taskInsertSQL, args...); err != nil {
+			return nil, err
+		}
+		result, err = scanTaskRow(tx.QueryRow(ctx, getTaskSQL, id))
+	} else {
+		// Rewrite the existing row; updated_at is stamped by the store.
+		result, err = scanTaskRow(tx.QueryRow(ctx, taskUpdateSQL, args[:8]...))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("state: commit update task %s: %w", id, err)
+	}
+	return result, nil
+}
+
+// listTasksSQL serves ListTasks: every task for a planner session,
+// created_at ASC (ties by id) — matching MemoryTaskStore.ListTasks. The
+// planner_session_id index from 009_tasks.sql serves the filter.
+const listTasksSQL = `SELECT ` + taskSelectCols + ` FROM tasks
+WHERE planner_session_id = $1
+ORDER BY created_at ASC, id ASC`
+
+// scanTasks collects a multi-row task read (plain or joined; the scan
+// order is taskSelectCols in both cases).
+func scanTasks(rows pgx.Rows) ([]Task, error) {
+	out := []Task{}
+	for rows.Next() {
+		var r taskRow
+		if err := rows.Scan(scanTaskDest(&r)...); err != nil {
+			return nil, err
+		}
+		t, err := r.task()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+// ListTasks implements TaskStore.
+func (s *PostgresTaskStore) ListTasks(ctx context.Context, plannerSessionID string) ([]Task, error) {
+	rows, err := s.pool.Query(ctx, listTasksSQL, plannerSessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanTasks(rows)
+}
+
+// setDependenciesDeleteSQL clears the task's previous dependency set before
+// the replacement rows are inserted (SetDependencies is a set replace).
+const setDependenciesDeleteSQL = `DELETE FROM task_dependencies WHERE task_id = $1`
+
+// setDependenciesInsertSQL adds one replacement dependency row; the
+// foreign keys reject unknown ids in both directions (mapped to
+// ErrTaskNotFound by mapFKViolation; the primary key plus the pre-insert
+// dedupe keep the rows unique).
+const setDependenciesInsertSQL = `INSERT INTO task_dependencies (task_id, depends_on_task_id)
+VALUES ($1, $2)`
+
+// taskExistsSQL is the existence probe SetDependencies runs before it
+// replaces a dependency set: an unknown task is ErrTaskNotFound even when
+// dependsOnTaskIDs is empty, where the DELETE alone would silently
+// succeed (matching MemoryTaskStore).
+const taskExistsSQL = `SELECT EXISTS(SELECT 1 FROM tasks WHERE id = $1)`
+
+// mapFKViolation maps a Postgres foreign-key violation (SQLSTATE 23503) to
+// ErrTaskNotFound, so callers can use errors.Is portably across the Memory
+// and Postgres stores. Any other error is returned unchanged.
+func mapFKViolation(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+		return fmt.Errorf("state: unknown task: %w (%s)", ErrTaskNotFound, pgErr.Message)
+	}
+	return err
+}
+
+// SetDependencies implements TaskStore: the delete + re-insert runs in one
+// transaction so a mid-flight failure can never leave a half-replaced
+// dependency set.
+func (s *PostgresTaskStore) SetDependencies(ctx context.Context, taskID string, dependsOnTaskIDs []string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	return setDependenciesTx(ctx, tx, taskID, dependsOnTaskIDs)
+}
+
+// setDependenciesTx runs the replace inside the given transaction: a
+// transaction-scoped advisory lock keyed on taskID (the same key domain as
+// UpdateTask) serializes concurrent replaces of the same task, matching
+// MemoryTaskStore's mutex and guaranteeing last-writer-wins — without it,
+// interleaved transactions under READ COMMITTED can merge two replacement
+// sets into a union or fail with a raw 23505 unique violation.
+func setDependenciesTx(ctx context.Context, tx pgx.Tx, taskID string, dependsOnTaskIDs []string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(taskID)); err != nil {
+		return fmt.Errorf("state: advisory lock task %s: %w", taskID, err)
+	}
+	// Existence check first: an unknown taskID is ErrTaskNotFound even
+	// for an empty replacement set, where the DELETE alone would commit
+	// as a silent no-op success (unlike MemoryTaskStore).
+	var exists bool
+	if err := tx.QueryRow(ctx, taskExistsSQL, taskID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrTaskNotFound
+	}
+	if _, err := tx.Exec(ctx, setDependenciesDeleteSQL, taskID); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(dependsOnTaskIDs))
+	for _, dep := range dependsOnTaskIDs {
+		if _, dup := seen[dep]; dup {
+			continue
+		}
+		seen[dep] = struct{}{}
+		if _, err := tx.Exec(ctx, setDependenciesInsertSQL, taskID, dep); err != nil {
+			return mapFKViolation(err) // unknown dep id → ErrTaskNotFound
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// listDependentsSQL is the reverse lookup: every task whose dependency set
+// contains taskID, joined back to tasks for the full rows. Served by the
+// depends_on_task_id index from 009_tasks.sql.
+const listDependentsSQL = `SELECT t.` + taskSelectCols + `
+FROM task_dependencies d JOIN tasks t ON t.id = d.task_id
+WHERE d.depends_on_task_id = $1
+ORDER BY t.created_at ASC, t.id ASC`
+
+// ListDependents implements TaskStore.
+func (s *PostgresTaskStore) ListDependents(ctx context.Context, taskID string) ([]Task, error) {
+	rows, err := s.pool.Query(ctx, listDependentsSQL, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanTasks(rows)
+}
+
+// recordNotificationSQL appends one outbound notification receipt; the
+// unique index on (provider, target_id, message_id) rejects a duplicate
+// delivery of the same message (SQLSTATE 23505).
+const recordNotificationSQL = `INSERT INTO task_notifications (task_id, provider, target_id, message_id)
+VALUES ($1, $2, $3, $4)`
+
+// RecordNotification implements TaskStore: an unknown taskID surfaces the
+// receipt's foreign-key violation, mapped to ErrTaskNotFound (matching
+// MemoryTaskStore); a duplicate receipt keeps the raw unique-violation
+// error.
+func (s *PostgresTaskStore) RecordNotification(ctx context.Context, taskID, provider, targetID, messageID string) error {
+	_, err := s.pool.Exec(ctx, recordNotificationSQL, taskID, provider, targetID, messageID)
+	return mapFKViolation(err)
+}
+
+// lookupByNotificationSQL resolves an inbound notification back to its
+// task via the unique (provider, target_id, message_id) index.
+const lookupByNotificationSQL = `SELECT t.` + taskSelectCols + `
+FROM task_notifications n JOIN tasks t ON t.id = n.task_id
+WHERE n.provider = $1 AND n.target_id = $2 AND n.message_id = $3`
+
+// LookupByNotification implements TaskStore: returns ErrTaskNotFound when
+// no receipt matches the key.
+func (s *PostgresTaskStore) LookupByNotification(ctx context.Context, provider, targetID, messageID string) (*Task, error) {
+	var r taskRow
+	row := s.pool.QueryRow(ctx, lookupByNotificationSQL, provider, targetID, messageID)
+	err := row.Scan(scanTaskDest(&r)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return r.task()
+}

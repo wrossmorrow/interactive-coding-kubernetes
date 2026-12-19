@@ -226,6 +226,7 @@ func main() {
 	pgStore := stores.pgStore
 	eventLog := stores.eventLog
 	deploymentStore := stores.deploymentStore
+	taskStore := stores.taskStore
 
 	cat := piconfig.DefaultCatalog()
 	if *modelCatalog != "" {
@@ -480,6 +481,7 @@ func main() {
 		K8sEvents:                k8sEventsSource,
 		WorkloadSource:           workloadSource,
 		DeploymentStore:          deploymentStore,
+		Tasks:                    taskStore,
 		DeploymentIngestToken:    *deploymentIngestToken,
 		InternalDispatchToken:    *internalDispatchToken,
 		WebInternalURL:           webInternalURLTrimmed,
