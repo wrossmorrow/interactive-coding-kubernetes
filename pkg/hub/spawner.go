@@ -157,7 +157,12 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	l.mu.Lock()
 	if existing, ok := l.procs[spec.SessionID]; ok {
 		l.mu.Unlock()
-		return existing.endpoint, nil
+		// The proc may still be discovering its child's address (bind-then-report,
+		// issue #706): procs are registered in l.procs before the endpoint is
+		// known. Wait (bounded) for the address instead of handing ("", nil) back
+		// to the caller; if the child exits or discovery never lands, report an
+		// error so the caller can retry rather than dispatching against "".
+		return l.awaitEndpoint(ctx, existing)
 	}
 	l.mu.Unlock()
 
@@ -317,7 +322,10 @@ func (l *LocalSpawner) Endpoint(sessionID string) (string, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	p, ok := l.procs[sessionID]
-	if !ok {
+	if !ok || p.endpoint == "" {
+		// A proc registered while its child is still discovering its address
+		// (issue #706) is not usable yet: report not-ready instead of an empty
+		// endpoint so proxies/dispatch never build requests against "".
 		return "", false
 	}
 	return p.endpoint, true
@@ -332,8 +340,10 @@ func (l *LocalSpawner) RunningSet(_ context.Context) (map[string]bool, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	out := make(map[string]bool, len(l.procs))
-	for id := range l.procs {
-		out[id] = true
+	for id, p := range l.procs {
+		if p.endpoint != "" {
+			out[id] = true
+		}
 	}
 	return out, nil
 }
@@ -388,6 +398,35 @@ func (l *LocalSpawner) CloseAll() error {
 		_ = l.Stop(context.Background(), id)
 	}
 	return nil
+}
+
+// awaitEndpoint waits (bounded) for an in-flight proc to publish its
+// endpoint. LocalSpawner registers procs before the child binds and reports
+// its address (issue #706), so concurrent Spawners for the same session must
+// not observe the empty-endpoint window as a usable endpoint. Fails when the
+// child exits (done closed) or the wait budget expires.
+func (l *LocalSpawner) awaitEndpoint(ctx context.Context, p *localProc) (string, error) {
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		l.mu.RLock()
+		ep := p.endpoint
+		l.mu.RUnlock()
+		if ep != "" {
+			return ep, nil
+		}
+		select {
+		case <-p.done:
+			return "", fmt.Errorf("spawn already in progress but the process exited before reporting its endpoint")
+		case <-deadline.C:
+			return "", fmt.Errorf("timed out waiting for an in-progress spawn to report its endpoint")
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-tick.C:
+		}
+	}
 }
 
 // waitForBoundAddr polls addrFile (the child's PI_SESSIOND_ADDR_FILE, issue
