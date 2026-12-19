@@ -53,6 +53,10 @@ features:
 <p class="ick-lead">Read-only <a href="/guide/factory-and-flow">planner sessions</a> (agents/planner.md) draft multi-issue dependency chains you can review, submit, and queue for autonomous solving directly from the UI — or from Slack via <code>/plan</code>, emoji reactions, and in-thread <code>!submit</code>/<code>!solve</code> commands (see <a href="/tutorials/04-factory-workflow">tutorial 04 — factory workflow</a>).</p>
 <img src="/images/chained-issues.png" alt="Planner session drafting a chained set of dependent GitHub issues" class="ick-frame" />
 
+<h2>Plan and Watch Progress in Slack</h2>
+<p class="ick-lead">Use slash commands and emoji reactions to plan, submit, solve, audit, and track deployments right from Slack.</p>
+<img src="/images/slackboard.png" alt="Slack channel and thread showing a /plan session, per-draft messages submitted via emoji reactions, and live deployment updates" class="ick-frame" />
+
 <h2>Flow DAG &amp; Causal Lineage</h2>
 <p class="ick-lead">Release-banded pipeline from planner sessions through issues, PRs, pre-release audits, and tags — hover any node to highlight its full upstream and downstream lineage.</p>
 <div class="ick-grid-2">
