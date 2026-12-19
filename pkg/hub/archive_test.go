@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -332,6 +333,76 @@ func TestAgentrunnerArchiveStampsTaskIDOnIssueLink(t *testing.T) {
 	postArchive(map[string]any{"repo": "other/empty"})
 	if got := getMeta("ar-review-1234"); got.Repo != "other/empty" || got.TaskID != "" {
 		t.Fatalf("re-archive re-home to task-less repo = {repo: %q, task_id: %q}, want {other/empty, \"\"}", got.Repo, got.TaskID)
+	}
+}
+
+// erringTaskStore wraps a working task store but fails every LookupByIssueRef
+// with a transient (non-ErrTaskNotFound) error, simulating a store hiccup
+// during the re-derive lookup.
+type erringTaskStore struct {
+	*state.MemoryTaskStore
+}
+
+func (e erringTaskStore) LookupByIssueRef(ctx context.Context, repo, provider string, issueNumber int) (*state.Task, error) {
+	return nil, errors.New("pgconn: connection reset by peer")
+}
+
+// TestAgentrunnerArchiveLookupErrorKeepsTaskID verifies the archive re-derive
+// branch keeps the stored stamp when the task lookup fails transiently (a
+// store error is not a genuine miss): clearing on a hiccup would be sticky —
+// later re-archives with an unchanged (repo, issue) take the restore branch
+// and never bring the stamp back.
+func TestAgentrunnerArchiveLookupErrorKeepsTaskID(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		Tasks:            erringTaskStore{tasks},
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	// Seed a record carrying a good stamp; a re-archive whose issue_number
+	// changed triggers the re-derive, which fails transiently and must keep
+	// the stored stamp.
+	seed := &sessions.Metadata{
+		SessionID:   "ar-review-1234",
+		Repo:        "wrossmorrow/k8s-agents",
+		IssueNumber: 9,
+		TaskID:      "task-kept-1",
+		Status:      sessions.StatusPaused,
+	}
+	seedBytes, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), sessions.MetadataKey(seed.SessionID), seedBytes, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", map[string]any{"issue_number": 10}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	b, err := store.Get(context.Background(), sessions.MetadataKey("ar-review-1234"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got sessions.Metadata
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.IssueNumber != 10 {
+		t.Fatalf("issue_number = %d, want 10 (the re-archive itself must still apply)", got.IssueNumber)
+	}
+	if got.TaskID != "task-kept-1" {
+		t.Fatalf("TaskID = %q, want task-kept-1 (a transient lookup failure must not clear a good stamp)", got.TaskID)
 	}
 }
 

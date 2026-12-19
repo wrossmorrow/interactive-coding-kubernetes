@@ -2207,9 +2207,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		stampTaskLinkage := func() {
 			// Task linkage backfill (issue #730): a user linking an issue also
 			// attaches the owning task when the (repo, issue) reverse lookup
-			// matches; unlinking (0) clears the stamp. Fail-open: a miss leaves
-			// TaskID empty.
-			meta.TaskID, _ = s.resolveTaskIDForIssue(r.Context(), strings.TrimSpace(meta.Repo), meta.IssueNumber)
+			// matches; unlinking (0) clears the stamp. A genuine miss clears the
+			// stamp; a transient task-store failure (ok=false) keeps the existing
+			// stamp rather than clearing a good value.
+			if id, ok := s.resolveTaskIDForIssue(r.Context(), strings.TrimSpace(meta.Repo), meta.IssueNumber); ok {
+				meta.TaskID = id
+			}
 		}
 		if linkageOnly {
 			// Issue/repo linking is allowed on interactive and planner sessions
@@ -2250,7 +2253,11 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			// (repo, issue) against the corrected repo — stamping earlier would
 			// resolve against the stale repo. A repo-only retarget with an
 			// existing issue linkage also re-derives, mirroring the full path.
-			repoRetargeted := req.Repo != nil && strings.TrimSpace(meta.Repo) != oldHomeRepo
+			// EqualFold, mirroring the archive path: GitHub repo slugs are
+			// case-insensitive, so a case-only repo edit is not a retarget —
+			// re-deriving through the case-sensitive task lookup would miss and
+			// silently clear a valid stamp.
+			repoRetargeted := req.Repo != nil && !strings.EqualFold(strings.TrimSpace(meta.Repo), oldHomeRepo)
 			if req.IssueNumber != nil || (repoRetargeted && meta.IssueNumber > 0) {
 				stampTaskLinkage()
 			}
@@ -2306,9 +2313,16 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		repoRetargeted := false
 		if req.Repo != nil {
 			if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
+				// Persist the corrected casing, but only a beyond-case edit is a
+				// retarget: GitHub repo slugs are case-insensitive, so a case-only
+				// edit is the same repo — it must not reset PR review state, nor
+				// re-derive the task stamp through the case-sensitive task lookup
+				// (which would miss and silently clear a valid stamp). Mirrors the
+				// EqualFold guard of the archive path and the linkage-only gate.
+				retarget := !strings.EqualFold(trimmed, meta.Repo)
 				meta.Repo = trimmed
-				prTargetChanged = true
-				repoRetargeted = true
+				prTargetChanged = retarget
+				repoRetargeted = retarget
 			}
 		}
 		if req.Branch != nil {

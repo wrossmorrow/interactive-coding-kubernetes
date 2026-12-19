@@ -509,19 +509,52 @@ func (s *MemoryTaskStore) LookupByNotification(_ context.Context, provider, targ
 // PostgresStateStore built from the same --database-url (same package: the
 // private pool is reused directly — no pgxpool.New, no second pool).
 type PostgresTaskStore struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	ownPool bool
 }
 
 // NewPostgresTaskStore builds a task store sharing the pool of the given
 // PostgresStateStore (same package: the private pool field is read
-// directly). The returned store does not own the pool.
+// directly). The returned store does not own the pool. Callers that query
+// the store from inside a session-state Update transaction (which holds a
+// connection of the shared pool) must use NewDedicatedPostgresTaskStore
+// instead, or concurrent updates can starve the shared pool.
 func NewPostgresTaskStore(s *PostgresStateStore) *PostgresTaskStore {
 	return &PostgresTaskStore{pool: s.pool}
 }
 
-// Close implements TaskStore: no-op. The pgxpool.Pool is shared with the
-// PostgresStateStore that owns it and must never be closed here.
-func (s *PostgresTaskStore) Close() error { return nil }
+// NewDedicatedPostgresTaskStore opens its own pgxpool against the same
+// --database-url and returns a task store that owns the pool (Close closes
+// it), mirroring events.NewPostgresEventLog's dedicated-pool approach. Use
+// it when task lookups run inside a session-state Update transaction: the
+// transaction holds one connection of the shared pool, and a lookup sharing
+// that pool acquires a second one — under concurrent callers (pgxpool
+// default maxConns = max(4, NumCPU)) each transaction holder waits for a
+// connection only another blocked transaction holder can release, starving
+// the pool. The tasks tables themselves come from the state store's
+// migrations on the same database, so no extra migration run is needed.
+func NewDedicatedPostgresTaskStore(ctx context.Context, connString string) (*PostgresTaskStore, error) {
+	pool, err := pgxpool.New(ctx, connString)
+	if err != nil {
+		return nil, fmt.Errorf("state: parse postgres config: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("state: connect postgres: %w", err)
+	}
+	return &PostgresTaskStore{pool: pool, ownPool: true}, nil
+}
+
+// Close implements TaskStore: closes the pgxpool only when this store owns
+// it (NewDedicatedPostgresTaskStore). The pool of NewPostgresTaskStore is
+// shared with the PostgresStateStore that owns it and must never be closed
+// here.
+func (s *PostgresTaskStore) Close() error {
+	if s.ownPool {
+		s.pool.Close()
+	}
+	return nil
+}
 
 // taskSelectCols is the shared column list of every task read.
 const taskSelectCols = `id, repo, title, body, status, planner_session_id,

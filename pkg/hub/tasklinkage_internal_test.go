@@ -8,6 +8,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -166,21 +167,44 @@ func TestResolveTaskIDForIssue(t *testing.T) {
 	seedTaskForIssue(t, tasks, "task-link-1")
 	ctx := context.Background()
 
-	if got, err := srv.resolveTaskIDForIssue(ctx, "o/r", 9); err != nil || got != "task-link-1" {
-		t.Fatalf("resolveTaskIDForIssue(o/r, 9) = (%q, %v), want (task-link-1, nil)", got, err)
+	if got, ok := srv.resolveTaskIDForIssue(ctx, "o/r", 9); !ok || got != "task-link-1" {
+		t.Fatalf("resolveTaskIDForIssue(o/r, 9) = (%q, %v), want (task-link-1, true)", got, ok)
 	}
-	if got, err := srv.resolveTaskIDForIssue(ctx, "other/r", 9); err != nil || got != "" {
-		t.Fatalf("resolveTaskIDForIssue(other/r, 9) = (%q, %v), want (\"\", nil) (repo mismatch)", got, err)
+	if got, ok := srv.resolveTaskIDForIssue(ctx, "other/r", 9); !ok || got != "" {
+		t.Fatalf("resolveTaskIDForIssue(other/r, 9) = (%q, %v), want (\"\", true) (repo mismatch is a genuine miss)", got, ok)
 	}
-	if got, err := srv.resolveTaskIDForIssue(ctx, "o/r", 10); err != nil || got != "" {
-		t.Fatalf("resolveTaskIDForIssue(o/r, 10) = (%q, %v), want (\"\", nil) (no task owns issue 10)", got, err)
+	if got, ok := srv.resolveTaskIDForIssue(ctx, "o/r", 10); !ok || got != "" {
+		t.Fatalf("resolveTaskIDForIssue(o/r, 10) = (%q, %v), want (\"\", true) (no task owns issue 10)", got, ok)
 	}
-	// Invalid inputs are no-ops.
-	if got, err := srv.resolveTaskIDForIssue(ctx, "o/r", 0); err != nil || got != "" {
-		t.Fatalf("resolveTaskIDForIssue(o/r, 0) = (%q, %v), want (\"\", nil)", got, err)
+	// Invalid inputs are no-ops (genuine clears, not lookup failures).
+	if got, ok := srv.resolveTaskIDForIssue(ctx, "o/r", 0); !ok || got != "" {
+		t.Fatalf("resolveTaskIDForIssue(o/r, 0) = (%q, %v), want (\"\", true)", got, ok)
 	}
-	if got, err := srv.resolveTaskIDForIssue(ctx, "", 9); err != nil || got != "" {
-		t.Fatalf("resolveTaskIDForIssue(\"\", 9) = (%q, %v), want (\"\", nil)", got, err)
+	if got, ok := srv.resolveTaskIDForIssue(ctx, "", 9); !ok || got != "" {
+		t.Fatalf("resolveTaskIDForIssue(\"\", 9) = (%q, %v), want (\"\", true)", got, ok)
+	}
+}
+
+// erringTaskStore wraps a working store but fails every LookupByIssueRef
+// with a transient (non-ErrTaskNotFound) error, simulating a store hiccup.
+type erringTaskStore struct {
+	*state.MemoryTaskStore
+}
+
+func (e erringTaskStore) LookupByIssueRef(ctx context.Context, repo, provider string, issueNumber int) (*state.Task, error) {
+	return nil, errors.New("pgconn: connection reset by peer")
+}
+
+// TestResolveTaskIDForIssueStoreError verifies the ok flag distinguishes a
+// transient store failure from a genuine miss: a lookup error returns
+// ("", false) so callers keep the existing stamp instead of clearing it.
+func TestResolveTaskIDForIssueStoreError(t *testing.T) {
+	t.Parallel()
+	srv, _, tasks := newTaskSubmitServer(t, nil)
+	seedTaskForIssue(t, tasks, "task-link-err")
+	srv.tasks = erringTaskStore{tasks}
+	if got, ok := srv.resolveTaskIDForIssue(context.Background(), "o/r", 9); ok || got != "" {
+		t.Fatalf("resolveTaskIDForIssue with erroring store = (%q, %v), want (\"\", false) (transient failure, not a miss)", got, ok)
 	}
 }
 
@@ -190,8 +214,8 @@ func TestResolveTaskIDForIssueNilStore(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := newTaskSubmitServer(t, nil)
 	srv.tasks = nil
-	if got, err := srv.resolveTaskIDForIssue(context.Background(), "o/r", 9); err != nil || got != "" {
-		t.Fatalf("resolveTaskIDForIssue with nil task store = (%q, %v), want (\"\", nil)", got, err)
+	if got, ok := srv.resolveTaskIDForIssue(context.Background(), "o/r", 9); !ok || got != "" {
+		t.Fatalf("resolveTaskIDForIssue with nil task store = (%q, %v), want (\"\", true) (deterministic no-op)", got, ok)
 	}
 }
 
@@ -358,5 +382,116 @@ func TestSettingsRepoRetargetReDerivesTaskID(t *testing.T) {
 	}
 	if got3.Repo != "other/r" || got3.TaskID != "" {
 		t.Fatalf("linkage-only retarget = {repo: %q, task_id: %q}, want {other/r, \"\"}", got3.Repo, got3.TaskID)
+	}
+}
+
+// TestSettingsLookupErrorKeepsTaskID verifies the ok flag end-to-end on the
+// settings path: a transient task-store failure during a re-derive must keep
+// the existing stamp rather than overwrite a good value with "" (fail-open
+// applies only to genuine misses, where the stamp is cleared).
+func TestSettingsLookupErrorKeepsTaskID(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	seedTaskForIssue(t, tasks, "task-link-5")
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-lookup-err",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "o/r",
+		IssueNumber: 9,
+		TaskID:      "task-link-5",
+	})
+	// Fail every lookup from here on: linking issue 10 (no task) triggers a
+	// re-derive that must not clear the stamped task-link-5.
+	srv.tasks = erringTaskStore{tasks}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-lookup-err/settings", strings.NewReader(`{"issue_number":10}`))
+	req.Host = "localhost"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings status = %d: %s", w.Code, w.Body.String())
+	}
+	var got sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.IssueNumber != 10 {
+		t.Fatalf("issue_number = %d, want 10 (the link itself must still apply)", got.IssueNumber)
+	}
+	if got.TaskID != "task-link-5" {
+		t.Fatalf("TaskID = %q, want task-link-5 (a transient lookup failure must not clear a good stamp)", got.TaskID)
+	}
+}
+
+// TestSettingsCaseOnlyRepoEditPreservesTaskID covers the EqualFold retarget
+// gates: GitHub repo slugs are case-insensitive, so a case-only repo edit is
+// the same repo — it must persist the corrected casing but neither reset PR
+// review state nor re-derive the task stamp through the case-sensitive task
+// lookup (which would miss and silently clear a valid stamp). Mirrors the
+// archive path's EqualFold re-home guard on both settings paths.
+func TestSettingsCaseOnlyRepoEditPreservesTaskID(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	seedTaskForIssue(t, tasks, "task-link-6") // o/r owns issue 9
+	h := srv.Routes()
+	post := func(id, body string) sessions.Metadata {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+id+"/settings", strings.NewReader(body))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("settings %s status = %d: %s", body, w.Code, w.Body.String())
+		}
+		var got sessions.Metadata
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	// Linkage-only path: a case-only repo edit persists the new casing but
+	// leaves the stamped task attached.
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-case-1",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "o/r",
+		IssueNumber: 9,
+		TaskID:      "task-link-6",
+	})
+	got := post("sess-case-1", `{"repo":"O/R"}`)
+	if got.Repo != "O/R" {
+		t.Fatalf("repo = %q, want O/R (the corrected casing must still persist)", got.Repo)
+	}
+	if got.TaskID != "task-link-6" {
+		t.Fatalf("TaskID = %q, want task-link-6 (a case-only edit is not a retarget)", got.TaskID)
+	}
+
+	// Full path: a case-only repo edit alongside an unchanged PR link must not
+	// reset the wake state (the PR target is unchanged, and so is the repo)
+	// nor re-derive (clear) the stamp.
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-case-2",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "o/r",
+		IssueNumber: 9,
+		TaskID:      "task-link-6",
+		PRNumber:    5,
+		WakeSummary: "stale wake summary",
+	})
+	got = post("sess-case-2", `{"repo":"O/R","pr_number":5}`)
+	if got.Repo != "O/R" || got.PRNumber != 5 {
+		t.Fatalf("case edit = {repo: %q, pr_number: %d}, want {O/R, 5}", got.Repo, got.PRNumber)
+	}
+	if got.TaskID != "task-link-6" {
+		t.Fatalf("TaskID = %q, want task-link-6 (a case-only edit is not a retarget)", got.TaskID)
+	}
+	if got.WakeSummary != "stale wake summary" {
+		t.Fatalf("WakeSummary = %q, want it preserved (a case-only edit changes no PR target)", got.WakeSummary)
 	}
 }

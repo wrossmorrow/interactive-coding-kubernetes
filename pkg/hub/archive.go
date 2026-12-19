@@ -440,12 +440,24 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// every update.
 		if fresh {
 			if meta.TaskID == "" {
-				meta.TaskID, _ = s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber)
+				// ok=false (transient task-store failure) leaves the stamp empty;
+				// there is no stored record to preserve on record creation.
+				if id, ok := s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber); ok {
+					meta.TaskID = id
+				}
 			}
 		} else if existing != nil {
 			if meta.IssueNumber != existing.IssueNumber ||
 				(archiveRepo != "" && !strings.EqualFold(archiveRepo, strings.TrimSpace(existing.Repo))) {
-				meta.TaskID, _ = s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber)
+				if id, ok := s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber); ok {
+					meta.TaskID = id
+				} else {
+					// Transient task-store failure: keep the stored stamp rather
+					// than clear a good value (fail-open only on genuine misses,
+					// where ok is true with an empty id — clearing those is the
+					// intended retarget semantics).
+					meta.TaskID = existing.TaskID
+				}
 			} else if meta.TaskID == "" {
 				meta.TaskID = existing.TaskID
 			}
