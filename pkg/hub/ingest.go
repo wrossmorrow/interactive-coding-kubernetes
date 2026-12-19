@@ -216,13 +216,14 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	if len(incoming.IssueRefs) == 0 && len(existing.IssueRefs) > 0 {
 		incoming.IssueRefs = existing.IssueRefs
 	}
-	// Same invariant for the task linkage (issue #730): TaskID is stamped by
-	// the hub (archive ingest / settings link via the (repo, issue) reverse
-	// lookup), so a daemon flush that never carries task_id must not detach a
-	// session from its task.
-	if incoming.TaskID == "" {
-		incoming.TaskID = existing.TaskID
-	}
+	// Hub-owned task linkage (issue #730): TaskID is stamped solely by the hub
+	// (archive ingest / settings link via the (repo, issue) reverse lookup);
+	// the daemon never legitimately originates task_id, it only round-trips
+	// what the hub persisted. Overwrite unconditionally (like SubmittedDrafts):
+	// a conditional preservation would let a stale daemon that hydrated before
+	// an explicit unlink resurrect a hub-cleared stamp and silently reattach
+	// the session to its task.
+	incoming.TaskID = existing.TaskID
 	// Hub-owned planner draft-submission ledger (issue #594): written solely by
 	// the hub in SubmitPlannerDrafts. Daemon flushes never carry a legitimate
 	// ledger, so overwrite unconditionally with the hub's record (nil when the

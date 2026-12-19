@@ -279,6 +279,29 @@ func TestAgentrunnerArchiveStampsTaskIDOnIssueLink(t *testing.T) {
 	if got := getMeta("ar-unmatched-1"); got.TaskID != "" || got.IssueNumber != 998 {
 		t.Fatalf("unmatched archive = {issue_number: %d, task_id: %q}, want {998, \"\"}", got.IssueNumber, got.TaskID)
 	}
+
+	// A re-archive carrying a different issue_number re-derives the stamp
+	// against the new issue (issue numbers are per-repo, so the old stamp
+	// would join on the wrong issue).
+	task2 := &state.Task{
+		ID:     "task-arch-2",
+		Repo:   "wrossmorrow/k8s-agents",
+		Title:  "solve other",
+		Body:   "body",
+		Status: state.TaskStatusSolving,
+		ExternalRef: &state.TaskExternalRef{
+			Provider: "github",
+			Number:   10,
+			URL:      "https://github.com/wrossmorrow/k8s-agents/issues/10",
+		},
+	}
+	if err := tasks.CreateTask(context.Background(), task2); err != nil {
+		t.Fatal(err)
+	}
+	postArchive(map[string]any{"issue_number": 10})
+	if got := getMeta("ar-review-1234"); got.TaskID != "task-arch-2" || got.IssueNumber != 10 {
+		t.Fatalf("re-archive issue-10 = {issue_number: %d, task_id: %q}, want {10, task-arch-2}", got.IssueNumber, got.TaskID)
+	}
 }
 
 // TestAgentrunnerArchivePreservesExistingIssueNumber verifies that an archive

@@ -2204,13 +2204,11 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return nil, &metaUpdateError{status: http.StatusNotFound, msg: "session not found"}
 		}
 		meta := existing
-		taskIDResolved := false
 		stampTaskLinkage := func() {
 			// Task linkage backfill (issue #730): a user linking an issue also
 			// attaches the owning task when the (repo, issue) reverse lookup
 			// matches; unlinking (0) clears the stamp. Fail-open: a miss leaves
 			// TaskID empty.
-			taskIDResolved = true
 			meta.TaskID, _ = s.resolveTaskIDForIssue(r.Context(), strings.TrimSpace(meta.Repo), meta.IssueNumber)
 		}
 		if linkageOnly {
@@ -2224,7 +2222,6 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			oldHomeRepo := strings.TrimSpace(meta.Repo)
 			if req.IssueNumber != nil {
 				meta.IssueNumber = *req.IssueNumber
-				stampTaskLinkage()
 			}
 			if req.Repo != nil {
 				if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
@@ -2248,10 +2245,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			// A repo retarget can re-home the issue linkage, so re-derive the
-			// task stamp against the corrected repo (the combined repo+issue
-			// case above already stamped after both fields were applied).
-			if req.Repo != nil && !taskIDResolved && meta.IssueNumber > 0 && strings.TrimSpace(meta.Repo) != oldHomeRepo {
+			// Stamp the task linkage AFTER both fields are applied: issue numbers
+			// are per-repo, so a combined {repo, issue_number} call must resolve
+			// (repo, issue) against the corrected repo — stamping earlier would
+			// resolve against the stale repo. A repo-only retarget with an
+			// existing issue linkage also re-derives, mirroring the full path.
+			repoRetargeted := req.Repo != nil && strings.TrimSpace(meta.Repo) != oldHomeRepo
+			if req.IssueNumber != nil || (repoRetargeted && meta.IssueNumber > 0) {
 				stampTaskLinkage()
 			}
 			// An explicit user link on a planner session also records a
@@ -2303,10 +2303,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return nil, &metaUpdateError{status: http.StatusConflict, msg: "cannot modify closed session settings"}
 		}
 		prTargetChanged := false
+		repoRetargeted := false
 		if req.Repo != nil {
 			if trimmed := strings.TrimSpace(*req.Repo); trimmed != meta.Repo {
 				meta.Repo = trimmed
 				prTargetChanged = true
+				repoRetargeted = true
 			}
 		}
 		if req.Branch != nil {
@@ -2352,6 +2354,11 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.IssueNumber != nil {
 			meta.IssueNumber = *req.IssueNumber
+			stampTaskLinkage()
+		} else if repoRetargeted && meta.IssueNumber > 0 {
+			// A repo retarget can re-home the issue linkage, so re-derive the
+			// task stamp against the corrected repo (issue numbers are
+			// per-repo; mirror the linkageOnly path above).
 			stampTaskLinkage()
 		}
 		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)

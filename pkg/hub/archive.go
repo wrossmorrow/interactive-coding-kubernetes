@@ -430,15 +430,21 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// Task linkage (issue #730): the record-creation branch stamps TaskID
 		// from the (repo, issue) reverse lookup — the CI runner's archive is
 		// the only production path that creates issue-linked solve/review
-		// records. Re-archives carry no task linkage of their own, so an empty
-		// TaskID is restored from the stored record (mirror IssueNumber above)
-		// rather than re-deriving a (possibly stale) lookup on every update.
+		// records. Re-archives carry no task linkage of their own: when the
+		// payload's issue_number differs from the stored record (issue numbers
+		// are per-repo), re-derive the stamp against the new issue; otherwise
+		// restore an empty TaskID from the stored record (mirror IssueNumber
+		// above) rather than re-deriving on every update.
 		if fresh {
 			if meta.TaskID == "" {
 				meta.TaskID, _ = s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber)
 			}
-		} else if meta.TaskID == "" && existing != nil {
-			meta.TaskID = existing.TaskID
+		} else if existing != nil {
+			if meta.IssueNumber != existing.IssueNumber {
+				meta.TaskID, _ = s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber)
+			} else if meta.TaskID == "" {
+				meta.TaskID = existing.TaskID
+			}
 		}
 
 		// The hub-owned auto-rerun claim (issue #556) is sticky: the archive

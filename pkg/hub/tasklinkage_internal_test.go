@@ -19,7 +19,9 @@ import (
 
 // TestMergeHubMetadataPreservesTaskID verifies the hub-owned task linkage
 // (issue #730): a daemon flush that never carries task_id must not detach a
-// session from its stamped task, mirroring IssueNumber preservation.
+// session from its stamped task, and a stale daemon carrying a task_id (e.g.
+// hydrated before an explicit unlink) must never resurrect or forge the hub's
+// record — preservation is unconditional, mirroring SubmittedDrafts.
 func TestMergeHubMetadataPreservesTaskID(t *testing.T) {
 	t.Parallel()
 	existing := &sessions.Metadata{
@@ -38,6 +40,35 @@ func TestMergeHubMetadataPreservesTaskID(t *testing.T) {
 	if flush.Status != sessions.StatusPaused {
 		t.Fatalf("merged Status = %q, want paused (daemon-driven transitions still win)", flush.Status)
 	}
+
+	// Hub-cleared stamp must never be resurrected: a flush carrying a stale
+	// task_id (hydrated before an explicit unlink) is overwritten
+	// unconditionally when the hub's record is empty.
+	stale := &sessions.Metadata{
+		SessionID: "sess-tasklink-1",
+		TaskID:    "task-abc",
+		Status:    sessions.StatusPaused,
+	}
+	cleared := &sessions.Metadata{
+		SessionID: "sess-tasklink-1",
+		Status:    sessions.StatusPaused,
+	}
+	mergeHubMetadata(stale, cleared, false)
+	if stale.TaskID != "" {
+		t.Fatalf("merged TaskID = %q, want \"\" (a stale daemon flush must not resurrect a hub-cleared stamp)", stale.TaskID)
+	}
+
+	// Nor forge: a flush carrying a different task_id is overwritten with the
+	// hub's record.
+	forge := &sessions.Metadata{
+		SessionID: "sess-tasklink-1",
+		TaskID:    "task-evil",
+		Status:    sessions.StatusPaused,
+	}
+	mergeHubMetadata(forge, existing, false)
+	if forge.TaskID != "task-abc" {
+		t.Fatalf("merged TaskID = %q, want task-abc (the hub's record is authoritative)", forge.TaskID)
+	}
 }
 
 // seedTaskForIssue creates an o/r task owning issue #9 through the exact
@@ -53,6 +84,20 @@ func seedTaskForIssue(t *testing.T, tasks *state.MemoryTaskStore, id string) *st
 			Number:   9,
 			URL:      "https://github.com/o/r/issues/9",
 		}
+		return cur, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+// seedTaskForIssueInRepo is seedTaskForIssue with a non-default repo: the
+// task owns issue #9 in repo (LookupByIssueRef matches on Task.Repo).
+func seedTaskForIssueInRepo(t *testing.T, tasks *state.MemoryTaskStore, id, repo string) *state.Task {
+	t.Helper()
+	task := seedTaskForIssue(t, tasks, id)
+	if _, err := tasks.UpdateTask(context.Background(), task.ID, func(cur *state.Task) (*state.Task, error) {
+		cur.Repo = repo
 		return cur, nil
 	}); err != nil {
 		t.Fatal(err)
@@ -155,5 +200,111 @@ func TestSettingsLinkIssueStampsTaskID(t *testing.T) {
 	got = postSettings("sess-link-1", `{"issue_number":10}`)
 	if got.TaskID != "" || got.IssueNumber != 10 {
 		t.Fatalf("link-10 = {issue_number: %d, task_id: %q}, want {10, \"\"}", got.IssueNumber, got.TaskID)
+	}
+}
+
+// TestSettingsCombinedRepoIssueStampsAgainstNewRepo covers the combined
+// {repo, issue_number} settings call: issue numbers are per-repo, so the task
+// stamp must be derived AFTER the repo retarget is applied — resolving
+// (oldRepo, issue) against the stale repo would attach the wrong task (or
+// miss the new repo's task entirely).
+func TestSettingsCombinedRepoIssueStampsAgainstNewRepo(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	// new/r owns issue 9; o/r does not.
+	seedTaskForIssueInRepo(t, tasks, "task-link-3", "new/r")
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-retarget-1",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "o/r",
+	})
+	h := srv.Routes()
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-retarget-1/settings", strings.NewReader(`{"repo":"new/r","issue_number":9}`))
+	req.Host = "localhost"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings status = %d: %s", w.Code, w.Body.String())
+	}
+	var got sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo != "new/r" || got.IssueNumber != 9 {
+		t.Fatalf("retarget = {repo: %q, issue_number: %d}, want {new/r, 9}", got.Repo, got.IssueNumber)
+	}
+	if got.TaskID != "task-link-3" {
+		t.Fatalf("retarget TaskID = %q, want task-link-3 (stamp must resolve against the corrected repo)", got.TaskID)
+	}
+}
+
+// TestSettingsRepoRetargetReDerivesTaskID covers the repo retarget re-derive
+// on both settings paths: a {repo} retarget (linkage-only) and a
+// {repo, pr_number} retarget (full path) must both re-derive the task stamp
+// against the corrected repo, so a stamped session that moves to a repo
+// whose issue #N has no task does not keep the old repo's task attached.
+func TestSettingsRepoRetargetReDerivesTaskID(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	seedTaskForIssue(t, tasks, "task-link-4") // o/r owns issue 9
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-retarget-2",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "o/r",
+		IssueNumber: 9,
+		TaskID:      "task-link-4",
+	})
+	h := srv.Routes()
+	retarget := func(body string) sessions.Metadata {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-retarget-2/settings", strings.NewReader(body))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("settings %s status = %d: %s", body, w.Code, w.Body.String())
+		}
+		var got sessions.Metadata
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	// Full path: a {repo, pr_number} retarget re-derives the stamp; other/r
+	// issue 9 owns no task, so the stale stamp is cleared.
+	got := retarget(`{"repo":"other/r","pr_number":5}`)
+	if got.Repo != "other/r" || got.TaskID != "" {
+		t.Fatalf("full-path retarget = {repo: %q, task_id: %q}, want {other/r, \"\"} (stamp must not follow the old repo)", got.Repo, got.TaskID)
+	}
+
+	// Linkage-only path: a repo-only retarget with an existing issue linkage
+	// re-derives the stamp the same way.
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-retarget-3",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		Repo:        "o/r",
+		IssueNumber: 9,
+		TaskID:      "task-link-4",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-retarget-3/settings", strings.NewReader(`{"repo":"other/r"}`))
+	req.Host = "localhost"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("settings status = %d: %s", w.Code, w.Body.String())
+	}
+	var got3 sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &got3); err != nil {
+		t.Fatal(err)
+	}
+	if got3.Repo != "other/r" || got3.TaskID != "" {
+		t.Fatalf("linkage-only retarget = {repo: %q, task_id: %q}, want {other/r, \"\"}", got3.Repo, got3.TaskID)
 	}
 }
