@@ -100,6 +100,7 @@ type TaskStore interface {
 	ListTasks(ctx context.Context, plannerSessionID string) ([]Task, error)
 	// SetDependencies replaces the task's dependency set: taskID ends up
 	// depending on exactly dependsOnTaskIDs (duplicates collapsed).
+	// Concurrent replaces of the same task serialize last-writer-wins.
 	// Unknown ids (task or dependency) are ErrTaskNotFound in both
 	// stores: Postgres enforces them via the join table's foreign keys,
 	// whose 23503 violations the store maps to ErrTaskNotFound.
@@ -672,6 +673,19 @@ func (s *PostgresTaskStore) SetDependencies(ctx context.Context, taskID string, 
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	return setDependenciesTx(ctx, tx, taskID, dependsOnTaskIDs)
+}
+
+// setDependenciesTx runs the replace inside the given transaction: a
+// transaction-scoped advisory lock keyed on taskID (the same key domain as
+// UpdateTask) serializes concurrent replaces of the same task, matching
+// MemoryTaskStore's mutex and guaranteeing last-writer-wins — without it,
+// interleaved transactions under READ COMMITTED can merge two replacement
+// sets into a union or fail with a raw 23505 unique violation.
+func setDependenciesTx(ctx context.Context, tx pgx.Tx, taskID string, dependsOnTaskIDs []string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(taskID)); err != nil {
+		return fmt.Errorf("state: advisory lock task %s: %w", taskID, err)
+	}
 	// Existence check first: an unknown taskID is ErrTaskNotFound even
 	// for an empty replacement set, where the DELETE alone would commit
 	// as a silent no-op success (unlike MemoryTaskStore).

@@ -584,6 +584,62 @@ func TestPostgresTaskStoreDependencies(t *testing.T) {
 	}
 }
 
+// TestPostgresTaskStoreConcurrentSetDependencies is the integration-level
+// regression for the advisory-lock serialization: N concurrent replaces of
+// the SAME task with disjoint sets must all succeed and leave exactly one
+// caller's set (last-writer-wins). Without the lock, interleaved READ
+// COMMITTED transactions can merge the sets into a union.
+func TestPostgresTaskStoreConcurrentSetDependencies(t *testing.T) {
+	s := taskTestStore(t)
+	ctx := context.Background()
+
+	task := itestTask("concurrent replaces")
+	if err := s.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	depX, depY := itestTask("dep x"), itestTask("dep y")
+	for _, dep := range []*Task{depX, depY} {
+		if err := s.CreateTask(ctx, dep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const writers = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers)
+	for i := range writers {
+		dep := depX.ID
+		if i%2 == 1 {
+			dep = depY.ID
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- s.SetDependencies(ctx, task.ID, []string{dep})
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent SetDependencies: %v", err)
+		}
+	}
+
+	// Last-writer-wins: exactly one dependency remains — never the union.
+	depsX, err := s.ListDependents(ctx, depX.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	depsY, err := s.ListDependents(ctx, depY.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(depsX)+len(depsY) != 1 {
+		t.Fatalf("final dependency state must be exactly one caller's set, got depsX=%d depsY=%d (union?)", len(depsX), len(depsY))
+	}
+}
+
 func TestPostgresTaskStoreNotifications(t *testing.T) {
 	s := taskTestStore(t)
 	ctx := context.Background()
@@ -639,5 +695,67 @@ func TestMapFKViolation(t *testing.T) {
 	other := &pgconn.PgError{Code: "42P01", Message: "relation does not exist"}
 	if err := mapFKViolation(other); err != other {
 		t.Fatalf("other SQLSTATE = %v, want the raw driver error", err)
+	}
+}
+
+// --- PostgresTaskStore.SetDependencies transaction discipline (zero-infra:
+// fake pgx.Tx) ---
+
+// TestSetDependenciesTxAcquiresAdvisoryLock pins the serialization contract:
+// the very first statement of a replace is the transaction-scoped advisory
+// lock keyed on taskID (same key domain as UpdateTask, int64 arg per issue
+// #527), so concurrent replaces of the same task serialize last-writer-wins
+// instead of merging sets or surfacing a raw 23505 (the MemoryTaskStore
+// holds a mutex around the whole replace).
+func TestSetDependenciesTxAcquiresAdvisoryLock(t *testing.T) {
+	tx := &fakeTx{row: &fakeExistsRow{exists: true}}
+	if err := setDependenciesTx(context.Background(), tx, "task-1", []string{"task-2", "task-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.stmts) == 0 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
+		t.Fatalf("first statement must be the advisory lock, got %v", tx.stmts)
+	}
+	if len(tx.args) == 0 || len(tx.args[0]) != 1 {
+		t.Fatalf("advisory lock must take exactly one argument, got %v", tx.args)
+	}
+	key, ok := tx.args[0][0].(int64)
+	if !ok {
+		t.Fatalf("advisory lock arg must be int64, got %T (%v)", tx.args[0][0], tx.args[0][0])
+	}
+	if key != advisoryLockKey("task-1") {
+		t.Fatalf("advisory lock key = %d, want advisoryLockKey(%q) = %d", key, "task-1", advisoryLockKey("task-1"))
+	}
+	// The replace body follows the lock: delete, then one insert (the
+	// duplicate dep is deduped before the insert).
+	if len(tx.stmts) != 3 ||
+		!strings.HasPrefix(tx.stmts[1], "DELETE FROM task_dependencies") ||
+		!strings.HasPrefix(tx.stmts[2], "INSERT INTO task_dependencies") {
+		t.Fatalf("unexpected statement order: %v", tx.stmts)
+	}
+	if tx.commits != 1 {
+		t.Fatalf("commits = %d, want 1", tx.commits)
+	}
+}
+
+func TestSetDependenciesTxUnknownTask(t *testing.T) {
+	// Failed exists probe: no delete/insert, no commit.
+	tx := &fakeTx{row: &fakeExistsRow{exists: false}}
+	if err := setDependenciesTx(context.Background(), tx, "ghost", []string{"task-2"}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown task = %v, want ErrTaskNotFound", err)
+	}
+	if len(tx.stmts) != 1 || !strings.HasPrefix(tx.stmts[0], "SELECT pg_advisory_xact_lock") {
+		t.Fatalf("only the advisory lock may run for an unknown task, got %v", tx.stmts)
+	}
+	if tx.commits != 0 {
+		t.Fatalf("commits = %d, want 0", tx.commits)
+	}
+
+	// Advisory-lock failure aborts before the probe: no commit.
+	lockTx := &lockErrTx{err: errors.New("lock boom")}
+	if err := setDependenciesTx(context.Background(), lockTx, "task-1", nil); err == nil || !strings.Contains(err.Error(), "advisory lock") {
+		t.Fatalf("expected advisory-lock error, got %v", err)
+	}
+	if lockTx.commits != 0 {
+		t.Fatalf("commits = %d, want 0", tx.commits)
 	}
 }
