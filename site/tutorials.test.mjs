@@ -102,3 +102,46 @@ test('sidebar lists tutorials 00 through 04', () => {
     )
   }
 })
+
+// Issue #675: the landing page must reflect the Slack-native factory
+// workflow, repo-scope RBAC, S3/Azure Blob stores, and the planner agent.
+const indexMd = read(join(here, 'index.md'))
+
+test('index.md advertises the Slack-native factory workflow', () => {
+  for (const needle of [
+    '/plan',
+    '/audit',
+    '/solve',
+    '/fix',
+    '/create',
+    '!submit',
+    '!solve',
+    '!close',
+    '--slack-llm-endpoint',
+  ]) {
+    assert.ok(indexMd.includes(needle), `index.md must mention ${needle}`)
+  }
+})
+
+test('index.md documents repo-scope RBAC and S3/Azure Blob stores', () => {
+  for (const needle of [
+    '--auth-repo-scope',
+    '--slack-user-map',
+    'SESSION_AUTH_ADMIN_USERS',
+    '--s3-bucket',
+    '--abs-container',
+  ]) {
+    assert.ok(indexMd.includes(needle), `index.md must mention ${needle}`)
+  }
+})
+
+test('index.md links the planner agent and the factory-workflow tutorial', () => {
+  assert.ok(
+    indexMd.includes('agents/planner.md'),
+    'index.md must link agents/planner.md',
+  )
+  assert.ok(
+    indexMd.includes('/tutorials/04-factory-workflow'),
+    'index.md must cross-link tutorial 04',
+  )
+})

@@ -32,6 +32,15 @@ features:
   - icon: 🧩
     title: Zero-Build UI + HA Control Plane
     details: An embedded no-bundler SPA (ui/), optional Postgres state + event log and a GCS archive (gcs.bucket), live SSE (/api/hub/events), a read-only POST /mcp endpoint, Kubernetes events, and per-session resource telemetry.
+  - icon: 💬
+    title: Slack-Native Factory Workflow
+    details: Run the factory from Slack over Socket Mode — /plan, /audit, /solve, /fix, /create slash commands, in-thread !solve / !fix / !create / !submit / !close commands, emoji-reaction draft submission, and an opt-in LLM digest/natural-language submit router (--slack-llm-endpoint).
+  - icon: 🔐
+    title: Repo-Scope Multi-User RBAC
+    details: --auth-repo-scope (SESSION_AUTH_REPO_SCOPE) gates the hub API and Slack commands on each user's GitHub read/write permission, with --slack-user-map identity mapping and SESSION_AUTH_ADMIN_USERS escapes; missing permissions fail closed.
+  - icon: 🗄️
+    title: Pluggable Object Stores
+    details: Session archives in GCS, S3 (--s3-bucket, MinIO-compatible endpoints included), or Azure Blob Storage (--abs-container) alongside the local DirStore — no cloud lock-in.
 ---
 
 <div class="ick-showcase">
@@ -41,7 +50,7 @@ features:
 <img src="/images/factory-board.png" alt="Factory board showing issues, PRs, check statuses, and agent runs" class="ick-frame" />
 
 <h2>Plan Issue Chains</h2>
-<p class="ick-lead">Read-only planner sessions draft multi-issue dependency chains you can review, submit, and queue for autonomous solving directly from the UI.</p>
+<p class="ick-lead">Read-only <a href="/guide/factory-and-flow">planner sessions</a> (agents/planner.md) draft multi-issue dependency chains you can review, submit, and queue for autonomous solving directly from the UI — or from Slack via <code>/plan</code>, emoji reactions, and in-thread <code>!submit</code>/<code>!solve</code> commands (see <a href="/tutorials/04-factory-workflow">tutorial 04 — factory workflow</a>).</p>
 <img src="/images/chained-issues.png" alt="Planner session drafting a chained set of dependent GitHub issues" class="ick-frame" />
 
 <h2>Flow DAG &amp; Causal Lineage</h2>

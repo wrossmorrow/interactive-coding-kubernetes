@@ -24,6 +24,9 @@ The full picture lives in the reference docs and the site — this README is the
 - **Read-only MCP server** — repo-scoped `POST /mcp` (`list_sessions`, transcripts, patches, search, egress-grant status) for ephemeral agent-runner pods.
 - **Web UI** — embedded zero-build SPA: live SSE inbox, streaming transcripts, slash commands, fork modal, CI-review links.
 - **Factory board** — GitHub-backed board + causal-pipeline flow view for the autonomous agent factory (see the [guide](https://ick.wrossmorrow.org/guide/factory-and-flow)).
+- **Slack-native factory workflow** — drive the factory from Slack over Socket Mode (no Ingress needed): `/plan`, `/audit`, `/solve`, `/fix`, `/create` slash commands, in-thread `!solve` / `!fix` / `!create` / `!submit [solve|queue]` / `!close` commands, emoji-reaction issue-draft submission on `/plan` threads, and an optional opt-in LLM ("Slackifier") that condenses planner replies into digests and routes natural-language submit intent (`--slack-app-token`, `--slack-llm-endpoint`, …). See [docs/OPERATIONS.md](docs/OPERATIONS.md) for the operator setup.
+- **Multi-user RBAC** — `--auth-repo-scope` / `SESSION_AUTH_REPO_SCOPE` enforces per-user GitHub repository read/write permissions on the hub API and the Slack command listener (mapped via `--slack-user-map` / `SLACK_USER_MAP`), with admin escapes via `SESSION_AUTH_ADMIN_USERS`; missing permissions fail closed and the default (off) keeps zero GitHub permission calls.
+- **Pluggable object stores** — session archives live in GCS, S3 (`--s3-bucket`, including S3-compatible endpoints such as MinIO), Azure Blob Storage (`--abs-container`), or a local DirStore (`--store-dir`).
 
 ## Local development
 
@@ -44,7 +47,7 @@ helm upgrade --install k8s-agents oci://ghcr.io/wrossmorrow/charts/k8s-agents \
   --set gcs.bucket=<your-session-archive-bucket>
 ```
 
-The chart installs the session-hub Deployment (`session-system`), ClusterIP Service, `interactive-sessions` RBAC, and the model-catalog ConfigMap. The full values reference (`gcs`, `mcp`, `wakeup`, `modelCatalog`, `sandbox.*`, `auth`, `networkPolicy`, HA/Postgres) is in [docs/OPERATIONS.md](docs/OPERATIONS.md), with per-value defaults commented in [charts/k8s-agents/values.yaml](charts/k8s-agents/values.yaml); production postures (OAuth-ready ingress, egress gate, dynamic grants) are in [tutorials 01–03](https://ick.wrossmorrow.org/tutorials/01-first-k8s-deploy).
+The chart installs the session-hub Deployment (`session-system`), ClusterIP Service, `interactive-sessions` RBAC, and the model-catalog ConfigMap. Besides the default GCS bucket, the hub supports S3 (`--s3-bucket`) and Azure Blob (`--abs-container`) session stores. The full values reference (`gcs`, `mcp`, `wakeup`, `modelCatalog`, `sandbox.*`, `auth`, `networkPolicy`, HA/Postgres) is in [docs/OPERATIONS.md](docs/OPERATIONS.md), with per-value defaults commented in [charts/k8s-agents/values.yaml](charts/k8s-agents/values.yaml); production postures (OAuth-ready ingress, egress gate, dynamic grants) are in [tutorials 01–03](https://ick.wrossmorrow.org/tutorials/01-first-k8s-deploy).
 
 ## Accessing the UI (zero ingress)
 
@@ -64,13 +67,13 @@ just ui --open             # also open the browser (cmd/k8s-agents ui)
 | `cmd/k8s-agents` | Developer CLI (`k8s-agents ui` zero-ingress tunnel) |
 | `pkg/hub` | HTTP routes, session index, wake-up watcher, MCP server, ingest, tokens, spawner interface, state/event layers |
 | `pkg/k8s` | GKE Autopilot pod renderer (sandbox containers, NetworkPolicy, token secrets) |
-| `pkg/sessions` | Lifecycle state machine, store backends (DirStore / HTTP / GCS), transcripts |
+| `pkg/sessions` | Lifecycle state machine, store backends (DirStore / HTTP / GCS / S3 / Azure Blob), transcripts |
 | `pkg/piconfig` / `pkg/pirpc` | Model catalog + env scrubbing / RPC client |
 | `ui/` | Zero-build embedded SPA (sessions inbox, live streaming, fork modal) |
 | `charts/k8s-agents` | Helm OCI chart (Deployment, Service, RBAC, ConfigMaps, Namespace) |
 | `images/sandbox/Dockerfile` | Thin sandbox image layered on `agentrunner-<toolchain>` |
 | `ext/session-attribution` | `pi` extension stamping session-id/name/kind/repo/PR headers |
-| `agents/*.md` | System prompts for interactive and read-only analyst sessions |
+| `agents/*.md` | System prompts for interactive, read-only analyst, and read-only planner sessions ([agents/planner.md](agents/planner.md)) |
 | `docs/`, `site/` | Reference docs + VitePress site (ick.wrossmorrow.org) |
 
 ## More
