@@ -3064,10 +3064,16 @@ async function loadMoreBoardCards() {
   // SSE refetch apply, or anything else that replaced boardPageState while
   // this page was in flight invalidates it — applying would concatenate a
   // stale page under the new filter with a de-aligned offset.
+  // Issue #711 review (round 2): also snapshot the active view (mirroring
+  // loadBoard's entry snapshot). View switches never replace boardPageState,
+  // so a page resolving after the user left Factory would otherwise append
+  // the factory page onto lastBoardData (now the flow payload) and mutate
+  // boardPageState on behalf of the flow view.
   const pageState = boardPageState;
+  const viewAtStart = currentView();
   try {
     const page = await fetchBoardPage(pageState.nextOffset);
-    if (boardPageState !== pageState) return;
+    if (boardPageState !== pageState || currentView() !== viewAtStart) return;
     const current = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
     const appended = page && Array.isArray(page.cards) ? page.cards : [];
     const cards = current.slice();

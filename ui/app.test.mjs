@@ -6300,6 +6300,44 @@ test("a filter change while a Load-more fetch is in flight discards the stale pa
   assert.equal(loadMoreButtons(env).length, 1, "Load more reflects the fresh page's has_more");
 });
 
+test("a Load-more fetch resolving after a view switch to Flow bails instead of appending into the flow view", async () => {
+  // Issue #711 review (round 2): view switches never replace boardPageState,
+  // so a Load-more page that resolves after the user leaves Factory passes
+  // the state-identity guard. loadMoreBoardCards's entry view snapshot must
+  // catch it — otherwise the factory page appends onto the flow payload in
+  // lastBoardData, and flow window/sort repaints paint the factory cards
+  // into the DAG while also de-aligning the accumulated page math.
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const stalePage2 = Array.from({ length: 10 }, (_, i) => pageCard("stale/repo", i + 51));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+      if (q.get("offset") === "50") return { __hold: true, generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: stalePage2, total_cards: 60, has_more: false };
+      // Flow-branch full fetch (no limit/offset params): flow's own repo set.
+      return { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("flow/repo", 5)], total_cards: 1, has_more: false };
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+
+  // Click Load more (its offset=50 fetch is held), then switch to Flow
+  // while it is in flight.
+  loadMoreButtons(env)[0].click();
+  await new Promise((r) => setTimeout(r, 20)); // let the offset=50 fetch arm the hold gate
+  env.element("#view-menu-flow").click();
+  await waitFor(() => vm.runInContext("lastBoardData.cards[0] && lastBoardData.cards[0].repo", env.context) === "flow/repo", { what: "flow view render" });
+
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 60)); // let the stale Load-more page resolve and bail
+
+  assert.equal(vm.runInContext("lastBoardData.cards.length", env.context), 1, "flow payload not contaminated by the stale factory page");
+  assert.equal(vm.runInContext("lastBoardData.cards[0].repo", env.context), "flow/repo", "flow view keeps its own payload");
+  assert.equal(vm.runInContext("currentView() === VIEWS.FLOW", env.context), true, "still on the flow view");
+  assert.ok(vm.runInContext("boardPageState.nextOffset === 50 && boardPageState.pagesLoaded === 1", env.context),
+    "pagination state not mutated on behalf of the flow view");
+});
+
 test("a failed multi-page refetch keeps the mounted board instead of the error state", async () => {
   const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
   const page2 = Array.from({ length: 10 }, (_, i) => pageCard("alpha/repo", i + 51));
