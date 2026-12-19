@@ -49,6 +49,12 @@ const (
 	// mcpMaxResponseBytes envelope, so emission additionally trims trailing
 	// items until the payload fits rather than hard-erroring.
 	mcpProgressMaxItems = 5
+	// mcpProgressMaxTasks caps the planner session's Task list in the
+	// progress response (newest-first, tasks_truncated flag on overflow).
+	// Task titles are uncapped, so the trim-to-fit loop additionally drops
+	// trailing tasks (oldest first) when the envelope still overflows, keeping
+	// the fallback a degraded response rather than a hard byte-cap error.
+	mcpProgressMaxTasks = 50
 )
 
 // MCPToken represents a static read-only bearer token scoped to a set of
@@ -550,7 +556,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 		},
 		{
 			"name":        "get_session_progress",
-			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Each item additionally pivots on its Task when one is linked (task_id, task_status, and external_ref carrying the issue and PR number, resolved from the session's task stamp or the issue's task reverse lookup), and a planner session's response lists its Tasks (id, title, status, external_ref); task fields are omitted fail-open when no task store is configured or no task matches. The number of items is capped (items_truncated flag). Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
+			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Each item additionally pivots on its Task when one is linked (task_id, task_status, and external_ref carrying the issue and PR number, resolved from the session's task stamp or the issue's task reverse lookup), and a planner session's response lists its Tasks newest-first (id, title, status, external_ref, capped with a tasks_truncated flag); task fields are omitted fail-open when no task store is configured or no task matches. The number of items and tasks is capped (items_truncated/tasks_truncated flags), and both payload lists trim-to-fit the response envelope instead of hard-erroring. Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -2023,10 +2029,8 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 		return items[i].PRNumber > items[j].PRNumber
 	})
 
-	// Cap the emitted items, then trim-to-fit: fully-populated worst-case
-	// cards can still overflow mcpMaxResponseBytes, so drop trailing items
-	// (deterministic sorted order) until the envelope fits instead of
-	// hard-erroring with no way for the caller to narrow the request.
+	// Cap the emitted items to mcpProgressMaxItems with an items_truncated
+	// flag (the trim-to-fit loop below handles residual envelope overflow).
 	itemsTruncated := len(items) > mcpProgressMaxItems
 	if itemsTruncated {
 		items = items[:mcpProgressMaxItems]
@@ -2039,32 +2043,61 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 		"items_truncated": itemsTruncated,
 	}
 	// Planner sessions carry their own Task list (issue #731): id, title,
-	// status, external_ref per task, repo-filtered to the caller token's
-	// allowlist. Fail-open: no store, a store error, or no tasks all omit
-	// the key entirely (legacy/taskless payloads stay byte-identical).
+	// status, external_ref per task, newest-first (ListTasks is created_at
+	// ASC; flip it like list_drafts) and repo-filtered to the caller token's
+	// allowlist, capped at mcpProgressMaxTasks with a tasks_truncated flag.
+	// Fail-open: no store, a store error, or no tasks all omit the keys
+	// entirely (legacy/taskless payloads stay byte-identical).
+	taskSummaries := make([]map[string]any, 0)
+	tasksTruncated := false
 	if s.tasks != nil && meta.SessionKind == sessions.KindPlanner {
 		if tasks, terr := s.tasks.ListTasks(ctx, meta.SessionID); terr == nil {
 			summaries := make([]map[string]any, 0, len(tasks))
-			for i := range tasks {
+			for i := len(tasks) - 1; i >= 0; i-- {
 				if mcpTokenAllowsRepo(tok, tasks[i].Repo) {
 					summaries = append(summaries, mcpProgressTaskSummary(tasks[i]))
 				}
 			}
+			tasksTruncated = len(summaries) > mcpProgressMaxTasks
+			if tasksTruncated {
+				summaries = summaries[:mcpProgressMaxTasks]
+			}
 			if len(summaries) > 0 {
 				resp["tasks"] = summaries
+				resp["tasks_truncated"] = tasksTruncated
+				taskSummaries = summaries
 			}
 		} else {
 			log.Printf("mcp: task list for progress session %s failed: %v", meta.SessionID, terr)
 		}
 	}
-	for len(items) > 0 {
+	// Trim-to-fit: drop trailing items (deterministic sorted order), then —
+	// only once items are exhausted — trailing tasks (oldest first) until
+	// the envelope fits, so a long-lived planner's task list can degrade the
+	// response instead of hard-erroring past the byte cap.
+	for {
 		if b, err := json.Marshal(resp); err == nil && len(b) <= mcpMaxResponseBytes {
 			break
 		}
-		items = items[:len(items)-1]
-		itemsTruncated = true
-		resp["items"] = items
-		resp["items_truncated"] = itemsTruncated
+		if len(items) > 0 {
+			items = items[:len(items)-1]
+			itemsTruncated = true
+			resp["items"] = items
+			resp["items_truncated"] = itemsTruncated
+			continue
+		}
+		if len(taskSummaries) == 0 {
+			break
+		}
+		taskSummaries = taskSummaries[:len(taskSummaries)-1]
+		tasksTruncated = true
+		if len(taskSummaries) == 0 {
+			delete(resp, "tasks")
+			delete(resp, "tasks_truncated")
+		} else {
+			resp["tasks"] = taskSummaries
+			resp["tasks_truncated"] = tasksTruncated
+		}
 	}
 	return mcpJSONResult(resp)
 }

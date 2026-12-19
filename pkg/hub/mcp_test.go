@@ -1114,6 +1114,14 @@ func TestMCPGetSessionProgressTaskPivot(t *testing.T) {
 		!strings.Contains(txt, `"task-stale-1"`) || strings.Contains(txt, "cross-repo task") || strings.Contains(txt, repoB) {
 		t.Fatalf("planner task list wrong or cross-repo task leaked: %s", txt)
 	}
+	// Planner task list is newest-first (ListTasks is created_at ASC; the
+	// handler flips it like list_drafts): task-stale-1 was created after
+	// task-live-1, so it must appear first.
+	iStale := strings.Index(txt, `"task-stale-1"`)
+	iLive := strings.Index(txt, `"task-live-1"`)
+	if iStale > iLive {
+		t.Fatalf("planner task list must be newest-first (task-stale-1 before task-live-1): %s", txt)
+	}
 
 	// 2. TaskID stamp wins over the reverse lookup (task-stale-1, not the
 	//    non-terminal task-live-1 the lookup would prefer).
@@ -1174,6 +1182,78 @@ func TestMCPGetSessionProgressTaskPivot(t *testing.T) {
 	if strings.Contains(txtNoTasks, "task_id") || strings.Contains(txtNoTasks, "task_status") ||
 		strings.Contains(txtNoTasks, "external_ref") || strings.Contains(txtNoTasks, `"tasks"`) {
 		t.Fatalf("no-task-store payload must omit task keys: %s", txtNoTasks)
+	}
+
+	// 6. Planner task-list cap: ListTasks has no limit and titles are
+	//    uncapped, so 60 tasks are emitted newest-first capped at
+	//    mcpProgressMaxTasks (50) with tasks_truncated=true — a degraded
+	//    response, never a hard byte-cap error.
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 60 {
+		create(&state.Task{
+			ID: fmt.Sprintf("task-y-%02d", i), Repo: repoA,
+			Title: fmt.Sprintf("task %02d", i), Status: state.TaskStatusDraft,
+			PlannerSessionID: "sess-tasky", CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	seed(sessions.Metadata{
+		SessionID: "sess-tasky", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusClosed, Repo: repoA,
+	})
+	txt, isErr = call(6, "sess-tasky")
+	if isErr {
+		t.Fatalf("capped task list get_session_progress unexpected error: %s", txt)
+	}
+	var respTasks struct {
+		Items []json.RawMessage `json:"items"`
+		Tasks []struct {
+			ID string `json:"id"`
+		} `json:"tasks"`
+		TasksTruncated bool `json:"tasks_truncated"`
+	}
+	if err := json.Unmarshal([]byte(txt), &respTasks); err != nil {
+		t.Fatalf("unmarshal capped task list: %v; text=%s", err, txt)
+	}
+	if len(respTasks.Tasks) != 50 || !respTasks.TasksTruncated {
+		t.Fatalf("task cap: len=%d truncated=%v, want 50 truncated: %s", len(respTasks.Tasks), respTasks.TasksTruncated, txt)
+	}
+	if respTasks.Tasks[0].ID != "task-y-59" || respTasks.Tasks[49].ID != "task-y-10" {
+		t.Fatalf("task list must be newest-first capped at 50: first=%s last=%s: %s", respTasks.Tasks[0].ID, respTasks.Tasks[49].ID, txt)
+	}
+
+	// 7. Trim-to-fit: even a capped task list of oversized titles must trim
+	//    tasks (oldest first) to fit the response envelope instead of
+	//    hard-erroring past the byte cap.
+	for i := range 50 {
+		create(&state.Task{
+			ID: fmt.Sprintf("task-huge-%02d", i), Repo: repoA,
+			Title: strings.Repeat("x", 2000), Status: state.TaskStatusDraft,
+			PlannerSessionID: "sess-task-huge", CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	seed(sessions.Metadata{
+		SessionID: "sess-task-huge", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusClosed, Repo: repoA,
+	})
+	txt, isErr = call(7, "sess-task-huge")
+	if isErr {
+		t.Fatalf("oversized task list get_session_progress unexpected error: %s", txt)
+	}
+	var respHuge struct {
+		Tasks []struct {
+			ID string `json:"id"`
+		} `json:"tasks"`
+		TasksTruncated bool `json:"tasks_truncated"`
+	}
+	if err := json.Unmarshal([]byte(txt), &respHuge); err != nil {
+		t.Fatalf("unmarshal oversized task list: %v; text=%s", err, txt)
+	}
+	if len(respHuge.Tasks) == 0 || len(respHuge.Tasks) == 50 || !respHuge.TasksTruncated {
+		t.Fatalf("trim-to-fit tasks: len=%d truncated=%v, want a trimmed non-empty list: %s", len(respHuge.Tasks), respHuge.TasksTruncated, txt)
+	}
+	// Oldest tasks drop first: the newest task must survive.
+	if respHuge.Tasks[0].ID != "task-huge-49" {
+		t.Fatalf("trim-to-fit must drop oldest tasks first: first=%s: %s", respHuge.Tasks[0].ID, txt)
 	}
 }
 
