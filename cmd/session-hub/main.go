@@ -78,7 +78,7 @@ func main() {
 		authAccessTokenHeader    = flag.String("auth-access-token-header", envOr("SESSION_AUTH_ACCESS_TOKEN_HEADER", "X-Forwarded-Access-Token"), "header carrying the logged-in user's GitHub access token (proxy-headers mode)")
 		authAllowedUsersFlag     = flag.String("auth-allowed-users", os.Getenv("SESSION_AUTH_ALLOWED_USERS"), "comma-separated allowlist matching user or email (proxy-headers mode; empty = allow all authenticated)")
 		authRepoScope            = flag.Bool("auth-repo-scope", envBool("SESSION_AUTH_REPO_SCOPE", false), "enforce per-user GitHub repository permissions on the hub surfaces (issues #583/#584): the browser-facing /api + SSE surfaces gate reads/writes on the caller's GitHub permission (read/write) on the target repo, cluster-wide surfaces (GET /api/k8s-events, GET /api/egress-grants) are admin-only, and the inbound Slack command listener requires the same permissions per --slack-user-map GitHub login; requires --auth-mode=proxy-headers and the GitHub App token provider (the proxy-headers precondition is waived for --role=ingestor, which serves no browser traffic and takes repo-scope identities from --slack-user-map; with 'Members: read' permission for collaborator lookups; missing permission fails closed deny-all); false (default) = unchanged behavior with zero GitHub permission calls")
-		authAdminUsersFlag       = flag.String("auth-admin-users", os.Getenv("SESSION_AUTH_ADMIN_USERS"), "comma-separated GitHub logins granted the repo-scope admin escapes (--auth-repo-scope=true only, issue #583): read/write of repo-less sessions they did not create plus the admin-only surfaces (GET /api/k8s-events, GET /api/egress-grants, unmapped EgressGrant decisions)")
+		authAdminUsersFlag       = flag.String("auth-admin-users", os.Getenv("SESSION_AUTH_ADMIN_USERS"), "comma-separated GitHub logins granted the repo-scope admin escapes (--auth-repo-scope=true only, issue #583): read/write of repo-less sessions they did not create plus the admin-only surfaces (GET /api/k8s-events, GET /api/egress-grants, unmapped EgressGrant decisions); their per-repo permission checks also resolve locally to admin on every repo at all times — an unconditional bypass: GitHub is never consulted, even when healthy, so configured admins are fully trusted principals — on both the hub API and the Slack command listener, keeping them online during GitHub rate-limit windows (issue #721)")
 		authRepoCacheTTL         = flag.Duration("auth-repo-cache-ttl", envDuration("SESSION_AUTH_REPO_CACHE_TTL", 5*time.Minute), "cache TTL for --auth-repo-scope GitHub collaborator-permission lookups (e.g. 5m)")
 		authLogoutURL            = flag.String("auth-logout-url", os.Getenv("SESSION_AUTH_LOGOUT_URL"), "sign-out URL surfaced to the UI (e.g. /oauth2/sign_out)")
 		flushIntervalSec         = flag.Int("flush-interval", 30, "periodic flush interval (seconds) for spawned daemons")
@@ -404,9 +404,15 @@ func main() {
 
 	githubAppTokenProvider := buildGitHubAppTokenProvider(*githubAppID, *githubInstallID, *githubKeyPath)
 
-	repoScopeAuthorizer := buildRepoScopeAuth(githubAppTokenProvider, *authRepoScope, hubRole, *authMode, *authRepoCacheTTL)
+	repoScopeAuthorizer := buildRepoScopeAuth(githubAppTokenProvider, *authRepoScope, hubRole, *authMode, *authRepoCacheTTL, pgStore)
 
 	authAdminUsers := parseUserList(*authAdminUsersFlag)
+
+	// Share the admin-bypass wrap with the Slack Socket Mode listener
+	// (issue #721): Slack commands must get the same local-PermAdmin
+	// escape hatch as the hub HTTP surfaces. NewServer applies its own
+	// (idempotent) wrap of the same admin list for the HTTP path.
+	slackAuthorizer := hub.WrapAuthzAdmins(repoScopeAuthorizer, authAdminUsers)
 
 	repoCacheTTL := resolveRepoCacheTTL(*repoCacheTTLFlag)
 
@@ -505,7 +511,7 @@ func main() {
 	logOutboundNotifierEnabled(notifySlackURL, notifyBotToken, notifyFilters)
 	// Slack Socket Mode inbound listener (issue #533) wiring lives in
 	// slack.go (issue #606).
-	startSlackSocketListener(hubRole, slackAppToken, slackBotToken, slackChannel, slackAllowedUsers, slackUserMap, slackReactionActions, publicURL, slackLlmEndpoint, slackLlmModel, slackLlmToken, slackAutoResume, repoScopeAuthorizer, srv, notifyThreads, notifySlackURL, notifyBotToken, notifyChannel, githubAppTokenProvider)
+	startSlackSocketListener(hubRole, slackAppToken, slackBotToken, slackChannel, slackAllowedUsers, slackUserMap, slackReactionActions, publicURL, slackLlmEndpoint, slackLlmModel, slackLlmToken, slackAutoResume, slackAuthorizer, srv, notifyThreads, notifySlackURL, notifyBotToken, notifyChannel, githubAppTokenProvider)
 	if strings.TrimSpace(*deploymentIngestToken) != "" {
 		log.Printf("deployment ingest enabled (POST /internal/deployments)")
 	}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
 // resolveTokenSigningKey normalizes the raw --token-signing-key value into
@@ -64,7 +65,14 @@ func validateAuthStartupFlags(authMode, publicURL string) {
 // constructs the shared repo-scope authorizer (moved verbatim from main()).
 // Returns nil (AllowAll in the hub, allowlist-only in Slack) when
 // --auth-repo-scope is off.
-func buildRepoScopeAuth(tokenProvider hub.TokenProvider, authRepoScope bool, hubRole string, authMode string, repoCacheTTL time.Duration) hub.RepoAuthorizer {
+//
+// The authorizer also gets the persisted-grant seam (issue #721): the
+// Postgres authz_grants table when --database-url is set (grants survive
+// restarts and replicas), the in-memory fallback otherwise. On a
+// rate-limited collaborator lookup a cold process may then serve a
+// recently confirmed positive grant within its stale-grace window instead
+// of failing closed.
+func buildRepoScopeAuth(tokenProvider hub.TokenProvider, authRepoScope bool, hubRole string, authMode string, repoCacheTTL time.Duration, pgStore *state.PostgresStateStore) hub.RepoAuthorizer {
 	// Repo-scope fail-fast (issues #583/#584): refuse to boot misconfigured
 	// rather than run unenforced.
 	if err := validateRepoScopeFlags(authRepoScope, hubRole, authMode, tokenProvider != nil); err != nil {
@@ -76,7 +84,13 @@ func buildRepoScopeAuth(tokenProvider hub.TokenProvider, authRepoScope bool, hub
 	// (AllowAll in the hub, allowlist-only in Slack) when the flag is off.
 	var repoScopeAuthorizer hub.RepoAuthorizer
 	if authRepoScope {
-		repoScopeAuthorizer = hub.NewGitHubRepoAuthorizer(tokenProvider, "", repoCacheTTL, 0)
+		authorizer := hub.NewGitHubRepoAuthorizer(tokenProvider, "", repoCacheTTL, 0)
+		if pgStore != nil {
+			authorizer.SetAuthzGrants(state.NewPostgresAuthzGrantStore(pgStore))
+		} else {
+			authorizer.SetAuthzGrants(state.NewMemoryAuthzGrantStore())
+		}
+		repoScopeAuthorizer = authorizer
 	}
 	return repoScopeAuthorizer
 }

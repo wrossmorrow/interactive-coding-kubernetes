@@ -77,7 +77,11 @@ The hub's authorization story has two modes; both live in `pkg/hub` (`authz.go`,
   403 (App lacks permission), 5xx, network or token errors all deny — an
   upstream error is never read as a grant. Invisible sessions answer 404 (not
   403) so existence is not leaked. `auth.adminUsers` is the escape hatch for
-  repo-less sessions (they have no repo to scope) and the admin-only surfaces.
+  repo-less sessions (they have no repo to scope) and the admin-only surfaces;
+  while repo scope is enforced, those logins also resolve every repo-scoped
+  permission check **unconditionally** to admin — on every repo, at all times,
+  on both the hub API and the Slack listener — treating them as fully trusted
+  principals (and keeping them online during GitHub rate-limit windows).
 - **No user OAuth tokens exist.** Enforcement resolves permissions with the
   hub's existing GitHub App **installation-token** mechanism (the same
   token-minting path the board fetcher and wake watcher use). No user OAuth

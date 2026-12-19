@@ -73,8 +73,8 @@ func TestTaskMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 9 {
-		t.Fatalf("embedded migration count = %d, want 9", len(migrations))
+	if len(migrations) != 10 {
+		t.Fatalf("embedded migration count = %d, want 10", len(migrations))
 	}
 	m := migrations[8]
 	if m.version != 9 || m.name != "009_tasks.sql" {
