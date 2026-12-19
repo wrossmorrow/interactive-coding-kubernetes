@@ -357,6 +357,18 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 				s.setTaskSubmission(ctx, task.ID, &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: number, URL: htmlURL}, "")
 			}
 			if mode == PlannerDraftModeSolve && !prior.SolveDispatched {
+				// Hub-native dependency gating (issue #732): a solve-mode
+				// re-dispatch of an already-created issue must check that
+				// every non-abandoned internal dependency task is done —
+				// not merely created. Blocked tasks report the block in the
+				// submission result instead of erroring the whole batch.
+				// (First-batch creations above keep the taskDepsSatisfied
+				// ordering: deps just created cannot be done yet.)
+				if blockers := s.taskDispatchBlockers(ctx, task.ID); len(blockers) > 0 {
+					sub.BlockedBy = formatDispatchBlockers(blockers)
+					subs = append(subs, sub)
+					continue
+				}
 				if err := s.postSolveComment(ctx, tok, repo, number); err != nil {
 					return append(subs, sub), fmt.Errorf("issue #%d exists but re-dispatching its /solve comment failed: %w", number, err)
 				}
