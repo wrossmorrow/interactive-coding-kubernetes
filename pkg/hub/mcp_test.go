@@ -1088,11 +1088,12 @@ func TestMCPListEgressGrantsSoftDisabled(t *testing.T) {
 }
 
 // TestMCPDerivedSessionTokenScope covers the derived per-session MCP tokens
-// of issue #682: HMAC-derived "pmcp_<sessionID>.<mac>" tokens are accepted
-// only in signing-key mode, authenticate read-only access scoped strictly to
-// the token's own session's repo, and every failure mode (unknown session,
-// missing metadata/repo, bad MAC, legacy mode, cross-domain session tokens)
-// lands on the existing 401 path.
+// of issue #682: HMAC-derived "pmcp_<sessionID>.<b64url(repo)>.<mac>" tokens
+// are accepted only in signing-key mode, authenticate read-only access
+// scoped strictly to the repo claim signed into the token at issuance (never
+// to daemon-writable meta.Repo), and every failure mode (empty repo at
+// issuance, bad MAC, legacy mode, cross-domain session tokens) lands on the
+// existing 401 path.
 func TestMCPDerivedSessionTokenScope(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
@@ -1136,12 +1137,6 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 		Status:    sessions.StatusClosed,
 		Repo:      "wrossmorrow/other-private-repo",
 	})
-	seedMeta(sessions.Metadata{
-		SessionID: "sess-norepo-derived",
-		Status:    sessions.StatusClosed,
-		// Empty repo: a derived token for this session cannot be scoped and
-		// must fail closed with 401.
-	})
 
 	h := srv.Routes()
 	ping := func(tok string) *httptest.ResponseRecorder {
@@ -1157,7 +1152,7 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 		return decodeMCPToolText(t, rec)
 	}
 
-	tokA, ok := tm.IssueMCPToken("sess-a-derived")
+	tokA, ok := tm.IssueMCPToken("sess-a-derived", "wrossmorrow/github-agent-runner")
 	if !ok || !strings.HasPrefix(tokA, "pmcp_sess-a-derived.") {
 		t.Fatalf("IssueMCPToken = %q, %v; want pmcp_-prefixed derived token", tokA, ok)
 	}
@@ -1181,15 +1176,30 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 		t.Fatal("derived token read another session's summary, want denied")
 	}
 
-	// 2. Fail-closed 401 paths: unknown session, missing repo metadata, bad
-	// MAC, truncated token.
-	tokUnknown, _ := tm.IssueMCPToken("sess-never-seeded")
-	if rec := ping(tokUnknown); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("derived token for unknown session = %d, want 401", rec.Code)
+	// 2. The scope is pinned at issuance: a later metadata flush that
+	// re-homes meta.Repo (daemon-writable when --auth-repo-scope is off)
+	// must not widen or move the token's scope. A prompt-injected sandbox
+	// rewriting its git remote must gain nothing.
+	reseed, _ := json.Marshal(sessions.Metadata{
+		SessionID: "sess-a-derived",
+		Status:    sessions.StatusClosed,
+		Repo:      "wrossmorrow/other-private-repo",
+		PRNumber:  43,
+	})
+	if err := store.Put(ctx, sessions.MetadataKey("sess-a-derived"), reseed, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
 	}
-	tokNoRepo, _ := tm.IssueMCPToken("sess-norepo-derived")
-	if rec := ping(tokNoRepo); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("derived token for repo-less session = %d, want 401", rec.Code)
+	if _, isErr = call(tokA, "list_sessions", map[string]any{"repo": "wrossmorrow/other-private-repo"}); !isErr {
+		t.Fatal("re-homed meta.Repo widened the derived token's scope, want denial")
+	}
+
+	// 3. Fail-closed 401 paths: empty repo at issuance, bad MAC, truncated
+	// token.
+	if tokNoRepo, ok := tm.IssueMCPToken("sess-norepo-derived", "  "); ok || tokNoRepo != "" {
+		t.Fatalf("IssueMCPToken with empty repo = (%q, %v), want (\"\", false)", tokNoRepo, ok)
+	}
+	if rec := ping(""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("empty bearer = %d, want 401", rec.Code)
 	}
 	bad := tokA[:len(tokA)-1] + string(map[byte]byte{'A': 'B', 'B': 'A'}[tokA[len(tokA)-1]])
 	if rec := ping(bad); rec.Code != http.StatusUnauthorized {
@@ -1199,19 +1209,19 @@ func TestMCPDerivedSessionTokenScope(t *testing.T) {
 		t.Fatalf("truncated derived token = %d, want 401", rec.Code)
 	}
 
-	// 3. Domain separation over HTTP: a session upload token (different
+	// 4. Domain separation over HTTP: a session upload token (different
 	// derivation prefix, same key) must never authenticate on /mcp.
 	upTok := tm.Issue("sess-a-derived")
 	if rec := ping(upTok); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("session upload token on /mcp = %d, want 401", rec.Code)
 	}
 
-	// 4. Static token behavior is unchanged alongside derived tokens.
+	// 5. Static token behavior is unchanged alongside derived tokens.
 	if rec := ping(tokStatic); rec.Code != http.StatusOK {
 		t.Fatalf("static token ping = %d, want 200", rec.Code)
 	}
 
-	// 5. Legacy mode (no signing key): derived-format tokens are rejected and
+	// 6. Legacy mode (no signing key): derived-format tokens are rejected and
 	// static tokens keep working.
 	legacy := hub.NewServer(hub.Config{
 		Store:   store,

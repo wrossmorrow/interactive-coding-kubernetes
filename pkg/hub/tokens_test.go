@@ -399,27 +399,37 @@ func TestTokenManagerSigningKeyTooShort(t *testing.T) {
 
 // expectedDerivedMCPToken pins the derived-MCP-token wire format
 // independently of the implementation: "pmcp_<id>." +
-// base64url(HMAC-SHA256(key, "pi-mcp-token:"+id)) (issue #682).
-func expectedDerivedMCPToken(key []byte, sessionID string) string {
+// base64url(repo) + "." +
+// base64url(HMAC-SHA256(key, "pi-mcp-token:"+id+"\x00"+repo)) (issue #682).
+func expectedDerivedMCPToken(key []byte, sessionID, repo string) string {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte("pi-mcp-token:" + sessionID))
-	return "pmcp_" + sessionID + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	mac.Write([]byte{0})
+	mac.Write([]byte(repo))
+	return "pmcp_" + sessionID + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(repo)) + "." +
+		base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func TestDeriveMCPTokenDeterministicAndDomainSeparated(t *testing.T) {
 	t.Parallel()
 	key := []byte(strings.Repeat("mcp-key-material", 3)[:32])
 
-	a := deriveMCPToken(key, "sess-1")
-	b := deriveMCPToken(key, "sess-1")
+	a := deriveMCPToken(key, "sess-1", "acme/widgets")
+	b := deriveMCPToken(key, "sess-1", "acme/widgets")
 	if a != b {
 		t.Fatalf("deriveMCPToken not deterministic: %q != %q", a, b)
 	}
-	if want := expectedDerivedMCPToken(key, "sess-1"); a != want {
+	if want := expectedDerivedMCPToken(key, "sess-1", "acme/widgets"); a != want {
 		t.Fatalf("deriveMCPToken = %q, want pinned format %q", a, want)
 	}
-	if deriveMCPToken(key, "sess-1") == deriveMCPToken(key, "sess-2") {
+	if deriveMCPToken(key, "sess-1", "acme/widgets") == deriveMCPToken(key, "sess-2", "acme/widgets") {
 		t.Fatal("distinct sessions derived the same MCP token")
+	}
+	// The repo claim is signed: the same session scoped to a different repo
+	// must derive a different token.
+	if deriveMCPToken(key, "sess-1", "acme/widgets") == deriveMCPToken(key, "sess-1", "victim/private-repo") {
+		t.Fatal("same session derived the same MCP token under different repo scopes")
 	}
 
 	// Domain separation: the session-upload token for the same session must
@@ -439,7 +449,7 @@ func TestDeriveMCPTokenDeterministicAndDomainSeparated(t *testing.T) {
 	if m.Verify("sess-1", a) {
 		t.Fatal("derived MCP token verifies as a session upload token")
 	}
-	if sid, ok := m.VerifyMCPToken(sessTok); ok {
+	if sid, _, ok := m.VerifyMCPToken(sessTok); ok {
 		t.Fatalf("session upload token %q verifies as an MCP token (session %q)", sessTok, sid)
 	}
 }
@@ -450,10 +460,10 @@ func TestTokenManagerIssueMCPTokenSigningKeyOnly(t *testing.T) {
 
 	// Legacy random-token mode: derived MCP issuance is disabled.
 	legacy := NewTokenManager()
-	if tok, ok := legacy.IssueMCPToken("s1"); ok || tok != "" {
+	if tok, ok := legacy.IssueMCPToken("s1", "acme/widgets"); ok || tok != "" {
 		t.Fatalf("legacy IssueMCPToken = (%q, %v), want (\"\", false)", tok, ok)
 	}
-	if _, ok := legacy.VerifyMCPToken(deriveMCPToken(key, "s1")); ok {
+	if _, _, ok := legacy.VerifyMCPToken(deriveMCPToken(key, "s1", "acme/widgets")); ok {
 		t.Fatal("legacy VerifyMCPToken accepted a derived token, want rejection")
 	}
 
@@ -461,30 +471,45 @@ func TestTokenManagerIssueMCPTokenSigningKeyOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok, ok := m.IssueMCPToken("sess-1")
-	if !ok || tok != deriveMCPToken(key, "sess-1") {
-		t.Fatalf("IssueMCPToken = (%q, %v), want derived token %q", tok, ok, deriveMCPToken(key, "s1"))
+	// An empty (or whitespace) repo cannot be pinned into the token, so
+	// issuance fails closed.
+	if tok, ok := m.IssueMCPToken("sess-1", "  "); ok || tok != "" {
+		t.Fatalf("IssueMCPToken with empty repo = (%q, %v), want (\"\", false)", tok, ok)
 	}
-	if sid, ok := m.VerifyMCPToken(tok); !ok || sid != "sess-1" {
-		t.Fatalf("VerifyMCPToken(valid) = (%q, %v), want (sess-1, true)", sid, ok)
+	tok, ok := m.IssueMCPToken("sess-1", "Acme/Widgets")
+	if !ok || tok != deriveMCPToken(key, "sess-1", "acme/widgets") {
+		t.Fatalf("IssueMCPToken = (%q, %v), want derived token %q", tok, ok, expectedDerivedMCPToken(key, "sess-1", "acme/widgets"))
+	}
+	if sid, repo, ok := m.VerifyMCPToken(tok); !ok || sid != "sess-1" || repo != "acme/widgets" {
+		t.Fatalf("VerifyMCPToken(valid) = (%q, %q, %v), want (sess-1, acme/widgets, true)", sid, repo, ok)
 	}
 
 	// Bad MAC: flip the last character of the MAC segment.
 	bad := tok[:len(tok)-1] + string(map[byte]byte{'A': 'B', 'B': 'A'}[tok[len(tok)-1]])
-	if sid, ok := m.VerifyMCPToken(bad); ok {
+	if sid, _, ok := m.VerifyMCPToken(bad); ok {
 		t.Fatalf("VerifyMCPToken(tampered mac) = (%q, true), want rejection", sid)
 	}
-	// Session-ID swap: valid MAC for a different session must not verify.
-	swapped := "pmcp_sess-2." + strings.TrimPrefix(strings.TrimPrefix(tok, "pmcp_sess-1."), "")
-	if _, ok := m.VerifyMCPToken(swapped); ok {
+	// Session-ID swap: valid MAC material copied onto another sessionID must
+	// not verify (the MAC covers the sessionID too).
+	_, macSeg, _ := strings.Cut(strings.TrimPrefix(tok, "pmcp_sess-1."), ".")
+	swapped := "pmcp_sess-2." + macSeg
+	if _, _, ok := m.VerifyMCPToken(swapped); ok {
 		t.Fatal("VerifyMCPToken accepted a MAC copied onto another sessionID")
+	}
+	// Repo-claim swap: the signed repo must not be re-homed by rewriting the
+	// plaintext claim (the MAC covers it).
+	tokRepoSwap := "pmcp_sess-1." +
+		base64.RawURLEncoding.EncodeToString([]byte("victim/private-repo")) + "." +
+		strings.TrimPrefix(strings.TrimPrefix(tok, "pmcp_sess-1."), base64.RawURLEncoding.EncodeToString([]byte("acme/widgets"))+".")
+	if _, _, ok := m.VerifyMCPToken(tokRepoSwap); ok {
+		t.Fatal("VerifyMCPToken accepted a rewritten repo claim")
 	}
 	// Wrong signing key rejects.
 	other, err := NewTokenManagerWithSigningKey([]byte(strings.Repeat("z", 32)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := other.VerifyMCPToken(tok); ok {
+	if _, _, ok := other.VerifyMCPToken(tok); ok {
 		t.Fatal("VerifyMCPToken accepted a token minted under a different key")
 	}
 
@@ -492,14 +517,16 @@ func TestTokenManagerIssueMCPTokenSigningKeyOnly(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"pmcp_",
-		"pmcp_sess-1",                       // missing "." and MAC
-		"pmcp_.abcdef",                      // empty sessionID
-		"pmcp_sess-1.",                      // empty MAC
-		"pmcp_sess-1.a.b",                   // extra dot: not the wire format's single separator... (Cut takes the first dot; MAC with dot fails compare)
-		"not-a-derived-token",               // no pmcp_ prefix
-		expectedDerivedToken(key, "sess-1"), // session token in another format
+		"pmcp_sess-1",                        // missing "." segments
+		"pmcp_.abcdef",                       // empty sessionID
+		"pmcp_sess-1..abcdef",                // empty repo claim
+		"pmcp_sess-1.abcdef",                 // missing MAC segment
+		"pmcp_sess-1.abcdef.",                // empty MAC
+		"pmcp_sess-1.!!invalid-b64!!.abcdef", // invalid base64url repo claim
+		"not-a-derived-token",                // no pmcp_ prefix
+		expectedDerivedToken(key, "sess-1"),  // session token in another format
 	} {
-		if sid, ok := m.VerifyMCPToken(bad); ok {
+		if sid, _, ok := m.VerifyMCPToken(bad); ok {
 			t.Fatalf("VerifyMCPToken(%q) = (%q, true), want rejection", bad, sid)
 		}
 	}
