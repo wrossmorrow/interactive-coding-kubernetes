@@ -1139,11 +1139,17 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 	var cards []BoardCard
 	var latestTags map[string]string
 	var tags map[string][]BoardRelease
+	// Rate-limit exposure (issue #722): repoRateLimits is only populated on
+	// the store-backed read path (per-repo repos.rate_limited_until rows);
+	// the poller's deadline is global and has no repo attribution.
+	var repoRateLimits map[string]time.Time
+	var rateLimitedUntil time.Time
 	switch {
 	case s.taskWatcher != nil:
 		cards = s.taskWatcher.BoardCards(normalized)
 		latestTags = s.taskWatcher.LatestTags()
 		tags = s.taskWatcher.TagsByRepo()
+		rateLimitedUntil = s.taskWatcher.RateLimitedUntil()
 	case s.boardReader != nil:
 		if view, rerr := s.boardReader.View(ctx); rerr != nil {
 			// Fail-open: a transient store error must not 500 the board; serve
@@ -1155,6 +1161,8 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 			cards = view.BoardCards(normalized)
 			latestTags = view.LatestTags()
 			tags = view.TagsByRepo()
+			repoRateLimits = s.visibleRepoTimeMap(ctx, user, view.RepoRateLimits())
+			rateLimitedUntil = maxRepoRateLimits(repoRateLimits, "")
 		}
 	}
 	if !githubConfigured {
@@ -1171,6 +1179,12 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		latestTags = filterRepoStringMap(latestTags, query.repo)
 		tags = filterRepoKeyedMap(tags, query.repo)
 		deployments = filterRepoKeyedMap(deployments, query.repo)
+		if repoRateLimits != nil {
+			// The store-backed rate-limit deadline narrows per repo too
+			// (issue #722); the poller's global deadline carries no repo
+			// attribution and stays as-is.
+			rateLimitedUntil = maxRepoRateLimits(repoRateLimits, query.repo)
+		}
 	}
 	// state= partitions the cards into the UI's coarse open/closed buckets;
 	// include_archived=false drops the archived-only cards (the UI's
@@ -1183,6 +1197,10 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		cards = filterBoardCardsHideArchivedOnly(cards)
 	}
 	page, totalCards, hasMore := paginateBoardCards(cards, query)
+	var rateLimitedUntilStr string
+	if !rateLimitedUntil.IsZero() {
+		rateLimitedUntilStr = rateLimitedUntil.UTC().Format(time.RFC3339)
+	}
 	writeJSON(w, http.StatusOK, boardResponse{
 		GeneratedAt:      time.Now().UTC().Format(time.RFC3339),
 		GitHubConfigured: githubConfigured,
@@ -1192,6 +1210,7 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		LatestTags:       latestTags,
 		Tags:             tags,
 		Deployments:      deployments,
+		RateLimitedUntil: rateLimitedUntilStr,
 	})
 }
 

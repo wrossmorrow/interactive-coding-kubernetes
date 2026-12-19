@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -336,6 +337,21 @@ func (s *Server) visibleBoardTags(ctx context.Context, user string, m map[string
 	for repo, rels := range m {
 		if s.canReadRepo(ctx, user, repo) {
 			out[repo] = rels
+		}
+	}
+	return out
+}
+
+// visibleRepoTimeMap narrows a per-repo deadline map (rate-limit deadlines,
+// issue #722) down to repos the user may read.
+func (s *Server) visibleRepoTimeMap(ctx context.Context, user string, m map[string]time.Time) map[string]time.Time {
+	if !s.enforceAuthz || len(m) == 0 {
+		return m
+	}
+	out := make(map[string]time.Time, len(m))
+	for repo, t := range m {
+		if s.canReadRepo(ctx, user, repo) {
+			out[repo] = t
 		}
 	}
 	return out

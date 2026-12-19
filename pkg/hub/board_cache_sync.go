@@ -307,8 +307,19 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot) b
 		if rec.NotFoundUntil.After(now) {
 			w.notFoundCache[rec.Repo] = rec.NotFoundUntil
 		}
-		if rec.RateLimitedUntil.After(now) && rec.RateLimitedUntil.After(w.rateLimitedUntil) {
-			w.rateLimitedUntil = rec.RateLimitedUntil
+		if rec.RateLimitedUntil.After(now) {
+			if w.rateLimitedUntil.Before(rec.RateLimitedUntil) {
+				w.rateLimitedUntil = rec.RateLimitedUntil
+			}
+			// Per-repo attribution for the store-backed read path (issue
+			// #722): keep the max active deadline per repo so GET /api/board
+			// can narrow rate_limited_until by repo= / visible repos.
+			if w.repoRateLimits == nil {
+				w.repoRateLimits = map[string]time.Time{}
+			}
+			if cur, ok := w.repoRateLimits[rec.Repo]; !ok || rec.RateLimitedUntil.After(cur) {
+				w.repoRateLimits[rec.Repo] = rec.RateLimitedUntil
+			}
 		}
 		// Advance the applied-row high-water mark only for stamped rows: an
 		// unstamped row (zero changed_at) has no ordering claim and must not

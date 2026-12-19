@@ -257,6 +257,13 @@ let boardHeadEl = null;
 let boardTitleEl = null;
 let boardStandaloneToggleEl = null;
 let boardHintEl = null;
+// Issue #722: stale-data banner state. Each board-family view mounts its own
+// persistent .board-ratelimit-banner element (Factory in mountBoardChrome,
+// Flow in mountFlowChrome); syncRateLimitBanners toggles both from the latest
+// /api/board payload's rate_limited_until field. rateLimitBannerTimer re-checks
+// the deadline so the banner disappears on its own once the window passes.
+let boardRateLimitBannerEl = null;
+let rateLimitBannerTimer = null;
 let boardPlanTaskBtn = null;
 let boardPreReleaseAuditBtn = null;
 let boardNewIssueBtn = null;
@@ -2727,6 +2734,78 @@ function revertBoardFilterChange(prev) {
   applyBoardFilters();
 }
 
+// ── rate-limit stale-data banner (issue #722) ──
+//
+// While the hub is GitHub API rate-limited, board sweeps pause and both
+// board-family views show cached data. The hub reports the active window as
+// rate_limited_until (RFC3339) on GET /api/board; these helpers render a
+// persistent, non-blocking banner in the Factory and Flow views until the
+// deadline passes, a later payload omits the field, or the user dismisses
+// the banner for this session.
+
+// sessionStorage key remembering the deadline the user dismissed; a later
+// (extended) deadline shows the banner again.
+const RATELIMIT_BANNER_DISMISS_KEY = "piworkbench.rateLimitBannerDismissed";
+
+// rateLimitDeadlineMs parses a payload's rate_limited_until into epoch ms,
+// returning 0 when absent, unparseable, or already in the past (an expired
+// window is no longer "active", so the banner hides without a refetch).
+function rateLimitDeadlineMs(data) {
+  const raw = data && typeof data.rate_limited_until === "string" ? data.rate_limited_until : null;
+  if (!raw) return 0;
+  const t = Date.parse(raw);
+  return Number.isFinite(t) && t > Date.now() ? t : 0;
+}
+
+function hideRateLimitBanners() {
+  if (rateLimitBannerTimer) { clearTimeout(rateLimitBannerTimer); rateLimitBannerTimer = null; }
+  for (const bannerEl of [boardRateLimitBannerEl, flowRateLimitBannerEl]) {
+    if (!bannerEl) continue;
+    bannerEl.hidden = true;
+    bannerEl.textContent = "";
+  }
+}
+
+// syncRateLimitBanners is the single show/hide driver for both views' banners
+// (issue #722): called on every Factory/Flow repaint with the latest payload.
+// A future rate_limited_until renders the "showing cached board state"
+// banner (deadline in the viewer's local time, dismissible for this session);
+// anything else — field omitted, past deadline, dismissed — hides it. The
+// armed timer re-syncs when the deadline lapses so the banner clears itself
+// even without a new payload.
+function syncRateLimitBanners(data) {
+  if (rateLimitBannerTimer) { clearTimeout(rateLimitBannerTimer); rateLimitBannerTimer = null; }
+  const deadline = rateLimitDeadlineMs(data);
+  if (!deadline) { hideRateLimitBanners(); return; }
+  let dismissed = null;
+  try { dismissed = sessionStorage.getItem(RATELIMIT_BANNER_DISMISS_KEY); } catch (_) { /* private mode: no persistence */ }
+  if (dismissed === String(deadline)) { hideRateLimitBanners(); return; }
+  const when = new Date(deadline).toLocaleString();
+  for (const bannerEl of [boardRateLimitBannerEl, flowRateLimitBannerEl]) {
+    if (!bannerEl) continue;
+    bannerEl.hidden = false;
+    bannerEl.textContent = "";
+    bannerEl.append(el("span", "board-ratelimit-text", `GitHub API rate-limited until ${when} — showing cached board state`));
+    const dismiss = el("button", "board-ratelimit-dismiss", "\u00d7");
+    dismiss.type = "button";
+    dismiss.title = "Dismiss for this session";
+    dismiss.onclick = () => {
+      try { sessionStorage.setItem(RATELIMIT_BANNER_DISMISS_KEY, String(deadline)); } catch (_) { /* non-persistent session */ }
+      hideRateLimitBanners();
+    };
+    bannerEl.append(dismiss);
+  }
+  // Re-sync when the deadline lapses (the +50ms margin keeps the re-check
+  // just past the boundary). unref() keeps node-based UI tests from waiting
+  // on the timer at process end; browsers ignore it.
+  const timer = setTimeout(() => {
+    rateLimitBannerTimer = null;
+    syncRateLimitBanners(lastBoardData);
+  }, Math.max(deadline - Date.now(), 0) + 50);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  rateLimitBannerTimer = timer;
+}
+
 // mountBoardChrome builds the persistent board structure once (issue #271):
 // the head (title, standalone toggle, GitHub hint, write controls), the
 // filter bar (State/Repo/Sort selects, search input, Clear button) with its
@@ -2745,9 +2824,13 @@ function mountBoardChrome(box) {
   boardHintEl = el("span", "board-hint", "GitHub not configured — issue/PR/checks shown from local meta only");
   boardHintEl.hidden = true;
   head.append(boardTitleEl, boardStandaloneToggleEl, boardHintEl);
+  // Issue #722: persistent rate-limit stale-data banner (hidden until the
+  // latest payload carries a future rate_limited_until; syncRateLimitBanners).
+  boardRateLimitBannerEl = el("div", "board-ratelimit-banner");
+  boardRateLimitBannerEl.hidden = true;
+  box.append(head, boardRateLimitBannerEl);
   boardActionsCanWrite = canWriteGitHub;
   if (canWriteGitHub) appendBoardHeadActions(head);
-  box.append(head);
 
   const filterBar = el("div", "board-filters");
   const stateWrap = el("label", "board-filter-item");
@@ -2928,6 +3011,9 @@ function updateBoardChrome(data) {
     ? "Hide standalone interactive / release-draft / analyst cards"
     : "Show standalone interactive / release-draft / analyst cards";
   boardHintEl.hidden = !!(data && data.github_configured);
+  // Issue #722: keep the rate-limit stale-data banner in sync with the
+  // latest payload (hidden automatically once the deadline passes).
+  syncRateLimitBanners(data);
   // Auth resolution can flip write access after the first mount; rebuild the
   // head's write controls in place when it does (issue #271).
   if (canWriteGitHub !== boardActionsCanWrite) {

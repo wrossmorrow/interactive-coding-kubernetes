@@ -133,6 +133,15 @@ type boardResponse struct {
 	// the Flow view stays a single fetch. Omitted when the store is
 	// unconfigured or nothing has been recorded yet.
 	Deployments map[string][]DeploymentSummary `json:"deployments,omitempty"`
+	// RateLimitedUntil is the RFC3339 GitHub API rate-limit reset deadline
+	// while a rate-limit window is active (issue #722): the UI shows a
+	// stale-data banner and board sweeps are paused until it passes. On the
+	// poller path it is TaskWatcher's effective deadline; on the --role=web
+	// read path it is the max of the visible repos' persisted
+	// repos.rate_limited_until rows (narrowed by repo= like the other
+	// repo-keyed payloads). Omitted entirely when no active rate limit —
+	// older consumers and non-GitHub mode see no new key.
+	RateLimitedUntil string `json:"rate_limited_until,omitempty"`
 }
 
 // ---------- Watcher-internal cache shapes ----------

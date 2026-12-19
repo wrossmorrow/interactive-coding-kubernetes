@@ -2277,6 +2277,115 @@ test("factory board degrades GitHub fields when github_configured is false", asy
   assert.ok(!text.includes("checks pass"), "no GitHub checks without a configured GitHub");
 });
 
+// ── rate-limit stale-data banner (issue #722) ──
+
+// rateLimitBoardResponse builds a /api/board payload whose optional
+// rate_limited_until field drives the Factory/Flow stale-data banner.
+function rateLimitBoardResponse(untilIso) {
+  return {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [],
+    ...(untilIso ? { rate_limited_until: untilIso } : {}),
+  };
+}
+
+function rateLimitBannerIn(root) {
+  return findChildrenByClass(root, "board-ratelimit-banner")[0] || null;
+}
+
+test("factory shows the rate-limit stale-data banner while rate_limited_until is in the future", async () => {
+  const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const env = await bootApp({ boardResponse: rateLimitBoardResponse(until) });
+  env.element("#view-factory").click();
+  await waitFor(() => {
+    const b = rateLimitBannerIn(env.element("#board"));
+    return b && b.hidden === false;
+  }, { what: "factory banner visible" });
+  const banner = rateLimitBannerIn(env.element("#board"));
+  const text = textTree(banner);
+  assert.ok(text.includes("GitHub API rate-limited until"), text);
+  assert.ok(text.includes("showing cached board state"), text);
+  assert.ok(text.includes(new Date(Date.parse(until)).toLocaleString()), `deadline rendered in local time: ${text}`);
+  assert.ok(findChildrenByClass(banner, "board-ratelimit-dismiss").length === 1, "banner carries a dismiss button");
+});
+
+test("factory keeps the rate-limit banner hidden when the payload omits rate_limited_until", async () => {
+  const env = await bootApp({ boardResponse: rateLimitBoardResponse(null) });
+  env.element("#view-factory").click();
+  await waitFor(() => rateLimitBannerIn(env.element("#board")) !== null, { what: "banner mounted" });
+  const banner = rateLimitBannerIn(env.element("#board"));
+  assert.ok(banner, "banner element is mounted (hidden) even without the field");
+  assert.equal(banner.hidden, true, "banner hidden when no rate limit is active");
+});
+
+test("the factory rate-limit banner hides when a later payload clears the deadline", async () => {
+  const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const env = await bootApp({ boardResponse: rateLimitBoardResponse(until) });
+  env.element("#view-factory").click();
+  await waitFor(() => {
+    const b = rateLimitBannerIn(env.element("#board"));
+    return b && b.hidden === false;
+  }, { what: "banner visible" });
+  // The hub's window reset: a later payload omits rate_limited_until.
+  env.setBoardResponse(rateLimitBoardResponse(null));
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:05Z" } });
+  await waitFor(() => {
+    const b = rateLimitBannerIn(env.element("#board"));
+    return b && b.hidden === true;
+  }, { what: "banner cleared by later payload" });
+});
+
+test("the factory rate-limit banner dismisses for the session and stays dismissed across refetches", async () => {
+  const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const env = await bootApp({ boardResponse: rateLimitBoardResponse(until) });
+  env.element("#view-factory").click();
+  await waitFor(() => {
+    const b = rateLimitBannerIn(env.element("#board"));
+    return b && b.hidden === false;
+  }, { what: "banner visible" });
+  const banner = rateLimitBannerIn(env.element("#board"));
+  findChildrenByClass(banner, "board-ratelimit-dismiss")[0].click();
+  assert.equal(banner.hidden, true, "dismiss button hides the banner");
+  // A later refetch under the SAME still-active deadline must not resurrect it.
+  env.fireHubEvent({ type: "session_updated", session: { ...baseMeta, updated_at: "2025-01-03T00:00:05Z" } });
+  await waitFor(() => env.boardCalls() >= 2, { what: "debounced refetch" });
+  assert.equal(rateLimitBannerIn(env.element("#board")).hidden, true, "dismissal persists for the session");
+  assert.equal(env.sessionStorage.get("piworkbench.rateLimitBannerDismissed"), String(Date.parse(until)), "dismissal keyed by deadline");
+});
+
+test("the factory rate-limit banner auto-clears when the deadline passes without a refetch", async () => {
+  const until = new Date(Date.now() + 120).toISOString();
+  const env = await bootApp({ boardResponse: rateLimitBoardResponse(until) });
+  env.element("#view-factory").click();
+  await waitFor(() => {
+    const b = rateLimitBannerIn(env.element("#board"));
+    return b && b.hidden === false;
+  }, { what: "banner visible" });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(rateLimitBannerIn(env.element("#board")).hidden, true, "banner hidden after the window lapsed");
+});
+
+test("flow shows the rate-limit stale-data banner while rate_limited_until is in the future", async () => {
+  const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const env = await bootApp({ storedView: "flow", boardResponse: rateLimitBoardResponse(until) });
+  await waitFor(() => {
+    const b = rateLimitBannerIn(env.element("#flow-view"));
+    return b && b.hidden === false;
+  }, { what: "flow banner visible" });
+  const text = textTree(env.element("#flow-view"));
+  assert.ok(text.includes("GitHub API rate-limited until"), text);
+  assert.ok(text.includes("showing cached board state"), text);
+});
+
+test("flow keeps the rate-limit banner hidden when the payload omits rate_limited_until", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: rateLimitBoardResponse(null) });
+  await waitFor(() => rateLimitBannerIn(env.element("#flow-view")) !== null, { what: "flow banner mounted" });
+  const banner = rateLimitBannerIn(env.element("#flow-view"));
+  assert.ok(banner, "banner element is mounted (hidden) even without the field");
+  assert.equal(banner.hidden, true, "banner hidden when no rate limit is active");
+});
+
 test("session_updated refetches the board (debounced) only while the factory view is open", async () => {
   const env = await bootApp({ boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [] } });
   env.element("#view-factory").click();

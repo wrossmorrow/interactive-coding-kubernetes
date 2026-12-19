@@ -604,6 +604,21 @@ button, input, select { font: inherit; color: inherit; }
 .board-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .board-title { font-weight: 700; color: var(--accent); font-size: 15px; }
 .board-hint { color: var(--warning); font-size: 12px; }
+/* Issue #722: persistent rate-limit stale-data banner (Factory + Flow). */
+.board-ratelimit-banner {
+  display: flex; align-items: baseline; gap: 8px;
+  border: 1px solid var(--warning); border-radius: 8px;
+  background: var(--bgElevated); padding: 6px 10px;
+  color: var(--warning); font-size: 12px;
+}
+.board-ratelimit-banner[hidden] { display: none; }
+.board-ratelimit-text { flex: 1; }
+.board-ratelimit-dismiss {
+  margin-left: auto; background: none; cursor: pointer;
+  border: 1px solid var(--borderMuted); border-radius: 5px;
+  color: var(--muted); font-size: 12px; line-height: 1.2; padding: 1px 7px;
+}
+.board-ratelimit-dismiss:hover { color: var(--fg); border-color: var(--border); }
 .board-empty { color: var(--dim); }
 .board-error {
   border: 1px dashed var(--border); border-radius: 8px; padding: 14px;

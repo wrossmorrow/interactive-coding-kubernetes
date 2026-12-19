@@ -117,6 +117,13 @@ type TaskWatcher struct {
 	// rate-limit reset deadline observed from a 403/429 response (max of all
 	// observed deadlines; zero = not rate limited).
 	rateLimitedUntil time.Time
+	// repoRateLimits records the per-repo persisted rate-limit deadlines
+	// (repos.rate_limited_until rows) applied from store snapshots, active
+	// (future) deadlines only, max per repo. Unlike the live poller's global
+	// rateLimitedUntil it carries repo attribution, so GET /api/board can
+	// report the deadline for the visible (or repo=-filtered) repos only
+	// (issue #722). Populated by applyBoardSnapshotLocked; guard with mu.
+	repoRateLimits map[string]time.Time
 	// rateLimitDeadlineRepos is the repo set whose rows already carry the
 	// persisted rate-limit deadline (last ExtendRepoRateLimits batch). The 429
 	// path persists only when the deadline moved or a repo not yet in this set
@@ -466,6 +473,43 @@ func (w *TaskWatcher) TagsByRepo() map[string][]BoardRelease {
 		cp := make([]BoardRelease, len(tags))
 		copy(cp, tags)
 		out[repo] = cp
+	}
+	return out
+}
+
+// RateLimitedUntil returns the watcher's effective GitHub API rate-limit
+// deadline (issue #722): the max reset observed from 403/429 responses,
+// re-imported from the store's rate_limited_until rows on hydration. The
+// zero time means no active rate limit; an already-past deadline reports
+// zero so callers never surface a stale window. Guarded by mu.
+func (w *TaskWatcher) RateLimitedUntil() time.Time {
+	if w == nil {
+		return time.Time{}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.rateLimitedUntil.After(time.Now()) {
+		return time.Time{}
+	}
+	return w.rateLimitedUntil
+}
+
+// RepoRateLimits returns a copy of the per-repo active rate-limit deadlines
+// applied from store snapshots (issue #722): only repos whose persisted
+// rate_limited_until row is still in the future, keyed by repo. The live
+// poller path cannot attribute 429s per repo, so this map is fed exclusively
+// by applyBoardSnapshotLocked — on the --role=web read path it backs the
+// board payload's rate_limited_until with the max across visible repos.
+// Returns an empty (non-nil) map when nothing is rate limited.
+func (w *TaskWatcher) RepoRateLimits() map[string]time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := time.Now()
+	out := make(map[string]time.Time, len(w.repoRateLimits))
+	for repo, until := range w.repoRateLimits {
+		if until.After(now) {
+			out[repo] = until
+		}
 	}
 	return out
 }
