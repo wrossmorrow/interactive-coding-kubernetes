@@ -1412,3 +1412,42 @@ func TestBoardCacheWebhookWriteThroughKeepsPersistedETags(t *testing.T) {
 		}
 	}
 }
+
+// TestHydratedTerminalMergedPRSkippedOnRestart verifies that a restarted
+// watcher hydrated from BoardCacheStore with a merged PR whose main-branch
+// push build already completed cleanly skips FetchPull, FetchPullFiles, and
+// FetchActionsRuns on its first PollOnce instead of re-polling history.
+func TestHydratedTerminalMergedPRSkippedOnRestart(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	seedBoardMeta(t, store, boardCacheMeta())
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner})
+	shared := state.NewMemoryBoardCacheStore()
+	ctx := context.Background()
+
+	// Seed shared cache via watcher A (merged PR #9 + passing push run on m1).
+	fa := newFakeBoardFetcher()
+	seedBoardCacheFetcher(fa)
+	fa.policies["o/r"] = &hub.AutomergePolicy{}
+	fa.files["o/r#9"] = []string{"a.go"}
+	fa.runs["o/r#m1"] = []hub.ActionsRunInfo{{Name: "ci", Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:00:00Z"}}
+	wa := hub.NewTaskWatcher(srv, fa, 0, hub.WithBoardCache(shared))
+	wa.PollOnce(ctx)
+
+	// Restarted watcher B hydrates from shared cache and polls once.
+	fb := newFakeBoardFetcher()
+	seedBoardCacheFetcher(fb)
+	fb.policies["o/r"] = &hub.AutomergePolicy{}
+	fb.runs["o/r#m1"] = []hub.ActionsRunInfo{{Name: "ci", Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:00:00Z"}}
+	wb := hub.NewTaskWatcher(srv, fb, 0, hub.WithBoardCache(shared))
+	wb.PollOnce(ctx)
+
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	for _, k := range []string{"pull:o/r#9", "files:o/r#9", "runs:o/r#m1"} {
+		if n := fb.calls[k]; n != 0 {
+			t.Fatalf("restarted watcher called %s %d times on hydrated terminal merged PR, want 0", k, n)
+		}
+	}
+}
