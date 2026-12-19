@@ -163,7 +163,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardActionFailWhen = null, boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, boardPageResolver = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardActionFailWhen = null, boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
@@ -381,10 +381,20 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (flushGate) await flushGate.promise;
       return ok({ flushed: true });
     }
-    if (url === "/api/board") {
+    if (url.split("?")[0] === "/api/board") {
       if (boardGate) await boardGate.promise;
       const status = boardStatusOverride != null ? boardStatusOverride : boardStatus;
       if (status !== 200) return { ok: false, status, statusText: "Unavailable", json: async () => ({ success: false, error: boardFailMsg || "board unavailable" }) };
+      // Pagination-aware override (issue #711 tests): the resolver receives
+      // the full URL (query included) and returns a page payload, a
+      // {__fail: status} sentinel, or null to fall through to boardResponse.
+      if (boardPageResolver) {
+        const paged = boardPageResolver(url);
+        if (paged != null) {
+          if (paged.__fail) return { ok: false, status: paged.__fail, statusText: "Unavailable", json: async () => ({ success: false, error: "board unavailable" }) };
+          return ok(paged);
+        }
+      }
       if (pendingClosedBoard) {
         const closed = pendingClosedBoard;
         pendingClosedBoard = null;
@@ -582,7 +592,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     fireHashChange() {
       if (typeof fakeWindow.onhashchange === "function") fakeWindow.onhashchange();
     },
-    boardCalls() { return calls.filter((c) => c.url === "/api/board").length; },
+    boardCalls() { return calls.filter((c) => c.url.split("?")[0] === "/api/board").length; },
     k8sEventsCalls() { return calls.filter((c) => c.url.startsWith("/api/k8s-events")); },
     setBoardStatus(status) { boardStatusOverride = status; },
     // Swap the /api/board payload mid-test (transient hub cache-rebuild
@@ -6116,6 +6126,124 @@ test("persisted filters are restored on a fresh board render", async () => {
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "re-rendered state select" });
   assert.equal(findChildrenByClass(env.element("#board"), "board-filter-state")[0].value, "backlog", "persisted state survives re-render");
   assert.equal(boardCardEls(env).length, 1);
+});
+
+// ── server-side board pagination / filtering (issue #711) ──
+
+const pageCard = (repo, n) => ({
+  repo,
+  issue_number: n,
+  issue: { number: n, title: `Task ${n}`, state: "open", closed_at: "", labels: [], html_url: `https://github.com/${repo}/issues/${n}` },
+  pr_number: 0,
+  pr: null,
+  checks: [],
+  main_build: null,
+  policy: null,
+  sessions: [],
+  stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+});
+
+const boardUrlCalls = (env) => env.calls.filter((c) => c.url.split("?")[0] === "/api/board");
+const boardQuery = (url) => new URL(url, "http://local").searchParams;
+const loadMoreButtons = (env) => findChildrenByClass(env.element("#board"), "board-load-more");
+
+test("factory board with the active state filter requests state=open&limit=50&offset=0", async () => {
+  const env = await bootApp({ storedView: "factory", boardFilters: { state: "active", repo: "all", search: "" }, boardResponse: boardFilterCardsResponse() });
+  await waitFor(() => boardCardEls(env).length === 2, { what: "active cards" });
+  const call = boardUrlCalls(env).find((c) => c.url.includes("?"));
+  assert.ok(call, "board fetch carried query params");
+  const q = boardQuery(call.url);
+  assert.equal(q.get("state"), "open", "active maps to state=open");
+  assert.equal(q.get("limit"), "50");
+  assert.equal(q.get("offset"), "0");
+  assert.equal(q.get("repo"), null, "no repo param when the repo filter is 'all'");
+});
+
+test("factory board repo filter is sent as an encoded repo= query param", async () => {
+  const env = await bootApp({ storedView: "factory", boardFilters: { state: "all", repo: "owner/x", search: "" }, boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("owner/x", 1), boardFilterClosedCard] } });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "repo-filtered cards" });
+  const call = boardUrlCalls(env).find((c) => c.url.includes("?"));
+  assert.ok(call, "board fetch carried query params");
+  assert.ok(call.url.includes("repo=owner%2Fx"), `expected encoded repo param, got ${call.url}`);
+  assert.equal(boardQuery(call.url).get("limit"), "50");
+  assert.equal(boardQuery(call.url).get("offset"), "0");
+});
+
+test("flow view requests its selected repo and no state/limit params", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("owner/x", 1)] } });
+  vm.runInContext('flowState.repo = "owner/x";', env.context);
+  await vm.runInContext("loadBoard()", env.context);
+  const calls = boardUrlCalls(env);
+  const call = calls[calls.length - 1];
+  const q = boardQuery(call.url);
+  assert.equal(q.get("repo"), "owner/x");
+  assert.equal(q.get("state"), null, "flow passes no state param");
+  assert.equal(q.get("limit"), null, "flow passes no limit param");
+  assert.equal(q.get("offset"), null, "flow passes no offset param");
+});
+
+test("Load more appends the next server page and a filter change resets to page 1", async () => {
+  const page1 = Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1));
+  const page2 = Array.from({ length: 10 }, (_, i) => pageCard("alpha/repo", i + 51));
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page1, total_cards: 60, has_more: true };
+      if (q.get("offset") === "50") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: page2, total_cards: 60, has_more: false };
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 50 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+
+  loadMoreButtons(env)[0].click();
+  await waitFor(() => boardCardEls(env).length === 60, { what: "appended cards" });
+  let calls = boardUrlCalls(env);
+  assert.equal(boardQuery(calls[calls.length - 1].url).get("offset"), "50", "Load more fetched offset=50");
+  const keys = vm.runInContext("lastBoardData.cards.map((c) => cardKey(c))", env.context);
+  assert.equal(new Set(keys).size, 60, "no duplicated cards after appending");
+  assert.equal(loadMoreButtons(env).length, 0, "Load more hidden once the last page is loaded");
+
+  // A state change resets pagination: page 1 (offset=0) is re-fetched and
+  // replaces the accumulated two-page list.
+  const callsBefore = boardUrlCalls(env).length;
+  const { state } = filterBarSelects(env);
+  state.value = "active";
+  state._fire("change");
+  await waitFor(() => boardCardEls(env).length === 50, { what: "page 1 after reset" });
+  calls = boardUrlCalls(env);
+  const last = calls[calls.length - 1];
+  assert.equal(boardQuery(last.url).get("offset"), "0", "filter change reset to offset=0");
+  assert.equal(boardQuery(last.url).get("state"), "open", "reset fetch carried the new state filter");
+  assert.ok(calls.slice(callsBefore).every((c) => boardQuery(c.url).get("offset") !== "50"), "no page 2 re-fetch after the reset");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more reappears for the fresh single page");
+});
+
+test("header count uses total_cards while a server-side filter is active", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardFilters: { state: "active", repo: "all", search: "" },
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: Array.from({ length: 50 }, (_, i) => pageCard("alpha/repo", i + 1)), total_cards: 120, has_more: true },
+  });
+  await waitFor(() => boardCardEls(env).length === 50, { what: "page cards" });
+  assert.equal(boardTitle(env), "factory — 50 of 120 tasks", "total_cards drives the count, not the page length");
+});
+
+test("failed Load more fetch keeps the existing list mounted", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("offset") === "0") return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("alpha/repo", 2)], total_cards: 4, has_more: true };
+      return { __fail: 500 };
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 2 && loadMoreButtons(env).length === 1, { what: "first page + Load more" });
+  loadMoreButtons(env)[0].click();
+  await new Promise((r) => setTimeout(r, 60)); // let the failed fetch settle
+  assert.equal(boardCardEls(env).length, 2, "existing cards stay mounted after a failed page fetch");
+  assert.equal(loadMoreButtons(env).length, 1, "Load more stays available for a retry");
+  assert.ok(!textTree(env.element("#board")).includes("Board unavailable"), "no board error state on a failed page");
 });
 
 // ── in-place board repaints (issue #271) ──

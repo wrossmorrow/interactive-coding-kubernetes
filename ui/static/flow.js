@@ -1064,12 +1064,13 @@ function mountFlowChrome(box) {
   const repoWrap = el("label", "board-filter-item");
   repoWrap.append(el("span", "board-filter-label", "Repo"));
   flowRepoSel = el("select", "board-filter-repo");
-  // "all" resolves to the most recently active repo; changing either select
-  // re-renders without a refetch.
+  // "all" resolves to the most recently active repo. Changing the repo
+  // re-fetches (repo= is a server-side filter, issue #711); changing the
+  // window/sort selects re-renders without a refetch.
   flowRepoSel.onchange = () => {
     flowState.repo = flowRepoSel.value;
     store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
-    renderFlow(lastBoardData);
+    void loadBoard();
   };
   repoWrap.append(flowRepoSel);
   const winWrap = el("label", "board-filter-item");

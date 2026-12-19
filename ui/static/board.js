@@ -2554,11 +2554,19 @@ async function openSubmitIssueModal(sessionId, fallbackRepo) {
 
 function boardHeaderTitle() {
   const allCards = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+  // Issue #711: while a server-side filter (repo=/state=open|closed) is in
+  // effect the payload is one page of the match set, so total_cards — not
+  // the page length — carries the counts.
+  const serverTotal = (boardServerFilterActive() && lastBoardData && typeof lastBoardData.total_cards === "number")
+    ? lastBoardData.total_cards
+    : null;
   const pipelineCards = allCards.filter(isPipelineCard);
   const base = showStandaloneCards ? allCards : pipelineCards;
   const filtered = base.filter(matchBoardFilters);
   if (boardFiltersActive()) {
-    return `factory — ${filtered.length} of ${base.length} task${base.length === 1 ? "" : "s"}`;
+    const total = serverTotal != null ? serverTotal : base.length;
+    const matched = serverTotal != null ? Math.min(filtered.length, serverTotal) : filtered.length;
+    return `factory — ${matched} of ${total} task${total === 1 ? "" : "s"}`;
   }
   // Board header count: standalone-revealed view shows the pipeline split of
   // the total ("X of Y tasks"); otherwise the visible count ("X tasks").
@@ -2603,9 +2611,17 @@ function populateBoardCards(container) {
   container.textContent = "";
   if (!sorted.length) {
     container.append(el("div", "board-empty dim", boardEmptyMessage()));
-    return;
+  } else {
+    for (const card of sorted) container.append(renderBoardCard(card));
   }
-  for (const card of sorted) container.append(renderBoardCard(card));
+  // "Load more" (issue #711): appended below the cards whenever the
+  // accumulated Factory pages do not cover the full server-side match set.
+  if (boardPageState.hasMore && currentView() === VIEWS.FACTORY) {
+    const more = el("button", "btn board-load-more", "Load more");
+    more.type = "button";
+    more.onclick = () => { void loadMoreBoardCards(); };
+    container.append(more);
+  }
 }
 
 function applyBoardFilters() {
@@ -2668,7 +2684,12 @@ function mountBoardChrome(box) {
   boardStateSel.addEventListener("change", () => {
     boardFilters.state = boardStateSel.value;
     saveBoardFilters();
+    // Issue #711: the state partition and pagination reset together —
+    // repaint from the current payload immediately, then re-fetch page 1
+    // to replace the accumulated list under the new server-side filter.
+    resetBoardPagination();
     applyBoardFilters();
+    void loadBoard();
   });
   stateWrap.append(boardStateSel);
   const repoWrap = el("label", "board-filter-item");
@@ -2677,7 +2698,11 @@ function mountBoardChrome(box) {
   boardRepoSel.addEventListener("change", () => {
     boardFilters.repo = boardRepoSel.value;
     saveBoardFilters();
+    // Issue #711: repo= is a server-side filter; repaint from the current
+    // payload, then reset pagination and re-fetch page 1.
+    resetBoardPagination();
     applyBoardFilters();
+    void loadBoard();
   });
   repoWrap.append(boardRepoSel);
   const sortWrap = el("label", "board-filter-item");
@@ -2717,7 +2742,11 @@ function mountBoardChrome(box) {
     boardRepoSel.value = "all";
     boardSortSel.value = "default";
     boardSearchInput.value = "";
+    // Issue #711: resetting the filters may drop server-side params —
+    // repaint from the current payload, then reset pagination and re-fetch.
+    resetBoardPagination();
     applyBoardFilters();
+    void loadBoard();
   };
   filterBar.append(stateWrap, repoWrap, sortWrap, boardSearchInput, boardClearBtn);
   box.append(filterBar);
@@ -2837,14 +2866,129 @@ function renderBoard(data) {
   applyBoardFilters();
 }
 
+// ── server-side pagination / filtering (issue #711) ──────────────────────
+// The Factory board fetches GET /api/board in pages: repo=/state= filters
+// narrow the match set server-side, limit/offset page it (BOARD_PAGE_LIMIT),
+// and total_cards/has_more drive the header counts and the "Load more"
+// button. The Flow view only narrows by its selected repo — it renders the
+// full historical set for that repo, so it passes no state/limit.
+
+const BOARD_PAGE_LIMIT = 50;
+
+// Pagination state for the accumulated Factory board payload: nextOffset is
+// the offset of the next un-fetched page (== accumulated card count),
+// pagesLoaded is how many pages are accumulated (SSE-driven refreshes
+// re-fetch all of them so the list stays complete), hasMore mirrors the
+// server's has_more.
+let boardPageState = { nextOffset: 0, pagesLoaded: 1, hasMore: false };
+let boardLoadMoreInFlight = false;
+
+// boardServerFilterActive reports whether the current Factory filters push a
+// repo=/state= param into GET /api/board. The finer state buckets
+// (backlog/in-review/needs-human/archived) and search stay client-side in
+// matchBoardFilters, so they never activate the server-side filter.
+function boardServerFilterActive() {
+  return boardFilters.repo !== "all"
+    || boardFilters.state === "active"
+    || boardFilters.state === "closed";
+}
+
+function resetBoardPagination() {
+  boardPageState = { nextOffset: 0, pagesLoaded: 1, hasMore: false };
+}
+
+// boardFetchUrl builds the GET /api/board URL for the active board-family
+// view: repo (+ open/closed partition + limit/offset page) for Factory,
+// repo only for Flow.
+function boardFetchUrl(offset) {
+  const parts = [];
+  if (currentView() === VIEWS.FLOW) {
+    if (flowState.repo !== "all") parts.push(`repo=${encodeURIComponent(flowState.repo)}`);
+  } else {
+    if (boardFilters.repo !== "all") parts.push(`repo=${encodeURIComponent(boardFilters.repo)}`);
+    if (boardFilters.state === "active") parts.push("state=open");
+    else if (boardFilters.state === "closed") parts.push("state=closed");
+    parts.push(`limit=${BOARD_PAGE_LIMIT}`, `offset=${offset || 0}`);
+  }
+  return parts.length ? `/api/board?${parts.join("&")}` : "/api/board";
+}
+
+async function fetchBoardPage(offset) {
+  const r = await fetch(boardFetchUrl(offset));
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return await r.json();
+}
+
+// applyBoardPages merges fetched pages into one payload and syncs the
+// pagination state, then renders the active view. The server pages by
+// offset, so the pages are disjoint by contract and are concatenated as-is.
+function applyBoardPages(pages) {
+  const base = pages[0] && typeof pages[0] === "object" ? pages[0] : {};
+  const cards = [];
+  let hasMore = false;
+  let total = null;
+  for (const page of pages) {
+    if (!page || typeof page !== "object") continue;
+    if (Array.isArray(page.cards)) cards.push(...page.cards);
+    if (typeof page.total_cards === "number") total = page.total_cards;
+    hasMore = !!page.has_more;
+  }
+  boardPageState = { nextOffset: cards.length, pagesLoaded: pages.length, hasMore };
+  renderActiveBoardView({ ...base, cards, total_cards: total != null ? total : cards.length, has_more: hasMore });
+}
+
 async function loadBoard() {
   if (!isBoardFamilyView()) return;
   try {
-    const r = await fetch("/api/board");
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    renderActiveBoardView(await r.json());
+    if (currentView() === VIEWS.FLOW) {
+      // Flow renders the full historical set for its repo: no state/limit.
+      const r = await fetch(boardFetchUrl(0));
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      renderActiveBoardView(await r.json());
+      return;
+    }
+    // Factory: fetch page 1 plus enough further pages to cover the
+    // previously accumulated pages, so an SSE-driven repaint keeps the
+    // whole loaded set without duplicating cards.
+    const pages = [await fetchBoardPage(0)];
+    for (let p = 1; p < boardPageState.pagesLoaded; p++) {
+      pages.push(await fetchBoardPage(p * BOARD_PAGE_LIMIT));
+    }
+    applyBoardPages(pages);
   } catch (e) {
     (currentView() === VIEWS.FLOW ? renderFlowError : renderBoardError)(e);
+  }
+}
+
+// loadMoreBoardCards appends the next server page (offset == accumulated
+// card count). A failed page fetch keeps the existing list mounted (the
+// fail-open pattern of renderBoardError) — only a successful page re-renders.
+async function loadMoreBoardCards() {
+  if (boardLoadMoreInFlight || !boardPageState.hasMore) return;
+  boardLoadMoreInFlight = true;
+  try {
+    const page = await fetchBoardPage(boardPageState.nextOffset);
+    const current = lastBoardData && Array.isArray(lastBoardData.cards) ? lastBoardData.cards : [];
+    const appended = page && Array.isArray(page.cards) ? page.cards : [];
+    const total = page && typeof page.total_cards === "number"
+      ? page.total_cards
+      : (lastBoardData && typeof lastBoardData.total_cards === "number" ? lastBoardData.total_cards : null);
+    lastBoardData = {
+      ...(lastBoardData || {}),
+      cards: current.concat(appended),
+      total_cards: total != null ? total : current.length + appended.length,
+      has_more: !!(page && page.has_more),
+    };
+    boardPageState = {
+      nextOffset: lastBoardData.cards.length,
+      pagesLoaded: boardPageState.pagesLoaded + 1,
+      hasMore: !!(page && page.has_more),
+    };
+    applyBoardFilters();
+  } catch (_) {
+    // Fail open (issue #711): keep the accumulated list mounted.
+  } finally {
+    boardLoadMoreInFlight = false;
   }
 }
 
