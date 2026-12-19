@@ -38,6 +38,7 @@ type authzFakeGitHub struct {
 	calls    map[string]int
 	status   int
 	permBody string
+	headers  map[string]string
 	delay    time.Duration
 }
 
@@ -49,11 +50,21 @@ func newAuthzFakeGitHub(t *testing.T) *authzFakeGitHub {
 		f.mu.Lock()
 		f.calls[r.URL.Path]++
 		status, body, delay := f.status, f.permBody, f.delay
+		var hdrs map[string]string
+		if len(f.headers) > 0 {
+			hdrs = make(map[string]string, len(f.headers))
+			for k, v := range f.headers {
+				hdrs[k] = v
+			}
+		}
 		f.mu.Unlock()
 		if delay > 0 {
 			time.Sleep(delay)
 		}
 		w.Header().Set("Content-Type", "application/json")
+		for k, v := range hdrs {
+			w.Header().Set(k, v)
+		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	})
@@ -405,5 +416,58 @@ func TestAuthzDefaultBaseURL(t *testing.T) {
 	if hub.DefaultAuthzTTL <= hub.DefaultAuthzNegativeTTL {
 		t.Fatalf("DefaultAuthzTTL (%v) should exceed DefaultAuthzNegativeTTL (%v)",
 			hub.DefaultAuthzTTL, hub.DefaultAuthzNegativeTTL)
+	}
+}
+
+func TestAuthzGitHubRateLimitServesStaleAndColdFailsClosed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		headers map[string]string
+	}{
+		{name: "403 remaining zero", status: http.StatusForbidden, body: `{"message":"forbidden"}`, headers: map[string]string{"X-RateLimit-Remaining": "0"}},
+		{name: "403 rate limit message", status: http.StatusForbidden, body: `{"message":"API rate limit exceeded for installation ID 123"}`},
+		{name: "429", status: http.StatusTooManyRequests, body: `{"message":"slow down"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newAuthzFakeGitHub(t)
+			const ttl = 40 * time.Millisecond
+			const negTTL = 80 * time.Millisecond
+			a := hub.NewGitHubRepoAuthorizer(&authzFakeTokens{token: "ghs_test"}, f.server.URL, ttl, negTTL)
+			const path = "/repos/o/r/collaborators/alice/permission"
+
+			// Seed a positive cached grant for alice.
+			f.mu.Lock()
+			f.status, f.permBody, f.headers = http.StatusOK, `{"permission":"write"}`, nil
+			f.mu.Unlock()
+			if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermWrite || !ok {
+				t.Fatalf("seed AuthorizeRepo = (%v, %v), want (PermWrite, true)", perm, ok)
+			}
+
+			// Expire the fresh TTL and flip GitHub to rate-limited.
+			time.Sleep(ttl + 20*time.Millisecond)
+			f.mu.Lock()
+			f.status, f.permBody, f.headers = tc.status, tc.body, tc.headers
+			f.mu.Unlock()
+
+			// Warm user gets stale positive grant; repeated call hits negTTL backoff.
+			if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermWrite || !ok {
+				t.Fatalf("stale rate-limited AuthorizeRepo = (%v, %v), want (PermWrite, true)", perm, ok)
+			}
+			if perm, ok := a.AuthorizeRepo(context.Background(), "alice", "o", "r"); perm != hub.PermWrite || !ok {
+				t.Fatalf("backed-off AuthorizeRepo = (%v, %v), want (PermWrite, true)", perm, ok)
+			}
+			if n := f.pathCalls(path); n != 2 {
+				t.Fatalf("alice upstream calls = %d, want 2 (seed + 1 rate-limited refresh)", n)
+			}
+
+			// Cold user with no prior cache entry still fails closed.
+			if perm, ok := a.AuthorizeRepo(context.Background(), "bob", "o", "r"); perm != hub.PermNone || ok {
+				t.Fatalf("cold rate-limited AuthorizeRepo = (%v, %v), want (PermNone, false)", perm, ok)
+			}
+		})
 	}
 }
