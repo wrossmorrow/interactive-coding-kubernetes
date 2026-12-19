@@ -136,14 +136,17 @@ type Config struct {
 	// POST /internal/deployments (issue #496). Empty (default) rejects
 	// every request: the ingest feature is inert until configured.
 	DeploymentIngestToken string
-	// Tasks is the hub-owned planner-draft task store (issues #696/#698):
+	// Tasks is the hub-owned planner-draft task store (issues #696/#697/#698):
 	// first-class planner drafts (lifecycle status, dependency graph,
-	// created-issue linkage). The submit pipeline prefers it over the
-	// transcript draft path for sessions that have tasks (legacy
-	// transcript fallback when a session has none). buildStores always
-	// populates it (MemoryTaskStore without --database-url,
+	// created-issue linkage). Backs both the structured planner-draft MCP
+	// tools (create_draft / update_draft / abandon_draft / list_drafts —
+	// derived per-session planner tokens only) and the task-backed submit
+	// pipeline, which prefers it over the transcript draft path for sessions
+	// that have tasks (legacy transcript fallback when a session has none).
+	// buildStores always populates it (MemoryTaskStore without --database-url,
 	// PostgresTaskStore with); nil is accepted and keeps every task-backed
-	// path inert (zero tasks → the legacy transcript path).
+	// path inert (zero tasks → the legacy transcript path, and the MCP draft
+	// tools answer unavailable).
 	Tasks state.TaskStore
 	// InternalDispatchToken is the dedicated bearer secret accepted on the
 	// internal dispatch endpoints POST /internal/sessions and
@@ -212,9 +215,13 @@ type Server struct {
 	eventsMaxTranscriptBytes int64
 	eventsCompactPartEvery   int
 	mcpTokens                []MCPToken
-	allowedHosts             map[string]bool
-	tokens                   *TokenManager
-	auth                     AuthConfig
+	// tasks is the hub-owned planner-draft task store (issues #696/#697)
+	// backing the MCP planner draft tools (create_draft/update_draft/
+	// abandon_draft/list_drafts); nil leaves them inert.
+	tasks        state.TaskStore
+	allowedHosts map[string]bool
+	tokens       *TokenManager
+	auth         AuthConfig
 
 	// Repo-scope enforcement (issue #583): authorizer + admin allowlist +
 	// the precomputed enforcement flag (false for nil/AllowAllAuthorizer,
@@ -458,6 +465,7 @@ func NewServer(cfg Config) *Server {
 		eventsMaxTranscriptBytes: cfg.EventsMaxTranscriptBytes,
 		eventsCompactPartEvery:   cfg.EventsCompactPartEvery,
 		mcpTokens:                normalizeMCPTokens(cfg.MCPTokens),
+		tasks:                    cfg.Tasks,
 		allowedHosts:             hosts,
 		tokens:                   tm,
 		public:                   public,

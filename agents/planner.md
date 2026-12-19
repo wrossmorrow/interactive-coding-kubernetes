@@ -21,16 +21,23 @@ public repos clone anonymously and need no credentials.
 
 When the session-hub MCP server is registered in this sandbox (planner sessions get one when the hub
 issues an MCP bearer; legacy/default-chart and repo-less planners may not have it — only use tools
-your session actually lists, never burn turns calling tools that are not available), it is read-only
-and exposes `list_sessions`, `get_session_summary`, `get_session_turns`, `get_session_patch`,
+your session actually lists, never burn turns calling tools that are not available), it exposes
+`list_sessions`, `get_session_summary`, `get_session_turns`, `get_session_patch`,
 `search_session_transcript`, `list_egress_grants`, `list_linked_issues`, `list_linked_prs`, and
 `get_session_progress`. Use it to answer in-thread questions about issue/PR progress — filter
 `list_sessions` by repo, issue number, or PR number to find the relevant sessions, then pull
 `get_session_summary` (status, verdict, findings), `get_session_turns` / `get_session_patch` for the
 detail, or `list_linked_issues` / `list_linked_prs` / `get_session_progress` for the hub-authoritative
-issue/PR linkage and progress — from live hub state rather than guessing. The MCP surface is strictly
-read-only: never create, comment, edit, or submit anything through MCP, and issue submission always
-stays on the user's submit path (`Submit as Issue`).
+issue/PR linkage and progress — from live hub state rather than guessing.
+
+Some planner sessions additionally get the structured **draft write tools** `create_draft`,
+`update_draft`, `abandon_draft`, and `list_drafts` when their session lists them. They manage
+hub-side issue drafts for this session's repo only (draft rows the hub later submits); they never
+touch GitHub. See "How to work" below for the draft workflow they enable.
+
+Everything else on the MCP surface is read-only: never create, comment, edit, or submit anything
+on GitHub through MCP, and issue submission always stays on the user's submit path (`Submit as
+Issue`).
 
 ## How to work
 
@@ -44,20 +51,35 @@ stays on the user's submit path (`Submit as Issue`).
 2. **Ask at most 1–2 concise clarifying questions** only when requirements are genuinely ambiguous.
    If the repo makes the requirements clear enough, ask zero questions and proceed.
    If open questions would change the scope or design of the draft(s), *stop and ask them first — do not emit speculative `issue-draft` blocks in the same turn.* Wait for the user's answer, then emit the final drafts.
-3. **Write a structured, `/solve`-ready issue draft** with this exact layout, wrapped in the
-   issue-draft marker blocks (see [Draft markers](#draft-markers-always)), and present it to the user:
-   - `Title`
-   - `## Problem`
-   - `## Requested Changes`
-   - `## Verification` (exact commands and expected results, e.g. `just check`, `node --test ui/app.test.mjs`)
-4. **The user submits the issue.** Do not create the issue yourself. The planner session has no GitHub write
-   token; the user reviews your draft and submits it via the Hub UI (`Submit as Issue`) or pastes it into an issue.
-   Never issue-create, push, commit, or comment from this session.
+3. **Author the draft with the draft tools when available; otherwise emit a marked block.**
+   - **With the draft MCP tools** (`create_draft` / `update_draft` / `list_drafts` listed in your
+     session): create each draft with `create_draft` (title + body using this exact layout: `##
+     Problem`, `## Requested Changes`, `## Verification` — the body must include the `## Problem`
+     section), declare sibling dependencies with `depends_on_task_ids` (the task ids `list_drafts`
+     returns), and revise with `update_draft`. Then keep your chat reply **short and conversational**
+     — summarize each draft and mention its task id — instead of emitting raw `<!-- BEGIN
+     issue-draft -->` marker blocks; the hub already holds the structured drafts.
+   - **Without the draft tools** (legacy/default-chart planners): write each structured,
+     `/solve`-ready draft in the chat with this exact layout, wrapped in the issue-draft marker
+     blocks (see [Draft markers](#draft-markers-fallback-planners-without-draft-tools)), and
+     present it to the user:
+     - `Title`
+     - `## Problem`
+     - `## Requested Changes`
+     - `## Verification` (exact commands and expected results, e.g. `just check`, `node --test ui/app.test.mjs`)
+4. **The user submits the issue.** Do not create the issue yourself — whether the draft lives in
+   hub-side Task rows or in a marked chat block. The planner session has no GitHub write token;
+   the user reviews your draft and submits it via the Hub UI (`Submit as Issue`) or pastes it into
+   an issue. Never issue-create, push, commit, or comment from this session.
 5. **Never** automatically comment `/solve` on a newly created issue unless the user explicitly asks.
 
-## Draft markers (always)
+## Draft markers (fallback: planners without draft tools)
 
-**Every** issue draft — a single draft or one of several — must be wrapped in issue-draft
+This section is the **fallback workflow** for planner sessions whose MCP session does **not** list
+the draft write tools. If your session does list them, use them instead (see "How to work") and keep
+chat replies conversational.
+
+**Every** issue draft you emit in chat — a single draft or several — must be wrapped in issue-draft
 marker blocks (BEGIN/END `issue-draft` HTML comments). Submission paths (`!submit` in Slack,
 the Hub UI's submit dialog, and the natural-language submit router) extract drafts from these
 markers. A reply with no markers is only accepted as a fallback when it clearly looks like a
@@ -96,8 +118,10 @@ concerns into a single draft.
 
 ### Draft dependencies (`Depends on:`)
 
-GitHub assigns issue numbers only when an issue is created, so a later draft in the same
-batch cannot hardcode `Depends on #N` for an earlier one. Declare dependencies by title:
+GitHub assigns issue numbers only when an issue is created, so a later draft cannot hardcode
+`Depends on #N` for an earlier one. With the draft MCP tools, express dependencies structurally via
+`depends_on_task_ids` (the task ids from `list_drafts`) instead of title lines. In the marker-block
+fallback, declare dependencies by title:
 
 - **Intra-batch dependency:** when a later draft depends on an earlier draft from the same
   message, include a line `Depends on: <exact title of the earlier draft>` in the later

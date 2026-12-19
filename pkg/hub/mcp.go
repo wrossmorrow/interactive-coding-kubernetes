@@ -56,6 +56,13 @@ type MCPToken struct {
 	ID    string   `json:"id"`
 	Token string   `json:"token"`
 	Repos []string `json:"repos"`
+	// SessionOwnerID, when non-empty, marks the token as a derived
+	// per-session planner MCP token (issue #697): the planner draft write
+	// tools (create_draft/update_draft/abandon_draft/list_drafts) accept
+	// only tokens carrying it. Set exclusively by derivedMCPToken;
+	// json:"-" keeps statically configured (read-only) tokens unable to
+	// carry it.
+	SessionOwnerID string `json:"-"`
 }
 
 // LoadMCPTokens parses read-only MCP token configs from an optional JSON file
@@ -207,9 +214,10 @@ func (s *Server) derivedMCPToken(ctx context.Context, bearer string) (*MCPToken,
 		return nil, false
 	}
 	return &MCPToken{
-		ID:    "session:" + sessionID,
-		Token: bearer,
-		Repos: []string{repo},
+		ID:             "session:" + sessionID,
+		Token:          bearer,
+		Repos:          []string{repo},
+		SessionOwnerID: sessionID,
 	}, true
 }
 
@@ -395,7 +403,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"tools": mcpToolDefinitions(),
+				"tools": mcpToolDefinitions(tok),
 			},
 		})
 	case "tools/call":
@@ -423,14 +431,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func mcpToolDefinitions() []map[string]any {
+func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 	roAnnot := map[string]any{
 		"readOnlyHint":    true,
 		"destructiveHint": false,
 		"idempotentHint":  true,
 		"openWorldHint":   false,
 	}
-	return []map[string]any{
+	defs := []map[string]any{
 		{
 			"name":        "list_sessions",
 			"description": "List archived and active agent sessions for a repository, newest first, with optional PR, issue, and session_kind filters.",
@@ -552,6 +560,73 @@ func mcpToolDefinitions() []map[string]any {
 			},
 		},
 	}
+	// Planner draft write tools (issue #697): listed only for the derived
+	// per-session planner MCP token (single repo, session-bound); static
+	// multi-repo tokens stay strictly read-only and never see them. The
+	// repo comes from the token's signed claim, never from tool arguments;
+	// these tools manage hub-side draft Task rows only and never write to
+	// GitHub — issue submission stays on the user's submit path.
+	if tok != nil && strings.TrimSpace(tok.SessionOwnerID) != "" {
+		writeAnnot := map[string]any{
+			"readOnlyHint":    false,
+			"destructiveHint": false,
+			"idempotentHint":  false,
+			"openWorldHint":   false,
+		}
+		defs = append(defs,
+			map[string]any{
+				"name":        "create_draft",
+				"description": "Create a hub-side issue draft (Task, status draft) for this planner session's repo. The body must follow the drafted-issue layout and include the required '## Problem' section (## Problem, ## Requested Changes, ## Verification). depends_on_task_ids must reference existing draft tasks in the same session and repo (no cycles, no self-dependency). Never creates a GitHub issue: submission stays on the user's submit path.",
+				"annotations": writeAnnot,
+				"inputSchema": map[string]any{
+					"type":     "object",
+					"required": []string{"title", "body"},
+					"properties": map[string]any{
+						"title":               map[string]any{"type": "string", "description": "Issue draft title (non-empty)"},
+						"body":                map[string]any{"type": "string", "description": "Issue draft body; must include a '## Problem' section (drafted-issue layout)"},
+						"depends_on_task_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional ids of existing tasks in this session this draft depends on"},
+					},
+				},
+			},
+			map[string]any{
+				"name":        "update_draft",
+				"description": "Revise a draft task this session created (draft status only; edits to submitted/queued/solving/in_review/done/abandoned tasks are rejected). Provide title, body, and/or depends_on_task_ids; a provided body must include the '## Problem' section.",
+				"annotations": writeAnnot,
+				"inputSchema": map[string]any{
+					"type":     "object",
+					"required": []string{"task_id"},
+					"properties": map[string]any{
+						"task_id":             map[string]any{"type": "string", "description": "Task id from list_drafts"},
+						"title":               map[string]any{"type": "string", "description": "New title (non-empty)"},
+						"body":                map[string]any{"type": "string", "description": "New body; must include a '## Problem' section"},
+						"depends_on_task_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replacement dependency set (same session and repo, no cycles, no self-dependency)"},
+					},
+				},
+			},
+			map[string]any{
+				"name":        "abandon_draft",
+				"description": "Mark a draft task this session created as abandoned (draft status only).",
+				"annotations": writeAnnot,
+				"inputSchema": map[string]any{
+					"type":     "object",
+					"required": []string{"task_id"},
+					"properties": map[string]any{
+						"task_id": map[string]any{"type": "string", "description": "Task id from list_drafts"},
+					},
+				},
+			},
+			map[string]any{
+				"name":        "list_drafts",
+				"description": "List this planner session's tasks (all statuses, newest first) with id, title, status, and external_ref (the linked GitHub issue/PR, once submitted).",
+				"annotations": writeAnnot,
+				"inputSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{},
+				},
+			},
+		)
+	}
+	return defs
 }
 
 func mcpJSONResult(v any) mcpToolResult {
@@ -594,6 +669,14 @@ func (s *Server) dispatchMCPTool(ctx context.Context, tok *MCPToken, name string
 		return s.mcpListLinkedPRs(ctx, tok, rawArgs)
 	case "get_session_progress":
 		return s.mcpGetSessionProgress(ctx, tok, rawArgs)
+	case "create_draft":
+		return s.mcpCreateDraft(ctx, tok, rawArgs)
+	case "update_draft":
+		return s.mcpUpdateDraft(ctx, tok, rawArgs)
+	case "abandon_draft":
+		return s.mcpAbandonDraft(ctx, tok, rawArgs)
+	case "list_drafts":
+		return s.mcpListDrafts(ctx, tok, rawArgs)
 	default:
 		return mcpErrorResult("unknown tool: " + name)
 	}
