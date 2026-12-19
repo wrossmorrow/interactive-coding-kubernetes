@@ -2909,12 +2909,15 @@ let boardLoadMoreInFlight = false;
 // Issue #711 review (concurrency): every writer to the accumulated board
 // state — filter reset, multi-page refetch apply, Load-more append —
 // assigns a FRESH boardPageState object, and every async page operation
-// captures the state (or pagesLoaded) before its await and bails when it
-// moved on. Without that, a Load-more page resolving after a filter reset
-// concatenates the old filter's page into the new list with a de-aligned
-// offset, and an SSE refetch that started before an append silently drops
-// the appended page. Serialization is by state identity/counter, not fetch
-// completion order.
+// captures the state before its await and bails when it moved on. Without
+// that, a Load-more page resolving after a filter reset concatenates the
+// old filter's page into the new list with a de-aligned offset, and an SSE
+// refetch that started before an append silently drops the appended page.
+// Serialization is by state identity/counter, not fetch completion order.
+// loadBoard additionally snapshots a monotonic fetch token and the active
+// view at entry, because a numeric/state comparison cannot see a reset
+// back to the initial values, cannot tie a result to the view that started
+// it, and cannot detect A→B→A repo-switch reordering.
 
 function appendUniqueCards(target, cards) {
   const seen = new Set(target.map((c) => cardKey(c)));
@@ -2987,36 +2990,60 @@ function applyBoardPages(pages) {
   renderActiveBoardView({ ...base, cards, total_cards: total != null ? total : cards.length, has_more: hasMore });
 }
 
+// Supersession tracking for board fetches. boardFetchSeq is the token every
+// loadBoard() call checks against before applying/rendering; it bumps only
+// when a loadBoard starts with a DIFFERENT fetch URL than the current one,
+// so a repo/view/filter switch supersedes in-flight fetches. A concurrent
+// loadBoard with the SAME URL (e.g. boot's await racing the post-auth
+// repaint) is a refetch of identical data: it shares the token and applies
+// last-wins, as before.
+let boardFetchSeq = 0;
+let boardFetchUrlStarted = null;
+
 async function loadBoard() {
   if (!isBoardFamilyView()) return;
-  // Issue #711 review: pagesLoaded captured up front detects a Load-more
-  // append that landed while these fetches were in flight — applying this
-  // (older) page set would then silently drop the appended page. Concurrent
-  // loadBoard calls do NOT invalidate each other (both carry fresh copies
-  // of the same data; the last apply wins, as before).
+  // Entry snapshot (issue #711 review): the fetch token, the pagination
+  // state object identity, its page count, and the view. Anything that
+  // lands while these fetches are in flight — a superseding loadBoard, a
+  // filter reset, a Load-more append, an apply, or a view switch —
+  // invalidates this fetch: stale() makes it bail instead of applying an
+  // older page set to the wrong state or view (including a flow repo A→B→A
+  // flip, which the state identity alone cannot see).
+  const fetchUrlAtStart = boardFetchUrl(0);
+  if (boardFetchUrlStarted !== fetchUrlAtStart) {
+    boardFetchSeq++;
+    boardFetchUrlStarted = fetchUrlAtStart;
+  }
+  const fetchSeq = boardFetchSeq;
+  const pagesState = boardPageState;
   const pagesWanted = boardPageState.pagesLoaded;
+  const viewAtStart = currentView();
+  const stale = () => boardFetchSeq !== fetchSeq || boardPageState !== pagesState || currentView() !== viewAtStart;
   try {
     if (currentView() === VIEWS.FLOW) {
       // Flow renders the full historical set for its repo: no state/limit.
       const r = await fetch(boardFetchUrl(0));
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      renderActiveBoardView(await r.json());
+      const payload = await r.json();
+      if (stale()) return;
+      renderActiveBoardView(payload);
       return;
     }
     // Factory: fetch page 1 plus enough further pages to cover the
     // previously accumulated pages, so an SSE-driven repaint keeps the
     // whole loaded set without duplicating cards.
     const pages = [await fetchBoardPage(0)];
-    for (let p = 1; p < boardPageState.pagesLoaded; p++) {
+    for (let p = 1; p < pagesWanted; p++) {
       pages.push(await fetchBoardPage(p * BOARD_PAGE_LIMIT));
     }
-    // An append (or its reset) moved the accumulated state on: drop these
-    // stale pages instead of overwriting the newer list.
-    if (boardPageState.pagesLoaded !== pagesWanted) return;
+    // An append, reset, superseding refetch, or view switch moved on while
+    // these were in flight: drop these stale pages instead of overwriting
+    // newer state or rendering into another view.
+    if (stale()) return;
     applyBoardPages(pages);
   } catch (e) {
+    if (stale()) return;
     if (currentView() === VIEWS.FLOW) { renderFlowError(e); return; }
-    if (boardPageState.pagesLoaded !== pagesWanted) return;
     // Fail-open (issue #711 review): the multi-page refetch is not
     // all-or-nothing — a failed page must not replace an already-mounted
     // board with the error state on every SSE-triggered refetch. Keep the

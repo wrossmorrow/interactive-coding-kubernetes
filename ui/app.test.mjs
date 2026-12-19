@@ -6429,6 +6429,127 @@ test("appended pages are deduplicated by cardKey when the order mutates between 
   assert.equal(loadMoreButtons(env).length, 0, "Load more hidden once has_more is false");
 });
 
+test("an SSE refetch released after a filter reset bails instead of overwriting the filtered view", async () => {
+  // Issue #711 review repro (1): the held page-1 refetch started BEFORE a
+  // repo filter change. resetBoardPagination restores pagesLoaded=1, so a
+  // numeric pagesLoaded check cannot see the reset — the entry identity
+  // snapshot can. Releasing the pre-reset page must not paint its
+  // unfiltered content over the filtered view.
+  let holdArmed = false;
+  let holdConsumed = false;
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("beta/repo", 2)] },
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("repo") === "beta/repo") return { generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: [pageCard("beta/repo", 2)], total_cards: 1, has_more: false };
+      if (holdArmed && !holdConsumed) {
+        holdConsumed = true;
+        return { __hold: true, generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: [pageCard("stale/repo", 9)], total_cards: 1, has_more: false };
+      }
+      return null;
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 2, { what: "boot page" });
+
+  holdArmed = true;
+  const before = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { what: "debounced SSE refetch" });
+  await new Promise((r) => setTimeout(r, 20)); // let the refetch arm the hold gate
+
+  const { repo } = filterBarSelects(env);
+  repo.value = "beta/repo";
+  repo._fire("change");
+  await waitFor(() => vm.runInContext("lastBoardData.cards[0] && lastBoardData.cards[0].repo", env.context) === "beta/repo", { what: "filtered render" });
+
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 60)); // let the stale pre-reset page resolve and bail
+
+  assert.equal(vm.runInContext("lastBoardData.cards.length", env.context), 1, "filtered payload not overwritten by the stale refetch");
+  assert.equal(vm.runInContext("lastBoardData.cards[0].repo", env.context), "beta/repo", "board stays on the filtered repo");
+  assert.equal(boardCardEls(env).length, 1, "no stale cards mounted");
+  assert.equal(filterBarSelects(env).repo.value, "beta/repo", "repo select still reflects the filter");
+});
+
+test("a factory refetch resolving after a view switch to Flow bails instead of rendering into flow", async () => {
+  // Issue #711 review repro (2): a factory-branch page (limit=50) started
+  // in the factory view; the user switches to Flow while it is in flight.
+  // The entry view snapshot must make it bail instead of painting the
+  // factory page over the flow view.
+  let holdArmed = false;
+  let holdConsumed = false;
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("boot/repo", 1)] },
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("limit")) {
+        // Factory-branch page fetches carry limit/offset.
+        if (holdArmed && !holdConsumed) {
+          holdConsumed = true;
+          return { __hold: true, generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("factory/repo", 7)], total_cards: 1, has_more: false };
+        }
+        return null;
+      }
+      // Flow-branch full fetch (no limit): flow's own repo set.
+      return { generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: [pageCard("flow/repo", 5)], total_cards: 1, has_more: false };
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "factory boot page" });
+
+  holdArmed = true;
+  const before = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-03T00:00:10Z" });
+  await waitFor(() => env.boardCalls() > before, { what: "debounced SSE refetch" });
+  await new Promise((r) => setTimeout(r, 20)); // let the refetch arm the hold gate
+
+  env.element("#view-menu-flow").click();
+  await waitFor(() => vm.runInContext("lastBoardData.cards[0] && lastBoardData.cards[0].repo", env.context) === "flow/repo", { what: "flow view render" });
+
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 60)); // let the factory-branch page resolve and bail
+
+  assert.equal(vm.runInContext("lastBoardData.cards[0].repo", env.context), "flow/repo", "flow payload not overwritten by the stale factory page");
+  assert.equal(vm.runInContext("currentView() === VIEWS.FLOW", env.context), true, "still on the flow view");
+  assert.equal(env.element("#flow-view").hidden, false, "flow panel stays mounted");
+});
+
+test("a superseded flow repo fetch bails even when the repo filter returns to its original value (A→B→A)", async () => {
+  // Issue #711 review: the flow branch never touches boardPageState, so a
+  // held repo=B fetch resolving after a switch back to repo=A (which
+  // fetched and rendered without it) would apply out of order. The
+  // monotonic fetch token detects the supersession.
+  let holdConsumed = false;
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      const repo = boardQuery(url).get("repo");
+      if (repo === "beta/repo" && !holdConsumed) {
+        holdConsumed = true;
+        return { __hold: true, generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard("beta/repo", 2)], total_cards: 1, has_more: false };
+      }
+      if (repo === "alpha/repo") return { generated_at: "2025-01-04T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1)], total_cards: 1, has_more: false };
+      return { generated_at: "2025-01-01T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("beta/repo", 2)], total_cards: 2, has_more: false };
+    },
+  });
+  await waitFor(() => vm.runInContext("lastBoardData.cards.length", env.context) === 2, { what: "both repos on boot" });
+
+  // A→B→A: hold the repo=B fetch, then switch back to repo=A, which
+  // fetches and renders its alpha-only page while the B fetch is still
+  // held in flight.
+  vm.runInContext('flowState.repo = "beta/repo"; void loadBoard();', env.context);
+  await new Promise((r) => setTimeout(r, 20)); // let the B fetch arm the hold gate
+  vm.runInContext('flowState.repo = "alpha/repo"; void loadBoard();', env.context);
+  await waitFor(() => vm.runInContext("lastBoardData.cards.length", env.context) === 1, { what: "alpha-only render" });
+
+  env.releaseBoardPage();
+  await new Promise((r) => setTimeout(r, 60)); // let the superseded B fetch resolve and bail
+
+  assert.equal(vm.runInContext("lastBoardData.cards.length", env.context), 1, "superseded flow fetch did not apply");
+  assert.equal(vm.runInContext("lastBoardData.cards[0].repo", env.context), "alpha/repo", "flow stays on the newest repo filter");
+});
+
 // ── in-place board repaints (issue #271) ──
 
 test("board_updated repaints keep the same filter-bar DOM instances and scroll position", async () => {
