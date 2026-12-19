@@ -3,15 +3,17 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
 )
 
 // boardReleaseWorkflowPaths are the workflow paths a repo's cut-release
-// flow may be implemented as. GitHub's workflow dispatch endpoint accepts
-// the workflow filename (e.g. "release.yml") as workflow_id, so the
-// detection handler reports the bare filename alongside the full path.
+// flow may be implemented as. GitHub's workflow get/dispatch endpoints
+// accept the workflow filename (e.g. "release.yml") as workflow_id, so
+// detection probes the candidates by bare filename and the detection
+// handler reports the filename alongside the full path.
 var boardReleaseWorkflowPaths = []string{
 	".github/workflows/release.yml",
 	".github/workflows/release.yaml",
@@ -56,27 +58,40 @@ func (s *Server) handleBoardWorkflowDispatchTarget(w http.ResponseWriter, r *htt
 }
 
 // findReleaseWorkflow detects the repo's release workflow (issue #723):
-// it lists the repo's workflows and reports the one whose path is
-// .github/workflows/release.yml or release.yaml. found=false means the repo
+// it probes the candidates directly (GET /repos/{repo}/actions/workflows/
+// release.yml and release.yaml; GitHub resolves a workflow by its bare
+// filename, 404 = absent) instead of listing the workflows — a paginated
+// list read only the first page, so a repo with >100 workflows whose
+// release.yml/release.yaml sorted onto a later page silently reported
+// found=false and fell back to a wrong-path cut. found=false means the repo
 // has no release workflow (a GitHub Release may be created directly). Any
-// upstream error is returned verbatim: callers decide whether to fail closed
-// or degrade — the dispatch-aware cut core (Server.CutRelease) fails closed,
-// because a silent wrong-path cut is the incident it exists to prevent.
+// upstream error other than a candidate 404 is returned verbatim: callers
+// decide whether to fail closed or degrade — the dispatch-aware cut core
+// (Server.CutRelease) fails closed, because a silent wrong-path cut is the
+// incident it exists to prevent.
 func (s *Server) findReleaseWorkflow(ctx context.Context, token, repo string) (path, name string, found bool, err error) {
-	var list struct {
-		Workflows []struct {
+	for _, candidate := range boardReleaseWorkflowPaths {
+		filename := candidate[strings.LastIndex(candidate, "/")+1:]
+		var wf struct {
 			Name string `json:"name"`
 			Path string `json:"path"`
-		} `json:"workflows"`
-	}
-	if err := s.githubRequest(ctx, token, http.MethodGet,
-		s.githubPath(repo, "actions/workflows")+"?per_page=100", nil, &list); err != nil {
-		return "", "", false, err
-	}
-	for _, wf := range list.Workflows {
-		if wf.Path == ".github/workflows/release.yml" || wf.Path == ".github/workflows/release.yaml" {
-			return wf.Path, wf.Name, true, nil
 		}
+		if err := s.githubRequest(ctx, token, http.MethodGet,
+			s.githubPath(repo, "actions/workflows", filename), nil, &wf); err != nil {
+			var actionErr *boardActionError
+			if errors.As(err, &actionErr) && actionErr.status == http.StatusNotFound {
+				continue // candidate absent; try the next one.
+			}
+			return "", "", false, err
+		}
+		// The filename resolves by name: only accept the hit when the returned
+		// object is the expected .github/workflows/<file> path — a same-named
+		// workflow outside the default workflows directory is not the repo's
+		// release flow.
+		if wf.Path != candidate {
+			continue
+		}
+		return candidate, wf.Name, true, nil
 	}
 	return "", "", false, nil
 }

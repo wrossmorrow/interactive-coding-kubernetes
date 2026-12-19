@@ -18,6 +18,7 @@ package slackbot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -132,10 +133,12 @@ func validReleaseTag(tag string) bool {
 // in-thread naming the path that ran. A repeat or racing !release for the
 // same repo+tag within releaseRecentWindow is suppressed by the ledger:
 // concurrent callers get an in-flight notice and repeats get the original cut
-// replied instead of a second create. A failed create that left the release
-// actually cut upstream (response lost to a timeout or decode failure) is
-// recognized via the ReleaseExists check and recorded as an idempotent cut
-// instead of failing retries.
+// replied instead of a second create. A failed create-path cut that left the
+// release actually cut upstream (response lost to a timeout or decode
+// failure) is recognized via the ReleaseExists check and recorded as an
+// idempotent cut instead of failing retries; dispatch-path failures
+// (hub.ErrDispatchCutFailure) skip that recovery and always surface the error
+// (issue #724 review).
 func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, text string, fail func(string)) {
 	const usage = "usage: !release [tag], run inside an /audit session thread with a READY verdict"
 	if l.tokens == nil {
@@ -272,7 +275,17 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 		// exists, record the cut as done (URL unknown) and post the
 		// idempotent "Already cut" reply instead of leaving the user with a
 		// raw upstream error that retries can never clear.
-		if l.releaseExists != nil && l.releaseExists(ctx, tok, repo, tag) {
+		//
+		// Dispatch-path failures (hub.ErrDispatchCutFailure, issue #724
+		// review) must never take this branch: the create-path premise
+		// (release exists ⇒ the call landed) breaks when the error came from
+		// workflow detection or a dispatch POST — a pre-existing release for
+		// the tag says nothing about whether the dispatch landed (a hard
+		// failure would falsely report "Already cut" and publish
+		// release_created for a cut that never happened), and a missing one
+		// cannot rule out a landed-but-lost dispatch. Report the failure and
+		// release the claim instead.
+		if l.releaseExists != nil && !errors.Is(err, hub.ErrDispatchCutFailure) && l.releaseExists(ctx, tok, repo, tag) {
 			l.logf("slackbot: !release create for %s failed but the release exists; recording the cut", repo)
 			l.releaseMu.Lock()
 			l.releaseCuts[cutKey] = releaseCutEntry{at: now, done: true}

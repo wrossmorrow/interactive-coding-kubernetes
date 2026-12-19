@@ -3,6 +3,7 @@ package hub_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -352,11 +353,8 @@ func TestCutReleaseDispatchesReleaseWorkflow(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{
 		GETBodies: map[string]any{
-			"GET /repos/o/r/actions/workflows": map[string]any{
-				"workflows": []map[string]any{
-					{"name": "CI", "path": ".github/workflows/ci.yml"},
-					{"name": "Release", "path": ".github/workflows/release.yml"},
-				},
+			"GET /repos/o/r/actions/workflows/release.yml": map[string]any{
+				"name": "Release", "path": ".github/workflows/release.yml",
 			},
 			"GET /repos/o/r": map[string]any{"default_branch": "trunk"},
 		},
@@ -377,9 +375,9 @@ func TestCutReleaseDispatchesReleaseWorkflow(t *testing.T) {
 
 	reqs := gh.recorded()
 	if len(reqs) != 3 {
-		t.Fatalf("expected 3 upstream requests (workflows, repo, dispatch), got %+v", reqs)
+		t.Fatalf("expected 3 upstream requests (workflow probe, repo, dispatch), got %+v", reqs)
 	}
-	if reqs[0].Method != http.MethodGet || reqs[0].Path != "/repos/o/r/actions/workflows" ||
+	if reqs[0].Method != http.MethodGet || reqs[0].Path != "/repos/o/r/actions/workflows/release.yml" ||
 		reqs[1].Method != http.MethodGet || reqs[1].Path != "/repos/o/r" {
 		t.Fatalf("unexpected detection requests: %+v", reqs[:2])
 	}
@@ -414,12 +412,15 @@ func TestCutReleaseDispatchUsesExplicitCommitish(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{
 		GETBodies: map[string]any{
-			"GET /repos/o/r/actions/workflows": map[string]any{
-				"workflows": []map[string]any{
-					{"name": "Release", "path": ".github/workflows/release.yaml"},
-				},
+			"GET /repos/o/r/actions/workflows/release.yaml": map[string]any{
+				"name": "Release", "path": ".github/workflows/release.yaml",
 			},
 		},
+		PathStatus: map[string]int{
+			// release.yml probes 404 first; the .yaml candidate is the cut flow.
+			"GET /repos/o/r/actions/workflows/release.yml": http.StatusNotFound,
+		},
+		Body: map[string]any{"message": "Not Found"},
 	}
 	ghServer := httptest.NewServer(gh)
 	defer ghServer.Close()
@@ -432,11 +433,14 @@ func TestCutReleaseDispatchUsesExplicitCommitish(t *testing.T) {
 		t.Fatalf("cut = %+v, err = %v", cut, err)
 	}
 	reqs := gh.recorded()
-	if len(reqs) != 2 {
-		t.Fatalf("expected 2 upstream requests (workflows, dispatch), got %+v", reqs)
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 upstream requests (two probes, dispatch), got %+v", reqs)
+	}
+	if reqs[2].Method != http.MethodPost || reqs[2].Path != "/repos/o/r/actions/workflows/release.yaml/dispatches" {
+		t.Fatalf("unexpected dispatch request: %+v", reqs[2])
 	}
 	var body map[string]any
-	if err := json.Unmarshal(reqs[1].Body, &body); err != nil {
+	if err := json.Unmarshal(reqs[2].Body, &body); err != nil {
 		t.Fatal(err)
 	}
 	if body["ref"] != "release/2024" {
@@ -450,10 +454,9 @@ func TestCutReleaseDispatchUsesExplicitCommitish(t *testing.T) {
 func TestCutReleaseCreatesReleaseWithoutWorkflow(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{
-		GETBodies: map[string]any{
-			"GET /repos/o/r/actions/workflows": map[string]any{
-				"workflows": []map[string]any{{"name": "CI", "path": ".github/workflows/ci.yml"}},
-			},
+		PathStatus: map[string]int{
+			"GET /repos/o/r/actions/workflows/release.yml":  http.StatusNotFound,
+			"GET /repos/o/r/actions/workflows/release.yaml": http.StatusNotFound,
 		},
 		Body: map[string]any{
 			"id":       7,
@@ -475,7 +478,7 @@ func TestCutReleaseCreatesReleaseWithoutWorkflow(t *testing.T) {
 		t.Fatalf("unexpected cut result: %+v", cut)
 	}
 	reqs := gh.recorded()
-	if len(reqs) != 2 || reqs[1].Method != http.MethodPost || reqs[1].Path != "/repos/o/r/releases" {
+	if len(reqs) != 3 || reqs[2].Method != http.MethodPost || reqs[2].Path != "/repos/o/r/releases" {
 		t.Fatalf("unexpected upstream requests: %+v", reqs)
 	}
 }
@@ -486,11 +489,8 @@ func TestCutReleaseCreatesReleaseWithoutWorkflow(t *testing.T) {
 func TestCutReleaseDetectionErrorFailsClosed(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{
-		GETBodies: map[string]any{
-			"GET /repos/o/r/actions/workflows": map[string]any{"workflows": []map[string]any{}},
-		},
 		PathStatus: map[string]int{
-			"GET /repos/o/r/actions/workflows": http.StatusInternalServerError,
+			"GET /repos/o/r/actions/workflows/release.yml": http.StatusInternalServerError,
 		},
 		Body: map[string]any{"message": "upstream boom"},
 	}
@@ -506,6 +506,13 @@ func TestCutReleaseDetectionErrorFailsClosed(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "release workflow detection failed") {
 		t.Fatalf("error = %v, want a detection-failure message", err)
+	}
+	// Issue #724 review: dispatch-path errors (including detection
+	// failures, where the dispatch path could not be ruled out) are wrapped
+	// in ErrDispatchCutFailure so callers skip the create-path
+	// lost-response recovery.
+	if !errors.Is(err, hub.ErrDispatchCutFailure) {
+		t.Fatalf("error = %v, want it to match hub.ErrDispatchCutFailure", err)
 	}
 	if cut.Dispatched || cut.Release.HTMLURL != "" {
 		t.Fatalf("failed cut must be zero, got %+v", cut)

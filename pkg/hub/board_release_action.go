@@ -239,6 +239,22 @@ type ReleaseCutResult struct {
 	Release ReleaseResult
 }
 
+// ErrDispatchCutFailure marks every error CutRelease returns after it
+// decided to take (or could not rule out) the dispatch path (issue #724
+// review): a workflow-detection failure, an unresolvable dispatch ref, or a
+// failed dispatch POST. The create-path lost-response recovery
+// (ReleaseExists) must not apply to these errors: an existing release for
+// the tag proves nothing about whether a dispatch landed (a pre-existing
+// release is not a cut made by this invocation), and a missing release
+// cannot rule out a dispatch POST whose response was lost.
+var ErrDispatchCutFailure = errors.New("dispatch-path release cut failed")
+
+// dispatchCutError wraps a dispatch-path failure in ErrDispatchCutFailure
+// while preserving the underlying error chain (errors.Is/As still reach it).
+func dispatchCutError(err error) error {
+	return fmt.Errorf("%w: %v", ErrDispatchCutFailure, err)
+}
+
 // CutRelease is the dispatch-aware release core (issue #723): when the repo
 // has a release workflow (.github/workflows/release.yml or release.yaml),
 // it dispatches that workflow instead of creating a GitHub Release —
@@ -251,7 +267,9 @@ type ReleaseCutResult struct {
 // wrong-path cut is exactly the incident this core exists to prevent. The
 // dispatch mirrors the board UI's payload (inputs {version, dry_run}) and
 // dispatches on the request's TargetCommitish, else the repo's default
-// branch.
+// branch. Every dispatch-path error is wrapped in ErrDispatchCutFailure so
+// callers (the Slack !release command) can tell dispatch failures from
+// create failures without running the create-path recovery on them.
 func (s *Server) CutRelease(ctx context.Context, token string, req ReleaseRequest) (ReleaseCutResult, error) {
 	req.Repo = strings.TrimSpace(req.Repo)
 	req.TagName = strings.TrimSpace(req.TagName)
@@ -260,7 +278,7 @@ func (s *Server) CutRelease(ctx context.Context, token string, req ReleaseReques
 	}
 	path, _, found, err := s.findReleaseWorkflow(ctx, token, req.Repo)
 	if err != nil {
-		return ReleaseCutResult{}, fmt.Errorf("release workflow detection failed for %s: %w", req.Repo, err)
+		return ReleaseCutResult{}, dispatchCutError(fmt.Errorf("release workflow detection failed for %s: %w", req.Repo, err))
 	}
 	if found {
 		// The dispatch endpoint takes the bare workflow filename; the
@@ -268,18 +286,18 @@ func (s *Server) CutRelease(ctx context.Context, token string, req ReleaseReques
 		// never inject URL segments into the dispatch call.
 		workflow := path[strings.LastIndex(path, "/")+1:]
 		if !boardWorkflowFilenamePattern.MatchString(workflow) {
-			return ReleaseCutResult{}, fmt.Errorf("release workflow detection returned an invalid workflow filename %q for %s", workflow, req.Repo)
+			return ReleaseCutResult{}, dispatchCutError(fmt.Errorf("release workflow detection returned an invalid workflow filename %q for %s", workflow, req.Repo))
 		}
 		ref := strings.TrimSpace(req.TargetCommitish)
 		if ref == "" {
 			ref, err = s.repoDefaultBranch(ctx, token, req.Repo)
 			if err != nil {
-				return ReleaseCutResult{}, err
+				return ReleaseCutResult{}, dispatchCutError(err)
 			}
 		}
 		inputs := map[string]string{"version": req.TagName, "dry_run": "false"}
 		if err := s.dispatchReleaseWorkflow(ctx, token, req.Repo, workflow, ref, inputs); err != nil {
-			return ReleaseCutResult{}, fmt.Errorf("release workflow dispatch failed for %s: %w", req.Repo, err)
+			return ReleaseCutResult{}, dispatchCutError(fmt.Errorf("release workflow dispatch failed for %s: %w", req.Repo, err))
 		}
 		return ReleaseCutResult{Dispatched: true, Workflow: workflow}, nil
 	}

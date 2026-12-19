@@ -3,6 +3,7 @@ package slackbot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -694,6 +695,49 @@ func TestBangReleaseDispatchPath(t *testing.T) {
 		if p.ThreadTS == "444.555" && strings.Contains(p.Text, "Already cut release v9.9.9") && strings.Contains(p.Text, "http") {
 			t.Fatalf("dispatch repeat reply must carry no URL: %q", p.Text)
 		}
+	}
+}
+
+// TestBangReleaseDispatchErrorSkipsLostResponseRecovery (issue #724 review):
+// a dispatch-path failure (hub.ErrDispatchCutFailure) must never run the
+// create-path ReleaseExists recovery — even when a release for the tag
+// already exists upstream (e.g. a re-cut of an existing tag), "release
+// exists" says nothing about whether the dispatch landed. The failure is
+// reported in-thread, nothing is published, and the claim is released so a
+// retry can run.
+func TestBangReleaseDispatchErrorSkipsLostResponseRecovery(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{err: fmt.Errorf("%w: release workflow dispatch failed for o/r: github api error (403)", hub.ErrDispatchCutFailure)}
+	h.l.releaseDispatcher = disp.cut
+	var checked []string
+	h.l.releaseExists = func(_ context.Context, _, repo, tag string) bool {
+		checked = append(checked, repo+"|"+tag)
+		return true // a pre-existing release for the tag must NOT trigger recovery
+	}
+	published := false
+	h.l.releasePublisher = func(string, string, string, string, string) { published = true }
+	h.message(t, "e-rel-dispatch-fail-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "dispatch-path release cut failed")
+	// The create-path recovery must not have run: no "Already cut" reply…
+	for _, p := range h.slack.snapshot() {
+		if p.ThreadTS == "444.555" && strings.Contains(p.Text, "Already cut") {
+			t.Fatalf("dispatch-path failure must not report 'Already cut': %+v", p.Text)
+		}
+	}
+	if len(checked) != 0 {
+		t.Fatalf("releaseExists must not be consulted for dispatch-path errors, got %v", checked)
+	}
+	if published {
+		t.Fatal("dispatch-path failure must not publish a release_created event")
+	}
+	// …and the claim was released: a retry after the failure runs the cut.
+	disp.mu.Lock()
+	disp.err, disp.res = nil, hub.ReleaseCutResult{Dispatched: true, Workflow: "release.yml"}
+	disp.mu.Unlock()
+	h.message(t, "e-rel-dispatch-fail-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Cut release v9.9.9 via workflow dispatch release.yml")
+	if got := disp.snapshot(); len(got) != 2 {
+		t.Fatalf("dispatch calls = %d, want 2 (error + retry)", len(got))
 	}
 }
 
