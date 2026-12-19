@@ -20,14 +20,25 @@ import (
 const maxPartFetchConcurrency = 8
 
 // ReadRawJSONL reconstructs the uncompressed JSONL byte stream for sessionID
-// from Store. It prefers compacted.jsonl.gz when present and falls back to
-// concatenating all ordered parts/part-*.jsonl.gz objects.
+// from Store. A present compacted.jsonl.gz is treated as a base prefix, not a
+// terminal answer: sessions paused, compacted, and then resumed upload new
+// parts/part-*.jsonl.gz objects past the compaction point, so we append any
+// parts whose parsed byte offset is >= the compacted stream's decompressed
+// length. When no compacted object exists, baseLen is 0 and all parts are
+// kept (the pre-compaction fallback path). When compaction is up to date
+// (every part offset < baseLen) no part is fetched — zero part GETs.
 func ReadRawJSONL(ctx context.Context, store Store, sessionID string) ([]byte, error) {
 	if store == nil {
 		return nil, nil
 	}
+	var base []byte
+	var baseLen int64
 	if compacted, err := store.Get(ctx, CompactedKey(sessionID)); err == nil {
-		return gunzipAll(compacted)
+		base, err = gunzipAll(compacted)
+		if err != nil {
+			return nil, err
+		}
+		baseLen = int64(len(base))
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, fmt.Errorf("read compacted transcript for %s: %w", sessionID, err)
 	}
@@ -36,14 +47,37 @@ func ReadRawJSONL(ctx context.Context, store Store, sessionID string) ([]byte, e
 	if err != nil {
 		return nil, fmt.Errorf("list transcript parts for %s: %w", sessionID, err)
 	}
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if _, ok := ParsePartOffset(k); ok {
-			parts = append(parts, k)
-		}
+	type partEntry struct {
+		offset int64
+		key    string
 	}
-	sort.Strings(parts)
-	return readPartsInOrder(ctx, store, parts)
+	tail := make([]partEntry, 0, len(keys))
+	for _, k := range keys {
+		off, ok := ParsePartOffset(k)
+		if !ok || off < baseLen {
+			continue
+		}
+		tail = append(tail, partEntry{offset: off, key: k})
+	}
+	if len(tail) == 0 {
+		return base, nil
+	}
+	sort.Slice(tail, func(i, j int) bool { return tail[i].offset < tail[j].offset })
+	parts := make([]string, len(tail))
+	for i, p := range tail {
+		parts[i] = p.key
+	}
+	appendix, err := readPartsInOrder(ctx, store, parts)
+	if err != nil {
+		return nil, err
+	}
+	if len(base) == 0 {
+		return appendix, nil
+	}
+	out := make([]byte, 0, len(base)+len(appendix))
+	out = append(out, base...)
+	out = append(out, appendix...)
+	return out, nil
 }
 
 // readPartsInOrder fetches and gunzips parts with bounded parallelism
