@@ -322,10 +322,11 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 	for _, sub := range meta.SubmittedDrafts {
 		seedTaskResolution(sub.Title, sub.IssueNumber, sub.HTMLURL, sub.SolveDispatched, sub.QueuedDispatched)
 	}
-	// Dependency-gate carve-out set (issue #732): tasks whose issues this
-	// batch creates. Deps in this set are the documented first-batch
-	// exception (just created, never done); pre-existing deps are not.
-	createdInBatch := make(map[string]struct{}, len(selected))
+	// Dependency-gate carve-out set (issue #732): tasks whose /solve this
+	// batch actually dispatched. Deps in this set are the documented
+	// first-batch exception (just dispatched, never done); queued, blocked,
+	// and pre-existing deps are not carved out.
+	dispatchedInBatch := make(map[string]struct{}, len(selected))
 	var subs []PlannerDraftSubmission
 	for _, node := range order {
 		task := node.task
@@ -404,7 +405,6 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			return subs, fmt.Errorf("create issue %q: %w", title, err)
 		}
 		resolved[key] = created.Number
-		createdInBatch[task.ID] = struct{}{}
 		// Best-effort, fail-open: an unknown session or store hiccup must
 		// not fail the submission (linkIssueToSession logs internally).
 		s.linkIssueToSession(ctx, sessionID, created.Number, repo)
@@ -428,13 +428,14 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 		depsResolved := taskDepsSatisfied(node, key, resolved)
 		var createBlockers []state.Task
 		if mode == PlannerDraftModeSolve && depsResolved {
-			createBlockers = s.taskCreateDispatchBlockers(ctx, task.ID, createdInBatch)
+			createBlockers = s.taskCreateDispatchBlockers(ctx, task.ID, dispatchedInBatch)
 		}
 		switch {
 		case mode == PlannerDraftModeSolve && depsResolved && len(createBlockers) == 0:
 			if err := s.postSolveComment(ctx, tok, repo, created.Number); err != nil {
 				return append(subs, sub), fmt.Errorf("issue #%d created but /solve comment failed: %w", created.Number, err)
 			}
+			dispatchedInBatch[task.ID] = struct{}{}
 			sub.Solve = true
 			// Fold the dispatch outcome into the in-memory ledger so a
 			// later same-titled task in this batch takes the reuse branch

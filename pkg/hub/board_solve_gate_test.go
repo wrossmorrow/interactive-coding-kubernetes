@@ -137,3 +137,35 @@ func TestBoardSolveGateAbandonedAndTasklessFailOpen(t *testing.T) {
 		t.Fatalf("requests = %+v, want one comment per allowed solve", reqs)
 	}
 }
+
+// TestBoardSolveResumeExemptFromGate: resuming an already-admitted run
+// (resume_run_id) skips the dependency gate — the board keeps Resume WIP
+// enabled for runs dispatched under the first-batch carve-out — while a
+// fresh solve stays gated.
+func TestBoardSolveResumeExemptFromGate(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{Body: map[string]any{"html_url": "https://github.com/owner/name/issues/7#issuecomment-1"}}
+	srv, tasks, _ := newBoardSolveGateServer(t, gh)
+	h := srv.Routes()
+	seedGateTask(t, tasks, "task-blocker", "Blocker", 1, state.TaskStatusSolving)
+	seedGateTask(t, tasks, "task-target", "Target", 7, state.TaskStatusSolving)
+	if err := tasks.SetDependencies(context.Background(), "task-target", []string{"task-blocker"}); err != nil {
+		t.Fatal(err)
+	}
+
+	headers := map[string]string{"X-Forwarded-User": "alice", "X-Forwarded-Access-Token": "ghp_test_token"}
+	// A fresh solve is still gated by the undone dep.
+	rec := boardPost(t, h, "/api/board/solve", map[string]any{"repo": "owner/name", "issue_number": 7}, headers)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("fresh solve status = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	// Resuming the admitted run goes through despite the undone dep.
+	rec = boardPost(t, h, "/api/board/solve", map[string]any{"repo": "owner/name", "issue_number": 7, "resume_run_id": "123"}, headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("resume solve status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	reqs := gh.recorded()
+	if len(reqs) != 1 || reqs[0].Path != "/repos/owner/name/issues/7/comments" || !strings.Contains(string(reqs[0].Body), "/solve resume 123") {
+		t.Fatalf("requests = %+v, want one \"/solve resume 123\" comment on #7", reqs)
+	}
+}

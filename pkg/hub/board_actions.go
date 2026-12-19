@@ -449,12 +449,16 @@ func (s *Server) handleBoardSolve(w http.ResponseWriter, r *http.Request) {
 		// Repo-scope write gate (issue #583).
 		return
 	}
-	// Dependency gate (issue #732): an issue mapped to a task with unfinished
-	// non-abandoned internal deps gets a 409 listing the blockers; taskless
-	// sessions pass through unchanged (fail open).
-	if blockers := s.taskSolveGateForIssue(r.Context(), req.Repo, req.IssueNumber); len(blockers) > 0 {
-		boardError(w, http.StatusConflict, fmt.Sprintf("cannot /solve issue #%d: task dependencies are not done: %s", req.IssueNumber, formatDispatchBlockers(blockers)), id.AccessToken)
-		return
+	// Dependency gate (issue #732): a fresh /solve of an issue mapped to a
+	// task with unfinished non-abandoned internal deps gets a 409 listing the
+	// blockers; taskless sessions pass through unchanged (fail open). Resuming
+	// an already-admitted run (resume_run_id) is exempt: the board keeps Resume
+	// WIP enabled for runs dispatched under the first-batch carve-out.
+	if req.ResumeRunID == "" {
+		if blockers := s.taskSolveGateForIssue(r.Context(), req.Repo, req.IssueNumber); len(blockers) > 0 {
+			boardError(w, http.StatusConflict, fmt.Sprintf("cannot /solve issue #%d: task dependencies are not done: %s", req.IssueNumber, formatDispatchBlockers(blockers)), id.AccessToken)
+			return
+		}
 	}
 	comment := "/solve"
 	if req.ResumeRunID != "" {

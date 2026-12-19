@@ -6,7 +6,7 @@ package hub
 // submitTaskDrafts — first dispatch and re-dispatch) must check that the
 // task's internal dependency tasks are FINISHED (status done), not merely
 // created. First-batch creations keep the taskDepsSatisfied ordering for
-// deps created WITHIN the same batch: they cannot be done yet. Deps that
+// deps whose /solve this batch dispatched: they cannot be done yet. Deps that
 // predate the batch (submitted earlier, still solving/queued) block both
 // branches, so the gate cannot be sidestepped by submitting the dependent
 // task in a later batch.
@@ -48,20 +48,21 @@ func (s *Server) taskDispatchBlockers(ctx context.Context, taskID string) []stat
 
 // taskCreateDispatchBlockers is taskDispatchBlockers for the first-dispatch
 // (create) branch of submitTaskDrafts: same blockers, minus dependencies
-// created within the current submission batch (createdInBatch holds their
+// whose /solve this batch actually dispatched (dispatchedInBatch holds their
 // task ids). Those are the documented first-batch carve-out — a dep issue
-// just created cannot be done yet, and taskDepsSatisfied already orders the
-// batch. Pre-existing deps (an earlier batch's submission, still not done)
-// DO block, closing the sidestep where the dependent task is submitted in
-// its own later batch while its dep is still solving.
-func (s *Server) taskCreateDispatchBlockers(ctx context.Context, taskID string, createdInBatch map[string]struct{}) []state.Task {
+// just dispatched cannot be done yet, and taskDepsSatisfied already orders
+// the batch. Deps that were queued, blocked, or predate the batch (still
+// not done) DO block, closing the sidestep where a dependent task would
+// otherwise be dispatched while its dep is queued behind an even earlier
+// task.
+func (s *Server) taskCreateDispatchBlockers(ctx context.Context, taskID string, dispatchedInBatch map[string]struct{}) []state.Task {
 	blockers := s.taskDispatchBlockers(ctx, taskID)
-	if len(createdInBatch) == 0 {
+	if len(dispatchedInBatch) == 0 {
 		return blockers
 	}
 	filtered := make([]state.Task, 0, len(blockers))
 	for _, b := range blockers {
-		if _, inBatch := createdInBatch[b.ID]; inBatch {
+		if _, inBatch := dispatchedInBatch[b.ID]; inBatch {
 			continue
 		}
 		filtered = append(filtered, b)

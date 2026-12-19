@@ -270,3 +270,55 @@ func TestSubmitTasksFirstBatchSolveNotGated(t *testing.T) {
 		}
 	}
 }
+
+// TestSubmitTasksQueuedDepNotCarvedOutFromBatch: a batch [A, B] with the
+// chain B → A → Z (Z a pre-existing undone dep) must NOT let B dispatch:
+// A is gated behind Z and queued, so A is not solve-dispatched and must not
+// join the first-batch carve-out. Both A and B stay queued with BlockedBy
+// set; only actually-dispatched in-batch deps are carved out.
+func TestSubmitTasksQueuedDepNotCarvedOutFromBatch(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-chain")
+	seedTaskRow(t, tasks, "task-z", "sess-chain", "Z", "## Problem\nZ.")
+	seedTaskRow(t, tasks, "task-a", "sess-chain", "A", "## Problem\nA.")
+	seedTaskRow(t, tasks, "task-b", "sess-chain", "B", "## Problem\nB.")
+	wireTaskDep(t, tasks, "task-a", "task-z")
+	wireTaskDep(t, tasks, "task-b", "task-a")
+	// Z predates the batch: already dispatched (solving) with an issue ref.
+	if _, err := tasks.UpdateTask(context.Background(), "task-z", func(tk *state.Task) (*state.Task, error) {
+		tk.Status = state.TaskStatusSolving
+		tk.ExternalRef = &state.TaskExternalRef{Provider: "github", Number: 42, URL: "https://github.com/o/r/issues/42"}
+		return tk, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	subs, err := srv.SubmitTasks(context.Background(), "sess-chain", PlannerDraftModeSolve, []string{"task-a", "task-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 2 {
+		t.Fatalf("subs = %+v, want 2", subs)
+	}
+	byTitle := map[string]PlannerDraftSubmission{}
+	for _, sub := range subs {
+		byTitle[sub.Title] = sub
+	}
+	a, b := byTitle["A"], byTitle["B"]
+	if a.Solve || !a.Queued || !strings.Contains(a.BlockedBy, "task-z") {
+		t.Fatalf("A sub = %+v, want queued blocked by task-z", a)
+	}
+	if b.Solve || !b.Queued || !strings.Contains(b.BlockedBy, "task-a") {
+		t.Fatalf("B sub = %+v, want queued blocked by task-a (A is queued, not dispatched)", b)
+	}
+	for _, id := range []string{"task-a", "task-b"} {
+		if got := getTaskRow(t, tasks, id).Status; got != state.TaskStatusQueued {
+			t.Fatalf("%s status = %q, want queued", id, got)
+		}
+	}
+	if len(gh.comments) != 0 {
+		t.Fatalf("comments = %+v, want none (both tasks gated)", gh.comments)
+	}
+}
