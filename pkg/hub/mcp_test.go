@@ -398,6 +398,7 @@ func TestMCPLinkedEntityTools(t *testing.T) {
 			{Repo: repoA, Number: 501},
 		},
 		IssueNumbers: []int{502},
+		IssueNumber:  499, // singular hub-preserved field (Settings "Link Issue" path)
 		SubmittedDrafts: []sessions.SubmittedDraft{
 			{Title: "Draft A", IssueNumber: 500, HTMLURL: "https://github.com/wrossmorrow/github-agent-runner/issues/500", SolveDispatched: true},
 			{Title: "Draft B", IssueNumber: 501, HTMLURL: "https://github.com/wrossmorrow/github-agent-runner/issues/501", QueuedDispatched: true},
@@ -504,6 +505,7 @@ func TestMCPLinkedEntityTools(t *testing.T) {
 		Repo            string                    `json:"repo"`
 		IssueRefs       []sessions.IssueRef       `json:"issue_refs"`
 		IssueNumbers    []int                     `json:"issue_numbers"`
+		IssueNumber     int                       `json:"issue_number"`
 		SubmittedDrafts []sessions.SubmittedDraft `json:"submitted_drafts"`
 	}
 	if err := json.Unmarshal([]byte(txt), &linked); err != nil {
@@ -517,6 +519,9 @@ func TestMCPLinkedEntityTools(t *testing.T) {
 	}
 	if len(linked.IssueNumbers) != 1 || linked.IssueNumbers[0] != 502 {
 		t.Fatalf("issue_numbers = %+v", linked.IssueNumbers)
+	}
+	if linked.IssueNumber != 499 {
+		t.Fatalf("issue_number = %d (want 499): %s", linked.IssueNumber, txt)
 	}
 	if len(linked.SubmittedDrafts) != 2 || !linked.SubmittedDrafts[0].SolveDispatched || !linked.SubmittedDrafts[1].QueuedDispatched {
 		t.Fatalf("submitted_drafts = %+v", linked.SubmittedDrafts)
@@ -534,6 +539,7 @@ func TestMCPLinkedEntityTools(t *testing.T) {
 		Truncated bool   `json:"truncated"`
 		PRs       []struct {
 			SessionID    string `json:"session_id"`
+			Repo         string `json:"repo"`
 			PRNumber     int    `json:"pr_number"`
 			PRAutoLinked bool   `json:"pr_auto_linked"`
 			HeadSHA      string `json:"head_sha"`
@@ -548,6 +554,9 @@ func TestMCPLinkedEntityTools(t *testing.T) {
 	}
 	if len(prs.PRs) != 1 || prs.PRs[0].SessionID != "sess-a-write-500" || prs.PRs[0].PRNumber != 610 || !prs.PRs[0].PRAutoLinked {
 		t.Fatalf("prs = %+v", prs.PRs)
+	}
+	if prs.PRs[0].Repo != repoA {
+		t.Fatalf("pr repo attribution = %q (want %q): %s", prs.PRs[0].Repo, repoA, txt)
 	}
 	if strings.Contains(txt, "sess-b-write-500") || strings.Contains(txt, "777") {
 		t.Fatalf("cross-repo session leaked: %s", txt)

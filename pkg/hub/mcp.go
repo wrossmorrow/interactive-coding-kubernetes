@@ -430,7 +430,7 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "list_linked_issues",
-			"description": "List the GitHub issues linked to a session from hub-authoritative metadata: repo-qualified IssueRefs, legacy IssueNumbers, and the hub-owned SubmittedDrafts ledger (planner !submit issues with title, issue_number, html_url, solve_dispatched, queued_dispatched). These fields survive daemon flushes, so they are the source of truth for issue linkage.",
+			"description": "List the GitHub issues linked to a session from hub-authoritative metadata: repo-qualified IssueRefs, legacy IssueNumbers, the singular hub-preserved issue_number (set by the Settings \"Link Issue\" path and used by list_linked_prs matching), and the hub-owned SubmittedDrafts ledger (planner !submit issues with title, issue_number, html_url, solve_dispatched, queued_dispatched). These fields survive daemon flushes, so they are the source of truth for issue linkage.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -442,7 +442,7 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "list_linked_prs",
-			"description": "List the PRs derived from a session's linked GitHub issues: sessions in repos the caller token covers whose IssueNumbers/IssueRefs overlap the session's linked issues (including its own PR, with the PRAutoLinked flag). Returns compact per-session fields newest-first, capped at 25.",
+			"description": "List the PRs derived from a session's linked GitHub issues: sessions in repos the caller token covers whose IssueNumbers/IssueRefs overlap the session's linked issues (including its own PR, with the PRAutoLinked flag). Returns compact per-session fields (each entry reports its repo, so multi-repo results are unambiguous) newest-first, capped at 25.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -1151,8 +1151,9 @@ func (s *Server) mcpListEgressGrants(ctx context.Context, tok *MCPToken, rawArgs
 
 // mcpListLinkedIssues answers the read-only list_linked_issues tool
 // (issue #680): the session's GitHub issue linkage from hub-authoritative
-// metadata — repo-qualified IssueRefs, legacy IssueNumbers, and the
-// SubmittedDrafts planner ledger. All three fields are hub-owned and
+// metadata — repo-qualified IssueRefs, legacy IssueNumbers, the singular
+// hub-preserved IssueNumber (the key mcpLinkedIssueKeys matches PRs on),
+// and the SubmittedDrafts planner ledger. All fields are hub-owned and
 // preserved across daemon flushes by mergeHubMetadata, so the listing
 // reflects the source of truth. Authorization goes through
 // loadAuthorizedMCPMeta, so a session in a repo the token does not cover
@@ -1187,6 +1188,7 @@ func (s *Server) mcpListLinkedIssues(ctx context.Context, tok *MCPToken, rawArgs
 		"repo":             meta.Repo,
 		"issue_refs":       issueRefs,
 		"issue_numbers":    issueNumbers,
+		"issue_number":     meta.IssueNumber,
 		"submitted_drafts": drafts,
 	})
 }
@@ -1252,6 +1254,7 @@ func (s *Server) mcpListLinkedPRs(ctx context.Context, tok *MCPToken, rawArgs js
 	type compactPR struct {
 		SessionID    string        `json:"session_id"`
 		SessionKind  sessions.Kind `json:"session_kind,omitempty"`
+		Repo         string        `json:"repo,omitempty"`
 		PRNumber     int           `json:"pr_number,omitempty"`
 		PRAutoLinked bool          `json:"pr_auto_linked,omitempty"`
 		HeadSHA      string        `json:"head_sha,omitempty"`
@@ -1298,6 +1301,7 @@ func (s *Server) mcpListLinkedPRs(ctx context.Context, tok *MCPToken, rawArgs js
 		matched = append(matched, compactPR{
 			SessionID:    m.SessionID,
 			SessionKind:  m.SessionKind,
+			Repo:         m.Repo,
 			PRNumber:     m.PRNumber,
 			PRAutoLinked: m.PRAutoLinked,
 			HeadSHA:      m.HeadSHA,
