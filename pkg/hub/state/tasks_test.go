@@ -73,8 +73,8 @@ func TestTaskMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 10 {
-		t.Fatalf("embedded migration count = %d, want 10", len(migrations))
+	if len(migrations) != 11 {
+		t.Fatalf("embedded migration count = %d, want 11", len(migrations))
 	}
 	m := migrations[8]
 	if m.version != 9 || m.name != "009_tasks.sql" {
@@ -94,11 +94,11 @@ func TestTaskMigrationIntegrity(t *testing.T) {
 			t.Errorf("009_tasks.sql missing %q", want)
 		}
 	}
-	// 010_task_issue_lookup.sql: the reverse-lookup expression index
+	// 011_task_issue_lookup.sql: the reverse-lookup expression index
 	// (LookupByIssueRef, issue #728).
-	m = migrations[9]
-	if m.version != 10 || m.name != "010_task_issue_lookup.sql" {
-		t.Fatalf("tenth migration = %d/%q, want 10/010_task_issue_lookup.sql", m.version, m.name)
+	m = migrations[10]
+	if m.version != 11 || m.name != "011_task_issue_lookup.sql" {
+		t.Fatalf("eleventh migration = %d/%q, want 11/011_task_issue_lookup.sql", m.version, m.name)
 	}
 	for _, want := range []string{
 		"CREATE INDEX IF NOT EXISTS idx_tasks_external_ref_issue",
@@ -106,7 +106,7 @@ func TestTaskMigrationIntegrity(t *testing.T) {
 		"(external_ref->>'number')",
 	} {
 		if !strings.Contains(m.sql, want) {
-			t.Errorf("010_task_issue_lookup.sql missing %q", want)
+			t.Errorf("011_task_issue_lookup.sql missing %q", want)
 		}
 	}
 }

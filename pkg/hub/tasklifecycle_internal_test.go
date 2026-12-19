@@ -113,6 +113,53 @@ func TestTaskLifecycleWebhookClosedUnlinkedIssueIsNoop(t *testing.T) {
 	}
 }
 
+// TestTaskLifecycleWebhookLateClosedStaleGuard covers the out-of-order
+// GitHub delivery edge (review of #736): a "labeled"/"edited" event
+// delivered after the issue closed caches State=closed at T1, then the
+// late "closed" delivery arrives at T0 (older). The stale guard drops the
+// payload, but the close lifecycle signal must still fire when the newer
+// cached state is also closed (known-terminal, not reopened) — otherwise
+// the task sits in solving/in_review forever with no other path to done.
+// The signal must NOT fire when the newer cached state is open (reopen).
+func TestTaskLifecycleWebhookLateClosedStaleGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("late closed delivery over closed cache still marks done", func(t *testing.T) {
+		t.Parallel()
+		w, _, tasks := lifecycleWatcher(t)
+		seedLifecycleTask(t, tasks, "ooc-stale-closed", state.TaskStatusSolving)
+		// Newer cached state: already closed via a later event (T1).
+		w.mu.Lock()
+		w.issueData["o/r#9"] = &IssueInfo{Number: 9, State: "closed", Title: "linked issue", UpdatedAt: "2026-01-02T00:00:00Z"}
+		w.mu.Unlock()
+
+		late := closedIssueWebhook(9)
+		late.UpdatedAt = "2026-01-01T00:00:00Z" // older than the cached T1
+		w.webhookIssue(ctx, late)
+		if got := lifecycleStatus(t, tasks, "ooc-stale-closed"); got != state.TaskStatusDone {
+			t.Fatalf("late closed delivery dropped the close signal: status = %q, want done", got)
+		}
+	})
+
+	t.Run("late closed delivery over reopened cache is a no-op", func(t *testing.T) {
+		t.Parallel()
+		w, _, tasks := lifecycleWatcher(t)
+		seedLifecycleTask(t, tasks, "ooc-stale-open", state.TaskStatusSolving)
+		// Newer cached state: reopened (open at T1).
+		w.mu.Lock()
+		w.issueData["o/r#9"] = &IssueInfo{Number: 9, State: "open", Title: "linked issue", UpdatedAt: "2026-01-02T00:00:00Z"}
+		w.mu.Unlock()
+
+		late := closedIssueWebhook(9)
+		late.UpdatedAt = "2026-01-01T00:00:00Z" // older than the cached T1
+		w.webhookIssue(ctx, late)
+		if got := lifecycleStatus(t, tasks, "ooc-stale-open"); got != state.TaskStatusSolving {
+			t.Fatalf("late closed delivery fired on a reopened issue: status = %q, want solving", got)
+		}
+	})
+}
+
 // TestTaskLifecyclePollFlipMarksDone drives the poll seam (fetchIssue): the
 // first-seen open issue is not a transition; the cached open → fetched
 // closed flip marks the owning task done; the repeat sweep is a no-op; and

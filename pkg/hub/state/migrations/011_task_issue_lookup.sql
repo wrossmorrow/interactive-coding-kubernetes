@@ -1,4 +1,4 @@
--- 010_task_issue_lookup.sql — reverse lookup from a linked GitHub issue
+-- 011_task_issue_lookup.sql — reverse lookup from a linked GitHub issue
 -- back to its Task row (TaskStore.LookupByIssueRef, pkg/hub/state/tasks.go,
 -- issue #728). The lifecycle transition (issue close → task done) runs on
 -- every webhook "closed" delivery and every poll state flip, so the

@@ -1033,7 +1033,7 @@ func (s *PostgresTaskStore) LookupByNotification(ctx context.Context, provider, 
 // JSONB external_ref's provider and number fields are compared as text
 // (json.Marshal of the Go int never emits a non-integer number, so the
 // text form is canonical). The expression index from
-// migrations/010_task_issue_lookup.sql serves the lookup; the ordering
+// migrations/011_task_issue_lookup.sql serves the lookup; the ordering
 // matches MemoryTaskStore.LookupByIssueRef (created_at ASC, ties by id).
 const lookupByIssueRefSQL = `SELECT ` + taskSelectCols + ` FROM tasks
 WHERE repo = $1 AND external_ref->>'provider' = $2 AND external_ref->>'number' = $3
