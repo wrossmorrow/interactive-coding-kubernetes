@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -132,6 +132,9 @@ type localProc struct {
 	endpoint string
 	cmd      *exec.Cmd
 	done     chan struct{}
+	// addrFile is the path the child publishes its bound address to
+	// (PI_SESSIOND_ADDR_FILE, issue #706); removed best-effort on Stop.
+	addrFile string
 }
 
 // LocalSpawner runs pi-sessiond instances as local child processes on ephemeral
@@ -158,13 +161,6 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	}
 	l.mu.Unlock()
 
-	port, err := allocFreePort()
-	if err != nil {
-		return "", fmt.Errorf("alloc port: %w", err)
-	}
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	endpoint := "http://" + addr
-
 	workRoot, err := filepath.Abs(l.cfg.WorkRoot)
 	if err != nil {
 		return "", fmt.Errorf("resolve work root: %w", err)
@@ -174,6 +170,16 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 		return "", fmt.Errorf("prepare workdir: %w", err)
 	}
 	agentDir := filepath.Join(workRoot, ".agent-"+spec.SessionID)
+
+	// Issue #706: port selection is bind-then-report, not probe-then-release.
+	// The child binds an ephemeral port (PI_SESSIOND_ADDR port 0) and writes
+	// the real address atomically to addrFile; no racy free-port probe that a
+	// concurrent spawn could steal between release and bind.
+	if err := os.MkdirAll(workRoot, 0o755); err != nil {
+		return "", fmt.Errorf("create work root: %w", err)
+	}
+	addrFile := filepath.Join(workRoot, "session-"+spec.SessionID+".addr")
+	_ = os.Remove(addrFile) // stale file from a prior run would be discovered immediately
 
 	// Scrub hub/cloud/GitHub credentials from the inherited environment so local
 	// pi-sessiond and pi subprocesses never inherit session-hub secrets.
@@ -185,7 +191,8 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 		"SESSION_HUB_URL="+spec.HubURL,
 		"SESSION_HUB_TOKEN="+spec.HubToken,
 		"PI_SESSIOND_TOKEN="+spec.HubToken,
-		"PI_SESSIOND_ADDR="+addr,
+		"PI_SESSIOND_ADDR=127.0.0.1:0",
+		"PI_SESSIOND_ADDR_FILE="+addrFile,
 		"PI_WORK_DIR="+workDir,
 		"PI_AGENT_DIR="+agentDir,
 		"TOOLCHAIN="+spec.Toolchain,
@@ -264,9 +271,9 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 	}
 
 	proc := &localProc{
-		endpoint: endpoint,
 		cmd:      cmd,
 		done:     make(chan struct{}),
+		addrFile: addrFile,
 	}
 	l.mu.Lock()
 	l.procs[spec.SessionID] = proc
@@ -286,6 +293,18 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 			l.cfg.OnExit(spec.SessionID)
 		}
 	}()
+
+	boundAddr, err := waitForBoundAddr(ctx, addrFile, proc.done)
+	if err != nil {
+		_ = l.Stop(context.Background(), spec.SessionID)
+		return "", fmt.Errorf("discover pi-sessiond address: %w", err)
+	}
+	endpoint := "http://" + boundAddr
+	l.mu.Lock()
+	if cur, ok := l.procs[spec.SessionID]; ok && cur == proc {
+		proc.endpoint = endpoint
+	}
+	l.mu.Unlock()
 
 	if err := waitHealthy(ctx, endpoint+"/api/health", proc.done); err != nil {
 		_ = l.Stop(context.Background(), spec.SessionID)
@@ -339,6 +358,11 @@ func (l *LocalSpawner) Stop(ctx context.Context, sessionID string) error {
 	if !ok || p.cmd == nil || p.cmd.Process == nil {
 		return nil
 	}
+	defer func() {
+		if p.addrFile != "" {
+			_ = os.Remove(p.addrFile)
+		}
+	}()
 	_ = p.cmd.Process.Signal(os.Interrupt)
 	select {
 	case <-p.done:
@@ -366,13 +390,32 @@ func (l *LocalSpawner) CloseAll() error {
 	return nil
 }
 
-func allocFreePort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+// waitForBoundAddr polls addrFile (the child's PI_SESSIOND_ADDR_FILE, issue
+// #706) until the child publishes its actually-bound address. The child
+// writes the file atomically (temp + rename), so a successful read is always
+// the complete address. Bounded by the same 15s budget as waitHealthy; fails
+// fast if the child exits first (done).
+func waitForBoundAddr(ctx context.Context, addrFile string, done <-chan struct{}) (string, error) {
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if b, err := os.ReadFile(addrFile); err == nil {
+			if addr := strings.TrimSpace(string(b)); addr != "" {
+				return addr, nil
+			}
+		}
+		select {
+		case <-done:
+			return "", fmt.Errorf("process exited before reporting its address")
+		case <-deadline.C:
+			return "", fmt.Errorf("timed out waiting for address file %s", addrFile)
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-tick.C:
+		}
 	}
-	defer func() { _ = ln.Close() }()
-	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
 func waitHealthy(ctx context.Context, url string, done <-chan struct{}) error {

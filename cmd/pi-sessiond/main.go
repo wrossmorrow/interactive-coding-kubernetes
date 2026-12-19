@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -31,6 +32,12 @@ func main() {
 	sessionName := os.Getenv("SESSION_NAME")
 	sessionKind := sessions.Kind(envOr("SESSION_KIND", string(sessions.KindInteractive)))
 	addr := envOr("PI_SESSIOND_ADDR", "127.0.0.1:8787")
+	// PI_SESSIOND_ADDR_FILE (issue #706): when set, the daemon atomically
+	// writes the ACTUAL bound address (ln.Addr().String()) to this file after
+	// a successful bind. Launchers combine it with PI_SESSIOND_ADDR port 0
+	// for race-free ephemeral port discovery (bind-then-report instead of
+	// probe-then-release). Unset -> behavior unchanged.
+	addrFile := strings.TrimSpace(os.Getenv("PI_SESSIOND_ADDR_FILE"))
 	workDir := envOr("PI_WORK_DIR", mustGetwd())
 	agentDir := envOr("PI_AGENT_DIR", filepath.Join(os.TempDir(), "pi-agent-"+sessionID))
 	hubURL := strings.TrimSpace(os.Getenv("SESSION_HUB_URL"))
@@ -320,10 +327,52 @@ func main() {
 		triggerShutdown()
 	}()
 
-	log.Printf("pi-sessiond listening on http://%s (session=%s)", addr, sessionID)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	// Bind before serving so the log line and the optional addr file report a
+	// port the process actually bound, never a merely configured one (issue
+	// #706). Port 0 works here; the real address is discovered from
+	// ln.Addr() and published via addrFile for the launcher.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("http listen error: %v", err)
+	}
+	if addrFile != "" {
+		if err := writeAddrFile(addrFile, ln.Addr().String()); err != nil {
+			log.Fatalf("write addr file %s: %v", addrFile, err)
+		}
+	}
+	log.Printf("pi-sessiond listening on http://%s (session=%s)", ln.Addr().String(), sessionID)
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server error: %v", err)
 	}
+}
+
+// writeAddrFile atomically writes addr to path via a temp file + rename with
+// 0o600 permissions, so concurrent readers never observe a partial address.
+func writeAddrFile(path, addr string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(addr); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func envOr(key, fallback string) string {

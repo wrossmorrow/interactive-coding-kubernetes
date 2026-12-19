@@ -940,11 +940,22 @@ func TestLocalSpawnerPlannerMCPEnvParity(t *testing.T) {
 	envFile := filepath.Join(outDir, "child-env.txt")
 	script := filepath.Join(outDir, "fake-sessiond.mjs")
 	src := "#!/usr/bin/env node\n" +
-		"import {writeFileSync} from 'node:fs';\n" +
+		"import {writeFileSync, renameSync} from 'node:fs';\n" +
 		"import {createServer} from 'node:http';\n" +
 		"writeFileSync(" + fmt.Sprintf("%q", envFile) + ", Object.entries(process.env).map(([k, v]) => k + '=' + v).join('\\n') + '\\n');\n" +
 		"const [host, port] = (process.env.PI_SESSIOND_ADDR || '127.0.0.1:0').split(':');\n" +
-		"createServer((_req, res) => { res.writeHead(200); res.end('ok'); }).listen(Number(port) || 0, host);\n"
+		// Honor the issue #706 bind-then-report contract: on port 0, bind an
+		// ephemeral port, publish the REAL address via PI_SESSIOND_ADDR_FILE
+		// (atomic temp + rename), then serve.
+		"const server = createServer((_req, res) => { res.writeHead(200); res.end('ok'); });\n" +
+		"server.listen(Number(port) || 0, host, () => {\n" +
+		"  const addrFile = process.env.PI_SESSIOND_ADDR_FILE;\n" +
+		"  if (addrFile) {\n" +
+		"    const a = server.address();\n" +
+		"    writeFileSync(addrFile + '.tmp', a.address + ':' + a.port);\n" +
+		"    renameSync(addrFile + '.tmp', addrFile);\n" +
+		"  }\n" +
+		"});\n"
 	if err := os.WriteFile(script, []byte(src), 0o755); err != nil {
 		t.Fatal(err)
 	}
