@@ -655,6 +655,12 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
   border: 1px solid var(--borderMuted); border-radius: 6px;
   background: transparent; color: var(--fg); padding: 3px 8px; font-size: 12px;
+  max-width: 100%; min-width: 0;
+}
+/* Issue #693: clamp long planner prompts / session names to one line; the
+   tooltip on the pill keeps the full stored session_name. */
+.bsess .bsess-name {
+  max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .bsess:hover { background: var(--selectedBg); border-color: var(--borderAccent); }
 .bsess .kind { color: var(--accent); }

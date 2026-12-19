@@ -4307,6 +4307,41 @@ const plannerCard = {
   stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
 };
 
+// ── Board pill display names (issue #693) ──
+
+test("planner pill strips the 'Slack /plan: ' prefix while the tooltip keeps the full name", async () => {
+  const card = {
+    ...plannerCard,
+    sessions: [
+      { session_id: "sess_plan", session_name: "Slack /plan: ship the widget fast", session_kind: "planner", status: "active", updated_at: "2025-01-02T00:00:00Z" },
+    ],
+  };
+  const env = await bootApp({ storedView: "factory", boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length === 1, { what: "session pill" });
+  const pill = findChildrenByClass(env.element("#board"), "bsess")[0];
+  const name = findChildrenByClass(pill, "bsess-name")[0].textContent;
+  assert.equal(name, "ship the widget fast", "pill shows the prompt without the Slack /plan prefix");
+  assert.ok(String(pill.title).includes("Slack /plan: ship the widget fast"), "tooltip keeps the full stored session_name");
+});
+
+test("automated pills drop the card's own repo anchor; interactive sessions keep their names", async () => {
+  const card = {
+    ...boardMergedCard,
+    sessions: [
+      { session_id: "sess_fix", session_name: "owner/repo#688 fix the flake", session_kind: "fix", status: "closed", updated_at: "2025-01-02T00:00:00Z" },
+      { session_id: "sess_int", session_name: "owner/repo#688 keep me", session_kind: "interactive", status: "closed", updated_at: "2025-01-02T00:00:00Z" },
+    ],
+  };
+  const env = await bootApp({ storedView: "factory", boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [card] } });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length === 2, { what: "session pills" });
+  const pills = findChildrenByClass(env.element("#board"), "bsess");
+  const fixPill = pills.find((p) => findChildrenByClass(p, "bsess-name")[0].textContent === "#688 fix the flake");
+  const intPill = pills.find((p) => findChildrenByClass(p, "bsess-name")[0].textContent === "owner/repo#688 keep me");
+  assert.ok(fixPill, "automated pill dropped the card's repo anchor");
+  assert.ok(intPill, "interactive pill kept its full name");
+  assert.ok(String(fixPill.title).includes("owner/repo#688 fix the flake"), "automated pill tooltip keeps the full stored session_name");
+});
+
 const writeMe = { authMode: "proxy-headers", user: "alice", canWriteGitHub: true };
 
 test("+ Plan Task opens the new-session dialog pre-selected to the planner kind", async () => {
