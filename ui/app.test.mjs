@@ -6153,6 +6153,33 @@ test("app.css: Card Detail disables font boosting and contains narrow-viewport o
   assert.match(css, /\.metrics-table th, \.metrics-table td \{[^}]*overflow-wrap: anywhere;/);
 });
 
+// Issue #765: Factory board card chip rows must render .bchip stage chips and
+// .taskchip status pills at matching typography/box geometry, and the
+// button-based chips must not lose .bchip's font-size to the `font: inherit`
+// shorthand. Layout is only verifiable from app.css directly (the fake-DOM
+// harness is ID-based).
+test("app.css: .board-chips normalizes chip typography and vertical alignment (issue #765)", () => {
+  const css = readUI("app.css");
+  // 1. Chip row centers children instead of stretching to mismatching heights.
+  assert.match(css, /\.board-chips \{[^}]*align-items: center;/);
+  // 2. .bchip carries the normalized chip geometry.
+  assert.match(css, /\.bchip \{[^}]*display: inline-flex;[^}]*align-items: center;[^}]*padding: 1px 7px;[^}]*font-size: 11px;[^}]*line-height: 1\.4;/);
+  // 3. .board-chips .taskchip matches .bchip inside card headers...
+  assert.match(css, /\.board-chips \.taskchip \{[^}]*display: inline-flex;[^}]*align-items: center;[^}]*padding: 1px 7px;[^}]*font-size: 11px;[^}]*line-height: 1\.4;/);
+  // 4. ...while the base .taskchip stays compact for Flow nodes / .card-task-row.
+  const baseTaskchip = /^\.taskchip \{([^}]*)\}/m.exec(css);
+  assert.ok(baseTaskchip, "base .taskchip rule exists");
+  assert.match(baseTaskchip[1], /padding: 0 5px;[^}]*font-size: 10px;|font-size: 10px;[^}]*padding: 0 5px;|padding: 0 5px/);
+  assert.doesNotMatch(baseTaskchip[1], /font-size: 11px/);
+  // 5. Button-based chips use font-family/font-weight inheritance instead of
+  // the `font` shorthand, which would clobber .bchip's font-size: 11px.
+  for (const sel of ["button\.release-chip", "button\.policy-chip", "button\.board-stats-toggle"]) {
+    const re = new RegExp(sel + " \\{[^}]*font-family: inherit;[^}]*font-weight: inherit;[^}]*cursor: pointer;[^}]*background: transparent;|" + sel + " \\{[^}]*cursor: pointer;[^}]*background: transparent;[^}]*font-family: inherit;[^}]*font-weight: inherit;");
+    assert.ok(re.test(css), `${sel} keeps cursor/background and inherits font without the shorthand`);
+    assert.doesNotMatch(css, new RegExp(sel + " \\{[^}]*font: inherit;"), `${sel} no longer uses font: inherit`);
+  }
+});
+
 test("Pre-release Audit pins the Repo field and hints the pin", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
   await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
