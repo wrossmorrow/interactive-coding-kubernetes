@@ -1109,13 +1109,6 @@ function handleAppHashChange() {
     handleBoardHashChange();
     return;
   }
-  // A hashchange that keeps the current view but changes query params
-  // (Back/Forward between filter states, an edited URL) re-applies the params
-  // to the view's filter state (issue #757); omitted params fall back to
-  // localStorage/defaults. Captured BEFORE the view reconciliation below so a
-  // view switch does not also drive the appliers (the destination view boots
-  // its own params path).
-  const sameViewParams = parsed.view && parsed.view === currentView();
   // An explicit view segment outranks the store (Back/Forward semantics).
   // An empty or unrecognized hash (view:null) keeps the current view: neither
   // "" nor a bare "#" must yank a board/metrics view out of itself.
@@ -1128,7 +1121,17 @@ function handleAppHashChange() {
   // so an in-flight restoreInitialSession() cannot overwrite the hash-named
   // session, and any later explicit click still supersedes this one.
   if (parsed.sessionId && parsed.sessionId !== H.currentId) void selectSession(parsed.sessionId);
-  if (sameViewParams) applyViewFilterParams(parsed.view, parsed.params);
+  // A hashchange landing on this view with query params (Back/Forward between
+  // filter states, an edited URL, or a cross-view deep link like
+  // "#flow?win=10") re-applies the params to the view's filter state (issue
+  // #757); omitted params fall back to localStorage/defaults. The gate is
+  // evaluated AFTER the reconciliation above — setView() makes
+  // currentView() === parsed.view — so a cross-view switch renders the
+  // destination with the deep-linked params: the module-eval parse in
+  // board.js/flow.js/metrics.js only runs at page boot, so nothing else would
+  // apply them for an in-page navigation. The appliers are no-ops when the
+  // params already match the current filter state.
+  if (parsed.view && parsed.view === currentView()) applyViewFilterParams(parsed.view, parsed.params);
   handleBoardHashChange();
 }
 window.onhashchange = handleAppHashChange;

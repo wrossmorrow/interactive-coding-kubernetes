@@ -1277,6 +1277,30 @@ test("same-view factory hashchange re-applies params; omitted params fall back t
   assert.equal(stateSel.value, "closed", "omitted state falls back to localStorage (state=closed)");
 });
 
+test("cross-view hashchange applies the destination view's params (issue #757 review)", async () => {
+  // PR #760 review: a cross-view hashchange carrying filter params (edited
+  // address bar, or Back/Forward onto a params-bearing entry) must not just
+  // switch the view — the module-eval boot parse only exists at page load, so
+  // the router has to apply the destination view's params after the switch or
+  // the URL and UI silently diverge (and the next saveXState()/replaceState
+  // rewrites the deep link away).
+  const env = await bootApp({ storedView: "factory", boardResponse: urlFilterBoard });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "filter bar" });
+  // factory → "#flow?win=10": the flow view mounts with the deep-linked win.
+  env.location.hash = "#flow?win=10";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "board-filter-window").length === 1, { what: "flow chrome" });
+  assert.equal(vm.runInContext("flowState.win", env.context), "10", "cross-view switch applies the flow win param");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0].value, "10", "flow window select shows the deep-linked win");
+  // flow → "#factory?state=closed": the factory view mounts with the state
+  // applied (state routes through loadBoard as usual).
+  env.location.hash = "#factory?state=closed";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "factory filter bar" });
+  assert.equal(vm.runInContext("boardFilters.state", env.context), "closed", "cross-view switch applies the factory state param");
+  assert.equal(findChildrenByClass(env.element("#board"), "board-filter-state")[0].value, "closed", "factory state select shows the deep-linked state");
+});
+
 test("a failed hash-driven factory filter refetch reverts filters, select, URL and toasts (issue #757 review)", async () => {
   // PR #760 review: the hashchange-driven re-apply uses the same fail-open
   // revert as the mounted selects — a failed server-side (state/repo)
