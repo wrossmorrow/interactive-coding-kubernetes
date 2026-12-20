@@ -169,7 +169,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
-  plannerTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false } = {}) {
+  plannerTasks = null, plannerTasksTransientFails = 0, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -227,6 +227,15 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // releaseTaskSubmit() resolves it (used to mutate picker state while a
   // task-backed submit is in flight, issue #713 review).
   let taskSubmitGate = null;
+  // Issue #734 review: transient-failure counter for the planner tasks read
+  // — the first plannerTasksTransientFails GETs reject (network down) so
+  // tests can exercise the retry/backoff path. plannerTaskGets counts every
+  // tasks GET (including failures) for revalidation assertions.
+  let plannerTaskGets = 0;
+  // Issue #734 review: hold the planner tasks GETs until releasePlannerTasks()
+  // resolves them, so tests can invalidate the task-summary cache while a
+  // fetch is in flight (the batch-must-not-clobber race).
+  let plannerTasksGate = null;
   // When armed, POST /api/sessions/{id}/settings awaits its gate until
   // releaseSettings() resolves it (issue #380 review: hold a Link Issue #
   // POST in flight across an SSE board repaint).
@@ -471,8 +480,12 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     // back to transcript draft parsing); POST tasks/submit and
     // POST tasks/{task_id} mirror the hub routes with armable failures.
     if (/^\/api\/sessions\/[^/]+\/tasks$/.test(url) && method === "GET") {
-      if (plannerTasks === "404") return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: "session not found" }) };
-      return ok({ sessionId: meta.session_id, tasks: Array.isArray(plannerTasks) ? plannerTasks : [] });
+      plannerTaskGets += 1;
+      if (plannerTasksGate) await plannerTasksGate.promise;
+      if (plannerTasksTransientFails > 0) { plannerTasksTransientFails -= 1; throw new Error("network down"); }
+      const spec = typeof plannerTasks === "function" ? plannerTasks(plannerTaskGets, url) : plannerTasks;
+      if (spec === "404") return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: "session not found" }) };
+      return ok({ sessionId: meta.session_id, tasks: Array.isArray(spec) ? spec : [] });
     }
     if (/^\/api\/sessions\/[^/]+\/tasks\/submit$/.test(url) && method === "POST") {
       if (taskSubmitGate) await taskSubmitGate.promise;
@@ -599,8 +612,21 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     setTimeout, clearTimeout, setInterval, clearInterval,
   });
 
+  // Issue #734 review test knob: a Date.now() offset lets tests age the
+  // task-chip cache TTL / transient-failure backoff windows without real-time
+  // waits. Offset starts at 0, so boot behavior is unchanged until a test
+  // calls env.advanceClock(ms).
+  vm.runInContext(`
+    const __chipClockReal = Date.now.bind(Date);
+    let __chipClockOffset = 0;
+    Date.now = () => __chipClockReal() + __chipClockOffset;
+    globalThis.__advanceChipClock = (ms) => { __chipClockOffset += ms; };
+  `, context);
+
   return {
     context, document, eventSources, calls, meta, location: fakeLocation, clipboardWrites,
+    // Ages the vm-context Date.now() by ms so TTL/backoff windows expire (issue #734 review).
+    advanceClock(ms) { vm.runInContext(`__advanceChipClock(${ms})`, context); },
     storage: context.localStorage._map,
     sessionStorage: ssMap,
     storageView() { const v = context.localStorage.getItem("piworkbench.view"); return v == null ? null : JSON.parse(v); },
@@ -652,6 +678,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       let resolve;
       const promise = new Promise((r) => { resolve = r; });
       cancelGate = { promise, resolve };
+    },
+    holdPlannerTasks() {
+      if (plannerTasksGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      plannerTasksGate = { promise, resolve };
+    },
+    releasePlannerTasks() {
+      if (!plannerTasksGate) return;
+      const g = plannerTasksGate;
+      plannerTasksGate = null;
+      g.resolve();
     },
     releaseCancel() {
       if (!cancelGate) return;
@@ -2161,6 +2199,310 @@ test("factory board cards roll up session resource summaries", async () => {
   assert.ok(!noneStats.includes("CPU"), `no resource segment expected, got: ${noneStats}`);
   assert.ok(!noneStats.includes("throttled"), `no resource segment expected, got: ${noneStats}`);
   assert.ok(!noneStats.includes("peak"), `no resource segment expected, got: ${noneStats}`);
+});
+
+// ── task status chips (issue #734) ──
+
+// One open-issue card with a planner session + a linked session; the tests
+// arm plannerTasks / plannerTasks:"404" to drive the chip surfaces.
+function taskChipBoard(sessions) {
+  return {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [{
+      repo: "owner/repo",
+      issue_number: 7,
+      issue: { number: 7, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/7" },
+      pr_number: 11,
+      pr: { number: 11, title: "fix the thing", state: "open", merged: false, merged_at: "", merge_commit_sha: "", base: "main", head: "bot/issue-7", body: "", changed_files: 1, additions: 2, deletions: 1, html_url: "https://github.com/owner/repo/pull/11", review_state: "" },
+      checks: [],
+      main_build: null,
+      policy: null,
+      sessions,
+      stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+    }],
+  };
+}
+
+const taskChipPlannerSession = { session_id: "sess_p", session_name: "planner-1", session_kind: "planner", status: "active", updated_at: "2025-01-02T00:00:00Z" };
+const taskChipLinkedSession = { session_id: "sess_2", session_name: "worker-1", session_kind: "interactive", status: "active", task_id: "t1", updated_at: "2025-01-02T00:00:00Z" };
+
+test("factory board renders a task status chip for a session with task_id + fetched task", async () => {
+  const tasks = [{ id: "t1", title: "Wire the chip", status: "in_review", external_ref: { provider: "github", number: 7, pr_number: 11, url: "https://github.com/owner/repo/issues/7" } }];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipPlannerSession, taskChipLinkedSession]),
+    plannerTasks: tasks,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "taskchip").length >= 1, { what: "task chip" });
+  // The tasks read targets the planner session that owns the task row.
+  assert.ok(env.calls.some((c) => c.url === "/api/sessions/sess_p/tasks" && c.method === "GET"), "planner tasks fetched");
+  const chip = findChildrenByClass(env.element("#board"), "taskchip")[0];
+  assert.equal(chip.textContent, "in review", "chip shows the humanized lifecycle status");
+  assert.ok(chip.classList.contains("taskchip-in_review"), "status tone class");
+  const aria = chip.getAttribute("aria-label") || "";
+  assert.ok(aria.includes("issue #7") && aria.includes("PR #11"), `aria label carries the external refs, got: ${aria}`);
+  assert.ok(textTree(env.element("#board")).includes("worker-1"), "session pill still renders");
+});
+
+test("factory board renders taskless sessions unchanged (no tasks fetch, no chip)", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([{ session_id: "sess_2", session_name: "worker-1", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z" }]),
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!env.calls.some((c) => /\/tasks$/.test(c.url.split("?")[0])), "no TaskStore fetch for a taskless board");
+  assert.equal(findChildrenByClass(env.element("#board"), "taskchip").length, 0, "no chip without task data");
+  assert.ok(textTree(env.element("#board")).includes("worker-1"), "session renders as before");
+});
+
+test("tasks endpoint 404 renders no task chip and no error (viewer gate)", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipPlannerSession, taskChipLinkedSession]),
+    plannerTasks: "404",
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "tasks fetch" });
+  // Let the refused fetch settle, then assert the chip never appeared and
+  // the board itself did not flip into its error state.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(findChildrenByClass(env.element("#board"), "taskchip").length, 0, "no chip when the API refuses the read");
+  assert.equal(findChildrenByClass(env.element("#board"), "board-error").length, 0, "no board error painted");
+  assert.ok(textTree(env.element("#board")).includes("owner/repo"), "board still renders");
+  // The 404 refusal is permanent: past the TTL and on later board repaints
+  // the read is never retried (the viewer gate has no data to grant).
+  env.advanceClock(5000);
+  vm.runInContext("loadBoard()", env.context);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    env.calls.filter((c) => c.url === "/api/sessions/sess_p/tasks" && c.method === "GET").length,
+    1,
+    "the refused read is cached permanently, never re-fetched past the TTL",
+  );
+  assert.equal(findChildrenByClass(env.element("#board"), "taskchip").length, 0, "still no chip after the revalidation repaint");
+});
+
+test("card detail lists planner tasks with status, external_ref, and dimmed abandoned rows", async () => {
+  const tasks = [
+    { id: "t1", title: "First task", status: "done", external_ref: { provider: "github", number: 7, pr_number: 11 } },
+    { id: "t2", title: "Dropped task", status: "abandoned" },
+    { id: "t3", title: "Draft task", status: "draft" },
+  ];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipPlannerSession]),
+    plannerTasks: tasks,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  findChildrenByClass(env.element("#board"), "board-card")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail-tasks").length === 1, { what: "planner tasks list" });
+  const box = findChildrenByClass(env.element("#board"), "card-detail-tasks")[0];
+  const text = textTree(box);
+  assert.ok(text.includes("planner tasks"), "section heading");
+  assert.ok(text.includes("First task") && text.includes("Dropped task") && text.includes("Draft task"), `titles listed, got: ${text}`);
+  assert.ok(text.includes("issue #7") && text.includes("PR #11"), `external_ref shown, got: ${text}`);
+  assert.ok(text.includes("done") && text.includes("abandoned") && text.includes("draft"), `statuses shown, got: ${text}`);
+  const abandoned = findChildrenByClass(box, "abandoned");
+  assert.equal(abandoned.length, 1, "exactly one dimmed row");
+  assert.ok(textTree(abandoned[0]).includes("Dropped task"), "the abandoned row is the dropped task");
+});
+
+test("flow view renders task chips on issue/PR nodes (issue #734)", async () => {
+  const tasks = [{ id: "t1", title: "Wire the chip", status: "solving", external_ref: { provider: "github", number: 7, pr_number: 11 } }];
+  const env = await bootApp({
+    storedView: "flow",
+    boardResponse: taskChipBoard([taskChipPlannerSession, taskChipLinkedSession]),
+    plannerTasks: tasks,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "taskchip").length >= 1, { what: "flow task chip" });
+  const chip = findChildrenByClass(env.element("#flow-view"), "taskchip")[0];
+  assert.equal(chip.textContent, "solving");
+  assert.ok((chip.getAttribute("aria-label") || "").includes("issue #7"), "external ref on the aria label");
+});
+
+// Issue #734 review: the task-row cache must not be page-lifetime. Resolved
+// rows revalidate after the TTL on the board refresh path, so a lifecycle
+// transition (draft → solving) reaches the chips without a page reload.
+test("task chip cache revalidates after its TTL, so status advances without a page reload", async () => {
+  const ref = { provider: "github", number: 7, pr_number: 11 };
+  const draftTask = [{ id: "t1", title: "Wire the chip", status: "draft", external_ref: ref }];
+  const solvingTask = [{ id: "t1", title: "Wire the chip", status: "solving", external_ref: ref }];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipPlannerSession, taskChipLinkedSession]),
+    plannerTasks: (calls) => (calls <= 1 ? draftTask : solvingTask),
+  });
+  const chipText = () => {
+    const chips = findChildrenByClass(env.element("#board"), "taskchip");
+    return chips.length ? chips[0].textContent : "";
+  };
+  await waitFor(() => chipText() === "draft", { what: "draft chip" });
+  const gets = () => env.calls.filter((c) => c.url === "/api/sessions/sess_p/tasks" && c.method === "GET").length;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(gets(), 1, "no revalidation inside the TTL window");
+  // Age the cache past the TTL (clock knob), then repaint via the board
+  // refresh path — the chip must re-fetch and show the new status.
+  env.advanceClock(5000);
+  vm.runInContext("loadBoard()", env.context);
+  await waitFor(() => chipText() === "solving", { what: "revalidated chip", timeoutMs: 3000 });
+  assert.ok(gets() >= 2, "the stale cache triggered a refetch");
+});
+
+// Issue #734 review: a transient (network/5xx) failure must not be cached
+// like a permanent 404 refusal — after the retry backoff elapses, the next
+// board repaint retries the read and the chip recovers.
+test("transient task-fetch failures back off and retry instead of caching forever", async () => {
+  const tasks = [{ id: "t1", title: "Wire the chip", status: "in_review", external_ref: { provider: "github", number: 7 } }];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipPlannerSession, taskChipLinkedSession]),
+    plannerTasks: tasks,
+    plannerTasksTransientFails: 1,
+  });
+  const gets = () => env.calls.filter((c) => c.url === "/api/sessions/sess_p/tasks" && c.method === "GET").length;
+  await waitFor(() => gets() >= 1, { what: "first (failed) tasks fetch" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(gets(), 1, "no retry inside the backoff window");
+  assert.equal(findChildrenByClass(env.element("#board"), "taskchip").length, 0, "chip stays hidden while the failure is fresh");
+  // Age past the retry backoff; the next board repaint retries the read.
+  env.advanceClock(5000);
+  vm.runInContext("loadBoard()", env.context);
+  await waitFor(() => findChildrenByClass(env.element("#board"), "taskchip").length >= 1, { what: "chip after the retried read", timeoutMs: 3000 });
+  assert.ok(gets() >= 2, "the backoff elapsed and the retry fired");
+  assert.equal(findChildrenByClass(env.element("#board"), "taskchip")[0].textContent, "in review");
+});
+
+// Issue #734 review: the in-app submit path (POST /tasks/submit) mutates the
+// task row hub-side, so the UI must invalidate the planner's cached rows and
+// refetch — the chip leaves 'draft' without a full page reload.
+test("task submit invalidates the planner task cache so the chip leaves 'draft' without a reload", async () => {
+  const draftTask = [{ id: "t1", title: "Alpha task", body: "First problem.", status: "draft", external_ref: null }];
+  const submittedTask = [{ id: "t1", title: "Alpha task", body: "First problem.", status: "submitted", external_ref: { provider: "github", number: 50, url: "https://github.com/owner/repo/issues/50" } }];
+  const planner = { ...taskChipPlannerSession, issue_number: 50 };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([planner, taskChipLinkedSession]),
+    plannerTasks: (calls) => (calls <= 1 ? draftTask : submittedTask),
+  });
+  const chipText = () => {
+    const chips = findChildrenByClass(env.element("#board"), "taskchip");
+    return chips.length ? chips[0].textContent : "";
+  };
+  await waitFor(() => chipText() === "draft", { what: "draft chip" });
+  // Keep the inline edit a no-op (form matches the stored row) so the test
+  // exercises the submit + cache-invalidation path, not the edit route.
+  env.element("#im-title").value = "Alpha task";
+  env.element("#im-body").value = "First problem.";
+  await vm.runInContext(
+    `submitTaskBatch({ sessionId: "sess_p", drafts: [{ taskId: "t1", title: "Alpha task", body: "First problem." }], rows: [], submitted: new Map(), activeIndex: 0 }, 0, {})`,
+    env.context,
+  );
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_p/tasks/submit" && c.method === "POST"), { what: "task submit POST" });
+  assert.equal(
+    env.calls.filter((c) => c.url === "/api/sessions/sess_p/tasks" && c.method === "GET").length >= 2,
+    true,
+    "the submit invalidated the cache and the planner rows were refetched",
+  );
+  await waitFor(() => chipText() === "submitted", { what: "chip left draft", timeoutMs: 3000 });
+});
+
+// Issue #734 review: issue_refs are repo-qualified (#399). A session whose
+// only association with #7 is a cross-repo ref must not chip a task whose
+// external_ref.number is 7, and a task row from another repo must not match
+// by number either.
+test("planner task chip ignores cross-repo issue refs and mismatched task repos", async () => {
+  const mkTask = (repo) => [{ id: "t1", title: "Other repo task", status: "solving", ...(repo ? { repo } : {}), external_ref: { provider: "github", number: 7 } }];
+  const chipCount = (env) => findChildrenByClass(env.element("#board"), "taskchip").length;
+
+  // Cross-repo-only ref ({repo: other/repo, number: 7}) must not chip the task.
+  const crossEnv = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "other/repo", number: 7 }] }]),
+    plannerTasks: mkTask("owner/repo"),
+  });
+  await waitFor(() => findChildrenByClass(crossEnv.element("#board"), "board-card").length === 1, { what: "board card" });
+  await waitFor(() => crossEnv.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "tasks fetch" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(chipCount(crossEnv), 0, "a cross-repo ref must not match a same-number task");
+
+  // Same-repo ref chips the task (the fix must not over-block).
+  const sameEnv = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "owner/repo", number: 7 }] }]),
+    plannerTasks: mkTask("owner/repo"),
+  });
+  await waitFor(() => findChildrenByClass(sameEnv.element("#board"), "taskchip").length === 1, { what: "same-repo chip", timeoutMs: 3000 });
+
+  // A task row whose repo differs from the session's repo must not match by number.
+  const mismatchEnv = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "owner/repo", number: 7 }] }]),
+    plannerTasks: mkTask("other/repo"),
+  });
+  await waitFor(() => findChildrenByClass(mismatchEnv.element("#board"), "board-card").length === 1, { what: "mismatch board card" });
+  await waitFor(() => mismatchEnv.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "mismatch tasks fetch" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(chipCount(mismatchEnv), 0, "a task row from another repo must not match by bare number");
+});
+
+// Issue #734 review: invalidating the task-summary cache while a fetch is in
+// flight must not let the pre-invalidation batch clobber the invalidation —
+// hydrateTaskChips re-drops and refetches once the batch settles.
+test("task-summary invalidation during an in-flight fetch refetches after the batch settles", async () => {
+  const draftTask = [{ id: "t1", title: "Alpha task", body: "First problem.", status: "draft", external_ref: null }];
+  const submittedTask = [{ id: "t1", title: "Alpha task", body: "First problem.", status: "submitted", external_ref: { provider: "github", number: 50, url: "https://github.com/owner/repo/issues/50" } }];
+  const planner = { ...taskChipPlannerSession, issue_number: 50 };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([planner]),
+    plannerTasks: (calls) => (calls <= 2 ? draftTask : submittedTask),
+  });
+  const chipText = () => {
+    const chips = findChildrenByClass(env.element("#board"), "taskchip");
+    return chips.length ? chips[0].textContent : "";
+  };
+  await waitFor(() => chipText() === "draft", { what: "draft chip" }); // call 1 resolves
+  // Age past the TTL so a repaint revalidates: it starts fetch call 2 (the
+  // pre-submit batch), held in flight by the gate...
+  env.advanceClock(5000);
+  env.holdPlannerTasks();
+  vm.runInContext("loadBoard()", env.context);
+  await new Promise((r) => setTimeout(r, 20));
+  // ...and the invalidation (the in-app submit path) lands while it is in flight.
+  vm.runInContext("invalidateTaskSummaries('sess_p')", env.context);
+  env.releasePlannerTasks(); // call 2 resolves with the stale pre-submit rows
+  // The dirty planner is re-dropped and refetched (call 3): the chip flips to
+  // 'submitted' with NO clock advance — without the dirty-refetch fix the
+  // stale draft row would sit in cache for a full TTL window.
+  await waitFor(() => chipText() === "submitted", { what: "refetch after the invalidation", timeoutMs: 3000 });
+  assert.ok(
+    env.calls.filter((c) => c.url === "/api/sessions/sess_p/tasks" && c.method === "GET").length >= 3,
+    "the settled batch was followed by a refetch of the dropped rows",
+  );
+});
+
+// Issue #734 review: a card with multiple planner sessions (re-plans) lists
+// every planner's task rows in the card detail, not just the first planner's.
+test("card detail merges planner task rows across multiple planner sessions", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([
+      { ...taskChipPlannerSession, session_id: "sess_p1", session_name: "planner-1" },
+      { ...taskChipPlannerSession, session_id: "sess_p2", session_name: "planner-2" },
+    ]),
+    plannerTasks: (calls, url) => (String(url).includes("sess_p2")
+      ? [{ id: "t2", title: "Replan task", status: "draft" }]
+      : [{ id: "t1", title: "First plan task", status: "done", external_ref: { provider: "github", number: 7, pr_number: 11 } }]),
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  findChildrenByClass(env.element("#board"), "board-card")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail-tasks").length === 1, { what: "planner tasks list" });
+  const text = textTree(findChildrenByClass(env.element("#board"), "card-detail-tasks")[0]);
+  assert.ok(text.includes("First plan task"), `first planner's row listed, got: ${text}`);
+  assert.ok(text.includes("Replan task"), `second planner's row listed, got: ${text}`);
 });
 
 test("blocked auto-merge chip opens the policy-modal details and closes via button or Escape", async () => {

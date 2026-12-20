@@ -312,6 +312,9 @@ function buildFlowDAG(boardData, repo, opts) {
           timestamp: String(issue.updated_at || issue.closed_at || "").trim(),
           cardKey: cardKey(c), sessionId: null, url: String(issue.html_url || "").trim(),
           badge: flowRunsBadge(c), _num: Number(issue.number) || 0,
+          // Issue #734: TaskStore lifecycle chip (resolved from the shared
+          // task-summary cache; updates flow through the DAG signature).
+          task: taskChipForCard(c),
         });
         issueNodes.set(id, issueNode);
       }
@@ -327,6 +330,7 @@ function buildFlowDAG(boardData, repo, opts) {
           timestamp: String(pr.merged_at || "").trim(),
           cardKey: cardKey(c), sessionId: null, url: String(pr.html_url || "").trim(),
           badge: flowRunsBadge(c), _num: Number(pr.number) || 0,
+          task: taskChipForCard(c), // issue #734: same chip as the issue node
         });
         prNodes.set(id, true);
       }
@@ -432,6 +436,7 @@ function buildFlowDAG(boardData, repo, opts) {
         title: String(s.session_name || "").trim() || "Planner session (unsubmitted draft)",
         status: st, timestamp: String(s.updated_at || s.started_at || "").trim(),
         cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
+        task: plannerTaskChipFor(s), // issue #734: unsubmitted-draft / linked-issue chip
       });
       continue;
     }
@@ -452,6 +457,7 @@ function buildFlowDAG(boardData, repo, opts) {
       title: String(s.session_name || "").trim() || "Planner session",
       status: String(s.status || ""), timestamp: String(s.updated_at || s.started_at || "").trim(),
       cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
+      task: plannerTaskChipFor(s), // issue #734: linked-issue / draft chip
     });
     for (const n of kept) addEdge(node.id, `issue:${n}`, "planner_to_issue");
   }
@@ -967,6 +973,8 @@ function flowNodeEl(n) {
     top.append(el("span", `flow-live-pill flow-live-pill-${n.live.tone}`, "LIVE"));
   }
   if (n.badge) top.append(el("span", "flow-node-badge", n.badge));
+  // Issue #734: TaskStore lifecycle chip when task data is available.
+  if (n.task) top.append(makeTaskStatusChip(n.task));
   node.append(top, el("div", "flow-node-title", n.title));
   node.title = `${n.title}${n.timestamp ? " · " + n.timestamp : ""}`;
   if (n.live) node.title += ` · running ${n.live.running}${n.live.environment ? " in " + n.live.environment : ""}`;
@@ -1228,7 +1236,7 @@ function flowDeploySig(n) {
 function flowDagSignature(repo, win, dag) {
   const nodes = [...dag.nodes]
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map((n) => `${n.id}|${n.kind}|${n.x},${n.y},${n.w},${n.h}|${n.status}|${n.label}|${n.title}|${n.timestamp}|${n.badge}|${n.sessionId}|${n.url}|${flowDeploySig(n)}`)
+    .map((n) => `${n.id}|${n.kind}|${n.x},${n.y},${n.w},${n.h}|${n.status}|${n.label}|${n.title}|${n.timestamp}|${n.badge}|${n.sessionId}|${n.url}|${flowDeploySig(n)}|${n.task ? `${n.task.id}:${n.task.status}` : ""}`)
     .join(";");
   const edges = dag.edges.map((e) => e.id).sort().join(";");
   return `${repo}|${win}|${dag.width}x${dag.height}|${nodes}|${edges}`;

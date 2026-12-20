@@ -524,6 +524,244 @@ function boardSessionDisplayName(s, card) {
   return name;
 }
 
+// ── task status chips (issue #734) ─────────────────────────
+// The hub's TaskStore rows (GET /api/sessions/{planner}/tasks — same
+// existence-hiding 404 + repo-scope read gate as the transcript read) back
+// the compact lifecycle chips on Factory pills and Flow nodes, plus the
+// planner tasks list on the Card Detail. Fetches are deduped and cached per
+// planner session. Cache lifetime (issue #734 review):
+//   - Resolved rows revalidate after TASK_SUMMARY_TTL_MS on the next board
+//     repaint, so a lifecycle chip (draft → solving → in_review → done)
+//     advances with the ~3s board refresh cadence, no page reload needed.
+//   - A transient (network/5xx) failure is NOT cached: it backs off for
+//     TASK_SUMMARY_RETRY_MS, keeps the last known rows painted, and a later
+//     repaint retries.
+//   - A refused (404) read (viewer gate / session not found) caches the
+//     empty list permanently — task data the API refuses never renders.
+//   - The in-app task submit path invalidates the planner's cache so a
+//     submitted draft's chip flips off "draft" immediately. If a fetch is
+//     already in flight when the invalidation lands, the planner is marked
+//     dirty and its cache re-dropped + refetched once the batch settles, so
+//     a pre-invalidation batch can never clobber the invalidation.
+
+const TASK_SUMMARY_TTL_MS = 3000;   // revalidation window (≈ board refresh cadence)
+const TASK_SUMMARY_RETRY_MS = 3000; // transient-failure retry backoff
+
+const taskSummaryTasks = new Map();     // planner session id → tasks[] (last resolved rows)
+const taskSummaryInflight = new Map();  // planner session id → in-flight fetch promise
+const taskSummaryFetchedAt = new Map(); // planner session id → ms of the last resolved read
+const taskSummaryRefused = new Set();   // planner sessions whose read was permanently refused (404)
+const taskSummaryRetryAt = new Map();   // planner session id → earliest ms for the next retry
+const taskSummaryDirty = new Set();     // planner session ids invalidated while a fetch was in flight
+const taskRowById = new Map();          // task id → row (filled from resolved planner lists)
+
+function taskStatusLabel(status) {
+  return String(status || "").replace(/_/g, " ");
+}
+
+// taskChipRefLabel: the task's external_ref issue/PR numbers as a tooltip
+// fragment ("issue #12, PR #34"); "" when the task has no external ref.
+function taskChipRefLabel(task) {
+  const ref = task && task.external_ref;
+  if (!ref) return "";
+  const parts = [];
+  if (Number(ref.number) > 0) parts.push(`issue #${ref.number}`);
+  if (Number(ref.pr_number) > 0) parts.push(`PR #${ref.pr_number}`);
+  return parts.join(", ");
+}
+
+// makeTaskStatusChip: the compact lifecycle chip — status text with the
+// external_ref issue/PR numbers on the title tooltip + aria-label.
+function makeTaskStatusChip(task) {
+  const status = String((task && task.status) || "");
+  const label = taskStatusLabel(status);
+  const chip = el("span", "taskchip" + (status ? " taskchip-" + status : ""), label);
+  const ref = taskChipRefLabel(task);
+  const aria = `task: ${label}${ref ? " — " + ref : ""}`;
+  chip.title = aria;
+  chip.setAttribute("aria-label", aria);
+  return chip;
+}
+
+// taskSummaryNeedsFetch: the planner's cached rows are missing, stale past
+// the TTL, or a transient-failure backoff has elapsed (never for a
+// permanently refused read or an in-flight fetch).
+function taskSummaryNeedsFetch(plannerSessionId) {
+  if (taskSummaryRefused.has(plannerSessionId)) return false;
+  if (taskSummaryInflight.has(plannerSessionId)) return false;
+  const retryAt = taskSummaryRetryAt.get(plannerSessionId);
+  if (retryAt != null && Date.now() < retryAt) return false;
+  const at = taskSummaryFetchedAt.get(plannerSessionId);
+  return at == null || Date.now() - at >= TASK_SUMMARY_TTL_MS;
+}
+
+function fetchTaskSummaries(plannerSessionId) {
+  if (taskSummaryInflight.has(plannerSessionId)) return taskSummaryInflight.get(plannerSessionId);
+  const p = fetch(`/api/sessions/${encodeURIComponent(plannerSessionId)}/tasks`)
+    .then((r) => {
+      if (r.ok) return r.json();
+      // Only the repo-scope 404 refusal is permanent; every other non-ok
+      // status is a transient server-side failure and retries.
+      if (r.status === 404) return "refused";
+      throw new Error(`tasks read failed (HTTP ${r.status})`);
+    })
+    .then((data) => {
+      if (data === "refused") {
+        taskSummaryRefused.add(plannerSessionId);
+        taskSummaryRetryAt.delete(plannerSessionId);
+        taskSummaryFetchedAt.set(plannerSessionId, Date.now());
+        return [];
+      }
+      const tasks = data && Array.isArray(data.tasks) ? data.tasks.filter((t) => t && t.id) : [];
+      taskSummaryTasks.set(plannerSessionId, tasks);
+      taskSummaryFetchedAt.set(plannerSessionId, Date.now());
+      taskSummaryRetryAt.delete(plannerSessionId);
+      for (const t of tasks) taskRowById.set(String(t.id), t);
+      return tasks;
+    })
+    .catch(() => {
+      // Transient/network failure: do NOT cache an empty list. Back off for
+      // TASK_SUMMARY_RETRY_MS, keep any last known rows painted, and let the
+      // next repaint past the backoff retry (chips stay hidden only while
+      // no rows have ever resolved — no error is rendered).
+      taskSummaryRetryAt.set(plannerSessionId, Date.now() + TASK_SUMMARY_RETRY_MS);
+      return taskSummaryTasks.get(plannerSessionId) || [];
+    })
+    .finally(() => taskSummaryInflight.delete(plannerSessionId));
+  taskSummaryInflight.set(plannerSessionId, p);
+  return p;
+}
+
+// invalidateTaskSummaries drops a planner's cached rows and the refusal/
+// backoff bookkeeping and immediately refetches from the live board payload.
+// The task submit path calls it so a submitted draft's chip flips off
+// "draft" now, instead of after the TTL revalidation or a page reload.
+function dropTaskSummaryCache(plannerSessionId) {
+  const sid = String(plannerSessionId || "");
+  const known = taskSummaryTasks.get(sid);
+  if (Array.isArray(known)) for (const t of known) taskRowById.delete(String(t.id));
+  taskSummaryTasks.delete(sid);
+  taskSummaryFetchedAt.delete(sid);
+  taskSummaryRefused.delete(sid);
+  taskSummaryRetryAt.delete(sid);
+}
+
+function invalidateTaskSummaries(plannerSessionId) {
+  const sid = String(plannerSessionId || "");
+  if (!sid) return;
+  if (taskSummaryInflight.has(sid)) {
+    // A fetch is in flight: its rows may predate the invalidating write
+    // (e.g. the hub-side task submit). Dropping the cache now would be
+    // overwritten when the batch resolves — mark the planner dirty instead,
+    // and hydrateTaskChips re-drops + refetches once the batch settles.
+    taskSummaryDirty.add(sid);
+    return;
+  }
+  dropTaskSummaryCache(sid);
+  if (lastBoardData) hydrateTaskChips(lastBoardData);
+}
+
+function plannerSessionsOfCard(card) {
+  return (card && Array.isArray(card.sessions) ? card.sessions : [])
+    .filter((o) => o && o.session_kind === "planner" && String(o.session_id || "").trim());
+}
+
+// plannerTaskChipFor: the single task a planner pill/node represents — the
+// task already submitted as one of the planner's linked issues, else the
+// earliest unsubmitted draft (the "still unsubmitted" signal). null while
+// the planner's rows have not loaded (or the load was refused).
+function plannerTaskChipFor(session) {
+  const tasks = taskSummaryTasks.get(String((session && session.session_id) || ""));
+  if (!tasks || !tasks.length) return null;
+  // Issue #399: issue_refs are repo-qualified — a number that is a
+  // *different* issue in another repo must not match a task. Refs from other
+  // repos are skipped, and a task row whose repo differs from the session's
+  // repo is never matched by number (tasks are created in the planner
+  // session's repo). A missing repo field means pre-qualification data and
+  // is treated as a match (matching flow.js).
+  const sessRepo = String(session.repo || "").trim().toLowerCase();
+  const nums = new Set();
+  if (Number(session.issue_number) > 0) nums.add(Number(session.issue_number));
+  for (const n of Array.isArray(session.issue_numbers) ? session.issue_numbers : []) if (Number(n) > 0) nums.add(Number(n));
+  for (const r of Array.isArray(session.issue_refs) ? session.issue_refs : []) {
+    if (!r || Number(r.number) <= 0) continue;
+    const refRepo = String(r.repo || "").trim().toLowerCase();
+    if (sessRepo && refRepo && refRepo !== sessRepo) continue; // cross-repo ref: not this planner's task
+    nums.add(Number(r.number));
+  }
+  for (const t of tasks) {
+    const tRepo = String((t && t.repo) || "").trim().toLowerCase();
+    if (sessRepo && tRepo && tRepo !== sessRepo) continue; // task row from another repo
+    const n = Number(t.external_ref && t.external_ref.number);
+    if (n > 0 && nums.has(n)) return t;
+  }
+  for (const t of tasks) if (String(t.status) === "draft") return t;
+  return null;
+}
+
+// taskChipForSession: the chip's task for a Factory/Flow session — the
+// linked task row for sessions carrying metadata.task_id (issue #730), the
+// planner's chosen task for planner sessions. null when no task data is
+// (yet) available for the session.
+function taskChipForSession(s) {
+  if (!s) return null;
+  const tid = String(s.task_id || "").trim();
+  if (tid && taskRowById.has(tid)) return taskRowById.get(tid);
+  if (s.session_kind === "planner") return plannerTaskChipFor(s);
+  return null;
+}
+
+// taskChipForCard: the task a Flow issue/PR node shows for a card — the
+// first linked session's task row, else the card planner's chosen task.
+function taskChipForCard(card) {
+  const sessions = card && Array.isArray(card.sessions) ? card.sessions : [];
+  for (const s of sessions) {
+    const tid = String((s && s.task_id) || "").trim();
+    if (tid && taskRowById.has(tid)) return taskRowById.get(tid);
+  }
+  for (const p of plannerSessionsOfCard(card)) {
+    const t = plannerTaskChipFor(p);
+    if (t) return t;
+  }
+  return null;
+}
+
+// hydrateTaskChips: fetch the TaskStore rows for every planner session in
+// the board payload (deduped + cached), then repaint the active view once
+// so chips land when the rows arrive. Boards without planner sessions never
+// fetch — taskless sessions render exactly as before.
+let taskChipHydrating = false;
+function hydrateTaskChips(data) {
+  if (taskChipHydrating) return;
+  const cards = data && Array.isArray(data.cards) ? data.cards : [];
+  const pending = [];
+  for (const c of cards) {
+    for (const p of plannerSessionsOfCard(c)) {
+      const sid = String(p.session_id || "").trim();
+      if (sid && taskSummaryNeedsFetch(sid)) pending.push(fetchTaskSummaries(sid));
+    }
+  }
+  if (!pending.length) return;
+  taskChipHydrating = true;
+  Promise.all(pending).then(() => {
+    taskChipHydrating = false;
+    // invalidateTaskSummaries ran while this batch was in flight: the rows
+    // it just wrote may predate the invalidating mutation. Drop their
+    // caches and refetch so the invalidation always wins over the stale
+    // batch (issue #734 review: bounded, self-healing race).
+    if (taskSummaryDirty.size) {
+      for (const sid of taskSummaryDirty) dropTaskSummaryCache(sid);
+      taskSummaryDirty.clear();
+      if (lastBoardData) {
+        renderActiveBoardView(lastBoardData);
+        hydrateTaskChips(lastBoardData); // refetch the dropped rows; repaints on settle
+      }
+      return;
+    }
+    if (lastBoardData) renderActiveBoardView(lastBoardData);
+  });
+}
+
 function renderBoardSession(s, card) {
   const out = terminalOutcome(s);
   const btn = el("button", "bsess" + (s && s.archived ? " archived" : ""));
@@ -534,6 +772,9 @@ function renderBoardSession(s, card) {
   const kind = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}] ` : "";
   const name = boardSessionDisplayName(s, card);
   btn.append(el("span", "kind", kind), el("span", "bsess-name", name));
+  // Issue #734: TaskStore lifecycle chip when task data is available.
+  const taskChip = taskChipForSession(s);
+  if (taskChip) btn.append(makeTaskStatusChip(taskChip));
   if (out) {
     // Issue #501: completed-with-findings reviews read "changes" (warn),
     // not a red "error"; btn.title keeps the full outcome text.
@@ -1204,6 +1445,9 @@ function boardDetailBox() {
 }
 
 function renderActiveBoardView(data) {
+  // Issue #734: kick the TaskStore hydration for the payload's planner
+  // sessions before painting (chips arrive via the post-fetch repaint).
+  hydrateTaskChips(data);
   return currentView() === VIEWS.FLOW ? renderFlow(data) : renderBoard(data);
 }
 
@@ -2045,6 +2289,43 @@ function cardDetailFocusRestore(box, id) {
 
 // renderCardDetail paints the full-pane detail into #board (the board chrome
 // is unmounted while it is open; renderBoard remounts it on close).
+// renderCardPlannerTasks: planner session detail (issue #734) — the hub's
+// TaskStore rows for the card's planner sessions (title, lifecycle chip,
+// external_ref issue/PR) via the same cached GET /api/sessions/{id}/tasks
+// reads the chips use. A card can carry multiple planner sessions (re-plans):
+// their rows are merged (deduped by task id) so every planner's tasks are
+// visible. Rows that have not loaded, or were refused by the repo-scope read
+// gate (404), render nothing; abandoned tasks render dimmed.
+function renderCardPlannerTasks(card) {
+  const planners = plannerSessionsOfCard(card);
+  if (!planners.length) return null;
+  const seen = new Set();
+  const tasks = [];
+  for (const p of planners) {
+    const rows = taskSummaryTasks.get(String(p.session_id || ""));
+    if (!Array.isArray(rows)) continue;
+    for (const t of rows) {
+      const id = String((t && t.id) || "");
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      tasks.push(t);
+    }
+  }
+  if (!tasks.length) return null;
+  const box = el("div", "card-detail-tasks");
+  box.append(el("div", "card-detail-tasks-head", "planner tasks"));
+  for (const t of tasks) {
+    const status = String(t.status || "");
+    const row = el("div", "card-task-row" + (status === "abandoned" ? " abandoned" : ""));
+    row.append(makeTaskStatusChip(t));
+    row.append(el("span", "card-task-title", String(t.title || t.id || "")));
+    const ref = taskChipRefLabel(t);
+    if (ref) row.append(el("span", "card-task-ref", ref));
+    box.append(row);
+  }
+  return box;
+}
+
 function renderCardDetail(card) {
   const box = boardDetailBox();
   const focusId = cardDetailFocusIdWithin(box);
@@ -2138,6 +2419,8 @@ function renderCardDetail(card) {
     const body = el("div", "card-detail-body");
     body.append(renderCardTimeline(card));
     body.append(renderCardTelemetry(card));
+    const tasksBox = renderCardPlannerTasks(card);
+    if (tasksBox) body.append(tasksBox);
     detail.append(body);
   }
   box.append(detail);
@@ -2469,6 +2752,11 @@ async function submitTaskBatch(batch, i, { solve, queueSolve }) {
   // carry queued=true from the prior dispatch (sub.Queued initialized from
   // prior.QueuedDispatched), and must still chip as blocked (#737 review).
   batch.submitted.set(i, { n: sub.issue_number, mode: blocked ? "blocked" : sub.solve ? "solve" : sub.queued ? "queued" : "", blocked, reused: !!sub.reused, queued: !!sub.queued });
+  // Issue #734 review: the hub-side submit moved this planner's task row
+  // (draft → submitted), so drop the cached rows and refetch — otherwise the
+  // board chips and the card-detail task list keep the stale "draft" chip
+  // until a full page reload.
+  invalidateTaskSummaries(batch.sessionId);
   refreshDraftBatchState();
   // Blocked re-dispatch (issue #732): keep the modal open so the inline blocker message is seen.
   if (blocked) return sub;
