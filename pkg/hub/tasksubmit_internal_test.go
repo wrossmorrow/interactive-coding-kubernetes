@@ -730,13 +730,15 @@ func mustListTasks(t *testing.T, srv *Server, sessionID string) []state.Task {
 	return list
 }
 
-// TestSetTaskSubmissionDoesNotDowngradeInReview (issue #763 review): the
+// TestSetTaskSubmissionDoesNotDowngradeLaterStatus (issue #763 review): the
 // status write is non-downgrading. A task advanced to in_review by the
 // PR-open seam (applyPRReviewTransition) must not regress to
 // submitted/queued/solving when a submission retry re-writes the status,
-// while the normal pre-dispatch transitions (draft → submitted →
-// queued/solving) still apply.
-func TestSetTaskSubmissionDoesNotDowngradeInReview(t *testing.T) {
+// and terminal done/abandoned tasks (e.g. backfilled done tasks with no
+// submission-ledger entry, or abandoned drafts) must never flip back to a
+// pre-dispatch status on re-submit. The normal pre-dispatch transitions
+// (draft → submitted → queued/solving) still apply.
+func TestSetTaskSubmissionDoesNotDowngradeLaterStatus(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name  string
@@ -748,6 +750,11 @@ func TestSetTaskSubmissionDoesNotDowngradeInReview(t *testing.T) {
 		{"queued keeps in_review", state.TaskStatusInReview, state.TaskStatusQueued, state.TaskStatusInReview},
 		{"solving keeps in_review", state.TaskStatusInReview, state.TaskStatusSolving, state.TaskStatusInReview},
 		{"in_review keeps in_review", state.TaskStatusInReview, state.TaskStatusInReview, state.TaskStatusInReview},
+		{"submitted keeps done", state.TaskStatusDone, state.TaskStatusSubmitted, state.TaskStatusDone},
+		{"queued keeps done", state.TaskStatusDone, state.TaskStatusQueued, state.TaskStatusDone},
+		{"solving keeps done", state.TaskStatusDone, state.TaskStatusSolving, state.TaskStatusDone},
+		{"submitted keeps abandoned", state.TaskStatusAbandoned, state.TaskStatusSubmitted, state.TaskStatusAbandoned},
+		{"solving keeps abandoned", state.TaskStatusAbandoned, state.TaskStatusSolving, state.TaskStatusAbandoned},
 		{"draft advances to submitted", state.TaskStatusDraft, state.TaskStatusSubmitted, state.TaskStatusSubmitted},
 		{"submitted advances to queued", state.TaskStatusSubmitted, state.TaskStatusQueued, state.TaskStatusQueued},
 		{"queued advances to solving", state.TaskStatusQueued, state.TaskStatusSolving, state.TaskStatusSolving},
@@ -785,5 +792,28 @@ func TestSetTaskSubmissionRetryKeepsInReviewWithRefWrite(t *testing.T) {
 	}
 	if got.ExternalRef == nil || got.ExternalRef.Number != 42 || got.ExternalRef.URL != ref.URL {
 		t.Fatalf("external_ref = %+v, want %+v", got.ExternalRef, ref)
+	}
+}
+
+// TestSetTaskSubmissionRetryKeepsDoneWithRefWrite: the backfilled-done-task
+// shape from the review — a done task with no submission-ledger entry gets a
+// submission write (as if re-submitted through the reuse branch): the ref is
+// written as usual but the status write must not downgrade done back to a
+// pre-dispatch status.
+func TestSetTaskSubmissionRetryKeepsDoneWithRefWrite(t *testing.T) {
+	ctx := context.Background()
+	srv, _, tasks := newTaskSubmitServer(t, nil)
+	task := &state.Task{ID: "ts-done-retry", Repo: "o/r", Title: "backfilled done", Status: state.TaskStatusDone}
+	if err := tasks.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	ref := &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: 41, URL: "https://github.com/o/r/issues/41"}
+	srv.setTaskSubmission(ctx, task.ID, ref, state.TaskStatusSolving)
+	got := getTaskRow(t, tasks, task.ID)
+	if got.Status != state.TaskStatusDone {
+		t.Fatalf("status = %q, want done (must not downgrade on re-submit)", got.Status)
+	}
+	if got.ExternalRef == nil || got.ExternalRef.Number != 41 {
+		t.Fatalf("external_ref = %+v, want number 41", got.ExternalRef)
 	}
 }

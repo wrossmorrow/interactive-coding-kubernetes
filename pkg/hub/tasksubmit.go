@@ -615,16 +615,18 @@ func topoOrderTaskNodes(nodes []taskDepNode) ([]taskDepNode, error) {
 
 // retainLaterTaskStatus reports whether prev is a later lifecycle stage
 // than the status a caller wants to write, so the write must not downgrade
-// it. The one guard today: in_review (set when the task's issue got a PR —
+// it. The guards today: in_review (set when the task's issue got a PR —
 // applyPRReviewTransition advances submitted/queued/solving → in_review,
-// issue #763) supersedes the pre-dispatch statuses a submission write
-// would set. Without it, a retry whose issue already carries an open PR —
-// e.g. solve-mode re-dispatch after a failed postSolveComment — would
-// silently regress the board from in_review back to solving/queued, and
-// the consumed PR-open event (watermarks + PRNumber already set) would
-// never re-flip it.
+// issue #763) and the terminal states done/abandoned supersede the
+// pre-dispatch statuses a submission write would set. Without this, a retry
+// whose issue already carries an open PR — e.g. solve-mode re-dispatch
+// after a failed postSolveComment — would silently regress the board from
+// in_review back to solving/queued, and the consumed PR-open event
+// (watermarks + PRNumber already set) would never re-flip it; a re-submit
+// over a done task with no submission-ledger entry (e.g. a backfilled done
+// task) would do the same to done and re-post /solve on a closed issue.
 func retainLaterTaskStatus(prev, next state.TaskStatus) bool {
-	if prev != state.TaskStatusInReview {
+	if prev != state.TaskStatusInReview && prev != state.TaskStatusDone && prev != state.TaskStatusAbandoned {
 		return false
 	}
 	switch next {
@@ -636,8 +638,9 @@ func retainLaterTaskStatus(prev, next state.TaskStatus) bool {
 
 // setTaskSubmission writes the task's external_ref and/or lifecycle status
 // after an issue create/dispatch (issue #698). The status write is
-// non-downgrading: an in_review task keeps in_review when the caller asks
-// for submitted/queued/solving (retainLaterTaskStatus, issue #763 review).
+// non-downgrading: an in_review/done/abandoned task keeps its status when
+// the caller asks for submitted/queued/solving (retainLaterTaskStatus,
+// issue #763 review).
 // Best-effort with a logged failure — the issue exists and the hub-owned
 // SubmittedDrafts ledger (written before this call) keeps a retry
 // idempotent either way.
