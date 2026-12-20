@@ -1172,6 +1172,15 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 	// fail-closed repo-scope filter above so pagination/narrowing can never
 	// leak unreadable cards. Invalid values degrade to "unset".
 	query := parseBoardQuery(r)
+	// Authoritative repos list (issue #750): computed from the full
+	// authorized set strictly BEFORE the query-param narrowing below, so the
+	// UI's repo dropdowns stay complete on any filtered/paginated page and
+	// never surface a repo the viewer cannot read. The repo= filter narrows
+	// the metas before card construction, so capture the visible metas'
+	// repos here and union them with the built cards' repos (cross-repo
+	// issue refs can anchor a card on a repo no visible session's home repo
+	// names).
+	repos := visibleSessionRepos(normalized)
 	if query.repo != "" {
 		normalized = filterSessionMetasByRepo(normalized, query.repo)
 	}
@@ -1213,6 +1222,7 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		cards = boardViewFromCards(buildCards(normalized, nil))
 	}
 	cards = s.visibleBoardCards(ctx, user, cards)
+	repos = mergeBoardRepos(repos, visibleBoardRepos(cards))
 	latestTags = s.visibleRepoStringMap(ctx, user, latestTags)
 	tags = s.visibleBoardTags(ctx, user, tags)
 	deployments := s.visibleBoardDeployments(ctx, user, s.boardDeployments(ctx))
@@ -1249,6 +1259,7 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		GeneratedAt:      time.Now().UTC().Format(time.RFC3339),
 		GitHubConfigured: githubConfigured,
 		Cards:            page,
+		Repos:            repos,
 		TotalCards:       totalCards,
 		HasMore:          hasMore,
 		LatestTags:       latestTags,

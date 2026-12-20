@@ -1165,36 +1165,45 @@ function dropFlowChrome() {
 // restores the resolved repo value, and syncs the window/sort selects. Returns the
 // RESOLVED repo (the one buildFlowDAG must render for), never the select's
 // fallback-display value — the DAG and the select must both track
-// flowState.repo. Never replaces the select DOM instances.
-function syncFlowChrome(allCards) {
+// flowState.repo. Never replaces the select DOM instances. Issue #750:
+// when the payload carries the hub's authoritative data.repos list, the
+// options come straight from it; older hubs keep the card-derived +
+// flowRepoUnion fallback.
+function syncFlowChrome(allCards, data) {
   const payloadRepos = distinctBoardRepos(allCards);
-  let repos = payloadRepos;
+  const listedRepos = boardPayloadRepos(data);
+  let repos = listedRepos || payloadRepos;
   // Repo-drop guard (issue #271/#280, mirrored from the board): drop a
   // selected repo only when a NON-EMPTY repo list arrives without it. A
   // transient empty payload (hub board cache rebuild) must not reset
-  // flowState.repo nor persist a reset.
+  // flowState.repo nor persist a reset. With data.repos present (issue
+  // #750) the list is the hub's complete one, so a repo-filtered page
+  // cannot trip the guard.
   if (flowState.repo !== "all" && repos.length && !repos.includes(flowState.repo)) {
     flowState.repo = "all";
     store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
   }
-  // Issue #711 review: repo= is server-side, so each payload only carries
-  // the selected repo — rebuild the options from the union of repos seen
-  // across payloads so the user can jump directly between repos instead of
-  // routing through "All repos" (mirrored from the board's repo select).
-  if (flowState.repo !== "all") {
-    if (!flowRepoUnion) flowRepoUnion = new Set();
-    for (const r of repos) flowRepoUnion.add(r);
-    flowRepoUnion.add(flowState.repo);
-    repos = [...flowRepoUnion].sort();
-  } else {
-    flowRepoUnion = new Set(repos);
+  // Issue #711 review (older-hub fallback): repo= is server-side, so a
+  // payload without data.repos only carries the selected repo — rebuild the
+  // options from the union of repos seen across payloads so the user can jump
+  // directly between repos instead of routing through "All repos" (mirrored
+  // from the board's repo select).
+  if (!listedRepos) {
+    if (flowState.repo !== "all") {
+      if (!flowRepoUnion) flowRepoUnion = new Set();
+      for (const r of repos) flowRepoUnion.add(r);
+      flowRepoUnion.add(flowState.repo);
+      repos = [...flowRepoUnion].sort();
+    } else {
+      flowRepoUnion = new Set(repos);
+    }
   }
   const repo = flowResolveRepo(allCards, flowState.repo);
   // A selected repo missing from the payload (transient empty set) stays as a
   // disabled "(missing)" option so the select never silently resets itself.
   // The union above always retains the selection, so its option carries the
   // "(missing)" marker and is disabled (issue #271/#343).
-  const missing = flowState.repo !== "all" && !payloadRepos.includes(flowState.repo);
+  const missing = flowState.repo !== "all" && !(listedRepos || payloadRepos).includes(flowState.repo);
   const value = missing ? flowState.repo : (repos.includes(repo) ? repo : (repos.length ? repos[0] : "all"));
   const key = repos.join("\u0000") + (missing ? `\u0000${flowState.repo}` : "");
   if (key !== flowRepoOptionsKey) {
@@ -1276,7 +1285,7 @@ function renderFlow(data) {
   if (!flowCanvasEl) mountFlowChrome(box);
   const allCards = data && Array.isArray(data.cards) ? data.cards : [];
   flowByKey = new Map(allCards.map((c) => [cardKey(c), c]));
-  const repo = syncFlowChrome(allCards);
+  const repo = syncFlowChrome(allCards, data);
   // Issue #722: sync the rate-limit stale-data banner before any early
   // return below — a skipped (unchanged) DAG repaint must still hide the
   // banner once a later payload clears rate_limited_until.

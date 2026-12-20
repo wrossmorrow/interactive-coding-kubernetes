@@ -2,6 +2,7 @@ package hub
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -278,6 +279,62 @@ func filterBoardCardsHideArchivedOnly(cards []BoardCard) []BoardCard {
 		out = append(out, c)
 	}
 	return out
+}
+
+// visibleBoardRepos returns the sorted, deduplicated list of repos carried
+// by the given cards, skipping repo-less cards (issue #750). The input must
+// be the authorized card set BEFORE the state/pagination narrowing in
+// handleBoard, so the exposed repos list cannot leak a repo the viewer
+// cannot read.
+func visibleBoardRepos(cards []BoardCard) []string {
+	seen := make(map[string]bool, len(cards))
+	out := make([]string, 0, len(cards))
+	for _, c := range cards {
+		repo := strings.TrimSpace(c.Repo)
+		if repo == "" || seen[repo] {
+			continue
+		}
+		seen[repo] = true
+		out = append(out, repo)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// visibleSessionRepos returns the sorted, deduplicated home-repo list of the
+// given authz-filtered session metas, skipping repo-less sessions (issue
+// #750). handleBoard uses it alongside visibleBoardRepos because the repo=
+// query filter narrows the metas BEFORE card construction, so
+// visibleBoardRepos(cards) alone would only ever see the narrowed set.
+func visibleSessionRepos(metas []sessions.Metadata) []string {
+	seen := make(map[string]bool, len(metas))
+	out := make([]string, 0, len(metas))
+	for _, m := range metas {
+		repo := strings.TrimSpace(m.Repo)
+		if repo == "" || seen[repo] {
+			continue
+		}
+		seen[repo] = true
+		out = append(out, repo)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// mergeBoardRepos returns the sorted union of two sorted, deduplicated repo
+// lists (issue #750).
+func mergeBoardRepos(a, b []string) []string {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	out := make([]string, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // paginateBoardCards slices the filtered card list by limit/offset and
