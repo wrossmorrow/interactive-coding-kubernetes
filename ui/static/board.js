@@ -862,7 +862,15 @@ function plannerTaskChipFor(session) {
 // row, else a task matched by the card's issue/PR numbers via external_ref
 // (repo-qualified, issue #399 — this is what surfaces backfilled,
 // planner_session_id="" rows), else the card planner's chosen task.
-function taskChipForCard(card) {
+// opts.allowPlannerFallback (issue #751): the planner fallback is reserved
+// for unsubmitted, planner-only cards by default — a card that already
+// carries an issue/PR number must not inherit a sibling task's status from
+// a shared planner summary (a planner session's task summary is shared by
+// every draft it produced, so a queued sibling issue would otherwise bleed
+// its sibling task's in_review/done status even though its own task has no
+// solve session). The Factory header pill opts in: its single card-level
+// pill may show the planner's chosen task.
+function taskChipForCard(card, opts) {
   if (!card) return null;
   const sessions = Array.isArray(card.sessions) ? card.sessions : [];
   for (const s of sessions) {
@@ -884,17 +892,15 @@ function taskChipForCard(card) {
       if (issueN > 0 && Number(ref.number) === issueN) return t;
       if (prN > 0 && (Number(ref.pr_number) === prN || Number(ref.number) === prN)) return t;
     }
-  } else {
-    // Issue #751: the planner fallback is reserved for unsubmitted, planner-
-    // only cards. A card that already carries an issue/PR number must not
-    // inherit a sibling task's status from a shared planner summary — a
-    // planner session's task summary is shared by every draft it produced,
-    // so a queued sibling issue would otherwise bleed its sibling task's
-    // in_review/done status even though its own task has no solve session.
-    for (const p of plannerSessionsOfCard(card)) {
-      const t = plannerTaskChipFor(p);
-      if (t) return t;
-    }
+    // Issue #751: without the opt-in, the planner fallback is reserved for
+    // unsubmitted, planner-only cards — a card that already carries an
+    // issue/PR number must not inherit a sibling task's status from a shared
+    // planner summary. The Factory header pill passes allowPlannerFallback.
+    if (!(opts && opts.allowPlannerFallback)) return null;
+  }
+  for (const p of plannerSessionsOfCard(card)) {
+    const t = plannerTaskChipFor(p);
+    if (t) return t;
   }
   return null;
 }
@@ -1521,8 +1527,9 @@ function renderBoardCard(card) {
     chips.append(chip);
   }
   // Issue #747: one TaskStore status pill per card, after the stage chips
-  // and the release-tag chip; session pills carry no task chip.
-  const taskChip = taskChipForCard(card);
+  // and the release-tag chip; session pills carry no task chip. The header
+  // opts into the planner fallback (issue #751 gates it for Flow nodes).
+  const taskChip = taskChipForCard(card, { allowPlannerFallback: true });
   if (taskChip) chips.append(makeTaskStatusChip(taskChip));
   wrap.append(chips);
 
