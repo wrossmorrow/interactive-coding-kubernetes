@@ -2546,6 +2546,27 @@ func TestBangSubmitReportsBlockedRedispatch(t *testing.T) {
 	})
 }
 
+// TestSubmitSuffixBlockedWithQueueLabelFailure: the dependency gate's
+// create-branch path can set BlockedBy AND QueueLabelFailed together (the
+// issue was created, /solve was refused, and the queued-solve label failed).
+// The suffix must surface both outcomes — the queued-solve failure must not
+// be silently dropped by the BlockedBy branch (#737 review).
+func TestSubmitSuffixBlockedWithQueueLabelFailure(t *testing.T) {
+	sub := hub.PlannerDraftSubmission{Title: "Target", IssueNumber: 9, HTMLURL: "https://github.com/o/r/issues/9", BlockedBy: `task-dep ("Dep", submitted)`, QueueLabelFailed: true}
+	got := submitSuffix(sub)
+	if !strings.Contains(got, "/solve blocked") || !strings.Contains(got, "task-dep") {
+		t.Fatalf("submitSuffix(%+v) = %q, want the blockers named", sub, got)
+	}
+	if !strings.Contains(got, "NOT queued") {
+		t.Fatalf("submitSuffix(%+v) = %q, want the queued-solve label failure surfaced alongside the blockers", sub, got)
+	}
+	// Control: a plain blocked submission must not claim a label failure.
+	plain := hub.PlannerDraftSubmission{Title: "Target", IssueNumber: 9, HTMLURL: "https://github.com/o/r/issues/9", BlockedBy: `task-dep ("Dep", submitted)`}
+	if got := submitSuffix(plain); strings.Contains(got, "NOT queued") {
+		t.Fatalf("submitSuffix(%+v) = %q, must not report a queued-solve label failure", plain, got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // in-thread !close session close (issue #632)
 // ---------------------------------------------------------------------------

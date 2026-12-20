@@ -169,7 +169,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
-  plannerTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false } = {}) {
+  plannerTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -482,10 +482,14 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       // re-dispatch can carry queued=true from the prior dispatch (#737 review).
       // taskSubmitBlockedNew mirrors the create branch: a freshly created issue
       // gated on first dispatch (reused is absent/false).
+      // taskSubmitBlockedLabelFailed mirrors a create-branch gate where the
+      // queued-solve label failed: blocked_by with queued=false (#737 review).
       const blocked = taskSubmitBlockedBy
-        ? (taskSubmitBlockedNew
-          ? { blocked_by: taskSubmitBlockedBy, queued: true }
-          : { reused: true, blocked_by: taskSubmitBlockedBy, ...(taskSubmitBlockedAlsoQueued ? { queued: true } : {}) })
+        ? (taskSubmitBlockedLabelFailed
+          ? { blocked_by: taskSubmitBlockedBy, queued: false, queue_label_failed: true }
+          : taskSubmitBlockedNew
+            ? { blocked_by: taskSubmitBlockedBy, queued: true }
+            : { reused: true, blocked_by: taskSubmitBlockedBy, ...(taskSubmitBlockedAlsoQueued ? { queued: true } : {}) })
         : {};
       return ok({ success: true, submissions: ids.map((id, i) => ({ ...blocked, title: `task ${id}`, issue_number: 41 + i, html_url: `https://github.com/owner/repo/issues/${41 + i}` })) });
     }
@@ -5801,6 +5805,33 @@ test("task-backed batch: create-branch block copy says created/queued, not re-di
   assert.ok(!err.includes("re-dispatch"), `must not say re-dispatch, got ${JSON.stringify(err)}`);
   const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
   assert.ok(textTree(rows[0]).includes("/solve blocked"), "blocked chip on the submitted row");
+});
+
+// #737 review: a create-branch gate with a failed queued-solve label (hub
+// sends blocked_by with queued=false) must report the issue was created but
+// NOT queued — never falsely claim it is queued for solve.
+test("task-backed batch: create-branch block with a failed queued-solve label reports NOT queued", async () => {
+  const tasks = [
+    { id: "t1", title: "Target task", body: "## Problem\nFirst.", status: "draft", external_ref: null, depends_on_task_ids: [] },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" }, taskSubmitBlockedBy: 'task-dep ("Dep", submitted)', taskSubmitBlockedLabelFailed: true });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  env.element("#im-solve").checked = true;
+  env.element("#im-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#im-error").hidden === false, { what: "blocker error shown" });
+  const err = env.element("#im-error").textContent;
+  assert.ok(err.includes("was created"), `create-branch copy, got ${JSON.stringify(err)}`);
+  assert.ok(!err.includes("queued for solve and runs once they close"), `must not claim the issue is queued, got ${JSON.stringify(err)}`);
+  assert.ok(err.includes("NOT queued"), `must report the failed queued-solve label, got ${JSON.stringify(err)}`);
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows[0]).includes("/solve blocked"), "blocked chip on the submitted row");
+  assert.ok(!textTree(rows[0]).includes("queued"), `chip must not claim queued, got ${JSON.stringify(textTree(rows[0]))}`);
+  // Row tooltip: not queued when sub.queued is false.
+  const status = findChildrenByClass(rows[0], "im-draft-status")[0];
+  assert.ok(status && status.title.includes("NOT queued"), `tooltip reports NOT queued, got ${JSON.stringify(status && status.title)}`);
+  assert.ok(!/queued for solve/.test(status.title), `tooltip must not claim queued, got ${JSON.stringify(status.title)}`);
 });
 
 test("task-backed batch: native depends_on_task_ids render in .im-draft-deps and resolve to #N on upstream submit", async () => {

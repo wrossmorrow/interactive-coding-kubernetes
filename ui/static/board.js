@@ -2382,9 +2382,14 @@ function refreshDraftBatchState() {
       // a freshly created, queued issue.
       b.statusEls[i].textContent = `${sub.mode === "blocked" ? "⚠" : "✓"} #${sub.n}${suffix}`;
       if (sub.blocked) {
+        // Gate the "queued" claim on sub.queued: a create-branch block with a
+        // failed queued-solve label (sub.queued=false) must report the issue
+        // was created but NOT queued (#737 review).
         b.statusEls[i].title = sub.reused
           ? `/solve re-dispatch refused — task deps not done (${sub.blocked}); re-submit after they close`
-          : `/solve held — new issue created and queued for solve, but task deps not done (${sub.blocked}); it runs once they close`;
+          : sub.queued
+            ? `/solve held — new issue created and queued for solve, but task deps not done (${sub.blocked}); it runs once they close`
+            : `/solve held — new issue created, but task deps not done (${sub.blocked}); the queued-solve label did not land, so it was NOT queued — add the label or re-submit`;
       }
     }
     if (b.depsEls[i]) {
@@ -2461,7 +2466,7 @@ async function submitTaskBatch(batch, i, { solve, queueSolve }) {
   // blocked wins the ternary over queued/solve: a blocked re-dispatch can
   // carry queued=true from the prior dispatch (sub.Queued initialized from
   // prior.QueuedDispatched), and must still chip as blocked (#737 review).
-  batch.submitted.set(i, { n: sub.issue_number, mode: blocked ? "blocked" : sub.solve ? "solve" : sub.queued ? "queued" : "", blocked, reused: !!sub.reused });
+  batch.submitted.set(i, { n: sub.issue_number, mode: blocked ? "blocked" : sub.solve ? "solve" : sub.queued ? "queued" : "", blocked, reused: !!sub.reused, queued: !!sub.queued });
   refreshDraftBatchState();
   // Blocked re-dispatch (issue #732): keep the modal open so the inline blocker message is seen.
   if (blocked) return sub;
@@ -3611,9 +3616,14 @@ $("#issue-modal").addEventListener("submit", async (e) => {
       // a silent no-op. sub.reused=false means this batch newly created the
       // issue (create-branch gate), not a refused re-dispatch of an existing one.
       if (sub && sub.blocked_by) {
+        // The queued claim is gated on sub.queued: a create-branch block whose
+        // queued-solve label failed (hub sends blocked_by with queued=false)
+        // must report the issue was created but NOT queued (#737 review).
         showError(sub.reused
           ? `Issue #${sub.issue_number} exists, but the /solve re-dispatch was refused — task deps not done (${sub.blocked_by}). Re-submit after they close.`
-          : `Issue #${sub.issue_number} was created, but /solve was held — task deps not done (${sub.blocked_by}). It is queued for solve and runs once they close.`);
+          : sub.queued
+            ? `Issue #${sub.issue_number} was created, but /solve was held — task deps not done (${sub.blocked_by}). It is queued for solve and runs once they close.`
+            : `Issue #${sub.issue_number} was created, but /solve was held — task deps not done (${sub.blocked_by}). The queued-solve label did not land, so it was NOT queued — add the label or re-submit.`);
       }
       return;
     }
