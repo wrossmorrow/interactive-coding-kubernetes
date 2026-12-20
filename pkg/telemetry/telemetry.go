@@ -143,12 +143,15 @@ func (c *Collector) Start(ctx context.Context) {
 	c.file = f
 	ctx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
-	c.done = make(chan struct{})
-	go c.loop(ctx, cancel)
+	done := make(chan struct{})
+	c.done = done
+	// Pass the channel in explicitly: loop must never read the c.done field,
+	// which Stop() resets to nil concurrently (data race / close(nil) panic).
+	go c.loop(ctx, cancel, done)
 }
 
-func (c *Collector) loop(ctx context.Context, cancel context.CancelFunc) {
-	defer close(c.done)
+func (c *Collector) loop(ctx context.Context, cancel context.CancelFunc, done chan struct{}) {
+	defer close(done)
 	defer cancel()
 	t := time.NewTicker(c.interval)
 	defer t.Stop()

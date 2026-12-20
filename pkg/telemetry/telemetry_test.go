@@ -314,6 +314,44 @@ func TestCollectorStopWritesFinalSample(t *testing.T) {
 	}
 }
 
+// TestCollectorStartStopCycles exercises the done-channel lifecycle under
+// -race: loop must close the channel it captured at spawn, never the c.done
+// field (Stop resets it to nil concurrently). Regression test for the data
+// race / close(nil) panic fixed by passing done into loop as a parameter.
+func TestCollectorStartStopCycles(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		dir := t.TempDir()
+		col, err := NewCollector(Options{
+			Path:     filepath.Join(dir, "metrics.jsonl"),
+			Interval: time.Millisecond,
+			RingSize: 8,
+			Provider: NewLinuxProvider(LinuxOptions{
+				CgroupRoot: filepath.Join(dir, "cgroup"),
+				ProcRoot:   filepath.Join(dir, "proc"),
+				WorkDir:    dir,
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		col.Start(ctx)
+		time.Sleep(5 * time.Millisecond)
+		// Stop must not deadlock on <-done: loop closes the captured channel.
+		done := make(chan struct{})
+		go func() {
+			col.Stop()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: Stop deadlocked waiting for loop to close done", i)
+		}
+		cancel()
+	}
+}
+
 func TestRecordLineIsSingleLine(t *testing.T) {
 	rec := Record{V: SchemaVersion, TS: time.Now().UTC().Format(time.RFC3339), CPUUsec: 1}
 	b, err := rec.Line()
