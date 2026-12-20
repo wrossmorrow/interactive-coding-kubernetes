@@ -452,13 +452,21 @@ func importIssueKeyed(
 		prNumbers = append(prNumbers, n)
 	}
 	sort.Ints(prNumbers)
+	// When several PRs link to the same issue, prefer a cached merged one
+	// for the status/timestamp decision (a merged linked PR means done);
+	// otherwise keep the lowest-numbered cached PR. If none are cached,
+	// prNumber falls back to the lowest linked number for reporting only.
 	var prInfo *backfillPRInfo
 	var prNumber int
-	if len(prNumbers) > 0 {
-		prNumber = prNumbers[0]
-		if info, ok := prs[repoIssueKey{key.repo, prNumber}]; ok {
+	for _, n := range prNumbers {
+		if info, ok := prs[repoIssueKey{key.repo, n}]; ok &&
+			(prInfo == nil || (!prInfo.rec.Merged && info.rec.Merged)) {
 			prInfo = &info
+			prNumber = n
 		}
+	}
+	if prNumber == 0 && len(prNumbers) > 0 {
+		prNumber = prNumbers[0]
 	}
 
 	issueClosed := hasIssue && strings.EqualFold(strings.TrimSpace(issueRec.State), "closed")

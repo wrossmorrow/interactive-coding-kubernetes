@@ -479,6 +479,39 @@ func TestBackfillLegacyTasksInReviewOpenIssue(t *testing.T) {
 	}
 }
 
+func TestBackfillLegacyTasksMultiPRPrefersMerged(t *testing.T) {
+	t.Parallel()
+	f := newBackfillFixture(t)
+	// Two PRs stitch to the same open issue: the lowest-numbered one is
+	// still open, the higher-numbered one merged. Status must be done with
+	// the merged PR's timestamp and PRNumber, not in_review from the open PR.
+	f.seedIssue(t, "o/r", 12, "open", "Still open", "", "")
+	f.seedPR(t, "o/r", 130, "open", false, "", "bot/issue-12", "Closes #12", "Abandoned attempt")
+	f.seedPR(t, "o/r", 135, "merged", true, "2026-02-15T09:30:00Z", "bot/issue-12-retry", "Closes #12", "Shipped follow-up")
+	f.seedSession(t, sessions.Metadata{
+		SessionID: "s-multi", Repo: "o/r", IssueNumber: 12, Status: sessions.StatusActive,
+	})
+
+	rep := f.run()
+	if f.err != nil {
+		t.Fatal(f.err)
+	}
+	if rep.Imported != 1 {
+		t.Fatalf("imported %d, want 1", rep.Imported)
+	}
+	task := f.taskFor(t, "o/r", 12)
+	if task.Status != state.TaskStatusDone {
+		t.Errorf("task #12 status = %q, want done (a linked PR is merged)", task.Status)
+	}
+	want := time.Date(2026, 2, 15, 9, 30, 0, 0, time.UTC)
+	if !task.CreatedAt.Equal(want) || !task.UpdatedAt.Equal(want) {
+		t.Errorf("task #12 ts = %v/%v, want merged_at %v", task.CreatedAt, task.UpdatedAt, want)
+	}
+	if task.ExternalRef.PRNumber != 135 {
+		t.Errorf("task #12 pr_number = %d, want 135 (the merged cached PR)", task.ExternalRef.PRNumber)
+	}
+}
+
 func TestBackfillLegacyTasksMissingStores(t *testing.T) {
 	t.Parallel()
 	f := newBackfillFixture(t)
