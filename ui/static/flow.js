@@ -73,9 +73,20 @@ const flowIssueTaskChip = (card, epoch) => {
 
 // Planner node: the pill only while the planner still has an unsubmitted
 // draft — once every draft is submitted/shipped the chip adds no signal.
+// Scan the planner's rows directly for a draft: plannerTaskChipFor prefers
+// the linked (already-submitted) task, which would hide the draft signal in
+// the normal multi-draft flow (one draft submitted + another still draft).
 const flowPlannerTaskChip = (session) => {
-  const t = plannerTaskChipFor(session);
-  return t && String(t.status) === "draft" ? t : null;
+  const rows = taskSummaryTasks.get(String((session && session.session_id) || ""));
+  if (!Array.isArray(rows)) return null;
+  // Cross-repo guard matching plannerTaskChipFor: a task row from another
+  // repo is never this planner's draft.
+  const sessRepo = String((session && session.repo) || "").trim().toLowerCase();
+  return rows.find((t) => {
+    if (!t || String(t.status) !== "draft") return false;
+    const tRepo = String(t.repo || "").trim().toLowerCase();
+    return !(sessRepo && tRepo && tRepo !== sessRepo);
+  }) || null;
 };
 
 // flowDeployTone: display tone ("ok" | "warn" | "bad" | "dim") for one

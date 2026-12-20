@@ -2420,6 +2420,29 @@ test("flow view keeps the planner chip only while a draft is unsubmitted (issue 
   assert.equal(findChildrenByClass(env2.element("#flow-view"), "taskchip").length, 0, "no pill once every draft is submitted");
 });
 
+// Issue #751 review: mixed planner state — one submitted, linked task plus
+// an unsubmitted draft sibling — must still paint the draft pill. The chip
+// decision scans the planner's rows for a draft directly, so the
+// linked-task-first ordering of plannerTaskChipFor cannot hide it.
+test("flow view keeps the draft pill when a planner has a submitted sibling plus an unsubmitted draft (issue #751)", async () => {
+  const mixedTasks = [
+    { id: "t1", title: "Alpha task", status: "submitted", external_ref: { provider: "github", number: 50, url: "https://github.com/owner/repo/issues/50" } },
+    { id: "t2", title: "Beta task", body: "Second problem.", status: "draft" },
+  ];
+  const env = await bootApp({
+    storedView: "flow",
+    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, issue_number: 50 }]),
+    plannerTasks: mixedTasks,
+  });
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "tasks fetch" });
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "taskchip").length >= 1, { what: "draft chip" });
+  const plannerNode = flowNodeEls(env).find((n) => n.getAttribute("data-node-id") === "planner:sess_p");
+  assert.ok(plannerNode, "planner node rendered");
+  const chips = findChildrenByClass(plannerNode, "taskchip");
+  assert.equal(chips.length, 1, "exactly one pill on the planner node");
+  assert.equal(chips[0].textContent, "draft", "the unsubmitted draft sibling keeps the pill");
+});
+
 // Issue #734 review: the task-row cache must not be page-lifetime. Resolved
 // rows revalidate after the TTL on the board refresh path, so a lifecycle
 // transition (draft → solving) reaches the chips without a page reload.
