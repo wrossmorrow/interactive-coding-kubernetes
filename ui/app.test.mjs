@@ -325,7 +325,43 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     ...(provisionSlowMs != null ? { PROVISION_SLOW_MS: provisionSlowMs } : {}),
   };
 
-  const fakeLocation = { hash };
+  // fakeLocation with a recording hash setter (issue #756): every hash write
+  // (selectSession's "s/<id>", setView's canonical view hash, board.js's
+  // #task/ links) is appended to historyPushes so routing tests can assert
+  // the history entries the app produces.
+  const historyPushes = [];
+  const fakeLocation = (() => {
+    let h = hash;
+    return {
+      get hash() { return h; },
+      set hash(v) {
+        const nv = String(v);
+        // Browser fidelity: assigning a fragment identical to the current
+        // one is a no-op — it creates no history entry (e.g. selectSession
+        // re-writing the same "s/<id>" that Back/Forward just restored).
+        const norm = (s) => (s.startsWith("#") ? s.slice(1) : s);
+        if (norm(nv) !== norm(h)) historyPushes.push(nv.startsWith("#") ? nv : `#${nv}`);
+        h = nv;
+      },
+    };
+  })();
+  // Minimal history stub (issue #756): pushState records the url hash the
+  // same way the fakeLocation setter records assignments; replaceState is a
+  // no-op recorder. The app currently routes through location.hash
+  // assignments, but the stub keeps future history API use testable.
+  const historyStub = {
+    entries: [],
+    pushState(_state, _title, url) {
+      const s = url == null ? "" : String(url);
+      const i = s.indexOf("#");
+      const entry = i >= 0 ? s.slice(i) : "";
+      historyPushes.push(entry || "#");
+      historyStub.entries.push(entry);
+    },
+    replaceState(_state, _title, url) {
+      historyStub.entries.push(url == null ? "" : String(url));
+    },
+  };
 
   const ok = (data) => ({ ok: true, statusText: "OK", json: async () => data });
   const fetchImpl = async (url, opts = {}) => {
@@ -601,6 +637,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     matchMedia: matchMediaImpl,
     window: fakeWindow,
     location: fakeLocation,
+    history: historyStub,
     sessionStorage: sessionStorageImpl,
     localStorage: (() => {
       const map = new Map();
@@ -632,7 +669,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   `, context);
 
   return {
-    context, document, eventSources, calls, meta, location: fakeLocation, clipboardWrites,
+    context, document, eventSources, calls, meta, location: fakeLocation, clipboardWrites, historyPushes,
     // Ages the vm-context Date.now() by ms so TTL/backoff windows expire (issue #734 review).
     advanceClock(ms) { vm.runInContext(`__advanceChipClock(${ms})`, context); },
     storage: context.localStorage._map,
@@ -853,8 +890,12 @@ async function bootApp(opts) {
   // for the panel that view actually renders.
   let bootViewName = storedView || "sessions";
   if (opts && opts.hash) {
+    const hashView = opts.hash.replace(/^#/, "").split("?")[0];
     if (opts.hash.startsWith("#task/") && bootViewName !== "factory" && bootViewName !== "flow") bootViewName = "factory";
     else if (opts.hash.startsWith("#s/") && bootViewName !== "sessions") bootViewName = "sessions";
+    // Issue #756: canonical view hashes (#factory?…/#flow?…/#metrics/#sessions)
+    // name the boot view, mirroring bootView()'s hash-over-store precedence.
+    else if (["factory", "flow", "metrics", "sessions"].includes(hashView)) bootViewName = hashView;
   }
   const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
   for (let i = 0; i < 200; i++) {
@@ -986,6 +1027,148 @@ test("narrow bubble label tracks the current view on boot and view switches", as
 test("narrow bubble boots labelled with the stored view", async () => {
   const env = await bootApp({ storedView: "factory" });
   assert.equal(env.element("#view-bubble-label").textContent, "factory", "applyView(currentView()) labels the bubble at boot");
+});
+
+// ── Canonical view hashes + history-aware view switching (issue #756) ──
+
+// Pure-helper tests run against app.js alone (boot() lives in the final
+// script, metrics.js, so loading only app.js evaluates no boot side effects).
+test("parseViewHash/formatViewHash: round-trip, default omission, backward-compat deep links (issue #756)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const r = JSON.parse(vm.runInContext(`JSON.stringify({
+    empty: parseViewHash(""),
+    unknown: parseViewHash("#weird"),
+    session: parseViewHash("#s/sess_9"),
+    task: parseViewHash("#task/alpha/repo/issue:42"),
+    factoryParams: parseViewHash("#factory?repo=alpha/repo&state=open&q=ci"),
+    flowParams: parseViewHash("flow?repo=beta%2Frepo&win=5"),
+    plainFactory: formatViewHash(VIEWS.FACTORY),
+    factoryOmit: formatViewHash(VIEWS.FACTORY, { repo: "", state: "open", sort: "", q: "ci" }),
+    flowFmt: formatViewHash(VIEWS.FLOW, { repo: "beta/repo", win: 5, sort: "" }),
+    metricsFmt: formatViewHash(VIEWS.METRICS, {}),
+    sessionsFmt: formatViewHash(VIEWS.SESSIONS),
+    roundTrip: parseViewHash("#" + formatViewHash(VIEWS.FACTORY, { state: "open", q: "ci" })).params,
+  })`, env.context));
+  assert.equal(r.empty.view, null, "empty hash carries no view intent (callers fall back to the stored preference)");
+  assert.equal(r.unknown.view, null, "unrecognized hash carries no view intent — it must not outrank the stored view");
+  assert.equal(r.session.view, "sessions");
+  assert.equal(r.session.sessionId, "sess_9", "#s/<id> sessionId deep link");
+  assert.equal(r.task.view, null, "#task/ carries no view of its own");
+  assert.equal(r.task.task, "alpha/repo/issue:42", "verbatim rest-of-hash");
+  assert.equal(r.factoryParams.view, "factory");
+  assert.deepEqual(r.factoryParams.params, { repo: "alpha/repo", state: "open", q: "ci" });
+  assert.equal(r.flowParams.view, "flow");
+  assert.equal(r.flowParams.params.repo, "beta/repo", "percent-decoded param values");
+  assert.equal(r.flowParams.params.win, "5");
+  assert.equal(r.plainFactory, "factory", "all-default params omitted");
+  assert.equal(r.factoryOmit, "factory?state=open&q=ci", "default-valued repo/sort omitted");
+  assert.equal(r.flowFmt, "flow?repo=beta%2Frepo&win=5", "non-default params kept, escaped");
+  assert.equal(r.metricsFmt, "metrics");
+  assert.equal(r.sessionsFmt, "sessions", "plain #sessions canonical form");
+  assert.deepEqual(r.roundTrip, { state: "open", q: "ci" }, "format→parse round-trip preserves params");
+});
+
+test("boot: #factory params outrank the stored view key (issue #756)", async () => {
+  const env = await bootApp({ storedView: "metrics", hash: "#factory?repo=alpha/repo&state=open&q=ci" });
+  assert.equal(env.storageView(), "factory", "URL hash outranks piworkbench.view at boot");
+  assert.equal(env.element("#board").hidden, false, "factory panel rendered");
+  assert.equal(env.element("#view-factory").classList.contains("active"), true);
+});
+
+test("boot: #flow?repo=&win= outranks the stored view key (issue #756)", async () => {
+  const env = await bootApp({ storedView: "factory", hash: "#flow?repo=beta/repo&win=5" });
+  assert.equal(env.storageView(), "flow", "URL hash outranks piworkbench.view at boot");
+  assert.equal(env.element("#flow-view").hidden, false, "flow panel rendered");
+});
+
+test("boot: an unrecognized hash keeps the stored view preference (issue #756 review)", async () => {
+  const env = await bootApp({ storedView: "factory", hash: "#factoryx" });
+  assert.equal(env.storageView(), "factory", "a truncated/stale fragment must not override piworkbench.view at boot");
+  assert.equal(env.element("#view-factory").classList.contains("active"), true, "the stored factory view stays active");
+});
+
+test("boot: a bare '#' hash keeps the stored view preference (issue #756 review)", async () => {
+  const env = await bootApp({ storedView: "metrics", hash: "#" });
+  assert.equal(env.storageView(), "metrics", "a bare '#' is not an explicit view deep link");
+  assert.equal(env.element("#view-metrics").classList.contains("active"), true);
+});
+
+test("hashchange Back onto '#s/<id>' selects the named session (issue #756 review)", async () => {
+  const second = { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review", repo: "owner/repo", branch: "main" };
+  const env = await bootApp({ secondMeta: second, sessionsList: [{ ...baseMeta }, { ...second }] });
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "boot" });
+  assert.equal(env.location.hash, "s/sess_1", "the boot session owns the #s/ hash");
+  // The user selects the second session (history entry "#s/sess_2"), then
+  // presses Back onto the first session's deep link: the browser restores
+  // "#s/sess_1" and fires hashchange with the view already on sessions.
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await waitFor(() => env.element("#tb-title").textContent === second.session_name, { what: "sess_2 paint" });
+  env.location.hash = "#s/sess_1";
+  const pushesBefore = env.historyPushes.length;
+  env.fireHashChange();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "hash-driven restore of sess_1" });
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_1", "the hash-named session is selected, not left stale");
+  assert.equal(env.element("#tb-title").textContent, baseMeta.session_name, "topbar matches the hash-named session");
+  assert.equal(env.historyPushes.length, pushesBefore, "re-writing the same fragment adds no history entry");
+});
+
+test("sessions pill with no selection writes one history entry, not a superseded 'sessions' one (issue #756 review)", async () => {
+  // Boot on the factory view: no session is selected (H.currentId is null),
+  // so clicking the sessions pill chains into restoreInitialSession(), which
+  // selects sess_1 and writes "#s/sess_1" — the bare "sessions" entry that
+  // would be superseded immediately must not be written.
+  const env = await bootApp({ storedView: "factory" });
+  assert.equal(vm.runInContext("H.currentId", env.context), null, "factory boot selects no session");
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "sessions restore" });
+  assert.deepEqual(env.historyPushes.filter((p) => p !== "#"), ["#s/sess_1"], "only the resolved session entry lands in history");
+});
+
+test("setView writes canonical view hashes and drops a stale #s/<id> (issue #756)", async () => {
+  const env = await bootApp();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "boot" });
+  assert.equal(env.location.hash, "s/sess_1", "session selection owns the #s/ hash at boot");
+  env.element("#view-metrics").click();
+  assert.equal(env.location.hash, "metrics", "stale #s/<id> replaced by the canonical hash");
+  env.element("#view-flow").click();
+  assert.equal(env.location.hash, "flow", "switch to flow writes #flow");
+  env.element("#view-factory").click();
+  assert.equal(env.location.hash, "factory", "switch to factory writes #factory");
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "sessions repaint" });
+  assert.equal(env.location.hash, "s/sess_1", "returning to sessions restores the #s/<id> fragment");
+});
+
+test("hashchange (Back/Forward) routes between views without new history entries (issue #756)", async () => {
+  const env = await bootApp();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "boot" });
+  // Forward into factory via the pill row: the switch writes the canonical
+  // #factory hash (a history entry), replacing the #s/ fragment.
+  env.element("#view-factory").click();
+  assert.equal(env.location.hash, "factory", "the switch recorded the canonical factory hash");
+  // Back from factory to the sessions deep link: the browser restores
+  // "#s/sess_1" and fires hashchange; the app must follow the hash without
+  // writing a new history entry (no pushHash on hashchange-driven switches).
+  env.location.hash = "#s/sess_1";
+  const pushesAfterNav = env.historyPushes.length;
+  env.fireHashChange();
+  await waitFor(() => env.element("#scroll").hidden === false, { what: "sessions pane restored" });
+  assert.equal(env.storageView(), "sessions", "hashchange routes back to the sessions view");
+  assert.equal(env.location.hash, "#s/sess_1", "the restored fragment is left untouched");
+  assert.equal(env.historyPushes.length, pushesAfterNav, "no duplicate history entry on a Back navigation");
+  // Forward again to a canonical view hash.
+  env.location.hash = "#metrics";
+  const pushes2 = env.historyPushes.length;
+  env.fireHashChange();
+  assert.equal(env.storageView(), "metrics", "hashchange routes into metrics");
+  assert.equal(env.historyPushes.length, pushes2, "no history entry added for the Forward navigation");
+  // A bare empty hash must not yank the metrics view out of itself.
+  env.location.hash = "";
+  const pushes3 = env.historyPushes.length;
+  env.fireHashChange();
+  assert.equal(env.storageView(), "metrics", "empty hash keeps the current view");
+  assert.equal(env.historyPushes.length, pushes3);
 });
 
 test("narrow menu item clicks switch views, mark the active item, and close the menu", async () => {

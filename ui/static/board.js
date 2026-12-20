@@ -1762,7 +1762,8 @@ function handleBoardHashChange() {
   }
   applyBoardTaskHash();
 }
-window.onhashchange = handleBoardHashChange;
+// window.onhashchange is owned by app.js's handleAppHashChange (issue #756),
+// which routes the view segment and chains here for #task/ detail sync.
 
 // Chronological run order: sessions arrive server-sorted by updated_at desc;
 // the timeline re-sorts by started_at (falling back to updated_at).
