@@ -16,6 +16,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -48,6 +49,12 @@ const (
 	// mcpMaxResponseBytes envelope, so emission additionally trims trailing
 	// items until the payload fits rather than hard-erroring.
 	mcpProgressMaxItems = 5
+	// mcpProgressMaxTasks caps the planner session's Task list in the
+	// progress response (newest-first, tasks_truncated flag on overflow).
+	// Task titles are uncapped, so the trim-to-fit loop additionally drops
+	// trailing tasks (oldest first) when the envelope still overflows, keeping
+	// the fallback a degraded response rather than a hard byte-cap error.
+	mcpProgressMaxTasks = 50
 )
 
 // MCPToken represents a static read-only bearer token scoped to a set of
@@ -549,7 +556,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 		},
 		{
 			"name":        "get_session_progress",
-			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). The number of items is capped (items_truncated flag). Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
+			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Each item additionally pivots on its Task when one is linked (task_id, task_status, and external_ref carrying the issue and PR number, resolved from the session's task stamp or the issue's task reverse lookup), and a planner session's response lists its Tasks newest-first (id, title, status, external_ref, capped with a tasks_truncated flag); task fields are omitted fail-open when no task store is configured or no task matches. The number of items and tasks is capped (items_truncated/tasks_truncated flags), and both payload lists trim-to-fit the response envelope instead of hard-erroring. Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -1590,18 +1597,82 @@ type mcpProgressStats struct {
 
 // mcpProgressItem is one linked issue/PR with its stitched board status.
 type mcpProgressItem struct {
-	Repo              string               `json:"repo,omitempty"`
-	IssueNumber       int                  `json:"issue_number,omitempty"`
-	PRNumber          int                  `json:"pr_number,omitempty"`
-	Issue             *mcpProgressIssue    `json:"issue,omitempty"`
-	PR                *mcpProgressPR       `json:"pr,omitempty"`
-	Checks            []mcpProgressCheck   `json:"checks,omitempty"`
-	ChecksTruncated   bool                 `json:"checks_truncated,omitempty"`
-	Policy            *mcpProgressPolicy   `json:"policy,omitempty"`
-	MainBuild         *BoardRun            `json:"main_build,omitempty"`
-	Sessions          []mcpProgressSession `json:"sessions,omitempty"`
-	SessionsTruncated bool                 `json:"sessions_truncated,omitempty"`
-	Stats             mcpProgressStats     `json:"stats"`
+	Repo              string                 `json:"repo,omitempty"`
+	IssueNumber       int                    `json:"issue_number,omitempty"`
+	PRNumber          int                    `json:"pr_number,omitempty"`
+	TaskID            string                 `json:"task_id,omitempty"`
+	TaskStatus        string                 `json:"task_status,omitempty"`
+	ExternalRef       *state.TaskExternalRef `json:"external_ref,omitempty"`
+	Issue             *mcpProgressIssue      `json:"issue,omitempty"`
+	PR                *mcpProgressPR         `json:"pr,omitempty"`
+	Checks            []mcpProgressCheck     `json:"checks,omitempty"`
+	ChecksTruncated   bool                   `json:"checks_truncated,omitempty"`
+	Policy            *mcpProgressPolicy     `json:"policy,omitempty"`
+	MainBuild         *BoardRun              `json:"main_build,omitempty"`
+	Sessions          []mcpProgressSession   `json:"sessions,omitempty"`
+	SessionsTruncated bool                   `json:"sessions_truncated,omitempty"`
+	Stats             mcpProgressStats       `json:"stats"`
+}
+
+// mcpProgressTask resolves the Task the given issue item pivots on
+// (issue #731), or nil when none is found. Resolution order: a TaskID
+// stamped on the caller session or one of the item's sessions (the hub
+// stamps it from the same reverse lookup, so a stamped task always
+// carries ExternalRef.Number == the issue it was stamped for — accept it
+// only when that matches this item's issue, since a session linking
+// multiple issues would otherwise report its stamp on every item), then
+// the (repo, issue) reverse lookup itself. Fail-open by contract: no task store, a store error, a
+// missing task, or a task in a repo the caller token does not cover all
+// yield nil — the progress item simply carries no task fields.
+func (s *Server) mcpProgressTask(ctx context.Context, tok *MCPToken, taskID string, metas []sessions.Metadata, repo string, issueNumber int) *state.Task {
+	if s.tasks == nil || issueNumber <= 0 {
+		return nil
+	}
+	// 1. TaskID stamped on the caller or an item session (hub-owned; only
+	//    accepted when the task lives in the item's repo and belongs to this
+	//    item's issue — a stamp covers exactly one issue, so it must never be
+	//    reported on a sibling item's row).
+	stampMatches := func(t *state.Task) bool {
+		return t != nil && strings.EqualFold(strings.TrimSpace(t.Repo), repo) &&
+			mcpTokenAllowsRepo(tok, t.Repo) &&
+			t.ExternalRef != nil && t.ExternalRef.Number == issueNumber
+	}
+	if id := strings.TrimSpace(taskID); id != "" {
+		if t, err := s.tasks.GetTask(ctx, id); err == nil && stampMatches(t) {
+			return t
+		}
+	}
+	for i := range metas {
+		id := strings.TrimSpace(metas[i].TaskID)
+		if id == "" {
+			continue
+		}
+		if t, err := s.tasks.GetTask(ctx, id); err == nil && stampMatches(t) {
+			return t
+		}
+	}
+	// 2. Reverse lookup from the linked issue (repo-scoped by construction,
+	//    and the caller's repo was already authorization-checked).
+	t, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, issueNumber)
+	if err != nil || t == nil || !mcpTokenAllowsRepo(tok, t.Repo) {
+		return nil
+	}
+	return t
+}
+
+// mcpProgressTaskSummary renders a Task compactly for the planner session's
+// task list in a progress response: id, title, status, external_ref
+// (nil-valued fields omitted, the mcpDraftSummary-style compact shape).
+func mcpProgressTaskSummary(t state.Task) map[string]any {
+	out := map[string]any{
+		"id":     t.ID,
+		"title":  t.Title,
+		"status": string(t.Status),
+	}
+	if t.ExternalRef != nil {
+		out["external_ref"] = t.ExternalRef
+	}
+	return out
 }
 
 // mcpProgressKey builds the repo-qualified "repo|number" join key used by
@@ -1876,6 +1947,15 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 		all := mcpProgressMergeMetas(byIssueSessions[k], cardSessions)
 		item.Sessions, item.SessionsTruncated = mcpProgressSessions(all)
 		item.Stats = mcpProgressStatsOf(all)
+		// Task pivot (issue #731): the task this issue belongs to, when a
+		// task store is configured and one matches (TaskID stamp on the
+		// caller/item sessions first, then the (repo, issue) reverse lookup).
+		// Fail-open: absent tasks leave the item's task fields omitted.
+		if task := s.mcpProgressTask(ctx, tok, meta.TaskID, append([]sessions.Metadata{*meta}, all...), repo, num); task != nil {
+			item.TaskID = task.ID
+			item.TaskStatus = string(task.Status)
+			item.ExternalRef = task.ExternalRef
+		}
 		items = append(items, item)
 	}
 
@@ -1956,10 +2036,8 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 		return items[i].PRNumber > items[j].PRNumber
 	})
 
-	// Cap the emitted items, then trim-to-fit: fully-populated worst-case
-	// cards can still overflow mcpMaxResponseBytes, so drop trailing items
-	// (deterministic sorted order) until the envelope fits instead of
-	// hard-erroring with no way for the caller to narrow the request.
+	// Cap the emitted items to mcpProgressMaxItems with an items_truncated
+	// flag (the trim-to-fit loop below handles residual envelope overflow).
 	itemsTruncated := len(items) > mcpProgressMaxItems
 	if itemsTruncated {
 		items = items[:mcpProgressMaxItems]
@@ -1971,14 +2049,62 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 		"items":           items,
 		"items_truncated": itemsTruncated,
 	}
-	for len(items) > 0 {
+	// Planner sessions carry their own Task list (issue #731): id, title,
+	// status, external_ref per task, newest-first (ListTasks is created_at
+	// ASC; flip it like list_drafts) and repo-filtered to the caller token's
+	// allowlist, capped at mcpProgressMaxTasks with a tasks_truncated flag.
+	// Fail-open: no store, a store error, or no tasks all omit the keys
+	// entirely (legacy/taskless payloads stay byte-identical).
+	taskSummaries := make([]map[string]any, 0)
+	tasksTruncated := false
+	if s.tasks != nil && meta.SessionKind == sessions.KindPlanner {
+		if tasks, terr := s.tasks.ListTasks(ctx, meta.SessionID); terr == nil {
+			summaries := make([]map[string]any, 0, len(tasks))
+			for i := len(tasks) - 1; i >= 0; i-- {
+				if mcpTokenAllowsRepo(tok, tasks[i].Repo) {
+					summaries = append(summaries, mcpProgressTaskSummary(tasks[i]))
+				}
+			}
+			tasksTruncated = len(summaries) > mcpProgressMaxTasks
+			if tasksTruncated {
+				summaries = summaries[:mcpProgressMaxTasks]
+			}
+			if len(summaries) > 0 {
+				resp["tasks"] = summaries
+				resp["tasks_truncated"] = tasksTruncated
+				taskSummaries = summaries
+			}
+		} else {
+			log.Printf("mcp: task list for progress session %s failed: %v", meta.SessionID, terr)
+		}
+	}
+	// Trim-to-fit: drop trailing items (deterministic sorted order), then —
+	// only once items are exhausted — trailing tasks (oldest first) until
+	// the envelope fits, so a long-lived planner's task list can degrade the
+	// response instead of hard-erroring past the byte cap.
+	for {
 		if b, err := json.Marshal(resp); err == nil && len(b) <= mcpMaxResponseBytes {
 			break
 		}
-		items = items[:len(items)-1]
-		itemsTruncated = true
-		resp["items"] = items
-		resp["items_truncated"] = itemsTruncated
+		if len(items) > 0 {
+			items = items[:len(items)-1]
+			itemsTruncated = true
+			resp["items"] = items
+			resp["items_truncated"] = itemsTruncated
+			continue
+		}
+		if len(taskSummaries) == 0 {
+			break
+		}
+		taskSummaries = taskSummaries[:len(taskSummaries)-1]
+		tasksTruncated = true
+		if len(taskSummaries) == 0 {
+			delete(resp, "tasks")
+			delete(resp, "tasks_truncated")
+		} else {
+			resp["tasks"] = taskSummaries
+			resp["tasks_truncated"] = tasksTruncated
+		}
 	}
 	return mcpJSONResult(resp)
 }

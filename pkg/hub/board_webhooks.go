@@ -245,10 +245,19 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		Labels:         pr.Labels,
 		Draft:          pr.Draft,
 	}
+	action := strings.ToLower(strings.TrimSpace(pr.Action))
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%d", repo, pr.Number)
 	changed := false
 	prMerged := false
+	// taskReviewStale carries a copy of the cached record for the
+	// opportunistic task-lifecycle signal (issue #729): the stale guard
+	// below drops this delivery, so the regular "opened"/
+	// "ready_for_review" signal further down would never fire — yet the
+	// newer cached record shows the PR is already up for review, so the
+	// CAS-guarded signal fires from the cache instead and the transition
+	// self-heals without depending on this one delivery.
+	taskReviewStale := (*PullInfo)(nil)
 	mark := w.prNotified[key]
 	if cached := w.prData[key]; cached != nil {
 		// Stale guard (mirrors webhookIssue): a cached PR strictly newer
@@ -279,7 +288,15 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 					w.prNotified[key] = mark
 				}
 			}
+			if (action == "opened" || action == "ready_for_review") &&
+				w.hub != nil && prReadyForReviewObservation(cached) {
+				rec := *cached
+				taskReviewStale = &rec
+			}
 			w.mu.Unlock()
+			if taskReviewStale != nil {
+				w.hub.markTaskInReviewForPR(ctx, repo, pr.Number, taskReviewStale)
+			}
 			if changed {
 				w.upsertPRCache(ctx, repo, pr.Number)
 				w.broadcastWebhookUpdate()
@@ -315,17 +332,27 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	// restart storm), so its silent first-seed cannot suppress the webhook's
 	// "opened" delivery in the poll-wins race: the mark simply is not there.
 	// The events publish outside w.mu below.
-	action := strings.ToLower(strings.TrimSpace(pr.Action))
 	prOpened := false
 	prReady := false
+	// taskReview is the task-lifecycle signal (issue #729): the PR is up for
+	// review (opened non-draft, or flipped out of draft). It is deliberately
+	// NOT gated on the notification watermarks — those gate the notify path,
+	// not the task bookkeeping — so the webhook and the poll both firing on
+	// the same open stay idempotent through the CAS guard inside
+	// applyPRReviewTransition instead.
+	taskReview := false
 	switch action {
 	case "opened":
-		if !info.Merged && !mark.Opened {
-			prOpened = true
+		if !info.Merged {
+			prOpened = !mark.Opened
+			// A draft PR is not yet up for review; its ready_for_review
+			// delivery (below) carries the signal.
+			taskReview = !info.Draft
 		}
 	case "ready_for_review":
-		if prev != nil && prev.Draft && !info.Draft && !mark.Ready {
-			prReady = true
+		if prev != nil && prev.Draft && !info.Draft {
+			prReady = !mark.Ready
+			taskReview = true
 		}
 	}
 	prMergedFired := prMergedTransition(prev, info) && !mark.Merged
@@ -360,6 +387,9 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	// Publishing sits outside the changed gate: in the poll-wins race the
 	// cached record may already equal the "opened" payload (changed ==
 	// false), yet the open itself was never announced and must still notify.
+	if taskReview && w.hub != nil {
+		w.hub.markTaskInReviewForPR(ctx, repo, pr.Number, info)
+	}
 	switch {
 	case prOpened:
 		w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, "opened", ""))
@@ -385,6 +415,18 @@ func prLifecycleEvent(repo string, number int, p *PullInfo, action, reviewer str
 		ev.Deletions = p.Deletions
 	}
 	return ev
+}
+
+// prReadyForReviewObservation reports whether info describes a PR that is
+// up for review right now: open (not closed), unmerged, and not a draft.
+// It is the condition the pr_opened task-lifecycle signal (issue #729)
+// keys on, used by the opportunistic self-heal paths that tolerate a lost
+// webhook delivery.
+func prReadyForReviewObservation(info *PullInfo) bool {
+	if info == nil || info.Draft || info.Merged {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(info.State), "closed")
 }
 
 // prOpenTransition reports whether prev → next is a pr_opened transition for

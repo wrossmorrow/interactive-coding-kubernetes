@@ -138,7 +138,8 @@ func buildStores(o storeOptions) storeBundle {
 	// eventLog stays nil unless --database-url is set: hub.NewServer then
 	// defaults to the in-memory ring buffer (single-replica behavior).
 	var eventLog events.EventLog
-	if dbURL := strings.TrimSpace(o.databaseURL); dbURL != "" {
+	dbURL := strings.TrimSpace(o.databaseURL)
+	if dbURL != "" {
 		var perr error
 		pgStore, perr = state.NewPostgresStateStore(context.Background(), dbURL)
 		if perr != nil {
@@ -216,14 +217,27 @@ func buildStores(o storeOptions) storeBundle {
 		}
 	}
 
-	// Hub-owned planner-draft Task model (issues #696/#698): Postgres on the
-	// shared --database-url pool when configured (durable, multi-replica);
+	// Hub-owned planner-draft Task model (issues #696/#698): Postgres on its
+	// own --database-url pool when configured (durable, multi-replica);
 	// otherwise the in-memory store. The hub's submit pipeline reads it for
 	// every planner session (task-backed submission wins over the legacy
 	// transcript draft path when a session has tasks).
 	var taskStore state.TaskStore
-	if pgStore != nil {
-		taskStore = state.NewPostgresTaskStore(pgStore)
+	if dbURL != "" {
+		// The task store owns its own pool (mirroring the dedicated pool of
+		// events.NewPostgresEventLog): resolveTaskIDForIssue runs inside
+		// session-state Update transactions (the archive-ingest and settings
+		// link/retarget paths), and those transactions hold one connection of
+		// the shared state pool. A task lookup sharing that same pool would
+		// acquire a second connection, starving the pool under concurrent
+		// traffic — every tx holder waits for a connection only another
+		// blocked tx holder can free.
+		ts, terr := state.NewDedicatedPostgresTaskStore(context.Background(), dbURL)
+		if terr != nil {
+			log.Fatalf("init postgres task store: %v", terr)
+		}
+		closers = append(closers, func() { _ = ts.Close() })
+		taskStore = ts
 	} else {
 		taskStore = state.NewMemoryTaskStore()
 	}

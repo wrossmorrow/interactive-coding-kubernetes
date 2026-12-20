@@ -41,7 +41,10 @@ const (
 )
 
 // TaskExternalRef links a submitted Task to the GitHub issue/PR it became.
-// PRNumber is 0 until a PR exists.
+// PRNumber is 0 until a PR exists: the pr_opened task lifecycle transition
+// (pkg/hub/tasklifecycle.go, issue #729) records it on the task when the PR
+// of its linked issue opens, which is also the transition that advances a
+// solving task to TaskStatusInReview.
 type TaskExternalRef struct {
 	Provider string `json:"provider"` // e.g. "github"
 	Number   int    `json:"number"`
@@ -157,11 +160,13 @@ type TaskStore interface {
 	// ErrTaskNotFound when no receipt matches.
 	LookupByNotification(ctx context.Context, provider, targetID, messageID string) (*Task, error)
 	// LookupByIssueRef is the reverse lookup from a linked issue back to
-	// its task: the first task (created_at ASC) of repo whose ExternalRef
-	// matches provider and issueNumber. Returns ErrTaskNotFound when no
-	// task matches (unsubmitted drafts have no ExternalRef and never
-	// match). Issue numbers are unique per repo on the forge, so a match
-	// is the single task that owns the issue.
+	// its task: a task of repo whose ExternalRef matches provider and
+	// issueNumber. A resubmitted issue can own more than one task (an
+	// earlier one abandoned or done), so the lookup prefers a non-terminal
+	// (submitted/queued/solving/in_review) task; within a preference class
+	// the earliest-created task (created_at ASC, ties by id) wins. Returns
+	// ErrTaskNotFound when no task matches (unsubmitted drafts have no
+	// ExternalRef and never match).
 	LookupByIssueRef(ctx context.Context, repo, provider string, issueNumber int) (*Task, error)
 	// Close releases any resources held by the store.
 	Close() error
@@ -466,25 +471,42 @@ func (s *MemoryTaskStore) RecordNotification(_ context.Context, taskID, provider
 	return nil
 }
 
+// taskStatusTerminal reports whether s is a terminal lifecycle stage
+// (done or abandoned): a lookup preferring live tasks skips these.
+func taskStatusTerminal(s TaskStatus) bool {
+	return s == TaskStatusDone || s == TaskStatusAbandoned
+}
+
 // LookupByIssueRef implements TaskStore: scans the tasks for the repo's
-// matching ExternalRef and returns the earliest-created match (planner
-// task sets are small; the scan mirrors the store's read cost).
+// matching ExternalRef and prefers a non-terminal match (a resubmitted
+// issue can own an earlier done/abandoned task), earliest-created first
+// within a preference class (planner task sets are small; the scan mirrors
+// the store's read cost).
 func (s *MemoryTaskStore) LookupByIssueRef(_ context.Context, repo, provider string, issueNumber int) (*Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Task, 0)
+	live := make([]Task, 0)
+	terminal := make([]Task, 0)
 	for _, t := range s.tasks {
 		if t.Repo != repo || t.ExternalRef == nil ||
 			t.ExternalRef.Provider != provider || t.ExternalRef.Number != issueNumber {
 			continue
 		}
-		out = append(out, copyTask(t))
+		if taskStatusTerminal(t.Status) {
+			terminal = append(terminal, copyTask(t))
+		} else {
+			live = append(live, copyTask(t))
+		}
 	}
-	sortTasksByCreated(out)
-	if len(out) == 0 {
+	sortTasksByCreated(live)
+	if len(live) > 0 {
+		return &live[0], nil
+	}
+	sortTasksByCreated(terminal)
+	if len(terminal) == 0 {
 		return nil, ErrTaskNotFound
 	}
-	return &out[0], nil
+	return &terminal[0], nil
 }
 
 // LookupByNotification implements TaskStore: resolves the receipt back to
@@ -505,23 +527,58 @@ func (s *MemoryTaskStore) LookupByNotification(_ context.Context, provider, targ
 
 // PostgresTaskStore is the Postgres implementation of TaskStore: the
 // tasks / task_dependencies / task_notifications tables created by
-// migrations/009_tasks.sql. It rides the connection pool of an existing
-// PostgresStateStore built from the same --database-url (same package: the
-// private pool is reused directly — no pgxpool.New, no second pool).
+// migrations/009_tasks.sql. It runs on one of two pools: a pool shared with
+// an existing PostgresStateStore built from the same --database-url
+// (NewPostgresTaskStore, no second pool), or a dedicated pgxpool
+// (NewDedicatedPostgresTaskStore, for task lookups that run inside a
+// session-state Update transaction).
 type PostgresTaskStore struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	ownPool bool
 }
 
 // NewPostgresTaskStore builds a task store sharing the pool of the given
 // PostgresStateStore (same package: the private pool field is read
-// directly). The returned store does not own the pool.
+// directly). The returned store does not own the pool. Callers that query
+// the store from inside a session-state Update transaction (which holds a
+// connection of the shared pool) must use NewDedicatedPostgresTaskStore
+// instead, or concurrent updates can starve the shared pool.
 func NewPostgresTaskStore(s *PostgresStateStore) *PostgresTaskStore {
 	return &PostgresTaskStore{pool: s.pool}
 }
 
-// Close implements TaskStore: no-op. The pgxpool.Pool is shared with the
-// PostgresStateStore that owns it and must never be closed here.
-func (s *PostgresTaskStore) Close() error { return nil }
+// NewDedicatedPostgresTaskStore opens its own pgxpool against the same
+// --database-url and returns a task store that owns the pool (Close closes
+// it), mirroring events.NewPostgresEventLog's dedicated-pool approach. Use
+// it when task lookups run inside a session-state Update transaction: the
+// transaction holds one connection of the shared pool, and a lookup sharing
+// that pool acquires a second one — under concurrent callers (pgxpool
+// default maxConns = max(4, NumCPU)) each transaction holder waits for a
+// connection only another blocked transaction holder can release, starving
+// the pool. The tasks tables themselves come from the state store's
+// migrations on the same database, so no extra migration run is needed.
+func NewDedicatedPostgresTaskStore(ctx context.Context, connString string) (*PostgresTaskStore, error) {
+	pool, err := pgxpool.New(ctx, connString)
+	if err != nil {
+		return nil, fmt.Errorf("state: parse postgres config: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("state: connect postgres: %w", err)
+	}
+	return &PostgresTaskStore{pool: pool, ownPool: true}, nil
+}
+
+// Close implements TaskStore: closes the pgxpool only when this store owns
+// it (NewDedicatedPostgresTaskStore). The pool of NewPostgresTaskStore is
+// shared with the PostgresStateStore that owns it and must never be closed
+// here.
+func (s *PostgresTaskStore) Close() error {
+	if s.ownPool {
+		s.pool.Close()
+	}
+	return nil
+}
 
 // taskSelectCols is the shared column list of every task read.
 const taskSelectCols = `id, repo, title, body, status, planner_session_id,
@@ -1034,10 +1091,12 @@ func (s *PostgresTaskStore) LookupByNotification(ctx context.Context, provider, 
 // (json.Marshal of the Go int never emits a non-integer number, so the
 // text form is canonical). The expression index from
 // migrations/011_task_issue_lookup.sql serves the lookup; the ordering
-// matches MemoryTaskStore.LookupByIssueRef (created_at ASC, ties by id).
+// matches MemoryTaskStore.LookupByIssueRef — a non-terminal (live) task is
+// preferred over a terminal done/abandoned one (a resubmitted issue can own
+// both), earliest-created first within each class.
 const lookupByIssueRefSQL = `SELECT ` + taskSelectCols + ` FROM tasks
 WHERE repo = $1 AND external_ref->>'provider' = $2 AND external_ref->>'number' = $3
-ORDER BY created_at ASC, id ASC
+ORDER BY (status IN ('done', 'abandoned')) ASC, created_at ASC, id ASC
 LIMIT 1`
 
 // LookupByIssueRef implements TaskStore: returns ErrTaskNotFound when no
