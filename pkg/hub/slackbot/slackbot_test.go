@@ -2516,6 +2516,57 @@ func TestBangSubmitReportsReusedIssues(t *testing.T) {
 	})
 }
 
+// TestBangSubmitReportsBlockedRedispatch: a re-dispatch refused by the
+// dependency gate (issue #732) is reported with its blockers, not a bare
+// "already submitted".
+func TestBangSubmitReportsBlockedRedispatch(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-8", "C1", "888.111")
+	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
+	l.drafts = &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
+		// BlockedBy embeds raw task titles: markup in a title must be escaped
+		// before it reaches the Slack message (#737 review).
+		{Title: "Target", IssueNumber: 8, HTMLURL: "https://github.com/o/r/issues/8", Reused: true, BlockedBy: `task-dep ("<!channel>", submitted)`},
+	}}
+	drive(t, l, "events_api", "e-submit-blocked", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "888.111", TS: "888.112", Text: "!submit solve",
+	}))
+	waitFor(t, "blocked summary reply", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "888.111" && strings.Contains(p.Text, "/solve blocked") && strings.Contains(p.Text, "task-dep") {
+				if strings.Contains(p.Text, "<!channel>") {
+					return false // raw markup leaked into the message
+				}
+				return strings.Contains(p.Text, "&lt;!channel&gt;")
+			}
+		}
+		return false
+	})
+}
+
+// TestSubmitSuffixBlockedWithQueueLabelFailure: the dependency gate's
+// create-branch path can set BlockedBy AND QueueLabelFailed together (the
+// issue was created, /solve was refused, and the queued-solve label failed).
+// The suffix must surface both outcomes — the queued-solve failure must not
+// be silently dropped by the BlockedBy branch (#737 review).
+func TestSubmitSuffixBlockedWithQueueLabelFailure(t *testing.T) {
+	sub := hub.PlannerDraftSubmission{Title: "Target", IssueNumber: 9, HTMLURL: "https://github.com/o/r/issues/9", BlockedBy: `task-dep ("Dep", submitted)`, QueueLabelFailed: true}
+	got := submitSuffix(sub)
+	if !strings.Contains(got, "/solve blocked") || !strings.Contains(got, "task-dep") {
+		t.Fatalf("submitSuffix(%+v) = %q, want the blockers named", sub, got)
+	}
+	if !strings.Contains(got, "NOT queued") {
+		t.Fatalf("submitSuffix(%+v) = %q, want the queued-solve label failure surfaced alongside the blockers", sub, got)
+	}
+	// Control: a plain blocked submission must not claim a label failure.
+	plain := hub.PlannerDraftSubmission{Title: "Target", IssueNumber: 9, HTMLURL: "https://github.com/o/r/issues/9", BlockedBy: `task-dep ("Dep", submitted)`}
+	if got := submitSuffix(plain); strings.Contains(got, "NOT queued") {
+		t.Fatalf("submitSuffix(%+v) = %q, must not report a queued-solve label failure", plain, got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // in-thread !close session close (issue #632)
 // ---------------------------------------------------------------------------
