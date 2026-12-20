@@ -1,6 +1,9 @@
-// In-thread !release [tag] command (issue #684): cut a GitHub release (and
-// its tag) straight from a /audit session thread whose verdict is READY, so
-// a Slack user never has to leave Slack to close the audit → release loop.
+// In-thread !release [tag] [--release] command (issue #684): cut a release
+// straight from a /audit session thread whose verdict is READY, so a Slack
+// user never has to leave Slack to close the audit → release loop. Tag-first
+// by default (issue #755, aligning with ui/static/cutrelease.js): repos
+// without a release workflow get a lightweight tag with no GitHub Release
+// object unless the command carries the explicit --release flag.
 //
 // The gate mirrors runSubmit/runClose: the thread must resolve to a
 // session-keyed key whose mapped session is a pre-release audit session with
@@ -9,11 +12,12 @@
 // resolved repo via the fail-closed authCheck. Release cutting goes through
 // the dispatch-aware hub.CutRelease core (issue #723, the ReleaseDispatcher
 // seam): repos whose cut-release flow lives in their own release workflow get
-// that workflow dispatched instead of a hub-created GitHub Release; the
-// ReleaseCreator seam (hub.Server.CreateRelease) is the pre-#723 fallback.
-// Both run on the hub's GitHub App installation token minted via the
-// Config.Tokens seam — same as the /solve and /fix comments — since the
-// Slack path has no browser-held user token.
+// that workflow dispatched; repos without one get the tag-only cut (or a
+// published GitHub Release with --release); the ReleaseCreator seam
+// (hub.Server.CreateRelease) is the pre-#723 fallback. Both run on the hub's
+// GitHub App installation token minted via the Config.Tokens seam — same as
+// the /solve and /fix comments — since the Slack path has no browser-held
+// user token.
 package slackbot
 
 import (
@@ -43,8 +47,10 @@ const maxReleaseTagRunes = 100
 // deleted upstream and legitimately re-cut).
 const releaseRecentWindow = 5 * time.Minute
 
-// releaseCutEntry is one !release ledger slot (keyed "repo|tag" on the
-// Listener). A slot is pending (done=false) from claim until the creator
+// releaseCutEntry is one !release ledger slot (keyed "repo|tag[|release]" on
+// the Listener — the |release suffix marks an explicit --release cut so a
+// tag-only cut does not suppress a later explicit release retry, issue
+// #755). A slot is pending (done=false) from claim until the creator
 // call returns, so concurrent invocations serialize onto a single create;
 // on success it records the completion time and release URL for the
 // idempotent repeat reply.
@@ -120,27 +126,30 @@ func validReleaseTag(tag string) bool {
 	return true
 }
 
-// runRelease implements the in-thread !release [tag] command (issue #684):
-// resolve the audit session from the thread mapping (only session-keyed
-// threads whose session is a READY pre-release audit qualify), enforce
-// PermWrite+ on the session's repo (fail-closed, same gate as runSubmit/
-// runClose), then cut the release with an explicit tag argument or the next
-// patch bump derived from l.latestTag(repo). The cut runs through the
-// dispatch-aware hub.CutRelease core with a GitHub App installation token
-// (issue #723): when the repo has a release workflow it is dispatched instead
-// of creating a GitHub Release, and a detection error fails closed (reported
-// in-thread, never a silent CreateRelease fallback). The outcome is replied
-// in-thread naming the path that ran. A repeat or racing !release for the
-// same repo+tag within releaseRecentWindow is suppressed by the ledger:
-// concurrent callers get an in-flight notice and repeats get the original cut
-// replied instead of a second create. A failed create-path cut that left the
-// release actually cut upstream (response lost to a timeout or decode
-// failure) is recognized via the ReleaseExists check and recorded as an
-// idempotent cut instead of failing retries; dispatch-path failures
-// (hub.ErrDispatchCutFailure) skip that recovery and always surface the error
-// (issue #724 review).
+// runRelease implements the in-thread !release [tag] [--release] command
+// (issue #684, tag-first default #755): resolve the audit session from the
+// thread mapping (only session-keyed threads whose session is a READY
+// pre-release audit qualify), enforce PermWrite+ on the session's repo
+// (fail-closed, same gate as runSubmit/runClose), then cut with an explicit
+// tag argument or the next patch bump derived from l.latestTag(repo). The
+// cut runs through the dispatch-aware hub.CutRelease core with a GitHub App
+// installation token (issue #723): when the repo has a release workflow it
+// is dispatched, and a detection error fails closed (reported in-thread,
+// never a silent fallback). Without a release workflow the default is the
+// tag-only cut (lightweight tag, no GitHub Release — the same default the
+// web UI ships, issue #755); the trailing --release flag opts into a
+// published GitHub Release. The outcome is replied in-thread naming the path
+// that ran. A repeat or racing !release for the same repo+tag+mode within
+// releaseRecentWindow is suppressed by the ledger: concurrent callers get an
+// in-flight notice and repeats get the original cut replied instead of a
+// second create. A failed cut that landed upstream despite a lost response
+// (timeout or decode failure) is recognized via per-path recovery —
+// TagExists for tag-path errors (hub.ErrTagCutFailure), ReleaseExists for
+// release-path errors — and recorded as an idempotent cut instead of failing
+// retries; dispatch-path failures (hub.ErrDispatchCutFailure) skip recovery
+// entirely and always surface the error (issue #724 review).
 func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, text string, fail func(string)) {
-	const usage = "usage: !release [tag], run inside an /audit session thread with a READY verdict"
+	const usage = "usage: !release [tag] [--release], run inside an /audit session thread with a READY verdict"
 	if l.tokens == nil {
 		fail("!release requires a GitHub App installation token (none is configured on this hub)")
 		return
@@ -193,11 +202,20 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 		fail(deny)
 		return
 	}
+	// Trailing --release flag (issue #755): opts into a published GitHub
+	// Release when the repo has no release workflow. Flag-only "!release
+	// --release" is valid (the tag falls through to the next-patch bump).
+	createRelease := false
+	args := strings.Fields(text)
+	if len(args) > 0 && args[len(args)-1] == "--release" {
+		createRelease = true
+		args = args[:len(args)-1]
+	}
 	// Tag resolution: an explicit argument wins (validated like the board
 	// handler); otherwise bump the latest known tag's patch version. A repo
 	// with no known tag (e.g. a HEAD-scope audit) has no bump base and must
 	// be given an explicit tag.
-	tag := strings.TrimSpace(text)
+	tag := strings.TrimSpace(strings.Join(args, " "))
 	if tag != "" {
 		if !validReleaseTag(tag) {
 			fail("invalid tag: must be at most 100 characters with no whitespace or control characters")
@@ -222,16 +240,21 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 		fail("could not mint a GitHub App token: " + err.Error())
 		return
 	}
-	// Idempotency guard (issue #684 review): claim the repo|tag ledger slot
-	// before the creator runs so a repeat or racing !release cannot race a
-	// second GitHub create for the same tag — a repeat within
-	// releaseRecentWindow gets the original cut replied, and a concurrent
-	// invocation while the create is in flight gets an in-flight notice.
+	// Idempotency guard (issue #684 review): claim the repo|tag[|release]
+	// ledger slot before the creator runs so a repeat or racing !release
+	// cannot race a second GitHub create for the same tag and mode — a repeat
+	// within releaseRecentWindow gets the original cut replied, and a
+	// concurrent invocation while the create is in flight gets an in-flight
+	// notice. The |release suffix keeps a tag-only cut from suppressing a
+	// later explicit --release retry (issue #755).
 	now := time.Now()
 	if l.releaseNow != nil {
 		now = l.releaseNow()
 	}
 	cutKey := repo + "|" + tag
+	if createRelease {
+		cutKey += "|release"
+	}
 	l.releaseMu.Lock()
 	if entry, ok := l.releaseCuts[cutKey]; ok {
 		switch {
@@ -254,11 +277,12 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 	}
 	l.releaseClaim(cutKey, now)
 	l.releaseMu.Unlock()
-	// Dispatch-aware cut (issue #723): prefer the CutRelease core (dispatch
-	// the repo's release workflow when it has one, else CreateRelease); a
+	// Dispatch-aware cut (issues #723, #755): prefer the CutRelease core
+	// (dispatch the repo's release workflow when it has one, else the
+	// tag-first default, else CreateRelease with --release); a
 	// workflow-detection error fails closed here — the core never falls back
-	// to CreateRelease, and the error is surfaced in-thread below.
-	cutReq := hub.ReleaseRequest{Repo: repo, TagName: tag}
+	// to another path, and the error is surfaced in-thread below.
+	cutReq := hub.ReleaseRequest{Repo: repo, TagName: tag, CreateGitHubRelease: createRelease}
 	var cut hub.ReleaseCutResult
 	if l.releaseDispatcher != nil {
 		cut, err = l.releaseDispatcher(ctx, tok, cutReq)
@@ -269,27 +293,44 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 	}
 	if err != nil {
 		l.logf("slackbot: !release create failed for %s: %v", repo, err)
-		// Lost-response recovery (issue #684 review): a create error does not
+		// Lost-response recovery (issue #684 review): a cut error does not
 		// prove nothing exists upstream — the POST may have landed and the
-		// response lost to a timeout or a decode failure. If the release
-		// exists, record the cut as done (URL unknown) and post the
-		// idempotent "Already cut" reply instead of leaving the user with a
+		// response lost to a timeout or a decode failure. Recovery is
+		// per-path: tag-path errors (hub.ErrTagCutFailure, issue #755)
+		// check TagExists; every other non-dispatch error keeps the
+		// create-path ReleaseExists check. On a hit, record the cut as done
+		// and post the idempotent reply instead of leaving the user with a
 		// raw upstream error that retries can never clear.
 		//
 		// Dispatch-path failures (hub.ErrDispatchCutFailure, issue #724
-		// review) must never take this branch: the create-path premise
-		// (release exists ⇒ the call landed) breaks when the error came from
-		// workflow detection or a dispatch POST — a pre-existing release for
-		// the tag says nothing about whether the dispatch landed (a hard
-		// failure would falsely report "Already cut" and publish
-		// release_created for a cut that never happened), and a missing one
-		// cannot rule out a landed-but-lost dispatch. Report the failure and
-		// release the claim instead.
-		if l.releaseExists != nil && !errors.Is(err, hub.ErrDispatchCutFailure) && l.releaseExists(ctx, tok, repo, tag) {
-			l.logf("slackbot: !release create for %s failed but the release exists; recording the cut", repo)
+		// review) must never take any recovery branch: the existence premise
+		// (cut exists ⇒ the call landed) breaks when the error came from
+		// workflow detection or a dispatch POST — a hard failure would
+		// falsely report "Already cut" for a cut that never happened, and a
+		// missing object cannot rule out a landed-but-lost dispatch. Report
+		// the failure and release the claim instead.
+		tagCut := errors.Is(err, hub.ErrTagCutFailure)
+		recovered := false
+		switch {
+		case errors.Is(err, hub.ErrDispatchCutFailure):
+			// No recovery for dispatch-path errors.
+		case tagCut && l.tagExists != nil && l.tagExists(ctx, tok, repo, tag):
+			recovered = true
+		case !tagCut && l.releaseExists != nil && l.releaseExists(ctx, tok, repo, tag):
+			recovered = true
+		}
+		if recovered {
+			l.logf("slackbot: !release create for %s failed but the cut exists upstream; recording the cut", repo)
 			l.releaseMu.Lock()
 			l.releaseCuts[cutKey] = releaseCutEntry{at: now, done: true}
 			l.releaseMu.Unlock()
+			if tagCut {
+				// A tag cut creates no GitHub Release object, so there is no
+				// release_created event to record (matching the board tag
+				// path); the reply names the path that ran.
+				l.postReleaseReply(ctx, channel, threadTS, "✅ Tagged "+repo+" "+slackEscape(tag))
+				return
+			}
 			// Deliberately publish the event (#691 review): the release exists
 			// upstream, so leaving the event log without a record would silently
 			// miss a cut. Origin "slack" keeps the notifier from re-posting (the
@@ -306,6 +347,17 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 		l.releaseForget(cutKey)
 		l.releaseMu.Unlock()
 		fail("github release create failed: " + err.Error())
+		return
+	}
+	if cut.Tagged {
+		// Tag-only cut (issue #755): a lightweight tag with no GitHub Release
+		// object — the tag push fired the repo's tag-triggered workflows.
+		// Mark the ledger entry done with an empty URL so repeats are
+		// suppressed, and publish nothing (no Release was created).
+		l.releaseMu.Lock()
+		l.releaseCuts[cutKey] = releaseCutEntry{at: now, done: true}
+		l.releaseMu.Unlock()
+		l.postReleaseReply(ctx, channel, threadTS, "✅ Tagged "+repo+" "+slackEscape(tag))
 		return
 	}
 	if cut.Dispatched {

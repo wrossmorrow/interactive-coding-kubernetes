@@ -194,6 +194,13 @@ type Config struct {
 	// Takes precedence over ReleaseCreator when both are set; nil keeps the
 	// pre-#723 direct-create behavior.
 	ReleaseDispatcher func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseCutResult, error)
+	// TagExists reports whether the tag already exists for repo with the
+	// given API token (wired to hub.Server.TagExists, a GET on
+	// /git/ref/tags/{tag}; issue #755). The in-thread !release command
+	// consults it after a failed tag-first cut (hub.ErrTagCutFailure) to
+	// recognize a cut whose response was lost, mirroring ReleaseExists.
+	// Nil = no existence check (the failed cut stays retriable).
+	TagExists func(ctx context.Context, token, repo, tag string) bool
 	// ReleaseExists reports whether a release already exists for repo+tag
 	// with the given API token (wired to hub.Server.ReleaseExists, a GET on
 	// /releases/tags/{tag}). The in-thread !release command consults it after
@@ -271,6 +278,10 @@ type Listener struct {
 	// releaseDispatcher performs the dispatch-aware !release cut (issue
 	// #723); takes precedence over releaseCreator when set.
 	releaseDispatcher func(ctx context.Context, token string, req hub.ReleaseRequest) (hub.ReleaseCutResult, error)
+	// tagExists checks whether the tag already exists (issue #755); consulted
+	// after a failed tag-first cut to recognize a lost-response cut. Nil = no
+	// check (a failed cut stays retriable).
+	tagExists func(ctx context.Context, token, repo, tag string) bool
 	// releaseExists checks whether a release already exists for repo+tag;
 	// consulted after a failed create to recognize a lost-response cut
 	// (issue #684 review). Nil = no check (a failed create stays retriable).
@@ -464,6 +475,7 @@ func New(cfg Config) (*Listener, error) {
 		auditReleaseTarget: cfg.AuditReleaseTarget,
 		releaseCreator:     cfg.ReleaseCreator,
 		releaseDispatcher:  cfg.ReleaseDispatcher,
+		tagExists:          cfg.TagExists,
 		releaseExists:      cfg.ReleaseExists,
 		releasePublisher:   cfg.ReleasePublisher,
 		reactionActions:    reactionActions,
