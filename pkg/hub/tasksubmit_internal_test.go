@@ -729,3 +729,170 @@ func mustListTasks(t *testing.T, srv *Server, sessionID string) []state.Task {
 	}
 	return list
 }
+
+// TestSetTaskSubmissionDoesNotDowngradeLaterStatus (issue #763 review): the
+// status write is non-downgrading. A task advanced to in_review by the
+// PR-open seam (applyPRReviewTransition) must not regress to
+// submitted/queued/solving when a submission retry re-writes the status,
+// and terminal done/abandoned tasks (e.g. backfilled done tasks with no
+// submission-ledger entry, or abandoned drafts) must never flip back to a
+// pre-dispatch status on re-submit. The normal pre-dispatch transitions
+// (draft → submitted → queued/solving) still apply.
+func TestSetTaskSubmissionDoesNotDowngradeLaterStatus(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		from  state.TaskStatus
+		write state.TaskStatus
+		want  state.TaskStatus
+	}{
+		{"submitted keeps in_review", state.TaskStatusInReview, state.TaskStatusSubmitted, state.TaskStatusInReview},
+		{"queued keeps in_review", state.TaskStatusInReview, state.TaskStatusQueued, state.TaskStatusInReview},
+		{"solving keeps in_review", state.TaskStatusInReview, state.TaskStatusSolving, state.TaskStatusInReview},
+		{"in_review keeps in_review", state.TaskStatusInReview, state.TaskStatusInReview, state.TaskStatusInReview},
+		{"submitted keeps done", state.TaskStatusDone, state.TaskStatusSubmitted, state.TaskStatusDone},
+		{"queued keeps done", state.TaskStatusDone, state.TaskStatusQueued, state.TaskStatusDone},
+		{"solving keeps done", state.TaskStatusDone, state.TaskStatusSolving, state.TaskStatusDone},
+		{"submitted keeps abandoned", state.TaskStatusAbandoned, state.TaskStatusSubmitted, state.TaskStatusAbandoned},
+		{"solving keeps abandoned", state.TaskStatusAbandoned, state.TaskStatusSolving, state.TaskStatusAbandoned},
+		{"draft advances to submitted", state.TaskStatusDraft, state.TaskStatusSubmitted, state.TaskStatusSubmitted},
+		{"submitted advances to queued", state.TaskStatusSubmitted, state.TaskStatusQueued, state.TaskStatusQueued},
+		{"queued advances to solving", state.TaskStatusQueued, state.TaskStatusSolving, state.TaskStatusSolving},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, tasks := newTaskSubmitServer(t, nil)
+			task := &state.Task{ID: "ts-status-" + tc.name, Repo: "o/r", Title: tc.name, Status: tc.from}
+			if err := tasks.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			srv.setTaskSubmission(ctx, task.ID, nil, tc.write)
+			if got := getTaskRow(t, tasks, task.ID).Status; got != tc.want {
+				t.Fatalf("status = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSetTaskSubmissionRetryKeepsInReviewWithRefWrite: the retry shape from
+// the review — a task in in_review (PR already opened) gets a submission
+// write that also carries the external_ref: the ref is written as usual
+// but the status write must not downgrade in_review to solving.
+func TestSetTaskSubmissionRetryKeepsInReviewWithRefWrite(t *testing.T) {
+	ctx := context.Background()
+	srv, _, tasks := newTaskSubmitServer(t, nil)
+	task := &state.Task{ID: "ts-retry", Repo: "o/r", Title: "retry", Status: state.TaskStatusInReview}
+	if err := tasks.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	ref := &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: 42, URL: "https://github.com/o/r/issues/42"}
+	srv.setTaskSubmission(ctx, task.ID, ref, state.TaskStatusSolving)
+	got := getTaskRow(t, tasks, task.ID)
+	if got.Status != state.TaskStatusInReview {
+		t.Fatalf("status = %q, want in_review (must not downgrade on retry)", got.Status)
+	}
+	if got.ExternalRef == nil || got.ExternalRef.Number != 42 || got.ExternalRef.URL != ref.URL {
+		t.Fatalf("external_ref = %+v, want %+v", got.ExternalRef, ref)
+	}
+}
+
+// TestSetTaskSubmissionRetryKeepsDoneWithRefWrite: the backfilled-done-task
+// shape from the review — a done task with no submission-ledger entry gets a
+// submission write (as if re-submitted through the reuse branch): the ref is
+// written as usual but the status write must not downgrade done back to a
+// pre-dispatch status.
+func TestSetTaskSubmissionRetryKeepsDoneWithRefWrite(t *testing.T) {
+	ctx := context.Background()
+	srv, _, tasks := newTaskSubmitServer(t, nil)
+	task := &state.Task{ID: "ts-done-retry", Repo: "o/r", Title: "backfilled done", Status: state.TaskStatusDone}
+	if err := tasks.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	ref := &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: 41, URL: "https://github.com/o/r/issues/41"}
+	srv.setTaskSubmission(ctx, task.ID, ref, state.TaskStatusSolving)
+	got := getTaskRow(t, tasks, task.ID)
+	if got.Status != state.TaskStatusDone {
+		t.Fatalf("status = %q, want done (must not downgrade on re-submit)", got.Status)
+	}
+	if got.ExternalRef == nil || got.ExternalRef.Number != 41 {
+		t.Fatalf("external_ref = %+v, want number 41", got.ExternalRef)
+	}
+}
+
+// TestSubmitTasksDoneTasksNotReDispatched: the dispatch-side half of the
+// non-downgrade defect class — a backfilled done task (external_ref set, no
+// submission-ledger entry) is still selected for submission, but the reuse
+// branch must not re-dispatch on its closed issue: solve mode must not post
+// /solve and queue mode must not re-apply the queued-solve label. The status
+// stays done in both modes, and the reused submission still reports the
+// task's existing issue.
+func TestSubmitTasksDoneTasksNotReDispatched(t *testing.T) {
+	t.Parallel()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	seedTaskSession(t, store, "sess-done-noredispatch")
+	done := seedTaskRow(t, tasks, "task-done", "sess-done-noredispatch", "Done issue", "## Problem\nD.")
+	if _, err := tasks.UpdateTask(context.Background(), done.ID, func(task *state.Task) (*state.Task, error) {
+		task.Status = state.TaskStatusDone
+		task.ExternalRef = &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: 77, URL: "https://github.com/o/r/issues/77"}
+		return task, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Solve mode: the done task is reported as reused with no /solve on its
+	// closed issue, and its status stays done.
+	subs, err := srv.SubmitTasks(context.Background(), "sess-done-noredispatch", PlannerDraftModeSolve, nil)
+	if err != nil || len(subs) != 1 || !subs[0].Reused {
+		t.Fatalf("solve subs = %+v err = %v, want one reused submission", subs, err)
+	}
+	if subs[0].IssueNumber != 77 || subs[0].Solve {
+		t.Fatalf("solve sub = %+v, want reused issue #77 with no solve dispatch", subs[0])
+	}
+	if len(gh.comments) != 0 {
+		t.Fatalf("comments = %+v, want no /solve on a done task's closed issue", gh.comments)
+	}
+	if got := getTaskRow(t, tasks, done.ID).Status; got != state.TaskStatusDone {
+		t.Fatalf("status = %q, want done", got)
+	}
+
+	// Queue mode: the queued-solve label is not re-applied either, and the
+	// status still stays done.
+	subs, err = srv.SubmitTasks(context.Background(), "sess-done-noredispatch", PlannerDraftModeQueue, nil)
+	if err != nil || len(subs) != 1 || !subs[0].Reused || subs[0].Queued {
+		t.Fatalf("queue subs = %+v err = %v, want a reused submission with no queued dispatch", subs, err)
+	}
+	if len(gh.labels) != 0 {
+		t.Fatalf("labels = %+v, want no queued-solve label on a done task's closed issue", gh.labels)
+	}
+	if got := getTaskRow(t, tasks, done.ID).Status; got != state.TaskStatusDone {
+		t.Fatalf("status = %q, want done", got)
+	}
+
+	// Sanity: a non-done task with the same shape still re-dispatches in
+	// solve mode (the gate is scoped to done, not to the reuse branch itself).
+	live := seedTaskRow(t, tasks, "task-live", "sess-done-noredispatch", "Live issue", "## Problem\nL.")
+	if _, err := tasks.UpdateTask(context.Background(), live.ID, func(task *state.Task) (*state.Task, error) {
+		task.Status = state.TaskStatusSubmitted
+		task.ExternalRef = &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: 78, URL: "https://github.com/o/r/issues/78"}
+		return task, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subs, err = srv.SubmitTasks(context.Background(), "sess-done-noredispatch", PlannerDraftModeSolve, nil)
+	if err != nil || len(subs) != 2 {
+		t.Fatalf("mixed subs = %+v err = %v, want 2 submissions", subs, err)
+	}
+	byNum := map[int]PlannerDraftSubmission{}
+	for _, sub := range subs {
+		byNum[sub.IssueNumber] = sub
+	}
+	if !byNum[78].Solve {
+		t.Fatalf("sub for #78 = %+v, want solve re-dispatch for the non-done task", byNum[78])
+	}
+	if byNum[77].Solve {
+		t.Fatalf("sub for #77 = %+v, want no solve re-dispatch for the done task", byNum[77])
+	}
+	if len(gh.comments[78]) != 1 {
+		t.Fatalf("comments for #78 = %v, want one /solve", gh.comments[78])
+	}
+}

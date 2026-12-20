@@ -3,9 +3,9 @@ package hub
 // PR-open task lifecycle tests (issue #729): both detection seams — the
 // webhook "opened"/"ready_for_review" deliveries (webhookPullRequest) and
 // the poll draft → ready flip (fetchPR) — record the PR number on the
-// owning task's ExternalRef and flip solving → in_review exactly once,
-// leave terminal and unresolvable tasks alone, and no-op on repeat
-// delivery from the other seam.
+// owning task's ExternalRef and flip submitted/queued/solving → in_review
+// exactly once, leave terminal and unresolvable tasks alone, and no-op on
+// repeat delivery from the other seam.
 
 import (
 	"context"
@@ -81,8 +81,8 @@ func prTaskState(t *testing.T, tasks *state.MemoryTaskStore, id string) (*state.
 }
 
 // TestPRReviewTransitionCAS pins the pure CAS predicate both seams share:
-// the PR is recorded (issue linkage preserved) and only a solving task
-// advances; terminal, unlinked, already-recorded, and pre-dispatch tasks are
+// the PR is recorded (issue linkage preserved) and a submitted/queued/solving
+// task advances; terminal, unlinked, and already-recorded tasks are
 // untouched.
 func TestPRReviewTransitionCAS(t *testing.T) {
 	t.Parallel()
@@ -101,10 +101,17 @@ func TestPRReviewTransitionCAS(t *testing.T) {
 			wantPR:     77,
 		},
 		{
-			name:       "queued keeps its status but records the PR",
+			name:       "queued advances",
 			task:       func() *state.Task { return prCASBase(state.TaskStatusQueued) },
 			wantApply:  true,
-			wantStatus: state.TaskStatusQueued,
+			wantStatus: state.TaskStatusInReview,
+			wantPR:     77,
+		},
+		{
+			name:       "submitted advances",
+			task:       func() *state.Task { return prCASBase(state.TaskStatusSubmitted) },
+			wantApply:  true,
+			wantStatus: state.TaskStatusInReview,
 			wantPR:     77,
 		},
 		{
@@ -193,9 +200,9 @@ func prCASBase(status state.TaskStatus) *state.Task {
 
 // TestPRTransitionWebhookOpened drives the webhook seam: the "opened"
 // delivery of a bot/issue-9 PR records PR #77 on the task and flips it to
-// in_review; a repeat delivery and a ready_for_review redelivery are no-ops;
-// abandoned/done tasks are untouched; and a PR with no resolvable issue
-// leaves the task solving.
+// in_review (from solving, queued, or submitted); a repeat delivery and a
+// ready_for_review redelivery are no-ops; abandoned/done tasks are
+// untouched; and a PR with no resolvable issue leaves the task solving.
 func TestPRTransitionWebhookOpened(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -207,7 +214,8 @@ func TestPRTransitionWebhookOpened(t *testing.T) {
 		wantPR     int
 	}{
 		{"solving advances to in_review", "pr-wh-solving", state.TaskStatusSolving, state.TaskStatusInReview, 77},
-		{"queued records the PR but keeps its status", "pr-wh-queued", state.TaskStatusQueued, state.TaskStatusQueued, 77},
+		{"queued advances to in_review", "pr-wh-queued", state.TaskStatusQueued, state.TaskStatusInReview, 77},
+		{"submitted advances to in_review", "pr-wh-submitted", state.TaskStatusSubmitted, state.TaskStatusInReview, 77},
 		{"abandoned is never resurrected", "pr-wh-abandoned", state.TaskStatusAbandoned, state.TaskStatusAbandoned, 0},
 		{"done stays done", "pr-wh-done", state.TaskStatusDone, state.TaskStatusDone, 0},
 	} {
@@ -300,8 +308,9 @@ func TestPRTransitionResolvesViaSessionLink(t *testing.T) {
 }
 
 // TestPRTransitionPollFlip: the poll seam (fetchPR) records the PR and flips
-// solving → in_review on the draft → ready flip, no-ops on the repeat
-// sweep, and is a safe no-op when the webhook already announced the open.
+// submitted/queued/solving → in_review on the draft → ready flip, no-ops on
+// the repeat sweep, and is a safe no-op when the webhook already announced
+// the open.
 func TestPRTransitionPollFlip(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -312,6 +321,7 @@ func TestPRTransitionPollFlip(t *testing.T) {
 		wantStatus state.TaskStatus
 	}{
 		{"solving flips to in_review", "pr-pl-solving", state.TaskStatusSolving, state.TaskStatusInReview},
+		{"queued flips to in_review", "pr-pl-queued", state.TaskStatusQueued, state.TaskStatusInReview},
 		{"abandoned is never resurrected", "pr-pl-abandoned", state.TaskStatusAbandoned, state.TaskStatusAbandoned},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
