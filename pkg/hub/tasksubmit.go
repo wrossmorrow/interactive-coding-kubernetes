@@ -206,6 +206,21 @@ func taskSubmittable(t state.Task) bool {
 	return t.Status != state.TaskStatusAbandoned
 }
 
+// taskReDispatchSuppressed reports whether the submission pipeline must skip
+// a task's mode follow-up dispatch (the /solve comment or the queued-solve
+// label) instead of re-attempting it. Done tasks are selected for submission
+// like every other non-abandoned row, but a backfilled done task (taskbackfill
+// marks closed issues as done with an external_ref and no submission-ledger
+// entry) has its issue closed by definition: a solve-mode re-submit would
+// post /solve onto a closed issue and a queue-mode re-submit would re-apply
+// the queued-solve label. The non-downgrading status write
+// (retainLaterTaskStatus) keeps the row at done, but only this gate stops the
+// dispatch side effects themselves. The reuse branch's session-link and
+// external_ref heal still runs for these tasks.
+func taskReDispatchSuppressed(t state.Task) bool {
+	return t.Status == state.TaskStatusDone
+}
+
 // selectTasksForSubmit resolves the requested task-id subset against the
 // session's full task list: nil taskIDs select every submittable task;
 // otherwise each id must exist (unknown ids fail before anything is created)
@@ -344,7 +359,10 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			// issue or re-dispatching — unless a dispatch flag shows the
 			// follow-up never landed, in which case it is re-attempted so a
 			// failed dispatch stays recoverable (same contract as the
-			// transcript path's ledger retry).
+			// transcript path's ledger retry). Done tasks are exempt from the
+			// re-attempt: their issue is closed by definition (see
+			// taskReDispatchSuppressed), so /solve or the queued-solve label
+			// must never land on them again; the link/ref heal below still runs.
 			number, htmlURL := prior.IssueNumber, prior.HTMLURL
 			if haveRef {
 				number, htmlURL = task.ExternalRef.Number, task.ExternalRef.URL
@@ -365,7 +383,7 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			if !haveRef {
 				s.setTaskSubmission(ctx, task.ID, &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: number, URL: htmlURL}, "")
 			}
-			if mode == PlannerDraftModeSolve && !prior.SolveDispatched {
+			if mode == PlannerDraftModeSolve && !prior.SolveDispatched && !taskReDispatchSuppressed(task) {
 				// Dependency gate (issue #732): a solve-mode re-dispatch requires every
 				// non-abandoned internal dep task to be done; blocks report in the
 				// submission result instead of erroring the batch. No in-batch carve-out
@@ -390,7 +408,7 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 				s.recordSubmittedDraft(ctx, sessionID, title, number, htmlURL, true, prior.QueuedDispatched)
 				s.setTaskSubmission(ctx, task.ID, nil, state.TaskStatusSolving)
 			}
-			if mode == PlannerDraftModeQueue && !prior.QueuedDispatched {
+			if mode == PlannerDraftModeQueue && !prior.QueuedDispatched && !taskReDispatchSuppressed(task) {
 				if err := s.applyQueuedSolveLabel(ctx, tok, repo, number); err != nil {
 					return append(subs, sub), fmt.Errorf("issue #%d exists but re-applying its queued-solve label failed: %w", number, err)
 				}
