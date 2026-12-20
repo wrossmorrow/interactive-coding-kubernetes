@@ -169,7 +169,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
-  plannerTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed" } = {}) {
+  plannerTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -478,7 +478,20 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (taskSubmitGate) await taskSubmitGate.promise;
       if (taskSubmitFail) return { ok: false, status: taskSubmitFail, statusText: "Bad Request", json: async () => ({ success: false, error: taskSubmitFailMsg }) };
       const ids = (body && Array.isArray(body.task_ids)) ? body.task_ids : [];
-      return ok({ success: true, submissions: ids.map((id, i) => ({ title: `task ${id}`, issue_number: 41 + i, html_url: `https://github.com/owner/repo/issues/${41 + i}` })) });
+      // taskSubmitBlockedAlsoQueued mirrors the hub's reuse branch: a blocked
+      // re-dispatch can carry queued=true from the prior dispatch (#737 review).
+      // taskSubmitBlockedNew mirrors the create branch: a freshly created issue
+      // gated on first dispatch (reused is absent/false).
+      // taskSubmitBlockedLabelFailed mirrors a create-branch gate where the
+      // queued-solve label failed: blocked_by with queued=false (#737 review).
+      const blocked = taskSubmitBlockedBy
+        ? (taskSubmitBlockedLabelFailed
+          ? { blocked_by: taskSubmitBlockedBy, queued: false, queue_label_failed: true }
+          : taskSubmitBlockedNew
+            ? { blocked_by: taskSubmitBlockedBy, queued: true }
+            : { reused: true, blocked_by: taskSubmitBlockedBy, ...(taskSubmitBlockedAlsoQueued ? { queued: true } : {}) })
+        : {};
+      return ok({ success: true, submissions: ids.map((id, i) => ({ ...blocked, title: `task ${id}`, issue_number: 41 + i, html_url: `https://github.com/owner/repo/issues/${41 + i}` })) });
     }
     if (/^\/api\/sessions\/[^/]+\/tasks\/[^/]+$/.test(url) && method === "POST") {
       if (taskEditFail) return { ok: false, status: taskEditFail, statusText: "Conflict", json: async () => ({ success: false, error: taskEditFailMsg }) };
@@ -5844,6 +5857,92 @@ test("task-backed batch: clicking another picker row mid-POST keys the chip to t
   assert.ok(!rowsAfter[1].classList.contains("submitted"), "the row the user moved to is not marked submitted");
   assert.ok(rowsAfter[1].classList.contains("active"), "the user's mid-flight row selection is preserved (no auto-advance)");
   assert.equal(env.element("#im-title").value, "Beta task", "form fields not overwritten by the stale success path");
+});
+
+// Dependency-gate surfacing (issue #732, #737 review): a refused solve
+// re-dispatch chips the row as blocked and the modal shows the blockers inline.
+test("task-backed batch: blocked solve re-dispatch chips the row and surfaces the blockers inline", async () => {
+  const tasks = [
+    { id: "t1", title: "Target task", body: "## Problem\nFirst.", status: "submitted", external_ref: { provider: "github", number: 7, url: "https://github.com/owner/repo/issues/7" } },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" }, taskSubmitBlockedBy: 'task-dep ("Dep", submitted)' });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  env.element("#im-solve").checked = true;
+  env.element("#im-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#im-error").hidden === false, { what: "blocker error shown" });
+  assert.ok(env.element("#im-error").textContent.includes("task-dep"), "blockers listed inline");
+  assert.equal(env.element("#issue-modal").hidden, false, "modal stays open so the blocker is seen");
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows[0]).includes("/solve blocked"), "blocked chip on the submitted row");
+});
+
+// #737 review: a blocked re-dispatch of a previously queued task carries
+// queued=true; the chip must still report blocked, never "queued".
+test("task-backed batch: blocked chip wins over a carried queued flag", async () => {
+  const tasks = [
+    { id: "t1", title: "Target task", body: "## Problem\nFirst.", status: "submitted", external_ref: { provider: "github", number: 7, url: "https://github.com/owner/repo/issues/7" } },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" }, taskSubmitBlockedBy: 'task-dep ("Dep", submitted)', taskSubmitBlockedAlsoQueued: true });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  env.element("#im-solve").checked = true;
+  env.element("#im-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#im-error").hidden === false, { what: "blocker error shown" });
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  const chip = textTree(rows[0]);
+  assert.ok(chip.includes("/solve blocked"), `blocked chip despite queued=true, got ${JSON.stringify(chip)}`);
+  assert.ok(!chip.includes("queued"), `chip must not report queued, got ${JSON.stringify(chip)}`);
+});
+
+// #737 triage cleanup: a create-branch block (freshly created issue, reused
+// unset) must not be described as a refused re-dispatch of an existing issue.
+test("task-backed batch: create-branch block copy says created/queued, not re-dispatch refused", async () => {
+  const tasks = [
+    { id: "t1", title: "Target task", body: "## Problem\nFirst.", status: "draft", external_ref: null, depends_on_task_ids: [] },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" }, taskSubmitBlockedBy: 'task-dep ("Dep", submitted)', taskSubmitBlockedNew: true });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  env.element("#im-solve").checked = true;
+  env.element("#im-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#im-error").hidden === false, { what: "blocker error shown" });
+  const err = env.element("#im-error").textContent;
+  assert.ok(err.includes("task-dep"), "blockers listed inline");
+  assert.ok(err.includes("was created"), `create-branch copy, got ${JSON.stringify(err)}`);
+  assert.ok(!err.includes("re-dispatch"), `must not say re-dispatch, got ${JSON.stringify(err)}`);
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows[0]).includes("/solve blocked"), "blocked chip on the submitted row");
+});
+
+// #737 review: a create-branch gate with a failed queued-solve label (hub
+// sends blocked_by with queued=false) must report the issue was created but
+// NOT queued — never falsely claim it is queued for solve.
+test("task-backed batch: create-branch block with a failed queued-solve label reports NOT queued", async () => {
+  const tasks = [
+    { id: "t1", title: "Target task", body: "## Problem\nFirst.", status: "draft", external_ref: null, depends_on_task_ids: [] },
+  ];
+  const env = await bootApp({ meResponse: writeMe, plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" }, taskSubmitBlockedBy: 'task-dep ("Dep", submitted)', taskSubmitBlockedLabelFailed: true });
+  await vm.runInContext("openSubmitIssueModal('sess_1', '')", env.context);
+  await waitFor(() => env.element("#issue-modal").hidden === false, { what: "issue modal open" });
+  env.element("#im-solve").checked = true;
+  env.element("#im-solve")._fire("change", {});
+  env.element("#issue-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.element("#im-error").hidden === false, { what: "blocker error shown" });
+  const err = env.element("#im-error").textContent;
+  assert.ok(err.includes("was created"), `create-branch copy, got ${JSON.stringify(err)}`);
+  assert.ok(!err.includes("queued for solve and runs once they close"), `must not claim the issue is queued, got ${JSON.stringify(err)}`);
+  assert.ok(err.includes("NOT queued"), `must report the failed queued-solve label, got ${JSON.stringify(err)}`);
+  const rows = findChildrenByClass(env.element("#im-drafts"), "im-draft-row");
+  assert.ok(textTree(rows[0]).includes("/solve blocked"), "blocked chip on the submitted row");
+  assert.ok(!textTree(rows[0]).includes("queued"), `chip must not claim queued, got ${JSON.stringify(textTree(rows[0]))}`);
+  // Row tooltip: not queued when sub.queued is false.
+  const status = findChildrenByClass(rows[0], "im-draft-status")[0];
+  assert.ok(status && status.title.includes("NOT queued"), `tooltip reports NOT queued, got ${JSON.stringify(status && status.title)}`);
+  assert.ok(!/queued for solve/.test(status.title), `tooltip must not claim queued, got ${JSON.stringify(status.title)}`);
 });
 
 test("task-backed batch: native depends_on_task_ids render in .im-draft-deps and resolve to #N on upstream submit", async () => {

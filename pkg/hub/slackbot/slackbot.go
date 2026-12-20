@@ -1310,10 +1310,23 @@ func (l *Listener) runClose(ctx context.Context, userID, channel, threadTS strin
 // (issue #594 review), shared by runSubmit and the #595 intent-router
 // confirmation so both paths surface the actual per-draft outcome —
 // including QueueLabelFailed (issue created but NOT on the queued-solve
-// queue) — instead of a success line that hides an unqueued issue.
+// queue) and BlockedBy (issue #732: the /solve dispatch was refused — on
+// either the reuse re-dispatch branch or the first-dispatch create branch) —
+// instead of a success line that hides an unqueued or undelivered dispatch.
 func submitSuffix(sub hub.PlannerDraftSubmission) string {
 	var b strings.Builder
 	switch {
+	case sub.BlockedBy != "":
+		// Dependency gate (issue #732) refused the /solve dispatch — re-dispatch or
+		// create-branch block: name the blockers.
+		b.WriteString(" \u00b7 \u26a0\ufe0f /solve blocked \u2014 deps not done: " + slackEscape(sub.BlockedBy) + "; re-run !submit after they close")
+		if sub.QueueLabelFailed {
+			// The create-branch dispatch can carry both flags (tasksubmit.go sets
+			// BlockedBy AND QueueLabelFailed when applyQueuedSolveLabel fails on a
+			// gated create): surface the unqueued outcome instead of silently
+			// dropping it (#737 review).
+			b.WriteString("; \u26a0\ufe0f queued-solve label failed \u2014 issue created but NOT queued; add the label or re-run !submit")
+		}
 	case sub.Reused:
 		b.WriteString(" \u00b7 already submitted")
 		if sub.Solve {
