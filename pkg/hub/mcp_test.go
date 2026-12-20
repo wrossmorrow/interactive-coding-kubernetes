@@ -990,6 +990,301 @@ func TestMCPGetSessionProgress(t *testing.T) {
 	}
 }
 
+// TestMCPGetSessionProgressTaskPivot covers issue #731: get_session_progress
+// pivots progress items on their Task (task_id, task_status, external_ref via
+// the session's TaskID stamp or the (repo, issue) reverse lookup), includes a
+// planner session's compact Task list, fails open for taskless/legacy
+// sessions and stores, and never surfaces tasks from repos outside the
+// caller token's allowlist.
+func TestMCPGetSessionProgressTaskPivot(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	const (
+		tokRepoA = "mcp_progress_task_token_secret"
+		repoA    = "wrossmorrow/github-agent-runner"
+		repoB    = "wrossmorrow/other-private-repo"
+	)
+	tasks := state.NewMemoryTaskStore()
+	ctx := context.Background()
+	create := func(t2 *state.Task) {
+		if err := tasks.CreateTask(ctx, t2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create(&state.Task{
+		ID: "task-done-1", Repo: repoA, Title: "Done task",
+		Status: state.TaskStatusDone, PlannerSessionID: "sess-task-caller",
+		ExternalRef: &state.TaskExternalRef{Provider: "github", Number: 700, URL: "https://github.com/wrossmorrow/github-agent-runner/issues/700", PRNumber: 800},
+	})
+	create(&state.Task{
+		ID: "task-live-1", Repo: repoA, Title: "In review task",
+		Status: state.TaskStatusInReview, PlannerSessionID: "sess-task-caller",
+		ExternalRef: &state.TaskExternalRef{Provider: "github", Number: 701, URL: "https://github.com/wrossmorrow/github-agent-runner/issues/701", PRNumber: 801},
+	})
+	// Resubmission history on issue 701: an abandoned task (stamp target)
+	// plus the live task the reverse lookup must prefer without a stamp.
+	create(&state.Task{
+		ID: "task-stale-1", Repo: repoA, Title: "Abandoned task",
+		Status: state.TaskStatusAbandoned, PlannerSessionID: "sess-task-caller",
+		ExternalRef: &state.TaskExternalRef{Provider: "github", Number: 701, URL: "https://github.com/wrossmorrow/github-agent-runner/issues/701"},
+	})
+	create(&state.Task{
+		ID: "task-b-1", Repo: repoB, Title: "cross-repo task",
+		Status: state.TaskStatusSolving, PlannerSessionID: "sess-task-caller",
+	})
+
+	seed := func(meta sessions.Metadata) {
+		b, _ := json.Marshal(meta)
+		_ = store.Put(ctx, sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType)
+	}
+	// Planner caller: issue 700 resolves via the (repo, issue) reverse lookup.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-caller", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{700},
+	})
+	// Stamped session: TaskID wins over the reverse lookup even when a
+	// non-terminal task also owns the issue.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-stamped", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumber: 701, TaskID: "task-stale-1",
+	})
+	// Legacy session: issue with no task of its own.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-legacy", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumber: 702,
+	})
+	// Cross-repo stamp: a task-id from repoB stamped on a repoA session must
+	// never surface the task.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-crossrepo", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumber: 703, TaskID: "task-b-1",
+	})
+
+	srv := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		Tasks:   tasks,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		},
+	})
+	h := srv.Routes()
+	call := func(id int, sessionID string) (string, bool) {
+		rec := mcpPost(t, h, tokRepoA, map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": sessionID}},
+		})
+		return decodeMCPToolText(t, rec)
+	}
+	type taskFields struct {
+		TaskID      string                 `json:"task_id"`
+		TaskStatus  string                 `json:"task_status"`
+		ExternalRef *state.TaskExternalRef `json:"external_ref"`
+	}
+	type respShape struct {
+		Items []struct {
+			IssueNumber int `json:"issue_number"`
+			taskFields
+		} `json:"items"`
+	}
+
+	// 1. Reverse-lookup pivot: issue 700 reports the done task with its
+	//    issue + PR external_ref; the planner caller also carries the compact
+	//    task list (its own repo's tasks only).
+	txt, isErr := call(1, "sess-task-caller")
+	if isErr {
+		t.Fatalf("get_session_progress unexpected error: %s", txt)
+	}
+	var resp respShape
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal: %v; text=%s", err, txt)
+	}
+	if len(resp.Items) != 1 {
+		t.Fatalf("items = %d, want 1: %s", len(resp.Items), txt)
+	}
+	item := resp.Items[0]
+	if item.TaskID != "task-done-1" || item.TaskStatus != "done" {
+		t.Fatalf("task pivot = %+v (want task-done-1/done): %s", item.taskFields, txt)
+	}
+	if item.ExternalRef == nil || item.ExternalRef.Number != 700 || item.ExternalRef.PRNumber != 800 {
+		t.Fatalf("external_ref = %+v: %s", item.ExternalRef, txt)
+	}
+	if !strings.Contains(txt, `"tasks":[`) || !strings.Contains(txt, `"task-live-1"`) ||
+		!strings.Contains(txt, `"task-stale-1"`) || strings.Contains(txt, "cross-repo task") || strings.Contains(txt, repoB) {
+		t.Fatalf("planner task list wrong or cross-repo task leaked: %s", txt)
+	}
+	// Planner task list is newest-first (ListTasks is created_at ASC; the
+	// handler flips it like list_drafts): task-stale-1 was created after
+	// task-live-1, so it must appear first.
+	iStale := strings.Index(txt, `"task-stale-1"`)
+	iLive := strings.Index(txt, `"task-live-1"`)
+	if iStale > iLive {
+		t.Fatalf("planner task list must be newest-first (task-stale-1 before task-live-1): %s", txt)
+	}
+
+	// 2. TaskID stamp wins over the reverse lookup (task-stale-1, not the
+	//    non-terminal task-live-1 the lookup would prefer).
+	txt, isErr = call(2, "sess-task-stamped")
+	if isErr {
+		t.Fatalf("stamped get_session_progress unexpected error: %s", txt)
+	}
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal: %v; text=%s", err, txt)
+	}
+	if len(resp.Items) != 1 || resp.Items[0].TaskID != "task-stale-1" || resp.Items[0].TaskStatus != "abandoned" {
+		t.Fatalf("TaskID stamp must win: %s", txt)
+	}
+
+	// 3. Legacy session: issue with no task → no task fields, identical shape.
+	txt, isErr = call(3, "sess-task-legacy")
+	if isErr {
+		t.Fatalf("legacy get_session_progress unexpected error: %s", txt)
+	}
+	var resp2 respShape
+	if err := json.Unmarshal([]byte(txt), &resp2); err != nil {
+		t.Fatalf("unmarshal: %v; text=%s", err, txt)
+	}
+	if len(resp2.Items) != 1 || resp2.Items[0].TaskID != "" || resp2.Items[0].TaskStatus != "" || resp2.Items[0].ExternalRef != nil {
+		t.Fatalf("taskless item must omit task fields: %s", txt)
+	}
+	if strings.Contains(txt, "task_id") || strings.Contains(txt, "task_status") || strings.Contains(txt, "external_ref") || strings.Contains(txt, `"tasks"`) {
+		t.Fatalf("taskless payload must not carry task keys: %s", txt)
+	}
+
+	// 4. Cross-repo stamp: a repoB task stamped on a repoA session is never
+	//    surfaced (repo-scoped authorization).
+	txt, isErr = call(4, "sess-task-crossrepo")
+	if isErr {
+		t.Fatalf("cross-repo stamp get_session_progress unexpected error: %s", txt)
+	}
+	if strings.Contains(txt, "task-b-1") || strings.Contains(txt, "cross-repo task") {
+		t.Fatalf("cross-repo task leaked: %s", txt)
+	}
+
+	// 5. Fail-open: without a task store the same call keeps today's shape
+	//    (no task fields, no tasks key) and never errors.
+	srvNoTasks := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		},
+	})
+	rec := mcpPost(t, srvNoTasks.Routes(), tokRepoA, map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": "sess-task-caller"}},
+	})
+	txtNoTasks, isErrNoTasks := decodeMCPToolText(t, rec)
+	if isErrNoTasks {
+		t.Fatalf("no-task-store get_session_progress unexpected error: %s", txtNoTasks)
+	}
+	if strings.Contains(txtNoTasks, "task_id") || strings.Contains(txtNoTasks, "task_status") ||
+		strings.Contains(txtNoTasks, "external_ref") || strings.Contains(txtNoTasks, `"tasks"`) {
+		t.Fatalf("no-task-store payload must omit task keys: %s", txtNoTasks)
+	}
+
+	// 6. Planner task-list cap: ListTasks has no limit and titles are
+	//    uncapped, so 60 tasks are emitted newest-first capped at
+	//    mcpProgressMaxTasks (50) with tasks_truncated=true — a degraded
+	//    response, never a hard byte-cap error.
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 60 {
+		create(&state.Task{
+			ID: fmt.Sprintf("task-y-%02d", i), Repo: repoA,
+			Title: fmt.Sprintf("task %02d", i), Status: state.TaskStatusDraft,
+			PlannerSessionID: "sess-tasky", CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	seed(sessions.Metadata{
+		SessionID: "sess-tasky", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusClosed, Repo: repoA,
+	})
+	txt, isErr = call(6, "sess-tasky")
+	if isErr {
+		t.Fatalf("capped task list get_session_progress unexpected error: %s", txt)
+	}
+	var respTasks struct {
+		Items []json.RawMessage `json:"items"`
+		Tasks []struct {
+			ID string `json:"id"`
+		} `json:"tasks"`
+		TasksTruncated bool `json:"tasks_truncated"`
+	}
+	if err := json.Unmarshal([]byte(txt), &respTasks); err != nil {
+		t.Fatalf("unmarshal capped task list: %v; text=%s", err, txt)
+	}
+	if len(respTasks.Tasks) != 50 || !respTasks.TasksTruncated {
+		t.Fatalf("task cap: len=%d truncated=%v, want 50 truncated: %s", len(respTasks.Tasks), respTasks.TasksTruncated, txt)
+	}
+	if respTasks.Tasks[0].ID != "task-y-59" || respTasks.Tasks[49].ID != "task-y-10" {
+		t.Fatalf("task list must be newest-first capped at 50: first=%s last=%s: %s", respTasks.Tasks[0].ID, respTasks.Tasks[49].ID, txt)
+	}
+
+	// 7. Trim-to-fit: even a capped task list of oversized titles must trim
+	//    tasks (oldest first) to fit the response envelope instead of
+	//    hard-erroring past the byte cap.
+	for i := range 50 {
+		create(&state.Task{
+			ID: fmt.Sprintf("task-huge-%02d", i), Repo: repoA,
+			Title: strings.Repeat("x", 2000), Status: state.TaskStatusDraft,
+			PlannerSessionID: "sess-task-huge", CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	seed(sessions.Metadata{
+		SessionID: "sess-task-huge", SessionKind: sessions.KindPlanner,
+		Status: sessions.StatusClosed, Repo: repoA,
+	})
+	txt, isErr = call(7, "sess-task-huge")
+	if isErr {
+		t.Fatalf("oversized task list get_session_progress unexpected error: %s", txt)
+	}
+	var respHuge struct {
+		Tasks []struct {
+			ID string `json:"id"`
+		} `json:"tasks"`
+		TasksTruncated bool `json:"tasks_truncated"`
+	}
+	if err := json.Unmarshal([]byte(txt), &respHuge); err != nil {
+		t.Fatalf("unmarshal oversized task list: %v; text=%s", err, txt)
+	}
+	if len(respHuge.Tasks) == 0 || len(respHuge.Tasks) == 50 || !respHuge.TasksTruncated {
+		t.Fatalf("trim-to-fit tasks: len=%d truncated=%v, want a trimmed non-empty list: %s", len(respHuge.Tasks), respHuge.TasksTruncated, txt)
+	}
+	// Oldest tasks drop first: the newest task must survive.
+	if respHuge.Tasks[0].ID != "task-huge-49" {
+		t.Fatalf("trim-to-fit must drop oldest tasks first: first=%s: %s", respHuge.Tasks[0].ID, txt)
+	}
+
+	// 8. Multi-issue attribution: a TaskID stamp covers exactly one issue
+	//    (task-stale-1 is stamped for #701), so a session linking #701 and
+	//    #702 must report the stamp only on the #701 row — the #702 row must
+	//    not inherit it and fall through to the reverse lookup instead.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-multi", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{701, 702},
+		TaskID: "task-stale-1",
+	})
+	txt, isErr = call(8, "sess-task-multi")
+	if isErr {
+		t.Fatalf("multi-issue get_session_progress unexpected error: %s", txt)
+	}
+	var respMulti respShape
+	if err := json.Unmarshal([]byte(txt), &respMulti); err != nil {
+		t.Fatalf("unmarshal multi-issue response: %v; text=%s", err, txt)
+	}
+	byIssue := map[int]taskFields{}
+	for _, it := range respMulti.Items {
+		byIssue[it.IssueNumber] = it.taskFields
+	}
+	if tf, ok := byIssue[701]; !ok || tf.TaskID != "task-stale-1" || tf.TaskStatus != "abandoned" {
+		t.Fatalf("issue 701 must keep the stamped task %+v: %s", byIssue[701], txt)
+	}
+	if tf, ok := byIssue[702]; !ok || tf.TaskID != "" || tf.TaskStatus != "" || tf.ExternalRef != nil {
+		t.Fatalf("issue 702 must not inherit the #701 stamp: %+v: %s", byIssue[702], txt)
+	}
+}
+
 func TestMCPListSessionsEnumIncludesPlanner(t *testing.T) {
 	t.Parallel()
 	store, err := sessions.NewDirStore(t.TempDir())
