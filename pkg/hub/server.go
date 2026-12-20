@@ -152,6 +152,13 @@ type Config struct {
 	// path inert (zero tasks → the legacy transcript path, and the MCP draft
 	// tools answer unavailable).
 	Tasks state.TaskStore
+	// TasksAutoUnblock enables the hub-native auto-unblock of queued tasks
+	// when their last dependency reaches done (--tasks-auto-unblock, issue
+	// #733): the done transition (pkg/hub/taskunblock.go) dispatches /solve
+	// on queued dependents whose non-abandoned deps are all done. False
+	// (default) = unchanged behavior; the external chain workflow
+	// (.github/workflows/agent-chain-issues.yml) remains the dispatcher.
+	TasksAutoUnblock bool
 	// InternalDispatchToken is the dedicated bearer secret accepted on the
 	// internal dispatch endpoints POST /internal/sessions and
 	// POST /internal/sessions/{id}/prompt (issue #532): the ingestor tier
@@ -252,6 +259,12 @@ type Server struct {
 	// draft path; nil = both stay inert (every session submits through the
 	// legacy transcript draft path).
 	tasks state.TaskStore
+
+	// tasksAutoUnblock is the issue #733 flag (cfg.TasksAutoUnblock):
+	// the done transition auto-dispatches queued dependents whose deps are
+	// all done (pkg/hub/taskunblock.go). False = the external chain
+	// workflow stays the only dispatcher (unchanged behavior).
+	tasksAutoUnblock bool
 
 	// provisionTimeout bounds the request-detached spawn of a newly
 	// created session (defaultProvisionTimeout unless overridden).
@@ -484,6 +497,7 @@ func NewServer(cfg Config) *Server {
 		eventsCompactPartEvery:   cfg.EventsCompactPartEvery,
 		mcpTokens:                normalizeMCPTokens(cfg.MCPTokens),
 		tasks:                    cfg.Tasks,
+		tasksAutoUnblock:         cfg.TasksAutoUnblock,
 		allowedHosts:             hosts,
 		tokens:                   tm,
 		public:                   public,

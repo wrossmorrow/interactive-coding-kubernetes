@@ -80,6 +80,10 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 	}
 	if updated != nil {
 		log.Printf("task lifecycle: task %s done (%s#%d closed)", task.ID, repo, issueNumber)
+		// Auto-unblock hook (issue #733, flag-gated by cfg.TasksAutoUnblock):
+		// a done task may unblock queued dependents. Runs on the actual
+		// transition only — repeat close signals above return updated == nil.
+		s.unblockDependentsOnDone(ctx, updated)
 	}
 }
 
