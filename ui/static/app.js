@@ -777,7 +777,9 @@ const VIEWS = { FACTORY: "factory", SESSIONS: "sessions", METRICS: "metrics", FL
 // router below.
 //
 // parseViewHash → { view, sessionId, task, params }:
-//   - empty or unknown hash  → the sessions view (the UI's default)
+//   - empty or unrecognized hash → view:null — no view intent: callers fall
+//     back to the stored "piworkbench.view" preference / current view rather
+//     than treating a truncated or stale fragment as a sessions deep link
 //   - "#s/<id>"              → sessions view + sessionId deep link
 //   - "#task/<...>"          → board-family Card Detail link (verbatim
 //                              rest-of-hash); view stays null so the caller
@@ -801,7 +803,12 @@ function parseViewHash(hash) {
   }
   if (seg.startsWith("s/")) return { view: VIEWS.SESSIONS, sessionId: seg.slice(2), task: null, params };
   if (seg.startsWith("task/")) return { view: null, sessionId: null, task: seg.slice(5), params };
-  return { view: Object.values(VIEWS).includes(seg) ? seg : VIEWS.SESSIONS, sessionId: null, task: null, params };
+  if (Object.values(VIEWS).includes(seg)) return { view: seg, sessionId: null, task: null, params };
+  // Unrecognized (or empty) hash: no view intent. view:null keeps bootView()
+  // and the hashchange router on the stored/current view instead of letting a
+  // truncated or stale fragment (e.g. "#factoryx", or a bare "#") outrank the
+  // stored preference with a default (issue #756 review).
+  return { view: null, sessionId: null, task: null, params };
 }
 
 // The shareable params each canonical view hash may carry; formatViewHash
@@ -1033,7 +1040,16 @@ function setView(view, opts = {}) {
 function writeViewHash(view) {
   const cur = (location.hash || "").replace(/^#/, "");
   if (cur.startsWith("task/") && (view === VIEWS.FACTORY || view === VIEWS.FLOW)) return;
-  location.hash = view === VIEWS.SESSIONS && H.currentId ? "s/" + H.currentId : formatViewHash(view);
+  if (view === VIEWS.SESSIONS && H.currentId) { location.hash = "s/" + H.currentId; return; }
+  // Switching to sessions with no session selected chains into
+  // restoreInitialSession() (see setView), which selects the first session
+  // and writes its "#s/<id>" hash. A bare "sessions" entry written here
+  // would be superseded immediately, leaving a no-op Back entry behind
+  // (issue #756 review): skip the write so the "s/<id>" entry is the only
+  // one. With zero sessions no restore happens, so the canonical hash is
+  // still written.
+  if (view === VIEWS.SESSIONS && H.sessions.size > 0) return;
+  location.hash = view === VIEWS.SESSIONS ? "sessions" : formatViewHash(view);
 }
 
 // App-level hashchange router (issue #756): app.js owns the single
@@ -1049,9 +1065,17 @@ function handleAppHashChange() {
     return;
   }
   // An explicit view segment outranks the store (Back/Forward semantics).
-  // An empty hash keeps the current view: parseViewHash defaults to
-  // sessions, but "" must not yank a board/metrics view out of itself.
+  // An empty or unrecognized hash (view:null) keeps the current view: neither
+  // "" nor a bare "#" must yank a board/metrics view out of itself.
   if (h && parsed.view && parsed.view !== currentView()) setView(parsed.view, { pushHash: false });
+  // An "#s/<id>" entry must select the session its hash names (issue #756
+  // review): Back/Forward between session deep links lands here with the
+  // view already on sessions (the reconciliation above is a no-op) — without
+  // this the transcript/composer keep targeting the stale session while the
+  // URL names another. selectSession() with claim===null bumps restoreClaim,
+  // so an in-flight restoreInitialSession() cannot overwrite the hash-named
+  // session, and any later explicit click still supersedes this one.
+  if (parsed.sessionId && parsed.sessionId !== H.currentId) void selectSession(parsed.sessionId);
   handleBoardHashChange();
 }
 window.onhashchange = handleAppHashChange;

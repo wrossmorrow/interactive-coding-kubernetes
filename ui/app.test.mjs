@@ -335,8 +335,13 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     return {
       get hash() { return h; },
       set hash(v) {
-        h = String(v);
-        historyPushes.push(h.startsWith("#") ? h : `#${h}`);
+        const nv = String(v);
+        // Browser fidelity: assigning a fragment identical to the current
+        // one is a no-op — it creates no history entry (e.g. selectSession
+        // re-writing the same "s/<id>" that Back/Forward just restored).
+        const norm = (s) => (s.startsWith("#") ? s.slice(1) : s);
+        if (norm(nv) !== norm(h)) historyPushes.push(nv.startsWith("#") ? nv : `#${nv}`);
+        h = nv;
       },
     };
   })();
@@ -1045,8 +1050,8 @@ test("parseViewHash/formatViewHash: round-trip, default omission, backward-compa
     sessionsFmt: formatViewHash(VIEWS.SESSIONS),
     roundTrip: parseViewHash("#" + formatViewHash(VIEWS.FACTORY, { state: "open", q: "ci" })).params,
   })`, env.context));
-  assert.equal(r.empty.view, "sessions", "empty hash defaults to the sessions view");
-  assert.equal(r.unknown.view, "sessions", "unknown hash defaults to the sessions view");
+  assert.equal(r.empty.view, null, "empty hash carries no view intent (callers fall back to the stored preference)");
+  assert.equal(r.unknown.view, null, "unrecognized hash carries no view intent — it must not outrank the stored view");
   assert.equal(r.session.view, "sessions");
   assert.equal(r.session.sessionId, "sess_9", "#s/<id> sessionId deep link");
   assert.equal(r.task.view, null, "#task/ carries no view of its own");
@@ -1075,6 +1080,49 @@ test("boot: #flow?repo=&win= outranks the stored view key (issue #756)", async (
   const env = await bootApp({ storedView: "factory", hash: "#flow?repo=beta/repo&win=5" });
   assert.equal(env.storageView(), "flow", "URL hash outranks piworkbench.view at boot");
   assert.equal(env.element("#flow-view").hidden, false, "flow panel rendered");
+});
+
+test("boot: an unrecognized hash keeps the stored view preference (issue #756 review)", async () => {
+  const env = await bootApp({ storedView: "factory", hash: "#factoryx" });
+  assert.equal(env.storageView(), "factory", "a truncated/stale fragment must not override piworkbench.view at boot");
+  assert.equal(env.element("#view-factory").classList.contains("active"), true, "the stored factory view stays active");
+});
+
+test("boot: a bare '#' hash keeps the stored view preference (issue #756 review)", async () => {
+  const env = await bootApp({ storedView: "metrics", hash: "#" });
+  assert.equal(env.storageView(), "metrics", "a bare '#' is not an explicit view deep link");
+  assert.equal(env.element("#view-metrics").classList.contains("active"), true);
+});
+
+test("hashchange Back onto '#s/<id>' selects the named session (issue #756 review)", async () => {
+  const second = { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "review", repo: "owner/repo", branch: "main" };
+  const env = await bootApp({ secondMeta: second, sessionsList: [{ ...baseMeta }, { ...second }] });
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "boot" });
+  assert.equal(env.location.hash, "s/sess_1", "the boot session owns the #s/ hash");
+  // The user selects the second session (history entry "#s/sess_2"), then
+  // presses Back onto the first session's deep link: the browser restores
+  // "#s/sess_1" and fires hashchange with the view already on sessions.
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await waitFor(() => env.element("#tb-title").textContent === second.session_name, { what: "sess_2 paint" });
+  env.location.hash = "#s/sess_1";
+  const pushesBefore = env.historyPushes.length;
+  env.fireHashChange();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "hash-driven restore of sess_1" });
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_1", "the hash-named session is selected, not left stale");
+  assert.equal(env.element("#tb-title").textContent, baseMeta.session_name, "topbar matches the hash-named session");
+  assert.equal(env.historyPushes.length, pushesBefore, "re-writing the same fragment adds no history entry");
+});
+
+test("sessions pill with no selection writes one history entry, not a superseded 'sessions' one (issue #756 review)", async () => {
+  // Boot on the factory view: no session is selected (H.currentId is null),
+  // so clicking the sessions pill chains into restoreInitialSession(), which
+  // selects sess_1 and writes "#s/sess_1" — the bare "sessions" entry that
+  // would be superseded immediately must not be written.
+  const env = await bootApp({ storedView: "factory" });
+  assert.equal(vm.runInContext("H.currentId", env.context), null, "factory boot selects no session");
+  env.element("#view-sessions").click();
+  await waitFor(() => env.element("#tb-title").textContent === baseMeta.session_name, { what: "sessions restore" });
+  assert.deepEqual(env.historyPushes.filter((p) => p !== "#"), ["#s/sess_1"], "only the resolved session entry lands in history");
 });
 
 test("setView writes canonical view hashes and drops a stale #s/<id> (issue #756)", async () => {
