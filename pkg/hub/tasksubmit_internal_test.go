@@ -729,3 +729,61 @@ func mustListTasks(t *testing.T, srv *Server, sessionID string) []state.Task {
 	}
 	return list
 }
+
+// TestSetTaskSubmissionDoesNotDowngradeInReview (issue #763 review): the
+// status write is non-downgrading. A task advanced to in_review by the
+// PR-open seam (applyPRReviewTransition) must not regress to
+// submitted/queued/solving when a submission retry re-writes the status,
+// while the normal pre-dispatch transitions (draft → submitted →
+// queued/solving) still apply.
+func TestSetTaskSubmissionDoesNotDowngradeInReview(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		from  state.TaskStatus
+		write state.TaskStatus
+		want  state.TaskStatus
+	}{
+		{"submitted keeps in_review", state.TaskStatusInReview, state.TaskStatusSubmitted, state.TaskStatusInReview},
+		{"queued keeps in_review", state.TaskStatusInReview, state.TaskStatusQueued, state.TaskStatusInReview},
+		{"solving keeps in_review", state.TaskStatusInReview, state.TaskStatusSolving, state.TaskStatusInReview},
+		{"in_review keeps in_review", state.TaskStatusInReview, state.TaskStatusInReview, state.TaskStatusInReview},
+		{"draft advances to submitted", state.TaskStatusDraft, state.TaskStatusSubmitted, state.TaskStatusSubmitted},
+		{"submitted advances to queued", state.TaskStatusSubmitted, state.TaskStatusQueued, state.TaskStatusQueued},
+		{"queued advances to solving", state.TaskStatusQueued, state.TaskStatusSolving, state.TaskStatusSolving},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, tasks := newTaskSubmitServer(t, nil)
+			task := &state.Task{ID: "ts-status-" + tc.name, Repo: "o/r", Title: tc.name, Status: tc.from}
+			if err := tasks.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			srv.setTaskSubmission(ctx, task.ID, nil, tc.write)
+			if got := getTaskRow(t, tasks, task.ID).Status; got != tc.want {
+				t.Fatalf("status = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSetTaskSubmissionRetryKeepsInReviewWithRefWrite: the retry shape from
+// the review — a task in in_review (PR already opened) gets a submission
+// write that also carries the external_ref: the ref is written as usual
+// but the status write must not downgrade in_review to solving.
+func TestSetTaskSubmissionRetryKeepsInReviewWithRefWrite(t *testing.T) {
+	ctx := context.Background()
+	srv, _, tasks := newTaskSubmitServer(t, nil)
+	task := &state.Task{ID: "ts-retry", Repo: "o/r", Title: "retry", Status: state.TaskStatusInReview}
+	if err := tasks.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	ref := &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: 42, URL: "https://github.com/o/r/issues/42"}
+	srv.setTaskSubmission(ctx, task.ID, ref, state.TaskStatusSolving)
+	got := getTaskRow(t, tasks, task.ID)
+	if got.Status != state.TaskStatusInReview {
+		t.Fatalf("status = %q, want in_review (must not downgrade on retry)", got.Status)
+	}
+	if got.ExternalRef == nil || got.ExternalRef.Number != 42 || got.ExternalRef.URL != ref.URL {
+		t.Fatalf("external_ref = %+v, want %+v", got.ExternalRef, ref)
+	}
+}
