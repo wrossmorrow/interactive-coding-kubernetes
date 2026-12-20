@@ -176,7 +176,7 @@
 }
 
 * { box-sizing: border-box; }
-html, body { height: 100%; margin: 0; }
+html, body { height: 100%; margin: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body {
   tab-size: 4;
   background: var(--bg); color: var(--fg);
@@ -659,13 +659,16 @@ button, input, select { font: inherit; color: inherit; }
 .taskchip-abandoned { color: var(--dim); }
 
 /* Card Detail planner tasks list (issue #734). */
-.card-detail-tasks { display: flex; flex-direction: column; gap: 6px; }
+.card-detail-tasks { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .card-detail-tasks-head {
   font-size: 11px; color: var(--muted); letter-spacing: 0.04em; text-transform: uppercase;
 }
-.card-task-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-.card-task-title { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.card-task-ref { color: var(--muted); }
+.card-task-row { display: flex; align-items: center; gap: 8px; font-size: 12px; min-width: 0; }
+/* Issue #761: the title is the shrinkable child (ellipsis via overflow:
+   hidden); the status chip and ref label keep their intrinsic width. */
+.card-task-title { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 auto; }
+.card-task-ref { color: var(--muted); flex-shrink: 0; }
+.card-task-row .taskchip { flex-shrink: 0; }
 /* Abandoned tasks render dimmed (issue #734). */
 .card-task-row.abandoned { opacity: 0.5; }
 .card-task-row.abandoned .card-task-title { text-decoration: line-through; }
@@ -984,12 +987,14 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .metrics[hidden] { display: none; }
 .metrics-panel { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .metrics-panel-title { margin: 0; font-size: 13px; color: var(--accent); }
-.metrics-line { font-size: 12px; color: var(--muted); }
+/* Issue #761: telemetry/rollup rows in the Card Detail right column must
+   wrap long tokens instead of widening the grid track on narrow viewports. */
+.metrics-line { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .metrics-groups { display: flex; gap: 18px; flex-wrap: wrap; }
 .metrics-group { min-width: 240px; display: flex; flex-direction: column; gap: 4px; }
 .metrics-group-label { font-size: 11px; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); }
 .metrics-table { border-collapse: collapse; font-size: 12px; }
-.metrics-table th, .metrics-table td { border: 1px solid var(--border); padding: 3px 8px; text-align: left; }
+.metrics-table th, .metrics-table td { border: 1px solid var(--border); padding: 3px 8px; text-align: left; overflow-wrap: anywhere; }
 .metrics-table th { color: var(--muted); font-weight: 600; }
 .metrics-filter-window {
   background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
@@ -999,10 +1004,10 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 
 /* ── factory Card Detail sub-view (issue #280) ── */
 .board-card { cursor: pointer; }
-.card-detail { display: flex; flex-direction: column; gap: 10px; }
+.card-detail { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .card-detail-head { display: flex; flex-direction: column; gap: 8px; }
 .card-detail-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
-.card-detail-title { color: var(--fg); }
+.card-detail-title { color: var(--fg); overflow-wrap: anywhere; }
 .card-detail-policy {
   display: flex; flex-direction: column; gap: 4px;
   font-size: 12px; color: var(--muted); max-width: 720px;
@@ -1010,21 +1015,21 @@ button.release-chip { cursor: pointer; background: transparent; font: inherit; }
 .card-detail-policy .bchip { align-self: flex-start; }
 .card-detail-actions .board-actions { margin-top: 0; }
 /* Two-column desktop layout; stacks on narrow viewports. */
-.card-detail-body { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+.card-detail-body { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; min-width: 0; }
 @media (max-width: 900px) { .card-detail-body { grid-template-columns: 1fr; } }
 .card-detail-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .card-run {
   display: flex; flex-direction: column; gap: 4px;
   border: 1px solid var(--borderMuted); border-radius: 6px;
-  padding: 8px 10px; font-size: 12px;
+  padding: 8px 10px; font-size: 12px; min-width: 0;
 }
 .card-run.failed { border-color: var(--error); }
 .card-run.archived { opacity: 0.55; border-style: dashed; }
-.card-run-head { color: var(--fg); }
+.card-run-head { color: var(--fg); overflow-wrap: anywhere; }
 .card-run-meta, .card-run-stats { color: var(--muted); overflow-wrap: anywhere; }
-.card-run-out { color: var(--fg); }
-.card-run-fail { color: var(--error); }
-.card-run-warn { color: var(--warning); }
+.card-run-out { color: var(--fg); overflow-wrap: anywhere; }
+.card-run-fail { color: var(--error); overflow-wrap: anywhere; }
+.card-run-warn { color: var(--warning); overflow-wrap: anywhere; }
 .card-run .bact { align-self: flex-start; }
 
 /* ── Card Detail Review / Diff tabs (issue #286; split in #419) ── */

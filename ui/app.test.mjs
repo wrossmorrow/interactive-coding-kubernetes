@@ -6114,6 +6114,45 @@ test("app.css: #egress-modal has the standard modal panel styling (issue #373)",
   assert.match(css, /#egress-modal\[hidden\] \{ display: none; \}/);
 });
 
+// Issue #761: Card Detail Overview must not font-boost on mobile browsers and
+// must contain long content horizontally on narrow viewports (flex/grid
+// children need min-width: 0 so .card-task-title can ellipsize, and run/
+// detail text classes need overflow-wrap: anywhere for unbroken tokens).
+test("app.css: Card Detail disables font boosting and contains narrow-viewport overflow (issue #761)", () => {
+  const css = readUI("app.css");
+  // 1. Font boosting disabled at the root.
+  assert.match(css, /html, body \{ height: 100%; margin: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; \}/);
+  // 2. Overflow containment: min-width: 0 through the flex/grid chain.
+  for (const re of [
+    /\.card-detail \{[^}]*min-width: 0;/,
+    /\.card-detail-body \{[^}]*min-width: 0;/,
+    /\.card-detail-tasks \{[^}]*min-width: 0;/,
+    /\.card-task-row \{[^}]*min-width: 0;/,
+    /\.card-run \{[^}]*min-width: 0;/,
+    /\.card-detail-col \{[^}]*min-width: 0;/,
+  ]) {
+    assert.ok(re.test(css), `missing min-width: 0 for ${re}`);
+  }
+  // 3. Task title shrinks/ellipsizes; chip + ref stay intact.
+  assert.match(css, /\.card-task-title \{[^}]*min-width: 0; flex: 1 1 auto;/);
+  assert.match(css, /\.card-task-ref \{[^}]*flex-shrink: 0;/);
+  assert.match(css, /\.card-task-row \.taskchip \{ flex-shrink: 0; \}/);
+  // 4. Word wrapping on run/detail text classes.
+  for (const re of [
+    /\.card-run-head \{[^}]*overflow-wrap: anywhere;/,
+    /\.card-run-meta, \.card-run-stats \{[^}]*overflow-wrap: anywhere;/,
+    /\.card-run-out \{[^}]*overflow-wrap: anywhere;/,
+    /\.card-run-fail \{[^}]*overflow-wrap: anywhere;/,
+    /\.card-run-warn \{[^}]*overflow-wrap: anywhere;/,
+    /\.card-detail-title \{[^}]*overflow-wrap: anywhere;/,
+  ]) {
+    assert.ok(re.test(css), `missing overflow-wrap: anywhere for ${re}`);
+  }
+  // 5. Telemetry column rows wrap instead of widening the grid track.
+  assert.match(css, /\.metrics-line \{[^}]*overflow-wrap: anywhere;/);
+  assert.match(css, /\.metrics-table th, \.metrics-table td \{[^}]*overflow-wrap: anywhere;/);
+});
+
 test("Pre-release Audit pins the Repo field and hints the pin", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: writeMe, boardResponse: boardAuditResponse() });
   await waitFor(() => findButtonByText(env.element("#board"), "Pre-release Audit"), { what: "Pre-release Audit button" });
@@ -10711,7 +10750,7 @@ test("a completed-with-findings review run in the timeline is warn-styled, not f
 test("app.css: .badge.warn and .card-run-warn use the warning color (issue #501)", () => {
   const css = readUI("app.css");
   assert.match(css, /\.badge\.warn \{ color: var\(--warning\); border-color: var\(--warning\); \}/);
-  assert.match(css, /\.card-run-warn \{ color: var\(--warning\); \}/);
+  assert.match(css, /\.card-run-warn \{ color: var\(--warning\); overflow-wrap: anywhere; \}/);
 });
 
 test("a completed-with-findings review topbar meta line is warn-styled, not red (issue #501)", async () => {
