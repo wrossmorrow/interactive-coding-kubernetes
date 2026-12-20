@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // TestHandleGetSessionTasksRoute: lists a session's tasks (created_at
@@ -363,5 +364,235 @@ func TestTaskByNotificationRoute(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusNotFound {
 		t.Errorf("unauthenticated status = %d, want 401/404", resp.StatusCode)
+	}
+}
+
+// --- GET /api/tasks/resolve (issue #748) ---
+
+// resolveTaskPayload decodes the resolve route's response.
+type resolveTaskPayload struct {
+	Tasks []taskResolveSummary `json:"tasks"`
+}
+
+// seedResolveTask persists a fully-specified Task row for the resolve tests.
+func seedResolveTask(t *testing.T, s *state.MemoryTaskStore, task *state.Task) {
+	t.Helper()
+	if err := s.CreateTask(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func resolveTasksGet(t *testing.T, url string) (int, resolveTaskPayload) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var payload resolveTaskPayload
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, payload
+}
+
+// TestResolveTasksByIDAndNumber: task_ids resolve through GetTask and
+// numbers resolve through LookupByIssueRef; the summary projection carries
+// the chip fields without the body, and unknown ids/numbers are absent.
+func TestResolveTasksByIDAndNumber(t *testing.T) {
+	t.Parallel()
+	srv, _, tasks := newTaskSubmitServer(t, nil)
+	seedResolveTask(t, tasks, &state.Task{
+		ID:     "t-resolve-1",
+		Repo:   "o/r",
+		Title:  "Backfilled task",
+		Body:   "body must not leak",
+		Status: state.TaskStatusSubmitted,
+		// PlannerSessionID "" is the legacy-backfill no-planner sentinel.
+		ExternalRef: &state.TaskExternalRef{
+			Provider: taskSubmitExternalProvider,
+			Number:   42,
+			URL:      "https://github.com/o/r/issues/42",
+		},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+	base := ts.URL + "/api/tasks/resolve"
+
+	// By task id: the row resolves with the summary projection.
+	status, payload := resolveTasksGet(t, base+"?repo=o/r&task_ids=t-resolve-1")
+	if status != http.StatusOK || len(payload.Tasks) != 1 {
+		t.Fatalf("by id: status = %d, payload = %+v", status, payload)
+	}
+	got := payload.Tasks[0]
+	if got.ID != "t-resolve-1" || got.Repo != "o/r" || got.Status != state.TaskStatusSubmitted ||
+		got.Title != "Backfilled task" || got.PlannerSessionID != "" ||
+		got.ExternalRef == nil || got.ExternalRef.Number != 42 {
+		t.Errorf("by id: summary = %+v", got)
+	}
+
+	// By issue number: the same row through LookupByIssueRef.
+	status, payload = resolveTasksGet(t, base+"?repo=o/r&numbers=42")
+	if status != http.StatusOK || len(payload.Tasks) != 1 || payload.Tasks[0].ID != "t-resolve-1" {
+		t.Fatalf("by number: status = %d, payload = %+v", status, payload)
+	}
+
+	// Unknown ids/numbers are absent, not errors.
+	status, payload = resolveTasksGet(t, base+"?repo=o/r&task_ids=t-nope&numbers=99")
+	if status != http.StatusOK || len(payload.Tasks) != 0 {
+		t.Fatalf("unknown refs: status = %d, payload = %+v", status, payload)
+	}
+
+	// Invalid number tokens degrade gracefully (no 500).
+	status, payload = resolveTasksGet(t, base+"?repo=o/r&numbers=abc,0,-3")
+	if status != http.StatusOK || len(payload.Tasks) != 0 {
+		t.Fatalf("invalid numbers: status = %d, payload = %+v", status, payload)
+	}
+
+	// Missing repo is a 400.
+	resp, err := http.Get(base + "?task_ids=t-resolve-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("missing repo status = %d, want 400", resp.StatusCode)
+	}
+}
+
+// TestResolveTasksDedupe: a row matched through both task_ids and numbers
+// (or twice within one list) appears exactly once.
+func TestResolveTasksDedupe(t *testing.T) {
+	t.Parallel()
+	srv, _, tasks := newTaskSubmitServer(t, nil)
+	seedResolveTask(t, tasks, &state.Task{
+		ID:               "t-resolve-dup",
+		Repo:             "o/r",
+		Title:            "Deduped",
+		Status:           state.TaskStatusDone,
+		PlannerSessionID: "sess-backfill",
+		ExternalRef:      &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: 7},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+	base := ts.URL + "/api/tasks/resolve"
+
+	status, payload := resolveTasksGet(t, base+"?repo=o/r&task_ids=t-resolve-dup,t-resolve-dup&numbers=7")
+	if status != http.StatusOK || len(payload.Tasks) != 1 {
+		t.Fatalf("dedupe: status = %d, payload = %+v", status, payload)
+	}
+	if payload.Tasks[0].ID != "t-resolve-dup" || payload.Tasks[0].PlannerSessionID != "sess-backfill" {
+		t.Errorf("dedupe row = %+v", payload.Tasks[0])
+	}
+}
+
+// TestResolveTasksCrossRepoExclusion: a task id whose row belongs to a
+// different repo is excluded from the repo-scoped response.
+func TestResolveTasksCrossRepoExclusion(t *testing.T) {
+	t.Parallel()
+	srv, _, tasks := newTaskSubmitServer(t, nil)
+	seedResolveTask(t, tasks, &state.Task{ID: "t-own", Repo: "o/r", Title: "Own", Status: state.TaskStatusQueued})
+	seedResolveTask(t, tasks, &state.Task{
+		ID:          "t-other",
+		Repo:        "elsewhere/repo",
+		Title:       "Other repo",
+		Status:      state.TaskStatusQueued,
+		ExternalRef: &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: 42},
+	})
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+	base := ts.URL + "/api/tasks/resolve"
+
+	// The other repo's task id is not served under o/r ...
+	status, payload := resolveTasksGet(t, base+"?repo=o/r&task_ids=t-other")
+	if status != http.StatusOK || len(payload.Tasks) != 0 {
+		t.Fatalf("cross-repo id: status = %d, payload = %+v", status, payload)
+	}
+	// ... and its issue number does not resolve via LookupByIssueRef on o/r
+	// either (the store lookup is repo-scoped).
+	status, payload = resolveTasksGet(t, base+"?repo=o/r&numbers=42")
+	if status != http.StatusOK || len(payload.Tasks) != 0 {
+		t.Fatalf("cross-repo number: status = %d, payload = %+v", status, payload)
+	}
+	// The row is still visible under its own repo.
+	status, payload = resolveTasksGet(t, base+"?repo=elsewhere/repo&task_ids=t-other")
+	if status != http.StatusOK || len(payload.Tasks) != 1 || payload.Tasks[0].ID != "t-other" {
+		t.Fatalf("own-repo lookup: status = %d, payload = %+v", status, payload)
+	}
+}
+
+// TestResolveTasksRepoScopeRefusal: with repo-scope enforcement on, a repo
+// the caller may not read answers the existence-hiding 404; a readable repo
+// resolves normally.
+func TestResolveTasksRepoScopeRefusal(t *testing.T) {
+	t.Parallel()
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/r", PermRead)
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	srv := NewServer(Config{
+		Store:      store,
+		Tasks:      tasks,
+		Spawner:    authzTestSpawner{},
+		Auth:       AuthConfig{Mode: AuthModeProxyHeaders},
+		Authorizer: authz,
+	})
+	seedResolveTask(t, tasks, &state.Task{ID: "t-scope", Repo: "o/r", Title: "Scoped", Status: state.TaskStatusSolving})
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+	url := ts.URL + "/api/tasks/resolve?repo=o/r&task_ids=t-scope"
+
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Forwarded-User", "bob") // no grant on o/r
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unreadable repo status = %d, want 404", resp.StatusCode)
+	}
+
+	req, err = http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Forwarded-User", "alice") // PermRead on o/r
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var payload resolveTaskPayload
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || len(payload.Tasks) != 1 || payload.Tasks[0].ID != "t-scope" {
+		t.Errorf("readable repo: status = %d, payload = %+v", resp.StatusCode, payload)
+	}
+}
+
+// TestResolveTasksStorelessFailOpen: a hub without a task store answers
+// {"tasks": []} instead of erroring — the board surface's fail-open rule.
+func TestResolveTasksStorelessFailOpen(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{Store: store}) // no Tasks store
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	status, payload := resolveTasksGet(t, ts.URL+"/api/tasks/resolve?repo=o/r&task_ids=t-any&numbers=1")
+	if status != http.StatusOK || payload.Tasks == nil || len(payload.Tasks) != 0 {
+		t.Fatalf("storeless: status = %d, payload = %+v", status, payload)
 	}
 }

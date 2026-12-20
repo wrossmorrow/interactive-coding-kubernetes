@@ -4,6 +4,8 @@ package hub
 // the hub UI's Submit modal and the Slack reaction handler.
 //
 //	Browser (publicHandler):
+//	  GET  /api/tasks/resolve               — resolve Task rows by task_id /
+//	                                          (repo, issue-PR number) (issue #748)
 //	  GET  /api/sessions/{id}/tasks          — list the session's tasks
 //	                                          (same auth as /transcript)
 //	  POST /api/sessions/{id}/tasks/{tid}    — edit a draft task's title/body
@@ -21,7 +23,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
@@ -126,6 +130,129 @@ func (s *Server) handleGetSessionTasks(w http.ResponseWriter, r *http.Request) {
 		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessionId": id, "tasks": out})
+}
+
+// taskResolveMaxRefs bounds the task_ids / numbers query lists the
+// resolve route accepts: the UI's task chips resolve a page's worth of
+// rows at a time, so 500 is far above any real batch and keeps the store
+// reads bounded.
+const taskResolveMaxRefs = 500
+
+// taskResolveSummary is the resolve route's per-row projection (issue
+// #748): the identity/status fields the UI's task chips render, without
+// the task body.
+type taskResolveSummary struct {
+	ID               string                 `json:"id"`
+	Repo             string                 `json:"repo"`
+	Status           state.TaskStatus       `json:"status"`
+	Title            string                 `json:"title"`
+	ExternalRef      *state.TaskExternalRef `json:"external_ref,omitempty"`
+	PlannerSessionID string                 `json:"planner_session_id"`
+}
+
+// parseResolveTaskList splits a comma-separated task_ids query value,
+// trimming and dropping empty tokens. Values past taskResolveMaxRefs are
+// dropped (graceful degradation, not an error).
+func parseResolveTaskList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		id := strings.TrimSpace(part)
+		if id == "" {
+			continue
+		}
+		if len(out) >= taskResolveMaxRefs {
+			break
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// parseResolveNumbers splits a comma-separated issue/PR numbers query
+// value. Unparseable or non-positive tokens are dropped (graceful
+// degradation); values past taskResolveMaxRefs are dropped too.
+func parseResolveNumbers(raw string) []int {
+	var out []int
+	for _, part := range strings.Split(raw, ",") {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		n, err := strconv.Atoi(token)
+		if err != nil || n <= 0 {
+			continue
+		}
+		if len(out) >= taskResolveMaxRefs {
+			break
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// handleResolveTasks resolves Task rows for the browser (issue #748):
+// GET /api/tasks/resolve?repo=&task_ids=&numbers= is the only
+// browser-facing task read that is not keyed on a planner session, so the
+// legacy backfill's planner-less rows (pkg/hub/taskbackfill.go, issue
+// #742) are reachable. Each task id goes through GetTask and each issue/PR
+// number through LookupByIssueRef (repo-scoped); rows from another repo
+// are excluded, unknown ids/numbers are simply absent, and results are
+// deduped by id. Hubs without a task store answer {"tasks": []} — the
+// board surface's fail-open behavior.
+func (s *Server) handleResolveTasks(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
+	if repo == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "repo parameter is required"})
+		return
+	}
+	if s.enforceAuthz && !s.canReadRepo(ctx, ActorFromContext(ctx), repo) {
+		// Repo-scope read refusal: existence-hiding 404, matching the
+		// other repo-scoped read gates (issue #583).
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "not found"})
+		return
+	}
+	out := []taskResolveSummary{}
+	if s.tasks == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"tasks": out})
+		return
+	}
+	seen := make(map[string]bool)
+	add := func(t *state.Task) {
+		if t == nil || t.Repo != repo || seen[t.ID] {
+			return
+		}
+		seen[t.ID] = true
+		out = append(out, taskResolveSummary{
+			ID:               t.ID,
+			Repo:             t.Repo,
+			Status:           t.Status,
+			Title:            t.Title,
+			ExternalRef:      t.ExternalRef,
+			PlannerSessionID: t.PlannerSessionID,
+		})
+	}
+	for _, id := range parseResolveTaskList(r.URL.Query().Get("task_ids")) {
+		task, err := s.tasks.GetTask(ctx, id)
+		if err != nil {
+			if !errors.Is(err, state.ErrTaskNotFound) {
+				log.Printf("tasks/resolve: GetTask(%s): %v", id, err)
+			}
+			continue // unknown ids are absent, not errors
+		}
+		add(task)
+	}
+	for _, n := range parseResolveNumbers(r.URL.Query().Get("numbers")) {
+		task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, n)
+		if err != nil {
+			if !errors.Is(err, state.ErrTaskNotFound) {
+				log.Printf("tasks/resolve: LookupByIssueRef(%s, %d): %v", repo, n, err)
+			}
+			continue // unknown numbers are absent, not errors
+		}
+		add(task)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": out})
 }
 
 // errTaskNotEditable is the shared UpdateTask error for a task past the
