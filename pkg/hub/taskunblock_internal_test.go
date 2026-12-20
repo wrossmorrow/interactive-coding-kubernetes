@@ -2,13 +2,17 @@ package hub
 
 // Auto-unblock tests (issue #733): on the done transition (issue close),
 // queued dependents whose non-abandoned dependencies are all done get
-// /solve dispatched (exactly once across the webhook + poll double-
-// detection), while unfinished blockers keep them queued, abandoned
-// blockers count as satisfied, and the flag off is a no-op.
+// /solve dispatched exactly once — including when two blockers' closes land
+// concurrently (claim-first CAS), while unfinished blockers keep them
+// queued, abandoned blockers count as satisfied, a store error on the
+// dependency check fails CLOSED (no dispatch on unknown state), a failed
+// /solve post reverts the claim, and the flag off is a no-op.
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
@@ -222,5 +226,116 @@ func TestAutoUnblockNeverFlipsNonQueuedDependents(t *testing.T) {
 	}
 	if got := unblockComments(t, gh, 2); len(got) != 0 {
 		t.Fatalf("comments on issue #2 for a non-queued dependent = %v, want none", got)
+	}
+}
+
+// failDepsStore wraps a TaskStore with an injectable ListDependencies
+// failure (the fail-closed store-error test).
+type failDepsStore struct {
+	state.TaskStore
+	fail bool
+}
+
+func (f *failDepsStore) ListDependencies(ctx context.Context, taskID string) ([]state.Task, error) {
+	if f.fail {
+		return nil, errors.New("store unavailable")
+	}
+	return f.TaskStore.ListDependencies(ctx, taskID)
+}
+
+// TestAutoUnblockConcurrentBlockerClosesDispatchOnce: two blockers' close
+// signals land concurrently (two webhook deliveries, each CAS-guarding
+// only its own row) — both unblock passes can observe the dependent queued
+// with all deps done. The claim-first CAS in dispatchUnblockedTask must
+// still admit exactly one /solve comment and one queued → solving flip.
+func TestAutoUnblockConcurrentBlockerClosesDispatchOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, w, _, gh, tasks := unblockFixture(t, true)
+	seedUnblockTask(t, tasks, "task-blocker2", "sess-unblock", "Blocker2", 10, state.TaskStatusSolving)
+	if err := tasks.SetDependencies(ctx, "task-dep", []string{"task-blocker", "task-blocker2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); w.webhookIssue(ctx, closedIssueWebhook(9)) }()
+	go func() { defer wg.Done(); w.webhookIssue(ctx, closedIssueWebhook(10)) }()
+	wg.Wait()
+
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusSolving {
+		t.Fatalf("dependent status = %q, want solving", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 1 || got[0] != "/solve" {
+		t.Fatalf("comments on issue #2 = %v, want exactly one /solve (claim-first CAS)", got)
+	}
+}
+
+// TestAutoUnblockRevertsToQueuedOnPostFailure: the dispatch claim (queued →
+// solving) happens BEFORE the /solve post; when the post fails, the claim
+// is best-effort reverted to queued so a later observation can retry — the
+// task must not be left stuck in solving with no dispatch, and no ledger
+// solve flag may be recorded for a post that never landed.
+func TestAutoUnblockRevertsToQueuedOnPostFailure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, w, _, gh, tasks := unblockFixture(t, true)
+	gh.commentErrs = 1 // the /solve comment POST fails once (500)
+
+	w.webhookIssue(ctx, closedIssueWebhook(9))
+	if got := lifecycleStatus(t, tasks, "task-blocker"); got != state.TaskStatusDone {
+		t.Fatalf("blocker status = %q, want done", got)
+	}
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusQueued {
+		t.Fatalf("dependent status after failed /solve post = %q, want queued (claim reverted for retry)", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 0 {
+		t.Fatalf("comments on issue #2 after a failed post = %v, want none", got)
+	}
+	for _, d := range loadUnblockMeta(t, srv).SubmittedDrafts {
+		if d.IssueNumber == 2 && d.SolveDispatched {
+			t.Fatalf("ledger entry %+v records SolveDispatched for a post that failed", d)
+		}
+	}
+}
+
+// TestAutoUnblockFailsClosedOnDependencyStoreError: the unattended hook
+// differs from the user-initiated #732 gate on store errors — a
+// ListDependencies failure leaves the dependent QUEUED (no dispatch on
+// unknown dependency state), and once the store is healthy again the next
+// done transition dispatches it normally.
+func TestAutoUnblockFailsClosedOnDependencyStoreError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, w, _, gh, tasks := unblockFixture(t, true)
+	fs := &failDepsStore{TaskStore: tasks}
+	w.hub.tasks = fs
+	seedUnblockTask(t, tasks, "task-blocker2", "sess-unblock", "Blocker2", 10, state.TaskStatusSolving)
+	if err := tasks.SetDependencies(ctx, "task-dep", []string{"task-blocker", "task-blocker2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store error on the dependency check: no dispatch, even though the
+	// blocker's own done transition succeeded.
+	fs.fail = true
+	w.webhookIssue(ctx, closedIssueWebhook(9))
+	if got := lifecycleStatus(t, tasks, "task-blocker"); got != state.TaskStatusDone {
+		t.Fatalf("blocker status = %q, want done", got)
+	}
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusQueued {
+		t.Fatalf("dependent status on dependency-store error = %q, want queued (fail closed)", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 0 {
+		t.Fatalf("comments on issue #2 on dependency-store error = %v, want none", got)
+	}
+
+	// Store healthy again: closing the last blocker dispatches.
+	fs.fail = false
+	w.webhookIssue(ctx, closedIssueWebhook(10))
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusSolving {
+		t.Fatalf("dependent status after recovery = %q, want solving", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 1 || got[0] != "/solve" {
+		t.Fatalf("comments on issue #2 after recovery = %v, want exactly one /solve", got)
 	}
 }

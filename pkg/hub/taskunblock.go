@@ -16,9 +16,15 @@ package hub
 // ListDependencies per dependent — never counted on the single transition),
 // and when so dispatches:
 //
+//   - CAS queued → solving inside UpdateTask FIRST (never from other
+//     statuses): the claim is the exactly-once guard — concurrent
+//     observations (webhook + poll, or two blockers' close deliveries
+//     observed together) all reach the dependent, but only the CAS winner
+//     ever posts;
 //   - posts /solve on the dependent's ExternalRef issue (postSolveComment);
-//   - CAS queued → solving inside UpdateTask (never from other statuses),
-//     so the webhook + poll double-detection and any retry are idempotent;
+//     a post failure best-effort reverts the claim (CAS solving → queued)
+//     so a later observation can retry — the done transition that fired
+//     this hook is one-shot;
 //   - records the dispatch in the session's SubmittedDrafts ledger
 //     (recordSubmittedDraft, solve flag) so the ledger and task row agree.
 //
@@ -27,12 +33,17 @@ package hub
 // the flag off, behavior is unchanged. Retiring the workflow is a separate
 // human follow-up (.github/** is automerge-blocked).
 //
-// Best-effort/fail-open like the rest of the task pipeline: a GitHub or
-// store failure logs and leaves the task queued for the next observation;
-// it never blocks the webhook/poll path. The "queued" status lie
-// (QueueLabelFailed marks a task queued even when the label never landed)
-// is self-correcting here: dispatching a never-dispatched task when its
-// deps close is the desired heal, and the CAS guard makes re-entry safe.
+// Failure semantics differ from the user-initiated #732 gate on purpose:
+// that gate fails open (a human asked for the dispatch), while this hook is
+// unattended, so an UNKNOWN dependency state fails CLOSED — a
+// ListDependencies error logs (flagging the stranded-queued case: no future
+// done transition will re-fire this dependent) and leaves the task queued
+// rather than dispatching blind. A GitHub failure after the claim reverts
+// the claim as above. Nothing here blocks the webhook/poll path: every
+// failure logs and returns. The "queued" status lie (QueueLabelFailed marks
+// a task queued even when the label never landed) is self-correcting here:
+// dispatching a never-dispatched task when its deps close is the desired
+// heal, and the CAS guard makes re-entry safe.
 
 import (
 	"context"
@@ -67,22 +78,31 @@ func (s *Server) unblockDependentsOnDone(ctx context.Context, doneTask *state.Ta
 		}
 		// Re-check the full dependency set per dependent (do not count on
 		// the single done transition): any non-abandoned dependency still
-		// not done keeps the dependent queued. taskDispatchBlockers fails
-		// open (nil on a store error), matching the #732 gate semantics.
-		if blockers := s.taskDispatchBlockers(ctx, dep.ID); len(blockers) > 0 {
+		// not done keeps the dependent queued. Unlike the user-initiated
+		// #732 gate (taskDispatchBlockers, fail open), this unattended
+		// hook FAILS CLOSED: a store error leaves the task queued instead
+		// of dispatching on unknown dependency state.
+		blockers, err := s.taskDispatchBlockersErr(ctx, dep.ID)
+		if err != nil {
+			log.Printf("task auto-unblock: dependency state for task %s unknown (%v); leaving it queued — note no future done transition will re-fire it", dep.ID, err)
+			continue
+		}
+		if len(blockers) > 0 {
 			continue
 		}
 		s.dispatchUnblockedTask(ctx, dep)
 	}
 }
 
-// dispatchUnblockedTask posts /solve on the queued dependent's issue and
-// CAS-flips it queued → solving, then records the dispatch in the session's
-// submission ledger. Fail-open at every step (logged, task stays queued for
-// the next observation). The CAS is the idempotency guard: a concurrent
-// observation (webhook + poll) or a retry that lost the race to the status
-// flip leaves the task solving and this call a no-op; the queued-solve
-// label's original dispatch intent is what this heals.
+// dispatchUnblockedTask claims the queued dependent (CAS queued → solving)
+// and only then posts /solve on its issue, recording the dispatch in the
+// session's submission ledger. Claim-first is the exactly-once guard: two
+// blockers' closes landing concurrently (webhook + poll, or two webhook
+// deliveries) can both pass the all-deps-done check, but only the CAS
+// winner posts — a loser here never reaches the comment. A post failure
+// best-effort reverts the claim (revertUnblockedClaim) so a later
+// observation can retry; the queued-solve label's original dispatch intent
+// is what this heals.
 func (s *Server) dispatchUnblockedTask(ctx context.Context, dep state.Task) {
 	repo := strings.TrimSpace(dep.Repo)
 	if repo == "" || dep.ExternalRef == nil || dep.ExternalRef.Number <= 0 {
@@ -101,28 +121,55 @@ func (s *Server) dispatchUnblockedTask(ctx context.Context, dep state.Task) {
 		log.Printf("task auto-unblock: mint token for task %s: %v", dep.ID, err)
 		return
 	}
-	if err := s.postSolveComment(ctx, tok, repo, dep.ExternalRef.Number); err != nil {
-		log.Printf("task auto-unblock: post /solve on %s#%d (task %s): %v", repo, dep.ExternalRef.Number, dep.ID, err)
-		return
-	}
+	// Claim first, side effects second: CAS queued → solving before any
+	// post, so a concurrent racer that loses the flip never posts /solve.
 	updated, err := s.tasks.UpdateTask(ctx, dep.ID, func(t *state.Task) (*state.Task, error) {
 		if t == nil || t.Status != state.TaskStatusQueued {
-			// CAS: never dispatch-flip from any other status.
+			// CAS: never claim from any other status.
 			return nil, nil
 		}
 		t.Status = state.TaskStatusSolving
 		return t, nil
 	})
 	if err != nil {
-		log.Printf("task auto-unblock: advance task %s queued → solving: %v", dep.ID, err)
+		log.Printf("task auto-unblock: claim task %s queued → solving: %v", dep.ID, err)
 		return
 	}
 	if updated == nil {
 		// Lost the CAS race (a concurrent observation advanced the task):
-		// the other path owns the transition; nothing to record here.
+		// the other path owns the dispatch and its comment.
 		log.Printf("task auto-unblock: task %s no longer queued; dispatch already owned elsewhere", dep.ID)
+		return
+	}
+	if err := s.postSolveComment(ctx, tok, repo, dep.ExternalRef.Number); err != nil {
+		// Claimed but not dispatched: revert so a later observation can
+		// retry — the done transition that fired this hook is one-shot.
+		log.Printf("task auto-unblock: post /solve on %s#%d (task %s): %v; reverting to queued for retry", repo, dep.ExternalRef.Number, dep.ID, err)
+		s.revertUnblockedClaim(ctx, dep.ID)
 		return
 	}
 	s.recordSubmittedDraft(ctx, dep.PlannerSessionID, dep.Title, dep.ExternalRef.Number, dep.ExternalRef.URL, true, false)
 	log.Printf("task auto-unblock: task %s solving (%s#%d deps done)", dep.ID, repo, dep.ExternalRef.Number)
+}
+
+// revertUnblockedClaim best-effort undoes a dispatchUnblockedTask claim
+// after a failed /solve post: CAS solving → queued so a later observation
+// can retry the dispatch. A failure here is logged, not acted on further —
+// the task sits in solving with no dispatch and the log line is the signal.
+func (s *Server) revertUnblockedClaim(ctx context.Context, taskID string) {
+	updated, err := s.tasks.UpdateTask(ctx, taskID, func(t *state.Task) (*state.Task, error) {
+		if t == nil || t.Status != state.TaskStatusSolving {
+			// CAS: only revert this hook's own claim.
+			return nil, nil
+		}
+		t.Status = state.TaskStatusQueued
+		return t, nil
+	})
+	if err != nil {
+		log.Printf("task auto-unblock: revert task %s solving → queued: %v", taskID, err)
+		return
+	}
+	if updated == nil {
+		log.Printf("task auto-unblock: task %s not solving; claim already moved on, nothing to revert", taskID)
+	}
 }

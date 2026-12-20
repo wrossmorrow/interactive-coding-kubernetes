@@ -13,6 +13,10 @@ package hub
 //
 // The gate reads Task statuses only (no extra GitHub calls) and fails open
 // everywhere tasks are absent, so it never breaks taskless/legacy sessions.
+// The unattended auto-unblock hook (#733) is the one exception on STORE
+// ERRORS: it calls taskDispatchBlockersErr and fails closed, because
+// dispatching on unknown dependency state is exactly the gate it enforces
+// (see taskunblock.go).
 
 import (
 	"context"
@@ -24,17 +28,19 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
-// taskDispatchBlockers returns the internal dependency tasks of taskID that
-// are not done yet. Abandoned blockers are satisfied (taskDepsSatisfied's
-// invariant); a store error is logged and yields no blockers (fail open).
-func (s *Server) taskDispatchBlockers(ctx context.Context, taskID string) []state.Task {
+// taskDispatchBlockersErr returns the internal dependency tasks of taskID
+// that are not done yet, plus any store error. Abandoned blockers are
+// satisfied (taskDepsSatisfied's invariant). Callers decide the policy on a
+// store error: the user-initiated #732 gate fails open (via the
+// taskDispatchBlockers wrapper), while the unattended #733 auto-unblock
+// hook fails closed (taskunblock.go).
+func (s *Server) taskDispatchBlockersErr(ctx context.Context, taskID string) ([]state.Task, error) {
 	if s == nil || s.tasks == nil {
-		return nil
+		return nil, nil
 	}
 	deps, err := s.tasks.ListDependencies(ctx, taskID)
 	if err != nil {
-		log.Printf("task dispatch gate: list dependencies of task %s: %v", taskID, err)
-		return nil
+		return nil, fmt.Errorf("list dependencies of task %s: %w", taskID, err)
 	}
 	var blockers []state.Task
 	for _, d := range deps {
@@ -42,6 +48,19 @@ func (s *Server) taskDispatchBlockers(ctx context.Context, taskID string) []stat
 			continue
 		}
 		blockers = append(blockers, d)
+	}
+	return blockers, nil
+}
+
+// taskDispatchBlockers is taskDispatchBlockersErr with the fail-open policy
+// for the user-initiated (#732) dispatch paths: a human asked for the
+// dispatch, so a store error is logged and yields no blockers rather than
+// stopping it. The unattended auto-unblock hook (#733) does NOT use this
+// wrapper — it fails closed on store errors (see taskunblock.go).
+func (s *Server) taskDispatchBlockers(ctx context.Context, taskID string) []state.Task {
+	blockers, err := s.taskDispatchBlockersErr(ctx, taskID)
+	if err != nil {
+		log.Printf("task dispatch gate: %v", err)
 	}
 	return blockers
 }
