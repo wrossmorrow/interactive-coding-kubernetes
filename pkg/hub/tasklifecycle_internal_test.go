@@ -56,10 +56,36 @@ func lifecycleWatcher(t *testing.T) (*TaskWatcher, *pruneFakeFetcher, *state.Mem
 
 func closedIssueWebhook(number int) *GitHubWebhookIssue {
 	return &GitHubWebhookIssue{
-		Action: "closed",
-		Number: number,
-		State:  "closed",
-		Repo:   GitHubWebhookRepo{FullName: "o/r"},
+		Action:      "closed",
+		Number:      number,
+		State:       "closed",
+		StateReason: "completed", // the #733 auto-unblock gate keys on this
+		Repo:        GitHubWebhookRepo{FullName: "o/r"},
+	}
+}
+
+// TestIssueCloseSatisfiedDependencies pins the #743-review gate: only a
+// "completed" close satisfies a dependent's dependency (matching the
+// agent-chain-issues.yml workflow), case-insensitively and trim-tolerant;
+// not_planned/duplicate closes and an empty reason do not.
+func TestIssueCloseSatisfiedDependencies(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		reason string
+		want   bool
+	}{
+		{"completed", true},
+		{"COMPLETED", true},
+		{" completed ", true},
+		{"not_planned", false},
+		{"duplicate", false},
+		{"reopened", false},
+		{"", false},
+		{"garbage", false},
+	} {
+		if got := issueCloseSatisfiedDependencies(tc.reason); got != tc.want {
+			t.Fatalf("issueCloseSatisfiedDependencies(%q) = %v, want %v", tc.reason, got, tc.want)
+		}
 	}
 }
 

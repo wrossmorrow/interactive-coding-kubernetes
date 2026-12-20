@@ -266,6 +266,13 @@ type Server struct {
 	// workflow stays the only dispatcher (unchanged behavior).
 	tasksAutoUnblock bool
 
+	// unblockPostBackoffs are the pauses between the inline /solve post
+	// attempts of dispatchUnblockedTask (issue #743 review): the hook
+	// fires only on the one-shot done transition, so a transient GitHub
+	// failure must be retried in-request rather than stranding the queued
+	// dependent. Default defaultTaskUnblockPostBackoffs; tests shorten it.
+	unblockPostBackoffs []time.Duration
+
 	// provisionTimeout bounds the request-detached spawn of a newly
 	// created session (defaultProvisionTimeout unless overridden).
 	provisionTimeout time.Duration
@@ -498,6 +505,7 @@ func NewServer(cfg Config) *Server {
 		mcpTokens:                normalizeMCPTokens(cfg.MCPTokens),
 		tasks:                    cfg.Tasks,
 		tasksAutoUnblock:         cfg.TasksAutoUnblock,
+		unblockPostBackoffs:      defaultTaskUnblockPostBackoffs,
 		allowedHosts:             hosts,
 		tokens:                   tm,
 		public:                   public,

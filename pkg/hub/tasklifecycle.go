@@ -45,7 +45,12 @@ import (
 // abandoned task is never resurrected. Fail-open: a store failure is logged
 // and skipped, never propagated — the close detection itself (webhook
 // cache, poll sweep) must not fail on the task bookkeeping.
-func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNumber int) {
+//
+// stateReason is the closed issue's GitHub state_reason ("" when unknown):
+// the done transition fires for ANY close (the issue did close), but the
+// #733 auto-unblock consequence is gated on state_reason == completed
+// (issueCloseSatisfiedDependencies) — see there for the decision.
+func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNumber int, stateReason string) {
 	if s == nil || s.tasks == nil {
 		return
 	}
@@ -83,8 +88,31 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 		// Auto-unblock hook (issue #733, flag-gated by cfg.TasksAutoUnblock):
 		// a done task may unblock queued dependents. Runs on the actual
 		// transition only — repeat close signals above return updated == nil.
-		s.unblockDependentsOnDone(ctx, updated)
+		// Gated on the close reason (issue #743 review): only a
+		// state_reason == completed close satisfies the dependency, matching
+		// the agent-chain-issues.yml workflow this hook supersedes — a
+		// not_planned/duplicate close still marks the task done, but must
+		// not autonomously dispatch /solve against a rejected dependency.
+		if issueCloseSatisfiedDependencies(stateReason) {
+			s.unblockDependentsOnDone(ctx, updated)
+		} else {
+			log.Printf("task lifecycle: task %s closed as %q (not \"completed\"); dependents not auto-unblocked (chain-workflow state_reason gate)", task.ID, strings.TrimSpace(stateReason))
+		}
 	}
+}
+
+// issueCloseSatisfiedDependencies reports whether a closed issue's
+// state_reason satisfies its dependents' dependencies for the #733
+// auto-unblock. Gated on "completed" — the same gate the external chain
+// workflow (.github/workflows/agent-chain-issues.yml) applies before
+// dispatching /solve — so flipping --tasks-auto-unblock preserves the
+// workflow's semantics instead of silently widening them: a blocker closed
+// as "not_planned" (won't fix) or "duplicate" delivers no work, and its
+// dependents must not be autonomously dispatched atop a rejected or
+// abandoned dependency; they stay queued for the human/workflow decision.
+// Fail-closed: an empty or unrecognized reason does not satisfy.
+func issueCloseSatisfiedDependencies(stateReason string) bool {
+	return strings.EqualFold(strings.TrimSpace(stateReason), "completed")
 }
 
 // resolveTaskIDForIssue resolves (repo, issueNumber) to its task via the

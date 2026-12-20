@@ -294,12 +294,13 @@ func (g *GitHubBoardFetcher) FetchReviews(ctx context.Context, repo string, pr i
 func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue int, etag string) (*IssueInfo, string, bool, error) {
 	u := fmt.Sprintf("%s/repos/%s/issues/%d", g.baseURL(), repo, issue)
 	var raw struct {
-		Number    int    `json:"number"`
-		Title     string `json:"title"`
-		State     string `json:"state"`
-		ClosedAt  string `json:"closed_at"`
-		UpdatedAt string `json:"updated_at"`
-		Labels    []struct {
+		Number      int    `json:"number"`
+		Title       string `json:"title"`
+		State       string `json:"state"`
+		StateReason string `json:"state_reason"`
+		ClosedAt    string `json:"closed_at"`
+		UpdatedAt   string `json:"updated_at"`
+		Labels      []struct {
 			Name string `json:"name"`
 		} `json:"labels"`
 		HTMLURL string `json:"html_url"`
@@ -319,14 +320,15 @@ func (g *GitHubBoardFetcher) FetchIssue(ctx context.Context, repo string, issue 
 		}
 	}
 	return &IssueInfo{
-		Number:    raw.Number,
-		Title:     raw.Title,
-		State:     raw.State,
-		ClosedAt:  raw.ClosedAt,
-		UpdatedAt: raw.UpdatedAt,
-		Labels:    labels,
-		HTMLURL:   raw.HTMLURL,
-		DependsOn: parseIssueDependencies(raw.Body),
+		Number:      raw.Number,
+		Title:       raw.Title,
+		State:       raw.State,
+		StateReason: raw.StateReason,
+		ClosedAt:    raw.ClosedAt,
+		UpdatedAt:   raw.UpdatedAt,
+		Labels:      labels,
+		HTMLURL:     raw.HTMLURL,
+		DependsOn:   parseIssueDependencies(raw.Body),
 	}, newETag, false, nil
 }
 

@@ -5,10 +5,12 @@ package hub
 // /solve dispatched exactly once — including when two blockers' closes land
 // concurrently (claim-first CAS), while unfinished blockers keep them
 // queued, abandoned blockers count as satisfied, a store error on the
-// dependency check fails CLOSED (no dispatch on unknown state), a failed
-// /solve post reverts the claim (even on a canceled request ctx, against
-// a ctx-aware store), the ledger write survives a post-success cancel, and
-// the flag off is a no-op.
+// dependency check fails CLOSED (no dispatch on unknown state), the inline
+// post retry rides out a transient failure and canceled deliveries (on a
+// request-detached ctx, against a ctx-aware store), an exhausted retry
+// loop reverts the claim (and never records the ledger solve flag), a
+// close with state_reason != completed never dispatches (the
+// agent-chain-issues.yml gate, #743 review), and the flag off is a no-op.
 
 import (
 	"context"
@@ -18,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -50,6 +53,8 @@ func unblockFixture(t *testing.T, flagOn bool) (*Server, *TaskWatcher, *pruneFak
 	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
 	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
 	srv.tasksAutoUnblock = flagOn
+	// Keep the inline post retry fast in tests (default is ~1.25s spread).
+	srv.unblockPostBackoffs = []time.Duration{time.Millisecond}
 	seedTaskSession(t, store, "sess-unblock")
 	seedUnblockTask(t, tasks, "task-blocker", "sess-unblock", "Blocker", 9, state.TaskStatusSolving)
 	seedUnblockTask(t, tasks, "task-dep", "sess-unblock", "Dep", 2, state.TaskStatusQueued)
@@ -115,7 +120,7 @@ func TestAutoUnblockDispatchesExactlyOnceAcrossSeams(t *testing.T) {
 	}
 
 	// Poll observes the same close: no second dispatch.
-	fetcher.issues["o/r#9"] = &IssueInfo{Number: 9, State: "closed", Title: "Blocker"}
+	fetcher.issues["o/r#9"] = &IssueInfo{Number: 9, State: "closed", StateReason: "completed", Title: "Blocker"}
 	w.fetchIssue(ctx, "o/r", 9)
 	if got := unblockComments(t, gh, 2); len(got) != 1 {
 		t.Fatalf("comments on issue #2 after poll seam = %v, want still exactly one", got)
@@ -276,22 +281,24 @@ func TestAutoUnblockConcurrentBlockerClosesDispatchOnce(t *testing.T) {
 }
 
 // TestAutoUnblockRevertsToQueuedOnPostFailure: the dispatch claim (queued →
-// solving) happens BEFORE the /solve post; when the post fails, the claim
-// is best-effort reverted to queued so a later observation can retry — the
-// task must not be left stuck in solving with no dispatch, and no ledger
-// solve flag may be recorded for a post that never landed.
+// solving) happens BEFORE the /solve post; when every inline retry of the
+// post fails, the claim is reverted to queued (the STRANDED log is the
+// operator's re-trigger signal), and no ledger solve flag may be recorded
+// for a post that never landed.
 func TestAutoUnblockRevertsToQueuedOnPostFailure(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	srv, w, _, gh, tasks := unblockFixture(t, true)
-	gh.commentErrs = 1 // the /solve comment POST fails once (500)
+	// Fail more comment POSTs than the retry loop attempts (1 + backoffs):
+	// every attempt fails, so the claim reverts instead of dispatching.
+	gh.commentErrs = 10
 
 	w.webhookIssue(ctx, closedIssueWebhook(9))
 	if got := lifecycleStatus(t, tasks, "task-blocker"); got != state.TaskStatusDone {
 		t.Fatalf("blocker status = %q, want done", got)
 	}
 	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusQueued {
-		t.Fatalf("dependent status after failed /solve post = %q, want queued (claim reverted for retry)", got)
+		t.Fatalf("dependent status after failed /solve post = %q, want queued (claim reverted; STRANDED log is the re-trigger signal)", got)
 	}
 	if got := unblockComments(t, gh, 2); len(got) != 0 {
 		t.Fatalf("comments on issue #2 after a failed post = %v, want none", got)
@@ -369,6 +376,7 @@ func unblockCancelFixture(t *testing.T, onComment func(phase string)) (*Server, 
 	})
 	srv, store, tasks := newTaskSubmitServer(t, wrapped)
 	srv.tasksAutoUnblock = true
+	srv.unblockPostBackoffs = []time.Duration{time.Millisecond}
 	srv.tasks = cancelStrictTaskStore{tasks}
 	seedTaskSession(t, store, "sess-unblock")
 	seedUnblockTask(t, tasks, "task-blocker", "sess-unblock", "Blocker", 9, state.TaskStatusSolving)
@@ -388,16 +396,17 @@ func TestAutoUnblockRevertsClaimDespiteRequestContextCancel(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// The /solve POST fails (deterministically, like a slow-API 500) and
-	// the delivery ctx is canceled before the fake returns its response,
-	// so the hub observes a canceled request ctx by the time the revert
-	// runs — the revert must still land on the detached ctx.
+	// The /solve POST fails on every attempt (deterministically, like a
+	// persistently slow-API 500) and the delivery ctx is canceled before
+	// the fake returns its response, so the hub observes a canceled request
+	// ctx by the time the retry loop and revert run — the revert must still
+	// land on the detached ctx.
 	_, w, gh, tasks := unblockCancelFixture(t, func(phase string) {
 		if phase == "post" {
 			cancel()
 		}
 	})
-	gh.commentErrs = 1 // the /solve comment POST fails with a 500
+	gh.commentErrs = 10 // every /solve attempt fails (500)
 
 	w.webhookIssue(ctx, closedIssueWebhook(9))
 	if got := lifecycleStatus(t, tasks, "task-blocker"); got != state.TaskStatusDone {
@@ -490,5 +499,132 @@ func TestAutoUnblockFailsClosedOnDependencyStoreError(t *testing.T) {
 	}
 	if got := unblockComments(t, gh, 2); len(got) != 1 || got[0] != "/solve" {
 		t.Fatalf("comments on issue #2 after recovery = %v, want exactly one /solve", got)
+	}
+}
+
+// TestAutoUnblockRetriesPostInlineOnTransientFailure pins the #743-review
+// fix: the hook fires only on the one-shot done transition, so a transient
+// GitHub failure must be retried in-request rather than stranding the
+// queued dependent. The first /solve POST fails (500); the retry loop's
+// second attempt lands — the dependent ends solving with exactly one
+// comment and the ledger solve flag.
+func TestAutoUnblockRetriesPostInlineOnTransientFailure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, w, _, gh, tasks := unblockFixture(t, true)
+	gh.commentErrs = 1 // first attempt 500; the inline retry lands
+
+	w.webhookIssue(ctx, closedIssueWebhook(9))
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusSolving {
+		t.Fatalf("dependent status after transient post failures = %q, want solving (inline retry)", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 1 || got[0] != "/solve" {
+		t.Fatalf("comments on issue #2 = %v, want exactly one /solve", got)
+	}
+	var found bool
+	for _, d := range loadUnblockMeta(t, srv).SubmittedDrafts {
+		if d.IssueNumber == 2 && d.SolveDispatched {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("ledger entry for issue #2 missing SolveDispatched after retried post")
+	}
+}
+
+// TestAutoUnblockPostRetrySurvivesRequestContextCancel: the retry loop
+// rides a request-DETACHED ctx — a delivery canceled mid-dispatch (the
+// fake cancels around the first, failing post) must not abort the retries:
+// a canceled webhook delivery is exactly the transient failure the loop
+// exists to absorb, so the second attempt still lands and the dependent
+// dispatches despite the dead request ctx.
+func TestAutoUnblockPostRetrySurvivesRequestContextCancel(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, w, gh, tasks := unblockCancelFixture(t, func(phase string) {
+		if phase == "post" {
+			cancel()
+		}
+	})
+	gh.commentErrs = 1 // first attempt fails; the delivery dies around it
+
+	w.webhookIssue(ctx, closedIssueWebhook(9))
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusSolving {
+		t.Fatalf("dependent status after canceled delivery = %q, want solving (retried on detached ctx)", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 1 || got[0] != "/solve" {
+		t.Fatalf("comments on issue #2 = %v, want exactly one /solve", got)
+	}
+}
+
+// TestAutoUnblockNotPlannedCloseDoesNotDispatch pins the #743-review gate:
+// a blocker closed as "not_planned" still flips the task done (the issue
+// did close), but the auto-unblock does NOT dispatch its dependents —
+// parity with the agent-chain-issues.yml workflow's state_reason gate, so
+// flipping --tasks-auto-unblock never authorizes work on a rejected or
+// abandoned dependency.
+func TestAutoUnblockNotPlannedCloseDoesNotDispatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, reason := range []string{"not_planned", "duplicate", ""} {
+		t.Run("state_reason="+reason, func(t *testing.T) {
+			t.Parallel()
+			_, w, _, gh, tasks := unblockFixture(t, true)
+			closed := closedIssueWebhook(9)
+			closed.StateReason = reason
+			w.webhookIssue(ctx, closed)
+			if got := lifecycleStatus(t, tasks, "task-blocker"); got != state.TaskStatusDone {
+				t.Fatalf("blocker status = %q, want done (the close still completes the task)", got)
+			}
+			if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusQueued {
+				t.Fatalf("dependent status on %q close = %q, want queued (gate holds)", reason, got)
+			}
+			if got := unblockComments(t, gh, 2); len(got) != 0 {
+				t.Fatalf("comments on issue #2 on %q close = %v, want none", reason, got)
+			}
+		})
+	}
+}
+
+// TestAutoUnblockPollSeamHonorsStateReason: the poll fetch carries
+// state_reason through IssueInfo (board_fetcher parses it), so the poll
+// detection seam applies the same gate: a poll-observed completed close
+// dispatches the dependent, a poll-observed not_planned close does not.
+func TestAutoUnblockPollSeamHonorsStateReason(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		reason     string
+		wantStatus state.TaskStatus
+		wantSolve  bool
+	}{
+		{"completed close dispatches", "completed", state.TaskStatusSolving, true},
+		{"not_planned close does not", "not_planned", state.TaskStatusQueued, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, w, fetcher, gh, tasks := unblockFixture(t, true)
+			fetcher.issues["o/r#9"] = &IssueInfo{Number: 9, State: "open", Title: "Blocker"}
+			w.fetchIssue(ctx, "o/r", 9)
+
+			fetcher.issues["o/r#9"] = &IssueInfo{Number: 9, State: "closed", StateReason: tc.reason, Title: "Blocker"}
+			w.fetchIssue(ctx, "o/r", 9)
+			if got := lifecycleStatus(t, tasks, "task-blocker"); got != state.TaskStatusDone {
+				t.Fatalf("blocker status = %q, want done", got)
+			}
+			if got := lifecycleStatus(t, tasks, "task-dep"); got != tc.wantStatus {
+				t.Fatalf("dependent status on poll %q close = %q, want %q", tc.reason, got, tc.wantStatus)
+			}
+			got := unblockComments(t, gh, 2)
+			if tc.wantSolve {
+				if len(got) != 1 || got[0] != "/solve" {
+					t.Fatalf("comments on issue #2 = %v, want exactly one /solve", got)
+				}
+			} else if len(got) != 0 {
+				t.Fatalf("comments on issue #2 on %q close = %v, want none", tc.reason, got)
+			}
+		})
 	}
 }
