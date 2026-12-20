@@ -319,7 +319,7 @@ const BOARD_SORT_OPTIONS = [
 ];
 const BOARD_SORT_IDS = new Set(BOARD_SORT_OPTIONS.map((f) => f.id));
 
-function loadBoardFilters() {
+function boardFiltersFromStore() {
   const raw = store.get("boardFilters", null) || {};
   return {
     state: raw && BOARD_STATE_IDS.has(raw.state) ? raw.state : "all",
@@ -329,8 +329,63 @@ function loadBoardFilters() {
   };
 }
 
+function loadBoardFilters() {
+  const filters = boardFiltersFromStore();
+  // Issue #757: query params on a boot-time #factory?… deep link override the
+  // persisted filters; omitted or invalid params keep the localStorage/
+  // default values above.
+  const parsed = parseViewHash(location.hash || "");
+  if (parsed.view === VIEWS.FACTORY) {
+    if (BOARD_STATE_IDS.has(parsed.params.state)) filters.state = parsed.params.state;
+    if (typeof parsed.params.repo === "string" && parsed.params.repo !== "") filters.repo = parsed.params.repo;
+    if (typeof parsed.params.q === "string") filters.search = parsed.params.q;
+    if (BOARD_SORT_IDS.has(parsed.params.sort)) filters.sort = parsed.params.sort;
+  }
+  return filters;
+}
+
 let boardFilters = loadBoardFilters();
-function saveBoardFilters() { store.set("boardFilters", boardFilters); }
+// factoryFilterParams: this view's shareable URL params (issue #757) — the
+// filter search maps to the "q" param.
+function factoryFilterParams() {
+  return { repo: boardFilters.repo, state: boardFilters.state, sort: boardFilters.sort, q: boardFilters.search };
+}
+function saveBoardFilters() {
+  store.set("boardFilters", boardFilters);
+  // Issue #757: mirror the filters into #factory?… via history.replaceState
+  // (no Back-button spam); localStorage stays the persistence source.
+  syncViewHash(VIEWS.FACTORY, factoryFilterParams());
+}
+
+// applyFactoryHashParams (issue #757): re-apply a same-view hashchange's query
+// params (Back/Forward between filter states, edited URL) to the board
+// filters; omitted params fall back to localStorage/defaults. A state/repo
+// (server-side) change resets pagination and re-fetches page 1, mirroring the
+// selects' change handlers; sort/search re-render client-side only.
+function applyFactoryHashParams(params) {
+  const next = loadBoardFilters();
+  if (BOARD_STATE_IDS.has(params.state)) next.state = params.state;
+  if (typeof params.repo === "string" && params.repo !== "") next.repo = params.repo;
+  if (typeof params.q === "string") next.search = params.q;
+  if (BOARD_SORT_IDS.has(params.sort)) next.sort = params.sort;
+  if (next.state === boardFilters.state && next.repo === boardFilters.repo && next.search === boardFilters.search && next.sort === boardFilters.sort) return;
+  const serverChanged = next.state !== boardFilters.state || next.repo !== boardFilters.repo;
+  boardFilters = next;
+  saveBoardFilters();
+  // Reflect the applied filters in the mounted chrome; when the chrome is not
+  // mounted yet, mount reads boardFilters directly.
+  if (boardStateSel) boardStateSel.value = next.state;
+  if (boardRepoSel) boardRepoSel.value = next.repo;
+  if (boardSortSel) boardSortSel.value = next.sort;
+  if (boardSearchInput) boardSearchInput.value = next.search;
+  if (serverChanged) {
+    resetBoardPagination();
+    applyBoardFilters();
+    void loadBoard();
+  } else {
+    applyBoardFilters();
+  }
+}
 function boardFiltersActive() {
   return boardFilters.state !== "all" || boardFilters.repo !== "all" || boardFilters.search.trim() !== "" || boardFilters.sort !== "default";
 }
@@ -1690,15 +1745,20 @@ function openCardDetail(card) {
   applyBoardTaskHash();
 }
 
-// Back to the board list: clear the #task/ hash, re-render the list, and
-// restore the captured #board scrollTop. boardFilters is untouched.
+// Back to the board list: restore the current view's canonical hash (issue
+// #757 — with its current filter params, never a bare "#" or a stale
+// "#s/<id>" fragment), re-render the list, and restore the captured #board
+// scrollTop. boardFilters is untouched.
 function closeCardDetail() {
   if (!boardDetailOpen) return;
   const scrollTop = boardDetailScroll;
   boardDetailOpen = false;
   boardDetailKey = null;
   boardDetailCard = null;
-  if ((location.hash || "").startsWith("#task/")) location.hash = "";
+  if ((location.hash || "").startsWith("#task/")) {
+    const v = currentView() === VIEWS.FLOW ? VIEWS.FLOW : VIEWS.FACTORY;
+    location.hash = formatViewHash(v, v === VIEWS.FLOW ? flowFilterParams() : factoryFilterParams());
+  }
   renderActiveBoardView(lastBoardData);
   const box = boardDetailBox();
   if (box) box.scrollTop = scrollTop;

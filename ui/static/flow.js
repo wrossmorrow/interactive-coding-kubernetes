@@ -908,6 +908,56 @@ const flowState = { repo: "all", win: "5", sort: "asc", ...( (() => {
 if (typeof flowState.win !== "string" || !["5", "10", "All"].includes(flowState.win)) flowState.win = "5";
 if (typeof flowState.sort !== "string" || !["asc", "desc"].includes(flowState.sort)) flowState.sort = "asc";
 if (typeof flowState.repo !== "string") flowState.repo = "all";
+// Issue #757: query params on a boot-time #flow?… deep link override the
+// persisted state; omitted or invalid params keep the localStorage/defaults.
+{
+  const parsed = parseViewHash(location.hash || "");
+  if (parsed.view === VIEWS.FLOW) {
+    if (typeof parsed.params.repo === "string" && parsed.params.repo !== "") flowState.repo = parsed.params.repo;
+    if (["5", "10", "All"].includes(parsed.params.win)) flowState.win = parsed.params.win;
+    if (["asc", "desc"].includes(parsed.params.sort)) flowState.sort = parsed.params.sort;
+  }
+}
+
+// flowFilterParams / saveFlowState (issue #757): one persistence + URL-sync
+// path for the Flow filter state — every mutation goes through saveFlowState,
+// so #flow?… mirrors the current filters via history.replaceState (no
+// Back-button spam) while localStorage stays the persistence source.
+function flowFilterParams() {
+  return { repo: flowState.repo, win: flowState.win, sort: flowState.sort };
+}
+function saveFlowState() {
+  store.set("flowState", flowFilterParams());
+  syncViewHash(VIEWS.FLOW, flowFilterParams());
+}
+
+// applyFlowHashParams (issue #757): re-apply a same-view hashchange's query
+// params (Back/Forward between filter states, edited URL) to the flow state;
+// omitted params fall back to localStorage/defaults. A repo change re-fetches
+// (server-side, issue #711); window/sort only re-render.
+function applyFlowHashParams(params) {
+  const raw = store.get("flowState", null) || {};
+  const next = {
+    repo: typeof raw.repo === "string" ? raw.repo : "all",
+    win: ["5", "10", "All"].includes(raw.win) ? raw.win : "5",
+    sort: ["asc", "desc"].includes(raw.sort) ? raw.sort : "asc",
+  };
+  if (typeof params.repo === "string" && params.repo !== "") next.repo = params.repo;
+  if (["5", "10", "All"].includes(params.win)) next.win = params.win;
+  if (["asc", "desc"].includes(params.sort)) next.sort = params.sort;
+  if (next.repo === flowState.repo && next.win === flowState.win && next.sort === flowState.sort) return;
+  const repoChanged = next.repo !== flowState.repo;
+  flowState.repo = next.repo;
+  flowState.win = next.win;
+  flowState.sort = next.sort;
+  saveFlowState();
+  if (flowRepoSel) flowRepoSel.value = next.repo;
+  if (flowWinSel) flowWinSel.value = next.win;
+  if (flowSortSel) flowSortSel.value = next.sort;
+  flowScrollToLatest = true;
+  if (repoChanged) void loadBoard();
+  else renderFlow(lastBoardData);
+}
 
 // Auto-scroll-to-latest flag (issue #330): true on first render and after a
 // release-window or sort change; consumed by the next renderFlow so SSE/board
@@ -1122,7 +1172,7 @@ function mountFlowChrome(box) {
     const prevRepo = flowState.repo;
     const nextRepo = flowRepoSel.value;
     flowState.repo = nextRepo;
-    store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
+    saveFlowState();
     void loadBoard({
       onFailOpen: () => {
         // Issue #716 review: the repo-switch fetch failed open on a mounted
@@ -1132,7 +1182,7 @@ function mountFlowChrome(box) {
         // select/state/canvas diverged.
         if (flowState.repo !== nextRepo) return;
         flowState.repo = prevRepo;
-        store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
+        saveFlowState();
         if (flowRepoSel) flowRepoSel.value = prevRepo;
         toast(`Repo switch failed — staying on the previous repo (not "${nextRepo}").`, "error");
       },
@@ -1148,7 +1198,7 @@ function mountFlowChrome(box) {
   flowWinSel.value = flowState.win;
   flowWinSel.onchange = () => {
     flowState.win = flowWinSel.value;
-    store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
+    saveFlowState();
     flowScrollToLatest = true; // new window → guide the eye to the newest edge
     renderFlow(lastBoardData);
   };
@@ -1162,7 +1212,7 @@ function mountFlowChrome(box) {
   flowSortSel.value = flowState.sort;
   flowSortSel.onchange = () => {
     flowState.sort = flowSortSel.value;
-    store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
+    saveFlowState();
     flowScrollToLatest = true; // new stack order → land on the newest end
     renderFlow(lastBoardData);
   };
@@ -1215,7 +1265,7 @@ function syncFlowChrome(allCards, data) {
   // cannot trip the guard.
   if (flowState.repo !== "all" && repos.length && !repos.includes(flowState.repo)) {
     flowState.repo = "all";
-    store.set("flowState", { repo: flowState.repo, win: flowState.win, sort: flowState.sort });
+    saveFlowState();
   }
   // Issue #711 review (older-hub fallback): repo= is server-side, so a
   // payload without data.repos only carries the selected repo — rebuild the
