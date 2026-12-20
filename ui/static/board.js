@@ -721,17 +721,28 @@ function taskChipForSession(s) {
   return null;
 }
 
-// taskChipForCard: the task a Flow issue/PR node shows for a card — the
-// first linked session's task row, else the card planner's chosen task.
+// taskChipForCard: the task a Flow issue node shows for a card — the first
+// linked session's task row, else (only for unsubmitted planner-only cards)
+// the card planner's chosen task.
 function taskChipForCard(card) {
   const sessions = card && Array.isArray(card.sessions) ? card.sessions : [];
   for (const s of sessions) {
     const tid = String((s && s.task_id) || "").trim();
     if (tid && taskRowById.has(tid)) return taskRowById.get(tid);
   }
-  for (const p of plannerSessionsOfCard(card)) {
-    const t = plannerTaskChipFor(p);
-    if (t) return t;
+  // Issue #751: the planner fallback is reserved for unsubmitted, planner-
+  // only cards. A card that already carries an issue/PR number must not
+  // inherit a sibling task's status from a shared planner summary — a
+  // planner session's task summary is shared by every draft it produced,
+  // so a queued sibling issue would otherwise bleed its sibling task's
+  // in_review/done status even though its own task has no solve session.
+  const hasIssue = (card && card.issue && card.issue.number) || (card && card.issue_number);
+  const hasPr = (card && card.pr && card.pr.number) || (card && card.pr_number);
+  if (!hasIssue && !hasPr) {
+    for (const p of plannerSessionsOfCard(card)) {
+      const t = plannerTaskChipFor(p);
+      if (t) return t;
+    }
   }
   return null;
 }

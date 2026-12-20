@@ -57,6 +57,38 @@ const flowCardPR = (card) => {
   return n > 0 ? { number: n, title: "", state: "open", merged: false, merged_at: "", html_url: "" } : null;
 };
 
+// Issue #751: build-time task-chip gating. flowDagSignature fingerprints
+// n.task.id:n.task.status, so the gate must decide at build time whether a
+// pill will render — only set n.task when the chip actually paints, so no
+// repaint is missed and no phantom diff remains when a pill is dropped.
+
+// Issue node: the card's task chip unless it is a released-band `done` row —
+// dropping the pill keeps `Issue #NNN` from truncating next to the run badge
+// + done chip. The Unreleased band (epoch -1) always keeps it.
+const flowIssueTaskChip = (card, epoch) => {
+  const t = taskChipForCard(card);
+  if (!t) return null;
+  return String(t.status) === "done" && epoch !== -1 ? null : t;
+};
+
+// Planner node: the pill only while the planner still has an unsubmitted
+// draft — once every draft is submitted/shipped the chip adds no signal.
+// Scan the planner's rows directly for a draft: plannerTaskChipFor prefers
+// the linked (already-submitted) task, which would hide the draft signal in
+// the normal multi-draft flow (one draft submitted + another still draft).
+const flowPlannerTaskChip = (session) => {
+  const rows = taskSummaryTasks.get(String((session && session.session_id) || ""));
+  if (!Array.isArray(rows)) return null;
+  // Cross-repo guard matching plannerTaskChipFor: a task row from another
+  // repo is never this planner's draft.
+  const sessRepo = String((session && session.repo) || "").trim().toLowerCase();
+  return rows.find((t) => {
+    if (!t || String(t.status) !== "draft") return false;
+    const tRepo = String(t.repo || "").trim().toLowerCase();
+    return !(sessRepo && tRepo && tRepo !== sessRepo);
+  }) || null;
+};
+
 // flowDeployTone: display tone ("ok" | "warn" | "bad" | "dim") for one
 // deployment summary, color-coded by the live health when observed
 // (healthy → ok, progressing → warn, degraded → bad), else by the stored
@@ -312,9 +344,10 @@ function buildFlowDAG(boardData, repo, opts) {
           timestamp: String(issue.updated_at || issue.closed_at || "").trim(),
           cardKey: cardKey(c), sessionId: null, url: String(issue.html_url || "").trim(),
           badge: flowRunsBadge(c), _num: Number(issue.number) || 0,
-          // Issue #734: TaskStore lifecycle chip (resolved from the shared
-          // task-summary cache; updates flow through the DAG signature).
-          task: taskChipForCard(c),
+          // Issue #734/#751: TaskStore lifecycle chip (resolved from the shared
+          // task-summary cache; updates flow through the DAG signature) —
+          // dropped on released `done` rows, kept on the Unreleased band.
+          task: flowIssueTaskChip(c, where.epoch),
         });
         issueNodes.set(id, issueNode);
       }
@@ -330,7 +363,8 @@ function buildFlowDAG(boardData, repo, opts) {
           timestamp: String(pr.merged_at || "").trim(),
           cardKey: cardKey(c), sessionId: null, url: String(pr.html_url || "").trim(),
           badge: flowRunsBadge(c), _num: Number(pr.number) || 0,
-          task: taskChipForCard(c), // issue #734: same chip as the issue node
+          // Issue #751: no task chip here — the PR's own dot + run badge
+          // carry the state, and the linked Issue node shows the task chip.
         });
         prNodes.set(id, true);
       }
@@ -436,7 +470,7 @@ function buildFlowDAG(boardData, repo, opts) {
         title: String(s.session_name || "").trim() || "Planner session (unsubmitted draft)",
         status: st, timestamp: String(s.updated_at || s.started_at || "").trim(),
         cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
-        task: plannerTaskChipFor(s), // issue #734: unsubmitted-draft / linked-issue chip
+        task: flowPlannerTaskChip(s), // issue #734/#751: draft chip while a draft is unsubmitted
       });
       continue;
     }
@@ -457,7 +491,7 @@ function buildFlowDAG(boardData, repo, opts) {
       title: String(s.session_name || "").trim() || "Planner session",
       status: String(s.status || ""), timestamp: String(s.updated_at || s.started_at || "").trim(),
       cardKey: cardKey(c), sessionId: sid, url: "", badge: "", _num: 0,
-      task: plannerTaskChipFor(s), // issue #734: linked-issue / draft chip
+      task: flowPlannerTaskChip(s), // issue #734/#751: draft chip while a draft is unsubmitted
     });
     for (const n of kept) addEdge(node.id, `issue:${n}`, "planner_to_issue");
   }
