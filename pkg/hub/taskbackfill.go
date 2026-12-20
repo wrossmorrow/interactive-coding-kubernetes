@@ -130,18 +130,23 @@ func BackfillLegacyTasks(ctx context.Context, stateStore state.SessionStateStore
 	// PRNumber) pairs the hub auto-linked (PRAutoLinked); a PR whose branch
 	// was renamed and body carries no closing keyword stitches nowhere, so
 	// the session metadata is the second stitch source (mirroring
-	// resolveTaskForPR's fallback). First (repo, issue) wins per sorted
-	// session order for determinism.
-	sessionPRs := map[repoIssueKey]int{}
+	// resolveTaskForPR's fallback). Every session-linked PR accumulates per
+	// (repo, issue) — two solve attempts on one issue may link two PRs and
+	// the merged one may be the later session's — deduped and sorted for
+	// determinism.
+	sessionPRs := map[repoIssueKey][]int{}
 	for _, meta := range metas {
 		repo := strings.TrimSpace(meta.Repo)
 		if repo == "" || meta.IssueNumber <= 0 || meta.PRNumber <= 0 {
 			continue
 		}
 		key := repoIssueKey{repo, meta.IssueNumber}
-		if _, ok := sessionPRs[key]; !ok {
-			sessionPRs[key] = meta.PRNumber
+		if !containsInt(sessionPRs[key], meta.PRNumber) {
+			sessionPRs[key] = append(sessionPRs[key], meta.PRNumber)
 		}
+	}
+	for _, nums := range sessionPRs {
+		sort.Ints(nums)
 	}
 	// Ledger titles: planner-sourced issues carry their SubmittedDrafts
 	// title (the board cache may not); first writer per (repo, issue) wins
@@ -419,11 +424,12 @@ type backfillDraftTitle struct {
 // importIssueKeyed plans and creates the Task row for one legacy
 // (repo, number) issue pair, following the issue #742 status mapping:
 //
-//   - done when the board cache says the issue is closed, or a stitched PR
+//   - done when the board cache says the issue is closed, or a linked PR
 //     is merged (the issue's work demonstrably shipped);
-//   - in_review when a stitched PR exists but the issue is still open —
-//     with ExternalRef.PRNumber recorded, mirroring the pr_opened
-//     lifecycle transition;
+//   - in_review when a linked PR exists (stitched or session-derived,
+//     cached or not) but the issue is still open and no linked PR is
+//     cached as merged — with ExternalRef.PRNumber recorded, mirroring the
+//     pr_opened lifecycle transition;
 //   - done as the fallback per the operational assumption that all legacy
 //     issues are closed (the "closed, not planned" handful is hand-UPDATEd
 //     afterwards; re-runs never overwrite).
@@ -436,7 +442,7 @@ func importIssueKeyed(
 	issues map[repoIssueKey]state.IssueCacheRecord,
 	prs map[repoIssueKey]backfillPRInfo,
 	stitched map[repoIssueKey][]int,
-	sessionPRs map[repoIssueKey]int,
+	sessionPRs map[repoIssueKey][]int,
 	draftTitles map[repoIssueKey]backfillDraftTitle,
 	key repoIssueKey,
 	meta sessions.Metadata,
@@ -448,14 +454,17 @@ func importIssueKeyed(
 	// PR linkage: the cache stitch first, the session-derived link second.
 	var prNumbers []int
 	prNumbers = append(prNumbers, stitched[key]...)
-	if n, ok := sessionPRs[key]; ok && !containsInt(prNumbers, n) {
-		prNumbers = append(prNumbers, n)
+	for _, n := range sessionPRs[key] {
+		if !containsInt(prNumbers, n) {
+			prNumbers = append(prNumbers, n)
+		}
 	}
 	sort.Ints(prNumbers)
 	// When several PRs link to the same issue, prefer a cached merged one
 	// for the status/timestamp decision (a merged linked PR means done);
 	// otherwise keep the lowest-numbered cached PR. If none are cached,
-	// prNumber falls back to the lowest linked number for reporting only.
+	// prNumber falls back to the lowest linked number for status/ref
+	// reporting (an uncached linked PR still counts as linkage).
 	var prInfo *backfillPRInfo
 	var prNumber int
 	for _, n := range prNumbers {
@@ -477,8 +486,11 @@ func importIssueKeyed(
 	if !issueClosed && prMerged {
 		ts = prInfo.mergedAt
 	}
-	if !issueClosed && !prMerged && prInfo != nil {
-		// Stitched PR exists but the issue is open: in_review + PRNumber.
+	if !issueClosed && !prMerged && prNumber > 0 {
+		// A linked PR exists (cached or session-derived) but the issue is
+		// open and nothing linked is cached as merged: in_review + PRNumber.
+		// This covers the uncached-PR case too — a known-open issue with a
+		// known linked PR must not fall through to the done fallback.
 		status = state.TaskStatusInReview
 	}
 	if ts.IsZero() {
@@ -502,7 +514,7 @@ func importIssueKeyed(
 
 	url := issueHTMLURL(key, issueRec)
 	ref := &state.TaskExternalRef{Provider: backfillTaskProvider, Number: key.number, URL: url}
-	if prInfo != nil && prNumber > 0 {
+	if prNumber > 0 {
 		ref.PRNumber = prNumber
 	}
 	t := &state.Task{
@@ -518,10 +530,10 @@ func importIssueKeyed(
 	}
 	importTask(key, t)
 	if ref.PRNumber == 0 {
-		// Merged-PR auto-unlink blind spot: the session's PRNumber may have
-		// been cleared after a merge, and the board cache cannot map a PR
-		// back to an issue without a stitch — report the missing linkage
-		// instead of guessing it.
+		// No PR linkage at all (prNumbers empty): Merged-PR auto-unlink
+		// blind spot — the session's PRNumber may have been cleared after a
+		// merge, and the board cache cannot map a PR back to an issue without
+		// a stitch — report the missing linkage instead of guessing it.
 		rep.Gaps = append(rep.Gaps, fmt.Sprintf("issue %s#%d: no PR linkage observed (possible merged-PR auto-unlink blind spot)", key.repo, key.number))
 	}
 }

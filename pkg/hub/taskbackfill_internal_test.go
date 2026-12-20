@@ -512,6 +512,76 @@ func TestBackfillLegacyTasksMultiPRPrefersMerged(t *testing.T) {
 	}
 }
 
+func TestBackfillLegacyTasksSessionPRsAllFeedMergedCheck(t *testing.T) {
+	t.Parallel()
+	f := newBackfillFixture(t)
+	// Two solve attempts on the same open issue: session A links PR 100
+	// (still open), session B links PR 101 (merged). Neither PR stitches
+	// (renamed branch, no closing keyword). All session-linked PRs must
+	// feed the merged check: the later session's merged PR wins, so the
+	// task is done with the merged PR's timestamp — not in_review from the
+	// lower-numbered open PR.
+	f.seedIssue(t, "o/r", 12, "open", "Still open", "", "")
+	f.seedPR(t, "o/r", 100, "open", false, "", "renamed-attempt-a", "", "Abandoned attempt")
+	f.seedPR(t, "o/r", 101, "merged", true, "2026-02-20T08:15:00Z", "renamed-attempt-b", "", "Shipped retry")
+	f.seedSession(t, sessions.Metadata{
+		SessionID: "s-attempt-a", Repo: "o/r", IssueNumber: 12, PRNumber: 100, Status: sessions.StatusClosed,
+	})
+	f.seedSession(t, sessions.Metadata{
+		SessionID: "s-attempt-b", Repo: "o/r", IssueNumber: 12, PRNumber: 101, Status: sessions.StatusClosed,
+	})
+
+	rep := f.run()
+	if f.err != nil {
+		t.Fatal(f.err)
+	}
+	if rep.Imported != 1 {
+		t.Fatalf("imported %d, want 1", rep.Imported)
+	}
+	task := f.taskFor(t, "o/r", 12)
+	if task.Status != state.TaskStatusDone {
+		t.Errorf("task #12 status = %q, want done (a session-linked PR is merged)", task.Status)
+	}
+	want := time.Date(2026, 2, 20, 8, 15, 0, 0, time.UTC)
+	if !task.CreatedAt.Equal(want) || !task.UpdatedAt.Equal(want) {
+		t.Errorf("task #12 ts = %v/%v, want merged_at %v", task.CreatedAt, task.UpdatedAt, want)
+	}
+	if task.ExternalRef.PRNumber != 101 {
+		t.Errorf("task #12 pr_number = %d, want 101 (the merged session-linked PR)", task.ExternalRef.PRNumber)
+	}
+}
+
+func TestBackfillLegacyTasksUncachedSessionPRNotDone(t *testing.T) {
+	t.Parallel()
+	f := newBackfillFixture(t)
+	// The board cache says the issue is open, but the session-linked PR is
+	// absent from the cache (the legacy/pruned-cache case): the task must be
+	// in_review with the linked PR number recorded, not the done fallback
+	// with a "no PR linkage observed" gap.
+	f.seedIssue(t, "o/r", 12, "open", "Still open", "", "")
+	f.seedSession(t, sessions.Metadata{
+		SessionID: "s-uncached", Repo: "o/r", IssueNumber: 12, PRNumber: 130, Status: sessions.StatusActive,
+	})
+
+	rep := f.run()
+	if f.err != nil {
+		t.Fatal(f.err)
+	}
+	if rep.Imported != 1 {
+		t.Fatalf("imported %d, want 1", rep.Imported)
+	}
+	task := f.taskFor(t, "o/r", 12)
+	if task.Status != state.TaskStatusInReview {
+		t.Errorf("task #12 status = %q, want in_review (open issue with a known linked PR)", task.Status)
+	}
+	if task.ExternalRef == nil || task.ExternalRef.PRNumber != 130 {
+		t.Errorf("task #12 ref = %+v, want PRNumber 130 recorded", task.ExternalRef)
+	}
+	if hasGap(rep.Gaps, "no PR linkage observed") {
+		t.Errorf("observed-but-uncached linkage must not report a missing-linkage gap: %v", rep.Gaps)
+	}
+}
+
 func TestBackfillLegacyTasksMissingStores(t *testing.T) {
 	t.Parallel()
 	f := newBackfillFixture(t)
