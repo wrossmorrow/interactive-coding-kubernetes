@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
@@ -22,6 +23,7 @@ type boardQueryRespCard struct {
 
 type boardQueryResp struct {
 	Cards       []boardQueryRespCard               `json:"cards"`
+	Repos       []string                           `json:"repos"`
 	TotalCards  int                                `json:"total_cards"`
 	HasMore     bool                               `json:"has_more"`
 	LatestTags  map[string]string                  `json:"latest_tags"`
@@ -164,6 +166,40 @@ func TestBoardQueryRepoFilter(t *testing.T) {
 	}
 	if resp.TotalCards != 2 || resp.HasMore {
 		t.Fatalf("invalid repo= total_cards=%d has_more=%v, want 2/false", resp.TotalCards, resp.HasMore)
+	}
+}
+
+// TestBoardQueryReposListCompleteness (issue #750) proves the top-level
+// repos list is computed from the FULL authorized card set before the
+// repo=/state=/limit narrowing: a filtered, paginated page still carries
+// every visible repo (sorted, deduped), so the UI's repo dropdowns do not
+// collapse to the current page's repos.
+func TestBoardQueryReposListCompleteness(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	for _, repo := range []string{"o/alpha", "o/beta", "o/gamma"} {
+		name := strings.ReplaceAll(repo, "/", "-")
+		seedBoardMeta(t, store, sessions.Metadata{
+			SessionID: "sess-" + name, Repo: repo, SessionKind: sessions.KindPlanner,
+			Status: sessions.StatusNeedsAttention, UpdatedAt: nowISO(),
+		})
+	}
+
+	srv := newQueryTestServer(t, store, nil, nil)
+
+	// A narrowed, paginated request: one o/alpha card back, but the repos
+	// list still reports every visible repo.
+	resp := boardQueryGet(t, srv, "?repo=o/alpha&state=open&limit=1")
+	if len(resp.Cards) != 1 || resp.Cards[0].Repo != "o/alpha" {
+		t.Fatalf("filtered page = %+v, want exactly one o/alpha card", resp.Cards)
+	}
+	if got, want := resp.Repos, []string{"o/alpha", "o/beta", "o/gamma"}; !equalStrings(got, want) {
+		t.Fatalf("repos = %v, want %v (complete, sorted, deduped)", got, want)
+	}
+
+	// Unfiltered requests carry the same list.
+	if all := boardQueryGet(t, srv, ""); !equalStrings(all.Repos, []string{"o/alpha", "o/beta", "o/gamma"}) {
+		t.Fatalf("unfiltered repos = %v, want the full list", all.Repos)
 	}
 }
 

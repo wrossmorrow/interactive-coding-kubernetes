@@ -115,6 +115,12 @@ type boardResponse struct {
 	GeneratedAt      string      `json:"generated_at"`
 	GitHubConfigured bool        `json:"github_configured"`
 	Cards            []BoardCard `json:"cards"`
+	// Repos is the sorted, deduplicated list of every repo represented in
+	// the caller-visible cards, computed BEFORE the repo=/state=/pagination
+	// query-param narrowing (issue #750) — so the Factory/Flow repo
+	// dropdowns stay complete and stable on single-repo pages. Omitted when
+	// no repo is visible so older consumers see no new key on empty boards.
+	Repos []string `json:"repos,omitempty"`
 	// TotalCards is the count of cards matching the repo+state filters before
 	// limit/offset pagination (issue #710). With no query parameters it equals
 	// len(Cards); both pagination fields are always serialized.

@@ -7466,6 +7466,92 @@ test("a superseded flow repo fetch bails even when the repo filter returns to it
   assert.equal(vm.runInContext("lastBoardData.cards[0].repo", env.context), "alpha/repo", "flow stays on the newest repo filter");
 });
 
+// ── top-level board repos list (issue #750) ──
+// The hub reports the authoritative full repo list as data.repos (computed
+// before the repo=/state=/pagination narrowing). The Factory and Flow repo
+// dropdowns render from it directly, so a filtered/paginated page cannot
+// collapse the option list; the card-derived + union fallback only serves
+// older hubs without the key.
+
+test("cold load with a saved single-repo filter renders every hub-reported repo option", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardFilters: { state: "all", repo: "alpha/repo", search: "" },
+    boardResponse: {
+      generated_at: "2025-01-03T00:00:00Z", github_configured: true,
+      cards: [pageCard("alpha/repo", 1)],
+      repos: ["alpha/repo", "beta/repo", "gamma/repo"],
+      total_cards: 1, has_more: false,
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "single repo-filtered card" });
+  const repo = filterBarSelects(env).repo;
+  assert.deepEqual(repo.children.map((o) => o.value), ["all", "alpha/repo", "beta/repo", "gamma/repo"],
+    "cold single-repo load lists every data.repos option, not just the payload's repo");
+  assert.equal(repo.value, "alpha/repo", "saved repo filter stays selected");
+  assert.ok(!repo.children.some((o) => o.disabled), "no '(missing)' option while data.repos carries the repo");
+});
+
+test("switching to Open & Active keeps all hub-reported repos with the saved filter selected", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardFilters: { state: "all", repo: "alpha/repo", search: "" },
+    boardPageResolver: () => ({
+      generated_at: "2025-01-03T00:00:00Z", github_configured: true,
+      cards: [pageCard("alpha/repo", 1)],
+      repos: ["alpha/repo", "beta/repo"],
+      total_cards: 1, has_more: false,
+    }),
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "initial filtered page" });
+  const { state } = filterBarSelects(env);
+  assert.deepEqual(filterBarSelects(env).repo.children.map((o) => o.value), ["all", "alpha/repo", "beta/repo"]);
+
+  // The state switch refetches server-side with state=open; the response is
+  // still a one-repo page, but data.repos keeps the option list complete.
+  state.value = "active";
+  state._fire("change");
+  await waitFor(() => {
+    const calls = boardUrlCalls(env);
+    const last = calls[calls.length - 1];
+    return last && boardQuery(last.url).get("state") === "open" && boardQuery(last.url).get("repo") === "alpha/repo";
+  }, { what: "state=open refetch with the saved repo filter" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+  const repo = filterBarSelects(env).repo;
+  assert.deepEqual(repo.children.map((o) => o.value), ["all", "alpha/repo", "beta/repo"],
+    "option list stays complete across the state switch");
+  assert.equal(repo.value, "alpha/repo", "saved repo still selected after the state switch");
+  assert.equal(storageBoardFilters(env).repo, "alpha/repo", "repo filter not reset by the state switch");
+});
+
+test("flow repo-filtered payload keeps the full hub-reported repo options", async () => {
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      const repo = boardQuery(url).get("repo");
+      if (repo) return { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [pageCard(repo, 1)], repos: ["alpha/repo", "beta/repo"], total_cards: 1, has_more: false };
+      return { generated_at: "2025-01-02T00:00:00Z", github_configured: true, cards: [pageCard("alpha/repo", 1), pageCard("beta/repo", 2)], repos: ["alpha/repo", "beta/repo"], total_cards: 2, has_more: false };
+    },
+  });
+  await waitFor(() => vm.runInContext("lastBoardData.cards.length", env.context) === 2, { what: "full flow payload on boot" });
+  const flowRepoSel = () => findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+
+  // Select alpha/repo: the refetch is server-side repo-filtered (one card
+  // back), but data.repos keeps the full option list and must not trip the
+  // repo-drop guard.
+  vm.runInContext('flowState.repo = "alpha/repo"; void loadBoard();', env.context);
+  await waitFor(() => {
+    const calls = boardUrlCalls(env);
+    const last = calls[calls.length - 1];
+    return last && boardQuery(last.url).get("repo") === "alpha/repo" && vm.runInContext("lastBoardData.cards.length", env.context) === 1;
+  }, { what: "repo-filtered flow page" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+  assert.deepEqual(flowRepoSel().children.map((o) => o.value), ["all", "alpha/repo", "beta/repo"],
+    "repo= filtered payload keeps the full data.repos option list");
+  assert.equal(flowRepoSel().value, "alpha/repo", "selection retained on the repo-filtered page");
+  assert.equal(vm.runInContext("flowState.repo", env.context), "alpha/repo", "repo-drop guard not tripped by a repo-filtered page");
+});
+
 // ── in-place board repaints (issue #271) ──
 
 test("board_updated repaints keep the same filter-bar DOM instances and scroll position", async () => {

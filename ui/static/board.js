@@ -281,6 +281,16 @@ let boardRepoOptionsKey = null;
 // list and strand direct repo switching. Null while the repo is "all".
 let boardRepoUnion = null;
 
+// boardPayloadRepos (issue #750): the hub reports the authoritative
+// full repo list as data.repos — computed before the repo=/state=/
+// pagination narrowing — so a filtered or single-page payload no longer
+// collapses the repo dropdowns. Returns null when the key is absent
+// (older hub) or empty, so callers can fall back to card-derived repos.
+function boardPayloadRepos(data) {
+  const repos = data && Array.isArray(data.repos) ? data.repos : null;
+  return repos && repos.length ? repos : null;
+}
+
 // ── factory board filters (issue #81) ─────────────
 const BOARD_STATE_FILTERS = [
   { id: "all", label: "All" },
@@ -3299,20 +3309,30 @@ function mountBoardChrome(box) {
 
 // syncBoardRepoOptions rebuilds the repo select's options only when the
 // distinct repo set changes, then syncs the value to boardFilters.repo. A
-// selected repo missing from a non-empty payload is kept as a disabled
+// selected repo missing from the payload's repo list is kept as a disabled
 // "(missing)" option so the select never silently resets itself (issue #271).
-function syncBoardRepoOptions(allCards) {
+// Issue #750: when the payload carries the hub's authoritative data.repos
+// list, the options come straight from it — a repo-filtered or paginated
+// page no longer collapses the list. Older hubs without data.repos keep
+// the card-derived + boardRepoUnion fallback (issue #711 review).
+function syncBoardRepoOptions(allCards, data) {
   const payloadRepos = distinctBoardRepos(allCards);
-  let repos = payloadRepos;
-  if (boardFilters.repo !== "all") {
-    if (!boardRepoUnion) boardRepoUnion = new Set();
-    for (const r of repos) boardRepoUnion.add(r);
-    boardRepoUnion.add(boardFilters.repo);
-    repos = [...boardRepoUnion].sort();
+  const listedRepos = boardPayloadRepos(data);
+  let repos;
+  if (listedRepos) {
+    repos = listedRepos;
   } else {
-    boardRepoUnion = new Set(repos);
+    repos = payloadRepos;
+    if (boardFilters.repo !== "all") {
+      if (!boardRepoUnion) boardRepoUnion = new Set();
+      for (const r of repos) boardRepoUnion.add(r);
+      boardRepoUnion.add(boardFilters.repo);
+      repos = [...boardRepoUnion].sort();
+    } else {
+      boardRepoUnion = new Set(repos);
+    }
   }
-  const missing = boardFilters.repo !== "all" && !payloadRepos.includes(boardFilters.repo);
+  const missing = boardFilters.repo !== "all" && !(listedRepos || payloadRepos).includes(boardFilters.repo);
   const key = repos.join("\u0000") + (missing ? `\u0000${boardFilters.repo}` : "");
   if (key !== boardRepoOptionsKey) {
     boardRepoOptionsKey = key;
@@ -3345,15 +3365,17 @@ function updateBoardChrome(data) {
   // Repo-drop guard (issue #271): drop a selected repo only when a NON-EMPTY
   // repo list arrives without it. /api/board can transiently return an empty
   // card set while the hub board cache rebuilds; that must neither reset
-  // boardFilters.repo nor persist a reset.
+  // boardFilters.repo nor persist a reset. Issue #750: prefer the hub's
+  // authoritative data.repos list — a repo-filtered page still carries every
+  // visible repo there, so it must not trip the guard.
   if (boardFilters.repo !== "all") {
-    const repos = distinctBoardRepos(allCards);
+    const repos = boardPayloadRepos(data) || distinctBoardRepos(allCards);
     if (repos.length && !repos.includes(boardFilters.repo)) {
       boardFilters.repo = "all";
       saveBoardFilters();
     }
   }
-  syncBoardRepoOptions(allCards);
+  syncBoardRepoOptions(allCards, data);
   if (boardStateSel.value !== boardFilters.state) boardStateSel.value = boardFilters.state;
   if (boardSortSel.value !== boardFilters.sort) boardSortSel.value = boardFilters.sort;
   if (boardSearchInput.value !== boardFilters.search) boardSearchInput.value = boardFilters.search;
