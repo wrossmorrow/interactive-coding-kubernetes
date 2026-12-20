@@ -330,6 +330,7 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 	// gate applies to every dispatch after creation, so re-dispatched chains
 	// get no in-batch carve-out.
 	createdDispatchedInBatch := make(map[string]struct{}, len(selected))
+	blockedInBatch := make(map[string]string)
 	var subs []PlannerDraftSubmission
 	for _, node := range order {
 		task := node.task
@@ -371,6 +372,12 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 				// here: gating applies to all dispatches after creation.
 				if blockers := s.taskDispatchBlockers(ctx, task.ID); len(blockers) > 0 {
 					sub.BlockedBy = formatDispatchBlockers(blockers)
+					blockedInBatch[key] = sub.BlockedBy
+					subs = append(subs, sub)
+					continue
+				}
+				if reason := blockedInBatch[key]; reason != "" {
+					sub.BlockedBy = reason
 					subs = append(subs, sub)
 					continue
 				}
@@ -458,6 +465,7 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			// run once their dependencies close.
 			if len(createBlockers) > 0 {
 				sub.BlockedBy = formatDispatchBlockers(createBlockers)
+				blockedInBatch[key] = sub.BlockedBy
 			}
 			if err := s.applyQueuedSolveLabel(ctx, tok, repo, created.Number); err != nil {
 				log.Printf("task submit: add queued-solve label to %s issue #%d: %v", repo, created.Number, err)

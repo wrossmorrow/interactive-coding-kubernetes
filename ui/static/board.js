@@ -2390,6 +2390,8 @@ function refreshDraftBatchState() {
           : sub.queued
             ? `/solve held — new issue created and queued for solve, but task deps not done (${sub.blocked}); it runs once they close`
             : `/solve held — new issue created, but task deps not done (${sub.blocked}); the queued-solve label did not land, so it was NOT queued — add the label or re-submit`;
+      } else {
+        b.statusEls[i].title = "";
       }
     }
     if (b.depsEls[i]) {
