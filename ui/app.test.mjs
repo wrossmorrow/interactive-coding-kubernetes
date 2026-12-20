@@ -2310,7 +2310,7 @@ test("card detail lists planner tasks with status, external_ref, and dimmed aban
   assert.ok(textTree(abandoned[0]).includes("Dropped task"), "the abandoned row is the dropped task");
 });
 
-test("flow view renders task chips on issue/PR nodes (issue #734)", async () => {
+test("flow view renders a task chip on the issue node only, never on PR nodes (issues #734/#751)", async () => {
   const tasks = [{ id: "t1", title: "Wire the chip", status: "solving", external_ref: { provider: "github", number: 7, pr_number: 11 } }];
   const env = await bootApp({
     storedView: "flow",
@@ -2321,6 +2321,103 @@ test("flow view renders task chips on issue/PR nodes (issue #734)", async () => 
   const chip = findChildrenByClass(env.element("#flow-view"), "taskchip")[0];
   assert.equal(chip.textContent, "solving");
   assert.ok((chip.getAttribute("aria-label") || "").includes("issue #7"), "external ref on the aria label");
+  // Issue #751: the chip rides the Unreleased-band Issue node; the PR node
+  // (its own dot + N runs badge) never carries a task chip.
+  const issueNode = flowNodeEls(env).find((n) => n.getAttribute("data-node-id") === "issue:7");
+  const prNode = flowNodeEls(env).find((n) => n.getAttribute("data-node-id") === "pr:11");
+  assert.ok(issueNode, "issue node rendered");
+  assert.ok(prNode, "PR node rendered");
+  assert.equal(findChildrenByClass(issueNode, "taskchip").length, 1, "chip on the issue node");
+  assert.equal(findChildrenByClass(prNode, "taskchip").length, 0, "PR node never carries a task chip");
+});
+
+// Issue #751 regression: a queued/submitted issue card that shares a planner
+// session with an in_review sibling must NOT inherit the sibling's status —
+// the planner fallback in taskChipForCard is reserved for unsubmitted,
+// planner-only cards (no issue number, no PR number).
+test("an issue card sharing a planner with an in_review sibling inherits no chip (issue #751)", async () => {
+  const tasks = [{ id: "t1", title: "Sibling task", status: "in_review", external_ref: { provider: "github", number: 7 } }];
+  const board = {
+    generated_at: "2025-01-03T00:00:00Z",
+    github_configured: true,
+    cards: [
+      taskChipBoard([taskChipPlannerSession, taskChipLinkedSession]).cards[0],
+      {
+        repo: "owner/repo",
+        issue_number: 8,
+        issue: { number: 8, state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/8" },
+        checks: [],
+        main_build: null,
+        policy: null,
+        sessions: [{ ...taskChipPlannerSession, issue_numbers: [7, 8] }], // same planner session that owns the sibling's task
+        stats: { tokens: {}, tool_calls: 0, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+      },
+    ],
+  };
+  const env = await bootApp({ storedView: "flow", boardResponse: board, plannerTasks: tasks });
+  await waitFor(() => flowNodeEls(env).some((n) => n.getAttribute("data-node-id") === "issue:8"), { what: "sibling issue node" });
+  // Let the chip hydration + repaint settle: the owning card chips its own
+  // task, the queued sibling card must chip nothing.
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "taskchip").length >= 1, { what: "task chip" });
+  await new Promise((r) => setTimeout(r, 30));
+  const issue7 = flowNodeEls(env).find((n) => n.getAttribute("data-node-id") === "issue:7");
+  const issue8 = flowNodeEls(env).find((n) => n.getAttribute("data-node-id") === "issue:8");
+  assert.ok(issue7 && issue8, "both issue nodes rendered");
+  assert.equal(findChildrenByClass(issue7, "taskchip").length, 1, "the owning card chips its own task");
+  assert.equal(findChildrenByClass(issue8, "taskchip").length, 0, "the queued sibling inherits no sibling status");
+});
+
+// Issue #751: a released (merged-band) `done` row drops the task pill so
+// `Issue #NNN` is not truncated next to the N runs badge + done chip; the
+// Unreleased band's non-done rows keep theirs (covered above).
+test("flow view drops the task chip on released done rows (issue #751)", async () => {
+  const tasks = [{ id: "t9", title: "Shipped task", status: "done", external_ref: { provider: "github", number: 7, pr_number: 11 } }];
+  const board = taskChipBoard([
+    taskChipPlannerSession,
+    { session_id: "sess_9", session_name: "worker-9", session_kind: "interactive", status: "closed", task_id: "t9", updated_at: "2025-01-02T00:00:00Z" },
+  ]);
+  const card = board.cards[0];
+  card.pr.merged = true;
+  card.pr.state = "closed";
+  card.pr.merged_at = "2025-01-04T00:00:00Z";
+  card.release = { tag: "v1.0.0" };
+  const env = await bootApp({ storedView: "flow", boardResponse: board, plannerTasks: tasks });
+  await waitFor(() => flowNodeEls(env).some((n) => n.getAttribute("data-node-id") === "issue:7"), { what: "released issue node" });
+  // The tasks read lands and the repaint fires — the released done row must
+  // end up with no chip anywhere (issue node gated, PR node never chipped).
+  await waitFor(() => env.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "tasks fetch" });
+  await new Promise((r) => setTimeout(r, 30));
+  const issueNode = flowNodeEls(env).find((n) => n.getAttribute("data-node-id") === "issue:7");
+  assert.ok(issueNode, "released issue node rendered");
+  assert.ok(textTree(issueNode).includes("Issue #7"), "the label is not truncated by a pill");
+  assert.equal(findChildrenByClass(issueNode, "taskchip").length, 0, "released done row drops the pill");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "taskchip").length, 0, "no chip anywhere on the released row");
+});
+
+// Issue #751: the planner pill renders only while the planner still has an
+// unsubmitted draft — once every draft is submitted/shipped it goes away.
+test("flow view keeps the planner chip only while a draft is unsubmitted (issue #751)", async () => {
+  const draftTasks = [{ id: "t1", title: "Alpha task", body: "First problem.", status: "draft" }];
+  const submittedTasks = [{ id: "t1", title: "Alpha task", status: "submitted", external_ref: { provider: "github", number: 50, url: "https://github.com/owner/repo/issues/50" } }];
+  const env = await bootApp({
+    storedView: "flow",
+    boardResponse: taskChipBoard([taskChipPlannerSession]),
+    plannerTasks: draftTasks,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "taskchip").length >= 1, { what: "draft chip" });
+  const plannerNode = flowNodeEls(env).find((n) => n.getAttribute("data-node-id") === "planner:sess_p");
+  assert.ok(plannerNode, "planner node rendered");
+  assert.equal(findChildrenByClass(plannerNode, "taskchip")[0].textContent, "draft", "the draft chip sits on the planner node");
+  // Once the draft is submitted, the pill goes away — nothing else on the
+  // row needs it (no solve session, no issue linkage on this card).
+  const env2 = await bootApp({
+    storedView: "flow",
+    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, issue_number: 50 }]),
+    plannerTasks: submittedTasks,
+  });
+  await waitFor(() => env2.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "tasks fetch" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(findChildrenByClass(env2.element("#flow-view"), "taskchip").length, 0, "no pill once every draft is submitted");
 });
 
 // Issue #734 review: the task-row cache must not be page-lifetime. Resolved
