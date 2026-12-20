@@ -57,6 +57,7 @@ func main() {
 		tokenSigningKey          = flag.String("token-signing-key", envOr("SESSION_TOKEN_SIGNING_KEY", ""), "optional shared per-session token signing key (raw bytes, >=32 chars; no decoding); when non-empty, tokens are derived via HMAC-SHA256 so any hub replica verifies any sandbox pod's uploads (multi-replica mode)")
 		databaseURL              = flag.String("database-url", envOr("DATABASE_URL", ""), "optional Postgres connection URL for session-metadata state (e.g. postgres://user:pass@host/db); empty = object-store-backed state (default, fully backwards-compatible). The object store (--gcs-bucket/--s3-bucket/--abs-container/--store-dir) remains required because non-metadata objects still live there.")
 		backfillFromStore        = flag.Bool("backfill-from-store", envBool("BACKFILL_FROM_STORE", false), "one-time import of existing store metadata.json objects into the Postgres sessions table (requires --database-url; also runs automatically when the table is empty; existing rows are never overwritten)")
+		backfillTasks            = flag.Bool("backfill-tasks", envBool("BACKFILL_TASKS", false), "one-time idempotent backfill of legacy issue/PR linkages as Task rows (requires --database-url; runs after the sessions backfill; sources are the sessions table and the board cache only — no GitHub API calls; issues already owned by a Task row are skipped and existing rows are never overwritten, so re-running is safe; the log-only report counts imported/skipped/stamped and lists derivation gaps)")
 		workDir                  = flag.String("work-dir", envOr("SESSION_WORK_DIR", ".dev/work"), "local work directory for LocalSpawner")
 		sessiondBin              = flag.String("sessiond-bin", envOr("PI_SESSIOND_BIN", "pi-sessiond"), "path to pi-sessiond binary for LocalSpawner")
 		piBin                    = flag.String("pi-bin", envOr("PI_BIN", "pi"), "pi binary passed to LocalSpawner")
@@ -219,6 +220,7 @@ func main() {
 		storeDir:              *storeDir,
 		databaseURL:           *databaseURL,
 		backfillFromStore:     *backfillFromStore,
+		backfillTasks:         *backfillTasks,
 		eventsRetentionTTL:    *eventsRetentionTTL,
 		deploymentIngestToken: *deploymentIngestToken,
 	})

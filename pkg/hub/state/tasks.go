@@ -56,11 +56,17 @@ type TaskExternalRef struct {
 // (uuid.NewV7, same pattern as sessions.Metadata's session ids) assigned by
 // CreateTask when empty. ExternalRef is nil until the draft is submitted.
 type Task struct {
-	ID                string           `json:"id"`
-	Repo              string           `json:"repo"`
-	Title             string           `json:"title"`
-	Body              string           `json:"body"`
-	Status            TaskStatus       `json:"status"`
+	ID     string     `json:"id"`
+	Repo   string     `json:"repo"`
+	Title  string     `json:"title"`
+	Body   string     `json:"body"`
+	Status TaskStatus `json:"status"`
+	// PlannerSessionID is the planner session that authored the task. The
+	// empty string is a sentinel — not a session id — for tasks with no
+	// planner origin: externally-filed issues and session-sourced PRs whose
+	// Task rows the legacy backfill (pkg/hub/taskbackfill.go, issue #742)
+	// created from session/board-cache linkage. ListTasks("") enumerates
+	// exactly those rows.
 	PlannerSessionID  string           `json:"planner_session_id"`
 	ExternalDependsOn []string         `json:"external_depends_on"` // "Depends on: <title>" lines lifted out of the body
 	ExternalRef       *TaskExternalRef `json:"external_ref,omitempty"`
@@ -105,6 +111,15 @@ type TaskStore interface {
 	// timestamps are stamped with the current time (both written back to
 	// t). An id that already exists is an error.
 	CreateTask(ctx context.Context, t *Task) error
+	// CreateTaskIfAbsent persists t only when no task with t.ID exists yet:
+	// it returns (true, nil) when the row was created and (false, nil) when
+	// an existing row was left untouched (the insert discipline the legacy
+	// task backfill relies on — backfillInsertSQL's ON CONFLICT DO NOTHING
+	// for tasks, so a re-run never overwrites a row a human or the lifecycle
+	// transitions have since edited). Empty t.ID / timestamps are stamped
+	// like CreateTask (written back to t). Only a duplicate id is silent;
+	// real errors are returned.
+	CreateTaskIfAbsent(ctx context.Context, t *Task) (bool, error)
 	// GetTask returns a copy of the task for id, or ErrTaskNotFound.
 	GetTask(ctx context.Context, id string) (*Task, error)
 	// UpdateTask atomically loads the task for id (or nil when absent),
@@ -122,7 +137,10 @@ type TaskStore interface {
 	// absent path leaves it zero.
 	UpdateTask(ctx context.Context, id string, fn func(*Task) (*Task, error)) (*Task, error)
 	// ListTasks returns copies of every task for plannerSessionID,
-	// ordered created_at ASC (ties by id).
+	// ordered created_at ASC (ties by id). The empty-string plannerSessionID
+	// is a sentinel enumerating the tasks with no planner origin —
+	// externally-filed issues and session-sourced PRs backfilled from legacy
+	// session linkage (Task.PlannerSessionID's doc) — never a real session.
 	ListTasks(ctx context.Context, plannerSessionID string) ([]Task, error)
 	// SetDependencies replaces the task's dependency set: taskID ends up
 	// depending on exactly dependsOnTaskIDs (duplicates collapsed).
@@ -263,6 +281,37 @@ func (s *MemoryTaskStore) CreateTask(_ context.Context, t *Task) error {
 	}
 	s.tasks[t.ID] = copyTask(*t)
 	return nil
+}
+
+// CreateTaskIfAbsent implements TaskStore: stores t like CreateTask when no
+// task with t.ID exists yet; an existing id leaves the stored row untouched
+// and reports (false, nil) (the in-memory analogue of the Postgres store's
+// ON CONFLICT (id) DO NOTHING insert).
+func (s *MemoryTaskStore) CreateTaskIfAbsent(_ context.Context, t *Task) (bool, error) {
+	if t == nil {
+		return false, errors.New("state: CreateTaskIfAbsent requires non-nil task")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.ID == "" {
+		id, err := uuid.NewV7()
+		if err != nil {
+			return false, fmt.Errorf("state: generate task id: %w", err)
+		}
+		t.ID = id.String()
+	}
+	if _, ok := s.tasks[t.ID]; ok {
+		return false, nil // DO NOTHING: the existing row is never overwritten
+	}
+	now := time.Now().UTC()
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = now
+	}
+	if t.UpdatedAt.IsZero() {
+		t.UpdatedAt = now
+	}
+	s.tasks[t.ID] = copyTask(*t)
+	return true, nil
 }
 
 // GetTask implements TaskStore: returns ErrTaskNotFound for a missing id.
@@ -723,6 +772,35 @@ func (s *PostgresTaskStore) CreateTask(ctx context.Context, t *Task) error {
 	}
 	_, err = s.pool.Exec(ctx, taskInsertSQL, args...)
 	return err
+}
+
+// taskInsertIfAbsentSQL is taskInsertSQL's DO NOTHING variant: the legacy
+// task backfill (pkg/hub/taskbackfill.go, issue #742) inserts with this
+// statement so a re-run is a no-op for ids already present and an existing
+// row is never overwritten (the backfillInsertSQL discipline for sessions).
+const taskInsertIfAbsentSQL = `INSERT INTO tasks (` + taskSelectCols + `)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (id) DO NOTHING`
+
+// CreateTaskIfAbsent implements TaskStore: stamps id/timestamps like
+// CreateTask, then inserts with ON CONFLICT (id) DO NOTHING — (false, nil)
+// reports an existing id left untouched, (true, nil) a created row.
+func (s *PostgresTaskStore) CreateTaskIfAbsent(ctx context.Context, t *Task) (bool, error) {
+	if t == nil {
+		return false, errors.New("state: CreateTaskIfAbsent requires non-nil task")
+	}
+	if err := stampTaskIDs(t); err != nil {
+		return false, err
+	}
+	args, err := taskRowArgs(t)
+	if err != nil {
+		return false, err
+	}
+	tag, err := s.pool.Exec(ctx, taskInsertIfAbsentSQL, args...)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // taskUpdateSQL persists fn's result under the row lock; the store stamps

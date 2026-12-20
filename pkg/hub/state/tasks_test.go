@@ -1336,3 +1336,56 @@ func TestTaskLookupByIssueRefPostgres(t *testing.T) {
 		t.Fatalf("resubmitted issue match = (%+v, %v), want the live task to win", got, err)
 	}
 }
+
+func TestCreateTaskIfAbsent(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryTaskStore()
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Fresh id: creates the row and reports true; empty timestamps are
+	// stamped like CreateTask.
+	t1 := &Task{ID: "t1", Repo: "o/r", Title: "one", Status: TaskStatusDone}
+	created, err := store.CreateTaskIfAbsent(ctx, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("CreateTaskIfAbsent on a fresh id reported not created")
+	}
+	if t1.CreatedAt.IsZero() || t1.UpdatedAt.IsZero() {
+		t.Error("CreateTaskIfAbsent did not stamp timestamps")
+	}
+
+	// Existing id: DO NOTHING — the stored row is never overwritten, even
+	// when the incoming task carries different field values (the property
+	// the legacy task backfill's re-runnable inserts rely on).
+	t1again := &Task{ID: "t1", Repo: "o/other", Title: "edited", Status: TaskStatusInReview}
+	created, err = store.CreateTaskIfAbsent(ctx, t1again)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created {
+		t.Error("CreateTaskIfAbsent on an existing id reported created")
+	}
+	got, err := store.GetTask(ctx, "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "one" || got.Repo != "o/r" || got.Status != TaskStatusDone {
+		t.Errorf("existing row was overwritten: %+v", got)
+	}
+
+	// Empty id: a fresh UUIDv7 is assigned (not the DO-NOTHING path).
+	t2 := &Task{Repo: "o/r", Title: "two", Status: TaskStatusDone}
+	if created, err = store.CreateTaskIfAbsent(ctx, t2); err != nil || !created {
+		t.Fatalf("CreateTaskIfAbsent with empty id: created=%v err=%v", created, err)
+	}
+	if t2.ID == "" {
+		t.Error("CreateTaskIfAbsent did not assign an id")
+	}
+
+	// Nil task is an error, not a panic.
+	if _, err := store.CreateTaskIfAbsent(ctx, nil); err == nil {
+		t.Error("expected an error for a nil task")
+	}
+}

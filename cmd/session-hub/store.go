@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -33,6 +34,7 @@ type storeOptions struct {
 	storeDir              string
 	databaseURL           string
 	backfillFromStore     bool
+	backfillTasks         bool
 	eventsRetentionTTL    time.Duration
 	deploymentIngestToken string
 }
@@ -240,6 +242,29 @@ func buildStores(o storeOptions) storeBundle {
 		taskStore = ts
 	} else {
 		taskStore = state.NewMemoryTaskStore()
+	}
+
+	// Legacy task backfill (issue #742): flag-gated one-time idempotent
+	// creation of Task rows for issue/PR linkages predating the
+	// planner-draft pipeline. Runs after the sessions backfill above (the
+	// sessions table is the source) and after the task store exists; requires
+	// --database-url (the sessions/board-cache sources are Postgres-only).
+	// Failures are logged, never fatal: the routine is re-runnable and must
+	// not wedge hub startup.
+	if o.backfillTasks {
+		if pgStore == nil {
+			log.Printf("task backfill: skipped (--backfill-tasks requires --database-url)")
+		} else {
+			rep, terr := hub.BackfillLegacyTasks(context.Background(), stateStore, state.NewPostgresBoardCacheStore(pgStore), taskStore, time.Now())
+			if terr != nil {
+				log.Printf("task backfill: %v (re-runnable; fix the cause and re-run --backfill-tasks)", terr)
+			} else {
+				log.Printf("task backfill: imported %d, skipped %d (already owned), stamped %d session(s), %d title placeholder(s)", rep.Imported, rep.Skipped, rep.Stamped, rep.TitlePlaceholders)
+				for _, gap := range rep.Gaps {
+					log.Printf("task backfill gap: %s", gap)
+				}
+			}
+		}
 	}
 
 	return storeBundle{
