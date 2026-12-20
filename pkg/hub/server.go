@@ -923,6 +923,9 @@ func (s *Server) publicHandler() http.Handler {
 	// by the fail-closed user-token GitHub call inside the handler.
 	s.registerRoute(pub, "GET", "/api/board/workflow-dispatch-target", policyRepoRead, s.handleBoardWorkflowDispatchTarget)
 	s.registerRoute(pub, "POST", "/api/board/workflow-dispatches", policyRepoWrite, s.handleBoardWorkflowDispatch)
+	// Task resolution (issue #748): browser-facing Task rows by task_id /
+	// (repo, issue-PR number); same repo-scope read gate as /api/board.
+	s.registerRoute(pub, "GET", "/api/tasks/resolve", policyRepoRead, s.handleResolveTasks)
 	// Create requires PermWrite+ on the target repo (repo-less creates are
 	// allowed; the caller becomes the session's Author).
 	s.registerRoute(pub, "POST", "/api/sessions", policyRepoWrite, s.handleCreateSession)
