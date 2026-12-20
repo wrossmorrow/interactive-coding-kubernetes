@@ -822,14 +822,59 @@ const VIEW_HASH_PARAMS = {
   [VIEWS.SESSIONS]: [],
 };
 
+// Per-view param defaults (issue #757): formatViewHash omits params whose
+// value equals the view's default, so "#factory" stays bare until a filter
+// deviates. Comparison is strict (no coercion), so a caller passing win:5
+// (number) still serializes "win=5"; production filter state holds strings
+// and matches these defaults exactly.
+const VIEW_HASH_DEFAULTS = {
+  [VIEWS.FACTORY]: { state: "all", repo: "all", sort: "default", q: "" },
+  [VIEWS.FLOW]: { repo: "all", win: "5", sort: "asc" },
+  [VIEWS.METRICS]: { repo: "all", win: "all" },
+  [VIEWS.SESSIONS]: {},
+};
+
 function formatViewHash(view, params = {}) {
   const parts = [];
+  const defaults = VIEW_HASH_DEFAULTS[view] || {};
   for (const k of VIEW_HASH_PARAMS[view] || []) {
     const v = params[k];
     if (v === undefined || v === null || v === "") continue; // default-valued: omit
+    if (v === defaults[k]) continue; // view-specific default (issue #757): omit
     parts.push(`${k}=${encodeURIComponent(v)}`);
   }
   return parts.length ? `${view}?${parts.join("&")}` : view;
+}
+
+// syncViewHash (issue #757): re-serialize a view's canonical hash with its
+// current filter params and REPLACE the URL entry via history.replaceState —
+// filter churn (select changes, typing in the Factory search box) never adds
+// Back-button spam. localStorage stays the persistence source of truth; the
+// URL mirrors it for shareability. Skipped while a #task/ Card Detail owns
+// the hash and for hashes naming another view or a #s/<id> session link (a
+// deeper intent than this view's own filters is never clobbered).
+function syncViewHash(view, params) {
+  const cur = location.hash || "";
+  if (cur.startsWith("#task/")) return;
+  const parsed = parseViewHash(cur);
+  if (parsed.view && parsed.view !== view) return;
+  const h = formatViewHash(view, params);
+  if (h === cur.replace(/^#/, "")) return; // already in sync: no rewrite
+  history.replaceState(null, "", "#" + h);
+}
+
+// applyViewFilterParams (issue #757): dispatch a same-view hashchange's query
+// params to the owning view's filter applier. The arrow wrappers resolve at
+// call time, after all classic scripts (board.js/flow.js/metrics.js) have
+// evaluated; views without an entry (sessions) carry no filter params.
+const VIEW_FILTER_APPLIERS = {
+  [VIEWS.FACTORY]: (params) => applyFactoryHashParams(params),
+  [VIEWS.FLOW]: (params) => applyFlowHashParams(params),
+  [VIEWS.METRICS]: (params) => applyMetricsHashParams(params),
+};
+function applyViewFilterParams(view, params) {
+  const fn = VIEW_FILTER_APPLIERS[view];
+  if (fn) fn(params);
 }
 
 function currentView() {
@@ -1076,6 +1121,17 @@ function handleAppHashChange() {
   // so an in-flight restoreInitialSession() cannot overwrite the hash-named
   // session, and any later explicit click still supersedes this one.
   if (parsed.sessionId && parsed.sessionId !== H.currentId) void selectSession(parsed.sessionId);
+  // A hashchange landing on this view with query params (Back/Forward between
+  // filter states, an edited URL, or a cross-view deep link like
+  // "#flow?win=10") re-applies the params to the view's filter state (issue
+  // #757); omitted params fall back to localStorage/defaults. The gate is
+  // evaluated AFTER the reconciliation above — setView() makes
+  // currentView() === parsed.view — so a cross-view switch renders the
+  // destination with the deep-linked params: the module-eval parse in
+  // board.js/flow.js/metrics.js only runs at page boot, so nothing else would
+  // apply them for an in-page navigation. The appliers are no-ops when the
+  // params already match the current filter state.
+  if (parsed.view && parsed.view === currentView()) applyViewFilterParams(parsed.view, parsed.params);
   handleBoardHashChange();
 }
 window.onhashchange = handleAppHashChange;

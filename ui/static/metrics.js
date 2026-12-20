@@ -15,13 +15,47 @@ const METRICS_WINDOW_IDS = new Set(METRICS_WINDOWS.map((w) => w.id));
 
 function loadMetricsFilters() {
   const raw = store.get("metricsFilters", null) || {};
-  return {
+  const filters = {
     window: raw && METRICS_WINDOW_IDS.has(raw.window) ? raw.window : "all",
     repo: raw && typeof raw.repo === "string" ? raw.repo : "all",
   };
+  // Issue #757: query params on a boot-time #metrics?… deep link override the
+  // persisted filters; omitted or invalid params keep the localStorage/
+  // default values above.
+  const parsed = parseViewHash(location.hash || "");
+  if (parsed.view === VIEWS.METRICS) {
+    if (METRICS_WINDOW_IDS.has(parsed.params.win)) filters.window = parsed.params.win;
+    if (typeof parsed.params.repo === "string" && parsed.params.repo !== "") filters.repo = parsed.params.repo;
+  }
+  return filters;
 }
 let metricsFilters = loadMetricsFilters();
-function saveMetricsFilters() { store.set("metricsFilters", metricsFilters); }
+// metricsFilterParams: this view's shareable URL params (issue #757) — the
+// filter window maps to the "win" param.
+function metricsFilterParams() {
+  return { repo: metricsFilters.repo, win: metricsFilters.window };
+}
+function saveMetricsFilters() {
+  store.set("metricsFilters", metricsFilters);
+  // Issue #757: mirror the filters into #metrics?… via history.replaceState
+  // (no Back-button spam); localStorage stays the persistence source.
+  syncViewHash(VIEWS.METRICS, metricsFilterParams());
+}
+
+// applyMetricsHashParams (issue #757): re-apply a same-view hashchange's query
+// params (Back/Forward between filter states, edited URL) to the metrics
+// filters; omitted params fall back to localStorage/defaults.
+function applyMetricsHashParams(params) {
+  const next = loadMetricsFilters();
+  if (METRICS_WINDOW_IDS.has(params.win)) next.window = params.win;
+  if (typeof params.repo === "string" && params.repo !== "") next.repo = params.repo;
+  if (next.window === metricsFilters.window && next.repo === metricsFilters.repo) return;
+  metricsFilters = next;
+  saveMetricsFilters();
+  if (metricsWinSel) metricsWinSel.value = metricsFilters.window;
+  if (metricsRepoSel) metricsRepoSel.value = metricsFilters.repo;
+  renderMetrics();
+}
 
 // Last payloads backing the view (re-aggregated in place on filter changes).
 let lastMetricsSessions = null;

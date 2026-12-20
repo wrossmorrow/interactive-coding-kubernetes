@@ -328,27 +328,29 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // fakeLocation with a recording hash setter (issue #756): every hash write
   // (selectSession's "s/<id>", setView's canonical view hash, board.js's
   // #task/ links) is appended to historyPushes so routing tests can assert
-  // the history entries the app produces.
+  // the history entries the app produces. locationHash is shared with the
+  // history stub so replaceState can rewrite the fragment in place (issue
+  // #757 filter→URL sync), recording each write in historyReplaces.
   const historyPushes = [];
-  const fakeLocation = (() => {
-    let h = hash;
-    return {
-      get hash() { return h; },
-      set hash(v) {
-        const nv = String(v);
-        // Browser fidelity: assigning a fragment identical to the current
-        // one is a no-op — it creates no history entry (e.g. selectSession
-        // re-writing the same "s/<id>" that Back/Forward just restored).
-        const norm = (s) => (s.startsWith("#") ? s.slice(1) : s);
-        if (norm(nv) !== norm(h)) historyPushes.push(nv.startsWith("#") ? nv : `#${nv}`);
-        h = nv;
-      },
-    };
-  })();
+  const historyReplaces = [];
+  let locationHash = hash;
+  const fakeLocation = {
+    get hash() { return locationHash; },
+    set hash(v) {
+      const nv = String(v);
+      // Browser fidelity: assigning a fragment identical to the current
+      // one is a no-op — it creates no history entry (e.g. selectSession
+      // re-writing the same "s/<id>" that Back/Forward just restored).
+      const norm = (s) => (s.startsWith("#") ? s.slice(1) : s);
+      if (norm(nv) !== norm(locationHash)) historyPushes.push(nv.startsWith("#") ? nv : `#${nv}`);
+      locationHash = nv;
+    },
+  };
   // Minimal history stub (issue #756): pushState records the url hash the
-  // same way the fakeLocation setter records assignments; replaceState is a
-  // no-op recorder. The app currently routes through location.hash
-  // assignments, but the stub keeps future history API use testable.
+  // same way the fakeLocation setter records assignments; replaceState
+  // (issue #757) records the written fragment in historyReplaces AND updates
+  // the location hash in place — no new history entry, no hashchange, exactly
+  // like the browser.
   const historyStub = {
     entries: [],
     pushState(_state, _title, url) {
@@ -359,7 +361,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       historyStub.entries.push(entry);
     },
     replaceState(_state, _title, url) {
-      historyStub.entries.push(url == null ? "" : String(url));
+      const s = url == null ? "" : String(url);
+      historyStub.entries.push(s);
+      historyReplaces.push(s);
+      const i = s.indexOf("#");
+      if (i >= 0) locationHash = s.slice(i);
     },
   };
 
@@ -669,7 +675,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   `, context);
 
   return {
-    context, document, eventSources, calls, meta, location: fakeLocation, clipboardWrites, historyPushes,
+    context, document, eventSources, calls, meta, location: fakeLocation, clipboardWrites, historyPushes, historyReplaces,
     // Ages the vm-context Date.now() by ms so TTL/backoff windows expire (issue #734 review).
     advanceClock(ms) { vm.runInContext(`__advanceChipClock(${ms})`, context); },
     storage: context.localStorage._map,
@@ -1169,6 +1175,268 @@ test("hashchange (Back/Forward) routes between views without new history entries
   env.fireHashChange();
   assert.equal(env.storageView(), "metrics", "empty hash keeps the current view");
   assert.equal(env.historyPushes.length, pushes3);
+});
+
+// ── View filters sync to URL query params via replaceState (issue #757) ──
+
+test("formatViewHash omits view-default params so canonical hashes stay bare (issue #757)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const r = JSON.parse(vm.runInContext(`JSON.stringify({
+    factoryDefaults: formatViewHash(VIEWS.FACTORY, { repo: "all", state: "all", sort: "default", q: "" }),
+    flowDefaults: formatViewHash(VIEWS.FLOW, { repo: "all", win: "5", sort: "asc" }),
+    metricsDefaults: formatViewHash(VIEWS.METRICS, { repo: "all", win: "all" }),
+    factoryMixed: formatViewHash(VIEWS.FACTORY, { repo: "all", state: "closed", sort: "default", q: "ci" }),
+  })`, env.context));
+  assert.equal(r.factoryDefaults, "factory", "all-default factory params omit to the bare hash");
+  assert.equal(r.flowDefaults, "flow", "all-default flow params omit to the bare hash");
+  assert.equal(r.metricsDefaults, "metrics", "all-default metrics params omit to the bare hash");
+  assert.equal(r.factoryMixed, "factory?state=closed&q=ci", "only deviating params survive");
+});
+
+const urlFilterCard = {
+  repo: "owner/repo",
+  issue_number: 42,
+  issue: { number: 42, title: "URL filter card", state: "open", closed_at: "", labels: [], html_url: "https://github.com/owner/repo/issues/42" },
+  pr_number: 0, pr: null, checks: [], main_build: null, policy: null,
+  sessions: [{ session_id: "sess_url_1", session_name: "url-1", session_kind: "interactive", status: "active", updated_at: "2025-01-03T00:00:00Z" }],
+  stats: { tokens: {}, tool_calls: 1, review_sessions: 0, fix_sessions: 0, wakeups: 0 },
+};
+const urlFilterBoard = { generated_at: "2025-01-03T00:00:00Z", github_configured: true, repos: ["owner/repo"], cards: [urlFilterCard] };
+
+test("factory filter changes sync #factory?… via replaceState without new history entries (issue #757)", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: urlFilterBoard });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "filter bar" });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const stateSel = findChildrenByClass(env.element("#board"), "board-filter-state")[0];
+  const repoSel = findChildrenByClass(env.element("#board"), "board-filter-repo")[0];
+  const sortSel = findChildrenByClass(env.element("#board"), "board-filter-sort")[0];
+  const search = findChildrenByClass(env.element("#board"), "board-filter-search")[0];
+  assert.equal(env.location.hash, "", "the stored-view factory boot starts with no hash");
+  const pushesBefore = env.historyPushes.length;
+
+  stateSel.value = "closed";
+  stateSel._fire("change");
+  assert.equal(env.location.hash, "#factory?state=closed", "state param lands in the URL via replaceState");
+  assert.equal(env.historyPushes.length, pushesBefore, "a filter change adds no history entry");
+
+  repoSel.value = "owner/repo";
+  repoSel._fire("change");
+  assert.equal(env.location.hash, "#factory?repo=owner%2Frepo&state=closed", "repo param appends (escaped), defaults omitted");
+
+  sortSel.value = "created-asc";
+  sortSel._fire("change");
+  search.value = "ci";
+  search._fire("input");
+  assert.equal(env.historyPushes.length, pushesBefore, "search typing stays replaceState-only");
+  assert.equal(env.location.hash, "#factory?repo=owner%2Frepo&state=closed&sort=created-asc&q=ci", "params serialize in VIEW_HASH_PARAMS order");
+
+  // The localStorage persistence path is untouched: same key/shape as before.
+  assert.deepEqual(JSON.parse(env.storage.get("piworkbench.boardFilters")), {
+    state: "closed", repo: "owner/repo", search: "ci", sort: "created-asc",
+  }, "boardFilters localStorage persistence intact");
+
+  // Clear resets to the bare canonical hash (all defaults omitted).
+  findButtonByText(env.element("#board"), "Clear").click();
+  assert.equal(env.location.hash, "#factory", "Clear restores the bare #factory hash");
+  assert.deepEqual(JSON.parse(env.storage.get("piworkbench.boardFilters")), {
+    state: "all", repo: "all", search: "", sort: "default",
+  }, "Clear persists the default filters");
+});
+
+test("boot applies #factory?repo=&state=&sort=&q= params to the board filters (issue #757)", async () => {
+  const env = await bootApp({ hash: "#factory?repo=owner/repo&state=closed&q=ci&sort=created-asc", boardResponse: urlFilterBoard });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "filter bar" });
+  const stateSel = findChildrenByClass(env.element("#board"), "board-filter-state")[0];
+  const repoSel = findChildrenByClass(env.element("#board"), "board-filter-repo")[0];
+  const sortSel = findChildrenByClass(env.element("#board"), "board-filter-sort")[0];
+  const search = findChildrenByClass(env.element("#board"), "board-filter-search")[0];
+  assert.equal(stateSel.value, "closed", "state param applied to the state select");
+  assert.equal(repoSel.value, "owner/repo", "repo param applied to the repo select");
+  assert.equal(sortSel.value, "created-asc", "sort param applied to the sort select");
+  assert.equal(search.value, "ci", "q param applied to the search box");
+});
+
+test("same-view factory hashchange re-applies params; omitted params fall back to localStorage (issue #757)", async () => {
+  const env = await bootApp({ storedView: "factory", boardFilters: { state: "backlog", repo: "all", search: "", sort: "default" }, boardResponse: urlFilterBoard });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "filter bar" });
+  const stateSel = findChildrenByClass(env.element("#board"), "board-filter-state")[0];
+  const search = findChildrenByClass(env.element("#board"), "board-filter-search")[0];
+  assert.equal(stateSel.value, "backlog", "localStorage filters boot the view");
+  // Back/Forward between filter states (or an edited URL) lands on the same
+  // view with different params: the app re-applies them.
+  env.location.hash = "#factory?state=closed&q=ci";
+  env.fireHashChange();
+  assert.equal(stateSel.value, "closed", "hash-driven state re-apply");
+  assert.equal(search.value, "ci", "q param re-applied to the search box");
+  assert.equal(vm.runInContext(`JSON.parse(localStorage.getItem("piworkbench.boardFilters")).state`, env.context), "closed", "re-applied filters persist");
+  // Back onto the bare hash: omitted params fall back to localStorage —
+  // which still holds the re-applied state=closed.
+  env.location.hash = "#factory";
+  env.fireHashChange();
+  assert.equal(stateSel.value, "closed", "omitted state falls back to localStorage (state=closed)");
+});
+
+test("cross-view hashchange applies the destination view's params (issue #757 review)", async () => {
+  // PR #760 review: a cross-view hashchange carrying filter params (edited
+  // address bar, or Back/Forward onto a params-bearing entry) must not just
+  // switch the view — the module-eval boot parse only exists at page load, so
+  // the router has to apply the destination view's params after the switch or
+  // the URL and UI silently diverge (and the next saveXState()/replaceState
+  // rewrites the deep link away).
+  const env = await bootApp({ storedView: "factory", boardResponse: urlFilterBoard });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "filter bar" });
+  // factory → "#flow?win=10": the flow view mounts with the deep-linked win.
+  env.location.hash = "#flow?win=10";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "board-filter-window").length === 1, { what: "flow chrome" });
+  assert.equal(vm.runInContext("flowState.win", env.context), "10", "cross-view switch applies the flow win param");
+  assert.equal(findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0].value, "10", "flow window select shows the deep-linked win");
+  // flow → "#factory?state=closed": the factory view mounts with the state
+  // applied (state routes through loadBoard as usual).
+  env.location.hash = "#factory?state=closed";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-filter-state").length === 1, { what: "factory filter bar" });
+  assert.equal(vm.runInContext("boardFilters.state", env.context), "closed", "cross-view switch applies the factory state param");
+  assert.equal(findChildrenByClass(env.element("#board"), "board-filter-state")[0].value, "closed", "factory state select shows the deep-linked state");
+});
+
+test("a failed hash-driven factory filter refetch reverts filters, select, URL and toasts (issue #757 review)", async () => {
+  // PR #760 review: the hashchange-driven re-apply uses the same fail-open
+  // revert as the mounted selects — a failed server-side (state/repo)
+  // refetch must not leave localStorage/URL/selects claiming a filter the
+  // mounted board is not showing.
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("state") === "closed") return { __fail: 500 };
+      return boardFilterCardsResponse();
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+  env.location.hash = "#factory?state=closed";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "revert toast" });
+  const { state } = filterBarSelects(env);
+  assert.equal(state.value, "all", "state select reverts to the mounted filter");
+  assert.equal(vm.runInContext("boardFilters.state", env.context), "all", "boardFilters revert");
+  assert.equal(storageBoardFilters(env).state, "all", "reverted filters persist");
+  assert.equal(env.location.hash, "#factory", "URL reverts to the previous filters' canonical hash");
+  assert.equal(boardCardEls(env).length, 3, "the mounted board stays mounted");
+  assert.ok(!textTree(env.element("#board")).includes("Board unavailable"), "no error state wipes the board");
+  assert.ok(textTree(env.element("#toast-stack")).includes("reverted"), "revert toast is surfaced");
+});
+
+test("flow filter changes sync the URL via replaceState; hashchange re-applies (issue #757)", async () => {
+  const env = await bootApp({ storedView: "flow", boardResponse: urlFilterBoard });
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "board-filter-window").length === 1, { what: "flow chrome" });
+  const winSel = findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0];
+  const sortSel = findChildrenByClass(env.element("#flow-view"), "board-filter-sort")[0];
+  const pushesBefore = env.historyPushes.length;
+  winSel.value = "10";
+  winSel.onchange();
+  assert.equal(env.location.hash, "#flow?win=10", "win param lands in the URL via replaceState");
+  sortSel.value = "desc";
+  sortSel.onchange();
+  assert.equal(env.location.hash, "#flow?win=10&sort=desc", "params append in VIEW_HASH_PARAMS order");
+  assert.equal(env.historyPushes.length, pushesBefore, "no new history entries for filter churn");
+  assert.deepEqual(JSON.parse(env.storage.get("piworkbench.flowState")), { repo: "all", win: "10", sort: "desc" }, "flowState localStorage persistence intact");
+  // Back to defaults → bare #flow (all defaults omitted).
+  vm.runInContext(`localStorage.setItem("piworkbench.flowState", JSON.stringify({ repo: "all", win: "5", sort: "asc" }))`, env.context);
+  winSel.value = "5";
+  winSel.onchange();
+  sortSel.value = "asc";
+  sortSel.onchange();
+  assert.equal(env.location.hash, "#flow", "all-default filters restore the bare #flow hash");
+  // Back/Forward onto a params-changed entry re-applies; omitted params fall
+  // back to localStorage.
+  vm.runInContext(`localStorage.setItem("piworkbench.flowState", JSON.stringify({ repo: "all", win: "10", sort: "asc" }))`, env.context);
+  env.location.hash = "#flow?win=All";
+  env.fireHashChange();
+  assert.equal(winSel.value, "All", "hashchange re-applies the win param");
+  // Omitted params fall back to localStorage: seed win=10 (the re-apply
+  // above persisted win=All) and Back onto the bare hash.
+  vm.runInContext(`localStorage.setItem("piworkbench.flowState", JSON.stringify({ repo: "all", win: "10", sort: "asc" }))`, env.context);
+  env.location.hash = "#flow";
+  env.fireHashChange();
+  assert.equal(winSel.value, "10", "omitted win falls back to localStorage (win=10)");
+});
+
+test("boot applies #flow?repo=&win= params to the flow filters (issue #757)", async () => {
+  const env = await bootApp({ hash: "#flow?repo=owner/repo&win=All", boardResponse: urlFilterBoard });
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "board-filter-window").length === 1, { what: "flow chrome" });
+  const winSel = findChildrenByClass(env.element("#flow-view"), "board-filter-window")[0];
+  const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+  assert.equal(winSel.value, "All", "boot-time win param applied");
+  assert.equal(repoSel.value, "owner/repo", "boot-time repo param applied");
+});
+
+test("a failed hash-driven flow repo refetch reverts flowState, URL, select and toasts (issue #757 review)", async () => {
+  // PR #760 review: the hashchange-driven repo change uses the same fail-open
+  // revert as the mounted repo select — a failed refetch must not leave
+  // flowState/localStorage/URL/selects claiming the new repo while the canvas
+  // still renders the old repo's DAG.
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      if (boardQuery(url).get("repo") === "beta/repo") return { __fail: 500 };
+      return flowBoardFixture();
+    },
+  });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  env.location.hash = "#flow?repo=beta/repo";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "revert toast" });
+  assert.equal(vm.runInContext("flowState.repo", env.context), "all", "flowState reverts to the mounted repo");
+  const sel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+  assert.equal(sel.value, "all", "repo select reverts to the mounted repo");
+  assert.equal(JSON.parse(env.storage.get("piworkbench.flowState")).repo, "all", "reverted selection persists");
+  assert.equal(env.location.hash, "#flow", "URL reverts to the previous repo's canonical hash");
+  assert.ok(textTree(env.element("#toast-stack")).includes("beta/repo"), "toast names the failed repo");
+  assert.ok(flowNodeEls(env).length >= 1, "the mounted DAG stays mounted");
+  assert.ok(!textTree(env.element("#flow-view")).includes("Board unavailable"), "no error state wipes the DAG");
+});
+
+test("metrics filter changes sync the URL via replaceState (issue #757)", async () => {
+  const env = await bootApp({ storedView: "metrics" });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-filter-window").length === 1, { what: "metrics chrome" });
+  const winSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0];
+  const pushesBefore = env.historyPushes.length;
+  winSel.value = "24h";
+  winSel._fire("change");
+  assert.equal(env.location.hash, "#metrics?win=24h", "win param lands in the URL via replaceState");
+  assert.equal(env.historyPushes.length, pushesBefore, "no new history entries for filter churn");
+  assert.deepEqual(JSON.parse(env.storage.get("piworkbench.metricsFilters")), { window: "24h", repo: "all" }, "metricsFilters localStorage persistence intact");
+});
+
+test("boot applies #metrics?win= params; hashchange re-applies (issue #757)", async () => {
+  const env = await bootApp({ storedMetricsFilters: { window: "all", repo: "all" }, hash: "#metrics?win=7d" });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-filter-window").length === 1, { what: "metrics chrome" });
+  const winSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0];
+  assert.equal(winSel.value, "7d", "boot-time win param applied");
+  env.location.hash = "#metrics?win=30d";
+  env.fireHashChange();
+  assert.equal(winSel.value, "30d", "hashchange re-applies the win param");
+  assert.equal(vm.runInContext(`JSON.parse(localStorage.getItem("piworkbench.metricsFilters")).window`, env.context), "30d", "re-applied filter persists");
+  // Omitted param falls back to localStorage (still window=30d).
+  env.location.hash = "#metrics";
+  env.fireHashChange();
+  assert.equal(winSel.value, "30d", "omitted win falls back to localStorage");
+});
+
+test("closing Card Detail restores the view's canonical hash, never '#' or a stale fragment (issue #757)", async () => {
+  const env = await bootApp({ storedView: "factory", hash: "#factory?sort=created-asc", boardResponse: urlFilterBoard });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  // Open the card's detail via a #task/ deep link.
+  env.location.hash = "#task/owner/repo/issue:42";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "card detail open" });
+  const back = findButtonByText(env.element("#board"), "← Back to factory");
+  assert.ok(back, "detail back button present");
+  back.click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 0, { what: "detail closed" });
+  assert.equal(env.location.hash, "factory?sort=created-asc", "the view's canonical hash (with current params) is restored — not '#', never a stale '#s/<id>'");
 });
 
 test("narrow menu item clicks switch views, mark the active item, and close the menu", async () => {
@@ -8737,7 +9005,7 @@ test("Card Detail Back button and Escape restore the list, filters and scroll (i
   const back = findButtonByText(env.element("#board"), "← Back to factory");
   assert.ok(back, "back button present");
   back.click();
-  assert.equal(env.location.hash, "", "#task hash cleared");
+  assert.equal(env.location.hash, "factory?repo=alpha%2Frepo&q=detail", "back restores the view's canonical hash with its filter params (issue #757), not a cleared fragment");
   assert.equal(findChildrenByClass(env.element("#board"), "card-detail").length, 0, "list restored");
   assert.equal(boardCardEls(env).length, 1, "board card back");
   assert.equal(env.element("#board").scrollTop, 456, "#board scrollTop restored");
@@ -8750,7 +9018,7 @@ test("Card Detail Back button and Escape restore the list, filters and scroll (i
   await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail reopened" });
   env.element("#board").scrollTop = 789; // scroll drifted while the detail was open
   env.document._fire("keydown", ESC);
-  assert.equal(env.location.hash, "", "Escape clears the #task hash");
+  assert.equal(env.location.hash, "factory?repo=alpha%2Frepo&q=detail", "Escape restores the view's canonical hash (issue #757)");
   assert.equal(boardCardEls(env).length, 1, "Escape restores the board list");
   assert.equal(env.element("#board").scrollTop, 456, "Escape restores the captured scroll");
 });
@@ -11315,7 +11583,7 @@ test("flow node click opens Card Detail in #flow-view and back returns to the ca
   assert.ok(back, "back button labeled for the flow view");
   back.click();
   await waitFor(() => flowCanvas(env).length === 1 && findChildrenByClass(env.element("#flow-view"), "card-detail").length === 0, { what: "canvas restored" });
-  assert.equal(env.location.hash, "", "hash cleared on back");
+  assert.equal(env.location.hash, "flow", "back restores the flow view's canonical hash (issue #757), not a cleared fragment");
 });
 
 test("Shift+Tab in the flow view does not cycle the thinking level", async () => {
