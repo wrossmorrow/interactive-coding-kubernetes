@@ -169,7 +169,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
-  plannerTasks = null, plannerTasksTransientFails = 0, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false } = {}) {
+  plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -474,6 +474,14 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       const g = sessionGates.get(second.session_id);
       if (g) await g.promise;
       return ok(second);
+    }
+    // Issue #747: card-level task resolution surface. GET /api/tasks/resolve
+    // returns the armed resolveTasks rows ([] when unset, so boards with no
+    // backfilled tasks stay chip-free); "404" arms the viewer-gate refusal.
+    if (url.split("?")[0] === "/api/tasks/resolve" && method === "GET") {
+      const spec = typeof resolveTasks === "function" ? resolveTasks(url) : resolveTasks;
+      if (spec === "404") return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: "not found" }) };
+      return ok({ tasks: Array.isArray(spec) ? spec : [] });
     }
     // Issue #699: TaskStore-backed submit surface. GET tasks returns the
     // armed plannerTasks rows ([] when unset, so legacy tests keep falling
@@ -2238,11 +2246,20 @@ test("factory board renders a task status chip for a session with task_id + fetc
   await waitFor(() => findChildrenByClass(env.element("#board"), "taskchip").length >= 1, { what: "task chip" });
   // The tasks read targets the planner session that owns the task row.
   assert.ok(env.calls.some((c) => c.url === "/api/sessions/sess_p/tasks" && c.method === "GET"), "planner tasks fetched");
-  const chip = findChildrenByClass(env.element("#board"), "taskchip")[0];
+  // Issue #747: the chip lives in the card header's .board-chips row, not on
+  // any session pill.
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const chipRow = findChildrenByClass(card, "board-chips")[0];
+  const rowChips = findChildrenByClass(chipRow, "taskchip");
+  assert.equal(rowChips.length, 1, "exactly one chip in the card header row");
+  const chip = rowChips[0];
   assert.equal(chip.textContent, "in review", "chip shows the humanized lifecycle status");
   assert.ok(chip.classList.contains("taskchip-in_review"), "status tone class");
   const aria = chip.getAttribute("aria-label") || "";
   assert.ok(aria.includes("issue #7") && aria.includes("PR #11"), `aria label carries the external refs, got: ${aria}`);
+  for (const bs of findChildrenByClass(env.element("#board"), "bsess")) {
+    assert.equal(findChildrenByClass(bs, "taskchip").length, 0, "session pills carry no task chip");
+  }
   assert.ok(textTree(env.element("#board")).includes("worker-1"), "session pill still renders");
 });
 
@@ -2532,15 +2549,29 @@ test("task submit invalidates the planner task cache so the chip leaves 'draft' 
 // Issue #734 review: issue_refs are repo-qualified (#399). A session whose
 // only association with #7 is a cross-repo ref must not chip a task whose
 // external_ref.number is 7, and a task row from another repo must not match
-// by number either.
+// by number either. Issue #747 moved the card chip to card-level resolution
+// (the card's own issue/PR numbers), so the card here is anchored on issue
+// #77 — the cross-repo #7 association must not chip the task through the
+// card either.
 test("planner task chip ignores cross-repo issue refs and mismatched task repos", async () => {
   const mkTask = (repo) => [{ id: "t1", title: "Other repo task", status: "solving", ...(repo ? { repo } : {}), external_ref: { provider: "github", number: 7 } }];
   const chipCount = (env) => findChildrenByClass(env.element("#board"), "taskchip").length;
+  // Card anchored on issue #77 (not the ref's #7), so only a genuine
+  // same-repo #77 association may chip the task.
+  const boardFor = (sessions) => {
+    const b = taskChipBoard(sessions);
+    b.cards[0].issue_number = 77;
+    b.cards[0].issue.number = 77;
+    b.cards[0].issue.html_url = "https://github.com/owner/repo/issues/77";
+    b.cards[0].pr_number = 0;
+    b.cards[0].pr = null;
+    return b;
+  };
 
   // Cross-repo-only ref ({repo: other/repo, number: 7}) must not chip the task.
   const crossEnv = await bootApp({
     storedView: "factory",
-    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "other/repo", number: 7 }] }]),
+    boardResponse: boardFor([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "other/repo", number: 7 }] }]),
     plannerTasks: mkTask("owner/repo"),
   });
   await waitFor(() => findChildrenByClass(crossEnv.element("#board"), "board-card").length === 1, { what: "board card" });
@@ -2551,7 +2582,7 @@ test("planner task chip ignores cross-repo issue refs and mismatched task repos"
   // Same-repo ref chips the task (the fix must not over-block).
   const sameEnv = await bootApp({
     storedView: "factory",
-    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "owner/repo", number: 7 }] }]),
+    boardResponse: boardFor([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "owner/repo", number: 7 }] }]),
     plannerTasks: mkTask("owner/repo"),
   });
   await waitFor(() => findChildrenByClass(sameEnv.element("#board"), "taskchip").length === 1, { what: "same-repo chip", timeoutMs: 3000 });
@@ -2559,13 +2590,83 @@ test("planner task chip ignores cross-repo issue refs and mismatched task repos"
   // A task row whose repo differs from the session's repo must not match by number.
   const mismatchEnv = await bootApp({
     storedView: "factory",
-    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "owner/repo", number: 7 }] }]),
+    boardResponse: boardFor([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "owner/repo", number: 77 }] }]),
     plannerTasks: mkTask("other/repo"),
   });
   await waitFor(() => findChildrenByClass(mismatchEnv.element("#board"), "board-card").length === 1, { what: "mismatch board card" });
   await waitFor(() => mismatchEnv.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "mismatch tasks fetch" });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(chipCount(mismatchEnv), 0, "a task row from another repo must not match by bare number");
+});
+
+// Issue #747: a card with many sessions renders exactly one task chip — in
+// the header chip row — and none of them repeats on the session pills.
+test("a card with 4+ sessions renders exactly one task chip, none on the session pills", async () => {
+  const tasks = [{ id: "t1", title: "Wire the chip", status: "in_review", external_ref: { provider: "github", number: 7, pr_number: 11 } }];
+  const workers = [2, 3, 4, 5].map((n) => ({
+    session_id: `sess_w${n}`, session_name: `worker-${n}`, session_kind: "interactive",
+    status: n % 2 ? "active" : "closed", task_id: "t1", updated_at: "2025-01-02T00:00:00Z",
+  }));
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipPlannerSession, ...workers]),
+    plannerTasks: tasks,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "taskchip").length >= 1, { what: "task chip" });
+  // Let any late repaint settle, then the count must stay at exactly one.
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(findChildrenByClass(env.element("#board"), "taskchip").length, 1, "exactly one chip per card");
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  assert.equal(findChildrenByClass(findChildrenByClass(card, "board-chips")[0], "taskchip").length, 1, "the chip is in the header chip row");
+  assert.ok(findChildrenByClass(env.element("#board"), "bsess").length >= 2, "multiple session pills rendered");
+  for (const bs of findChildrenByClass(env.element("#board"), "bsess")) {
+    assert.equal(findChildrenByClass(bs, "taskchip").length, 0, "session pills carry no task chip");
+  }
+});
+
+// Issue #747: backfilled Task rows (planner_session_id: "", issue #742) never
+// appear in the per-planner lists — a card whose sessions carry only task_id
+// stamps must still render its header pill via GET /api/tasks/resolve.
+test("backfilled task (no planner origin) renders the header chip via the resolve fetch", async () => {
+  const sessions = [
+    { session_id: "sess_b1", session_name: "worker-b1", session_kind: "interactive", status: "active", task_id: "t-backfill", updated_at: "2025-01-02T00:00:00Z" },
+    { session_id: "sess_b2", session_name: "worker-b2", session_kind: "interactive", status: "closed", updated_at: "2025-01-02T00:00:00Z" },
+  ];
+  const backfilled = [{ id: "t-backfill", repo: "owner/repo", status: "done", title: "Backfilled task", external_ref: { provider: "backfill", number: 7, pr_number: 11 }, planner_session_id: "" }];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard(sessions),
+    resolveTasks: backfilled,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "taskchip").length === 1, { what: "backfilled chip" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const chip = findChildrenByClass(findChildrenByClass(card, "board-chips")[0], "taskchip")[0];
+  assert.equal(chip.textContent, "done", "backfilled row renders its status");
+  assert.ok(chip.classList.contains("taskchip-done"), "status tone class");
+  const resolveCall = env.calls.find((c) => c.url.startsWith("/api/tasks/resolve"));
+  assert.ok(resolveCall, "the resolve fetch fired");
+  assert.ok(resolveCall.url.includes("repo=owner%2Frepo") || resolveCall.url.includes("repo=owner/repo"), "resolve is repo-qualified");
+  assert.ok(resolveCall.url.includes("task_ids=t-backfill"), "session task_id stamps collected");
+  assert.ok(resolveCall.url.includes("numbers=") && /numbers=[^&]*(7|11)/.test(resolveCall.url), "card issue/PR numbers collected");
+  assert.ok(!env.calls.some((c) => /^\/api\/sessions\/[^/]+\/tasks$/.test(c.url.split("?")[0])), "no per-planner tasks fetch (no planner session on the card)");
+});
+
+// Issue #747: the Flow view resolves the same taskRowById rows, so
+// backfilled (planner-less) tasks also surface on the issue/PR nodes.
+test("flow view surfaces backfilled tasks via the resolve fetch", async () => {
+  const sessions = [
+    { session_id: "sess_b1", session_name: "worker-b1", session_kind: "interactive", status: "active", task_id: "t-backfill", updated_at: "2025-01-02T00:00:00Z" },
+  ];
+  const backfilled = [{ id: "t-backfill", repo: "owner/repo", status: "done", title: "Backfilled task", external_ref: { provider: "backfill", number: 7, pr_number: 11 }, planner_session_id: "" }];
+  const env = await bootApp({
+    storedView: "flow",
+    boardResponse: taskChipBoard(sessions),
+    resolveTasks: backfilled,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#flow-view"), "taskchip").length >= 1, { what: "flow backfilled chip" });
+  const chip = findChildrenByClass(env.element("#flow-view"), "taskchip")[0];
+  assert.equal(chip.textContent, "done", "resolve-sourced row chips the flow node");
+  assert.ok((chip.getAttribute("aria-label") || "").includes("issue #7"), "external ref on the aria label");
 });
 
 // Issue #734 review: invalidating the task-summary cache while a fetch is in

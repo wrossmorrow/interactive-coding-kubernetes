@@ -535,11 +535,15 @@ function boardSessionDisplayName(s, card) {
 }
 
 // ── task status chips (issue #734) ─────────────────────────
-// The hub's TaskStore rows (GET /api/sessions/{planner}/tasks — same
-// existence-hiding 404 + repo-scope read gate as the transcript read) back
-// the compact lifecycle chips on Factory pills and Flow nodes, plus the
-// planner tasks list on the Card Detail. Fetches are deduped and cached per
-// planner session. Cache lifetime (issue #734 review):
+// The hub's TaskStore rows back the compact lifecycle chips on the Factory
+// card headers and Flow nodes, plus the planner tasks list on the Card
+// Detail. Issue #747 moved the chip from the per-session pills to one pill
+// per card: rows resolve card-based via GET /api/tasks/resolve (task_id +
+// issue/PR numbers, covering backfilled planner_session_id="" rows) while
+// the per-planner GET /api/sessions/{planner}/tasks list still feeds the
+// Card Detail task list and the planner-node draft chips. Fetches are
+// deduped and cached (per planner session / per repo). Cache lifetime
+// (issue #734 review):
 //   - Resolved rows revalidate after TASK_SUMMARY_TTL_MS on the next board
 //     repaint, so a lifecycle chip (draft → solving → in_review → done)
 //     advances with the ~3s board refresh cadence, no page reload needed.
@@ -659,6 +663,10 @@ function dropTaskSummaryCache(plannerSessionId) {
 function invalidateTaskSummaries(plannerSessionId) {
   const sid = String(plannerSessionId || "");
   if (!sid) return;
+  // Issue #747: the card-level resolve cache (taskRowById rows sourced via
+  // /api/tasks/resolve) can carry the same stale draft row, so drop it too —
+  // a just-submitted draft's card pill must flip off "draft" immediately.
+  invalidateTaskResolves();
   if (taskSummaryInflight.has(sid)) {
     // A fetch is in flight: its rows may predate the invalidating write
     // (e.g. the hub-side task submit). Dropping the cache now would be
@@ -668,7 +676,143 @@ function invalidateTaskSummaries(plannerSessionId) {
     return;
   }
   dropTaskSummaryCache(sid);
-  if (lastBoardData) hydrateTaskChips(lastBoardData);
+  if (lastBoardData) {
+    hydrateTaskChips(lastBoardData);
+    hydrateTaskResolves(lastBoardData);
+  }
+}
+
+// ── card-level task resolution (issue #747) ────────────────
+// Backfilled Task rows (pkg/hub/taskbackfill.go, issue #742) carry
+// planner_session_id="", so they never appear in the per-planner
+// /api/sessions/{id}/tasks lists. The resolve route
+// (GET /api/tasks/resolve?repo=&task_ids=&numbers=, issue #748) fetches
+// rows keyed by the sessions' task_id stamps and the cards' issue/PR
+// numbers, covering planner-authored and backfilled tasks alike. Same
+// cache semantics as the planner summary cache: TTL revalidation, one
+// in-flight fetch per repo, a permanent 404 refusal, transient-failure
+// backoff, and dirty tracking so an in-flight batch cannot clobber an
+// invalidation.
+
+const taskResolveInflight = new Map();   // repo → in-flight fetch promise
+const taskResolveFetchedAt = new Map();  // repo → ms of the last resolved read
+const taskResolveRefused = new Set();    // repos whose read was permanently refused (404)
+const taskResolveRetryAt = new Map();    // repo → earliest ms for the next retry
+const taskResolveDirty = new Set();      // repos invalidated while a fetch was in flight
+
+function taskResolveNeedsFetch(repo) {
+  if (taskResolveRefused.has(repo)) return false;
+  if (taskResolveInflight.has(repo)) return false;
+  const retryAt = taskResolveRetryAt.get(repo);
+  if (retryAt != null && Date.now() < retryAt) return false;
+  const at = taskResolveFetchedAt.get(repo);
+  return at == null || Date.now() - at >= TASK_SUMMARY_TTL_MS;
+}
+
+function fetchTaskResolves(repo, taskIds, numbers) {
+  if (taskResolveInflight.has(repo)) return taskResolveInflight.get(repo);
+  const qs = "repo=" + encodeURIComponent(repo) +
+    "&task_ids=" + encodeURIComponent(taskIds.join(",")) +
+    "&numbers=" + encodeURIComponent(numbers.join(","));
+  const p = fetch(`/api/tasks/resolve?${qs}`)
+    .then((r) => {
+      if (r.ok) return r.json();
+      // Only the repo-scope 404 refusal is permanent; every other non-ok
+      // status is a transient server-side failure and retries.
+      if (r.status === 404) return "refused";
+      throw new Error(`tasks resolve failed (HTTP ${r.status})`);
+    })
+    .then((data) => {
+      if (data === "refused") {
+        taskResolveRefused.add(repo);
+        taskResolveRetryAt.delete(repo);
+        taskResolveFetchedAt.set(repo, Date.now());
+        return [];
+      }
+      const tasks = data && Array.isArray(data.tasks) ? data.tasks.filter((t) => t && t.id) : [];
+      for (const t of tasks) taskRowById.set(String(t.id), t);
+      taskResolveFetchedAt.set(repo, Date.now());
+      taskResolveRetryAt.delete(repo);
+      return tasks;
+    })
+    .catch(() => {
+      // Transient/network failure: do NOT cache an empty result. Back off
+      // for TASK_SUMMARY_RETRY_MS and let the next repaint retry (chips stay
+      // hidden only while no rows have ever resolved).
+      taskResolveRetryAt.set(repo, Date.now() + TASK_SUMMARY_RETRY_MS);
+      return [];
+    })
+    .finally(() => taskResolveInflight.delete(repo));
+  taskResolveInflight.set(repo, p);
+  return p;
+}
+
+// invalidateTaskResolves clears the resolved repos' cache markers (and marks
+// any in-flight repo dirty) so the next hydrateTaskResolves refetches — the
+// task submit path calls it via invalidateTaskSummaries.
+function invalidateTaskResolves() {
+  for (const repo of taskResolveInflight.keys()) taskResolveDirty.add(repo);
+  taskResolveFetchedAt.clear();
+  taskResolveRefused.clear();
+  taskResolveRetryAt.clear();
+}
+
+// hydrateTaskResolves: one /api/tasks/resolve call per rendered repo, keyed
+// by every session task_id stamp plus the cards' issue/PR numbers on the
+// board page. The returned summary rows feed taskRowById (taskChipForCard
+// matches them), and the active view repaints once on settle so backfilled
+// (planner-less) tasks surface on the card pills and Flow nodes. Boards with
+// nothing to resolve never fetch.
+let taskResolveHydrating = false;
+function hydrateTaskResolves(data) {
+  if (taskResolveHydrating) return;
+  const cards = data && Array.isArray(data.cards) ? data.cards : [];
+  const byRepo = new Map();
+  const entryFor = (repo) => {
+    let e = byRepo.get(repo);
+    if (!e) { e = { taskIds: new Set(), numbers: new Set() }; byRepo.set(repo, e); }
+    return e;
+  };
+  for (const c of cards) {
+    if (!c) continue;
+    const e = entryFor(String(c.repo || "").trim());
+    for (const s of Array.isArray(c.sessions) ? c.sessions : []) {
+      const tid = String((s && s.task_id) || "").trim();
+      if (tid) e.taskIds.add(tid);
+    }
+    const issueN = Number(boardIssueNumber(c) || 0);
+    if (issueN > 0) e.numbers.add(issueN);
+    const prN = Number((c.pr && c.pr.number) || fallbackPrNumber(c) || 0);
+    if (prN > 0) e.numbers.add(prN);
+  }
+  const pending = [];
+  for (const [repo, e] of byRepo) {
+    if (!e.taskIds.size && !e.numbers.size) continue;
+    if (!taskResolveNeedsFetch(repo)) continue;
+    pending.push(fetchTaskResolves(repo, [...e.taskIds], [...e.numbers]));
+  }
+  if (!pending.length) return;
+  taskResolveHydrating = true;
+  Promise.all(pending).then(() => {
+    taskResolveHydrating = false;
+    // invalidateTaskResolves ran while this batch was in flight: its rows
+    // may predate the invalidating mutation. Drop the caches and refetch so
+    // the invalidation always wins over the stale batch.
+    if (taskResolveDirty.size) {
+      for (const repo of taskResolveDirty) {
+        taskResolveFetchedAt.delete(repo);
+        taskResolveRefused.delete(repo);
+        taskResolveRetryAt.delete(repo);
+      }
+      taskResolveDirty.clear();
+      if (lastBoardData) {
+        renderActiveBoardView(lastBoardData);
+        hydrateTaskResolves(lastBoardData); // refetch the dropped rows; repaints on settle
+      }
+      return;
+    }
+    if (lastBoardData) renderActiveBoardView(lastBoardData);
+  });
 }
 
 function plannerSessionsOfCard(card) {
@@ -709,36 +853,40 @@ function plannerTaskChipFor(session) {
   return null;
 }
 
-// taskChipForSession: the chip's task for a Factory/Flow session — the
-// linked task row for sessions carrying metadata.task_id (issue #730), the
-// planner's chosen task for planner sessions. null when no task data is
-// (yet) available for the session.
-function taskChipForSession(s) {
-  if (!s) return null;
-  const tid = String(s.task_id || "").trim();
-  if (tid && taskRowById.has(tid)) return taskRowById.get(tid);
-  if (s.session_kind === "planner") return plannerTaskChipFor(s);
-  return null;
-}
-
-// taskChipForCard: the task a Flow issue node shows for a card — the first
-// linked session's task row, else (only for unsubmitted planner-only cards)
-// the card planner's chosen task.
+// taskChipForCard: the single task a card (Factory header pill / Flow
+// issue/PR node) shows (issue #747) — the first linked session's task_id
+// row, else a task matched by the card's issue/PR numbers via external_ref
+// (repo-qualified, issue #399 — this is what surfaces backfilled,
+// planner_session_id="" rows), else the card planner's chosen task.
 function taskChipForCard(card) {
-  const sessions = card && Array.isArray(card.sessions) ? card.sessions : [];
+  if (!card) return null;
+  const sessions = Array.isArray(card.sessions) ? card.sessions : [];
   for (const s of sessions) {
     const tid = String((s && s.task_id) || "").trim();
     if (tid && taskRowById.has(tid)) return taskRowById.get(tid);
   }
-  // Issue #751: the planner fallback is reserved for unsubmitted, planner-
-  // only cards. A card that already carries an issue/PR number must not
-  // inherit a sibling task's status from a shared planner summary — a
-  // planner session's task summary is shared by every draft it produced,
-  // so a queued sibling issue would otherwise bleed its sibling task's
-  // in_review/done status even though its own task has no solve session.
-  const hasIssue = (card && card.issue && card.issue.number) || (card && card.issue_number);
-  const hasPr = (card && card.pr && card.pr.number) || (card && card.pr_number);
-  if (!hasIssue && !hasPr) {
+  const cardRepo = String(card.repo || "").trim().toLowerCase();
+  const issueN = Number(boardIssueNumber(card) || 0);
+  const prN = Number((card.pr && card.pr.number) || fallbackPrNumber(card) || 0);
+  if (issueN > 0 || prN > 0) {
+    for (const t of taskRowById.values()) {
+      // Issue #399: task rows are repo-qualified — a same-number task from
+      // another repo must not match this card. A missing repo field means
+      // pre-qualification data and is treated as a match.
+      const tRepo = String((t && t.repo) || "").trim().toLowerCase();
+      if (cardRepo && tRepo && tRepo !== cardRepo) continue;
+      const ref = t && t.external_ref;
+      if (!ref) continue;
+      if (issueN > 0 && Number(ref.number) === issueN) return t;
+      if (prN > 0 && (Number(ref.pr_number) === prN || Number(ref.number) === prN)) return t;
+    }
+  } else {
+    // Issue #751: the planner fallback is reserved for unsubmitted, planner-
+    // only cards. A card that already carries an issue/PR number must not
+    // inherit a sibling task's status from a shared planner summary — a
+    // planner session's task summary is shared by every draft it produced,
+    // so a queued sibling issue would otherwise bleed its sibling task's
+    // in_review/done status even though its own task has no solve session.
     for (const p of plannerSessionsOfCard(card)) {
       const t = plannerTaskChipFor(p);
       if (t) return t;
@@ -793,9 +941,9 @@ function renderBoardSession(s, card) {
   const kind = s.session_kind && s.session_kind !== "interactive" ? `[${s.session_kind}] ` : "";
   const name = boardSessionDisplayName(s, card);
   btn.append(el("span", "kind", kind), el("span", "bsess-name", name));
-  // Issue #734: TaskStore lifecycle chip when task data is available.
-  const taskChip = taskChipForSession(s);
-  if (taskChip) btn.append(makeTaskStatusChip(taskChip));
+  // Issue #747: no per-session task chip — the card header's .board-chips
+  // row carries the single task pill (issue #734 repeated it once per
+  // session pill on cards with many sessions).
   if (out) {
     // Issue #501: completed-with-findings reviews read "changes" (warn),
     // not a red "error"; btn.title keeps the full outcome text.
@@ -1368,6 +1516,10 @@ function renderBoardCard(card) {
     chip.onclick = () => openReleaseModal(card);
     chips.append(chip);
   }
+  // Issue #747: one TaskStore status pill per card, after the stage chips
+  // and the release-tag chip; session pills carry no task chip.
+  const taskChip = taskChipForCard(card);
+  if (taskChip) chips.append(makeTaskStatusChip(taskChip));
   wrap.append(chips);
 
   if (pr) {
@@ -1468,7 +1620,10 @@ function boardDetailBox() {
 function renderActiveBoardView(data) {
   // Issue #734: kick the TaskStore hydration for the payload's planner
   // sessions before painting (chips arrive via the post-fetch repaint).
+  // Issue #747: the card-level resolve pass covers backfilled (planner-less)
+  // task rows the same way.
   hydrateTaskChips(data);
+  hydrateTaskResolves(data);
   return currentView() === VIEWS.FLOW ? renderFlow(data) : renderBoard(data);
 }
 
