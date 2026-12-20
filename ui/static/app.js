@@ -772,6 +772,59 @@ function apply(ev, known) {
 // ---------------------------------------------------------- view switch (pi factory <-> pi sessions)
 const VIEWS = { FACTORY: "factory", SESSIONS: "sessions", METRICS: "metrics", FLOW: "flow" };
 
+// Canonical view-hash routing (issue #756) — pure helpers and the shared
+// source of truth for bootView(), setView(), and the app-level hashchange
+// router below.
+//
+// parseViewHash → { view, sessionId, task, params }:
+//   - empty or unknown hash  → the sessions view (the UI's default)
+//   - "#s/<id>"              → sessions view + sessionId deep link
+//   - "#task/<...>"          → board-family Card Detail link (verbatim
+//                              rest-of-hash); view stays null so the caller
+//                              keeps its current board/factory view
+//   - "factory"/"flow"/"metrics"/"sessions" (+ optional "?k=v&...")
+//                             → that view, with params the parsed query
+function parseViewHash(hash) {
+  const h = String(hash || "").replace(/^#/, "");
+  const qi = h.indexOf("?");
+  const seg = qi >= 0 ? h.slice(0, qi) : h;
+  const params = {};
+  if (qi >= 0) {
+    for (const part of h.slice(qi + 1).split("&")) {
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      const k = eq >= 0 ? part.slice(0, eq) : part;
+      let v = eq >= 0 ? part.slice(eq + 1) : "";
+      try { v = decodeURIComponent(v); } catch { /* keep the raw value */ }
+      params[k] = v;
+    }
+  }
+  if (seg.startsWith("s/")) return { view: VIEWS.SESSIONS, sessionId: seg.slice(2), task: null, params };
+  if (seg.startsWith("task/")) return { view: null, sessionId: null, task: seg.slice(5), params };
+  return { view: Object.values(VIEWS).includes(seg) ? seg : VIEWS.SESSIONS, sessionId: null, task: null, params };
+}
+
+// The shareable params each canonical view hash may carry; formatViewHash
+// omits default-valued (empty) params so "#factory" stays clean and
+// "#factory?state=open&q=ci" carries only the non-defaults. Sessions owns no
+// params — a selected session lives in the "#s/<id>" deep-link form.
+const VIEW_HASH_PARAMS = {
+  [VIEWS.FACTORY]: ["repo", "state", "sort", "q"],
+  [VIEWS.FLOW]: ["repo", "win", "sort"],
+  [VIEWS.METRICS]: ["repo", "win"],
+  [VIEWS.SESSIONS]: [],
+};
+
+function formatViewHash(view, params = {}) {
+  const parts = [];
+  for (const k of VIEW_HASH_PARAMS[view] || []) {
+    const v = params[k];
+    if (v === undefined || v === null || v === "") continue; // default-valued: omit
+    parts.push(`${k}=${encodeURIComponent(v)}`);
+  }
+  return parts.length ? `${view}?${parts.join("&")}` : view;
+}
+
 function currentView() {
   const v = store.get("view", VIEWS.SESSIONS);
   if (v === VIEWS.FACTORY) return VIEWS.FACTORY;
@@ -801,8 +854,15 @@ function isBoardFamilyView() {
 function bootView() {
   const h = location.hash || "";
   const v = currentView();
-  if (h.startsWith("#task/") && !isBoardFamilyView()) return VIEWS.FACTORY;
-  if (h.startsWith("#s/") && v !== VIEWS.SESSIONS) return VIEWS.SESSIONS;
+  const parsed = parseViewHash(h);
+  // #task/ is the board family's: a stored sessions/metrics view falls back
+  // to factory; a stored flow stays flow (issue #514/#517).
+  if (parsed.task) return isBoardFamilyView() ? v : VIEWS.FACTORY;
+  // An explicit view deep link (#factory?repo=… / #flow?repo=…&win=5 /
+  // #metrics / #s/<id>) outranks the stored "piworkbench.view" preference
+  // (issue #756); omitted params fall back to localStorage/defaults as before
+  // (applying factory/flow/metrics params to the filter state is a follow-up).
+  if (h && parsed.view && parsed.view !== v) return parsed.view;
   return v;
 }
 
@@ -917,7 +977,7 @@ function applyView(view) {
   }
 }
 
-function setView(view) {
+function setView(view, opts = {}) {
   const next = [VIEWS.FACTORY, VIEWS.METRICS, VIEWS.FLOW].includes(view) ? view : VIEWS.SESSIONS;
   if (next === currentView()) return;
   // Any view transition supersedes in-flight board fetches (loadBoard
@@ -928,6 +988,12 @@ function setView(view) {
   invalidateBoardFetches();
   store.set("view", next);
   applyView(next);
+  // Every in-app switch writes the destination view's canonical hash
+  // (issue #756) so Back/Forward navigates between the four views and
+  // leaving the sessions view never leaves a stale #s/<id> fragment behind.
+  // hashchange-driven switches pass { pushHash: false }: the browser already
+  // created the history entry, and rewriting here would duplicate it.
+  if (opts.pushHash !== false) writeViewHash(next);
   if (next === VIEWS.FACTORY || next === VIEWS.FLOW) {
     stopMetricsPolling();
     hideMetricsChip();
@@ -958,6 +1024,37 @@ function setView(view) {
     else paintFooter();
   }
 }
+
+// writeViewHash: the destination canonical hash for a view switch. A pending
+// #task/ deep link is owned by the board-family views (issue #515): moving
+// into factory/flow keeps it in the URL so loadBoard's deferred
+// applyBoardTaskHash still opens the card; every other switch replaces it
+// (including a stale #s/<id> when leaving the sessions view).
+function writeViewHash(view) {
+  const cur = (location.hash || "").replace(/^#/, "");
+  if (cur.startsWith("task/") && (view === VIEWS.FACTORY || view === VIEWS.FLOW)) return;
+  location.hash = view === VIEWS.SESSIONS && H.currentId ? "s/" + H.currentId : formatViewHash(view);
+}
+
+// App-level hashchange router (issue #756): app.js owns the single
+// window.onhashchange slot (board.js used to hold it). It parses the hash,
+// drives setView when the view segment changed (Back/Forward between views),
+// and chains into board.js's handleBoardHashChange for #task/ Card Detail
+// sync and the unsupported-link toast.
+function handleAppHashChange() {
+  const h = location.hash || "";
+  const parsed = parseViewHash(h);
+  if (parsed.task) {
+    handleBoardHashChange();
+    return;
+  }
+  // An explicit view segment outranks the store (Back/Forward semantics).
+  // An empty hash keeps the current view: parseViewHash defaults to
+  // sessions, but "" must not yank a board/metrics view out of itself.
+  if (h && parsed.view && parsed.view !== currentView()) setView(parsed.view, { pushHash: false });
+  handleBoardHashChange();
+}
+window.onhashchange = handleAppHashChange;
 
 $("#view-factory").onclick = () => setView(VIEWS.FACTORY);
 $("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
@@ -2164,7 +2261,7 @@ let restoreClaim = 0;
 async function restoreInitialSession() {
   if (H.currentId) return;
   const claim = ++restoreClaim;
-  const hashId = location.hash.startsWith("#s/") ? location.hash.slice(3) : "";
+  const hashId = parseViewHash(location.hash).sessionId || "";
   if (hashId && H.sessions.has(hashId)) {
     await selectSession(hashId, true, claim);
     return;
