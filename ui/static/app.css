@@ -635,10 +635,18 @@ button, input, select { font: inherit; color: inherit; }
 .board-link { color: var(--mdLink); text-decoration: none; font-weight: 600; }
 .board-link:hover { text-decoration: underline; }
 .board-pr-title { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.board-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.board-chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .bchip {
+  display: inline-flex; align-items: center;
   border: 1px solid var(--borderMuted); border-radius: 5px; padding: 1px 7px;
-  font-size: 11px; color: var(--muted); letter-spacing: 0.02em;
+  font-size: 11px; line-height: 1.4; color: var(--muted); letter-spacing: 0.02em;
+}
+/* Issue #765: normalize the .taskchip status pill to .bchip typography/box
+   geometry inside card header chip rows. The base .taskchip stays compact
+   (10px / 0 5px) for Flow nodes and .card-task-row. */
+.board-chips .taskchip {
+  display: inline-flex; align-items: center;
+  padding: 1px 7px; font-size: 11px; line-height: 1.4;
 }
 .bchip.pass { color: var(--success); border-color: var(--success); }
 .bchip.fail { color: var(--error); border-color: var(--error); }
@@ -675,7 +683,7 @@ button, input, select { font: inherit; color: inherit; }
 
 .board-line { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
 .board-stats-toggle { display: none; }
-button.board-stats-toggle { cursor: pointer; background: transparent; font: inherit; }
+button.board-stats-toggle { cursor: pointer; background: transparent; font-family: inherit; font-weight: inherit; }
 @media (max-width: 640px) {
   /* Narrow viewports: hide the per-card stats line (issue #243); the "≡ stats"
      chip in the card head reveals it per card via the .stats-open class. */
@@ -690,9 +698,9 @@ button.board-stats-toggle { cursor: pointer; background: transparent; font: inhe
   .view-bubble { display: inline-flex; }
   .view-menu:not([hidden]) { display: flex; }
 }
-button.policy-chip { cursor: pointer; background: transparent; font: inherit; }
+button.policy-chip { cursor: pointer; background: transparent; font-family: inherit; font-weight: inherit; }
 .bchip.release { color: var(--accent); border-color: var(--borderAccent); }
-button.release-chip { cursor: pointer; background: transparent; font: inherit; }
+button.release-chip { cursor: pointer; background: transparent; font-family: inherit; font-weight: inherit; }
 .board-sessions { display: flex; gap: 6px; flex-wrap: wrap; }
 .bsess {
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
