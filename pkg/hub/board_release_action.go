@@ -185,6 +185,12 @@ type ReleaseRequest struct {
 	TargetCommitish string
 	Prerelease      bool
 	Draft           bool
+	// CreateGitHubRelease opts into a published GitHub Release when the repo
+	// has no release workflow (issue #755): without it, CutRelease takes the
+	// tag-only default (a lightweight tag, no Release object) to match the
+	// web UI's cut-release modal. The board handler never sets it — it stays
+	// the explicit release path the UI's opt-in toggle uses.
+	CreateGitHubRelease bool
 }
 
 // ReleaseResult is the created GitHub release object (the fields the hub
@@ -226,7 +232,7 @@ func (s *Server) CreateRelease(ctx context.Context, token string, req ReleaseReq
 }
 
 // ReleaseCutResult reports which release path a dispatch-aware cut took
-// (issue #723).
+// (issues #723, #755).
 type ReleaseCutResult struct {
 	// Dispatched is true when the cut ran as a workflow_dispatch of the
 	// repo's release workflow instead of creating a GitHub Release.
@@ -234,9 +240,18 @@ type ReleaseCutResult struct {
 	// Workflow is the dispatched workflow's bare filename (dispatch mode
 	// only; empty in create mode).
 	Workflow string
-	// Release is the created GitHub release (create mode only; zero in
-	// dispatch mode — the dispatch POST answers 204 with no run object).
+	// Release is the created GitHub release (explicit create mode only;
+	// zero in dispatch and tag-only modes — the dispatch POST answers 204
+	// with no run object).
 	Release ReleaseResult
+	// Tagged is true when the cut ran tag-only (issue #755): a lightweight
+	// git tag with no GitHub Release object, fired the repo's tag-triggered
+	// workflows instead.
+	Tagged bool
+	// Tag and SHA are the tag name and the 40-char commit sha the tag-only
+	// cut landed on (tag-only mode only).
+	Tag string
+	SHA string
 }
 
 // ErrDispatchCutFailure marks every error CutRelease returns after it
@@ -255,21 +270,42 @@ func dispatchCutError(err error) error {
 	return fmt.Errorf("%w: %v", ErrDispatchCutFailure, err)
 }
 
-// CutRelease is the dispatch-aware release core (issue #723): when the repo
-// has a release workflow (.github/workflows/release.yml or release.yaml),
-// it dispatches that workflow instead of creating a GitHub Release —
-// repos whose cut-release flow lives in their own release workflow must
-// never receive a hub-created Release object — and otherwise delegates to
-// CreateRelease. It takes the API token and a resolved request (callers
-// validate their own repo/tag shapes). Fails closed: a workflow-detection
-// error, an unresolvable dispatch ref, or a failed dispatch all return an
-// error rather than silently falling back to CreateRelease — a silent
-// wrong-path cut is exactly the incident this core exists to prevent. The
-// dispatch mirrors the board UI's payload (inputs {version, dry_run}) and
-// dispatches on the request's TargetCommitish, else the repo's default
-// branch. Every dispatch-path error is wrapped in ErrDispatchCutFailure so
-// callers (the Slack !release command) can tell dispatch failures from
-// create failures without running the create-path recovery on them.
+// ErrTagCutFailure marks every error CutRelease returns after it decided to
+// take the tag-only path (issue #755): a commitish/SHA resolution failure or
+// a failed tag-ref POST. Callers (the Slack !release command) use it to run
+// the *tag* lost-response recovery (TagExists) instead of the release-path
+// recovery (ReleaseExists).
+var ErrTagCutFailure = errors.New("tag-path release cut failed")
+
+// tagCutError wraps a tag-path failure in ErrTagCutFailure while preserving
+// the underlying error chain.
+func tagCutError(err error) error {
+	return fmt.Errorf("%w: %v", ErrTagCutFailure, err)
+}
+
+// CutRelease is the dispatch-aware release core (issues #723, #755) with
+// three paths:
+//  1. The repo has a release workflow (.github/workflows/release.yml or
+//     release.yaml) → dispatch it; repos whose cut-release flow lives in
+//     their own release workflow must never receive a hub-created Release
+//     object.
+//  2. No workflow and no explicit CreateGitHubRelease opt-in (the default,
+//     issue #755) → tag-only: a lightweight git tag with no Release object,
+//     matching the web UI's tag-first cutrelease.js default, so the repo's
+//     tag-triggered workflows (containers, release notes) fire once with no
+//     duplicate published Release. Tag-path errors are wrapped in
+//     ErrTagCutFailure for the tag lost-response recovery.
+//  3. No workflow and CreateGitHubRelease → CreateRelease (explicit opt-in
+//     only; the board handler and Slack !release --release).
+//
+// It fails closed: a workflow-detection error, an unresolvable dispatch ref,
+// or a failed dispatch returns an error rather than silently falling back to
+// another path — a silent wrong-path cut is exactly the incident this core
+// exists to prevent. The dispatch mirrors the board UI's payload (inputs
+// {version, dry_run}) and dispatches on the request's TargetCommitish, else
+// the repo's default branch. Every dispatch-path error is wrapped in
+// ErrDispatchCutFailure so callers can tell dispatch failures from
+// create/tag failures without running the wrong recovery on them.
 func (s *Server) CutRelease(ctx context.Context, token string, req ReleaseRequest) (ReleaseCutResult, error) {
 	req.Repo = strings.TrimSpace(req.Repo)
 	req.TagName = strings.TrimSpace(req.TagName)
@@ -300,6 +336,15 @@ func (s *Server) CutRelease(ctx context.Context, token string, req ReleaseReques
 			return ReleaseCutResult{}, dispatchCutError(fmt.Errorf("release workflow dispatch failed for %s: %w", req.Repo, err))
 		}
 		return ReleaseCutResult{Dispatched: true, Workflow: workflow}, nil
+	}
+	if !req.CreateGitHubRelease {
+		// Tag-first default (issue #755): never fall back to CreateRelease —
+		// a duplicate published Release is exactly what the UI path avoids.
+		tagged, err := s.CreateTag(ctx, token, req.Repo, req.TagName, req.TargetCommitish)
+		if err != nil {
+			return ReleaseCutResult{}, tagCutError(fmt.Errorf("tag cut failed for %s: %w", req.Repo, err))
+		}
+		return ReleaseCutResult{Tagged: true, Tag: tagged.TagName, SHA: tagged.SHA}, nil
 	}
 	release, err := s.CreateRelease(ctx, token, req)
 	if err != nil {

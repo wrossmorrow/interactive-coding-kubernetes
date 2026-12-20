@@ -448,10 +448,64 @@ func TestCutReleaseDispatchUsesExplicitCommitish(t *testing.T) {
 	}
 }
 
-// TestCutReleaseCreatesReleaseWithoutWorkflow: a repo with no release
-// workflow still goes through CreateRelease (POST /repos/{repo}/releases),
-// with no dispatch call.
-func TestCutReleaseCreatesReleaseWithoutWorkflow(t *testing.T) {
+// TestCutReleaseTagsWithoutWorkflowByDefault: a repo with no release
+// workflow gets the tag-only default (issue #755): a lightweight tag via
+// the CreateTag core and no POST /repos/{repo}/releases — no duplicate
+// published GitHub Release the tag-push workflows would double-fire on.
+func TestCutReleaseTagsWithoutWorkflowByDefault(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		PathStatus: map[string]int{
+			"GET /repos/o/r/actions/workflows/release.yml":  http.StatusNotFound,
+			"GET /repos/o/r/actions/workflows/release.yaml": http.StatusNotFound,
+		},
+		Body: map[string]any{
+			"ref": "refs/tags/v0.1.0",
+			"sha": "0123456789abcdef0123456789abcdef01234567",
+		},
+		GETBodies: map[string]any{
+			"GET /repos/o/r":              map[string]any{"default_branch": "main"},
+			"GET /repos/o/r/commits/main": map[string]any{"sha": "0123456789abcdef0123456789abcdef01234567"},
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	cut, err := srv.CutRelease(context.Background(), "ghp_test_token", hub.ReleaseRequest{
+		Repo: "o/r", TagName: "v0.1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cut.Tagged || cut.Dispatched || cut.Workflow != "" || cut.Release.HTMLURL != "" {
+		t.Fatalf("unexpected cut result: %+v", cut)
+	}
+	if cut.Tag != "v0.1.0" || cut.SHA != "0123456789abcdef0123456789abcdef01234567" {
+		t.Fatalf("cut tag/sha = %q/%q, want the tag and resolved commit sha", cut.Tag, cut.SHA)
+	}
+	reqs := gh.recorded()
+	// Workflow probes (yml + yaml), default-branch lookup, commit lookup, ref POST.
+	if len(reqs) != 5 {
+		t.Fatalf("expected 5 upstream requests, got %d: %+v", len(reqs), reqs)
+	}
+	if reqs[4].Method != http.MethodPost || reqs[4].Path != "/repos/o/r/git/refs" {
+		t.Fatalf("final request = %s %s, want the tag-ref POST", reqs[4].Method, reqs[4].Path)
+	}
+	if reqs[4].Auth != "Bearer ghp_test_token" {
+		t.Fatalf("unexpected auth header: %q", reqs[4].Auth)
+	}
+	for _, r := range reqs {
+		if r.Path == "/repos/o/r/releases" {
+			t.Fatalf("tag-only default must never hit the releases endpoint: %+v", reqs)
+		}
+	}
+}
+
+// TestCutReleaseExplicitCreateGitHubRelease: with CreateGitHubRelease set
+// (the UI's opt-in toggle / Slack --release), a repo with no release
+// workflow still gets a published GitHub Release via CreateRelease.
+func TestCutReleaseExplicitCreateGitHubRelease(t *testing.T) {
 	t.Parallel()
 	gh := &fakeGitHub{
 		PathStatus: map[string]int{
@@ -469,17 +523,60 @@ func TestCutReleaseCreatesReleaseWithoutWorkflow(t *testing.T) {
 	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
 
 	cut, err := srv.CutRelease(context.Background(), "ghp_test_token", hub.ReleaseRequest{
-		Repo: "o/r", TagName: "v0.1.0",
+		Repo: "o/r", TagName: "v0.1.0", CreateGitHubRelease: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cut.Dispatched || cut.Workflow != "" || cut.Release.HTMLURL != "https://github.com/o/r/releases/tag/v0.1.0" {
+	if cut.Dispatched || cut.Tagged || cut.Release.HTMLURL != "https://github.com/o/r/releases/tag/v0.1.0" {
 		t.Fatalf("unexpected cut result: %+v", cut)
 	}
 	reqs := gh.recorded()
 	if len(reqs) != 3 || reqs[2].Method != http.MethodPost || reqs[2].Path != "/repos/o/r/releases" {
 		t.Fatalf("unexpected upstream requests: %+v", reqs)
+	}
+}
+
+// TestCutReleaseTagCutFailureWrapsSentinel: a tag-path failure (commit
+// resolution error) is wrapped in ErrTagCutFailure — never in
+// ErrDispatchCutFailure — so callers run the tag recovery, not the
+// release one (issue #755).
+func TestCutReleaseTagCutFailureWrapsSentinel(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		PathStatus: map[string]int{
+			"GET /repos/o/r/actions/workflows/release.yml":  http.StatusNotFound,
+			"GET /repos/o/r/actions/workflows/release.yaml": http.StatusNotFound,
+			"GET /repos/o/r/commits/main":                   http.StatusNotFound,
+		},
+		Body: map[string]any{"message": "No commit found"},
+		GETBodies: map[string]any{
+			"GET /repos/o/r": map[string]any{"default_branch": "main"},
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	cut, err := srv.CutRelease(context.Background(), "ghp_test_token", hub.ReleaseRequest{
+		Repo: "o/r", TagName: "v1.2.3",
+	})
+	if err == nil {
+		t.Fatalf("tag-cut failure must be surfaced, got cut = %+v", cut)
+	}
+	if !errors.Is(err, hub.ErrTagCutFailure) {
+		t.Fatalf("error = %v, want it to match hub.ErrTagCutFailure", err)
+	}
+	if errors.Is(err, hub.ErrDispatchCutFailure) {
+		t.Fatalf("tag-path error must not match ErrDispatchCutFailure: %v", err)
+	}
+	if cut.Tagged || cut.Dispatched {
+		t.Fatalf("failed cut must be zero, got %+v", cut)
+	}
+	for _, r := range gh.recorded() {
+		if r.Path == "/repos/o/r/releases" {
+			t.Fatalf("tag path must never fall back to the releases endpoint: %+v", gh.recorded())
+		}
 	}
 }
 

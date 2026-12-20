@@ -769,3 +769,198 @@ func TestBangReleaseDispatchDetectionErrorFailsClosed(t *testing.T) {
 		t.Fatalf("dispatch calls = %d, want 2 (error + retry)", len(got))
 	}
 }
+
+// ---------------------------------------------------------------------------
+// tag-first default + --release flag (issue #755)
+// ---------------------------------------------------------------------------
+
+// publishRecorder is a test ReleasePublisher stub counting publications.
+type publishRecorder struct {
+	mu    sync.Mutex
+	calls []struct{ repo, tag, url, session, origin string }
+}
+
+func (p *publishRecorder) publish(repo, tag, htmlURL, sessionID, origin string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, struct{ repo, tag, url, session, origin string }{repo, tag, htmlURL, sessionID, origin})
+}
+
+func (p *publishRecorder) snapshot() []struct{ repo, tag, url, session, origin string } {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]struct{ repo, tag, url, session, origin string }(nil), p.calls...)
+}
+
+// TestBangReleaseTaggedDefaultReply: with the dispatch-aware seam wired and
+// no workflow (the CutRelease core reports Tagged), the default cut is
+// tag-only: the reply names the tag path with no GitHub-Release URL and no
+// release_created event publishes (no Release object was created), and a
+// repeat within the ledger window is suppressed.
+func TestBangReleaseTaggedDefaultReply(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{res: hub.ReleaseCutResult{Tagged: true, Tag: "v9.9.9", SHA: "0123456789abcdef0123456789abcdef01234567"}}
+	h.l.releaseDispatcher = disp.cut
+	pub := &publishRecorder{}
+	h.l.releasePublisher = pub.publish
+	h.message(t, "e-rel-tagged-1", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "tag cut", func() bool { return len(disp.snapshot()) == 1 })
+	call := disp.snapshot()[0]
+	if call.req.CreateGitHubRelease {
+		t.Fatal("tag-only default must not set CreateGitHubRelease")
+	}
+	if got := h.rec.snapshot(); len(got) != 0 {
+		t.Fatalf("direct ReleaseCreator must not run in tag-only mode: %+v", got)
+	}
+	h.awaitPost(t, "444.555", "Tagged o/r v9.9.9")
+	for _, p := range h.slack.snapshot() {
+		if p.ThreadTS == "444.555" && strings.Contains(p.Text, "releases/tag/") {
+			t.Fatalf("tag-only reply must not carry a release URL: %+v", p.Text)
+		}
+	}
+	if pub.snapshot() != nil {
+		t.Fatalf("tag-only cut must not publish release_created: %+v", pub.snapshot())
+	}
+	// Repeat within the ledger window: suppressed from the ledger.
+	h.message(t, "e-rel-tagged-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
+	if got := disp.snapshot(); len(got) != 1 {
+		t.Fatalf("repeat !release cut %d times, want 1", len(got))
+	}
+}
+
+// TestBangReleaseReleaseFlagParsing: a trailing --release flag sets
+// ReleaseRequest.CreateGitHubRelease, with and without an explicit tag;
+// flag-only "!release --release" bumps the latest tag like a plain !release.
+func TestBangReleaseReleaseFlagParsing(t *testing.T) {
+	h := newReleaseHarness(t, "U1:alice", &fakeAuthorizer{perm: hub.PermWrite, ok: true}, &fakeTokens{token: "ghs_test"},
+		func(string) (string, bool) { return "v9.9.7", true }, nil)
+	disp := &dispatcherRecorder{res: hub.ReleaseCutResult{Release: hub.ReleaseResult{TagName: "v9.9.9", HTMLURL: "https://github.com/o/r/releases/tag/v9.9.9"}}}
+	h.l.releaseDispatcher = disp.cut
+	// Explicit tag + flag.
+	h.message(t, "e-rel-flag-1", "U1", "444.555", "!release v9.9.9 --release")
+	waitFor(t, "first flagged cut", func() bool { return len(disp.snapshot()) == 1 })
+	if got := disp.snapshot()[0].req; got.TagName != "v9.9.9" || !got.CreateGitHubRelease {
+		t.Fatalf("first request = %+v, want tag v9.9.9 with CreateGitHubRelease", got)
+	}
+	h.awaitPost(t, "444.555", "Cut release v9.9.9")
+	// Flag-only: the tag comes from the next-patch bump of the latest tag.
+	h.message(t, "e-rel-flag-2", "U1", "444.555", "!release --release")
+	waitFor(t, "second flagged cut", func() bool { return len(disp.snapshot()) == 2 })
+	if got := disp.snapshot()[1].req; got.TagName != "v9.9.8" || !got.CreateGitHubRelease {
+		t.Fatalf("second request = %+v, want bumped tag v9.9.8 with CreateGitHubRelease", got)
+	}
+	// Without the flag the request stays tag-only default.
+	h.message(t, "e-rel-flag-3", "U1", "444.555", "!release v9.9.6")
+	waitFor(t, "third cut", func() bool { return len(disp.snapshot()) == 3 })
+	if got := disp.snapshot()[2].req; got.TagName != "v9.9.6" || got.CreateGitHubRelease {
+		t.Fatalf("third request = %+v, want tag v9.9.6 without CreateGitHubRelease", got)
+	}
+}
+
+// TestBangReleaseTagLostResponseRecovery: a tag-path failure
+// (hub.ErrTagCutFailure) recovers through the TagExists seam: on a hit the
+// cut is recorded in the ledger and replied as "Tagged" with no event
+// publication (a tag has no Release object); the release-path ReleaseExists
+// check is never consulted.
+func TestBangReleaseTagLostResponseRecovery(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{err: fmt.Errorf("%w: tag cut failed for o/r: github api error (504)", hub.ErrTagCutFailure)}
+	h.l.releaseDispatcher = disp.cut
+	var tagChecked, relChecked []string
+	h.l.tagExists = func(_ context.Context, _, repo, tag string) bool {
+		tagChecked = append(tagChecked, repo+"|"+tag)
+		return true
+	}
+	h.l.releaseExists = func(_ context.Context, _, repo, tag string) bool {
+		relChecked = append(relChecked, repo+"|"+tag)
+		return true // must NOT trigger the release-path recovery
+	}
+	pub := &publishRecorder{}
+	h.l.releasePublisher = pub.publish
+	h.message(t, "e-rel-taglost-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Tagged o/r v9.9.9")
+	if len(tagChecked) != 1 || tagChecked[0] != "o/r|v9.9.9" {
+		t.Fatalf("tagExists checks = %v, want one o/r|v9.9.9 lookup", tagChecked)
+	}
+	if len(relChecked) != 0 {
+		t.Fatalf("releaseExists must not be consulted for tag-path errors, got %v", relChecked)
+	}
+	if pub.snapshot() != nil {
+		t.Fatalf("tag-path recovery must not publish release_created: %+v", pub.snapshot())
+	}
+	// The ledger knows the cut: a repeat is suppressed without a second cut.
+	h.message(t, "e-rel-taglost-2", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
+	if got := disp.snapshot(); len(got) != 1 {
+		t.Fatalf("cut calls = %d, want 1: %+v", len(got), got)
+	}
+}
+
+// TestBangReleaseTagLostResponseAbsentStaysRetriable: a tag-path failure
+// whose TagExists check confirms nothing landed surfaces the error and
+// releases the claim, so a retry can run the cut again.
+func TestBangReleaseTagLostResponseAbsentStaysRetriable(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{err: fmt.Errorf("%w: tag cut failed for o/r: github api error (504)", hub.ErrTagCutFailure)}
+	h.l.releaseDispatcher = disp.cut
+	h.l.tagExists = func(_ context.Context, _, _, _ string) bool { return false }
+	h.message(t, "e-rel-tagabsent-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "github release create failed: ")
+	h.awaitPost(t, "444.555", "tag cut failed for o/r")
+	disp.mu.Lock()
+	disp.err = nil
+	disp.res = hub.ReleaseCutResult{Tagged: true, Tag: "v9.9.9"}
+	disp.mu.Unlock()
+	h.message(t, "e-rel-tagabsent-2", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "retry tag cut", func() bool { return len(disp.snapshot()) == 2 })
+	h.awaitPost(t, "444.555", "Tagged o/r v9.9.9")
+}
+
+// TestBangReleaseTagPathNilSeamSafe: a tag-path failure with no TagExists
+// seam configured (nil) surfaces the error instead of panicking, and the
+// claim is released so the retry can run.
+func TestBangReleaseTagPathNilSeamSafe(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{err: fmt.Errorf("%w: tag cut failed for o/r: github api error (504)", hub.ErrTagCutFailure)}
+	h.l.releaseDispatcher = disp.cut
+	h.message(t, "e-rel-tagnil-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "github release create failed: ")
+	// Claim released: a retry runs the cut.
+	disp.mu.Lock()
+	disp.err = nil
+	disp.res = hub.ReleaseCutResult{Tagged: true, Tag: "v9.9.9"}
+	disp.mu.Unlock()
+	h.message(t, "e-rel-tagnil-2", "U1", "444.555", "!release v9.9.9")
+	waitFor(t, "retry tag cut", func() bool { return len(disp.snapshot()) == 2 })
+}
+
+// TestBangReleaseModeAwareLedger: the idempotency ledger is mode-aware
+// (issue #755): a successful tag-only cut does not suppress a later
+// explicit --release for the same tag within the window, and vice versa.
+func TestBangReleaseModeAwareLedger(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{res: hub.ReleaseCutResult{Tagged: true, Tag: "v9.9.9"}}
+	h.l.releaseDispatcher = disp.cut
+	// Tag-only cut first.
+	h.message(t, "e-rel-mode-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Tagged o/r v9.9.9")
+	waitFor(t, "tag cut recorded", func() bool { return len(disp.snapshot()) == 1 })
+	// Same tag, explicit --release: a distinct ledger slot, so the release
+	// cut runs instead of being suppressed by the tag-only entry.
+	disp.mu.Lock()
+	disp.res = hub.ReleaseCutResult{Release: hub.ReleaseResult{TagName: "v9.9.9", HTMLURL: "https://github.com/o/r/releases/tag/v9.9.9"}}
+	disp.mu.Unlock()
+	h.message(t, "e-rel-mode-2", "U1", "444.555", "!release v9.9.9 --release")
+	waitFor(t, "release cut ran", func() bool { return len(disp.snapshot()) == 2 })
+	if got := disp.snapshot()[1].req; !got.CreateGitHubRelease {
+		t.Fatalf("second request = %+v, want CreateGitHubRelease", got)
+	}
+	h.awaitPost(t, "444.555", "https://github.com/o/r/releases/tag/v9.9.9")
+	// The tag-only entry still suppresses a plain repeat of !release v9.9.9.
+	h.message(t, "e-rel-mode-3", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
+	if got := disp.snapshot(); len(got) != 2 {
+		t.Fatalf("cut calls = %d, want 2 (tag + release, repeat suppressed): %+v", len(got), got)
+	}
+}

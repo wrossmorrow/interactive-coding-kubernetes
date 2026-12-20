@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -68,20 +69,54 @@ func (s *Server) handleBoardCreateTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1. Resolve the target: explicit target_commitish, else default branch.
-	target := req.TargetCommitish
+	tagged, err := s.CreateTag(r.Context(), id.AccessToken, req.Repo, req.TagName, req.TargetCommitish)
+	if err != nil {
+		s.respondBoardGitHubError(w, id.AccessToken, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"tag_name": tagged.TagName,
+		"ref":      tagged.Ref,
+		"sha":      tagged.SHA,
+	})
+}
+
+// TagResult is the created lightweight git tag (the fields the hub surfaces
+// back to the caller).
+type TagResult struct {
+	TagName string `json:"tag_name"`
+	Ref     string `json:"ref"`
+	SHA     string `json:"sha"`
+}
+
+// CreateTag is the shared tag-creation core (issue #755): it creates a
+// lightweight git tag on refs/tags/<tagName> with the given API token — the
+// logged-in user's token on the board path, the hub's GitHub App
+// installation token on the Slack !release tag-first path — without any
+// GitHub Release object. The tag push fires the repo's on: push: tags:
+// workflows, which is the right default for repos whose cut-release flow is
+// tag-triggered. Callers validate their own repo/tag shapes first.
+//
+// Unlike POST /repos/{repo}/releases (whose target_commitish accepts a branch
+// name), POST /repos/{repo}/git/refs requires sha to be a 40-char commit SHA.
+// So the core resolves the commit first:
+//  1. targetCommitish if provided, else the repo's default_branch
+//     (GET /repos/{repo}).
+//  2. GET /repos/{repo}/commits/{target} to resolve the 40-char sha.
+//  3. POST /repos/{repo}/git/refs with {ref: "refs/tags/<tag>", sha}.
+func (s *Server) CreateTag(ctx context.Context, token, repo, tagName, targetCommitish string) (TagResult, error) {
+	// 1. Resolve the target: explicit targetCommitish, else default branch.
+	target := strings.TrimSpace(targetCommitish)
 	if target == "" {
-		var repo struct {
+		var repoInfo struct {
 			DefaultBranch string `json:"default_branch"`
 		}
-		if err := s.githubRequest(r.Context(), id.AccessToken, http.MethodGet, fmt.Sprintf("%s/repos/%s", s.githubAPIBaseURL, req.Repo), nil, &repo); err != nil {
-			s.respondBoardGitHubError(w, id.AccessToken, err)
-			return
+		if err := s.githubRequest(ctx, token, http.MethodGet, fmt.Sprintf("%s/repos/%s", s.githubAPIBaseURL, repo), nil, &repoInfo); err != nil {
+			return TagResult{}, err
 		}
-		target = strings.TrimSpace(repo.DefaultBranch)
+		target = strings.TrimSpace(repoInfo.DefaultBranch)
 		if target == "" {
-			s.respondBoardGitHubError(w, id.AccessToken, &boardActionError{status: http.StatusBadGateway, message: "could not resolve default branch for " + req.Repo})
-			return
+			return TagResult{}, &boardActionError{status: http.StatusBadGateway, message: "could not resolve default branch for " + repo}
 		}
 	}
 
@@ -92,33 +127,44 @@ func (s *Server) handleBoardCreateTag(w http.ResponseWriter, r *http.Request) {
 	var commit struct {
 		SHA string `json:"sha"`
 	}
-	if err := s.githubRequest(r.Context(), id.AccessToken, http.MethodGet, s.githubPath(req.Repo, "commits", url.PathEscape(target)), nil, &commit); err != nil {
-		s.respondBoardGitHubError(w, id.AccessToken, err)
-		return
+	if err := s.githubRequest(ctx, token, http.MethodGet, s.githubPath(repo, "commits", url.PathEscape(target)), nil, &commit); err != nil {
+		return TagResult{}, err
 	}
 	if commit.SHA == "" {
-		s.respondBoardGitHubError(w, id.AccessToken, &boardActionError{status: http.StatusBadGateway, message: "could not resolve commit sha for " + target})
-		return
+		return TagResult{}, &boardActionError{status: http.StatusBadGateway, message: "could not resolve commit sha for " + target}
 	}
 
 	// 3. Create the tag ref pointing at the resolved commit.
-	ref := "refs/tags/" + req.TagName
+	ref := "refs/tags/" + tagName
 	var created struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
 	}
 	// A bare sha with no object type creates a lightweight tag ref.
-	err := s.githubPost(r.Context(), id.AccessToken, s.githubPath(req.Repo, "git", "refs"), map[string]any{
+	if err := s.githubPost(ctx, token, s.githubPath(repo, "git", "refs"), map[string]any{
 		"ref": ref,
 		"sha": commit.SHA,
-	}, &created)
-	if err != nil {
-		s.respondBoardGitHubError(w, id.AccessToken, err)
-		return
+	}, &created); err != nil {
+		return TagResult{}, err
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"tag_name": req.TagName,
-		"ref":      created.Ref,
-		"sha":      commit.SHA,
-	})
+	return TagResult{TagName: tagName, Ref: created.Ref, SHA: commit.SHA}, nil
+}
+
+// TagExists reports whether the tag already exists on the tag-ref endpoint
+// (GET /repos/{repo}/git/ref/tags/{tag}) with the given API token — the
+// lost-response recovery seam for the Slack !release tag-first path
+// (issue #755), mirroring ReleaseExists: after a failed CreateTag it tells
+// "nothing was created" apart from "GitHub created it but the response was
+// lost". Any error (including a 404 for an unknown tag) reports false.
+func (s *Server) TagExists(ctx context.Context, token, repo, tag string) bool {
+	if !validBoardRepo(repo) || tag == "" {
+		return false
+	}
+	var ref struct {
+		Ref string `json:"ref"`
+	}
+	if err := s.githubRequest(ctx, token, http.MethodGet, s.githubPath(repo, "git", "ref", "tags", tag), nil, &ref); err != nil {
+		return false
+	}
+	return true
 }

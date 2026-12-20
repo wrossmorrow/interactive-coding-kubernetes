@@ -1,6 +1,7 @@
 package hub_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -306,5 +307,147 @@ func TestHandleBoardCreateTagSlashContainingRefStaysEscaped(t *testing.T) {
 				t.Fatalf("sha = %v, want the resolved commit sha", body["sha"])
 			}
 		})
+	}
+}
+
+// ---------- CreateTag core + TagExists (issue #755) ----------
+
+// TestCreateTagResolvesDefaultBranch: the token-parameterized core runs the
+// same three steps as the handler (default-branch lookup, commit SHA,
+// tag-ref POST) on the caller-supplied token.
+func TestCreateTagResolvesDefaultBranch(t *testing.T) {
+	t.Parallel()
+	gh := tagFakeGitHub()
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	tagged, err := srv.CreateTag(context.Background(), "ghs_app_token", "o/r", "v1.2.3", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tagged.TagName != "v1.2.3" || tagged.Ref != "refs/tags/v1.2.3" ||
+		tagged.SHA != "0123456789abcdef0123456789abcdef01234567" {
+		t.Fatalf("unexpected result: %+v", tagged)
+	}
+	reqs := gh.recorded()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 upstream requests (repo, commit, ref), got %d: %+v", len(reqs), reqs)
+	}
+	if reqs[0].Path != "/repos/o/r" || reqs[1].Path != "/repos/o/r/commits/main" || reqs[2].Path != "/repos/o/r/git/refs" {
+		t.Fatalf("unexpected request paths: %+v", reqs)
+	}
+	for _, rq := range reqs {
+		if rq.Auth != "Bearer ghs_app_token" {
+			t.Fatalf("upstream auth = %q, want the caller-supplied token", rq.Auth)
+		}
+	}
+	var body map[string]any
+	if err := json.Unmarshal(reqs[2].Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["ref"] != "refs/tags/v1.2.3" || body["sha"] != tagged.SHA {
+		t.Fatalf("ref POST payload = %s", reqs[2].Body)
+	}
+}
+
+// TestCreateTagSlashContainingCommitish: an explicit slash-containing
+// target commitish skips the default-branch lookup and stays percent-escaped
+// as a single path segment on the commit resolution (issue #755).
+func TestCreateTagSlashContainingCommitish(t *testing.T) {
+	t.Parallel()
+	const sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	gh := tagFakeGitHub()
+	gh.GETBodies["GET /repos/o/r/commits/release/2024.1"] = map[string]any{"sha": sha}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	tagged, err := srv.CreateTag(context.Background(), "ghs_app_token", "o/r", "v1.2.3", "release/2024.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tagged.SHA != sha {
+		t.Fatalf("sha = %q, want %q", tagged.SHA, sha)
+	}
+	reqs := gh.recorded()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 upstream requests (commit, ref), got %d: %+v", len(reqs), reqs)
+	}
+	if reqs[0].Path != "/repos/o/r/commits/release%2F2024.1" {
+		t.Fatalf("commit lookup path = %q, want the escaped single segment", reqs[0].Path)
+	}
+	if reqs[1].Method != http.MethodPost || reqs[1].Path != "/repos/o/r/git/refs" {
+		t.Fatalf("ref POST = %s %s", reqs[1].Method, reqs[1].Path)
+	}
+}
+
+// TestCreateTagUpstreamError: a commit-resolution failure surfaces the
+// upstream error and never attempts the tag-ref POST.
+func TestCreateTagUpstreamError(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		Body: map[string]any{"message": "No commit found"},
+		GETBodies: map[string]any{
+			"GET /repos/o/r": map[string]any{"default_branch": "main"},
+		},
+		PathStatus: map[string]int{
+			"GET /repos/o/r/commits/main": http.StatusNotFound,
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	if _, err := srv.CreateTag(context.Background(), "ghs_app_token", "o/r", "v1.2.3", ""); err == nil {
+		t.Fatal("commit-resolution failure must be surfaced")
+	}
+	for _, rq := range gh.recorded() {
+		if rq.Method == http.MethodPost {
+			t.Fatalf("expected no ref POST after the commit lookup failed, got %+v", rq)
+		}
+	}
+}
+
+// TestTagExists pins the tag lost-response recovery check (issue #755),
+// mirroring TestReleaseExists: TagExists GETs /repos/{repo}/git/ref/tags/{tag}
+// with the caller-supplied token and reports true only on a 2xx; a 404
+// (tag not cut) or a malformed repo (fail closed) reports false.
+func TestTagExists(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET /repos/o/r/git/ref/tags/v1.2.4": map[string]any{
+				"ref": "refs/tags/v1.2.4",
+			},
+		},
+		PathStatus: map[string]int{
+			"GET /repos/o/r/git/ref/tags/v9.9.9": http.StatusNotFound,
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	ctx := context.Background()
+
+	if !srv.TagExists(ctx, "ghs_app_token", "o/r", "v1.2.4") {
+		t.Fatal("existing tag not recognized")
+	}
+	if srv.TagExists(ctx, "ghs_app_token", "o/r", "v9.9.9") {
+		t.Fatal("404 tag reported as existing")
+	}
+	if srv.TagExists(ctx, "ghs_app_token", "o/..", "v1.2.4") {
+		t.Fatal("malformed repo not rejected")
+	}
+	reqs := gh.recorded()
+	// The malformed repo fails closed locally (no outbound request).
+	if len(reqs) != 2 {
+		t.Fatalf("upstream requests = %+v, want 2", reqs)
+	}
+	if reqs[0].Method != http.MethodGet || reqs[0].Path != "/repos/o/r/git/ref/tags/v1.2.4" {
+		t.Fatalf("existence check request = %+v", reqs[0])
+	}
+	if reqs[0].Auth != "Bearer ghs_app_token" {
+		t.Fatalf("existence check auth = %q, want the caller-supplied token", reqs[0].Auth)
 	}
 }
