@@ -934,7 +934,8 @@ function saveFlowState() {
 // applyFlowHashParams (issue #757): re-apply a same-view hashchange's query
 // params (Back/Forward between filter states, edited URL) to the flow state;
 // omitted params fall back to localStorage/defaults. A repo change re-fetches
-// (server-side, issue #711); window/sort only re-render.
+// (server-side, issue #711) with the same fail-open revert as the mounted
+// repo select (issue #716 review pattern); window/sort only re-render.
 function applyFlowHashParams(params) {
   const raw = store.get("flowState", null) || {};
   const next = {
@@ -946,6 +947,7 @@ function applyFlowHashParams(params) {
   if (["5", "10", "All"].includes(params.win)) next.win = params.win;
   if (["asc", "desc"].includes(params.sort)) next.sort = params.sort;
   if (next.repo === flowState.repo && next.win === flowState.win && next.sort === flowState.sort) return;
+  const prevRepo = flowState.repo;
   const repoChanged = next.repo !== flowState.repo;
   flowState.repo = next.repo;
   flowState.win = next.win;
@@ -955,8 +957,24 @@ function applyFlowHashParams(params) {
   if (flowWinSel) flowWinSel.value = next.win;
   if (flowSortSel) flowSortSel.value = next.sort;
   flowScrollToLatest = true;
-  if (repoChanged) void loadBoard();
-  else renderFlow(lastBoardData);
+  if (repoChanged) {
+    void loadBoard({
+      onFailOpen: () => {
+        // The hash-driven repo switch failed open on the mounted Flow view,
+        // so the canvas still shows the PREVIOUS repo's DAG (issue #716
+        // review pattern): revert flowState/URL/select back to it (unless a
+        // newer switch superseded this one) and surface the error instead of
+        // leaving state/canvas diverged.
+        if (flowState.repo !== next.repo) return;
+        flowState.repo = prevRepo;
+        saveFlowState();
+        if (flowRepoSel) flowRepoSel.value = prevRepo;
+        toast(`Repo switch failed — staying on the previous repo (not "${next.repo}").`, "error");
+      },
+    });
+  } else {
+    renderFlow(lastBoardData);
+  }
 }
 
 // Auto-scroll-to-latest flag (issue #330): true on first render and after a

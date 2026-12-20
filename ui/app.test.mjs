@@ -1277,6 +1277,33 @@ test("same-view factory hashchange re-applies params; omitted params fall back t
   assert.equal(stateSel.value, "closed", "omitted state falls back to localStorage (state=closed)");
 });
 
+test("a failed hash-driven factory filter refetch reverts filters, select, URL and toasts (issue #757 review)", async () => {
+  // PR #760 review: the hashchange-driven re-apply uses the same fail-open
+  // revert as the mounted selects — a failed server-side (state/repo)
+  // refetch must not leave localStorage/URL/selects claiming a filter the
+  // mounted board is not showing.
+  const env = await bootApp({
+    storedView: "factory",
+    boardPageResolver: (url) => {
+      const q = boardQuery(url);
+      if (q.get("state") === "closed") return { __fail: 500 };
+      return boardFilterCardsResponse();
+    },
+  });
+  await waitFor(() => boardCardEls(env).length === 3, { what: "board cards" });
+  env.location.hash = "#factory?state=closed";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "revert toast" });
+  const { state } = filterBarSelects(env);
+  assert.equal(state.value, "all", "state select reverts to the mounted filter");
+  assert.equal(vm.runInContext("boardFilters.state", env.context), "all", "boardFilters revert");
+  assert.equal(storageBoardFilters(env).state, "all", "reverted filters persist");
+  assert.equal(env.location.hash, "#factory", "URL reverts to the previous filters' canonical hash");
+  assert.equal(boardCardEls(env).length, 3, "the mounted board stays mounted");
+  assert.ok(!textTree(env.element("#board")).includes("Board unavailable"), "no error state wipes the board");
+  assert.ok(textTree(env.element("#toast-stack")).includes("reverted"), "revert toast is surfaced");
+});
+
 test("flow filter changes sync the URL via replaceState; hashchange re-applies (issue #757)", async () => {
   const env = await bootApp({ storedView: "flow", boardResponse: urlFilterBoard });
   await waitFor(() => findChildrenByClass(env.element("#flow-view"), "board-filter-window").length === 1, { what: "flow chrome" });
@@ -1319,6 +1346,32 @@ test("boot applies #flow?repo=&win= params to the flow filters (issue #757)", as
   const repoSel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
   assert.equal(winSel.value, "All", "boot-time win param applied");
   assert.equal(repoSel.value, "owner/repo", "boot-time repo param applied");
+});
+
+test("a failed hash-driven flow repo refetch reverts flowState, URL, select and toasts (issue #757 review)", async () => {
+  // PR #760 review: the hashchange-driven repo change uses the same fail-open
+  // revert as the mounted repo select — a failed refetch must not leave
+  // flowState/localStorage/URL/selects claiming the new repo while the canvas
+  // still renders the old repo's DAG.
+  const env = await bootApp({
+    storedView: "flow",
+    boardPageResolver: (url) => {
+      if (boardQuery(url).get("repo") === "beta/repo") return { __fail: 500 };
+      return flowBoardFixture();
+    },
+  });
+  await waitFor(() => flowNodeEls(env).length >= 1, { what: "flow nodes" });
+  env.location.hash = "#flow?repo=beta/repo";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(env.element("#toast-stack"), "toast").length >= 1, { what: "revert toast" });
+  assert.equal(vm.runInContext("flowState.repo", env.context), "all", "flowState reverts to the mounted repo");
+  const sel = findChildrenByClass(env.element("#flow-view"), "board-filter-repo")[0];
+  assert.equal(sel.value, "all", "repo select reverts to the mounted repo");
+  assert.equal(JSON.parse(env.storage.get("piworkbench.flowState")).repo, "all", "reverted selection persists");
+  assert.equal(env.location.hash, "#flow", "URL reverts to the previous repo's canonical hash");
+  assert.ok(textTree(env.element("#toast-stack")).includes("beta/repo"), "toast names the failed repo");
+  assert.ok(flowNodeEls(env).length >= 1, "the mounted DAG stays mounted");
+  assert.ok(!textTree(env.element("#flow-view")).includes("Board unavailable"), "no error state wipes the DAG");
 });
 
 test("metrics filter changes sync the URL via replaceState (issue #757)", async () => {

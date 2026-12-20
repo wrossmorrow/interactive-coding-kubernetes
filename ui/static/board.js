@@ -361,7 +361,10 @@ function saveBoardFilters() {
 // params (Back/Forward between filter states, edited URL) to the board
 // filters; omitted params fall back to localStorage/defaults. A state/repo
 // (server-side) change resets pagination and re-fetches page 1, mirroring the
-// selects' change handlers; sort/search re-render client-side only.
+// selects' change handlers — including the fail-open revert (issue #716
+// review pattern), so a failed refetch rolls the filters/selects/URL back to
+// the ones the mounted payload actually carries; sort/search re-render
+// client-side only.
 function applyFactoryHashParams(params) {
   const next = loadBoardFilters();
   if (BOARD_STATE_IDS.has(params.state)) next.state = params.state;
@@ -369,6 +372,10 @@ function applyFactoryHashParams(params) {
   if (typeof params.q === "string") next.search = params.q;
   if (BOARD_SORT_IDS.has(params.sort)) next.sort = params.sort;
   if (next.state === boardFilters.state && next.repo === boardFilters.repo && next.search === boardFilters.search && next.sort === boardFilters.sort) return;
+  // Snapshot BEFORE the mutation: if the server-side re-fetch below fails
+  // open, the revert must restore the filters (and the pre-reset
+  // pagination) that the still-mounted payload represents.
+  const prev = boardFilterSnapshot();
   const serverChanged = next.state !== boardFilters.state || next.repo !== boardFilters.repo;
   boardFilters = next;
   saveBoardFilters();
@@ -379,9 +386,21 @@ function applyFactoryHashParams(params) {
   if (boardSortSel) boardSortSel.value = next.sort;
   if (boardSearchInput) boardSearchInput.value = next.search;
   if (serverChanged) {
+    const applied = boardFilterSnapshot();
     resetBoardPagination();
     applyBoardFilters();
-    void loadBoard();
+    void loadBoard({
+      onFailOpen: () => {
+        // The hash-driven refetch failed open with this re-apply still
+        // current (a later switch supersedes it, and stale fetches never
+        // reach here): revert to the previous filters so the toolbar,
+        // localStorage and the URL cannot claim a filter the mounted board
+        // is not showing.
+        if (!boardFiltersMatch(boardFilterSnapshot(), applied)) return;
+        revertBoardFilterChange(prev);
+        toast("Board filter change failed — reverted to the previous board filter.", "error");
+      },
+    });
   } else {
     applyBoardFilters();
   }
