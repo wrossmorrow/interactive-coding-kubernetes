@@ -2651,6 +2651,26 @@ test("backfilled task (no planner origin) renders the header chip via the resolv
   assert.ok(!env.calls.some((c) => /^\/api\/sessions\/[^/]+\/tasks$/.test(c.url.split("?")[0])), "no per-planner tasks fetch (no planner session on the card)");
 });
 
+// Issue #747 review: repo-less cards (the board keeps them as "(no repo)")
+// must not fire /api/tasks/resolve — the route rejects an empty repo with
+// 400 (transient, never cached), so a doomed request would re-fire on every
+// repaint. Repo-less cards are unresolvable by design; skip the fetch.
+test("repo-less cards never fire the tasks/resolve fetch", async () => {
+  const b = taskChipBoard([taskChipLinkedSession]);
+  b.cards[0].repo = "";
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: b,
+    resolveTasks: [{ id: "t1", repo: "owner/repo", status: "done", title: "t" }],
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "repo-less board card" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    !env.calls.some((c) => c.url.split("?")[0] === "/api/tasks/resolve"),
+    `no resolve fetch for a repo-less card, got: ${env.calls.filter((c) => c.url.split("?")[0] === "/api/tasks/resolve").map((c) => c.url).join(", ")}`
+  );
+});
+
 // Issue #747: the Flow view resolves the same taskRowById rows, so
 // backfilled (planner-less) tasks also surface on the issue/PR nodes.
 test("flow view surfaces backfilled tasks via the resolve fetch", async () => {

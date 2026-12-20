@@ -787,6 +787,10 @@ function hydrateTaskResolves(data) {
   }
   const pending = [];
   for (const [repo, e] of byRepo) {
+    // The resolve API is repo-scoped and answers 400 for an empty repo — not
+    // the 404 refusal — so a repo-less card would re-fire a doomed request on
+    // every repaint. Repo-less cards are unresolvable by design; skip them.
+    if (!repo) continue;
     if (!e.taskIds.size && !e.numbers.size) continue;
     if (!taskResolveNeedsFetch(repo)) continue;
     pending.push(fetchTaskResolves(repo, [...e.taskIds], [...e.numbers]));
