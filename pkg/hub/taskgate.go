@@ -47,22 +47,24 @@ func (s *Server) taskDispatchBlockers(ctx context.Context, taskID string) []stat
 }
 
 // taskCreateDispatchBlockers is taskDispatchBlockers for the first-dispatch
-// (create) branch of submitTaskDrafts: same blockers, minus dependencies
-// whose /solve this batch actually dispatched (dispatchedInBatch holds their
-// task ids). Those are the documented first-batch carve-out — a dep issue
-// just dispatched cannot be done yet, and taskDepsSatisfied already orders
-// the batch. Deps that were queued, blocked, or predate the batch (still
-// not done) DO block, closing the sidestep where a dependent task would
-// otherwise be dispatched while its dep is queued behind an even earlier
-// task.
-func (s *Server) taskCreateDispatchBlockers(ctx context.Context, taskID string, dispatchedInBatch map[string]struct{}) []state.Task {
+// (create) branch of submitTaskDrafts: same blockers, minus deps this batch
+// newly created and solve-dispatched (createdDispatchedInBatch holds their
+// task ids). That is the documented first-batch carve-out — a dep issue just
+// dispatched cannot be done yet, and taskDepsSatisfied already orders the
+// batch. The carve-out applies strictly to deps newly created in this batch;
+// deps that were queued, blocked, or predate the batch (still not done) DO
+// block, closing the sidestep where a dependent task would otherwise be
+// dispatched while its dep is queued behind an even earlier task. The reuse/
+// re-dispatch branch never calls this (no in-batch carve-out): the gate
+// applies to every dispatch after creation.
+func (s *Server) taskCreateDispatchBlockers(ctx context.Context, taskID string, createdDispatchedInBatch map[string]struct{}) []state.Task {
 	blockers := s.taskDispatchBlockers(ctx, taskID)
-	if len(dispatchedInBatch) == 0 {
+	if len(createdDispatchedInBatch) == 0 {
 		return blockers
 	}
 	filtered := make([]state.Task, 0, len(blockers))
 	for _, b := range blockers {
-		if _, inBatch := dispatchedInBatch[b.ID]; inBatch {
+		if _, inBatch := createdDispatchedInBatch[b.ID]; inBatch {
 			continue
 		}
 		filtered = append(filtered, b)

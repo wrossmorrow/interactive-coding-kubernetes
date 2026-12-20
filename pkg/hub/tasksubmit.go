@@ -322,11 +322,14 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 	for _, sub := range meta.SubmittedDrafts {
 		seedTaskResolution(sub.Title, sub.IssueNumber, sub.HTMLURL, sub.SolveDispatched, sub.QueuedDispatched)
 	}
-	// Dependency-gate carve-out set (issue #732): tasks whose /solve this
-	// batch actually dispatched. Deps in this set are the documented
-	// first-batch exception (just dispatched, never done); queued, blocked,
-	// and pre-existing deps are not carved out.
-	dispatchedInBatch := make(map[string]struct{}, len(selected))
+	// Dependency-gate carve-out set (issue #732): task ids of tasks this batch
+	// newly created and solve-dispatched. The carve-out applies strictly to
+	// deps newly created and solve-dispatched in the current batch; queued,
+	// blocked, and pre-existing deps are never carved out. The reuse/re-dispatch
+	// branch below intentionally neither consults nor populates this set: the
+	// gate applies to every dispatch after creation, so re-dispatched chains
+	// get no in-batch carve-out.
+	createdDispatchedInBatch := make(map[string]struct{}, len(selected))
 	var subs []PlannerDraftSubmission
 	for _, node := range order {
 		task := node.task
@@ -364,7 +367,8 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			if mode == PlannerDraftModeSolve && !prior.SolveDispatched {
 				// Dependency gate (issue #732): a solve-mode re-dispatch requires every
 				// non-abandoned internal dep task to be done; blocks report in the
-				// submission result instead of erroring the batch.
+				// submission result instead of erroring the batch. No in-batch carve-out
+				// here: gating applies to all dispatches after creation.
 				if blockers := s.taskDispatchBlockers(ctx, task.ID); len(blockers) > 0 {
 					sub.BlockedBy = formatDispatchBlockers(blockers)
 					subs = append(subs, sub)
@@ -428,14 +432,14 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 		depsResolved := taskDepsSatisfied(node, key, resolved)
 		var createBlockers []state.Task
 		if mode == PlannerDraftModeSolve && depsResolved {
-			createBlockers = s.taskCreateDispatchBlockers(ctx, task.ID, dispatchedInBatch)
+			createBlockers = s.taskCreateDispatchBlockers(ctx, task.ID, createdDispatchedInBatch)
 		}
 		switch {
 		case mode == PlannerDraftModeSolve && depsResolved && len(createBlockers) == 0:
 			if err := s.postSolveComment(ctx, tok, repo, created.Number); err != nil {
 				return append(subs, sub), fmt.Errorf("issue #%d created but /solve comment failed: %w", created.Number, err)
 			}
-			dispatchedInBatch[task.ID] = struct{}{}
+			createdDispatchedInBatch[task.ID] = struct{}{}
 			sub.Solve = true
 			// Fold the dispatch outcome into the in-memory ledger so a
 			// later same-titled task in this batch takes the reuse branch

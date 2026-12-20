@@ -1310,13 +1310,15 @@ func (l *Listener) runClose(ctx context.Context, userID, channel, threadTS strin
 // (issue #594 review), shared by runSubmit and the #595 intent-router
 // confirmation so both paths surface the actual per-draft outcome —
 // including QueueLabelFailed (issue created but NOT on the queued-solve
-// queue) and BlockedBy (issue #732: the /solve re-dispatch was refused) —
+// queue) and BlockedBy (issue #732: the /solve dispatch was refused — on
+// either the reuse re-dispatch branch or the first-dispatch create branch) —
 // instead of a success line that hides an unqueued or undelivered dispatch.
 func submitSuffix(sub hub.PlannerDraftSubmission) string {
 	var b strings.Builder
 	switch {
 	case sub.BlockedBy != "":
-		// Dependency gate (issue #732) refused the /solve re-dispatch: name the blockers.
+		// Dependency gate (issue #732) refused the /solve dispatch — re-dispatch or
+		// create-branch block: name the blockers.
 		b.WriteString(" \u00b7 \u26a0\ufe0f /solve blocked \u2014 deps not done: " + slackEscape(sub.BlockedBy) + "; re-run !submit after they close")
 	case sub.Reused:
 		b.WriteString(" \u00b7 already submitted")

@@ -2377,10 +2377,14 @@ function refreshDraftBatchState() {
       done += 1;
       row.classList.add("submitted");
       const suffix = sub.mode === "solve" ? " · /solve" : sub.mode === "queued" ? " · queued" : sub.mode === "blocked" ? " · ⚠ /solve blocked" : "";
-      // A blocked chip drops the ✓: it only reported an existing issue, it did not dispatch (issue #732).
+      // A blocked chip drops the ✓: /solve was not dispatched (issue #732) —
+      // either a refused re-dispatch (sub.reused) or a create-branch block on
+      // a freshly created, queued issue.
       b.statusEls[i].textContent = `${sub.mode === "blocked" ? "⚠" : "✓"} #${sub.n}${suffix}`;
       if (sub.blocked) {
-        b.statusEls[i].title = `/solve re-dispatch refused — task deps not done (${sub.blocked}); re-submit after they close`;
+        b.statusEls[i].title = sub.reused
+          ? `/solve re-dispatch refused — task deps not done (${sub.blocked}); re-submit after they close`
+          : `/solve held — new issue created and queued for solve, but task deps not done (${sub.blocked}); it runs once they close`;
       }
     }
     if (b.depsEls[i]) {
@@ -2445,7 +2449,9 @@ async function submitTaskBatch(batch, i, { solve, queueSolve }) {
   }
   const sub = Array.isArray(data.submissions) ? data.submissions[0] : null;
   if (!sub || sub.issue_number == null) throw new Error("task submission returned no issue");
-  // Blocked solve re-dispatch (issue #732): the hub refused the /solve re-post — chip it distinctly.
+  // Blocked solve dispatch (issue #732): the hub refused the /solve — chip it
+  // distinctly. sub.reused tells a reuse-branch re-dispatch block from a
+  // create-branch block on a freshly created issue.
   const blocked = sub.blocked_by ? String(sub.blocked_by) : "";
   // Mark the row actually submitted (i), not the batch's live activeIndex:
   // the user can click another picker row while the edit/submit POSTs are
@@ -2455,7 +2461,7 @@ async function submitTaskBatch(batch, i, { solve, queueSolve }) {
   // blocked wins the ternary over queued/solve: a blocked re-dispatch can
   // carry queued=true from the prior dispatch (sub.Queued initialized from
   // prior.QueuedDispatched), and must still chip as blocked (#737 review).
-  batch.submitted.set(i, { n: sub.issue_number, mode: blocked ? "blocked" : sub.solve ? "solve" : sub.queued ? "queued" : "", blocked });
+  batch.submitted.set(i, { n: sub.issue_number, mode: blocked ? "blocked" : sub.solve ? "solve" : sub.queued ? "queued" : "", blocked, reused: !!sub.reused });
   refreshDraftBatchState();
   // Blocked re-dispatch (issue #732): keep the modal open so the inline blocker message is seen.
   if (blocked) return sub;
@@ -3601,9 +3607,13 @@ $("#issue-modal").addEventListener("submit", async (e) => {
     // resolvedDraftIssues ledger do not apply here.
     if (batch && batch.tasks) {
       const sub = await submitTaskBatch(batch, batchSubmitIndex, { solve, queueSolve });
-      // Blocked re-dispatch (issue #732): surface the blockers inline, not a silent no-op.
+      // Blocked solve dispatch (issue #732): surface the blockers inline, not
+      // a silent no-op. sub.reused=false means this batch newly created the
+      // issue (create-branch gate), not a refused re-dispatch of an existing one.
       if (sub && sub.blocked_by) {
-        showError(`Issue #${sub.issue_number} exists, but the /solve re-dispatch was refused — task deps not done (${sub.blocked_by}). Re-submit after they close.`);
+        showError(sub.reused
+          ? `Issue #${sub.issue_number} exists, but the /solve re-dispatch was refused — task deps not done (${sub.blocked_by}). Re-submit after they close.`
+          : `Issue #${sub.issue_number} was created, but /solve was held — task deps not done (${sub.blocked_by}). It is queued for solve and runs once they close.`);
       }
       return;
     }
