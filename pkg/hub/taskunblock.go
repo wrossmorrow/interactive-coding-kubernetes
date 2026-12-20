@@ -22,9 +22,10 @@ package hub
 //     observed together) all reach the dependent, but only the CAS winner
 //     ever posts;
 //   - posts /solve on the dependent's ExternalRef issue (postSolveComment);
-//     a post failure best-effort reverts the claim (CAS solving → queued)
-//     so a later observation can retry — the done transition that fired
-//     this hook is one-shot;
+//     a post failure best-effort reverts the claim (CAS solving → queued,
+//     on a context detached from the request so a canceled webhook delivery
+//     cannot block the rollback) so a later observation can retry — the done
+//     transition that fired this hook is one-shot;
 //   - records the dispatch in the session's SubmittedDrafts ledger
 //     (recordSubmittedDraft, solve flag) so the ledger and task row agree.
 //
@@ -145,10 +146,18 @@ func (s *Server) dispatchUnblockedTask(ctx context.Context, dep state.Task) {
 		// Claimed but not dispatched: revert so a later observation can
 		// retry — the done transition that fired this hook is one-shot.
 		log.Printf("task auto-unblock: post /solve on %s#%d (task %s): %v; reverting to queued for retry", repo, dep.ExternalRef.Number, dep.ID, err)
-		s.revertUnblockedClaim(ctx, dep.ID)
+		// The revert must NOT ride the request-scoped ctx: a canceled webhook
+		// delivery (GitHub's 10s budget exceeded while the API is slow) is
+		// exactly what makes the post above fail, and a ctx-honoring store
+		// (Postgres pool) would reject the rollback too — stranding the task
+		// in solving with no dispatch. WithoutCancel bounds the work with the
+		// GitHub/state clients' own timeouts instead.
+		s.revertUnblockedClaim(context.WithoutCancel(ctx), dep.ID)
 		return
 	}
-	s.recordSubmittedDraft(ctx, dep.PlannerSessionID, dep.Title, dep.ExternalRef.Number, dep.ExternalRef.URL, true, false)
+	// Same detachment for the ledger write: a post that landed must not be
+	// lost from the ledger because the request ctx died right after.
+	s.recordSubmittedDraft(context.WithoutCancel(ctx), dep.PlannerSessionID, dep.Title, dep.ExternalRef.Number, dep.ExternalRef.URL, true, false)
 	log.Printf("task auto-unblock: task %s solving (%s#%d deps done)", dep.ID, repo, dep.ExternalRef.Number)
 }
 

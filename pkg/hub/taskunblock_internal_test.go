@@ -6,12 +6,16 @@ package hub
 // concurrently (claim-first CAS), while unfinished blockers keep them
 // queued, abandoned blockers count as satisfied, a store error on the
 // dependency check fails CLOSED (no dispatch on unknown state), a failed
-// /solve post reverts the claim, and the flag off is a no-op.
+// /solve post reverts the claim (even on a canceled request ctx, against
+// a ctx-aware store), the ledger write survives a post-success cancel, and
+// the flag off is a no-op.
 
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -296,6 +300,155 @@ func TestAutoUnblockRevertsToQueuedOnPostFailure(t *testing.T) {
 		if d.IssueNumber == 2 && d.SolveDispatched {
 			t.Fatalf("ledger entry %+v records SolveDispatched for a post that failed", d)
 		}
+	}
+}
+
+// cancelStrictTaskStore simulates a ctx-aware task store backend (the real
+// PostgresTaskStore's pool.Acquire/Query honor the caller's ctx): an
+// already-cancelled ctx aborts the update instead of succeeding like the
+// memory store does.
+type cancelStrictTaskStore struct {
+	state.TaskStore
+}
+
+// captureUpdateCtxStateStore records every ctx handed to Update so a test
+// can prove the caller's ctx was detached: after the test cancels the
+// request ctx, a context.WithoutCancel-derived ctx still reports Err() ==
+// nil while the request ctx itself would report context.Canceled.
+type captureUpdateCtxStateStore struct {
+	state.SessionStateStore
+	mu      sync.Mutex
+	updates []context.Context
+}
+
+func (c *captureUpdateCtxStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	c.mu.Lock()
+	c.updates = append(c.updates, ctx)
+	c.mu.Unlock()
+	return c.SessionStateStore.Update(ctx, id, fn)
+}
+
+// lastCtx returns the ctx of the most recent Update call.
+func (c *captureUpdateCtxStateStore) lastCtx() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.updates) == 0 {
+		return nil
+	}
+	return c.updates[len(c.updates)-1]
+}
+
+func (c cancelStrictTaskStore) UpdateTask(ctx context.Context, id string, fn func(*state.Task) (*state.Task, error)) (*state.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.TaskStore.UpdateTask(ctx, id, fn)
+}
+
+// unblockCancelFixture builds the auto-unblock fixture with a ctx-aware
+// task store and a GitHub fake whose comment POSTs invoke onComment (with
+// phase "pre" before serving and "post" after) — the hook for canceling
+// the request ctx immediately around the /solve post.
+func unblockCancelFixture(t *testing.T, onComment func(phase string)) (*Server, *TaskWatcher, *draftFakeGH, *state.MemoryTaskStore) {
+	t.Helper()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	base := gh.handler()
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[3:]
+		if r.Method == http.MethodPost && len(rest) == 3 && rest[0] == "issues" && rest[2] == "comments" {
+			if onComment != nil {
+				onComment("pre")
+			}
+			base.ServeHTTP(w, r)
+			if onComment != nil {
+				onComment("post")
+			}
+			return
+		}
+		base.ServeHTTP(w, r)
+	})
+	srv, store, tasks := newTaskSubmitServer(t, wrapped)
+	srv.tasksAutoUnblock = true
+	srv.tasks = cancelStrictTaskStore{tasks}
+	seedTaskSession(t, store, "sess-unblock")
+	seedUnblockTask(t, tasks, "task-blocker", "sess-unblock", "Blocker", 9, state.TaskStatusSolving)
+	seedUnblockTask(t, tasks, "task-dep", "sess-unblock", "Dep", 2, state.TaskStatusQueued)
+	wireTaskDep(t, tasks, "task-dep", "task-blocker")
+	return srv, NewTaskWatcher(srv, newPruneFakeFetcher(), 0), gh, tasks
+}
+
+// TestAutoUnblockRevertsClaimDespiteRequestContextCancel pins the review
+// fix: when the webhook delivery's ctx is canceled mid-dispatch (the post
+// fails because GitHub's API is slow / the delivery budget expired), the
+// claim rollback must run on a ctx DETACHED from the request — otherwise a
+// ctx-aware store (Postgres) rejects the solving → queued revert too and
+// the task is stranded in solving with no /solve posted and no future
+// done transition able to re-fire it.
+func TestAutoUnblockRevertsClaimDespiteRequestContextCancel(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The /solve POST fails (deterministically, like a slow-API 500) and
+	// the delivery ctx is canceled before the fake returns its response,
+	// so the hub observes a canceled request ctx by the time the revert
+	// runs — the revert must still land on the detached ctx.
+	_, w, gh, tasks := unblockCancelFixture(t, func(phase string) {
+		if phase == "post" {
+			cancel()
+		}
+	})
+	gh.commentErrs = 1 // the /solve comment POST fails with a 500
+
+	w.webhookIssue(ctx, closedIssueWebhook(9))
+	if got := lifecycleStatus(t, tasks, "task-blocker"); got != state.TaskStatusDone {
+		t.Fatalf("blocker status = %q, want done", got)
+	}
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusQueued {
+		t.Fatalf("dependent status after canceled delivery = %q, want queued (revert detached from request ctx)", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 0 {
+		t.Fatalf("comments on issue #2 = %v, want none (post failed on canceled ctx)", got)
+	}
+}
+
+// TestAutoUnblockLedgerWriteDetachedFromRequestContext: the SubmittedDrafts
+// ledger write must run on a ctx DETACHED from the request: the /solve
+// comment exists, so the ledger and the task row must agree even when the
+// delivery dies right after the post lands. Proven by capturing the ctx
+// handed to the state store's Update and verifying it survives cancellation
+// of the request ctx (an attached ctx would carry the cancellation).
+func TestAutoUnblockLedgerWriteDetachedFromRequestContext(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv, w, _, tasks := unblockCancelFixture(t, nil)
+	cap := &captureUpdateCtxStateStore{SessionStateStore: srv.state}
+	srv.state = cap
+
+	w.webhookIssue(ctx, closedIssueWebhook(9))
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusSolving {
+		t.Fatalf("dependent status = %q, want solving", got)
+	}
+	meta := loadUnblockMeta(t, srv)
+	var found bool
+	for _, d := range meta.SubmittedDrafts {
+		if d.IssueNumber == 2 && d.SolveDispatched {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("SubmittedDrafts = %+v, want an issue #2 entry with SolveDispatched", meta.SubmittedDrafts)
+	}
+
+	// The ledger write's ctx must be detached: canceling the request ctx
+	// (delivery dropped after the post landed) must not poison it.
+	cancel()
+	ledgerCtx := cap.lastCtx()
+	if ledgerCtx == nil {
+		t.Fatal("no state.Update observed for the ledger write")
+	}
+	if err := ledgerCtx.Err(); err != nil {
+		t.Fatalf("ledger write ctx err = %v, want nil (must be detached from request ctx)", err)
 	}
 }
 
