@@ -232,6 +232,10 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // tests can exercise the retry/backoff path. plannerTaskGets counts every
   // tasks GET (including failures) for revalidation assertions.
   let plannerTaskGets = 0;
+  // Issue #734 review: hold the planner tasks GETs until releasePlannerTasks()
+  // resolves them, so tests can invalidate the task-summary cache while a
+  // fetch is in flight (the batch-must-not-clobber race).
+  let plannerTasksGate = null;
   // When armed, POST /api/sessions/{id}/settings awaits its gate until
   // releaseSettings() resolves it (issue #380 review: hold a Link Issue #
   // POST in flight across an SSE board repaint).
@@ -477,8 +481,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     // POST tasks/{task_id} mirror the hub routes with armable failures.
     if (/^\/api\/sessions\/[^/]+\/tasks$/.test(url) && method === "GET") {
       plannerTaskGets += 1;
+      if (plannerTasksGate) await plannerTasksGate.promise;
       if (plannerTasksTransientFails > 0) { plannerTasksTransientFails -= 1; throw new Error("network down"); }
-      const spec = typeof plannerTasks === "function" ? plannerTasks(plannerTaskGets) : plannerTasks;
+      const spec = typeof plannerTasks === "function" ? plannerTasks(plannerTaskGets, url) : plannerTasks;
       if (spec === "404") return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: "session not found" }) };
       return ok({ sessionId: meta.session_id, tasks: Array.isArray(spec) ? spec : [] });
     }
@@ -673,6 +678,18 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       let resolve;
       const promise = new Promise((r) => { resolve = r; });
       cancelGate = { promise, resolve };
+    },
+    holdPlannerTasks() {
+      if (plannerTasksGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      plannerTasksGate = { promise, resolve };
+    },
+    releasePlannerTasks() {
+      if (!plannerTasksGate) return;
+      const g = plannerTasksGate;
+      plannerTasksGate = null;
+      g.resolve();
     },
     releaseCancel() {
       if (!cancelGate) return;
@@ -2390,6 +2407,102 @@ test("task submit invalidates the planner task cache so the chip leaves 'draft' 
     "the submit invalidated the cache and the planner rows were refetched",
   );
   await waitFor(() => chipText() === "submitted", { what: "chip left draft", timeoutMs: 3000 });
+});
+
+// Issue #734 review: issue_refs are repo-qualified (#399). A session whose
+// only association with #7 is a cross-repo ref must not chip a task whose
+// external_ref.number is 7, and a task row from another repo must not match
+// by number either.
+test("planner task chip ignores cross-repo issue refs and mismatched task repos", async () => {
+  const mkTask = (repo) => [{ id: "t1", title: "Other repo task", status: "solving", ...(repo ? { repo } : {}), external_ref: { provider: "github", number: 7 } }];
+  const chipCount = (env) => findChildrenByClass(env.element("#board"), "taskchip").length;
+
+  // Cross-repo-only ref ({repo: other/repo, number: 7}) must not chip the task.
+  const crossEnv = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "other/repo", number: 7 }] }]),
+    plannerTasks: mkTask("owner/repo"),
+  });
+  await waitFor(() => findChildrenByClass(crossEnv.element("#board"), "board-card").length === 1, { what: "board card" });
+  await waitFor(() => crossEnv.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "tasks fetch" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(chipCount(crossEnv), 0, "a cross-repo ref must not match a same-number task");
+
+  // Same-repo ref chips the task (the fix must not over-block).
+  const sameEnv = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "owner/repo", number: 7 }] }]),
+    plannerTasks: mkTask("owner/repo"),
+  });
+  await waitFor(() => findChildrenByClass(sameEnv.element("#board"), "taskchip").length === 1, { what: "same-repo chip", timeoutMs: 3000 });
+
+  // A task row whose repo differs from the session's repo must not match by number.
+  const mismatchEnv = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([{ ...taskChipPlannerSession, repo: "owner/repo", issue_refs: [{ repo: "owner/repo", number: 7 }] }]),
+    plannerTasks: mkTask("other/repo"),
+  });
+  await waitFor(() => findChildrenByClass(mismatchEnv.element("#board"), "board-card").length === 1, { what: "mismatch board card" });
+  await waitFor(() => mismatchEnv.calls.some((c) => c.url === "/api/sessions/sess_p/tasks"), { what: "mismatch tasks fetch" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(chipCount(mismatchEnv), 0, "a task row from another repo must not match by bare number");
+});
+
+// Issue #734 review: invalidating the task-summary cache while a fetch is in
+// flight must not let the pre-invalidation batch clobber the invalidation —
+// hydrateTaskChips re-drops and refetches once the batch settles.
+test("task-summary invalidation during an in-flight fetch refetches after the batch settles", async () => {
+  const draftTask = [{ id: "t1", title: "Alpha task", body: "First problem.", status: "draft", external_ref: null }];
+  const submittedTask = [{ id: "t1", title: "Alpha task", body: "First problem.", status: "submitted", external_ref: { provider: "github", number: 50, url: "https://github.com/owner/repo/issues/50" } }];
+  const planner = { ...taskChipPlannerSession, issue_number: 50 };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([planner]),
+    plannerTasks: (calls) => (calls <= 2 ? draftTask : submittedTask),
+  });
+  const chipText = () => {
+    const chips = findChildrenByClass(env.element("#board"), "taskchip");
+    return chips.length ? chips[0].textContent : "";
+  };
+  await waitFor(() => chipText() === "draft", { what: "draft chip" }); // call 1 resolves
+  // Age past the TTL so a repaint revalidates: it starts fetch call 2 (the
+  // pre-submit batch), held in flight by the gate...
+  env.advanceClock(5000);
+  env.holdPlannerTasks();
+  vm.runInContext("loadBoard()", env.context);
+  await new Promise((r) => setTimeout(r, 20));
+  // ...and the invalidation (the in-app submit path) lands while it is in flight.
+  vm.runInContext("invalidateTaskSummaries('sess_p')", env.context);
+  env.releasePlannerTasks(); // call 2 resolves with the stale pre-submit rows
+  // The dirty planner is re-dropped and refetched (call 3): the chip flips to
+  // 'submitted' with NO clock advance — without the dirty-refetch fix the
+  // stale draft row would sit in cache for a full TTL window.
+  await waitFor(() => chipText() === "submitted", { what: "refetch after the invalidation", timeoutMs: 3000 });
+  assert.ok(
+    env.calls.filter((c) => c.url === "/api/sessions/sess_p/tasks" && c.method === "GET").length >= 3,
+    "the settled batch was followed by a refetch of the dropped rows",
+  );
+});
+
+// Issue #734 review: a card with multiple planner sessions (re-plans) lists
+// every planner's task rows in the card detail, not just the first planner's.
+test("card detail merges planner task rows across multiple planner sessions", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([
+      { ...taskChipPlannerSession, session_id: "sess_p1", session_name: "planner-1" },
+      { ...taskChipPlannerSession, session_id: "sess_p2", session_name: "planner-2" },
+    ]),
+    plannerTasks: (calls, url) => (String(url).includes("sess_p2")
+      ? [{ id: "t2", title: "Replan task", status: "draft" }]
+      : [{ id: "t1", title: "First plan task", status: "done", external_ref: { provider: "github", number: 7, pr_number: 11 } }]),
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  findChildrenByClass(env.element("#board"), "board-card")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail-tasks").length === 1, { what: "planner tasks list" });
+  const text = textTree(findChildrenByClass(env.element("#board"), "card-detail-tasks")[0]);
+  assert.ok(text.includes("First plan task"), `first planner's row listed, got: ${text}`);
+  assert.ok(text.includes("Replan task"), `second planner's row listed, got: ${text}`);
 });
 
 test("blocked auto-merge chip opens the policy-modal details and closes via button or Escape", async () => {
