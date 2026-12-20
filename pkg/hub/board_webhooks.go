@@ -107,14 +107,15 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 		return
 	}
 	info := &IssueInfo{
-		Number:    iss.Number,
-		Title:     iss.Title,
-		State:     iss.State,
-		UpdatedAt: iss.UpdatedAt,
-		ClosedAt:  iss.ClosedAt,
-		Labels:    iss.Labels,
-		HTMLURL:   iss.HTMLURL,
-		DependsOn: parseIssueDependencies(iss.Body),
+		Number:      iss.Number,
+		Title:       iss.Title,
+		State:       iss.State,
+		StateReason: iss.StateReason,
+		UpdatedAt:   iss.UpdatedAt,
+		ClosedAt:    iss.ClosedAt,
+		Labels:      iss.Labels,
+		HTMLURL:     iss.HTMLURL,
+		DependsOn:   parseIssueDependencies(iss.Body),
 	}
 	// taskClose is set by the "closed" action below (and by the stale-guard
 	// path for late close deliveries): the issue-close task lifecycle signal
@@ -142,7 +143,7 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 				strings.EqualFold(strings.TrimSpace(cached.State), "closed")
 			w.mu.Unlock()
 			if taskClose && w.hub != nil {
-				w.hub.markTaskDoneForIssue(ctx, repo, iss.Number)
+				w.hub.markTaskDoneForIssue(ctx, repo, iss.Number, iss.StateReason)
 			}
 			return
 		}
@@ -183,7 +184,7 @@ func (w *TaskWatcher) webhookIssue(ctx context.Context, iss *GitHubWebhookIssue)
 	}
 	w.mu.Unlock()
 	if taskClose && w.hub != nil {
-		w.hub.markTaskDoneForIssue(ctx, repo, iss.Number)
+		w.hub.markTaskDoneForIssue(ctx, repo, iss.Number, iss.StateReason)
 	}
 	if changed {
 		w.upsertIssueCache(ctx, repo, iss.Number)

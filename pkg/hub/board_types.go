@@ -203,6 +203,11 @@ type IssueInfo struct {
 	// dependencies ("Depends on #N" / "Blocked by #N"), parsed from the
 	// already-fetched body. See parseIssueDependencies.
 	DependsOn []int `json:"depends_on,omitempty"`
+	// StateReason is the close reason for a closed issue (GitHub's
+	// state_reason: completed / not_planned / reopened ...). The #733
+	// auto-unblock gate keys on it: only "completed" closes satisfy
+	// dependents (see issueCloseSatisfiedDependencies).
+	StateReason string `json:"state_reason,omitempty"`
 }
 
 // CheckRunInfo is a single check-run on a commit.

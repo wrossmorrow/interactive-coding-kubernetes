@@ -1125,7 +1125,9 @@ func (w *TaskWatcher) fetchIssue(ctx context.Context, repo string, issue int) bo
 		w.upsertIssueCache(ctx, repo, issue)
 	}
 	if taskClose && w.hub != nil {
-		w.hub.markTaskDoneForIssue(ctx, repo, issue)
+		// The close reason rides along for the #733 auto-unblock gate: only
+		// state_reason == completed closes satisfy dependents.
+		w.hub.markTaskDoneForIssue(ctx, repo, issue, info.StateReason)
 	}
 	return changed
 }

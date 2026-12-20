@@ -86,6 +86,7 @@ func main() {
 		autoRerunKindsFlag       = flag.String("auto-rerun-kinds", envOr("SESSION_HUB_AUTO_RERUN_KINDS", ""), "comma-separated session kinds whose hard-failed automated sessions (missing verdict / error set / non-zero exit code on the final archive) are auto-re-run by the hub via the GitHub Actions rerun API (issue #556), e.g. review,suggest; empty (default) disables the feature; requires the GitHub App installation to have Actions write on the target repos")
 		autoRerunMaxAttemptsFlag = flag.Int("auto-rerun-max-attempts", 2, "total GitHub Actions attempts (the original attempt plus every hub-issued rerun) allowed per run before auto-rerun gives up (issue #556)")
 		boardInterval            = flag.Int("board-interval", 30, "PR board poll interval in seconds (0 disables polling)")
+		tasksAutoUnblock         = flag.Bool("tasks-auto-unblock", envBool("TASKS_AUTO_UNBLOCK", false), "opt-in hub-native auto-unblock of queued tasks (issue #733): when a task's linked GitHub issue closes as completed (state_reason == completed, matching the chain workflow's gate), queued dependents whose non-abandoned dependencies are all done get /solve posted on their issue and flip queued → solving (CAS-guarded, idempotent across webhook + poll, inline-retried on transient GitHub failures). false (default) = unchanged behavior: the external chain workflow (.github/workflows/agent-chain-issues.yml) remains the only dispatcher of queued-solve tasks")
 		githubToken              = flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "optional static GitHub token for PR wake-up polling")
 		githubAppID              = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID for PR wake-up polling (preferred over static token)")
 		githubInstallID          = flag.String("github-app-installation-id", os.Getenv("GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID for PR wake-up polling")
@@ -489,6 +490,7 @@ func main() {
 		WorkloadSource:           workloadSource,
 		DeploymentStore:          deploymentStore,
 		Tasks:                    taskStore,
+		TasksAutoUnblock:         *tasksAutoUnblock,
 		DeploymentIngestToken:    *deploymentIngestToken,
 		InternalDispatchToken:    *internalDispatchToken,
 		WebInternalURL:           webInternalURLTrimmed,
@@ -521,6 +523,9 @@ func main() {
 	}
 	if strings.TrimSpace(*githubWebhookSecret) != "" {
 		log.Printf("github webhook receiver enabled (POST /webhooks/github)")
+	}
+	if *tasksAutoUnblock {
+		log.Printf("task auto-unblock enabled: issue-close done transitions with state_reason=completed dispatch queued dependents whose deps are all done (--tasks-auto-unblock)")
 	}
 	if ingestorURLEndpoint != "" {
 		log.Printf("webhook proxy enabled (POST /webhooks/github -> %s)", ingestorURLEndpoint)
