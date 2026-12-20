@@ -1255,6 +1255,34 @@ func TestMCPGetSessionProgressTaskPivot(t *testing.T) {
 	if respHuge.Tasks[0].ID != "task-huge-49" {
 		t.Fatalf("trim-to-fit must drop oldest tasks first: first=%s: %s", respHuge.Tasks[0].ID, txt)
 	}
+
+	// 8. Multi-issue attribution: a TaskID stamp covers exactly one issue
+	//    (task-stale-1 is stamped for #701), so a session linking #701 and
+	//    #702 must report the stamp only on the #701 row — the #702 row must
+	//    not inherit it and fall through to the reverse lookup instead.
+	seed(sessions.Metadata{
+		SessionID: "sess-task-multi", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{701, 702},
+		TaskID: "task-stale-1",
+	})
+	txt, isErr = call(8, "sess-task-multi")
+	if isErr {
+		t.Fatalf("multi-issue get_session_progress unexpected error: %s", txt)
+	}
+	var respMulti respShape
+	if err := json.Unmarshal([]byte(txt), &respMulti); err != nil {
+		t.Fatalf("unmarshal multi-issue response: %v; text=%s", err, txt)
+	}
+	byIssue := map[int]taskFields{}
+	for _, it := range respMulti.Items {
+		byIssue[it.IssueNumber] = it.taskFields
+	}
+	if tf, ok := byIssue[701]; !ok || tf.TaskID != "task-stale-1" || tf.TaskStatus != "abandoned" {
+		t.Fatalf("issue 701 must keep the stamped task %+v: %s", byIssue[701], txt)
+	}
+	if tf, ok := byIssue[702]; !ok || tf.TaskID != "" || tf.TaskStatus != "" || tf.ExternalRef != nil {
+		t.Fatalf("issue 702 must not inherit the #701 stamp: %+v: %s", byIssue[702], txt)
+	}
 }
 
 func TestMCPListSessionsEnumIncludesPlanner(t *testing.T) {

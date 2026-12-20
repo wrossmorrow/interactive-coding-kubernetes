@@ -1617,8 +1617,11 @@ type mcpProgressItem struct {
 // mcpProgressTask resolves the Task the given issue item pivots on
 // (issue #731), or nil when none is found. Resolution order: a TaskID
 // stamped on the caller session or one of the item's sessions (the hub
-// stamps it from the same reverse lookup), then the (repo, issue) reverse
-// lookup itself. Fail-open by contract: no task store, a store error, a
+// stamps it from the same reverse lookup, so a stamped task always
+// carries ExternalRef.Number == the issue it was stamped for — accept it
+// only when that matches this item's issue, since a session linking
+// multiple issues would otherwise report its stamp on every item), then
+// the (repo, issue) reverse lookup itself. Fail-open by contract: no task store, a store error, a
 // missing task, or a task in a repo the caller token does not cover all
 // yield nil — the progress item simply carries no task fields.
 func (s *Server) mcpProgressTask(ctx context.Context, tok *MCPToken, taskID string, metas []sessions.Metadata, repo string, issueNumber int) *state.Task {
@@ -1626,11 +1629,16 @@ func (s *Server) mcpProgressTask(ctx context.Context, tok *MCPToken, taskID stri
 		return nil
 	}
 	// 1. TaskID stamped on the caller or an item session (hub-owned; only
-	//    accepted when the task lives in the item's repo, so a stamped id
-	//    can never cross a repo boundary).
+	//    accepted when the task lives in the item's repo and belongs to this
+	//    item's issue — a stamp covers exactly one issue, so it must never be
+	//    reported on a sibling item's row).
+	stampMatches := func(t *state.Task) bool {
+		return t != nil && strings.EqualFold(strings.TrimSpace(t.Repo), repo) &&
+			mcpTokenAllowsRepo(tok, t.Repo) &&
+			t.ExternalRef != nil && t.ExternalRef.Number == issueNumber
+	}
 	if id := strings.TrimSpace(taskID); id != "" {
-		if t, err := s.tasks.GetTask(ctx, id); err == nil && t != nil &&
-			strings.EqualFold(strings.TrimSpace(t.Repo), repo) && mcpTokenAllowsRepo(tok, t.Repo) {
+		if t, err := s.tasks.GetTask(ctx, id); err == nil && stampMatches(t) {
 			return t
 		}
 	}
@@ -1639,8 +1647,7 @@ func (s *Server) mcpProgressTask(ctx context.Context, tok *MCPToken, taskID stri
 		if id == "" {
 			continue
 		}
-		if t, err := s.tasks.GetTask(ctx, id); err == nil && t != nil &&
-			strings.EqualFold(strings.TrimSpace(t.Repo), repo) && mcpTokenAllowsRepo(tok, t.Repo) {
+		if t, err := s.tasks.GetTask(ctx, id); err == nil && stampMatches(t) {
 			return t
 		}
 	}
