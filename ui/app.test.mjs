@@ -169,7 +169,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
-  plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false } = {}) {
+  plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false, transcriptBodiesById = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -260,6 +260,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   const elements = new Map();
   const eventSources = [];
   const transcriptBodies = transcriptResponses ? [...transcriptResponses] : null;
+  // Optional per-session transcript pools (session_id -> bodies), used by
+  // multi-session tests (e.g. the openCellKeys session-switch regression).
+  const transcriptById = transcriptBodiesById ? { ...transcriptBodiesById } : null;
 
   const getEl = (sel) => {
     if (!elements.has(sel)) elements.set(sel, new FakeElement("div"));
@@ -561,13 +564,16 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       const id = decodeURIComponent(url.split("/").pop());
       return ok({ success: true, task: { id, title: (body && body.title) || "", body: (body && body.body) || "", status: "draft" } });
     }
-    if (url === `/api/sessions/${meta.session_id}/transcript`) {
+    const tMatch = transcriptById ? /^\/api\/sessions\/([^/]+)\/transcript$/.exec(url) : null;
+    const tPool = tMatch && transcriptById[decodeURIComponent(tMatch[1])] !== undefined ? transcriptById[decodeURIComponent(tMatch[1])] : null;
+    if (url === `/api/sessions/${meta.session_id}/transcript` || tPool) {
       // Assign the body at issue time (fetch entry) so concurrent fetches are
       // stamped with distinct bodies even if they resolve out of order.
-      const body = transcriptBodies && transcriptBodies.length > 1
-        ? transcriptBodies.shift()
-        : transcriptBodies && transcriptBodies.length === 1
-          ? transcriptBodies[0]
+      const pool = tPool || transcriptBodies;
+      const body = pool && pool.length > 1
+        ? pool.shift()
+        : pool && pool.length === 1
+          ? pool[0]
           : { messages: [] };
       if (transcriptGate) await transcriptGate.promise;
       if (transcriptFetchGates) {
@@ -2046,6 +2052,44 @@ test("automated session_updated refresh preserves expanded thinking and tool cel
   env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:06Z" } });
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(toolCell(env).classList.contains("open"), false, "closed cell stays closed across rebuilds");
+});
+
+test("switching sessions clears openCellKeys so bare tool-call ids never leak across sessions", async () => {
+  const secondMeta = { session_id: "sess_2", session_name: "second-review", running: false, status: "active", session_kind: "review" };
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [{ messages: [userMsg("turn one"), ciToolMsg, ciToolResult] }],
+    secondMeta,
+    // sess_2 carries its own tool call with the SAME bare id "call_1"
+    // (fake-pi.mjs-style sequential ids collide across sessions).
+    transcriptBodiesById: {
+      sess_2: [{ messages: [userMsg("turn two"), ciToolMsg, ciToolResult] }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(uniqueCells(env, "tool").length, 1, "boot rendered sess_1's tool cell");
+  toolCell(env).children[0].click();
+  assert.equal(toolCell(env).classList.contains("open"), true, "sess_1's 'call_1' expanded");
+
+  // Switch to sess_2: its 'call_1' must NOT auto-expand from sess_1's state.
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "switched to sess_2");
+  assert.equal(uniqueCells(env, "tool").length, 1, "sess_2 rendered its tool cell");
+  assert.equal(toolCell(env).classList.contains("open"), false, "sess_2's 'call_1' must not auto-expand from sess_1's open state");
+
+  // Switching back must not resurrect the stale open state either.
+  vm.runInContext("selectSession('sess_1', true)", env.context);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(toolCell(env).classList.contains("open"), false, "switching back does not resurrect the stale open state");
+
+  // Same-session automated refreshes still preserve open state (rebuild
+  // preservation is untouched by the switch-clear).
+  toolCell(env).children[0].click();
+  assert.equal(toolCell(env).classList.contains("open"), true, "re-expanded within sess_1");
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(toolCell(env).classList.contains("open"), true, "same-session refresh still preserves open state");
 });
 
 test("automated refresh preserves the tool-body scroll offset across the rebuild", async () => {

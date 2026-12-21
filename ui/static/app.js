@@ -106,7 +106,10 @@ let resyncing = null;
 // refresh, resync) destroy the DOM and drop the .open class the user toggled
 // on thought/tool cells. openCellKeys remembers open cells across rebuilds,
 // keyed by stable ids (tool-call id; msgKey + content index for finalized
-// thinking).
+// thinking). The ids are only stable WITHIN a session (tool-call ids like
+// "call_1" are sequential per provider), so selectSession() clears the set on
+// a session switch — otherwise a cell expanded in one session would auto-expand
+// its same-id twin in another, and the set would grow without bound.
 const openCellKeys = new Set();
 function syncOpenCell(node, key) {
   node.classList.toggle("open");
@@ -1236,6 +1239,10 @@ async function selectSession(id, force = false, claim = null) {
   if (!force && H.currentId === id && H.es) return;
   disconnectSessionES();
   hideProvisionBanner();
+  // A genuine session switch drops the open-cell memory (bare ids are only
+  // unique per session); re-selecting the same session keeps it, so
+  // same-session transcript rebuilds still preserve open state.
+  if (H.currentId !== id) openCellKeys.clear();
   H.currentId = id;
   location.hash = "s/" + id;
   S.state = null; S.stats = null; S.info = {}; S.dialogs = []; S.ext.status.clear();
@@ -1635,20 +1642,25 @@ async function loadArchivedTranscript(id) {
 }
 
 // hasTranscriptSelection reports whether the user has a non-collapsed text
-// selection anchored inside the transcript (issue #770). A rebuild would
-// destroy it, so an active selection defers the next automated refresh (the
-// following session_updated retries).
+// selection anchored (or focused) inside the transcript (issue #770). A
+// rebuild would destroy it, so an active selection defers the next automated
+// refresh (the following session_updated retries). The focus endpoint is
+// checked too: a backward selection can start outside #transcript while the
+// anchor sits inside it.
 function hasTranscriptSelection() {
   if (typeof document.getSelection !== "function") return false;
   const sel = document.getSelection();
   if (!sel || !sel.rangeCount || sel.isCollapsed) return false;
-  let n = sel.anchorNode;
-  if (n && n.nodeType === 3) n = n.parentNode;
-  while (n) {
-    if (n === T.root) return true;
-    n = n.parentNode;
-  }
-  return false;
+  const inside = (node) => {
+    let n = node;
+    if (n && n.nodeType === 3) n = n.parentNode;
+    while (n) {
+      if (n === T.root) return true;
+      n = n.parentNode;
+    }
+    return false;
+  };
+  return inside(sel.anchorNode) || inside(sel.focusNode);
 }
 
 // refreshAutomatedTranscript re-fetches and re-renders the transcript for a
