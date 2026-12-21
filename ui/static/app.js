@@ -107,6 +107,11 @@ let resyncing = null;
 // top of the rebuilt snapshot (resyncActive's buffer pattern), so a rebuild
 // never regresses content that was already streamed.
 let transcriptRefresh = null;
+// Issue #770 (review): monotonic counter bumped by every resyncActive()
+// rebuild. refreshAutomatedTranscript stamps it when its fetch starts and,
+// if a resync render landed since, skips its archive-snapshot rebuild so
+// the staler render can never wipe the fresher resync-rendered view.
+let transcriptRenderEpoch = 0;
 // Issue #770: transcript rebuilds (the per-flush automated session_updated
 // refresh, resync) destroy the DOM and drop the .open class the user toggled
 // on thought/tool cells. openCellKeys remembers open cells across rebuilds,
@@ -1696,7 +1701,20 @@ async function refreshAutomatedTranscript() {
   if (hasTranscriptSelection()) return;
   const seq = nextTranscriptSeq(id);
   const wasStick = stick;
-  const refresh = { buffer: [] };
+  const renderEpoch = transcriptRenderEpoch;
+  const refresh = { id, buffer: [] };
+  // Issue #770 (review): drain any buffer from an older refresh still in
+  // flight into THIS refresh. This fetch always issues a strictly newer
+  // seq, so replaying the older buffer on top of this (fresher) snapshot
+  // preserves order. Without the drain, events that arrived before this
+  // refresh started would be dropped when it resolves first: the stale
+  // fetch's completion hand-off would then find transcriptRefresh already
+  // cleared. Only fold in buffers of the SAME session — a foreign-session
+  // buffer would be dropped when the older refresh resolves anyway.
+  if (transcriptRefresh) {
+    if (transcriptRefresh.id === id) refresh.buffer = transcriptRefresh.buffer.splice(0);
+    else transcriptRefresh.buffer.length = 0;
+  }
   transcriptRefresh = refresh;
   const replay = (known, snapshotMsgs) => {
     const evs = refresh.buffer.splice(0);
@@ -1714,6 +1732,12 @@ async function refreshAutomatedTranscript() {
       if (transcriptRefresh && transcriptRefresh !== refresh) transcriptRefresh.buffer.unshift(...evs);
       return;
     }
+    // Issue #770 (review): a resyncActive() rebuild rendered from the
+    // daemon's live state after this fetch started, and its replay covered
+    // the buffered events (they all predate the resync's get_messages
+    // fetch, so they are inside its snapshot). Drop them instead of
+    // replaying onto the fresher resync render.
+    if (transcriptRenderEpoch !== renderEpoch) return;
     // Issue #770 (review): `known` gates message_start/message_end, but a
     // buffered message_update delta for a message the rebuilt snapshot
     // already contains would recreate a ghost entry from the partial delta
@@ -1742,6 +1766,10 @@ async function refreshAutomatedTranscript() {
     // a stale response must not render into the current session.
     if (H.currentId !== id) { replay(); return; }
     if (!isLatestTranscriptSeq(id, seq)) { replay(); return; }
+    // Issue #770 (review): a resync rendered after this fetch started — its
+    // view is strictly fresher than this archive snapshot; skip the rebuild
+    // so the staler render cannot wipe the resync-rendered DOM.
+    if (transcriptRenderEpoch !== renderEpoch) { replay(); return; }
     const messages = data.messages || [];
     renderTranscriptMessages(messages);
     replay(new Set(messages.map(msgKey)), messages);
@@ -1773,6 +1801,10 @@ async function resyncActive() {
   ]);
   S.info = info || {};
   if (st.success) S.state = st.data;
+  // Issue #770 (review): bump the shared render epoch so any in-flight
+  // refreshAutomatedTranscript fetch knows this rebuild is fresher than the
+  // archive snapshot it holds and skips its staler rebuild.
+  transcriptRenderEpoch++;
   clearTranscript();
   S.history = [];
   // Resync replays history through historyMessage (not apply): reset the
